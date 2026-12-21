@@ -15652,7 +15652,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             std::shared_ptr<const json> warm_src,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            std::shared_ptr<const agent_loop::report> agent_loop_rep) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto completion_id = gen_chatcmplid();
@@ -15799,7 +15800,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
     if (!stream) {
         // one JSON body from the final results (a single object, or the OAI multi-choice merge, or an array)
-        auto build_final = [res_type](std::vector<server_task_result_ptr> & results) -> json {
+        auto build_final_raw = [res_type](std::vector<server_task_result_ptr> & results) -> json {
             json arr = json::array();
             for (auto & r : results) {
                 GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(r.get()) != nullptr);
@@ -15830,6 +15831,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 // multi-results, non-OAI compat
                 return arr;
             }
+        };
+        // agent failure-loop guard (block): drop only the stuck calls from the finished non-streaming chat body
+        auto build_final = [build_final_raw, res_type, agent_loop_rep](std::vector<server_task_result_ptr> & results) -> json {
+            json j = build_final_raw(results);
+            if (agent_loop_rep && agent_loop_rep->level == agent_loop::LEVEL_BLOCK && res_type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+                std::string what;
+                const int n = agent_loop::filter_response(j, *agent_loop_rep, &what);
+                if (n > 0) {
+                    SRV_WRN("agent-loop-guard ENGAGED: blocked %d repeated tool call(s): %s\n", n, what.c_str());
+                }
+            }
+            return j;
         };
 
         // opt-in keep-alive for non-streaming requests (LLAMA_SERVER_JSON_KEEPALIVE=S, unset or 0 = off): a long
@@ -16692,6 +16705,36 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
         auto warm_src = warm_source(body); // copy before parsing, which edits body
+        // agent failure-loop guard: off unless --agent-loop-guard or the per-request field turns it on; off touches nothing
+        std::shared_ptr<const agent_loop::report> loop_rep;
+        bool loop_warned = false;
+        std::string loop_reason;
+        {
+            agent_loop::config lcfg;
+            lcfg.mode     = params.agent_loop_mode;
+            lcfg.warn_at  = params.agent_loop_warn;
+            lcfg.block_at = params.agent_loop_block;
+            if (body.is_object() && body.contains("agent_loop_guard")) {
+                lcfg.mode = agent_loop::parse_mode(body.at("agent_loop_guard"), lcfg.mode);
+                body.erase("agent_loop_guard");
+            }
+            if (lcfg.mode != agent_loop::MODE_OFF && body.is_object() && body.contains("messages")) {
+                const bool want_stream = body.contains("stream") && body.at("stream").is_boolean() && body.at("stream").get<bool>();
+                auto rep = agent_loop::analyze(body.at("messages"), lcfg);
+                if (rep.level != agent_loop::LEVEL_NONE) {
+                    // streaming cannot retract tool-call deltas already sent: no block there, the warning only
+                    if (want_stream && rep.level == agent_loop::LEVEL_BLOCK) {
+                        rep.level = agent_loop::LEVEL_WARN;
+                        rep.blocked.clear();
+                    }
+                    loop_warned = agent_loop::apply_warning(body["messages"], rep.note);
+                    loop_reason = rep.reason;
+                    if (rep.level == agent_loop::LEVEL_BLOCK || loop_warned) {
+                        loop_rep = std::make_shared<const agent_loop::report>(std::move(rep));
+                    }
+                }
+            }
+        }
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -16699,6 +16742,9 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        if (loop_warned) {
+            SRV_WRN("agent-loop-guard ENGAGED: notice added to messages (%s)\n", loop_reason.c_str());
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -16706,7 +16752,8 @@ void server_routes::init_routes() {
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
             warm_src,
-            session);
+            session,
+            loop_rep);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {

@@ -12,11 +12,11 @@ namespace amp {
 
 // Architecture-agnostic DAG observer attached during pass 0 of cb_eval (ask == true).
 // Records every graph node's op and ALL GGML_MAX_SRC (12) input pointers, then resolves:
-//   1. Quantizable MUL_MAT / MUL_MAT_ID model weight tensors (strictly GGML_BACKEND_BUFFER_USAGE_WEIGHTS when allocated)
-//   2. Exact shared-input Hessian groups (only unwrapping shape/stride/offset-preserving passthroughs)
-//   3. Fail-closed RMSNorm -> linear consumer groups (blacklisting any shared norm weight with ANY unsafe use!)
-//   4. SwiGLU / GeGLU (gate, up, down) triplets (rejecting non-linear SWIGLU_OAI / SWIGLU_CLAMP, verifying full consumer exclusivity)
-//   5. Per-head gated norm -> linear folds (e.g., GDN ssm_norm -> ssm_out)
+// 1. Quantizable MUL_MAT / MUL_MAT_ID model weight tensors (strictly GGML_BACKEND_BUFFER_USAGE_WEIGHTS when allocated)
+// 2. Exact shared-input Hessian groups (only unwrapping shape/stride/offset-preserving passthroughs)
+// 3. Fail-closed RMSNorm -> linear consumer groups (blacklisting any shared norm weight with ANY unsafe use!)
+// 4. SwiGLU / GeGLU (gate, up, down) triplets (rejecting non-linear SWIGLU_OAI / SWIGLU_CLAMP, verifying full consumer exclusivity)
+// 5. Per-head gated norm -> linear folds (e.g., GDN ssm_norm -> ssm_out)
 class GraphInspector {
 public:
     struct NodeSnap {
@@ -44,7 +44,7 @@ public:
     };
 
     // require_weights_buffer: true for real llama.cpp models (excludes KV caches & scheduler offload copies),
-    //                         false only for synthetic no-alloc ggml_cgraph unit tests.
+    // false only for synthetic no-alloc ggml_cgraph unit tests.
     void reset(bool require_weights_buffer = true);
 
     // Optional allowlist of exact tensor names present in the input GGUF file.

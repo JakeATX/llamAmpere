@@ -4,6 +4,7 @@
 
 #include "common.h"
 #include "log.h"
+#include "gguf.h"
 #include "spec-pipestop.h"
 #include "speculative.h"
 
@@ -57,7 +58,12 @@ R"ARCHJSON(
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 11-22: Inkling ships SJ-KVaRN 4/4 (LLAMA_INK_KV44 engine default)"},
       "spec": {"type": "draft-dspark", "model": "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf",
                "model_alt": ["Inkling-2-Mini-DSpark-Q8_0-fold.gguf"], "ngl": 99, "ubatch": 64,
+               "env_drafter_key": "dflash.dspark.markov_rank",
                "type_k": "f16", "type_v": "f16", "min_gpu_mib": 23552,
+               "env": [
+                 {"env": "LLAMA_DSPARK_FRNN_DEV", "value": "1", "single_slot": true, "why": "DSpark f_rnn handoff stays on the device: 100K cold prefill +2.31% (6/6 seeds, 24ink, HOME 3090 Ti 350 W, ABBA), replies token-identical, decode flat; LLAMA_DSPARK_FRNN_DEV=0 turns it off"}
+               ],
+               "env_why": "set only while this row's drafter runs on a 24 GB-class card (min_gpu_mib) at one slot, the case that was measured; a user value, 0 included, wins. LLAMA_DSPARK_SKIP_DEAD_ROWS gives the same gain and does not stack: left off",
                "why": "24ink preset drafter; draft KV F16 explicit (DSJ opt-in measured -3.0% at 100K, 11-22 gate); small cards: drafter -12..-29% at 100K (its VRAM is expert cache)"},
       "parallel": 1,
       "env_on": [
@@ -157,7 +163,8 @@ R"ARCHJSON(
         {"env": "LLAMA_Q4S_PIPESTOP",         "value": "0.25", "single_slot": true, "single_card": true, "small_skip": true, "why": "exact keep-then-decide MTP confidence stop tuned for dense verify/draft cost ratio (1-card 24 GB -np 1 only; =0 kill switch)"},
         {"env": "LLAMA_Q4S_PIPESTOP_SURV",    "value": "0.15", "single_slot": true, "single_card": true, "small_skip": true, "why": "cumulative survival floor for PIPESTOP (1-card 24 GB -np 1 only)"},
         {"env": "LLAMA_Q4S_PIPESTOP_NMIN",    "value": "4",    "single_slot": true, "single_card": true, "small_skip": true, "why": "minimum kept draft tokens before early stop (1-card 24 GB -np 1 only)"},
-        {"env": "LLAMA_Q4S_PIPESTOP_NMAX",    "value": "7",    "single_slot": true, "single_card": true, "small_skip": true, "why": "allow PIPESTOP MTP draft depth up to 7 on 1-card 24 GB 1u (-np 1 only; =4 kill switch)"}
+        {"env": "LLAMA_Q4S_PIPESTOP_NMAX",    "value": "7",    "single_slot": true, "single_card": true, "small_skip": true, "why": "allow PIPESTOP MTP draft depth up to 7 on 1-card 24 GB 1u (-np 1 only; =4 kill switch)"},
+        {"env": "GGML_CUDA_Q8P_GDNG_KEEP",    "value": "1",    "single_slot": true, "single_card": true, "small_skip": true, "why": "27B GDN gate matrices stay plain for the gate kernel: decode +1.74% at 100K, replies identical 9/9, KLD 0 at 8 rows (1-card 24 GB -np 1; over 8 rows it rounds differently, KLD 0.00044)"}
       ],
       "watch": [
         {"env": "GGML_SJKVARN_TILE_SKIP", "why": "SJ-KVaRN tile skip: off in code; the small-card LSA presets set =1 (common/preset.cpp)"},
@@ -165,7 +172,8 @@ R"ARCHJSON(
         {"env": "LLAMA_PRESET_UB_CEILING",   "why": "PRESET-CEILINGS: raise the dense presets' -ub ceiling, gate pending"},
         {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
         {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
-        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"}
+        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"},
+        {"env": "GGML_CUDA_GDNG_FAST",       "why": "GDNGFAST: multi-row Q8_0 GDN gate kernel for T up to 32 (implies GGML_CUDA_Q8P_GDNG_KEEP), gate pending"}
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",
@@ -173,6 +181,30 @@ R"ARCHJSON(
         "small": {"preset": "12dense", "args": "", "env": "", "file": "P76",
                   "evidence": "V07 small-card presets (LSA + MTP)"}
       }
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
+      "name": "Mistral 5 NemoChonk (Nano, Flash)",
+      "arch": ["nemochonk"],
+      "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 0,
+             "why": "M5-PORT: generic ladder, ceiling 2048 because the plain-op indexer scores ub x cells; no sweep yet"},
+      "lean_prompt": {"24g": "auto", "small": "auto",
+             "why": "auto = the engine's free-MiB rule (no NemoChonk sweep yet)"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 12-17: KV is SJ-KVaRN 4/4 on every NemoChonk target (indexer keys Q8_0 in code)"},
+      "spec": null,
+      "spec_note": "built-in MTP head on by default: spec-defaults.cpp row nemochonk (draft-mtp-adaptive, n-max 3 = the model's MTP depth). NO speed gate yet: row and values are COORD-taichi's 12-17 instruction, gate before release",
+      "parallel": 1,
+      "env_on": [],
+      "apply_env": [
+        {"env": "GGML_CUDA_TOPK_TIE_KEY", "value": "1", "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"}
+      ],
+      "watch": [],
+      "best": {
+        "24g": null,
+        "small": null
+      },
+      "best_note": "no NemoChonk gate has run: first gate = M5-PORT handoff GPU plan"
     },
 )ARCHJSON",
 R"ARCHJSON(
@@ -608,6 +640,49 @@ static void note_env(const std::string & name) {
 
 static const json * spec_row_for_run(const json * row, const common_params & params);
 
+// T20-FIXES: is the running drafter the one this spec row's env list was measured for? Old rule: the row's own file
+// beside the main model. A row that names "env_drafter_key" is decided by what the drafter file IS instead: a GGUF
+// of general.architecture "dflash" that carries that metadata key (DSpark f_rnn rows: dflash.dspark.markov_rank as UINT32 > 0, the
+// same key common/speculative.cpp uses to turn the f_rnn context on), wherever it sits and whatever it is called.
+// LLAMA_ARCH_DRAFTER_BY_PATH=1 restores the path-only rule.
+static bool gguf_has_arch_key(const std::string & path, const std::string & want_arch, const std::string & key) {
+    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), ip);
+    if (!g) {
+        return false;
+    }
+    const int64_t aid = gguf_find_key(g, "general.architecture");
+    // the key must be a UINT32 rank above 0 (the graph reads it as uint32 and builds the Markov head only for rank > 0)
+    const int64_t kid = gguf_find_key(g, key.c_str());
+    const bool ok = aid >= 0 && gguf_get_kv_type(g, aid) == GGUF_TYPE_STRING && want_arch == gguf_get_val_str(g, aid) &&
+                    kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_UINT32 && gguf_get_val_u32(g, kid) > 0;
+    gguf_free(g);
+    return ok;
+}
+
+static bool spec_drafter_is_row_drafter(const json & s, const common_params & params) {
+    const std::string dpath = params.speculative.draft.mparams.path;
+    const std::string key   = s.value("env_drafter_key", "");
+    const char * by_path    = getenv("LLAMA_ARCH_DRAFTER_BY_PATH");
+    if (!key.empty() && !(by_path && by_path[0] == '1')) {
+        return !dpath.empty() && gguf_has_arch_key(dpath, s.value("env_drafter_arch", "dflash"), key);
+    }
+    // the running drafter must be the row's own file (another drafter of the same type gets nothing)
+    common_arch_spec_default d;
+    d.model     = s.value("model", "");
+    d.model_alt = s.value("model_alt", std::vector<std::string>());
+    const std::string want = common_arch_spec_default_file(d, params.model.path);
+    std::error_code ec;
+    return !(want.empty() || !std::filesystem::equivalent(want, dpath, ec) || ec);
+}
+
+// test hook: a fixed total-GPU-memory figure (MiB) for the spec env gate; SIZE_MAX = use the real devices
+static size_t g_test_gpu_mib = (size_t) -1;
+void common_arch_test_set_gpu_mib(size_t mib) { g_test_gpu_mib = mib; }
+static size_t spec_env_gpu_mib(const common_params & params) {
+    return g_test_gpu_mib != (size_t) -1 ? g_test_gpu_mib : common_arch_min_gpu_total_mib(params);
+}
+
 // the spec row's env list when its drafter (same type, same file) is the one this run uses; else nullptr.
 // `killed` (optional) is set when the list's kill switch is 0: the caller then sets nothing.
 static const json * spec_env_for_run(const json * row, const common_params & params, bool * killed = nullptr) {
@@ -618,16 +693,10 @@ static const json * spec_env_for_run(const json * row, const common_params & par
     if (!s || !s->contains("env") || !params.speculative.has_dft()) {
         return nullptr;
     }
-    if (common_arch_min_gpu_total_mib(params) < s->value("min_gpu_mib", (size_t) 0)) {
+    if (spec_env_gpu_mib(params) < s->value("min_gpu_mib", (size_t) 0)) {
         return nullptr;
     }
-    // the running drafter must be the row's own file (another drafter of the same type gets nothing)
-    common_arch_spec_default d;
-    d.model     = s->value("model", "");
-    d.model_alt = s->value("model_alt", std::vector<std::string>());
-    const std::string want = common_arch_spec_default_file(d, params.model.path);
-    std::error_code ec;
-    if (want.empty() || !std::filesystem::equivalent(want, params.speculative.draft.mparams.path, ec) || ec) {
+    if (!spec_drafter_is_row_drafter(*s, params)) {
         return nullptr;
     }
     const std::string type = s->value("type", "");
@@ -722,6 +791,9 @@ void common_arch_defaults_apply(const common_params & params) {
     }
     if (const json * senv = spec_env_for_run(row, params)) {
         for (const auto & e : *senv) {
+            if (e.value("single_slot", false) && params.n_parallel > 1) {
+                continue; // measured at one slot only
+            }
             const std::string name = e["env"].get<std::string>();
             if (!getenv(name.c_str())) {
                 common_set_env(name, e["value"].get<std::string>());
@@ -1046,6 +1118,9 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         bool stack_killed = false;
         if (const json * senv = table_on ? spec_env_for_run(row, params, &stack_killed) : nullptr) {
             for (const auto & e : *senv) {
+                if (e.value("single_slot", false) && params.n_parallel > 1) {
+                    continue;
+                }
                 const std::string name = e["env"].get<std::string>();
                 const char * v = getenv(name.c_str());
                 if (stack_killed && !(v && e.value("value", "") == v)) {

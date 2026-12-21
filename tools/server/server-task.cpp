@@ -1812,7 +1812,11 @@ size_t server_prompt_cache::disk_read_budget() const {
     if (!fit_ram) {
         return SIZE_MAX;
     }
-    const size_t used = server_prompt_ram_add(size(), spare_size());
+    size_t used = server_prompt_ram_add(size(), spare_size());
+    if (disk_async) {
+        // entries queued for the background writer are RAM the cache does not list
+        used = server_prompt_ram_add(used, (size_t) std::min<uint64_t>(SIZE_MAX, disk_async->pending_spill_bytes()));
+    }
     return std::min(limit_size > used ? limit_size - used : 0, live_ram_budget());
 }
 
@@ -2148,6 +2152,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     };
 
+    if (disk_async) {
+        disk_async->poll(); // finished background writes become disk entries
+    }
+
     const bool slot_loop_bad = loop_mismatch(prompt.loop_passes);
     int lcp_best = slot_loop_bad ? 0 : (int) prompt.tokens.get_common_prefix(tokens_new);
 
@@ -2246,6 +2254,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
         admit_refused_disk.swap(live);
     }
+    if (disk_async) {
+        // a write still queued for the background writer that would be the best hit: wait for it (rare) and index it
+        disk_async->settle_for(tokens_new, f_keep_best, f_sim_best, n_ctx_max, loop_mismatch);
+    }
     if (disk_enabled()) {
         for (auto it = disk.entries.begin(); it != disk.entries.end(); ++it) {
             if (admit && admit_refused_disk.count(it->file)) {
@@ -2303,10 +2315,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const auto read_disk = [&](std::list<server_prompt_disk_entry>::iterator it, server_prompt_cache_state & state) {
         server_prompt_disk_record rec;
         const size_t budget = disk_read_budget();
-        if ((fit_ram && budget == 0) || !disk.read(it, rec, budget)) {
+        const int64_t t_read = ggml_time_us();
+        bool read_ok = false;
+        if (!(fit_ram && budget == 0)) {
+            if (disk_async) {
+                const auto reading = disk_async->sync_read(); // read priority over the background writer
+                read_ok = disk.read(it, rec, budget);
+            } else {
+                read_ok = disk.read(it, rec, budget);
+            }
+        }
+        if (!read_ok) {
             SRV_WRN("%s", " - failed to read prompt from the disk tier\n");
 
             return false;
+        }
+        if (server_prompt_disk_timing()) {
+            SRV_INF("prompt cache disk tier TIMING: restore read (synchronous read) blocked the main loop %.1f ms (%zu tokens)\n",
+                    (ggml_time_us() - t_read) / 1000.0, rec.tokens.size());
         }
 
         // keep the slot's projector flag (set at slot init when an mmproj is loaded), so media chunks can still follow
@@ -2679,7 +2705,7 @@ void server_prompt_cache::update() {
 
     if (disk_enabled()) {
         if (staging_pending) {
-            disk_spill(staging);
+            disk_spill_evicted(staging);
 
             staging = server_prompt_cache_state();
             staging_pending = false;
@@ -2707,6 +2733,7 @@ void server_prompt_cache::update() {
 //
 
 bool server_prompt_cache::disk_open(const std::string & dir, const std::string & key, size_t limit_bytes, std::string & err) {
+    disk_async.reset(); // joins the thread and finishes queued writes into the old directory first
     if (!disk.open(dir, key, limit_bytes, err)) {
         return false;
     }
@@ -2714,6 +2741,34 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
     SRV_INF("prompt cache disk tier: %s, %zu entries for this model and KV config, %zu in total, %.1f MiB (limit %s)\n",
             dir.c_str(), disk.n_match(), disk.entries.size(), disk.size() / (1024.0 * 1024.0),
             limit_bytes > 0 ? string_format("%.0f MiB", limit_bytes / (1024.0 * 1024.0)).c_str() : "none, free-space guard only");
+
+    // LLAMA_CACHE_DISK_ASYNC (default off): background spill writer
+    {
+        server_prompt_disk_async::config ac;
+        if (server_prompt_disk_async::config_from_env(ac)) {
+            if (!ac.queue_explicit && limit_size > 0) {
+                ac.queue_bytes = std::min<uint64_t>(ac.queue_bytes, limit_size / 4); // queued spills are RAM outside the cache
+            }
+            // one evicted entry (it came out of --cache-ram) may still use an empty queue, but not in fit-ram mode:
+            // there the queue counts against the read budget and an exception entry would make saves fail
+            ac.single_max = fit_ram ? 0 : limit_size;
+            const double bound_mib = (fit_ram || limit_size == 0) ? -1.0 :
+                    (ac.noblock ? std::max<double>((double) ac.single_max, (double) ac.queue_bytes + (double) std::min(ac.queue_bytes, ac.single_max)) :
+                                  std::max<double>((double) ac.queue_bytes, (double) ac.single_max)) / (1024.0 * 1024.0);
+            disk_async = std::make_unique<server_prompt_disk_async>(disk, ac);
+            SRV_INF("prompt cache disk tier: async spill ENGAGED: background writer, write limit %s, nominal queue cap %.2f MiB; %s; "
+                    "queued bytes (file size; held buffers can be a little larger) above --cache-ram: %s; full queue: %s; watch the 'sync fallback' counter\n",
+                    ac.bytes_per_s > 0 ? string_format("%.1f MiB/s", ac.bytes_per_s / (1024.0 * 1024.0)).c_str() : "none",
+                    ac.queue_bytes / (1024.0 * 1024.0),
+                    fit_ram ? "no one-entry exception (fit-ram: the read budget follows live host RAM)" :
+                              "one entry up to --cache-ram is also taken when the queue is empty",
+                    bound_mib < 0 ? "bounded by live host RAM (fit-ram) or unlimited cache" :
+                            string_format("at most %.0f MiB", bound_mib).c_str(),
+                    !ac.noblock ? "policy: older rule, a full queue means a synchronous write (LLAMA_CACHE_DISK_ASYNC_FULL=off)" :
+                    fit_ram ? "policy: soft (no overshoot in fit-ram mode): a full queue means a synchronous write" :
+                              "policy: soft: a queue below its cap takes one entry over it if that entry is no larger than the cap, else a synchronous write");
+        }
+    }
 
     // the free-space guard skips writes without failing a request: say so up front when it will
     const auto si = disk.space_check();
@@ -2820,7 +2875,7 @@ void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iter
     }
 
     if (disk_enabled()) {
-        disk_spill(*it);
+        disk_spill_evicted(*it);
     }
 
     states.erase(it);
@@ -2837,7 +2892,7 @@ void server_prompt_cache::evict_front() {
     evict_entry(it, pick_idx, pick_score);
 }
 
-bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
+bool server_prompt_cache::disk_spill_ok(const server_prompt_cache_state & state, size_t & ram_budget) {
     if (state.data.main.empty()) {
         return false;
     }
@@ -2851,15 +2906,54 @@ bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
         SRV_WRN("%s", "prompt cache disk spill skipped to leave 5 GiB free\n");
         return false;
     }
+    ram_budget = fit_ram ? budget - token_bytes : SIZE_MAX;
+    return true;
+}
+
+bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
+    size_t ram_budget = SIZE_MAX;
+    if (!disk_spill_ok(state, ram_budget)) {
+        return false;
+    }
+    const int64_t t0 = ggml_time_us();
     const bool media = state.prompt.tokens.has_media();
-    return disk.write(media ? llama_tokens() : state.prompt.tokens.get_text_tokens(), state.data.main, state.data.drft,
-            state.prompt.checkpoints, state.data.spec, state.prompt.lora_scales, fit_ram ? budget - token_bytes : SIZE_MAX,
+    const bool res = disk.write(media ? llama_tokens() : state.prompt.tokens.get_text_tokens(), state.data.main, state.data.drft,
+            state.prompt.checkpoints, state.data.spec, state.prompt.lora_scales, ram_budget,
             media ? &state.prompt.tokens : nullptr, state.prompt.loop_passes);
+    if (server_prompt_disk_timing()) {
+        SRV_INF("prompt cache disk tier TIMING: spill (synchronous) blocked the main loop %.1f ms (%.1f MiB state, %s)\n",
+                (ggml_time_us() - t0) / 1000.0, state.size() / (1024.0 * 1024.0), res ? "written" : "skipped");
+    }
+    return res;
+}
+
+bool server_prompt_cache::disk_spill_evicted(server_prompt_cache_state & state) {
+    // a prompt with media goes the synchronous way (its serialized chunks are not queued)
+    if (!disk_async || state.prompt.tokens.has_media()) {
+        return disk_spill(state);
+    }
+    size_t ram_budget = SIZE_MAX;
+    if (!disk_spill_ok(state, ram_budget)) {
+        return false;
+    }
+    server_prompt_disk_async::spill_payload p;
+    llama_tokens tokens = state.prompt.tokens.get_text_tokens();
+    const int32_t loop_passes = state.prompt.loop_passes;
+    p.main        = std::move(state.data.main);
+    p.drft        = std::move(state.data.drft);
+    p.spec        = std::move(state.data.spec);
+    p.checkpoints = std::move(state.prompt.checkpoints);
+    p.lora_scales = state.prompt.lora_scales;
+    return disk_async->spill(std::move(tokens), loop_passes, std::move(p), ram_budget);
 }
 
 void server_prompt_cache::flush_to_disk() {
     if (!disk_enabled()) {
         return;
+    }
+
+    if (disk_async) {
+        disk_async->drain(); // queued writes land and are indexed first, so the dedupe below sees them
     }
 
     size_t n = 0;
@@ -2878,6 +2972,9 @@ void server_prompt_cache::flush_to_disk() {
 
     SRV_INF("prompt cache: flushed %zu of %zu prompts to the disk tier (%zu entries, %.1f MiB on disk)\n",
             n, n_total, disk.entries.size(), disk.size() / (1024.0 * 1024.0));
+    if (disk_async) {
+        SRV_INF("prompt cache disk tier async: %s\n", disk_async->summary().c_str());
+    }
     if (disk.n_guard_skips > n_guard_skips0) {
         SRV_WRN("prompt cache: %zu of %zu prompts NOT flushed: the disk is at its free-space floor (%zu writes skipped since start)\n",
                 disk.n_guard_skips - n_guard_skips0, n_total, disk.n_guard_skips);

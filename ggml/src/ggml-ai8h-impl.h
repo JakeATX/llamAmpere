@@ -106,8 +106,8 @@ static inline int8_t ai8h_round_clamp_i8(float v) {
     return (int8_t) q;
 }
 
-// Find SSE-optimal continuous scale d_opt for one 32-element rotated sub-block (full clip sweep + LS).
-static inline float ai8h_opt_sub32_scale(const float * wj, float amax_j) {
+// Find SSE-optimal continuous scale d_opt for one 32-element rotated sub-block (full clip sweep + optional H-diag weighting).
+static inline float ai8h_opt_sub32_scale_w(const float * wj, const float * wtj, float amax_j) {
     if (!(amax_j > 0.0f) || !isfinite(amax_j)) {
         return 0.0f;
     }
@@ -123,10 +123,11 @@ static inline float ai8h_opt_sub32_scale(const float * wj, float amax_j) {
         double sum_wq = 0.0;
         double sum_qq = 0.0;
         for (int i = 0; i < AI8H_SUB_SPAN; ++i) {
+            const double wi = wtj ? (double) wtj[i] : 1.0;
             const int8_t q = ai8h_round_clamp_i8(wj[i] * inv0);
             const double dq = (double) q;
-            sum_wq += (double) wj[i] * dq;
-            sum_qq += dq * dq;
+            sum_wq += wi * (double) wj[i] * dq;
+            sum_qq += wi * dq * dq;
         }
         if (sum_qq > 0.0 && sum_wq > 0.0) {
             d = (float) (sum_wq / sum_qq);
@@ -134,9 +135,10 @@ static inline float ai8h_opt_sub32_scale(const float * wj, float amax_j) {
         const float inv1 = 1.0f / d;
         double sse = 0.0;
         for (int i = 0; i < AI8H_SUB_SPAN; ++i) {
+            const double wi = wtj ? (double) wtj[i] : 1.0;
             const int8_t q = ai8h_round_clamp_i8(wj[i] * inv1);
             const double diff = (double) wj[i] - (double) d * (double) q;
-            sse += diff * diff;
+            sse += wi * diff * diff;
         }
         if (sse < best_sse) {
             best_sse = sse;
@@ -146,14 +148,20 @@ static inline float ai8h_opt_sub32_scale(const float * wj, float amax_j) {
     return best_d;
 }
 
+static inline float ai8h_opt_sub32_scale(const float * wj, float amax_j) {
+    return ai8h_opt_sub32_scale_w(wj, NULL, amax_j);
+}
+
 // Evaluate one FP16 d_top candidate across the 4 x 32-weight sub-blocks, picking the SSE-optimal
-// integer sub-scale m_j in {1..16} across [m0-1, m0, m0+1] around round(16*d_opt[j]/df).
-static inline double ai8h_eval_dtop_s32i4(
+// integer sub-scale m_j in {1..16} across [m0-1, m0, m0+1] around round(16*d_opt[j]/df),
+// with optional per-column weights wt[128]. out_q may be NULL if only scales are needed.
+static inline double ai8h_eval_dtop_s32i4_w(
         const float * w_rot,
+        const float * wt,
         const float d_opt[4],
         uint16_t dh,
         int out_m[4],
-        int8_t out_q[AI8H_SPAN]) {
+        int8_t * out_q) {
     const float df = ai4_fp16_to_fp32(dh);
     if ((dh & 0x7FFFu) == 0u || (dh & 0x7FFFu) >= 0x7C00u || !(df > 0.0f)) {
         return 1e300;
@@ -161,11 +169,12 @@ static inline double ai8h_eval_dtop_s32i4(
 
     double total_sse = 0.0;
     for (int j = 0; j < 4; ++j) {
-        const float * wj = w_rot + j * AI8H_SUB_SPAN;
-        int8_t *      qj = out_q + j * AI8H_SUB_SPAN;
+        const float * wj  = w_rot + j * AI8H_SUB_SPAN;
+        const float * wtj = wt ? (wt + j * AI8H_SUB_SPAN) : NULL;
+        int8_t *      qj  = out_q ? (out_q + j * AI8H_SUB_SPAN) : NULL;
         if (!(d_opt[j] > 0.0f)) {
             out_m[j] = 1;
-            memset(qj, 0, AI8H_SUB_SPAN);
+            if (qj) memset(qj, 0, AI8H_SUB_SPAN);
             continue;
         }
         int m0 = (int) lrintf((16.0f * d_opt[j]) / df);
@@ -176,8 +185,7 @@ static inline double ai8h_eval_dtop_s32i4(
 
         int best_m = m0;
         double best_sub_sse = 1e300;
-        int8_t best_sub_q[AI8H_SUB_SPAN];
-        memset(best_sub_q, 0, sizeof(best_sub_q));
+        int8_t best_sub_q[AI8H_SUB_SPAN] = { 0 };
 
         for (int m = m_lo; m <= m_hi; ++m) {
             const float d_sub = df * ((float) m * 0.0625f);
@@ -188,26 +196,42 @@ static inline double ai8h_eval_dtop_s32i4(
             int8_t cand_q[AI8H_SUB_SPAN];
             double sse = 0.0;
             for (int i = 0; i < AI8H_SUB_SPAN; ++i) {
+                const double wi = wtj ? (double) wtj[i] : 1.0;
                 const int8_t q = ai8h_round_clamp_i8(wj[i] * inv_sub);
                 cand_q[i] = q;
                 const double diff = (double) wj[i] - (double) d_sub * (double) q;
-                sse += diff * diff;
+                sse += wi * diff * diff;
             }
             if (sse < best_sub_sse) {
                 best_sub_sse = sse;
                 best_m = m;
-                memcpy(best_sub_q, cand_q, sizeof(best_sub_q));
+                if (qj) memcpy(best_sub_q, cand_q, sizeof(best_sub_q));
             }
         }
         out_m[j] = best_m;
-        memcpy(qj, best_sub_q, AI8H_SUB_SPAN);
+        if (qj) memcpy(qj, best_sub_q, AI8H_SUB_SPAN);
         total_sse += best_sub_sse;
     }
     return total_sse;
 }
 
-// Quantize one rotated 128-element group into packed uint32_t ds (FP16 d_top + 4x4b sub-scales) and 128 int8 weights.
-static inline void ai8h_quantize_group128(const float * w_rot, uint32_t * out_ds, int8_t out_q[AI8H_SPAN]) {
+static inline double ai8h_eval_dtop_s32i4(
+        const float * w_rot,
+        const float d_opt[4],
+        uint16_t dh,
+        int out_m[4],
+        int8_t out_q[AI8H_SPAN]) {
+    return ai8h_eval_dtop_s32i4_w(w_rot, NULL, d_opt, dh, out_m, out_q);
+}
+
+// Select (d_top, m[0..3]) for one rotated 128-element group with optional per-column weights wt[128].
+// out_q may be NULL if caller will run sequential scalar LDLQ afterward; if non-NULL, receives RTN codes.
+static inline void ai8h_select_group128_scales_w(
+        const float * w_rot,
+        const float * wt,
+        uint16_t * out_dh,
+        int out_m[4],
+        int8_t * out_q) {
     float amax_sub[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float amax = 0.0f;
     for (int j = 0; j < 4; ++j) {
@@ -225,15 +249,16 @@ static inline void ai8h_quantize_group128(const float * w_rot, uint32_t * out_ds
         }
     }
     if (!(amax > 0.0f) || !isfinite(amax)) {
-        *out_ds = 0u;
-        memset(out_q, 0, AI8H_SPAN);
+        *out_dh = 0u;
+        out_m[0] = out_m[1] = out_m[2] = out_m[3] = 16;
+        if (out_q) memset(out_q, 0, AI8H_SPAN);
         return;
     }
 
     float d_opt[4];
     float d_max = 0.0f;
     for (int j = 0; j < 4; ++j) {
-        d_opt[j] = ai8h_opt_sub32_scale(w_rot + j * AI8H_SUB_SPAN, amax_sub[j]);
+        d_opt[j] = ai8h_opt_sub32_scale_w(w_rot + j * AI8H_SUB_SPAN, wt ? (wt + j * AI8H_SUB_SPAN) : NULL, amax_sub[j]);
         if (d_opt[j] > d_max) {
             d_max = d_opt[j];
         }
@@ -250,20 +275,19 @@ static inline void ai8h_quantize_group128(const float * w_rot, uint32_t * out_ds
     uint16_t best_dh = 0u;
     int      best_m[4] = { 16, 16, 16, 16 };
     double   best_sse = 1e300;
-    int8_t   best_q[AI8H_SPAN];
-    memset(best_q, 0, sizeof(best_q));
+    int8_t   best_q[AI8H_SPAN] = { 0 };
 
     for (int k = 0; k < 5; ++k) {
         const float dt = d_max * (16.0f / (float) (16 - k));
         const uint16_t dh0 = ai8h_fp32_to_fp16(dt);
-        int cand_m[4];
-        int8_t cand_q[AI8H_SPAN];
-        const double sse0 = ai8h_eval_dtop_s32i4(w_rot, d_opt, dh0, cand_m, cand_q);
+        int cand_m[4] = { 16, 16, 16, 16 };
+        int8_t cand_q[AI8H_SPAN] = { 0 };
+        const double sse0 = ai8h_eval_dtop_s32i4_w(w_rot, wt, d_opt, dh0, cand_m, cand_q);
         if (sse0 < best_sse) {
             best_sse = sse0;
             best_dh  = dh0;
             memcpy(best_m, cand_m, sizeof(best_m));
-            memcpy(best_q, cand_q, sizeof(best_q));
+            if (out_q) memcpy(best_q, cand_q, sizeof(best_q));
         }
 
         // One exact weighted least-squares refinement of d_top holding (m_j, q) fixed
@@ -272,25 +296,27 @@ static inline void ai8h_quantize_group128(const float * w_rot, uint32_t * out_ds
             double sum_qq = 0.0;
             for (int j = 0; j < 4; ++j) {
                 const double sm = (double) cand_m[j] * 0.0625;
-                const float * wj = w_rot + j * AI8H_SUB_SPAN;
+                const float * wj  = w_rot + j * AI8H_SUB_SPAN;
+                const float * wtj = wt ? (wt + j * AI8H_SUB_SPAN) : NULL;
                 const int8_t * qj = cand_q + j * AI8H_SUB_SPAN;
                 for (int i = 0; i < AI8H_SUB_SPAN; ++i) {
+                    const double wi  = wtj ? (double) wtj[i] : 1.0;
                     const double eff = sm * (double) qj[i];
-                    sum_wq += (double) wj[i] * eff;
-                    sum_qq += eff * eff;
+                    sum_wq += wi * (double) wj[i] * eff;
+                    sum_qq += wi * eff * eff;
                 }
             }
             if (sum_qq > 0.0 && sum_wq > 0.0) {
                 const uint16_t dh1 = ai8h_fp32_to_fp16((float) (sum_wq / sum_qq));
                 if (dh1 != dh0) {
-                    int ref_m[4];
-                    int8_t ref_q[AI8H_SPAN];
-                    const double sse1 = ai8h_eval_dtop_s32i4(w_rot, d_opt, dh1, ref_m, ref_q);
+                    int ref_m[4] = { 16, 16, 16, 16 };
+                    int8_t ref_q[AI8H_SPAN] = { 0 };
+                    const double sse1 = ai8h_eval_dtop_s32i4_w(w_rot, wt, d_opt, dh1, ref_m, out_q ? ref_q : NULL);
                     if (sse1 < best_sse) {
                         best_sse = sse1;
                         best_dh  = dh1;
                         memcpy(best_m, ref_m, sizeof(best_m));
-                        memcpy(best_q, ref_q, sizeof(best_q));
+                        if (out_q) memcpy(best_q, ref_q, sizeof(best_q));
                     }
                 }
             }
@@ -299,17 +325,31 @@ static inline void ai8h_quantize_group128(const float * w_rot, uint32_t * out_ds
 
     if (best_dh == 0u) {
         const uint16_t dh = ai8h_fp32_to_fp16(amax / 127.0f);
-        const double sse = ai8h_eval_dtop_s32i4(w_rot, d_opt, dh, best_m, best_q);
+        const double sse = ai8h_eval_dtop_s32i4_w(w_rot, wt, d_opt, dh, best_m, out_q ? best_q : NULL);
         if (!(sse < 1e299)) {
-            *out_ds = 0u;
-            memset(out_q, 0, AI8H_SPAN);
+            *out_dh = 0u;
+            out_m[0] = out_m[1] = out_m[2] = out_m[3] = 16;
+            if (out_q) memset(out_q, 0, AI8H_SPAN);
             return;
         }
         best_dh = dh;
     }
 
+    *out_dh = best_dh;
+    memcpy(out_m, best_m, sizeof(best_m));
+    if (out_q) memcpy(out_q, best_q, AI8H_SPAN);
+}
+
+// Quantize one rotated 128-element group into packed uint32_t ds (FP16 d_top + 4x4b sub-scales) and 128 int8 weights.
+static inline void ai8h_quantize_group128(const float * w_rot, uint32_t * out_ds, int8_t out_q[AI8H_SPAN]) {
+    uint16_t best_dh = 0u;
+    int      best_m[4] = { 16, 16, 16, 16 };
+    ai8h_select_group128_scales_w(w_rot, NULL, &best_dh, best_m, out_q);
+    if (best_dh == 0u) {
+        *out_ds = 0u;
+        return;
+    }
     *out_ds = ai8h_pack_ds(best_dh, best_m);
-    memcpy(out_q, best_q, AI8H_SPAN);
 }
 
 static inline void ai8h_rotate_block(const float * src, int rb, float * dst_rot) {

@@ -32,6 +32,9 @@ bool common_arch_defaults_enabled();
 // general.architecture of the GGUF header (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);
 
+// test hook: pretend the GPUs have this much total memory (MiB) for the spec env gate; (size_t) -1 = real devices
+void common_arch_test_set_gpu_mib(size_t mib);
+
 // smallest total memory (MiB) of the GPUs this run uses (params.devices, else all GPU devices); 0 = no GPU
 size_t common_arch_min_gpu_total_mib(const common_params & params);
 

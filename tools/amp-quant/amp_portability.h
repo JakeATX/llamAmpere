@@ -3,14 +3,21 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <set>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -22,12 +29,70 @@
 #  endif
 #  include <windows.h>
 #else
+#  if defined(__linux__)
+#    include <sched.h>
+#  endif
 #  include <fcntl.h>
 #  include <sys/file.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
 namespace amp {
+
+// ---- dynamic CPU sizing : threads = PHYSICAL cores the process may actually run on, never SMT siblings, never a fixed guess. ----
+struct AmpCpuInfo {
+    int    logical_in_mask   = 0;   // logical CPUs in this process' affinity mask
+    int    physical_in_mask  = 0;   // distinct physical cores among them
+    int    physical_system   = 0;   // distinct physical cores on the machine (all online CPUs)
+    double loadavg1          = -1;  // 1-minute load average (-1 unknown)
+};
+
+inline AmpCpuInfo amp_cpu_info() {
+    AmpCpuInfo ci;
+    const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const int ncpu_probe = 4096;
+    std::set<std::pair<long, long>> core_mask, core_all;
+    auto core_of = [&](int cpu, std::pair<long, long> & out) {
+        char path[160];
+        long pkg = -1, core = -1;
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
+        if (FILE * f = std::fopen(path, "r")) { if (std::fscanf(f, "%ld", &pkg) != 1) pkg = -1; std::fclose(f); }
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
+        if (FILE * f = std::fopen(path, "r")) { if (std::fscanf(f, "%ld", &core) != 1) core = -1; std::fclose(f); }
+        if (core < 0) return false;
+        out = { pkg, core };
+        return true;
+    };
+    bool have_mask = (sched_getaffinity(0, sizeof(set), &set) == 0);
+    for (int c = 0; c < ncpu_probe && c < CPU_SETSIZE; ++c) {
+        std::pair<long, long> k;
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", c);
+        if (!std::filesystem::exists(path)) { if (c > hw + 64) break; continue; }
+        if (!core_of(c, k)) continue;
+        core_all.insert(k);
+        if (have_mask && CPU_ISSET(c, &set)) { core_mask.insert(k); ++ci.logical_in_mask; }
+    }
+    ci.physical_in_mask = (int) core_mask.size();
+    ci.physical_system  = (int) core_all.size();
+    if (FILE * f = std::fopen("/proc/loadavg", "r")) { double l = -1; if (std::fscanf(f, "%lf", &l) == 1) ci.loadavg1 = l; std::fclose(f); }
+#endif
+    if (ci.physical_in_mask <= 0) { ci.logical_in_mask = hw; ci.physical_in_mask = std::max(1, hw / 2); }
+    if (ci.physical_system  <= 0) ci.physical_system = std::max(1, hw / 2);
+    return ci;
+}
+
+// Default worker-thread count: physical cores in the affinity mask. Prints what it chose and why (once per call site).
+inline int amp_default_threads(const char * who) {
+    const AmpCpuInfo ci = amp_cpu_info();
+    std::printf("[%s] threads: %d (= physical cores in this process' CPU affinity mask; %d logical CPUs in the mask, %d physical cores on the machine, load avg %.1f)\n",
+                who, ci.physical_in_mask, ci.logical_in_mask, ci.physical_system, ci.loadavg1);
+    return ci.physical_in_mask;
+}
 
 // Checked unsigned integer multiplication (prevents size_t overflow in untrusted file parsers).
 inline bool safe_mul_size(size_t a, size_t b, size_t & out) {
@@ -325,7 +390,10 @@ inline bool sync_file_to_disk(const std::filesystem::path & p) {
 
 // Cross-platform atomic file replace (syncs source file first; syncs parent dir on POSIX).
 inline bool atomic_replace_file(const std::filesystem::path & src, const std::filesystem::path & dst, std::string * err = nullptr) {
-    (void) sync_file_to_disk(src);
+    if (!sync_file_to_disk(src)) {   // an unsynced file must never replace (or outlive the recovery data of) the previous one
+        if (err) *err = "could not sync '" + src.string() + "' to disk before the rename";
+        return false;
+    }
 #if defined(_WIN32)
     if (MoveFileExW(src.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return true;
@@ -339,11 +407,17 @@ inline bool atomic_replace_file(const std::filesystem::path & src, const std::fi
         if (err) *err = ec.message();
         return false;
     }
-    if (dst.has_parent_path()) {
-        int dfd = ::open(dst.parent_path().c_str(), O_RDONLY);
+    {
+        std::filesystem::path dir = dst.has_parent_path() ? dst.parent_path() : std::filesystem::path(".");
+        const int dfd = ::open(dir.c_str(), O_RDONLY);
+        bool dir_ok = false;
         if (dfd >= 0) {
-            (void) ::fsync(dfd);
+            dir_ok = (::fsync(dfd) == 0 || errno == EINVAL || errno == ENOTSUP || errno == EROFS);
             ::close(dfd);
+        }
+        if (!dir_ok) {   // the file is in place but its directory entry may not survive a crash: report it, the caller keeps its recovery data
+            if (err) *err = "'" + dst.string() + "' was renamed into place but syncing its directory failed";
+            return false;
         }
     }
     return true;
@@ -385,46 +459,292 @@ inline std::string sanitize_tensor_filename(const std::string & name) {
     return out;
 }
 
-// Fast structural + sampled-payload fingerprint of a GGUF file (< 5 ms on SSD):
-// hashes file size + first 4 MiB (header + KV + tensor descriptors) + 4 spread-out 256 KiB payload samples
-// so fine-tunes of the same base model cannot collide.
-inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
-    std::error_code ec;
-    out_file_size = (uint64_t) std::filesystem::file_size(path, ec);
-    if (ec || out_file_size < 24) return false;
+// Content-complete fingerprint of a GGUF model: SHA-256 over the byte size and EVERY byte of the file, and of every
+// further part of a split GGUF (name-NNNNN-of-MMMMM.gguf), so two same-sized files that differ in any region, or a split source whose
+// non-first part changed, never share an identity. (The old version hashed the size, the first 4 MiB and four 256 KiB samples.)
+// The result is memoised per process on (path, size, mtime); the full read costs one pass over the file.
+inline std::vector<std::filesystem::path> gguf_split_parts(const std::filesystem::path & path) {
+    std::vector<std::filesystem::path> parts;
+    const std::string fn = path.filename().string();
+    const std::string tail_pat = "-of-";
+    const size_t of = fn.rfind(tail_pat);
+    const size_t ext = fn.rfind(".gguf");
+    if (of == std::string::npos || ext == std::string::npos || of < 6 || ext != fn.size() - 5 || ext - (of + 4) != 5 || fn[of - 6] != '-') {
+        parts.push_back(path);
+        return parts;
+    }
+    const std::string total = fn.substr(of + 4, 5);
+    const std::string stem  = fn.substr(0, of - 5);
+    for (char c : total) if (c < '0' || c > '9') { parts.push_back(path); return parts; }
+    const int n = std::atoi(total.c_str());
+    if (n < 1) { parts.push_back(path); return parts; }
+    for (int i = 1; i <= n; ++i) {
+        char idx[16];
+        std::snprintf(idx, sizeof(idx), "%05d", i);
+        parts.push_back(path.parent_path() / (stem + idx + "-of-" + total + ".gguf"));
+    }
+    return parts;
+}
 
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
+inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
+    struct Memo { std::array<uint8_t, 32> sha; uint64_t sz; std::string mt; };
+    static std::mutex mu;
+    static std::map<std::string, Memo> memo;
+
+    const std::vector<std::filesystem::path> parts = gguf_split_parts(path);
+    std::error_code ec;
+    uint64_t total = 0;
+    for (const auto & pp : parts) {
+        const uint64_t sz = (uint64_t) std::filesystem::file_size(pp, ec);
+        if (ec) return false;
+        total += sz;
+    }
+    out_file_size = total;
+    if (parts.size() == 1 && total < 24) return false;
+    std::string mt0; // every part's mtime: a change in a non-first part must miss the memo
+    for (const auto & pp : parts) {
+        const auto mt = std::filesystem::last_write_time(pp, ec);
+        if (ec) return false;
+        mt0 += std::to_string((long long) mt.time_since_epoch().count()) + ";";
+    }
+    const std::string key = path.string();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = memo.find(key);
+        if (it != memo.end() && it->second.sz == total && it->second.mt == mt0) { out_sha256 = it->second.sha; return true; }
+    }
 
     Sha256 sha;
-    sha.update_pod(out_file_size);
+    sha.update_pod(total);
+    std::vector<char> buf(1u << 20);
+    for (const auto & pp : parts) {
+        std::ifstream f(pp, std::ios::binary);
+        if (!f) return false;
+        // Calibration and shard workers must keep each GGUF basename. Renaming even a byte-identical copy changes this fingerprint.
+        const std::string pn = pp.filename().string();
+        sha.update_pod((uint64_t) pn.size());
+        sha.update(pn.data(), pn.size());
+        uint64_t psz = (uint64_t) std::filesystem::file_size(pp, ec);
+        sha.update_pod(psz);
+        uint64_t got_total = 0;
+        while (f) {
+            f.read(buf.data(), (std::streamsize) buf.size());
+            const std::streamsize got = f.gcount();
+            if (got > 0) { sha.update(buf.data(), (size_t) got); got_total += (uint64_t) got; }
+        }
+        if (!f.eof() || got_total != psz) return false;
+    }
+    out_sha256 = sha.finish();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        memo[key] = Memo{ out_sha256, total, mt0 };
+    }
+    return true;
+}
 
-    const size_t head_cap = (size_t) std::min<uint64_t>(out_file_size, 4u * 1024u * 1024u);
-    std::vector<uint8_t> buf(head_cap);
-    f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) head_cap);
-    if ((size_t) f.gcount() != head_cap) return false;
-    sha.update(buf.data(), buf.size());
+inline bool gguf_part_mtime_ns(const std::filesystem::path & p, int64_t & sec_out, int64_t & nsec_out) {
+#if !defined(_WIN32)
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) return false;
+#if defined(__APPLE__)
+    sec_out  = (int64_t) st.st_mtimespec.tv_sec;
+    nsec_out = (int64_t) st.st_mtimespec.tv_nsec;
+#else
+    sec_out  = (int64_t) st.st_mtim.tv_sec;
+    nsec_out = (int64_t) st.st_mtim.tv_nsec;
+#endif
+    return true;
+#else
+    std::error_code ec;
+    const auto mt = std::filesystem::last_write_time(p, ec);
+    if (ec) return false;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(mt.time_since_epoch()).count();
+    sec_out  = (int64_t) (ns / 1000000000LL);
+    nsec_out = (int64_t) (ns % 1000000000LL);
+    if (nsec_out < 0) { sec_out -= 1; nsec_out += 1000000000LL; }
+    return true;
+#endif
+}
 
-    if (out_file_size > head_cap) {
-        const uint64_t sample_sz = std::min<uint64_t>(256ULL * 1024ULL, out_file_size - head_cap);
-        buf.resize((size_t) sample_sz);
-        const uint64_t offsets[4] = {
-            out_file_size / 4u,
-            out_file_size / 2u,
-            (out_file_size * 3u) / 4u,
-            out_file_size - sample_sz,
-        };
-        for (uint64_t off : offsets) {
-            const uint64_t clamped = std::min(off, out_file_size - sample_sz);
-            f.seekg((std::streamoff) clamped, std::ios::beg);
-            f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) sample_sz);
-            if ((uint64_t) f.gcount() != sample_sz) return false;
-            sha.update_pod(clamped);
-            sha.update(buf.data(), buf.size());
+inline bool sha256_from_hex(const std::string & hex, std::array<uint8_t, 32> & out) {
+    if (hex.size() != 64u) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return -1;
+    };
+    for (size_t i = 0; i < 32u; ++i) {
+        const int hi = nib(hex[i * 2u]);
+        const int lo = nib(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    return true;
+}
+
+// Opt-in cross-process (basename, file_size, mtime_ns) -> sha256 memo cache for GGUF fingerprints.
+// Every split part's basename, byte size, and nanosecond mtime are part of the cache key so any rename,
+// resize, or modification invalidates the entry. Cache I/O errors are non-fatal (falls back to direct hashing).
+inline bool fingerprint_gguf_header_cached(
+        const std::filesystem::path & path,
+        const std::filesystem::path & cache_path,
+        std::array<uint8_t, 32> & out_sha256,
+        uint64_t & out_file_size,
+        bool * out_cache_hit = nullptr,
+        std::string * warn_out = nullptr) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (warn_out) warn_out->clear();
+    if (cache_path.empty()) {
+        return fingerprint_gguf_header(path, out_sha256, out_file_size);
+    }
+
+    const std::vector<std::filesystem::path> parts = gguf_split_parts(path);
+    std::error_code ec;
+    uint64_t total = 0;
+    std::string key = "v1|" + std::to_string(parts.size()) + "|";
+    std::string parts_sig;
+    bool cacheable = true;
+    for (const auto & pp : parts) {
+        const uint64_t sz = (uint64_t) std::filesystem::file_size(pp, ec);
+        if (ec) return false;
+        int64_t m_sec = 0, m_nsec = 0;
+        if (!gguf_part_mtime_ns(pp, m_sec, m_nsec)) return false;
+        const std::string base = pp.filename().string();
+        for (char c : base) {
+            if (c == '\t' || c == '\n' || c == '\r') { cacheable = false; break; }
+        }
+        total += sz;
+        parts_sig += std::to_string(base.size()) + ":" + base + ":" +
+                     std::to_string((unsigned long long) sz) + ":" +
+                     std::to_string((long long) m_sec) + ":" +
+                     std::to_string((long long) m_nsec) + ";";
+    }
+    if (parts.size() == 1 && total < 24) return false;
+    if (!cacheable) {
+        return fingerprint_gguf_header(path, out_sha256, out_file_size);
+    }
+    key += std::to_string((unsigned long long) total) + "|" + parts_sig;
+
+    auto read_cache = [&](std::vector<std::pair<std::string, std::string>> & entries,
+                          std::array<uint8_t, 32> * found_sha) -> bool {
+        entries.clear();
+        std::ifstream cf(cache_path);
+        if (!cf) return false;
+        std::string line;
+        bool hit = false;
+        while (std::getline(cf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t tab = line.rfind('\t');
+            if (tab == std::string::npos || tab == 0) continue;
+            const std::string k = line.substr(0, tab);
+            const std::string h = line.substr(tab + 1);
+            std::array<uint8_t, 32> tmp_sha{};
+            if (!sha256_from_hex(h, tmp_sha)) continue;
+            if (found_sha && k == key) {
+                *found_sha = tmp_sha;
+                hit = true;
+            }
+            entries.emplace_back(k, h);
+        }
+        return hit;
+    };
+
+    {
+        std::vector<std::pair<std::string, std::string>> ignored;
+        std::array<uint8_t, 32> cached_sha{};
+        if (read_cache(ignored, &cached_sha)) {
+            out_sha256    = cached_sha;
+            out_file_size = total;
+            if (out_cache_hit) *out_cache_hit = true;
+            return true;
         }
     }
 
+    if (!fingerprint_gguf_header(path, out_sha256, out_file_size)) return false;
+
+    const std::string new_hex = Sha256::to_hex(out_sha256);
+    FileLock lock;
+    const std::filesystem::path lock_path = std::filesystem::path(cache_path.string() + ".lock");
+    bool locked = false;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (lock.try_lock(lock_path)) { locked = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!locked) {
+        if (warn_out) *warn_out = "AMP_GGUF_FP_CACHE lock busy for '" + cache_path.string() + "'; skipped cache update";
+        return true;
+    }
+
+    std::vector<std::pair<std::string, std::string>> entries;
+    read_cache(entries, nullptr);
+    std::vector<std::pair<std::string, std::string>> updated;
+    updated.reserve(entries.size() + 1u);
+    for (const auto & kv : entries) {
+        if (kv.first != key) updated.push_back(kv);
+    }
+    updated.emplace_back(key, new_hex);
+    static constexpr size_t kMaxCacheEntries = 1024u;
+    if (updated.size() > kMaxCacheEntries) {
+        updated.erase(updated.begin(), updated.begin() + (std::ptrdiff_t) (updated.size() - kMaxCacheEntries));
+    }
+
+    const std::filesystem::path tmp = make_unique_tmp_path(cache_path);
+    if (cache_path.has_parent_path()) {
+        std::filesystem::create_directories(cache_path.parent_path(), ec);
+    }
+    std::ofstream of(tmp, std::ios::binary | std::ios::trunc);
+    if (!of) {
+        if (warn_out) *warn_out = "AMP_GGUF_FP_CACHE cannot write '" + tmp.string() + "'";
+        return true;
+    }
+    for (const auto & kv : updated) {
+        of << kv.first << '\t' << kv.second << '\n';
+    }
+    of.flush();
+    of.close();
+    std::string rerr;
+    if (!of || !atomic_replace_file(tmp, cache_path, &rerr)) {
+        std::filesystem::remove(tmp, ec);
+        if (warn_out) *warn_out = "AMP_GGUF_FP_CACHE publish failed for '" + cache_path.string() + "'" + (rerr.empty() ? "" : (": " + rerr));
+    }
+    return true;
+}
+
+// Streaming full-file SHA-256 + byte size (for cache keys bound to external calibration text files).
+inline bool fingerprint_file_sha256(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
+    std::error_code ec;
+    out_file_size = (uint64_t) std::filesystem::file_size(path, ec);
+    if (ec) return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    Sha256 sha;
+    sha.update_pod(out_file_size);
+    std::vector<char> buf(65536u);
+    while (f) {
+        f.read(buf.data(), (std::streamsize) buf.size());
+        const std::streamsize got = f.gcount();
+        if (got > 0) sha.update(buf.data(), (size_t) got);
+    }
+    if (!f.eof() && f.fail()) return false;
     out_sha256 = sha.finish();
+    return true;
+}
+
+// Compute combined source identity for base model (fast sampled GGUF fingerprint) + optional external --ple
+// (full streaming SHA-256 + byte size so small middle edits in --ple can never hit stale caches).
+inline bool compute_model_source_fingerprint(
+        const std::filesystem::path & model_path,
+        const std::filesystem::path & ple_path,
+        std::array<uint8_t, 32> & out_model_sha,
+        uint64_t & out_model_sz,
+        std::array<uint8_t, 32> & out_ple_sha,
+        uint64_t & out_ple_sz) {
+    out_ple_sha.fill(0u);
+    out_ple_sz = 0;
+    if (!fingerprint_gguf_header(model_path, out_model_sha, out_model_sz)) return false;
+    if (!ple_path.empty()) {
+        if (!fingerprint_file_sha256(ple_path, out_ple_sha, out_ple_sz)) return false;
+    }
     return true;
 }
 

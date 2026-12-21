@@ -23,9 +23,14 @@
 #include "ggml-ai8h.h"
 #include "aif25v3-avx2.h"
 #include "ggml-aif25v3.h"
+#include "aif35v3-avx2.h"
+#include "ggml-aif35v3.h"
 #include "tiled/tiled.h"
 #include "exl3.h"
 #include "exl3-buun.h"
+#include "gdp-net.h"
+#include "m5-res.h"
+#include "m5-moe.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -451,6 +456,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_AIF25_V3_128] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif25v3-avx2.cpp)
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIF35_V3] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif35v3-avx2.cpp)
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIF35_V3_128] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif35v3-avx2.cpp)
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1975,6 +1992,10 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif25v3_mul_mat(params, dst);
         return;
     }
+    if (ggml_is_aif35_v3(src0->type)) {
+        ggml_cpu_aif35v3_mul_mat(params, dst);
+        return;
+    }
     if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
@@ -2778,6 +2799,10 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_cpu_aif25v3_mul_mat_id(params, dst);
         return;
     }
+    if (ggml_is_aif35_v3(dst->src[0]->type)) {
+        ggml_cpu_aif35v3_mul_mat_id(params, dst);
+        return;
+    }
     if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
@@ -3165,6 +3190,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_GDP_NET:
+            {
+                ggml_cpu_gdp_net_compute(params, tensor);
+            } break;
         case GGML_OP_TURBO_WHT:
             {
                 ggml_compute_forward_turbo_wht(params, tensor);
@@ -3176,6 +3205,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
+            } break;
+        case GGML_OP_SPARSE_MQA:
+            {
+                ggml_compute_forward_sparse_mqa(params, tensor);
             } break;
         case GGML_OP_DSV4_HC_COMB:
             {
@@ -3244,6 +3277,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_DFLASH2_CONV:
             {
                 ggml_compute_forward_dflash2_conv(params, tensor);
+            } break;
+        case GGML_OP_M5_RES:
+            {
+                ggml_cpu_m5_res_compute(params, tensor);
+            } break;
+        case GGML_OP_M5_MOE:
+            {
+                ggml_cpu_m5_moe_compute(params, tensor);
             } break;
         case GGML_OP_LSA_PREFETCH:
             {
@@ -3434,6 +3475,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_GDP_NET:
         case GGML_OP_TURBO_WHT:
         case GGML_OP_SJKVARN_SEAL:
         case GGML_OP_DSV4_HC_COMB:
@@ -3453,6 +3495,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_QWEN4_ATTN_GATE_MUL:
         case GGML_OP_QWEN4_MTP_COMB:
         case GGML_OP_DFLASH2_CONV:
+        case GGML_OP_M5_RES:
+        case GGML_OP_M5_MOE:
             {
                 n_tasks = n_threads;
             } break;
@@ -3468,6 +3512,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = 1;
             } break;
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_SPARSE_MQA:
             {
                 n_tasks = n_threads;
             } break;
@@ -4060,6 +4105,10 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
                             break;
                         }
+                        if (ggml_is_aif35_v3(node->src[0]->type)) {
+                            cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
+                            break;
+                        }
                         if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
@@ -4097,6 +4146,10 @@ struct ggml_cplan ggml_graph_plan(
                         cur = 0;
                         if (ggml_is_aif25_v3(node->src[0]->type)) {
                             cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
+                            break;
+                        }
+                        if (ggml_is_aif35_v3(node->src[0]->type)) {
+                            cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
                         if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
@@ -4250,6 +4303,14 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t state_bufs  = is_tree ? (1 + GGML_TREE1SEQ_MAX_LIVE) : (use_scratch ? 1 : 0);
                         const int64_t per_thread  = S_v + state_bufs * S_v * S_v;
                         cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_GDP_NET:
+                    {
+                        cur = ggml_cpu_gdp_net_work_size(node, n_tasks);
+                    } break;
+                case GGML_OP_M5_MOE:
+                    {
+                        cur = ggml_cpu_m5_moe_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_TURBO_WHT:
                     {

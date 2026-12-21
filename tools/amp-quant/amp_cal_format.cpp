@@ -2,6 +2,7 @@
 #include "amp_portability.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -136,10 +137,13 @@ static bool write_metadata_blob(std::ostream & os, const AmpCalMetadata & m) {
         if (!write_pod(os, p.is_measured)) return false;
     }
 
+    os.write(reinterpret_cast<const char *>(m.ple_sha256.data()), 32);
+    if (!write_pod(os, m.ple_file_size)) return false;
+
     return os.good();
 }
 
-static bool read_metadata_blob(std::istream & is, AmpCalMetadata & m) {
+static bool read_metadata_blob(std::istream & is, AmpCalMetadata & m, uint32_t version) {
     is.read(reinterpret_cast<char *>(m.model_sha256.data()), 32);
     if (is.gcount() != 32) return false;
     if (!read_pod(is, m.model_file_size)) return false;
@@ -209,6 +213,15 @@ static bool read_metadata_blob(std::istream & is, AmpCalMetadata & m) {
         if (!read_pod(is, p.is_measured)) return false;
     }
 
+    if (version >= AMPCAL_VERSION_V3) {
+        is.read(reinterpret_cast<char *>(m.ple_sha256.data()), 32);
+        if (is.gcount() != 32) return false;
+        if (!read_pod(is, m.ple_file_size)) return false;
+    } else {
+        m.ple_sha256.fill(0u);
+        m.ple_file_size = 0;
+    }
+
     return true;
 }
 
@@ -227,14 +240,24 @@ int32_t amp_parse_layer_idx(const std::string & name) {
     if (name.rfind("blk.", 0) != 0) return -1;
     size_t pos = 4;
     int32_t val = 0;
-    bool any = false;
+    size_t digits = 0;
     while (pos < name.size() && std::isdigit((unsigned char) name[pos])) {
+        if (++digits > 9) return -1; // cap at 9 digits to prevent signed int32 overflow
         val = val * 10 + (name[pos] - '0');
-        any = true;
         ++pos;
     }
-    if (!any || pos >= name.size() || name[pos] != '.') return -1;
+    if (digits == 0 || pos >= name.size() || name[pos] != '.') return -1;
     return val;
+}
+
+bool amp_is_named_structural_tensor(const std::string & name) {
+    return has_substr(name, "ffn_gate_inp") || has_substr(name, "router") ||
+           has_substr(name, "hc_") || has_substr(name, "index_") || has_substr(name, "indexer_") ||
+           has_substr(name, "indexer.") ||
+           has_substr(name, "ple_") || has_substr(name, "ssm_beta") || has_substr(name, "ssm_alpha") ||
+           has_substr(name, "ssm_ba") || has_substr(name, "ssm_conv") || has_substr(name, "conv_proj") ||
+           has_substr(name, "attn_sink") || has_substr(name, "attn_rel") || has_substr(name, "res_query") ||
+           has_substr(name, "loop_msg");
 }
 
 uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
@@ -257,11 +280,15 @@ uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t
     if (has_substr(name, "_shexp")) {
         r |= AMP_ROLE_SHARED_EXP;
     }
-    if (has_substr(name, "hc_") || has_substr(name, "index_") || has_substr(name, "indexer_") ||
-        has_substr(name, "ple_") || has_substr(name, "ssm_beta") || has_substr(name, "ssm_alpha") ||
-        has_substr(name, "ssm_ba") || has_substr(name, "ssm_conv") || has_substr(name, "conv_proj") ||
-        has_substr(name, "attn_sink") || has_substr(name, "attn_rel") || has_substr(name, "res_query") ||
-        has_substr(name, "loop_msg")) {
+    // Restrict name-based bottleneck fallback strictly to supported 2D weight stems (never biases or 1D norms).
+    if (ne0 > 1 && ne1 > 1 && ne2 <= 1 &&
+        (has_suffix(name, ".ffn_latent_up.weight")   || has_suffix(name, ".ffn_latent_down.weight") ||
+         has_suffix(name, ".moe_latent_up.weight")   || has_suffix(name, ".moe_latent_down.weight") ||
+         has_suffix(name, ".ffn_routed_up.weight")   || has_suffix(name, ".ffn_routed_down.weight") ||
+         has_suffix(name, ".ffn_routed_proj.weight"))) {
+        r |= AMP_ROLE_MOE_BOTTLENECK;
+    }
+    if (amp_is_named_structural_tensor(name)) {
         r |= AMP_ROLE_STRUCTURAL;
     }
     if (has_substr(name, "attn_")) {
@@ -273,8 +300,17 @@ uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t
     if (has_substr(name, "ssm_")) {
         r |= AMP_ROLE_SSM_GDN;
     }
-    const int64_t total_elems = ne0 * std::max<int64_t>(1, ne1) * std::max<int64_t>(1, ne2);
-    if (total_elems > 0 && total_elems < 2000000LL && !(r & AMP_ROLE_OUTPUT) && !(r & AMP_ROLE_EMBED)) {
+    // Overflow-safe check for < 2,000,000 elements (avoids signed int64 multiplication overflow).
+    const int64_t d1 = std::max<int64_t>(1, ne1);
+    const int64_t d2 = std::max<int64_t>(1, ne2);
+    const bool small_elems = (ne0 > 0) &&
+                             (ne0 < 2000000LL) && (d1 < 2000000LL) && (d2 < 2000000LL) &&
+                             ((uint64_t) ne0 <= 1999999ULL / (uint64_t) d1) &&
+                             ((uint64_t) ne0 * (uint64_t) d1 <= 1999999ULL / (uint64_t) d2);
+    // A routed-expert 3D tensor or shared MoE bottleneck is never a "tiny structural" tensor.
+    const bool routed_experts_3d = ne2 > 1 && has_substr(name, "_exps");
+    if (small_elems && !routed_experts_3d &&
+        !(r & (AMP_ROLE_OUTPUT | AMP_ROLE_EMBED | AMP_ROLE_MOE_BOTTLENECK))) {
         r |= AMP_ROLE_STRUCTURAL;
     }
     return r;
@@ -315,7 +351,7 @@ bool AmpCalWriter::open(const std::string & out_path, const AmpCalMetadata & met
 
     FileHeaderRaw hdr{};
     std::memcpy(hdr.magic, AMPCAL_MAGIC, 8);
-    hdr.version      = AMPCAL_VERSION;
+    hdr.version      = out_version_;
     hdr.endian_magic = AMPCAL_ENDIAN_LE;
     if (!write_pod(*ofs, hdr)) {
         ofs->close();
@@ -339,6 +375,13 @@ bool AmpCalWriter::write_hess_group(const AmpHessGroupData & g, std::string * er
     size_t n_tri = 0;
     if (!compute_triu_len_checked(g.K, n_tri) || g.n_experts <= 0 || g.n_experts > AMPCAL_MAX_EXPS) {
         if (err) *err = "invalid Hessian group dimensions for '" + g.rep_name + "'";
+        return false;
+    }
+
+    if (g.kind == AMP_HESS_MOE_SUBSET_FULL && (out_version_ != AMPCAL_VERSION ||
+            g.raw_expert_counts.size() != (size_t) g.n_experts || g.raw_counts_substituted || g.has_gate_mass > 1 ||
+            (!g.has_gate_mass && (!g.gate_sum.empty() || !g.gate_sq.empty())))) {
+        if (err) *err = "MOE_SUBSET_FULL requires v4, original routing counts and a consistent gate block";
         return false;
     }
 
@@ -370,6 +413,26 @@ bool AmpCalWriter::write_hess_group(const AmpHessGroupData & g, std::string * er
         return false;
     }
 
+    const std::vector<uint64_t> * raw_cnt_ptr =
+        (g.raw_expert_counts.size() == (size_t) g.n_experts) ? &g.raw_expert_counts : &g.expert_counts;
+
+    // v4 tail of every MoE group: u8 has_gate_mass, then (if set) gate_sum f64[E] and gate_sq f64[E].
+    const bool raw_given = (g.raw_expert_counts.size() == (size_t) g.n_experts);
+    const uint8_t tail_flag = (uint8_t) ((g.has_gate_mass ? 1u : 0u) | ((!raw_given || g.raw_counts_substituted) ? 2u : 0u));
+    const bool gate_ok = !g.has_gate_mass ||
+        (g.gate_sum.size() == (size_t) g.n_experts && g.gate_sq.size() == (size_t) g.n_experts);
+    auto write_gate_tail = [&]() -> bool {
+        if (out_version_ < AMPCAL_VERSION) return !g.has_gate_mass; // v3 layout has no gate block (and no substitution flag)
+        if (!write_pod_h(tail_flag)) return false;
+        if (!g.has_gate_mass) return true;
+        return write_and_hash(g.gate_sum.data(), (size_t) g.n_experts * sizeof(double)) &&
+               write_and_hash(g.gate_sq.data(), (size_t) g.n_experts * sizeof(double));
+    };
+    if (g.kind != AMP_HESS_FULL_TRIU && !gate_ok) {
+        if (err) *err = "gate-mass vectors of the wrong length in group '" + g.rep_name + "'";
+        return false;
+    }
+
     if (g.kind == AMP_HESS_FULL_TRIU) {
         if (g.shared_triu_f32.size() != n_tri || g.diag_f64.size() != (size_t) g.K) {
             if (err) *err = "size mismatch in FULL_TRIU group '" + g.rep_name + "'";
@@ -389,7 +452,9 @@ bool AmpCalWriter::write_hess_group(const AmpHessGroupData & g, std::string * er
         }
         if (!write_and_hash(g.shared_triu_f32.data(), n_tri * sizeof(float)) ||
             !write_and_hash(g.diag_f64.data(), n_ed * sizeof(double)) ||
-            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t))) {
+            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_and_hash(raw_cnt_ptr->data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_gate_tail()) {
             if (err) *err = "I/O error writing MOE_SHARED_PLUS_DIAG group '" + g.rep_name + "'";
             return false;
         }
@@ -402,7 +467,9 @@ bool AmpCalWriter::write_hess_group(const AmpHessGroupData & g, std::string * er
         }
         if (!write_and_hash(g.shared_triu_f32.data(), n_tri * sizeof(float)) ||
             !write_and_hash(g.expert_triu_f32.data(), n_et * sizeof(float)) ||
-            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t))) {
+            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_and_hash(raw_cnt_ptr->data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_gate_tail()) {
             if (err) *err = "I/O error writing MOE_PER_EXPERT_FULL group '" + g.rep_name + "'";
             return false;
         }
@@ -414,8 +481,32 @@ bool AmpCalWriter::write_hess_group(const AmpHessGroupData & g, std::string * er
             return false;
         }
         if (!write_and_hash(g.diag_f64.data(), n_ed * sizeof(double)) ||
-            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t))) {
+            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_and_hash(raw_cnt_ptr->data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_gate_tail()) {
             if (err) *err = "I/O error writing DIAG_ONLY group '" + g.rep_name + "'";
+            return false;
+        }
+    } else if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
+        const size_t n_sel = g.subset_ids.size();
+        size_t n_st = 0;
+        bool ids_ok = n_sel >= 1 && n_sel <= (size_t) g.n_experts && n_sel <= (size_t) UINT32_MAX;
+        for (size_t i = 0; ids_ok && i < n_sel; ++i) {
+            ids_ok = g.subset_ids[i] >= 0 && g.subset_ids[i] < g.n_experts && (i == 0 || g.subset_ids[i] > g.subset_ids[i - 1]);
+        }
+        if (!ids_ok || !safe_mul_size(n_sel, n_tri, n_st) || g.expert_triu_f32.size() != n_st ||
+            g.expert_counts.size() != (size_t) g.n_experts || !g.shared_triu_f32.empty() || !g.diag_f64.empty()) {
+            if (err) *err = "size mismatch / bad subset ids in MOE_SUBSET_FULL group '" + g.rep_name + "'";
+            return false;
+        }
+        const uint32_t n_sel_u32 = (uint32_t) n_sel;
+        if (!write_pod_h(n_sel_u32) ||
+            !write_and_hash(g.subset_ids.data(), n_sel * sizeof(int32_t)) ||
+            !write_and_hash(g.expert_triu_f32.data(), n_st * sizeof(float)) ||
+            !write_and_hash(g.expert_counts.data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_and_hash(raw_cnt_ptr->data(), (size_t) g.n_experts * sizeof(uint64_t)) ||
+            !write_gate_tail()) {
+            if (err) *err = "I/O error writing MOE_SUBSET_FULL group '" + g.rep_name + "'";
             return false;
         }
     } else {
@@ -483,13 +574,14 @@ bool AmpCalWriter::finalize(const AmpCalMetadata & meta_final, std::string * err
 
     FileHeaderRaw hdr{};
     std::memcpy(hdr.magic, AMPCAL_MAGIC, 8);
-    hdr.version      = AMPCAL_VERSION;
+    hdr.version      = out_version_;
     hdr.endian_magic = AMPCAL_ENDIAN_LE;
     hdr.meta_off     = meta_off;
     hdr.meta_size    = (uint64_t) meta_bytes.size();
     hdr.toc_off      = toc_off;
     hdr.toc_size     = (uint64_t) toc_bytes.size();
     hdr.toc_count    = (uint64_t) toc_.size();
+    hdr.reserved     = meta_final.degraded ? AMPCAL_HDR_DEGRADED : 0ull;   // not covered by the meta/TOC hash: readers older than this flag ignore it
     std::memcpy(hdr.meta_toc_sha256, mt_digest.data(), 32);
 
     ofs->seekp(0, std::ios::beg);
@@ -498,8 +590,8 @@ bool AmpCalWriter::finalize(const AmpCalMetadata & meta_final, std::string * err
         return false;
     }
     ofs->flush();
-    const bool ok = ofs->good();
     ofs->close();
+    const bool ok = !ofs->fail();   // after close(): a failed close/flush is only visible here
     delete ofs;
     fp_ = nullptr;
 
@@ -524,6 +616,7 @@ AmpCalReader::~AmpCalReader() {
 }
 
 void AmpCalReader::close() {
+    version_ = 0;
     path_.clear();
     file_size_ = 0;
     meta_ = AmpCalMetadata{};
@@ -555,7 +648,7 @@ bool AmpCalReader::open(const std::string & path, std::string * err) {
         if (err) *err = "invalid AMPCAL magic in '" + path + "'";
         return false;
     }
-    if (hdr.version != AMPCAL_VERSION) {
+    if (hdr.version != AMPCAL_VERSION_V2 && hdr.version != AMPCAL_VERSION_V3 && hdr.version != AMPCAL_VERSION) {
         if (err) *err = "unsupported AMPCAL version " + std::to_string(hdr.version);
         return false;
     }
@@ -601,7 +694,7 @@ bool AmpCalReader::open(const std::string & path, std::string * err) {
     meta_toc_sha256_ = got_mt;
 
     std::istringstream meta_is(meta_bytes, std::ios::binary);
-    if (!read_metadata_blob(meta_is, meta_) || meta_is.peek() != std::char_traits<char>::eof()) {
+    if (!read_metadata_blob(meta_is, meta_, hdr.version) || meta_is.peek() != std::char_traits<char>::eof()) {
         if (err) *err = "failed parsing AMPCAL metadata blob (or trailing bytes)";
         return false;
     }
@@ -626,7 +719,20 @@ bool AmpCalReader::open(const std::string & path, std::string * err) {
             if (err) *err = "truncated SHA-256 in AMPCAL TOC entry " + std::to_string(i);
             return false;
         }
+        if (kind_u32 != (uint32_t) AMP_HESS_NONE &&
+            kind_u32 != (uint32_t) AMP_HESS_FULL_TRIU &&
+            kind_u32 != (uint32_t) AMP_HESS_MOE_SHARED_PLUS_DIAG &&
+            kind_u32 != (uint32_t) AMP_HESS_MOE_PER_EXPERT_FULL &&
+            kind_u32 != (uint32_t) AMP_HESS_DIAG_ONLY &&
+            kind_u32 != (uint32_t) AMP_HESS_MOE_SUBSET_FULL) {
+            if (err) *err = "unknown AmpHessKind " + std::to_string(kind_u32) + " in AMPCAL TOC entry " + std::to_string(i);
+            return false;
+        }
         te.kind = (AmpHessKind) kind_u32;
+        if (te.kind == AMP_HESS_MOE_SUBSET_FULL && hdr.version != AMPCAL_VERSION) {
+            if (err) *err = "MOE_SUBSET_FULL requires AMPCAL v4";
+            return false;
+        }
         if (te.K <= 0 || te.K > AMPCAL_MAX_K || te.n_experts <= 0 || te.n_experts > AMPCAL_MAX_EXPS ||
             te.file_off < AMPCAL_HEADER_SIZE || te.file_off > fsz || te.byte_size > fsz - te.file_off) {
             if (err) *err = "invalid bounds in AMPCAL TOC entry " + std::to_string(i);
@@ -649,6 +755,8 @@ bool AmpCalReader::open(const std::string & path, std::string * err) {
         }
     }
 
+    meta_.degraded = (hdr.reserved & AMPCAL_HDR_DEGRADED) != 0ull;
+    version_   = hdr.version;
     path_      = path;
     file_size_ = fsz;
     return true;
@@ -719,7 +827,7 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
     out.kind = (AmpHessKind) kind_u32;
 
     // Cross-check group header against verified TOC entry!
-    if (out.group_id != te.group_id || out.K != te.K || out.n_experts != te.n_experts || out.kind != te.kind) {
+    if (out.group_id != te.group_id || out.K != te.K || out.n_experts != te.n_experts || out.kind != te.kind || out.rep_name != te.rep_name) {
         if (err) *err = "Hessian group header disagrees with TOC metadata";
         return false;
     }
@@ -732,6 +840,25 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
 
     const uint64_t rem_bytes = (te.byte_size >= bytes_read) ? (te.byte_size - bytes_read) : 0u;
 
+    const bool has_raw_cnts = (version_ >= AMPCAL_VERSION_V3);
+    const bool has_gate_blk = (version_ >= AMPCAL_VERSION);
+    // bytes left after the fixed part must be exactly the count vectors (+ for v4: a flag byte and, if set, 2 x f64[E])
+    auto tail_len_ok = [&](uint64_t rem, uint64_t cnt_bytes, size_t one_u64_vec) -> bool {
+        if (!has_gate_blk) return rem == cnt_bytes;
+        return rem == cnt_bytes + 1u || rem == cnt_bytes + 1u + 2u * (uint64_t) one_u64_vec;
+    };
+    auto read_gate_tail = [&]() -> bool {
+        if (!has_gate_blk) return true;
+        uint8_t fl = 0;
+        if (!read_pod_h(fl) || fl > 3u) return false;
+        out.has_gate_mass = (uint8_t) (fl & 1u);
+        out.raw_counts_substituted = (uint8_t) ((fl >> 1) & 1u);
+        if (!out.has_gate_mass) return true;
+        out.gate_sum.resize((size_t) out.n_experts);
+        out.gate_sq.resize((size_t) out.n_experts);
+        return read_and_hash(out.gate_sum.data(), (size_t) out.n_experts * sizeof(double)) &&
+               read_and_hash(out.gate_sq.data(), (size_t) out.n_experts * sizeof(double));
+    };
     if (out.kind == AMP_HESS_FULL_TRIU) {
         size_t tri_b = 0, d_b = 0;
         if (!safe_mul_size(n_tri, sizeof(float), tri_b) || !safe_mul_size((size_t) out.K, sizeof(double), d_b) ||
@@ -747,13 +874,14 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
         }
     } else if (out.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
         size_t n_ed = 0, tri_b = 0, d_b = 0, c_b = 0;
+        const uint64_t mult_c = has_raw_cnts ? 2u : 1u;
         if (!safe_mul_size((size_t) out.n_experts, (size_t) out.K, n_ed) ||
             !safe_mul_size(n_tri, sizeof(float), tri_b) ||
             !safe_mul_size(n_ed, sizeof(double), d_b) ||
             !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
             (uint64_t) tri_b > rem_bytes ||
             (uint64_t) d_b > rem_bytes - (uint64_t) tri_b ||
-            (uint64_t) c_b != rem_bytes - (uint64_t) tri_b - (uint64_t) d_b) {
+            !tail_len_ok(rem_bytes - (uint64_t) tri_b - (uint64_t) d_b, (uint64_t) c_b * mult_c, c_b)) {
             if (err) *err = "size mismatch/overflow sizing MOE_SHARED_PLUS_DIAG group vs TOC";
             return false;
         }
@@ -766,15 +894,30 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
             if (err) *err = "short read on MOE_SHARED_PLUS_DIAG group";
             return false;
         }
+        if (has_raw_cnts) {
+            out.raw_expert_counts.resize((size_t) out.n_experts);
+            if (!read_and_hash(out.raw_expert_counts.data(), c_b)) {
+                if (err) *err = "short read on MOE_SHARED_PLUS_DIAG raw counts";
+                return false;
+            }
+        } else {
+            out.raw_expert_counts = out.expert_counts;
+            out.raw_counts_substituted = 1;   // v2 file: there never was a raw vector
+        }
+        if (!read_gate_tail()) {
+            if (err) *err = "short read on MOE_SHARED_PLUS_DIAG gate-mass block";
+            return false;
+        }
     } else if (out.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
         size_t n_et = 0, tri_b = 0, et_b = 0, c_b = 0;
+        const uint64_t mult_c = has_raw_cnts ? 2u : 1u;
         if (!safe_mul_size((size_t) out.n_experts, n_tri, n_et) ||
             !safe_mul_size(n_tri, sizeof(float), tri_b) ||
             !safe_mul_size(n_et, sizeof(float), et_b) ||
             !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
             (uint64_t) tri_b > rem_bytes ||
             (uint64_t) et_b > rem_bytes - (uint64_t) tri_b ||
-            (uint64_t) c_b != rem_bytes - (uint64_t) tri_b - (uint64_t) et_b) {
+            !tail_len_ok(rem_bytes - (uint64_t) tri_b - (uint64_t) et_b, (uint64_t) c_b * mult_c, c_b)) {
             if (err) *err = "size mismatch/overflow sizing MOE_PER_EXPERT_FULL group vs TOC";
             return false;
         }
@@ -787,13 +930,28 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
             if (err) *err = "short read on MOE_PER_EXPERT_FULL group";
             return false;
         }
+        if (has_raw_cnts) {
+            out.raw_expert_counts.resize((size_t) out.n_experts);
+            if (!read_and_hash(out.raw_expert_counts.data(), c_b)) {
+                if (err) *err = "short read on MOE_PER_EXPERT_FULL raw counts";
+                return false;
+            }
+        } else {
+            out.raw_expert_counts = out.expert_counts;
+            out.raw_counts_substituted = 1;   // v2 file: there never was a raw vector
+        }
+        if (!read_gate_tail()) {
+            if (err) *err = "short read on MOE_PER_EXPERT_FULL gate-mass block";
+            return false;
+        }
     } else if (out.kind == AMP_HESS_DIAG_ONLY) {
         size_t n_ed = 0, d_b = 0, c_b = 0;
+        const uint64_t mult_c = has_raw_cnts ? 2u : 1u;
         if (!safe_mul_size((size_t) out.n_experts, (size_t) out.K, n_ed) ||
             !safe_mul_size(n_ed, sizeof(double), d_b) ||
             !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
             (uint64_t) d_b > rem_bytes ||
-            (uint64_t) c_b != rem_bytes - (uint64_t) d_b) {
+            !tail_len_ok(rem_bytes - (uint64_t) d_b, (uint64_t) c_b * mult_c, c_b)) {
             if (err) *err = "size mismatch/overflow sizing DIAG_ONLY group vs TOC";
             return false;
         }
@@ -801,6 +959,60 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
         out.expert_counts.resize((size_t) out.n_experts);
         if (!read_and_hash(out.diag_f64.data(), d_b) || !read_and_hash(out.expert_counts.data(), c_b)) {
             if (err) *err = "short read on DIAG_ONLY group";
+            return false;
+        }
+        if (has_raw_cnts) {
+            out.raw_expert_counts.resize((size_t) out.n_experts);
+            if (!read_and_hash(out.raw_expert_counts.data(), c_b)) {
+                if (err) *err = "short read on DIAG_ONLY raw counts";
+                return false;
+            }
+        } else {
+            out.raw_expert_counts = out.expert_counts;
+            out.raw_counts_substituted = 1;   // v2 file: there never was a raw vector
+        }
+        if (!read_gate_tail()) {
+            if (err) *err = "short read on DIAG_ONLY gate-mass block";
+            return false;
+        }
+    } else if (out.kind == AMP_HESS_MOE_SUBSET_FULL) {
+        uint32_t n_sel = 0;
+        if (!read_pod_h(n_sel) || n_sel == 0u || (int64_t) n_sel > out.n_experts) {
+            if (err) *err = "bad subset size in MOE_SUBSET_FULL group";
+            return false;
+        }
+        size_t n_st = 0, ids_b = 0, st_b = 0, c_b = 0;
+        const uint64_t rem2 = rem_bytes - 4u;   // rem_bytes was taken before the n_sel word
+        if (!has_raw_cnts || !has_gate_blk ||
+            !safe_mul_size((size_t) n_sel, n_tri, n_st) ||
+            !safe_mul_size((size_t) n_sel, sizeof(int32_t), ids_b) ||
+            !safe_mul_size(n_st, sizeof(float), st_b) ||
+            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
+            (uint64_t) ids_b > rem2 || (uint64_t) st_b > rem2 - (uint64_t) ids_b ||
+            !tail_len_ok(rem2 - (uint64_t) ids_b - (uint64_t) st_b, (uint64_t) c_b * 2u, c_b)) {
+            if (err) *err = "size mismatch/overflow sizing MOE_SUBSET_FULL group vs TOC";
+            return false;
+        }
+        out.subset_ids.resize((size_t) n_sel);
+        if (!read_and_hash(out.subset_ids.data(), ids_b)) {
+            if (err) *err = "short read on MOE_SUBSET_FULL ids";
+            return false;
+        }
+        for (size_t i = 0; i < out.subset_ids.size(); ++i) {
+            const int32_t id = out.subset_ids[i];
+            if (id < 0 || id >= out.n_experts || (i > 0 && id <= out.subset_ids[i - 1])) {
+                if (err) *err = "MOE_SUBSET_FULL group '" + out.rep_name + "': subset ids not strictly ascending in [0, E)";
+                return false;
+            }
+        }
+        out.expert_triu_f32.resize(n_st);
+        out.expert_counts.resize((size_t) out.n_experts);
+        out.raw_expert_counts.resize((size_t) out.n_experts);
+        if (!read_and_hash(out.expert_triu_f32.data(), st_b) ||
+            !read_and_hash(out.expert_counts.data(), c_b) ||
+            !read_and_hash(out.raw_expert_counts.data(), c_b) ||
+            !read_gate_tail() || out.raw_counts_substituted) {
+            if (err) *err = "short read or substituted counts in MOE_SUBSET_FULL group";
             return false;
         }
     } else {
@@ -820,26 +1032,506 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
     return true;
 }
 
+bool AmpCalReader::load_hess_group_counts(uint32_t group_id, AmpHessGroupData & out, std::string * err) const {
+    auto it = group_to_toc_idx_.find(group_id);
+    if (it == group_to_toc_idx_.end()) {
+        if (err) *err = "Hessian group_id " + std::to_string(group_id) + " not found in TOC";
+        return false;
+    }
+    const auto & te = meta_.hess_toc[it->second];
+    if (te.file_off > file_size_ || te.byte_size > file_size_ - te.file_off) {
+        if (err) *err = "Hessian group TOC range exceeds file size";
+        return false;
+    }
+
+    std::ifstream ifs(fs::path(path_), std::ios::binary);
+    if (!ifs) {
+        if (err) *err = "cannot open '" + path_ + "' to read Hessian group counts";
+        return false;
+    }
+    ifs.seekg((std::streamoff) te.file_off, std::ios::beg);
+    if (!ifs) {
+        if (err) *err = "seek failed reading Hessian group counts " + std::to_string(group_id);
+        return false;
+    }
+
+    uint64_t bytes_pos = 0;
+    auto read_raw = [&](void * dst, size_t nbytes) -> bool {
+        if (nbytes == 0) return true;
+        if (bytes_pos > te.byte_size || (uint64_t) nbytes > te.byte_size - bytes_pos) return false;
+        ifs.read(reinterpret_cast<char *>(dst), (std::streamsize) nbytes);
+        if ((size_t) ifs.gcount() != nbytes) return false;
+        bytes_pos += (uint64_t) nbytes;
+        return true;
+    };
+    auto read_pod_c = [&](auto & v) -> bool { return read_raw(&v, sizeof(v)); };
+    auto read_str_c = [&](std::string & s, uint32_t max_len = 65536u) -> bool {
+        uint32_t len = 0;
+        if (!read_pod_c(len) || len > max_len) return false;
+        s.resize(len);
+        return read_raw(s.data(), len);
+    };
+
+    out = AmpHessGroupData{};
+    uint32_t kind_u32 = 0;
+    if (!read_pod_c(out.group_id) ||
+        !read_str_c(out.rep_name) ||
+        !read_pod_c(out.K) ||
+        !read_pod_c(out.n_experts) ||
+        !read_pod_c(kind_u32) ||
+        !read_pod_c(out.shared_ntok)) {
+        if (err) *err = "failed reading Hessian group header";
+        return false;
+    }
+    out.kind = (AmpHessKind) kind_u32;
+    if (out.group_id != te.group_id || out.K != te.K || out.n_experts != te.n_experts || out.kind != te.kind || out.rep_name != te.rep_name) {
+        if (err) *err = "Hessian group header disagrees with TOC metadata";
+        return false;
+    }
+    if (out.kind == AMP_HESS_FULL_TRIU || out.kind == AMP_HESS_NONE) {
+        return true;
+    }
+
+    size_t n_tri = 0;
+    if (!compute_triu_len_checked(out.K, n_tri)) {
+        if (err) *err = "invalid K in Hessian group";
+        return false;
+    }
+    const uint64_t rem_bytes = (te.byte_size >= bytes_pos) ? (te.byte_size - bytes_pos) : 0u;
+    const bool has_raw_cnts = (version_ >= AMPCAL_VERSION_V3);
+    const bool has_gate_blk = (version_ >= AMPCAL_VERSION);
+
+    uint64_t skip_bytes = 0;
+    size_t c_b = 0;
+    if (!safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b)) {
+        if (err) *err = "overflow sizing expert counts";
+        return false;
+    }
+    const uint64_t mult_c = has_raw_cnts ? 2u : 1u;
+    if (out.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+        size_t n_ed = 0, tri_b = 0, d_b = 0;
+        if (!safe_mul_size((size_t) out.n_experts, (size_t) out.K, n_ed) ||
+            !safe_mul_size(n_tri, sizeof(float), tri_b) ||
+            !safe_mul_size(n_ed, sizeof(double), d_b) ||
+            (uint64_t) tri_b > rem_bytes || (uint64_t) d_b > rem_bytes - (uint64_t) tri_b) {
+            if (err) *err = "size mismatch/overflow skipping MOE_SHARED_PLUS_DIAG payload";
+            return false;
+        }
+        skip_bytes = (uint64_t) tri_b + (uint64_t) d_b;
+    } else if (out.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
+        size_t n_et = 0, tri_b = 0, et_b = 0;
+        if (!safe_mul_size((size_t) out.n_experts, n_tri, n_et) ||
+            !safe_mul_size(n_tri, sizeof(float), tri_b) ||
+            !safe_mul_size(n_et, sizeof(float), et_b) ||
+            (uint64_t) tri_b > rem_bytes || (uint64_t) et_b > rem_bytes - (uint64_t) tri_b) {
+            if (err) *err = "size mismatch/overflow skipping MOE_PER_EXPERT_FULL payload";
+            return false;
+        }
+        skip_bytes = (uint64_t) tri_b + (uint64_t) et_b;
+    } else if (out.kind == AMP_HESS_DIAG_ONLY) {
+        size_t n_ed = 0, d_b = 0;
+        if (!safe_mul_size((size_t) out.n_experts, (size_t) out.K, n_ed) ||
+            !safe_mul_size(n_ed, sizeof(double), d_b) ||
+            (uint64_t) d_b > rem_bytes) {
+            if (err) *err = "size mismatch/overflow skipping DIAG_ONLY payload";
+            return false;
+        }
+        skip_bytes = (uint64_t) d_b;
+    } else if (out.kind == AMP_HESS_MOE_SUBSET_FULL) {
+        uint32_t n_sel = 0;
+        if (version_ != AMPCAL_VERSION || !read_pod_c(n_sel) || n_sel < 1u || (int64_t) n_sel > out.n_experts) {
+            if (err) *err = "invalid MOE_SUBSET_FULL header in counts load";
+            return false;
+        }
+        size_t ids_b = 0, n_st = 0, st_b = 0;
+        const uint64_t post_hdr_rem = (te.byte_size >= bytes_pos) ? (te.byte_size - bytes_pos) : 0u;
+        if (!safe_mul_size((size_t) n_sel, sizeof(int32_t), ids_b) ||
+            !safe_mul_size((size_t) n_sel, n_tri, n_st) ||
+            !safe_mul_size(n_st, sizeof(float), st_b) ||
+            (uint64_t) ids_b > post_hdr_rem || (uint64_t) st_b > post_hdr_rem - (uint64_t) ids_b) {
+            if (err) *err = "size mismatch/overflow skipping MOE_SUBSET_FULL payload";
+            return false;
+        }
+        skip_bytes = (uint64_t) ids_b + (uint64_t) st_b;
+    } else {
+        if (err) *err = "unknown AmpHessKind in file";
+        return false;
+    }
+
+    const uint64_t cur_rem = (te.byte_size >= bytes_pos) ? (te.byte_size - bytes_pos) : 0u;
+    const uint64_t tail_rem = cur_rem - skip_bytes;
+    const uint64_t cnt_bytes = (uint64_t) c_b * mult_c;
+    const bool tail_ok = !has_gate_blk
+        ? (tail_rem == cnt_bytes)
+        : (tail_rem == cnt_bytes + 1u || tail_rem == cnt_bytes + 1u + 2u * (uint64_t) c_b);
+    if (!tail_ok) {
+        if (err) *err = "counts tail length mismatch vs TOC";
+        return false;
+    }
+
+    ifs.seekg((std::streamoff) (te.file_off + bytes_pos + skip_bytes), std::ios::beg);
+    if (!ifs) {
+        if (err) *err = "seek failed skipping Hessian payload for counts";
+        return false;
+    }
+    bytes_pos += skip_bytes;
+
+    out.expert_counts.resize((size_t) out.n_experts);
+    if (!read_raw(out.expert_counts.data(), c_b)) {
+        if (err) *err = "short read on expert_counts";
+        return false;
+    }
+    if (has_raw_cnts) {
+        out.raw_expert_counts.resize((size_t) out.n_experts);
+        if (!read_raw(out.raw_expert_counts.data(), c_b)) {
+            if (err) *err = "short read on raw_expert_counts";
+            return false;
+        }
+    } else {
+        out.raw_expert_counts = out.expert_counts;
+        out.raw_counts_substituted = 1;
+    }
+    if (has_gate_blk) {
+        uint8_t fl = 0;
+        if (!read_pod_c(fl) || fl > 3u) {
+            if (err) *err = "invalid gate-mass flag byte in counts tail";
+            return false;
+        }
+        out.has_gate_mass = (uint8_t) (fl & 1u);
+        out.raw_counts_substituted = (uint8_t) ((fl >> 1) & 1u);
+        if (out.has_gate_mass) {
+            out.gate_sum.resize((size_t) out.n_experts);
+            out.gate_sq.resize((size_t) out.n_experts);
+            if (!read_raw(out.gate_sum.data(), (size_t) out.n_experts * sizeof(double)) ||
+                !read_raw(out.gate_sq.data(), (size_t) out.n_experts * sizeof(double))) {
+                if (err) *err = "short read on gate-mass block";
+                return false;
+            }
+        }
+    }
+    if (bytes_pos != te.byte_size) {
+        if (err) *err = "counts-only read byte length mismatch vs TOC";
+        return false;
+    }
+    return true;
+}
+
 bool AmpCalReader::unpack_triu_to_f64(const float * triu, int64_t K, std::vector<double> & H_full_out) {
     if (!triu || K <= 0 || K > AMPCAL_MAX_K) return false;
     size_t kk = 0;
     if (!safe_mul_size((size_t) K, (size_t) K, kk)) return false;
-    H_full_out.assign(kk, 0.0);
-    size_t pos = 0;
+    H_full_out.resize(kk);
+    std::atomic<bool> bad{false};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
     for (int64_t r = 0; r < K; ++r) {
+        if (bad.load(std::memory_order_relaxed)) continue;
+        const size_t tri_prefix = (r == 0) ? 0u : ((size_t) r * (size_t) (r - 1)) / 2u;
+        const size_t pos = (size_t) r * (size_t) K - tri_prefix;
         const size_t len = (size_t) (K - r);
+        double * row_r = H_full_out.data() + (size_t) r * (size_t) K;
         for (size_t d = 0; d < len; ++d) {
             const double v = (double) triu[pos + d];
             if (!std::isfinite(v)) {
-                H_full_out.clear();
-                return false;
+                bad.store(true, std::memory_order_relaxed);
+                break;
             }
-            H_full_out[(size_t) r * (size_t) K + (size_t) (r + (int64_t) d)] = v;
-            H_full_out[(size_t) (r + (int64_t) d) * (size_t) K + (size_t) r] = v;
+            const int64_t c = r + (int64_t) d;
+            row_r[(size_t) c] = v;
+            H_full_out[(size_t) c * (size_t) K + (size_t) r] = v;
         }
-        pos += len;
+    }
+    if (bad.load(std::memory_order_relaxed)) {
+        H_full_out.clear();
+        return false;
     }
     return true;
+}
+
+namespace {
+
+static double extract_triu_diag_into(const float * triu, int64_t K, std::vector<double> & d_out) {
+    d_out.assign((size_t) K, 0.0);
+    if (!triu || K <= 0) return 0.0;
+    size_t pos = 0;
+    double sum = 0.0;
+    for (int64_t r = 0; r < K; ++r) {
+        const float raw = triu[pos];
+        const double v = (std::isfinite(raw) && raw > 0.0f) ? (double) raw : 0.0;
+        d_out[(size_t) r] = v;
+        sum += v;
+        pos += (size_t) (K - r);
+    }
+    return sum / (double) K;
+}
+
+static bool validate_diag_slice(const double * d, int64_t n) {
+    if (!d || n <= 0) return false;
+    double sum = 0.0;
+    for (int64_t c = 0; c < n; ++c) {
+        const double v = d[(size_t) c];
+        if (!std::isfinite(v) || v < 0.0) return false;
+        sum += v;
+    }
+    return std::isfinite(sum) && sum > 0.0;
+}
+
+static bool compute_moe_pooled_diag(
+        const AmpHessGroupData & g,
+        int64_t K,
+        std::vector<double> & pooled_out,
+        double & scalar_mean_out) {
+    pooled_out.assign((size_t) K, 0.0);
+    scalar_mean_out = 0.0;
+
+    if (!g.shared_triu_f32.empty()) {
+        const double ms = extract_triu_diag_into(g.shared_triu_f32.data(), K, pooled_out);
+        if (ms > 0.0 && std::isfinite(ms) && validate_diag_slice(pooled_out.data(), K)) {
+            scalar_mean_out = ms;
+            return true;
+        }
+        pooled_out.assign((size_t) K, 0.0);
+    }
+
+    double w_sum = 0.0;
+    const size_t n_tri = (size_t) K * (size_t) (K + 1) / 2u;
+    std::vector<double> tmp_d;
+    for (int64_t e = 0; e < g.n_experts; ++e) {
+        const uint64_t cnt = ((size_t) e < g.expert_counts.size()) ? g.expert_counts[(size_t) e] : 1u;
+        if (!g.expert_counts.empty() && cnt == 0u) continue;
+        const double w = (double) std::max<uint64_t>(1u, cnt);
+        if ((g.kind == AMP_HESS_DIAG_ONLY || g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) &&
+            (size_t) (e + 1) * (size_t) K <= g.diag_f64.size()) {
+            const double * de = g.diag_f64.data() + (size_t) e * (size_t) K;
+            if (validate_diag_slice(de, K)) {
+                w_sum += w;
+                for (int64_t c = 0; c < K; ++c) pooled_out[(size_t) c] += w * de[(size_t) c];
+            }
+        } else if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL &&
+                   (size_t) (e + 1) * n_tri <= g.expert_triu_f32.size()) {
+            const double ms = extract_triu_diag_into(g.expert_triu_f32.data() + (size_t) e * n_tri, K, tmp_d);
+            if (ms > 0.0 && std::isfinite(ms) && validate_diag_slice(tmp_d.data(), K)) {
+                w_sum += w;
+                for (int64_t c = 0; c < K; ++c) pooled_out[(size_t) c] += w * tmp_d[(size_t) c];
+            }
+        }
+    }
+    if (w_sum > 0.0) {
+        const double inv_w = 1.0 / w_sum;
+        double sum = 0.0;
+        for (int64_t c = 0; c < K; ++c) {
+            pooled_out[(size_t) c] *= inv_w;
+            sum += pooled_out[(size_t) c];
+        }
+        scalar_mean_out = sum / (double) K;
+        return validate_diag_slice(pooled_out.data(), K);
+    }
+    pooled_out.clear();
+    scalar_mean_out = 0.0;
+    return false;
+}
+
+} // namespace
+
+bool AmpCalReader::reconstruct_slice_diag(
+        const AmpHessGroupData & g,
+        int64_t expert_idx,
+        std::vector<double> & h_diag_out) {
+    h_diag_out.clear();
+    const int64_t K = g.K;
+    if (K <= 0 || K > AMPCAL_MAX_K || g.n_experts <= 0 || g.n_experts > AMPCAL_MAX_EXPS) return false;
+    const bool is_unaligned = (g.n_experts > 1) && amp_is_unaligned_moe_name(g.rep_name);
+
+    if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {   // only the subset's own measured diagonals exist here; no pooling, no prior
+        const int64_t slot = subset_slot(g, expert_idx);
+        size_t n_tri = 0;
+        if (slot < 0 || !compute_triu_len_checked(K, n_tri) || (size_t) slot >= g.expert_triu_f32.size() / n_tri ||
+            (size_t) expert_idx >= g.expert_counts.size() || g.expert_counts[(size_t) expert_idx] == 0u) return false;
+        extract_triu_diag_into(g.expert_triu_f32.data() + (size_t) slot * n_tri, K, h_diag_out);
+        if (!validate_diag_slice(h_diag_out.data(), K)) { h_diag_out.clear(); return false; }
+        return true;
+    }
+
+    if (g.kind == AMP_HESS_FULL_TRIU) {
+        if ((int64_t) g.diag_f64.size() == K) {
+            if (!validate_diag_slice(g.diag_f64.data(), K)) return false;
+            h_diag_out = g.diag_f64;
+            return true;
+        }
+        if (!g.shared_triu_f32.empty()) {
+            extract_triu_diag_into(g.shared_triu_f32.data(), K, h_diag_out);
+            if (!validate_diag_slice(h_diag_out.data(), K)) {
+                h_diag_out.clear();
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Strict expert-index bounds enforcement (never silently wrap OOB experts to expert 0 or pooled!).
+    if (g.n_experts > 1) {
+        if (g.kind == AMP_HESS_DIAG_ONLY) {
+            if (expert_idx < 0 || expert_idx >= g.n_experts) return false;
+        } else {
+            if (expert_idx >= g.n_experts) return false;
+        }
+    } else {
+        if (expert_idx != -1 && expert_idx != 0) return false;
+        expert_idx = 0;
+    }
+
+    std::vector<double> pooled_diag;
+    double d_pool_scalar = 0.0;
+    const bool have_pool = compute_moe_pooled_diag(g, K, pooled_diag, d_pool_scalar);
+
+    const bool valid_exp_idx = (expert_idx >= 0 && expert_idx < g.n_experts);
+    const uint64_t cnt_u64 = (valid_exp_idx && (size_t) expert_idx < g.expert_counts.size())
+        ? g.expert_counts[(size_t) expert_idx]
+        : (valid_exp_idx && g.expert_counts.empty() ? 1u : 0u);
+    const double cnt = (double) cnt_u64;
+
+    if (g.kind == AMP_HESS_DIAG_ONLY) {
+        if ((size_t) (expert_idx + 1) * (size_t) K > g.diag_f64.size()) return false;
+        const double * de = g.diag_f64.data() + (size_t) expert_idx * (size_t) K;
+        // Reject corrupted (NaN/Inf/negative) target slice rather than silently masking corruption.
+        for (int64_t c = 0; c < K; ++c) {
+            if (!std::isfinite(de[(size_t) c]) || de[(size_t) c] < 0.0) return false;
+        }
+        const bool slice_ok = (cnt_u64 > 0u) && validate_diag_slice(de, K);
+        if (!slice_ok) {
+            if (!have_pool) return false;
+            h_diag_out = is_unaligned ? std::vector<double>((size_t) K, std::max(d_pool_scalar, 1e-12)) : pooled_diag;
+            return true;
+        }
+        if (g.n_experts == 1) {
+            h_diag_out.assign(de, de + K);
+            return true;
+        }
+        double esum = 0.0;
+        for (int64_t c = 0; c < K; ++c) esum += de[(size_t) c];
+        const double d_e_mean = esum / (double) K;
+        const double lam = 64.0 / (cnt + 64.0);
+        const double d_iso = (have_pool && d_pool_scalar > 0.0)
+            ? ((cnt * d_e_mean + 64.0 * d_pool_scalar) / (cnt + 64.0))
+            : d_e_mean;
+        h_diag_out.resize((size_t) K);
+        for (int64_t c = 0; c < K; ++c) {
+            const double prior_c = (is_unaligned || !have_pool) ? d_iso : pooled_diag[(size_t) c];
+            h_diag_out[(size_t) c] = (1.0 - lam) * de[(size_t) c] + lam * prior_c;
+        }
+        return validate_diag_slice(h_diag_out.data(), K);
+    }
+
+    if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+        if (!valid_exp_idx || cnt_u64 == 0u || (size_t) (expert_idx + 1) * (size_t) K > g.diag_f64.size()) {
+            if (!have_pool) return false;
+            h_diag_out = is_unaligned ? std::vector<double>((size_t) K, std::max(d_pool_scalar, 1e-12)) : pooled_diag;
+            return true;
+        }
+        const double * de = g.diag_f64.data() + (size_t) expert_idx * (size_t) K;
+        for (int64_t c = 0; c < K; ++c) {
+            if (!std::isfinite(de[(size_t) c]) || de[(size_t) c] < 0.0) return false;
+        }
+        if (!validate_diag_slice(de, K)) {
+            if (!have_pool) return false;
+            h_diag_out = is_unaligned ? std::vector<double>((size_t) K, std::max(d_pool_scalar, 1e-12)) : pooled_diag;
+            return true;
+        }
+        double esum = 0.0;
+        for (int64_t c = 0; c < K; ++c) esum += de[(size_t) c];
+        const double d_e_mean = esum / (double) K;
+        const double lam = 64.0 / (cnt + 64.0);
+        const double d_iso = (have_pool && d_pool_scalar > 0.0)
+            ? ((cnt * d_e_mean + 64.0 * d_pool_scalar) / (cnt + 64.0))
+            : d_e_mean;
+        h_diag_out.resize((size_t) K);
+        for (int64_t c = 0; c < K; ++c) {
+            const double prior_c = (is_unaligned || !have_pool) ? d_iso : pooled_diag[(size_t) c];
+            h_diag_out[(size_t) c] = (1.0 - lam) * de[(size_t) c] + lam * prior_c;
+        }
+        return validate_diag_slice(h_diag_out.data(), K);
+    }
+
+    if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
+        size_t n_tri = 0;
+        if (!compute_triu_len_checked(K, n_tri)) return false;
+        if (!valid_exp_idx || cnt_u64 == 0u) {
+            if (!have_pool) return false;
+            h_diag_out = is_unaligned ? std::vector<double>((size_t) K, std::max(d_pool_scalar, 1e-12)) : pooled_diag;
+            return true;
+        }
+        if ((size_t) (expert_idx + 1) * n_tri > g.expert_triu_f32.size()) return false;
+        std::vector<double> d_e;
+        const double d_e_mean = extract_triu_diag_into(g.expert_triu_f32.data() + (size_t) expert_idx * n_tri, K, d_e);
+        if (!validate_diag_slice(d_e.data(), K)) {
+            if (!have_pool) return false;
+            h_diag_out = is_unaligned ? std::vector<double>((size_t) K, std::max(d_pool_scalar, 1e-12)) : pooled_diag;
+            return true;
+        }
+        const double lam = (double) K / (cnt + (double) K);
+        const double d_iso = (have_pool && d_pool_scalar > 0.0)
+            ? ((cnt * d_e_mean + 64.0 * d_pool_scalar) / (cnt + 64.0))
+            : d_e_mean;
+        h_diag_out.resize((size_t) K);
+        for (int64_t c = 0; c < K; ++c) {
+            const double prior_c = (is_unaligned || !have_pool) ? d_iso : pooled_diag[(size_t) c];
+            h_diag_out[(size_t) c] = (1.0 - lam) * d_e[(size_t) c] + lam * prior_c;
+        }
+        return validate_diag_slice(h_diag_out.data(), K);
+    }
+
+    return false;
+}
+
+bool amp_validate_expert_map(const std::vector<int64_t> & ids, int64_t e_local, int64_t n_group, std::string * err) {
+    if ((int64_t) ids.size() != e_local) {
+        if (err) *err = "--expert-id-map has " + std::to_string(ids.size()) + " ids for a tensor with " + std::to_string(e_local) + " experts";
+        return false;
+    }
+    std::vector<uint8_t> seen((size_t) std::max<int64_t>(0, n_group), 0u);
+    for (int64_t id : ids) {
+        if (id < 0 || id >= n_group || seen[(size_t) id]) {
+            if (err) *err = "--expert-id-map id " + std::to_string(id) + " is out of range [0, " + std::to_string(n_group) + ") or repeated";
+            return false;
+        }
+        seen[(size_t) id] = 1u;
+    }
+    return true;
+}
+
+std::string amp_expert_map_canon(const std::map<int, std::vector<int64_t>> & maps) {
+    std::string o;
+    for (const auto & kv : maps) {
+        o += std::to_string(kv.first) + ":";
+        for (int64_t v : kv.second) o += std::to_string(v) + ",";
+        o += ";";
+    }
+    return o;
+}
+
+bool amp_gather_expert_scores(const std::vector<uint64_t> & counts, const std::vector<int64_t> * map, int64_t e_local, std::vector<double> & out, std::string * err) {
+    out.assign((size_t) std::max<int64_t>(0, e_local), 0.0);
+    if (!map) {
+        if ((int64_t) counts.size() != e_local) { if (err) *err = "calibration has " + std::to_string(counts.size()) + " experts, the tensor " + std::to_string(e_local) + " (needs --expert-id-map)"; return false; }
+        for (int64_t e = 0; e < e_local; ++e) out[(size_t) e] = (double) counts[(size_t) e];
+        return true;
+    }
+    if (!amp_validate_expert_map(*map, e_local, (int64_t) counts.size(), err)) return false;
+    for (int64_t e = 0; e < e_local; ++e) out[(size_t) e] = (double) counts[(size_t) (*map)[(size_t) e]];
+    return true;
+}
+
+AmpSliceProv AmpCalReader::slice_provenance(const AmpHessGroupData & g, int64_t expert_idx) {
+    if (g.kind == AMP_HESS_FULL_TRIU || g.n_experts <= 1) return AMP_PROV_MEASURED;
+    const bool valid = (expert_idx >= 0 && expert_idx < g.n_experts);
+    const uint64_t cnt = (valid && (size_t) expert_idx < g.expert_counts.size()) ? g.expert_counts[(size_t) expert_idx]
+                       : ((valid && g.expert_counts.empty()) ? 1u : 0u);
+    if (cnt == 0u) return amp_is_unaligned_moe_name(g.rep_name) ? AMP_PROV_ISOTROPIC : AMP_PROV_POOLED;
+    const double k = (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL || g.kind == AMP_HESS_MOE_SUBSET_FULL) ? (double) g.K : 64.0;
+    const double lam = k / ((double) cnt + k);
+    return lam >= 0.5 ? AMP_PROV_SHRUNK : AMP_PROV_MEASURED;
 }
 
 bool AmpCalReader::reconstruct_slice_hess(
@@ -851,43 +1543,64 @@ bool AmpCalReader::reconstruct_slice_hess(
     h_diag_out.clear();
     const int64_t K = g.K;
     if (K <= 0 || K > AMPCAL_MAX_K || g.n_experts <= 0 || g.n_experts > AMPCAL_MAX_EXPS) return false;
+    const bool is_unaligned = (g.n_experts > 1) && amp_is_unaligned_moe_name(g.rep_name);
+
+    if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
+        return reconstruct_subset_full(g, expert_idx, 1.0, H_full_out, h_diag_out);
+    }
 
     if (g.kind == AMP_HESS_FULL_TRIU) {
         if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_full_out)) return false;
-        h_diag_out = g.diag_f64;
+        h_diag_out.resize((size_t) K);
+        for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+        if (!validate_diag_slice(h_diag_out.data(), K)) {
+            H_full_out.clear();
+            h_diag_out.clear();
+            return false;
+        }
         return true;
     }
 
     if (g.kind == AMP_HESS_DIAG_ONLY) {
-        const int64_t e = (expert_idx >= 0 && expert_idx < g.n_experts) ? expert_idx : 0;
-        if ((size_t) (e + 1) * (size_t) K > g.diag_f64.size()) return false;
-        h_diag_out.assign(g.diag_f64.begin() + (size_t) e * (size_t) K,
-                          g.diag_f64.begin() + (size_t) (e + 1) * (size_t) K);
-        return true;
+        return reconstruct_slice_diag(g, expert_idx, h_diag_out);
     }
 
-    if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
-        if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_full_out)) return false;
-        if (expert_idx >= 0 && expert_idx < g.n_experts &&
-            (size_t) expert_idx < g.expert_counts.size() && g.expert_counts[(size_t) expert_idx] > 0 &&
-            (size_t) (expert_idx + 1) * (size_t) K <= g.diag_f64.size()) {
-            const double cnt = (double) g.expert_counts[(size_t) expert_idx];
-            const double lam = 64.0 / (cnt + 64.0);
-            const double * de = g.diag_f64.data() + (size_t) expert_idx * (size_t) K;
+    if (g.n_experts > 1 && expert_idx >= g.n_experts) return false;
 
+    if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+        if (is_unaligned) {
+            // Unaligned expert intermediate spaces (ffn_down_exps) MUST NEVER inherit cross-expert off-diagonals
+            // from shared H_pool! Return diagonal-only empirical-Bayes shrinkage with H_full_out kept empty.
+            return reconstruct_slice_diag(g, expert_idx, h_diag_out);
+        }
+        if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_full_out)) return false;
+        {
+            std::vector<double> sh_d((size_t) K);
+            for (int64_t c = 0; c < K; ++c) sh_d[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+            if (!validate_diag_slice(sh_d.data(), K)) {
+                H_full_out.clear();
+                return false;
+            }
+        }
+        if (!reconstruct_slice_diag(g, expert_idx, h_diag_out)) {
+            H_full_out.clear();
+            return false;
+        }
+        if (expert_idx >= 0 && expert_idx < g.n_experts &&
+            (g.expert_counts.empty() || ((size_t) expert_idx < g.expert_counts.size() && g.expert_counts[(size_t) expert_idx] > 0u))) {
             double mean_sh = 0.0;
             for (int64_t c = 0; c < K; ++c) mean_sh += std::max(0.0, H_full_out[(size_t) c * (size_t) K + (size_t) c]);
             mean_sh /= (double) K;
             const double eps = std::max(1e-12, 1e-6 * mean_sh);
 
             std::vector<double> scale((size_t) K, 1.0);
-            h_diag_out.resize((size_t) K);
             for (int64_t c = 0; c < K; ++c) {
                 const double ds = std::max(0.0, H_full_out[(size_t) c * (size_t) K + (size_t) c]);
-                const double d_eff = (1.0 - lam) * std::max(0.0, de[(size_t) c]) + lam * ds;
-                h_diag_out[(size_t) c] = d_eff;
-                scale[(size_t) c] = std::clamp(std::sqrt((d_eff + eps) / (ds + eps)), 0.25, 4.0);
+                scale[(size_t) c] = std::clamp(std::sqrt((h_diag_out[(size_t) c] + eps) / (ds + eps)), 0.25, 4.0);
             }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
             for (int64_t r = 0; r < K; ++r) {
                 const double sr = scale[(size_t) r];
                 double * row = H_full_out.data() + (size_t) r * (size_t) K;
@@ -895,20 +1608,78 @@ bool AmpCalReader::reconstruct_slice_hess(
                     row[(size_t) c] *= sr * scale[(size_t) c];
                 }
             }
-        } else {
-            h_diag_out.resize((size_t) K);
-            for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = std::max(0.0, H_full_out[(size_t) c * (size_t) K + (size_t) c]);
+            for (int64_t c = 0; c < K; ++c) {
+                h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+            }
+            if (!validate_diag_slice(h_diag_out.data(), K)) {
+                H_full_out.clear();
+                h_diag_out.clear();
+                return false;
+            }
         }
         return true;
     }
 
     if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
-        std::vector<double> H_pool;
-        if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_pool)) return false;
         size_t n_tri = 0;
         if (!compute_triu_len_checked(K, n_tri)) return false;
-        if (expert_idx < 0 || expert_idx >= g.n_experts ||
-            (size_t) expert_idx >= g.expert_counts.size() || g.expert_counts[(size_t) expert_idx] == 0) {
+        const bool valid_exp = (expert_idx >= 0 && expert_idx < g.n_experts &&
+            (size_t) expert_idx < g.expert_counts.size() && g.expert_counts[(size_t) expert_idx] > 0u);
+
+        if (is_unaligned) {
+            std::vector<double> pooled_diag;
+            double d_pool_scalar = 0.0;
+            const bool have_pool = compute_moe_pooled_diag(g, K, pooled_diag, d_pool_scalar);
+            if (!valid_exp) {
+                if (!have_pool) return false;
+                const double d_prior_s = std::max(d_pool_scalar, 1e-12);
+                H_full_out.assign((size_t) K * (size_t) K, 0.0);
+                h_diag_out.assign((size_t) K, d_prior_s);
+                for (int64_t c = 0; c < K; ++c) {
+                    H_full_out[(size_t) c * (size_t) K + (size_t) c] = d_prior_s;
+                }
+                return true;
+            }
+            if ((size_t) (expert_idx + 1) * n_tri > g.expert_triu_f32.size()) return false;
+            if (!unpack_triu_to_f64(g.expert_triu_f32.data() + (size_t) expert_idx * n_tri, K, H_full_out)) {
+                return false;
+            }
+            double d_e_sum = 0.0;
+            for (int64_t c = 0; c < K; ++c) {
+                const double dv = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+                if (!std::isfinite(dv) || dv < 0.0) {
+                    H_full_out.clear();
+                    return false;
+                }
+                d_e_sum += dv;
+            }
+            const double d_e_mean = d_e_sum / (double) K;
+            const double cnt = (double) g.expert_counts[(size_t) expert_idx];
+            const double lam = (double) K / (cnt + (double) K);
+            const double w_e = 1.0 - lam;
+            const double d_iso = (have_pool && d_pool_scalar > 0.0)
+                ? ((cnt * d_e_mean + 64.0 * d_pool_scalar) / (cnt + 64.0))
+                : d_e_mean;
+            for (size_t i = 0; i < H_full_out.size(); ++i) {
+                H_full_out[i] *= w_e;
+            }
+            h_diag_out.resize((size_t) K);
+            for (int64_t c = 0; c < K; ++c) {
+                double & diag_v = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+                diag_v = diag_v + lam * d_iso;
+                h_diag_out[(size_t) c] = diag_v;
+            }
+            if (!validate_diag_slice(h_diag_out.data(), K)) {
+                H_full_out.clear();
+                h_diag_out.clear();
+                return false;
+            }
+            return true;
+        }
+
+        std::vector<double> H_pool;
+        if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_pool)) return false;
+        if (!valid_exp) {
             H_full_out = std::move(H_pool);
         } else {
             if ((size_t) (expert_idx + 1) * n_tri > g.expert_triu_f32.size()) return false;
@@ -925,11 +1696,83 @@ bool AmpCalReader::reconstruct_slice_hess(
             }
         }
         h_diag_out.resize((size_t) K);
-        for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = std::max(0.0, H_full_out[(size_t) c * (size_t) K + (size_t) c]);
+        for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+        if (!validate_diag_slice(h_diag_out.data(), K)) {
+            H_full_out.clear();
+            h_diag_out.clear();
+            return false;
+        }
         return true;
     }
 
     return false;
+}
+
+double amp_initial_damp(const std::vector<double> & h_diag) {
+    std::vector<double> pos;
+    pos.reserve(h_diag.size());
+    for (double v : h_diag) if (std::isfinite(v) && v > 0.0) pos.push_back(v);
+    if (pos.empty()) return 0.05;
+    std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
+    const double med = pos[pos.size() / 2];
+    const double mx  = *std::max_element(pos.begin(), pos.end());
+    return mx / med <= 500.0 ? 0.025 : 0.05;
+}
+
+int64_t AmpCalReader::subset_slot(const AmpHessGroupData & g, int64_t expert_idx) {
+    if (g.kind != AMP_HESS_MOE_SUBSET_FULL || expert_idx < 0 || expert_idx > (int64_t) INT32_MAX) return -1;
+    const auto it = std::lower_bound(g.subset_ids.begin(), g.subset_ids.end(), (int32_t) expert_idx);
+    if (it == g.subset_ids.end() || *it != (int32_t) expert_idx) return -1;
+    return (int64_t) (it - g.subset_ids.begin());
+}
+
+bool AmpCalReader::reconstruct_subset_full(
+        const AmpHessGroupData & g,
+        int64_t expert_idx,
+        double shrink_alpha,
+        std::vector<double> & H_full_out,
+        std::vector<double> & h_diag_out) {
+    H_full_out.clear();
+    h_diag_out.clear();
+    const int64_t K = g.K;
+    if (K <= 0 || K > AMPCAL_MAX_K || !(shrink_alpha >= 0.0) || !std::isfinite(shrink_alpha)) return false;
+    const int64_t slot = subset_slot(g, expert_idx);
+    if (slot < 0 || (size_t) expert_idx >= g.expert_counts.size()) return false;
+    size_t n_tri = 0;
+    if (!compute_triu_len_checked(K, n_tri) || (size_t) slot >= g.expert_triu_f32.size() / n_tri) return false;
+    const uint64_t cnt_u = g.expert_counts[(size_t) expert_idx];
+    if (cnt_u == 0u) return false;
+    if (!unpack_triu_to_f64(g.expert_triu_f32.data() + (size_t) slot * n_tri, K, H_full_out)) return false;
+    h_diag_out.resize((size_t) K);
+    for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+    if (!validate_diag_slice(h_diag_out.data(), K)) {
+        H_full_out.clear();
+        h_diag_out.clear();
+        return false;
+    }
+    const double n = (double) cnt_u;
+    const double w = (shrink_alpha > 0.0) ? n / (n + shrink_alpha * (double) K) : 1.0;
+    for (int64_t r = 0; r < K; ++r) {
+        double * row = H_full_out.data() + (size_t) r * (size_t) K;
+        for (int64_t c = 0; c < K; ++c) {
+            if (c != r) row[c] *= w;
+            if (!std::isfinite(row[c])) {
+                H_full_out.clear();
+                h_diag_out.clear();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+double amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp) {
+    if (!enable_rare_damp || !std::isfinite(base_init_d) || K <= 0 || expert_count >= (uint64_t) K) {
+        return base_init_d;
+    }
+    const double frac = std::clamp((double) ((uint64_t) K - expert_count) / (double) K, 0.0, 1.0);
+    const double target_max = std::max(base_init_d, 0.10);
+    return base_init_d + (target_max - base_init_d) * frac;
 }
 
 } // namespace amp

@@ -33,10 +33,18 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/exl3.h
         ggml-cpu/exl3-buun.cpp
         ggml-cpu/exl3-buun.h
+        ggml-cpu/gdp-net.cpp
+        ggml-cpu/gdp-net.h
+        ggml-cpu/m5-res.cpp
+        ggml-cpu/m5-res.h
+        ggml-cpu/m5-moe.cpp
+        ggml-cpu/m5-moe.h
         ggml-cpu/ai4-avx2.cpp
         ggml-cpu/ai4-avx2.h
         ggml-cpu/aif25v3-avx2.cpp
         ggml-cpu/aif25v3-avx2.h
+        ggml-cpu/aif35v3-avx2.cpp
+        ggml-cpu/aif35v3-avx2.h
         ggml-cpu/repack.cpp
         ggml-cpu/repack.h
         ggml-cpu/hbm.cpp
@@ -64,6 +72,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/sparse-mqa.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)

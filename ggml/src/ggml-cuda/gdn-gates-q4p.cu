@@ -14,6 +14,7 @@
 //     (0 ULP bit-identical across T = 1..8).
 
 #include "gdn-gates-q4p.cuh"
+#include "gdn-gates-fast.cuh"
 #include "mmvq.cuh"
 #include "nk-dense-tc.cuh"
 #include "q8a16.cuh"
@@ -483,6 +484,10 @@ bool ggml_cuda_q4p_gdn_gates_q8_can_fuse(
             ggml_cuda_nk_dense_tc_takes_rows(w_beta->ne[1])) {
         return false;
     }
+    if (y->ne[1] > Q4P_GDNG_MAX_T) {
+        return ggml_cuda_gdng_fast_wide_enabled() &&
+               ggml_cuda_gdng_fast_can_use(ctx, w_alpha, w_beta, y);
+    }
     const bool a16_alpha = q4p_gdng_weight_uses_q8a16(ctx, w_alpha, y);
     const bool a16_beta  = q4p_gdng_weight_uses_q8a16(ctx, w_beta,  y);
     if (a16_alpha != a16_beta) {
@@ -541,7 +546,8 @@ bool ggml_cuda_q4p_gdn_gates_q8_supported(
             w_beta->nb[0]  != sizeof(block_q8_0) || w_beta->nb[1]  % sizeof(block_q8_0) != 0) {
         return false;
     }
-    if (y->type != GGML_TYPE_F32 || y->ne[0] != K || T < 1 || (!any_width && T > Q4P_GDNG_MAX_T) ||
+    const int64_t max_t = ggml_cuda_gdng_fast_wide_enabled() ? 32 : Q4P_GDNG_MAX_T;
+    if (y->type != GGML_TYPE_F32 || y->ne[0] != K || T < 1 || (!any_width && T > max_t) ||
             y->ne[2] != 1 || y->ne[3] != 1 || y->nb[0] != sizeof(float) || y->nb[1] % sizeof(float) != 0) {
         return false;
     }
@@ -584,9 +590,16 @@ void ggml_cuda_q4p_gdn_gates_q8(
     const block_q8_0 * w_beta_ptr  = (const block_q8_0 *) w_beta->data  + row_off_beta  * stride_row_beta;
 
     GGML_ASSERT(((uintptr_t) w_alpha_ptr & 1u) == 0 && ((uintptr_t) w_beta_ptr & 1u) == 0);
-    GGML_ASSERT(T >= 1 && T <= Q4P_GDNG_MAX_T);
 
     g_q4p_gdng_launches.fetch_add(1, std::memory_order_relaxed);
+
+    if (ggml_cuda_q4p_gdng_mode() != 2 &&
+            ggml_cuda_gdng_fast_try(ctx, w_alpha, row_off_alpha, w_beta, row_off_beta, nrows,
+                                    y, dt, a, gate_dst, beta_dst)) {
+        return;
+    }
+
+    GGML_ASSERT(T >= 1 && T <= Q4P_GDNG_MAX_T);
 
     cudaStream_t  stream = ctx.stream();
     const float * y_f32  = (const float *) y->data;

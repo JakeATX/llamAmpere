@@ -3,6 +3,8 @@
 
 #include "q8p.cuh"
 #include "q8a16.cuh"
+#include "gdn-gates-q4p.cuh"
+#include "gdn-gates-fast.cuh"
 #include "bf16-det.cuh"
 #include "dflash2-sel.cuh"
 #include "head2.cuh"
@@ -40,6 +42,21 @@ bool ggml_cuda_q8p_enabled() {
 static bool q8p_env_nonzero(const char * name) {
     const char * e = getenv(name);
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
+// GGML_CUDA_Q8P_GDNG_KEEP=1 (default 0, opt-in): the Q8P repack skips the GDN gate matrices whenever the Q4P GDN gate kernel is
+// on, not only when GGML_CUDA_Q4P_GDNG is set explicitly. GGML_CUDA_GDNG_FAST on implies it. Off = the pre-switch behaviour.
+static bool q8p_gdng_keep_plain() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q8P_GDNG_KEEP");
+        const bool keep = (e != nullptr && e[0] != '\0' && atoi(e) != 0) || ggml_cuda_gdng_fast_enabled();
+        if (keep) {
+            GGML_LOG_INFO("ENGAGED GGML_CUDA_Q8P_GDNG_KEEP: Q8P repack leaves the GDN gate matrices plain (GDNG_FAST=%d)\n",
+                          ggml_cuda_gdng_fast_mode());
+        }
+        return keep;
+    }();
+    return on;
 }
 
 const char * ggml_cuda_q8p_excl_name(ggml_cuda_q8p_excl reason) {
@@ -481,8 +498,13 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
     }
 
     // Lane G1 compatibility: fused GDN gate kernel reads ssm_beta_alpha (and split ssm_alpha/ssm_beta) blocks directly.
-    if (q8p_env_nonzero("GGML_CUDA_Q4P_GDNG") && q8p_name_is_gdn_gates(w->name)) {
-        return GGML_CUDA_Q8P_EXCL_G1_GDNG;
+    // Stock: only an explicit nonzero GGML_CUDA_Q4P_GDNG keeps the gates plain (the kernel's own default is ON when the env is
+    // unset, so stock repacked them anyway and the kernel declined). GGML_CUDA_Q8P_GDNG_KEEP=1 follows the kernel's real mode
+    // instead (opt-in); GGML_CUDA_GDNG_FAST on needs plain Q8_0 gates and implies it.
+    if (q8p_gdng_keep_plain() ? ggml_cuda_q4p_gdng_mode() != 0 : q8p_env_nonzero("GGML_CUDA_Q4P_GDNG")) {
+        if (q8p_name_is_gdn_gates(w->name)) {
+            return GGML_CUDA_Q8P_EXCL_G1_GDNG;
+        }
     }
 
     // Batch-invariant small-M kernel (GGML_CUDA_BF16_DET) reads native block_q8_0 directly.

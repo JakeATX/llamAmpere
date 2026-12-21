@@ -220,7 +220,7 @@ bool GraphInspector::is_admitted_weight_leaf(const ggml_tensor * t) const {
         return false;
     }
     if (!allowed_weight_names_.empty() && !allowed_weight_names_.count(ns.name)) {
-        // Blocker #1: Reject any tensor not present in the input GGUF (e.g. moe_cache.* banks)!
+        // Reject any tensor not present in the input GGUF (e.g. moe_cache.* banks)!
         return false;
     }
     return true;
@@ -326,14 +326,14 @@ AmpTopology GraphInspector::finalize() {
         matmul_sites_.push_back(std::move(site));
     }
 
-    // Count total MUL_MAT / MUL_MAT_ID sites per weight name across the entire graph (Blocker #4: looped/shared weights!).
+    // Count total MUL_MAT / MUL_MAT_ID sites per weight name across the entire graph (looped/shared weights!).
     std::unordered_map<std::string, size_t> weight_site_count;
     for (const auto & site : matmul_sites_) {
         weight_site_count[site.weight_name] += 1u;
     }
 
     // 2. Fail-closed RMSNorm -> linear consumer discovery (PIS groups) & per-head norm discovery.
-    // CRITICAL (B5.2 + Blocker #4): Aggregate across ALL uses of every norm weight AND every consumer weight!
+    // CRITICAL (B5.2 + ): Aggregate across ALL uses of every norm weight AND every consumer weight!
     // If ANY consumer site of a norm weight fails the all-linear check, or ANY consumer weight is also used
     // at a site not fed by this norm, fail closed!
     struct NormAgg {
@@ -576,7 +576,7 @@ AmpTopology GraphInspector::finalize() {
         return trace_linear_producer(cns.src[0], dummy, nullptr);
     };
 
-    // Blocker #4: Aggregate SwiGLU foldability per weight across ALL graph sites (ANDing foldability!).
+    // Aggregate SwiGLU foldability per weight across ALL graph sites (ANDing foldability!).
     // A (gate, up, down) triplet is algebraically foldable ONLY IF every MUL_MAT site of `down` AND `up`
     // in the entire graph participates exclusively in the same clean triplet with zero bias/LoRA/escape branches!
     struct SwiGluAgg {
@@ -699,6 +699,716 @@ AmpTopology GraphInspector::finalize() {
         trip.up_has_bias = agg.non_foldable ? 1u : 0u;
         trip.is_moe_3d   = agg.is_moe_3d;
         topo.swiglu_triplets.push_back(std::move(trip));
+    }
+
+    // 4. Architecture-agnostic shared MoE bottleneck detection .
+    // Detects 2D shared projections whose EVERY MUL_MAT site in the graph either:
+    // (A) directly feeds routed MoE fan-out (MUL_MAT -> passthrough/norm/pre-weight -> MUL_MAT_ID.src[1]), or
+    // (B) directly consumes a verified routed MoE reduction (MUL_MAT_ID -> weighting/norm -> SUM_ROWS or
+    // same-slab VIEW+ADD reduction tree or top-k==1 -> norm/views -> MUL_MAT.src[1]),
+    // following logical src[0] ancestry first (immune to in-place residual views), requiring admitted model
+    // parameters for norm/bias leaves (excluding 1-token activations), and clearing size-derived STRUCTURAL.
+    auto has_suffix_str = [](const std::string & s, const char * suf) -> bool {
+        const size_t sl = std::strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
+    auto logical_parent = [](const NodeSnap & ns) -> const ggml_tensor * {
+        // In GGML, src[0] holds the logical producer even when view_src points at an earlier in-place buffer owner.
+        return ns.src[0] ? ns.src[0] : ns.view_src;
+    };
+    auto is_bottleneck_unary_step = [](ggml_op op) -> bool {
+        return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_CONT || op == GGML_OP_DUP ||
+               op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE || op == GGML_OP_RMS_NORM ||
+               op == GGML_OP_NORM || op == GGML_OP_SCALE;
+    };
+    auto unwrap_logical_param = [&](const ggml_tensor * t) -> const ggml_tensor * {
+        const ggml_tensor * cur = t;
+        std::unordered_set<const ggml_tensor *> seen;
+        while (cur && seen.insert(cur).second) {
+            auto it = node_idx_.find(cur);
+            if (it == node_idx_.end()) break;
+            const auto & ns = nodes_[it->second];
+            if (ns.op == GGML_OP_NONE && ns.view_src == nullptr) return cur;
+            if (is_passthrough_op(ns.op)) {
+                const ggml_tensor * p = logical_parent(ns);
+                if (p) { cur = p; continue; }
+            }
+            break;
+        }
+        return cur;
+    };
+    // Strictly require an admitted 1D model parameter leaf (norm/bias/scale) — NEVER match 1-token activation inputs [D,1,1,1]!
+    auto is_admitted_1d_param = [&](const ggml_tensor * t) -> bool {
+        const ggml_tensor * w = unwrap_logical_param(t);
+        if (!w || !is_admitted_weight_leaf(w)) return false;
+        if (w->ne[0] <= 1 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1) return false;
+        const std::string cn = canonical_tensor_name(w->name);
+        return is_1d_norm_leaf(w, cn) || has_suffix_str(cn, ".bias") || has_suffix_str(cn, ".scale") ||
+               cn.find("exp_probs_b") != std::string::npos;
+    };
+    // Canonicalize routing index tensors back to their root routing decision (handles passthroughs AND
+    // remapped hot/cold bucket IDs from llama_moe_bucket_remap_ids: CAST -> RESHAPE -> GET_ROWS(map, safe_flat)).
+    auto canonicalize_ids_root = [&](const ggml_tensor * ids_t) -> const ggml_tensor * {
+        if (!ids_t) return nullptr;
+        std::vector<const ggml_tensor *> stack{ ids_t };
+        std::unordered_set<const ggml_tensor *> seen;
+        std::unordered_set<const ggml_tensor *> origins;
+        while (!stack.empty()) {
+            const ggml_tensor * cur = stack.back();
+            stack.pop_back();
+            if (!cur || !seen.insert(cur).second) continue;
+            auto it = node_idx_.find(cur);
+            if (it == node_idx_.end()) { origins.insert(cur); continue; }
+            const auto & ins = nodes_[it->second];
+            if ((ins.op == GGML_OP_NONE && ins.view_src == nullptr) ||
+                ins.op == GGML_OP_ARGSORT || ins.op == GGML_OP_TOP_K) {
+                origins.insert(cur);
+                continue;
+            }
+            if (is_passthrough_op(ins.op) || ins.op == GGML_OP_CPY || ins.op == GGML_OP_SCALE ||
+                (ins.op == GGML_OP_UNARY && (ggml_unary_op) ins.op_sub == GGML_UNARY_OP_STEP)) {
+                const ggml_tensor * p = logical_parent(ins);
+                if (p) stack.push_back(p);
+                else   origins.insert(cur);
+                continue;
+            }
+            if (ins.op == GGML_OP_GET_ROWS && ins.src[1]) {
+                // Remap lookup GET_ROWS(map_table, idx): follow the index tensor src[1], not the lookup table src[0].
+                stack.push_back(ins.src[1]);
+                continue;
+            }
+            if (ins.op == GGML_OP_ADD || ins.op == GGML_OP_MUL || ins.op == GGML_OP_SUB || ins.op == GGML_OP_DIV) {
+                if (ins.src[0]) stack.push_back(ins.src[0]);
+                if (ins.src[1]) stack.push_back(ins.src[1]);
+                continue;
+            }
+            origins.insert(cur);
+        }
+        return (origins.size() == 1u) ? *origins.begin() : unwrap_passthrough(ids_t);
+    };
+    auto shares_ids_root = [&](const ggml_tensor * idx_t, const ggml_tensor * ids_root) -> bool {
+        if (!idx_t || !ids_root) return false;
+        return canonicalize_ids_root(idx_t) == ids_root;
+    };
+    // Validate router broadcast scale: must broadcast along ne[0]==1 with exact selected route/token dims matching
+    // `act_t` and the selected-view IDs `(expected_n_used, expected_n_tok)` (kept separate from canonical full-width
+    // ARGSORT identity `ids_root` for ggml_argsort_top_k!), AND trace every operand (including GET_ROWS table src[0])
+    // to recognized routing provenance.
+    auto is_router_broadcast_scale = [&](const ggml_tensor * scale_t, const ggml_tensor * act_t,
+                                         const ggml_tensor * ids_root,
+                                         int64_t expected_n_used, int64_t expected_n_tok) -> bool {
+        if (!scale_t || !act_t) return false;
+        auto sit = node_idx_.find(scale_t);
+        auto ait = node_idx_.find(act_t);
+        if (sit == node_idx_.end() || ait == node_idx_.end()) return false;
+        const auto & sns = nodes_[sit->second];
+        const auto & ans = nodes_[ait->second];
+        if (sns.ne[0] != 1 || sns.ne[3] != 1 || mm_node_to_weight.count(scale_t)) return false;
+        if (sns.ne[1] != ans.ne[1] || sns.ne[2] != ans.ne[2]) return false;
+        if (expected_n_used > 0 && expected_n_tok > 0) {
+            if (sns.ne[1] != expected_n_used || sns.ne[2] != expected_n_tok) return false;
+        }
+        if (ids_root) {
+            auto idit = node_idx_.find(ids_root);
+            if (idit == node_idx_.end()) return false;
+            const auto & idns = nodes_[idit->second];
+            if (sns.ne[2] != idns.ne[1]) return false;
+            if (idns.op == GGML_OP_ARGSORT) {
+                // ggml_argsort_top_k views [n_used, T] out of full-width ARGSORT [n_expert, T] (ggml.c:6330-6344).
+                if (sns.ne[1] <= 0 || sns.ne[1] > idns.ne[0]) return false;
+            } else {
+                if (sns.ne[1] != idns.ne[0]) return false;
+            }
+        }
+        // Walk backward through arithmetic/shape ops to confirm routing provenance.
+        std::vector<const ggml_tensor *> stack{ scale_t };
+        std::unordered_set<const ggml_tensor *> seen_r;
+        bool has_routing_origin = false;
+        bool has_disallowed_origin = false;
+        while (!stack.empty()) {
+            const ggml_tensor * cur = stack.back();
+            stack.pop_back();
+            if (!cur || !seen_r.insert(cur).second) continue;
+            auto it = node_idx_.find(cur);
+            if (it == node_idx_.end()) { has_disallowed_origin = true; continue; }
+            const auto & cns = nodes_[it->second];
+            if (cns.op == GGML_OP_MUL_MAT) {
+                auto wit = mm_node_to_weight.find(cur);
+                if (wit != mm_node_to_weight.end()) {
+                    auto tit = tensor_rec_idx.find(wit->second);
+                    if (tit != tensor_rec_idx.end() && (topo.tensors[tit->second].role_flags & AMP_ROLE_MOE_ROUTER) != 0u) {
+                        has_routing_origin = true;
+                        continue;
+                    }
+                }
+                has_disallowed_origin = true;
+                continue;
+            }
+            if (cns.op == GGML_OP_GET_ROWS && cns.src[0] && cns.src[1]) {
+                // Validate BOTH routing indices (src[1]) AND gathered table provenance (src[0])!
+                // Rejects sigmoid(GET_ROWS(arbitrary_table, ids)) while accepting GET_ROWS(router_probs, selected_experts).
+                if (ids_root && shares_ids_root(cns.src[1], ids_root)) {
+                    stack.push_back(cns.src[0]);
+                    continue;
+                }
+                has_disallowed_origin = true;
+                continue;
+            }
+            if (cns.op == GGML_OP_ARGSORT || cns.op == GGML_OP_TOP_K) {
+                if (ids_root && canonicalize_ids_root(cur) == ids_root) {
+                    has_routing_origin = true;
+                    continue;
+                }
+                const ggml_tensor * p = logical_parent(cns);
+                if (p) stack.push_back(p);
+                else   has_disallowed_origin = true;
+                continue;
+            }
+            // Trace through router activations (SOFT_MAX, SIGMOID, EXP) to verify an actual
+            // routing decision upstream — never accept arbitrary sigmoid(fake_scale) / softmax(fake_scale)!
+            if (cns.op == GGML_OP_SOFT_MAX ||
+                (cns.op == GGML_OP_UNARY && ((ggml_unary_op) cns.op_sub == GGML_UNARY_OP_SIGMOID ||
+                                             (ggml_unary_op) cns.op_sub == GGML_UNARY_OP_EXP))) {
+                const ggml_tensor * p = logical_parent(cns);
+                if (p) stack.push_back(p);
+                else   has_disallowed_origin = true;
+                continue;
+            }
+            if (cns.op == GGML_OP_NONE && cns.view_src == nullptr) {
+                if (cns.is_weights_buf || is_2d_or_3d_weight_shape(cur) || is_1d_norm_leaf(cur, cns.name)) {
+                    has_disallowed_origin = true;
+                    continue;
+                }
+                // Synthetic unit-test router weight leaf: must carry explicit router/prob/weight/mask name and exact [1, K, T] dims.
+                const std::string & nm = cns.name;
+                const bool router_leaf_name =
+                    nm.find("router") != std::string::npos || nm.find("probs") != std::string::npos ||
+                    nm.find("moe_weight") != std::string::npos || nm.find("sel_w") != std::string::npos ||
+                    nm.find("cold_mask") != std::string::npos || nm.find("hot_mask") != std::string::npos;
+                if (!require_weights_buffer_ && router_leaf_name && cns.ne[0] == 1 && cns.ne[1] == sns.ne[1] && cns.ne[2] == sns.ne[2]) {
+                    has_routing_origin = true;
+                } else {
+                    has_disallowed_origin = true;
+                }
+                continue;
+            }
+            if (is_passthrough_op(cns.op) || cns.op == GGML_OP_PERMUTE || cns.op == GGML_OP_TRANSPOSE ||
+                cns.op == GGML_OP_SCALE || cns.op == GGML_OP_CPY || cns.op == GGML_OP_CLAMP ||
+                cns.op == GGML_OP_SUM_ROWS || cns.op == GGML_OP_REPEAT) {
+                const ggml_tensor * p = logical_parent(cns);
+                if (p) stack.push_back(p);
+                continue;
+            }
+            if (cns.op == GGML_OP_MUL || cns.op == GGML_OP_DIV || cns.op == GGML_OP_ADD || cns.op == GGML_OP_SUB) {
+                const bool s0_bias = (cns.op == GGML_OP_ADD || cns.op == GGML_OP_SUB) && cns.src[0] && is_admitted_1d_param(cns.src[0]);
+                const bool s1_bias = (cns.op == GGML_OP_ADD || cns.op == GGML_OP_SUB) && cns.src[1] && is_admitted_1d_param(cns.src[1]);
+                if (cns.src[0] && !s0_bias) stack.push_back(cns.src[0]);
+                if (cns.src[1] && !s1_bias) stack.push_back(cns.src[1]);
+                continue;
+            }
+            has_disallowed_origin = true;
+        }
+        return has_routing_origin && !has_disallowed_origin;
+    };
+    // Genuine per-expert norm weight name check (suffix/token boundary, never arbitrary substring like "abnormal").
+    auto is_expert_norm_weight_name = [](const std::string & cn) -> bool {
+        static constexpr const char * kWeightSuffix = ".weight";
+        const size_t wlen = 7u;
+        if (cn.size() <= wlen || cn.compare(cn.size() - wlen, wlen, kWeightSuffix) != 0) return false;
+        const std::string stem = cn.substr(0, cn.size() - wlen);
+        auto ends_with = [](const std::string & s, const char * suf) -> bool {
+            const size_t slen = std::strlen(suf);
+            return s.size() >= slen && s.compare(s.size() - slen, slen, suf) == 0;
+        };
+        return stem == "norm" || stem == "norm_exps" ||
+               ends_with(stem, "_norm") || ends_with(stem, ".norm") ||
+               ends_with(stem, "_norm_exps") || ends_with(stem, ".norm_exps");
+    };
+    // Recognizes gathered per-expert norm weights (src/llama-graph.cpp:4925-4937):
+    // GET_ROWS(admitted_2d_norm_weight [n_embd, n_expert], ids) -> reshape/passthrough to [n_embd, K_USED, T].
+    // Strictly requires RMS/layer-normed activation, feature-width > 1 matching `act_t`, exact table expert
+    // cardinality `ne[1] == expected_n_expert`, genuine norm weight name semantics, and matching routing IDs.
+    auto is_gathered_expert_norm = [&](const ggml_tensor * t, const ggml_tensor * act_t,
+                                       const ggml_tensor * ids_root,
+                                       int64_t expected_n_used, int64_t expected_n_tok,
+                                       int64_t expected_n_expert) -> bool {
+        if (!t || !act_t || !ids_root || expected_n_expert <= 1) return false;
+        auto tit = node_idx_.find(t);
+        auto ait = node_idx_.find(act_t);
+        if (tit == node_idx_.end() || ait == node_idx_.end()) return false;
+        const auto & tns = nodes_[tit->second];
+        const auto & ans = nodes_[ait->second];
+        // Must scale an RMS/layer-normalized routed activation and match full feature width (ne[0] > 1)
+        // plus active route/token dimensions of `act_t` (src/llama-graph.cpp:4930-4938).
+        if (ans.op != GGML_OP_RMS_NORM && ans.op != GGML_OP_NORM) return false;
+        if (tns.ne[0] <= 1 || tns.ne[0] != ans.ne[0] || tns.ne[3] != 1) return false;
+        if (tns.ne[1] != ans.ne[1] || tns.ne[2] != ans.ne[2]) return false;
+        if (expected_n_used > 0 && expected_n_tok > 0) {
+            if (tns.ne[1] != expected_n_used || tns.ne[2] != expected_n_tok) return false;
+        }
+        const ggml_tensor * cur = t;
+        std::unordered_set<const ggml_tensor *> seen;
+        while (cur && seen.insert(cur).second) {
+            auto it = node_idx_.find(cur);
+            if (it == node_idx_.end()) return false;
+            const auto & ns = nodes_[it->second];
+            if (ns.op == GGML_OP_GET_ROWS && ns.src[0] && ns.src[1]) {
+                // Validate immediate GET_ROWS operand dimensions before unwrapping views/passthroughs
+                // (rejects truncated views like [n_embd, E-1] of an admitted [n_embd, E] norm table).
+                const ggml_tensor * src0 = ns.src[0];
+                if (src0->ne[0] <= 1 || src0->ne[0] != ans.ne[0] || src0->ne[1] != expected_n_expert ||
+                    src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+                auto s0it = node_idx_.find(src0);
+                if (s0it != node_idx_.end() && nodes_[s0it->second].op == GGML_OP_VIEW &&
+                    nodes_[s0it->second].view_offs != 0u) return false;
+                const ggml_tensor * tbl = unwrap_logical_param(src0);
+                if (!tbl || !is_admitted_weight_leaf(tbl)) return false;
+                // Require genuine 2D [n_embd, n_expert] backing norm weight table matching exact expert count.
+                if (tbl->ne[0] <= 1 || tbl->ne[0] != ans.ne[0] || tbl->ne[1] != expected_n_expert ||
+                    tbl->ne[2] != 1 || tbl->ne[3] != 1) return false;
+                const std::string cn = canonical_tensor_name(tbl->name);
+                if (!is_expert_norm_weight_name(cn)) return false;
+                return shares_ids_root(ns.src[1], ids_root);
+            }
+            if (is_passthrough_op(ns.op)) {
+                cur = logical_parent(ns);
+                continue;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    // Track qualifying MUL_MAT node sites per weight name; a shared/looped weight is tagged ONLY if all its sites qualify.
+    std::unordered_map<std::string, std::unordered_set<const ggml_tensor *>> bn_qualified_sites;
+
+    // Pass A: walk backward from every MUL_MAT_ID activation input (src[1]) with visited-node termination
+    // (no fixed depth limit), supporting pre-weighted REPEAT (llama-graph.cpp:4657) + validated router scales,
+    // and stopping at residual ADDs, activations, or earlier MUL_MAT_IDs.
+    for (const auto & site : matmul_sites_) {
+        if (!site.is_moe_id) continue;
+        auto sit = node_idx_.find(site.node_ptr);
+        if (sit == node_idx_.end()) continue;
+        const ggml_tensor * site_ids_t = nodes_[sit->second].src[2];
+        const ggml_tensor * site_ids_root = canonicalize_ids_root(site_ids_t);
+        int64_t site_n_used = 0, site_n_tok = 0;
+        if (site_ids_t) {
+            auto id_it = node_idx_.find(site_ids_t);
+            if (id_it != node_idx_.end()) {
+                site_n_used = nodes_[id_it->second].ne[0];
+                site_n_tok  = nodes_[id_it->second].ne[1];
+            }
+        }
+        const ggml_tensor * cur = nodes_[sit->second].src[1];
+        std::unordered_set<const ggml_tensor *> seen_back;
+        while (cur != nullptr && seen_back.insert(cur).second) {
+            auto it = node_idx_.find(cur);
+            if (it == node_idx_.end()) break;
+            const auto & cns = nodes_[it->second];
+            if (cns.op == GGML_OP_MUL_MAT) {
+                auto wit = mm_node_to_weight.find(cur);
+                if (wit != mm_node_to_weight.end()) {
+                    bn_qualified_sites[wit->second].insert(cur);
+                }
+                break;
+            }
+            if (cns.op == GGML_OP_MUL_MAT_ID) {
+                break; // Do not cross down_exps -> up_exps boundary
+            }
+            if (is_bottleneck_unary_step(cns.op)) {
+                cur = logical_parent(cns);
+                continue;
+            }
+            if (cns.op == GGML_OP_REPEAT && cns.src[0]) {
+                // Pre-weighted MoE input broadcasts [D, 1, T] -> [D, n_expert_used, T] along route axis 1 (llama-graph.cpp:4657).
+                auto pit = node_idx_.find(cns.src[0]);
+                if (pit != node_idx_.end()) {
+                    const auto & pns = nodes_[pit->second];
+                    if (pns.ne[0] == cns.ne[0] && pns.ne[1] == 1 && pns.ne[2] == cns.ne[2] && pns.ne[3] == cns.ne[3]) {
+                        cur = cns.src[0];
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (cns.op == GGML_OP_MUL && cns.src[0] && cns.src[1]) {
+                // Allow admitted 1D norm weight or validated router broadcast scale ([1, K, T]), never arbitrary ne[0]==1 tensors.
+                const bool s0_ok = is_admitted_1d_param(cns.src[0]) || is_router_broadcast_scale(cns.src[0], cns.src[1], site_ids_root, site_n_used, site_n_tok);
+                const bool s1_ok = is_admitted_1d_param(cns.src[1]) || is_router_broadcast_scale(cns.src[1], cns.src[0], site_ids_root, site_n_used, site_n_tok);
+                if (s1_ok && !s0_ok) { cur = cns.src[0]; continue; }
+                if (s0_ok && !s1_ok) { cur = cns.src[1]; continue; }
+                break;
+            }
+            if (cns.op == GGML_OP_ADD && cns.src[0] && cns.src[1]) {
+                // Allow an admitted 1D bias leaf ONLY; stop at any residual / activation ADD (including 1-token [D,1,1,1]!).
+                const bool b0 = is_admitted_1d_param(cns.src[0]);
+                const bool b1 = is_admitted_1d_param(cns.src[1]);
+                if (b1 && !b0) { cur = cns.src[0]; continue; }
+                if (b0 && !b1) { cur = cns.src[1]; continue; }
+                break;
+            }
+            break;
+        }
+    }
+
+    // Pass B: bottom-up structured routed provenance propagation with exact route-axis coverage and projection stage.
+    // Requires a genuine complete routed reduction:
+    // - SUM_ROWS over the verified route axis (ne[0] == n_routes), OR
+    // - disjoint complete VIEW+ADD slice sum covering ALL {0..n_routes-1} of the same slab, OR
+    // - 2-bucket hot+cold merge of two distinct reduced slabs sharing ids_root and stage, OR
+    // - top-k == 1 single-route output.
+    // Strictly rejects duplicated/incomplete slices, intermediate unreduced slices, residual ADDs, and shared-expert merges.
+    struct RoutedProv {
+        const ggml_tensor * ids_root     = nullptr;
+        const ggml_tensor * slab_root    = nullptr;
+        int64_t             ids_n_used   = 0;
+        int64_t             ids_n_tok    = 0;
+        int64_t             n_experts    = 0;
+        int                 n_routes     = 0;
+        int                 route_axis   = -1;
+        size_t              route_stride = 0;
+        int                 stage        = 0;
+        bool                has_routed   = false;
+        bool                is_slice     = false;
+        std::set<int>       routes;
+        bool                reduced      = false;
+    };
+    std::vector<RoutedProv> rprov(nodes_.size());
+    auto prov_of = [&](const ggml_tensor * t) -> RoutedProv {
+        if (!t) return RoutedProv{};
+        auto it = node_idx_.find(t);
+        return (it != node_idx_.end()) ? rprov[it->second] : RoutedProv{};
+    };
+    auto reconcile_n_experts = [](int64_t a, int64_t b) -> int64_t {
+        return (a > 0 && b > 0 && a == b) ? a : 0;
+    };
+    auto is_reduction_complete = [](const RoutedProv & p) -> bool {
+        return p.has_routed && (p.reduced || (!p.is_slice && p.n_routes == 1 && p.ids_n_tok == 1));
+    };
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        const auto & ns = nodes_[i];
+        if (ns.op == GGML_OP_MUL_MAT_ID) {
+            const RoutedProv in_p = prov_of(ns.src[1]);
+            const ggml_tensor * ids_r = canonicalize_ids_root(ns.src[2]);
+            int64_t sel_used = ns.ne[1], sel_tok = ns.ne[2];
+            if (ns.src[2]) {
+                auto id_it = node_idx_.find(ns.src[2]);
+                if (id_it != node_idx_.end()) {
+                    sel_used = nodes_[id_it->second].ne[0];
+                    sel_tok  = nodes_[id_it->second].ne[1];
+                }
+            }
+            int64_t n_exp = 0;
+            const int64_t w_n_exp = (ns.src[0] && ns.src[0]->ne[2] > 0) ? ns.src[0]->ne[2] : 0;
+            bool ids_remapped = false;
+            if (ns.src[2]) {
+                const ggml_tensor * cur_id = ns.src[2];
+                std::unordered_set<const ggml_tensor *> seen_id;
+                while (cur_id && seen_id.insert(cur_id).second) {
+                    auto cid_it = node_idx_.find(cur_id);
+                    if (cid_it == node_idx_.end()) break;
+                    const auto & cins = nodes_[cid_it->second];
+                    if (cins.op == GGML_OP_GET_ROWS) { ids_remapped = true; break; }
+                    if (is_passthrough_op(cins.op) || cins.op == GGML_OP_CPY) {
+                        cur_id = logical_parent(cins);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            bool has_argsort_n_exp = false;
+            if (ids_r) {
+                auto ir_it = node_idx_.find(ids_r);
+                if (ir_it != node_idx_.end() && nodes_[ir_it->second].op == GGML_OP_ARGSORT &&
+                    nodes_[ir_it->second].ne[0] > 0) {
+                    has_argsort_n_exp = true;
+                    n_exp = nodes_[ir_it->second].ne[0];
+                    if (!ids_remapped && w_n_exp > 0 && n_exp != w_n_exp) {
+                        n_exp = 0; // explicit unremapped ARGSORT vs weight expert mismatch — preserve rejection!
+                    }
+                }
+            }
+            if (!has_argsort_n_exp && !ids_remapped) {
+                n_exp = w_n_exp;
+            }
+            const bool same_routed_chain = (in_p.has_routed && in_p.ids_root == ids_r &&
+                                            in_p.ids_n_used == sel_used && in_p.ids_n_tok == sel_tok);
+            if (same_routed_chain) {
+                n_exp = reconcile_n_experts(in_p.n_experts, n_exp);
+            }
+            rprov[i].has_routed   = true;
+            rprov[i].ids_root     = ids_r;
+            rprov[i].slab_root    = ns.ptr;
+            rprov[i].ids_n_used   = sel_used;
+            rprov[i].ids_n_tok    = sel_tok;
+            rprov[i].n_experts    = n_exp;
+            rprov[i].n_routes     = (int) ns.ne[1];
+            rprov[i].route_axis   = 1;
+            rprov[i].route_stride = ns.nb[1];
+            rprov[i].stage        = (same_routed_chain && !in_p.reduced) ? (in_p.stage + 1) : 1;
+            // Keep reduced=false on MUL_MAT_ID even when K_USED==1 so single-route activation/stage chains
+            // preserve full cardinality provenance; single-route reduction happens explicitly at VIEW_2D / RESHAPE / SUM.
+            rprov[i].reduced      = false;
+        } else if (ns.op == GGML_OP_SUM_ROWS) {
+            const ggml_tensor * par = logical_parent(ns);
+            auto pit = node_idx_.find(par);
+            const RoutedProv p = prov_of(par);
+            if (p.has_routed && !p.reduced && !p.is_slice && pit != node_idx_.end() &&
+                p.route_axis == 0 && p.n_routes > 0 && nodes_[pit->second].ne[0] == p.n_routes) {
+                rprov[i] = p;
+                rprov[i].reduced    = true;
+                rprov[i].route_axis = -1;
+                rprov[i].routes.clear();
+            }
+        } else if (ns.op == GGML_OP_SUM) {
+            const RoutedProv p = prov_of(logical_parent(ns));
+            if (p.has_routed && !p.reduced && !p.is_slice && p.n_routes > 0) {
+                rprov[i] = p;
+                rprov[i].reduced    = true;
+                rprov[i].route_axis = -1;
+                rprov[i].routes.clear();
+            }
+        } else if (ns.op == GGML_OP_PERMUTE || ns.op == GGML_OP_TRANSPOSE) {
+            const ggml_tensor * par = logical_parent(ns);
+            auto pit = node_idx_.find(par);
+            const RoutedProv p = prov_of(par);
+            if (p.has_routed && pit != node_idx_.end()) {
+                if (p.reduced) {
+                    rprov[i] = p;
+                } else if (!p.is_slice && p.route_axis >= 0 && p.route_axis < 4) {
+                    const auto & pns = nodes_[pit->second];
+                    int new_ax = -1;
+                    if (ns.op == GGML_OP_TRANSPOSE) {
+                        new_ax = (p.route_axis == 0) ? 1 : (p.route_axis == 1 ? 0 : p.route_axis);
+                    } else {
+                        for (int d = 0; d < 4; ++d) {
+                            if (ns.ne[d] == pns.ne[p.route_axis] && ns.nb[d] == pns.nb[p.route_axis]) {
+                                new_ax = d;
+                                break;
+                            }
+                        }
+                    }
+                    if (new_ax >= 0 && ns.ne[new_ax] == p.n_routes) {
+                        rprov[i] = p;
+                        rprov[i].route_axis   = new_ax;
+                        rprov[i].route_stride = ns.nb[new_ax];
+                    }
+                }
+            }
+        } else if (ns.op == GGML_OP_VIEW) {
+            const ggml_tensor * par = logical_parent(ns);
+            auto pit = node_idx_.find(par);
+            const RoutedProv p = prov_of(par);
+            if (p.has_routed && pit != node_idx_.end()) {
+                const auto & pns = nodes_[pit->second];
+                // GGML accumulates view_offs against the backing tensor (ggml.c:2651-2653); compute relative offset vs parent.
+                const bool same_backing = (ns.view_src == par) || (pns.view_src != nullptr && ns.view_src == pns.view_src);
+                const size_t base_offs  = (pns.view_src != nullptr && ns.view_src == pns.view_src) ? pns.view_offs : 0u;
+                const bool rel_valid    = same_backing && (ns.view_offs >= base_offs);
+                const size_t rel_offs   = rel_valid ? (ns.view_offs - base_offs) : 0u;
+                const bool is_identity_view = (rel_valid && rel_offs == 0u &&
+                    ns.ne[0] == pns.ne[0] && ns.ne[1] == pns.ne[1] && ns.ne[2] == pns.ne[2] && ns.ne[3] == pns.ne[3] &&
+                    ns.nb[0] == pns.nb[0] && ns.nb[1] == pns.nb[1] && ns.nb[2] == pns.nb[2]);
+                if (is_identity_view) {
+                    // Shape-identical view (including K_USED==1, T==1 and nested views): preserve provenance verbatim!
+                    rprov[i] = p;
+                } else if (p.reduced) {
+                    // Non-identity views on an already-reduced tensor are not admitted.
+                } else if (rel_valid && !p.is_slice && p.route_axis == 1 && pns.nb[0] > 0 &&
+                           ns.ne[0] > 0 && ns.ne[0] < pns.ne[0] &&
+                           ns.ne[1] == pns.ne[1] && ns.ne[2] == pns.ne[2] && ns.ne[3] == pns.ne[3] &&
+                           ns.nb[0] == pns.nb[0] && ns.nb[1] == pns.nb[1] && ns.nb[2] == pns.nb[2] &&
+                           (rel_offs % pns.nb[0]) == 0u &&
+                           (rel_offs / pns.nb[0]) + (size_t) ns.ne[0] <= (size_t) pns.ne[0]) {
+                    // Fused gate_up feature-axis split view [n_ff, K_USED, T] from [2*n_ff, K_USED, T]
+                    // (src/llama-graph.cpp:4687-4689): preserves route dims, stage, and n_experts!
+                    rprov[i] = p;
+                } else if (rel_valid && !p.is_slice && p.n_routes >= 1 && p.route_axis == 1 && p.route_stride > 0 &&
+                           ns.ne[0] == pns.ne[0] && ns.ne[1] == pns.ne[2] && ns.ne[2] == 1 && ns.ne[3] == 1 &&
+                           ns.nb[0] == pns.nb[0] && ns.nb[1] == pns.nb[2]) {
+                    // Single 2D [D, T] route slice view from [D, K_USED, T] with exact element & token strides
+                    // (nb[0] == pns.nb[0] and nb[1] == pns.nb[2]) at an exact route_stride offset multiple.
+                    // For K_USED == 1 with T > 1 (src/llama-graph.cpp:5009-5010), slice 0 IS the reduced output.
+                    if ((rel_offs % p.route_stride) == 0u) {
+                        const size_t r_idx = rel_offs / p.route_stride;
+                        if ((int) r_idx < p.n_routes) {
+                            rprov[i] = p;
+                            rprov[i].routes.clear();
+                            if (p.n_routes == 1) {
+                                rprov[i].is_slice   = false;
+                                rprov[i].reduced    = true;
+                                rprov[i].route_axis = -1;
+                            } else {
+                                rprov[i].is_slice = true;
+                                rprov[i].reduced  = false;
+                                rprov[i].routes.insert((int) r_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (ns.op == GGML_OP_RESHAPE) {
+            const ggml_tensor * par = logical_parent(ns);
+            auto pit = node_idx_.find(par);
+            const RoutedProv p = prov_of(par);
+            if (p.has_routed) {
+                const bool is_identity_reshape = (pit != node_idx_.end() &&
+                    ns.ne[0] == nodes_[pit->second].ne[0] && ns.ne[1] == nodes_[pit->second].ne[1] &&
+                    ns.ne[2] == nodes_[pit->second].ne[2] && ns.ne[3] == nodes_[pit->second].ne[3]);
+                if (is_identity_reshape || p.reduced) {
+                    rprov[i] = p;
+                } else if (!p.is_slice && p.n_routes == 1 && p.route_axis == 1 && pit != node_idx_.end() &&
+                           ns.ne[0] == nodes_[pit->second].ne[0] && ns.ne[1] == nodes_[pit->second].ne[2] &&
+                           ns.ne[2] == 1 && ns.ne[3] == 1) {
+                    // Single-route [D, 1, T] -> [D, T] squeeze reduction (T > 1).
+                    rprov[i] = p;
+                    rprov[i].reduced    = true;
+                    rprov[i].route_axis = -1;
+                    rprov[i].routes.clear();
+                } else if (!p.is_slice && p.route_axis >= 0 && p.route_axis < 4 && ns.ne[p.route_axis] == p.n_routes) {
+                    rprov[i] = p;
+                    rprov[i].route_stride = ns.nb[p.route_axis];
+                }
+            }
+        } else if (ns.op == GGML_OP_CONT || ns.op == GGML_OP_DUP || ns.op == GGML_OP_CPY ||
+                   ns.op == GGML_OP_RMS_NORM || ns.op == GGML_OP_NORM || ns.op == GGML_OP_L2_NORM ||
+                   ns.op == GGML_OP_SCALE || ns.op == GGML_OP_ADD_ID) {
+            const RoutedProv p = prov_of(logical_parent(ns));
+            if (p.has_routed) {
+                rprov[i] = p;
+                if (!p.reduced && !p.is_slice && p.route_axis >= 0 && p.route_axis < 4 && ns.ne[p.route_axis] == p.n_routes) {
+                    rprov[i].route_stride = ns.nb[p.route_axis];
+                }
+            }
+        } else if (ns.op == GGML_OP_UNARY || ns.op == GGML_OP_GLU ||
+                   ns.op == GGML_OP_SQR || ns.op == GGML_OP_SQRT || ns.op == GGML_OP_LOG ||
+                   ns.op == GGML_OP_SIN || ns.op == GGML_OP_COS ||
+                   ns.op == GGML_OP_CLAMP || ns.op == GGML_OP_LEAKY_RELU) {
+            // Propagate unreduced stage & n_experts info through ALL shape-preserving expert activations
+            // (SILU/RELU/RELU_SQR/CLAMP/SQR/LEAKY_RELU/SwiGLU/etc.) so down_exps reconciles upstream cardinality.
+            // Split binary GLU (src[0] && src[1]) reconciles BOTH routed operands symmetrically!
+            if (ns.op == GGML_OP_GLU && ns.src[0] && ns.src[1]) {
+                const RoutedProv p0 = prov_of(ns.src[0]);
+                const RoutedProv p1 = prov_of(ns.src[1]);
+                if (p0.has_routed && p1.has_routed && !p0.reduced && !p1.reduced &&
+                    p0.ids_root != nullptr && p0.ids_root == p1.ids_root &&
+                    p0.ids_n_used == p1.ids_n_used && p0.ids_n_tok == p1.ids_n_tok && p0.stage == p1.stage) {
+                    rprov[i] = p0;
+                    rprov[i].slab_root = ns.ptr;
+                    rprov[i].n_experts = reconcile_n_experts(p0.n_experts, p1.n_experts);
+                    rprov[i].reduced   = false;
+                    if (!p0.is_slice && p0.route_axis >= 0 && p0.route_axis < 4 && ns.ne[p0.route_axis] == p0.n_routes) {
+                        rprov[i].route_stride = ns.nb[p0.route_axis];
+                    }
+                }
+            } else {
+                const RoutedProv p = prov_of(logical_parent(ns));
+                if (p.has_routed && !p.reduced) {
+                    rprov[i] = p;
+                    rprov[i].reduced = false;
+                    if (!p.is_slice && p.route_axis >= 0 && p.route_axis < 4 && ns.ne[p.route_axis] == p.n_routes) {
+                        rprov[i].route_stride = ns.nb[p.route_axis];
+                    }
+                }
+            }
+        } else if (ns.op == GGML_OP_MUL && ns.src[0] && ns.src[1]) {
+            const RoutedProv p0 = prov_of(ns.src[0]);
+            const RoutedProv p1 = prov_of(ns.src[1]);
+            if (p0.has_routed && !p1.has_routed &&
+                (is_admitted_1d_param(ns.src[1]) || is_router_broadcast_scale(ns.src[1], ns.src[0], p0.ids_root, p0.ids_n_used, p0.ids_n_tok) ||
+                 is_gathered_expert_norm(ns.src[1], ns.src[0], p0.ids_root, p0.ids_n_used, p0.ids_n_tok, p0.n_experts))) {
+                rprov[i] = p0;
+                if (!p0.reduced && !p0.is_slice && p0.route_axis >= 0 && p0.route_axis < 4 && ns.ne[p0.route_axis] == p0.n_routes) {
+                    rprov[i].route_stride = ns.nb[p0.route_axis];
+                }
+            } else if (p1.has_routed && !p0.has_routed &&
+                (is_admitted_1d_param(ns.src[0]) || is_router_broadcast_scale(ns.src[0], ns.src[1], p1.ids_root, p1.ids_n_used, p1.ids_n_tok) ||
+                 is_gathered_expert_norm(ns.src[0], ns.src[1], p1.ids_root, p1.ids_n_used, p1.ids_n_tok, p1.n_experts))) {
+                rprov[i] = p1;
+                if (!p1.reduced && !p1.is_slice && p1.route_axis >= 0 && p1.route_axis < 4 && ns.ne[p1.route_axis] == p1.n_routes) {
+                    rprov[i].route_stride = ns.nb[p1.route_axis];
+                }
+            } else if (p0.has_routed && p1.has_routed && !p0.reduced && !p1.reduced &&
+                       p0.ids_root != nullptr && p0.ids_root == p1.ids_root &&
+                       p0.ids_n_used == p1.ids_n_used && p0.ids_n_tok == p1.ids_n_tok && p0.stage == p1.stage) {
+                // Elementwise SwiGLU/GeGLU gate * up within the same routed expert stage (unreduced)
+                rprov[i] = p0;
+                rprov[i].slab_root = ns.ptr;
+                rprov[i].n_experts = reconcile_n_experts(p0.n_experts, p1.n_experts);
+                rprov[i].reduced   = false;
+            }
+        } else if (ns.op == GGML_OP_ADD && ns.src[0] && ns.src[1]) {
+            const RoutedProv p0 = prov_of(ns.src[0]);
+            const RoutedProv p1 = prov_of(ns.src[1]);
+            if (p0.has_routed && p1.has_routed) {
+                if (p0.is_slice && p1.is_slice && p0.slab_root != nullptr && p0.slab_root == p1.slab_root &&
+                    p0.n_routes == p1.n_routes && p0.stage == p1.stage) {
+                    // Multi-token VIEW-slice reduction tree: require STRICT disjoint route indices & full coverage!
+                    bool overlap = false;
+                    for (int r : p1.routes) {
+                        if (p0.routes.count(r)) { overlap = true; break; }
+                    }
+                    if (!overlap) {
+                        rprov[i] = p0;
+                        rprov[i].n_experts = reconcile_n_experts(p0.n_experts, p1.n_experts);
+                        rprov[i].routes.insert(p1.routes.begin(), p1.routes.end());
+                        rprov[i].reduced = ((int) rprov[i].routes.size() == p0.n_routes);
+                    }
+                } else if (!p0.reduced && !p1.reduced && !p0.is_slice && !p1.is_slice &&
+                           p0.ids_root != nullptr && p0.ids_root == p1.ids_root &&
+                           p0.ids_n_used == p1.ids_n_used && p0.ids_n_tok == p1.ids_n_tok &&
+                           p0.slab_root != p1.slab_root && p0.stage == p1.stage &&
+                           p0.n_routes == p1.n_routes && p0.route_axis == p1.route_axis && p0.route_axis >= 0) {
+                    // 2-bucket hot+cold merge of two distinct unreduced slabs sharing canonical ids_root & stage
+                    // (llama-graph.cpp:4322, 4899, 4906); stays unreduced until build_moe_reduce!
+                    rprov[i] = p0;
+                    rprov[i].slab_root    = ns.ptr;
+                    rprov[i].n_experts    = reconcile_n_experts(p0.n_experts, p1.n_experts);
+                    rprov[i].route_stride = ns.nb[p0.route_axis];
+                    rprov[i].reduced      = false;
+                } else if (is_reduction_complete(p0) && is_reduction_complete(p1) &&
+                           p0.ids_root != nullptr && p0.ids_root == p1.ids_root &&
+                           p0.slab_root != p1.slab_root && p0.stage == p1.stage) {
+                    // 2-bucket hot+cold merge of two distinct reduced slabs sharing the same routing decision & stage
+                    rprov[i].has_routed = true;
+                    rprov[i].reduced    = true;
+                    rprov[i].ids_root   = p0.ids_root;
+                    rprov[i].slab_root  = ns.ptr;
+                    rprov[i].n_experts  = reconcile_n_experts(p0.n_experts, p1.n_experts);
+                    rprov[i].stage      = p0.stage;
+                }
+                // Duplicated/incomplete slices, residual ADDs, shared-expert merges, or unrelated routed branches clear provenance!
+            } else if (is_reduction_complete(p0) && is_admitted_1d_param(ns.src[1])) {
+                rprov[i] = p0;
+            } else if (is_reduction_complete(p1) && is_admitted_1d_param(ns.src[0])) {
+                rprov[i] = p1;
+            }
+        }
+    }
+    for (const auto & site : matmul_sites_) {
+        if (site.is_moe_id) continue;
+        auto sit = node_idx_.find(site.node_ptr);
+        if (sit == node_idx_.end()) continue;
+        const RoutedProv p = prov_of(nodes_[sit->second].src[1]);
+        if (is_reduction_complete(p)) {
+            bn_qualified_sites[site.weight_name].insert(site.node_ptr);
+        }
+    }
+
+    // Apply AMP_ROLE_MOE_BOTTLENECK only to admitted 2D weights whose EVERY MUL_MAT site qualified,
+    // and clear size-derived AMP_ROLE_STRUCTURAL (preserving named structural tensors).
+    for (const auto & kv : bn_qualified_sites) {
+        const std::string & wname = kv.first;
+        if (kv.second.size() != weight_site_count[wname]) continue; // shared/looped alias used outside bottleneck path
+        auto tit = tensor_rec_idx.find(wname);
+        if (tit == tensor_rec_idx.end()) continue;
+        auto & rec = topo.tensors[tit->second];
+        if (rec.ne[2] > 1) continue;
+        if ((rec.role_flags & (AMP_ROLE_MOE_ROUTER | AMP_ROLE_OUTPUT | AMP_ROLE_EMBED)) != 0u) continue;
+        rec.role_flags |= AMP_ROLE_MOE_BOTTLENECK;
+        if (!amp_is_named_structural_tensor(rec.name)) {
+            rec.role_flags &= ~AMP_ROLE_STRUCTURAL;
+        }
     }
 
     return topo;

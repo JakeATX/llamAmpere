@@ -82,7 +82,8 @@ static bool ai_prep_cache_on() {
 }
 
 static bool moeglu_type_ok(ggml_type t) {
-    return t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT3_U || t == GGML_TYPE_AIT2_U;
+    return t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT3_U || t == GGML_TYPE_AIT2_U ||
+           t == GGML_TYPE_AIT4_U2_512 || t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIT2_U2_512;
 }
 
 template <int LAY>
@@ -229,7 +230,9 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         const char * __restrict__ ids_ptr,
         int64_t ids_nb0, int64_t ids_nb1,
         int n_used, int n_expert, int ne11) {
-    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U, "unit layout");
+    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U ||
+                  LAY == ai4k::LAY_AIT4_U2_512 || LAY == ai4k::LAY_AIT3_U2_512 || LAY == ai4k::LAY_AIT2_U2_512,
+                  "unit or U2_512 layout");
     constexpr int WARPS = 4;
 
     const int lane   = threadIdx.x & 31;
@@ -304,9 +307,12 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
 
     constexpr int CHB = ai4k::ch_bytes<LAY>();
     constexpr int UB  = ai4k::u_bytes<LAY>();
+    constexpr bool IS_V2 = ai4k::lay_v2<LAY>();
+    constexpr int64_t BLK_STEP = IS_V2 ? (int64_t) ai4k::v2_block_bytes<LAY>() : (int64_t) WARPS * UB;
     constexpr int ST  = stage_bytes<LAY>();
     constexpr int CHP = CHB / 16;
-    constexpr int TW  = 4 * ai4k::lay_rate<LAY>();
+    constexpr int KR  = ai4k::lay_rate<LAY>();
+    constexpr int TW  = 4 * KR;
     constexpr uint32_t MULT = ai4k::lay_mul<LAY>();
 
     extern __shared__ __align__(16) uint8_t smem[];
@@ -373,21 +379,21 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
     __syncwarp();
 
     const int64_t slab_off = (int64_t) e * nb02 + (int64_t) slab * ai4k::slab_bytes_l<LAY>(K);
-    const uint8_t * wg_pf = W_gate + slab_off + (int64_t) warp * UB;
-    const uint8_t * wu_pf = W_up   + slab_off + (int64_t) warp * UB;
+    const uint8_t * wg_pf = W_gate + slab_off + (IS_V2 ? 0 : (int64_t) warp * UB);
+    const uint8_t * wu_pf = W_up   + slab_off + (IS_V2 ? 0 : (int64_t) warp * UB);
     constexpr bool EXACT_NMY = (KT > 0) && ((KT / 128) % WARPS == 0);
     const int nmy = EXACT_NMY ? (KT / (128 * WARPS)) : ((nk - warp + WARPS - 1) / WARPS);
 
     const int gp = (g + 15) & 15;
     int w_a0 = 0, w_a1 = 0, w_b0 = 0, w_b1 = 0, w_sh = 0;
-    if constexpr (LAY == ai4k::LAY_AIT3_U) {
+    if constexpr (KR == 3) {
         const ai4k::k5win wa = k3_row_win(g);
         w_a0 = wa.w0;
         w_a1 = wa.w1;
         w_b0 = (wa.w0 + 6 >= 12) ? (wa.w0 - 6) : (wa.w0 + 6);
         w_b1 = (wa.w1 + 6 >= 12) ? (wa.w1 - 6) : (wa.w1 + 6);
         w_sh = wa.sh;
-    } else if constexpr (LAY == ai4k::LAY_AIT2_U) {
+    } else if constexpr (KR == 2) {
         const ai4k::k5win wa = ai4k::kr_win<2>(g, 1);
         w_a0 = wa.w0;
         w_a1 = wa.w1;
@@ -399,7 +405,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
 
     auto load_chunk = [&](const uint8_t * uptr, int kc, int slot, bool load_xsc) {
         uint8_t * st = ring + slot * ST;
-        const uint8_t * tiles = uptr + ai4k::U_SC;
+        const uint8_t * tiles = uptr + ai4k::U_SC + (IS_V2 ? (int64_t) warp * CHB : 0);
 #pragma unroll
         for (int r = 0; r < (CHP + 31) / 32; ++r) {
             if (CHP % 32 == 0 || lane + 32 * r < CHP) {
@@ -437,10 +443,10 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         for (int j = 0; j < 4; ++j) {
             const uint32_t * tile = tw_base + (4 * j) * TW;
             uint32_t a[4];
-            if constexpr (LAY == ai4k::LAY_AIT4_U) {
+            if constexpr (KR == 4) {
                 levels8_k4<MULT>(tile[g],     tile[gp],    a[0], a[2]);
                 levels8_k4<MULT>(tile[g + 8], tile[g + 7], a[1], a[3]);
-            } else if constexpr (LAY == ai4k::LAY_AIT3_U) {
+            } else if constexpr (KR == 3) {
                 levels8_k3<MULT>(tile, w_a0, w_a1, w_sh, a[0], a[2]);
                 levels8_k3<MULT>(tile, w_b0, w_b1, w_sh, a[1], a[3]);
             } else {
@@ -472,7 +478,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         int kc = warp;
         load_chunk(wg_pf, kc, 0, true);
         cp_async_commit();
-        wg_pf += (int64_t) WARPS * UB;
+        wg_pf += BLK_STEP;
 
         uint4 nx0, nx1;
         ldx(xr_pf, nx0, nx1);
@@ -483,7 +489,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
             // Issue up[i] into slot 1 while waiting for gate[i] in slot 0
             load_chunk(wu_pf, kc, 1, false);
             cp_async_commit();
-            wu_pf += (int64_t) WARPS * UB;
+            wu_pf += BLK_STEP;
             cp_async_wait<1>();
             __syncwarp();
 
@@ -500,7 +506,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
             if (i + 1 < nmy) {
                 load_chunk(wg_pf, kc, 0, true);
                 cp_async_commit();
-                wg_pf += (int64_t) WARPS * UB;
+                wg_pf += BLK_STEP;
                 cp_async_wait<1>();
                 __syncwarp();
                 ldx(xr_pf, nx0, nx1);
@@ -608,7 +614,9 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         const int32_t * __restrict__ ids,
         int ids_s1, int n_used, int n_expert) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U, "unit layout");
+    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U ||
+                  LAY == ai4k::LAY_AIT4_U2_512 || LAY == ai4k::LAY_AIT3_U2_512 || LAY == ai4k::LAY_AIT2_U2_512,
+                  "unit or U2_512 layout");
     static_assert(FAST_MODE == 1 || FAST_MODE == 2, "fast route mode");
     constexpr int WARPS = 4;
     constexpr int K     = 2048;
@@ -656,9 +664,12 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
 
     constexpr int CHB = ai4k::ch_bytes<LAY>();
     constexpr int UB  = ai4k::u_bytes<LAY>();
+    constexpr bool IS_V2 = ai4k::lay_v2<LAY>();
+    constexpr int64_t BLK_STEP = IS_V2 ? (int64_t) ai4k::v2_block_bytes<LAY>() : (int64_t) WARPS * UB;
     constexpr int ST  = stage_bytes<LAY>();
     constexpr int CHP = CHB / 16;
-    constexpr int TW  = 4 * ai4k::lay_rate<LAY>();
+    constexpr int KR  = ai4k::lay_rate<LAY>();
+    constexpr int TW  = 4 * KR;
     constexpr uint32_t MULT = ai4k::lay_mul<LAY>();
 
     extern __shared__ __align__(16) uint8_t smem[];
@@ -713,19 +724,19 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
     __syncwarp();
 
     const int64_t slab_off = (int64_t) e * nb02 + (int64_t) slab * ai4k::slab_bytes_l<LAY>(K);
-    const uint8_t * wg_pf = W_gate + slab_off + (int64_t) warp * UB;
-    const uint8_t * wu_pf = W_up   + slab_off + (int64_t) warp * UB;
+    const uint8_t * wg_pf = W_gate + slab_off + (IS_V2 ? 0 : (int64_t) warp * UB);
+    const uint8_t * wu_pf = W_up   + slab_off + (IS_V2 ? 0 : (int64_t) warp * UB);
 
     const int gp = (g + 15) & 15;
     uint32_t w_pack = 0u;
-    if constexpr (LAY == ai4k::LAY_AIT3_U) {
+    if constexpr (KR == 3) {
         const ai4k::k5win wa = k3_row_win(g);
         const int wb0 = (wa.w0 + 6 >= 12) ? (wa.w0 - 6) : (wa.w0 + 6);
         const int wb1 = (wa.w1 + 6 >= 12) ? (wa.w1 - 6) : (wa.w1 + 6);
         w_pack = (uint32_t) wa.w0 | ((uint32_t) wa.w1 << 4) |
                  ((uint32_t) wb0 << 8) | ((uint32_t) wb1 << 12) | ((uint32_t) wa.sh << 16);
         asm("" : "+r"(w_pack));
-    } else if constexpr (LAY == ai4k::LAY_AIT2_U) {
+    } else if constexpr (KR == 2) {
         const ai4k::k5win wa = ai4k::kr_win<2>(g, 1);
         const int wb0 = (wa.w0 + 4) & 7;
         const int wb1 = (wa.w1 + 4) & 7;
@@ -739,7 +750,7 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
 
     auto load_chunk = [&](const uint8_t * uptr, int slot, bool load_xsc) {
         uint8_t * st = ring + slot * ST;
-        const uint8_t * tiles = uptr + ai4k::U_SC;
+        const uint8_t * tiles = uptr + ai4k::U_SC + (IS_V2 ? (int64_t) warp * CHB : 0);
 #pragma unroll
         for (int r = 0; r < (CHP + 31) / 32; ++r) {
             if (CHP % 32 == 0 || lane + 32 * r < CHP) {
@@ -788,10 +799,10 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         for (int j = 0; j < 4; ++j) {
             const uint32_t * tile = tw_base + (4 * j) * TW;
             uint32_t a[4];
-            if constexpr (LAY == ai4k::LAY_AIT4_U) {
+            if constexpr (KR == 4) {
                 levels8_k4<MULT>(tile[g],     tile[gp],    a[0], a[2]);
                 levels8_k4<MULT>(tile[g + 8], tile[g + 7], a[1], a[3]);
-            } else if constexpr (LAY == ai4k::LAY_AIT3_U) {
+            } else if constexpr (KR == 3) {
                 levels8_k3<MULT>(tile, w_a0, w_a1, w_sh, a[0], a[2]);
                 levels8_k3<MULT>(tile, w_b0, w_b1, w_sh, a[1], a[3]);
             } else {
@@ -818,7 +829,7 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
 
     load_chunk(wg_pf, 0, true);
     cp_async_commit();
-    wg_pf += (int64_t) WARPS * UB;
+    wg_pf += BLK_STEP;
     xsr_pf += 2;
 
     uint4 nx0, nx1;
@@ -829,7 +840,7 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
     for (int i = 0; i < NMY; ++i) {
         load_chunk(wu_pf, 1, false);
         cp_async_commit();
-        wu_pf += (int64_t) WARPS * UB;
+        wu_pf += BLK_STEP;
         cp_async_wait<1>();
         __syncwarp();
 
@@ -859,7 +870,7 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         if (i + 1 < NMY) {
             load_chunk(wg_pf, 0, true);
             cp_async_commit();
-            wg_pf += (int64_t) WARPS * UB;
+            wg_pf += BLK_STEP;
             xsr_pf += 2;
             cp_async_wait<1>();
             __syncwarp();
@@ -1170,7 +1181,8 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
     const int64_t ne11     = x->ne[1];
     const int64_t max_tok    = ai4_q4_moeglu::q4_mu_wide_enabled() ? 32 : 8;
     const int64_t max_routes = ai4_q4_moeglu::q4_mu_wide_enabled() ? ai4_q4_moeglu::MAX_ROUTES_WIDE : ai4_q4_moeglu::MAX_ROUTES;
-    if (K <= 0 || (K & 127) != 0 || M <= 0 || (M & 15) != 0 || n_expert <= 0 ||
+    if (K <= 0 || (K & 127) != 0 || (ggml_ai4v2_rate(w_gate->type) != 0 && (K % 512) != 0) ||
+            M <= 0 || (M & 15) != 0 || n_expert <= 0 ||
             n_tok < 1 || n_tok > max_tok || n_used < 1 || n_used > 32 ||
             n_used * n_tok > max_routes ||
             x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != K || x->ne[2] != n_tok ||
@@ -1309,7 +1321,7 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
                     (const char *) ids->data, ids->nb[0], ids->nb[1],
                     (int) n_used, (int) n_tok, (int) n_expert, (int) ne11, ctx->stream());
             }
-        } else {
+        } else if constexpr (!ai4k::lay_v2<LAY>()) {
             if (fuse_out) {
                 ai4_q4_moeglu::launch_moeglu<LAY, 0, true>(
                     (const uint8_t *) w_gate->data, (const uint8_t *) w_up->data,
@@ -1332,8 +1344,14 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
         dispatch(std::integral_constant<int, ai4k::LAY_AIT4_U>{});
     } else if (w_gate->type == GGML_TYPE_AIT3_U) {
         dispatch(std::integral_constant<int, ai4k::LAY_AIT3_U>{});
-    } else {
+    } else if (w_gate->type == GGML_TYPE_AIT2_U) {
         dispatch(std::integral_constant<int, ai4k::LAY_AIT2_U>{});
+    } else if (w_gate->type == GGML_TYPE_AIT4_U2_512) {
+        dispatch(std::integral_constant<int, ai4k::LAY_AIT4_U2_512>{});
+    } else if (w_gate->type == GGML_TYPE_AIT3_U2_512) {
+        dispatch(std::integral_constant<int, ai4k::LAY_AIT3_U2_512>{});
+    } else {
+        dispatch(std::integral_constant<int, ai4k::LAY_AIT2_U2_512>{});
     }
 
     static std::atomic<bool> logged{false};

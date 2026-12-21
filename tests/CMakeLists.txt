@@ -309,6 +309,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-prompt-cache-disk.cpp)
     target_include_directories(test-prompt-cache-disk PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prompt-cache-disk PRIVATE server-context)
+    llama_build_and_test(test-prompt-cache-async.cpp) # LLAMA_CACHE_DISK_ASYNC: spill writer queue, rate limit, real tier in a temp dir
+    target_include_directories(test-prompt-cache-async PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-prompt-cache-async PRIVATE server-context)
+    llama_build_and_test(test-prompt-cache-replay.cpp) # LLAMA_CACHE_DISK_ASYNC: the 6-user trace of the HOME re-test, real cache code, CPU only
+    target_include_directories(test-prompt-cache-replay PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-prompt-cache-replay PRIVATE server-context)
     llama_build_and_test(test-prefix-borrow.cpp)
     target_include_directories(test-prefix-borrow PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prefix-borrow PRIVATE server-context)
@@ -817,6 +823,16 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build_and_test(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # the tests call ggml_graph_compute_with_ctx
+    llama_build_and_test(test-m5-moe.cpp LINK ggml Threads::Threads) # [M5-MOE] fused Nano expert op vs the plain op chain, CPU only
+    target_include_directories(test-m5-moe PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # the OFF side in its own process: LLAMA_M5_MOE_FUSED unset must build no M5_MOE node at all
+    add_test(NAME test-m5-moe-off COMMAND $<TARGET_FILE:test-m5-moe> --off)
+    if (NOT WIN32 AND NOT MSVC AND NOT APPLE) # needs pthread_barrier_t (POSIX, absent on macOS)
+        llama_build_and_test(test-m5-moe-host-emu.cpp LINK Threads::Threads) # [M5-MOE] the kernel body on host threads, no GPU
+        target_include_directories(test-m5-moe-host-emu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    endif()
+endif()
 llama_build_and_test(test-fattn-prefill-policy.cpp)
 llama_build(test-i8qk-flagcache.cpp)
 llama_build_and_test(test-fa-skip-dead.cpp) # [ROUNDFIX] dead-tile skip bit-identity; skips without a GPU backend
@@ -976,6 +992,7 @@ llama_build_and_test(test-fit-extra.cpp)
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
 llama_build_and_test(test-moe-bucket.cpp)
+llama_build_and_test(test-q4fast-v10-moe.cpp)
 llama_build_and_test(test-moe-ai-rows.cpp)   # fork AIPFIX D2: host AI+ slab kernel vs reference
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-ai4-avx2.cpp test-ai4-avx2-levels.cpp)   # opt-in GGML_CPU_AI4_AVX2=1 AI+ unit CPU path vs the reference path
@@ -1268,6 +1285,13 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     target_compile_features(test-ait-fuse PRIVATE cxx_std_17)
     llama_test(test-ait-fuse LABEL "cuda")
     set_tests_properties(test-ait-fuse PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test-gdn-gates-fast test-gdn-gates-fast.cpp)
+    target_link_libraries(test-gdn-gates-fast PRIVATE ggml ggml-base ggml-cuda)
+    target_include_directories(test-gdn-gates-fast PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-gdn-gates-fast PRIVATE cxx_std_17)
+    llama_test(test-gdn-gates-fast LABEL "cuda")
+    set_tests_properties(test-gdn-gates-fast PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)

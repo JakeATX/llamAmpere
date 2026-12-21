@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardened Unified Fast GPU/CPU Model Encoder Driver (ai4-encode-v3).
+"""GPU/CPU Model Encoder Driver (ai4-encode-v3).
 
 Encodes any BF16/F16/F32 GGUF (Qwen 3.5 / 27B, Inkling 2 Mini, Llama, Qwen2/3)
 according to a mixed-precision recipe JSON across the locked sm_86 format ladder:
@@ -35,7 +35,14 @@ import argparse
 import collections
 import concurrent.futures
 import ctypes
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import hashlib
 import json
 import os
@@ -78,6 +85,8 @@ TYPE_ID: Dict[str, int] = {
     "AIF175_V3":      152,
     "AIF25_V3":       155,
     "AIF25_V3_128":   156,
+    "AIF35_V3":       157,
+    "AIF35_V3_128":   158,
 }
 
 # Formats accepted by tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp::ai4_v3_parse_type()
@@ -94,17 +103,19 @@ V3_CLI_FMT: Dict[str, str] = {
     "AIT4_U2_512":  "ait4_u2_512",
     "AIF25_V3":     "aif25_v3",
     "AIF25_V3_128": "aif25_v3_128",
+    "AIF35_V3":     "aif35_v3",
+    "AIF35_V3_128": "aif35_v3_128",
     "AI65NL":       "ai65nl",
     "Q8_0":         "q8_0",
     "Q6_K":         "q6_k",
 }
 
 SLAB16_TYPES: Set[int] = {
-    114, 115, 116, 117, 118, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 144, 152, 155, 156,
+    114, 115, 116, 117, 118, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 144, 152, 155, 156, 157, 158,
 }
 
-# U2 formats (no 3D MoE expert runtime kernels — 2D dense matrices only)
-U2_TYPES: Set[int] = {122, 123, 124, 125, 126, 127, 128, 129, 130}
+# 2D-only U2 formats without 3D MoE expert runtime kernels (AIT{2,3,4}_U2_512 = 128/129/130 ARE 3D MoE-capable!)
+U2_TYPES: Set[int] = {122, 123, 124, 125, 126, 127}
 
 # Exact required K divisibility for every CLI format
 FMT_K_DIV: Dict[str, int] = {
@@ -120,6 +131,8 @@ FMT_K_DIV: Dict[str, int] = {
     "AIT4_U2_512":  512,
     "AIF25_V3":     256,
     "AIF25_V3_128": 128,
+    "AIF35_V3":     256,
+    "AIF35_V3_128": 128,
     "AI65NL":       128,
     "Q8_0":         32,
     "Q6_K":         256,
@@ -135,6 +148,8 @@ PER_FORMAT_MIN_COS: Dict[str, float] = {
     "AIT4_U":       0.9900,
     "AIT4_U2":      0.9900,
     "AIT4_U2_512":  0.9900,
+    "AIF35_V3":     0.9850,
+    "AIF35_V3_128": 0.9850,
     "AIT3_U":       0.9800,
     "AIT3_U2":      0.9800,
     "AIT3_U2_512":  0.9800,
@@ -157,6 +172,8 @@ PER_FORMAT_HESS_MIN_COS: Dict[str, float] = {
     "AIT4_U":       0.9800,
     "AIT4_U2":      0.9800,
     "AIT4_U2_512":  0.9800,
+    "AIF35_V3":     0.9700,
+    "AIF35_V3_128": 0.9700,
     "AIT3_U":       0.9550,
     "AIT3_U2":      0.9550,
     "AIT3_U2_512":  0.9550,
@@ -221,7 +238,7 @@ _INKLING_PIS_CONSUMERS: Dict[str, Tuple[str, ...]] = {
 
 # Architecture-complete norm consumer tables for --enable-pis.
 # Verified directly against src/models/qwen35.cpp, src/models/inkling2.cpp, src/llama-arch.cpp,
-# and real /mnt/data/inkling2/Inkling-2-Mini-truth-BF16S.gguf (general.architecture = "inkling2_loop").
+# and Inkling-2-Mini GGUF (general.architecture = "inkling2_loop").
 PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "qwen35": {
         "attn_norm.weight": (
@@ -598,8 +615,32 @@ def build_encoder_env(lib_ggml: str) -> Tuple[Dict[str, str], str]:
     return env, lib_ggml_real
 
 
+def _flock_nb(lock_f) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif msvcrt is not None:
+        lock_f.seek(0)
+        try:
+            msvcrt.locking(lock_f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError(str(exc)) from exc
+
+
+def _funlock(lock_f) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        try:
+            lock_f.seek(0)
+            msvcrt.locking(lock_f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
 def verify_encoder_loads_libggml(enc_bin: str, lib_ggml_real: str, env: Dict[str, str]) -> None:
-    """Confirm via ldd that enc_bin actually resolves libggml-base to lib_ggml_real (prevents stale/mismatched .so)."""
+    """Confirm via ldd (POSIX) that enc_bin resolves libggml-base to lib_ggml_real (prevents stale/mismatched .so)."""
+    if os.name == "nt" or shutil.which("ldd") is None:
+        return
     proc = subprocess.run(["ldd", enc_bin], capture_output=True, text=True, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"ldd failed on --enc-bin ({enc_bin}):\n{proc.stdout}\n{proc.stderr}")
@@ -833,6 +874,8 @@ def preflight_validate_recipe(
         fmt = str(raw_fmt).strip().upper()
         if fmt == "AIF25_V3" and (K % 256 != 0) and (K % 128 == 0):
             fmt = "AIF25_V3_128"
+        if fmt == "AIF35_V3" and (K % 256 != 0) and (K % 128 == 0):
+            fmt = "AIF35_V3_128"
 
         if fmt not in V3_CLI_FMT or fmt not in TYPE_ID:
             errors.append(f"Unsupported format '{raw_fmt}' (resolved '{fmt}') for {name}; CLI supports {sorted(V3_CLI_FMT)}")
@@ -943,6 +986,8 @@ def choose_output_file_type(resolved_fmts: Dict[str, str]) -> int:
         return 54  # MOSTLY_AI65NL
     if fmts <= {"AIF25_V3", "AIF25_V3_128"}:
         return 59  # MOSTLY_AIF25_V3
+    if fmts <= {"AIF35_V3", "AIF35_V3_128"}:
+        return 60  # MOSTLY_AIF35_V3
     if fmts == {"Q8_0"}:
         return 7   # MOSTLY_Q8_0
     if fmts == {"Q6_K"}:
@@ -1194,7 +1239,7 @@ def open_output_lock(out_path: Path) -> Tuple[Path, object]:
     out_lock_path = Path(str(out_path) + ".encode.lock")
     lock_f = open(out_lock_path, "a+")
     try:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _flock_nb(lock_f)
     except BlockingIOError:
         lock_f.close()
         raise RuntimeError(
@@ -1227,7 +1272,7 @@ def open_owned_work_dir(work_parent: Path, out_path: Path) -> Tuple[Path, object
     lock_path = owned_dir / ".lock"
     lock_f = open(lock_path, "a+")
     try:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _flock_nb(lock_f)
     except BlockingIOError:
         lock_f.close()
         raise RuntimeError(
@@ -1261,7 +1306,7 @@ def safe_remove_owned_work_dir_while_locked(owned_dir: Path) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Hardened Unified Fast GPU/CPU Model Encoder Driver (ai4-encode-v3)")
+    ap = argparse.ArgumentParser(description="GPU/CPU Model Encoder Driver (ai4-encode-v3)")
     ap.add_argument("--bf16-gguf", required=True, help="Source BF16/F16/F32 GGUF (GGUF-ordered, e.g. convert_hf_to_gguf output)")
     ap.add_argument("--recipe-json", required=True, help="JSON mapping {gguf_tensor_name: fmt_name}")
     ap.add_argument("--out-gguf", required=True, help="Output verified mixed-precision GGUF path")
@@ -1303,7 +1348,7 @@ def main() -> int:
     ):
         raise ValueError(
             f"REFUSING --work-dir inside {wd_real} (multi-GB spool/scratch must stay off /tmp and /dev/shm; "
-            "pass a /mnt/data path or --allow-tmp-work for tiny unit tests)"
+            "pass a persistent disk path or --allow-tmp-work for tiny unit tests)"
         )
 
     # Default --require-hess ON whenever --hess-dir is provided (unless --allow-unweighted is explicitly passed)
@@ -1648,12 +1693,12 @@ def main() -> int:
     finally:
         if lock_f is not None:
             try:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                _funlock(lock_f)
             finally:
                 lock_f.close()
         # Keep out_lock_path persistent (never unlink an active POSIX flock inode!)
         try:
-            fcntl.flock(out_lock_f.fileno(), fcntl.LOCK_UN)
+            _funlock(out_lock_f)
         finally:
             out_lock_f.close()
 

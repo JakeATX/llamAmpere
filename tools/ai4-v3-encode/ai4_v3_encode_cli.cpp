@@ -2,13 +2,43 @@
 #include "ggml-ai4-decode.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
+
+static bool cli_parse_i64(const char * s, int64_t & out) {
+    if (!s || !s[0] || std::isspace((unsigned char) s[0])) return false;
+    errno = 0; char * endp = nullptr;
+    const long long v = std::strtoll(s, &endp, 10);
+    if (!endp || endp == s || *endp != '\0' || errno == ERANGE) return false;
+    out = (int64_t) v;
+    return true;
+}
+
+static bool cli_parse_int(const char * s, int & out) {
+    int64_t v = 0;
+    if (!cli_parse_i64(s, v) || v < INT_MIN || v > INT_MAX) return false;
+    out = (int) v;
+    return true;
+}
+
+static bool cli_parse_f64(const char * s, double & out) {
+    if (!s || !s[0] || std::isspace((unsigned char) s[0])) return false;
+    errno = 0; char * endp = nullptr;
+    const double v = std::strtod(s, &endp);
+    if (!endp || endp == s || *endp != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
 
 static void print_usage(const char * prog) {
     printf("Usage:\n"
@@ -16,13 +46,13 @@ static void print_usage(const char * prog) {
            "       [--in-dtype f32|bf16] [--hess <f64_KxK.bin>] [--hess-triu <f32_triu.bin>]\n"
            "       [--imatrix-diag <f32_or_f64_K.bin>] [--pis <f32_K.bin>]\n"
            "       [--ldlq-mode auto|blk128|blk8|auto_blk8|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
-           "       [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
+           "       [--psp | --no-psp] [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
            "       [--gdn-name <gguf_tensor_name>] [--cpu-only] [--no-verify] [--min-cos <float>]\n"
            "  %s --bench [--M <rows>] [--K <cols>] [--iters <n>]\n"
            "  %s --parity-check [--M <rows>] [--K <cols>]\n"
            "\n"
            "Formats: ait2_u, ait3_u, ait4_u, ait5_u, ait2_u2, ait3_u2, ait4_u2,\n"
-           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
+           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, aif35_v3, aif35_v3_128, ai65nl, q8_0, q6_k\n",
            prog, prog, prog);
 }
 
@@ -50,10 +80,30 @@ static bool read_file_exact(const std::string & path, void * dst, size_t nbytes)
 }
 
 static bool write_file_exact(const std::string & path, const void * src, size_t nbytes) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) { fprintf(stderr, "ERROR: cannot open %s for writing\n", path.c_str()); return false; }
-    f.write(reinterpret_cast<const char *>(src), (std::streamsize) nbytes);
-    if (!f.good()) { fprintf(stderr, "ERROR: write failed on %s\n", path.c_str()); return false; }
+    namespace fs = std::filesystem;
+    const fs::path dst(path);
+    const fs::path tmp = dst.string() + ".tmp." + std::to_string((unsigned long long) std::hash<std::string>{}(path)) + ".part";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { fprintf(stderr, "ERROR: cannot open %s for writing\n", tmp.string().c_str()); return false; }
+        f.write(reinterpret_cast<const char *>(src), (std::streamsize) nbytes);
+        f.flush();
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            fprintf(stderr, "ERROR: write failed on %s\n", tmp.string().c_str());
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code ec_rm;
+        fs::remove(tmp, ec_rm);
+        fprintf(stderr, "ERROR: atomic rename %s -> %s failed: %s\n", tmp.string().c_str(), path.c_str(), ec.message().c_str());
+        return false;
+    }
     return true;
 }
 
@@ -105,6 +155,7 @@ int main(int argc, char ** argv) {
     int iters = 5;
     ai4_v3_encode_opts opts;
     bool cpu_only = false;
+    bool allow_unweighted = false;
     bool bench_mode = false;
     bool parity_mode = false;
 
@@ -121,16 +172,19 @@ int main(int argc, char ** argv) {
         else if (a == "--pis" && i + 1 < argc)           pis_path = argv[++i];
         else if (a == "--gdn-name" && i + 1 < argc)      gdn_name = argv[++i];
         else if (a == "--ldlq-mode" && i + 1 < argc)     mode_str = argv[++i];
-        else if (a == "--mm-iters" && i + 1 < argc)      opts.mm_iters = atoi(argv[++i]);
-        else if (a == "--refine-passes" && i + 1 < argc) opts.refine_passes = atoi(argv[++i]);
+        else if (a == "--mm-iters" && i + 1 < argc)      { if (!cli_parse_int(argv[++i], opts.mm_iters) || opts.mm_iters < 0) { fprintf(stderr, "ERROR: bad --mm-iters '%s'\n", argv[i]); return 1; } }
+        else if (a == "--refine-passes" && i + 1 < argc) { if (!cli_parse_int(argv[++i], opts.refine_passes) || opts.refine_passes < 0) { fprintf(stderr, "ERROR: bad --refine-passes '%s'\n", argv[i]); return 1; } }
+        else if (a == "--psp")                           opts.use_psp = true;
+        else if (a == "--no-psp")                        opts.use_psp = false;
         else if (a == "--no-hess-scale")                 opts.hess_scale = false;
-        else if (a == "--M" && i + 1 < argc)             M = atoll(argv[++i]);
-        else if (a == "--K" && i + 1 < argc)             K = atoll(argv[++i]);
-        else if (a == "--iters" && i + 1 < argc)         iters = atoi(argv[++i]);
-        else if (a == "--damp" && i + 1 < argc)          opts.ldlq_damp = atof(argv[++i]);
+        else if (a == "--M" && i + 1 < argc)             { if (!cli_parse_i64(argv[++i], M) || M <= 0) { fprintf(stderr, "ERROR: bad --M '%s'\n", argv[i]); return 1; } }
+        else if (a == "--K" && i + 1 < argc)             { if (!cli_parse_i64(argv[++i], K) || K <= 0) { fprintf(stderr, "ERROR: bad --K '%s'\n", argv[i]); return 1; } }
+        else if (a == "--iters" && i + 1 < argc)         { if (!cli_parse_int(argv[++i], iters) || iters <= 0) { fprintf(stderr, "ERROR: bad --iters '%s'\n", argv[i]); return 1; } }
+        else if (a == "--damp" && i + 1 < argc)          { if (!cli_parse_f64(argv[++i], opts.ldlq_damp) || opts.ldlq_damp < 0.0) { fprintf(stderr, "ERROR: bad --damp '%s'\n", argv[i]); return 1; } }
         else if (a == "--no-auto-damp")                  opts.auto_damp = false;
-        else if (a == "--cos-guard" && i + 1 < argc)     opts.cos_guard = atof(argv[++i]);
-        else if (a == "--min-cos" && i + 1 < argc)       opts.min_cos = atof(argv[++i]);
+        else if (a == "--allow-unweighted")              allow_unweighted = true;
+        else if (a == "--cos-guard" && i + 1 < argc)     { if (!cli_parse_f64(argv[++i], opts.cos_guard) || opts.cos_guard < 0.0 || opts.cos_guard > 1.0) { fprintf(stderr, "ERROR: bad --cos-guard '%s'\n", argv[i]); return 1; } }
+        else if (a == "--min-cos" && i + 1 < argc)       { if (!cli_parse_f64(argv[++i], opts.min_cos) || opts.min_cos < 0.0 || opts.min_cos > 1.0) { fprintf(stderr, "ERROR: bad --min-cos '%s'\n", argv[i]); return 1; } }
         else if (a == "--cpu-only")                      cpu_only = true;
         else if (a == "--no-verify")                     opts.verify_cpu = false;
         else if (a == "--bench")                         bench_mode = true;
@@ -146,10 +200,6 @@ int main(int argc, char ** argv) {
                 mode_str.c_str());
         return 1;
     }
-#ifndef GGML_USE_CUDA
-    GGML_UNUSED(iters);
-    GGML_UNUSED(cpu_only);
-#endif
 
     if (bench_mode) {
 #ifdef GGML_USE_CUDA
@@ -172,7 +222,8 @@ int main(int argc, char ** argv) {
             W[i] = (((float) (x & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f;
         }
         const ggml_type fmts[] = {
-            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128,
+            GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
         };
         int failures = 0;
         for (ggml_type t : fmts) {
@@ -205,8 +256,8 @@ int main(int argc, char ** argv) {
                 std::vector<ggml_type> types;
             };
             const std::vector<parity_suite> suites = {
-                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
-                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3 } },
+                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3_128 } },
+                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF35_V3 } },
             };
             for (const auto & su : suites) {
                 const int64_t Kp = su.K_p;
@@ -274,22 +325,23 @@ int main(int argc, char ** argv) {
                                 ggml_type_name(t), (long long) Kp, max_u_diff, max_g8_diff, max_s_rel);
                         ++failures;
                     }
-                    struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; };
+                    struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; bool psp; };
                     std::vector<mode_cfg> cfgs;
                     if (ai4_v3_is_aitk_type(t)) {
                         cfgs = {
-                            { "blk128",    AI4_V3_LDLQ_BLK128,    0 },
-                            { "blk8",      AI4_V3_LDLQ_BLK8,      0 },
-                            { "auto_blk8", AI4_V3_LDLQ_AUTO_BLK8, 2 },
-                            { "auto+mm",   AI4_V3_LDLQ_AUTO,      2 },
+                            { "blk128",    AI4_V3_LDLQ_BLK128,    0, false },
+                            { "blk8-nopsp",AI4_V3_LDLQ_BLK8,      0, false },
+                            { "blk8-psp",  AI4_V3_LDLQ_BLK8,      0, true  },
+                            { "auto_blk8", AI4_V3_LDLQ_AUTO_BLK8, 2, true  },
+                            { "auto+mm",   AI4_V3_LDLQ_AUTO,      2, true  },
                         };
                     } else {
-                        cfgs = { { "auto+mm", AI4_V3_LDLQ_AUTO, 2 } };
+                        cfgs = { { "auto+mm", AI4_V3_LDLQ_AUTO, 2, true } };
                     }
                     double hdb_blk128_g = -1e9;
                     for (const auto & mc : cfgs) {
                         ai4_v3_encode_opts o;
-                        o.ldlq_mode = mc.md; o.mm_iters = mc.mm; o.refine_passes = 2; o.hess_scale = true;
+                        o.ldlq_mode = mc.md; o.mm_iters = mc.mm; o.refine_passes = 2; o.hess_scale = true; o.use_psp = mc.psp;
                         std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb), g_cp_buf(nb);
                         float ms = 0.0f, ms2 = 0.0f, ms_cp = 0.0f;
                         if (!ai4_v3_cpu_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, c_buf.data(), nb) ||
@@ -336,7 +388,7 @@ int main(int argc, char ** argv) {
             if (b + 137 < K) h_diag[(size_t) (b + 137)] = 400.0;
             if (b + 219 < K) h_diag[(size_t) (b + 219)] = 180.0;
         }
-        for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128 }) {
             const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
             if (nb == 0) continue;
             ai4_v3_hess_plan plan;
@@ -374,6 +426,9 @@ int main(int argc, char ** argv) {
     ggml_type type = ai4_v3_parse_type(fmt_str.c_str());
     if (type == GGML_TYPE_AIF25_V3 && (K % 256) != 0 && (K % 128) == 0) {
         type = GGML_TYPE_AIF25_V3_128;
+    }
+    if (type == GGML_TYPE_AIF35_V3 && (K % 256) != 0 && (K % 128) == 0) {
+        type = GGML_TYPE_AIF35_V3_128;
     }
     if (type == GGML_TYPE_COUNT) {
         fprintf(stderr, "ERROR: unsupported format '%s'\n", fmt_str.c_str());
@@ -462,7 +517,7 @@ int main(int argc, char ** argv) {
         ref_ptr = W_ref.data();
     }
 
-    // Build adaptive damping ladder (e.g. [damp, 0.10, 0.20, 0.40, 0.80, -1 (unweighted fallback)])
+    // Build adaptive damping ladder (e.g. [damp, 0.10, 0.20, 0.40, 0.80]; unweighted fallback only with --allow-unweighted)
     std::vector<double> damp_ladder;
     if (has_full_h || has_diag_h) {
         damp_ladder.push_back(opts.ldlq_damp);
@@ -470,7 +525,9 @@ int main(int argc, char ** argv) {
             for (double d_step : { 0.10, 0.20, 0.40, 0.80 }) {
                 if (d_step > opts.ldlq_damp + 1e-6) damp_ladder.push_back(d_step);
             }
-            damp_ladder.push_back(-1.0); // Safe unweighted fallback if extreme nullspace persists
+            if (allow_unweighted) {
+                damp_ladder.push_back(-1.0);
+            }
         }
     } else {
         damp_ladder.push_back(-1.0);

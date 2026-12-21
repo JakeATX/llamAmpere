@@ -165,6 +165,8 @@ struct llama_hparams {
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
+    bool     router_bias_on_logits = false; // the load-balancing bias is added to the router logits, not to the gate scores
+    float    relu_clamp = 0.0f;             // > 0: squared ReLU on limit*tanh(x/limit) (NemoChonk 16)
     float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
     bool     expert_router_f32    = false;   // compute the router logits in F32
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
@@ -255,6 +257,9 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
+    uint32_t ssm_householder_count = 0; // delta-product updates of the state per token (NemoChonk 3), 0 = one
+    float    ssm_decay_min = 0.0f;      // < 0: lower bound of the log decay per update
+    bool     ssm_gdp_fused = false;     // NemoChonk: the fused ggml_gdp_net op sizes the state 128 x 64 per head, not the padded 128 x 128
     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
 
     // for MiniMax-Text-01 linear attention
@@ -704,3 +709,16 @@ static_assert(std::is_trivially_copyable<llama_hparams>::value, "llama_hparams m
 // LLAMA_GDN_INGR_COMPACT is set to anything but 0, else 1. The ring size (n_embd_s_ingredient) and
 // the replay graph both follow it.
 int32_t llama_gdn_ingr_emit_mode();
+
+// [M5-PORT] NemoChonk plain-op indexer scorer. The CUDA lightning indexer takes 128-wide keys with 4, 16, 32 or 64 heads; other
+// head counts (Flash: 8) score with plain ops, tiled over query tokens so that no intermediate passes 2^28 elements. One
+// definition for graph construction (models/nemochonk.cpp) and for the node budget (llama_context::graph_max_nodes).
+inline bool llama_nc_indexer_fused_ok(int64_t d, int64_t n_head) {
+    return d == 128 && (n_head == 4 || n_head == 16 || n_head == 32 || n_head == 64);
+}
+inline int64_t llama_nc_indexer_tile(int64_t n_tok_s, int64_t n_head, int64_t n_kv, int64_t n_stream) {
+    const int64_t lim = int64_t(1) << 28;
+    const int64_t per = n_head*n_kv*n_stream;
+    const int64_t t   = per > 0 ? lim/per : n_tok_s;
+    return t < 1 ? 1 : (t > n_tok_s ? n_tok_s : t);
+}

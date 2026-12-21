@@ -688,6 +688,17 @@ static bool ggml_cuda_ar_streams_capturing(const ggml_cuda_ar_pipeline * p, ggml
 #endif
 }
 
+// Per-tensor Q8 wire selection by size. p->use_q8 only says the pipeline MAY compress; a given tensor is compressed
+// only when it is big enough (input bytes >= GGML_CUDA_AR_Q8_THRESHOLD, or, with no threshold, its Q8 wire >= the copy
+// threshold). Every decision that depends on "does this reduction use the 8-bit wire" must use this helper, not p->use_q8,
+// or small decode tensors lose their BF16/tag/fused paths whenever the opt-in wire is on for prefill.
+static inline bool ggml_cuda_ar_q8_size_selected(const ggml_cuda_ar_pipeline * p, size_t input_nbytes, size_t ne) {
+    return p->use_q8 &&
+        (p->q8_threshold > 0
+            ? input_nbytes >= p->q8_threshold
+            : (p->copy_threshold > 0 && ggml_cuda_ar_q8_wire_bytes(ne) >= p->copy_threshold));
+}
+
 // Fast capture check: avoids per-call cudaStreamIsCapturing() driver mutex stalls on eager calls.
 // All whole-graph and lockstep captures set lockstep_capture_n > 0 or whole_graph_is_capturing();
 // only raw mapped-mode capture tests require querying cudaStreamIsCapturing() on large/Q8 calls.
@@ -2140,16 +2151,13 @@ bool ggml_cuda_ar_allreduce_l2pf(
     // driver mutex stalls on eager decode calls (ggml_cuda_ar_fast_capturing checks lockstep/WG
     // flags in O(1) and only queries the driver for raw mapped-mode capture of large/Q8 payloads).
     const bool need_raw_cap  = p->mapped.enabled &&
-                               ((p->copy_threshold > 0 && input_nbytes >= p->copy_threshold) || p->use_q8);
+                               ((p->copy_threshold > 0 && input_nbytes >= p->copy_threshold) ||
+                                ggml_cuda_ar_q8_size_selected(p, input_nbytes, static_cast<size_t>(ne)));
     const bool any_capturing = ggml_cuda_ar_fast_capturing(p, backends, need_raw_cap);
 
-    const size_t q8_wire_est = ggml_cuda_ar_q8_wire_bytes(static_cast<size_t>(ne));
     const bool use_q8 =
-        p->use_q8 &&
         !(any_capturing && p->mapped.enabled && !p->p2p.enabled) &&
-        (p->q8_threshold > 0
-            ? input_nbytes >= p->q8_threshold
-            : (p->copy_threshold > 0 && q8_wire_est >= p->copy_threshold));
+        ggml_cuda_ar_q8_size_selected(p, input_nbytes, static_cast<size_t>(ne));
 
     // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
     // the reduction (chunked or copy-engine), halving on-wire bytes. Skipped
@@ -2998,9 +3006,7 @@ bool ggml_cuda_ar_allreduce_add(
     const size_t nbytes = (size_t) ne * sizeof(float);
 
     // Wire must stay FP32 and exact: decline whenever compressed Q8 or BF16 wire is selected.
-    const bool ar_add_q8 = p->use_q8 && (p->q8_threshold > 0
-        ? nbytes >= p->q8_threshold
-        : (p->copy_threshold > 0 && ggml_cuda_ar_q8_wire_bytes(static_cast<size_t>(ne)) >= p->copy_threshold));
+    const bool ar_add_q8 = ggml_cuda_ar_q8_size_selected(p, nbytes, static_cast<size_t>(ne));
     if (ar_add_q8 || (p->bf16_threshold > 0 && nbytes >= p->bf16_threshold)) {
         return false;
     }
@@ -3121,7 +3127,7 @@ bool ggml_cuda_ar_fuse_norm_fits(
         ggml_tensor * const         * rms_norms,
         ggml_tensor * const         * gammas,
         ggml_tensor * const         * norm_dsts) {
-    if (!ggml_cuda_ar_pipeline_is_fuse_norm(p) || p->n_devices != 2 || p->use_q8 ||
+    if (!ggml_cuda_ar_pipeline_is_fuse_norm(p) || p->n_devices != 2 ||
             partials == nullptr || residuals == nullptr || res_dsts == nullptr ||
             rms_norms == nullptr || gammas == nullptr || norm_dsts == nullptr) {
         return false;
@@ -3140,6 +3146,11 @@ bool ggml_cuda_ar_fuse_norm_fits(
     if (ncols <= 0 || ncols > GGML_CUDA_AR_FUSE_NORM_MAX_COLS ||
             nrows <= 0 || nrows > GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS ||
             ne <= 0 || ne > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    // The 8-bit wire is per tensor: only a reduction big enough to be compressed (same test as the allreduce itself and
+    // ar_add_q8) leaves the fused BF16/tag path; small decode tensors keep it while the opt-in wire is on for prefill.
+    if (ggml_cuda_ar_q8_size_selected(p, static_cast<size_t>(ne) * sizeof(float), static_cast<size_t>(ne))) {
         return false;
     }
     // Route fused norm over P2P when P2P is active for this size, or over the allocated host ring

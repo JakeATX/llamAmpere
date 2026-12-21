@@ -117,6 +117,13 @@ static void test_zero_block() {
         const ggml_type type = (ggml_type) t;
         const auto * traits = ggml_get_type_traits(type);
         if (!traits || !traits->to_float || ggml_blck_size(type) <= 0 || traits->type_size == 0) { continue; }
+        // the 27 tile-major EXL3 types (EXL3B/M/T_1..8, 2_5, 3_5, MIX) list dequantize_row_exl3 as to_float, a stub that
+        // GGML_ABORTs by design (a tile spans 16 rows; only a matrix executor decodes it). Product code already
+        // routes them by ggml_type_is_exl3_nt() and never calls it, so a row decode is not part of their contract.
+        if (ggml_type_is_exl3_nt(type)) { continue; }
+        // E8M0 is a bare power-of-two exponent (a block scale), it has no zero: byte 0 is 2^-127 (times 2 in this decoder).
+        // It is never a weight type, so a bank hole can not point at it.
+        if (type == GGML_TYPE_F8_E8M0) { continue; }
         const int64_t k = 256 * (int64_t) ggml_blck_size(type);
         std::vector<uint8_t> zero(ggml_row_size(type, k), 0);
         std::vector<float> out(k, 1.0f);

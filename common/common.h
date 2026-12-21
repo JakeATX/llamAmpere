@@ -1014,6 +1014,9 @@ struct common_params {
     // server params
     int32_t loop_guard_reps     = 100; // 0 disables repetition stopping
     int32_t loop_guard_span     = 400; // stop long stretches with at least four repeats
+    int32_t agent_loop_mode     = 0;  // --agent-loop-guard: 0 off, 1 warn, 2 warn + block repeated failing tool calls
+    int32_t agent_loop_warn     = 3;  // identical failing tool-call attempts before a warning is appended
+    int32_t agent_loop_block    = 5;  // identical failing attempts before a new identical call is blocked
     std::string loop_effort_map;       // --loop-effort-map: optional reasoning_effort -> loop pass count map (e.g. default=1,low=1,medium=2,high=3)
     int32_t port                = 8080;          // server listens on this network port
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port

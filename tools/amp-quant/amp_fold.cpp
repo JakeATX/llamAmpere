@@ -1,5 +1,6 @@
 #include "amp_fold.h"
 #include "amp_portability.h"
+#include "amp_yaqa.h"
 
 #include <algorithm>
 #include <cmath>
@@ -62,6 +63,12 @@ static bool is_float_source_type(ggml_type tt) {
     return tt == GGML_TYPE_F32 || tt == GGML_TYPE_F16 || tt == GGML_TYPE_BF16;
 }
 
+static bool is_dequantizable_weight_type(ggml_type tt) {
+    if (is_float_source_type(tt)) return true;
+    const auto * tr = ggml_get_type_traits(tt);
+    return tr != nullptr && tr->to_float != nullptr;
+}
+
 // Single-entry cache of the most recently loaded Hessian group. The MoE SwiGLU fold asks for the
 // same ffn_down group once per expert (256x per layer); without the cache every call re-reads and
 // re-verifies the whole group from the .ampcal. Reset at the start of every fold plan.
@@ -71,11 +78,102 @@ static struct {
     AmpHessGroupData     data;
 } s_fold_hess_cache;
 
+static struct {
+    const AmpYaqaReader * reader = nullptr;
+    std::string           name;
+    AmpYaqaFactor         factor;
+    bool                  valid  = false;
+} s_fold_yaqa_cache;
+
 static void fold_hess_cache_reset() {
     s_fold_hess_cache.reader = nullptr;
     s_fold_hess_cache.gid    = UINT32_MAX;
     s_fold_hess_cache.data   = AmpHessGroupData{};
+    s_fold_yaqa_cache.reader = nullptr;
+    s_fold_yaqa_cache.name.clear();
+    s_fold_yaqa_cache.factor = AmpYaqaFactor{};
+    s_fold_yaqa_cache.valid  = false;
 }
+
+static bool load_yaqa_row_weights_for_tensor(
+        const AmpYaqaReader * yaqa_reader,
+        const std::string & tensor_name,
+        int64_t M,
+        int64_t expert_idx,
+        std::vector<double> & row_w_out) {
+    row_w_out.clear();
+    if (!yaqa_reader || M <= 0 || !yaqa_reader->has_tensor(tensor_name)) return false;
+
+    if (s_fold_yaqa_cache.reader != yaqa_reader || s_fold_yaqa_cache.name != tensor_name) {
+        AmpYaqaFactor yf;
+        s_fold_yaqa_cache.reader = yaqa_reader;
+        s_fold_yaqa_cache.name   = tensor_name;
+        s_fold_yaqa_cache.valid  = yaqa_reader->load_factor(tensor_name, yf);
+        s_fold_yaqa_cache.factor = std::move(yf);
+    }
+    if (!s_fold_yaqa_cache.valid) return false;
+    const AmpYaqaFactor & f = s_fold_yaqa_cache.factor;
+    if (f.M != M) return false;
+
+    row_w_out.assign((size_t) M, 0.0);
+    if (f.a_is_moe_diag) {
+        if (f.E <= 0 || (int64_t) f.A_triu_f32.size() < f.E * M) {
+            row_w_out.clear();
+            return false;
+        }
+        if (expert_idx >= f.E) {
+            row_w_out.clear();
+            return false;
+        }
+        if (expert_idx >= 0) {
+            const float * src = f.A_triu_f32.data() + (size_t) expert_idx * (size_t) M;
+            for (int64_t r = 0; r < M; ++r) {
+                row_w_out[(size_t) r] = std::isfinite(src[(size_t) r]) ? std::max(0.0, (double) src[(size_t) r]) : 0.0;
+            }
+        } else {
+            const double inv_e = 1.0 / (double) f.E;
+            for (int64_t e = 0; e < f.E; ++e) {
+                const float * src = f.A_triu_f32.data() + (size_t) e * (size_t) M;
+                for (int64_t r = 0; r < M; ++r) {
+                    if (std::isfinite(src[(size_t) r])) row_w_out[(size_t) r] += std::max(0.0, (double) src[(size_t) r]) * inv_e;
+                }
+            }
+        }
+    } else if (f.a_is_diag) {
+        if ((int64_t) f.A_triu_f32.size() < M) {
+            row_w_out.clear();
+            return false;
+        }
+        for (int64_t r = 0; r < M; ++r) {
+            row_w_out[(size_t) r] = std::isfinite(f.A_triu_f32[(size_t) r]) ? std::max(0.0, (double) f.A_triu_f32[(size_t) r]) : 0.0;
+        }
+    } else {
+        const size_t n_tri = (size_t) M * (size_t) (M + 1) / 2u;
+        if (f.A_triu_f32.size() < n_tri) {
+            row_w_out.clear();
+            return false;
+        }
+        size_t pos = 0;
+        for (int64_t r = 0; r < M; ++r) {
+            const float v = f.A_triu_f32[pos];
+            row_w_out[(size_t) r] = std::isfinite(v) ? std::max(0.0, (double) v) : 0.0;
+            pos += (size_t) (M - r);
+        }
+    }
+
+    double sum = 0.0;
+    for (int64_t r = 0; r < M; ++r) sum += row_w_out[(size_t) r];
+    const double mean = sum / (double) M;
+    if (!(mean > 1e-30) || !std::isfinite(mean)) {
+        row_w_out.clear();
+        return false;
+    }
+    const double inv_m = 1.0 / mean;
+    for (double & w : row_w_out) w *= inv_m;
+    return true;
+}
+
+static void fold_hess_cache_reset_unused_guard() {}
 
 static bool load_cal_diag_for_tensor(
         const AmpCalReader * cal_reader,
@@ -90,7 +188,10 @@ static bool load_cal_diag_for_tensor(
 
     if (s_fold_hess_cache.reader != cal_reader || s_fold_hess_cache.gid != gid) {
         AmpHessGroupData loaded;
-        if (!cal_reader->load_hess_group(gid, loaded)) {
+        std::string herr;
+        if (!cal_reader->load_hess_group(gid, loaded, &herr)) {
+            fprintf(stderr, "[amp-fold] WARNING: failed to load Hessian group %u for '%s': %s\n",
+                    gid, tensor_name.c_str(), herr.c_str());
             fold_hess_cache_reset();
             return false;
         }
@@ -100,60 +201,12 @@ static bool load_cal_diag_for_tensor(
     }
     const AmpHessGroupData & g = s_fold_hess_cache.data;
     if (g.K != K) return false;
+    if (expert_idx >= 0) {
+        return AmpCalReader::reconstruct_slice_diag(g, expert_idx, diag_out);
+    }
 
-    if (g.kind == AMP_HESS_FULL_TRIU && (int64_t) g.diag_f64.size() == K) {
-        diag_out = g.diag_f64;
-        return true;
-    }
-    if (g.kind == AMP_HESS_DIAG_ONLY && (int64_t) g.diag_f64.size() >= g.n_experts * K) {
-        if (expert_idx >= 0 && expert_idx < g.n_experts) {
-            diag_out.assign(g.diag_f64.begin() + (size_t) expert_idx * (size_t) K,
-                            g.diag_f64.begin() + (size_t) (expert_idx + 1) * (size_t) K);
-            return true;
-        }
-        // Pool across all experts weighted by routing count (instead of using expert 0 only).
-        diag_out.assign((size_t) K, 0.0);
-        double w_sum = 0.0;
-        for (int64_t e = 0; e < g.n_experts; ++e) {
-            const double w = ((size_t) e < g.expert_counts.size() && g.expert_counts[(size_t) e] > 0)
-                ? (double) g.expert_counts[(size_t) e] : 1.0;
-            w_sum += w;
-            const double * de = g.diag_f64.data() + (size_t) e * (size_t) K;
-            for (int64_t c = 0; c < K; ++c) diag_out[(size_t) c] += w * std::max(0.0, de[c]);
-        }
-        if (w_sum > 0.0) {
-            for (double & v : diag_out) v /= w_sum;
-        }
-        return true;
-    }
-    if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
-        if (expert_idx >= 0 && expert_idx < g.n_experts && g.expert_counts[(size_t) expert_idx] > 0) {
-            diag_out.assign(g.diag_f64.begin() + (size_t) expert_idx * (size_t) K,
-                            g.diag_f64.begin() + (size_t) (expert_idx + 1) * (size_t) K);
-            return true;
-        }
-        // Extract shared diagonal from packed upper triangle
-        diag_out.resize((size_t) K, 0.0);
-        size_t pos = 0;
-        for (int64_t r = 0; r < K; ++r) {
-            diag_out[(size_t) r] = std::max(0.0, (double) g.shared_triu_f32[pos]);
-            pos += (size_t) (K - r);
-        }
-        return true;
-    }
-    if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
-        const size_t n_tri = (size_t) K * (size_t) (K + 1) / 2u;
-        const bool use_exp = (expert_idx >= 0 && expert_idx < g.n_experts && g.expert_counts[(size_t) expert_idx] > 0);
-        const float * tri = use_exp ? (g.expert_triu_f32.data() + (size_t) expert_idx * n_tri) : g.shared_triu_f32.data();
-        diag_out.resize((size_t) K, 0.0);
-        size_t pos = 0;
-        for (int64_t r = 0; r < K; ++r) {
-            diag_out[(size_t) r] = std::max(0.0, (double) tri[pos]);
-            pos += (size_t) (K - r);
-        }
-        return true;
-    }
-    return false;
+    // expert_idx < 0: group-level diag prior (respecting unaligned MoE basis!)
+    return AmpCalReader::reconstruct_slice_diag(g, -1, diag_out);
 }
 
 } // namespace
@@ -188,26 +241,44 @@ std::vector<float> amp_compute_balanced_pis(
         eps = std::max(1e-12, 1e-6 * mean_h);
     }
 
-    std::vector<double> p64((size_t) dim, 1.0);
+    std::vector<double> x64((size_t) dim, 0.0);
     for (int64_t c = 0; c < dim; ++c) {
         const double a = std::max(0.0, col_sq[(size_t) c]);
-        p64[(size_t) c] = std::clamp(std::pow((a + 1e-18) / (hi[(size_t) c] + eps), 0.25), clip_min, clip_max);
+        x64[(size_t) c] = 0.25 * std::log((a + 1e-18) / (hi[(size_t) c] + eps));
     }
 
-    // Two-pass block geometric-mean normalization guarantees prod(p_blk) == 1.0 within [clip_min, clip_max].
+    const double c_lo = std::max(clip_min, 1e-6);
+    const double c_hi = std::max(c_lo, clip_max);
+    const double log_lo = std::log(c_lo);
+    const double log_hi = std::log(c_hi);
+
+    // Exact monotonic log-space bisection: finds gamma per Hadamard block such that
+    // sum_{c in blk} clamp(x[c] - gamma, log_lo, log_hi) == 0,
+    // guaranteeing BOTH geometric-mean == 1.0 AND strict membership inside [clip_min, clip_max].
     for (int64_t b0 = 0; b0 < dim; b0 += rb) {
-        double ls = 0.0;
-        for (int64_t c = 0; c < rb; ++c) ls += std::log(std::max(p64[(size_t) (b0 + c)], 1e-12));
-        const double inv_gm = std::exp(-ls / (double) rb);
-        double ls2 = 0.0;
-        for (int64_t c = 0; c < rb; ++c) {
-            p64[(size_t) (b0 + c)] = std::clamp(p64[(size_t) (b0 + c)] * inv_gm, clip_min, clip_max);
-            ls2 += std::log(std::max(p64[(size_t) (b0 + c)], 1e-12));
+        double x_min = x64[(size_t) b0], x_max = x64[(size_t) b0];
+        for (int64_t c = 1; c < rb; ++c) {
+            x_min = std::min(x_min, x64[(size_t) (b0 + c)]);
+            x_max = std::max(x_max, x64[(size_t) (b0 + c)]);
         }
-        const double inv_gm2 = std::exp(-ls2 / (double) rb);
+        double g_lo = x_min - log_hi - 1.0;
+        double g_hi = x_max - log_lo + 1.0;
+        if (log_lo <= 0.0 && log_hi >= 0.0) {
+            for (int it = 0; it < 64; ++it) {
+                const double g_mid = 0.5 * (g_lo + g_hi);
+                double sum = 0.0;
+                for (int64_t c = 0; c < rb; ++c) {
+                    sum += std::clamp(x64[(size_t) (b0 + c)] - g_mid, log_lo, log_hi);
+                }
+                if (sum > 0.0) g_lo = g_mid;
+                else           g_hi = g_mid;
+            }
+        }
+        const double gamma = 0.5 * (g_lo + g_hi);
         for (int64_t c = 0; c < rb; ++c) {
-            const double v = p64[(size_t) (b0 + c)] * inv_gm2;
-            pis[(size_t) (b0 + c)] = std::isfinite(v) && v > 0.0 ? (float) v : 1.0f;
+            const double lv = std::clamp(x64[(size_t) (b0 + c)] - gamma, log_lo, log_hi);
+            const double v  = std::exp(lv);
+            pis[(size_t) (b0 + c)] = (std::isfinite(v) && v > 0.0) ? (float) v : 1.0f;
         }
     }
     return pis;
@@ -222,7 +293,9 @@ bool amp_compute_fold_plan(
         const std::unordered_map<std::string, ggml_type> & target_types,
         const AmpFoldOptions & opts,
         AmpFoldPlan & out,
-        std::string * err) {
+        std::string * err,
+        const AmpYaqaReader * yaqa_reader_opt) {
+    (void) fold_hess_cache_reset_unused_guard;
     out = AmpFoldPlan{};
     fold_hess_cache_reset();
     if (!gf_in || !ggml_in) {
@@ -273,6 +346,9 @@ bool amp_compute_fold_plan(
                 if (amp_classify_tensor_role(cn, ct->ne[0], ct->ne[1], ct->ne[2]) & AMP_ROLE_EMBED) {
                     ok_group = false; break;
                 }
+                if (!is_dequantizable_weight_type(ct->type)) {
+                    ok_group = false; break;
+                }
                 if (!is_float_source_type(ct->type) && !is_quantized_target(cn, ct)) {
                     ok_group = false; break;
                 }
@@ -280,13 +356,21 @@ bool amp_compute_fold_plan(
             }
             if (!ok_group || !any_quant) continue;
 
-            // Pool column squared L2 norms across all consumers in the group (streaming chunked rows).
+            // Pool column squared L2 norms across all consumers (weighted by YAQA diag(H_out) when present).
             std::vector<double> col_sq((size_t) K, 0.0);
             std::vector<float> buf;
+            std::vector<double> h_o;
             for (const auto & cn : pg.consumer_names) {
                 const int64_t ctid = find_tid(cn);
                 const ggml_tensor * ct = ggml_get_tensor(ggml_in, cn.c_str());
-                const int64_t M_tot = ct->ne[1] * ct->ne[2];
+                const int64_t M_slice = ct->ne[1];
+                const int64_t E_slice = std::max<int64_t>(1, ct->ne[2]);
+                const int64_t M_tot = M_slice * E_slice;
+                int64_t cur_ex = -1;
+                bool has_ho = false;
+                if (E_slice == 1) {
+                    has_ho = load_yaqa_row_weights_for_tensor(yaqa_reader_opt, cn, M_slice, -1, h_o);
+                }
                 for (int64_t r0 = 0; r0 < M_tot; r0 += 4096) {
                     const int64_t nr = std::min<int64_t>(4096, M_tot - r0);
                     if (!read_gguf_tensor_f32_slice(fin, data_off_in, gf_in, ct, ctid, r0, nr, buf)) {
@@ -294,10 +378,22 @@ bool amp_compute_fold_plan(
                         return false;
                     }
                     for (int64_t r = 0; r < nr; ++r) {
+                        const int64_t gr = r0 + r;
+                        double rw = 1.0;
+                        if (E_slice > 1) {
+                            const int64_t ex = gr / M_slice;
+                            if (ex != cur_ex) {
+                                cur_ex = ex;
+                                has_ho = load_yaqa_row_weights_for_tensor(yaqa_reader_opt, cn, M_slice, cur_ex, h_o);
+                            }
+                            if (has_ho) rw = h_o[(size_t) (gr % M_slice)];
+                        } else if (has_ho) {
+                            rw = h_o[(size_t) gr];
+                        }
                         const float * wr = buf.data() + (size_t) r * (size_t) K;
                         for (int64_t c = 0; c < K; ++c) {
                             const double v = (double) wr[c];
-                            col_sq[(size_t) c] += v * v;
+                            col_sq[(size_t) c] += rw * v * v;
                         }
                     }
                 }
@@ -326,6 +422,10 @@ bool amp_compute_fold_plan(
                 } else if (norm_t->type == GGML_TYPE_F16) {
                     ggml_fp16_t h = ggml_fp32_to_fp16(raw_n);
                     stored_n = ggml_fp16_to_fp32(h);
+                }
+                if (!std::isfinite(stored_n) || (std::abs(raw_n) > 1e-12f && std::abs(stored_n) <= 1e-12f)) {
+                    finite_ok = false;
+                    break;
                 }
                 norm_new[(size_t) c] = stored_n;
                 if (std::abs(norm_f32[(size_t) c]) > 1e-12f && std::abs(stored_n) > 1e-12f) {
@@ -392,6 +492,10 @@ bool amp_compute_fold_plan(
             const int64_t n_ff = dt->ne[0];
             const int64_t E    = dt->ne[2];
             if (ut->ne[1] != n_ff || ut->ne[2] != E || (n_ff % 128) != 0) continue;
+            if (!is_dequantizable_weight_type(ut->type) || !is_dequantizable_weight_type(dt->type)) continue;
+            // Never force lossy re-encoding on a preserved quantized tensor (e.g. --preserve-nvfp4)
+            if (!is_float_source_type(ut->type) && !is_quantized_target(sw.up_name, ut)) continue;
+            if (!is_float_source_type(dt->type) && !is_quantized_target(sw.down_name, dt)) continue;
             if (out.row_mul_by_tensor.count(sw.up_name) || out.col_div_by_tensor.count(sw.down_name)) continue;
             if (!is_quantized_target(sw.down_name, dt) && !is_quantized_target(sw.up_name, ut)) continue;
 
@@ -406,12 +510,15 @@ bool amp_compute_fold_plan(
                     return false;
                 }
 
+                std::vector<double> h_o_dn;
+                const bool has_ho_dn = load_yaqa_row_weights_for_tensor(yaqa_reader_opt, sw.down_name, M_dn, (E > 1 ? e : -1), h_o_dn);
                 std::vector<double> dn_col_sq((size_t) n_ff, 0.0);
                 for (int64_t r = 0; r < M_dn; ++r) {
+                    const double rw = has_ho_dn ? h_o_dn[(size_t) r] : 1.0;
                     const float * wr = dn_slice.data() + (size_t) r * (size_t) n_ff;
                     for (int64_t c = 0; c < n_ff; ++c) {
                         const double v = (double) wr[c];
-                        dn_col_sq[(size_t) c] += v * v;
+                        dn_col_sq[(size_t) c] += rw * v * v;
                     }
                 }
                 std::vector<double> up_row_sq((size_t) n_ff, 0.0);
@@ -455,7 +562,7 @@ bool amp_compute_fold_plan(
             if (norm_tid < 0 || cons_tid < 0) continue;
             const ggml_tensor * nt = ggml_get_tensor(ggml_in, hf.norm_name.c_str());
             const ggml_tensor * ct = ggml_get_tensor(ggml_in, hf.consumer_name.c_str());
-            if (!nt || !ct || !is_float_source_type(nt->type)) continue;
+            if (!nt || !ct || !is_float_source_type(nt->type) || !is_dequantizable_weight_type(ct->type)) continue;
             if (out.norm_overrides_f32.count(hf.norm_name) || out.col_div_by_tensor.count(hf.consumer_name)) continue;
             if (!is_quantized_target(hf.consumer_name, ct)) continue;
 
@@ -465,17 +572,20 @@ bool amp_compute_fold_plan(
             const int64_t n_heads = K / hd;
 
             std::vector<double> A_pool((size_t) hd, 0.0);
+            std::vector<double> h_o_hn;
+            const bool has_ho_hn = (ct->ne[2] == 1) && load_yaqa_row_weights_for_tensor(yaqa_reader_opt, hf.consumer_name, ct->ne[1], -1, h_o_hn);
             std::vector<float> buf;
             const int64_t M_tot = ct->ne[1] * ct->ne[2];
             for (int64_t r0 = 0; r0 < M_tot; r0 += 4096) {
                 const int64_t nr = std::min<int64_t>(4096, M_tot - r0);
                 if (!read_gguf_tensor_f32_slice(fin, data_off_in, gf_in, ct, cons_tid, r0, nr, buf)) return false;
                 for (int64_t r = 0; r < nr; ++r) {
+                    const double rw = has_ho_hn ? h_o_hn[(size_t) (r0 + r)] : 1.0;
                     const float * wr = buf.data() + (size_t) r * (size_t) K;
                     for (int64_t h = 0; h < n_heads; ++h) {
                         for (int64_t d = 0; d < hd; ++d) {
                             const double v = (double) wr[h * hd + d];
-                            A_pool[(size_t) d] += v * v;
+                            A_pool[(size_t) d] += rw * v * v;
                         }
                     }
                 }
@@ -494,13 +604,37 @@ bool amp_compute_fold_plan(
 
             std::vector<float> norm_f32;
             if (!read_gguf_tensor_f32_slice(fin, data_off_in, gf_in, nt, norm_tid, 0, 1, norm_f32)) return false;
-            for (int64_t d = 0; d < hd; ++d) norm_f32[(size_t) d] *= p_head[(size_t) d];
+            std::vector<float> norm_new((size_t) hd);
+            std::vector<float> p_head_eff = p_head;
+            bool finite_ok = true;
+            for (int64_t d = 0; d < hd; ++d) {
+                const float raw_n = norm_f32[(size_t) d] * p_head[(size_t) d];
+                if (!std::isfinite(raw_n)) { finite_ok = false; break; }
+                float stored_n = raw_n;
+                if (nt->type == GGML_TYPE_BF16) {
+                    stored_n = ggml_bf16_to_fp32(ggml_fp32_to_bf16(raw_n));
+                } else if (nt->type == GGML_TYPE_F16) {
+                    stored_n = ggml_fp16_to_fp32(ggml_fp32_to_fp16(raw_n));
+                }
+                if (!std::isfinite(stored_n) || (std::abs(raw_n) > 1e-12f && std::abs(stored_n) <= 1e-12f)) {
+                    finite_ok = false;
+                    break;
+                }
+                norm_new[(size_t) d] = stored_n;
+                if (std::abs(norm_f32[(size_t) d]) > 1e-12f && std::abs(stored_n) > 1e-12f) {
+                    const float pe = stored_n / norm_f32[(size_t) d];
+                    if (std::isfinite(pe) && pe > 0.05f && pe < 20.0f) {
+                        p_head_eff[(size_t) d] = pe;
+                    }
+                }
+            }
+            if (!finite_ok) continue;
 
             std::vector<float> p_rep((size_t) K);
             for (int64_t h = 0; h < n_heads; ++h) {
-                std::memcpy(p_rep.data() + (size_t) h * (size_t) hd, p_head.data(), (size_t) hd * sizeof(float));
+                std::memcpy(p_rep.data() + (size_t) h * (size_t) hd, p_head_eff.data(), (size_t) hd * sizeof(float));
             }
-            out.norm_overrides_f32[hf.norm_name] = std::move(norm_f32);
+            out.norm_overrides_f32[hf.norm_name] = std::move(norm_new);
             out.col_div_by_tensor[hf.consumer_name] = std::move(p_rep);
             ++out.n_head_norm_folded;
         }

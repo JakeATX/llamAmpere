@@ -7,7 +7,14 @@
 #include "../ggml/src/ggml-lsa-recall.h"
 #include "ggml-cpu.h"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#if !defined(_WIN32)
+#include <unistd.h>
+#include <cstdlib>
+#endif
+#include <system_error>
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -719,7 +726,7 @@ int main() {
         };
         const char * watched[] = {
             "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "LLAMA_LSA_ADAPT",
-            "LLAMA_LSA_KEEP_MIN_CELLS", "LLAMA_LSA_KEEP_MAX_CELLS",
+            "LLAMA_LSA_KEEP_MIN_CELLS", "LLAMA_LSA_MISSING_MAP_OFF", "LLAMA_LSA_J3", "LLAMA_LSA_MULTI", "LLAMA_LSA_KEEP_MAX_CELLS",
             "GGML_CUDA_TOPK_SELECT"
         };
         struct env_guard_t {
@@ -737,6 +744,35 @@ int main() {
             set_env_var(k, nullptr);
         }
 
+        // unique temp dir for the map files of cases (b) and (f); removed at the end of this block
+        namespace fs = std::filesystem;
+        std::error_code tec;
+        fs::path tdir = fs::temp_directory_path(tec);
+        // no own directory = stop here: nothing below may write to or remove the shared temp directory
+        if (tec) { fprintf(stderr, "FAIL: no temp directory\n"); return 1; }
+        {
+            std::string tmpl = (tdir / "lsa-fit-test-XXXXXX").string();
+#if defined(_WIN32)
+            tdir = tdir / ("lsa-fit-test-" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+            if (!fs::create_directory(tdir, tec) && !tec) { tec = std::make_error_code(std::errc::file_exists); }
+#else
+            std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back('\0');
+            if (mkdtemp(buf.data()) == nullptr) { tec = std::make_error_code(std::errc::io_error); } else { tdir = buf.data(); }
+#endif
+            if (tec) { fprintf(stderr, "FAIL: cannot create a private temp directory\n"); return 1; }
+        }
+        // UTF-8 strings and ggml_fopen, as in the loader
+        const std::string map_ok      = (tdir / "present.gguf").u8string();
+        const std::string map_absent  = (tdir / "absent.gguf").u8string();
+        const std::string map_as_dir  = (tdir / "a-directory.gguf").u8string();
+        {
+            FILE * mf = ggml_fopen(map_ok.c_str(), "wb");
+            CHECK(mf != nullptr);
+            if (mf) { fclose(mf); }
+            fs::create_directory(tdir / "a-directory.gguf", tec);
+            CHECK(!tec);
+        }
+
         // (a) LSA off -> adapt stays off, floor is 0
         {
             const llama_lsa_config cfg = llama_lsa_cfg_from_env();
@@ -748,7 +784,8 @@ int main() {
         // (b) LSA enabled (MODE=key + MAP set) with LLAMA_LSA_ADAPT unset -> default ON with 51,072 cell floor
         {
             set_env_var("LLAMA_LSA_MODE", "key");
-            set_env_var("LLAMA_LSA_MAP", "/tmp/lsa-adapt-default-test.gguf");
+            // the file must exist: an unreadable map turns LSA off at config time (T20-FIXES, case (f))
+            set_env_var("LLAMA_LSA_MAP", map_ok.c_str());
             set_env_var("LLAMA_LSA_ADAPT", nullptr);
             const llama_lsa_config cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::KEY);
@@ -785,6 +822,37 @@ int main() {
             CHECK(!cfg.adapt);
             CHECK(cfg.keep_min_cells == 0);
         }
+
+        // (f) T20-FIXES: LSA on but the map file is missing -> OFF at config time (one warning), not a failure later
+        {
+            set_env_var("LLAMA_LSA_MODE", "key");
+            set_env_var("LLAMA_LSA_MAP", map_absent.c_str());
+            set_env_var("LLAMA_LSA_J3", "1");
+            set_env_var("LLAMA_LSA_MULTI", "1");
+            llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::OFF);
+            CHECK(cfg.missing_map == map_absent);   // the reason is kept for the once-per-process warning from a real context
+            CHECK(!cfg.adapt);
+            CHECK(!cfg.j3 && !cfg.multi);
+            set_env_var("LLAMA_LSA_MAP", map_as_dir.c_str()); // a directory cannot be read as a map either
+            cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::OFF && cfg.missing_map == map_as_dir);
+            set_env_var("LLAMA_LSA_MAP", map_absent.c_str());
+            set_env_var("LLAMA_LSA_J3", nullptr);
+            set_env_var("LLAMA_LSA_MULTI", nullptr);
+            set_env_var("LLAMA_LSA_MISSING_MAP_OFF", "0"); // kill switch: the old path, LSA stays on
+            cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::KEY);
+            set_env_var("LLAMA_LSA_MISSING_MAP_OFF", nullptr);
+            set_env_var("LLAMA_LSA_MODE", "oracle"); // mapless probe modes never need a file
+            set_env_var("LLAMA_LSA_MAP", nullptr);
+            cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::ORACLE);
+        }
+        // clean up only what this test made (never recursive)
+        fs::remove(tdir / "present.gguf", tec);
+        fs::remove(tdir / "a-directory.gguf", tec);
+        fs::remove(tdir, tec);
     }
     printf("%s (%d failures)\n", n_fail ? "FAIL" : "OK", n_fail);
     return n_fail ? 1 : 0;

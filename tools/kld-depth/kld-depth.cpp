@@ -25,6 +25,11 @@
 //   KLD_TOP10_AGREE=1     full mode, read: also AGREE@10 (base/q top-10 set overlap) per position (CSV column agree10
 //                         after ear) and a second per-bin table of mean KL@10, EAR@10, AGREE@10, EAR. Unset = the
 //                         output is unchanged.
+//   KLD_EAR_METRICS=1     full mode, read: also report EAR@50, KL@50, sampler-aware EAR (independent top-k/temp/top-p/min-p
+//                         on base and student), and AGREE@20 (CSV columns kl50,ear50,ear_sampler,agree20 + summary table).
+//                         Sampler defaults: KLD_SAMPLER_TOPK=20, KLD_SAMPLER_TEMP=1.0, KLD_SAMPLER_TOPP=0.95, KLD_SAMPLER_MINP=0.0.
+//                         Unset = output is unchanged.
+//   KLD_FLIP_DIAG=1       read: append CSV columns base_p_top,flip_p90,base_margin,base_margin_is_lb (trimmed 1%% KLD & flip_p90%% always print in bin table).
 //   KLD_CONTRACT=<text>   required in full mode; caller model/config identity (exclude cache type)
 //   KLD_MAX_TOKENS=<n>    use at most n tokens of the file (default: the context size)
 //   KLD_INPUT_IDS=<path>  read the sequence as raw int32 token IDs instead of tokenizing -f (exact replay of a
@@ -82,10 +87,18 @@ struct pos_result {
     float   nll;        // -log p_q(tok)
     float   nll_base;
     int     same_top;
+    float   base_p_top        = 0.0f;
+    float   base_margin       = NAN;
+    int     base_margin_is_lb = 0;
+    int     flip_p90          = 0;
     double  kl10 = NAN; // full mode only (kld-topk.h)
     double  ear10 = NAN;
     double  ear = NAN;
     double  agree10 = NAN; // KLD_TOP10_AGREE=1 only
+    double  kl50 = NAN;        // KLD_EAR_METRICS=1 only
+    double  ear50 = NAN;       // KLD_EAR_METRICS=1 only
+    double  ear_sampler = NAN; // KLD_EAR_METRICS=1 only
+    double  agree20 = NAN;     // KLD_EAR_METRICS=1 only
 };
 
 static bool kld_top10_agree() {
@@ -94,6 +107,52 @@ static bool kld_top10_agree() {
         return e != nullptr && strcmp(e, "1") == 0;
     }();
     return on;
+}
+
+static bool kld_ear_metrics() {
+    static const bool on = [] {
+        const char * e = getenv("KLD_EAR_METRICS");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+static bool kld_flip_diag() {
+    static const bool on = [] {
+        const char * e = getenv("KLD_FLIP_DIAG");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+static double double_env(const char * name, double fallback) {
+    const char * value = getenv(name);
+    if (!value || !*value) return fallback;
+    char * end = nullptr;
+    errno = 0;
+    const double result = strtod(value, &end);
+    if (errno || !end || *end || !std::isfinite(result)) {
+        LOG_ERR("%s must be a finite number\n", name);
+        exit(1);
+    }
+    return result;
+}
+
+static kld_topk::sampler_params kld_sampler_params() {
+    static const kld_topk::sampler_params sp = [] {
+        kld_topk::sampler_params s;
+        const char * ek = getenv("KLD_SAMPLER_TOPK");
+        if (ek && *ek) {
+            s.top_k = atoi(ek);
+            if (s.top_k < 1) s.top_k = 1;
+            if (s.top_k > kld_topk::MAX_SAMPLER_K) s.top_k = kld_topk::MAX_SAMPLER_K;
+        }
+        s.temp  = double_env("KLD_SAMPLER_TEMP", 1.0);
+        s.top_p = double_env("KLD_SAMPLER_TOPP", 0.95);
+        s.min_p = double_env("KLD_SAMPLER_MINP", 0.0);
+        return s;
+    }();
+    return sp;
 }
 
 static int integer_env(const char * name, int fallback, int minimum = 1) {
@@ -180,19 +239,36 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         kld += expf(lp_base) * (double) (lp_base - lp_q);
     }
     double ear = NAN, kl10 = NAN, ear10 = NAN, agree10 = NAN;
+    double kl50 = NAN, ear50 = NAN, ear_sampler = NAN, agree20 = NAN;
+    float base_margin = NAN;
+    int   base_margin_is_lb = 0;
     if (full) {
         const double shift_full = (double) max_logit + lse;
         kld_topk::top_k top, qtop;
         const bool want_agree = kld_top10_agree();
+        const bool want_ear   = kld_ear_metrics();
+        kld_topk::top_k_n<50> top50;
+        kld_topk::top_k_n<20> ptop20, qtop20;
+        double top1_lp = -INFINITY, top2_lp = -INFINITY;
         ear = 0.0;
         for (int i = 0; i < n_vocab; ++i) {
             const double lp = rec.full_logp[i];
             const double lq = (double) logits[i] - shift_full;
             kld += exp(lp) * (lp - lq);
             ear += exp(lp < lq ? lp : lq);
+            if (i == rec.top) {
+                top1_lp = lp;
+            } else if (lp > top2_lp) {
+                top2_lp = lp;
+            }
             top.push(i, (float) lp);
             if (want_agree) {
                 qtop.push(i, (float) lq);
+            }
+            if (want_ear) {
+                top50.push(i, (float) lp);
+                ptop20.push(i, (float) lp);
+                qtop20.push(i, (float) lq);
             }
         }
         if (want_agree) {
@@ -202,16 +278,69 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         for (int k = 0; k < top.n; ++k) tq[k] = (float) ((double) logits[top.id[k]] - shift_full);
         const kld_topk::result t = kld_topk::over(top.lp, tq, top.n);
         kl10 = t.kl; ear10 = t.ear;
+        if (want_ear) {
+            float tq50[50];
+            for (int k = 0; k < top50.n; ++k) tq50[k] = (float) ((double) logits[top50.id[k]] - shift_full);
+            const kld_topk::result t50 = kld_topk::over(top50.lp, tq50, top50.n);
+            kl50 = t50.kl;
+            ear50 = t50.ear;
+            agree20 = kld_topk::agree_n<20>(ptop20, qtop20);
+            const kld_topk::sampler_params sp = kld_sampler_params();
+            const kld_topk::sampler_dist dp = (sp.top_k <= 20)
+                ? kld_topk::apply_sampler_from_topk(ptop20, sp)
+                : kld_topk::apply_sampler(rec.full_logp.data(), n_vocab, sp);
+            const kld_topk::sampler_dist dq = (sp.top_k <= 20)
+                ? kld_topk::apply_sampler_from_topk(qtop20, sp)
+                : kld_topk::apply_sampler(logits, n_vocab, sp);
+            ear_sampler = kld_topk::sampler_ear(dp, dq);
+        }
+        if (std::isfinite(top1_lp) && std::isfinite(top2_lp)) {
+            base_margin = (float) std::max(0.0, top1_lp - top2_lp);
+        }
+    } else {
+        bool found_top1 = false, found_top2 = false;
+        float top1_lp = -INFINITY, top2_lp = -INFINITY;
+        for (size_t k = 0; k < rec.ids.size(); ++k) {
+            if (rec.ids[k] == rec.top) {
+                found_top1 = true;
+                top1_lp = rec.logp[k];
+            } else if (!found_top2 || rec.logp[k] > top2_lp) {
+                found_top2 = true;
+                top2_lp = rec.logp[k];
+            }
+        }
+        if (found_top1) {
+            base_margin = found_top2
+                ? std::max(0.0f, top1_lp - top2_lp)
+                : std::max(0.0f, top1_lp - (float) KLD_LOGP_CUTOFF);
+            base_margin_is_lb = found_top2 ? 0 : 1;
+        }
     }
     pos_result r;
     r.kl10 = kl10; r.ear10 = ear10; r.ear = ear; r.agree10 = agree10;
-    r.pos      = rec.pos;
-    r.tok      = rec.tok;
-    r.kld      = (float) kld;
-    r.nll      = (full ? (double) max_logit + lse : shift) - logits[rec.tok];
-    r.nll_base = rec.nll;
-    r.p_diff   = expf(-r.nll) - expf(-r.nll_base);
-    r.same_top = imax == rec.top ? 1 : 0;
+    r.kl50 = kl50; r.ear50 = ear50; r.ear_sampler = ear_sampler; r.agree20 = agree20;
+    r.pos               = rec.pos;
+    r.tok               = rec.tok;
+    r.kld               = (float) kld;
+    r.nll               = (full ? (double) max_logit + lse : shift) - logits[rec.tok];
+    r.nll_base          = rec.nll;
+    r.p_diff            = expf(-r.nll) - expf(-r.nll_base);
+    r.same_top          = imax == rec.top ? 1 : 0;
+    r.base_margin       = base_margin;
+    r.base_margin_is_lb = base_margin_is_lb;
+    float base_p_top = 0.0f;
+    if (full) {
+        if (rec.top >= 0 && rec.top < (int32_t) rec.full_logp.size()) {
+            base_p_top = (float) exp(rec.full_logp[(size_t) rec.top]);
+        }
+    } else {
+        const auto it = std::lower_bound(rec.ids.begin(), rec.ids.end(), rec.top);
+        if (it != rec.ids.end() && *it == rec.top) {
+            base_p_top = expf(rec.logp[(size_t) (it - rec.ids.begin())]);
+        }
+    }
+    r.base_p_top = base_p_top;
+    r.flip_p90   = (base_p_top >= 0.90f && imax != rec.top) ? 1 : 0;
     return r;
 }
 
@@ -562,11 +691,23 @@ int main(int argc, char ** argv) {
             std::ofstream csv(env_out);
             csv << std::setprecision(9);
             const bool agree = kld_top10_agree();
-            csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear" << (agree ? ",agree10" : "") << "\n";
+            const bool want_ear = kld_ear_metrics();
+            const bool want_flip = kld_flip_diag();
+            csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear"
+                << (agree ? ",agree10" : "")
+                << (want_ear ? ",kl50,ear50,ear_sampler,agree20" : "")
+                << (want_flip ? ",base_p_top,flip_p90,base_margin,base_margin_is_lb" : "")
+                << "\n";
             for (const auto & r : results) {
                 csv << r.pos << "," << r.tok << "," << r.kld << "," << r.p_diff << "," << r.nll << "," << r.nll_base << "," << r.same_top << "," << r.kl10 << "," << r.ear10 << "," << r.ear;
                 if (agree) {
                     csv << "," << r.agree10;
+                }
+                if (want_ear) {
+                    csv << "," << r.kl50 << "," << r.ear50 << "," << r.ear_sampler << "," << r.agree20;
+                }
+                if (want_flip) {
+                    csv << "," << r.base_p_top << "," << r.flip_p90 << "," << r.base_margin << "," << r.base_margin_is_lb;
                 }
                 csv << "\n";
             }
@@ -575,30 +716,42 @@ int main(int argc, char ** argv) {
         }
         // per-bin summary
         printf("\n== KLD by position bin (records every %d tokens, %d total) ==\n", stride, (int) results.size());
-        printf("%-16s %8s %12s %10s %10s %10s %10s %10s %10s %8s %9s %9s %9s\n",
-               "bin", "n", "mean_kld", "sem", "median", "p90", "p99", "p99.9", "max", "top1%", "nll_base", "nll_q", "ppl_ratio");
+        printf("%-16s %8s %12s %10s %10s %10s %10s %10s %10s %8s %9s %9s %9s %12s %9s %8s\n",
+               "bin", "n", "mean_kld", "sem", "median", "p90", "p99", "p99.9", "max", "top1%", "nll_base", "nll_q", "ppl_ratio",
+               "trim1_kld", "flip_p90%", "n_p90");
         int lo = 0;
         std::vector<std::pair<int,int>> ranges;
         for (int hi : bins) { ranges.push_back({lo, hi}); lo = hi; }
         ranges.push_back({0, 1 << 30});
         for (size_t b = 0; b < ranges.size(); ++b) {
             const bool all = b + 1 == ranges.size();
-            std::vector<float> k; double sk = 0, sk2 = 0, snb = 0, snq = 0; long same = 0;
+            std::vector<float> k; double sk = 0, sk2 = 0, snb = 0, snq = 0; long same = 0, n_p90 = 0, flips_p90 = 0;
             for (const auto & r : results) {
                 if (r.pos < ranges[b].first || r.pos >= ranges[b].second) continue;
                 k.push_back(r.kld); sk += r.kld; sk2 += (double) r.kld * r.kld; snb += r.nll_base; snq += r.nll; same += r.same_top;
+                if (r.base_p_top >= 0.90f) { ++n_p90; flips_p90 += r.flip_p90; }
             }
             if (k.empty()) continue;
             std::sort(k.begin(), k.end());
+            const size_t keep_trim = std::max<size_t>(1u, k.size() - k.size() / 100u);
+            double sk_trim = 0.0;
+            for (size_t i = 0; i < keep_trim; ++i) sk_trim += k[i];
+            const double trim1_kld = sk_trim / (double) keep_trim;
+            char flip_p90_buf[24];
+            if (n_p90 > 0) {
+                snprintf(flip_p90_buf, sizeof(flip_p90_buf), "%.3f", 100.0 * (double) flips_p90 / (double) n_p90);
+            } else {
+                snprintf(flip_p90_buf, sizeof(flip_p90_buf), "N/A");
+            }
             const double n = (double) k.size();
             const double mean = sk / n;
             const double var  = std::max(0.0, sk2 / n - mean * mean);
             char name[32];
             if (all) snprintf(name, sizeof(name), "ALL");
             else     snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
-            printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f %10.6f %10.4f %8.3f %9.4f %9.4f %9.4f\n",
+            printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f %10.6f %10.4f %8.3f %9.4f %9.4f %9.4f %12.6f %9s %8ld\n",
                    name, k.size(), mean, sqrt(var / n), quantile(k, 0.5), quantile(k, 0.9), quantile(k, 0.99), quantile(k, 0.999), (double) k.back(),
-                   100.0 * same / n, snb / n, snq / n, exp(snq / n - snb / n));
+                   100.0 * same / n, snb / n, snq / n, exp(snq / n - snb / n), trim1_kld, flip_p90_buf, n_p90);
         }
         if (kld_top10_agree()) {
             if (!full) {
@@ -618,6 +771,30 @@ int main(int argc, char ** argv) {
                     if (b + 1 == ranges.size()) snprintf(name, sizeof(name), "ALL");
                     else                        snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
                     printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f\n", name, n, m, sqrt(var / n), se / n, sa / n, sf / n);
+                }
+            }
+        }
+        if (kld_ear_metrics()) {
+            if (!full) {
+                LOG_WRN("KLD_EAR_METRICS=1 needs KLD_FULL_VOCAB=1: no EAR@50/sampler-EAR table\n");
+            } else {
+                const kld_topk::sampler_params sp = kld_sampler_params();
+                printf("\n== EAR@50 & sampler-aware EAR by position bin (top_k=%d temp=%.2f top_p=%.2f min_p=%.3f) ==\n",
+                       sp.top_k, sp.temp, sp.top_p, sp.min_p);
+                printf("%-16s %8s %10s %10s %12s %10s %10s\n",
+                       "bin", "n", "ear50%", "ear_samp%", "mean_kl50", "agree20%", "ear_full%");
+                for (size_t b = 0; b < ranges.size(); ++b) {
+                    double se50 = 0, ses = 0, sk50 = 0, sa20 = 0, sf = 0; size_t n = 0;
+                    for (const auto & r : results) {
+                        if (r.pos < ranges[b].first || r.pos >= ranges[b].second) continue;
+                        se50 += r.ear50; ses += r.ear_sampler; sk50 += r.kl50; sa20 += r.agree20; sf += r.ear; n++;
+                    }
+                    if (n == 0) continue;
+                    char name[32];
+                    if (b + 1 == ranges.size()) snprintf(name, sizeof(name), "ALL");
+                    else                        snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
+                    printf("%-16s %8zu %10.3f %10.3f %12.6f %10.3f %10.3f\n",
+                           name, n, 100.0 * se50 / n, 100.0 * ses / n, sk50 / n, 100.0 * sa20 / n, 100.0 * sf / n);
                 }
             }
         }

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -9,11 +10,14 @@
 namespace amp {
 
 static constexpr char     AMPCAL_MAGIC[8]   = { 'A', 'M', 'P', 'C', 'A', 'L', '0', '1' };
-static constexpr uint32_t AMPCAL_VERSION    = 2u;          // v2: little-endian marker + per-group & meta/TOC SHA-256
+static constexpr uint32_t AMPCAL_VERSION_V2 = 2u;          // v2: little-endian marker + per-group & meta/TOC SHA-256
+static constexpr uint32_t AMPCAL_VERSION_V3 = 3u;          // v3: adds PLE full SHA-256 identity + raw_expert_counts separate from Kish n_eff
+static constexpr uint32_t AMPCAL_VERSION    = 4u;          // v4: per MoE group a gate-mass block (flag + sum and sum of squares of the final normalised+scaled router weights per expert)
 static constexpr uint32_t AMPCAL_ENDIAN_LE  = 0x01020304u; // little-endian format contract
 static constexpr int64_t  AMPCAL_MAX_K      = (1LL << 20); // 1,048,576 columns hard safety cap
 static constexpr int64_t  AMPCAL_MAX_EXPS   = (1LL << 16); // 65,536 experts hard safety cap
 static constexpr uint64_t AMPCAL_MAX_GROUPS = 1000000ULL;
+static constexpr uint64_t AMPCAL_HDR_DEGRADED = 1ULL; // header `reserved` bit 0: written by a run whose end-of-run checks failed (evidence degraded / routed coverage); kept instead of discarded
 
 enum AmpHessKind : uint32_t {
     AMP_HESS_NONE                  = 0,
@@ -21,6 +25,11 @@ enum AmpHessKind : uint32_t {
     AMP_HESS_MOE_SHARED_PLUS_DIAG  = 2, // Shared [K*(K+1)/2] upper-tri f32 + shared_ntok f64 + per-exp diag f64 [E*K] + counts u64 [E]
     AMP_HESS_MOE_PER_EXPERT_FULL   = 3, // Pooled [K*(K+1)/2] f32 + pooled_ntok f64 + E * [K*(K+1)/2] f32 + counts u64 [E]
     AMP_HESS_DIAG_ONLY             = 4, // Per-slice diag f64 [E*K] + counts u64 [E]
+    // HESSDOWN (12-19): full per-expert Hessians for a SELECTED subset of experts only (e.g. the cold ffn_down_exps experts whose
+    // K=4096 makes full H for all 512 experts ~17 GB per layer). u32 n_sel + i32 ids [n_sel] (strictly ascending ORIGINAL expert ids)
+    // + n_sel * [K*(K+1)/2] f32 + counts u64 [E] + raw counts u64 [E] (+ v4 gate tail). Experts outside the subset have NO Hessian here:
+    // the file is an overlay next to a full .ampcal, never a replacement for it.
+    AMP_HESS_MOE_SUBSET_FULL       = 5,
 };
 
 enum AmpRoleFlags : uint32_t {
@@ -32,9 +41,10 @@ enum AmpRoleFlags : uint32_t {
     AMP_ROLE_SHARED_EXP = 1u << 4,
     AMP_ROLE_MTP        = 1u << 5,
     AMP_ROLE_STRUCTURAL = 1u << 6, // hyper-connections, indexers, convs, tiny projections
-    AMP_ROLE_ATTN       = 1u << 7,
-    AMP_ROLE_FFN        = 1u << 8,
-    AMP_ROLE_SSM_GDN    = 1u << 9,
+    AMP_ROLE_ATTN           = 1u << 7,
+    AMP_ROLE_FFN            = 1u << 8,
+    AMP_ROLE_SSM_GDN        = 1u << 9,
+    AMP_ROLE_MOE_BOTTLENECK = 1u << 10, // Shared projection entering routed MoE fan-out or leaving routed reduction (e.g. ffn_latent_down/up)
 };
 
 struct AmpTensorRecord {
@@ -74,13 +84,54 @@ struct AmpTopology {
     std::vector<AmpHeadNormFold>  head_norm_folds;
 };
 
+// Probe-evidence status stored in AmpProbeRecord::is_measured (wire-compatible 1-byte uint8_t):
+// 0 = unmeasured (legacy / absent), 1 = measured above noise floor, 2 = below noise floor (measured at floor),
+// 3 = skipped_ram, 4 = skipped_stride, 5 = perturb_fail.
+enum AmpProbeStatus : uint8_t {
+    AMP_PROBE_UNMEASURED     = 0,
+    AMP_PROBE_MEASURED       = 1,
+    AMP_PROBE_BELOW_FLOOR    = 2,
+    AMP_PROBE_SKIPPED_RAM    = 3,
+    AMP_PROBE_SKIPPED_STRIDE = 4,
+    AMP_PROBE_PERTURB_FAIL   = 5,
+};
+
+inline const char * amp_probe_status_name(uint8_t st) {
+    switch (st) {
+        case AMP_PROBE_UNMEASURED:     return "unmeasured";
+        case AMP_PROBE_MEASURED:       return "measured";
+        case AMP_PROBE_BELOW_FLOOR:    return "below_floor";
+        case AMP_PROBE_SKIPPED_RAM:    return "skipped_ram";
+        case AMP_PROBE_SKIPPED_STRIDE: return "skipped_stride";
+        case AMP_PROBE_PERTURB_FAIL:   return "perturb_fail";
+        default:                       return "unknown";
+    }
+}
+
 struct AmpProbeRecord {
     std::string tensor_name;
     double      probe_rel_mse = 0.0;
     double      delta_kld     = 0.0;
     uint64_t    probe_tokens  = 0;
     int32_t     layer_idx     = -1;
-    uint8_t     is_measured   = 0;
+    uint8_t     is_measured   = 0; // AmpProbeStatus (1 or 2 => measured numeric sensitivity; 3..5 => explicit skip/fail record)
+
+    bool is_measured_ok() const {
+        return is_measured == AMP_PROBE_MEASURED || is_measured == AMP_PROBE_BELOW_FLOOR;
+    }
+    bool has_status_record() const {
+        return is_measured >= AMP_PROBE_MEASURED && is_measured <= AMP_PROBE_PERTURB_FAIL;
+    }
+};
+
+// Where a reconstructed per-expert Hessian slice really comes from . reconstruct_slice_* returns a usable matrix in every
+// case; this says whether it was measured or imputed, so encoders can report it instead of calling everything "full/diag Hessian".
+enum AmpSliceProv : uint32_t {
+    AMP_PROV_MEASURED  = 0, // the expert's own statistics dominate (shrinkage weight on the prior < 0.5)
+    AMP_PROV_SHRUNK    = 1, // measured but the pooled / isotropic prior carries >= half the weight (few effective samples)
+    AMP_PROV_POOLED    = 2, // zero effective samples: the pooled (cross-expert) Hessian stands in
+    AMP_PROV_ISOTROPIC = 3, // zero effective samples on an unaligned tensor (ffn_down): a constant diagonal stands in
+    AMP_PROV_COUNT     = 4,
 };
 
 struct AmpHessGroupData {
@@ -92,8 +143,18 @@ struct AmpHessGroupData {
     double                shared_ntok = 0.0;
     std::vector<float>    shared_triu_f32;
     std::vector<double>   diag_f64;
-    std::vector<uint64_t> expert_counts;
-    std::vector<float>    expert_triu_f32;
+    std::vector<uint64_t> expert_counts;     // Kish effective sample counts n_eff for shrinkage & rare-damp
+    std::vector<uint64_t> raw_expert_counts; // Raw unweighted routing hit counts per expert (popularity / telemetry)
+    std::vector<float>    expert_triu_f32;   // PER_EXPERT_FULL: E slices; MOE_SUBSET_FULL: one slice per subset_ids entry
+    std::vector<int32_t>  subset_ids;        // MOE_SUBSET_FULL only: ORIGINAL expert id of each expert_triu_f32 slice, strictly ascending
+    // v4: final normalised+scaled router gate weights summed per ORIGINAL expert id (same events as raw_expert_counts).
+    // has_gate_mass == 0 means the file (v2/v3) or the producer recorded none; gate_sum / gate_sq are then empty.
+    uint8_t               has_gate_mass = 0;
+    // 1 when raw_expert_counts is NOT a measurement: a v2 file (no raw vector) or a producer that gave none, so it holds the Kish n_eff
+    // copy. Preserved through load / merge / write (v4 flag byte bit 1). Usage-based ranking must refuse such groups.
+    uint8_t               raw_counts_substituted = 0;
+    std::vector<double>   gate_sum;
+    std::vector<double>   gate_sq;
 };
 
 // TOC entry allowing O(1) random-access seek + per-group SHA-256 verification.
@@ -111,6 +172,8 @@ struct AmpHessTocEntry {
 struct AmpCalMetadata {
     std::array<uint8_t, 32>      model_sha256{}; // Sampled structural+payload GGUF fingerprint
     uint64_t                     model_file_size = 0;
+    std::array<uint8_t, 32>      ple_sha256{};   // Full streaming SHA-256 of optional external --ple GGUF (zeros if unused)
+    uint64_t                     ple_file_size   = 0;
     std::string                  arch;
     uint64_t                     n_tokens_cal    = 0;
     uint32_t                     n_chunks        = 0;
@@ -118,6 +181,7 @@ struct AmpCalMetadata {
     AmpTopology                  topology;
     std::vector<AmpProbeRecord>  probes;
     std::vector<AmpHessTocEntry> hess_toc;
+    bool                         degraded = false; // header flag AMPCAL_HDR_DEGRADED (not part of the metadata blob)
 };
 
 // Streaming little-endian writer: streams Hessian groups first, then writes metadata + TOC,
@@ -130,6 +194,8 @@ public:
     AmpCalWriter(const AmpCalWriter &) = delete;
     AmpCalWriter & operator=(const AmpCalWriter &) = delete;
 
+    // Output layout: AMPCAL_VERSION (default) or AMPCAL_VERSION_V3 (no gate-mass block; a group carrying gate mass is then refused). Call before open().
+    void set_output_version(uint32_t v) { out_version_ = v; }
     bool open(const std::string & out_path, const AmpCalMetadata & meta_init, std::string * err = nullptr);
     bool write_hess_group(const AmpHessGroupData & g, std::string * err = nullptr);
     bool finalize(const AmpCalMetadata & meta_final, std::string * err = nullptr);
@@ -140,9 +206,10 @@ private:
     std::vector<AmpHessTocEntry> toc_;
     void *                       fp_ = nullptr; // std::ofstream*
     bool                         finalized_ = false;
+    uint32_t                     out_version_ = AMPCAL_VERSION;
 };
 
-// Hardened random-access reader: validates file bounds, endianness, meta+TOC SHA-256 on open(),
+// Validating random-access reader: checks file bounds, endianness, meta+TOC SHA-256 on open(),
 // and validates TOC/header cross-checks + per-group SHA-256 on every load_hess_group() call.
 class AmpCalReader {
 public:
@@ -156,10 +223,19 @@ public:
     void close();
 
     const AmpCalMetadata & meta() const { return meta_; }
+    uint32_t version() const { return version_; }
     const std::array<uint8_t, 32> & meta_toc_sha256() const { return meta_toc_sha256_; }
+
+    bool has_subset_groups() const {
+        for (const auto & te : meta_.hess_toc) if (te.kind == AMP_HESS_MOE_SUBSET_FULL) return true;
+        return false;
+    }
 
     uint32_t find_group_for_tensor(const std::string & tensor_name) const;
     bool load_hess_group(uint32_t group_id, AmpHessGroupData & out, std::string * err = nullptr) const;
+    // Fast counts-only reader: seeks past large Hessian triangle/diag payloads and reads only
+    // header metadata, expert_counts, raw_expert_counts, and optional v4 gate_sum/gate_sq.
+    bool load_hess_group_counts(uint32_t group_id, AmpHessGroupData & out, std::string * err = nullptr) const;
 
     static bool unpack_triu_to_f64(const float * triu, int64_t K, std::vector<double> & H_full_out);
 
@@ -169,7 +245,30 @@ public:
             std::vector<double> & H_full_out,
             std::vector<double> & h_diag_out);
 
+    // Provenance of the slice reconstruct_slice_hess / reconstruct_slice_diag would return for this expert (same counts, same rules).
+    static AmpSliceProv slice_provenance(const AmpHessGroupData & g, int64_t expert_idx);
+
+    static bool reconstruct_slice_diag(
+            const AmpHessGroupData & g,
+            int64_t expert_idx,
+            std::vector<double> & h_diag_out);
+
+    // MOE_SUBSET_FULL: index of `expert_idx` in g.subset_ids, -1 when the expert is not in the subset (or g is another kind).
+    static int64_t subset_slot(const AmpHessGroupData & g, int64_t expert_idx);
+
+    // MOE_SUBSET_FULL: the expert's full Hessian with its off-diagonal part shrunk toward its own measured diagonal:
+    // H = D + w (H_e - D), w = n / (n + alpha K), n = Kish count of the expert (alpha = 0: raw H_e). The diagonal is never shrunk:
+    // it is the best-measured part and the diagonal-only path uses the same numbers. False when the expert is not in the subset,
+    // has no samples, or the slice is non-finite / non-positive on the diagonal.
+    static bool reconstruct_subset_full(
+            const AmpHessGroupData & g,
+            int64_t expert_idx,
+            double shrink_alpha,
+            std::vector<double> & H_full_out,
+            std::vector<double> & h_diag_out);
+
 private:
+    uint32_t                                  version_ = 0;
     std::string                               path_;
     uint64_t                                  file_size_ = 0;
     AmpCalMetadata                            meta_;
@@ -178,7 +277,35 @@ private:
     std::unordered_map<uint32_t, size_t>      group_to_toc_idx_;
 };
 
+// True for 3D MoE tensor roles whose input basis is arbitrarily permuted per expert (e.g. ffn_down_exps),
+// meaning cross-expert pooling of off-diagonal Hessians (H_pool) or coordinate-specific diagonals is invalid.
+inline bool amp_is_unaligned_moe_name(const std::string & name) {
+    return name.find("ffn_down_exps") != std::string::npos ||
+           name.find("ffn_down_exp.") != std::string::npos ||
+           name.find(".down_exps.")   != std::string::npos ||
+           name.find(".w2_exps.")     != std::string::npos;
+}
+
+// ---- --expert-id-map helpers  -------------------------------------------------------------------
+// ids[i] = ORIGINAL expert id of local expert i of a subset / permuted routed tensor; n_group = experts of the calibration group.
+bool amp_validate_expert_map(const std::vector<int64_t> & ids, int64_t e_local, int64_t n_group, std::string * err);
+// A routed tensor whose expert count differs from its calibration group's (a singleton subset included) cannot use its local index as the original id.
+inline bool amp_expert_map_required(int64_t e_local, int64_t n_group) { return n_group > 1 && e_local != n_group; }
+// Adaptive rare-expert damping applies to every routed expert, a mapped singleton subset included; the shard hash must use the same predicate.
+inline bool amp_moe_damp_applies(int64_t e_tensor, bool has_expert_map) { return e_tensor > 1 || has_expert_map; }
+// Canonical text of all maps (part of the shard config hashes: a different map never resumes old shards).
+std::string amp_expert_map_canon(const std::map<int, std::vector<int64_t>> & maps);
+// Popularity of each local expert, read through the map (identity when map == nullptr). Fails on an out-of-range id or a size mismatch.
+bool amp_gather_expert_scores(const std::vector<uint64_t> & counts, const std::vector<int64_t> * map, int64_t e_local, std::vector<double> & out, std::string * err);
+
 uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2);
+// True only for tensors whose NAME explicitly marks them structural (hc_*, indexers, routers, ssm alpha/beta/conv, etc.),
+// excluding size-derived (<2M elem) structural classification so bottleneck role toggling can clear/restore size-derived flags cleanly.
+bool     amp_is_named_structural_tensor(const std::string & name);
 int32_t  amp_parse_layer_idx(const std::string & name);
+
+double   amp_initial_damp(const std::vector<double> & h_diag);
+// Adaptive initial Tikhonov damping for under-sampled MoE experts (returns base_init_d when disabled or well-sampled).
+double   amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp);
 
 } // namespace amp

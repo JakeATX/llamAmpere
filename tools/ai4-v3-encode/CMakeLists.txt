@@ -1,7 +1,7 @@
-# Hardened Unified Fast GPU/CPU Encoder (v3) for the locked zero-SMEM sm_80/sm_86 format ladder
+# GPU/CPU Encoder (v3) for the sm_80/sm_86 format ladder
 # Targets:
-#   - test-v3-encoder-cpu : pure-CPU unit test (ZERO CUDA init calls, runs under CUDA_VISIBLE_DEVICES="")
-#   - ai4-v3-encode       : hardened CUDA + CPU encoder CLI + L2-flushed real-data self-benchmark
+#   - test-v3-encoder-cpu : pure-CPU unit test (zero CUDA init calls)
+#   - ai4-v3-encode       : CUDA + CPU encoder CLI + self-benchmark
 
 add_executable(test-v3-encoder-cpu
     test_v3_encoder_cpu.cpp
@@ -14,6 +14,10 @@ target_include_directories(test-v3-encoder-cpu PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src
 )
 target_compile_features(test-v3-encoder-cpu PRIVATE cxx_std_17)
+target_compile_definitions(test-v3-encoder-cpu PRIVATE AI4_V3_TEST)
+if (BUILD_TESTING)
+    add_test(NAME test-v3-encoder-cpu COMMAND test-v3-encoder-cpu)
+endif()
 
 set(AI4_V3_ENC_SRCS
     ai4_v3_encode_cli.cpp
@@ -27,6 +31,10 @@ endif()
 
 add_executable(ai4-v3-encode ${AI4_V3_ENC_SRCS})
 target_link_libraries(ai4-v3-encode PRIVATE ggml-base)
+find_package(OpenMP)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(ai4-v3-encode PRIVATE OpenMP::OpenMP_CXX)
+endif()
 if (GGML_CUDA)
     target_link_libraries(ai4-v3-encode PRIVATE CUDA::cudart CUDA::cublas)
     target_compile_definitions(ai4-v3-encode PRIVATE GGML_USE_CUDA)
@@ -40,9 +48,11 @@ if (GGML_CUDA)
         CUDA_SEPARABLE_COMPILATION OFF
         CUDA_STANDARD 17
     )
-    target_compile_options(ai4-v3-encode PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -Xptxas=-v>
-    )
+    if (OpenMP_CXX_FOUND AND OpenMP_CXX_FLAGS)
+        target_compile_options(ai4-v3-encode PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>
+        )
+    endif()
 endif()
 target_include_directories(ai4-v3-encode PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -53,14 +63,25 @@ target_compile_features(ai4-v3-encode PRIVATE cxx_std_17)
 
 # Stage-timing + byte-compare harness for the GPU encoder (reads slices out of a GGUF, synthetic seeded Hessian)
 if (GGML_CUDA)
-    add_executable(ai4-v3-slice-bench ai4_v3_slice_bench.cpp ai4_v3_encode_cpu.cpp ai4_v3_encode.cu)
+    add_executable(ai4-v3-slice-bench ai4_v3_slice_bench.cpp ai4_v3_encode_cpu.cpp ai4_v3_encode.cu ../amp-quant/amp_cal_format.cpp ../amp-quant/amp_hessdown.cpp)
     target_link_libraries(ai4-v3-slice-bench PRIVATE ggml-base CUDA::cudart CUDA::cublas)
+    if (OpenMP_CXX_FOUND)
+        target_link_libraries(ai4-v3-slice-bench PRIVATE OpenMP::OpenMP_CXX)
+        if (OpenMP_CXX_FLAGS)
+            target_compile_options(ai4-v3-slice-bench PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>
+            )
+        endif()
+    endif()
     target_compile_definitions(ai4-v3-slice-bench PRIVATE GGML_USE_CUDA)
+    option(AI4_V3_BENCH_BF16 "Experiment with BF16 AIF25 MM products in the slice benchmark only" OFF)
+    if (AI4_V3_BENCH_BF16)
+        target_compile_definitions(ai4-v3-slice-bench PRIVATE AI4_V3_BENCH_BF16)
+    endif()
     if (AI4_V3_ENC_ARCHS)
         set_target_properties(ai4-v3-slice-bench PROPERTIES CUDA_ARCHITECTURES "${AI4_V3_ENC_ARCHS}")
     endif()
     set_target_properties(ai4-v3-slice-bench PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
-    target_compile_options(ai4-v3-slice-bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
     target_include_directories(ai4-v3-slice-bench PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${PROJECT_SOURCE_DIR}/ggml/include

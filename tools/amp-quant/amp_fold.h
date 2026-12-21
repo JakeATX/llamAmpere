@@ -11,17 +11,19 @@
 
 namespace amp {
 
+class AmpYaqaReader;
+
 struct AmpFoldPlan {
     // Modified 1D norm weights in FP32 (written directly into the output GGUF in source dtype).
     std::unordered_map<std::string, std::vector<float>> norm_overrides_f32;
 
     // On-the-fly column divisor vectors applied to consumer weights before encoding:
-    //   W_folded[r, c] = W[r, c] / p_col[c],  H_folded[r, c] = H[r, c] * p_col[r] * p_col[c].
+    // W_folded[r, c] = W[r, c] / p_col[c],  H_folded[r, c] = H[r, c] * p_col[r] * p_col[c].
     // For 3D MoE tensors with per-expert SwiGLU folding, size is E * K; for shared/2D, size is K.
     std::unordered_map<std::string, std::vector<float>> col_div_by_tensor;
 
     // On-the-fly row multiplier vectors applied to SwiGLU ffn_up weights before encoding:
-    //   W_folded[r, c] = W[r, c] * p_row[r].
+    // W_folded[r, c] = W[r, c] * p_row[r].
     // For 3D MoE tensors, size is E * M; for 2D, size is M.
     std::unordered_map<std::string, std::vector<float>> row_mul_by_tensor;
 
@@ -59,7 +61,8 @@ bool amp_compute_fold_plan(
         const std::unordered_map<std::string, ggml_type> & target_types,
         const AmpFoldOptions & opts,
         AmpFoldPlan & out,
-        std::string * err = nullptr);
+        std::string * err = nullptr,
+        const AmpYaqaReader * yaqa_reader_opt = nullptr);
 
 // Apply on-the-fly fold transforms to a single [M, K] slice W (and optional H_full [K*K] / h_diag [K]).
 void amp_apply_fold_to_slice(

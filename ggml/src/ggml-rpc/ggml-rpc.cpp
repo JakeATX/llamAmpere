@@ -1578,6 +1578,9 @@ static bool rpc_check_node(const ggml_tensor * node) {
     if (ggml_op_is_empty(node->op)) {
         return true;
     }
+    if (node->op == GGML_OP_GDP_NET && !ggml_gdp_net_valid(node)) {
+        return false; // shapes, strides, snapshot count and lens must be consistent before any backend reads them
+    }
     if (ggml_nelements(node) > 0 && node->buffer == nullptr) {
         return false;
     }
@@ -2267,6 +2270,11 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
         ggml_tensor * node = created[it->second];
         if (!rpc_check_node(node)) {
             LOG_ERROR("[%s] graph node %u (%s) is a custom op, or it or one of its sources is not allocated on this server\n", __func__, i, node->name);
+            return false;
+        }
+        if (node->op == GGML_OP_GDP_NET && !ggml_backend_supports_op(backends[device], node)) {
+            // valid for the CPU reference but not for this backend (e.g. D != 128 on CUDA): refuse, never assert in the kernel path
+            LOG_ERROR("[%s] graph node %u (%s): GDP_NET is not supported by the selected backend\n", __func__, i, node->name);
             return false;
         }
         const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, node);
