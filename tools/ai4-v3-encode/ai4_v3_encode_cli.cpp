@@ -143,6 +143,9 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+#ifndef GGML_USE_CUDA
+    (void) iters; (void) cpu_only; // CUDA-only options
+#endif
     if (!parse_ldlq_mode(mode_str, opts.ldlq_mode)) {
         fprintf(stderr, "ERROR: unknown --ldlq-mode '%s' (expected auto|blk128|blk8|auto_blk8|mm|sub16|sub32)\n",
                 mode_str.c_str());

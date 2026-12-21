@@ -1,3 +1,6 @@
+// assert() is the check here: keep it in Release (CI) builds too
+#undef NDEBUG
+
 #include "loop-passes.h"
 #include "common.h"
 #include "llama.h"

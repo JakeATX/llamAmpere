@@ -431,7 +431,7 @@ static built_graph build_graph(ggml_backend_t backend, const case_def & c, const
     g.ctx = ggml_init(pg);
     g.out = ggml_flash_attn_ext(g.ctx, q, k, v, m, 1.0f/sqrtf((float) c.D), c.max_bias, 0.0f);
     if (s) {
-        ggml_flash_attn_ext_add_sinks(g.out, s);
+        ggml_flash_attn_ext_set_sinks(g.out, s);
     }
     ggml_prec_set_acc(g.out, GGML_PREC_F32);
     GGML_ASSERT(ggml_nbytes(g.out) == ggml_nbytes(backing));

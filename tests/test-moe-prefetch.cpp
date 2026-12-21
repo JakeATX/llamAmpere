@@ -11,6 +11,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "test-portable-env.h"
 
 static int n_fail = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); n_fail++; } } while (0)

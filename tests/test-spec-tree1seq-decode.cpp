@@ -6,6 +6,7 @@
 //   backend; T = max |diff| / (1 + max |ref|) per row, default 1e-3)
 
 #include "llama.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <cmath>

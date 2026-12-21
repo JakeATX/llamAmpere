@@ -30378,7 +30378,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 GGML_ASSERT(ns >= 2 && ns <= GGML_SJKVARN_MAX_STREAMS);
                 GGML_ASSERT(ms_n_kv.empty() || (int64_t) ms_n_kv.size() == ns);
                 ggml_tensor * o = ggml_flash_attn_ext(ctx, qq, k, v, m, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
-                ggml_flash_attn_ext_add_sinks(o, sinks);
+                ggml_flash_attn_ext_set_sinks(o, sinks);
                 ggml_flash_attn_ext_set_sj_kvarn(o, body, desc, bits_k, bits_v, (int32_t) n_kv_pad());
                 std::vector<int32_t> n_kv_arr(ns);
                 for (int64_t s = 0; s < ns; ++s) {
@@ -30449,7 +30449,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                     ggml_tensor * ms = ggml_view_4d(ctx, m, m->ne[0], m->ne[1], 1, 1, m->nb[1], m->nb[2], m->nb[3], s*m->nb[3]);
                     ggml_tensor * ds = ggml_view_1d(ctx, desc, desc_n(), s*desc->nb[1]);
                     ggml_tensor * o = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
-                    ggml_flash_attn_ext_add_sinks(o, sinks);
+                    ggml_flash_attn_ext_set_sinks(o, sinks);
                     ggml_flash_attn_ext_set_sj_kvarn(o, body, ds, bits_k, bits_v, (int32_t) n_kv_pad());
                     ggml_flash_attn_ext_set_n_kv_max(o, compact_bound);
                     ggml_prec_set_acc(o, GGML_PREC_F32);
@@ -30463,7 +30463,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 }
             } else {
                 ggml_tensor * o = ggml_flash_attn_ext(ctx, qq, k, v, m, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
-                ggml_flash_attn_ext_add_sinks(o, sinks);
+                ggml_flash_attn_ext_set_sinks(o, sinks);
                 ggml_flash_attn_ext_set_sj_kvarn(o, body, desc, bits_k, bits_v, (int32_t) n_kv_pad());
                 ggml_flash_attn_ext_set_n_kv_max(o, compact_bound);
                 ggml_prec_set_acc(o, GGML_PREC_F32);
@@ -31452,7 +31452,7 @@ struct test_flash_attn_ext : public test_case {
         }
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
-        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_sinks(out, s);
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         if (row_groups != 0) {
             ggml_flash_attn_ext_set_row_groups(out, row_groups);
@@ -31470,7 +31470,7 @@ struct test_flash_attn_ext : public test_case {
             ggml_tensor * mp = new_tensor_kq_mask_packed(ctx, kv, nb, 1, nr23[1]);
             ggml_set_name(mp, "mp");
             ggml_tensor * out_p = ggml_flash_attn_ext(ctx, q, k, v, mp, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
-            ggml_flash_attn_ext_add_sinks(out_p, s);
+            ggml_flash_attn_ext_set_sinks(out_p, s);
             ggml_flash_attn_ext_set_n_kv_max(out_p, n_kv_max);
             ggml_prec_set_acc(out_p, prec);
             out = ggml_concat(ctx, out, out_p, 0);
@@ -32601,7 +32601,7 @@ struct test_flash_attn_ext_sj_kvarn_wide_verify_append : public test_case {
 
             const float softcap = decline == W5_DECLINE_SOFTCAP ? 2.0f : 0.0f;
             ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_p, k_p, v_p, m, 1.0f / sqrtf((float) D), 0.0f, softcap);
-            ggml_flash_attn_ext_add_sinks(fa, sinks);
+            ggml_flash_attn_ext_set_sinks(fa, sinks);
             ggml_flash_attn_ext_set_sj_kvarn(fa, body, desc, 4, 4, (int32_t) n_kv_pad());
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             // ggml_flash_attn_ext_set_sj_kvarn_rot asserts that a TURBO4_0 body never carries the fused rotation (grouped
@@ -35790,7 +35790,7 @@ struct test_q4_qsa_gate_fuse : public test_case {
             ggml_tensor * fa   = ggml_flash_attn_ext(ctx_op, q_fa, k_fa, v_fa, mask, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             if (sj_mode > 0) {
-                ggml_flash_attn_ext_add_sinks(fa, sinks);
+                ggml_flash_attn_ext_set_sinks(fa, sinks);
                 ggml_flash_attn_ext_set_sj_kvarn(fa, body, desc, 4, 4, (int32_t) sj_n_kv_pad());
                 ggml_flash_attn_ext_set_n_kv_max(fa, sj_compact_bound());
                 ggml_flash_attn_ext_set_sj_kvarn_rot(fa, 256);
@@ -46327,7 +46327,7 @@ struct test_flash_attn_ext_inkrel : public test_case {
         const float scale = 1.0f/sqrtf((float) D);
 
         ggml_tensor * a = ggml_flash_attn_ext(ctx, qp, kp, vp, m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a, sk);
+        ggml_flash_attn_ext_set_sinks(a, sk);
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(a, tb, rp, gt);
         a = ggml_reshape_2d(ctx, a, D*H, T);
@@ -46337,7 +46337,7 @@ struct test_flash_attn_ext_inkrel : public test_case {
         kb = ggml_cont(ctx, ggml_permute(ctx, kb, 2, 0, 1, 3));                     // [kv, T, H]
         ggml_tensor * mh = ggml_cast(ctx, ggml_add(ctx, kb, ggml_cast(ctx, m, GGML_TYPE_F32)), GGML_TYPE_F16);
         ggml_tensor * b = ggml_flash_attn_ext(ctx, qp, kp, vp, mh, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(b, sk);
+        ggml_flash_attn_ext_set_sinks(b, sk);
         ggml_prec_set_acc(b, GGML_PREC_F32);
         b = ggml_reshape_2d(ctx, b, D*H, T);
         if (gt) {
@@ -46905,7 +46905,7 @@ struct test_flash_attn_ext_inkmu : public test_case {
             ggml_permute(ctx, vc, 0, 2, 1, 3), m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         if (sinks) {
             ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
-            ggml_flash_attn_ext_add_sinks(a, sk);
+            ggml_flash_attn_ext_set_sinks(a, sk);
         }
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_set_name(a, "out");
@@ -47008,7 +47008,7 @@ struct test_flash_attn_ext_inkrag : public test_case {
         ggml_tensor * a = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         if (sinks) {
             ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
-            ggml_flash_attn_ext_add_sinks(a, sk);
+            ggml_flash_attn_ext_set_sinks(a, sk);
         }
         ggml_prec_set_acc(a, GGML_PREC_F32);
 
@@ -47125,12 +47125,12 @@ struct test_flash_attn_ext_inkrag_equal : public test_case {
         ggml_tensor * m_rag = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_permute(ctx, m4, 0, 1, 3, 2)), kv, S*T, H, 1);
 
         ggml_tensor * a_rag = ggml_flash_attn_ext(ctx, q_rag, k, v, m_rag, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_rag, sk);
+        ggml_flash_attn_ext_set_sinks(a_rag, sk);
         ggml_prec_set_acc(a_rag, GGML_PREC_F32);
         ggml_flash_attn_ext_set_row_groups(a_rag, (1u << 0) | (1u << 5) | (1u << 10) | (1u << 15));
 
         ggml_tensor * a_stk = ggml_flash_attn_ext(ctx, q4, k, v, m4, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_stk, sk);
+        ggml_flash_attn_ext_set_sinks(a_stk, sk);
         ggml_prec_set_acc(a_stk, GGML_PREC_F32);
 
         ggml_tensor * h0 = ggml_reshape_1d(ctx, a_rag, ggml_nelements(a_rag));
@@ -47310,7 +47310,7 @@ struct test_flash_attn_ext_inkragrel : public test_case {
         ggml_tensor * a = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         if (sinks) {
             ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
-            ggml_flash_attn_ext_add_sinks(a, sk);
+            ggml_flash_attn_ext_set_sinks(a, sk);
         }
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(a, tab, rp, gt);
@@ -47429,7 +47429,7 @@ struct test_flash_attn_ext_inkragrel_equiv : public test_case {
         if (gt) { ggml_set_name(gt, "gate"); }
 
         ggml_tensor * fa_rag = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(fa_rag, sk);
+        ggml_flash_attn_ext_set_sinks(fa_rag, sk);
         ggml_prec_set_acc(fa_rag, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(fa_rag, tab, rp, gt);
         uint32_t groups = 0u;
@@ -47454,7 +47454,7 @@ struct test_flash_attn_ext_inkragrel_equiv : public test_case {
             ggml_tensor * gs = gt ? ggml_view_2d(ctx, gt, D*H, r, gt->nb[1], (size_t) off * gt->nb[1]) : nullptr;
 
             ggml_tensor * fa_s = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(fa_s, sk);
+            ggml_flash_attn_ext_set_sinks(fa_s, sk);
             ggml_prec_set_acc(fa_s, GGML_PREC_F32);
             ggml_flash_attn_ext_set_inkrel(fa_s, ts, ps, gs);
             ggml_tensor * hs = ggml_reshape_1d(ctx, fa_s, ggml_nelements(fa_s));
@@ -47616,7 +47616,7 @@ struct test_flash_attn_ext_inksr_ident : public test_case {
         if (sk) { ggml_set_name(sk, "s"); }
 
         ggml_tensor * a8 = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a8, sk);
+        ggml_flash_attn_ext_set_sinks(a8, sk);
         ggml_prec_set_acc(a8, GGML_PREC_F32);
 
         ggml_tensor * q_lo = ggml_view_4d(ctx, q, D, 4, H, S, q->nb[1], q->nb[2], q->nb[3], 0);
@@ -47625,11 +47625,11 @@ struct test_flash_attn_ext_inksr_ident : public test_case {
         ggml_tensor * m_hi = ggml_view_4d(ctx, m, kv, 4, H, S, m->nb[1], m->nb[2], m->nb[3], 4*m->nb[1]);
 
         ggml_tensor * a_lo = ggml_flash_attn_ext(ctx, q_lo, k, v, m_lo, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_lo, sk);
+        ggml_flash_attn_ext_set_sinks(a_lo, sk);
         ggml_prec_set_acc(a_lo, GGML_PREC_F32);
 
         ggml_tensor * a_hi = ggml_flash_attn_ext(ctx, q_hi, k, v, m_hi, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_hi, sk);
+        ggml_flash_attn_ext_set_sinks(a_hi, sk);
         ggml_prec_set_acc(a_hi, GGML_PREC_F32);
 
         ggml_tensor * a4 = ggml_concat(ctx, a_lo, a_hi, 2);
@@ -49203,7 +49203,7 @@ struct test_wstable_identity : public test_case {
 
             ggml_tensor * qw = ggml_permute(ctx, q, 0, 2, 1, 3);
             ggml_tensor * aw = ggml_flash_attn_ext(ctx, qw, kp, vp, m, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(aw, sk);
+            ggml_flash_attn_ext_set_sinks(aw, sk);
             ggml_prec_set_acc(aw, GGML_PREC_F32);
             ggml_flash_attn_ext_set_inkrel(aw, tb, rp, gt);
 
@@ -49213,7 +49213,7 @@ struct test_wstable_identity : public test_case {
             ggml_tensor * rpr = ggml_view_2d(ctx, rp, kv, T_ref, rp->nb[1], 0);
             ggml_tensor * gtr = ggml_view_2d(ctx, gt, D * H, T_ref, gt->nb[1], 0);
             ggml_tensor * ar  = ggml_flash_attn_ext(ctx, qr, kp, vp, mr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(ar, sk);
+            ggml_flash_attn_ext_set_sinks(ar, sk);
             ggml_prec_set_acc(ar, GGML_PREC_F32);
             ggml_flash_attn_ext_set_inkrel(ar, tbr, rpr, gtr);
 
