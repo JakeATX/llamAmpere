@@ -1,20 +1,34 @@
-# llamAmpere v0.9.2
+# llamAmpere v0.9.2.1
 
-Full **Mistral 5 (NemoChonk)** architecture support and Ampere (`sm_86`) acceleration, cross-model lossless default-ON CUDA kernels, new low-bit MoE formats, opt-in agent failure-loop protection and async prompt-cache disk spilling, and key server/EXL3-KFC stability fixes for **NVIDIA RTX 30-series (Ampere, `sm_86`)** GPUs from 8 GB to 24+ GB across Linux, Windows, and Docker — rolling all `v0.9.1.1` and `v0.9.1.2` fixes cleanly into `main`.
+Major **Mistral 5 Nano (NemoChonk)** Ampere (`sm_86`) prefill, single-card decode, and 2-card P2P performance release — bringing **3,003 tok/s** 96K cold prefill on 1× RTX 3090, **109.2 tok/s** default single-card decode (**117.4 tok/s** fast opt-in), and **129.7 tok/s** (1-user) / **251.6 tok/s** (4-user) on 2× RTX 3090 P2P — building directly on `v0.9.2` across Linux, Windows, and Docker.
 
 > **Plain-English Guide to Terms Used Below:**
 > - **MoE (Mixture-of-Experts):** A model architecture that activates only a small subset of specialized sub-networks per word instead of running every weight on every token.
+> - **Cache-Prior Bias (`--moe-cache-prior`):** A small decode-only preference given to experts already warm in GPU VRAM so fewer experts need to cross PCIe per token. Prompt processing always stays 100% unbiased.
 > - **Drafter / MTP (Multi-Token Prediction) / DFlash 2 / DSpark:** A lightweight helper head or companion model that guesses several upcoming tokens at once so the main model verifies them in a single parallel pass.
 > - **SJ-KVaRN (4-bit KV cache):** Our 4-bit conversation-memory compression that shrinks prompt memory roughly 4× so 100K–1M contexts fit cleanly in consumer VRAM.
 > - **Dynamic Tiered KV Cache:** Starts conversation memory in fast GPU VRAM and expands seamlessly into host-backed virtual memory only when context exceeds GPU headroom.
-> - **Layer-Major Prefill:** Processes long prompts layer-by-layer across streamed offloaded experts so each expert is transferred once per prefill instead of once per micro-batch.
 > - **Sparse MQA (Multi-Query Attention):** Attends selectively to the top-ranked past context blocks chosen by the model's sparse indexer rather than scanning every historical token.
 > - **CUDA graph:** Captures a repeating sequence of GPU work once and replays it with minimal CPU overhead.
 > - **KLD / Top-1 / EAR:** Measures how closely a compressed model matches the full-precision model — lower KLD (KL divergence) is closer, Top-1 measures exact top-token agreement, and EAR (Expected Agreement Rate) measures full probability distribution overlap.
 
 ---
 
-### Bottom Line: What's New in v0.9.2
+### Bottom Line: What's New in v0.9.2.1
+
+- **Ampere Prefill Breakthrough (3,003 tok/s at 96K on RTX 3090):**
+  - **Ampere K=128 MXFP4-to-INT8 Prefill GEMM (Default-ON):** Folds MXFP4 exponent shifts directly into INT8 Tensor Core math for fast prompt processing (`3,003 tok/s` 96K cold prefill and `3,170 tok/s` pure prefill on Mistral 5 Nano 41.3 GiB with 4-bit SJ-KVaRN KV).
+  - **Sparse-MQA & Linear-Attention Prefill Kernels:** Adds Ampere FP16 Tensor-Core sparse-MQA prefill, adaptive sparse-indexer tiling, TF32 chunk-parallel WY linear-attention prefill, fused 3-stream hyper-connections across prefill widths, and fused softcap+ReLU² activation (`+23.2%` 96K cold prefill on top of the `v0.9.2` stack).
+- **Single-Card Decode, Default 4% Cache-Prior & Single-User CPU-Split:**
+  - **Balanced Default Cache-Prior (`--moe-cache-prior 0.04`):** Mistral 5 Nano now defaults to a **4% flat** decode-only VRAM cache-prior bias (**109.2 tok/s** at 96K, 2-seed interim pending 6-seed confirmation), cutting expert cache misses nearly in half while keeping prompt processing 100% unbiased. Pass `--moe-cache-prior 0.10` for the fast opt-in tier (**117.4 tok/s**, 6-seed), `--moe-cache-prior 0` for exact unbiased decoding, or `--moe-cache-prior-protect-top N` to keep top-N unbiased router picks protected.
+  - **Native Single-Graph Host CPU-Split (`-np 1` Only):** Computes selected missed Nano experts on host AVX2+FMA threads in parallel with GPU attention and PCIe transfers without splitting CUDA graphs; automatically scoped strictly to single-user (`-np 1`) single-card runs.
+  - **Speculative Decoding & Multi-Stream Sparse MQA:** Calibrated Nano draft shortlists, multi-stream sparse-MQA decode (`n_stream >= 2`), unblocked exact-probability GPU draft-ahead under 4-bit SJ-KVaRN KV, and in-place hybrid n-gram relay caps eliminating wide-round miss stalls.
+- **2× RTX 3090 Hybrid P2P Scaling (129.7 tok/s 1-User / 251.6 tok/s 4-User at 100K):**
+  - Adds hybrid tensor-split MoE and linear-attention execution with alternating-card sparse attention, 1-card local MTP drafting, whole-graph hyper-connection fixes, and 100K/4-user OOM prevention (default zero-scratch radix top-k selection, lean prompt planning, and CUDA graph OOM eviction) — reaching **129.7 tok/s** (1-user) and **251.6 tok/s** (4-user with `--spec-type none`) at 100K context on 2× RTX 3090 with 0% cache-prior bias.
+
+---
+
+### `v0.9.2` Highlights (Included in v0.9.2.1)
 
 - **Mistral 5 (NemoChonk) Architecture Support & Lossless Ampere Acceleration:**
   - Full inference support for hybrid recurrent + sparse-attention MoE models with built-in MTP speculation, with **4-bit SJ-KVaRN KV cache** and **sparse MQA decode** enabled automatically by default.
@@ -78,8 +92,8 @@ Open `http://localhost:8080` in a browser for the built-in chat UI.
 
 ### Downloads
 
-- **Linux (x86_64, CUDA 12.4, `sm_86`):** `llamampere-v0.9.2-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (`glibc 2.35+`), NVIDIA driver R550+, includes built-in chat UI and vision (`mmproj`).
-- **Windows (x86_64, CUDA 12.4, `sm_86`):** `llamampere-v0.9.2-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+, includes built-in chat UI and vision (`mmproj`).
+- **Linux (x86_64, CUDA 12.4, `sm_86`):** `llamampere-v0.9.2.1-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (`glibc 2.35+`), NVIDIA driver R550+, includes built-in chat UI and vision (`mmproj`).
+- **Windows (x86_64, CUDA 12.4, `sm_86`):** `llamampere-v0.9.2.1-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+, includes built-in chat UI and vision (`mmproj`).
 
 ### Thanks
 
