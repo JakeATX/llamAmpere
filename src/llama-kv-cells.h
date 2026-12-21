@@ -314,6 +314,57 @@ public:
         return false;
     }
 
+    // remove seq_id from its cells at positions in [p0, p1) (upstream #32380)
+    // visits only the cells of seq_id in the range through the seq_pos index, not all cells
+    // on_empty(i) is called for each cell that becomes empty, in ascending position order
+    // return the lowest index of a cell that becomes empty, or size() if none does
+    template <typename F>
+    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, F && on_empty) {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        uint32_t res = size();
+
+        const auto & sp = seq_pos[seq_id];
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ) {
+            const uint32_t i = it->second;
+            ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
+
+            if (seq_rm(i, seq_id)) {
+                on_empty(i);
+                res = std::min(res, i);
+            }
+        }
+
+        return res;
+    }
+
+    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        return seq_rm(seq_id, p0, p1, [](uint32_t) {});
+    }
+
+    // the old O(n_cells) scan over [i_beg, i_end), kept for the LLAMA_BOOKKEEP_KV=0 kill switch and as the test reference
+    // on_empty(i) is called for each cell that becomes empty, in ascending cell order; same return value as seq_rm above
+    template <typename F>
+    uint32_t seq_rm_scan(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t i_beg, uint32_t i_end, F && on_empty) {
+        uint32_t res = size();
+
+        for (uint32_t i = i_beg; i < i_end; ++i) {
+            if (!pos_in(i, p0, p1)) {
+                continue;
+            }
+
+            if (seq_has(i, seq_id) && seq_rm(i, seq_id)) {
+                on_empty(i);
+                if (res == size()) {
+                    res = i;
+                }
+            }
+        }
+
+        return res;
+    }
+
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());

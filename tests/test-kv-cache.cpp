@@ -1,8 +1,14 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include "llama-kv-cells.h"
+
+#include <algorithm>
+#include <cstdio>
 #include <numeric>
+#include <random>
 #include <string>
+#include <vector>
 
 static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams = {};
@@ -13,6 +19,144 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+// [UPSYNC-P2e] upstream #32380: llama_kv_cells::seq_rm(seq_id, p0, p1) walks the seq_pos index instead of all cells.
+// Proof that it leaves the same cell bookkeeping as the old O(n_cells) scan (seq_rm_scan, the LLAMA_BOOKKEEP_KV=0 path).
+static void kv_cells_expect_same(const llama_kv_cells & a, const llama_kv_cells & b, int it) {
+    bool ok = a.size() == b.size() && a.get_used() == b.get_used() && a.used_max_p1() == b.used_max_p1() &&
+              a.get_has_shift() == b.get_has_shift();
+    for (uint32_t i = 0; ok && i < a.size(); ++i) {
+        ok = a.is_empty(i) == b.is_empty(i) && a.seq_get_all(i) == b.seq_get_all(i) && a.get_shift(i) == b.get_shift(i) &&
+             (a.is_empty(i) || a.pos_get(i) == b.pos_get(i));
+    }
+    for (llama_seq_id s = 0; ok && s < LLAMA_MAX_SEQ; ++s) {
+        ok = a.seq_pos_get(s) == b.seq_pos_get(s) && a.seq_pos_min(s) == b.seq_pos_min(s) && a.seq_pos_max(s) == b.seq_pos_max(s);
+    }
+    for (uint32_t n = 0; ok && n <= a.size(); n += 7) {
+        ok = a.is_prefix_pos_ordered(n) == b.is_prefix_pos_ordered(n);
+    }
+    if (!ok) {
+        fprintf(stderr, "kv-cells seq_rm: bookkeeping differs from the scan at iteration %d\n", it);
+    }
+    GGML_ASSERT(ok);
+}
+
+static void test_kv_cells_seq_rm_matches_scan() {
+    std::mt19937 rng(32380);
+    const uint32_t n_cells = 96;
+    const int      n_seq   = 4;
+    int n_freed_total = 0;
+    for (int it = 0; it < 4000; ++it) {
+        llama_kv_cells a;
+        a.resize(n_cells);
+        // random cells: shared prefixes (several seqs per cell), repeated positions, holes, shifted cells
+        const int mode = it % 4;
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            if (rng() % 5 == 0) {
+                continue; // hole
+            }
+            llama_pos p = mode == 0 ? (llama_pos) i : mode == 1 ? (llama_pos) (rng() % 40) : (llama_pos) (i/2);
+            a.pos_set(i, p);
+            const uint32_t mask = 1 + rng() % ((1u << n_seq) - 1);
+            for (int s = 0; s < n_seq; ++s) {
+                if (mask & (1u << s)) {
+                    a.seq_add(i, s);
+                }
+            }
+            if (mode == 3 && rng() % 4 == 0) {
+                a.pos_add(i, (llama_pos) (rng() % 7) - 3); // K-shift style move (may empty the cell)
+            }
+        }
+        llama_kv_cells b = a;
+        kv_cells_expect_same(a, b, it);
+        // a few removals in a row on the same cells, like a server trimming drafts and purging SWA windows
+        for (int k = 0; k < 3; ++k) {
+            const llama_seq_id seq_id = rng() % n_seq;
+            llama_pos p0 = (llama_pos) (rng() % 50) - 5;
+            llama_pos p1 = rng() % 6 == 0 ? std::numeric_limits<llama_pos>::max() : p0 + (llama_pos) (rng() % 30);
+            p0 = std::max<llama_pos>(p0, 0); // the kv-cache clamps p0 < 0 to 0 before calling either path
+            std::vector<uint32_t> fa, fb;
+            const uint32_t ra = a.seq_rm(seq_id, p0, p1, [&](uint32_t i) { fa.push_back(i); });
+            const uint32_t rb = b.seq_rm_scan(seq_id, p0, p1, 0, b.size(), [&](uint32_t i) { fb.push_back(i); });
+            std::sort(fa.begin(), fa.end());
+            GGML_ASSERT(ra == rb);
+            GGML_ASSERT(fa == fb);
+            n_freed_total += (int) fa.size();
+            kv_cells_expect_same(a, b, it);
+        }
+    }
+    GGML_ASSERT(n_freed_total > 1000); // the cases really free cells
+    printf("kv-cells seq_rm == scan: 4000 cases x 3 removals, %d cells freed, identical bookkeeping\n", n_freed_total);
+}
+
+// [UPSYNC-P2e] upstream #32309 (ref: https://github.com/ggml-org/llama.cpp/issues/32258): SWA cells shared by several sequences
+// (e.g. after seq_cp in a unified cache) must be reused once they are masked for all of their sequences, otherwise they
+// stay occupied forever. Runs on the default (LLAMA_KV_SWA_SHARED_REUSE unset = on).
+static bool kv_add_one(llama_kv_cache & kv, llama_seq_id seq_id, llama_pos pos) {
+    llama_token  token      = 0;
+    int32_t      n_seq_id   = 1;
+    llama_seq_id seq_ids[1] = { seq_id };
+    llama_seq_id * seq_id_ptr = seq_ids;
+    int32_t      seq_idx[LLAMA_MAX_SEQ];
+    int8_t       output     = 1;
+    std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+    seq_idx[seq_id] = 0;
+
+    llama_ubatch ubatch = {};
+    ubatch.b_equal_seqs = 1;
+    ubatch.n_tokens     = 1;
+    ubatch.n_seq_tokens = 1;
+    ubatch.n_seqs       = 1;
+    ubatch.n_seqs_unq   = 1;
+    ubatch.n_pos        = 1;
+    ubatch.token        = &token;
+    ubatch.pos          = &pos;
+    ubatch.n_seq_id     = &n_seq_id;
+    ubatch.seq_id       = &seq_id_ptr;
+    ubatch.seq_id_unq   = seq_ids;
+    ubatch.seq_idx      = seq_idx;
+    ubatch.output       = &output;
+
+    const auto sinfo = kv.find_slot(ubatch, false);
+    if (sinfo.empty()) {
+        return false;
+    }
+    kv.apply_ubatch(sinfo, ubatch);
+    return true;
+}
+
+static void test_kv_swa_shared_prefix_reuse() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+
+    const uint32_t kv_size = 8;
+    const uint32_t n_swa   = 4;
+
+    llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, kv_size, 2, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+    GGML_ASSERT(kv.get_size() == kv_size);
+
+    // shared prefix [0, 1] of seq 0 and seq 1
+    GGML_ASSERT(kv_add_one(kv, 0, 0));
+    GGML_ASSERT(kv_add_one(kv, 0, 1));
+    kv.seq_cp(0, 1, -1, -1);
+
+    // fill the rest of the cache with tokens of each sequence that are still inside the window
+    for (llama_pos pos = 2; pos < 5; ++pos) {
+        GGML_ASSERT(kv_add_one(kv, 0, pos));
+        GGML_ASSERT(kv_add_one(kv, 1, pos));
+    }
+
+    // the cache is full and only the shared cells are masked for both sequences (old code: no slot from here on)
+    for (llama_pos pos = 5; pos < 16; ++pos) {
+        GGML_ASSERT(kv_add_one(kv, 0, pos));
+        GGML_ASSERT(kv_add_one(kv, 1, pos));
+        GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
+        GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
+        GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+    }
+    printf("kv-cache SWA shared-prefix cells reused: 22 tokens through an 8-cell unified cache\n");
 }
 
 int main() {
@@ -99,6 +243,9 @@ int main() {
             }
         }
     }
+
+    test_kv_cells_seq_rm_matches_scan();
+    test_kv_swa_shared_prefix_reuse();
 
     llama_backend_free();
     return 0;
