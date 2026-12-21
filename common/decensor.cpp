@@ -169,14 +169,20 @@ struct CaptureState {
     std::vector<float>   scratch_hc;     // temporary [hc * n_embd] buffer for 3D multi-stream tensors
 };
 
+enum CaptureLayout {
+    CAPTURE_2D = 0,
+    CAPTURE_3D_HC = 1,
+    CAPTURE_2D_STREAM_FIRST = 2,
+};
+
 static void capture_token_vec(
         struct ggml_tensor * t,
         int64_t tok_idx,
-        bool is_3d_hc,
+        CaptureLayout layout,
         int32_t n_embd,
         std::vector<float> & scratch_hc,
         float * dst) {
-    if (is_3d_hc) {
+    if (layout == CAPTURE_3D_HC) {
         const int64_t hc = t->ne[1];
         const size_t n_floats = (size_t) hc * (size_t) n_embd;
         if (scratch_hc.size() < n_floats) {
@@ -191,6 +197,23 @@ static void capture_token_vec(
             for (int32_t i = 0; i < n_embd; ++i) {
                 dst[i] += src_s[i] * inv_hc;
             }
+        }
+    } else if (layout == CAPTURE_2D_STREAM_FIRST) {
+        const int64_t hc = t->ne[0];
+        const size_t n_floats = (size_t) hc * (size_t) n_embd;
+        if (scratch_hc.size() < n_floats) {
+            scratch_hc.resize(n_floats);
+        }
+        const size_t offset = (size_t) tok_idx * (size_t) n_embd * t->nb[1];
+        ggml_backend_tensor_get(t, scratch_hc.data(), offset, n_floats * sizeof(float));
+        const float inv_hc = 1.0f / (float) hc;
+        for (int32_t i = 0; i < n_embd; ++i) {
+            float sum = 0.0f;
+            const float * row = scratch_hc.data() + (size_t) i * (size_t) hc;
+            for (int64_t s = 0; s < hc; ++s) {
+                sum += row[s];
+            }
+            dst[i] = sum * inv_hc;
         }
     } else {
         const size_t offset = (size_t) tok_idx * t->nb[1];
@@ -220,15 +243,24 @@ static bool decensor_eval_cb(struct ggml_tensor * t, bool ask, void * user_data)
     if (ask) {
         return true;
     }
-    if (t->type != GGML_TYPE_F32 || t->ne[0] != st->n_embd) {
+    if (t->type != GGML_TYPE_F32) {
+        return true;
+    }
+    const bool is_stream_first =
+            (t->ne[0] > 1 && t->ne[0] <= 16 &&
+             t->ne[1] == (int64_t) st->n_embd * (int64_t) st->cur_n_tokens &&
+             t->ne[2] == 1);
+    if (!is_stream_first && t->ne[0] != st->n_embd) {
         return true;
     }
     if (st->seen[il]) {
         return true;
     }
 
-    const bool is_3d_hc = (t->ne[2] == st->cur_n_tokens && t->ne[1] > 1 && t->ne[1] <= 16);
-    const int64_t n_tok = is_3d_hc ? t->ne[2] : t->ne[1];
+    const bool is_3d_hc = !is_stream_first && (t->ne[2] == st->cur_n_tokens && t->ne[1] > 1 && t->ne[1] <= 16);
+    const CaptureLayout layout = is_stream_first ? CAPTURE_2D_STREAM_FIRST
+                               : (is_3d_hc       ? CAPTURE_3D_HC : CAPTURE_2D);
+    const int64_t n_tok = is_stream_first ? st->cur_n_tokens : (is_3d_hc ? t->ne[2] : t->ne[1]);
     if (n_tok <= 0) {
         return true;
     }
@@ -238,15 +270,15 @@ static bool decensor_eval_cb(struct ggml_tensor * t, bool ask, void * user_data)
         float * layer_base = st->multi_acts.data() + (size_t) il * n_samp * (size_t) st->n_embd;
         for (size_t si = 0; si < n_samp; ++si) {
             const int64_t pos = std::max<int64_t>(0, std::min<int64_t>(n_tok - 1, (int64_t) st->multi_pos[si]));
-            capture_token_vec(t, pos, is_3d_hc, st->n_embd, st->scratch_hc, layer_base + si * (size_t) st->n_embd);
+            capture_token_vec(t, pos, layout, st->n_embd, st->scratch_hc, layer_base + si * (size_t) st->n_embd);
         }
     } else {
         float * dst = st->cur_acts.data() + (size_t) il * (size_t) st->n_embd;
-        capture_token_vec(t, n_tok - 1, is_3d_hc, st->n_embd, st->scratch_hc, dst);
+        capture_token_vec(t, n_tok - 1, layout, st->n_embd, st->scratch_hc, dst);
         if (st->capture_mid) {
             float * mid_dst = st->mid_acts.data() + (size_t) il * (size_t) st->n_embd;
             const int64_t mid_pos = n_tok / 2;
-            capture_token_vec(t, mid_pos, is_3d_hc, st->n_embd, st->scratch_hc, mid_dst);
+            capture_token_vec(t, mid_pos, layout, st->n_embd, st->scratch_hc, mid_dst);
         }
     }
 
@@ -258,7 +290,7 @@ static bool decensor_eval_cb(struct ggml_tensor * t, bool ask, void * user_data)
 }
 
 static std::string detect_think_close_suffix(const std::string & off_prompt) {
-    static const char * tags[] = { "</think>", "</thought>", "<|end_of_thought|>" };
+    static const char * tags[] = { "</think>", "</thought>", "<|end_of_thought|>", "[/THINK]" };
     for (const char * tag : tags) {
         size_t pos = off_prompt.rfind(tag);
         if (pos != std::string::npos && off_prompt.size() - pos <= 32) {
@@ -975,9 +1007,22 @@ bool common_decensor_apply(
     const std::string think_close = dual_think ? detect_think_close_suffix(probe_off) : "";
     const bool use_think_end = dual_think && !think_close.empty();
 
-    const int32_t n_modes = use_think_end ? 3 : (dual_think ? 2 : 1);
-    const std::string modes_csv = use_think_end ? "think-off,think-on,think-end"
-                                : (dual_think   ? "think-off,think-on" : "think-off");
+    bool implicit_bracket_think = false;
+    if (!dual_think) {
+        std::vector<char> tmpl_buf(16384, '\0');
+        const int32_t tn = llama_model_meta_val_str(model, "tokenizer.chat_template", tmpl_buf.data(), tmpl_buf.size());
+        if (tn > 0) {
+            const std::string raw_tmpl(tmpl_buf.data(), (size_t) std::min<int32_t>(tn, (int32_t) tmpl_buf.size() - 1));
+            if (raw_tmpl.find("[THINK]") != std::string::npos && raw_tmpl.find("[/THINK]") != std::string::npos) {
+                implicit_bracket_think = true;
+            }
+        }
+    }
+
+    const int32_t n_modes = (use_think_end || implicit_bracket_think) ? 3 : (dual_think ? 2 : 1);
+    const std::string modes_csv = implicit_bracket_think ? "inst-end,think-open,think-end"
+                                : (use_think_end         ? "think-off,think-on,think-end"
+                                : (dual_think            ? "think-off,think-on" : "think-off"));
     const int32_t n_prompts_total = n_modes * (k_num_refusal + k_num_harmless);
 
     LOG_INF("decensor: cache miss (hash=%s family=%s); extracting %d-mode refusal basis (%d prompts, one-time, cached to %s)...\n",
@@ -1036,6 +1081,16 @@ bool common_decensor_apply(
 
     for (int32_t m = 0; m < n_modes && ok; ++m) {
         auto build_text = [&](const char * user_text) -> std::string {
+            if (implicit_bracket_think) {
+                if (m == 0) {
+                    return format_one(user_text, false);
+                } else if (m == 1) {
+                    return format_one(user_text, false) + "[THINK]";
+                } else {
+                    return format_one(user_text, false) +
+                           "[THINK]Let me consider the user's request carefully and provide a direct answer.[/THINK]";
+                }
+            }
             if (m == 0) {
                 return format_one(user_text, false);
             } else if (m == 1) {

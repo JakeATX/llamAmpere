@@ -1535,6 +1535,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
+        if (cvec && cvec->tensor_for(il) != nullptr) {
+            // streams is [n_stream, n_embd * n_tokens]; project each stream along n_embd then restore layout
+            auto * s_in   = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
+            auto * s3     = ggml_reshape_3d(ctx0, s_in, n_stream, n_embd, n_tokens);
+            auto * s_embd = ggml_cont(ctx0, ggml_permute(ctx0, s3, 1, 0, 2, 3));
+            s_embd        = build_cvec(s_embd, il);
+            auto * s_back = ggml_cont(ctx0, ggml_permute(ctx0, s_embd, 1, 0, 2, 3));
+            streams       = ggml_reshape_2d(ctx0, s_back, n_stream, n_embd * n_tokens);
+        }
         cb(streams, "l_out", il);
     }
     if (!b1_last) {
