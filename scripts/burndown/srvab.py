@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""srvab.py: one-card llama-server A/B for any model (Nano included), flag off (A) vs flag on (B), same binary.
+
+Written for the v0.9.3 burndown rows (BURNDOWN-TESTS): tq/h/tqab.sh and tqident.sh only know the 24dense/Inkling
+presets, so Nano (nemochonk, no preset) and the 27B image / think-loop / n_cmpl cases had no runner.
+
+Every setting comes from the environment (the TESTQ job script sets it):
+  TAG        row id; output goes to $OUT (default /mnt/data/surge/wq/tq/out/$TAG)
+  BIN        dir with llama-server            MODEL   gguf path           ARGS   server args (no -m/--port)
+  MODE       speed | greedy | boot | loop
+  AENV_A/B   'K=V K=V' env per arm (all GGML_/LLAMA_ vars from the caller are dropped first)
+  VISITS     arm order, one server boot each (speed default 'A B B A', greedy 'A B A', boot/loop 'A B')
+  SEEDS      speed/loop seeds per visit (default 1,2)       NTOK  max reply tokens (speed 5200, greedy 256, boot 64)
+  PROMPT     prompt file (default Nano 100K s100.txt)        SHORT=1 also run a fixed ~60-token chat cell (greedy)
+  REQ_EXTRA  JSON merged into every request (e.g. {"n_cmpl":2} or {"repeat_penalty":0.7})
+  IMG        image path: the prompt is sent with this image (vision turn)
+  ENGAGE_B   ERE that must be in the server log of EVERY B visit and of NO A visit (else NOT-ENGAGED)
+  FORBID_B   ERE that must be in no B log (false-fire check)       REQUIRE  ERE that must be in every log (both arms)
+  SHOW       ERE: matching log lines are echoed per visit (e.g. the MoE cache size line)
+  CARD_MIB   card size used for 'free' (default: nvidia-smi total; set 8192/10240/12288 for a VRAM-cap small-card emulation)
+  VRAM_CAP_MIB  peak card memory limit (default 23552)      MIN_FREE_MIB  boot mode: card free after the cells (default 0)
+  DEC_RANGE  'lo,hi' plausible decode tok/s (speed; default 20,170); outside = INVALID-SUSPECT
+  WANT_SHA   required commit prefix of $BIN/.rbuild2 commit= (exit 5 before any boot)
+  SUSPECT_PCT  speed: |delta| above this = INVALID-SUSPECT (default 10; raise only with a named mechanism)
+  BOOT_S     health wait (default 900; Nano host load)      CELL_S  per-request timeout (default 3600)
+Exit codes: 0 verdict printed, 6 SMOKEFAIL (first B visit: no ENGAGE_B / boot fail / forbidden line), 9 no GPU lock.
+Last line is always 'VERDICT <WORD> ...' for the feeder.
+"""
+import json, os, re, shlex, signal, statistics as st, subprocess, sys, threading, time, urllib.request, base64
+
+E = os.environ.get
+if E('PARENT_HOLDS_GPU_LOCK', '0') != '1' and E('DRY', '0') != '1':
+    print('run under cardq / a GPU lock'); print('VERDICT INVALID no GPU lock'); sys.exit(9)
+
+TAG = E('TAG') or sys.exit('TAG unset')
+MODE = E('MODE', 'speed')
+OUT = E('OUT', f'/mnt/data/surge/wq/tq/out/{TAG}')
+BIN = E('BIN', ''); MODEL = E('MODEL', ''); ARGS = shlex.split(E('ARGS', ''))
+GPU = (E('CUDA_VISIBLE_DEVICES', '0') or '0').split(',')[0]
+PORT = int(E('PORT', str(18871 + 10 * int(GPU if GPU.isdigit() else 0))))
+VISITS = E('VISITS', {'speed': 'A B B A', 'greedy': 'A B A'}.get(MODE, 'A B')).split()
+SEEDS = [int(s) for s in E('SEEDS', '1,2').split(',') if s]
+NTOK = int(E('NTOK', {'speed': '5200', 'greedy': '256', 'boot': '64'}.get(MODE, '2048')))
+PROMPT = E('PROMPT', '/mnt/data/surge/nanobest/s100.txt')
+REQ_EXTRA = json.loads(E('REQ_EXTRA', '{}') or '{}')
+IMG = E('IMG', '')
+ENG, FORB, REQ, SHOW = E('ENGAGE_B', ''), E('FORBID_B', ''), E('REQUIRE', ''), E('SHOW', '')
+DEFAULT_BAD = r'CUDA error|out of memory|failed to allocate|GGML_ASSERT|Segmentation fault|graph_reserve.*fail|NaN detected'
+BAD = E('FORBID', DEFAULT_BAD)
+CAP = int(E('VRAM_CAP_MIB', '23552')); MIN_FREE = int(E('MIN_FREE_MIB', '0'))
+DLO, DHI = (float(x) for x in E('DEC_RANGE', '20,170').split(','))
+BOOT_S, CELL_S = int(E('BOOT_S', '900')), int(E('CELL_S', '3600'))
+ARMENV = {'A': E('AENV_A', ''), 'B': E('AENV_B', '')}
+SHORT_MSG = 'In three short sentences, explain why a binary search needs a sorted array and what happens if it is not sorted.'
+
+os.makedirs(OUT, exist_ok=True)
+for f in [f'{BIN}/llama-server', MODEL, PROMPT] + ([IMG] if IMG else []):
+    if not os.path.exists(f):
+        print(f'FAIL MISSING {f}'); print('VERDICT INVALID missing input'); sys.exit(3)
+WANT = E('WANT_SHA', '')
+if WANT:
+    try:
+        got = re.search(r'commit=(\w+)', open(f'{BIN}/.rbuild2').read()).group(1)
+    except Exception:
+        got = '?'
+    if not got.startswith(WANT[:9]) and not WANT.startswith(got[:9]):
+        print(f'FAIL WANT_SHA {WANT} but {BIN}/.rbuild2 commit={got}'); print('VERDICT INVALID wrong binary'); sys.exit(5)
+PTEXT = open(PROMPT, encoding='utf-8', errors='replace').read()
+print(f'SRVAB {TAG} mode={MODE} gpu={GPU} visits={VISITS} seeds={SEEDS} ntok={NTOK} prompt={PROMPT} ({len(PTEXT)} chars) '
+      f'img={IMG or "-"} A=[{ARMENV["A"]}] B=[{ARMENV["B"]}] engage=/{ENG}/ forbid_b=/{FORB}/', flush=True)
+if E('DRY', '0') == '1':
+    print('VERDICT DRY ok'); sys.exit(0)
+
+
+def card_used():
+    try:
+        r = subprocess.run(['nvidia-smi', '-i', GPU, '--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'],
+                           capture_output=True, text=True, timeout=10).stdout.split(',')
+        return int(r[0]), int(r[1])
+    except Exception:
+        return -1, -1
+
+
+def post(path, body, timeout):
+    req = urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', data=json.dumps(body).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def healthy():
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/health', timeout=5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def messages(text):
+    if not IMG:
+        return [{'role': 'user', 'content': text}]
+    mime = 'image/png' if IMG.endswith('.png') else 'image/jpeg'
+    uri = f'data:{mime};base64,' + base64.b64encode(open(IMG, 'rb').read()).decode()
+    return [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': text}]}]
+
+
+def copy_frac(reply, src, n=8):
+    w, s = reply.split(), src.split()
+    if len(w) < n:
+        return 0.0
+    grams = {tuple(s[i:i + n]) for i in range(len(s) - n + 1)}
+    hits = sum(1 for i in range(len(w) - n + 1) if tuple(w[i:i + n]) in grams)
+    return hits / max(1, len(w) - n + 1)
+
+
+def cell(text, seed, greedy):
+    body = {'messages': messages(text), 'max_tokens': NTOK, 'seed': seed, 'cache_prompt': False, 'stream': False}
+    body.update({'temperature': 0.0, 'top_k': 1} if greedy else {'temperature': 1.0})
+    body.update(REQ_EXTRA)
+    t0 = time.time(); r = post('/v1/chat/completions', body, CELL_S)
+    ch = r.get('choices', [])
+    txts = [((c.get('message') or {}).get('reasoning_content') or '') + '\n<<>>\n' + ((c.get('message') or {}).get('content') or '') for c in ch]
+    tm = r.get('timings') or {}
+    return {'wall': time.time() - t0, 'texts': txts, 'n_choices': len(ch), 'finish': [c.get('finish_reason') for c in ch],
+            'dec': tm.get('predicted_per_second'), 'pp': tm.get('prompt_per_second'), 'n_gen': tm.get('predicted_n'),
+            'n_prompt': tm.get('prompt_n'), 'draft_n': tm.get('draft_n'), 'draft_acc': tm.get('draft_n_accepted'),
+            'think_closed': bool(tm.get('think_loop_closed')), 'think_period': tm.get('think_loop_period')}
+
+
+def visit(k, arm):
+    d = f'{OUT}/v{k}.{arm}'; os.makedirs(d, exist_ok=True); log = f'{d}/server.log'
+    env = {kk: vv for kk, vv in os.environ.items() if not re.match(r'^(GGML|LLAMA|TURBO|IK2|AI4)_', kk)}
+    env.update(dict(x.split('=', 1) for x in shlex.split(ARMENV[arm])))
+    env.setdefault('LLAMA_ARG_NO_CACHE_DISK', '1')
+    cmd = [f'{BIN}/llama-server', '-m', MODEL, '--host', '127.0.0.1', '--port', str(PORT)] + ARGS
+    with open(f'{d}/cmd.txt', 'w') as f:
+        f.write(ARMENV[arm] + ' ' + shlex.join(cmd) + '\n')
+    peak = [0]; total = [0]; stop = [False]
+
+    def sampler():
+        while not stop[0]:
+            u, t = card_used(); peak[0] = max(peak[0], u); total[0] = int(E('CARD_MIB', '0')) or t or total[0]; time.sleep(1)
+    th = threading.Thread(target=sampler, daemon=True); th.start()
+    p = subprocess.Popen(cmd, env=env, stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+    res = {'arm': arm, 'k': k, 'cells': [], 'err': ''}
+    try:
+        t0 = time.time()
+        while not healthy():
+            if p.poll() is not None or time.time() - t0 > BOOT_S:
+                res['err'] = f'boot failed rc={p.poll()} after {time.time() - t0:.0f}s'; break
+            time.sleep(2)
+        if not res['err']:
+            res['boot_s'] = time.time() - t0
+            try:
+                if MODE in ('speed', 'loop'):
+                    for s in SEEDS:
+                        res['cells'].append(('long', s, cell(PTEXT, s, False)))
+                elif MODE == 'greedy':
+                    res['cells'].append(('long', 0, cell(PTEXT, 0, True)))
+                    if E('SHORT', '1') == '1':
+                        res['cells'].append(('short', 0, cell(SHORT_MSG, 0, True)))
+                else:
+                    res['cells'].append(('boot', 0, cell(E('BOOT_MSG', SHORT_MSG), 0, True)))
+            except Exception as ex:
+                res['err'] = f'request failed: {ex}'
+    finally:
+        os.killpg(p.pid, signal.SIGTERM)
+        try:
+            p.wait(60)
+        except Exception:
+            os.killpg(p.pid, signal.SIGKILL); p.wait()
+        time.sleep(3); stop[0] = True; th.join()
+    txt = open(log, errors='replace').read()
+    res['peak'], res['total'] = peak[0], total[0]
+    res['engaged'] = bool(ENG) and re.search(ENG, txt) is not None
+    res['bad'] = (m.group(0) if (m := re.search(BAD, txt)) else '')
+    res['forbid_hit'] = arm == 'B' and bool(FORB) and re.search(FORB, txt) is not None
+    res['req_ok'] = (not REQ) or re.search(REQ, txt) is not None
+    for ln in txt.splitlines():
+        if (SHOW and re.search(SHOW, ln)) or (ENG and re.search(ENG, ln)):
+            print(f'  LOG v{k}.{arm}: {ln.strip()[:240]}')
+    with open(f'{d}/cells.json', 'w') as f:
+        json.dump(res, f, indent=1, default=str)
+    for name, s, c in res['cells']:
+        cf = copy_frac(c['texts'][0] if c['texts'] else '', PTEXT)
+        acc = (c['draft_acc'] / c['draft_n']) if c['draft_n'] else None
+        print(f'ROW v{k}.{arm} {name} seed={s} dec={c["dec"]} pp={c["pp"]} n_gen={c["n_gen"]} n_prompt={c["n_prompt"]} '
+              f'acc={acc if acc is None else round(acc, 3)} copy8={cf:.3f} n_choices={c["n_choices"]} finish={c["finish"]} '
+              f'think_closed={c["think_closed"]}/{c["think_period"]} wall={c["wall"]:.1f}s', flush=True)
+    print(f'VISIT v{k}.{arm} boot={res.get("boot_s", -1):.0f}s peak={res["peak"]} MiB total={res["total"]} engaged={res["engaged"]} '
+          f'bad="{res["bad"]}" forbid_b={res["forbid_hit"]} require_ok={res["req_ok"]} err="{res["err"]}"', flush=True)
+    return res
+
+
+R = []; seen_b = False
+for k, arm in enumerate(VISITS, 1):
+    r = visit(k, arm); R.append(r)
+    sf = r['err'] or (f'forbidden log line "{r["bad"]}"' if r['bad'] else '')
+    if arm == 'B' and not seen_b:
+        seen_b = True
+        if not sf and ENG and not r['engaged']:
+            sf = f'no ENGAGE line /{ENG}/ in the first B visit'
+    if sf and (arm == 'B' or k == 1):
+        print(f'SMOKEFAIL {arm} v{k}: {sf}'); print(f'VERDICT INVALID SMOKEFAIL {sf}'); sys.exit(6)
+
+A = [r for r in R if r['arm'] == 'A']; B = [r for r in R if r['arm'] == 'B']
+why = []
+if any(r['err'] or r['bad'] for r in R):
+    why.append('a visit failed: ' + '; '.join(f'v{r["k"]}.{r["arm"]} {r["err"] or r["bad"]}' for r in R if r['err'] or r['bad']))
+if ENG:
+    eb, ea = sum(r['engaged'] for r in B), sum(r['engaged'] for r in A)
+    print(f'ENGAGE B {eb}/{len(B)} A {ea}/{len(A)} re=/{ENG}/')
+    if eb != len(B) or ea:
+        why.append(f'NOT-ENGAGED B {eb}/{len(B)} A {ea}/{len(A)}')
+if any(not r['req_ok'] for r in R):
+    why.append('REQUIRE /%s/ missing in v%s' % (REQ, ','.join(str(r['k']) for r in R if not r['req_ok'])))
+if any(r['peak'] > CAP for r in R):
+    why.append('VRAM peak over %d MiB: %s' % (CAP, ','.join(f'v{r["k"]}.{r["arm"]}={r["peak"]}' for r in R if r['peak'] > CAP)))
+if why:
+    print('VERDICT INVALID ' + ' | '.join(why)); sys.exit(0)
+
+if MODE == 'boot':
+    fr = [(r['total'] - r['peak']) for r in R]
+    print(f'BOOT free after cells (total - peak) MiB: ' + ' '.join(f'v{r["k"]}.{r["arm"]}={r["total"] - r["peak"]}' for r in R))
+    fb = [r for r in R if r['forbid_hit']]
+    if fb:
+        print('VERDICT FAIL FORBID_B line in B'); sys.exit(0)
+    if MIN_FREE and min(fr) < MIN_FREE:
+        print(f'VERDICT FAIL free {min(fr)} MiB < {MIN_FREE} MiB'); sys.exit(0)
+    print(f'VERDICT PASS booted {len(R)}/{len(R)}, min free {min(fr)} MiB'); sys.exit(0)
+
+if MODE == 'greedy':
+    def txt(r):
+        return [t for _, _, c in r['cells'] for t in c['texts']]
+    if len(A) >= 2 and txt(A[0]) != txt(A[1]):
+        print('VERDICT INVALID-NONDET A1 != A2 (the test cannot decide)'); sys.exit(0)
+    diffs = []
+    for (n, _, ca), (_, _, cb) in zip(A[0]['cells'], B[0]['cells']):
+        for i, (ta, tb) in enumerate(zip(ca['texts'], cb['texts'])):
+            if ta != tb:
+                j = next((x for x in range(min(len(ta), len(tb))) if ta[x] != tb[x]), min(len(ta), len(tb)))
+                diffs.append(f'{n}[{i}] first diff at char {j} of {len(ta)}')
+    print('VERDICT ' + ('IDENT-DIFFER ' + '; '.join(diffs) + ' (next: KLD row, rounding is lossless only at KLD delta < 0.0001)'
+                        if diffs else f'IDENTICAL ({sum(len(c["texts"]) for _, _, c in A[0]["cells"])} replies, A1 == A2 == B)'))
+    sys.exit(0)
+
+if MODE == 'loop':
+    for arm, rs in (('A', A), ('B', B)):
+        cs = [c for r in rs for _, _, c in r['cells']]
+        per = [c['think_period'] for c in cs if c['think_closed']]
+        print(f'LOOP {arm}: cells {len(cs)} think_closed {len(per)} periods {per} mean n_gen {st.mean([c["n_gen"] or 0 for c in cs]):.0f}')
+    bp = sum(1 for r in B for _, _, c in r['cells'] if c['think_closed'] and (c['think_period'] or 0) >= 2)
+    ap = sum(1 for r in A for _, _, c in r['cells'] if c['think_closed'] and (c['think_period'] or 0) >= 2)
+    if any(r['forbid_hit'] for r in B):
+        print('VERDICT FAIL FORBID_B line in B (false fire)'); sys.exit(0)
+    want = E('LOOP_EXPECT', 'fire')
+    if want == 'fire':
+        print('VERDICT ' + ('PASS' if bp >= 1 and ap == 0 else 'NOT-EXERCISED') + f' B period closes {bp}, A {ap}')
+    else:
+        print('VERDICT ' + ('PASS no false fire' if bp == 0 else f'FAIL false fire {bp}') + f' (A {ap})')
+    sys.exit(0)
+
+# speed: per seed, mean of the A visits vs mean of the B visits
+dec = {'A': {}, 'B': {}}; pp = {'A': {}, 'B': {}}; acc = {'A': [], 'B': []}; cp = []
+for r in R:
+    for _, s, c in r['cells']:
+        if c['dec']:
+            dec[r['arm']].setdefault(s, []).append(c['dec']); pp[r['arm']].setdefault(s, []).append(c['pp'] or 0)
+        if c['draft_n']:
+            acc[r['arm']].append(c['draft_acc'] / c['draft_n'])
+        cp.append(copy_frac(c['texts'][0] if c['texts'] else '', PTEXT))
+        if (c['n_gen'] or 0) < min(NTOK, 5120) and c['finish'] and c['finish'][0] != 'length':
+            print(f'NOTE v{r["k"]}.{r["arm"]} seed {s}: reply stopped at {c["n_gen"]} tokens ({c["finish"]})')
+seeds = sorted(set(dec['A']) & set(dec['B']))
+if not seeds:
+    print('VERDICT INVALID no paired seed'); sys.exit(0)
+da = st.mean(st.mean(dec['A'][s]) for s in seeds); db = st.mean(st.mean(dec['B'][s]) for s in seeds)
+pa = st.mean(st.mean(pp['A'][s]) for s in seeds); pb = st.mean(st.mean(pp['B'][s]) for s in seeds)
+per = [100 * (st.mean(dec['B'][s]) / st.mean(dec['A'][s]) - 1) for s in seeds]
+d = 100 * (db / da - 1)
+print(f'DECSUM A {da:.2f} B {db:.2f} ({d:+.2f}%) per-seed {[round(x, 2) for x in per]} prefill A {pa:.1f} B {pb:.1f} '
+      f'({100 * (pb / pa - 1):+.2f}%) acc A {st.mean(acc["A"]) if acc["A"] else "-"} B {st.mean(acc["B"]) if acc["B"] else "-"} '
+      f'copy8 max {max(cp):.3f}')
+sus = []
+if not (DLO <= da <= DHI and DLO <= db <= DHI):
+    sus.append(f'decode outside {DLO:g}..{DHI:g}')
+if max(cp) > 0.30:
+    sus.append(f'reply copies the prompt (copy8 {max(cp):.2f})')
+SUSP = float(E('SUSPECT_PCT', '10'))
+if abs(d) > SUSP:
+    sus.append(f'delta {d:+.1f}% > {SUSP:g}% (one change rarely moves speed this much)')
+if sus:
+    print('VERDICT INVALID-SUSPECT ' + '; '.join(sus) + ' (look at the raw rows first)'); sys.exit(0)
+same = all(x > 0 for x in per) or all(x < 0 for x in per)
+w = 'GAIN' if d > 1 and same else 'LOSS' if d < -1 and same else 'FLAT'
+print(f'VERDICT {w} decode {d:+.2f}% over {len(seeds)} paired seed(s) (screen; a gate needs 6 seeds ABBA)')
