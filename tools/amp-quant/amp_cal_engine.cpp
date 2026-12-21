@@ -1608,9 +1608,10 @@ std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::s
         }
         if (docs.size() < 8u) {
             std::vector<AmpCalibDocSplit> para_docs;
-            const std::vector<AmpCalibDocSplit> src_docs = docs.empty()
-                ? std::vector<AmpCalibDocSplit>{{ text, "" }}
-                : docs;
+            std::vector<AmpCalibDocSplit> src_docs = docs;
+            if (src_docs.empty()) {
+                src_docs.push_back({ text, "" });
+            }
             for (const auto & sdoc : src_docs) {
                 const size_t base_idx = para_docs.size();
                 std::string cur;
