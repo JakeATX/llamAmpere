@@ -11,6 +11,7 @@
 // the GPU boot plan in the handoff checks the real reserve / rebuild steps.
 #include "../src/llama-moe-cache-policy.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +43,7 @@ struct sim_card {
     bool   enabled = true;
     size_t keep = 0;                 // MOECACHE-FIT floor (production: max(1,024 MiB, LLAMA_MOE_CACHE_KEEP_FREE_MIB))
     bool   check_first = false;      // MOECACHE-FIT: LLAMA_MOE_CACHE_KEEP_FREE_MIB set (judges a boot that fits)
+    size_t first_keep = 0;           // MOECACHE-FIT fix: the check_first floor (production: KEEP_FREE_MIB itself; 0 = keep)
     int    reserves = 0, rebuilds = 0, free_calls = 0, cache_calls = 0, engaged = 0;
     size_t free_after_buffer = 0;    // free VRAM beside the buffer after the last good reserve
     size_t last_engaged_actual = 0;
@@ -50,7 +52,7 @@ static llama_moe_boot_result run_sim(sim_card & c) {
     llama_moe_boot_cfg cfg;
     cfg.enabled = c.enabled; cfg.later_bytes = c.later; cfg.margin_bytes = c.margin;
     cfg.min_cache_bytes = 256 * MiB; cfg.step_bytes = MiB; cfg.force_min_bytes = 128 * MiB;
-    cfg.keep_bytes = c.keep; cfg.check_first = c.check_first;
+    cfg.keep_bytes = c.keep; cfg.check_first = c.check_first; cfg.first_keep_bytes = c.first_keep;
     llama_moe_boot_ops ops;
     ops.reserve = [&](llama_moe_boot_fail & f) {
         c.reserves++;
@@ -339,6 +341,60 @@ static void test_keep_floor() {
     set_env("LLAMA_MOE_CACHE_KEEP_FREE_MIB", nullptr);
 }
 
+// fork (MOECACHE-FIT fix, Neon review 12-21): one case per P0/P1 finding
+static void test_review_fixes() {
+    // P0 #1: a phase arena allocated in the constructor (not yet `configured`) disarms the retry
+    llama_moe_boot_arm_in a; a.has_cache = true; a.auto_sized = true;
+    CHECK(llama_moe_boot_armed(a));
+    a.phase_arena_exists = true;
+    CHECK(!llama_moe_boot_armed(a) && llama_moe_boot_log_arming(a)); // NOT armed, and the line says so
+    a.phase_arena_exists = false; a.phase_arena_configured = true;
+    CHECK(!llama_moe_boot_armed(a));
+    a.phase_arena_configured = false;
+    for (int i = 0; i < 7; ++i) { // every other owner disarms as before
+        llama_moe_boot_arm_in b = a;
+        bool * f[] = { &b.ink_stream, &b.ink_loan, &b.elastic_kv, &b.ub_loan, &b.kv_tier, &b.moe_peer, &b.compute_peer };
+        *f[i] = true;
+        CHECK(!llama_moe_boot_armed(b));
+    }
+    llama_moe_boot_arm_in e = a; e.auto_sized = false; CHECK(!llama_moe_boot_armed(e) && !llama_moe_boot_log_arming(e)); // explicit size
+
+    // P1 #5: LLAMA_MOE_CACHE_BOOT_RETRY=0: not armed and no log line at all
+    llama_moe_boot_arm_in k = a; k.enabled = false;
+    CHECK(!llama_moe_boot_armed(k) && !llama_moe_boot_log_arming(k));
+
+    // P1 #3: a cut to no cache turns the scheduler's own expert cache off; a cache that stays keeps the mode
+    CHECK(llama_moe_boot_mode_after_rebuild(false, LLAMA_MOE_CACHE_MODE_AUTO) == LLAMA_MOE_CACHE_MODE_OFF);
+    CHECK(llama_moe_boot_mode_after_rebuild(false, LLAMA_MOE_CACHE_MODE_ON) == LLAMA_MOE_CACHE_MODE_OFF);
+    CHECK(llama_moe_boot_mode_after_rebuild(false, LLAMA_MOE_CACHE_MODE_UNSPECIFIED) == LLAMA_MOE_CACHE_MODE_OFF);
+    CHECK(llama_moe_boot_mode_after_rebuild(true, LLAMA_MOE_CACHE_MODE_AUTO) == LLAMA_MOE_CACHE_MODE_AUTO);
+
+    // P1 #2 (the review's case): 8,200 MiB free, 1,000 MiB cache, buffer 7,300 MiB, floor 1,024. Reserve 1 fails, the cache is cut
+    // to 0, reserve 2 works with 900 MiB free: no cache left to cut, so the working boot is kept (short_keep), not failed
+    sim_card c; c.total = 24576 * MiB; c.free_before = 8200 * MiB; c.cache = 1000 * MiB; c.need = 7300 * MiB; c.keep = 1024 * MiB;
+    auto r = run_sim(c);
+    CHECK(r.ok && r.short_keep && c.cache == 0 && r.reserves == 2 && c.free_after_buffer == 900 * MiB);
+    // same, but the second reserve fails too (buffer grew): still the old failure
+    c = sim_card(); c.total = 24576 * MiB; c.free_before = 8200 * MiB; c.cache = 1000 * MiB; c.need = 7300 * MiB; c.keep = 1024 * MiB;
+    c.growth_per_reserve = 1000 * MiB;
+    r = run_sim(c);
+    CHECK(!r.ok && !r.short_keep);
+    // P1 #4: LLAMA_MOE_CACHE_KEEP_FREE_MIB=512 on a boot that fits with 700 MiB free: no cut (700 >= 512), one reserve
+    sim_card t; t.total = 8192 * MiB; t.free_before = 7700 * MiB; t.cache = 3000 * MiB; t.need = 4000 * MiB;
+    t.keep = 1024 * MiB; t.first_keep = 512 * MiB; t.check_first = true;
+    r = run_sim(t);
+    CHECK(r.ok && !r.short_keep && r.reserves == 1 && r.shrinks == 0 && t.cache == 3000 * MiB && t.free_after_buffer == 700 * MiB);
+    // ... and with 300 MiB free it is cut to leave 512 MiB (not 1,024)
+    t.free_before = 7300 * MiB; t.cache = 3000 * MiB; t.reserves = t.free_calls = t.engaged = t.rebuilds = 0;
+    r = run_sim(t);
+    CHECK(r.ok && r.shrinks == 1 && t.free_after_buffer >= 512 * MiB && t.free_after_buffer < 514 * MiB);
+    // a failed reserve still uses the 1,024 MiB cut floor
+    t.free_before = 6500 * MiB; t.cache = 3000 * MiB; t.reserves = t.free_calls = t.engaged = t.rebuilds = 0;
+    r = run_sim(t);
+    CHECK(r.ok && t.free_after_buffer >= 1024 * MiB && t.free_after_buffer < 1026 * MiB);
+    fprintf(stderr, "  review fixes: phase arena disarms, =0 silent, cut-to-0 turns sched cache off, post-failure working boot kept, KEEP_FREE_MIB=512 honoured\n");
+}
+
 static void test_properties() {
     std::mt19937_64 rng(20261217);
     for (int i = 0; i < 20000; ++i) {
@@ -372,6 +428,7 @@ int main() {
     test_boundaries();
     test_retry();
     test_keep_floor();
+    test_review_fixes();
     test_properties();
     if (n_fail) {
         fprintf(stderr, "test-moe-cache-bootfit: %d FAILED\n", n_fail);

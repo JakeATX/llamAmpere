@@ -284,6 +284,7 @@ struct llama_moe_boot_cfg {
     size_t later_bytes     = 0;
     size_t margin_bytes    = 0;
     size_t keep_bytes      = 0;
+    size_t first_keep_bytes = 0; // check_first floor while no reserve has failed (0 = keep_bytes); production: KEEP_FREE_MIB itself
     bool   check_first     = false;
     size_t min_cache_bytes = 0;
     size_t step_bytes      = 0;
@@ -301,10 +302,27 @@ struct llama_moe_boot_result {
     bool        ok          = false;
     int         reserves    = 0;
     int         shrinks     = 0;
-    bool        short_keep  = false; // check_first only: accepted below the floor (no further cut possible, never failed)
+    bool        short_keep  = false; // accepted below the floor: the last reserve worked and no further cut is possible
     const char * why        = "";
 };
 llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const llama_moe_boot_ops & ops);
+
+// fork (MOECACHE-FIT fix): the arming rules of sched_reserve_boot(), pure so the tests cover them
+struct llama_moe_boot_arm_in {
+    bool enabled = true;          // LLAMA_MOE_CACHE_BOOT_RETRY not "0"
+    bool has_cache = false, auto_sized = false, no_alloc = false;
+    bool ink_stream = false, ink_loan = false, elastic_kv = false, ub_loan = false, kv_tier = false;
+    bool phase_arena_exists = false;     // kv_stream_phase_arena.arena (allocated in the constructor)
+    bool phase_arena_configured = false; // set only inside sched_reserve()
+    bool moe_peer = false, compute_peer = false;
+};
+bool llama_moe_boot_armed(const llama_moe_boot_arm_in & a);
+// the one INFO line saying whether the retry covers the automatic cache: never with the kill switch (=0 prints nothing)
+bool llama_moe_boot_log_arming(const llama_moe_boot_arm_in & a);
+// after a boot cut: with no llama_moe_cache left the scheduler's own expert cache stays off (it would take the freed VRAM)
+static inline llama_moe_cache_mode llama_moe_boot_mode_after_rebuild(bool cache_left, llama_moe_cache_mode mode) {
+    return cache_left ? mode : LLAMA_MOE_CACHE_MODE_OFF;
+}
 
 // Explicit total budget (--moe-cache-mib N) distribution across GPUs with water-filling surplus
 // redistribution: devices whose proportional share exceeds their host expert cap (or free VRAM cap
