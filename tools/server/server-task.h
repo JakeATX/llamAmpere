@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "pit.h"
 #include "llama.h"
 #include "prompt-cache-admission.h"
 
@@ -126,6 +127,7 @@ struct task_params {
 
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
+    bool pit                 = false; // served-distribution calibration gate: per-token PIT values in the final response (needs LLAMA_SERVER_PIT=1)
 
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
@@ -419,6 +421,7 @@ struct completion_token_output {
         float prob;
     };
     std::vector<prob_info> probs;
+    common_pit_value pit; // served-distribution calibration gate (only set while task_params::pit is active)
 
     json to_json(bool post_sampling_probs) const;
 
@@ -450,6 +453,16 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
+
+    // served-distribution calibration gate (task_params::pit): one entry per generated token, in order
+    bool pit_on = false;
+    bool pit_active = false; // computed for this request (false: asked for, but not computed; see pit_note)
+    std::string pit_note; // what distribution the values refer to, or why the request's sampler chain could not be replayed
+    std::vector<common_pit_value> pit_log;
+    uint64_t pit_rows_full = 0, pit_rows_topk = 0; // which verify rows the values came from
+    bool     pit_mb_on = false;                    // mode-biased acceptance requested for this slot
+    uint64_t pit_pq_pos = 0, pit_pq_mb_kept = 0, pit_pq_extra = 0; // the sampler's direct p/q counters
+    json pit_to_json() const;
     std::vector<std::string>  response_fields;
 
     task_params generation_params;

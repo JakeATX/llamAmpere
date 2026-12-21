@@ -3533,6 +3533,172 @@ llama_token common_sampler_reasoning_rescue_eog(struct common_sampler * gsmpl, l
     return first;
 }
 
+// Served-distribution calibration gate (PIT): the distribution the request's sampler draws from at one position.
+// Replays the chain on a full-vocabulary logits row up to, but not including, the final dist sampler, then takes the
+// softmax of the surviving candidates' logits (what dist does). Only chains whose samplers are stateless and
+// deterministic are replayed: logit-bias, top-k, top-p, min-p, typical, top-n-sigma, temp, temp-ext (and disabled "?x"
+// samplers). Penalties, DRY, XTC, mirostat, adaptive-p, grammar and a greedy tail return false with a reason.
+static bool common_pit_chain_name_ok(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    if (name[0] == '+' || name[0] == '-') { // backend support marker added by the sampler graph
+        ++name;
+    }
+    if (name[0] == '?') {
+        return true;
+    }
+    static const char * ok[] = { "logit-bias", "top-k", "top-p", "min-p", "typical", "top-n-sigma", "temp", "temp-ext" };
+    for (const char * o : ok) {
+        if (strcmp(name, o) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool common_sampler_pit_chain_supported(const struct llama_sampler * chain, std::string * why) {
+    auto fail = [&](const std::string & m) {
+        if (why) { *why = m; }
+        return false;
+    };
+    const int32_t n = chain ? llama_sampler_chain_n(chain) : 0;
+    if (n < 1) {
+        return fail("empty sampler chain");
+    }
+    for (int32_t i = 0; i + 1 < n; ++i) {
+        const char * name = llama_sampler_name(llama_sampler_chain_get(const_cast<llama_sampler *>(chain), i));
+        if (!common_pit_chain_name_ok(name)) {
+            return fail(std::string("sampler '") + (name ? name : "?") + "' is stateful or random; the PIT gate needs a stateless chain");
+        }
+    }
+    const char * last = llama_sampler_name(llama_sampler_chain_get(const_cast<llama_sampler *>(chain), n - 1));
+    if (last == nullptr || (strcmp(last, "dist") != 0 && strcmp(last, "+dist") != 0 && strcmp(last, "-dist") != 0)) {
+        return fail(std::string("chain ends in '") + (last ? last : "?") + "', not a distribution draw (greedy and mirostat have no distribution to test)");
+    }
+    return true;
+}
+
+// runs chain[start .. n-2] on `cur` and turns the survivors into (ids, weights); weights are exp(logit - max). Tokens more than 60
+// nats below the best keep a floor weight of 1e-27 (support kept, total mass about 1e-22) so a full row costs one exp per likely token only.
+static bool common_pit_finish(struct llama_sampler * chain, int32_t start, std::vector<llama_token_data> & cur,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why) {
+    ids.clear();
+    weights.clear();
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    const int32_t n = llama_sampler_chain_n(chain);
+    for (int32_t i = start; i + 1 < n; ++i) {
+        llama_sampler_apply(llama_sampler_chain_get(chain, i), &cur_p);
+    }
+    float max_l = -INFINITY;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        max_l = std::max(max_l, cur_p.data[i].logit);
+    }
+    if (!std::isfinite(max_l)) {
+        if (why) { *why = "no candidate with a finite logit"; }
+        return false;
+    }
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        const float l = cur_p.data[i].logit;
+        if (l == -INFINITY) {
+            continue;
+        }
+        const double d = (double) l - (double) max_l;
+        ids.push_back(cur_p.data[i].id);
+        weights.push_back(d > -60.0 ? std::exp(d) : 1e-27);
+    }
+    return true;
+}
+
+bool common_sampler_pit_chain_dist(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why,
+        std::vector<llama_token_data> * scratch) {
+    ids.clear();
+    weights.clear();
+    if (logits == nullptr || n_vocab <= 0) {
+        if (why) { *why = "no logits row"; }
+        return false;
+    }
+    if (!common_sampler_pit_chain_supported(chain, why)) {
+        return false;
+    }
+    std::vector<llama_token_data> local;
+    std::vector<llama_token_data> & cur = scratch ? *scratch : local;
+    cur.resize((size_t) n_vocab);
+    for (llama_token t = 0; t < n_vocab; ++t) {
+        cur[(size_t) t] = llama_token_data{ t, logits[t], 0.0f };
+    }
+    return common_pit_finish(chain, 0, cur, ids, weights, why);
+}
+
+bool common_sampler_pit_supported(struct common_sampler * gsmpl, std::string * why) {
+    if (gsmpl->grmr || gsmpl->rbudget) {
+        if (why) { *why = "grammar or reasoning budget active"; }
+        return false;
+    }
+    if (common_sampler_rtb_hash_enabled()) {
+        if (why) { *why = "LLAMA_RTB_HASHSAMPLE keyed draws are on (identity test mode, not the shipped sampler)"; }
+        return false;
+    }
+    return common_sampler_pit_chain_supported(gsmpl->chain, why);
+}
+
+bool common_sampler_pit_dist(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why,
+        std::vector<llama_token_data> * scratch) {
+    if (!common_sampler_pit_supported(gsmpl, why)) {
+        return false;
+    }
+    return common_sampler_pit_chain_dist(gsmpl->chain, logits, n_vocab, ids, weights, why, scratch);
+}
+
+// a candidate row (ids + logits, e.g. the card's top-K already biased and top-k'd): run chain[start ..] on it
+bool common_sampler_pit_chain_dist_cands(struct llama_sampler * chain, int32_t start, const llama_token * cand_ids,
+        const float * cand_logits, int32_t n, std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why,
+        std::vector<llama_token_data> * scratch) {
+    ids.clear();
+    weights.clear();
+    if (cand_ids == nullptr || cand_logits == nullptr || n <= 0) {
+        if (why) { *why = "no candidate row"; }
+        return false;
+    }
+    if (!common_sampler_pit_chain_supported(chain, why)) {
+        return false;
+    }
+    std::vector<llama_token_data> local;
+    std::vector<llama_token_data> & cur = scratch ? *scratch : local;
+    cur.resize((size_t) n);
+    for (int32_t i = 0; i < n; ++i) {
+        cur[(size_t) i] = llama_token_data{ cand_ids[i], cand_logits[i], 0.0f };
+    }
+    return common_pit_finish(chain, start, cur, ids, weights, why);
+}
+
+// a GPU top-K candidate row: the chain is replayed from the same split point the production CPU tail starts at, so the
+// distribution is the one production draws from on that row
+bool common_sampler_pit_dist_topk(struct common_sampler * gsmpl, const llama_token * cand_ids, const float * cand_logits, int32_t n,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why,
+        std::vector<llama_token_data> * scratch) {
+    if (!common_sampler_pit_supported(gsmpl, why)) {
+        ids.clear();
+        weights.clear();
+        return false;
+    }
+    if (gsmpl->gpu_top_k <= 0) {
+        if (why) { *why = "this chain has no GPU top-K split"; }
+        ids.clear();
+        weights.clear();
+        return false;
+    }
+    return common_sampler_pit_chain_dist_cands(gsmpl->chain, gsmpl->topk_backend_first_cpu_idx, cand_ids, cand_logits, n,
+            ids, weights, why, scratch);
+}
+
+// the production sampler has a reasoning budget (a forced think-block close moved the tracker in): its law is "forced token", not the chain's
+bool common_sampler_has_rbudget(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->rbudget != nullptr;
+}
+
 // helpers
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
