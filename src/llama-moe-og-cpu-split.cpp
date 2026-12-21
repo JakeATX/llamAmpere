@@ -599,6 +599,76 @@ static void aif25_rotate_pack_x_q8_1_fast(
 #endif
 }
 
+static inline void aif25_extract_t_scalar(int t, const uint32_t rp[10], uint32_t f[4]) {
+    const int w_base  = (t * 5) >> 1;
+    const uint32_t wa = rp[w_base];
+    const uint32_t wb = rp[w_base + 1];
+    const uint32_t wc = rp[w_base + 2];
+    const uint32_t wd = rp[(w_base + 3 == 10) ? 0 : (w_base + 3)];
+    if ((t & 1) == 0) {
+        f[0] = wa;
+        f[1] = (wa >> 20) | (wb << 12);
+        f[2] = (wb >>  8) | (wc << 24);
+        f[3] = (wb >> 28) | (wc <<  4);
+    } else {
+        f[0] = (wa >> 16) | (wb << 16);
+        f[1] = (wb >>  4) | (wc << 28);
+        f[2] = (wb >> 24) | (wc <<  8);
+        f[3] = (wc >> 12) | (wd << 20);
+    }
+}
+
+static inline int32_t aif25_dot_128_q8_scalar_inline(const uint32_t rp[10], const int8_t x128_packed[128]) {
+    static const int kg_ord[4] = { 0, 2, 1, 3 };
+    int32_t sum = 0;
+    for (int t = 0; t < 4; ++t) {
+        uint32_t f[4];
+        aif25_extract_t_scalar(t, rp, f);
+        for (int sl = 0; sl < 4; ++sl) {
+            const uint32_t fw = f[kg_ord[sl]];
+            const int8_t * xp = x128_packed + t * 32 + sl * 8;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t u0, u1;
+                ggml_aif25_v3_decode_state_u8((fw >> (5 * j)) & 0xFFFFu, &u0, &u1);
+                sum += (int32_t) u0 * (int32_t) xp[2 * j + 0] +
+                       (int32_t) u1 * (int32_t) xp[2 * j + 1];
+            }
+        }
+    }
+    return sum;
+}
+
+static void aif25_vec_dot_slab_q8_scalar_inline(
+        ggml_type type, const uint8_t * slab, int64_t K,
+        const int8_t * x_q8_packed, const float * x_d, const float * x_s, float * y16) {
+    const int span       = ggml_aif25_v3_span(type);
+    const int sc_n       = span / AIF25_V3_CHUNK_K;
+    const size_t blk_b   = (span == 256) ? (size_t) AIF25_V3_SPAN256_BYTES : (size_t) AIF25_V3_SPAN128_BYTES;
+    const int64_t n_span = K / span;
+    for (int r = 0; r < AIF25_V3_SLAB_ROWS; ++r) {
+        float acc = 0.0f;
+        for (int64_t sp = 0; sp < n_span; ++sp) {
+            const uint8_t * blk = slab + (size_t) sp * blk_b;
+            uint16_t hf;
+            std::memcpy(&hf, blk + (size_t) r * 2u, sizeof(hf));
+            const float d = fp16_to_fp32(hf);
+            if (d == 0.0f) {
+                continue;
+            }
+            for (int ch = 0; ch < sc_n; ++ch) {
+                uint32_t rp[10];
+                std::memcpy(rp,
+                            blk + AIF25_V3_SCALE_BYTES + (size_t) ch * AIF25_V3_CHUNK_BYTES + (size_t) r * AIF25_V3_ROW_CHUNK_BYTES,
+                            sizeof(rp));
+                const int64_t ch_idx = sp * sc_n + ch;
+                const int32_t dp = aif25_dot_128_q8_scalar_inline(rp, x_q8_packed + (size_t) ch_idx * 128u);
+                acc = std::fmaf(d, std::fmaf(x_s[ch_idx], -AIF25_V3_IH3_BIAS, (float) dp * x_d[ch_idx]), acc);
+            }
+        }
+        y16[r] = acc;
+    }
+}
+
 static void aif25_slab_dot_batch(
         ggml_type type, const uint8_t * slab, int64_t K, int nt,
         const int8_t * const * xq, const float * const * xd, const float * const * xs,
@@ -627,7 +697,7 @@ static void aif25_slab_dot_batch(
 #endif
     (void) skip_zero;
     for (int t = 0; t < nt; ++t) {
-        ggml_aif25_v3_vec_dot_slab_q8_avx2(type, slab, K, 0, xq[t], xd[t], xs[t], os[t]);
+        aif25_vec_dot_slab_q8_scalar_inline(type, slab, K, xq[t], xd[t], xs[t], os[t]);
     }
 }
 
@@ -1009,9 +1079,9 @@ struct llama_moe_og_cpu_pool::impl {
                     polls = 0;
                     if (clk::now() > spin_until) {
                         std::unique_lock<std::mutex> lk(sleep_mu);
-                        sleepers.fetch_add(1, std::memory_order_relaxed);
-                        sleep_cv.wait(lk, [&] { return stop.load(std::memory_order_relaxed) || gen.load(std::memory_order_acquire) != seen; });
-                        sleepers.fetch_sub(1, std::memory_order_relaxed);
+                        sleepers.fetch_add(1, std::memory_order_seq_cst);
+                        sleep_cv.wait(lk, [&] { return stop.load(std::memory_order_seq_cst) || gen.load(std::memory_order_seq_cst) != seen; });
+                        sleepers.fetch_sub(1, std::memory_order_seq_cst);
                     }
                 }
             }
@@ -1035,11 +1105,11 @@ struct llama_moe_og_cpu_pool::impl {
                     for (int i = 0; i < 64; ++i) { cpu_relax(); }
                 } else {
                     std::unique_lock<std::mutex> lk(sleep_mu);
-                    sleepers.fetch_add(1, std::memory_order_relaxed);
+                    sleepers.fetch_add(1, std::memory_order_seq_cst);
                     sleep_cv.wait_for(lk, std::chrono::milliseconds(1), [&] {
-                        return stop.load(std::memory_order_relaxed) || q_head.load(std::memory_order_acquire) != tail;
+                        return stop.load(std::memory_order_seq_cst) || q_head.load(std::memory_order_seq_cst) != tail;
                     });
-                    sleepers.fetch_sub(1, std::memory_order_relaxed);
+                    sleepers.fetch_sub(1, std::memory_order_seq_cst);
                 }
                 continue;
             }
@@ -1156,7 +1226,7 @@ struct llama_moe_og_cpu_pool::impl {
             const auto t0 = clk::now();
             const uint64_t h = q_head.load(std::memory_order_relaxed);
             q[h & (Q_CAP - 1)] = job;
-            q_head.store(h + 1, std::memory_order_release);
+            q_head.store(h + 1, std::memory_order_seq_cst);
             if (sleepers.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lk(sleep_mu);
                 sleep_cv.notify_all();
@@ -1244,6 +1314,12 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     if (pimpl->running) {
         return true;
     }
+#if !CS_HAS_AVX2_FMA
+    if (env_int("GGML_MOE_CPU_SPLIT_ALLOW_SCALAR", 0, 0, 1) == 0) {
+        LLAMA_LOG_INFO("llama_moe_og_cpu_split: off (built without AVX2+FMA; set GGML_MOE_CPU_SPLIT_ALLOW_SCALAR=1 to force scalar)\n");
+        return false;
+    }
+#endif
     int n_mxfp4 = 0, n_aif25 = 0;
     int first_mxfp4 = -1, first_aif25 = -1;
     for (int i = 0; i < (int) pimpl->layers.size(); ++i) {
@@ -1453,7 +1529,7 @@ void llama_moe_og_cpu_pool::submit(const llama_moe_og_cs_job & job) {
         cpu_relax();
     }
     pimpl->q[h & (Q_CAP - 1)] = job;
-    pimpl->q_head.store(h + 1, std::memory_order_release);
+    pimpl->q_head.store(h + 1, std::memory_order_seq_cst);
     if (pimpl->sleepers.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(pimpl->sleep_mu);
         pimpl->sleep_cv.notify_all();

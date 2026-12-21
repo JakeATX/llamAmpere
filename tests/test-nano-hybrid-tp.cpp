@@ -965,7 +965,13 @@ static std::string write_synth_nemochonk_gguf(const char * tag) {
     }
 
     std::string path = (std::filesystem::temp_directory_path() /
-            ("test_nano_hybrid_tp_" + std::string(tag) + "_" + std::to_string((long) getpid()) + ".gguf")).string();
+            ("test_nano_hybrid_tp_" + std::string(tag) + "_" +
+#ifdef _WIN32
+             std::to_string((long) _getpid())
+#else
+             std::to_string((long) getpid())
+#endif
+             + ".gguf")).string();
     gguf_write_to_file(gctx, path.c_str(), false);
     ggml_free(tctx);
     gguf_free(gctx);

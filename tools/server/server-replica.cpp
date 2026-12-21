@@ -1262,6 +1262,11 @@ bool server_replica_pool::load_all() {
             max_np_idx = r;
         }
     }
+    // Multi-replica runs spawn one model instance per GPU; prevent default-ON single-slot
+    // ONEGRAPH CPU-split from creating colliding host thread pools pinned to identical cores.
+    if (plan_.replica_params.size() > 1 && common_get_env("GGML_MOE_CPU_SPLIT").empty()) {
+        common_set_env("GGML_MOE_CPU_SPLIT", "0");
+    }
     common_arch_defaults_apply(plan_.replica_params[max_np_idx]);
 
     common_fit_env_snapshot base_env;
