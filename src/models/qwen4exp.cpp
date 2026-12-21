@@ -4551,6 +4551,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         static const int64_t k_draft = [] {
             const char * e = getenv("LLAMA_MTP_DRAFT_NEXP");
             if (!e || !*e) {
+                // SWP-DRAFTEXP: the generic name; also read here so the cache-serve check below sizes for the same k
+                e = getenv("LLAMA_SPEC_DRAFT_TOPK");
+            }
+            if (!e || !*e) {
                 return (int64_t) 0;
             }
             char * end = nullptr;

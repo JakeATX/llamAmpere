@@ -93,6 +93,9 @@ struct llama_cparams {
     // expert keep policy (#215/#217): keep_default for layers past the table, -1 = keep every expert
     int32_t              moe_keep_default = -1;
     std::vector<int32_t> moe_keep_layer;
+    // fork (SWP-DRAFTEXP, LLAMA_SPEC_DRAFT_TOPK=N): MTP draft context only, the MoE router keeps its top N experts
+    // (weights renormalised); 0 = off. The target verify context never reads it, so the output is unchanged.
+    int32_t              moe_draft_topk = 0;
 
     // MTP draft context attention window (0 = full attention) and sink positions
     uint32_t draft_attn_window = 0;

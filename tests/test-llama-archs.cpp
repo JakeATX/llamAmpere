@@ -2115,6 +2115,207 @@ static int test_nemochonk_mtp(const size_t seed, const float stdev) {
     return !ok;
 }
 
+// [SWP-DRAFTEXP] LLAMA_SPEC_DRAFT_TOPK=N: the MTP draft context routes its MoE block through the top N experts (weights
+// renormalised: to 1 with expert_weights_norm, to the full top-k sum without it); the trunk (verify) context is untouched.
+// Checks: unset / "0" / N >= k build the draft exactly as before (bit-identical logits); N < k changes the draft logits, the
+// draft graph selects N experts while the trunk still selects k, the trunk logits stay bit-identical with the flag set, and
+// the kept weights sum to 1 (norm) or to the probability sum of the full top-k (no norm).
+static int draftexp_setenv(const char * v) {
+#ifdef _WIN32
+    return _putenv_s("LLAMA_SPEC_DRAFT_TOPK", v ? v : "");
+#else
+    return v ? setenv("LLAMA_SPEC_DRAFT_TOPK", v, 1) : unsetenv("LLAMA_SPEC_DRAFT_TOPK");
+#endif
+}
+
+struct draftexp_cb_state {
+    int64_t            mtp_il   = -1;
+    int64_t            n_topk   = -1; // ne[0] of ffn_moe_topk of the MTP layer (draft) or the trunk MoE layer
+    std::vector<float> probs;         // ffn_moe_probs  [n_expert, T]
+    std::vector<int32_t> sorted;      // ffn_moe_argsort [n_expert, T], descending
+    std::vector<float> kept;          // ffn_moe_weights_norm (norm) / ffn_moe_weights_draft_topk (no norm) [N, T]
+    int64_t            n_expert = 0;
+    int64_t            n_tok    = 0;
+};
+
+static bool draftexp_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = (draftexp_cb_state *) user_data;
+    const std::string sfx = "-" + std::to_string(st->mtp_il);
+    const std::string name = t->name;
+    auto is = [&](const char * base) { return name == std::string(base) + sfx; };
+    const bool hit = is("ffn_moe_topk") || is("ffn_moe_probs") || is("ffn_moe_argsort") || is("ffn_moe_weights_norm") ||
+            is("ffn_moe_weights_draft_topk");
+    if (ask || !hit) {
+        return true;
+    }
+    auto get = [&](auto & out) {
+        GGML_ASSERT(ggml_is_contiguous(t));
+        out.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
+    };
+    if (is("ffn_moe_topk")) {
+        st->n_topk = t->ne[0];
+    } else if (is("ffn_moe_probs")) {
+        st->n_expert = t->ne[0];
+        st->n_tok    = t->ne[1];
+        get(st->probs);
+    } else if (is("ffn_moe_argsort")) {
+        get(st->sorted);
+    } else {
+        get(st->kept);
+    }
+    return true;
+}
+
+static int test_nemochonk_mtp_draft_topk(const size_t seed, const float stdev, const bool norm_w) {
+    const char * env = std::getenv("LLAMA_SPEC_DRAFT_TOPK");
+    struct restore_env {
+        bool present;
+        std::string value;
+        ~restore_env() { GGML_ASSERT(draftexp_setenv(present ? value.c_str() : nullptr) == 0); }
+    } restore { env != nullptr, env ? env : "" };
+
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    const uint32_t n_expert = 8, n_used = 4;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    {
+        kv_writer ms(arch, gguf_ctx.get());
+        const uint32_t n_layer = 3;
+        const uint32_t n_ff = 384;
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = kv[2] = 1;
+        ff[0] = n_ff;
+        ff_exp[1] = ff_exp[2] = n_ff;
+        ms.add_kv(LLM_KV_BLOCK_COUNT, n_layer);
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
+        ms.add_kv(LLM_KV_EXPERT_COUNT, n_expert);
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT, n_used);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, norm_w);
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64;
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_embd  = llama_model_n_embd(model.get());
+    const uint32_t n = 12;
+    std::vector<llama_token> tok;
+    for (uint32_t i = 0; i <= n; i++) { tok.push_back((llama_token) ((7*i + 3) % n_vocab)); }
+
+    // trunk: logits of every position + nextn hidden states; flag set or not, with the trunk MoE layer's top-k width
+    auto run_trunk = [&](const char * flag, std::vector<float> & logits, std::vector<float> * h, int64_t & n_topk) {
+        GGML_ASSERT(draftexp_setenv(flag) == 0);
+        draftexp_cb_state st;
+        st.mtp_il = 1;
+        llama_context_params tp = cp;
+        tp.cb_eval = draftexp_cb;
+        tp.cb_eval_user_data = &st;
+        llama_context_ptr trunk(llama_init_from_model(model.get(), tp));
+        if (!trunk) {
+            throw std::runtime_error("failed to create the trunk context");
+        }
+        llama_set_embeddings_nextn(trunk.get(), true, false);
+        common_batch batch(trunk.get());
+        for (uint32_t i = 0; i < n; i++) { batch.add(tok[i], i, 0, true); }
+        if (llama_process(trunk.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the trunk batch");
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const float * l = llama_get_logits_ith(trunk.get(), (int32_t) i);
+            logits.insert(logits.end(), l, l + n_vocab);
+            if (h) {
+                const float * r = llama_get_embeddings_nextn_ith(trunk.get(), (int32_t) i);
+                if (r == nullptr) {
+                    throw std::runtime_error("the trunk returned no nextn embedding");
+                }
+                h->insert(h->end(), r, r + n_embd);
+            }
+        }
+        n_topk = st.n_topk;
+    };
+    std::vector<float> trunk_off, trunk_on, h;
+    int64_t trunk_k_off = -1, trunk_k_on = -1;
+    run_trunk(nullptr, trunk_off, &h, trunk_k_off);
+    run_trunk("1", trunk_on, nullptr, trunk_k_on);
+
+    // draft: (token i+1, trunk hidden i) for all positions in one batch, all logits
+    auto run_draft = [&](const char * flag, std::vector<float> & logits, draftexp_cb_state & st) {
+        GGML_ASSERT(draftexp_setenv(flag) == 0);
+        st = {};
+        st.mtp_il = 2;
+        llama_context_params dp = cp;
+        dp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        dp.cb_eval = draftexp_cb;
+        dp.cb_eval_user_data = &st;
+        llama_context_ptr draft(llama_init_from_model(model.get(), dp));
+        if (!draft) {
+            throw std::runtime_error("failed to create the MTP context");
+        }
+        llama_batch_ext_ptr batch(llama_batch_ext_init(draft.get()));
+        for (uint32_t i = 0; i < n; i++) {
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok[i + 1]);
+            GGML_ASSERT(idx >= 0);
+            const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+            llama_batch_ext_set_pos(batch.get(), idx, pos);
+            GGML_ASSERT(llama_batch_ext_set_embd_state(batch.get(), idx, { h.data() + (size_t) i*n_embd, 1, n_embd }));
+            llama_batch_ext_set_output_logits(batch.get(), idx, true);
+        }
+        if (llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the MTP batch");
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const float * l = llama_get_logits_ith(draft.get(), (int32_t) i);
+            logits.insert(logits.end(), l, l + n_vocab);
+        }
+    };
+    auto same_bits = [](const std::vector<float> & a, const std::vector<float> & b) {
+        return a.size() == b.size() && !a.empty() && std::memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+    };
+
+    draftexp_cb_state st_off, st_tmp, st_on;
+    std::vector<float> d_off, d_zero, d_eq, d_big, d_on;
+    run_draft(nullptr, d_off, st_off);
+    run_draft("0", d_zero, st_tmp);
+    run_draft(std::to_string(n_used).c_str(), d_eq, st_tmp);
+    run_draft("64", d_big, st_tmp);
+    const int32_t n_keep = 2;
+    run_draft(std::to_string(n_keep).c_str(), d_on, st_on);
+
+    bool finite = true;
+    for (float x : d_on) { finite &= std::isfinite(x); }
+
+    // the kept weights: sum to 1 per token (norm) or to the full top-k probability sum (no norm)
+    double max_err = 0.0;
+    bool sums_ok = st_on.n_tok > 0 && st_on.kept.size() == (size_t) n_keep*st_on.n_tok &&
+            st_on.probs.size() == (size_t) st_on.n_expert*st_on.n_tok && st_on.sorted.size() == st_on.probs.size();
+    for (int64_t t = 0; sums_ok && t < st_on.n_tok; t++) {
+        double kept = 0.0, want = 1.0;
+        for (int32_t j = 0; j < n_keep; j++) { kept += st_on.kept[(size_t) t*n_keep + j]; }
+        if (!norm_w) {
+            want = 0.0;
+            for (uint32_t j = 0; j < n_used; j++) {
+                want += st_on.probs[(size_t) t*st_on.n_expert + st_on.sorted[(size_t) t*st_on.n_expert + j]];
+            }
+        }
+        max_err = std::max(max_err, std::fabs(kept - want)/std::max(1e-6, std::fabs(want)));
+    }
+    sums_ok = sums_ok && max_err <= 1e-5;
+
+    const bool off_same   = same_bits(d_off, d_zero) && same_bits(d_off, d_eq) && same_bits(d_off, d_big);
+    const bool engaged    = !same_bits(d_off, d_on) && st_off.n_topk == n_used && st_on.n_topk == n_keep;
+    const bool trunk_same = same_bits(trunk_off, trunk_on) && trunk_k_off == n_used && trunk_k_on == n_used;
+    const bool ok = off_same && engaged && trunk_same && finite && sums_ok;
+    printf("nemochonk MTP draft top-k (norm_w %d): off/0/%u/64 identical %d, N=%d engaged %d (draft k %lld -> %lld, nmse %.2e), "
+           "trunk identical %d (k %lld), weight sums %d (max rel err %.1e), finite %d %s\n",
+           (int) norm_w, n_used, (int) off_same, n_keep, (int) engaged, (long long) st_off.n_topk, (long long) st_on.n_topk,
+           nmse(d_off, d_on), (int) trunk_same, (long long) trunk_k_on, (int) sums_ok, max_err, (int) finite, ok ? "OK" : "FAIL");
+    return !ok;
+}
+
 // [NANO-MTPNARROW] Compare the cache after each catch-up, before a draft can overwrite a row or top-k can hide a changed key.
 static int nanonarrow_setenv(const char * v) {
 #ifdef _WIN32
@@ -2748,6 +2949,8 @@ int main(int argc, char ** argv) {
             rc |= test_nemochonk_multiseq(seed, stdev) != 0;
             rc |= test_nemochonk_rollback(seed, stdev) != 0;
             rc |= test_nemochonk_mtp(seed, stdev) != 0;
+            rc |= test_nemochonk_mtp_draft_topk(seed, stdev, true) != 0;
+            rc |= test_nemochonk_mtp_draft_topk(seed, stdev, false) != 0;
             rc |= test_nemochonk_mtp_narrow(seed, stdev) != 0;
             rc |= test_nemochonk_idx_prefill_threshold(seed, stdev) != 0;
         }
