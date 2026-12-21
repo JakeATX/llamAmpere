@@ -30,6 +30,7 @@ extern "C" {
 #endif
 
 #define GGML_MOE_OG_EARLY   7    // slots mode with a delayed reshape that also keeps the route IDs live (modes 0-6 are GGML_MOE_OG_MODE_*)
+#define GGML_MOE_OG_MODE_CPU_JOIN 8 // ONEGRAPH CPU-split join: splice host-computed cold-expert outputs into GPU down output
 // Older clients never checked the record stride, so they must not find the unversioned registration entry point.
 #define GGML_MOE_OG_HOST_ALIAS       "ggml_backend_cuda_moe_og_host_alias_v4"
 #define GGML_MOE_OG_PROTO_VERSION    4 // S5/B8: bump whenever rec/ring/ext/ctrl ABI changes; verified bidirectionally at init
@@ -251,6 +252,43 @@ struct ggml_moe_og_exact_ext {
     struct ggml_moe_og_ram_sources      ram[GGML_MOE_OG_RING];
 };
 
+// Optional ONEGRAPH CPU-split sidecar ring (allocated only when GGML_MOE_CPU_SPLIT=1).
+// Lives in mapped pinned host memory; its device alias is stored in ggml_moe_og_ring::cs_ring_ptr (replacing pad[0],
+// keeping ggml_moe_og_ring layout and size unchanged).
+#define GGML_MOE_OG_CS_RING        16
+#define GGML_MOE_OG_CS_MAX_TOKENS  8
+#define GGML_MOE_OG_CS_MAX_EXPERTS 16
+#define GGML_MOE_OG_CS_MAX_ROUTES  GGML_MOE_OG_RECORD_IDS
+#define GGML_MOE_OG_CS_MAX_EMBD    1024
+
+struct ggml_moe_og_cs_slot {
+    uint64_t seq;                                    // lookup seq that owns this slot
+    uint64_t done;                                   // set to seq by host CPU pool after out[] + fence
+    uint64_t busy_ns;                                // host pool compute time for this job
+    uint64_t pad_hdr[5];                             // 64B cache-line padding
+    int32_t  n_route;                                // number of CPU-computed routes in this job
+    int32_t  n_tokens;                               // T (1..8)
+    int32_t  n_embd;                                 // K1 (e.g. 768)
+    int32_t  pad0;
+    int8_t   route_to_cpu[GGML_MOE_OG_CS_MAX_ROUTES]; // route q -> CPU output index [0..n_route-1], or -1 (GPU)
+    uint8_t  pad_map[48];
+    float    x[GGML_MOE_OG_CS_MAX_TOKENS * GGML_MOE_OG_CS_MAX_EMBD];    // GPU -> host: latent inputs [T, K1]
+    float    out[GGML_MOE_OG_CS_MAX_ROUTES * GGML_MOE_OG_CS_MAX_EMBD];  // host -> GPU: down outputs [n_route, K1]
+};
+
+struct ggml_moe_og_cs_ring {
+    uint64_t d_layer_seq_ptr;  // device uint64_t[GGML_MOE_OG_PF_MAX_LAYERS]: active seq per cache layer (0 = no CPU work)
+    uint64_t gpu_wait_ns;      // cumulative GPU spin wait in k_moe_og_cpu_join
+    uint64_t gpu_joins;        // number of joins that had >= 1 CPU route
+    uint64_t gpu_timeouts;     // number of 2s join timeouts (must be 0)
+    int32_t  timeout_abort;    // 1 = __trap() on timeout
+    int32_t  enabled;          // 1 = active
+    int32_t  min_misses;       // minimum missed routes in lookup before GPU copies x_latent to host (default 2 with early demand)
+    int32_t  pad_mm;
+    uint64_t pad[2];
+    struct ggml_moe_og_cs_slot slot[GGML_MOE_OG_CS_RING];
+};
+
 struct ggml_moe_og_ring {
     uint64_t error;           // first sequence number that timed out (GPU) or broke the protocol (host); 0 = none
     uint64_t last;            // last sequence number the GPU published
@@ -258,7 +296,8 @@ struct ggml_moe_og_ring {
     uint64_t exact_stats_ptr; // optional device ptr to ggml_moe_og_exact_stats (0 in legacy)
     uint64_t exact_ext_ptr;   // optional device alias of ggml_moe_og_exact_ext (0 in legacy)
     uint64_t proto_tag;       // GGML_MOE_OG_PROTO_TAG_V2 when registered via host_alias_v2 (0 in legacy)
-    uint64_t pad[2];
+    uint64_t cs_ring_ptr;     // optional device alias of ggml_moe_og_cs_ring (0 when GGML_MOE_CPU_SPLIT=0)
+    uint64_t pad[1];
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 

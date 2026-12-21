@@ -73,6 +73,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-prefetch.cpp
     llama-moe-onegraph.cpp
     llama-moe-og-exact.cpp
+    llama-moe-og-cpu-split.cpp
     llama-ink-stream.cpp
     llama-ink-headloan.cpp
     llama-ink-host.cpp

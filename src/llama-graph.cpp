@@ -4412,6 +4412,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
     ggml_tensor * early_ids[2] = {};
     ggml_tensor * early_slots[2] = {};
+    bool          early_cs[2] = { false, false };
+    // ONEGRAPH CPU-split eligibility for gate-less ReLU^2 MoE (e.g. Mistral 5 Nano MXFP4 + AIF25_V3).
+    const bool og_cs_eligible_base = moe_cache != nullptr && !weight_before_ffn && type_op == LLM_FFN_RELU_SQR &&
+            !up_exps_b && !gate_exps_b && !down_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s &&
+            (!loras || loras->empty()) && (!hadamard_rotations || hadamard_rotations->empty()) &&
+            moe_onechain_bank == nullptr && moe_route_skip == nullptr &&
+            cur != nullptr && cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[2] == 1 && cur->ne[3] == 1;
     // fork: a late lookup also refills the bank immediately, even if only the acceptance policy is enabled.
     const bool shared_bank = moe_bucket.on() && moe_cache && moe_cache->og_nano_enabled() &&
             llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]), moe_cache->get_experts(moe_bucket.down[1]));
@@ -4428,13 +4435,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // [B2] the device skip runs on the cold bucket only: each bucket's lookup sees the token's full weight total,
                 // so skipping in both would let the two lookups drop up to 2x the budget between them.
                 const bool bucket_skip = allow_early_og_skip && s == 1;
-                early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
+                const bool bucket_cs = og_cs_eligible_base && moe_bucket.gate[s] == nullptr && moe_bucket.gate_up[s] == nullptr &&
+                        moe_bucket.up_s[s] == nullptr && moe_bucket.down_s[s] == nullptr;
+                const auto early_res = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
                         moe_bucket.down[s], moe_bucket.gate_up[s], false, il,
-                        bucket_skip ? weights : nullptr, bucket_skip, true).slots;
+                        bucket_skip ? weights : nullptr, bucket_skip, true, bucket_cs ? cur : nullptr);
+                early_slots[s] = early_res.slots;
+                early_cs[s]    = early_res.og_cs_emitted;
             }
         } else {
-            early_slots[0] = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
-                    false, il, allow_early_og_skip ? weights : nullptr, allow_early_og_skip, true).slots;
+            const bool plain_cs = og_cs_eligible_base && gate_exps == nullptr && gate_up_exps == nullptr;
+            const auto early_res = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
+                    false, il, allow_early_og_skip ? weights : nullptr, allow_early_og_skip, true, plain_cs ? cur : nullptr);
+            early_slots[0] = early_res.slots;
+            early_cs[0]    = early_res.og_cs_emitted;
         }
         moe_overlap();
         moe_overlap = {};
@@ -4462,6 +4476,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_ssd_skip_weights = og_skip_on_b2 ? ((s == 1 && down_exps_b == nullptr) ? weights : nullptr) : weights;
             ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
             moe_bucket_slots = early_slots[s];
+            moe_bucket_cs    = early_cs[s];
             cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
             const int64_t n_bucket = bucket.down[s]->ne[2];
             moe_defer_reduce = true;
@@ -4780,10 +4795,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         !cparams.embeddings && !weight_before_ffn && (down_exps_b == nullptr || !og_skip_on) &&
         n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && ssd_w != nullptr;
     ggml_tensor * ready = moe_bucket_slots ? moe_bucket_slots : early_slots[0];
+    const bool ready_cs = moe_bucket_slots ? moe_bucket_cs : early_cs[0];
     moe_bucket_slots = nullptr;
-    const llm_graph_moe_cache_slots cache = ready ? llm_graph_moe_cache_slots{ ready, nullptr } : stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
+    moe_bucket_cs    = false;
+    const bool late_cs_ok = og_cs_eligible_base && gate_exps == nullptr && gate_up_exps == nullptr;
+    const llm_graph_moe_cache_slots cache = ready ? llm_graph_moe_cache_slots{ ready, nullptr, ready_cs } : stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr, false } :
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
-                ssd_w, allow_ssd_skip);
+                ssd_w, allow_ssd_skip, false, late_cs_ok ? cur : nullptr);
 
     // [EP2] Uncached large-batch expert-parallel path (e.g. prompt chunks where cache.slots == nullptr):
     // mask selected_experts on GPU via the static per-card pass map (GPU 0: even, GPU 1: odd, peer = -1)
@@ -5041,6 +5059,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
+        if (cached && cache.og_cs_emitted && moe_cache != nullptr && down_exps != nullptr) {
+            const int32_t cs_cache_il = moe_cache->layer_for_experts(down_exps, il);
+            if (ggml_tensor * joined = moe_cache->og_cpu_join(ctx0, experts, cs_cache_il, selected_experts->ne[0])) {
+                ggml_backend_sched_set_tensor_backend(sched, joined, moe_cache->backend(cs_cache_il));
+                cb(joined, "ffn_moe_down_cpu_join", il);
+                experts = joined;
+            }
+        }
         if (moe_onechain_bank && cached) {
             // fork AIPFIX ONECHAIN: fill the bank routes once (the cached call; the CPU part is off with onechain)
             experts = build_moe_onechain_fill(experts, moe_onechain_bank->down, cur);
@@ -5334,7 +5360,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                  int   il,
          ggml_tensor * weights,
                 bool   allow_ssd_skip,
-                bool   early_only) const {
+                bool   early_only,
+         ggml_tensor * x_latent) const {
     if (moe_cache == nullptr) {
         return { nullptr, nullptr };
     }
@@ -5481,7 +5508,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         }
         ggml_tensor * og_w = og_skip_safe
             ? ggml_reshape_1d(ctx0, ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights), ggml_nelements(weights)) : nullptr; // no copy when already contiguous
-        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w)) {
+        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w, x_latent)) {
+            const bool cs_attached = og->src[4] != nullptr;
             if (moe_cache->needs_bucket_order(il)) {
                 og->op_params[8] = 1; // preserve bank order under concurrent graph optimization
             }
@@ -5496,8 +5524,11 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 if (og_w) {
                     slots->src[2] = og_w;
                 }
+                if (cs_attached) {
+                    slots->src[og_w ? 3 : 2] = x_latent;
+                }
             }
-            return { slots, nullptr };
+            return { slots, nullptr, cs_attached };
         }
     } else if (want_verify) {
         res->moe_verify_fallback_layers++;
