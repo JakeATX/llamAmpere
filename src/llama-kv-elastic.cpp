@@ -195,10 +195,13 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
             if (t->view_src != nullptr || t->data != nullptr) {
                 continue;
             }
-            if (boot_cells > 0 && t->ne[1] > 0) {
-                const uint32_t map_c = std::min<uint32_t>(boot_cells, (uint32_t) t->ne[1]);
+            const size_t t_bytes = ggml_nbytes(t);
+            const size_t row_b   = elastic_idx_row_bytes > 0 ? elastic_idx_row_bytes : t->nb[1];
+            const size_t pad_b   = elastic_idx_row_bytes > 0 ? 512 : 0;
+            if (boot_cells > 0 && row_b > 0 && t_bytes > 0) {
+                const size_t map_b = std::min<size_t>(t_bytes, (size_t) boot_cells * row_b + pad_b);
                 off.push_back(total);
-                len.push_back((size_t) map_c * t->nb[1]);
+                len.push_back(map_b);
             }
             total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
         }
@@ -453,18 +456,28 @@ bool llama_kv_cache::elastic_idx_fit_cells(const std::vector<uint32_t> & want_ce
     }
     std::vector<size_t> off;
     std::vector<size_t> len;
-    const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(elastic_idx_buf);
+    const uint8_t * base     = (const uint8_t *) ggml_backend_buffer_get_base(elastic_idx_buf);
+    const size_t    buf_size = ggml_backend_buffer_get_size(elastic_idx_buf);
     for (const auto & layer : layers) {
         if (layer.k == nullptr || layer.k->buffer != elastic_idx_buf) {
             continue;
         }
         const size_t k_off = (size_t) ((const uint8_t *) layer.k->data - base);
+        const size_t raw_b = layer.k->view_src != nullptr ? ggml_nbytes(layer.k->view_src) : ggml_nbytes(layer.k);
+        const size_t pad_b = ggml_is_quantized(layer.k->type) ? 512 : 0;
         for (uint32_t s = 0; s < n_stream; ++s) {
             if (target[s] == 0) {
                 continue;
             }
-            off.push_back(k_off + (size_t) s * layer.k->nb[2]);
-            len.push_back((size_t) target[s] * layer.k->nb[1]);
+            const size_t s_off = (size_t) s * layer.k->nb[2];
+            const size_t max_l = (k_off + s_off < buf_size)
+                    ? std::min(raw_b > s_off ? raw_b - s_off : 0, buf_size - (k_off + s_off))
+                    : 0;
+            const size_t req_l = std::min<size_t>(max_l, (size_t) target[s] * layer.k->nb[1] + pad_b);
+            if (req_l > 0) {
+                off.push_back(k_off + s_off);
+                len.push_back(req_l);
+            }
         }
     }
     using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);

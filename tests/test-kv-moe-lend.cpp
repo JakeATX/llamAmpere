@@ -843,18 +843,28 @@ static void test_reg_p0_1_q8_view_2d_copy() {
     const uint32_t n_strm  = 2;
     const uint32_t n_copy  = 20;
 
-    ggml_init_params p = { 16 * ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params p = { 32 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(p);
     CHECK(ctx != nullptr);
-    ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, ne0, kv_rows, n_strm);
-    CHECK(k != nullptr);
     const size_t row_b = ggml_row_size(GGML_TYPE_Q8_0, ne0);
     CHECK(row_b == 136);
+    // Exact production elastic_idx layout: 1D I8 raw_k backing + Q8_0 3D view k + per-stream 2D views!
+    ggml_tensor * raw_k = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) ((size_t) kv_rows * n_strm * row_b + 512));
+    CHECK(raw_k != nullptr);
+    ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, ne0, kv_rows, n_strm);
+    CHECK(k != nullptr);
+    k->view_src  = raw_k;
+    k->view_offs = 0;
+    ggml_tensor * k_s0 = ggml_view_2d(ctx, k, ne0, kv_rows, k->nb[1], 0 * k->nb[2]);
+    ggml_tensor * k_s1 = ggml_view_2d(ctx, k, ne0, kv_rows, k->nb[1], 1 * k->nb[2]);
+    CHECK(k_s0->view_src == raw_k && k_s1->view_src == raw_k);
     CHECK(k->nb[1] == row_b);
     CHECK(k->nb[2] == (size_t) kv_rows * row_b);
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
     CHECK(buf != nullptr);
+    CHECK(k->buffer == buf && k_s0->buffer == buf && k_s1->buffer == buf);
+    CHECK(k->data == raw_k->data);
 
     auto * base = (uint8_t *) k->data;
     // Fill stream 0 [0..n_copy) with deterministic pattern, [n_copy..kv_rows) with 0xEE poison

@@ -908,6 +908,7 @@ private:
     bool     elastic_boot_partial = false, elastic_map_capped = false, elastic_kv_lend_active = false;
     ggml_backend_buffer_t elastic_idx_buf = nullptr;
     uint32_t elastic_idx_step = 0, elastic_idx_boot_cells = 0;
+    size_t   elastic_idx_row_bytes = 0;
     bool     elastic_idx_boot_partial = false;
     std::vector<uint32_t> elastic_idx_mapped_cells;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()

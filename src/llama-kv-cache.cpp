@@ -1806,17 +1806,34 @@ llama_kv_cache::llama_kv_cache(
             const bool kv_pad_safe = (!ggml_is_quantized(layer_type_k) || n_embd_k_gqa_eff % 512 == 0) &&
                     (!has_v || !ggml_is_quantized(layer_type_v) || n_embd_v_gqa_eff % 512 == 0) &&
                     layer_type_k != GGML_TYPE_TQ4_1S && (!has_v || layer_type_v != GGML_TYPE_TQ4_1S);
-            if (!cow_buft && elastic_idx_req && offload) {
+            bool elastic_idx_layer = false;
+            if (!cow_buft && elastic_idx_req && offload && has_k && !has_v) {
                 if (auto * ebuft = llama_vmm_elastic_buft(dev_override ? dev_override : model.dev_layer(il))) {
                     kv_ctx = ctx_for_buft(ebuft);
+                    elastic_idx_layer = true;
                 }
             } else if (!cow_buft && sj_lazy_req && offload && kv_pad_safe) {
                 if (ggml_context * lctx = sj_lazy_ctx_for_dev(dev_override ? dev_override : model.dev_layer(il))) {
                     kv_ctx = lctx;
                 }
             }
-            k = has_k ? ggml_new_tensor_3d(kv_ctx, layer_type_k, n_embd_k_gqa_eff, kv_rows, n_stream) : nullptr;
-            v = has_v ? ggml_new_tensor_3d(kv_ctx, layer_type_v, n_embd_v_gqa_eff, kv_rows, n_stream) : nullptr;
+            if (elastic_idx_layer) {
+                // Back quantized indexer K tensors (e.g. Q8_0 with ne[0]=128) with a 1D I8 raw tensor so
+                // ggml_backend_cuda_buffer_init_tensor skips tail MATRIX_ROW_PADDING memset on unmapped VMM pages.
+                const size_t row_b = ggml_row_size(layer_type_k, n_embd_k_gqa_eff);
+                const size_t pad_b = ggml_is_quantized(layer_type_k) ? 512 : 0;
+                const size_t raw_b = (size_t) kv_rows * (size_t) n_stream * row_b + pad_b;
+                ggml_tensor * raw_k = ggml_new_tensor_1d(kv_ctx, GGML_TYPE_I8, (int64_t) raw_b);
+                ggml_format_name(raw_k, "cache_%sk_l%d_raw", name_tag, il);
+                k = ggml_new_tensor_3d(kv_ctx, layer_type_k, n_embd_k_gqa_eff, kv_rows, n_stream);
+                k->view_src  = raw_k;
+                k->view_offs = 0;
+                GGML_ASSERT(elastic_idx_row_bytes == 0 || elastic_idx_row_bytes == row_b);
+                elastic_idx_row_bytes = row_b;
+            } else {
+                k = has_k ? ggml_new_tensor_3d(kv_ctx, layer_type_k, n_embd_k_gqa_eff, kv_rows, n_stream) : nullptr;
+                v = has_v ? ggml_new_tensor_3d(kv_ctx, layer_type_v, n_embd_v_gqa_eff, kv_rows, n_stream) : nullptr;
+            }
 
             if (cow_buft && sj_kvarn.enabled()) {
                 for (auto * tensor : {k, v}) {
@@ -5844,17 +5861,18 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                     ggml_init_params cp = { 2 * layers.size() * ggml_tensor_overhead(), nullptr, true };
                     ggml_context_ptr cctx(ggml_init(cp));
                     for (uint32_t il = 0; il < layers.size(); ++il) {
+                        auto * k_base = layers[il].k;
                         auto * src = layers[il].k_stream[ssrc];
                         auto * dst = layers[il].k_stream[sdst];
-                        if (!src || !dst || src->view_src == nullptr || src->view_src->buffer != elastic_idx_buf) {
+                        if (!k_base || !src || !dst || k_base->buffer != elastic_idx_buf) {
                             continue;
                         }
                         const uint32_t n_copy = std::min<uint32_t>(n_cells, (uint32_t) src->ne[1]);
                         if (n_copy == 0) {
                             continue;
                         }
-                        ggml_tensor * src_v = ggml_view_2d(cctx.get(), src->view_src, src->ne[0], n_copy, src->nb[1], (size_t) ssrc * src->view_src->nb[2]);
-                        ggml_tensor * dst_v = ggml_view_2d(cctx.get(), dst->view_src, dst->ne[0], n_copy, dst->nb[1], (size_t) sdst * dst->view_src->nb[2]);
+                        ggml_tensor * src_v = ggml_view_2d(cctx.get(), k_base, k_base->ne[0], n_copy, k_base->nb[1], (size_t) ssrc * k_base->nb[2]);
+                        ggml_tensor * dst_v = ggml_view_2d(cctx.get(), k_base, k_base->ne[0], n_copy, k_base->nb[1], (size_t) sdst * k_base->nb[2]);
                         ggml_backend_view_init(src_v);
                         ggml_backend_view_init(dst_v);
                         ggml_backend_tensor_copy(src_v, dst_v);
