@@ -1049,6 +1049,7 @@ struct common_params {
     int32_t heat_gate_low    = 0; // [#236] ... until it is at or below this temperature (C)
     int32_t heat_gate_device = 0; // [#236] GPU read by the heat gate: index among the server's GPU devices (CUDA order), matched to NVML by PCI bus id
     int32_t cache_ram_ckpt      = 4;     // RAM tier: newest context checkpoints kept per entry (+ log-spaced older), 0 = all
+    int32_t park_mib            = -1;    // [PARK] server slot park pool MiB; -1 = from LLAMA_SERVER_PARK_MIB (default off), replicas get a share
     std::string eval_cache_path;          // --eval-cache DIR: read-mostly folder of pre-built prompt states (empty = off)
     bool        eval_cache_build = false; // --eval-cache-build: requests may add entries to the eval-cache folder
     bool    cache_admission     = false; // --cache-admission: restore a context checkpoint only when pc_admit::check() finds all of its state restorable

@@ -401,6 +401,12 @@ common_params make_replica_params(
     if (rp.cache_ram_mib > 0) {
         rp.cache_ram_mib = std::max(1, rp.cache_ram_mib / std::max(1, n_replicas));
     }
+    {
+        // [PARK] each replica gets its share of the pinned park pool, as of --cache-ram
+        const char * e = getenv("LLAMA_SERVER_PARK_MIB");
+        const int32_t park = rp.park_mib >= 0 ? rp.park_mib : (e && *e ? std::max(0, atoi(e)) : 0);
+        rp.park_mib = park > 0 ? std::max(256, park / std::max(1, n_replicas)) : 0;
+    }
 
     // Single-slot replicas unlock single-user optimizations (such as Qwen4 DFlash 2 and 24dense 1-slot tuning)
     // unless the user explicitly forced the multi-slot knobs on the CLI.

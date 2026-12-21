@@ -11,6 +11,7 @@
 #include "server-warm-stagger.h"
 #include "server-chunkstall.h"
 #include "server-cb.h"
+#include "server-park.h"
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
 #include "server-common.h"
@@ -1996,6 +1997,291 @@ struct server_slot {
         return res;
     }
 
+    // [PARK] MEGAK3-PARK (LLAMA_SERVER_PARK_MIB, server-park.h): this slot's whole state into the pinned pool, the
+    // least recently used entries leaving to the RAM prompt cache to make room. The slot keeps its state (the caller
+    // clears or overwrites it). Returns the parked entry's uid, 0 when nothing was parked (the caller falls back to
+    // prompt_save); *covered = an entry that already holds this whole prompt (no new copy needed, no fallback).
+    // move_ckpts = false: the slot keeps its state AND its checkpoints (the entry takes copies), for a slot not cleared after
+    uint64_t park_save(server_park_pool & pool, server_prompt_cache * cache, const char * why, bool * covered = nullptr,
+            bool move_ckpts = true) {
+        if (covered) {
+            *covered = false;
+        }
+        if (!pool.enabled() || prompt.tokens.size() == 0 || state_save_unsupported || spec_media) {
+            return 0;
+        }
+
+        prompt.lora_scales.clear();
+        for (const auto & la : lora) {
+            prompt.lora_scales.push_back(la.scale);
+        }
+        prompt.loop_passes = loop_passes;
+
+        // an entry holding this whole prompt already: nothing to copy (same rule as the RAM cache)
+        for (const auto & e : pool.entries) {
+            if ((size_t) e.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size() &&
+                    (e.prompt.loop_passes <= 0 || prompt.loop_passes <= 0 || e.prompt.loop_passes == prompt.loop_passes)) {
+                if (covered) {
+                    *covered = true;
+                }
+                return 0;
+            }
+        }
+
+        const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (n_tgt == 0 || n_tgt > SIZE_MAX - n_dft || n_tgt + n_dft > pool.capacity()) {
+            pool.n_fallback++;
+            return 0;
+        }
+        const size_t spec_bytes = common_speculative_get_state_size(spec, id);
+        if (spec_bytes == SIZE_MAX) {
+            pool.n_fallback++;
+            return 0;
+        }
+        if (cache != nullptr && cache->admit) {
+            const pc_admit::reason r = cache->admit(prompt, n_tgt, n_dft, spec_bytes > 0, id, spec);
+            if (r != pc_admit::reason::ok) {
+                SLT_INF(*this, "park: not parking %d tokens: %s\n", (int) prompt.tokens.size(), pc_admit::reason_str(r));
+                return 0;
+            }
+        }
+
+        const int64_t t0 = ggml_time_us();
+
+        // entries this prompt fully contains are obsolete (as the RAM cache drops them)
+        for (auto it = pool.entries.begin(); it != pool.entries.end();) {
+            if (it->uid != pool.protect_uid && it->prompt.loop_passes == prompt.loop_passes &&
+                    (size_t) it->prompt.tokens.get_common_prefix(prompt.tokens) == it->prompt.tokens.size()) {
+                it = pool.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // the checkpoints move with the entry (host vectors): older entries leave while their budget is exceeded
+        size_t n_ckpt = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            n_ckpt += ckpt.size();
+        }
+        while (pool.ckpt_bytes + n_ckpt > pool.ckpt_cap && pool.evict_front(cache)) {
+        }
+
+        size_t off = 0;
+        while (!pool.take(n_tgt + n_dft, off)) {
+            if (!pool.evict_front(cache)) {
+                pool.n_fallback++;
+                return 0; // fragmentation with an empty pool cannot happen; only an over-capacity state gets here
+            }
+        }
+        const int64_t t_room = ggml_time_us();
+
+        const size_t w_tgt = llama_state_seq_get_data_ext(ctx_tgt, pool.at(off), n_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t w_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, pool.at(off + n_tgt), n_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (w_tgt != n_tgt || w_dft != n_dft) {
+            server_park_entry tmp;
+            tmp.off = off; tmp.n_tgt = n_tgt; tmp.n_dft = n_dft;
+            pool.give(tmp);
+            SLT_ERR(*this, "%s", "park: failed to save the complete state, not parked\n");
+            pool.n_fallback++;
+            return 0;
+        }
+        std::vector<uint8_t> spec_state;
+        common_speculative_get_state(spec, id, spec_state);
+
+        server_park_entry e;
+        e.prompt.tokens      = prompt.tokens.clone_placeholders();
+        if (move_ckpts) {
+            e.prompt.checkpoints = std::move(prompt.checkpoints); // [#187] by move; park_reclaim_checkpoints gives back what the next prompt can use
+            prompt.checkpoints.clear();
+        } else {
+            e.prompt.checkpoints = prompt.checkpoints;
+        }
+        e.prompt.lora_scales = prompt.lora_scales;
+        e.prompt.loop_passes = prompt.loop_passes;
+        e.spec               = std::move(spec_state);
+        e.off                = off;
+        e.n_tgt              = n_tgt;
+        e.n_dft              = n_dft;
+        e.t_kv_nonempty_us   = t_kv_nonempty_us;
+        e.n_prompt_prev      = n_prompt_prev;
+        e.t_parked_us        = ggml_time_us();
+        e.uid                = ++pool.next_uid;
+        e.n_ckpt             = n_ckpt;
+        pool.push(std::move(e));
+
+        const double ms = (ggml_time_us() - t0) / 1000.0;
+        pool.n_park++;
+        pool.ms_park_total += ms;
+        SLT_INF(*this, "park: parked %d tokens (%.3f MiB: target %.3f, draft %.3f; %zu checkpoints) in %.2f ms (make room %.2f ms, state %.2f ms), %s, pool %.0f / %.0f MiB in %zu entries%s\n",
+                (int) pool.entries.back().prompt.tokens.size(), (n_tgt + n_dft) / (1024.0 * 1024.0), n_tgt / (1024.0 * 1024.0),
+                n_dft / (1024.0 * 1024.0), pool.entries.back().prompt.checkpoints.size(), ms, (t_room - t0) / 1000.0,
+                (ggml_time_us() - t_room) / 1000.0, why, pool.arena.used() / (1024.0 * 1024.0), pool.capacity() / (1024.0 * 1024.0),
+                pool.entries.size(), pool.pinned ? "" : " (NOT pinned)");
+
+        if (callback_on_save) {
+            callback_on_save(pool.entries.back().prompt.tokens.get_text_tokens());
+        }
+        return pool.entries.back().uid;
+    }
+
+    // [PARK] the parked conversation that best matches `tokens` (the RAM cache's rule: f_keep >= 0.25 and better
+    // than the slot's own state on both f_keep and f_sim) back into this slot. 1 = restored, 0 = no pick,
+    // -1 = a restore failed (the entry is gone; the caller clears the slot).
+    // make_room(n_tokens): called with the pick's length before the restore writes any cell (the server parks idle slots
+    // of a unified KV pool there until the pick fits)
+    int park_load(server_park_pool & pool, server_prompt_cache * cache, const server_tokens & tokens_new, int32_t required_loop_passes,
+            const std::function<void(size_t)> & make_room = nullptr) {
+        if (!pool.enabled() || pool.entries.empty() || tokens_new.size() == 0) {
+            return 0;
+        }
+        const auto loop_mismatch = [required_loop_passes](int32_t p) {
+            return required_loop_passes > 0 && p > 0 && p != required_loop_passes;
+        };
+        const bool slot_bad = loop_mismatch(prompt.loop_passes);
+        const int lcp_slot = slot_bad ? 0 : (int) prompt.tokens.get_common_prefix(tokens_new);
+        float f_keep_best = (!slot_bad && prompt.tokens.size() > 0) ? float(lcp_slot) / prompt.tokens.size() : -1.0f;
+        float f_sim_best  = slot_bad ? -1.0f : float(lcp_slot) / tokens_new.size();
+
+        auto best = pool.entries.end();
+        int  lcp_best = -1;
+        for (auto it = pool.entries.begin(); it != pool.entries.end(); ++it) {
+            if (loop_mismatch(it->prompt.loop_passes) || it->prompt.tokens.size() == 0) {
+                continue;
+            }
+            if (n_ctx_cap > 0 && it->prompt.tokens.size() > (size_t) n_ctx_cap) {
+                continue; // --slot-ctx: more cells than this slot owns
+            }
+            const int lcp = (int) it->prompt.tokens.get_common_prefix(tokens_new);
+            const float f_keep = float(lcp) / it->prompt.tokens.size();
+            const float f_sim  = float(lcp) / tokens_new.size();
+            if (f_keep < 0.25f) {
+                continue;
+            }
+            if (f_keep_best < f_keep && f_sim_best < f_sim) {
+                if (cache != nullptr && cache->admit &&
+                        cache->admit(it->prompt, it->n_tgt, it->n_dft, !it->spec.empty(), id, spec) != pc_admit::reason::ok) {
+                    continue;
+                }
+                f_keep_best = f_keep;
+                f_sim_best  = f_sim;
+                lcp_best    = lcp;
+                best = it;
+            }
+        }
+        if (cache != nullptr && best == pool.entries.end()) {
+            // [CKSYS] a parked conversation that shares only its pinned system-end checkpoint with the new chat
+            // (f_keep < 0.25): the RAM path owns that load (copy the checkpoint, keep the entry), so it moves there
+            static const int64_t pin_min = [] {
+                const char * e = getenv("LLAMA_CKPT_PIN_HIT_MIN");
+                return (int64_t) (e && *e ? std::max(0LL, atoll(e)) : 2048LL);
+            }();
+            for (auto it = pool.entries.begin(); pin_min > 0 && it != pool.entries.end(); ++it) {
+                if (loop_mismatch(it->prompt.loop_passes)) {
+                    continue;
+                }
+                const int64_t lcp = (int64_t) it->prompt.tokens.get_common_prefix(tokens_new);
+                bool pin_hit = false;
+                for (const auto & cp : it->prompt.checkpoints) {
+                    pin_hit |= cp.pinned && cp.n_tokens >= pin_min && cp.n_tokens <= lcp && !cp.empty();
+                }
+                if (pin_hit) {
+                    SLT_INF(*this, "park: conversation with %d tokens shares a pinned checkpoint: handed to the RAM prompt cache\n", it->prompt.n_tokens());
+                    pool.evict(cache, it);
+                    break;
+                }
+            }
+        }
+        if (best == pool.entries.end()) {
+            return 0;
+        }
+        if (cache != nullptr && f_sim_best < 1.0f) {
+            // a RAM entry (e.g. a longer turn demoted from the pool) that shares more with the new prompt wins: prompt_load takes it
+            for (const auto & st : cache->states) {
+                if (loop_mismatch(st.prompt.loop_passes)) {
+                    continue;
+                }
+                const size_t lcp = st.prompt.tokens.get_common_prefix(tokens_new);
+                if ((int) lcp > lcp_best && 4 * lcp >= st.prompt.tokens.size()) {
+                    return 0;
+                }
+            }
+        }
+
+        if (make_room) {
+            const uint64_t uid = best->uid;
+            pool.protect_uid = uid;
+            make_room(best->prompt.tokens.size()); // parks other slots; the pick is protected from eviction meanwhile
+            pool.protect_uid = 0;
+            best = std::find_if(pool.entries.begin(), pool.entries.end(), [uid](const server_park_entry & e) { return e.uid == uid; });
+            if (best == pool.entries.end()) {
+                return 0;
+            }
+        }
+
+        loop_guard = {};
+        const int64_t t0 = ggml_time_us();
+        bool ok = common_speculative_restore_state(spec, id, best->spec);
+        ok = ok && llama_state_seq_set_data_ext(ctx_tgt, pool.at(best->off), best->n_tgt, id, 0) == best->n_tgt;
+        if (ok && best->n_dft > 0) {
+            ok = ctx_dft != nullptr &&
+                 llama_state_seq_set_data_ext(ctx_dft, pool.at(best->off + best->n_tgt), best->n_dft, id, 0) == best->n_dft;
+        }
+        if (!ok) {
+            // GH #245: never offer a partly consumed entry again
+            SLT_ERR(*this, "park: failed to restore a parked conversation (%d tokens), dropping it\n", best->prompt.n_tokens());
+            pool.erase(best);
+            pool.n_drop++;
+            bump_prompt_state();
+            return -1;
+        }
+        const double ms = (ggml_time_us() - t0) / 1000.0;
+
+        const int    n_tok   = best->prompt.n_tokens();
+        const size_t n_bytes = best->n_span();
+        const double idle_s  = (ggml_time_us() - best->t_parked_us) / 1e6;
+        prompt           = std::move(best->prompt);
+        t_kv_nonempty_us = best->t_kv_nonempty_us;
+        n_prompt_prev    = best->n_prompt_prev;
+        pool.erase(best);
+
+        pool.n_unpark++;
+        pool.ms_unpark_total += ms;
+        SLT_INF(*this, "park: restored %d tokens (%.3f MiB) from the park pool with f_keep = %.3f, f_sim = %.3f in %.2f ms (parked %.1f s)%s\n",
+                n_tok, n_bytes / (1024.0 * 1024.0), f_keep_best, f_sim_best, ms, idle_s, pool.pinned ? "" : " (NOT pinned)");
+        bump_prompt_state();
+        return 1;
+    }
+
+    // [PARK] as prompt_reclaim_checkpoints, for an entry park_save just took the checkpoints of: when the slot kept its
+    // own prompt (no better pick), copy back the checkpoints inside the common prefix with the next prompt
+    void park_reclaim_checkpoints(const server_park_pool & pool, uint64_t uid, const server_tokens & tokens_next) {
+        if (uid == 0 || !prompt.checkpoints.empty()) {
+            return;
+        }
+        for (const auto & e : pool.entries) {
+            if (e.uid != uid) {
+                continue;
+            }
+            if (e.prompt.tokens.size() != prompt.tokens.size() ||
+                    (size_t) e.prompt.tokens.get_common_prefix(prompt.tokens) != prompt.tokens.size()) {
+                return;
+            }
+            const bool   all = prompt.tokens.has_mtmd || tokens_next.has_mtmd;
+            const size_t lcp = prompt.tokens.get_common_prefix(tokens_next);
+            size_t n = 0;
+            for (const auto & ckpt : e.prompt.checkpoints) {
+                if (all || (lcp > 0 && (size_t) ckpt.pos_max <= lcp)) {
+                    prompt.checkpoints.push_back(ckpt);
+                    ++n;
+                }
+            }
+            SLT_INF(*this, "park: kept %zu of %zu checkpoints for the next prompt (common prefix %zu tokens)\n",
+                    n, e.prompt.checkpoints.size(), lcp);
+            return;
+        }
+    }
+
     // [RADIX] LLAMA_CACHE_RADIX_SHARE=1: a copy of a RAM cache entry's state into this slot (the entry stays cached)
     bool prompt_share(server_prompt_cache & prompt_cache, const server_prompt_cache_state * entry, llama_pos pos_end = 0) {
         loop_guard = {};
@@ -3856,6 +4142,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    std::unique_ptr<server_park_pool>    park_pool; // [PARK] MEGAK3-PARK (LLAMA_SERVER_PARK_MIB), null = off
 
     // LLAMA_SERVER_WARM_STAGGER (default off): staggered warm prefill, see server-warm-stagger.h
     struct warm_parked_task {
@@ -4320,6 +4607,9 @@ private:
                 slot.prompt_save(*prompt_cache);
             }
         }
+        if (park_pool) {
+            park_pool->demote_all(prompt_cache.get()); // [PARK] parked conversations reach the disk tier too
+        }
 
         prompt_cache->flush_to_disk();
     }
@@ -4351,6 +4641,8 @@ private:
         mmproj_dynamic_max_tensor_bytes = 0;
         mmproj_dynamic_saved_bytes      = 0;
         mmproj_dynamic_flash_attn       = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+        park_pool.reset(); // [PARK] parked states belong to these contexts
 
         llama_init.reset();
 
@@ -5624,6 +5916,27 @@ private:
 
         // Drop the old RAM tier before the wake-up snapshot and size it afresh.
         prompt_cache.reset();
+        // [PARK] MEGAK3-PARK: the pinned park pool is allocated before the RAM tier is sized, so an auto-sized
+        // --cache-ram sees the pinned bytes as taken (off unless LLAMA_SERVER_PARK_MIB > 0)
+        park_pool.reset();
+        {
+            const int32_t park_mib = params_base.park_mib >= 0 ? params_base.park_mib : server_park_env_mib();
+            if (park_mib > 0 && params_base.cache_ram_mib != 0) {
+                auto pool = std::make_unique<server_park_pool>();
+                const int64_t t0 = ggml_time_us();
+                pool->ckpt_cap = (size_t) server_park_ckpt_env_mib(park_mib) << 20;
+                if (pool->init((size_t) park_mib << 20)) {
+                    SRV_INF("park pool ENGAGED: %.0f MiB of %s host memory (%s) in %.1f ms; checkpoint budget %zu MiB; idle-slot parking under KV pressure %s (LLAMA_SERVER_PARK_IDLE)\n",
+                            pool->capacity() / (1024.0 * 1024.0), pool->pinned ? "pinned" : "PAGEABLE (no GPU host buffer type)",
+                            pool->buft_name.c_str(), (ggml_time_us() - t0) / 1000.0, pool->ckpt_cap >> 20, server_park_idle_enabled() ? "on" : "off");
+                    park_pool = std::move(pool);
+                } else {
+                    SRV_WRN("park pool: could not allocate %d MiB of host memory, parking is off\n", park_mib);
+                }
+            } else if (park_mib > 0) {
+                SRV_WRN("%s", "park pool: off, it needs the RAM prompt cache (--cache-ram is 0)\n");
+            }
+        }
         const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
         const uint64_t kv_tier_deferred_init = llama_kv_tier_planned_host_bytes(ctx_tgt);
         int32_t cache_ram_mib = params_base.cache_ram_mib;
@@ -5679,6 +5992,10 @@ private:
         // it when RAM fit disables this optional cache.
         server_prompt_cache::configure(prompt_cache, cache_ram_mib, n_ctx,
                 (params_base.fit_params || params_base.fit_ram_only) && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO);
+        if (park_pool && !prompt_cache) {
+            SRV_WRN("%s", "park pool: off, the RAM prompt cache was sized to 0 (it holds what the pool evicts)\n");
+            park_pool.reset();
+        }
         if (prompt_cache && params_base.cache_evict_value) {
             prompt_cache->evict_value = true;
             SRV_INF("%s", "prompt cache: --cache-evict value\n");
@@ -6309,18 +6626,70 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                if (prompt_cache->evict_pending) {
-                    prompt_cache->pending_tokens = &task.tokens;
-                    prompt_cache->pending_base   = &ret->prompt.tokens;
+                // [PARK] MEGAK3-PARK: the slot's conversation goes to the pinned park pool (policy A); the RAM cache
+                // save runs only when the pool did not take it (too big for the pool, cannot serialize)
+                uint64_t parked_uid = 0;
+                bool     park_covered = false;
+                if (park_pool) {
+                    parked_uid = ret->park_save(*park_pool, prompt_cache.get(), "slot taken by a new request", &park_covered);
                 }
-                const auto * saved = ret->prompt_save(*prompt_cache, true);
-                prompt_cache->pending_tokens = prompt_cache->pending_base = nullptr;
+                const server_prompt_cache_state * saved = nullptr;
+                if (parked_uid == 0 && !park_covered) {
+                    if (prompt_cache->evict_pending) {
+                        prompt_cache->pending_tokens = &task.tokens;
+                        prompt_cache->pending_base   = &ret->prompt.tokens;
+                    }
+                    saved = ret->prompt_save(*prompt_cache, true);
+                    prompt_cache->pending_tokens = prompt_cache->pending_base = nullptr;
+                }
+
+                // [PARK] a parked conversation needs free cells of a unified KV pool before it can come back: the least
+                // recently used idle slots park (and clear) until it fits. Flag off, a RAM cache restore into a full pool
+                // fails with "failed to find N available cells" and the conversation is read again.
+                const auto park_make_room = [&](size_t need) {
+                    if (!params_base.kv_unified || !params_base.slot_ctx.empty()) {
+                        return;
+                    }
+                    const size_t n_ctx_all = llama_n_ctx(ctx_tgt);
+                    for (;;) {
+                        size_t used = 0;
+                        server_slot * pick = nullptr;
+                        for (auto & o : slots) {
+                            if (&o == ret) {
+                                continue;
+                            }
+                            used += o.prompt.n_tokens();
+                            if (!o.is_processing() && o.prompt.n_tokens() > 0 && (pick == nullptr || o.t_last_used < pick->t_last_used)) {
+                                pick = &o;
+                            }
+                        }
+                        if (used + need <= n_ctx_all || pick == nullptr) {
+                            return;
+                        }
+                        bool covered = false;
+                        if (pick->park_save(*park_pool, prompt_cache.get(), "idle slot, to make room for a restore", &covered) == 0 && !covered) {
+                            // the pool cannot take it next to the protected pick: the RAM prompt cache keeps it instead
+                            if (pick->prompt_save(*prompt_cache, true) == nullptr) {
+                                return; // nowhere to keep it: never clear the only copy
+                            }
+                            prompt_cache->update(); // a staged (disk-tier) save is spilled before the next one
+                        }
+                        park_pool->n_idle_park++;
+                        pick->prompt_clear();
+                    }
+                };
 
                 const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
-                if (!ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes)) {
+                // [PARK] the pool is searched before the RAM cache (1 = restored, 0 = no pick, -1 = failed)
+                const int park_res = park_pool ? ret->park_load(*park_pool, prompt_cache.get(), task.tokens, req_loop_passes, park_make_room) : 0;
+                if (park_res < 0 || (park_res == 0 && !ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes))) {
                     ret->prompt_clear();
                 } else {
-                    ret->prompt_reclaim_checkpoints(*prompt_cache, saved, task.tokens);
+                    if (parked_uid != 0) {
+                        ret->park_reclaim_checkpoints(*park_pool, parked_uid, task.tokens);
+                    } else {
+                        ret->prompt_reclaim_checkpoints(*prompt_cache, saved, task.tokens);
+                    }
 
                     // a restored prompt brings the adapter scales it was computed with, so the lora check in
                     // launch_slot_with_task compares the request against the KV state and not the slot's last task
@@ -7254,6 +7623,34 @@ private:
 
         if (!params_base.kv_unified) {
             return res;
+        }
+
+        // [PARK] MEGAK3-PARK policy B: under KV pool pressure the least recently used idle slot parks its
+        // conversation in the pinned pool before it is cleared (flag off: the purge below, unchanged)
+        if (park_pool && server_park_idle_enabled()) {
+            server_slot * pick = nullptr;
+            for (auto & slot : slots) {
+                if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                    continue;
+                }
+                if (!params_base.slot_ctx.empty() && !slot.ctx_shared &&
+                        (slot_ctx_share_budget > 0 || (slot.n_ctx == n_ctx_slot() && n_ctx_slot_min() < n_ctx_slot()))) {
+                    continue; // --slot-ctx reserved slot: never cleared (as below)
+                }
+                if (pick == nullptr || slot.t_last_used < pick->t_last_used) {
+                    pick = &slot;
+                }
+            }
+            if (pick != nullptr) {
+                bool covered = false;
+                const uint64_t uid = pick->park_save(*park_pool, prompt_cache.get(), "idle slot under KV pool pressure", &covered);
+                if (uid != 0 || covered) {
+                    park_pool->n_idle_park++;
+                    SRV_WRN("parked idle slot %d (%zu tokens) to make KV room\n", pick->id, pick->prompt.tokens.size());
+                    pick->prompt_clear();
+                    return true;
+                }
+            }
         }
 
         for (auto & slot : slots) {
@@ -9916,7 +10313,15 @@ private:
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                                const bool saved = slot.prompt_save(*prompt_cache);
+                                // [PARK] MEGAK3-PARK: an idle slot parks in the pinned pool (the RAM cache only when the
+                                // pool does not take it); checkpoints move only when the slot is cleared right after
+                                const bool clears = params_base.kv_unified && params_base.slot_ctx.empty();
+                                bool parked = false;
+                                if (park_pool && slot.prompt.n_tokens() > 0) {
+                                    bool covered = false;
+                                    parked = slot.park_save(*park_pool, prompt_cache.get(), "idle slot (cache-idle-slots)", &covered, clears) != 0 || covered;
+                                }
+                                const bool saved = parked || slot.prompt_save(*prompt_cache);
                                 if (saved) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                                     prompt_cache->update();

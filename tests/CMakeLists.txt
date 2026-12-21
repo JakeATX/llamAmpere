@@ -231,6 +231,8 @@ target_include_directories(test-server-chunkstall PRIVATE ${PROJECT_SOURCE_DIR}/
 # LLAMA_SERVER_CB rules + fake 96-user scheduler (pure functions, no model)
 llama_build_and_test(test-server-cb.cpp LABEL "turbo")
 target_include_directories(test-server-cb PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+llama_build_and_test(test-server-park.cpp LABEL "turbo") # [PARK] MEGAK3-PARK pool allocator
+target_include_directories(test-server-park PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 # LLAMA_LSA_RESIDENT=auto slot sizing (pure function, no model)
 llama_build_and_test(test-lsa-resident-fit.cpp LABEL "turbo")
 # Meta-backend custom per-device resident buffer types (CPU + 2-card CUDA)
