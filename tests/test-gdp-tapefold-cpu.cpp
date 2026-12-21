@@ -61,7 +61,16 @@ static inline float __shfl_xor_sync(unsigned, float v, int off, int = 32) {
 using std::min;
 using std::max;
 #define GDP_TAPEFOLD_HOST_EMU 1
+// the kernel source keeps its #pragma unroll lines (nvcc); a host compiler ignores them (-Wunknown-pragmas, an error
+// under LLAMA_FATAL_WARNINGS)
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
 #include "../ggml/src/ggml-cuda/gdp-tapefold.cu"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #undef __global__
 #undef __forceinline__
 #undef __device__

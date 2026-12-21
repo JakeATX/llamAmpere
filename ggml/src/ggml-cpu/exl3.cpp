@@ -247,7 +247,7 @@ static inline __m256 exl3_decode(__m256i code) {
     const __m128i h = _mm_packus_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
     const __m256 v = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtph_ps(h), _mm256_set1_ps(GGML_FP16_TO_FP32(0x1eee))),
         _mm256_set1_ps(GGML_FP16_TO_FP32(0xc931)));
-    return _mm256_cvtph_ps(_mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    return _mm256_cvtph_ps(_mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT) /* imm 0-7: bit 3 (NO_EXC) is ignored by vcvtps2ph, MSVC C4556 */);
 }
 
 template<int bits> static void exl3_piece(const void * data, int64_t n, int64_t begin, int length,

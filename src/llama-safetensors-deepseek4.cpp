@@ -22,6 +22,16 @@
 #include <thread>
 #include <utility>
 
+// -Werror builds (LLAMA_FATAL_WARNINGS): this file's tensor tables leave trailing spec fields to their defaults, and gcc 13+
+// flags require_tensor(registry, name + "...") as a dangling reference (it returns into the registry, not the temporary name)
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#if !defined(__clang__) && __GNUC__ >= 13
+#pragma GCC diagnostic ignored "-Wdangling-reference"
+#endif
+#endif
+
 namespace {
 
 #include "llama-safetensors-deepseek41-engram.inc"
@@ -813,3 +823,7 @@ std::vector<uint8_t> llama_safetensors_deepseek4_importer::materialize(
 void llama_safetensors_deepseek4_importer::validate_complete() const {
     quant_->validate_complete();
 }
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif

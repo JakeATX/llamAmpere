@@ -10343,15 +10343,15 @@ bool llama_context::mtp_ahead_launch(llama_context & target, const float * host_
     int32_t      b_n_seq[GGML_MTP_AHEAD_MAX_ROWS];
     llama_seq_id b_seq_store[GGML_MTP_AHEAD_MAX_ROWS];
     llama_seq_id * b_seqs[GGML_MTP_AHEAD_MAX_ROWS];
-    int8_t       b_logits[GGML_MTP_AHEAD_MAX_ROWS];
+    int8_t       b_logits[GGML_MTP_AHEAD_MAX_ROWS] = {}; // only the last row's output (set below; a store in the loop trips gcc stringop-overflow)
     for (int32_t r = 0; r < n_rows; ++r) {
         b_toks[r]      = (r == 0) ? ah.tok_0 : (r <= n_draft ? ah.draft_ids[r - 1] : 0);
         b_pos[r]       = ah.base_pos + r;
         b_n_seq[r]     = 1;
         b_seq_store[r] = ah.seq_id;
         b_seqs[r]      = &b_seq_store[r];
-        b_logits[r]    = (r == n_rows - 1) ? 1 : 0;
     }
+    b_logits[n_rows - 1] = 1;
     b.n_tokens = n_rows;
     b.token    = b_toks;
     b.pos      = b_pos;
@@ -16101,7 +16101,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         if (cparams.mtp_confidence && n_outputs > 0) {
             auto * conf = res->t_mtp_conf;
-            GGML_ASSERT(conf && ggml_nelements(conf) == n_outputs && n_outputs_prev + n_outputs <= mtp_confidence.size);
+            GGML_ASSERT(conf && ggml_nelements(conf) == n_outputs && (size_t) (n_outputs_prev + n_outputs) <= mtp_confidence.size);
             auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), conf);
             ggml_backend_tensor_get_async(backend, conf, mtp_confidence.data + n_outputs_prev, 0, ggml_nbytes(conf));
         }

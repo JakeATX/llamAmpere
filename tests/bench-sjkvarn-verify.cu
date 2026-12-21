@@ -334,7 +334,7 @@ static std::vector<float> run_cpu_ref(const HostDataset & ds, const int n_q, con
         memcpy(snk->data, ds.sinks.data(), ds.nh * sizeof(float));
     }
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, kr, vr, m, scale, 0.0f, 0.0f);
-    if (snk) ggml_flash_attn_ext_add_sinks(out, snk);
+    if (snk) ggml_flash_attn_ext_set_sinks(out, snk);
     ggml_flash_attn_ext_set_sj_kvarn(out, bt, desc, 4, 4, ds.n_kv_pad);
     if (ds.fused_rot) ggml_flash_attn_ext_set_sj_kvarn_rot(out, 256);
     ggml_prec_set_acc(out, GGML_PREC_F32);
@@ -389,7 +389,7 @@ struct CudaFixture {
             snk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ds->nh);
         }
         out = ggml_flash_attn_ext(ctx, q, kr, vr, m, scale, 0.0f, 0.0f);
-        if (snk) ggml_flash_attn_ext_add_sinks(out, snk);
+        if (snk) ggml_flash_attn_ext_set_sinks(out, snk);
         ggml_flash_attn_ext_set_sj_kvarn(out, bt, desc, 4, 4, ds->n_kv_pad);
         if (ds->fused_rot) ggml_flash_attn_ext_set_sj_kvarn_rot(out, 256);
         ggml_prec_set_acc(out, GGML_PREC_F32);

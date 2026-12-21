@@ -60,9 +60,6 @@ void ggml_cpu_gdp_net_compute(const ggml_compute_params * params, ggml_tensor * 
 
     const float scale = 1.0f / sqrtf((float) D);
 
-    const float * q     = (const float *) src_q->data;
-    const float * k     = (const float *) src_k->data;
-    const float * v     = (const float *) src_v->data;
     const float * beta  = (const float *) src_beta->data;
     const float * decay = (const float *) src_decay->data;
     const float * s_in  = (const float *) src_state->data;

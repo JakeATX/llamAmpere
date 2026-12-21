@@ -2838,7 +2838,8 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
             input->set_input(ubatch);
             const int64_t dt = ggml_time_us() - t;
             if (dt > 2000) {
-                LLAMA_LOG_INFO("INKPF3 set_input %s: %.1f ms (n_tokens %u)\n", typeid(*input).name(), dt/1000.0, ubatch ? ubatch->n_tokens : 0u);
+                const llm_graph_input_i & in_ref = *input; // a plain reference: typeid of an expression with a call warns
+                LLAMA_LOG_INFO("INKPF3 set_input %s: %.1f ms (n_tokens %u)\n", typeid(in_ref).name(), dt/1000.0, ubatch ? ubatch->n_tokens : 0u);
             }
         }
         LLAMA_LOG_INFO("INKPF3 set_inputs total: %.1f ms (n_tokens %u)\n", (ggml_time_us() - t0)/1000.0, ubatch ? ubatch->n_tokens : 0u);
@@ -2847,7 +2848,8 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     if (llama_hostprof::on()) {
         // [HOSTOVL] LLAMA_HOSTPROF=1: one host range per input type
         for (auto & input : inputs) {
-            llama_hostprof::scope sc(typeid(*input).name());
+            const llm_graph_input_i & in_ref = *input; // a plain reference: typeid of an expression with a call warns
+            llama_hostprof::scope sc(typeid(in_ref).name());
             input->set_input(ubatch);
         }
         return;
@@ -6034,7 +6036,7 @@ static bool llama_verify_ragged_dev_ok(ggml_context * ctx0, ggml_tensor * q, ggm
     }
     ggml_tensor * fa = ggml_flash_attn_ext(ctx0, q, k, v, mask, kq_scale, max_bias, softcap);
     ggml_flash_attn_ext_set_row_groups(fa, groups);
-    ggml_flash_attn_ext_add_sinks(fa, sinks);
+    ggml_flash_attn_ext_set_sinks(fa, sinks);
     ggml_flash_attn_ext_set_n_kv_max(fa, (int32_t) n_kv_max);
     ggml_prec_set_acc(fa, GGML_PREC_F32);
     if (lse) {
@@ -6202,7 +6204,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_tensor * d_s = ggml_view_1d(ctx0, desc, desc->ne[0], s*desc->nb[1]);
                 ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, k_s, v_s, m_s, kq_scale, hparams.f_max_alibi_bias,
                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-                ggml_flash_attn_ext_add_sinks(c, sinks);
+                ggml_flash_attn_ext_set_sinks(c, sinks);
                 GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
                 ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
                 ggml_prec_set_acc(c, GGML_PREC_F32);
@@ -6298,7 +6300,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 }
                 ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, k_s, v_s, m_s, kq_scale, max_bias, softcap);
                 res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, c, il});
-                ggml_flash_attn_ext_add_sinks(c, sinks);
+                ggml_flash_attn_ext_set_sinks(c, sinks);
                 ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
                 ggml_prec_set_acc(c, GGML_PREC_F32);
                 if (lsa_lse_req) {
@@ -6332,7 +6334,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_flash_attn_ext_set_row_groups(cur, rag_groups);
         }
 
-        ggml_flash_attn_ext_add_sinks(cur, sinks);
+        ggml_flash_attn_ext_set_sinks(cur, sinks);
         if (fa_sel_rows != nullptr) {
             GGML_ASSERT(kv_rows == nullptr && (lsa_fa_sel == nullptr || kq_mask != lsa_fa_m3));
             cur->src[8] = fa_sel_rows;
@@ -13050,7 +13052,7 @@ static bool llama_inkfa_device_ok(ggml_context * ctx0, ggml_tensor * q_cur, ggml
     // a probe node, same shapes as the one build_attn_rel_base adds (not part of the graph)
     ggml_tensor * fa = ggml_flash_attn_ext(ctx0, ggml_permute(ctx0, q_cur, 0, 2, 1, 3), ggml_permute(ctx0, kv, 0, 2, 1, 3),
             ggml_permute(ctx0, vv, 0, 2, 1, 3), raw, kq_scale, 0.0f, 0.0f);
-    ggml_flash_attn_ext_add_sinks(fa, sinks);
+    ggml_flash_attn_ext_set_sinks(fa, sinks);
     ggml_prec_set_acc(fa, GGML_PREC_F32);
     ggml_tensor * g2 = gate && ggml_is_contiguous(gate) ? ggml_reshape_2d(ctx0, gate, q_cur->ne[0]*q_cur->ne[1], q_cur->ne[2]) : nullptr;
     ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
@@ -13086,7 +13088,7 @@ static bool llama_inkattn_ragrel_dev_ok(ggml_context * ctx0, ggml_tensor * q_cur
         ggml_tensor * fa = ggml_flash_attn_ext(ctx0, ggml_permute(ctx0, q_cur, 0, 2, 1, 3), ggml_permute(ctx0, kv, 0, 2, 1, 3),
                 ggml_permute(ctx0, vv, 0, 2, 1, 3), raw, kq_scale, 0.0f, 0.0f);
         ggml_prec_set_acc(fa, GGML_PREC_F32);
-        ggml_flash_attn_ext_add_sinks(fa, sinks);
+        ggml_flash_attn_ext_set_sinks(fa, sinks);
         ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
         ggml_flash_attn_ext_set_row_groups(fa, groups); // after set_inkrel (it asserts op_params[5..] == 0)
         ok = ggml_backend_dev_supports_op(dev, fa);
@@ -13531,7 +13533,7 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
                     llama_inkfa_relf_device_ok(ctx0, q, k, v, raw, rf, rel_pos, rs, g2, kq_scale, kv)) {
                 ggml_flash_attn_ext_set_inkrel_factor(fa, rf, rel_pos, g2, rs); // [INKGQA-3] factor form: no bias table
             } else {
-                ggml_flash_attn_ext_add_sinks(fa, sinks);
+                ggml_flash_attn_ext_set_sinks(fa, sinks);
                 ggml_flash_attn_ext_set_inkrel(fa, table, rel_pos, g2);
                 if (rag) {
                     ggml_flash_attn_ext_set_row_groups(fa, rag_groups); // after set_inkrel, as the probe

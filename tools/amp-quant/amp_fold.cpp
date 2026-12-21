@@ -173,8 +173,6 @@ static bool load_yaqa_row_weights_for_tensor(
     return true;
 }
 
-static void fold_hess_cache_reset_unused_guard() {}
-
 static bool load_cal_diag_for_tensor(
         const AmpCalReader * cal_reader,
         const std::string & tensor_name,
@@ -292,7 +290,6 @@ bool amp_compute_fold_plan(
         AmpFoldPlan & out,
         std::string * err,
         const AmpYaqaReader * yaqa_reader_opt) {
-    (void) fold_hess_cache_reset_unused_guard;
     out = AmpFoldPlan{};
     fold_hess_cache_reset();
     if (!gf_in || !ggml_in) {

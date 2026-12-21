@@ -94,7 +94,7 @@ double proxy_rel_mse(const std::vector<float> & W, int64_t K, int64_t M, double 
 } // namespace
 
 // Same rule as llama-amp-quantize: weakly_canonical (symlinks) + fs::equivalent (hard links) + lexical.
-bool paths_alias(const std::string & x, const std::string & y) {
+static bool paths_alias(const std::string & x, const std::string & y) {
     if (x.empty() || y.empty()) return false;
     std::error_code e1, e2, e3;
     const fs::path px = fs::weakly_canonical(fs::path(x), e1), py = fs::weakly_canonical(fs::path(y), e2);

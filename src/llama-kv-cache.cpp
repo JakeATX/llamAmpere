@@ -2808,7 +2808,10 @@ llama_kv_cache::llama_kv_cache(
         }
         return val;
     };
-    for (auto & [key, dctx] : lsa_auto_ctx) {
+    for (auto & key_ctx : lsa_auto_ctx) {
+        // plain references (not a structured binding): the lambdas below capture key, which is C++20 for a binding
+        auto & key  = key_ctx.first;
+        auto & dctx = key_ctx.second;
         constexpr double MiB = 1024.0*1024.0;
         const auto & lc = llama_lsa_cfg();
         ggml_backend_dev_t dev = key.dev;

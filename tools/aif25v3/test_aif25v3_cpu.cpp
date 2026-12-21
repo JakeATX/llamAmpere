@@ -18,6 +18,12 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32) && !defined(__MINGW32__)
+// the Windows CRT has no setenv/unsetenv
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+static int unsetenv(const char * name) { return _putenv_s(name, ""); }
+#endif
+
 static uint32_t sim_prmt(uint32_t a, uint32_t b, uint32_t sel) {
     uint32_t out = 0;
     for (int i = 0; i < 4; ++i) {
