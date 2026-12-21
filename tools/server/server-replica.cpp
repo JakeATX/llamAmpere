@@ -660,7 +660,41 @@ common_params server_replica_make_params_for_test(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// TSP-DPENGINE RAM guard (explicit replica mode only)
+// TSP-DPENGINE RAM guard (explicit replica mode only). Default ON: it only refuses a start whose per-replica host-RAM weight
+// copies cannot fit (that start would swap or be OOM-killed); LLAMA_REPLICA_RAM_CHECK=0 is the kill switch.
+
+static std::string replica_lower(std::string v) {
+    for (auto & c : v) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return v;
+}
+
+static uint64_t replica_sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+static uint64_t replica_sat_mul(uint64_t a, uint64_t b) { return b != 0 && a > UINT64_MAX / b ? UINT64_MAX : a * b; }
+
+// true when a host override names MTP block `bid` explicitly: "nextn", or "blk.<bid>" / "blk\.<bid>" / "blk[.]<bid>" not followed
+// by another digit or a wildcard, and no wildcard block index (blk.\d / blk.[...]). Same rule as llama_ot_skipped_for_kept_mtp.
+static bool replica_pattern_names_block(const std::string & pat, int bid) {
+    if (pat.find("nextn") != std::string::npos) {
+        return true;
+    }
+    for (const char * w : { "blk.\\d", "blk\\.\\d", "blk[.]\\d", "blk.[", "blk\\.[", "blk[.][" }) {
+        if (pat.find(w) != std::string::npos) {
+            return false;
+        }
+    }
+    const std::string id = std::to_string(bid);
+    for (const std::string pfx : { "blk." + id, "blk\\." + id, "blk[.]" + id }) {
+        for (size_t at = pat.find(pfx); at != std::string::npos; at = pat.find(pfx, at + 1)) {
+            const char next = at + pfx.size() < pat.size() ? pat[at + pfx.size()] : '\0';
+            if ((next < '0' || next > '9') && next != '?' && next != '*' && next != '{') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 uint64_t server_replica_host_bytes(const std::vector<server_replica_ram_tensor> & tensors,
                                    const std::vector<server_replica_ram_override> & overrides,
@@ -676,39 +710,38 @@ uint64_t server_replica_host_bytes(const std::vector<server_replica_ram_tensor> 
         }
     }
     const uint32_t mtp_first = n_mtp > 0 && n_mtp <= n_layer ? n_layer - n_mtp : n_layer;
-    const uint32_t cpu_blocks = n_gpu_layers >= 0 && (uint32_t) n_gpu_layers < n_layer ? n_layer - (uint32_t) n_gpu_layers : 0;
+    // src/llama-model.cpp: i_gpu_start = max(n_layer + 1 - ngl, 0); -ngl counts the output layer (il = n_layer) too.
+    // ngl < 0 = auto / all: no layer is counted (auto-fit placement is not predicted here).
+    const int64_t gpu_start = n_gpu_layers >= 0 ? std::max<int64_t>((int64_t) n_layer + 1 - n_gpu_layers, 0) : 0;
     uint64_t total = 0;
     int      count = 0;
     for (const auto & t : tensors) {
-        int bid = -1;
+        int64_t il = -1; // repeating block id; n_layer for the output layer; -1 for the input layer / globals
         if (t.name.rfind("blk.", 0) == 0) {
-            bid = std::atoi(t.name.c_str() + 4);
+            il = std::atoll(t.name.c_str() + 4);
+        } else if (t.name.rfind("output", 0) == 0) {
+            il = n_layer;
         }
         std::string match = t.name;
         const size_t hot = arch == "nemochonk" ? match.find("_exps_hot.") : std::string::npos;
         if (hot != std::string::npos) {
             match = match.substr(0, hot) + "_exps_cold." + match.substr(hot + 10); // nc_override_match_name
         }
-        bool on_host = bid >= 0 && (uint32_t) bid < cpu_blocks;
-        for (size_t i = 0; i < overrides.size() && !on_host; ++i) {
+        int ov = -1; // the loader checks overrides before the layer placement; first match wins
+        for (size_t i = 0; i < overrides.size(); ++i) {
             if (!std::regex_search(match, rx[i])) {
                 continue;
             }
-            if (overrides[i].host && bid >= 0 && (uint32_t) bid >= mtp_first) {
-                // llama_ot_skipped_for_kept_mtp (simplified): a blanket host override leaves the MTP block on the GPU
-                const std::string & pat = overrides[i].pattern;
-                const std::string id = std::to_string(bid);
-                const bool names_it = pat.find("nextn") != std::string::npos ||
-                        pat.find("blk." + id) != std::string::npos || pat.find("blk\\." + id) != std::string::npos;
-                if (!names_it) {
-                    continue;
-                }
+            if (overrides[i].host && il >= (int64_t) mtp_first && il >= gpu_start && il < (int64_t) n_layer &&
+                    !replica_pattern_names_block(overrides[i].pattern, (int) il)) {
+                continue; // a blanket host override leaves an MTP block on a GPU layer alone
             }
-            on_host = overrides[i].host;
-            break; // first match wins
+            ov = (int) i;
+            break;
         }
+        const bool on_host = ov >= 0 ? overrides[(size_t) ov].host : (il >= 0 && il < gpu_start);
         if (on_host) {
-            total += t.bytes;
+            total = replica_sat_add(total, t.bytes);
             count++;
         }
     }
@@ -724,7 +757,7 @@ std::string server_replica_ram_verdict(uint64_t per_replica, int n_replicas, uin
         return ""; // no host weights to copy, or the free RAM is unknown: nothing to guard
     }
     const double gib  = 1024.0 * 1024.0 * 1024.0;
-    const uint64_t need = (uint64_t) n_replicas * (per_replica + overhead);
+    const uint64_t need = replica_sat_mul((uint64_t) n_replicas, replica_sat_add(per_replica, overhead));
     const uint64_t budget = avail > margin ? avail - margin : 0;
     if (need <= budget) {
         return "";
@@ -758,20 +791,84 @@ uint64_t server_replica_available_ram() {
 #endif
 }
 
-static uint64_t replica_env_mib(const char * name, uint64_t def) {
+uint64_t server_replica_ram_env_bytes(const char * name, uint64_t def_mib) {
+    constexpr uint64_t MiB = 1024 * 1024;
+    constexpr uint64_t max_mib = 1ull << 30; // 1 PiB: anything larger is a typo, not a RAM size
     const std::string v = common_get_env(name);
-    if (v.empty()) {
-        return def;
+    if (!v.empty() && v.find_first_not_of("0123456789") == std::string::npos && v.size() <= 10) {
+        const uint64_t x = std::strtoull(v.c_str(), nullptr, 10);
+        if (x <= max_mib) {
+            return x * MiB;
+        }
     }
-    char * end = nullptr;
-    const unsigned long long x = std::strtoull(v.c_str(), &end, 10);
-    return end && *end == '\0' ? (uint64_t) x * 1024 * 1024 : def;
+    return def_mib * MiB; // unset or invalid (negative, non-numeric, too large): the default, in bytes
 }
 
-// "" = fits or not checked; otherwise the refusal. Reads the GGUF header only (no tensor data).
+bool server_replica_ram_check_enabled() {
+    const std::string v = replica_lower(common_get_env("LLAMA_REPLICA_RAM_CHECK"));
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+bool server_replica_model_tensors(const std::string & path, std::string & arch, uint32_t & n_layer, uint32_t & n_mtp,
+                                  std::vector<server_replica_ram_tensor> & tensors) {
+    tensors.clear();
+    arch.clear();
+    n_layer = n_mtp = 0;
+    gguf_context * g = llama_model_load_metadata(path.c_str());
+    if (g == nullptr) {
+        return false;
+    }
+    auto get_u32 = [](gguf_context * c, const std::string & key) -> uint32_t {
+        const int64_t k = gguf_find_key(c, key.c_str());
+        if (k < 0) {
+            return 0;
+        }
+        switch (gguf_get_kv_type(c, k)) {
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(c, k);
+            case GGUF_TYPE_INT32:  return (uint32_t) std::max(0, gguf_get_val_i32(c, k));
+            case GGUF_TYPE_UINT16: return gguf_get_val_u16(c, k);
+            default:               return 0;
+        }
+    };
+    auto add = [&](gguf_context * c) {
+        const int64_t nt = gguf_get_n_tensors(c);
+        for (int64_t i = 0; i < nt; ++i) {
+            tensors.push_back({ gguf_get_tensor_name(c, i), (uint64_t) gguf_get_tensor_size(c, i) });
+        }
+    };
+    const int64_t ka = gguf_find_key(g, "general.architecture");
+    if (ka >= 0 && gguf_get_kv_type(g, ka) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(g, ka);
+    }
+    n_layer = get_u32(g, arch + ".block_count");
+    n_mtp   = get_u32(g, arch + ".nextn_predict_layers");
+    const uint32_t n_split = get_u32(g, "split.count");
+    add(g);
+    gguf_free(g);
+    if (n_split <= 1) {
+        return true;
+    }
+    // split GGUF: every shard carries its own tensor infos (the loader opens all of them)
+    char prefix[4096];
+    if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, (int) n_split) == 0) {
+        return false; // -m names a shard other than the first: the loader refuses that too
+    }
+    for (uint32_t i = 1; i < n_split; ++i) {
+        char shard[4096];
+        llama_split_path(shard, sizeof(shard), prefix, (int) i, (int) n_split);
+        gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * s = gguf_init_from_file(shard, ip);
+        if (s == nullptr) {
+            return false; // missing shard: the load reports it
+        }
+        add(s);
+        gguf_free(s);
+    }
+    return true;
+}
+
 std::string server_replica_ram_check(const common_params & p, int n_replicas) {
-    const std::string on = common_get_env("LLAMA_REPLICA_RAM_CHECK");
-    if (on == "0" || on == "off" || on == "false" || on == "no") {
+    if (!server_replica_ram_check_enabled()) {
         return "";
     }
     std::vector<server_replica_ram_override> ov;
@@ -779,49 +876,31 @@ std::string server_replica_ram_check(const common_params & p, int n_replicas) {
         if (o.pattern == nullptr) {
             break;
         }
-        ov.push_back({ o.pattern, o.buft != nullptr && ggml_backend_buft_is_host(o.buft) });
+        // CPU_REPACK and the other CPU extra buffer types report is_host = false but allocate host RAM (as llama-model.cpp)
+        const bool host = o.buft != nullptr &&
+                (ggml_backend_buft_is_host(o.buft) || std::strncmp(ggml_backend_buft_name(o.buft), "CPU", 3) == 0);
+        ov.push_back({ o.pattern, host });
     }
     const bool partial = p.n_gpu_layers >= 0;
     if (ov.empty() && !partial) {
         return ""; // nothing pinned to the host: the weights live in VRAM (the replica fit is the user's explicit call)
     }
-    gguf_context * g = llama_model_load_metadata(p.model.path.c_str());
-    if (g == nullptr) {
-        return ""; // the load reports the bad path itself
-    }
     std::string arch;
-    const int64_t ka = gguf_find_key(g, "general.architecture");
-    if (ka >= 0 && gguf_get_kv_type(g, ka) == GGUF_TYPE_STRING) {
-        arch = gguf_get_val_str(g, ka);
-    }
-    auto get_u32 = [&](const std::string & key) -> uint32_t {
-        const int64_t k = gguf_find_key(g, key.c_str());
-        if (k < 0) {
-            return 0;
-        }
-        switch (gguf_get_kv_type(g, k)) {
-            case GGUF_TYPE_UINT32: return gguf_get_val_u32(g, k);
-            case GGUF_TYPE_INT32:  return (uint32_t) std::max(0, gguf_get_val_i32(g, k));
-            default:               return 0;
-        }
-    };
-    const uint32_t n_layer = get_u32(arch + ".block_count");
-    const uint32_t n_mtp   = get_u32(arch + ".nextn_predict_layers");
+    uint32_t n_layer = 0, n_mtp = 0;
     std::vector<server_replica_ram_tensor> tensors;
-    const int64_t nt = gguf_get_n_tensors(g);
-    tensors.reserve((size_t) std::max<int64_t>(0, nt));
-    for (int64_t i = 0; i < nt; ++i) {
-        tensors.push_back({ gguf_get_tensor_name(g, i), (uint64_t) gguf_get_tensor_size(g, i) });
+    if (!server_replica_model_tensors(p.model.path, arch, n_layer, n_mtp, tensors)) {
+        return ""; // unreadable file or shard: the load reports it
     }
-    gguf_free(g);
     int n_host = 0;
     const uint64_t per = server_replica_host_bytes(tensors, ov, arch, n_layer, n_mtp, p.n_gpu_layers, &n_host);
     const uint64_t avail = server_replica_available_ram();
-    const std::string err = server_replica_ram_verdict(per, n_replicas, replica_env_mib("LLAMA_REPLICA_RAM_OVERHEAD_MIB", 4096),
-                                                       avail, replica_env_mib("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192));
+    const uint64_t overhead = server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_OVERHEAD_MIB", 4096);
+    const uint64_t margin   = server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192);
+    const std::string err = server_replica_ram_verdict(per, n_replicas, overhead, avail, margin);
     if (per > 0) {
-        SRV_INF("multi-replica RAM check: %d host tensors, %.2f GiB per replica, %d replicas, %.1f GiB available: %s\n",
-                n_host, per / 1073741824.0, n_replicas, avail / 1073741824.0, err.empty() ? "fits" : "REFUSED");
+        SRV_INF("multi-replica RAM check: %d host tensors, %.2f GiB per replica + %.1f GiB overhead, %d replicas, %.1f GiB "
+                "available - %.1f GiB margin: %s\n", n_host, per / 1073741824.0, overhead / 1073741824.0, n_replicas,
+                avail / 1073741824.0, margin / 1073741824.0, err.empty() ? "fits" : "REFUSED");
     }
     return err;
 }
