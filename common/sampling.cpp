@@ -674,6 +674,7 @@ struct common_sampler * common_sampler_init(
                 }
                 default:
                     if (common_chat_upstream_enabled()) {
+                        llama_sampler_free(chain);
                         throw std::runtime_error("unknown grammar trigger type: " + std::to_string(trigger.type));
                     }
                     GGML_ASSERT(false && "unknown trigger type");

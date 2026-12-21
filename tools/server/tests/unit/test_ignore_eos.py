@@ -1,4 +1,5 @@
 import os
+import re
 import pytest
 from utils import *
 
@@ -45,7 +46,13 @@ def test_ignore_eos_false_no_logit_bias():
 
 
 # upstream rule, only with LLAMA_CHAT_UPSTREAM=1 in the server's environment (UPSYNC-P2f); by default the request runs
-@pytest.mark.skipif(os.environ.get("LLAMA_CHAT_UPSTREAM", "0") == "0", reason="needs LLAMA_CHAT_UPSTREAM=1")
+def _chat_upstream_on() -> bool:
+    # same reading as the server (atoi != 0): leading digits, anything else is 0
+    m = re.match(r"\s*[+-]?\d+", os.environ.get("LLAMA_CHAT_UPSTREAM", ""))
+    return m is not None and int(m.group(0)) != 0
+
+
+@pytest.mark.skipif(not _chat_upstream_on(), reason="needs LLAMA_CHAT_UPSTREAM=1")
 @pytest.mark.parametrize("constraint", [
     {"grammar": 'root ::= "ok"'},
     {"json_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},

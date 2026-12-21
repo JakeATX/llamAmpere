@@ -188,6 +188,48 @@ static void test_nano_tool_choice(bool up) {
     }
 }
 
+// the ship templates (27B qwen3-coder, Gemma 4, Inkling, Nano): off, a named tool_choice object is read as "auto" (same
+// grammar as auto); on, the grammar keeps only the named tool, and allowed_tools (auto mode) keeps only the allowed ones
+static void test_named_all_templates(bool up) {
+    const char * templates[] = {
+        "models/templates/Qwen3-Coder.jinja",
+        "models/templates/google-gemma-4-31B-it.jinja",
+        "models/templates/thinkingmachines-Inkling.jinja",
+        "models/templates/thinkingmachines-Inkling-2-Small.jinja",
+        "models/templates/mistralai-NemoChonk.jinja",
+    };
+    auto grammar_of = [](const std::string & path, const json & tool_choice) {
+        server_chat_params opt;
+        opt.tmpls            = common_chat_templates_init(nullptr, read_file(path));
+        opt.use_jinja        = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        json body = nano_body(tool_choice);
+        std::vector<raw_buffer> files;
+        common_chat_session     session;
+        oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+        return session.grammar();
+    };
+    const json named   = { { "type", "function" }, { "function", { { "name", "special_function" } } } };
+    const json allowed = { { "type", "allowed_tools" },
+                           { "allowed_tools", { { "mode", "auto" },
+                                                { "tools", json::array({ json{ { "type", "function" }, { "function", { { "name", "special_function" } } } } }) } } } };
+    for (const char * path : templates) {
+        const std::string name = path;
+        const std::string g_auto  = grammar_of(path, json());
+        const std::string g_named = grammar_of(path, named);
+        const std::string g_allow = grammar_of(path, allowed);
+        check(!g_auto.empty() && !g_named.empty(), name + ": tool grammars built");
+        if (up) {
+            check(g_named.find("special_function") != std::string::npos && g_named.find("other_function") == std::string::npos,
+                  name + ": named -> only the named tool in the grammar");
+            check(g_allow.find("other_function") == std::string::npos, name + ": allowed_tools auto -> other tool not in the grammar");
+        } else {
+            check(g_named == g_auto, name + ": named read as auto (same grammar)");
+            check(g_allow == g_auto, name + ": allowed_tools read as auto (same grammar)");
+        }
+    }
+}
+
 // tools together with response_format: upstream rejects the request
 static void test_tools_with_schema(bool up) {
     auto opt  = nano_opt();
@@ -246,6 +288,7 @@ int main(int argc, char ** argv) {
         test_arg_ignore_eos_grammar(up);
         test_sampler_eog_ban(up, model);
         test_nano_tool_choice(up);
+        test_named_all_templates(up);
         test_tools_with_schema(up);
         test_anthropic_named_tool(up);
     } catch (const std::exception & e) {
