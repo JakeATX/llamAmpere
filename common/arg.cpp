@@ -4362,6 +4362,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS"));
     add_opt(common_arg(
+        {"--moe-cache-prior-protect-top"}, "N",
+        "decode-only Cache-Prior protection: always keep the top N experts from unbiased router scores and apply prior bias only to remaining tail slots (default: 0 = off)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || v < 0 || v > 64) {
+                throw std::invalid_argument("expected an integer in [0, 64]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }

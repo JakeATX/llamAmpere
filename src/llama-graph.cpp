@@ -4265,8 +4265,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 res->add_input(std::move(inp));
             }
             moe_prior_inp->layers.push_back(il); // layers that really got the prior (hash-routed layers never do)
-            selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_inp->scale);
-            cb(selection_probs, "ffn_moe_probs_cache_prior", il);
+            const int32_t protect_top = moe_cache->cache_prior_protect_top();
+            if (protect_top > 0 && protect_top < n_expert_used && hparams.n_expert_groups <= 1) {
+                selected_experts = llama_moe_cache_prior_apply_protect_top(
+                        ctx0, selection_probs, prior_b, moe_prior_inp->scale, n_expert_used, protect_top);
+                cb(selected_experts, "ffn_moe_topk_protect", il);
+            } else {
+                selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_inp->scale);
+                cb(selection_probs, "ffn_moe_probs_cache_prior", il);
+            }
         }
     }
 

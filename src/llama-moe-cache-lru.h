@@ -178,7 +178,7 @@ struct moe_cache_lru {
                     continue;
                 }
                 if (key_of[s] >= 0) {
-                    const int dst_list = (is_prior_floor(key_of[s]) || crf[key_of[s]] >= 2.0f) ? ARC_LIST_T2 : ARC_LIST_T1;
+                    const int dst_list = (is_prior_floor(key_of[s]) || is_prior_soft(key_of[s]) || crf[key_of[s]] >= 2.0f) ? ARC_LIST_T2 : ARC_LIST_T1;
                     move(s, dst_list, false);
                 } else if (list_of[s] != ARC_LIST_FREE) {
                     move(s, ARC_LIST_FREE, true);
@@ -197,9 +197,17 @@ struct moe_cache_lru {
         return s >= 0 && s < n_slots && key_of[s] == make_key(il, e);
     }
 
-    bool is_prior_floor(int32_t key) const {
+    bool is_prior_ranked(int32_t key) const {
         return prior_limit > 0 && key >= 0 && (size_t) key < prior_rank.size() &&
                prior_rank[key] > 0 && prior_rank[key] <= prior_limit;
+    }
+
+    bool is_prior_soft(int32_t key) const {
+        return prior_soft_mult > 1.0f && is_prior_ranked(key);
+    }
+
+    bool is_prior_floor(int32_t key) const {
+        return !(prior_soft_mult > 1.0f) && is_prior_ranked(key);
     }
 
     bool is_scan_batch(int64_t n_tokens, int32_t n_used, size_t n_uniq) const {
@@ -403,17 +411,19 @@ struct moe_cache_lru {
     double prior_keep = 0;
     int32_t prior_limit = 0;
     int prior_class = 0;
+    float prior_soft_mult = 1.0f; // > 1.0 enables soft eviction-decay multiplier instead of hard class floor
 
     // Centralized class-zero guard for uncredited / sub-1.0 / non-finite CRF keys before taking log2.
     // For any credited key (crf >= 1.0f), returns floor(log2(crf)) clamped to [0, n_class - 1].
-    // With PFPRIOR active, ranked keys within prior_limit receive at least prior_class.
-    // With ARC active, maps floor/frequent keys to ARC_LIST_T2 and single-use keys to ARC_LIST_T1.
+    // With hard PFPRIOR active (prior_soft_mult == 1.0), ranked keys within prior_limit receive at least prior_class.
+    // With soft PFPRIOR active (prior_soft_mult > 1.0), ClassLRU keeps the natural CRF class and scales victim age instead.
+    // With ARC active, maps floor/soft/frequent keys to ARC_LIST_T2 and single-use keys to ARC_LIST_T1.
     int class_of(int32_t key) const {
         if (arc_enabled) {
             if (key < 0 || (size_t) key >= crf.size()) {
                 return ARC_LIST_T1;
             }
-            return (is_prior_floor(key) || crf[key] >= 2.0f) ? ARC_LIST_T2 : ARC_LIST_T1;
+            return (is_prior_floor(key) || is_prior_soft(key) || crf[key] >= 2.0f) ? ARC_LIST_T2 : ARC_LIST_T1;
         }
         if (key < 0 || (size_t) key >= crf.size()) {
             return 0;
@@ -432,8 +442,7 @@ struct moe_cache_lru {
                 }
             }
         }
-        if (prior_limit > 0 && (size_t) key < prior_rank.size() &&
-                prior_rank[key] > 0 && prior_rank[key] <= prior_limit) {
+        if (is_prior_floor(key)) {
             cls = std::max(cls, prior_class);
         }
         return cls;
@@ -536,6 +545,71 @@ struct moe_cache_lru {
         return best_s;
     }
 
+    template <typename K>
+    int32_t class_lru_victim_keep(int32_t il, K && keep) const {
+        int32_t res = -1;
+        double res_score = -1.0;
+        const bool use_soft = prior_soft_mult > 1.0f && prior_limit > 0;
+        for (int c = 0; c < n_class; ++c) {
+            if (!use_soft) {
+                for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                    if (is_selected(il, key_of[s]) || is_busy(s) || keep(s)) {
+                        continue;
+                    }
+                    const int32_t key = key_of[s];
+                    if (key < 0) {
+                        return s;
+                    }
+                    const int64_t age   = clock[key_layer(key)] - last_use[key];
+                    const double  score = std::ldexp((double) age, -c); // age/2^class
+                    if (score > res_score) {
+                        res       = s;
+                        res_score = score;
+                    }
+                    break; // the least recently used candidate of the list, as candidate()
+                }
+                continue;
+            }
+            // Soft-decay mode: ranked keys within prior_limit decay prior_soft_mult times slower
+            // (score = age / (2^c * prior_soft_mult)). Each class list is ordered oldest-first,
+            // so inspect both the oldest eligible unranked slot and the oldest eligible soft-boosted slot.
+            bool found_plain = false;
+            bool found_soft  = false;
+            for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                const int32_t key = key_of[s];
+                if (is_selected(il, key) || is_busy(s) || keep(s)) {
+                    continue;
+                }
+                if (key < 0) {
+                    return s;
+                }
+                const bool soft = is_prior_soft(key);
+                if (soft && found_soft) {
+                    continue;
+                }
+                if (!soft && found_plain) {
+                    continue;
+                }
+                const int64_t age   = clock[key_layer(key)] - last_use[key];
+                const double  base  = std::ldexp((double) age, -c);
+                const double  score = soft ? (base / (double) prior_soft_mult) : base;
+                if (score > res_score) {
+                    res       = s;
+                    res_score = score;
+                }
+                if (soft) {
+                    found_soft = true;
+                } else {
+                    found_plain = true;
+                }
+                if (found_soft && found_plain) {
+                    break;
+                }
+            }
+        }
+        return res;
+    }
+
     int32_t victim(int32_t il) const {
         if (arc_enabled) {
             const int32_t s = arc_victim_keep(il, /*b2_hit=*/false, /*for_scan=*/false, [](int32_t) { return false; });
@@ -544,24 +618,7 @@ struct moe_cache_lru {
             }
             return s;
         }
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            const int32_t s = candidate(c, il);
-            if (s < 0) {
-                continue;
-            }
-            const int32_t key = key_of[s];
-            if (key < 0) {
-                return s; // unused slot
-            }
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
-            if (score > res_score) {
-                res       = s;
-                res_score = score;
-            }
-        }
+        const int32_t res = class_lru_victim_keep(il, [](int32_t) { return false; });
         if (res < 0) {
             GGML_ABORT("no MoE cache victim");
         }
@@ -574,26 +631,7 @@ struct moe_cache_lru {
         if (arc_enabled) {
             return arc_victim_keep(il, /*b2_hit=*/false, /*for_scan=*/false, keep);
         }
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            for (int32_t s = head[c]; s >= 0; s = next[s]) {
-                if (is_selected(il, key_of[s]) || is_busy(s) || keep(s)) {
-                    continue;
-                }
-                const int32_t key = key_of[s];
-                if (key < 0) {
-                    return s;
-                }
-                const double score = std::ldexp((double) (clock[key_layer(key)] - last_use[key]), -c);
-                if (score > res_score) {
-                    res       = s;
-                    res_score = score;
-                }
-                break; // the least recently used candidate of the list, as candidate()
-            }
-        }
-        return res;
+        return class_lru_victim_keep(il, keep);
     }
 
     struct fill {
@@ -987,7 +1025,7 @@ struct moe_cache_lru {
                 key_of[s] = key;
                 slots[e]  = s;
                 if (is_scan) {
-                    if (is_prior_floor(key)) {
+                    if (is_prior_floor(key) || is_prior_soft(key)) {
                         move(s, ARC_LIST_T2, false);
                         arc_is_scan_slot[s] = 0;
                     } else {
@@ -998,7 +1036,7 @@ struct moe_cache_lru {
                 } else if (!conf) {
                     move(s, ARC_LIST_T1, n_filled == live_cap);
                     arc_is_scan_slot[s] = 1;
-                } else if (ghost != 0 || is_prior_floor(key)) {
+                } else if (ghost != 0 || is_prior_floor(key) || is_prior_soft(key)) {
                     move(s, ARC_LIST_T2, false);
                     arc_is_scan_slot[s] = 0;
                 } else {
@@ -1285,7 +1323,7 @@ struct moe_cache_lru {
                 arc_evict_slot(s, upd);
                 key_of[s] = key;
                 slots[e]  = s;
-                move(s, is_prior_floor(key) ? ARC_LIST_T2 : ARC_LIST_T1, false);
+                move(s, (is_prior_floor(key) || is_prior_soft(key)) ? ARC_LIST_T2 : ARC_LIST_T1, false);
                 arc_is_scan_slot[s] = 0;
             } else {
                 if (key_of[s] >= 0) {
