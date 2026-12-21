@@ -685,7 +685,7 @@ static bool replica_pattern_names_block(const std::string & pat, int bid) {
         }
     }
     const std::string id = std::to_string(bid);
-    for (const std::string pfx : { "blk." + id, "blk\\." + id, "blk[.]" + id }) {
+    for (const std::string & pfx : { "blk." + id, "blk\\." + id, "blk[.]" + id }) {
         for (size_t at = pat.find(pfx); at != std::string::npos; at = pat.find(pfx, at + 1)) {
             const char next = at + pfx.size() < pat.size() ? pat[at + pfx.size()] : '\0';
             if ((next < '0' || next > '9') && next != '?' && next != '*' && next != '{') {

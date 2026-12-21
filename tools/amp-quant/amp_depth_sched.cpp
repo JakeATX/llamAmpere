@@ -115,7 +115,7 @@ std::vector<AmpDepthPlanEntry> amp_plan_depth_windows(
     }
 
     const size_t n = elig.size();
-    std::vector<int64_t> cap(n), quota(n, 0);
+    std::vector<int64_t> cap(n), quota(n);
     int64_t total_cap = 0;
     for (size_t i = 0; i < n; ++i) {
         cap[i] = amp_depth_doc_capacity((int64_t) doc_lens[elig[i]], win_len, s);

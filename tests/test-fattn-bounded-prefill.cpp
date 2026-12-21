@@ -563,6 +563,7 @@ static void plan_lines(ggml_backend_dev_t dev, const arm_def & arm, int & n_fail
     }
 }
 
+#ifndef _WIN32 // the child arm runs only in a fork()ed process (POSIX write/ssize_t); main() skips on Windows
 static int child_main(const arm_def & arm, int out_fd) {
     if (arm.env) {
         setenv("GGML_CUDA_PREFILL_KV_MIB", arm.env, 1);
@@ -706,6 +707,7 @@ static int child_main(const arm_def & arm, int out_fd) {
     fflush(stdout);
     return n_fail == 0 ? 0 : 1;
 }
+#endif // !_WIN32
 
 int main() {
 #ifdef _WIN32

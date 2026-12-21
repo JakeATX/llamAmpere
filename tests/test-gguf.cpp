@@ -132,6 +132,11 @@ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
             // upstream F8_E4M3 (or refused when the size fits neither); the remap itself is covered by test-gguf-typemap
             continue;
         }
+        if (((int) type >= 70 && (int) type <= 75) || (int) type == 86 || (int) type == 87 || ((int) type >= 96 && (int) type <= 100)) {
+            // these EXL3 ids reuse retired AI+ ids: an unstamped file naming one is refused (test-gguf-deprecated-ai);
+            // the stamped round trip is covered there and by the gguf_add_tensor path below
+            continue;
+        }
 
         std::array<int64_t, GGML_MAX_DIMS> shape = {1, 1, 1, 1};
         shape[0] = (1 + rng() % 10) * ggml_blck_size(type);

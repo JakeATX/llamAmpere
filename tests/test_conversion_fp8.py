@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tempfile
+import traceback
 import unittest
 
 import numpy as np
@@ -25,6 +26,7 @@ from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
 from conversion.phi import PhiMoeModel
 from conversion.qwen import Qwen2MoeModel, Qwen3NextModel
+from conversion.qwen4exp import Qwen4ExpTextModel
 
 
 class ForcedF16Model(Qwen2MoeModel):
@@ -45,10 +47,24 @@ class OffsetNormModel(Qwen2MoeModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+class ReorderedRowsModel(Qwen2MoeModel):
+    model_arch = gguf.MODEL_ARCH.QWEN2MOE
+
+    def modify_tensors(self, data_torch, name, bid):
+        if name.endswith("q_proj.weight"):
+            data_torch = data_torch.flip(0)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 class TestFP8Conversion(unittest.TestCase):
     def convert(self, model_class, tensors, eager=False, check_lazy=False, scan_nvfp4=False, ftype=gguf.LlamaFileType.GUESSED, hparams_override=None, **kwargs):
         with tempfile.TemporaryDirectory() as directory:
-            return self._convert(Path(directory), model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs)
+            try:
+                return self._convert(Path(directory), model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs)
+            except Exception as e:
+                # traceback locals keep the safetensors mmap open, which blocks cleanup on Windows
+                traceback.clear_frames(e.__traceback__)
+                raise
 
     def _convert(self, path, model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs):
         hparams = {
@@ -89,7 +105,7 @@ class TestFP8Conversion(unittest.TestCase):
             self.assertEqual(reads, [])
         model.prepare_tensors()
         if check_lazy:
-            deferred = {name for name, tensor in tensors.items() if tensor.numel() != 1 or name.endswith((".weight", ".bias"))}
+            deferred = {name for name, tensor in tensors.items() if name in model.model_tensors and (tensor.numel() != 1 or name.endswith((".weight", ".bias")))}
             self.assertFalse(deferred.intersection(reads), f"Materialized during preparation: {reads}")
             for name, info in model.gguf_writer.tensors[0].items():
                 if name.endswith((".weight", ".bias")):
@@ -114,13 +130,9 @@ class TestFP8Conversion(unittest.TestCase):
                     }
                     result = self.convert(Qwen2MoeModel, tensors, check_lazy=True, scan_nvfp4=scan_nvfp4)
                     dtype, data = result["blk.0.attn_q.weight"]
-                    if channel_scale:
-                        self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
-                        np.testing.assert_array_equal(data, weight.float().numpy() * 0.25)
-                    else:
-                        self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
-                        np.testing.assert_array_equal(gguf.dequantize(data, dtype), weight.float().numpy())
-                        np.testing.assert_array_equal(result["blk.0.attn_q.scale"][1], [0.25])
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
+                    np.testing.assert_array_equal(gguf.dequantize(data, dtype), weight.float().numpy())
+                    np.testing.assert_array_equal(result["blk.0.attn_q.scale"][1], [0.25, 0.25] if channel_scale else [0.25])
 
     def test_mixed_compressed_fp8_block_scale(self):
         name = "model.layers.0.self_attn.q_proj.weight"
@@ -166,6 +178,65 @@ class TestFP8Conversion(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.convert(Qwen2MoeModel, tensors, hparams_override={"quantization_config": config})
 
+    def test_channel_scales_follow_rope_permutation(self):
+        for n_head, n_kv_head in ((1, 1), (2, 1)):
+            for proj in ("q", "k"):
+                n_rows = 8 if proj == "q" else 8 * n_kv_head // n_head
+                rows = [0, 4, 1, 5, 2, 6, 3, 7] if n_head == 1 else ([0, 2, 1, 3, 4, 6, 5, 7] if proj == "q" else [0, 2, 1, 3])
+                weight = torch.arange(n_rows * 8, dtype=torch.float32).reshape(n_rows, 8).to(torch.float8_e4m3fn)
+                for channel_scale in (False, True):
+                    scales = (torch.arange(1, n_rows + 1, dtype=torch.float32).reshape(n_rows, 1) / 8) if channel_scale else torch.tensor([0.25])
+                    for eager in (False, True):
+                        with self.subTest(proj=proj, n_head=n_head, channel_scale=channel_scale, eager=eager):
+                            name = f"model.layers.0.self_attn.{proj}_proj.weight"
+                            hparams = {"hidden_size": 8, "num_attention_heads": n_head, "num_key_value_heads": n_kv_head}
+                            result = self.convert(LlamaModel, {name: weight, name + "_scale": scales}, eager=eager,
+                                                  check_lazy=not eager, hparams_override=hparams)
+                            target = f"blk.0.attn_{proj}"
+                            dtype, data = result[target + ".weight"]
+                            self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
+                            actual_scale = result[target + ".scale"][1]
+                            np.testing.assert_array_equal(actual_scale, scales.numpy().flatten()[rows] if channel_scale else [0.25])
+                            np.testing.assert_array_equal(gguf.dequantize(data, dtype) * actual_scale.reshape(-1, 1), (weight.float() * scales).numpy()[rows])
+
+    def test_channel_scales_follow_projection_split(self):
+        name = "model.layers.0.linear_attn.in_proj_qkvz.weight"
+        for n_v_heads, qkv_rows, z_rows in (
+            (2, [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13], [6, 7, 14, 15]),
+            (4, [0, 1, 12, 13, 2, 3, 14, 15, 4, 5, 6, 7, 16, 17, 18, 19], [8, 9, 10, 11, 20, 21, 22, 23]),
+        ):
+            n_rows = len(qkv_rows) + len(z_rows)
+            weight = torch.arange(n_rows * 4, dtype=torch.float32).reshape(n_rows, 4).to(torch.float8_e4m3fn)
+            hparams = {"mtp_num_hidden_layers": 1, "linear_key_head_dim": 2, "linear_value_head_dim": 2,
+                       "linear_num_key_heads": 2, "linear_num_value_heads": n_v_heads}
+            for channel_scale in (False, True):
+                scales = torch.arange(1, n_rows + 1, dtype=torch.float32).reshape(n_rows, 1) / 32 if channel_scale else torch.tensor([0.25])
+                expected = (weight.float() * scales).numpy()
+                for eager in (False, True):
+                    with self.subTest(n_v_heads=n_v_heads, channel_scale=channel_scale, eager=eager):
+                        result = self.convert(Qwen3NextModel, {name: weight, name + "_scale": scales}, eager=eager,
+                                              check_lazy=not eager, hparams_override=hparams)
+                        for target, rows in (("blk.0.attn_qkv", qkv_rows), ("blk.0.attn_gate", z_rows)):
+                            dtype, data = result[target + ".weight"]
+                            self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
+                            actual_scale = result[target + ".scale"][1]
+                            np.testing.assert_array_equal(actual_scale, scales.numpy().flatten()[rows] if channel_scale else [0.25])
+                            np.testing.assert_array_equal(gguf.dequantize(data, dtype) * actual_scale.reshape(-1, 1), expected[rows])
+
+    def test_channel_scales_unknown_transform_fallback(self):
+        name = "model.layers.0.self_attn.q_proj.weight"
+        weight = torch.arange(16, dtype=torch.float32).reshape(4, 4).to(torch.float8_e4m3fn)
+        scales = torch.tensor([0.125, 0.25, 0.5, 1.]).reshape(4, 1)
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                with self.assertLogs("hf-to-gguf", level="WARNING") as logs:
+                    result = self.convert(ReorderedRowsModel, {name: weight, name + "_scale": scales}, eager=eager, check_lazy=not eager)
+                self.assertIn(f"1 FP8 weights will be dequantized, ReorderedRowsModel cannot keep their per-channel scales (first: {name})", "\n".join(logs.output))
+                dtype, data = result["blk.0.attn_q.weight"]
+                self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                np.testing.assert_array_equal(data, (weight.float() * scales).flip(0).numpy())
+                self.assertNotIn("blk.0.attn_q.scale", result)
+
     def test_mla_scale_fallback(self):
         weight = torch.arange(16, dtype=torch.float32).reshape(4, 4).to(torch.float8_e4m3fn)
         prefix = "model.layers.0.self_attn."
@@ -180,6 +251,71 @@ class TestFP8Conversion(unittest.TestCase):
                 np.testing.assert_array_equal(result["blk.0.attn_k_b.weight"][1], (weight.float()[:2].T * 0.25).numpy()[None])
                 np.testing.assert_array_equal(result["blk.0.attn_v_b.weight"][1], (weight.float()[2:] * 0.25).numpy()[None])
 
+    def test_block_scales_rejected(self):
+        name = "model.layers.0.mlp.down_proj.weight"
+        weight = torch.ones((4, 16)).to(torch.float8_e4m3fn)
+        for block, shape in (((4, 4), (1, 4)), ((2, 8), (2, 2)), ((1, 16), (4, 1)), ((4, 16), (1, 1))):
+            scales = torch.arange(1, int(np.prod(shape)) + 1, dtype=torch.float32).reshape(shape) / 8
+            for method in ("compressed-tensors", "fp8", "modelopt"):
+                config = {"quant_method": method}
+                suffix = "_scale"
+                if method == "compressed-tensors":
+                    config.update(format="float-quantized", config_groups={"group_0": {"weights": {"type": "float", "num_bits": 8, "strategy": "block", "block_structure": list(block)}}})
+                elif method == "fp8":
+                    config["weight_block_size"] = list(block)
+                    suffix = "_scale_inv"
+                elif shape in ((4, 1), (1, 1)):
+                    continue
+                tensors = {name: weight, name + suffix: scales}
+                for eager in (False, True):
+                    with self.subTest(block=block, method=method, eager=eager):
+                        kwargs = {"eager": eager, "hparams_override": {"quantization_config": config}}
+                        with self.assertRaisesRegex(ValueError, "unsupported block/group scale"):
+                            self.convert(LlamaModel, tensors, **kwargs)
+                        if method != "modelopt":
+                            result = self.convert(LlamaModel, tensors, ftype=gguf.LlamaFileType.MOSTLY_F16, **kwargs)
+                            expected = scales.repeat_interleave(block[0], 0).repeat_interleave(block[1], 1)
+                            np.testing.assert_array_equal(result["blk.0.ffn_down.weight"][1], expected.numpy())
+
+    def test_channel_scale_layouts(self):
+        name = "model.layers.0.mlp.down_proj.weight"
+        weight = torch.ones((4, 16)).to(torch.float8_e4m3fn)
+        for shape in ((4,), (4, 1)):
+            scales = torch.arange(1, 5, dtype=torch.float32).reshape(shape) / 8
+            for eager in (False, True):
+                with self.subTest(shape=shape, eager=eager):
+                    config = {"quant_method": "compressed-tensors", "format": "float-quantized", "config_groups": {"group_0": {"weights": {"type": "float", "num_bits": 8, "strategy": "channel"}}}}
+                    result = self.convert(LlamaModel, {name: weight, name + "_scale": scales}, eager=eager, hparams_override={"quantization_config": config})
+                    self.assertEqual(result["blk.0.ffn_down.weight"][0], gguf.GGMLQuantizationType.F8_E4M3)
+                    np.testing.assert_array_equal(result["blk.0.ffn_down.scale"][1], scales.numpy().flatten())
+
+    def test_missing_weight_scale_rejected(self):
+        name = "model.layers.0.self_attn.q_proj.weight"
+        for nvfp4 in (False, True):
+            for eager in (False, True):
+                for scale in (None, 1.0, 0.25):
+                    with self.subTest(nvfp4=nvfp4, eager=eager, scale=scale):
+                        if nvfp4:
+                            tensors = {
+                                name: torch.zeros((4, 32), dtype=torch.uint8),
+                                name + "_scale": torch.ones((4, 4)).to(torch.float8_e4m3fn),
+                            }
+                            scale_name = name + "_scale_2"
+                            config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+                        else:
+                            tensors = {name: torch.ones((4, 4)).to(torch.float8_e4m3fn)}
+                            scale_name = name + "_scale"
+                            config = {"quant_method": "modelopt"}
+                        if scale is not None:
+                            tensors[scale_name] = torch.tensor([scale])
+                        kwargs = {"eager": eager, "hparams_override": {"quantization_config": config}}
+                        if scale is None:
+                            with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                                self.convert(Qwen2MoeModel, tensors, **kwargs)
+                        else:
+                            result = self.convert(Qwen2MoeModel, tensors, **kwargs)
+                            np.testing.assert_array_equal(result["blk.0.attn_q.scale"][1], [scale])
+
     def test_output_type_override(self):
         name = "model.layers.0.self_attn.q_proj.weight"
         weight = torch.tensor([[1., -1.], [2., -2.]]).to(torch.float8_e4m3fn)
@@ -189,6 +325,10 @@ class TestFP8Conversion(unittest.TestCase):
                     tensors = {name: weight}
                     if scaled:
                         tensors[name + "_scale"] = torch.tensor([0.25])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                            self.convert(ForcedF16Model, tensors, eager=eager)
+                        continue
                     result = self.convert(ForcedF16Model, tensors, eager=eager, check_lazy=not eager)
                     dtype, data = result["blk.0.attn_q.weight"]
                     self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
@@ -214,6 +354,10 @@ class TestFP8Conversion(unittest.TestCase):
                         tensors = {name: weight}
                         if scaled:
                             tensors[name + "_scale"] = torch.tensor([0.25])
+                        else:
+                            with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                                self.convert(Qwen3NextModel, tensors, eager=eager, hparams_override={"mtp_num_hidden_layers": 1})
+                            continue
                         result = self.convert(Qwen3NextModel, tensors, eager=eager, check_lazy=not eager, hparams_override={"mtp_num_hidden_layers": 1})
                         dtype, data = result[target]
                         self.assertEqual(dtype, gguf.GGMLQuantizationType.F32)
@@ -224,7 +368,7 @@ class TestFP8Conversion(unittest.TestCase):
         for shape in ((4,), (2, 2)):
             with self.subTest(shape=shape):
                 weight = torch.ones(shape, dtype=torch.float32).to(torch.float8_e4m3fn)
-                result = self.convert(OffsetNormModel, {"model.layers.0.input_layernorm.weight": weight}, check_lazy=True)
+                result = self.convert(OffsetNormModel, {"model.layers.0.input_layernorm.weight": weight, "model.layers.0.input_layernorm.weight_scale": torch.tensor([1.0])}, check_lazy=True)
                 dtype, data = result["blk.0.attn_norm.weight"]
                 self.assertEqual(dtype, gguf.GGMLQuantizationType.F32)
                 np.testing.assert_array_equal(data, np.full(shape, 2.))
@@ -247,6 +391,10 @@ class TestFP8Conversion(unittest.TestCase):
                         if scaled:
                             tensors[name + "_scale"] = torch.tensor([0.25])
                             tensors[name.removesuffix("weight") + "input_scale"] = torch.tensor([0.5])
+                        else:
+                            with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                                self.convert(Qwen2MoeModel, tensors, ftype=ftype, eager=eager)
+                            continue
                         result = self.convert(Qwen2MoeModel, tensors, ftype=ftype, eager=eager, check_lazy=not eager)
                         self.assertEqual(set(result), {"blk.0.attn_q.weight"})
                         dtype, data = result["blk.0.attn_q.weight"]
@@ -325,6 +473,10 @@ class TestFP8Conversion(unittest.TestCase):
                                 tensors[name + "_scale"] = torch.tensor([0.25])
                             elif other == "channel":
                                 tensors[name + "_scale"] = torch.full((4, 1), 0.5)
+                    if other == "unscaled":
+                        with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                            self.convert(Qwen2MoeModel, tensors, eager=eager)
+                        continue
                     result = self.convert(Qwen2MoeModel, tensors, eager=eager, check_lazy=not eager)
                     self.assertEqual(len(result), 3)
                     for proj in ("gate", "up", "down"):
@@ -348,11 +500,8 @@ class TestFP8Conversion(unittest.TestCase):
             np.testing.assert_array_equal(result[f"blk.0.ffn_{proj}_exps.scale"][1], [0.25, 0.5])
 
         unscaled = {name: tensor for name, tensor in tensors.items() if name.endswith(".weight")}
-        result = self.convert(Qwen2MoeModel, unscaled, check_lazy=True)
-        self.assertEqual(len(result), 3)
-        for dtype, data in result.values():
-            self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
-            np.testing.assert_array_equal(gguf.dequantize(data, dtype), np.ones((2, 4, 4)))
+        with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+            self.convert(Qwen2MoeModel, unscaled, check_lazy=True)
 
     def test_fp8_as_q8(self):
         name = "model.layers.0.self_attn.q_proj.weight"
@@ -365,6 +514,80 @@ class TestFP8Conversion(unittest.TestCase):
         dtype, data = result["blk.0.attn_q.weight"]
         self.assertEqual(dtype, gguf.GGMLQuantizationType.Q8_0)
         np.testing.assert_allclose(gguf.dequantize(data, dtype), np.full((4, 32), 0.25), atol=1e-4)
+
+    def test_modelopt_block_scale_inv(self):
+        name = "model.layers.0.self_attn.q_proj.weight"
+        weight = (torch.arange(32, dtype=torch.float32).reshape(4, 8) - 16).to(torch.float8_e4m3fn)
+        scale = torch.tensor([[0.25, 0.5], [1.0, 2.0]])
+        expected = weight.float() * scale.repeat_interleave(2, 0).repeat_interleave(4, 1)
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(Qwen2MoeModel, {name: weight, name + "_scale_inv": scale}, eager=eager, check_lazy=not eager)
+                self.assertEqual(set(result), {"blk.0.attn_q.weight"})
+                dtype, data = result["blk.0.attn_q.weight"]
+                self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                np.testing.assert_array_equal(data, expected.numpy())
+
+        with self.assertRaisesRegex(ValueError, "not tiled"):
+            self.convert(Qwen2MoeModel, {name: weight, name + "_scale_inv": torch.ones((3, 2))})
+
+        # a scalar scale keeps the FP8 bytes, as with weight_scale
+        result = self.convert(Qwen2MoeModel, {name: weight, name + "_scale_inv": torch.tensor([0.25])}, check_lazy=True)
+        self.assertEqual(result["blk.0.attn_q.weight"][0], gguf.GGMLQuantizationType.F8_E4M3)
+        np.testing.assert_array_equal(result["blk.0.attn_q.scale"][1], [0.25])
+
+    def test_fp8_as_q8_requires_source_scale(self):
+        name = "model.layers.0.self_attn.q_proj.weight"
+        for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            for eager in (False, True):
+                with self.subTest(dtype=dtype, eager=eager):
+                    tensors = {name: torch.ones((4, 32)).to(dtype)}
+                    with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                        self.convert(Qwen2MoeModel, tensors, fp8_as_q8=True, eager=eager)
+
+    def test_nvfp4_writes_unit_scales(self):
+        for experts in (False, True):
+            with self.subTest(experts=experts):
+                names = ["model.layers.0.self_attn.q_proj.weight"]
+                targets = ["blk.0.attn_q"]
+                if experts:
+                    names = [f"model.layers.0.mlp.experts.{expert}.{proj}_proj.weight"
+                             for expert in range(2) for proj in ("gate", "up", "down")]
+                    targets = [f"blk.0.ffn_{proj}_exps" for proj in ("gate", "up", "down")]
+                tensors = {}
+                for name in names:
+                    tensors[name] = torch.zeros((2, 32), dtype=torch.uint8)
+                    tensors[name + "_scale"] = torch.ones((2, 4)).to(torch.float8_e4m3fn)
+                with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                    self.convert(Qwen2MoeModel, tensors, eager=True, scan_nvfp4=True)
+                for name in names:
+                    tensors[name + "_scale_2"] = torch.tensor([1.0])
+                    tensors[name.removesuffix("weight") + "input_scale"] = torch.tensor([1.0])
+                result = self.convert(Qwen2MoeModel, tensors, eager=True, scan_nvfp4=True)
+                for target in targets:
+                    np.testing.assert_array_equal(result[target + ".scale"][1], [1.0, 1.0] if experts else [1.0])
+                    self.assertNotIn(target + ".input_scale", result)
+
+    def test_nvfp4_requires_block_scale(self):
+        name = "model.layers.0.self_attn.q_proj.weight"
+        tensors = {name: torch.zeros((2, 32), dtype=torch.uint8), name + "_scale_2": torch.tensor([1.0])}
+        with self.assertRaisesRegex(ValueError, "source block scale .* is missing"):
+            self.convert(Qwen2MoeModel, tensors, hparams_override={"quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}})
+
+    def test_fp8_writes_expert_unit_scales(self):
+        tensors = {}
+        for expert in range(2):
+            for proj in ("gate", "up", "down"):
+                name = f"model.layers.0.mlp.experts.{expert}.{proj}_proj.weight"
+                tensors[name] = torch.ones((4, 4)).to(torch.float8_e4m3fn)
+                tensors[name + "_scale"] = torch.tensor([1.0])
+                tensors[name.removesuffix("weight") + "input_scale"] = torch.tensor([1.0])
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(Qwen2MoeModel, tensors, eager=eager, check_lazy=not eager)
+                for proj in ("gate", "up", "down"):
+                    np.testing.assert_array_equal(result[f"blk.0.ffn_{proj}_exps.scale"][1], [1.0, 1.0])
+                    self.assertNotIn(f"blk.0.ffn_{proj}_exps.input_scale", result)
 
 
 class TestInkling2PackedConversion(unittest.TestCase):
@@ -747,6 +970,85 @@ class TestInkling2DSparkConversion(unittest.TestCase):
             (path / "mtp.safetensors").unlink()
             with self.assertRaisesRegex(ValueError, "requires mtp.safetensors"):
                 Inkling2DSparkModel(path, gguf.LlamaFileType.ALL_F32, path / "unused.gguf")
+
+
+class TestQwen4ExpPleScale(unittest.TestCase):
+    """FP8 checkpoints store the n-gram table as shards with one shared scale under the parent module name."""
+
+    PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+    SHARDS = (torch.tensor([[1., -2.], [3., 4.]]), torch.tensor([[5., 6.], [-7., 8.]]))
+    TABLE = "per_layer_token_embd.weight"
+    SCALE = "per_layer_token_embd.scale"
+
+    def convert(self, ftype=gguf.LlamaFileType.GUESSED, scaled=True, quant_method="modelopt", **kwargs):
+        # shard 1 first: the row order must follow the shard index
+        tensors = {self.PREFIX + f"shard_{i}.weight": self.SHARDS[i].to(torch.float8_e4m3fn) for i in (1, 0)}
+        if scaled:
+            tensors[self.PREFIX + "weight_scale"] = torch.tensor([0.25], dtype=torch.bfloat16)
+        hparams = {
+            "model_type": "qwen4exp",
+            "architectures": ["Qwen4ExpForCausalLM"],
+            "num_hidden_layers": 2,
+            "mtp_num_hidden_layers": 1,
+            "split_ngram_parts": 2,
+            "quantization_config": {"quant_method": quant_method},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "config.json").write_text(json.dumps(hparams))
+            save_file(tensors, str(path / "model.safetensors"))
+            model = Qwen4ExpTextModel(path, ftype, path / "out.gguf", hparams=hparams, **kwargs)
+            model.prepare_tensors()
+            result = {}
+            for name, info in model.gguf_writer.tensors[0].items():
+                if isinstance(info.tensor, gguf.LazyChunkedTensor):
+                    # written like the GGUF writer does, a chunked tensor has no other read path
+                    with (path / "tensor.bin").open("wb") as f:
+                        info.tensor.tofile(f)
+                    data = np.frombuffer((path / "tensor.bin").read_bytes(), dtype=info.tensor.dtype).reshape(info.tensor.shape)
+                else:
+                    data = np.asarray(gguf.LazyNumpyTensor.to_eager(info.tensor))
+                result[name] = (info.dtype, data)
+            return result
+
+    def test_fp8_table_keeps_bytes_and_scale(self):
+        raw = torch.cat(self.SHARDS).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+        for kwargs, names in (
+            ({}, {self.TABLE, self.SCALE}),
+            ({"quant_method": "fp8"}, {self.TABLE, self.SCALE}),
+            ({"ple_only": True}, {self.TABLE}),
+            ({"no_ple": True}, {self.SCALE}),
+        ):
+            with self.subTest(**kwargs):
+                result = self.convert(**kwargs)
+                self.assertEqual(set(result), names)
+                if self.TABLE in result:
+                    dtype, data = result[self.TABLE]
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.F8_E4M3)
+                    np.testing.assert_array_equal(data, raw)
+                if self.SCALE in result:
+                    dtype, data = result[self.SCALE]
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.F32)
+                    np.testing.assert_array_equal(data, [0.25])
+
+        with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+            self.convert(scaled=False)
+
+    def test_scale_is_folded_into_other_types(self):
+        values = torch.cat(self.SHARDS).numpy()
+        for kwargs, qtype in (
+            ({"ftype": gguf.LlamaFileType.ALL_F32}, gguf.GGMLQuantizationType.F32),
+            ({"ftype": gguf.LlamaFileType.MOSTLY_F16}, gguf.GGMLQuantizationType.F16),
+            ({"fp8_as_q8": True}, gguf.GGMLQuantizationType.F16),
+        ):
+            with self.subTest(**kwargs):
+                result = self.convert(**kwargs)
+                self.assertEqual(set(result), {self.TABLE})
+                dtype, data = result[self.TABLE]
+                self.assertEqual(dtype, qtype)
+                np.testing.assert_array_equal(data, values * 0.25)
+                with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
+                    self.convert(scaled=False, **kwargs)
 
 
 if __name__ == "__main__":
