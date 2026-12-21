@@ -1,0 +1,844 @@
+// Standalone CPU + mock-VMM unit test for on-demand KV -> MoE expert cache lending (v0.9.3).
+// Tests the exact production controller (src/llama-kv-moe-lend.h), tail-slot page planner
+// (src/llama-moe-kvtail.h), and ARC/LRU/verify slot engine (src/llama-moe-cache-lru.h) with a
+// strict page-accurate mock VMM allocator enforcing EVICT-BEFORE-MAP and ZERO LIVE-OVERLAP.
+
+#include "llama-kv-moe-lend.h"
+#include "llama-moe-kvtail.h"
+#include "llama-moe-cache-lru.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+static int g_fail = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        g_fail++; \
+    } \
+} while (0)
+
+// ---- Page-accurate mock CUDA VMM allocator with strict ordering & zero-overlap enforcement ----
+
+enum mock_vmm_event_kind {
+    EV_MOE_RETIRE = 1,
+    EV_MOE_UNMAP  = 2,
+    EV_MOE_MAP    = 3,
+    EV_MOE_REVIVE = 4,
+    EV_KV_BODY_MAP   = 5,
+    EV_KV_BODY_UNMAP = 6,
+    EV_KV_IDX_MAP    = 7,
+    EV_KV_IDX_UNMAP  = 8,
+};
+
+struct mock_vmm_event {
+    mock_vmm_event_kind kind;
+    size_t              bytes_delta = 0;
+    size_t              total_mapped_after = 0;
+};
+
+struct mock_vmm_buf {
+    size_t               page = 0;
+    size_t               reserved_bytes = 0;
+    std::vector<uint8_t> mapped; // 1 per mapped 2 MiB page
+    size_t               n_mapped = 0;
+
+    void init(size_t bytes, size_t page_bytes) {
+        page = page_bytes;
+        if (page == 0) {
+            reserved_bytes = 0;
+            mapped.clear();
+            n_mapped = 0;
+            return;
+        }
+        const size_t n_pages = std::max<size_t>(1, (bytes + page - 1) / page);
+        reserved_bytes = n_pages * page;
+        mapped.assign(n_pages, 0);
+        n_mapped = 0;
+    }
+
+    size_t mapped_bytes() const { return n_mapped * page; }
+
+    bool range_is_mapped(size_t off, size_t len) const {
+        if (len == 0) {
+            return true;
+        }
+        if (page == 0 || off + len > reserved_bytes) {
+            return false;
+        }
+        const size_t first = off / page;
+        const size_t last  = (off + len - 1) / page;
+        for (size_t p = first; p <= last; ++p) {
+            if (!mapped[p]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Compute page count change for applying ranges (off, len) without mutating yet.
+    void diff_ranges(const std::vector<size_t> & off, const std::vector<size_t> & len,
+            std::vector<uint8_t> & want, size_t & add_pages, size_t & rem_pages) const {
+        want.assign(mapped.size(), 0);
+        for (size_t i = 0; i < off.size(); ++i) {
+            if (len[i] == 0) {
+                continue;
+            }
+            const size_t first = off[i] / page;
+            const size_t last  = std::min(mapped.size() - 1, (off[i] + len[i] - 1) / page);
+            for (size_t p = first; p <= last; ++p) {
+                want[p] = 1;
+            }
+        }
+        add_pages = 0;
+        rem_pages = 0;
+        for (size_t p = 0; p < mapped.size(); ++p) {
+            if (want[p] && !mapped[p]) {
+                add_pages++;
+            } else if (!want[p] && mapped[p]) {
+                rem_pages++;
+            }
+        }
+    }
+};
+
+struct mock_vmm_device {
+    size_t page = size_t(2) << 20; // 2 MiB CUDA VMM granularity
+    size_t vram_budget = 0;
+    size_t peak_mapped = 0;
+
+    mock_vmm_buf moe_buf;
+    mock_vmm_buf kv_body_buf;
+    mock_vmm_buf kv_idx_buf;
+
+    std::vector<mock_vmm_event> log;
+
+    size_t total_mapped() const {
+        return moe_buf.mapped_bytes() + kv_body_buf.mapped_bytes() + kv_idx_buf.mapped_bytes();
+    }
+
+    size_t free_bytes() const {
+        const size_t used = total_mapped();
+        return vram_budget > used ? (vram_budget - used) : 0;
+    }
+
+    bool set_ranges(mock_vmm_buf & buf,
+            const std::vector<size_t> & off,
+            const std::vector<size_t> & len,
+            mock_vmm_event_kind map_ev,
+            mock_vmm_event_kind unmap_ev) {
+        if (buf.page == 0) {
+            return false;
+        }
+        std::vector<uint8_t> want;
+        size_t add_p = 0, rem_p = 0;
+        buf.diff_ranges(off, len, want, add_p, rem_p);
+
+        // Enforce strict physical VRAM ceiling BEFORE mapping any new page.
+        // Note: ggml_cuda_elastic_set_ranges maps new pages before unmapping removed ones,
+        // so peak during the call is total_mapped() + add_p * page.
+        if (add_p > 0) {
+            const size_t add_b = add_p * buf.page;
+            if (total_mapped() + add_b > vram_budget) {
+                return false;
+            }
+            for (size_t p = 0; p < buf.mapped.size(); ++p) {
+                if (want[p] && !buf.mapped[p]) {
+                    buf.mapped[p] = 1;
+                    buf.n_mapped++;
+                }
+            }
+            peak_mapped = std::max(peak_mapped, total_mapped());
+            log.push_back({ map_ev, add_b, total_mapped() });
+        }
+        if (rem_p > 0) {
+            const size_t rem_b = rem_p * buf.page;
+            for (size_t p = 0; p < buf.mapped.size(); ++p) {
+                if (!want[p] && buf.mapped[p]) {
+                    buf.mapped[p] = 0;
+                    buf.n_mapped--;
+                }
+            }
+            log.push_back({ unmap_ev, rem_b, total_mapped() });
+        }
+        return true;
+    }
+};
+
+// Helper: verify every live slot [0, n_live) AND every pad slot [n_slots, n_slots + n_pad) is mapped,
+// and verify every resident key in slot_map points to a live mapped slot.
+static bool check_moe_live_and_pad_mapped(
+        const llama_moe_kvtail & tail,
+        const mock_vmm_buf     & buf,
+        const moe_cache_lru    & lru,
+        const std::vector<std::vector<int32_t>> & slot_maps) {
+    if (tail.groups.size() != 1) {
+        return false;
+    }
+    const auto & g = tail.groups[0];
+    for (size_t ib = 0; ib < g.banks.size(); ++ib) {
+        const size_t base_off = g.banks[ib].first;
+        const size_t slot_b   = g.banks[ib].second;
+        for (int32_t s = 0; s < g.n_live; ++s) {
+            if (!buf.range_is_mapped(base_off + (size_t) s * slot_b, slot_b)) {
+                return false;
+            }
+        }
+        // ALL pad slots (including ONEGRAPH n_pf verify-staging slots) MUST stay mapped!
+        for (int32_t s = g.n_slots; s < g.n_slots + g.n_pad; ++s) {
+            if (!buf.range_is_mapped(base_off + (size_t) s * slot_b, slot_b)) {
+                return false;
+            }
+        }
+    }
+    for (size_t il = 0; il < slot_maps.size(); ++il) {
+        for (int32_t e = 0; e < lru.n_expert; ++e) {
+            const int32_t s = slot_maps[il][e];
+            if (s != lru.empty) {
+                if (s < 0 || s >= g.n_live || lru.list_of[s] < 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    return lru.verify_invariants();
+}
+
+// ---- Test 1: Kill switch, defaults, and Windows WDDM gate ----
+
+static void test_kill_switch_and_defaults() {
+    bool exp = false;
+    // Linux default ON when !legacy
+    CHECK(llama_kv_moe_lend_enabled_from(nullptr, /*legacy=*/false, /*win=*/false, &exp) == true);
+    CHECK(!exp);
+    // LLAMA_DEFAULTS=legacy turns it OFF when unset
+    CHECK(llama_kv_moe_lend_enabled_from(nullptr, /*legacy=*/true, /*win=*/false, &exp) == false);
+    CHECK(!exp);
+    // Kill switch LLAMA_KV_MOE_LEND=0 turns it OFF everywhere
+    CHECK(llama_kv_moe_lend_enabled_from("0", /*legacy=*/false, /*win=*/false, &exp) == false);
+    CHECK(exp);
+    CHECK(llama_kv_moe_lend_enabled_from("0", /*legacy=*/false, /*win=*/true, &exp) == false);
+    CHECK(exp);
+    // Windows default OFF until WDDM smoke; explicit LLAMA_KV_MOE_LEND=1 opts in
+    CHECK(llama_kv_moe_lend_enabled_from(nullptr, /*legacy=*/false, /*win=*/true, &exp) == false);
+    CHECK(!exp);
+    CHECK(llama_kv_moe_lend_enabled_from("1", /*legacy=*/false, /*win=*/true, &exp) == true);
+    CHECK(exp);
+    // Explicit LLAMA_KV_MOE_LEND=1 overrides LLAMA_DEFAULTS=legacy
+    CHECK(llama_kv_moe_lend_enabled_from("1", /*legacy=*/true, /*win=*/false, &exp) == true);
+    CHECK(exp);
+
+    // Cell quantization checks
+    CHECK(llama_kv_moe_lend_quantize_cells(0, 16384, 16384, 1048576) == 16384);
+    CHECK(llama_kv_moe_lend_quantize_cells(0, 16384, 0, 1048576) == 0);
+    CHECK(llama_kv_moe_lend_quantize_cells(1, 16384, 0, 1048576) == 16384);
+    CHECK(llama_kv_moe_lend_quantize_cells(106000, 16384, 16384, 1048576) == 114688);
+    CHECK(llama_kv_moe_lend_quantize_cells(1048576, 16384, 16384, 1048576) == 1048576);
+    CHECK(llama_kv_moe_lend_quantize_cells(2000000, 16384, 16384, 1048576) == 1048576);
+}
+
+// ---- Test 2: Boot borrow & floor computation across 12/16/24 GB scenarios ----
+
+static void test_boot_borrow_and_floor() {
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t GiB = size_t(1) << 30;
+
+    // 24 GB card, Mistral 5 Nano -c 1M:
+    // ~3.2 GiB SJ-KVaRN body + ~1.06 GiB 8-bit indexer = 4.26 GiB total, ~68 MiB mapped at boot -> ~4.19 GiB unmapped.
+    // MoE auto-size with lending = 8.0 GiB -> floor = 8.0 GiB - (4.19 GiB + 64 MiB cushion) ~ 3.75 GiB.
+    const size_t unmapped_1m = 4290 * MiB;
+    const size_t floor_24g   = llama_kv_moe_lend_compute_floor_bytes(8 * GiB, unmapped_1m, 0);
+    CHECK(floor_24g < 8 * GiB);
+    CHECK(floor_24g == (8 * GiB) - (unmapped_1m + 64 * MiB));
+
+    // 12 GB card, Mistral 5 Nano -c 1M:
+    // MoE auto-size with lending = 3.5 GiB < unmapped_1m -> floor clamps cleanly to min_floor (0 -> n_expert_used slots).
+    const size_t floor_12g = llama_kv_moe_lend_compute_floor_bytes(3584 * MiB, unmapped_1m, 0);
+    CHECK(floor_12g == 0);
+
+    // Explicit minimum floor honored without exceeding moe_auto_bytes
+    const size_t floor_min = llama_kv_moe_lend_compute_floor_bytes(3584 * MiB, unmapped_1m, 256 * MiB);
+    CHECK(floor_min == 256 * MiB);
+    CHECK(llama_kv_moe_lend_compute_floor_bytes(128 * MiB, unmapped_1m, 256 * MiB) == 128 * MiB);
+
+    // No unmapped KV tail -> floor == full cache (no tail armed)
+    CHECK(llama_kv_moe_lend_compute_floor_bytes(4 * GiB, 0, 0) == 4 * GiB);
+}
+
+// ---- Test 3: 100K -> 250K -> 500K -> 1M grow & reclaim with strict EVICT-BEFORE-MAP ----
+
+static void test_grow_100k_to_1m_evict_before_map() {
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t page = 2 * MiB;
+
+    // Mistral 5 Nano-like geometry (scaled to exact 2 MiB VMM pages, 1M context):
+    // - SJ-KVaRN body: 8 layers, 1M tokens / 16-token groups = 65536 groups, ~50 KiB/group total -> 3200 MiB total.
+    //   16K-token step = 1024 groups = 50 MiB/step (64 steps for 1M).
+    // - 8-bit Indexer KV: 8 layers x Q8_0 (136 B/row) x 1M rows = 1088 MiB total (~17 MiB per 16K step).
+    // - MoE cache banks: 1 group, 3 weight banks (gate, up, down) of ~1 MiB/slot each = 3 MiB/slot.
+    //   Boot with lending: 2048 slots (~6144 MiB) + n_pad=17 (16 ONEGRAPH vstage + 1 spare).
+    //   Fixed VRAM budget = floor MoE (600 slots = 1851 MiB) + full 1M body (3200 MiB) + full 1M idx (1088 MiB) + 128 MiB margin.
+    const uint32_t kv_max_tok    = 1048576;
+    const uint32_t step_tok      = 16384;
+    const size_t   body_per_step = 50 * MiB;   // 64 steps = 3200 MiB
+    const size_t   idx_per_step  = 17 * MiB;   // 64 steps = 1088 MiB
+    const size_t   body_total    = 64 * body_per_step;
+    const size_t   idx_total     = 64 * idx_per_step;
+
+    const int32_t  n_layers_moe  = 8;
+    const int32_t  n_experts     = 128;
+    const int32_t  n_used        = 8;
+    const int32_t  n_slots       = 2048;
+    const int32_t  n_pf          = 16; // ONEGRAPH verify staging slots
+    const int32_t  n_pad         = n_pf + 1;
+    const size_t   bank_slot_b   = 1 * MiB; // 3 banks x 1 MiB = 3 MiB/slot
+
+    llama_moe_kvtail tail;
+    tail.page = page;
+    llama_moe_kvtail_group tg;
+    tg.n_slots = n_slots;
+    tg.n_pad   = n_pad;
+    tg.n_live  = n_slots;
+    size_t bank_off = 0;
+    for (int ib = 0; ib < 3; ++ib) {
+        tg.banks.push_back({ bank_off, bank_slot_b });
+        bank_off += (size_t) (n_slots + n_pad) * bank_slot_b;
+        bank_off  = (bank_off + 255) / 256 * 256;
+    }
+    const size_t moe_total_bytes = bank_off;
+    const size_t kv_unmapped_boot = (body_total - body_per_step) + (idx_total - idx_per_step);
+    const size_t floor_bytes = llama_kv_moe_lend_compute_floor_bytes(moe_total_bytes, kv_unmapped_boot, 0);
+    // Compute floor slots matching llama-moe-cache.cpp kvtail_arm()
+    tg.n_floor = llama_moe_kvtail_count_slots(floor_bytes, moe_total_bytes, n_used, n_slots,
+            [&](int32_t n) { return (size_t) (n + n_pad) * 3 * bank_slot_b; });
+    tail.groups.push_back(tg);
+    CHECK(tail.armed());
+    CHECK(tg.n_floor >= n_used && tg.n_floor < n_slots);
+
+    // Budget holds boot MoE + boot KV (and equals floor MoE + full 1M KV + small headroom).
+    mock_vmm_device dev;
+    dev.page = page;
+    dev.moe_buf.init(moe_total_bytes, page);
+    dev.kv_body_buf.init(body_total, page);
+    dev.kv_idx_buf.init(idx_total, page);
+    const size_t boot_need = tail.mapped() + ((body_per_step + page - 1) / page) * page
+                           + ((idx_per_step + page - 1) / page) * page + 32 * MiB;
+    const size_t full_need = tail.mapped({ tg.n_floor }) + body_total + idx_total + 32 * MiB;
+    dev.vram_budget = std::max(boot_need, full_need);
+
+    // Map boot KV (1 step each) and full boot MoE cache (borrowing the unmapped 4.2 GiB KV tail!).
+    CHECK(dev.set_ranges(dev.kv_body_buf, { 0 }, { body_per_step }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+    CHECK(dev.set_ranges(dev.kv_idx_buf,  { 0 }, { idx_per_step  }, EV_KV_IDX_MAP,  EV_KV_IDX_UNMAP));
+    {
+        std::vector<size_t> off, len;
+        tail.ranges(tail.live(), off, len);
+        CHECK(dev.set_ranges(dev.moe_buf, off, len, EV_MOE_MAP, EV_MOE_UNMAP));
+    }
+    CHECK(dev.total_mapped() <= dev.vram_budget);
+
+    // Initialize real production ARC moe_cache_lru!
+    moe_cache_lru lru;
+    lru.init(n_layers_moe, n_experts, n_slots);
+    lru.set_arc(true);
+    std::vector<std::vector<int32_t>> slot_maps(n_layers_moe, std::vector<int32_t>(n_experts, lru.empty));
+    for (int32_t il = 0; il < n_layers_moe; ++il) {
+        lru.slot_map[il] = slot_maps[il].data();
+    }
+
+    // Fill cache to simulate warm 100K decode state (both T1 and T2 populated!)
+    std::mt19937 rng(42);
+    std::vector<moe_cache_lru::fill> fills, cpu;
+    auto no_cpu = [](size_t) -> size_t { return 0; };
+    for (int step = 0; step < 300; ++step) {
+        const int32_t il = step % n_layers_moe;
+        int32_t ids[8];
+        for (int k = 0; k < 8; ++k) {
+            ids[k] = (int32_t) (rng() % n_experts);
+        }
+        size_t n_hit = 0;
+        CHECK(lru.plan(il, ids, 8, 1, 8, 0, no_cpu, fills, cpu, n_hit));
+    }
+    CHECK(lru.verify_invariants());
+    CHECK(lru.n_filled > tg.n_floor); // verify experts actually live in the lent tail!
+
+    llama_kv_moe_lender lender;
+    lender.init(kv_unmapped_boot, moe_total_bytes, floor_bytes, n_slots, n_slots, tg.n_floor, 2, 8);
+
+    // Helper: grow KV to target_tok, enforcing strict EVICT-BEFORE-MAP ordering.
+    uint32_t cur_steps = 1;
+    auto grow_to_tokens = [&](uint32_t target_tok) {
+        const uint32_t want_tok   = llama_kv_moe_lend_quantize_cells(target_tok, step_tok, step_tok, kv_max_tok);
+        const uint32_t want_steps = want_tok / step_tok;
+        lender.tick_call(target_tok, dev.kv_body_buf.mapped_bytes() + dev.kv_idx_buf.mapped_bytes());
+        if (want_steps <= cur_steps) {
+            return;
+        }
+        const size_t body_want_b = (size_t) want_steps * body_per_step;
+        const size_t idx_want_b  = (size_t) want_steps * idx_per_step;
+        const size_t body_add_b  = ((body_want_b + page - 1) / page) * page - dev.kv_body_buf.mapped_bytes();
+        const size_t idx_add_b   = ((idx_want_b  + page - 1) / page) * page - dev.kv_idx_buf.mapped_bytes();
+        const size_t need_total  = body_add_b + idx_add_b;
+
+        const size_t ev_before = dev.log.size();
+        bool did_reclaim = false;
+        if (dev.free_bytes() < need_total) {
+            const size_t short_b = need_total - dev.free_bytes();
+            std::vector<int32_t> out;
+            CHECK(tail.plan_drop(short_b, out));
+            const int32_t old_live = tail.groups[0].n_live;
+            // 1. RETIRE tail slots in LRU/ARC & slot_map FIRST
+            for (int32_t s = old_live - 1; s >= out[0]; --s) {
+                llama_moe_kvtail_retire(lru, s);
+            }
+            lru.arc_sync_lengths_force();
+            dev.log.push_back({ EV_MOE_RETIRE, 0, dev.total_mapped() });
+
+            // 2. UNMAP retired MoE tail VMM pages SECOND
+            std::vector<size_t> off, len;
+            tail.ranges(out, off, len);
+            const size_t moe_before = dev.moe_buf.mapped_bytes();
+            CHECK(dev.set_ranges(dev.moe_buf, off, len, EV_MOE_MAP, EV_MOE_UNMAP));
+            const size_t freed = moe_before - dev.moe_buf.mapped_bytes();
+            CHECK(freed >= short_b);
+            tail.set_live(out);
+            did_reclaim = true;
+            lender.note_reclaim(freed, dev.kv_body_buf.mapped_bytes() + dev.kv_idx_buf.mapped_bytes(), target_tok);
+        }
+
+        // 3. ONLY AFTER MoE tail is retired & unmapped, map the new KV pages!
+        CHECK(dev.set_ranges(dev.kv_body_buf, { 0 }, { body_want_b }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+        CHECK(dev.set_ranges(dev.kv_idx_buf,  { 0 }, { idx_want_b  }, EV_KV_IDX_MAP,  EV_KV_IDX_UNMAP));
+        cur_steps = want_steps;
+
+        // Verify strict EVICT-BEFORE-MAP ordering in event log for this transition!
+        if (did_reclaim) {
+            size_t idx_retire = SIZE_MAX, idx_unmap = SIZE_MAX, idx_first_kv_map = SIZE_MAX;
+            for (size_t i = ev_before; i < dev.log.size(); ++i) {
+                if (dev.log[i].kind == EV_MOE_RETIRE && idx_retire == SIZE_MAX) { idx_retire = i; }
+                if (dev.log[i].kind == EV_MOE_UNMAP  && idx_unmap  == SIZE_MAX) { idx_unmap  = i; }
+                if ((dev.log[i].kind == EV_KV_BODY_MAP || dev.log[i].kind == EV_KV_IDX_MAP) && idx_first_kv_map == SIZE_MAX) {
+                    idx_first_kv_map = i;
+                }
+            }
+            CHECK(idx_retire < idx_unmap);
+            CHECK(idx_unmap < idx_first_kv_map);
+        }
+
+        // Verify zero live-overlap, all active KV pages mapped, all live & pad MoE slots mapped, ARC clean!
+        CHECK(dev.total_mapped() <= dev.vram_budget);
+        CHECK(dev.kv_body_buf.range_is_mapped(0, body_want_b));
+        CHECK(dev.kv_idx_buf.range_is_mapped(0, idx_want_b));
+        CHECK(check_moe_live_and_pad_mapped(tail, dev.moe_buf, lru, slot_maps));
+
+        // Run live decode steps at this depth to confirm misses refill only [0, n_live) and never retired slots!
+        for (int d = 0; d < 20; ++d) {
+            int32_t ids[8];
+            for (int k = 0; k < 8; ++k) { ids[k] = (int32_t) (rng() % n_experts); }
+            size_t n_hit = 0;
+            CHECK(lru.plan(d % n_layers_moe, ids, 8, 1, 8, 0, no_cpu, fills, cpu, n_hit));
+            for (const auto & f : fills) {
+                CHECK(f.slot >= 0 && f.slot < tail.groups[0].n_live);
+            }
+        }
+        CHECK(check_moe_live_and_pad_mapped(tail, dev.moe_buf, lru, slot_maps));
+    };
+
+    // Walk across 100K -> 250K -> 500K -> 750K -> 1M boundaries!
+    for (uint32_t depth : { 100000u, 250000u, 500000u, 750000u, 1048576u }) {
+        grow_to_tokens(depth);
+    }
+
+    CHECK(dev.peak_mapped <= dev.vram_budget);
+    CHECK(lender.n_reclaims >= 4);
+    CHECK(lender.high_water_tokens == 1048576u);
+    CHECK(tail.groups[0].n_live >= tg.n_floor);
+    CHECK(tail.retired() > 0);
+}
+
+// ---- Test 4: ARC + ONEGRAPH verify staging (n_pf > 0) + pad-slot protection ----
+
+static void test_arc_onegraph_invariants() {
+    constexpr size_t page = 65536;
+    const int32_t n_layers = 4;
+    const int32_t n_expert = 64;
+    const int32_t n_used   = 4;
+    const int32_t n_slots  = 128;
+    const int32_t n_vstage = 16; // ONEGRAPH verify staging slots in n_pad
+    const int32_t n_pad    = n_vstage + 1;
+    const size_t  slot_b   = 32768;
+
+    llama_moe_kvtail tail;
+    tail.page = page;
+    llama_moe_kvtail_group tg;
+    tg.n_slots = n_slots;
+    tg.n_pad   = n_pad;
+    tg.n_floor = 24;
+    tg.n_live  = n_slots;
+    tg.banks   = { { 0, slot_b }, { (size_t) (n_slots + n_pad) * slot_b, slot_b } };
+    tail.groups.push_back(tg);
+
+    mock_vmm_buf buf;
+    buf.init((size_t) 2 * (n_slots + n_pad) * slot_b, page);
+    {
+        std::vector<size_t> off, len;
+        tail.ranges(tail.live(), off, len);
+        std::vector<uint8_t> want;
+        size_t a = 0, r = 0;
+        buf.diff_ranges(off, len, want, a, r);
+        buf.mapped = want;
+        buf.n_mapped = a;
+    }
+
+    moe_cache_lru lru;
+    lru.init(n_layers, n_expert, n_slots);
+    lru.set_arc(true);
+    std::vector<std::vector<int32_t>> slot_maps(n_layers, std::vector<int32_t>(n_expert, lru.empty));
+    for (int32_t il = 0; il < n_layers; ++il) {
+        lru.slot_map[il] = slot_maps[il].data();
+    }
+
+    // Populate T1 and T2 + ghosts
+    std::mt19937 rng(99);
+    std::vector<moe_cache_lru::fill> fills, cpu;
+    for (int step = 0; step < 250; ++step) {
+        int32_t ids[4];
+        for (int k = 0; k < 4; ++k) { ids[k] = (int32_t) (rng() % n_expert); }
+        size_t n_hit = 0;
+        CHECK(lru.plan(step % n_layers, ids, 4, 1, n_used, 0, [](size_t) { return size_t(0); }, fills, cpu, n_hit));
+    }
+    CHECK(lru.verify_invariants());
+
+    // Drop half the slots and verify ARC invariants + pad mapping + plan_verify()!
+    std::vector<int32_t> out;
+    CHECK(tail.plan_drop(tail.droppable() / 2, out));
+    for (int32_t s = tail.groups[0].n_live - 1; s >= out[0]; --s) {
+        llama_moe_kvtail_retire(lru, s);
+    }
+    lru.arc_sync_lengths_force();
+    tail.set_live(out);
+    {
+        std::vector<size_t> off, len;
+        tail.ranges(tail.live(), off, len);
+        std::vector<uint8_t> want;
+        size_t a = 0, r = 0;
+        buf.diff_ranges(off, len, want, a, r);
+        buf.mapped = want;
+        buf.n_mapped = 0;
+        for (uint8_t m : buf.mapped) { buf.n_mapped += m; }
+    }
+    CHECK(check_moe_live_and_pad_mapped(tail, buf, lru, slot_maps));
+
+    // Exercise ONEGRAPH plan_verify() with speculative rows after tail drop!
+    // Must only read/write [0, n_live) or vstage pad slots [n_slots, n_slots + n_vstage), NEVER [n_live, n_slots)!
+    int32_t verify_ids[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }; // 3 tokens x 4 experts
+    int32_t out_slots[12]  = {};
+    size_t  n_hit = 0;
+    std::vector<std::pair<int32_t, int32_t>> upd;
+    CHECK(lru.plan_verify(0, verify_ids, 12, n_used, 1, n_vstage, fills, out_slots, n_hit, &upd, nullptr));
+    for (int i = 0; i < 12; ++i) {
+        const int32_t s = out_slots[i];
+        const bool in_live  = (s >= 0 && s < tail.groups[0].n_live);
+        const bool in_stage = (s >= n_slots && s < n_slots + n_vstage);
+        CHECK(in_live || in_stage);
+    }
+    for (const auto & f : fills) {
+        const bool in_live  = (f.slot >= 0 && f.slot < tail.groups[0].n_live);
+        const bool in_stage = (f.slot >= n_slots && f.slot < n_slots + n_vstage);
+        CHECK(in_live || in_stage);
+    }
+    CHECK(lru.verify_invariants());
+}
+
+// ---- Test 5: Shrink-back with hysteresis, cooldown, and immediate full reset ----
+
+static void test_shrink_hysteresis_and_reset() {
+    llama_kv_moe_lender lender;
+    lender.init(/*unmapped=*/4096, /*moe=*/8192, /*floor=*/4096, 1000, 1000, 500, /*hyst_steps=*/2, /*cooldown=*/8);
+
+    const uint32_t step = 1024;
+    const uint32_t boot = 1024;
+
+    // Simulate a reclaim at high water = 20 steps (20 * 1024)
+    lender.note_reclaim(1024, 2048, 327680);
+    CHECK(lender.calls_since_drop == 0);
+
+    // Dip of 1 step (< hyst_steps=2): NEVER shrink even after cooldown!
+    for (int i = 0; i < 10; ++i) {
+        lender.tick_call(300000, 2048);
+    }
+    CHECK(!lender.should_shrink(20 * step, 19 * step, step, boot, false));
+
+    // Reclaim again to reset cooldown
+    lender.note_reclaim(512, 2560, 340000);
+    // Drop of 5 steps (>= hyst_steps=2), but cooldown NOT met yet (calls_since_drop < 8): MUST NOT shrink!
+    for (int i = 0; i < 7; ++i) {
+        lender.tick_call(200000, 2560);
+        CHECK(!lender.should_shrink(20 * step, 15 * step, step, boot, false));
+        CHECK(!lender.can_return_to_moe(false));
+    }
+    // 8th call meets cooldown -> shrink & return allowed!
+    lender.tick_call(200000, 2560);
+    CHECK(lender.should_shrink(20 * step, 15 * step, step, boot, false));
+    CHECK(lender.can_return_to_moe(false));
+    lender.note_return(512);
+    CHECK(lender.n_returns == 1 && lender.bytes_returned == 512);
+
+    // Full context reset (seq_rm / clear -> want <= boot): MUST bypass cooldown and shrink immediately!
+    lender.note_reclaim(512, 2560, 340000);
+    CHECK(lender.calls_since_drop == 0);
+    CHECK(lender.should_shrink(20 * step, boot, step, boot, /*full_reset=*/true));
+    CHECK(lender.can_return_to_moe(/*full_reset=*/true));
+    // Also when want <= boot even with full_reset=false flag
+    CHECK(lender.should_shrink(20 * step, boot, step, boot, /*full_reset=*/false));
+}
+
+// ---- Test 6: Multi-slot seq_rm (--kv-unified / paged shared record pool) ----
+
+static void test_multislot_seq_rm() {
+    constexpr size_t MiB  = size_t(1) << 20;
+    constexpr size_t page = 2 * MiB;
+
+    // 4-slot paged shared SJ-KVaRN record pool (1024 total groups, 2 MiB/group = 2048 MiB)
+    // Free list maintained descending (lowest ID on top, matching llama-kv-elastic.cpp sj_kvarn_free_put!).
+    const uint32_t n_total_g = 1024;
+    const uint32_t step_g    = 64;
+    const size_t   g_bytes   = 2 * MiB;
+
+    std::vector<int32_t>  free_list(n_total_g);
+    std::vector<uint32_t> ref_cnt(n_total_g, 0);
+    for (uint32_t i = 0; i < n_total_g; ++i) {
+        free_list[i] = (int32_t) (n_total_g - 1 - i); // back() == 0
+    }
+    auto alloc_g = [&]() -> int32_t {
+        const int32_t r = free_list.back();
+        free_list.pop_back();
+        ref_cnt[(size_t) r] = 1;
+        return r;
+    };
+    auto free_put = [&](int32_t r) {
+        ref_cnt[(size_t) r] = 0;
+        free_list.insert(std::lower_bound(free_list.begin(), free_list.end(), r, std::greater<int32_t>()), r);
+    };
+    auto hw_g = [&]() -> uint32_t {
+        uint32_t h = n_total_g;
+        while (h > 0 && ref_cnt[h - 1] == 0) {
+            --h;
+        }
+        return h;
+    };
+
+    // Set up mock VMM device + MoE tail
+    llama_moe_kvtail tail;
+    tail.page = page;
+    llama_moe_kvtail_group tg;
+    tg.n_slots = 512;
+    tg.n_pad   = 9;
+    tg.n_floor = 64;
+    tg.n_live  = 512;
+    tg.banks   = { { 0, 4 * MiB } };
+    tail.groups.push_back(tg);
+
+    mock_vmm_device dev;
+    dev.page = page;
+    dev.kv_body_buf.init((size_t) n_total_g * g_bytes, page);
+    dev.moe_buf.init((size_t) (tg.n_slots + tg.n_pad) * 4 * MiB, page);
+    dev.vram_budget = dev.moe_buf.reserved_bytes + step_g * g_bytes + 64 * MiB;
+    CHECK(dev.set_ranges(dev.kv_body_buf, { 0 }, { step_g * g_bytes }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+    {
+        std::vector<size_t> off, len;
+        tail.ranges(tail.live(), off, len);
+        CHECK(dev.set_ranges(dev.moe_buf, off, len, EV_MOE_MAP, EV_MOE_UNMAP));
+    }
+
+    llama_kv_moe_lender lender;
+    lender.init((n_total_g - step_g) * g_bytes, dev.moe_buf.reserved_bytes, 64 * 4 * MiB, 512, 512, 64, 2, 4);
+
+    // 4 sequences allocate 128 groups each (512 groups total -> HW = 512)
+    std::vector<int32_t> seq_recs[4];
+    for (int s = 0; s < 4; ++s) {
+        for (int k = 0; k < 128; ++k) {
+            seq_recs[s].push_back(alloc_g());
+        }
+    }
+    CHECK(hw_g() == 512);
+
+    // Map up to HW = 512 (reclaiming from MoE tail first)
+    uint32_t mapped_g = step_g;
+    {
+        const size_t need = (512 - mapped_g) * g_bytes;
+        const size_t short_b = need > dev.free_bytes() ? (need - dev.free_bytes()) : 0;
+        if (short_b > 0) {
+            std::vector<int32_t> out;
+            CHECK(tail.plan_drop(short_b, out));
+            std::vector<size_t> off, len;
+            tail.ranges(out, off, len);
+            CHECK(dev.set_ranges(dev.moe_buf, off, len, EV_MOE_MAP, EV_MOE_UNMAP));
+            tail.set_live(out);
+            lender.note_reclaim(short_b, 512 * g_bytes, 512 * 16);
+        }
+        CHECK(dev.set_ranges(dev.kv_body_buf, { 0 }, { 512 * g_bytes }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+        mapped_g = 512;
+    }
+    const int32_t live_after_grow = tail.groups[0].n_live;
+    CHECK(live_after_grow < 512);
+
+    // seq_rm on middle sequences 1 and 2 -> leaves holes [128..384), HW stays 512 because seq 3 holds [384..512)!
+    for (int s : { 1, 2 }) {
+        for (int32_t r : seq_recs[s]) { free_put(r); }
+        seq_recs[s].clear();
+    }
+    CHECK(hw_g() == 512);
+    // New allocations for seq 1 reuse lowest holes (< 512), NEVER pushing HW past 512!
+    for (int k = 0; k < 64; ++k) {
+        const int32_t r = alloc_g();
+        CHECK(r >= 128 && r < 256);
+        seq_recs[1].push_back(r);
+    }
+    CHECK(hw_g() == 512);
+
+    // Now seq_rm seq 3 -> HW drops from 512 down to 192!
+    for (int32_t r : seq_recs[3]) { free_put(r); }
+    seq_recs[3].clear();
+    CHECK(hw_g() == 192);
+
+    // Advance cooldown -> hysteresis satisfied (512 - 192 = 320 >= 2 * 64) -> unmap KV tail & return to MoE!
+    for (int i = 0; i < 4; ++i) {
+        lender.tick_call(192 * 16, mapped_g * g_bytes);
+    }
+    const uint32_t want_g = llama_kv_moe_lend_quantize_cells(hw_g(), step_g, step_g, n_total_g);
+    CHECK(want_g == 192);
+    CHECK(lender.should_shrink(mapped_g, want_g, step_g, step_g, false));
+    CHECK(dev.set_ranges(dev.kv_body_buf, { 0 }, { want_g * g_bytes }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+    mapped_g = want_g;
+    {
+        std::vector<int32_t> up;
+        tail.plan_grow(dev.free_bytes(), up);
+        CHECK(up[0] > live_after_grow);
+        std::vector<size_t> off, len;
+        tail.ranges(up, off, len);
+        CHECK(dev.set_ranges(dev.moe_buf, off, len, EV_MOE_MAP, EV_MOE_UNMAP));
+        tail.set_live(up);
+        lender.note_return(up[0] - live_after_grow);
+    }
+    CHECK(tail.groups[0].n_live > live_after_grow);
+
+    // Clear all remaining sequences -> full reset returns ALL 512 slots!
+    for (int s : { 0, 1 }) {
+        for (int32_t r : seq_recs[s]) { free_put(r); }
+        seq_recs[s].clear();
+    }
+    CHECK(hw_g() == 0);
+    CHECK(lender.should_shrink(mapped_g, step_g, step_g, step_g, true));
+    CHECK(dev.set_ranges(dev.kv_body_buf, { 0 }, { step_g * g_bytes }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+    {
+        std::vector<int32_t> up;
+        tail.plan_grow(dev.free_bytes(), up);
+        CHECK(up[0] == 512);
+        std::vector<size_t> off, len;
+        tail.ranges(up, off, len);
+        CHECK(dev.set_ranges(dev.moe_buf, off, len, EV_MOE_MAP, EV_MOE_UNMAP));
+        tail.set_live(up);
+    }
+    CHECK(tail.groups[0].n_live == 512);
+    CHECK(dev.total_mapped() <= dev.vram_budget);
+}
+
+// ---- Test 7: OOM / cap floor fallback (never drops below n_floor, zero corruption) ----
+
+static void test_oom_floor_fallback() {
+    constexpr size_t page = 65536;
+    const int32_t n_slots = 64;
+    const int32_t n_floor = 8; // n_expert_used
+    const int32_t n_pad   = 9;
+    const size_t  slot_b  = 32768;
+
+    llama_moe_kvtail tail;
+    tail.page = page;
+    llama_moe_kvtail_group tg;
+    tg.n_slots = n_slots;
+    tg.n_pad   = n_pad;
+    tg.n_floor = n_floor;
+    tg.n_live  = n_slots;
+    tg.banks   = { { 0, slot_b } };
+    tail.groups.push_back(tg);
+
+    moe_cache_lru lru;
+    lru.init(2, 32, n_slots);
+    lru.set_arc(true);
+    std::vector<std::vector<int32_t>> slot_maps(2, std::vector<int32_t>(32, lru.empty));
+    lru.slot_map[0] = slot_maps[0].data();
+    lru.slot_map[1] = slot_maps[1].data();
+    std::vector<moe_cache_lru::fill> fills, cpu;
+    for (int e = 0; e < 32; ++e) {
+        int32_t id = e;
+        size_t nh = 0;
+        CHECK(lru.plan(e % 2, &id, 1, 1, 1, 0, [](size_t) { return size_t(0); }, fills, cpu, nh));
+    }
+
+    // Request far more than total cache size -> plan_drop returns false, clamps to n_floor!
+    std::vector<int32_t> out;
+    CHECK(!tail.plan_drop(size_t(100) << 20, out));
+    CHECK(out.size() == 1 && out[0] == n_floor);
+    for (int32_t s = n_slots - 1; s >= out[0]; --s) {
+        llama_moe_kvtail_retire(lru, s);
+    }
+    lru.arc_sync_lengths_force();
+    tail.set_live(out);
+    CHECK(tail.groups[0].n_live == n_floor);
+    CHECK(tail.droppable() == 0);
+    CHECK(lru.verify_invariants());
+
+    // Live slots [0, n_floor) still serve 1-token top-8 cleanly!
+    int32_t ids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    size_t nh = 0;
+    CHECK(lru.plan(0, ids, 8, 1, 8, 0, [](size_t) { return size_t(0); }, fills, cpu, nh));
+    for (const auto & f : fills) {
+        CHECK(f.slot >= 0 && f.slot < n_floor);
+    }
+    CHECK(lru.verify_invariants());
+}
+
+// ---- Test 8: Non-VMM fallback (graceful disable, zero crash) ----
+
+static void test_non_vmm_fallback() {
+    mock_vmm_device dev;
+    dev.page = 0;
+    dev.moe_buf.init(1024 * 1024, 0);
+    dev.kv_body_buf.init(1024 * 1024, 0);
+    CHECK(!dev.set_ranges(dev.kv_body_buf, { 0 }, { 4096 }, EV_KV_BODY_MAP, EV_KV_BODY_UNMAP));
+
+    llama_moe_kvtail tail;
+    CHECK(!tail.armed());
+    CHECK(tail.droppable() == 0);
+    CHECK(tail.retired() == 0);
+    std::vector<int32_t> out;
+    CHECK(!tail.plan_drop(4096, out) && out.empty());
+    tail.plan_grow(4096, out);
+    CHECK(out.empty());
+}
+
+int main() {
+    test_kill_switch_and_defaults();
+    test_boot_borrow_and_floor();
+    test_grow_100k_to_1m_evict_before_map();
+    test_arc_onegraph_invariants();
+    test_shrink_hysteresis_and_reset();
+    test_multislot_seq_rm();
+    test_oom_floor_fallback();
+    test_non_vmm_fallback();
+
+    if (g_fail != 0) {
+        std::fprintf(stderr, "test-kv-moe-lend: %d FAILED\n", g_fail);
+        return 1;
+    }
+    std::fprintf(stderr, "test-kv-moe-lend: ALL 8 SUITES OK\n");
+    return 0;
+}

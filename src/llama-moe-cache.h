@@ -113,6 +113,12 @@ public:
     size_t kvtail_grow(size_t bytes);
     size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
     size_t kvtail_retired() const;   // bytes kvtail_grow() could map
+    bool    kvtail_armed() const;
+    bool    kvtail_supported() const;
+    int32_t kvtail_live_slots() const;
+    int32_t kvtail_total_slots() const;
+    int32_t kvtail_floor_slots() const;
+    size_t  kvtail_mapped_bytes() const;
 
     // fork (SURGE-PROMPT): whether the scheduler offloads large ops on host weights (cparams.op_offload). Only read by the
     // few-row CPU tier (LLAMA_MOE_CACHE_FEWROW_CPU): with it off, the CPU part of a prompt chunk stays on the CPU.

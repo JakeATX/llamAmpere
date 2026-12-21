@@ -3372,6 +3372,26 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     return peak > cur ? peak - cur : 0;
                 };
             }
+            // On-demand KV -> MoE lending (v0.9.3): also bind 8-bit indexer KV elastic VMM cache when present.
+            llama_kv_cache * idx_kv = nullptr;
+            if (auto * hy_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                idx_kv = hy_idx->get_mem_idx();
+            } else if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory.get())) {
+                idx_kv = msa->get_idx();
+            }
+            if (idx_kv && idx_kv->elastic_idx_on()) {
+                elastic_idx_kv = idx_kv;
+                if (elastic_boot_rows == 0) {
+                    elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
+                }
+                if (ggml_backend_dev_t idev = idx_kv->elastic_idx_device()) {
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be != backend_tsplit_sampler && ggml_backend_get_device(be) == idev) { idx_kv->elastic_be = be; break; }
+                    }
+                }
+                idx_kv->elastic_make_room         = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
+                idx_kv->elastic_make_room_prepare = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room_prepare(dev, bytes); };
+            }
             if (kv && kv->kv_tier_on()) {
                 // M1 + Meta: Bind every physical CUDA backend (including simple backends inside a -sm tensor Meta backend)
                 // to its matching physical device entry for stream-scoped VMM sync/unmap.
@@ -3422,9 +3442,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         sched_reserve();
 
-        // fork (ELASTICMEM): build per-device VRAM ledger only when the elastic KV pool is active
-        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && elastic_kv && elastic_kv->elastic_on()) {
+        // fork (ELASTICMEM): build per-device VRAM ledger when any elastic KV pool (SJ-KVaRN body or indexer KV) is active
+        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                ((elastic_kv && elastic_kv->elastic_on()) || (elastic_idx_kv && elastic_idx_kv->elastic_idx_on()))) {
             vram_ledger_init();
+            kv_moe_lend_init_boot();
         }
 
         if (!cparams.flash_attn) {
@@ -15171,8 +15193,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (ink_stream) {
         ink_stream->drop_residents(); // CORERES: elastic KV, the ladder and B1 size this call without the regions of the last one
     }
-    if (elastic_kv) {
-        elastic_kv->elastic_clear_oom();
+    if (elastic_kv || elastic_idx_kv) {
+        if (elastic_kv) {
+            elastic_kv->elastic_clear_oom();
+        }
         if (!elastic_kv_prepare(batch_inp)) {
             return -2;
         }
@@ -17842,7 +17866,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         sched_need_reserve = true;
         b1_trim_gpu_pools();
         if (moe_cache && !moe_cache->suspended()) {
-            b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
+            // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
+            // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
+            b1_ctx_moe_orig_size = moe_cache->kvtail_armed()
+                    ? moe_cache->size()
+                    : std::max(b1_ctx_moe_orig_size, moe_cache->size());
             const size_t freed = moe_cache->suspend();
             b1_ctx_moe_suspended = true;
             LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
