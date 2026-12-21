@@ -175,6 +175,8 @@ def copy_share(prompt, reply, ng=8):
     seen = set(grams)
     for i in range(len(reply)):
         e = P + i
+        if e < ng - 1:
+            continue  # no full n-gram ends here yet
         g = tuple(s[e - ng + 1:e + 1])
         if g in grams:
             for j in range(max(0, i - ng + 1), i + 1):
@@ -414,7 +416,9 @@ def replay(policy, s, P, reply, m4, ms, mtp_rounds, a, cost, rng):
         elif policy.startswith("cinf"):
             gate.score(s, n)
             nxt, L = match
-            if nxt >= 0 and L >= a.min_len:
+            if nxt < 0 or L < a.min_len:
+                gate.run = False  # the copy run ended (as propose_x on a miss)
+            else:
                 e = relay.eff_cap(n, a.cap)
                 b = len_bucket(L) + (NLEN if gate.run else 0)
                 ch = chain_at(s, n, s[n], nxt, max(e, CHAIN))

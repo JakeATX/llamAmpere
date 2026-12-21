@@ -10795,12 +10795,6 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 
-        // calibrated copy gate: a drafter round feeds the drafter's measured rate the gate compares copies against
-        if (spec->cinf.on && seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size() &&
-                spec->hybrid_ngram_state[seq_id].active_n == 0 && n_drafted > 0) {
-            spec->hybrid_ngram_state[seq_id].cinf.on_model_round(spec->cinf, n_accepted, n_drafted);
-        }
-
         // hybrid 4-gram relay: a hit round was not drafted by the neural drafter; update only the hybrid controller
         // and notify every drafter via accept(..., is_other = true) so MTP/DFlash2 keep KV & hidden carry synced
         // without polluting their adaptive depth controllers.
@@ -10859,6 +10853,12 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
                 n_accepted_ctrl = n_accepted_ctrl >= 0 ? std::min(n_accepted_ctrl, acc_block) : acc_block;
                 n_drafted       = n_drafted >= 0 ? std::min(n_drafted, n_block) : n_block;
             }
+        }
+
+        // calibrated copy gate: a drafter round (relay, copy-first and copy-json spans returned above) feeds the
+        // drafter's measured rate the gate compares copies against; with a copy tail, only the drafter's own block
+        if (spec->cinf.on && seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size() && n_drafted > 0) {
+            spec->hybrid_ngram_state[seq_id].cinf.on_model_round(spec->cinf, n_acc_stat, n_drafted);
         }
 
         if (spec->dgate_log.enabled) {

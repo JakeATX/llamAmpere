@@ -6,6 +6,7 @@
 #include "speculative-hybrid-ngram.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -258,7 +259,13 @@ static void test_shadow_score() {
     // rolled back (hist shorter than the proposal point): discarded, nothing learned
     cs.set_pending(20, 4, 2, { 1 });
     cs.score(cx, h3.data(), (int32_t) h3.size(), 7);
-    assert(cs.n_scored == 2 && cs.pend.empty());
+    assert(cs.n_scored == 2 && cs.pend.empty() && !cs.run); // a rollback also ends the run
+    // no prior weight and no data: the prior, never 0/0
+    common_spec_cinf_params z = cx;
+    z.prior_n = 0.0;
+    common_spec_cinf_state fresh;
+    assert(fresh.conf(z, 3) == z.prior[3]);
+    assert(std::isfinite(fresh.model_score(z)));
     printf("  shadow scoring (hit / miss / censored / rollback): OK\n");
 }
 

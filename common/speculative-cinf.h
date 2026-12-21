@@ -7,7 +7,8 @@
 // Suffix automaton (LLAMA_SPEC_SUFFIX): an online suffix automaton over the slot's history (prompt + generated tokens).
 // For the virtual stream hist ++ id_last it finds the LONGEST suffix that occurred earlier (the 4-gram index measures
 // at most 32 tokens over at most 32 candidates) and an end position of that occurrence, preferring the most recent one
-// it recorded. O(1) amortized per token, about 2 states and 3 edges per token (~40 bytes/token with the hash); it is
+// it recorded. O(1) amortized per token, about 2 states and 3 edges per token (~200-250 bytes/token with the node-based
+// hash: ~25 MB per slot at 100K, ~250 MB at the default 1M bound); it is
 // rebuilt when the history shrinks or its prefix changes, and stops (falls back to the 4-gram index) past MAX_TOKENS.
 //
 // Confidence (LLAMA_SPEC_CINF): per bucket (match length 4-7 / 8-15 / 16-31 / 32-63 / 64+, crossed with "the previous
@@ -67,7 +68,7 @@ struct common_spec_cinf_params {
         }
         p.min_len    = (int32_t) L::env_num("LLAMA_SPEC_CINF_MIN",      p.min_len,   4, 64);
         p.decay      = L::env_num("LLAMA_SPEC_CINF_DECAY",              p.decay,     0.5, 1.0);
-        p.prior_n    = L::env_num("LLAMA_SPEC_CINF_PRIOR_N",            p.prior_n,   0.0, 1000.0);
+        p.prior_n    = L::env_num("LLAMA_SPEC_CINF_PRIOR_N",            p.prior_n,   0.01, 1000.0); // > 0: no 0/0 before data
         p.rho        = L::env_num("LLAMA_SPEC_CINF_RHO",                p.rho,       0.0, 10.0);
         p.rho_wide   = L::env_num("LLAMA_SPEC_CINF_RHO_WIDE",           p.rho_wide,  0.0, 10.0);
         p.rows_fast  = (int32_t) L::env_num("LLAMA_SPEC_CINF_ROWS_FAST", p.rows_fast, 1, 64);
@@ -206,7 +207,7 @@ struct common_spec_suffix_automaton {
             return false;
         }
         if (map.empty() && n_hist > 0) {
-            map.reserve((size_t) n_hist * 2);
+            map.reserve((size_t) n_hist * 3);
         }
         for (int32_t k = size(); k < n_hist; ++k) {
             extend(hist[k]);
@@ -268,7 +269,11 @@ struct common_spec_cinf_state {
     }
 
     double conf(const common_spec_cinf_params & cfg, int32_t bucket) const {
-        return rate[bucket].value(cfg.prior[bucket % common_spec_cinf_params::NLEN], cfg.prior_n);
+        const double prior = cfg.prior[bucket % common_spec_cinf_params::NLEN];
+        if (rate[bucket].trials + cfg.prior_n <= 0.0) {
+            return prior; // no data and no prior weight: the prior, not 0/0
+        }
+        return rate[bucket].value(prior, cfg.prior_n);
     }
 
     int32_t bucket_of(int32_t len) const {
@@ -283,6 +288,7 @@ struct common_spec_cinf_state {
         if (n_hist <= pend_n || hist[pend_n] != pend_last) {
             pend.clear(); // rolled back or a different history: nothing to learn
             pend_n = -1;
+            run    = false;
             return;
         }
         const int32_t avail = n_hist - pend_n;
@@ -323,8 +329,9 @@ struct common_spec_cinf_state {
     }
 
     double model_score(const common_spec_cinf_params & cfg) const {
-        const double a = (model_acc + cfg.model_a0 * cfg.prior_n) / (model_n + cfg.prior_n);
-        const double k = (model_drf + cfg.model_k0 * cfg.prior_n) / (model_n + cfg.prior_n);
+        const double den = model_n + cfg.prior_n;
+        const double a = den > 0.0 ? (model_acc + cfg.model_a0 * cfg.prior_n) / den : cfg.model_a0;
+        const double k = den > 0.0 ? (model_drf + cfg.model_k0 * cfg.prior_n) / den : cfg.model_k0;
         return (1.0 + a) / (1.0 + cfg.rho * (k + 1.0) + cfg.delta * k);
     }
 

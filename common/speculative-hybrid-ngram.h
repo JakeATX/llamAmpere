@@ -481,6 +481,7 @@ struct common_spec_hybrid_ngram_state {
         }
         if (next < 0 || len < req_min) {
             on_miss();
+            cinf.run = false; // the copy run ended: the next match starts cold
             return span;
         }
         if (sam_ok) {
