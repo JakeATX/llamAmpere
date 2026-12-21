@@ -3,6 +3,7 @@
 #include "amp_default_calib.h"
 #include "amp_graph_inspect.h"
 #include "amp_portability.h"
+#include "amp_tmask.h"
 #include "kld-topk.h"
 
 #include "ai4_v3_encode.h"
@@ -4827,6 +4828,9 @@ std::string amp_compute_yaqa_cache_hex(
         const std::string tag = amp_yaqa_mask_policy_tag();
         if (!tag.empty()) ysha.update_str(tag);
     }
+    if (opts.tmask) {
+        ysha.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
+    }
     return Sha256::to_hex(ysha.finish());
 }
 
@@ -4922,6 +4926,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             return sum;
         }
     }
+    if (opts.tmask && (calib_text.empty() || !amp_tmask_text_has_markers(calib_text))) {
+        sum.error_msg = "YAQA --tmask needs a masked calibration text file (tools/amp-quant/tmask_build.py)";
+        return sum;
+    }
+    if (!opts.tmask && amp_tmask_text_has_markers(calib_text)) {
+        printf("[amp-yaqa] %s\n", amp_tmask_off_warning());
+    }
 
     llama_backend_init();
     const uint64_t total_load_sz = (model_src.total_size_bytes > 0) ? model_src.total_size_bytes : model_sz;
@@ -4986,7 +4997,32 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const int64_t tok_pool_cap = std::clamp<int64_t>(opts.n_tokens, 4096LL, 4194304LL);
     std::vector<llama_token> all_toks;
     std::vector<std::vector<llama_token>> depth_docs; // EXTREV-LONGCAL: whole docs, only kept when depth_sched is on
-    if (calib_text.size() >= 256) {
+    std::vector<std::vector<uint8_t>>     depth_docs_tgt; // token flags per depth doc (only with depth + tmask)
+    std::vector<uint8_t> all_tgt; // EXTREV-MTOKLOSS token flags (only when opts.tmask)
+    if (opts.tmask) {
+        AmpTmaskCorpus tc;
+        std::string terr;
+        if (!amp_tmask_tokenize_corpus_vocab(vocab, calib_text, tc, &terr)) {
+            llama_model_free(model);
+            sum.error_msg = "YAQA " + terr;
+            return sum;
+        }
+        calib_text.clear();
+        calib_text.shrink_to_fit();
+        if (opts.depth_sched.enabled) {
+            // EXTREV-LONGCAL x MTOKLOSS: deep windows come from whole sessions; keep their target flags aligned.
+            depth_docs     = tc.docs;
+            depth_docs_tgt = tc.docs_tgt;
+        }
+        all_toks = std::move(tc.flat);
+        all_tgt  = std::move(tc.flat_tgt);
+        // Masked windows skip context-only stretches, so keep the whole file (up to the 4M safety cap), not n_tokens.
+        constexpr size_t kTmaskPoolCap = 4194304u;
+        if (all_toks.size() > kTmaskPoolCap) {
+            all_toks.resize(kTmaskPoolCap);
+            all_tgt.resize(kTmaskPoolCap);
+        }
+    } else if (calib_text.size() >= 256) {
         std::vector<std::vector<llama_token>> dummy_docs;
         amp_tokenize_calib_docs_preserving_controls(
             vocab, amp_split_calib_text_docs_with_delims(calib_text), dummy_docs, all_toks);
@@ -5027,6 +5063,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     // only) up to its first window; later windows of the same doc continue the context (tape.set_continue_from).
     struct DepthWin { size_t doc; int32_t start; int32_t prev_end; }; // prev_end < 0 = first window of its doc
     std::vector<DepthWin> depth_wins;
+    std::vector<std::vector<uint8_t>> depth_docs_lmask; // logit masks per depth doc (only with depth + tmask)
     int32_t depth_ctx = 0;
     if (opts.depth_sched.enabled) {
         if (depth_docs.empty()) {
@@ -5054,12 +5091,27 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             }
             depth_ctx = std::max<int32_t>(depth_ctx, e.starts.back() + seq_len + 1);
         }
+        if (opts.tmask) {
+            // EXTREV-LONGCAL x MTOKLOSS: keep only deep windows holding a model-written logit position; re-chain prev_end.
+            depth_docs_lmask.resize(depth_docs.size());
+            for (size_t d = 0; d < depth_docs.size(); ++d) depth_docs_lmask[d] = amp_tmask_logit_mask(depth_docs_tgt[d]);
+            std::vector<DepthWin> kept;
+            for (const auto & w : depth_wins) {
+                if (amp_tmask_count(depth_docs_lmask[w.doc], (size_t) w.start, (size_t) seq_len) == 0) continue;
+                const int32_t prev = (!kept.empty() && kept.back().doc == w.doc) ? kept.back().start + seq_len : -1;
+                kept.push_back({ w.doc, w.start, prev });
+            }
+            printf("[amp-yaqa] DEPTH-SAMPLE x TMASK: %zu of %zu deep windows hold model-written positions\n", kept.size(), depth_wins.size());
+            depth_wins.swap(kept);
+        }
         printf("[amp-yaqa] DEPTH-SAMPLE ENGAGED: band=%s | %zu/%zu docs reach the band | %zu Fisher windows x %d tok | ctx=%d\n",
                amp_depth_schedule_str(opts.depth_sched).c_str(), plan.size(), depth_docs.size(), depth_wins.size(), seq_len, depth_ctx);
         fflush(stdout);
         if (depth_wins.empty()) {
             llama_model_free(model);
-            sum.error_msg = "YAQA --depth-sample " + amp_depth_schedule_str(opts.depth_sched) + ": no calibration document reaches the band";
+            sum.error_msg = "YAQA --depth-sample " + amp_depth_schedule_str(opts.depth_sched) +
+                            (opts.tmask ? ": no deep window in the band holds a model-written (--tmask) position"
+                                        : ": no calibration document reaches the band");
             return sum;
         }
         if ((int64_t) depth_wins.size() * seq_len < opts.n_tokens) {
@@ -5068,6 +5120,48 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
     }
     const int64_t n_seqs  = depth_wins.empty() ? std::max<int64_t>(1, opts.n_tokens / seq_len) : (int64_t) depth_wins.size();
+
+    // EXTREV-MTOKLOSS: windows that hold model-written positions; logit grads are seeded only there and scaled by
+    // sqrt(positions / targets) so the Fisher factors stay a per-target-token mean (the finalize divides by positions).
+    std::vector<uint8_t> tm_lmask;
+    std::vector<size_t>  tm_wins;
+    float                tm_gscale = 1.0f;
+    if (opts.tmask && !depth_wins.empty()) {
+        uint64_t n_tgt_visited = 0;
+        for (const auto & w : depth_wins) n_tgt_visited += amp_tmask_count(depth_docs_lmask[w.doc], (size_t) w.start, (size_t) seq_len);
+        const double c = (double) (n_seqs * (int64_t) seq_len) / (double) std::max<uint64_t>(1, n_tgt_visited);
+        tm_gscale = (float) std::sqrt(c);
+        printf("[amp-yaqa] TMASK ENGAGED (deep windows): %llu model-written positions over %lld seqs (%.1f%%), grad scale %.4f\n",
+               (unsigned long long) n_tgt_visited, (long long) n_seqs, 100.0 / c, (double) tm_gscale);
+        fflush(stdout);
+    } else if (opts.tmask) {
+        tm_lmask = amp_tmask_logit_mask(all_tgt);
+        tm_wins  = amp_tmask_window_starts(all_toks.size(), seq_len, tm_lmask);
+        if (tm_wins.empty()) {
+            llama_model_free(model);
+            sum.error_msg = "YAQA --tmask: no " + std::to_string(seq_len) + "-token window holds a model-written position";
+            return sum;
+        }
+        const size_t tm_n_avail = tm_wins.size();
+        // More target windows than sequences: spread the picks over the whole file; fewer: cycle them.
+        if ((int64_t) tm_wins.size() > n_seqs) {
+            std::vector<size_t> spread((size_t) n_seqs);
+            for (int64_t sq = 0; sq < n_seqs; ++sq) {
+                spread[(size_t) sq] = tm_wins[(size_t) ((sq * (int64_t) tm_wins.size()) / n_seqs)];
+            }
+            tm_wins.swap(spread);
+        }
+        uint64_t n_tgt_visited = 0;
+        for (int64_t sq = 0; sq < n_seqs; ++sq) {
+            n_tgt_visited += amp_tmask_count(tm_lmask, tm_wins[(size_t) sq % tm_wins.size()], (size_t) seq_len);
+        }
+        const double c = (double) (n_seqs * (int64_t) seq_len) / (double) std::max<uint64_t>(1, n_tgt_visited);
+        tm_gscale = (float) std::sqrt(c);
+        printf("[amp-yaqa] TMASK ENGAGED: %zu target window(s) of %d, %llu model-written positions over %lld seqs (%.1f%%), grad scale %.4f\n",
+               tm_n_avail, seq_len, (unsigned long long) n_tgt_visited, (long long) n_seqs,
+               100.0 / c, (double) tm_gscale);
+        fflush(stdout);
+    }
 
     const int32_t nt = (opts.n_threads > 0) ? opts.n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
 
@@ -5363,15 +5457,15 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
             for (int64_t sq = 0; sq < n_seqs; ++sq) {
                 const DepthWin * dwin = depth_wins.empty() ? nullptr : &depth_wins[(size_t) sq];
+                const size_t avail_n = all_toks.size();
+                const size_t base_off = dwin ? 0 : (opts.tmask ? tm_wins[(size_t) sq % tm_wins.size()] : (size_t) sq * (size_t) seq_len);
                 if (dwin) {
                     const auto & ddoc = depth_docs[dwin->doc];
                     std::copy(ddoc.begin() + dwin->start, ddoc.begin() + dwin->start + seq_len, seq_toks.begin());
                 } else {
-                const size_t avail_n = all_toks.size();
-                const size_t base_off = (size_t) sq * (size_t) seq_len;
-                for (int32_t k = 0; k < seq_len; ++k) {
-                    seq_toks[(size_t) k] = all_toks[(base_off + (size_t) k) % avail_n];
-                }
+                    for (int32_t k = 0; k < seq_len; ++k) {
+                        seq_toks[(size_t) k] = all_toks[(base_off + (size_t) k) % avail_n];
+                    }
                 }
 
                 // Deterministic per-(seq, tok, draw_idx) RNG: 100% thread-safe under parallel_logit_grad=true!
@@ -5380,6 +5474,24 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                               ((uint64_t) (sq + 1) * 0x9E3779B97F4A7C15ULL) ^
                                               ((uint64_t) (t + 1) * 0xBF58476D1CE4E5B9ULL) ^
                                               ((uint64_t) (draw_idx + 1) * 0x94D049BB133111EBULL);
+                    if (opts.tmask) {
+                        const uint8_t is_tgt = dwin ? depth_docs_lmask[dwin->doc][(size_t) dwin->start + (size_t) t]
+                                                    : tm_lmask[(base_off + (size_t) t) % avail_n];
+                        if (!is_tgt) {
+                            std::fill(gz_out, gz_out + n_vocab, 0.0f);
+                            return 0.0;
+                        }
+                        const double lt = (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20)
+                            ? amp_yaqa_sample_fisher_grad_sparse(
+                                  logits, n_vocab, opts.target,
+                                  opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
+                                  1, rng_seed, gz_out)
+                            : amp_yaqa_sample_fisher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                        if (lt >= 0.0) {
+                            for (int32_t v = 0; v < n_vocab; ++v) gz_out[v] *= tm_gscale;
+                        }
+                        return lt;
+                    }
                     if (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20) {
                         return amp_yaqa_sample_fisher_grad_sparse(
                             logits, n_vocab, opts.target,

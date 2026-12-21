@@ -17,6 +17,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_m5_alloc.cpp
     amp_yaqa.cpp
     amp_kl_polish.cpp
+    amp_tmask.cpp
     amp_tui.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
 )
@@ -86,6 +87,14 @@ if (BUILD_TESTING)
 endif()
 
 # [M5-ENC] NemoChonk per-expert plan + native-file scan (UNCOMPILED until the coordinator arranges a build)
+# EXTREV-MTOKLOSS: masked agent-session corpus inspector / kld-depth agent-mask exporter (vocab-only, no weights)
+add_executable(llama-amp-tmask llama_amp_tmask_main.cpp)
+target_link_libraries(llama-amp-tmask PRIVATE amp-quant-core)
+target_compile_features(llama-amp-tmask PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-amp-tmask RUNTIME)
+endif()
+
 add_executable(llama-m5-plan llama_m5_plan_main.cpp)
 target_link_libraries(llama-m5-plan PRIVATE amp-quant-core)
 target_compile_features(llama-m5-plan PRIVATE cxx_std_17)

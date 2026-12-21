@@ -10,6 +10,7 @@
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "amp_tmask.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 #include "kld-topk.h"
@@ -2774,6 +2775,35 @@ static void test_cuda_polish_kernels_vs_cpu(bool cpu_only) {
                 }
             }
             AMP_CHECK(std::sqrt(err2 / std::max(ref2, 1e-18)) < 2e-3, "GPU fused G_embd matches CPU");
+
+            // EXTREV-MTOKLOSS: per-token weights (0 = context position, 2 = model-written) on the fused path
+            {
+                amp::AmpReverseTape::CudaLogitTargets ctw = ctg;
+                ctw.token_w.resize((size_t) T);
+                for (int32_t t = 0; t < T; ++t) ctw.token_w[(size_t) t] = (t % 3 == 0) ? 0.0f : 2.0f;
+                std::vector<float> ge_w((size_t) T * (size_t) K, 0.0f);
+                double loss_w = 0.0, loss_w_ref = 0.0;
+                AMP_CHECK(amp::amp_yaqa_cuda_logit_grad_and_lm_head(lptrs.data(), ctw, (int) GGML_TYPE_Q8_0, d_w_q8, K, ge_w.data(), &loss_w),
+                          "tmask: GPU fused path with token weights ok");
+                for (int32_t t = 0; t < T; ++t) {
+                    const auto tp = amp::amp_extract_teacher_pos(z_t.data() + (size_t) t * (size_t) V, V, V);
+                    loss_w_ref += (double) ctw.token_w[(size_t) t] * amp::amp_compute_polish_loss_and_grad(lptrs[(size_t) t], V, tp, popts, nullptr);
+                }
+                AMP_CHECK(std::fabs(loss_w - loss_w_ref) / std::max(std::fabs(loss_w_ref), 1e-9) < 1e-4, "tmask: GPU weighted loss matches CPU");
+                double e2 = 0.0, r2 = 0.0, z2 = 0.0;
+                for (int32_t t = 0; t < T; ++t) {
+                    const double wt = (double) ctw.token_w[(size_t) t];
+                    for (int64_t c = 0; c < K; ++c) {
+                        double acc = 0.0;
+                        for (int32_t v = 0; v < V; ++v) acc += (double) gz_cpu[(size_t) (t * V + v)] * (double) W_q8_deq[(size_t) (v * K + c)];
+                        const double g = (double) ge_w[(size_t) (t * K + c)];
+                        if (wt == 0.0) { z2 += g * g; continue; }
+                        e2 += (g - wt * acc) * (g - wt * acc); r2 += wt * wt * acc * acc;
+                    }
+                }
+                AMP_CHECK(z2 == 0.0 && std::sqrt(e2 / std::max(r2, 1e-18)) < 2e-3,
+                          "tmask: GPU weighted G_embd = w * CPU rows, exact zeros at masked rows");
+            }
         }
         cudaFree(d_w_q8);
     }
@@ -6098,6 +6128,65 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                           ksum.n_norms_requested > 0u && ksum.n_norms_captured == ksum.n_norms_requested &&
                           ksum.n_norms_patched == ksum.n_norms_requested,
                           "P0-5: KL polish captures 100% requested 3D MoE + dense row-scale and norm gradients cleanly");
+
+                // EXTREV-MTOKLOSS: --tmask end to end on the tiny model (masked probe, masked YAQA, masked polish)
+                const fs::path f_tm_txt = work / "tiny_tmask.txt";
+                {
+                    std::ofstream tf(f_tm_txt, std::ios::binary | std::ios::trunc);
+                    for (int r = 0; r < 24; ++r) {
+                        tf << "<|amp_doc|>[user] please check item " << r << " in the build log and fix it\n"
+                           << "<|amp_tgt|>[assistant] calling read_file on item " << r << "<|endoftext|><|/amp_tgt|>"
+                           << "[tool] contents of file " << (r * 13) << ": alpha beta gamma delta epsilon zeta eta theta\n"
+                           << "<|amp_tgt|>[assistant] fixed item " << r << " by editing line " << (r * 3) << "<|endoftext|><|/amp_tgt|>";
+                    }
+                }
+                {
+                    amp::AmpCalOptions co;
+                    co.model_path = f_moe_a.string();
+                    co.out_path = (work / "cal_tmask.ampcal").string();
+                    co.calib_text_path = f_tm_txt.string();
+                    co.probe_text_path = f_tm_txt.string();
+                    co.n_tokens = 128; co.chunk_size = 64; co.legacy_mix = true;
+                    co.run_probe = true; co.probe_tokens = 256; co.probe_chunk = 64; co.probe_stride = 2;
+                    co.cpu_only = true; co.tmask = true;
+                    const auto cs_tm = amp::amp_run_calibration(co);
+                    if (!cs_tm.ok) fprintf(stderr, "  tmask cal error: '%s'\n", cs_tm.error_msg.c_str());
+                    AMP_CHECK(cs_tm.ok && cs_tm.n_probes > 0u, "tmask: masked calibration + masked probe run on tiny_moe_a");
+
+                    amp::AmpCalOptions cbad = co;
+                    cbad.out_path = (work / "cal_tmask_bad.ampcal").string();
+                    cbad.calib_text_path = f_cal_txt.string(); // unmarked text
+                    cbad.probe_text_path.clear();
+                    AMP_CHECK(!amp::amp_run_calibration(cbad).ok, "tmask: --tmask on an unmarked corpus fails closed");
+                }
+                {
+                    amp::AmpYaqaOptions yo;
+                    yo.model_path = f_moe_a.string(); yo.cal_path = f_cal_a.string();
+                    yo.out_path = (work / "yq_tmask.ampyaqa").string(); yo.calib_text_path = f_tm_txt.string();
+                    yo.level = amp::AMP_YAQA_TOKEN; yo.iters = 1; yo.n_tokens = 64; yo.seq_len = 32; yo.yaqa_draws = 1;
+                    yo.keep_cal_b = true; yo.include_moe_diag = true; yo.strict_tape = true; yo.cpu_only = true;
+                    yo.seed = 1234ULL; yo.tmask = true;
+                    const auto ys_tm = amp::amp_run_yaqa_collection(yo);
+                    if (!ys_tm.ok) fprintf(stderr, "  tmask YAQA error: '%s'\n", ys_tm.error_msg.c_str());
+                    AMP_CHECK(ys_tm.ok && ys_tm.n_tensors > 0u, "tmask: masked YAQA output-Fisher collection on tiny_moe_a");
+                }
+                {
+                    const fs::path f_stud_tm = work / "student_tmask.gguf";
+                    std::error_code cec;
+                    fs::copy_file(f_stud, f_stud_tm, fs::copy_options::overwrite_existing, cec);
+                    amp::AmpKlPolishOptions kt = ko;
+                    kt.student_gguf_path = f_stud_tm.string();
+                    kt.calib_text_path   = f_tm_txt.string();
+                    kt.tmask             = true;
+                    const amp::AmpKlPolishSummary ks_tm = amp::amp_run_kl_polish(kt);
+                    if (!ks_tm.ok) fprintf(stderr, "  tmask KL polish error: '%s'\n", ks_tm.error_msg.c_str());
+                    AMP_CHECK(!cec && ks_tm.ok && std::isfinite(ks_tm.val_kl_before) && ks_tm.val_kl_before >= 0.0 &&
+                              ks_tm.n_scales_captured == ks_tm.n_scales_requested,
+                              "tmask: masked KL polish (train + val on model-written positions) on tiny_moe_a");
+                    amp::AmpKlPolishOptions kb = kt;
+                    kb.calib_text_path = f_cal_txt.string();
+                    AMP_CHECK(!amp::amp_run_kl_polish(kb).ok, "tmask: masked KL polish on an unmarked corpus fails closed");
+                }
             }
         }
 
@@ -7576,8 +7665,220 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
     } else {
         printf("  [SKIP] LONGCAL polish (llama-amp-quantize not next to the test binary)\n");
     }
+    // EXTREV-LONGCAL x EXTREV-MTOKLOSS: deep positions AND model-written targets in one run.
+    {
+        const fs::path f_mtxt = work / "long_sessions_masked.txt";
+        {
+            std::ofstream tf(f_mtxt, std::ios::binary | std::ios::trunc);
+            std::mt19937 trng(11u);
+            static const char * words[] = { "tool", "call", "read", "file", "edit", "diff", "json", "result", "def", "return" };
+            for (int d = 0; d < 4; ++d) {
+                tf << "<|amp_doc|>";
+                size_t n = 0;
+                int turn = 0;
+                while (n < 10000) {
+                    const bool tgt = (turn++ % 2) == 1; // short alternating turns: every 32-token window holds targets
+                    if (tgt) tf << "<|amp_tgt|>";
+                    for (int w = 0; w < 4; ++w) {
+                        const char * wd = words[trng() % 10];
+                        tf << wd << ' ';
+                        n += std::strlen(wd) + 1;
+                    }
+                    if (tgt) tf << "<|/amp_tgt|>";
+                    tf << '\n';
+                    ++n;
+                }
+            }
+        }
+        const fs::path f_cal_m = work / "depth_tmask.ampcal";
+        amp::AmpCalOptions co;
+        co.model_path       = f_m.string();
+        co.out_path         = f_cal_m.string();
+        co.calib_text_path  = f_mtxt.string();
+        co.tmask            = true;
+        co.n_tokens         = 32768;
+        co.chunk_size       = 512;
+        co.deep_frac        = 1.0;
+        co.deep_ctx_len     = 10000;
+        co.depth_sched      = band;
+        co.depth_win        = 256;
+        co.run_probe        = true;
+        co.probe_tokens     = 512;
+        co.probe_max_count  = 3;
+        co.depth_probe_span = 256;
+        co.depth_probe_docs = 2;
+        co.cpu_only         = true;
+        co.n_threads        = 4;
+        const amp::AmpCalSummary cs = amp::amp_run_calibration(co);
+        if (!cs.ok) fprintf(stderr, "  LONGCAL x TMASK cal error: '%s'\n", cs.error_msg.c_str());
+        AMP_CHECK(cs.ok && cs.depth_sampled_tokens == 19456u && cs.depth_probe_positions > 0u && cs.n_probes > 0u,
+                  "LONGCAL x TMASK: depth-sampled Hessians + deep probe on model-written positions");
+        if (cs.ok) {
+            amp::AmpYaqaOptions yo;
+            yo.model_path      = f_m.string();
+            yo.cal_path        = f_cal_m.string();
+            yo.out_path        = (work / "depth_tmask.ampyaqa").string();
+            yo.calib_text_path = f_mtxt.string();
+            yo.tmask           = true;
+            yo.depth_sched     = band;
+            yo.iters           = 1;
+            yo.n_tokens        = 256;
+            yo.seq_len         = 32;
+            yo.yaqa_draws      = 1;
+            yo.cpu_only        = true;
+            yo.n_threads       = 4;
+            const amp::AmpYaqaSummary ys = amp::amp_run_yaqa_collection(yo);
+            if (!ys.ok) fprintf(stderr, "  LONGCAL x TMASK YAQA error: '%s'\n", ys.error_msg.c_str());
+            AMP_CHECK(ys.ok && ys.n_tensors > 0u, "LONGCAL x TMASK: YAQA Fisher at depth on model-written positions");
+        }
+        const fs::path f_stud = work / "student.gguf";
+        if (fs::exists(f_stud)) {
+            amp::AmpKlPolishOptions ko;
+            ko.teacher_model_path = f_m.string();
+            ko.student_gguf_path  = f_stud.string();
+            ko.calib_text_path    = f_mtxt.string();
+            ko.tmask              = true;
+            ko.depth_sched        = band;
+            ko.n_steps            = 2;
+            ko.seqs_per_step      = 1;
+            ko.seq_len            = 32;
+            ko.train_tokens       = 64;
+            ko.val_tokens         = 64;
+            ko.strict_tape        = true;
+            ko.cpu_only           = true;
+            ko.n_threads          = 4;
+            const amp::AmpKlPolishSummary ks = amp::amp_run_kl_polish(ko);
+            if (!ks.ok) fprintf(stderr, "  LONGCAL x TMASK polish error: '%s'\n", ks.error_msg.c_str());
+            AMP_CHECK(ks.ok, "LONGCAL x TMASK: KL polish heal targets at depth on model-written positions");
+        }
+    }
     if (std::getenv("AMP_TEST_KEEP_LONGCAL") == nullptr) fs::remove_all(work, ec); // keep for base-vs-branch identity runs
     else printf("  LONGCAL kept work dir %s\n", work.string().c_str());
+}
+
+// EXTREV-MTOKLOSS: masked (model-written-only) calibration targets. Synthetic inputs, no model.
+static void test_tmask_model_written_targets() {
+    printf("--- test_tmask_model_written_targets ---\n");
+    using amp::AmpTmaskSpan;
+    // byte tokenizer: one token per byte, so flags can be checked by hand
+    const amp::AmpTmaskTokenizeFn btok = [](const std::string & t) {
+        std::vector<llama_token> o;
+        for (unsigned char c : t) o.push_back((llama_token) c);
+        return o;
+    };
+
+    // 1. marker detection + doc split
+    AMP_CHECK(!amp::amp_tmask_text_has_markers("plain text\n\n\nmore"), "tmask: plain text has no markers");
+    AMP_CHECK(amp::amp_tmask_text_has_markers("a<|amp_tgt|>b<|/amp_tgt|>"), "tmask: markers detected");
+    {
+        const auto d = amp::amp_tmask_split_docs("pre<|amp_doc|>A\n\n\nB<|amp_doc|>  \n<|amp_doc|>C");
+        AMP_CHECK(d.size() == 3u && d[0] == "pre" && d[1] == "A\n\n\nB" && d[2] == "C",
+                  "tmask: split on <|amp_doc|> only (not on blank lines), blank docs dropped");
+    }
+
+    // 2. span parse incl. malformed input
+    {
+        std::vector<AmpTmaskSpan> sp;
+        std::string e;
+        AMP_CHECK(amp::amp_tmask_parse_doc("U:hi<|amp_tgt|>A:yo<|/amp_tgt|>T:out<|amp_tgt|>A:ok<|/amp_tgt|>", sp, &e) &&
+                  sp.size() == 4u && !sp[0].target && sp[0].text == "U:hi" && sp[1].target && sp[1].text == "A:yo" &&
+                  !sp[2].target && sp[2].text == "T:out" && sp[3].target && sp[3].text == "A:ok",
+                  "tmask: parse context/target spans in order");
+        AMP_CHECK(!amp::amp_tmask_parse_doc("a<|amp_tgt|>b<|amp_tgt|>c<|/amp_tgt|>", sp, &e), "tmask: nested span rejected");
+        AMP_CHECK(!amp::amp_tmask_parse_doc("a<|/amp_tgt|>b", sp, &e), "tmask: stray close rejected");
+        AMP_CHECK(!amp::amp_tmask_parse_doc("a<|amp_tgt|>b", sp, &e), "tmask: span open at doc end rejected");
+    }
+
+    // 3. corpus tokenize: token flags, docs, counts, failure modes
+    {
+        amp::AmpTmaskCorpus c;
+        std::string e;
+        const std::string txt = "ab<|amp_tgt|>CD<|/amp_tgt|>e<|amp_doc|>xy<|amp_tgt|>Z<|/amp_tgt|>";
+        AMP_CHECK(amp::amp_tmask_tokenize_corpus(txt, btok, c, &e), "tmask: tokenize masked corpus ok");
+        const std::vector<uint8_t> want = { 0, 0, 1, 1, 0, 0, 0, 1 };
+        AMP_CHECK(c.docs.size() == 2u && c.flat.size() == 8u && c.flat_tgt == want && c.n_tokens == 8u && c.n_target == 3u &&
+                  c.flat[2] == 'C' && c.flat[7] == 'Z' && c.docs_tgt[1] == std::vector<uint8_t>({ 0, 0, 1 }),
+                  "tmask: token flags mark exactly the model-written bytes");
+        const auto st = amp::amp_tmask_stats(c);
+        AMP_CHECK(st.n_docs == 2u && st.n_spans == 2u && std::fabs(st.target_frac - 3.0 / 8.0) < 1e-12, "tmask: stats");
+        AMP_CHECK(amp::amp_tmask_tokenize_corpus("<|amp_tgt|>AB<|/amp_tgt|>c", btok, c, &e) &&
+                  c.flat_tgt == std::vector<uint8_t>({ 0, 1, 0 }) && c.n_target == 1u,
+                  "tmask: a session's first token is never a target (no in-session predictor)");
+        AMP_CHECK(!amp::amp_tmask_tokenize_corpus("no markers at all", btok, c, &e), "tmask: unmarked text fails closed");
+        AMP_CHECK(!amp::amp_tmask_tokenize_corpus("ctx only<|amp_doc|>more ctx", btok, c, &e), "tmask: zero targets fails closed");
+        AMP_CHECK(!amp::amp_tmask_tokenize_corpus("a<|amp_doc|>b<|amp_tgt|>c", btok, c, &e) && e.find("document 1") != std::string::npos,
+                  "tmask: malformed doc fails and names the doc");
+    }
+
+    // 4. logit-position mask: logits at i predict token i+1
+    {
+        const std::vector<uint8_t> tg = { 0, 0, 1, 1, 0, 0, 0, 1 };
+        const std::vector<uint8_t> lm = amp::amp_tmask_logit_mask(tg);
+        AMP_CHECK(lm == std::vector<uint8_t>({ 0, 1, 1, 0, 0, 0, 1, 0 }), "tmask: logit mask is the token mask shifted left by one");
+        AMP_CHECK(amp::amp_tmask_count(lm, 0, 8) == 3u && amp::amp_tmask_count(lm, 6, 100) == 1u && amp::amp_tmask_count(lm, 9, 4) == 0u,
+                  "tmask: count clamps to the mask");
+    }
+
+    // 5. repeat keeps tokens and flags aligned
+    {
+        std::vector<llama_token> t = { 1, 2, 3 };
+        std::vector<uint8_t> f = { 0, 1, 0 };
+        amp::amp_tmask_repeat_to(t, f, 8);
+        AMP_CHECK(t == std::vector<llama_token>({ 1, 2, 3, 1, 2, 3, 1, 2 }) && f == std::vector<uint8_t>({ 0, 1, 0, 0, 1, 0, 0, 1 }),
+                  "tmask: repeat_to repeats tokens and flags together");
+    }
+
+    // 6. window starts (YAQA) + probe chunks + masked probe planner
+    {
+        const size_t N = 4096;
+        std::vector<uint8_t> lm(N, 0u);
+        for (size_t i = 1000; i < 1100; ++i) lm[i] = 1u;  // inside window [768,1024) and [1024,1280)
+        for (size_t i = 3000; i < 3003; ++i) lm[i] = 1u;  // window [2816,3072)
+        uint64_t ntw = 0;
+        const auto w = amp::amp_tmask_window_starts(N, 256, lm, &ntw);
+        AMP_CHECK(w == std::vector<size_t>({ 768, 1024, 2816 }) && ntw == 103u, "tmask: YAQA windows = only windows holding targets");
+
+        const auto cs = amp::amp_tmask_probe_chunk_starts(0, N, 256, 16, lm);
+        AMP_CHECK(cs == std::vector<size_t>({ 768, 1024, 2816 }), "tmask: probe chunks = only chunks holding targets");
+        const auto cs1 = amp::amp_tmask_probe_chunk_starts(0, N, 256, 2, lm);
+        AMP_CHECK(cs1.size() == 2u && cs1[0] == 768u, "tmask: probe chunks spread to want_chunks");
+
+        const amp::AmpProbeSchedule ps = amp::amp_plan_probe_schedule_masked(cs, 256, N, 4, 512, lm);
+        bool all_tgt = true, asc = true, stride_ok = true;
+        int64_t tot = 0;
+        for (size_t c = 0; c < ps.chunk_starts.size(); ++c) {
+            const auto & pl = ps.chunk_positions[c];
+            tot += (int64_t) pl.size();
+            for (size_t j = 0; j < pl.size(); ++j) {
+                if (!lm[ps.chunk_starts[c] + (size_t) pl[j]]) all_tgt = false;
+                if (j > 0 && pl[j] <= pl[j - 1]) asc = false;
+                if (j > 0 && pl[j] - pl[j - 1] < 4) stride_ok = false;
+            }
+        }
+        // targets 1000..1023 (24 -> 6 at stride 4), 1024..1099 (76 -> 19), 3000..3002 (3 -> 1)
+        AMP_CHECK(all_tgt && asc && stride_ok && tot == ps.total_positions && tot == 26,
+                  "tmask: masked probe scores only model-written positions, ascending, stride-thinned (26 positions)");
+        const amp::AmpProbeSchedule ps8 = amp::amp_plan_probe_schedule_masked(cs, 256, N, 1, 8, lm);
+        AMP_CHECK(ps8.total_positions <= 8 && ps8.total_positions > 0, "tmask: masked probe obeys the position budget");
+        const std::vector<uint8_t> none(N, 0u);
+        AMP_CHECK(amp::amp_plan_probe_schedule_masked(cs, 256, N, 4, 512, none).total_positions == 0,
+                  "tmask: masked probe with no targets plans nothing (engine then fails closed)");
+    }
+
+    // 7. cache keys: flag off leaves keys unchanged; flag on changes them
+    {
+        std::array<uint8_t, 32> msha{}; msha.fill(0x31u);
+        std::array<uint8_t, 32> tsha{}; tsha.fill(0x42u);
+        amp::AmpCalOptions co0, co1; co1.tmask = true;
+        amp::AmpYaqaOptions yo0, yo1; yo1.tmask = true;
+        const std::string c0 = amp::amp_compute_cal_cache_hex(msha, co0);
+        const std::string y0 = amp::amp_compute_yaqa_cache_hex(msha, tsha, yo0);
+        AMP_CHECK(c0 == amp::amp_compute_cal_cache_hex(msha, amp::AmpCalOptions()) &&
+                  y0 == amp::amp_compute_yaqa_cache_hex(msha, tsha, amp::AmpYaqaOptions()),
+                  "tmask: default (off) cache keys are stable");
+        AMP_CHECK(c0 != amp::amp_compute_cal_cache_hex(msha, co1) && y0 != amp::amp_compute_yaqa_cache_hex(msha, tsha, yo1),
+                  "tmask: --tmask changes the cal and YAQA cache keys");
+    }
 }
 
 int main(int argc, char ** argv) {
@@ -7596,6 +7897,7 @@ int main(int argc, char ** argv) {
         }
     }
     test_sha256();
+    test_tmask_model_written_targets();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();
     test_graph_inspector_dag();

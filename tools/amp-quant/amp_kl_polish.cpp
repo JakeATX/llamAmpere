@@ -3,6 +3,7 @@
 #include "amp_default_calib.h"
 #include "amp_graph_inspect.h"
 #include "amp_portability.h"
+#include "amp_tmask.h"
 #include "amp_yaqa.h"
 #include "kld-topk.h"
 
@@ -641,6 +642,7 @@ struct TeacherSeqCache {
     std::vector<llama_token>        prefix_toks; // Optional long-context prefix (prefilled before supervised window)
     std::vector<llama_token>        toks;
     std::vector<AmpTeacherPosCache> pos;
+    std::vector<uint8_t>            tgt; // EXTREV-MTOKLOSS: [seq_len] 1 = logits here predict a model-written token (tmask only)
 };
 
 struct ValMetrics {
@@ -1078,6 +1080,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         }
     }
+    if (opts.tmask && (calib_text.size() < 256 || !amp_tmask_text_has_markers(calib_text))) {
+        sum.error_msg = "KL polish --tmask needs a masked calibration text file (tools/amp-quant/tmask_build.py)";
+        return sum;
+    }
+    if (!opts.tmask && amp_tmask_text_has_markers(calib_text)) {
+        printf("[amp-kl-polish] %s\n", amp_tmask_off_warning());
+    }
     if (calib_text.size() < 256) {
         const double depth_mul = (opts.deep_frac > 0.0) ? (1.0 + opts.deep_frac * (double) std::max<int32_t>(2, opts.deep_ctx / std::max<int32_t>(32, opts.seq_len))) : 1.0;
         const size_t need_b = (size_t) std::max<int64_t>(262144LL, (int64_t) ((double) (opts.train_tokens + opts.val_tokens) * 6.0 * depth_mul));
@@ -1115,6 +1124,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     std::vector<TeacherSeqCache> train_seqs;
     std::vector<TeacherSeqCache> val_seqs;
     int32_t n_vocab = 0;
+    float   tm_train_w = 1.0f; // EXTREV-MTOKLOSS: train positions / train targets (mean weight 1 over positions)
     {
         const int32_t t_ngl = (opts.n_gpu_layers >= 0)
             ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
@@ -1137,7 +1147,25 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
         std::vector<llama_token> all_toks;
         std::vector<std::vector<llama_token>> depth_docs; // EXTREV-LONGCAL: kept only when depth_sched is on
-        {
+        std::vector<std::vector<uint8_t>>     depth_docs_lmask; // logit masks per depth doc (depth + tmask only)
+        std::vector<uint8_t> all_tgt; // EXTREV-MTOKLOSS (tmask only)
+        if (opts.tmask) {
+            AmpTmaskCorpus tc;
+            std::string terr;
+            if (!amp_tmask_tokenize_corpus_vocab(vocab, calib_text, tc, &terr)) {
+                llama_model_free(tmodel);
+                sum.error_msg = "KL polish " + terr;
+                return sum;
+            }
+            if (pdepth) {
+                // EXTREV-LONGCAL x MTOKLOSS: deep windows come from whole sessions; keep their logit masks aligned.
+                depth_docs = tc.docs;
+                depth_docs_lmask.resize(tc.docs_tgt.size());
+                for (size_t d = 0; d < tc.docs_tgt.size(); ++d) depth_docs_lmask[d] = amp_tmask_logit_mask(tc.docs_tgt[d]);
+            }
+            all_toks = std::move(tc.flat);
+            all_tgt  = std::move(tc.flat_tgt);
+        } else {
             std::vector<std::vector<llama_token>> dummy_docs;
             amp_tokenize_calib_docs_preserving_controls(
                 vocab, amp_split_calib_text_docs_with_delims(calib_text), dummy_docs, all_toks);
@@ -1216,7 +1244,10 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 for (const auto & e : plan) max_w = std::max(max_w, e.starts.size());
                 for (size_t j = 0; j < max_w; ++j) {
                     for (const auto & e : plan) {
-                        if (j < e.starts.size()) out.push_back({ e.doc, e.starts[j] });
+                        if (j >= e.starts.size()) continue;
+                        // EXTREV-LONGCAL x MTOKLOSS: with --tmask a deep window must hold a model-written position.
+                        if (opts.tmask && amp_tmask_count(depth_docs_lmask[e.doc], (size_t) e.starts[j], (size_t) seq_len) == 0) continue;
+                        out.push_back({ e.doc, e.starts[j] });
                     }
                 }
             };
@@ -1251,7 +1282,11 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             fflush(stdout);
         }
         const int64_t need_toks = train_need + val_need;
-        if ((int64_t) all_toks.size() < need_toks) {
+        std::vector<uint8_t> all_lmask;
+        if (opts.tmask) {
+            amp_tmask_repeat_to(all_toks, all_tgt, (size_t) std::max<int64_t>(0, need_toks));
+            all_lmask = amp_tmask_logit_mask(all_tgt);
+        } else if ((int64_t) all_toks.size() < need_toks) {
             const std::vector<llama_token> base_toks = all_toks;
             while ((int64_t) all_toks.size() < need_toks) {
                 const size_t cp = std::min(base_toks.size(), (size_t) need_toks - all_toks.size());
@@ -1286,6 +1321,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         const int32_t teacher_topk = (opts.loss_type == AMP_POLISH_KL_P999 || opts.loss_type == AMP_POLISH_KL_EAR100) ? KL_P999_TOPK : KL_TOPK;
         common_batch tbatch(tctx);
         const std::vector<llama_token> * slice_src = &all_toks; // EXTREV-LONGCAL: a whole doc for deep windows
+        const std::vector<uint8_t> *     slice_lmask = &all_lmask; // its logit mask (tmask only)
         auto collect_slice = [&](int64_t start_tok, int32_t n_pre, TeacherSeqCache & out) -> bool {
             if (n_pre > 0) {
                 out.prefix_toks.assign(slice_src->begin() + (ptrdiff_t) start_tok,
@@ -1295,6 +1331,10 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
             out.toks.assign(slice_src->begin() + (ptrdiff_t) (start_tok + n_pre),
                             slice_src->begin() + (ptrdiff_t) (start_tok + n_pre + seq_len));
+            if (opts.tmask) {
+                out.tgt.assign(slice_lmask->begin() + (ptrdiff_t) (start_tok + n_pre),
+                               slice_lmask->begin() + (ptrdiff_t) (start_tok + n_pre + seq_len));
+            }
             llama_memory_clear(llama_get_memory(tctx), true);
             if (n_pre > 0 && !prefill_prefix(tctx, tbatch, out.prefix_toks)) return false;
             tbatch.clear();
@@ -1413,8 +1453,10 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             if (dslot >= 0) {
                 const DepthSlot & ds = is_val ? val_dwins[(size_t) dslot] : train_dwins[(size_t) dslot];
                 slice_src = &depth_docs[ds.doc];
+                if (opts.tmask) slice_lmask = &depth_docs_lmask[ds.doc];
                 slice_ok  = collect_slice(0, ds.start, dst_seq); // prefix = doc[0, start), window = doc[start, start + seq_len)
                 slice_src = &all_toks;
+                slice_lmask = &all_lmask;
             } else {
                 slice_ok = collect_slice(start_pos, np, dst_seq);
             }
@@ -1445,6 +1487,21 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         llama_free(tctx);
         llama_model_free(tmodel);
+        if (opts.tmask) {
+            uint64_t n_tr_tgt = 0, n_va_tgt = 0;
+            for (const auto & sq : train_seqs) n_tr_tgt += amp_tmask_count(sq.tgt, 0, sq.tgt.size());
+            for (const auto & sq : val_seqs)   n_va_tgt += amp_tmask_count(sq.tgt, 0, sq.tgt.size());
+            if (n_tr_tgt == 0 || n_va_tgt == 0) {
+                sum.error_msg = "KL polish --tmask: " + std::string(n_tr_tgt == 0 ? "train" : "validation") +
+                                " windows hold no model-written positions";
+                return sum;
+            }
+            tm_train_w = (float) ((double) train_seqs.size() * (double) seq_len / (double) n_tr_tgt);
+            printf("[amp-kl-polish] TMASK ENGAGED: %llu/%zu train and %llu/%zu val positions are model-written; train weight %.4f\n",
+                   (unsigned long long) n_tr_tgt, train_seqs.size() * (size_t) seq_len,
+                   (unsigned long long) n_va_tgt, val_seqs.size() * (size_t) seq_len, (double) tm_train_w);
+            fflush(stdout);
+        }
         printf("[amp-kl-polish] Pass A done: cached top-%d teacher logits for %zu train (%lld deep) + %zu val (%lld deep) seqs (max_ctx=%d, teacher freed)\n",
                teacher_topk, train_seqs.size(), (long long) n_train_deep, val_seqs.size(), (long long) n_val_deep, max_ctx);
         fflush(stdout);
@@ -1700,6 +1757,12 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         }
         out.offsets[(size_t) n_tok_in] = (int32_t) out.ids.size();
+        out.token_w.clear();
+        if (opts.tmask) {
+            if (seq_in.tgt.size() != (size_t) n_tok_in) return false;
+            out.token_w.resize((size_t) n_tok_in);
+            for (int32_t t = 0; t < n_tok_in; ++t) out.token_w[(size_t) t] = seq_in.tgt[(size_t) t] ? tm_train_w : 0.0f;
+        }
         return true;
     };
 
@@ -1747,6 +1810,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         vp.kl_offsets[(size_t) seq_len] = (int32_t) vp.kl_ids.size();
         vp.gpu_ready = (val_sp.top_k <= 64) && build_cuda_targets_for_seq(vs, seq_len, n_vocab, vp.loss_tg);
+        vp.loss_tg.token_w.clear(); // EXTREV-MTOKLOSS: validation masks positions in eval_val_metrics, not by weight
     }
 
     auto cpu_argmax_id = [](const float * lg, int32_t nv) -> int32_t {
@@ -1798,6 +1862,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     bool ok_all = true;
                     for (int32_t k = 0; k < seq_len; ++k) {
                         if (vout.loss[(size_t) k] < 0.0 || vout.kl[(size_t) k] < 0.0) { ok_all = false; break; }
+                        if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
                         kld_topk::sampler_dist dq;
                         int32_t q_top = -1;
                         if (vout.stu_overflow[(size_t) k] == 0u) {
@@ -1830,6 +1895,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 #endif
             if (!gpu_val_ok) {
                 for (int32_t k = 0; k < seq_len; ++k) {
+                    if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
                     const float * lg = lptrs[(size_t) k];
                     const auto & tp = vs.pos[(size_t) k];
                     const double lv = amp_compute_polish_loss_and_grad(lg, n_vocab, tp, opts, nullptr);
@@ -1988,6 +2054,17 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             ++seq_cursor;
 
             AmpLogitGradFn grad_fn = [&](int32_t t, const float * lg, int32_t nv, float * gz) -> double {
+                if (opts.tmask) {
+                    if (!seq.tgt[(size_t) t]) {
+                        if (gz) std::fill(gz, gz + nv, 0.0f);
+                        return 0.0;
+                    }
+                    const double lt = amp_compute_polish_loss_and_grad(lg, nv, seq.pos[(size_t) t], opts, gz);
+                    if (lt >= 0.0 && gz) {
+                        for (int32_t v = 0; v < nv; ++v) gz[v] *= tm_train_w;
+                    }
+                    return lt >= 0.0 ? lt * (double) tm_train_w : lt;
+                }
                 return amp_compute_polish_loss_and_grad(lg, nv, seq.pos[(size_t) t], opts, gz);
             };
 

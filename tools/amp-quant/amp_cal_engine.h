@@ -95,6 +95,8 @@ struct AmpCalOptions {
     bool        depth_probe      = true;  // Also score the Pass-2 probe at deep positions (only when depth_sched.enabled)
     int32_t     depth_probe_span = 1024;  // Contiguous scored span per probe doc (cost per probed tensor = docs x span)
     int32_t     depth_probe_docs = 4;     // Max docs (state snapshots) used by the deep probe
+    bool        tmask           = false;   // EXTREV-MTOKLOSS: -f/--probe-file are masked agent sessions (amp_tmask.h);
+                                           // Pass-2 probe scores only model-written positions. Pass-1 Hessians unchanged.
 };
 
 struct AmpCalSummary {
