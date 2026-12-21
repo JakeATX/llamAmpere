@@ -7170,7 +7170,7 @@ private:
         }
         const int32_t n_new    = 1 + (int32_t) task.child_tasks.size();
         const int64_t need     = cb_task_claim(task, pool) * n_new;
-        const int32_t act_max  = cb.max_active > 0 ? std::min<int32_t>(cb.max_active, params_base.n_parallel) : 0;
+        const int32_t act_max  = cb.max_active > 0 ? std::min<int32_t>(cb.max_active, params_base.n_parallel) : params_base.n_parallel;
         const auto    v        = cb.decide(task.id, need, reserved, pool, n_active, act_max, n_new);
 
         if (!cb.engaged_logged) {
@@ -7178,7 +7178,7 @@ private:
             SRV_INF("[CB] ENGAGED: pool %lld cells (%s), gen reserve %d, margin %d, max active %d, queue max %d, fifo %d, "
                     "draft off above %d / on at %d\n",
                     (long long) pool, cb_budget_on() ? "unified budget" : "no budget: split KV or --slot-ctx",
-                    cb.gen_reserve, cb.margin, act_max > 0 ? act_max : params_base.n_parallel, cb.queue_max, (int) cb.fifo,
+                    cb.gen_reserve, cb.margin, act_max, cb.queue_max, (int) cb.fifo,
                     cb.spec_off_above, cb.spec_on_at);
         }
         const int64_t t_now = ggml_time_us();
@@ -7187,7 +7187,7 @@ private:
             SRV_INF("[CB] task %d %s: need %lld + held %lld > pool %lld or %d/%d active; %zu waiting "
                     "(admitted %llu, waited %llu, defers budget %llu active %llu fifo %llu, 503 %llu)\n",
                     task.id, server_cb::verdict_name(v), (long long) need, (long long) reserved, (long long) pool,
-                    n_active, act_max > 0 ? act_max : params_base.n_parallel, cb.waiting.size(),
+                    n_active, act_max, cb.waiting.size(),
                     (unsigned long long) cb.n_admitted, (unsigned long long) cb.n_waited,
                     (unsigned long long) cb.n_wait_budget, (unsigned long long) cb.n_wait_active,
                     (unsigned long long) cb.n_wait_fifo, (unsigned long long) cb.n_rejected);
@@ -11118,6 +11118,19 @@ private:
             generating.push_back(&slot);
         });
 
+        // CB-ONECARD-96U draft gate (LLAMA_SERVER_CB_SPEC_OFF_ABOVE): above N generating users fresh rounds are plain steps
+        bool cb_spec_ok = true;
+        // (decided before the MoE verify-row budget, which then sizes plain steps; a round with no writers keeps the state)
+        if (cb.on && spec && cb.spec_off_above > 0 && !generating.empty()) {
+            const bool was_off = cb.spec_off;
+            cb_spec_ok = cb.spec_allowed((int32_t) generating.size());
+            if (was_off != cb.spec_off) {
+                SRV_INF("[CB] draft %s: %zu users generating (off above %d, on at %d; %llu plain rounds so far)\n",
+                        cb.spec_off ? "OFF" : "back ON", generating.size(), cb.spec_off_above, cb.spec_on_at,
+                        (unsigned long long) cb.n_spec_off_rounds);
+            }
+        }
+
         std::vector<int32_t> draft_budget(slots.size(), -1);
         const char * budget_env = std::getenv("LLAMA_MOE_CACHE_DECODE_CHUNKS");
         const int32_t verify_capacity = generating.size() > 1 && (!budget_env || budget_env[0] != '0')
@@ -11143,6 +11156,10 @@ private:
                         wish = std::min(wish, dm);
                     }
                 }
+                // CB-ONECARD-96U draft gate: a fresh slot asks for no draft rows, so the budget sizes a plain step
+                if (!cb_spec_ok && slot->spec_draft.empty() && !slot->spec_smpl_after_verify && slot->spec_replay_prefix.empty()) {
+                    wish = 0;
+                }
                 requested.push_back(wish);
                 slot->verify_budget_accept.resize(common_speculative_n_max(spec.get()), 0.85);
                 acceptance.push_back(slot->spec_adapt.active() ? slot->spec_adapt.p : slot->verify_budget_accept);
@@ -11164,18 +11181,6 @@ private:
             if (!verify_budget_logged) {
                 SRV_INF("cached concurrent row budget: capacity = %d, slots = %zu\n", verify_capacity, generating.size());
                 verify_budget_logged = true;
-            }
-        }
-
-        // CB-ONECARD-96U draft gate (LLAMA_SERVER_CB_SPEC_OFF_ABOVE): above N generating users fresh rounds are plain steps
-        bool cb_spec_ok = true;
-        if (cb.on && spec && cb.spec_off_above > 0) {
-            const bool was_off = cb.spec_off;
-            cb_spec_ok = cb.spec_allowed((int32_t) generating.size());
-            if (was_off != cb.spec_off) {
-                SRV_INF("[CB] draft %s: %zu users generating (off above %d, on at %d; %llu plain rounds so far)\n",
-                        cb.spec_off ? "OFF" : "back ON", generating.size(), cb.spec_off_above, cb.spec_on_at,
-                        (unsigned long long) cb.n_spec_off_rounds);
             }
         }
 
