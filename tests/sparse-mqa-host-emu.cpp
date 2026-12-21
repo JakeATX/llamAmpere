@@ -113,6 +113,7 @@ struct Case {
     bool ring_wrap       = false; // S=B=0, cap=2, N=3, QPOS0=2, pick 0: position 0 is overwritten by 2: zeros
     bool big_qpos        = false; // QPOS0 = INT32_MAX, T=1, N=1: the causal bound must not overflow; pick 0 is valid
     bool dup_picks       = false; // duplicate valid picks (including across split boundaries): each key must count once
+    bool hetero_streams  = false; // per-stream heterogeneous B (stream 0 sealed, stream 1 half, streams >= 2 unsealed B==S)
     int  cap_override    = 0;
     int  rs_override     = 0;     // K/V row stride in bytes (default: the packed row)
 };
@@ -176,20 +177,29 @@ static int run_case(const Case & c, int seed) {
     // the F16 sink block holds S*D halves from row (S + cap); the loop above filled every row of it with D halves, which is fine
 
     std::vector<int32_t> perm(n_rec); std::iota(perm.begin(), perm.end(), 0); std::shuffle(perm.begin(), perm.end(), rng);
-    std::vector<int> N_s(c.ns);
+    std::vector<int> N_s(c.ns), B_s(c.ns), G_s(c.ns);
     for (int s = 0; s < c.ns; ++s) {
-        N_s[s] = B + c.n_ring - 37*s;
+        G_s[s] = c.hetero_streams ? (s == 0 ? c.n_groups : (s == 1 ? c.n_groups / 2 : 0)) : c.n_groups;
+        B_s[s] = c.S + G_s[s]*G;
+        if (c.hetero_streams) {
+            N_s[s] = s == 0 ? B_s[s] + c.n_ring
+                   : s == 1 ? B_s[s] + std::max(c.T, c.n_ring / 2)
+                   : s == 2 ? c.S + std::max(c.T, std::min(c.n_ring, 40))
+                            : std::max(c.T, std::min(c.S, c.T + 2));
+        } else {
+            N_s[s] = B_s[s] + c.n_ring - 37*s;
+        }
         if (c.ring_wrap) { N_s[s] = 3; }
         int32_t * d = desc.data() + (size_t) s*desc_len;
-        d[GGML_SJKVARN_DESC_S] = c.S; d[GGML_SJKVARN_DESC_CAP] = c.no_cap ? 0 : cap; d[GGML_SJKVARN_DESC_B] = B; d[GGML_SJKVARN_DESC_N] = N_s[s];
+        d[GGML_SJKVARN_DESC_S] = c.S; d[GGML_SJKVARN_DESC_CAP] = c.no_cap ? 0 : cap; d[GGML_SJKVARN_DESC_B] = B_s[s]; d[GGML_SJKVARN_DESC_N] = N_s[s];
         d[GGML_SJKVARN_DESC_QPOS0] = c.big_qpos ? INT32_MAX : N_s[s] - c.T; d[GGML_SJKVARN_DESC_G] = c.bad_group ? 64 : G; d[GGML_SJKVARN_DESC_D] = D;
         d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) rec_bytes; d[GGML_SJKVARN_DESC_HKV] = 1;
         d[GGML_SJKVARN_DESC_BODY_TYPE] = c.bad_format ? GGML_TYPE_I16 : 0;
         d[GGML_SJKVARN_DESC_TYPE_K] = c.ring; d[GGML_SJKVARN_DESC_TYPE_V] = c.ring;
         d[GGML_SJKVARN_DESC_SINK_TYPE] = c.f16_sink ? GGML_TYPE_F16 : 0;
         d[GGML_SJKVARN_DESC_TABLE] = 1;
-        for (int g = 0; g < c.n_groups && GGML_SJKVARN_DESC_N_ENTRIES + g < desc_len; ++g) { d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[(size_t) s*c.n_groups + g] % n_rec; }
-        if (c.bad_table_entry && c.n_groups > 1) { d[GGML_SJKVARN_DESC_N_ENTRIES + 1] = n_rec; } // one past the pool
+        for (int g = 0; g < G_s[s] && GGML_SJKVARN_DESC_N_ENTRIES + g < desc_len; ++g) { d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[(size_t) s*c.n_groups + g] % n_rec; }
+        if (c.bad_table_entry && G_s[s] > 1) { d[GGML_SJKVARN_DESC_N_ENTRIES + 1] = n_rec; } // one past the pool
     }
 
     // picks: random distinct positions, some past the causal bound, some -1, shuffled
@@ -211,7 +221,7 @@ static int run_case(const Case & c, int seed) {
     std::vector<double> ref(out.size(), 0.0);
     for (int s = 0; s < c.ns; ++s) {
         const int32_t * d = desc.data() + (size_t) s*desc_len;
-        bool ok = !(c.short_table && c.n_groups > 0) && !c.bad_group && !c.bad_format && !c.bad_rows && !(c.no_cap && N_s[s] > B) &&
+        bool ok = !(c.short_table && G_s[s] > 0) && !c.bad_group && !c.bad_format && !c.bad_rows && !(c.no_cap && N_s[s] > B_s[s]) &&
                   !c.sink_span && !c.ring_wrap;
         for (int t = 0; t < c.T; ++t) {
             std::vector<int> picks;
@@ -223,7 +233,7 @@ static int run_case(const Case & c, int seed) {
             std::vector<std::vector<float>> K, V;
             for (int p : picks) {
                 std::vector<float> kr(D), vr(D);
-                if (p >= c.S && p < B) {
+                if (p >= c.S && p < B_s[s]) {
                     const int g = (p - c.S)/G, tk = (p - c.S)%G;
                     const int rec = d[GGML_SJKVARN_DESC_N_ENTRIES + g];
                     if ((unsigned) rec >= (unsigned) n_rec) { continue; } // dropped
@@ -389,6 +399,10 @@ int main() {
         d1.dup_picks = true; fails += run_case(d1, seed++);                                         // duplicate picks, single split
         Case d3 = { 1, 1, 8, 2, 100, 64, 3, GGML_TYPE_Q8_0, true, false };
         d3.dup_picks = true; fails += run_case(d3, seed++);                                         // duplicate picks straddling 3 splits
+        Case mu4 = { 3, 4, 8, 4, 150, 64, 4, GGML_TYPE_Q8_0, true, false };
+        mu4.dup_picks = true; fails += run_case(mu4, seed++);                                       // 4 users x 3 verify, split-K=4 + merge + f16 sink
+        Case muh = { 3, 4, 8, 4, 150, 64, 3, GGML_TYPE_F16, true, false };
+        muh.hetero_streams = true; fails += run_case(muh, seed++);                                  // 4 users heterogeneous sealed/unsealed/sink-only depths
     }
     std::printf("%s (%d failing)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

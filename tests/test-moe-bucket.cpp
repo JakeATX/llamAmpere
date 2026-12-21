@@ -984,7 +984,7 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
         ggml_cgraph * gf = ggml_new_graph(ctx_g);
         ggml_tensor * probs = ggml_sigmoid(ctx_g, t_logits);
         ggml_tensor * sel_p = prior_vec ? llama_moe_cache_prior_apply(ctx_g, probs, t_prior, t_scale) : probs;
-        ggml_tensor * ids   = ggml_argsort_top_k(ctx_g, sel_p, k);
+        ggml_tensor * ids   = ggml_cont(ctx_g, ggml_argsort_top_k(ctx_g, sel_p, k));
         ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, rows);
         ggml_tensor * w     = ggml_get_rows(ctx_g, p3d, ids);
         ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, k, rows);
@@ -1040,8 +1040,10 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u, 1u }),  "separate gate + up + down all on GPU is resident");
     CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u }),      "merged gate_up + down all on GPU is resident");
     {
-        // a 9-token GENERATION call at n_ubatch=4 splits 4+4+1: the call gate (n_tokens_all) rejects it for every microbatch,
-        // while an 8-token call at n_ubatch=4 (4+4) and a 3-token call keep the prior for every microbatch
+        // call-level gate (n_tokens_all <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS = 64) governs every microbatch:
+        // multi-user decode/verify batches (e.g. np=4 x 3 = 12, np=4 x 4 = 16, np=8 x 8 = 64) keep the prior,
+        // while calls > 64 rows (65 split across -ub 16) and ANY prompt/mixed call (generation_tag=false) stay unbiased.
+        static_assert(LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS == 64, "expected lifted multi-user decode/verify cap");
         auto scales = [](bool gen, int64_t n_all, int64_t n_ub) {
             std::vector<int> sc;
             for (int64_t done = 0; done < n_all; done += n_ub) {
@@ -1050,24 +1052,33 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
             }
             return sc;
         };
-        CHECK((scales(true, 9, 4) == std::vector<int>{ 0, 0, 0 }), "9-token GENERATION call at -ub 4 is unbiased in every microbatch");
-        CHECK((scales(true, 8, 4) == std::vector<int>{ 1, 1 }),    "8-token GENERATION call at -ub 4 gets the prior in every microbatch");
-        CHECK((scales(true, 3, 4) == std::vector<int>{ 1 }),       "3-token GENERATION call gets the prior");
-        CHECK((scales(false, 3, 4) == std::vector<int>{ 0 }),      "a prompt call never does");
+        CHECK((scales(true, 65, 16) == std::vector<int>{ 0, 0, 0, 0, 0 }), "65-token GENERATION call at -ub 16 is unbiased in every microbatch");
+        CHECK((scales(true, 64, 16) == std::vector<int>{ 1, 1, 1, 1 }),    "64-token GENERATION call at -ub 16 gets the prior in every microbatch");
+        CHECK((scales(true, 12, 12) == std::vector<int>{ 1 }),             "12-token multi-user verify (np=4 x 3) GENERATION call gets the prior");
+        CHECK((scales(true,  8,  4) == std::vector<int>{ 1, 1 }),          "8-token GENERATION call at -ub 4 gets the prior in every microbatch");
+        CHECK((scales(true,  3,  4) == std::vector<int>{ 1 }),             "3-token GENERATION call gets the prior");
+        CHECK((scales(false, 3,  4) == std::vector<int>{ 0 }),             "a 3-token prompt call never gets the prior");
+        CHECK((scales(false, 12, 12) == std::vector<int>{ 0 }),            "a 12-token prompt/mixed call never gets the prior");
+        CHECK((scales(false, 64, 16) == std::vector<int>{ 0, 0, 0, 0 }),   "a 64-token prompt call never gets the prior");
     }
 
-    // eligibility contract of the production predicate
+    // eligibility contract of the production predicate: prompt processing ALWAYS 100% unbiased across all batch widths
     CHECK(!llama_moe_cache_prior_eligible(false, 1),  "an untagged/PROMPT one-token call (cropped prefill, prompt continuation) is unbiased");
     CHECK(!llama_moe_cache_prior_eligible(false, 4),  "an untagged/PROMPT four-row call with logits for every row is unbiased");
-    CHECK(!llama_moe_cache_prior_eligible(true, 9) && !llama_moe_cache_prior_eligible(true, 0), "GENERATION outside 1..8 rows is unbiased");
-    CHECK(llama_moe_cache_prior_eligible(true, 1) && llama_moe_cache_prior_eligible(true, 8), "GENERATION 1..8 rows gets the prior");
+    CHECK(!llama_moe_cache_prior_eligible(false, 12), "an untagged/PROMPT 12-row call (prefill or mixed prompt+decode) is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(false, 32), "an untagged/PROMPT 32-row call is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(false, 64), "an untagged/PROMPT 64-row call is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(true, 65) && !llama_moe_cache_prior_eligible(true, 0), "GENERATION outside 1..64 rows is unbiased");
+    CHECK(llama_moe_cache_prior_eligible(true, 1) && llama_moe_cache_prior_eligible(true, 8) &&
+          llama_moe_cache_prior_eligible(true, 12) && llama_moe_cache_prior_eligible(true, 32) &&
+          llama_moe_cache_prior_eligible(true, 64), "GENERATION 1..64 rows gets the prior (covers np=4..8 multi-user verify)");
 
     std::vector<std::vector<int32_t>> ids_s, ids_z, ids_a, ids_e;
     std::vector<std::vector<float>>   w_s,   w_z,   w_a,   w_e;
     if (run_ggml_router(nullptr,       1, { { true, 1 } }, ids_s, w_s) != 0) return 1;
     if (run_ggml_router(&bonus_zero,   1, { { true, 1 } }, ids_z, w_z) != 0) return 1;
     // ONE graph, reused across: decode, prompt continuation at a positive position (PROMPT tag, 1 row and 4 rows),
-    // an oversized generation batch, and decode again (a reused graph must not keep the previous phase)
+    // and decode again (a reused graph must not keep the previous phase)
     if (run_ggml_router(&bonus_active, 1, { { true, 1 }, { false, 1 }, { false, 1 }, { true, 1 }, { true, 1 } }, ids_a, w_a) != 0) return 1;
     if (run_ggml_router(&bonus_evicted, 1, { { true, 1 } }, ids_e, w_e) != 0) return 1;
 
@@ -1080,17 +1091,32 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     CHECK(ids_stock == ids_a[2] && w_stock == w_a[2], "a second prompt call on the same graph must stay unbiased");
     CHECK(ids_a[3] == ids_decode && w_a[3] == w_decode, "decode between prompt calls on one graph gets the prior");
     {
-        // real multi-row tensors (4 rows = a prompt tail with logits for every row; 9 rows = oversized generation batch)
-        std::vector<std::vector<int32_t>> i4, i9, s4, s9; std::vector<std::vector<float>> w4, w9, sw4, sw9;
-        if (run_ggml_router(nullptr,       4, { { false, 4 } }, s4, sw4) != 0) return 1;
-        if (run_ggml_router(&bonus_active, 4, { { false, 4 }, { true, 4 } }, i4, w4) != 0) return 1;
-        if (run_ggml_router(nullptr,       9, { { true, 9 } }, s9, sw9) != 0) return 1;
-        if (run_ggml_router(&bonus_active, 9, { { true, 9 } }, i9, w9) != 0) return 1;
+        // real multi-row tensors:
+        // - 4 rows (prompt tail vs generation)
+        // - 12 rows (np=4 x 3 speculative verify: PROMPT stays 100% unbiased, GENERATION engages prior on every row,
+        //   subsequent PROMPT on the SAME reused graph reverts to 100% unbiased stock)
+        // - 65 rows (over the lifted 64-row cap: stays 100% unbiased)
+        std::vector<std::vector<int32_t>> i4, i12, i65, s4, s12, s65;
+        std::vector<std::vector<float>>   w4, w12, w65, sw4, sw12, sw65;
+        if (run_ggml_router(nullptr,       4, { { false,  4 } }, s4,  sw4)  != 0) return 1;
+        if (run_ggml_router(&bonus_active, 4, { { false,  4 }, { true,  4 } }, i4, w4) != 0) return 1;
+        if (run_ggml_router(nullptr,      12, { { false, 12 } }, s12, sw12) != 0) return 1;
+        if (run_ggml_router(&bonus_active,12, { { false, 12 }, { true, 12 }, { false, 12 } }, i12, w12) != 0) return 1;
+        if (run_ggml_router(nullptr,      65, { { true,  65 } }, s65, sw65) != 0) return 1;
+        if (run_ggml_router(&bonus_active,65, { { true,  65 } }, i65, w65) != 0) return 1;
         const std::vector<int32_t> top_s4(s4[0].begin(), s4[0].begin() + k), top_i4p(i4[0].begin(), i4[0].begin() + k),
                                    top_i4g(i4[1].begin(), i4[1].begin() + k);
         CHECK(top_i4p == top_s4 && w4[0] == sw4[0], "4-row prompt call (PROMPT tag) must stay 100% unbiased");
         CHECK(top_i4g != top_s4, "4-row GENERATION call gets the prior (selection shifts from e=13 to e=11)");
-        CHECK(i9[0] == s9[0] && w9[0] == sw9[0], "9-row generation batch is over the cap: unbiased");
+        CHECK(i12[0] == s12[0] && w12[0] == sw12[0], "12-row prompt/mixed call (PROMPT tag) must stay 100% unbiased");
+        CHECK(i12[2] == s12[0] && w12[2] == sw12[0], "12-row prompt call AFTER generation on the same reused graph must stay 100% unbiased");
+        for (int r = 0; r < 12; ++r) {
+            const auto row_beg = i12[1].begin() + r * k;
+            const auto row_end = row_beg + k;
+            CHECK(std::find(row_beg, row_end, 11) != row_end && std::find(row_beg, row_end, 13) == row_end,
+                  "12-row multi-user verify (GENERATION) must engage prior on every row");
+        }
+        CHECK(i65[0] == s65[0] && w65[0] == sw65[0], "65-row generation batch is over the 64-row cap: unbiased");
     }
     CHECK(ids_decode == ids_a[4] && w_decode == w_a[4], "decode after a prompt call on the same graph must get the prior again");
     CHECK(ids_stock[0] == 14 && ids_stock[3] == 13, "stock baseline must pick e=14 and border cold e=13");

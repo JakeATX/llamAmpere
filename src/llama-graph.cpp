@@ -4233,12 +4233,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Applied AFTER architecture-specific selection_probs construction (including GroveMoE) while leaving
     // `probs` untouched so combination weights always use the model's true unbiased scores.
     // The bias is multiplied by a graph-input scale that is 1 only for a call the caller tagged GENERATION (every row a
-    // sampled/verify token, 1..8 rows) and 0 for prompt rows, so the topology never depends on the phase (graph reuse
-    // stays valid) and prompt continuations, cropped prefill and mixed batches stay 100% unbiased. The prior is attached
-    // only when every cache bucket of this layer admits the batch shape (else no callback would refresh or account it).
+    // sampled/verify token, 1..LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS rows) and 0 for prompt rows, so the topology never depends
+    // on the phase (graph reuse stays valid) and prompt continuations, cropped prefill and mixed batches stay 100% unbiased.
+    // The prior is attached only when every cache bucket of this layer admits the batch shape (else no callback would refresh or account it).
     if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr &&
             !cparams.embeddings && !weight_before_ffn &&
-            n_tokens >= 1 && n_tokens <= 8 && n_tokens == n_outputs &&
+            n_tokens >= 1 && n_tokens <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS && n_tokens == n_outputs &&
             llama_moe_cache_prior_attach_ok(
                 // the same binding lookup as build_moe_cache_slots(); a B2 router sees its experts through the two buckets
                 [&]() {

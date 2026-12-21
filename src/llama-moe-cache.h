@@ -270,16 +270,24 @@ static inline bool llama_moe_cache_prior_all_resident(const std::vector<uint8_t>
     return true;
 }
 
-// Pure call-level Cache-Prior gate (unit-tested directly): the 1..8 row limit is on the WHOLE tagged llama_decode call
-// (n_tokens_all), not on the microbatches it is split into, so -ub never changes which calls get the prior.
+// Maximum rows in a single GENERATION-tagged decode/verify call/ubatch eligible for Cache-Prior.
+// Covers multi-user decode and speculative verify batches (e.g. np=4 x 3..8 = 12..32, np=8 x 4..8 = 32..64).
+// Prompt processing stays 100% unbiased via the mandatory GENERATION phase tag (prompt and mixed batches set
+// generation_tag = false -> scale 0.0f) and n_tokens == n_outputs.
+static constexpr int64_t LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS = 64;
+
+// Pure call-level Cache-Prior gate (unit-tested directly): the 1..LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS row limit is on the
+// WHOLE tagged llama_decode call (n_tokens_all), not on the microbatches it is split into, so -ub never changes which
+// calls get the prior.
 static inline bool llama_moe_cache_prior_call_ok(bool generation_tag, int64_t n_tokens_all) {
-    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= 8;
+    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS;
 }
 
 // Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
-// of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
+// of 1..LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS rows. Position and output counts cannot tell a one-token prompt continuation
+// from decode, the tag can.
 static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {
-    return generation_tag && n_tokens >= 1 && n_tokens <= 8;
+    return generation_tag && n_tokens >= 1 && n_tokens <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS;
 }
 
 // Pure graph attach used by build_moe_ffn (unit-tested directly): the bias is always multiplied by a graph-input
