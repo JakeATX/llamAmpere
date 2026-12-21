@@ -38,6 +38,7 @@
 #include "loop-passes.h"
 #include "ngram-cache.h"
 #include "sampling.h"
+#include "speculative-cohort.h"
 #include "reasoning-budget.h"
 #include "speculative.h"
 #include "spec-defaults.h"
@@ -11153,6 +11154,9 @@ private:
                     }
                 }
             }
+
+            // fixed-width multi-user draft cohort (LLAMA_SPEC_COHORT=1, default off): one shared verify width per round
+            spec_cohort_apply(generating, drafting);
         }
 
 
@@ -15090,6 +15094,111 @@ private:
 
     // UZU-1T: build this round's extra paths from the drafter's per-depth candidates and give each a copy of the
     // slot's sequence (the paths are decoded after the chain in the same batch, see handle_last_sampled_token)
+    // fixed-width multi-user draft cohort (common/speculative-cohort.h, LLAMA_SPEC_COHORT=1, default off): when the
+    // target splits a multi-sequence verify batch by sequence (split_equal: recurrent / hybrid memory, or one KV stream
+    // per sequence), every distinct verify width costs one more ubatch. After the drafts of the round exist, pick one
+    // shared width and truncate the fresh drafts to it. Exact: tokens past the width are not verified, and the depth
+    // controller is fed the verified width (common_speculative_accept n_drafted), as after a grammar cut.
+    struct spec_cohort_stats {
+        uint64_t rounds    = 0; // multi-slot rounds the cohort looked at
+        uint64_t cut       = 0; // rounds it shortened at least one draft
+        uint64_t skipped   = 0; // rounds with a slot it cannot model (replay prefix, embeddings, retained draft, prompt rows)
+        uint64_t rows_cut  = 0; // draft rows not verified
+        uint64_t passes0   = 0; // ubatches the uncut rounds would have run
+        uint64_t passes    = 0; // ubatches after the cut
+    } spec_cohort_st;
+    int spec_cohort_target = -1; // -1 = not decided, 0 = the target takes ragged widths in one ubatch, 1 = it splits
+
+    bool spec_cohort_target_splits() {
+        if (spec_cohort_target < 0) {
+            const char * rag = getenv("LLAMA_VERIFY_RAGGED");
+            const bool ragged = rag != nullptr && atoi(rag) != 0;
+            const bool splits = model_tgt != nullptr &&
+                    (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ||
+                     (!params_base.kv_unified && params_base.n_parallel > 1));
+            spec_cohort_target = splits && !ragged ? 1 : 0;
+            SRV_INF("[SPEC-COHORT] %s (target %s, LLAMA_VERIFY_RAGGED=%d, row cost %.3f, hysteresis %.3f)\n",
+                    spec_cohort_target ? "on" : "off: the target verifies ragged widths in one ubatch",
+                    splits ? "splits by sequence" : "does not split by sequence", ragged ? 1 : 0,
+                    spec_cohort::cfg::get().row_cost, spec_cohort::cfg::get().hyst);
+        }
+        return spec_cohort_target == 1;
+    }
+
+    void spec_cohort_apply(std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting) {
+        if (!spec_cohort::cfg::get().enabled || !spec || generating.size() < 2 || drafting.empty()) {
+            return;
+        }
+        // tree / leaf verify adds rows of its own; copy spans have their own rollback plan
+        if (spec_tree_n > 0 || spec_q4s_tree || spec_leaf_on ||
+                params_base.speculative.copy_tail > 0 || params_base.speculative.copy_first > 0) {
+            return;
+        }
+        if (!spec_cohort_target_splits()) {
+            return;
+        }
+        spec_cohort_st.rounds++;
+
+        // prompt rows in the same batch change the split; leave those rounds alone
+        const bool has_prompt_slot = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+            return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED;
+        });
+        if (has_prompt_slot) {
+            spec_cohort_st.skipped++;
+            return;
+        }
+
+        const int32_t n_spec_max = common_speculative_n_max(spec.get());
+        std::vector<spec_cohort::member> ms;
+        ms.reserve(generating.size());
+        for (server_slot * s : generating) {
+            if (!s->spec_replay_prefix.empty() || !s->inp_embd.empty() || s->spec_smpl_after_verify) {
+                spec_cohort_st.skipped++;
+                return; // rows other than [sampled, draft...]: the split model does not hold
+            }
+            const bool fresh = std::find(drafting.begin(), drafting.end(), s) != drafting.end() && !s->spec_is_replay;
+            spec_cohort::member m;
+            m.width = (int32_t) s->spec_draft.size();
+            m.cut   = fresh && m.width > 0;
+            if (s->spec_adapt.active()) {
+                m.p = s->spec_adapt.p;
+            } else {
+                if ((int32_t) s->verify_budget_accept.size() < n_spec_max) {
+                    s->verify_budget_accept.resize(n_spec_max, 0.85); // the per-position EWMA the accept path updates
+                }
+                m.p = s->verify_budget_accept;
+            }
+            ms.push_back(std::move(m));
+        }
+
+        const spec_cohort::plan pl = spec_cohort::choose(ms, llama_n_ubatch(ctx_tgt));
+        if (!pl.changed) {
+            return;
+        }
+        spec_cohort_st.cut++;
+        spec_cohort_st.passes0 += pl.passes0;
+        spec_cohort_st.passes  += pl.passes;
+        for (size_t i = 0; i < generating.size(); ++i) {
+            server_slot * s = generating[i];
+            const int32_t w = spec_cohort::eff_width(ms[i], pl.width);
+            if (w >= (int32_t) s->spec_draft.size()) {
+                continue;
+            }
+            spec_cohort_st.rows_cut += s->spec_draft.size() - (size_t) w;
+            s->spec_draft.resize(w);
+            if (s->spec_draft_q.size() > (size_t) w) {
+                s->spec_draft_q.resize(w);
+            }
+        }
+        if (spec_cohort_st.cut == 1 || (spec_cohort_st.cut % 2000) == 0) {
+            SRV_INF("[SPEC-COHORT] width %d over %zu slots: %d -> %d ubatches (score %.3f -> %.3f); "
+                    "rounds %" PRIu64 ", cut %" PRIu64 ", skipped %" PRIu64 ", rows cut %" PRIu64 ", ubatches %" PRIu64 " -> %" PRIu64 "\n",
+                    pl.width, generating.size(), pl.passes0, pl.passes, pl.score0, pl.score,
+                    spec_cohort_st.rounds, spec_cohort_st.cut, spec_cohort_st.skipped, spec_cohort_st.rows_cut,
+                    spec_cohort_st.passes0, spec_cohort_st.passes);
+        }
+    }
+
     void spec_tree_prepare(server_slot & slot) {
         for (const auto & p : slot.spec_tree) {
             llama_memory_seq_rm(llama_get_memory(ctx_tgt), p.seq, -1, -1); // a round that never reached its verify
