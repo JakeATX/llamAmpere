@@ -44,7 +44,7 @@ ok_bin() { [ "$(cat $D/$1.rc)" = 0 ] && [ -s $D/$1.bin ]; }
 run_write off 0 $SJ
 run_read on 1 $D/off.bin $SJ
 run_fast bad off $SJ
-run_fast nosj 1
+run_fast nosj 1 -ctk f16 -ctv f16
 run_fast tier 1 $SJ --kv-tier on
 for n in off bad nosj tier; do ok_bin $n && echo "PASS $n: exit 0 with a record file" || { echo "FAIL $n: exit $(cat $D/$n.rc) or no record file"; rc=1; }; done
 [ "$(cat $D/on.rc)" = 0 ] && echo "PASS on: exit 0" || { echo "FAIL on: exit $(cat $D/on.rc)"; rc=1; }

@@ -9,6 +9,7 @@
 #include "json-schema-to-grammar.h"
 #include "json.h"
 #include "llama.h"
+#include "ggml-defaults.h"
 #include "gguf.h"
 #include "log.h"
 #include "loop-passes.h"
@@ -565,7 +566,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
-// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4 and Gemma 4 take the same default. Applied here, once the model path is final and before
+// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4, Gemma 4 and NemoChonk take the same default. Applied here, once the model path is final and before
 // anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
 // the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
@@ -579,6 +580,7 @@ static void common_ink_kv44_default(common_params & params) {
     if (e && atoi(e) == 0) {
         return;
     }
+    const bool kv44_explicit_on = e && e[0] != '\0' && atoi(e) != 0;
     const common_gguf_info info = common_get_gguf_info(params.model.path);
     if (info.arch == "inkling2" || info.arch == "inkling2_loop") {
         params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
@@ -601,6 +603,13 @@ static void common_ink_kv44_default(common_params & params) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         LOG_INF("%s: Gemma 4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
+    } else if (info.arch == "nemochonk" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v &&
+            (kv44_explicit_on || !ggml_defaults_legacy())) {
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        LOG_INF("%s: NemoChonk: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
     }
 }
 

@@ -34,11 +34,14 @@ static bool nc_gdp_tapefold_requested() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
-// LLAMA_M5_SMQA=1 (default 0): sparse MQA op for the 8 sparse attention layers (lane M5-ATTN, wired by M5-WIRE-ATTN).
-// Strict values: unset/""/"0" = off, "1" = decode/draft (<= 8 tokens), "2" = decode + prefill. Any other value warns once and stays off.
+// LLAMA_M5_SMQA (default 1; =0 or LLAMA_DEFAULTS=legacy off): sparse MQA op for the 8 sparse attention layers (lane M5-ATTN, wired by M5-WIRE-ATTN).
+// Strict values: unset/"" = 1 (0 under LLAMA_DEFAULTS=legacy), "0" = off, "1" = decode/draft (<= 8 tokens), "2" = decode + prefill. Any other value warns once and stays off.
 static int nc_smqa_mode() {
     const char * e = getenv("LLAMA_M5_SMQA");
-    if (e == nullptr || e[0] == '\0' || strcmp(e, "0") == 0) {
+    if (e == nullptr || e[0] == '\0') {
+        return ggml_defaults_legacy() ? 0 : 1;
+    }
+    if (strcmp(e, "0") == 0) {
         return 0;
     }
     if (strcmp(e, "1") == 0) {
@@ -951,7 +954,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         top_k = ggml_cont(ctx0, top_k);
     }
     cb(top_k, "indexer_top_k", il);
-    // LLAMA_M5_SMQA=1 (default off): the sparse MQA op reads only the picked rows of the cache (lane M5-ATTN). Any shape it
+    // LLAMA_M5_SMQA (default 1; =0 or LLAMA_DEFAULTS=legacy off): the sparse MQA op reads only the picked rows of the cache (lane M5-ATTN). Any shape it
     // does not take falls back to the masked flash attention below, which is the unchanged plain graph.
     const int smqa_mode = nc_smqa_mode();
     if (smqa_mode != 0) {
