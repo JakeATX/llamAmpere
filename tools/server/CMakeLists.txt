@@ -42,6 +42,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-heat-gate.cpp
     server-heat-gate.h
+    server-keepthink.cpp
+    server-keepthink.h
 )
 
 if (BUILD_SHARED_LIBS)

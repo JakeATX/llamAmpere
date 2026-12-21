@@ -1,4 +1,5 @@
 #include "server-task.h"
+#include "server-keepthink.h"
 
 #include "build-info.h"
 #include "server-chat.h"
@@ -1054,6 +1055,12 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
     });
 
     return events;
+}
+
+void server_task_result_cmpl_final::keepthink_attach() const {
+    if (server_keepthink_enabled()) {
+        server_keepthink_store().attach(id_slot, id, oaicompat_msg);
+    }
 }
 
 //

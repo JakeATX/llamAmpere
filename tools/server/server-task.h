@@ -155,6 +155,13 @@ struct task_params {
     // [FUREUSE] the chat request ends with a user message (a new turn, not a tool result); set only with LLAMA_CKPT_FUREUSE=1
     bool fureuse_turn_start = false;
 
+    // [KEEPTHINK] the chat parse put earlier reasoning back (LLAMA_SERVER_KEEP_THINKING=1); 0 = not engaged
+    int32_t keepthink_n_reinserted = 0;
+    int32_t keepthink_n_added      = 0; // prompt tokens added by the re-inserted reasoning
+    int32_t keepthink_n_without    = 0; // prompt tokens the client's own messages render to
+    int32_t keepthink_n_diverge    = 0; // common prefix of the two prompts (where the stripped prompt leaves the cache)
+    int32_t keepthink_id_slot      = -1;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -494,11 +501,14 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        keepthink_attach(); // [KEEPTHINK]
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
     }
+
+    void keepthink_attach() const; // [KEEPTHINK] hand the parsed reply to the reasoning store
 
     json to_json_non_oaicompat();
 
