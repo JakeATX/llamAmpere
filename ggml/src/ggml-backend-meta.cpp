@@ -225,9 +225,6 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_LSA_PREFETCH) {
         return false;
     }
-    if (op->op == GGML_OP_SPARSE_MQA) {
-        return false; // no split-state rule for SPARSE_MQA yet (-sm tensor): refuse instead of aborting in the split-state switch
-    }
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -1893,6 +1890,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_LIGHTNING_INDEXER: {
                 split_state = handle_lightning_indexer(src_ss);
+            } break;
+            case GGML_OP_SPARSE_MQA: {
+                split_state = handle_mirrored_only(src_ss);
             } break;
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:
