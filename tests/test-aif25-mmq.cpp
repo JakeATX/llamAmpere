@@ -18,6 +18,7 @@
 #include "ggml-backend.h"
 #include "ggml-aif25.h"
 #include "ggml-aif175.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <cmath>

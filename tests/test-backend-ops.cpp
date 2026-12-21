@@ -16146,7 +16146,9 @@ static bool nano_q8mv_spawn_abort_child(const std::vector<nano_q8mv_env_change> 
     std::vector<char *> envp;
     for (auto & v : vars) { envp.push_back(&v[0]); }
     envp.push_back(nullptr);
-    std::unique_ptr<FILE, decltype(&fclose)> log(tmpfile(), fclose);
+    // a deleter type, not decltype(&fclose): glibc's fclose carries attributes that a template argument drops (-Wignored-attributes)
+    struct file_closer { void operator()(FILE * f) const { if (f) { fclose(f); } } };
+    std::unique_ptr<FILE, file_closer> log(tmpfile());
     if (!log || g_tbo_self_exe.empty()) { return false; }
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) { return false; }

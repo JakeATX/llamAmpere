@@ -41,6 +41,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <atomic>
