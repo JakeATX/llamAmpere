@@ -33,6 +33,7 @@ struct llama_lsa_config {
 
     mode_t      mode      = OFF;
     std::string map_path;           // LLAMA_LSA_MAP
+    std::string missing_map;        // T20-FIXES: map_path when LSA was turned off because it could not be read (reason for the warning)
     int64_t     keep      = 4096;   // LLAMA_LSA_KEEP: long-range cells kept per query row
     bool        keep_set  = false;  // true when LLAMA_LSA_KEEP was explicitly provided in env
     double      keep_frac = 0.0;    // LLAMA_LSA_KEEP_FRAC: if > 0, keep = frac * n_kv instead
@@ -355,6 +356,7 @@ int64_t llama_lsa_measured_compute(const void * dev);
 // (or, for mode=oracle, if the layer is not listed in the map), and logs once if the file cannot be read.
 // the layer is LSA-enabled and the map has its index rows (host check, no device copy)
 bool llama_lsa_map_has_layer(int il);
+bool llama_lsa_test_load_map(const char * path); // tests: the production map loader on a throwaway map
 // fork (LOOPSC): a KV slot that repeats another layer (qwen35 looped core, T > 1) reads that layer's map rows;
 // phys < 0 removes the alias. Set at model load, before any context is built; every qwen35 load clears the table first
 // (one alias table per process: two qwen35 files with different loop settings in one process are not supported).
@@ -454,6 +456,8 @@ void llama_lsa_idx_state_read(llama_io_read_i & io,
 
 // one-line summary for the log
 std::string llama_lsa_describe();
+// T20-FIXES: once per process, from a real context (the config is first built inside the memory-fit dry run, whose logger demotes WARN)
+void llama_lsa_warn_missing_map_once();
 
 // Startup check of the LSA config against the KV cache (llama_init_from_model refuses the context when it fails).
 // LSA runs on SJ-KVaRN 3/2 and 3/3 trellis bodies, SJ-KVaRN 4/4 scalar bodies and plain f16 / q8_0 K and V; every

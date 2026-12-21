@@ -101,3 +101,18 @@ common_q4s_tree_plan common_q4s_tree_build(
         int32_t max_leaves,
         int32_t max_cols,
         std::mt19937 & rng);
+
+// Confidence-gated 2-child hybrid tree (LLAMA_NANO_HYBRID_TREE=1, default off):
+//   q0(A) >= LLAMA_NANO_HT_HI (default 0.70) : 0 leaves -> plain 3-row M2 [root, A, A2]
+//   LO <= q0(A) < HI                         : 1 depth-0 leaf B -> 4-row [root, A, A2, B]
+//   q0(A) < LLAMA_NANO_HT_LO (default 0.45)  : depth-2 draft skipped + 1 depth-0 leaf B -> 3-row [root, A, B]
+bool  common_nano_hybrid_tree_on();
+float common_nano_hybrid_tree_hi();
+float common_nano_hybrid_tree_lo();
+
+common_q4s_tree_plan common_nano_hybrid_tree_build(
+        llama_token anchor,
+        const std::vector<llama_token> & chain,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        int32_t max_cols,
+        std::mt19937 & rng);

@@ -9,6 +9,7 @@
 #include "json-schema-to-grammar.h"
 #include "json.h"
 #include "llama.h"
+#include "ggml-defaults.h"
 #include "gguf.h"
 #include "log.h"
 #include "loop-passes.h"
@@ -565,7 +566,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
-// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4 and Gemma 4 take the same default. Applied here, once the model path is final and before
+// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4, Gemma 4 and NemoChonk take the same default. Applied here, once the model path is final and before
 // anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
 // the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
@@ -579,6 +580,7 @@ static void common_ink_kv44_default(common_params & params) {
     if (e && atoi(e) == 0) {
         return;
     }
+    const bool kv44_explicit_on = e && e[0] != '\0' && atoi(e) != 0;
     const common_gguf_info info = common_get_gguf_info(params.model.path);
     if (info.arch == "inkling2" || info.arch == "inkling2_loop") {
         params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
@@ -601,6 +603,13 @@ static void common_ink_kv44_default(common_params & params) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         LOG_INF("%s: Gemma 4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
+    } else if (info.arch == "nemochonk" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v &&
+            (kv44_explicit_on || !ggml_defaults_legacy())) {
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        LOG_INF("%s: NemoChonk: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
     }
 }
 
@@ -1253,6 +1262,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     params.moe_cache.parse_layer = 2;
     parse_cli_args();
+    const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");
+    params.speculative.draft.p_min_cli = p_min_opt != arg_to_options.end() && explicit_options.count(p_min_opt->second.first);
+
+    if (!(2 <= params.agent_loop_warn && params.agent_loop_warn <= params.agent_loop_block && params.agent_loop_block <= 64)) {
+        throw std::invalid_argument(string_format(
+            "agent loop guard needs 2 <= --agent-loop-warn <= --agent-loop-block <= 64 (got warn %d, block %d)",
+            params.agent_loop_warn, params.agent_loop_block));
+    }
 
     if (!card_remap.empty()) {
         params.card_preset = card_remap;
@@ -1672,11 +1689,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (INKUB) still pins 24ink alone.
         const char * ink_ubauto = std::getenv("LLAMA_INK_UBAUTO");
         const bool v0801_auto = params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1);
+        params.all_logits_tool = params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX;
         params.n_ubatch_fixed_why =
             given("--ubatch-size") || given("--batch-size") ? "-ub/-b given" :
             !params.ub_auto && !v0801_auto ? "--no-ub-auto" :
             params.card_preset == "24ink" && ink_ubauto && ink_ubauto[0] == '0' ? "LLAMA_INK_UBAUTO=0" :
-            params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX ?
+            params.all_logits_tool ?
                 "embedding/perplexity/imatrix" : "";
         params.n_ubatch_auto = params.n_ubatch_fixed_why.empty();
     }
@@ -4318,6 +4336,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_MIRROR_DIR"));
     add_opt(common_arg(
+        {"--moe-cache-prior"}, "FLOAT",
+        "decode-only additive router prior bonus for VRAM-cached MoE experts (default: 0 = off; prompt processing stays 100% unbiased)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 10]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_BONUS"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-ram"}, "FLOAT",
+        "decode-only additive router prior bonus for warm Host RAM-tier MoE experts (default: 0 = off; prompt processing stays 100% unbiased)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 10]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }
@@ -5509,6 +5553,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--agent-loop-guard"}, "off|warn|block",
+        "agent failure-loop protection on chat requests (default: off; a cycle of p calls can be seen at most 64/p times). warn: append a notice at the end of the prompt when the history shows the same tool call failing repeatedly; block: also drop such a call from a non-streaming reply. Per request: agent_loop_guard",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") { params.agent_loop_mode = 0; }
+            else if (value == "warn") { params.agent_loop_mode = 1; }
+            else if (value == "block") { params.agent_loop_mode = 2; }
+            else { throw std::invalid_argument("--agent-loop-guard expects off, warn or block"); }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-warn"}, "N",
+        string_format("failing identical tool-call attempts before the warning (default: %d, min 2)", params.agent_loop_warn),
+        [](common_params & params, int value) {
+            if (value < 2) { throw std::invalid_argument("agent loop warn must be at least 2"); }
+            params.agent_loop_warn = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-block"}, "N",
+        string_format("failing identical tool-call attempts before a new identical call is blocked (default: %d)", params.agent_loop_block),
+        [](common_params & params, int value) {
+            if (value < 2) { throw std::invalid_argument("agent loop block must be at least 2"); }
+            params.agent_loop_block = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--loop-effort-map"}, "SPEC",
         "map OpenAI reasoning_effort levels to loop-adapter pass counts (comma-separated key=N, keys: default,none,off,minimal,low,medium,high,xhigh,max; e.g. default=1,low=1,medium=1,high=2,xhigh=3)",
         [](common_params & params, const std::string & value) {
@@ -6483,7 +6553,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_SPLIT"));
     add_opt(common_arg(
         {"--spec-draft-p-min", "--draft-p-min"}, "P",
-        string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
+        string_format("stop before a draft below this probability (Nano MTP uses full-vocabulary top-1, 0 disables, default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN;

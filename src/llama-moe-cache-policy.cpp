@@ -5,16 +5,35 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 
 // fork (INKCACHEUX): see llama-moe-cache-policy.h
 
 static const char * env_str(const char * name) {
     const char * v = getenv(name);
     return v && v[0] ? v : nullptr;
+}
+
+bool llama_moe_cache_parse_prior(const std::string & line, int32_t & il, int32_t & expert, double & count) {
+    std::istringstream in(line);
+    in >> std::ws;
+    if (in.eof() || in.peek() == '#') {
+        il = expert = 0;
+        count = 0;
+        return true;
+    }
+    if (!(in >> il) || il < 0 || !std::isspace(in.peek()) ||
+        !(in >> expert) || expert < 0 || !std::isspace(in.peek()) ||
+        !(in >> count) || !std::isfinite(count) || count < 0) {
+        return false;
+    }
+    in >> std::ws;
+    return in.eof() || in.peek() == '#';
 }
 
 bool llama_moe_cache_parse_layers(const char * text, int32_t n_layer, std::vector<uint8_t> & mask, std::string & err) {

@@ -14,6 +14,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
 #include "ggml-backend-bookkeep.h"
+#include "ggml-moe-onegraph.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2821,6 +2822,136 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+int ggml_backend_sched_lower_moe_exact_splits(
+        struct ggml_cgraph * graph,
+        const int          * split_starts,
+        const int          * split_ends,
+        int                  n_splits,
+        bool                 force_sync) {
+    if (graph == NULL || graph->n_nodes <= 0) {
+        return 0;
+    }
+    struct exact_node_ref {
+        struct ggml_tensor * node;
+        int                  idx;
+        int                  mode;
+    };
+    std::vector<exact_node_ref> exact_nodes;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (node == NULL || node->op != GGML_OP_MOE_OG_SLOTS) {
+            continue;
+        }
+        const int mode = ((const int32_t *) node->op_params)[5];
+        if (mode == GGML_MOE_OG_MODE_EXACT_BEGIN || mode == GGML_MOE_OG_MODE_EXACT_WAIT ||
+                mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
+            exact_nodes.push_back({ node, i, mode });
+        }
+    }
+    if (exact_nodes.empty()) {
+        return 0;
+    }
+    // Clear previous lowering marks so re-splitting a graph after backend changes computes a fresh decision.
+    for (const auto & en : exact_nodes) {
+        ((int32_t *) en.node->op_params)[8] &= ~GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED;
+    }
+    auto split_of_idx = [&](int idx) -> int {
+        if (split_starts == NULL || split_ends == NULL || n_splits <= 0) {
+            return -1;
+        }
+        for (int s = 0; s < n_splits; ++s) {
+            if (idx >= split_starts[s] && idx < split_ends[s]) {
+                return s;
+            }
+        }
+        return -1;
+    };
+    auto src0_matches = [](const struct ggml_tensor * consumer, const struct ggml_tensor * producer) -> bool {
+        if (consumer == NULL || producer == NULL || consumer->src[0] == NULL) {
+            return false;
+        }
+        return consumer->src[0] == producer || consumer->src[0]->view_src == producer;
+    };
+
+    int n_lowered = 0;
+    for (size_t bi = 0; bi < exact_nodes.size(); ++bi) {
+        if (exact_nodes[bi].mode != GGML_MOE_OG_MODE_EXACT_BEGIN) {
+            continue;
+        }
+        struct ggml_tensor * beg = exact_nodes[bi].node;
+        const int idx_b = exact_nodes[bi].idx;
+        const int s_b   = split_of_idx(idx_b);
+        const int32_t * bp = (const int32_t *) beg->op_params;
+        const int row       = bp[0];
+        const int layer     = bp[1];
+        const bool proj_pipe = (bp[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
+
+        struct ggml_tensor * w_node   = NULL;
+        struct ggml_tensor * wup_node = NULL;
+        struct ggml_tensor * wdn_node = NULL;
+        int idx_w = -1, idx_wup = -1, idx_wdn = -1;
+
+        for (size_t wi = 0; wi < exact_nodes.size(); ++wi) {
+            const auto & cand = exact_nodes[wi];
+            const int32_t * cp = (const int32_t *) cand.node->op_params;
+            if (cp[0] != row || cp[1] != layer) {
+                continue;
+            }
+            if (!proj_pipe && cand.mode == GGML_MOE_OG_MODE_EXACT_WAIT && src0_matches(cand.node, beg)) {
+                w_node = cand.node;
+                idx_w  = cand.idx;
+                break;
+            }
+            if (proj_pipe && cand.mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP && src0_matches(cand.node, beg)) {
+                wup_node = cand.node;
+                idx_wup  = cand.idx;
+            }
+        }
+        if (proj_pipe && wup_node != NULL) {
+            for (size_t di = 0; di < exact_nodes.size(); ++di) {
+                const auto & cand = exact_nodes[di];
+                const int32_t * cp = (const int32_t *) cand.node->op_params;
+                if (cand.mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN && cp[0] == row && cp[1] == layer &&
+                        src0_matches(cand.node, wup_node)) {
+                    wdn_node = cand.node;
+                    idx_wdn  = cand.idx;
+                    break;
+                }
+            }
+        }
+
+        const int idx_end = proj_pipe ? idx_wdn : idx_w;
+        bool nested_begin = false;
+        if (idx_end > idx_b) {
+            for (size_t oi = 0; oi < exact_nodes.size(); ++oi) {
+                if (exact_nodes[oi].mode == GGML_MOE_OG_MODE_EXACT_BEGIN &&
+                        exact_nodes[oi].idx > idx_b && exact_nodes[oi].idx < idx_end) {
+                    nested_begin = true;
+                    break;
+                }
+            }
+        }
+
+        bool can_overlap = !force_sync && s_b >= 0 && !nested_begin;
+        if (!proj_pipe) {
+            can_overlap = can_overlap && w_node != NULL && idx_w > idx_b && split_of_idx(idx_w) == s_b;
+        } else {
+            can_overlap = can_overlap && wup_node != NULL && wdn_node != NULL &&
+                          idx_wup > idx_b && idx_wdn > idx_wup &&
+                          split_of_idx(idx_wup) == s_b && split_of_idx(idx_wdn) == s_b;
+        }
+
+        if (!can_overlap) {
+            ((int32_t *) beg->op_params)[8] |= GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED;
+            if (w_node != NULL)   { ((int32_t *) w_node->op_params)[8]   |= GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED; }
+            if (wup_node != NULL) { ((int32_t *) wup_node->op_params)[8] |= GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED; }
+            if (wdn_node != NULL) { ((int32_t *) wdn_node->op_params)[8] |= GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED; }
+            n_lowered++;
+        }
+    }
+    return n_lowered;
+}
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->moe_cache_device_graph = false;
@@ -3262,6 +3393,32 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_end = graph->n_nodes;
         sched->n_splits = i_split + 1;
+    }
+
+    // fork (NANO-EXACT-PF B4): if any exact-PF BEGIN..WAIT (or BEGIN..WAIT_UP..WAIT_DOWN) interval crosses a
+    // scheduler split or runs under callback_eval, lower that interval to synchronous main-stream execution before
+    // optimization, allocation, and CUDA graph capture so no split can lose its matching BEGIN token.
+    {
+        bool has_exact_pf = false;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            struct ggml_tensor * node = graph->nodes[i];
+            if (node != NULL && node->op == GGML_OP_MOE_OG_SLOTS) {
+                const int mode = ((const int32_t *) node->op_params)[5];
+                if (mode >= GGML_MOE_OG_MODE_EXACT_BEGIN && mode <= GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
+                    has_exact_pf = true;
+                    break;
+                }
+            }
+        }
+        if (has_exact_pf) {
+            std::vector<int> s_beg(sched->n_splits);
+            std::vector<int> s_end(sched->n_splits);
+            for (int i = 0; i < sched->n_splits; ++i) {
+                s_beg[i] = sched->splits[i].i_start;
+                s_end[i] = sched->splits[i].i_end;
+            }
+            ggml_backend_sched_lower_moe_exact_splits(graph, s_beg.data(), s_end.data(), sched->n_splits, sched->callback_eval != NULL);
+        }
     }
 
     if (sched->debug) {
@@ -4019,6 +4176,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             } else {
                 const ggml_eval_cb_scope cb_guard(ggml_eval_cb_depth_ref());
+                // fork (NANO-EXACT-PF B4): callback_eval slices split->graph into sub-views; ensure any exact-PF
+                // nodes in this split run synchronously even if callback_eval was installed after split_graph.
+                for (int k = 0; k < split->graph.n_nodes; ++k) {
+                    struct ggml_tensor * n = split->graph.nodes[k];
+                    if (n != NULL && n->op == GGML_OP_MOE_OG_SLOTS) {
+                        const int m = ((const int32_t *) n->op_params)[5];
+                        if (m >= GGML_MOE_OG_MODE_EXACT_BEGIN && m <= GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
+                            ((int32_t *) n->op_params)[8] |= GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED;
+                        }
+                    }
+                }
                 // similar to ggml_backend_compare_graph_backend
                 for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                     struct ggml_tensor * t = split->graph.nodes[j0];
@@ -4707,6 +4875,26 @@ bool ggml_backend_sched_set_donor(ggml_backend_sched_t sched, ggml_backend_sched
     }
     ggml_gallocr_set_donor(sched->galloc, donor->galloc);
     return true;
+}
+
+bool ggml_backend_sched_set_donor_skip_host(ggml_backend_sched_t sched, bool skip_host) {
+    if (sched == NULL || sched->galloc == NULL) {
+        return false;
+    }
+    ggml_gallocr_set_donor_skip_host(sched->galloc, skip_host);
+    return true;
+}
+
+bool ggml_backend_sched_shares_host_buffer(ggml_backend_sched_t sched) {
+    if (sched == NULL || sched->galloc == NULL) {
+        return false;
+    }
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (ggml_backend_buft_is_host(sched->bufts[i]) && ggml_gallocr_shares_buffer(sched->galloc, i)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ggml_backend_sched_set_moe_cache_donor(ggml_backend_sched_t sched, ggml_backend_sched_t donor) {

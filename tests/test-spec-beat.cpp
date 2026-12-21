@@ -141,6 +141,79 @@ static void test_arch_file_drafter() {
 #endif
 }
 
+// T20-FIXES: the LLAMA_DSPARK_FRNN_DEV default follows what the drafter file is (DSpark GGUF with a Markov rank above 0),
+// not the folder it sits in or its file name. Goes through the production common_arch_defaults_apply() with an injected
+// GPU size (the real selection needs a 24 GB card).
+static void test_frnn_drafter_identity() {
+#ifndef _WIN32
+    char dir_a[] = "/tmp/test-frnn-a-XXXXXX";
+    char dir_b[] = "/tmp/test-frnn-b-XXXXXX";
+    assert(mkdtemp(dir_a) && mkdtemp(dir_b));
+    const std::string model = std::string(dir_a) + "/model.gguf";
+    const std::string far   = std::string(dir_b) + "/my-renamed-drafter.gguf";
+    const std::string zero  = std::string(dir_b) + "/zero-rank.gguf";
+    const std::string str   = std::string(dir_b) + "/string-rank.gguf";
+    const std::string plain = std::string(dir_b) + "/plain-dspark.gguf";
+    const std::string wrong = std::string(dir_b) + "/other-arch.gguf";
+    auto write = [](const std::string & f, const char * arch, int rank_kind /*0 none, 1 u32 256, 2 u32 0, 3 string*/) {
+        auto * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", arch);
+        if (rank_kind == 1) { gguf_set_val_u32(g, "dflash.dspark.markov_rank", 256); }
+        if (rank_kind == 2) { gguf_set_val_u32(g, "dflash.dspark.markov_rank", 0); }
+        if (rank_kind == 3) { gguf_set_val_str(g, "dflash.dspark.markov_rank", "256"); }
+        assert(gguf_write_to_file(g, f.c_str(), true));
+        gguf_free(g);
+    };
+    write(model, "inkling2", 0);
+    write(far,   "dflash", 1);
+    write(zero,  "dflash", 2);
+    write(str,   "dflash", 3);
+    write(plain, "dflash", 0);
+    write(wrong, "llama",  1);
+    auto run = [&](const std::string & draft, int n_parallel = 1, size_t gpu_mib = 24576) {
+        common_params params;
+        params.model.path = model;
+        params.n_parallel = n_parallel;
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        params.speculative.draft.mparams.path = draft;
+        common_arch_test_set_gpu_mib(gpu_mib);
+        common_arch_defaults_rearm();
+        common_arch_defaults_apply(params);   // the production selection and application
+        const char * e = getenv("LLAMA_DSPARK_FRNN_DEV");
+        const bool applied = e && std::string(e) == "1";
+        unsetenv("LLAMA_DSPARK_FRNN_DEV");
+        common_arch_defaults_rearm();
+        return applied;
+    };
+    unsetenv("LLAMA_DSPARK_FRNN_DEV");
+    unsetenv("LLAMA_ARCH_DRAFTER_BY_PATH");
+    assert(run(far));                         // other folder, other name, Markov rank > 0: the default is applied
+    assert(!run(far, 2));                     // two slots: measured at one slot only
+    assert(!run(far, 1, 12288));              // 12 GB card: below min_gpu_mib
+    assert(!run(zero));                       // rank 0: no Markov head
+    assert(!run(str));                        // rank stored as a string
+    assert(!run(plain));                      // no rank key
+    assert(!run(wrong));                      // wrong architecture
+    assert(!run(std::string(dir_b) + "/missing.gguf"));
+    setenv("LLAMA_DSPARK_FRNN_DEV", "0", 1);  // an explicit user value (0 included) wins
+    {
+        common_params params; params.model.path = model; params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        params.speculative.draft.mparams.path = far;
+        common_arch_test_set_gpu_mib(24576); common_arch_defaults_rearm(); common_arch_defaults_apply(params);
+        assert(std::string(getenv("LLAMA_DSPARK_FRNN_DEV")) == "0");
+        common_arch_defaults_rearm();
+    }
+    unsetenv("LLAMA_DSPARK_FRNN_DEV");
+    setenv("LLAMA_ARCH_DRAFTER_BY_PATH", "1", 1);
+    assert(!run(far));                        // kill switch: the old beside-the-model rule
+    unsetenv("LLAMA_ARCH_DRAFTER_BY_PATH");
+    common_arch_test_set_gpu_mib((size_t) -1);
+    for (const auto & f : { model, far, zero, str, plain, wrong }) { assert(unlink(f.c_str()) == 0); }
+    assert(rmdir(dir_a) == 0 && rmdir(dir_b) == 0);
+    puts("frnn default via common_arch_defaults_apply: renamed/other folder, 2 slots, 12 GB, zero rank, string rank, plain, wrong arch, missing, user 0, kill switch: PASS");
+#endif
+}
+
 static std::vector<llama_token_data> probs(std::initializer_list<float> p) {
     std::vector<llama_token_data> result;
     for (float value : p) {
@@ -1505,6 +1578,13 @@ static void test_qwen35_arch_defaults_scope() {
 int main(int argc, char ** argv) {
     test_model_mtp_default();
     test_arch_file_drafter();
+    test_frnn_drafter_identity();
+    // T20-FIXES round 5: per-row owners (multi-sequence injection) forbid the direct device lookup and the discard shortcut
+    assert(common_frnn_dev_direct_ok(true, 4, 0));
+    assert(!common_frnn_dev_direct_ok(true, 4, 4));   // two sequences injected at the same positions: flush by sequence
+    assert(!common_frnn_dev_direct_ok(false, 4, 0));
+    assert(!common_frnn_dev_direct_ok(true, 0, 0));
+    puts("frnn direct device shortcut refused for multi-sequence pending rows: PASS");
     test_qwen4_dflash2_default();
     test_qwen4_kvgpu_auto_size();
     test_qwen35_arch_defaults_scope();

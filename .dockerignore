@@ -13,6 +13,7 @@ build*/
 tools/ui/node_modules/
 
 models/*
+!models/templates
 
 /llama-cli
 /llama-quantize

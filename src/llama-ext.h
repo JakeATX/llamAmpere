@@ -125,6 +125,8 @@ LLAMA_API int llama_mtp_handoff_decode(struct llama_context * draft, struct llam
 LLAMA_API bool llama_mtp_device_feedback_init(struct llama_context * draft);
 LLAMA_API int llama_mtp_device_feedback_decode(struct llama_context * draft, struct llama_batch batch, bool use_previous);
 // Supply step 0 hidden row directly from ctx_state_src->h_nextn_dev[src_row] on GPU (cleared after next decode; -1 disables).
+// [GEMMA4-FB] test hook: continuation steps run from the staged row, and step-0 uploads that used the stream-ordered small upload
+LLAMA_API void llama_mtp_device_feedback_stats(struct llama_context * draft, uint32_t * n_continue, uint32_t * n_small_upload, uint32_t * n_host_extract);
 LLAMA_API void llama_mtp_device_feedback_set_src_row(struct llama_context * draft, int32_t src_row);
 // Fused catch-up + step 0 decode: batch has 1..16 tokens with embd_state_row set and only the last token marked output;
 // captures the single output hidden row into the device feedback buffer for subsequent steps (use_previous=true).
@@ -157,6 +159,27 @@ LLAMA_API bool llama_ple_hint_needed(const struct llama_context * target);
 LLAMA_API void llama_ple_refresh_prefetch_budget(const struct llama_model * model);
 // steps run, steps queued ahead of their token, queued steps released unused; false if off or stopped by a timeout
 LLAMA_API bool llama_mtp_pipe_stats(struct llama_context * draft, uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel);
+// GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF):
+// Chains a 1-CTA GPU prep kernel + MTP draft step 0 directly behind target GPU verification on the draft stream
+// (strictly in private scratch; never mutates committed KV cache or recurrent states), overlapping verify->host
+// bookkeeping with the next cycle's MTP forward pass.
+struct ggml_mtp_ahead_pq_input;
+LLAMA_API bool llama_mtp_ahead_init(struct llama_context * draft, struct llama_context * target);
+LLAMA_API bool llama_mtp_ahead_is_enabled(const struct llama_context * draft);
+LLAMA_API bool llama_mtp_ahead_arm_verify(struct llama_context * target, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft);
+LLAMA_API bool llama_mtp_ahead_arm_verify_pq(struct llama_context * target, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft,
+        const struct ggml_mtp_ahead_pq_input * pq_in);
+LLAMA_API bool llama_mtp_ahead_launch(struct llama_context * draft, struct llama_context * target, const float * host_carry_h);
+LLAMA_API bool llama_mtp_ahead_in_flight(const struct llama_context * draft);
+LLAMA_API bool llama_mtp_ahead_try_consume(struct llama_context * draft, llama_seq_id seq_id,
+        int32_t actual_accepted, llama_token actual_anchor, llama_pos actual_draft_pos,
+        int32_t n_cap, bool single_slot, bool stopped_or_eos, bool prefill_interrupted,
+        bool grammar_or_mask_changed, bool vocab_or_sampler_changed, int32_t * out_sample_idx);
+LLAMA_API void llama_mtp_ahead_discard(struct llama_context * draft, int32_t miss_reason);
+LLAMA_API void llama_mtp_ahead_invalidate_carry(struct llama_context * draft);
+LLAMA_API void llama_mtp_ahead_log_stats(const struct llama_context * draft, bool force);
 // [SPLITOVL] LLAMA_SPLIT_OVERLAP=1 (default off): overlapped verify windows under -sm layer on 2+ cards.
 // init returns false (and changes nothing) unless the flag is set, the model is layer split over 2+ devices, the
 // scheduler is pipeline parallel and no backend sampler is attached. split_overlap_decode decodes into output slot
@@ -180,6 +203,9 @@ LLAMA_API bool    llama_context_vgraph_enabled(const struct llama_context * ctx)
 // misses and uploads (WARN level); with LLAMA_MOE_CACHE_HEAT set, saves the expert heat profile (at most every
 // LLAMA_MOE_CACHE_HEAT_SAVE_S seconds). No-op without a MoE cache or with both unset.
 LLAMA_API void    llama_moe_cache_request_end(struct llama_context * ctx);
+
+// fork: width 0 resets the view and returns whether tracking is enabled. Register each linear span by batch index with kept 0, then report its kept count including the root.
+LLAMA_API bool    llama_moe_cache_verify(struct llama_context * ctx, int32_t root, int32_t width, int32_t kept);
 
 //
 // llama architecture queries
@@ -285,6 +311,9 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+// fork: use the same Nano tail selection for tensor marking, graph construction and cache keys.
+LLAMA_API bool llama_model_nano_hc_tail_enabled(const llama_model * model);
+
 struct llama_moe_tensor_info {
     enum ggml_type type;
     size_t expert_size;
@@ -314,6 +343,10 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+
+// fork: full-vocabulary confidence for sequential Nano MTP drafting.
+LLAMA_API void  llama_mtp_set_confidence(struct llama_context * ctx, bool enabled);
+LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx);
 
 // llama_set_embeddings_nextn, llama_set_nextn_layer_offset: declared in llama.h since the v1.0 merge
 
@@ -489,6 +522,12 @@ LLAMA_API bool llama_parse_moe_keep_map(const char * text, int32_t n_layer, int3
 
 // Planned cached verify limit, available before deferred tables are initialized; zero without a provider.
 LLAMA_API int32_t llama_moe_cache_decode_capacity(const struct llama_context * ctx);
+// [XBYTE] (LLAMA_SPEC_XBYTE=1, default off) cumulative MoE cache counters of decode lookups (<= 8 rows) split by row
+// index: row r is charged the experts it selects that were not resident and not selected by an earlier row of the same
+// lookup (misses, bytes that lookup copies for it) and the layer lookups that contained it. Arrays of n_rows (rows past 8
+// read 0). Read after decode synchronization. False without a cache, on EP2 (separate per-card LRUs), or with the flag off.
+LLAMA_API bool    llama_moe_cache_xbyte_row_stats(const struct llama_context * ctx, uint64_t * misses, uint64_t * bytes,
+                                                  uint64_t * lookups, int32_t n_rows);
 // same as above, but only the rows of the given tokens, in order (n_tokens * n_embd elements)
 // returns the number of elements written or 0 on error
 LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
@@ -525,6 +564,11 @@ static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
 
 // total bytes of host-resident routed MoE experts (used by common auto-ub sizing for Qwen4 streaming)
 LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model);
+LLAMA_API bool   llama_model_is_nano(const struct llama_model * model);
+LLAMA_API bool   llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams);
+LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx);
+LLAMA_API bool   llama_model_nano_anon_loaded(const struct llama_model * model);   // the Nano auto default loaded the experts into anonymous (pinnable) memory
+LLAMA_API bool   llama_context_og_active(const struct llama_context * ctx);        // a ONEGRAPH expert cache is live in this context // Nano 95B-A7B only (not Flash); see llama-model.h
 
 // [DEVACCEPT] true when LLAMA_SPEC_DEV_ACCEPT=1 is set (opt-in device-side accept & async next-round upload)
 LLAMA_API bool llama_spec_dev_accept_is_enabled();

@@ -37,6 +37,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -45,12 +46,43 @@
 
 struct ggml_tensor;
 
+// fork: each row is its original batch index, or -1 for an already confirmed row (including each slot's root).
+struct llama_moe_cache_verify_routes {
+    int32_t layer;
+    int32_t used;
+    std::vector<int32_t> ids;
+    std::vector<int32_t> rows;
+
+    template<typename F, typename T>
+    void accept(int32_t root, int32_t kept, int32_t experts, F promote, T tick) const {
+        if (used <= 0 || kept <= 1 || kept > 8 || root < 0 || ids.size() % used != 0 || rows.size() != ids.size() / used) {
+            return;
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] <= root || rows[i] - root >= kept) {
+                continue;
+            }
+            const int32_t * first = ids.data() + i*used;
+            for (int32_t j = 0; j < used; ++j) {
+                const int32_t e = first[j];
+                if (e >= 0 && e < experts && std::find(first, first + j, e) == first + j) {
+                    promote(e);
+                }
+            }
+            tick();
+        }
+    }
+};
+
 // MoE cache mode resolution at the context (params.moe_cache_size 0 = unset/auto, SIZE_MAX = explicit off). The context may
 // size the cache only when no size was given and the mode is not an explicit OFF.
 // common maps the user's --moe-cache off to OFF + SIZE_MAX, so an explicit off never reaches the auto-size.
 static inline bool llama_moe_cache_auto_allowed(size_t params_size, llama_moe_cache_mode mode) {
     return params_size == 0 && mode != LLAMA_MOE_CACHE_MODE_OFF;
 }
+
+// fork (PFPRIOR): blank lines and comments have count zero.
+bool llama_moe_cache_parse_prior(const std::string & line, int32_t & il, int32_t & expert, double & count);
 
 // "0,4-20" -> mask[n_layer]; false and err on a bad list or a layer out of range
 bool llama_moe_cache_parse_layers(const char * text, int32_t n_layer, std::vector<uint8_t> & mask, std::string & err);

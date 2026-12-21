@@ -133,6 +133,9 @@
 #define cuMemSetAccess muMemSetAccess
 #define cuMemUnmap muMemUnmap
 #define cudaDevAttrCooperativeLaunch musaDevAttrCooperativeLaunch
+#ifndef cudaDevAttrClockRate
+#define cudaDevAttrClockRate musaDevAttrClockRate
+#endif
 #define cudaFuncAttributeMaxDynamicSharedMemorySize musaFuncAttributeMaxDynamicSharedMemorySize
 #define cudaFuncSetAttribute musaFuncSetAttribute
 #define cudaMemcpy3DPeerParms musaMemcpy3DPeerParms

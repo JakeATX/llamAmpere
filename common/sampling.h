@@ -220,6 +220,11 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
 // true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
 
+// Peek the next n_draws sequential uniform_real_distribution<double>(0.0, 1.0) draws from pq_rng
+// WITHOUT mutating gsmpl->pq_rng. Returns false when exact lossless GPU p/q prediction is ineligible
+// (temp <= 0, grammar, rbudget, mode-biased spec_lossy, rtb-hash, or unsupported chain).
+bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * out_draws, int32_t n_draws);
+
 // LLAMA_Q4S_DQ=1 (default off): keep exact p/q verification active under rbudget (without grammar)
 bool common_sampler_q4s_dq_enabled();
 

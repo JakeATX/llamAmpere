@@ -1599,6 +1599,109 @@ static void test_verify_ragged(testing & t) {
     t.test("not_sequential", [&](testing & t) { equal_case(t, {3, 5}, 8, false, 6); });
 }
 
+static void test_split_pos_spots(testing & t) {
+    llama_vocab vocab;
+
+    auto collect_ends = [&](llama_batch_allocr & ba, uint32_t ub, uint32_t keep_tail, bool simple) {
+        std::vector<std::pair<llama_pos, llama_pos>> spans;
+        while (true) {
+            llama_ubatch u = simple ? ba.split_simple(ub) : ba.split_equal(ub, true, keep_tail);
+            if (u.n_tokens == 0) {
+                break;
+            }
+            spans.emplace_back(u.pos[0], u.pos[u.n_tokens - 1] + 1);
+        }
+        return spans;
+    };
+
+    t.test("unaligned_end_ub_spot_equal", [&](testing & t) {
+        // Mirror single-pass B1 [0, n_task - 4) with ub=8, n_task=29 -> end_ub=17, end_tail=25.
+        // Ubatches must be [0,8), [8,16), [16,17), [17,25) so p_end == 17 matches capture_ubatch().
+        batch_builder bb;
+        for (llama_pos p = 0; p < 25; ++p) {
+            bb.add(p, {0}, false);
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_pos_spots({ 17, 8, 17 }); // unsorted + duplicate
+
+        const auto spans = collect_ends(ba, 8, /*keep_tail=*/ 2, /*simple=*/ false);
+        t.assert_equal((size_t) 4, spans.size());
+        t.assert_true("[0,8)",   spans[0] == std::make_pair<llama_pos, llama_pos>(0, 8));
+        t.assert_true("[8,16)",  spans[1] == std::make_pair<llama_pos, llama_pos>(8, 16));
+        t.assert_true("[16,17)", spans[2] == std::make_pair<llama_pos, llama_pos>(16, 17));
+        t.assert_true("[17,25)", spans[3] == std::make_pair<llama_pos, llama_pos>(17, 25));
+
+        // split_reset() preserves spots for B1 retry at a smaller ubatch size (8 -> 4).
+        ba.split_reset();
+        const auto retry = collect_ends(ba, 4, /*keep_tail=*/ 2, /*simple=*/ false);
+        bool saw_17 = false;
+        for (const auto & sp : retry) {
+            saw_17 = saw_17 || sp.second == 17;
+        }
+        t.assert_true("retry preserves spot 17", saw_17);
+        t.assert_equal((llama_pos) 25, retry.back().second);
+
+        // Next init() clears stale spots.
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const auto fresh = collect_ends(ba, 8, /*keep_tail=*/ 2, /*simple=*/ false);
+        t.assert_equal((size_t) 4, fresh.size());
+        t.assert_true("cleared spot gives [16,23)", fresh[2] == std::make_pair<llama_pos, llama_pos>(16, 23));
+    });
+
+    t.test("unaligned_spot_with_later_aligned_spot", [&](testing & t) {
+        // Unaligned end_ub=13 followed by an aligned spot at 16 within [0, 21) (ub=8).
+        batch_builder bb;
+        for (llama_pos p = 0; p < 21; ++p) {
+            bb.add(p, {0}, false);
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_pos_spots({ 13, 16 });
+
+        const auto spans = collect_ends(ba, 8, /*keep_tail=*/ 2, /*simple=*/ false);
+        t.assert_equal((size_t) 4, spans.size());
+        t.assert_true("[0,8)",   spans[0] == std::make_pair<llama_pos, llama_pos>(0, 8));
+        t.assert_true("[8,13)",  spans[1] == std::make_pair<llama_pos, llama_pos>(8, 13));
+        t.assert_true("[13,16)", spans[2] == std::make_pair<llama_pos, llama_pos>(13, 16));
+        t.assert_true("[16,21)", spans[3] == std::make_pair<llama_pos, llama_pos>(16, 21));
+    });
+
+    t.test("unaligned_spot_simple", [&](testing & t) {
+        batch_builder bb;
+        for (llama_pos p = 0; p < 14; ++p) {
+            bb.add(p, {0}, false);
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_pos_spots({ 5 });
+
+        const auto spans = collect_ends(ba, 8, 0, /*simple=*/ true);
+        t.assert_equal((size_t) 3, spans.size());
+        t.assert_true("[0,5)",   spans[0] == std::make_pair<llama_pos, llama_pos>(0, 5));
+        t.assert_true("[5,13)",  spans[1] == std::make_pair<llama_pos, llama_pos>(5, 13));
+        t.assert_true("[13,14)", spans[2] == std::make_pair<llama_pos, llama_pos>(13, 14));
+    });
+
+    t.test("keep_tail_overrides_close_spot", [&](testing & t) {
+        // Documents the keep_tail contract that the server's n_end - pos >= ckpt_min_tail guard depends on:
+        // a spot leaving fewer than keep_tail tokens is absorbed so the tail invariant always holds.
+        batch_builder bb;
+        for (llama_pos p = 0; p < 21; ++p) {
+            bb.add(p, {0}, false);
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_pos_spots({ 18 });
+
+        const auto spans = collect_ends(ba, 8, /*keep_tail=*/ 4, /*simple=*/ false);
+        t.assert_equal((size_t) 3, spans.size());
+        t.assert_true("[0,8)",   spans[0] == std::make_pair<llama_pos, llama_pos>(0, 8));
+        t.assert_true("[8,16)",  spans[1] == std::make_pair<llama_pos, llama_pos>(8, 16));
+        t.assert_true("[16,21)", spans[2] == std::make_pair<llama_pos, llama_pos>(16, 21));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1633,6 +1736,7 @@ int main(int argc, char ** argv) {
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
     t.test("verify_ragged",  test_verify_ragged);
+    t.test("split_pos_spots", test_split_pos_spots);
 
     return t.summary();
 }

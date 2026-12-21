@@ -172,6 +172,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_AI8H          = 55, // Hadamard-rotated 8-bit integer slabs, except 1d/embd tensors
         LLAMA_FTYPE_MOSTLY_AI65NL        = 54, // AI6.5NL Base-45 paired INT8 weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_AIF25_V3      = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
+        LLAMA_FTYPE_MOSTLY_AIF35_V3      = 60, // 3.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -400,6 +401,7 @@ extern "C" {
         bool sj_kvarn;        // an SJ-KVaRN KV cache is planned: mirror the attention subgraph under SPLIT_MODE_TENSOR
         bool sjkv_heads_veto; // fork (SJKVG4): the caller found a setting the default head-split SJ-KVaRN attention cannot
                               // serve (-nkvo, SJ edge layers, WUSH, a drafter off the -sm tensor cards): keep it replicated
+        bool moe_cache_expected; // fork (NANODEF): the caller says the VRAM expert cache will be built for this load (default false = unknown); appended, offsets of the fields above unchanged
     };
 
     struct llama_sampler_seq_config {
@@ -740,6 +742,20 @@ extern "C" {
     // disarms; returns how many ubatches ran with the leaf since llama_spec_leaf_set (the caller expects exactly 1,
     // anything else means the leaf row was decoded as a plain chain row and must not be used)
     LLAMA_API int32_t  llama_spec_leaf_end(struct llama_context * ctx);
+    // Token-based verification uses distinct symbols from the old tokenless ABI. Rebuild callers with this header.
+    // Begin returns zero when disabled or ineligible. Commit requires the owning sequence and token.
+    // Accepted rows exclude any previously credited replay prefix. Zero cancels the transaction.
+    LLAMA_API uint64_t llama_moe_verify_begin_v2 (struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    // Blocker #6: extended arm carrying already-accounted replay prefix rows [0..n_skip_prefix) and replay mode
+    // so checkpoint-restored accepted rows commit sequentially one-by-one without double-crediting prefix rows.
+    LLAMA_API uint64_t llama_moe_verify_begin_ex(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            int32_t                n_skip_prefix,
+            int32_t                n_guaranteed,
+            int32_t                n_total,
+            bool                   is_replay);
+    LLAMA_API bool     llama_moe_verify_commit_v2(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 only (a no-op returning 0 otherwise, or without --gdn-replay): fold the
     // accepted prefix of each listed seq's pending GDN replay into its checkpoint, launched asynchronously on a
     // separate (lowest-priority) stream of the GPU that holds the recurrent rows, so it overlaps what the caller runs
@@ -793,6 +809,9 @@ extern "C" {
     LLAMA_API bool    llama_model_sjkv_heads_split(const struct llama_model * model);
     // device that holds the weights of layer il (nullptr if il is out of range)
     LLAMA_API ggml_backend_dev_t llama_model_dev_layer(const struct llama_model * model, int32_t il);
+    // deterministic hex digest of resolved layer/output/tensor device and buffer-type placement;
+    // returns length written (excluding NUL) or -1 if placement is unallocated or cannot be resolved
+    LLAMA_API int32_t llama_model_placement_digest(const struct llama_model * model, char * buf, size_t buf_size);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);

@@ -1,0 +1,551 @@
+#pragma once
+
+#include "amp_cal_engine.h"
+#include "amp_cal_format.h"
+#include "ggml-backend.h"
+#include "ggml.h"
+#include "llama.h"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace amp {
+
+// =================================================================================================
+// 1. Pure YAQA Kronecker Fisher ALS Math (matches W-ENC-YAQA kron_math.py exactly!)
+// =================================================================================================
+
+enum AmpYaqaLevel : uint32_t {
+    AMP_YAQA_TOKEN = 0, // Token-level: w_t = x_t^T B x_t, v_t = g_t^T A g_t (high sample count, low variance)
+    AMP_YAQA_SEQ   = 1, // Sequence-level: Gam = G^T X, A += Gam B Gam^T, B += Gam^T A Gam (cross-token terms kept)
+};
+
+// Accumulate one sequence's contribution (G: T x M output grads, X: T x K inputs) into FP64 accumulators
+// A_acc [M x M full] and B_acc [K x K full], given previous factors A [M x M] and B [K x K].
+bool amp_kron_accumulate_cpu(
+        const float * G, int64_t T, int64_t M,
+        const float * X, int64_t K,
+        const double * A_prev,
+        const double * B_prev,
+        AmpYaqaLevel level,
+        double * A_acc_f64,
+        double * B_acc_f64);
+
+// Accumulate sequence-level pass-0 full output factor A_0 = (G^T X) (G^T X)^T and ||G^T X||_F^2.
+bool amp_kron_seq_pass0_full_cpu(
+        const float * G, int64_t T, int64_t M,
+        const float * X, int64_t K,
+        double * A_acc_f64,
+        double * emp_trace_acc_out = nullptr);
+
+// Accumulate diagonal-A (and optionally full-B when B_acc_f64 != nullptr) for 2D diag-A or single 3D MoE slice.
+bool amp_kron_accumulate_diag_cpu(
+        const float * G, int64_t T, int64_t M,
+        const float * X, int64_t K,
+        const double * A_prev,
+        const double * B_prev,
+        const float * B_diag_prev,
+        bool b_diag_scale_inv_k,
+        AmpYaqaLevel level,
+        double * A_acc_f64,
+        double * B_acc_f64,
+        double * emp_trace_acc_out = nullptr,
+        int n_threads = 1);
+
+// Finalize one ALS / power-iteration step: returns symmetrized PSD (A_new, B_new) with mean(diag(A_new)) == 1.0
+// (overall Fisher scale carried in B_new).
+bool amp_kron_finalize_cpu(
+        const double * A_acc_f64,
+        const double * B_acc_f64,
+        int64_t M, int64_t K,
+        double n_samples,
+        const double * A_prev,
+        const double * B_prev,
+        std::vector<double> & A_new_out,
+        std::vector<double> & B_new_out);
+
+// Direction-only Frobenius distance || A/|A| - A_old/|A_old| ||_F.
+double amp_kron_rel_change(const double * A_new, const double * A_old, size_t n);
+
+// Exact CPU reverse-mode VJP helpers for recurrent GDN + causal depthwise SSM_CONV layers.
+bool amp_ssm_conv_bwd_cpu(
+        const float * g_out,       // [nr, n_t, n_s]
+        const float * conv_kernel, // [nc, nr]
+        int64_t nc, int64_t ncs, int64_t nr, int64_t n_t, int64_t n_s,
+        float * g_src0_out,        // [ncs, nr, n_s]
+        int n_threads = 1);
+
+bool amp_gdn_bwd_cpu(
+        const float * q,           // [S_v, H_q, T, B_q]
+        const float * k,           // [S_v, H_k, T, B_k]
+        const float * v,           // [S_v, H, T, B]
+        const float * g,           // [G_d, H, T, B] (G_d == 1 or S_v)
+        const float * beta,        // [1, H, T, B]
+        const float * state_init,  // [S_v, S_v, H, B] or nullptr (zeros)
+        const float * g_attn_out,  // [S_v, H, T, B] (prefix of gdn_out)
+        int64_t S_v, int64_t H, int64_t H_q, int64_t H_k,
+        int64_t T, int64_t B, int64_t B_q, int64_t B_k, int64_t G_d,
+        float * gq_out,            // [S_v, H_q, T, B_q]
+        float * gk_out,            // [S_v, H_k, T, B_k]
+        float * gv_out,            // [S_v, H, T, B]
+        float * gg_out,            // [G_d, H, T, B]
+        float * gbeta_out,         // [1, H, T, B]
+        float * gstate_out = nullptr, // optional [S_v, S_v, H, B]
+        int n_threads = 1);
+
+// =================================================================================================
+// 2. Shared Native C++/CUDA Reverse-Mode Tape (used by BOTH YAQA Fisher AND Post-Encode KL Polish)
+// =================================================================================================
+
+struct AmpBackwardHooks {
+    // Called on every linear model weight MUL_MAT (y = W x, W: [K, M] in ggml, X: [T, K], Y: [T, M], G: [T, M]).
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * X, const float * Y, const float * G,
+                       int64_t T, int64_t M, int64_t K)> on_linear;
+
+    // Called per active routed expert on 3D MoE MUL_MAT_ID (W: [K, M, E], X_ex: [ns, K], Y_ex: [ns, M], G_ex: [ns, M]).
+    // When need_linear_y_fn is set, X_ex may be nullptr and Y_ex contains the routed forward output slices.
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       int32_t expert_idx, const float * X_ex, const float * Y_ex, const float * G_ex,
+                       int64_t ns, int64_t M, int64_t K)> on_moe_linear;
+
+    // Called on every 1D norm weight MUL (y = rms_x * norm_w, norm_w: [K], grad_w: [K]).
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * grad_w, int64_t K)> on_norm_weight;
+};
+
+// Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
+// `amp_tape_attach_context`), seeding final logit gradients via `logit_grad_fn(t, logits, n_vocab, g_z_out)`.
+// Returns mean scalar loss reported by `logit_grad_fn` (or < 0 on error).
+using AmpLogitGradFn      = std::function<double(int32_t t, const float * logits, int32_t n_vocab, float * grad_z_out)>;
+using AmpMultiLogitGradFn = std::function<double(int32_t t, int32_t draw_idx, const float * logits, int32_t n_vocab, float * grad_z_out)>;
+
+class AmpReverseTape {
+public:
+    AmpReverseTape();
+    ~AmpReverseTape();
+
+    AmpReverseTape(const AmpReverseTape &) = delete;
+    AmpReverseTape & operator=(const AmpReverseTape &) = delete;
+
+    void set_allowed_weights(const std::unordered_set<std::string> & names);
+    void set_target_weights(const std::unordered_set<std::string> & names); // Optional early-stop set once all targets hit
+    void set_use_cuda(bool use_cuda);
+    void set_n_threads(int n_threads);
+    void set_n_vocab(int32_t n_vocab);
+    void set_enable_gdn_grad(bool enable);
+    void set_strict_unhandled(bool strict);
+    size_t n_dropped_ops() const;
+    void set_parallel_logit_grad(bool enable);
+    void set_profile_first_seq(bool enable);
+    using AmpNeedLinearYFn = std::function<bool(const std::string & tensor_name, const ggml_tensor * w)>;
+    void set_need_linear_y_fn(AmpNeedLinearYFn fn);
+
+    // Optional per-row multiplier callback for polishing where W(delta)[r,c] = mul[r] * W0[r,c],
+    // enabling resident GPU FP16 W0 caching (zero per-sequence weight D2H / CPU dequant / H2D!).
+    using AmpRowMulFn = std::function<const float *(const std::string & tensor_name, int64_t M)>;
+    void set_row_mul_fn(AmpRowMulFn fn);
+    void clear_weight_cache();
+
+    // Optional GPU-fused logit loss+grad + lm_head backward callback (skips host G_z_all & CPU vocab loops).
+    struct CudaLogitTargets {
+        int32_t              n_tok      = 0;
+        int32_t              n_vocab    = 0;
+        int32_t              mode         = 0;  // 0 = tail-lumped KL, 1 = tail-lumped smooth Charbonnier EAR, 2 = hybrid KL-p999 + w * EAR100
+        double               inv_temp     = 1.0;
+        double               smooth_eps   = 1e-4;
+        double               hybrid_ear_w = 1.0; // Weight on EAR100 term when mode == 2
+        int32_t              hybrid_ear_n = 100; // Top-N prefix for EAR term when mode == 2
+        std::vector<int32_t> offsets;            // [n_tok + 1]
+        std::vector<int32_t> kl_counts;          // [n_tok] prefix length for KL term when mode == 2
+        std::vector<int32_t> ids;                // [total_targets]
+        std::vector<float>   probs;              // [total_targets] true full-vocab probs on S
+        std::vector<float>   p_tail;             // [n_tok] exact 1 - sum(probs) for primary term (KL in mode 0/2, EAR in mode 1)
+    };
+    using AmpBuildCudaTargetsFn = std::function<bool(int32_t n_tok, int32_t n_vocab, CudaLogitTargets & out)>;
+    void set_cuda_logit_targets_fn(AmpBuildCudaTargetsFn fn);
+
+    // ggml cb_eval hook to attach to llama_context_params before llama_init_from_model.
+    static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
+
+    // Run forward pass + exact backward sweep calling `hooks`.
+    // Optional `prefix_toks` (length `n_prefix`) are prefilled without recording to populate long-context KV/SSM state
+    // before running exact truncated-BPTT backward on `toks[0..n_tok-1]` at positions [n_prefix, n_prefix + n_tok).
+    double run_sequence_backward(
+            llama_context * lctx,
+            const llama_token * toks,
+            int32_t n_tok,
+            const AmpLogitGradFn & logit_grad_fn,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out = nullptr,
+            const llama_token * prefix_toks = nullptr,
+            int32_t n_prefix = 0);
+
+    // Run ONE forward capture followed by `n_draws` independent single-draw backward passes sharing the tape.
+    double run_sequence_backward_draws(
+            llama_context * lctx,
+            const llama_token * toks,
+            int32_t n_tok,
+            int32_t n_draws,
+            const AmpMultiLogitGradFn & logit_grad_fn,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out = nullptr,
+            const llama_token * prefix_toks = nullptr,
+            int32_t n_prefix = 0);
+
+    struct CGraphSeed {
+        const ggml_tensor * target = nullptr;
+        std::vector<float>  grad_out;
+    };
+
+    // Execute a standalone ggml_cgraph forward pass under eval_callback + reverse sweep into `out_grads`.
+    bool eval_cgraph_backward(
+            ggml_backend_sched_t sched,
+            struct ggml_cgraph * gf,
+            const std::vector<CGraphSeed> & seeds,
+            const AmpBackwardHooks & hooks,
+            std::unordered_map<const ggml_tensor *, std::vector<float>> & out_grads,
+            std::string * err_out = nullptr);
+
+private:
+    struct Impl;
+    Impl * impl_ = nullptr;
+};
+
+// =================================================================================================
+// 3. YAQA Kronecker Factor File (.ampyaqa) Writer / Reader & Native Collection Driver
+// =================================================================================================
+
+struct AmpYaqaFactor {
+    std::string        tensor_name;
+    int64_t            M             = 0;
+    int64_t            K             = 0;
+    int64_t            E             = 1;
+    bool               a_is_diag     = false; // True when diagonal A (2D M > max_yaqa_m OR 3D MoE [E, M])
+    bool               a_is_moe_diag = false; // True when A_triu_f32 stores [E, M] per-expert diag(H_out)
+    double             raw_trace     = 0.0;   // Unnormalized expected per-parameter Fisher trace tr(F_W)/(E*M*K) (0 if legacy v1/v2)
+    std::vector<float> A_triu_f32;          // M*(M+1)/2 upper-tri, M diag, or E*M MoE diag (unit mean)
+    std::vector<float> B_triu_f32;          // K*(K+1)/2 upper-tri (empty if using .ampcal B)
+    std::vector<float> expert_trace_f32;    // [E] empirical-Bayes conditional per-hit Fisher trace (mean=1.0 across hits; v3 MoE)
+    std::vector<float> expert_freq_f32;     // [E] normalized routing hit frequency pi_e (v3 MoE)
+    double             rel_change_a = 0.0;
+    double             rel_change_b = 0.0;
+};
+
+// True for 3D MoE projections whose output rows live in the shared residual stream (e.g. ffn_down_exps),
+// meaning output profiles CAN pool across aligned experts (unlike ffn_gate_exps / ffn_up_exps).
+inline bool amp_is_moe_aligned_output_name(const std::string & name) {
+    return name.find("ffn_down_exps") != std::string::npos ||
+           name.find("ffn_down_exp.") != std::string::npos ||
+           name.find(".down_exps.")   != std::string::npos ||
+           name.find(".w2_exps.")     != std::string::npos;
+}
+
+enum AmpYaqaTarget : uint32_t {
+    AMP_YAQA_TARGET_FULL      = 0, // Default: sample y ~ full-vocab softmax(logits)
+    AMP_YAQA_TARGET_EAR50     = 1, // Sample y ~ renormalized top-50 distribution (zero tail Fisher noise)
+    AMP_YAQA_TARGET_SAMPLER20 = 2, // Sample y ~ runtime-sampler distribution (top-k/temp/top-p/min-p)
+};
+
+struct AmpYaqaOptions {
+    std::string   model_path;
+    std::string   ple_path;                // Optional external PLE/shard GGUF loaded via llama_model_load_from_splits
+    std::string   cal_path;                // Existing .ampcal (provides topology + iter-0 B factors)
+    std::string   out_path;                // Output .ampyaqa file
+    std::string   calib_text_path;         // Optional custom text (else built-in 40/25/20/15 corpus)
+    AmpYaqaLevel  level           = AMP_YAQA_TOKEN;
+    AmpYaqaTarget target          = AMP_YAQA_TARGET_FULL; // Default: full-vocab Fisher
+    int32_t       sampler_top_k   = 20;
+    double        sampler_temp    = 1.0;
+    double        sampler_top_p   = 0.95;
+    double        sampler_min_p   = 0.0;
+    int32_t       iters           = 2;      // ALS refinement iterations (default 2)
+    int64_t       n_tokens        = 262144; // Tokens per YAQA pass (standard desktop default; 1M in moe4m/flagship tiers)
+    int32_t       seq_len         = 256;    // Sequence length per backward pass
+    int32_t       yaqa_draws      = 2;      // Stochastic softmax label draws per token [1..4] (2 halves variance at zero bias)
+    bool          include_moe_diag = true;  // Collect [E, M] per-expert diag(H_out) for 3D MoE experts
+    int64_t       max_yaqa_m      = 4096;  // Above this M (e.g. wide MLP up/gate 9216+, lm_head), store diagonal A
+    int32_t       layers_per_pass = 8;     // Max layers per slice (auto-shrunk to fit host RAM budget!)
+    double        max_acc_ram_gib = 0.0;   // Host RAM budget for YAQA accumulators (0 = auto: min(avail/3, 8 GiB))
+    int32_t       n_gpu_layers    = -1;
+    double        vram_budget_gib = 0.0;
+    int32_t       n_threads       = 0;
+    bool          cpu_only        = false;
+    bool          keep_cal_b      = true;  // Keep .ampcal B fixed -> exact 1-pass closed-form A* (A-only .ampyaqa)
+    bool          enable_gdn_grad = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
+    bool          strict_tape     = true;  // Fail cleanly on dropped non-zero grads or missing active-layer coverage
+    uint64_t      seed            = 20261208ULL;
+    bool          verbose         = false;
+    AmpProgressCb progress_cb;
+};
+
+struct AmpYaqaSummary {
+    bool        ok              = false;
+    uint32_t    n_tensors       = 0;
+    uint32_t    n_full_a        = 0;
+    uint32_t    n_diag_a        = 0;
+    uint32_t    n_moe_diag_a    = 0;
+    uint32_t    n_zero_grad     = 0;
+    double      max_rel_change  = 0.0;
+    double      elapsed_sec     = 0.0;
+    std::string error_msg;
+};
+
+// Pure helpers for multi-draw Fisher score estimation & MoE per-expert diag(H_out) finalization.
+// Writes `n_draws` independent single-draw score vectors [n_draws, n_vocab] into `gz_out` (stride `n_vocab`),
+// guaranteeing zero 1/D trace bias and exact variance scaling across independent backward sweeps.
+double amp_yaqa_sample_fisher_grad_full(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out);
+
+double amp_yaqa_sample_fisher_grad_sparse(
+        const float * logits,
+        int32_t n_vocab,
+        AmpYaqaTarget target,
+        int32_t sampler_top_k,
+        double sampler_temp,
+        double sampler_top_p,
+        double sampler_min_p,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out);
+
+void amp_yaqa_finalize_moe_diag_rows(
+        int64_t E,
+        int64_t M,
+        const std::vector<double> & A_acc,
+        const std::vector<uint64_t> & expert_hits,
+        std::vector<float> & out_em,
+        bool align_outputs = true,
+        double prior_weight = 64.0,
+        int32_t hits_per_event = 1,
+        std::vector<float> * expert_trace_out = nullptr,
+        std::vector<float> * expert_freq_out = nullptr,
+        const std::vector<uint64_t> * freq_hits_override = nullptr);
+
+AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts);
+
+// [M5-ENC] Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
+// AMP_YAQA_MAX_MASK_ELEMS; empty when the M5 policy is off. Part of the YAQA cache key.
+std::string amp_yaqa_mask_policy_tag();
+
+std::string amp_compute_yaqa_cache_hex(
+        const std::array<uint8_t, 32> & model_sha,
+        const std::array<uint8_t, 32> & cal_toc_sha,
+        const AmpYaqaOptions & opts);
+
+static constexpr uint32_t AMPYAQ_VERSION_V1 = 1u;
+static constexpr uint32_t AMPYAQ_VERSION_V2 = 2u; // v2 adds int64_t E + a_is_diag mode 2 ([E, M] MoE diag H_out)
+static constexpr uint32_t AMPYAQ_VERSION_V3 = 3u; // v3 adds TOC raw_trace + MoE [E] expert_trace & [E] expert_freq
+static constexpr uint32_t AMPYAQ_VERSION    = 4u; // v4 appends combined external PLE SHA-256 + byte size to TOC
+
+class AmpYaqaReader {
+public:
+    AmpYaqaReader() = default;
+    ~AmpYaqaReader();
+
+    bool open(const std::string & path, std::string * err = nullptr);
+    void close();
+
+    const std::array<uint8_t, 32> & model_sha256() const { return model_sha256_; }
+    const std::array<uint8_t, 32> & ple_sha256() const { return ple_sha256_; }
+    const std::array<uint8_t, 32> & toc_sha256() const { return toc_sha256_; }
+    uint64_t model_file_size() const { return model_file_size_; }
+    uint64_t ple_file_size() const { return ple_file_size_; }
+    uint32_t version() const { return version_; }
+    bool has_tensor(const std::string & name) const;
+    bool tensor_has_full_a(const std::string & name) const;
+    bool tensor_has_diag_a(const std::string & name) const;
+    bool tensor_has_moe_diag_a(const std::string & name) const;
+    int64_t tensor_n_experts(const std::string & name) const;
+    double tensor_raw_trace(const std::string & name) const;
+    std::vector<std::string> tensor_names() const;
+    bool load_factor(const std::string & name, AmpYaqaFactor & out, std::string * err = nullptr) const;
+
+private:
+    struct TocEntry {
+        std::string             name;
+        int64_t                 M         = 0;
+        int64_t                 K         = 0;
+        int64_t                 E         = 1;
+        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M]
+        double                  raw_trace = 0.0;
+        uint64_t                file_off  = 0;
+        uint64_t                byte_size = 0;
+        std::array<uint8_t, 32> sha256{};
+    };
+    uint32_t                                 version_         = 0;
+    std::string                              path_;
+    uint64_t                                 file_size_       = 0;
+    uint64_t                                 model_file_size_ = 0;
+    uint64_t                                 ple_file_size_   = 0;
+    std::array<uint8_t, 32>                  model_sha256_{};
+    std::array<uint8_t, 32>                  ple_sha256_{};
+    std::array<uint8_t, 32>                  toc_sha256_{};
+    std::vector<TocEntry>                    toc_;
+    std::unordered_map<std::string, size_t>  name_to_idx_;
+};
+
+#ifdef GGML_USE_CUDA
+// Fast CUDA helpers for YAQA Kronecker accumulation & reverse-mode linear VJP (in amp_yaqa_cuda.cu).
+bool amp_yaqa_cuda_gemm_nt(
+        const float * A_host, int64_t M, int64_t K, // [M, K] row-major
+        const float * B_host, int64_t N,            // [N, K] row-major -> C = A @ B^T [M, N]
+        float * C_host);
+
+bool amp_yaqa_cuda_gemm_nn(
+        const float * A_host, int64_t M, int64_t K, // [M, K] row-major
+        const float * B_host, int64_t N,            // [K, N] row-major -> C = A @ B [M, N]
+        float * C_host,
+        bool accumulate = false);
+
+bool amp_yaqa_cuda_weighted_syrk_f64(
+        const float * X_host,   // [T, D] row-major
+        const float * w_host,   // [T] non-negative token weights (or nullptr for uniform 1.0)
+        int64_t T, int64_t D,
+        double * acc_full_f64); // [D, D] full symmetric FP64 accumulator
+
+// In-place CUDA FP16 scale-header patcher for AITk / AIF25_V3 / AI65NL / AI8H tensors (<1% RAM overhead!).
+// hdr_kind: 0 = standard 32B d[16] at offset 0; 1 = AI65NL alternating 1664/0; 2 = AI8H 64B uint32 ds[16] (patches low 16 bits at 4*r).
+bool amp_yaqa_cuda_patch_v3_scales(
+        void * dev_tensor_ptr,
+        const uint16_t * d0_u16_host, // [n_slabs * n_sp * 16] original FP16 scales
+        const float * row_mul_host,   // [n_slabs * 16] per-row positive multipliers
+        int64_t n_slabs,
+        int64_t n_sp,
+        size_t slab_b,
+        size_t blk_b,
+        int hdr_kind);
+
+// Resident GPU FP16 weight cache for W(delta) = diag(mul) * W0 (zero per-sequence weight dequant/H2D).
+bool amp_yaqa_cuda_wcache_has(const void * key);
+bool amp_yaqa_cuda_wcache_put_f32_as_fp16(const void * key, const float * W_host, int64_t M, int64_t K);
+void amp_yaqa_cuda_wcache_clear();
+bool amp_yaqa_cuda_wcache_mul_mat_bwd(
+        const void * key,
+        const float * g_out_host,     // [T, M] row-major
+        const float * row_mul_host,   // [M] or nullptr
+        int64_t T, int64_t M, int64_t K,
+        float * g_in_host);           // [T, K] row-major
+
+// Direct on-GPU dequant (Q8_0/F16/BF16/F32 and all AmpInt+ v3 formats) + cublasSgemm backward.
+// Accepts both VRAM-resident device pointers and host-resident tensors (via slice H2D staging).
+bool amp_yaqa_cuda_direct_mul_mat_bwd(
+        int ggml_type_id,
+        const void * dev_w_ptr,
+        const float * g_out_host,     // [T, M] row-major
+        int64_t T, int64_t M, int64_t K,
+        float * g_in_host);           // [T, K] row-major
+
+// Direct on-GPU dequant (Q8_0/F16/BF16/F32 and all AmpInt+ v3 formats) + cublasSgemm backward for active
+// 3D MoE experts packed contiguously by expert (supports both VRAM-resident and host-resident expert stacks).
+bool amp_yaqa_cuda_direct_mul_mat_id_bwd(
+        int ggml_type_id,
+        const void * dev_w_ptr,
+        int64_t M, int64_t K, int64_t E,
+        size_t expert_byte_stride,
+        const int32_t * active_exps,
+        const int64_t * exp_offsets,
+        int64_t n_active,
+        const float * g_ex_all_host,  // [exp_offsets[n_active], M]
+        float * gin_ex_all_host);     // [exp_offsets[n_active], K]
+
+// Fused on-GPU tail-lumped KL / smooth EAR logit gradient + lm_head backward (standard & v3 types, VRAM or host).
+bool amp_yaqa_cuda_logit_grad_and_lm_head(
+        const float * const * logit_ptrs_host,
+        const AmpReverseTape::CudaLogitTargets & targets,
+        int lm_head_type_id,
+        const void * lm_head_dev_ptr,
+        int64_t K_embd,
+        float * G_embd_host,          // [T, K_embd] row-major
+        double * loss_sum_out);
+
+// Exact on-GPU causal FLASH_ATTN_EXT backward (supports arbitrary kv_len, optional kq_mask, and pos_off).
+bool amp_yaqa_cuda_flash_attn_bwd(
+        const float * Q_host,         // [n_h, T, d]
+        const float * K_host,         // [n_h_kv, kv_len, d]
+        const float * V_host,         // [n_h_kv, kv_len, dv]
+        const float * mask_host_opt,  // [T, kv_len] or nullptr
+        const float * g_out_host,     // [T, n_h, dv]
+        int64_t T, int64_t kv_len,
+        int64_t n_h, int64_t n_h_kv,
+        int64_t d, int64_t dv,
+        float scale,
+        int64_t pos_off,
+        float * gq_host,
+        float * gk_host,
+        float * gv_host);
+
+// GPU Pass-A teacher top-K extraction: computes exact FP64 max/lse + collects <= max_cand top-logit candidates per token.
+// Returns false on CUDA error; sets overflow_out[t]=1 on rare pathological flat distributions for exact CPU fallback.
+struct AmpCudaTeacherTopKOut {
+    std::vector<float>   mx;            // [T]
+    std::vector<double>  inv_se;        // [T]
+    std::vector<int32_t> cand_counts;   // [T]
+    std::vector<uint8_t> overflow;      // [T]
+    std::vector<int32_t> cand_ids;      // [T * max_cand]
+    std::vector<float>   cand_vals;     // [T * max_cand] (raw logits)
+    int32_t              max_cand = 2048;
+};
+bool amp_yaqa_cuda_extract_teacher_topk(
+        const float * const * logit_ptrs_host,
+        int32_t T,
+        int32_t n_vocab,
+        int32_t top_k_cap,
+        AmpCudaTeacherTopKOut & out);
+
+// GPU validation batch evaluator: computes exact loss (mode 0/1/2), val_kl (teacher top-256), EAR@50,
+// and extracts exact student top-K (top_k <= 64) logits/IDs for exact host sampler_ear.
+struct AmpCudaValBatchOut {
+    std::vector<double>  loss;          // [T]
+    std::vector<double>  kl;            // [T]
+    std::vector<double>  ear50;         // [T]
+    std::vector<int32_t> stu_top_ids;   // [T * top_k]
+    std::vector<float>   stu_top_vals;  // [T * top_k]
+    std::vector<uint8_t> stu_overflow;  // [T] (rare flat fallback)
+};
+bool amp_yaqa_cuda_eval_val_batch(
+        const float * const * logit_ptrs_host,
+        const AmpReverseTape::CudaLogitTargets & loss_targets,
+        const std::vector<int32_t> & kl_offsets,   // [T + 1] (top-256 teacher IDs/probs)
+        const std::vector<int32_t> & kl_ids,
+        const std::vector<float> &   kl_probs,
+        const std::vector<float> &   kl_p_tail,    // [T]
+        const std::vector<float> &   t_lshift50,   // [T * 50] teacher shifted logits (padded with -1e30)
+        const std::vector<int32_t> & t_ids50,      // [T * 50] teacher IDs (padded with -1)
+        const std::vector<int32_t> & t_n50,        // [T]
+        int32_t sampler_top_k,
+        AmpCudaValBatchOut & out);
+
+// GPU elementwise backward kernels for hot Pass-B ops (zero persistent VRAM, reuses YaqaScratch).
+bool amp_yaqa_cuda_rms_norm_bwd(
+        const float * x_host, const float * g_out_host,
+        int64_t n_rows, int64_t K, float eps,
+        float * gx_host);
+
+bool amp_yaqa_cuda_glu_split_bwd(
+        const float * gate_host, const float * up_host, const float * g_out_host,
+        int64_t nel, int glu_op,
+        float * g_gate_host, float * g_up_host,
+        float alpha = 1.702f, float limit = 0.0f);
+
+bool amp_yaqa_cuda_mul_eq_bwd(
+        const float * x0_host, const float * x1_host, const float * g_out_host,
+        int64_t nel,
+        float * g0_host, float * g1_host);
+
+bool amp_yaqa_cuda_mul_1d_bwd(
+        const float * x0_host, const float * w1_host, const float * g_out_host,
+        int64_t n_rows, int64_t s0,
+        float * g0_host, float * gw_host);
+#endif
+
+} // namespace amp

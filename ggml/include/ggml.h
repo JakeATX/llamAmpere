@@ -315,9 +315,9 @@ extern "C" {
         // AIF25_U2 with one FP16 row scale per 512 columns: four 640-byte pair-stream chunks share 16 row scales,
         // 2592 bytes per 16x512 block (2.53125 bpw). For matrix widths that divide by 512 but not by 640.
         GGML_TYPE_AIF25_U2_512 = 127,
-        // AITk_U2 (k = 2/3) with one fp16 row scale per 512 K: block = 16 rows x 512 K = [16 fp16 scales][4 chunks x 16 tiles x 16k bytes],
+        // AITk_U2 (k = 2/3/4) with one fp16 row scale per 512 K: block = 16 rows x 512 K = [16 fp16 scales][4 chunks x 16 tiles x 16k bytes],
         // 64k + 2 bytes per row and block, k + 0.03125 bpw. Same tiles, constants and level rule as AITk_U2. For matrix widths that
-        // divide by 512 but not by 640. Dense MUL_MAT kernels only (no expert-bank / MUL_MAT_ID kernels).
+        // divide by 512 (both dense MUL_MAT and 3D MoE MUL_MAT_ID).
         GGML_TYPE_AIT2_U2_512 = 128,
         GGML_TYPE_AIT3_U2_512 = 129,
         GGML_TYPE_AIT4_U2_512 = 130, // the 4-bit sibling: 258 bytes per row and block, 4.03125 bpw
@@ -392,7 +392,10 @@ extern "C" {
         // AIF25_V3 (IH3-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 2.5-bit):
         GGML_TYPE_AIF25_V3     = 155, // SPAN=256 (H256), 1,312 B per 16x256 slab (82 B/row, 2.5625 bpw), K % 256 == 0
         GGML_TYPE_AIF25_V3_128 = 156, // SPAN=128 (H128),   672 B per 16x128 slab (42 B/row, 2.6250 bpw), K % 128 == 0
-        GGML_TYPE_COUNT        = 157,
+        // AIF35_V3 (IH4-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 3.5-bit, 7 bits/pair):
+        GGML_TYPE_AIF35_V3     = 157, // SPAN=256 (H256), 1,824 B per 16x256 slab (114 B/row, 3.5625 bpw), K % 256 == 0
+        GGML_TYPE_AIF35_V3_128 = 158, // SPAN=128 (H128),   928 B per 16x128 slab ( 58 B/row, 3.6250 bpw), K % 128 == 0
+        GGML_TYPE_COUNT        = 159,
     };
 
     // [TAG_GGML_PREC]
@@ -456,6 +459,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_F8_E4M3  = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
         GGML_FTYPE_MOSTLY_AI8H     = 33, // except 1d tensors (Hadamard-rotated 8-bit slabs)
         GGML_FTYPE_MOSTLY_AIF25_V3 = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
+        GGML_FTYPE_MOSTLY_AIF35_V3 = 60, // 3.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
     };
 
     // available tensor operations:
@@ -590,6 +594,14 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_GDP_NET, // appended last: existing op ids (sent as numbers over RPC) do not move
+
+        GGML_OP_SPARSE_MQA, // appended last: existing op ids (sent as numbers over RPC) do not move
+
+        GGML_OP_M5_RES, // [M5-RES] Mistral 5 Nano three-stream residual: write of one sublayer + read and RMS norm of the next
+
+        GGML_OP_M5_MOE, // appended last: no existing opcode moves (RPC); GDP / ATTN / RES do the same, renumbered at merge
 
         GGML_OP_COUNT,
     };
@@ -990,6 +1002,72 @@ extern "C" {
         return (t->flags & GGML_WEIGHT_ROLE_DRAFT) != 0;
     }
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
+
+    // [NANO-CLIMB Unit B] Provenance marker (bit 20 of tensor->flags) set by the NemoChonk Nano loader
+    // only when LLAMA_NANO_FUSE_TAIL=1 is active, gating the N=1 hyper-connection write_add and dual_rms_norm
+    // CUDA matchers to verified Nano trunk weights (excludes Flash, MTP/draft models, and unmarked graphs).
+#define GGML_TENSOR_FLAG_NANO_HC_TAIL (1 << 20)
+    static inline void ggml_set_nano_hc_tail(struct ggml_tensor * t) {
+        if (t != NULL) {
+            t->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
+        }
+    }
+    static inline bool ggml_is_nano_hc_tail(const struct ggml_tensor * t) {
+        if (t == NULL) {
+            return false;
+        }
+        bool has_nano  = false;
+        bool has_draft = false;
+        const struct ggml_tensor * root = NULL;
+        const struct ggml_tensor * p    = t;
+        for (int depth = 0; p != NULL && depth < 64; ++depth) {
+            if ((p->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                has_nano = true;
+            }
+            if (ggml_weight_role_is_draft(p)) {
+                has_draft = true;
+            }
+            if (p->op == GGML_OP_NONE) {
+                // A raw view has lost its logical parent, including any draft or compute ancestry.
+                if (p->src[0] != NULL || p->view_src != NULL) {
+                    return false;
+                }
+                root = p;
+                break;
+            }
+            if (p->op == GGML_OP_VIEW || p->op == GGML_OP_RESHAPE ||
+                    p->op == GGML_OP_PERMUTE || p->op == GGML_OP_TRANSPOSE) {
+                if (p->src[0] == NULL || p->view_src == NULL || p->src[0] == p) {
+                    return false;
+                }
+                p = p->src[0];
+                continue;
+            }
+            return false;
+        }
+        if (root == NULL || root->op != GGML_OP_NONE || root->view_src != NULL) {
+            return false;
+        }
+        if (t->view_src != NULL) {
+            const struct ggml_tensor * sr = t->view_src;
+            for (int depth = 0; sr != NULL && sr->view_src != NULL && depth < 64; ++depth) {
+                if ((sr->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                    has_nano = true;
+                }
+                if (ggml_weight_role_is_draft(sr)) {
+                    has_draft = true;
+                }
+                if (sr->view_src == sr) {
+                    return false;
+                }
+                sr = sr->view_src;
+            }
+            if (sr != root) {
+                return false;
+            }
+        }
+        return has_nano && !has_draft;
+    }
 
     //
     // operations on tensors with backpropagation
@@ -2748,6 +2826,17 @@ extern "C" {
             int                   n_used,
             int                   timeout_ms);
 
+    // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1): make the lookup `slots` (from ggml_moe_og_slots) drop low-weight COLD routes on the device: per token,
+    // rank the routes by `weights` (F32, one per id, same order as the ids), protect the top `rank_floor`, and drop resident-miss routes from the
+    // lowest rank up while their summed weight stays within `budget` x the token's total (the host SSD-skip rule). A dropped route becomes the masked
+    // id -1 (no miss, no host record, exact-zero expert output, weights not renormalised). No host sync, one graph for every token.
+    GGML_API struct ggml_tensor * ggml_moe_og_slots_skip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * slots,
+            struct ggml_tensor  * weights,
+            float                 budget,
+            int                   rank_floor);
+
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
             float                 start,
@@ -3147,14 +3236,111 @@ extern "C" {
     // final-state block (the K slots plus emit_mode 2's padding)
     GGML_API int64_t ggml_gated_delta_net_ingr_region(int64_t S_v, int64_t g_width, int64_t H, int64_t n_seqs, int64_t K, int32_t emit_mode);
 
-    // op_params[4] bitmask flags for ggml_gated_delta_net (emit_mode 1 and 2 only)
+    // op_params[4] bitmask flags for ggml_gated_delta_net
     #define GGML_GDN_FLAG_NO_RECORD 1
+    #define GGML_GDN_FLAG_RING_FINAL 2 // fork: K=1 full state, use the destination row of a fused SET_ROWS
 
     // emit_mode 1 or 2 only: skip writing the K ingredient slots in the recurrence op (attention
     // output, final-state block and checkpoint block are unchanged) so an external recorder can
     // fill them separately. Flag off (0) is the default.
     GGML_API void ggml_gated_delta_net_set_no_record(struct ggml_tensor * gdn, bool no_record);
     GGML_API bool ggml_gated_delta_net_get_no_record(const struct ggml_tensor * gdn);
+
+    // GDP linear attention (Mistral 5 Nano): R rank-1 delta-rule updates per token on one D x Dv state per head, in
+    // one op (D = key width 128, Dv = value width 64, R = 3 updates). Per head and token n of a sequence:
+    //   S <- exp(decay[h,n]) * S                 (decay only on the first update; decay is a log, <= 0)
+    //   for a in 0..R-1:  S <- S + k_a ((v_a - S^T k_a) * beta_a)^T
+    //   out = S^T q / sqrt(D)                    (q is read after the last update; only one q per token)
+    // q and k are expected L2-normalised by the caller (the op does not normalise). Same maths as running
+    // ggml_gated_delta_net R times per token on a zero-padded D x D state, without the padding (exact in real
+    // arithmetic; see tests/gdp_net_ref.py and the CPU reference in ggml-cpu/gdp-net.cpp).
+    //
+    //   q     : [D, H, N]        N = n_seqs * T tokens, sequence-major (token n = seq * T + t); rows contiguous
+    //   k     : [D, H, R, N]     update-minor within a token (the layout of the conv output split); rows contiguous
+    //   v     : [Dv, H, R, N]    same; rows contiguous
+    //   beta  : [H, R, N]        contiguous
+    //   decay : [H, N]           contiguous, log of the decay factor
+    //   state : [D, Dv, H, n_seqs]  initial state; element (i, j) at i + D*j: row j = column j of S, contiguous over the key index
+    //
+    // result [Dv*H, N + n_snap*D*n_seqs] F32: the attention rows [Dv, H, N] (index (n*H + h)*Dv + j), then n_snap
+    // state snapshots of D*Dv*H*n_seqs floats each, most recent first: slot 0 = the state after the sequence's last
+    // token, slot s = s tokens back. A sequence shorter than n_snap leaves its older slots untouched. Rollback of
+    // rejected draft tokens = keep slot s. Same convention as ggml_gated_delta_net emit_mode 0.
+    // ggml_gdp_net_set_seq_len gives each sequence its own length (<= T); tokens past it are skipped, their
+    // attention rows are zero, and slots count back from the sequence's own last token.
+    GGML_API struct ggml_tensor * ggml_gdp_net(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * decay,
+            struct ggml_tensor  * state,
+            int64_t               n_snap);
+
+    // lens: I32 [n_seqs], 0 <= lens[s] <= T = N / n_seqs. Without it every sequence has T tokens.
+    GGML_API void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens);
+
+    // limits enforced by the validator
+    #define GGML_GDP_MAX_SNAP 64            // n_snap
+    #define GGML_GDP_MAX_TOKENS_PER_SEQ (1 << 20) // T
+
+    // Deferred tape-folding + single-kernel SMEM-fused GDP mode (op_params[1] on GGML_OP_GDP_NET).
+    // Strictly bounded to verify/decode batches (0 <= T <= max_tape <= GGML_GDP_TAPE_MAX_TOK); T == 0 is flush-only.
+    #define GGML_GDP_MODE_STANDARD       0
+    #define GGML_GDP_MODE_TAPEFOLD       1
+    #define GGML_GDP_TAPE_MAX_TOK        8
+    #define GGML_GDP_TF_CTRL_STRIDE      8
+    #define GGML_GDP_TF_FLAG_COMMIT_CUR  1
+    #define GGML_GDP_TF_FLAG_WRITE_TAPE  2
+    #define GGML_GDP_TF_TREE_MASK_BITS   0xFFu
+    #define GGML_GDP_TF_TREE_PARENT_SH   8
+    #define GGML_GDP_TF_TREE_PARENT_BIT  (1u << 29)
+
+    // Compact per-token tape float count across all H heads: H * (D + R * (D + Dv) + R + 1).
+    GGML_API int64_t ggml_gdp_tapefold_tape_elems_per_tok(int64_t H, int64_t D, int64_t Dv, int64_t R);
+
+    // Fused deferred tape-fold GDP op (GGML_OP_GDP_NET with mode == GGML_GDP_MODE_TAPEFOLD):
+    //   src[0]  = state       : F32 [D * Dv * H, mem_size]             (committed S_commit, updated in-place)
+    //   src[1]  = conv_state  : F32 [(K_conv - 1) * C_conv, mem_size]  (committed R_commit, updated in-place)
+    //   src[2]  = tape        : F32 [2 * max_tape * tape_tok, mem_size](2 ping-pong verify tape banks)
+    //   src[3]  = conv_w      : F32 [K_conv, C_conv]                   (causal depthwise conv1d weights)
+    //   src[4]  = ctrl        : I32 [GGML_GDP_TF_CTRL_STRIDE, S]       (per-seq control block)
+    //   src[5]  = lparams     : F32 [Dv * H + 2 * H]                   (ssm_norm, dt_b, ssm_a; NULL when T == 0)
+    //   src[6]  = raw_q       : F32 [D * H, N]                         (N = T * S; NULL when T == 0)
+    //   src[7]  = raw_k       : F32 [D * H * R, N]                     (NULL when T == 0)
+    //   src[8]  = raw_v       : F32 [Dv * H * R, N]                    (NULL when T == 0)
+    //   src[9]  = raw_beta    : F32 [H * R, N]                         (NULL when T == 0)
+    //   src[10] = raw_alpha   : F32 [H, N]                             (NULL when T == 0)
+    //   src[11] = raw_wg      : F32 [Dv * H, N]                        (NULL when T == 0)
+    // Result: F32 [Dv * H, N] gated-RMSNorm output when T > 0, or F32 [1] dummy when T == 0 (flush-only).
+    GGML_API struct ggml_tensor * ggml_gdp_net_tapefold(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * conv_state,
+            struct ggml_tensor  * tape,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * ctrl,
+            struct ggml_tensor  * lparams,
+            struct ggml_tensor  * raw_q,
+            struct ggml_tensor  * raw_k,
+            struct ggml_tensor  * raw_v,
+            struct ggml_tensor  * raw_beta,
+            struct ggml_tensor  * raw_alpha,
+            struct ggml_tensor  * raw_wg,
+            int64_t               H,
+            int64_t               D,
+            int64_t               Dv,
+            int64_t               R,
+            int64_t               T,
+            int64_t               max_tape,
+            float                 l2_eps,
+            float                 rms_eps,
+            float                 decay_min);
+
+    // The one shape / type / stride / output-size check, used by the constructor and by every backend's supports_op
+    // (and so for nodes rebuilt from the wire): validates both GGML_GDP_MODE_STANDARD and GGML_GDP_MODE_TAPEFOLD.
+    GGML_API bool ggml_gdp_net_valid(const struct ggml_tensor * op);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize
@@ -3231,6 +3417,68 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // Sparse multi-query attention over picked rows (Mistral 5 Nano "DSA" layers, lane M5-ATTN).
+    // H query heads (16) of D (256) share ONE key/value head. No positional encoding. Each query token attends
+    // only to the positions listed in its row of `indices`; nothing else is read.
+    //   q        F32 [D, H, T, ns]   queries (already in the cache basis, e.g. after ggml_turbo_wht for SJ-KVaRN)
+    //   k, v     F16/Q8_0/TQ6_0 [D, rows, 1, ns]  the EXACT rows of the SJ-KVaRN cache (sink + ring, see
+    //            ggml_flash_attn_ext_set_sj_kvarn); with no body they are the whole cache (S = 0, cap = rows)
+    //   indices  I32 [topk, T, 1, ns]  absolute positions, any order, -1 = unused; positions >= the query's
+    //            causal bound min(N, QPOS0 + t + 1) are ignored (so the unused slots of ggml_top_k, which point at
+    //            masked keys, need no -1 fix up)
+    //   desc     I32 [desc_len, ns]  ggml_sj_kvarn_desc rows, one per stream (S, CAP, B, N, QPOS0, G, D, RECBYTES, ...)
+    // dst F32 [D, H, T, ns]: softmax(scale * q.K[p]) over the valid picks, applied to V[p]. No valid pick -> zeros.
+    // Picks are processed in ascending position order (result does not depend on the order top-k returned them).
+    GGML_API struct ggml_tensor * ggml_sparse_mqa(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * indices,
+            struct ggml_tensor  * desc,
+            float                 scale);
+
+    // sealed body: positions S <= p < B live in SJ-KVaRN records of `body` (same pool, table and record layout as
+    // ggml_flash_attn_ext_set_sj_kvarn); picks in the sink or the ring are read from k / v. group = G, the tokens per
+    // record. The body format (scalar, trellis, Turbo) is read from body->op_params[7] as the cache sets it. The CUDA
+    // kernel takes only scalar bodies, bits 4/4, G = 128, D = 256; the CPU reference takes scalar and trellis bodies.
+    // A descriptor that disagrees with these parameters (G, D, record bytes, table length, record or ring bounds) makes
+    // the stream's output zeros: nothing is read outside k, v, body or desc.
+    GGML_API void ggml_sparse_mqa_set_sj_kvarn(
+            struct ggml_tensor * a,
+            struct ggml_tensor * body,
+            int32_t              bits_k,
+            int32_t              bits_v,
+            int32_t              group);
+
+    GGML_API bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a);
+
+    // The shape / type / stride / size check of the CPU reference (also its supports_op): types, shapes, element strides,
+    // view offsets and base addresses aligned for scalar loads, K and V rows packed or strided but never overlapping, H = 16
+    // and D = 256, topk in [1, 4096], T and ns in 64-bit (T, ns <= 65535, ns*T*next_pow2(topk) <= 2^28), desc length >=
+    // GGML_SJKVARN_DESC_N_ENTRIES, a body only as a CONTIGUOUS I8 run of whole records (scalar or trellis format) with the
+    // parameters set by ggml_sparse_mqa_set_sj_kvarn. CUDA adds 16-byte alignment, F16/Q8_0 rows, scalar 4/4, G = 128
+    // (ggml-sparse-mqa.h, ggml_sparse_mqa_cuda_ok).
+    GGML_API bool ggml_sparse_mqa_valid(const struct ggml_tensor * op);
+
+    // Top-k selection for ggml_sparse_mqa, built from ggml_lightning_indexer (Q8_0 keys [128, 1, n_kv, ns] on CUDA take
+    // the INT8 tensor-core scorer for >= 8 tokens and the DP4A scorer below that) + ggml_top_k. mask is the range mask of
+    // ggml_lightning_indexer (I32 [2, T, 1, ns] = [0, causal bound)). The T tokens are scored in tiles so that a tile's
+    // F32 scores [n_kv, tile, 1, ns] stay under max_score_bytes (0 = 512 MiB; at least one token's scores, 4*n_kv*ns bytes, or it asserts). Returns I32 [topk, T, 1, ns].
+    GGML_API struct ggml_tensor * ggml_sparse_mqa_select(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            int32_t               topk,
+            size_t                max_score_bytes);
+
+    // Prefill batches: true when the per-query gather is expected to beat a masked tiled pass (flash attention over the
+    // whole context with a top-k mask) at this context depth. The crossover is a measured setting: GGML_SMQA_XOVER
+    // (tokens of depth, default 8192 = an ESTIMATE from arithmetic, 0 = always gather, -1 = never gather).
+    GGML_API bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk);
 
     // Fused QSA k-pool update: mean over kpool raw rows -> RMSNorm -> RoPE -> scatter into pooled cache.
     // Writes pooled rows in-place through the returned view tensor; skips entries with dst_rows[p] < 0.
@@ -3353,6 +3601,17 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // Packed 1-bit top-k sparse attention mask from causal/range bounds (built on GGML_OP_TOP_K_MASK, op_params[0] = 3):
+    // mrange: [2,      m1,  m2,  m3]  i32, per-row half-open visible cell range [lo, hi)
+    // top_k:  [n_top,  ne1, ne2, ne3] i32, selected cell indices of each row
+    // n_kv:   total KV cells (multiple of 32)
+    // res:    [n_kv/32, ne1, ne2, ne3] i32, bit (c & 31) of word (c >> 5) is 1 iff c is in top_k and lo <= c < hi
+    GGML_API struct ggml_tensor * ggml_top_k_mask_packed_mrange(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mrange,
+            struct ggml_tensor  * top_k,
+            int64_t               n_kv);
+
     // Packed 32-bit grammar bitmask apply (built on GGML_OP_TOP_K_MASK, op_params[0] = 1):
     // logits:  [n_vocab, n_rows] f32
     // bitmask: [(n_vocab + 31)/32, n_rows] i32 (bit b of word w == 1 keeps token 32*w+b, else -inf)
@@ -3434,6 +3693,100 @@ extern "C" {
             int32_t               kernel_size,
             int32_t               group_size,
             int32_t               side);
+
+#define GGML_M5_RES_MAX_EMBD 8192 // widest n_embd the fused op accepts (Nano 3072)
+
+    // [M5-RES] Mistral 5 Nano (NemoChonk) three-stream residual, fused: the WRITE of one sublayer and the READ + RMS norm of
+    // the next one (up to two reads: the attention read and the shortcut-MoE read) in one op.
+    //
+    //   S' [s]  = sum_i mix[s, i]*S[i] + wscale[s]*u            (write; mix is the 3x3 retention matrix, in the GGUF diagonal)
+    //   xn_j    = rms_norm(sum_s rd_j[s]*S'[s]) * gamma_j        (read j = 0, 1; RMS over n_embd, eps)
+    //
+    // streams: F32 [n_embd, 3, n_tokens]; any element strides (a stream-innermost [3, n_embd*n_tokens] tensor passes as the
+    //          permuted view with nb = {12, 4, 12*n_embd}); the stream index is the second dimension
+    // update:  F32 [n_embd, n_tokens] with nb[0] == 4, or NULL = read only (S' = S, nothing is written back)
+    // mix:     F32 [3, 3] (ne exactly {3, 3, 1, 1}), mix[o*3 + i] = coefficient of input stream i in output stream o (ggml ne = {3 in, 3 out}); NULL if update is NULL
+    // wscale:  F32 [3] (ne {3, 1, 1, 1}); NULL if update is NULL
+    // rd0, rd1: F32 [3] read weights; gamma0, gamma1: F32 [n_embd] norm weights. rd1 and gamma1 are NULL or both set.
+    //
+    // result: F32 [n_embd, 3*(update != NULL) + n_read, n_tokens], contiguous. With an update, slots 0..2 are the new
+    // streams S' and slots 3.. the normalized reads; without one, only the reads. Use ggml_m5_res_streams / ggml_m5_res_read.
+    // No accumulation order is promised beyond sequential float adds (stream 0, 1, 2); the sum of squares is a block reduction.
+    GGML_API struct ggml_tensor * ggml_m5_res(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * update,
+            struct ggml_tensor  * mix,
+            struct ggml_tensor  * wscale,
+            struct ggml_tensor  * rd0,
+            struct ggml_tensor  * gamma0,
+            struct ggml_tensor  * rd1,
+            struct ggml_tensor  * gamma1,
+            float                 eps);
+
+    // views of a ggml_m5_res result: the new streams [n_embd, 3, n_tokens] and read j as [n_embd, n_tokens]
+    GGML_API struct ggml_tensor * ggml_m5_res_streams(struct ggml_context * ctx, struct ggml_tensor * res);
+    GGML_API struct ggml_tensor * ggml_m5_res_read   (struct ggml_context * ctx, struct ggml_tensor * res, int j);
+
+    // true if op is a well-formed GGML_OP_M5_RES (types, shapes, strides, sizes); the CPU and CUDA supports_op use it
+    GGML_API bool ggml_m5_res_valid(const struct ggml_tensor * op);
+
+    // Mistral 5 Nano routed experts (M5-MOE): per route up (K1 -> F), clamped squared ReLU, down (F -> K1); NO gate matrix.
+    //   act(z) = relu(limit * tanh(z / limit))^2          (limit = squared_relu_tanh_clamp_scale = 16; a soft clamp)
+    // One op, three modes (op_params[0], ggml_m5_moe_mode); all F32 activations, contiguous. Maths and the plain-op equivalent: tests/m5_moe_ref.py.
+    //
+    // GGML_M5_MOE_EXPERTS: for every (route r, token t), unweighted: Y[:, r, t] = scale_dn * down_e . act(scale_up * up_e . x[:, t])
+    //   with e = the route's id in its group; a route no group owns (id < 0 or >= E in every group) gets zeros. Up to two groups
+    //   (the hot and the cold bucket of a layer), each with its own weights, ids and format; a route belongs to at most one group
+    //   (group 0 wins). x [K1, T]; per group (struct ggml_m5_moe_group):
+    //     ids  I32 [R, T]: expert ids; with `map` the LOGICAL ids of the router (the same tensor for both groups) and without it
+    //          the group's own ids (bucket-local ids, or MoE-cache slots, -1 for a route another group owns)
+    //     map  optional F32 [n_expert + 1]: logical id -> group-local slot, -1 for the other group's experts (the maps of
+    //          llama-moe-bucket.h; entry n_expert is the -1 sentinel). Done inside the op: no remap nodes in the graph
+    //     up [K1, F, E_g], down [F, K1, E_g]: any weight type the backend can read, expert stride from nb[2], so an MoE-cache
+    //          bank with slot ids works exactly like for mul_mat_id
+    //     rs   optional F32 [R, T, 2] per-route output scales gathered by the caller (row 0 multiplies the up output before the
+    //          activation, row 1 the down output)
+    //   Result Y [K1, R, T]: the layout of the mul_mat_id down output, so routes can be added to other passes.
+    // GGML_M5_MOE_ACT: result = act(src) elementwise (the prefill path: plain mul_mat_id, this op, plain mul_mat_id).
+    // GGML_M5_MOE_REDUCE: out[:, t] = norm(sum_r w[r, t] * (y0[:, r, t] + y1[:, r, t])), routes added in ascending order;
+    //   norm = rms_norm(.., eps) * norm_w when norm_w is given. y1 and norm_w optional.
+    enum ggml_m5_moe_mode { GGML_M5_MOE_EXPERTS = 0, GGML_M5_MOE_ACT = 1, GGML_M5_MOE_REDUCE = 2 };
+
+    struct ggml_m5_moe_group {
+        struct ggml_tensor * ids;
+        struct ggml_tensor * map;   // optional
+        struct ggml_tensor * up;
+        struct ggml_tensor * down;
+        struct ggml_tensor * rs;    // optional
+    };
+
+    // g1 may be NULL (one group)
+    GGML_API struct ggml_tensor * ggml_m5_moe_experts(
+            struct ggml_context            * ctx,
+            struct ggml_tensor             * x,
+            const struct ggml_m5_moe_group * g0,
+            const struct ggml_m5_moe_group * g1,
+            float                            limit);
+
+    GGML_API struct ggml_tensor * ggml_m5_moe_act(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 limit);
+
+    GGML_API struct ggml_tensor * ggml_m5_moe_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * y0,
+            struct ggml_tensor  * y1,
+            struct ggml_tensor  * wts,
+            struct ggml_tensor  * norm_w,
+            float                 eps);
+
+    GGML_API int32_t ggml_m5_moe_mode(const struct ggml_tensor * t);
+
+    // The one per-mode validator (sources present, types, dims > 0, layout, extents, destination shape). The constructors assert it
+    // and every backend's supports_op calls it first: a graph that arrives without the constructors (RPC deserialisation) is checked too.
+    GGML_API bool ggml_m5_moe_valid(const struct ggml_tensor * t);
 
     // custom operators
 

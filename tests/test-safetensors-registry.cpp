@@ -1277,6 +1277,38 @@ int main(int argc, char ** argv) try {
             require(actual == expected, "streamed expert order/bytes differ");
         };
         check_stack(llama_safetensors_qwen4exp_importer(path, config, llama_safetensors_io_mode::BUFFERED));
+        {
+            // Mixed-width experts (EXL3_MIX): the streamed blob must carry the header and offset
+            // table that materialize() writes, or a mapped CPU load finds the tensor incomplete.
+            const auto mixed_path = dir.path / "qwen-streamed-exl3-mix";
+            std::vector<tensor_fixture> mixed;
+            const size_t words[2] = {32, 48}; // int16 words per 16x16 tile: K = 2 and K = 3
+            for (int e = 0; e < 2; ++e) {
+                const auto module = "model.layers.0.mlp.experts." + std::to_string(e) + ".gate_proj";
+                std::vector<uint8_t> trellis(8 * 8 * words[e] * 2);
+                for (size_t i = 0; i < trellis.size(); ++i) trellis[i] = uint8_t(e * 97 + i / 64 * 11 + i % 64);
+                mixed.push_back({module + ".trellis", "I16", {8, 8, words[e]}, trellis});
+                mixed.push_back({module + ".suh", "F16", {128}, std::vector<uint8_t>(256, 0)});
+                mixed.push_back({module + ".svh", "F16", {128}, std::vector<uint8_t>(256, 0)});
+                mixed.push_back({module + ".mul1", "I32", {}, std::vector<uint8_t>(4)});
+            }
+            write_single_shard_model(mixed_path, mixed);
+            write_text(mixed_path / "tokenizer.json", "{}");
+            const llama_safetensors_qwen4exp_importer importer(mixed_path, config, llama_safetensors_io_mode::BUFFERED);
+            const std::string name = "blk.0.ffn_gate_exps.weight";
+            ggml_type type;
+            std::array<int64_t, GGML_MAX_DIMS> ne;
+            require(importer.describe(name, type, ne) && type == GGML_TYPE_EXL3_MIX, "mixed-width stack is not EXL3_MIX");
+            const auto expected = importer.materialize(name, type, size_t(ne[0]));
+            std::vector<uint8_t> actual;
+            require(importer.can_stream(name), "mixed-width stack did not select streaming");
+            importer.stream(name, [&](const void * ptr, size_t count) {
+                const auto * data = static_cast<const uint8_t *>(ptr);
+                actual.insert(actual.end(), data, data + count);
+            });
+            require(actual.size() == size_t(ne[0]), "streamed EXL3_MIX blob is incomplete");
+            require(actual == expected, "streamed EXL3_MIX blob differs from materialize()");
+        }
         config["model_type"] = "qwen3_5_moe_text";
         config["num_hidden_layers"] = 40;
         check_stack(llama_safetensors_qwen35_importer(path, config, llama_safetensors_io_mode::BUFFERED));

@@ -11,6 +11,7 @@
 #endif
 
 #include "../src/llama-grammar.h"
+#include "ggml-defaults.h"
 
 #include <cassert>
 #include <chrono>
@@ -67,7 +68,10 @@ static size_t n_checked = 0;
 
 static bool shared_rules_enabled() {
     const char * e = getenv("LLAMA_GRAMMAR_SHARED_RULES");
-    return e != nullptr && atoi(e) != 0;
+    if (e != nullptr && e[0] != '\0') {
+        return atoi(e) != 0;
+    }
+    return !ggml_defaults_legacy();
 }
 
 static void check_clone(const llama_grammar & g, const char * what) {

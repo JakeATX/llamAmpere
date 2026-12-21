@@ -13,6 +13,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,7 @@
 
 #include "llama-model.h"
 
+struct llama_cparams;
 struct llm_b1_ffn;
 
 struct llama_b1_stats {
@@ -87,6 +89,86 @@ public:
     }
 
     bool ok() const { return init_ok; }
+    bool has_plan() const { return !steps.empty() || fresh_buf != nullptr || carry_host_buf != nullptr; }
+
+    // Layer-major prefill for Nano (default ON; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables).
+    static bool nano_prefill_enabled() {
+        const char * value = std::getenv("LLAMA_NANO_B1_PREFILL");
+        if (value && *value) {
+            return std::atoll(value) != 0;
+        }
+        return !ggml_defaults_legacy();
+    }
+    static bool nano_model_single_gpu(const llama_model & model) {
+        if (model.n_gpu_layers() == 0 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+                model.n_layer_loop_slots > 0) {
+            return false;
+        }
+        int n_gpu = 0;
+        for (const auto & d : model.devices) {
+            if (d.dev != nullptr && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ++n_gpu;
+            }
+        }
+        return n_gpu == 1;
+    }
+    static bool nano_prefill_eligible_raw(
+            bool is_nano, bool single_gpu, bool has_host_experts,
+            bool op_offload, llama_context_type ctx_type, bool causal_attn,
+            bool embeddings, bool training, uint32_t n_seq_max) {
+        return nano_prefill_enabled() &&
+               is_nano &&
+               single_gpu &&
+               has_host_experts &&
+               op_offload &&
+               ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+               causal_attn &&
+               !embeddings &&
+               !training &&
+               n_seq_max <= 1;
+    }
+    static bool nano_prefill_eligible(const llama_model & model, const llama_cparams & cparams);
+    static int64_t nano_min_tokens() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MIN_TOKENS");
+        const int64_t v = value && *value ? std::atoll(value) : 512;
+        return std::max<int64_t>(256, v);
+    }
+    static int64_t nano_group_tokens() {
+        const char * value = std::getenv("LLAMA_NANO_B1_GROUP");
+        const int64_t v = value && *value ? std::atoll(value) : 0;
+        return std::max<int64_t>(0, v);
+    }
+    static size_t nano_carry_max_bytes() {
+        const char * value = std::getenv("LLAMA_NANO_B1_CARRY_MAX_MIB");
+        const int64_t mib = value && *value ? std::atoll(value) : 4096;
+        return (size_t) std::clamp<int64_t>(mib, 256, 65536) << 20;
+    }
+    static int64_t default_keep_free_mib(bool nano) {
+        if (const char * value = std::getenv("LLAMA_B1_KEEP_FREE_MIB"); value && *value) {
+            return std::atoll(value);
+        }
+        if (nano) {
+            if (const char * value = std::getenv("LLAMA_NANO_B1_KEEP_FREE_MIB"); value && *value) {
+                return std::atoll(value);
+            }
+            return 1024;
+        }
+        return 1536;
+    }
+    // Below ~16K tokens/pass, host carry reduces total PCIe traffic compared to small VRAM macro-chunks
+    // because 28 MoE layers (~45 GB) amortized over <16K tokens exceeds 29x2x36 KiB/tok wide-residual traffic.
+    static size_t nano_vram_carry_min_tokens() { return 16384; }
+    // Bound host carry ubatches per macro-pass by both the explicit carry cap and the 5 GiB RAM safety floor.
+    static size_t nano_fit_host_carry_group(uint64_t ram_available, size_t carry_bytes,
+            size_t max_carry_bytes, size_t requested) {
+        if (!carry_bytes || !requested) { return 0; }
+        const uint64_t ram_budget = carry_ram_budget(ram_available);
+        const uint64_t cap_bytes  = max_carry_bytes > 0 ? std::min<uint64_t>(ram_budget, max_carry_bytes) : ram_budget;
+        return (size_t) std::min<uint64_t>(requested, cap_bytes / carry_bytes);
+    }
+    void set_nano_prefill(bool value) { nano_prefill = value; }
+    bool is_nano_prefill() const { return nano_prefill; }
+    bool nano_prefill = false;
     static bool adaptive_passes_enabled(bool small_card) {
         const char * value = std::getenv("LLAMA_B1_ADAPTIVE_PASSES");
         return value && *value ? std::atoll(value) > 0 : small_card;
@@ -97,6 +179,10 @@ public:
     static uint32_t smaller_tail_ubatch(uint32_t tokens) {
         const uint32_t normal = smaller_ubatch(tokens);
         return normal ? normal : tokens > 1024 ? 1024 : tokens > 512 ? 512 : 0;
+    }
+    // Step down prompt ubatch on long contexts (256K/512K) when DSA score scratch + slots exceed VRAM.
+    static uint32_t smaller_nano_ubatch(uint32_t tokens) {
+        return tokens > 4096 ? 4096 : tokens > 2048 ? 2048 : tokens > 1024 ? 1024 : tokens > 512 ? 512 : 0;
     }
     // fork: leave half the spare RAM for page faults and cache growth after admission.
     static uint64_t carry_ram_budget(uint64_t available) {

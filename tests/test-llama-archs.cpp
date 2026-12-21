@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-defaults.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -826,6 +828,21 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        // layer 0: linear attention + dense FFN, layer 1: sparse attention + shortcut MoE (hyper-connection streams, latent experts)
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = 1;
+        ff[0] = ff_exp[1] = n_ff;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,     "score");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,       n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,  3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,   true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_KDA_SAFE_GATE,             true);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,      -5.0f);
@@ -877,9 +894,10 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool load_mtp = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
+    model_params.load_mtp = load_mtp;
     model_params.progress_callback = silent_model_load_progress;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
@@ -1100,6 +1118,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MISTRAL_LARGE4:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_MAPLE:
@@ -1856,6 +1875,770 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// [M5-PORT] NemoChonk with two sequences: one joint batch against each sequence decoded alone. The graph indexes the
+// per-sequence outputs of the linear-attention layers by the real sequence stride, which only a ubatch of several
+// sequences (and, with LLAMA_M5_GDN_PLAIN=1, the unfused chunking builder) can get wrong. Also runs with a tiny top-k so
+// that the sparse branch (indexer, mask, selection) is executed instead of the dense one.
+static int test_nemochonk_multiseq(const size_t seed, const float stdev) {
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    int n_fail = 0;
+    for (const uint32_t top_k : { 131072u, 8u }) {
+        std::vector<float> joint_by_mode[2]; // fused op vs the unfused builders: two independent implementations
+        for (const char * plain : { "0", "1" }) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_M5_GDN_PLAIN", plain);
+#else
+            setenv("LLAMA_M5_GDN_PLAIN", plain, 1);
+#endif
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+            gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), top_k);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_seq_max = 2; cp.n_ubatch = 64;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const uint32_t n = 12;
+            std::vector<llama_token> tok[2];
+            for (uint32_t i = 0; i < n; i++) {
+                tok[0].push_back((llama_token) ((7*i + 3) % n_vocab));
+                tok[1].push_back((llama_token) ((11*i + 5) % n_vocab));
+            }
+            auto run = [&](const std::vector<int> & seqs) {
+                llama_memory_clear(llama_get_memory(lctx.get()), true);
+                common_batch batch(lctx.get());
+                for (int sq : seqs) {
+                    for (uint32_t i = 0; i < n; i++) {
+                        batch.add(tok[sq][i], i, sq, true);
+                    }
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode batch");
+                }
+                std::vector<float> out;
+                for (uint32_t i = 0; i < n*seqs.size(); i++) {
+                    const float * l = llama_get_logits_ith(lctx.get(), i);
+                    out.insert(out.end(), l, l + n_vocab);
+                }
+                return out;
+            };
+            const std::vector<float> joint = run({0, 1});
+            joint_by_mode[plain[0] == '1'] = joint;
+            std::vector<float> alone = run({0});
+            const std::vector<float> alone1 = run({1});
+            alone.insert(alone.end(), alone1.begin(), alone1.end());
+            const double e = nmse(alone, joint);
+            const bool ok = e <= 1e-4;
+            printf("nemochonk two sequences, top-k %u, plain gdn %s: nmse %.2e %s\n", top_k, plain, e, ok ? "OK" : "FAIL");
+            n_fail += !ok;
+        }
+        const double e_modes = nmse(joint_by_mode[0], joint_by_mode[1]);
+        const bool ok_modes = e_modes <= 1e-4;
+        printf("nemochonk top-k %u, fused delta-net vs unfused builders: nmse %.2e %s\n", top_k, e_modes, ok_modes ? "OK" : "FAIL");
+        n_fail += !ok_modes;
+    }
+    // graph reservation at a large ubatch with the unfused builders forced (many 64-step chunks per layer): the node budget
+    // (llama_context::graph_max_nodes, NemoChonk branch) must hold, creating the context reserves the worst-case graph
+    {
+#ifdef _WIN32
+        _putenv_s("LLAMA_M5_GDN_PLAIN", "1");
+#else
+        setenv("LLAMA_M5_GDN_PLAIN", "1", 1);
+#endif
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 2048; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 1024; cp.n_batch = 1024; cp.n_rs_seq = 3;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        printf("nemochonk graph reservation, ubatch 1024, unfused builders, rollback on: %s\n", lctx ? "OK" : "FAIL");
+        n_fail += !lctx;
+    }
+#ifdef _WIN32
+    _putenv_s("LLAMA_M5_GDN_PLAIN", "0");
+#else
+    unsetenv("LLAMA_M5_GDN_PLAIN");
+#endif
+    return n_fail;
+}
+
+// [M5-PORT] NemoChonk rollback: decode a prefix and a 5-token "draft", roll back to 2 accepted tokens (partial seq_rm inside
+// the n_rs_seq window), decode the real continuation, and compare with a fresh decode of the accepted prefix + continuation.
+// Snapshot ordering (group g = g TOKENS back) is what this catches. The layout is the shift one (the ring layout is only
+// allocated for the qwen archs). Plain and fused delta-net builders both.
+static int test_nemochonk_rollback(const size_t seed, const float stdev) {
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    int n_fail = 0;
+    for (const char * plain : { "0", "1" }) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_M5_GDN_PLAIN", plain);
+#else
+        setenv("LLAMA_M5_GDN_PLAIN", plain, 1);
+#endif
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64; cp.n_rs_seq = 3;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<llama_token> pre, draft, real;
+        for (uint32_t i = 0; i < 8; i++) { pre.push_back((llama_token) ((5*i + 1) % n_vocab)); }
+        for (uint32_t i = 0; i < 5; i++) { draft.push_back((llama_token) ((13*i + 2) % n_vocab)); }
+        for (uint32_t i = 0; i < 3; i++) { real.push_back((llama_token) ((17*i + 9) % n_vocab)); }
+        auto decode = [&](const std::vector<llama_token> & toks, llama_pos p0, bool want_logits, std::vector<float> * out) {
+            common_batch batch(lctx.get());
+            for (size_t i = 0; i < toks.size(); i++) {
+                batch.add(toks[i], p0 + (llama_pos) i, 0, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode batch");
+            }
+            if (want_logits) {
+                for (size_t i = 0; i < toks.size(); i++) {
+                    const float * l = llama_get_logits_ith(lctx.get(), (int32_t) i);
+                    out->insert(out->end(), l, l + n_vocab);
+                }
+            }
+        };
+        llama_memory_t mem = llama_get_memory(lctx.get());
+        // rolled back: prefix, 5 drafted tokens, keep the first 2, continue with the real tokens at position 10
+        llama_memory_clear(mem, true);
+        decode(pre, 0, false, nullptr);
+        decode(draft, (llama_pos) pre.size(), false, nullptr);
+        const bool rm_ok = llama_memory_seq_rm(mem, 0, (llama_pos) pre.size() + 2, -1);
+        std::vector<float> rolled;
+        decode(real, (llama_pos) pre.size() + 2, true, &rolled);
+        // fresh: prefix + the 2 accepted tokens in one decode, then the same continuation
+        llama_memory_clear(mem, true);
+        std::vector<llama_token> acc = pre;
+        acc.insert(acc.end(), draft.begin(), draft.begin() + 2);
+        decode(acc, 0, false, nullptr);
+        std::vector<float> fresh;
+        decode(real, (llama_pos) acc.size(), true, &fresh);
+        const double e = rm_ok ? nmse(fresh, rolled) : 1.0;
+        const bool ok = rm_ok && e <= 1e-4;
+        printf("nemochonk rollback (3 of 5 drafted tokens removed, n_rs_seq 3), plain gdn %s: seq_rm %s, nmse %.2e %s\n",
+                plain, rm_ok ? "ok" : "REFUSED", e, ok ? "OK" : "FAIL");
+        n_fail += !ok;
+    }
+#ifdef _WIN32
+    _putenv_s("LLAMA_M5_GDN_PLAIN", "0");
+#else
+    unsetenv("LLAMA_M5_GDN_PLAIN");
+#endif
+    return n_fail;
+}
+
+// [M5-PORT] NemoChonk MTP block (a third layer: sparse attention + expert FFN on one stream), trunk + draft contexts. The draft
+// context decodes (token i+1, trunk hidden state i) for a run of positions in ONE batch and one position per batch; the two
+// must agree, which exercises the draft graph, its own attention + indexer cache and the sparse selection (top-k 8).
+static int test_nemochonk_mtp(const size_t seed, const float stdev) {
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    {
+        kv_writer ms(arch, gguf_ctx.get());
+        const uint32_t n_layer = 3;
+        const uint32_t n_ff = 384;
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = kv[2] = 1;
+        ff[0] = n_ff;
+        ff_exp[1] = ff_exp[2] = n_ff;
+        ms.add_kv(LLM_KV_BLOCK_COUNT, n_layer);
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64;
+    llama_context_ptr trunk(llama_init_from_model(model.get(), cp));
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    llama_context_ptr draft(llama_init_from_model(model.get(), cp));
+    if (!trunk || !draft) {
+        throw std::runtime_error("failed to create the trunk or the MTP context");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_embd  = llama_model_n_embd(model.get());
+    const uint32_t n = 12;
+    std::vector<llama_token> tok;
+    for (uint32_t i = 0; i <= n; i++) { tok.push_back((llama_token) ((7*i + 3) % n_vocab)); }
+    llama_set_embeddings_nextn(trunk.get(), true, false);
+    {
+        common_batch batch(trunk.get());
+        for (uint32_t i = 0; i < n; i++) { batch.add(tok[i], i, 0, true); }
+        if (llama_process(trunk.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the trunk batch");
+        }
+    }
+    std::vector<float> h((size_t) n*n_embd);
+    for (uint32_t i = 0; i < n; i++) {
+        const float * r = llama_get_embeddings_nextn_ith(trunk.get(), (int32_t) i);
+        if (r == nullptr) {
+            throw std::runtime_error("the trunk returned no nextn embedding");
+        }
+        std::copy(r, r + n_embd, h.begin() + (size_t) i*n_embd);
+    }
+    auto step = [&](uint32_t i0, uint32_t cnt, std::vector<float> & out) {
+        llama_batch_ext_ptr batch(llama_batch_ext_init(draft.get()));
+        for (uint32_t i = i0; i < i0 + cnt; i++) {
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok[i + 1]);
+            GGML_ASSERT(idx >= 0);
+            const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+            llama_batch_ext_set_pos(batch.get(), idx, pos);
+            GGML_ASSERT(llama_batch_ext_set_embd_state(batch.get(), idx, { h.data() + (size_t) i*n_embd, 1, n_embd }));
+            llama_batch_ext_set_output_logits(batch.get(), idx, true);
+        }
+        if (llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the MTP batch");
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            const float * l = llama_get_logits_ith(draft.get(), (int32_t) i);
+            out.insert(out.end(), l, l + n_vocab);
+        }
+    };
+    std::vector<float> joint, single;
+    step(0, n, joint);
+    llama_memory_clear(llama_get_memory(draft.get()), true);
+    for (uint32_t i = 0; i < n; i++) { step(i, 1, single); }
+    bool finite = true;
+    for (float x : joint) { finite &= std::isfinite(x); }
+    const double e = nmse(single, joint);
+    const bool ok = finite && e <= 1e-4;
+    printf("nemochonk MTP block, joint vs one position per batch: finite %d, nmse %.2e %s\n", (int) finite, e, ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+// [NANO-MTPNARROW] Compare the cache after each catch-up, before a draft can overwrite a row or top-k can hide a changed key.
+static int nanonarrow_setenv(const char * v) {
+#ifdef _WIN32
+    return _putenv_s("LLAMA_NANO_MTP_NARROW", v ? v : "");
+#else
+    return v ? setenv("LLAMA_NANO_MTP_NARROW", v, 1) : unsetenv("LLAMA_NANO_MTP_NARROW");
+#endif
+}
+
+struct nanonarrow_cb_state {
+    bool    counting = false;
+    int64_t n_score  = 0; // indexer_score / kqv_out / attention-residual tensors seen while counting
+};
+
+static bool nanonarrow_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = (nanonarrow_cb_state *) user_data;
+    const bool hit = std::strncmp(t->name, "indexer_score", 13) == 0 || std::strncmp(t->name, "kqv_out", 7) == 0 ||
+            std::strncmp(t->name, "mtp_attn_residual", 17) == 0;
+    if (ask) {
+        return hit;
+    }
+    if (hit && st->counting) {
+        st->n_score++;
+    }
+    return true;
+}
+
+static int test_nemochonk_mtp_narrow_mode(
+        const size_t seed, const float stdev, const uint32_t indexer_top_k, const bool sj_kvarn, const char * mode_label) {
+    const char * env = std::getenv("LLAMA_NANO_MTP_NARROW");
+    struct restore_env {
+        bool present;
+        std::string value;
+        ~restore_env() { GGML_ASSERT(nanonarrow_setenv(present ? value.c_str() : nullptr) == 0); }
+    } restore { env != nullptr, env ? env : "" };
+
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    {
+        kv_writer ms(arch, gguf_ctx.get());
+        const uint32_t n_layer = 3;
+        const uint32_t n_ff = 384;
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = kv[2] = 1;
+        ff[0] = n_ff;
+        ff_exp[1] = ff_exp[2] = n_ff;
+        ms.add_kv(LLM_KV_BLOCK_COUNT, n_layer);
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, indexer_top_k);
+        if (sj_kvarn) {
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,          uint32_t(512));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,    uint32_t(256));
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,  uint32_t(256));
+        }
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64;
+    llama_context_ptr trunk(llama_init_from_model(model.get(), cp));
+    if (!trunk) {
+        throw std::runtime_error("failed to create the trunk context");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_embd  = llama_model_n_embd(model.get());
+    const uint32_t n = 24;
+    std::vector<llama_token> tok;
+    for (uint32_t i = 0; i <= n; i++) { tok.push_back((llama_token) ((11*i + 5) % n_vocab)); }
+    llama_set_embeddings_nextn(trunk.get(), true, false);
+    {
+        common_batch batch(trunk.get());
+        for (uint32_t i = 0; i < n; i++) { batch.add(tok[i], i, 0, true); }
+        if (llama_process(trunk.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the trunk batch");
+        }
+    }
+    std::vector<float> h((size_t) n*n_embd);
+    for (uint32_t i = 0; i < n; i++) {
+        const float * r = llama_get_embeddings_nextn_ith(trunk.get(), (int32_t) i);
+        if (r == nullptr) {
+            throw std::runtime_error("the trunk returned no nextn embedding");
+        }
+        std::copy(r, r + n_embd, h.begin() + (size_t) i*n_embd);
+    }
+
+    struct result {
+        std::vector<float> logits;
+        std::vector<std::vector<uint8_t>> states;
+        int64_t n_attn = 0;
+    };
+
+    // nextn: 0 = masked (as common/speculative.cpp sets the draft context), 1 = unmasked reader, 2 = not requested
+    auto run = [&](const char * flag, int nextn, bool toggle = false) {
+        result out;
+        GGML_ASSERT(nanonarrow_setenv(flag) == 0);
+        nanonarrow_cb_state st;
+        llama_context_params dp = cp;
+        dp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        dp.cb_eval = nanonarrow_cb;
+        dp.cb_eval_user_data = &st;
+        if (sj_kvarn) {
+            dp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            dp.sj_kvarn_bits_k       = 4;
+            dp.sj_kvarn_bits_v       = 4;
+            dp.sj_kvarn_sink         = 64;
+            dp.sj_kvarn_tail         = 128;
+            dp.sj_kvarn_tail_max     = 0;
+            dp.sj_kvarn_body_type    = GGML_TYPE_F32;
+            dp.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+            dp.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+        }
+        llama_context_ptr draft(llama_init_from_model(model.get(), dp));
+        if (!draft) {
+            throw std::runtime_error("failed to create the MTP context");
+        }
+        if (nextn != 2) {
+            llama_set_embeddings_nextn(draft.get(), true, /*masked*/ nextn == 0);
+        }
+        auto decode = [&](uint32_t i0, uint32_t cnt, bool logits) {
+            llama_batch_ext_ptr batch(llama_batch_ext_init(draft.get()));
+            for (uint32_t i = i0; i < i0 + cnt; i++) {
+                const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok[i + 1]);
+                GGML_ASSERT(idx >= 0);
+                const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                llama_batch_ext_set_pos(batch.get(), idx, pos);
+                GGML_ASSERT(llama_batch_ext_set_embd_state(batch.get(), idx, { h.data() + (size_t) i*n_embd, 1, n_embd }));
+                llama_batch_ext_set_output_logits(batch.get(), idx, logits);
+            }
+            st.counting = !logits;
+            if (llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode the MTP batch");
+            }
+            st.counting = false;
+            if (logits) {
+                const float * l = llama_get_logits_ith(draft.get(), (int32_t) cnt - 1);
+                if (!l) {
+                    throw std::runtime_error("missing MTP draft logits");
+                }
+                out.logits.insert(out.logits.end(), l, l + n_vocab);
+            } else {
+                // Full hybrid sequence state includes the attention K/V and the separate indexer cache.
+                auto & state = out.states.emplace_back(llama_state_seq_get_size(draft.get(), 0));
+                if (state.empty() || llama_state_seq_get_data(draft.get(), state.data(), state.size(), 0) != state.size()) {
+                    throw std::runtime_error("failed to save MTP catch-up state");
+                }
+            }
+        };
+        if (toggle) {
+            // Once the recurrent input layout settles, successive rows can reuse the same catch-up plan.
+            decode(0, 1, false);
+            for (uint32_t i = 1; i <= 3; ++i) {
+                const bool narrow = i == 2;
+                GGML_ASSERT(nanonarrow_setenv(narrow ? "1" : "0") == 0);
+                const auto before = st.n_score;
+                decode(i, 1, false);
+                if ((st.n_score == before) != narrow) {
+                    throw std::runtime_error("MTP catch-up reused the wrong graph after a flag change");
+                }
+            }
+            return out;
+        }
+
+        // M1 advances by one row on rejection and two on acceptance.
+        decode(0, 4, false);
+        for (uint32_t i = 4, cnt = 1; i + cnt < n; cnt = 3 - cnt) {
+            decode(i, cnt, false);
+            i += cnt;
+            decode(i, 1, true);
+            if (!llama_memory_seq_rm(llama_get_memory(draft.get()), 0, (llama_pos) i, -1)) {
+                throw std::runtime_error("failed to remove the MTP draft row");
+            }
+        }
+        out.n_attn = st.n_score;
+        return out;
+    };
+
+    int rc = 0;
+    const bool def_narrow = !ggml_defaults_legacy();
+    static const char * nextn_name[3] = { "masked", "unmasked", "off" };
+    for (const int nextn : { 0, 1, 2 }) {
+        const auto off = run("0", nextn);
+        const auto on  = run("1", nextn);
+        const auto def = run(nullptr, nextn); // default-ON unless LLAMA_DEFAULTS=legacy
+        bool finite = !off.logits.empty() && off.logits.size() == on.logits.size() && def.logits.size() == on.logits.size();
+        for (float x : on.logits) { finite &= std::isfinite(x); }
+        const bool same = finite && std::memcmp(off.logits.data(), on.logits.data(), off.logits.size()*sizeof(float)) == 0 &&
+                std::memcmp(off.logits.data(), def.logits.data(), off.logits.size()*sizeof(float)) == 0;
+        const bool same_cache = !off.states.empty() && off.states == on.states && off.states == def.states;
+        // masked or no nextn: the narrow graph must engage when enabled; unmasked nextn reader keeps the full graph
+        const bool def_engaged_ok = (nextn != 1 && def_narrow) ? (def.n_attn == 0) : (def.n_attn == off.n_attn);
+        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? (on.n_attn == 0) : (on.n_attn == off.n_attn)) && def_engaged_ok;
+        const bool ok = same && same_cache && engaged_ok;
+        printf("nemochonk MTP narrow catch-up (%s, top_k=%u, sj=%d), nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " def %" PRId64 " %s\n",
+                mode_label, indexer_top_k, (int) sj_kvarn, nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, def.n_attn, ok ? "OK" : "FAIL");
+        rc |= !ok;
+    }
+    run("0", 0, true);
+    return rc;
+}
+
+static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
+    int rc = 0;
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 8,   false, "sparse-f16");
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 512, false, "dense-f16");
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 8,   true,  "sparse-sjkvarn44");
+    return rc;
+}
+
+static int nanoidxpf_setenv(const char * val) {
+#ifdef _WIN32
+    return _putenv_s("LLAMA_NANO_IDX_PREFILL", val ? val : "");
+#else
+    return val ? setenv("LLAMA_NANO_IDX_PREFILL", val, 1) : unsetenv("LLAMA_NANO_IDX_PREFILL");
+#endif
+}
+
+static int llamadefaults_setenv(const char * val) {
+#ifdef _WIN32
+    return _putenv_s("LLAMA_DEFAULTS", val ? val : "");
+#else
+    return val ? setenv("LLAMA_DEFAULTS", val, 1) : unsetenv("LLAMA_DEFAULTS");
+#endif
+}
+
+struct nanoidxpf_cb_state {
+    int64_t n_lid_mrange     = 0;
+    int64_t n_lid_dense      = 0;
+    int64_t n_topk_radix     = 0;
+    int64_t n_topk_mr        = 0;
+    int64_t n_topk_plain     = 0;
+    int64_t n_sel_packed     = 0;
+    int64_t n_sel_dense      = 0;
+
+    void reset() { *this = {}; }
+};
+
+static bool nanoidxpf_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = (nanoidxpf_cb_state *) user_data;
+    const bool is_lid = t->op == GGML_OP_LIGHTNING_INDEXER;
+    const bool is_tk  = t->op == GGML_OP_TOP_K && t->src[0] != nullptr && t->src[0]->op == GGML_OP_LIGHTNING_INDEXER;
+    const bool is_sel = t->op == GGML_OP_TOP_K_MASK;
+    if (ask) {
+        return is_lid || is_tk || is_sel;
+    }
+    if (is_lid) {
+        if (t->src[3] != nullptr && t->src[3]->type == GGML_TYPE_I32 && t->src[3]->ne[0] == 2) {
+            st->n_lid_mrange++;
+        } else {
+            st->n_lid_dense++;
+        }
+    } else if (is_tk) {
+        if (t->op_params[1] == 1) {
+            st->n_topk_radix++;
+        } else if (t->op_params[0] == 1) {
+            st->n_topk_mr++;
+        } else {
+            st->n_topk_plain++;
+        }
+    } else if (is_sel) {
+        if (t->type == GGML_TYPE_I32 && t->op_params[0] == 3) {
+            st->n_sel_packed++;
+        } else {
+            st->n_sel_dense++;
+        }
+    }
+    return true;
+}
+
+// Verify LLAMA_NANO_IDX_PREFILL (default ON; =0 or LLAMA_DEFAULTS=legacy off) engages mrange + packed_sel + radix_hint
+// strictly for prefill (n_tok_s > 16) while decode/verify batches (n_tok_s <= 16) stay on the zero-cost dense path
+// (mrange=0, packed_sel=0, radix_hint=0), and unified multi-slot contexts (kv_unified && n_seq_max > 1) keep
+// mrange=0 / packed_sel=0 while retaining sub-tiling + radix top-k above 16 rows. Checks routing via cb_eval and graph
+// reuse via n_reused.
+static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float stdev) {
+    const char * env = std::getenv("LLAMA_NANO_IDX_PREFILL");
+    const char * env_def = std::getenv("LLAMA_DEFAULTS");
+    struct restore_env {
+        bool present;
+        std::string value;
+        bool def_present;
+        std::string def_value;
+        ~restore_env() {
+            GGML_ASSERT(nanoidxpf_setenv(present ? value.c_str() : nullptr) == 0);
+            GGML_ASSERT(llamadefaults_setenv(def_present ? def_value.c_str() : nullptr) == 0);
+        }
+    } restore { env != nullptr, env ? env : "", env_def != nullptr, env_def ? env_def : "" };
+
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    {
+        kv_writer ms(arch, gguf_ctx.get());
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const bool check_sub_tile = std::getenv("LLAMA_NANO_IDX_TILE") == nullptr;
+
+    auto verify_step_ops = [&](const char * label, size_t step, uint32_t w, bool expect_pf, const nanoidxpf_cb_state & st) {
+        const bool ok_step = expect_pf
+                ? (st.n_lid_mrange > 0 && st.n_lid_dense == 0 &&
+                   st.n_topk_radix > 0 && st.n_topk_mr == 0 && st.n_topk_plain == 0 &&
+                   st.n_sel_packed > 0 && st.n_sel_dense == 0 &&
+                   (!check_sub_tile || w <= 32 || st.n_lid_mrange >= 2))
+                : (st.n_lid_mrange == 0 && st.n_lid_dense > 0 &&
+                   st.n_topk_radix == 0 && (st.n_topk_mr + st.n_topk_plain) > 0 &&
+                   st.n_sel_packed == 0 && st.n_sel_dense > 0);
+        if (!ok_step) {
+            fprintf(stderr,
+                    "nemochonk idx-prefill %s step %zu (w=%u, expect_pf=%d) FAILED: "
+                    "lid(mrange=%lld, dense=%lld) topk(radix=%lld, mr=%lld, plain=%lld) sel(packed=%lld, dense=%lld)\n",
+                    label, step, w, (int) expect_pf,
+                    (long long) st.n_lid_mrange, (long long) st.n_lid_dense,
+                    (long long) st.n_topk_radix, (long long) st.n_topk_mr, (long long) st.n_topk_plain,
+                    (long long) st.n_sel_packed, (long long) st.n_sel_dense);
+            throw std::runtime_error("nemochonk idx-prefill threshold routing mismatch");
+        }
+    };
+
+    // 1. Single-sequence boundary & transition test:
+    //    48 (>32 sub_tile+mrange), 17 (exact lower prefill boundary), 16 (exact upper dense boundary),
+    //    8 (verify dense), 3 repeated (verify reuse), 1 repeated (decode reuse), 20 repeated (prefill reuse).
+    const std::vector<uint32_t> widths = { 48, 17, 16, 8, 3, 3, 1, 1, 20, 20 };
+    uint32_t total_tok = 0;
+    for (uint32_t w : widths) { total_tok += w; }
+    std::vector<llama_token> toks(total_tok);
+    for (uint32_t i = 0; i < total_tok; ++i) {
+        toks[i] = (llama_token) ((13 * i + 7) % n_vocab);
+    }
+
+    auto run_single = [&](const char * flag, bool idx_pf_enabled) -> std::vector<float> {
+        GGML_ASSERT(nanoidxpf_setenv(flag) == 0);
+        nanoidxpf_cb_state st;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx             = 256;
+        cp.n_batch           = 64;
+        cp.n_ubatch          = 64;
+        cp.n_seq_max         = 1;
+        cp.n_threads         = 4;
+        cp.n_threads_batch   = 4;
+        cp.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.cb_eval           = nanoidxpf_cb;
+        cp.cb_eval_user_data = &st;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        if (!lctx) {
+            throw std::runtime_error("failed to create nemochonk idx-prefill threshold context");
+        }
+
+        std::vector<float> logits;
+        uint32_t pos = 0;
+        for (size_t step = 0; step < widths.size(); ++step) {
+            const uint32_t w = widths[step];
+            const int32_t reused_before = llama_perf_context(lctx.get()).n_reused;
+            st.reset();
+            common_batch batch(lctx.get());
+            for (uint32_t i = 0; i < w; ++i) {
+                batch.add(toks[pos + i], (llama_pos) (pos + i), 0, i + 1 == w);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode nemochonk idx-prefill threshold batch");
+            }
+            pos += w;
+
+            const float * l = llama_get_logits_ith(lctx.get(), (int32_t) w - 1);
+            if (!l) {
+                throw std::runtime_error("missing logits in nemochonk idx-prefill threshold test");
+            }
+            logits.insert(logits.end(), l, l + n_vocab);
+
+            verify_step_ops(idx_pf_enabled ? "single-on" : "single-off", step, w, idx_pf_enabled && w > 16, st);
+
+            // Repeated identical-width steps (w=3, w=1, w=20) must reuse the cached compute graph.
+            if (step > 0 && widths[step] == widths[step - 1]) {
+                const int32_t reused_after = llama_perf_context(lctx.get()).n_reused;
+                if (reused_after <= reused_before) {
+                    fprintf(stderr, "nemochonk idx-prefill step %zu (w=%u) FAILED graph reuse: n_reused %d -> %d\n",
+                            step, w, reused_before, reused_after);
+                    throw std::runtime_error("nemochonk idx-prefill graph reuse failed");
+                }
+            }
+        }
+        return logits;
+    };
+
+    GGML_ASSERT(llamadefaults_setenv(nullptr) == 0);
+    const std::vector<float> off = run_single("0", false);
+    const std::vector<float> on  = run_single("1", true);
+    const std::vector<float> def = run_single(nullptr, true); // default ON when LLAMA_DEFAULTS is unset
+    // Note: toggling LLAMA_DEFAULTS mid-process only affects per-call flags (like nc_idx_prefill_enabled);
+    // CUDA static-latched defaults are unaffected in-process, which is fine for this IDX routing assertion.
+    GGML_ASSERT(llamadefaults_setenv("legacy") == 0);
+    const std::vector<float> leg = run_single(nullptr, false); // LLAMA_DEFAULTS=legacy turns default OFF
+    GGML_ASSERT(llamadefaults_setenv(nullptr) == 0);
+    bool finite = !off.empty() && off.size() == on.size() && def.size() == on.size() && leg.size() == on.size();
+    for (float x : on)  { finite &= std::isfinite(x); }
+    for (float x : def) { finite &= std::isfinite(x); }
+    for (float x : leg) { finite &= std::isfinite(x); }
+    const double e = finite ? std::max({ nmse(off, on), nmse(off, def), nmse(off, leg) }) : 1.0;
+
+    // 2. Multi-stream (kv_unified=false, n_seq_max=2): 2 x 12 = 24 total tokens has n_tok_s = 12 <= 16 -> dense.
+    //    Then 2 x 20 = 40 total tokens has n_tok_s = 20 > 16 -> mrange + packed + radix.
+    GGML_ASSERT(nanoidxpf_setenv("1") == 0);
+    {
+        nanoidxpf_cb_state st;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx             = 512; // 256 per stream (% 128 == 0, > top_k=16)
+        cp.n_batch           = 64;
+        cp.n_ubatch          = 64;
+        cp.n_seq_max         = 2;
+        cp.kv_unified        = false;
+        cp.n_threads         = 4;
+        cp.n_threads_batch   = 4;
+        cp.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.cb_eval           = nanoidxpf_cb;
+        cp.cb_eval_user_data = &st;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        if (!lctx) {
+            throw std::runtime_error("failed to create nemochonk multi-stream idx-prefill context");
+        }
+        uint32_t pos = 0;
+        size_t ms_step = 0;
+        for (const uint32_t w_per_seq : { 12u, 20u }) {
+            st.reset();
+            common_batch batch(lctx.get());
+            for (int32_t s = 0; s < 2; ++s) {
+                for (uint32_t i = 0; i < w_per_seq; ++i) {
+                    batch.add((llama_token) ((17 * (pos + i) + s + 3) % n_vocab), (llama_pos) (pos + i), s, i + 1 == w_per_seq);
+                }
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode nemochonk multi-stream idx-prefill batch");
+            }
+            pos += w_per_seq;
+            verify_step_ops("multistream", ms_step++, w_per_seq, w_per_seq > 16, st);
+        }
+    }
+
+    // 3. Unified multi-sequence (kv_unified=true, n_seq_max=20): mrange & packed_sel stay OFF for reserve/interleaving
+    //    safety, while n_tok_s > 16 still retains radix top-k and sub-tiling (saving score VRAM on multi-slot server prefill).
+    {
+        nanoidxpf_cb_state st;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx             = 256;
+        cp.n_batch           = 64;
+        cp.n_ubatch          = 64;
+        cp.n_seq_max         = 20;
+        cp.kv_unified        = true;
+        cp.n_threads         = 4;
+        cp.n_threads_batch   = 4;
+        cp.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.cb_eval           = nanoidxpf_cb;
+        cp.cb_eval_user_data = &st;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        if (!lctx) {
+            throw std::runtime_error("failed to create nemochonk unified multi-seq idx-prefill context");
+        }
+        // (a) 20 single-token slots: dense mask (mrange=0, packed_sel=0) + radix top-k (n_tok_s=20 > 16)
+        st.reset();
+        {
+            common_batch batch(lctx.get());
+            for (int32_t s = 0; s < 20; ++s) {
+                batch.add((llama_token) ((19 * s + 1) % n_vocab), 0, s, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode nemochonk unified multi-seq batch");
+            }
+        }
+        if (!(st.n_lid_mrange == 0 && st.n_lid_dense > 0 &&
+              st.n_topk_radix > 0 && st.n_topk_mr == 0 && st.n_topk_plain == 0 &&
+              st.n_sel_packed == 0 && st.n_sel_dense > 0)) {
+            fprintf(stderr,
+                    "nemochonk unified-20seq FAILED: lid(mrange=%lld, dense=%lld) topk(radix=%lld, mr=%lld, plain=%lld) sel(packed=%lld, dense=%lld)\n",
+                    (long long) st.n_lid_mrange, (long long) st.n_lid_dense,
+                    (long long) st.n_topk_radix, (long long) st.n_topk_mr, (long long) st.n_topk_plain,
+                    (long long) st.n_sel_packed, (long long) st.n_sel_dense);
+            throw std::runtime_error("nemochonk unified multi-seq routing mismatch");
+        }
+        // (b) 48-token single-slot prefill in unified multi-slot server: dense mask (mrange=0, packed_sel=0) + sub-tiled radix top-k
+        st.reset();
+        {
+            common_batch batch(lctx.get());
+            for (uint32_t i = 0; i < 48; ++i) {
+                batch.add((llama_token) ((23 * i + 5) % n_vocab), (llama_pos) (i + 1), 0, i + 1 == 48);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode nemochonk unified 48-tok prefill batch");
+            }
+        }
+        if (!(st.n_lid_mrange == 0 && st.n_lid_dense >= (check_sub_tile ? 2 : 1) &&
+              st.n_topk_radix >= (check_sub_tile ? 2 : 1) && st.n_topk_mr == 0 && st.n_topk_plain == 0 &&
+              st.n_sel_packed == 0 && st.n_sel_dense > 0)) {
+            fprintf(stderr,
+                    "nemochonk unified-48pf FAILED: lid(mrange=%lld, dense=%lld) topk(radix=%lld, mr=%lld, plain=%lld) sel(packed=%lld, dense=%lld)\n",
+                    (long long) st.n_lid_mrange, (long long) st.n_lid_dense,
+                    (long long) st.n_topk_radix, (long long) st.n_topk_mr, (long long) st.n_topk_plain,
+                    (long long) st.n_sel_packed, (long long) st.n_sel_dense);
+            throw std::runtime_error("nemochonk unified 48-tok prefill sub-tile mismatch");
+        }
+        // (c) 8-token decode in unified multi-slot server: dense mask + non-radix decode top-k (n_tok_s=8 <= 16)
+        st.reset();
+        {
+            common_batch batch(lctx.get());
+            for (int32_t s = 0; s < 8; ++s) {
+                batch.add((llama_token) ((29 * s + 3) % n_vocab), (llama_pos) (s == 0 ? 49 : 1), s, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode nemochonk unified 8-seq batch");
+            }
+        }
+        verify_step_ops("unified-8seq", 2, 8, false, st);
+    }
+
+    const bool ok = finite && e <= 1e-6;
+    printf("nemochonk idx-prefill threshold (single >16/<=16 + reuse + multistream + unified-20/48/8): %zu steps nmse %.2e %s\n",
+            widths.size(), e, ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -1960,7 +2743,15 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {
+            rc |= test_nemochonk_multiseq(seed, stdev) != 0;
+            rc |= test_nemochonk_rollback(seed, stdev) != 0;
+            rc |= test_nemochonk_mtp(seed, stdev) != 0;
+            rc |= test_nemochonk_mtp_narrow(seed, stdev) != 0;
+            rc |= test_nemochonk_idx_prefill_threshold(seed, stdev) != 0;
+        }
+        return rc;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

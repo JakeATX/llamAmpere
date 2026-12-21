@@ -9,6 +9,7 @@
 #define LLAMA_ARCH_FIXTURE_ONLY
 #include "test-llama-archs.cpp"
 #include "../src/llama-ext.h"
+#include "test-portable-env.h"
 
 #include <cstdlib>
 

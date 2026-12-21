@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-loop-guard.h"
 
 #include "json.h"
 
@@ -233,7 +234,8 @@ private:
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             std::shared_ptr<const json> warm_src = nullptr,
-            const common_chat_session & chat_session = {});
+            const common_chat_session & chat_session = {},
+            std::shared_ptr<const agent_loop::report> agent_loop_rep = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot, int replica_id = -1);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot, int replica_id = -1);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot, int replica_id = -1);

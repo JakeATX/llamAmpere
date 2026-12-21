@@ -269,6 +269,26 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
+// [CACHE-PRIOR] scalar F32 [1] multiplied into the router prior: 1 for a GENERATION-tagged decode, else 0
+class llm_graph_input_cache_prior : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_cache_prior(const llama_moe_cache * moe_cache) : moe_cache(moe_cache) {}
+    virtual ~llm_graph_input_cache_prior() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    // the pending prior uploads are synchronous tensor writes (cudaStreamPerThread): the previous compute must be done,
+    // and no prior byte may change while a compute runs (the router's inputs stay equal to the accounting snapshot)
+    bool sync_before_set_inputs() const override { return true; }
+
+    // the value is rewritten on every compute, so the graph is always reusable
+    bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
+
+    ggml_tensor * scale = nullptr; // F32 [1]
+    std::vector<int32_t> layers;   // model layers whose router got the prior in this graph
+    const llama_moe_cache * moe_cache;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
@@ -595,6 +615,7 @@ public:
     uint32_t sj_kvarn_strm_min = UINT32_MAX;
     int64_t  sj_kvarn_s0_strm  = 0;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
+    bool skip_kq_mask = false; // LLAMA_MTP_DRAFT_AHEAD: device-filled F16 mask supplied directly by GPU prep kernel
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
     // LSA probe (llama-lsa.h): F32 [n_kv, 1] position of each KV cell (1e9 for empty cells) and F32 [1, n_tokens]
@@ -1199,6 +1220,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
+    bool sync_before_set_inputs() const override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
     std::vector<llama_seq_id> output_seqs;
@@ -1213,6 +1235,9 @@ public:
     // [TSPVOCAB] F32 [1, n_dev, 1]: first vocab id of each card's slice, added to the gathered slice-local top-K ids
     ggml_tensor * shard_offs = nullptr;
     std::vector<float> shard_offs_val;
+
+    // Owning cgraph for per-graph backend sampler input lookup across VGRAPH plan slots
+    const ggml_cgraph * gf = nullptr;
 };
 
 // [#69] sampled MTP chain: the packed sampling params and the per-step uniforms, owned by the context
@@ -1278,6 +1303,41 @@ static inline bool llm_graph_mu_split_enabled() {
         return e != nullptr && *e != '\0' && atoi(e) != 0;
     }();
     return on;
+}
+
+// [UNION-SFA] GGML_CUDA_UNION_SFA=1 (default OFF): mark sparse FA nodes whose N in [2..4] query rows per
+// stream belong strictly to the same sequence with contiguous positions (1D pos).
+static inline bool llm_graph_union_sfa_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_UNION_SFA");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+static inline bool llm_graph_ubatch_union_sfa_contig_seqs(const llama_ubatch & ub) {
+    if (!ub.equal_seqs() || ub.is_ragged() || ub.n_pos != 1 ||
+            ub.n_seq_tokens < 2 || ub.n_seq_tokens > 4 || ub.n_seqs < 1 ||
+            ub.n_tokens != ub.n_seqs * ub.n_seq_tokens ||
+            ub.n_seq_id == nullptr || ub.seq_id == nullptr || ub.pos == nullptr) {
+        return false;
+    }
+    for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+        const uint32_t base = s * ub.n_seq_tokens;
+        if (ub.n_seq_id[base] != 1 || ub.seq_id[base] == nullptr) {
+            return false;
+        }
+        const llama_seq_id seq0 = ub.seq_id[base][0];
+        const int64_t      pos0 = (int64_t) ub.pos[base];
+        for (uint32_t r = 1; r < ub.n_seq_tokens; ++r) {
+            const uint32_t tok = base + r;
+            if (ub.n_seq_id[tok] != 1 || ub.seq_id[tok] == nullptr ||
+                    ub.seq_id[tok][0] != seq0 || (int64_t) ub.pos[tok] != pos0 + (int64_t) r) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // bit r = token r starts a new sequence (bit 0 always); 0 when the ubatch is not a 9..32-token multi-sequence one
@@ -1489,6 +1549,11 @@ struct llm_graph_params {
     // fork AIPFIX ONEPATH: ggml_moe_bank_onepath_live() when the params were taken; a graph built either way is only
     // reused while it holds (the one path drops the bank graph)
     bool moe_onepath_live = false;
+    // fork (NANO-EXACT-PF B5/Blocker #5/#6): effective single-sequence verify / replay metadata
+    // (0 = ordinary demand; >= 1 = EXACT_VERIFY with op_params[8]=prefix, op_params[9]=skip|(replay<<16)).
+    int32_t moe_verify_prefix      = 0;
+    int32_t moe_verify_skip_prefix = 0;
+    bool    moe_verify_is_replay   = false;
 
     // true for a graph built only to reserve compute buffers (llama_context::graph_reserve): its output rows are
     // placeholders and may sit on sequences that have no backend sampler (none is attached yet at context creation)
@@ -1506,6 +1571,17 @@ struct llm_graph_params {
     // dynamic loop-adapter pass override (0 = model default, >= 1 = explicit pass count clamped to [min, max])
     int32_t n_loop_passes = 0;
 
+    // [NANO-SHORTLIST] zero-copy prefix slice [0, draft_vocab_ids->ne[0]) of this head tensor via ggml_view_2d, or nullptr
+    const ggml_tensor * draft_vocab_prefix_src = nullptr;
+
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1): persistent private GPU scratch
+    // base tensors populated by k_mtp_ahead_prep + k_mtp_ahead_fill_mask on the draft stream.
+    bool          mtp_ahead_active = false;
+    ggml_tensor * mtp_ahead_tokens = nullptr; // I32 [max_rows] on GPU (used when tok_embd is on GPU)
+    ggml_tensor * mtp_ahead_embd   = nullptr; // F32 [n_embd, max_rows] on GPU (used when tok_embd is host-pinned)
+    ggml_tensor * mtp_ahead_h      = nullptr; // F32 [n_embd, max_rows] on GPU
+    ggml_tensor * mtp_ahead_mask   = nullptr; // F16 [mask_n_kv_cap, max_rows] on GPU
+
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1518,6 +1594,7 @@ struct llm_graph_params {
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
             ubatch.leaf_skip    == other.ubatch.leaf_skip && // TREELITE-b: the leaf's conv window is baked into the graph
+            ubatch.verify_guaranteed == other.ubatch.verify_guaranteed && // Blocker #5: verify prefix baked into EXACT_VERIFY op_params[8]
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1549,6 +1626,13 @@ struct llm_graph_params {
         // [POSTREV4] the FA row-group hint is baked into the graph; a different sequence layout rebuilds it
         if (can_reuse_ubatch && llm_graph_mu_split_enabled() && !ubatch.equal_seqs()) {
             can_reuse_ubatch = ubatch.data && llm_graph_ubatch_row_groups(ubatch) == llm_graph_ubatch_row_groups(other.ubatch);
+        }
+
+        // [UNION-SFA] the contiguous same-sequence marker is baked into sparse FA nodes; rebuild if contiguity changes
+        if (can_reuse_ubatch && llm_graph_union_sfa_enabled() &&
+                ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= 4) {
+            can_reuse_ubatch = ubatch.data != nullptr &&
+                llm_graph_ubatch_union_sfa_contig_seqs(ubatch) == llm_graph_ubatch_union_sfa_contig_seqs(other.ubatch);
         }
 
         // [HYDRA] the rows of each card are baked into the graph
@@ -1614,12 +1698,28 @@ struct llm_graph_params {
             return false;
         }
 
+        if (mtp_ahead_active != other.mtp_ahead_active ||
+            mtp_ahead_tokens != other.mtp_ahead_tokens ||
+            mtp_ahead_embd   != other.mtp_ahead_embd   ||
+            mtp_ahead_h      != other.mtp_ahead_h      ||
+            mtp_ahead_mask   != other.mtp_ahead_mask) {
+            return false;
+        }
+
         // [VOCABDEF #134] a bypassed shortlist builds the full-head draft graph
-        if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact) {
+        if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact ||
+            draft_vocab_prefix_src != other.draft_vocab_prefix_src) {
             return false;
         }
 
         if (moe_onepath_live != other.moe_onepath_live) {
+            return false;
+        }
+
+        if (ubatch.verify_collect_ids != other.ubatch.verify_collect_ids ||
+                moe_verify_prefix != other.moe_verify_prefix ||
+                moe_verify_skip_prefix != other.moe_verify_skip_prefix ||
+                moe_verify_is_replay != other.moe_verify_is_replay) {
             return false;
         }
 
@@ -1669,6 +1769,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.mtp_confidence          == other.cparams.mtp_confidence          &&
             cparams.mtp_chain               == other.cparams.mtp_chain               &&
             cparams.mtp_chain_merge         == other.cparams.mtp_chain_merge         &&
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
@@ -1711,6 +1812,9 @@ public:
     const llm_b1_ffn * get_b1_ffn() const { return params.b1_ffn; }
     int get_b1_ffn_phase() const { return params.b1_ffn_phase; }
     bool get_moe_onepath_live() const { return params.moe_onepath_live; }
+    int32_t get_moe_verify_prefix()      const { return params.moe_verify_prefix; }
+    int32_t get_moe_verify_skip_prefix() const { return params.moe_verify_skip_prefix; }
+    bool    get_moe_verify_is_replay()   const { return params.moe_verify_is_replay; }
 
     void reset();
 
@@ -1751,6 +1855,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_mtp_conf    = nullptr;
     ggml_tensor * t_logits_ref  = nullptr; // opt-in LoopCD-Logits reference pass logits
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
@@ -1769,6 +1874,14 @@ public:
     // ([n_rows] I32) and the logit row of each entry
     std::map<llama_seq_id, ggml_tensor *> t_sampled_rows;
     std::map<llama_seq_id, std::vector<uint32_t>> sampled_rows;
+    // row-block sampled distributions ([K, n_rows]): exported alongside t_sampled_rows for non-argmax
+    // chains so exact p/q speculative verification can compute min(1, p/q) and the (p - q)_+ residual
+    struct sampled_rows_dist {
+        ggml_tensor * probs      = nullptr;
+        ggml_tensor * logits     = nullptr;
+        ggml_tensor * candidates = nullptr;
+    };
+    std::map<llama_seq_id, sampled_rows_dist> t_sampled_rows_dist;
     // top-k row export (a row-block chain that only truncates): per sequence the K kept ids and logits of each row
     // ([K, n_rows] I32 and F32), sent to the host instead of the full logit rows
     std::map<llama_seq_id, std::pair<ggml_tensor *, ggml_tensor *>> t_topk_rows;
@@ -1784,7 +1897,12 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     bool mtp_device_input = false; // fork: device-input and host-input allocations cannot share a graph
+    bool mtp_ahead_input  = false; // LLAMA_MTP_DRAFT_AHEAD: draft-ahead scratch graph cannot share with normal draft
     bool mtp_mixed_kvonly = false; // [MTPKVC] this graph ran the mixed catch-up K/V-only + output-only MTP path
+    std::vector<std::pair<int32_t, ggml_tensor *>> moe_verify_routes;
+    bool    moe_verify_emitted         = false; // Blocker #6: true iff this graph emitted at least one EXACT_VERIFY node
+    int32_t moe_verify_emitted_layers  = 0;     // Should-Fix #1: routed layers that emitted EXACT_VERIFY
+    int32_t moe_verify_fallback_layers = 0;     // Should-Fix #1: routed layers that fell back despite verify prefix > 0
     int64_t mtp_mixed_catchup = 0;
     int64_t mtp_mixed_outputs = 0;
 
@@ -1925,6 +2043,7 @@ struct llm_graph_context {
     ggml_tensor * draft_vocab_ids; // see llm_graph_params
     ggml_tensor       * draft_vocab_compact;     // see llm_graph_params
     const ggml_tensor * draft_vocab_compact_src; // see llm_graph_params
+    const ggml_tensor * draft_vocab_prefix_src;  // see llm_graph_params
     std::atomic<uint32_t> * draft_vocab_warned; // see llm_graph_params
     const bool is_reserve; // see llm_graph_params
     const std::vector<float> * mtp_chain_samp; // see llm_graph_params
@@ -2037,6 +2156,12 @@ struct llm_graph_context {
     };
     mutable moe_hot_bank  moe_hot;
     mutable ggml_tensor * moe_weights_override = nullptr;
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): pre-computed exact router weights and pending exact-PF begin node
+    mutable ggml_tensor * moe_early_weights         = nullptr;
+    mutable ggml_tensor * moe_og_exact_pending      = nullptr;
+    mutable ggml_tensor * moe_og_exact_ids_1d       = nullptr; // pinned into EXACT_WAIT[_UP] src[3] for ggml_gallocr lifetime safety
+    mutable ggml_tensor * moe_og_exact_wait_down    = nullptr; // Section 7.3: up_slots_1d pending down-projection join
+    mutable int32_t       moe_og_exact_wait_down_il = -1;
     // fork (LOOPSCALE): per-pass expert output row scales of the next build_moe_ffn call ([m, n_expert] planes, set by
     // the model, consumed by the call): gate_up rows before the activation, down rows before the router weights
     mutable ggml_tensor * moe_pass_scale_gate_up = nullptr;
@@ -2046,7 +2171,11 @@ struct llm_graph_context {
     mutable llama_expmix_bank moe_split;
     // [B2] static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h); consumed by build_moe_ffn
     mutable llama_moe_bucket_split moe_bucket;
+    // fork: expand independent attention between demand lookups and their consumers.
+    mutable std::function<void()> moe_overlap;
+    mutable ggml_tensor * moe_bucket_slots = nullptr;
     mutable bool          moe_defer_reduce     = false;
+    mutable llm_graph_input_cache_prior * moe_prior_inp = nullptr; // [CACHE-PRIOR] graph input (scale + attached layers) shared by all layers
     mutable ggml_tensor * moe_ssd_skip_weights = nullptr; // [B2][SSD-SKIP] router weights forwarded only to build_moe_cache_slots
     mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
@@ -2101,7 +2230,8 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * w_s = nullptr,
+                     bool   allow_nano_q8mv_head = false) const;
 
     // HOTWORD-ROWS: with LLAMA_HEAD_HOTWORD loaded, overwrite the hot tokens' logits [n_vocab, n_tokens] with the Q8_0
     // hot rows times embd (the head input before any folded transform); otherwise returns logits unchanged
@@ -2242,7 +2372,8 @@ struct llm_graph_context {
                     bool   cpu_part,
                      int   il,
              ggml_tensor * weights = nullptr,
-                    bool   allow_ssd_skip = false) const;
+                    bool   allow_ssd_skip = false,
+                    bool   early_only = false) const;
 
     //
     // inputs

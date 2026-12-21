@@ -22,6 +22,10 @@
 static constexpr uint16_t LLAMA_MOE_BUCKET_COLD_BIT  = 0x8000u;
 static constexpr uint16_t LLAMA_MOE_BUCKET_SLOT_MASK = 0x7FFFu;
 
+static inline bool llama_moe_bucket_shared_bank(const ggml_tensor * hot, const ggml_tensor * cold) {
+    return hot && cold && (hot->view_src ? hot->view_src : hot) == (cold->view_src ? cold->view_src : cold);
+}
+
 static inline uint16_t llama_moe_bucket_encode_perm(bool is_cold, uint16_t slot) {
     return (uint16_t) ((is_cold ? LLAMA_MOE_BUCKET_COLD_BIT : 0u) | (slot & LLAMA_MOE_BUCKET_SLOT_MASK));
 }

@@ -393,8 +393,19 @@ static void ggml_cuda_mul_mat_q_impl(
     float       *  dst_d = (float       *)  dst->data;
 
     const ggml_tensor * paired_src0 = paired_dst ? paired_dst->src[0] : nullptr;
-    const bool q8p_planar_x    = ggml_cuda_q8p_is_planar(src0);
-    const bool q8p_planar_gate = gate && ggml_cuda_q8p_is_planar(gate);
+    bool q8p_planar_x    = false;
+    bool q8p_planar_gate = false;
+    if (ggml_cuda_q8p_active()) {
+        const ggml_cuda_q8p_state st_x    = ggml_cuda_q8p_classify(src0);
+        const ggml_cuda_q8p_state st_gate = gate ? ggml_cuda_q8p_classify(gate) : GGML_CUDA_Q8P_NONE;
+        const ggml_cuda_q8p_state st_pair = paired_src0 ? ggml_cuda_q8p_classify(paired_src0) : GGML_CUDA_Q8P_NONE;
+        if (st_x == GGML_CUDA_Q8P_INCOMPAT || st_gate == GGML_CUDA_Q8P_INCOMPAT ||
+                st_pair == GGML_CUDA_Q8P_INCOMPAT || ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
+            GGML_ABORT("q8p: incompatible view of planar Q8_0 tensor reached MMQ ('%s')", src0->name);
+        }
+        q8p_planar_x    = st_x == GGML_CUDA_Q8P_PLANAR;
+        q8p_planar_gate = st_gate == GGML_CUDA_Q8P_PLANAR;
+    }
     if (gate && q8p_planar_x != q8p_planar_gate) {
         GGML_ABORT("q8p: mixed planar/block gate fusion in MMQ ('%s' vs '%s')", src0->name, gate->name);
     }

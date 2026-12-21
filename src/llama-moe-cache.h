@@ -1,7 +1,11 @@
 #pragma once
 
 #include "ggml-backend.h"
+#ifdef LLAMA_MOE_CACHE_TEST
+#include "llama.h"
+#endif
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
@@ -9,6 +13,9 @@
 #include <vector>
 
 struct llama_model;
+struct llama_moe_verify_armed;
+struct llama_moe_verify_tx_tracker;
+struct llama_moe_og_stats;
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
@@ -21,6 +28,9 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
                     const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
     ~llama_moe_cache();
+#ifdef LLAMA_MOE_CACHE_TEST
+    static LLAMA_API bool test_rejected_resize();
+#endif
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;
@@ -112,14 +122,52 @@ public:
     // (LLAMA_MOE_CACHE_REQ_STATS line, LLAMA_MOE_CACHE_HEAT periodic save). Both are no-ops with the flags unset.
     void   window_end();
     bool   boundary() const;
+    bool   verify(int32_t root, int32_t width, int32_t kept);
+    void   verify_batch(const std::vector<int32_t> & indices);
     void   request_end();
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
     // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.
-    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * skip_weights = nullptr) const;
+    bool          og_skip_enabled() const; // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1 + LLAMA_MOE_SSD_SKIP_BUDGET): the device drops low-weight cold routes
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
     bool          og_prefetch_active() const;
+    bool          og_idle_prefetch_active() const;
+    int32_t       og_id_limit() const;
+    bool          og_nano_enabled() const;
+    bool          og_early_demand() const;
+    // PFPRIOR: true if prefetches of cache layers a and b would use the same tail slots of one bank group
+    bool          og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const;
+    bool          needs_bucket_order(int32_t il) const;
     int32_t       og_prefetch_k() const;
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): exact router-first overlapped miss copy (N=1, unified demand+prefetch)
+    bool          og_exact_active(int32_t il) const;
+    bool          og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_expert_used) const;
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, bool proj_pipe = false) const;
+    ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
+    ggml_tensor * og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
+    ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+    bool          og_exact_verify_enabled() const;
+    bool          og_exact_verify_active(int32_t il) const;
+    bool          og_exact_verify_preflight(int32_t n_tokens, int32_t n_skip_prefix, int32_t n_guaranteed,
+            int32_t n_used_max, bool is_replay, int32_t & out_reject_reason) const;
+    int32_t       og_exact_vstage_slots() const;
+    int32_t       og_exact_min_live_slots() const;
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+            int32_t n_guaranteed = 1, int32_t n_skip_prefix = 0, bool is_replay = false) const;
+    void          og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total,
+            int32_t n_skip_prefix = 0, bool is_replay = false);
+    bool          og_exact_verify_collect(int32_t seq_id, llama_moe_verify_armed & arm);
+    void          og_exact_verify_detach(int32_t seq_id, uint64_t token);
+    llama_moe_verify_tx_tracker & verify_tracker();
+    void          og_exact_verify_cancel_all();
+    bool          og_stats(int32_t il, llama_moe_og_stats & out);
+    bool          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);
+    void          og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used);
     void          og_prepare();
+    void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read
+    bool          og_enabled() const; // fork (ONEGRAPH): a ONEGRAPH worker is live on any device
+    // [XBYTE] cumulative per-row decode miss counters (see llama_moe_cache_xbyte_row_stats); false when LLAMA_SPEC_XBYTE is off
+    bool   xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const;
 
     // fork (SPLITCAL): boot timings of the CPU expert path and an upload for LLAMA_MOE_CACHE_SPLIT_CAL and
     // LLAMA_MOE_CACHE_FEWROW_CPU=auto (see llama-moe-cache-policy.h); a no-op with both unset
@@ -128,6 +176,19 @@ public:
     // Cold-SSD low-weight expert skipping (LLAMA_MOE_SSD_SKIP_BUDGET > 0): decode only; prompt processing stays lossless.
     bool   ssd_skip_enabled() const;
     void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
+
+    // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
+    // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
+    bool          cache_prior_enabled() const;
+    ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
+    // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
+    // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
+    void          cache_prior_set_decode(bool generation) const;
+    // Called by the graph input before each compute: returns the scale (1/0) the router prior is multiplied by and
+    // snapshots the residency the router will consume (accounting + ENGAGED use the snapshot, not later refreshes).
+    float         cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & attached_layers) const;
+    // true iff every cache bucket of model layer model_il admits this batch shape (else its refresh callback never runs)
+    bool          cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const;
 
     // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
     // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
@@ -155,4 +216,90 @@ static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t 
     }
     const bool is_cold = (size_t) binding_il >= n_model_layers;
     return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}
+
+// Pure canonical-layer membership used by the Cache-Prior refresh (unit-tested directly): members[c] lists every cache
+// layer whose canon[] is c (a looped layer's visits share expert tensors and LRU keys, each owns a prior tensor).
+static inline std::vector<std::vector<int32_t>> llama_moe_cache_canon_members(const std::vector<int32_t> & canon) {
+    std::vector<std::vector<int32_t>> members(canon.size());
+    for (size_t c = 0; c < canon.size(); ++c) {
+        if (canon[c] >= 0 && (size_t) canon[c] < members.size()) {
+            members[(size_t) canon[c]].push_back((int32_t) c);
+        }
+    }
+    return members;
+}
+
+// Pure deferred-upload drain (unit-tested directly): residency changes seen inside a compute only mark layers dirty; the
+// uploads run here, at the next compute's input step, so no prior byte changes while a compute runs. Calls up(layer) once
+// per dirty layer (every layer when `all`), then clears the marks. Returns the number of uploads.
+template <typename F>
+static inline int32_t llama_moe_cache_prior_drain(std::vector<uint8_t> & dirty, bool & all, F && up) {
+    int32_t n = 0;
+    for (size_t i = 0; i < dirty.size(); ++i) {
+        if (all || dirty[i] != 0) {
+            up((int32_t) i);
+            n++;
+        }
+    }
+    std::fill(dirty.begin(), dirty.end(), 0u);
+    all = false;
+    return n;
+}
+
+// Pure attach predicate shared by build_moe_ffn (unit-tested directly): the prior may only bias a router whose experts the
+// cache really serves. experts_bound: the call's expert tensors resolve to a cache layer (the same lookup
+// build_moe_cache_slots() does); extra_branch: a second expert branch fed by the same router logits (GroveMoE adjugate
+// experts), which the cache never binds and whose selection must stay unbiased; admits: every bucket admits the batch shape.
+static inline bool llama_moe_cache_prior_attach_ok(bool experts_bound, bool extra_branch, bool admits) {
+    return experts_bound && !extra_branch && admits;
+}
+
+// Pure permanent-residency rule for an uncached B2 bucket (unit-tested directly): one flag per participating projection
+// (merged gate_up or separate gate + up, and down; 1 = the tensor sits in a device buffer). The bucket earns the VRAM bonus
+// only if it has projections and every one is device-resident (a mixed placement still needs host transfers).
+static inline bool llama_moe_cache_prior_all_resident(const std::vector<uint8_t> & proj_on_device) {
+    if (proj_on_device.empty()) {
+        return false;
+    }
+    for (uint8_t f : proj_on_device) {
+        if (f == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pure call-level Cache-Prior gate (unit-tested directly): the 1..8 row limit is on the WHOLE tagged llama_decode call
+// (n_tokens_all), not on the microbatches it is split into, so -ub never changes which calls get the prior.
+static inline bool llama_moe_cache_prior_call_ok(bool generation_tag, int64_t n_tokens_all) {
+    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= 8;
+}
+
+// Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
+// of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
+static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {
+    return generation_tag && n_tokens >= 1 && n_tokens <= 8;
+}
+
+// Pure graph attach used by build_moe_ffn (unit-tested directly): the bias is always multiplied by a graph-input
+// scale (1 = decode, 0 = anything else), so the graph topology never depends on the phase and graph reuse is safe.
+static inline ggml_tensor * llama_moe_cache_prior_apply(
+        ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * prior_b, ggml_tensor * scale) {
+    return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
+}
+
+// Pure decode-only Cache-Prior bonus builder (unit-tested directly):
+// residency[e]: 0 = cold SSD (+0.0f), 1 = warm RAM tier (+ram_bonus), 2 = VRAM cache (+vram_bonus).
+static inline void llama_moe_cache_prior_fill_bonus(
+        const uint8_t * residency, int64_t n_expert, float vram_bonus, float ram_bonus, float * out_bonus) {
+    if (residency == nullptr || out_bonus == nullptr || n_expert <= 0) {
+        return;
+    }
+    const float vb = vram_bonus > 0.0f ? vram_bonus : 0.0f;
+    const float rb = ram_bonus  > 0.0f ? ram_bonus  : 0.0f;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const uint8_t r = residency[e];
+        out_bonus[e] = (r >= 2u) ? vb : (r == 1u ? rb : 0.0f);
+    }
 }

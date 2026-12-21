@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "ggml-defaults.h"
 #include "decensor.h"
 #include "arch-defaults.h"
 #include "feature-status.h"
@@ -20,6 +21,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <cctype>
 #include <cinttypes>
@@ -1370,8 +1372,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.n_ctx_train   = get_u32("context_length", 0);
     info.head_k        = get_u32("attention.key_length", 0);
     info.n_layer       = get_u32("block_count", 0);
+    info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
-    info.indexer_top_k = get_u32("attention.indexer_top_k", 0);
+    info.indexer_top_k = get_u32("attention.indexer.top_k", get_u32("attention.indexer_top_k", 0));
+    info.indexer_n_head = get_u32("attention.indexer.head_count", 0);
+    info.hc_streams    = get_u32("hyper_connection.count", 0);
+    {
+        const int64_t tok_id = gguf_find_key(gguf_ctx.get(), "tokenizer.ggml.tokens");
+        if (tok_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
+            info.n_vocab = (uint32_t) gguf_get_arr_n(gguf_ctx.get(), tok_id);
+        }
+    }
 
     const int64_t cr_id = gguf_find_key(gguf_ctx.get(), (arch + ".attention.compress_ratios").c_str());
     if (cr_id >= 0) {
@@ -3066,7 +3077,7 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     }
 }
 
-common_init_result::common_init_result(common_params & params, bool model_only) :
+common_init_result::common_init_result(common_params & params, bool model_only, bool nano_anon_off) :
     pimpl(new impl{}) {
     // [EXACTHEAD] LLAMA_D1_HEAD=@model/<file>: the exact-head add-on file beside the model (off when unset)
     if (const char * d1 = std::getenv("LLAMA_D1_HEAD"); d1 && std::strncmp(d1, "@model/", 7) == 0) {
@@ -3120,6 +3131,24 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             }
         }
     }
+    // fork (NANODEF): the Nano ub policy (ceiling 1024 with host experts) is decided after the model is loaded and placed (it needs the Nano test and
+    // the real host expert bytes); here only the facts that must be read before the ub is touched
+    // LLAMA_UB_CEILING for Nano: a complete positive decimal (clamped); 0 / empty / garbage / trailing junk / negative = unset
+    auto nano_ub_env = []() -> int32_t {
+        const char * e = getenv("LLAMA_UB_CEILING");
+        if (!e || !e[0]) { return 0; }
+        char * end = nullptr;
+        errno = 0;
+        const long v = strtol(e, &end, 10);
+        if (errno != 0 || end == e || *end != '\0' || v <= 0) { return 0; }
+        return (int32_t) std::max(64L, std::min(65536L, v));
+    };
+    const char * nano_uc_env = getenv("LLAMA_UB_CEILING");
+    const bool nano_ub_env_invalid = nano_uc_env && nano_uc_env[0] && nano_ub_env() == 0; // set but not a positive decimal: the pre-load rules above misread it
+    const char * nano_ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
+    const char * nano_ubdef_env  = getenv("LLAMA_UBDEFAULT");
+    const bool nano_ub_policy_ok = params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled() &&
+            !(nano_ladder_env && nano_ladder_env[0] && strcmp(nano_ladder_env, "0") == 0) && !(nano_ubdef_env && nano_ubdef_env[0] == '0');
     bool    qwen4_stream_post_fit_check = false;
     int32_t qwen4_stream_ceiling        = 0;
     int32_t qwen4_stream_batch_24g      = 0;
@@ -3412,6 +3441,44 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 }
             }
         } arena_scope(force_moe_arena_off && !params.fit_params);
+        // the cache decision of THIS load, from the FINAL context parameters (what the context will really build: an explicit size builds a cache even with
+        // mode off, SIZE_MAX = off, 0 = auto needs the auto flag, the mode and LLAMA_MOE_CACHE_AUTO != "0" exactly as the context reads it), and only for
+        // loads that reach a context. Known ONEGRAPH incompatibilities (trace, round admission, few-row CPU, CPU share) decline before RAM is spent.
+        {
+            auto env_on = [](const char * n) { const char * e = getenv(n); return e && e[0] && strcmp(e, "0") != 0; };
+            auto env_set = [](const char * n) { const char * e = getenv(n); return e && e[0]; }; // as the cache reads them: any nonempty value
+            const char * ssd = getenv("LLAMA_MOE_SSD_SKIP_BUDGET");
+            const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
+            const bool explicit_size = cparams.moe_cache_size != 0 && cparams.moe_cache_size != SIZE_MAX;
+            const bool auto_cache = cparams.moe_cache_size == 0 && cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
+                    !(auto_env && strcmp(auto_env, "0") == 0);
+            const char * og_skip_env = getenv("LLAMA_MOE_OG_SKIP");
+            const bool og_skip_on = og_skip_env && og_skip_env[0] && atoi(og_skip_env) == 1;
+            const bool layers_filtered = env_set("LLAMA_MOE_CACHE_LAYERS"); // a layer list may select no expert layer at all: the 45 GiB would be spent for nothing
+            const bool incompatible = layers_filtered || env_set("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
+                    (ssd && ssd[0] && atof(ssd) > 0.0 && !og_skip_on) || env_on("GGML_CUDA_NO_PINNED") || cparams.moe_cache_cpu_share > 0.0f;
+            // an obviously undersized explicit budget would throw in the cache constructor after the 45 GiB were spent: decline (>= 64 slots, >= 1 GiB).
+            // Resolved in the constructor's precedence order: slots, then device MiB, then the total bytes (a --moe-cache-slots run leaves a 1 MiB placeholder size).
+            // the cache's own parsing (src/llama-moe-cache-policy.cpp from_env): slots = max(0, atoi), a valid positive count wins over the device MiB list;
+            // the list must parse completely (finite, >= 0, comma separated) or it is ignored and the byte size applies
+            const char * slots_env = getenv("LLAMA_MOE_CACHE_SLOTS");
+            const int    slots_n   = (slots_env && slots_env[0]) ? std::max(0, atoi(slots_env)) : 0;
+            double dev_min = -1.0;
+            if (const char * dm = getenv("LLAMA_MOE_CACHE_DEV_MIB"); dm && dm[0] && slots_n <= 0) {
+                bool ok = true; double mn = 1e300;
+                for (const char * q = dm; *q && ok; ) {
+                    char * e = nullptr; const double v = strtod(q, &e);
+                    if (e == q || !(v >= 0.0) || v > 1e300) { ok = false; break; }
+                    mn = std::min(mn, v); q = e;
+                    if (*q == ',') { ++q; if (!*q) { ok = false; } } else if (*q) { ok = false; }
+                }
+                if (ok) { dev_min = mn; }
+            }
+            const bool undersized = slots_n > 0 ? slots_n < 64 : dev_min >= 0.0 ? dev_min < 1024.0 : (explicit_size && cparams.moe_cache_size < ((size_t) 1 << 30));
+            // a user-set reserve / provider override makes the auto size unpredictable (the reserve common itself writes for MTP / a drafter is fine)
+            const bool unpredictable = !common_moe_cache_auto_reserve_is_default() || env_set("GGML_CUDA_MOE_CACHE_MODE");
+            mparams.moe_cache_expected = !model_only && !nano_anon_off && (explicit_size || auto_cache) && !incompatible && !undersized && !unpredictable;
+        }
         model = common_model_load(params.model.get_paths(), mparams);
     }
     fit_env_lock.unlock();
@@ -3561,6 +3628,90 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 __func__, cparams.n_ubatch, cparams.n_batch);
     }
 
+    if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
+            llama_model_host_expert_bytes(model) > 0) {
+        // Lifting the dynamic ub ceiling above 1024 only avoids permanent decode MoE cache loss when either
+        // moe_boot_rows_cap (--no-op-offload) or nano_b1_cap (LLAMA_NANO_B1_PREFILL, default ON) caps the permanent reserve
+        // at 512 rows. With default op-offload when B1 is disabled (LLAMA_NANO_B1_PREFILL=0 / LLAMA_DEFAULTS=legacy)
+        // or LLAMA_MOE_BOOT_ROWS_CAP=0 without B1, keep the 1024 ceiling cut so ~5.8 GiB of decode expert cache is preserved
+        // (LLAMA_NANO_UB_DEFAULT=0 off).
+        const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
+        const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
+                params.n_parallel <= 1 && !params.embedding;
+        const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
+        const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
+        const int32_t uc_v = nano_ub_env();
+        int32_t target = 0;
+        if (!nano_off) {
+            if (uc_v > 0) {
+                target = uc_v;
+            } else if ((ggml_defaults_legacy() || cparams.op_offload || moe_cap_off) && !nano_b1_on) {
+                target = 1024;
+            }
+        }
+        if (nano_b1_on && !nano_off && uc_v <= 0) {
+            LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                    __func__, cparams.n_ubatch);
+        }
+        if (uc_v > 0 && !nano_off) {
+            params.n_ubatch_cap_src = "LLAMA_UB_CEILING";
+        }
+        const bool apply = target > 0 && target < (int32_t) params.n_ubatch;
+        if (apply) {
+            const uint32_t old_ub = params.n_ubatch;
+            params.n_ubatch  = target;
+            cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, (uint32_t) target);
+            const char * cap_reason = uc_v > 0 ? "LLAMA_UB_CEILING"
+                    : (ggml_defaults_legacy() ? "legacy 1024 cap"
+                    : (cparams.op_offload ? "op-offload 1024 cap" : "boot-cap off 1024 cap"));
+            params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING"
+                    : (ggml_defaults_legacy() ? "Nano host experts (legacy)" : "Nano host experts");
+            if (!params.card_preset.empty()) {
+                const std::string from = " --ubatch-size " + std::to_string(old_ub);
+                const size_t pos = params.card_preset_flags.find(from);
+                if (pos != std::string::npos) { params.card_preset_flags.replace(pos, from.size(), " --ubatch-size " + std::to_string(target)); }
+            }
+            LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
+                    target, cap_reason);
+        }
+    }
+
+    // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables): raise logical
+    // n_batch automatically so single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read)
+    // instead of slicing at -b 4096.
+    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1), embeddings/perplexity/imatrix, and low-RAM hosts.
+    {
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
+                params.n_parallel <= 1 && !params.embedding;
+        const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
+        const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
+        if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
+                params.n_gpu_layers != 0) {
+            uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
+            const uint32_t ctx_eff = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            if (ctx_eff > 0) {
+                target_b = std::min(target_b, ctx_eff);
+            }
+            // Guard temporary host MTP hidden buffer (12 KiB/tok, shrunk back on decode) on low-RAM hosts.
+            uint64_t ram_total = 0, ram_avail = 0;
+            if (!batch_env && common_host_memory(ram_total, ram_avail)) {
+                if (ram_avail < (uint64_t(4) << 30)) {
+                    target_b = std::min<uint32_t>(target_b, 16384u);
+                } else if (ram_avail < (uint64_t(8) << 30)) {
+                    target_b = std::min<uint32_t>(target_b, 32768u);
+                }
+            }
+            if (target_b > cparams.n_batch) {
+                const uint32_t old_b = cparams.n_batch;
+                cparams.n_batch = target_b;
+                params.n_batch  = (int32_t) target_b;
+                LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
+                        __func__, old_b, target_b);
+            }
+        }
+    }
+
     // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch
     // (server.cpp does this check for --embedding, but before the model is loaded)
     if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {
@@ -3633,6 +3784,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    // fork (NANODEF): checked right here, before adapters, warmup and any other observable work: the anonymous Nano load needs its ONEGRAPH cache
+    if (llama_model_nano_anon_loaded(model) && !llama_context_og_active(lctx)) {
+        nano_anon_no_cache = true;
+        return;
+    }
+
     // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
     common_arch_defaults_report(params, model, lctx);
     // fork (FEATLOG): feature status block + FEATURE-WHY-NOT lines, WARN level (log only; LLAMA_LOG_FEATURES=0 hides them)
@@ -3676,13 +3833,14 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+static common_init_result_ptr common_init_from_params_once(common_params & params, bool model_only, bool nano_anon_off) {
     if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         // the guard itself runs at -sm parsing (common/arg.cpp); ggml-cuda logs the value it actually uses ([Q4-AUX])
         const char * e = getenv("GGML_CUDA_Q4_AUX_STREAM");
         COM_INF("%s: -sm tensor: GGML_CUDA_Q4_AUX_STREAM=%s\n", __func__, e ? e : "(unset)");
     }
-    common_init_result_ptr res(new common_init_result(params, model_only));
+    common_init_result_ptr res(new common_init_result(params, model_only, nano_anon_off));
+    if (res->nano_anon_no_cache) { return res; } // the wrapper reloads with mmap
 
     llama_model * model = res->model();
     if (model == NULL) {
@@ -5312,4 +5470,20 @@ void common_prompt_checkpoint::clear_tgt() {
 void common_prompt_checkpoint::clear_dft() {
     data_dft.clear();
     data_spec.clear();
+}
+
+// fork (NANODEF): the Nano auto default loads the 46 GiB of host experts into anonymous memory so ONEGRAPH can page-lock them. If the context then ends
+// without a ONEGRAPH cache (auto sizing came out below the minimum, a provider/reserve override, ...), that RAM would be held for nothing:
+// free everything and load again with mmap, loudly. One retry, params restored first.
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+    const common_params saved = params;
+    common_init_result_ptr res = common_init_from_params_once(params, model_only, false);
+    if (res && res->nano_anon_no_cache) {
+        COM_WRN("%s", "[NANOOG] FALLBACK: the Nano model was loaded into anonymous memory but no ONEGRAPH expert cache came up in the context "
+                      "(automatic sizing below the minimum, or an override): freeing it and loading again with mmap (set LLAMA_NANO_OG_AUTO=0 to skip the first load)\n");
+        res.reset();
+        params = saved;
+        res = common_init_from_params_once(params, model_only, true);
+    }
+    return res;
 }

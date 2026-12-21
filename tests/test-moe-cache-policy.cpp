@@ -1,6 +1,7 @@
 // fork (INKCACHEUX): pure checks of the expert-cache policy pieces (no model, no GPU)
 //   GS1 layer / MiB list parsing, GS4 heat save + reload + blend + mismatch, #249 fit and minimax choice, GS9 schedule
 #include "../src/llama-moe-cache-policy.h"
+#include "../src/llama-moe-cache.h"
 
 #include <cmath>
 #include <cstdio>
@@ -54,6 +55,19 @@ static void test_parse() {
     llama_moe_cache_controls c3;
     c3.from_env(8);
     CHECK(!c3.any() && c3.dev_budget_mib(0) < 0 && c3.layer_selected(7) && !c3.req_stats && !c3.boundary);
+}
+
+static void test_prior() {
+    int32_t il, e;
+    double count;
+    CHECK(llama_moe_cache_parse_prior("  41\t511 3.25e2  # last expert\r", il, e, count) && il == 41 && e == 511 && count == 325);
+    CHECK(llama_moe_cache_parse_prior("1 2 3", il, e, count) && count == 3);
+    CHECK(llama_moe_cache_parse_prior("  #" + std::string(512, 'x'), il, e, count) && count == 0);
+    CHECK(llama_moe_cache_parse_prior("  \r", il, e, count) && count == 0);
+    for (const char * line : { "-1 1 2", "0 -2 1", "0 1 -2", "1 2", "0 0 3e999", "0 0 nan", "0 0 inf", "1 2 3junk",
+                              "1 2 3 4", "0+1 2", "1 2.5 3", "99999999999999999999999 1 3" }) {
+        CHECK(!llama_moe_cache_parse_prior(line, il, e, count));
+    }
 }
 
 static void test_heat() {
@@ -341,9 +355,39 @@ static void test_auto_allowed() {
     CHECK(!llama_moe_cache_auto_allowed(MAXS, LLAMA_MOE_CACHE_MODE_OFF));
     CHECK(!llama_moe_cache_auto_allowed(4096ull << 20, LLAMA_MOE_CACHE_MODE_AUTO)); // explicit size: no auto-size
 }
+static void test_verify_routes() {
+    // The root already counted, one fully masked row, a repeated expert, and a rejected suffix.
+    const llama_moe_cache_verify_routes routes = { 7, 3, { 0, 1, -1,   1, 1, 2,   -1, 4, -1,   2, 3, -1 }, { -1, 1, 2, 3 } };
+    for (int kept = 1; kept <= 4; ++kept) {
+        int clock = 1;
+        int hits[4] = { 1, 1, 0, 0 };
+        routes.accept(0, kept, 4, [&](int e) { hits[e]++; }, [&] { clock++; });
+        CHECK(clock == kept);
+        CHECK(hits[0] == 1 && hits[1] == 1 + (kept >= 2));
+        CHECK(hits[2] == (kept >= 2) + (kept == 4) && hits[3] == (kept == 4));
+    }
+    routes.accept(0, 9, 4, [](int) { CHECK(false); }, [] { CHECK(false); });
+
+    // Two slots in reverse order and a continuation in a separate ubatch.
+    const llama_moe_cache_verify_routes mixed = { 7, 1, { 0, 1, 2, 3, 4 }, { -1, 4, 5, -1, 1 } };
+    const llama_moe_cache_verify_routes tail  = { 7, 1, { 5 }, { 2 } };
+    std::vector<int> promoted;
+    int ticks = 0;
+    for (const auto * r : { &mixed, &tail }) {
+        auto promote = [&](int e) { promoted.push_back(e); };
+        auto tick = [&] { ++ticks; };
+        r->accept(0, 3, 6, promote, tick);
+        r->accept(3, 2, 6, promote, tick);
+    }
+    CHECK(ticks == 3 && promoted == std::vector<int>({ 4, 1, 5 }));
+}
+
 int main() {
+    CHECK(llama_moe_cache::test_rejected_resize());
+    test_verify_routes();
     test_auto_allowed();
     test_parse();
+    test_prior();
     test_heat();
     test_fit_minimax();
     test_online_and_sched();

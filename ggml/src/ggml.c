@@ -4,14 +4,17 @@
 #include "ggml-version.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-sparse-mqa.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "ggml-inkrel.h"
+#include "ggml-moe-onegraph.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-ai65nl.h"
 
 #ifdef GGML_USE_CPU_HBM
@@ -986,6 +989,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // 16-row slabs; use ggml_aif25_v3_dequantize_slab
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_AIF35_V3] = {
+        .type_name                = "aif35_v3",
+        .blck_size                = 256,
+        .type_size                = 114,  // 16 x 256 slab = 1,824 B (3.5625 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row slabs; use ggml_aif35_v3_dequantize_slab
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIF35_V3_128] = {
+        .type_name                = "aif35_v3_128",
+        .blck_size                = 128,
+        .type_size                = 58,   // 16 x 128 slab = 928 B (3.6250 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row slabs; use ggml_aif35_v3_dequantize_slab
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AIT4_U] = {
         .type_name                = "ait4_u",
         .blck_size                = 128,
@@ -1769,9 +1788,17 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "GDP_NET",
+
+    "SPARSE_MQA",
+
+    "M5_RES",
+
+    "M5_MOE",
 };
 
-static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
+static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT != 122");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1903,9 +1930,17 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "gdp_net(q, k, v, beta, decay, state)",
+
+    "sparse_mqa(q, k, v, indices, desc, body)",
+
+    "m5_res(streams, update, mix, wscale, rd0, gamma0)",
+
+    "m5_moe(x, ids, up, down)",
 };
 
-static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
+static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT != 122");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2277,6 +2312,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
         case GGML_FTYPE_MOSTLY_AI8H:          wtype = GGML_TYPE_AI8H;    break;
         case GGML_FTYPE_MOSTLY_AIF25_V3:      wtype = GGML_TYPE_AIF25_V3; break;
+        case GGML_FTYPE_MOSTLY_AIF35_V3:      wtype = GGML_TYPE_AIF35_V3; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -6658,7 +6694,7 @@ struct ggml_tensor * ggml_moe_og_slots(
         int                   n_slots,
         int                   n_used,
         int                   timeout_ms) {
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nelements(ids) <= 64);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nelements(ids) <= GGML_MOE_OG_RECORD_IDS);
     GGML_ASSERT(map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && row >= 0 && row < map->ne[1]);
     GGML_ASSERT(ggml_nbytes(ctrl) >= 64 && ring != NULL && n_slots > 0 && n_used > 0);
 
@@ -6675,6 +6711,26 @@ struct ggml_tensor * ggml_moe_og_slots(
     result->src[2] = ctrl;
 
     return result;
+}
+
+struct ggml_tensor * ggml_moe_og_slots_skip(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * slots,
+        struct ggml_tensor  * weights,
+        float                 budget,
+        int                   rank_floor) {
+    GGML_UNUSED(ctx);
+    GGML_ASSERT(slots->op == GGML_OP_MOE_OG_SLOTS && slots->src[3] == NULL);
+    const int32_t n_used = ((const int32_t *) slots->op_params)[3];
+    GGML_ASSERT(isfinite(budget) && budget > 0.0f && rank_floor >= 1 && n_used > 0 && ggml_nelements(slots->src[0]) % n_used == 0);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) && ggml_nelements(weights) == ggml_nelements(slots->src[0]));
+    int32_t bits;
+    memcpy(&bits, &budget, sizeof(bits));
+    // op_params[8] is reserved for the bank-order flag and [9] for EXACT_VERIFY metadata; store skip params at [10..11]
+    ((int32_t *) slots->op_params)[10] = bits;
+    ((int32_t *) slots->op_params)[11] = rank_floor;
+    slots->src[3] = weights;
+    return slots;
 }
 
 // ggml_lsa_prefetch
@@ -8403,6 +8459,131 @@ struct ggml_tensor * ggml_lightning_indexer(
     return result;
 }
 
+// ggml_sparse_mqa
+
+struct ggml_tensor * ggml_sparse_mqa(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * indices,
+        struct ggml_tensor  * desc,
+        float                 scale) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_TQ6_0);
+    GGML_ASSERT(v->type == k->type);
+    GGML_ASSERT(indices->type == GGML_TYPE_I32 && desc->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->ne[0] == k->ne[0] && k->ne[0] == v->ne[0]);   // one head size for q, k and v
+    GGML_ASSERT(k->ne[2] == 1 && v->ne[2] == 1);                  // ONE shared key/value head
+    GGML_ASSERT(k->ne[1] == v->ne[1] && k->ne[3] == v->ne[3]);
+    GGML_ASSERT(q->ne[3] == k->ne[3]);                            // streams
+    GGML_ASSERT(indices->ne[1] == q->ne[2] && indices->ne[2] == 1 && indices->ne[3] == q->ne[3]);
+    GGML_ASSERT(desc->ne[1] == q->ne[3] && desc->ne[0] >= GGML_SJKVARN_DESC_N_ENTRIES);
+    GGML_ASSERT(q->nb[0] == sizeof(float));
+
+    int64_t ne[4] = { q->ne[0], q->ne[1], q->ne[2], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, 0);   // bits_k << 8 | bits_v, 0 = no sealed body
+    ggml_set_op_params_i32(result, 2, 0);   // flags, reserved
+    ggml_set_op_params_i32(result, 3, 0);   // body format (body->op_params[7] at set time)
+    ggml_set_op_params_i32(result, 4, 0);   // tokens per record G
+
+    result->op     = GGML_OP_SPARSE_MQA;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = indices;
+    result->src[4] = desc;
+    result->src[5] = NULL;                  // body
+
+    return result;
+}
+
+void ggml_sparse_mqa_set_sj_kvarn(
+        struct ggml_tensor * a,
+        struct ggml_tensor * body,
+        int32_t              bits_k,
+        int32_t              bits_v,
+        int32_t              group) {
+    GGML_ASSERT(a->op == GGML_OP_SPARSE_MQA);
+    GGML_ASSERT(body->type == GGML_TYPE_I8);
+    GGML_ASSERT(bits_k >= 2 && bits_k <= 8 && bits_v >= 2 && bits_v <= 8);
+    GGML_ASSERT(group > 0 && group % 8 == 0);
+    a->src[5] = body;
+    a->op_params[1] = (bits_k << 8) | bits_v;
+    a->op_params[3] = body->op_params[7]; // body format as the cache set it: 0 = scalar SJ-KVaRN, GGML_TYPE_I16 = trellis, ...
+    a->op_params[4] = group;
+}
+
+bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_SPARSE_MQA && a->src[5] != NULL;
+}
+
+bool ggml_sparse_mqa_valid(const struct ggml_tensor * op) {
+    return ggml_smqa_valid_impl(op, false); // the CPU reference's requirements; CUDA adds its own (ggml_sparse_mqa_cuda_ok)
+}
+
+struct ggml_tensor * ggml_sparse_mqa_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        int32_t               topk,
+        size_t                max_score_bytes) {
+    GGML_ASSERT(topk > 0 && k->ne[2] >= topk); // at or below topk keys nothing is selected: use plain attention
+    if (max_score_bytes == 0) {
+        max_score_bytes = (size_t) 512 << 20;
+    }
+    // a tile is at least one token: its F32 scores over all streams are 4*n_kv*ns bytes, a smaller budget cannot be honoured
+    GGML_ASSERT(max_score_bytes >= sizeof(float)*(size_t) k->ne[2]*(size_t) q->ne[3]);
+    const int64_t T = q->ne[2];
+    // F32 scores of one tile are [n_kv, tile, 1, ns]
+    int64_t tile = (int64_t) (max_score_bytes / (sizeof(float) * (size_t) k->ne[2] * (size_t) q->ne[3]));
+    tile = tile < 1 ? 1 : tile > T ? T : tile;
+
+    struct ggml_tensor * out = NULL;
+    for (int64_t t0 = 0; t0 < T; t0 += tile) {
+        const int64_t n = t0 + tile <= T ? tile : T - t0;
+        struct ggml_tensor * q_t = n == T ? q : ggml_view_4d(ctx, q, q->ne[0], q->ne[1], n, q->ne[3],
+                q->nb[1], q->nb[2], q->nb[3], t0*q->nb[2]);
+        struct ggml_tensor * w_t = n == T ? weights : ggml_view_4d(ctx, weights, weights->ne[0], n, weights->ne[2], weights->ne[3],
+                weights->nb[1], weights->nb[2], weights->nb[3], t0*weights->nb[1]);
+        struct ggml_tensor * m_t = n == T ? mask : ggml_view_4d(ctx, mask, mask->ne[0], n, mask->ne[2], mask->ne[3],
+                mask->nb[1], mask->nb[2], mask->nb[3], t0*mask->nb[1]);
+        struct ggml_tensor * scores = ggml_lightning_indexer(ctx, q_t, k, w_t, m_t);
+        struct ggml_tensor * picks  = ggml_top_k(ctx, scores, topk);
+        out = out ? ggml_concat(ctx, out, picks, 1) : picks;
+    }
+    return out;
+}
+
+bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk) {
+    if (depth <= topk) {
+        return false; // at or below topk every key is picked: dense flash attention, whatever the setting says
+    }
+    // read on every call (a getenv and a strtoll: negligible next to a graph build), so there is no shared state to race on
+    int64_t xover = 8192; // estimate, see the M5-ATTN handoff
+    const char * e = getenv("GGML_SMQA_XOVER");
+    if (e != NULL && *e != '\0') {
+        char * end = NULL;
+        const long long parsed = strtoll(e, &end, 10);
+        if (end != e) {
+            xover = (int64_t) parsed;
+        }
+    }
+    if (xover == 0) {
+        return true;
+    }
+    if (xover < 0) {
+        return false;
+    }
+    // a single token or a few draft tokens read the picks directly at any depth above topk
+    return n_tokens <= 8 || depth >= xover;
+}
+
 // ggml_dsv4_hc_comb
 
 struct ggml_tensor * ggml_dsv4_hc_comb(
@@ -8688,6 +8869,27 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_top_k_mask_packed_mrange(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mrange,
+        struct ggml_tensor  * top_k,
+        int64_t               n_kv) {
+    GGML_ASSERT(mrange != NULL && mrange->type == GGML_TYPE_I32 && mrange->ne[0] == 2 && mrange->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(top_k != NULL && top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(top_k->ne[1] % mrange->ne[1] == 0 && top_k->ne[2] % mrange->ne[2] == 0 && top_k->ne[3] % mrange->ne[3] == 0);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX && (n_kv % 32) == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_kv / 32, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = mrange;
+    result->src[1] = top_k;
+    ggml_set_op_params_i32(result, 0, 3);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_kv);
 
     return result;
 }
@@ -9024,6 +9226,713 @@ struct ggml_tensor * ggml_dflash2_conv(
 
     int32_t params[5] = { (int32_t) B, n_blocks, kernel_size, group_size, side };
     ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+// ggml_gdp_net
+
+static bool gdp_mul(int64_t a, int64_t b, int64_t * r) {
+    if (a < 0 || b < 0 || (a != 0 && b > INT64_MAX / a)) {
+        return false;
+    }
+    *r = a * b;
+    return true;
+}
+
+// the view offset chain and every present data pointer are multiples of `a` bytes
+static bool gdp_aligned(const struct ggml_tensor * t, size_t a) {
+    const struct ggml_tensor * cur = t;
+    for (int depth = 0; cur != NULL; ++depth) {
+        if (depth >= 64) {
+            return false;
+        }
+        if (cur->view_src != NULL && cur->view_offs % a != 0) {
+            return false;
+        }
+        if (cur->data != NULL && (uintptr_t) cur->data % a != 0) {
+            return false;
+        }
+        cur = cur->view_src;
+    }
+    return true;
+}
+
+// q, k, v: rows of floats, strides and the view offset multiples of the element size
+static bool gdp_float_view_ok(const struct ggml_tensor * t) {
+    if (t->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(t)) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    return gdp_aligned(t, sizeof(float));
+}
+
+// shared by the constructor and ggml_gdp_net_valid; out_ne = the result's ne[0], ne[1]
+static bool gdp_net_check(
+        const struct ggml_tensor * q, const struct ggml_tensor * k, const struct ggml_tensor * v,
+        const struct ggml_tensor * beta, const struct ggml_tensor * decay, const struct ggml_tensor * state,
+        const struct ggml_tensor * lens, int64_t n_snap, int64_t out_ne[2]) {
+    if (!q || !k || !v || !beta || !decay || !state) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        beta->type != GGML_TYPE_F32 || decay->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!gdp_float_view_ok(q) || !gdp_float_view_ok(k) || !gdp_float_view_ok(v)) {
+        return false;
+    }
+    const struct ggml_tensor * flat[3] = { beta, decay, state };
+    for (int i = 0; i < 3; ++i) {
+        if (!ggml_is_contiguous(flat[i]) || !gdp_aligned(flat[i], sizeof(float))) {
+            return false;
+        }
+    }
+    if (n_snap < 1 || n_snap > GGML_GDP_MAX_SNAP) {
+        return false;
+    }
+
+    const int64_t D  = q->ne[0];
+    const int64_t H  = q->ne[1];
+    const int64_t N  = q->ne[2];
+    const int64_t R  = k->ne[2];
+    const int64_t Dv = v->ne[0];
+    const int64_t S  = state->ne[3];
+
+    if (D < 1 || D > 4096 || Dv < 1 || Dv > 4096 || R < 1 || R > 16 || H < 1 || H > 65535 || S < 1 || S > 65535 || N < 1) {
+        return false;
+    }
+    if (q->ne[3] != 1 || k->ne[3] != N || v->ne[3] != N || k->ne[0] != D || k->ne[1] != H ||
+        v->ne[1] != H || v->ne[2] != R) {
+        return false;
+    }
+    if (beta->ne[0] != H || beta->ne[1] != R || beta->ne[2] != N || beta->ne[3] != 1 ||
+        decay->ne[0] != H || decay->ne[1] != N || decay->ne[2] != 1 || decay->ne[3] != 1 ||
+        state->ne[0] != D || state->ne[1] != Dv || state->ne[2] != H) {
+        return false;
+    }
+    if (N % S != 0 || N / S > GGML_GDP_MAX_TOKENS_PER_SEQ) {
+        return false;
+    }
+    if (lens != NULL && (lens->type != GGML_TYPE_I32 || !ggml_is_contiguous(lens) || ggml_nelements(lens) != S ||
+            !gdp_aligned(lens, sizeof(int32_t)))) {
+        return false;
+    }
+
+    // result [Dv*H, N + n_snap*D*S] F32: every product checked, and the byte count must fit
+    int64_t snap_rows, rows, ne0, elems, bytes;
+    if (!gdp_mul(n_snap, D, &snap_rows) || !gdp_mul(snap_rows, S, &snap_rows) || snap_rows > INT64_MAX - N) {
+        return false;
+    }
+    rows = N + snap_rows;
+    if (!gdp_mul(Dv, H, &ne0) || !gdp_mul(ne0, rows, &elems) || !gdp_mul(elems, (int64_t) sizeof(float), &bytes)) {
+        return false;
+    }
+    if ((uint64_t) bytes > (uint64_t) SIZE_MAX) {
+        return false;
+    }
+    out_ne[0] = ne0;
+    out_ne[1] = rows;
+    return true;
+}
+
+int64_t ggml_gdp_tapefold_tape_elems_per_tok(int64_t H, int64_t D, int64_t Dv, int64_t R) {
+    if (H < 1 || D < 1 || Dv < 1 || R < 1) {
+        return 0;
+    }
+    int64_t kv_sum, r_kv, head_elems, tok_elems;
+    if (D > INT64_MAX - Dv) {
+        return 0;
+    }
+    kv_sum = D + Dv;
+    if (!gdp_mul(R, kv_sum, &r_kv) || r_kv > INT64_MAX - D) {
+        return 0;
+    }
+    const int64_t c_head = D + r_kv;
+    if (c_head > INT64_MAX - R - 1) {
+        return 0;
+    }
+    head_elems = c_head + R + 1;
+    if (!gdp_mul(H, head_elems, &tok_elems)) {
+        return 0;
+    }
+    return tok_elems;
+}
+
+static bool gdp_tf_f32_2d_rows_ok(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           t->nb[0] == sizeof(float) && ggml_is_contiguous_rows(t) &&
+           t->nb[1] >= (size_t) n0 * sizeof(float) && (t->nb[1] % sizeof(float)) == 0 &&
+           gdp_aligned(t, sizeof(float));
+}
+
+static bool gdp_tf_f32_contig_2d(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           ggml_is_contiguous(t) && gdp_aligned(t, sizeof(float));
+}
+
+static bool gdp_tapefold_check(
+        const struct ggml_tensor * state,
+        const struct ggml_tensor * conv_state,
+        const struct ggml_tensor * tape,
+        const struct ggml_tensor * conv_w,
+        const struct ggml_tensor * ctrl,
+        const struct ggml_tensor * lparams,
+        const struct ggml_tensor * raw_q,
+        const struct ggml_tensor * raw_k,
+        const struct ggml_tensor * raw_v,
+        const struct ggml_tensor * raw_beta,
+        const struct ggml_tensor * raw_alpha,
+        const struct ggml_tensor * raw_wg,
+        int64_t H, int64_t D, int64_t Dv, int64_t R, int64_t T, int64_t max_tape,
+        float l2_eps, float rms_eps, float decay_min,
+        int64_t out_ne[2]) {
+    if (H < 1 || H > 256 || D < 1 || D > 4096 || Dv < 1 || Dv > 4096 || R < 1 || R > 16) {
+        return false;
+    }
+    if (max_tape < 1 || max_tape > GGML_GDP_TAPE_MAX_TOK || T < 0 || T > max_tape) {
+        return false;
+    }
+    if (!isfinite(l2_eps) || l2_eps <= 0.0f || !isfinite(rms_eps) || rms_eps <= 0.0f || !isfinite(decay_min)) {
+        return false;
+    }
+    if (!state || !conv_state || !tape || !conv_w || !ctrl) {
+        return false;
+    }
+    if (ctrl->type != GGML_TYPE_I32 || ctrl->ne[0] != GGML_GDP_TF_CTRL_STRIDE ||
+            ctrl->ne[1] < 1 || ctrl->ne[1] > 65535 || ctrl->ne[2] != 1 || ctrl->ne[3] != 1 ||
+            !ggml_is_contiguous(ctrl) || !gdp_aligned(ctrl, sizeof(int32_t))) {
+        return false;
+    }
+    const int64_t S = ctrl->ne[1];
+    const int64_t mem_size = state->ne[1];
+    if (mem_size < 1 || mem_size > 65535) {
+        return false;
+    }
+
+    int64_t k_conv = conv_w->ne[0];
+    if (k_conv < 2 || k_conv > 16) {
+        return false;
+    }
+
+    int64_t d_dv, state_w, c_head, c_conv, conv_st_w, tape_tok, tape_w;
+    if (!gdp_mul(D, Dv, &d_dv) || !gdp_mul(d_dv, H, &state_w)) {
+        return false;
+    }
+    if (!gdp_mul(R, D + Dv, &c_head) || c_head > INT64_MAX - D) {
+        return false;
+    }
+    c_head += D;
+    if (!gdp_mul(H, c_head, &c_conv) || !gdp_mul(k_conv - 1, c_conv, &conv_st_w)) {
+        return false;
+    }
+    tape_tok = ggml_gdp_tapefold_tape_elems_per_tok(H, D, Dv, R);
+    if (tape_tok <= 0 || !gdp_mul(2 * max_tape, tape_tok, &tape_w)) {
+        return false;
+    }
+
+    if (!gdp_tf_f32_2d_rows_ok(state, state_w, mem_size) ||
+        !gdp_tf_f32_2d_rows_ok(conv_state, conv_st_w, mem_size) ||
+        !gdp_tf_f32_2d_rows_ok(tape, tape_w, mem_size) ||
+        !gdp_tf_f32_contig_2d(conv_w, k_conv, c_conv)) {
+        return false;
+    }
+
+    if (T == 0) {
+        if (lparams != NULL || raw_q != NULL || raw_k != NULL || raw_v != NULL ||
+            raw_beta != NULL || raw_alpha != NULL || raw_wg != NULL) {
+            return false;
+        }
+        out_ne[0] = 1;
+        out_ne[1] = 1;
+        return true;
+    }
+
+    int64_t N, d_h, d_h_r, dv_h, dv_h_r, h_r, lp_w, elems, bytes;
+    if (!gdp_mul(T, S, &N) || !gdp_mul(D, H, &d_h) || !gdp_mul(d_h, R, &d_h_r) ||
+        !gdp_mul(Dv, H, &dv_h) || !gdp_mul(dv_h, R, &dv_h_r) || !gdp_mul(H, R, &h_r) ||
+        dv_h > INT64_MAX - 2 * H) {
+        return false;
+    }
+    lp_w = dv_h + 2 * H;
+
+    if (!gdp_tf_f32_contig_2d(lparams, lp_w, 1) ||
+        !gdp_tf_f32_contig_2d(raw_q, d_h, N) ||
+        !gdp_tf_f32_contig_2d(raw_k, d_h_r, N) ||
+        !gdp_tf_f32_contig_2d(raw_v, dv_h_r, N) ||
+        !gdp_tf_f32_contig_2d(raw_beta, h_r, N) ||
+        !gdp_tf_f32_contig_2d(raw_alpha, H, N) ||
+        !gdp_tf_f32_contig_2d(raw_wg, dv_h, N)) {
+        return false;
+    }
+
+    if (!gdp_mul(dv_h, N, &elems) || !gdp_mul(elems, (int64_t) sizeof(float), &bytes) ||
+        (uint64_t) bytes > (uint64_t) SIZE_MAX) {
+        return false;
+    }
+    out_ne[0] = dv_h;
+    out_ne[1] = N;
+    return true;
+}
+
+bool ggml_gdp_net_valid(const struct ggml_tensor * op) {
+    if (op == NULL || op->op != GGML_OP_GDP_NET || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int32_t mode = ggml_get_op_params_i32(op, 1);
+    int64_t ne[2];
+    if (mode == GGML_GDP_MODE_TAPEFOLD) {
+        const int32_t max_tape = ggml_get_op_params_i32(op, 0);
+        const int32_t H        = ggml_get_op_params_i32(op, 2);
+        const int32_t D        = ggml_get_op_params_i32(op, 3);
+        const int32_t Dv       = ggml_get_op_params_i32(op, 4);
+        const int32_t R        = ggml_get_op_params_i32(op, 5);
+        const int32_t T        = ggml_get_op_params_i32(op, 6);
+        const float   l2_eps   = ggml_get_op_params_f32(op, 7);
+        const float   rms_eps  = ggml_get_op_params_f32(op, 8);
+        const float   dec_min  = ggml_get_op_params_f32(op, 9);
+        if (!gdp_tapefold_check(
+                op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5],
+                op->src[6], op->src[7], op->src[8], op->src[9], op->src[10], op->src[11],
+                H, D, Dv, R, T, max_tape, l2_eps, rms_eps, dec_min, ne)) {
+            return false;
+        }
+        return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == 1 && op->ne[3] == 1 &&
+               ggml_is_contiguous(op) && gdp_aligned(op, sizeof(float));
+    }
+    if (mode != GGML_GDP_MODE_STANDARD) {
+        return false;
+    }
+    const int32_t n_snap = ggml_get_op_params_i32(op, 0);
+    if (!gdp_net_check(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], n_snap, ne)) {
+        return false;
+    }
+    return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op) &&
+           gdp_aligned(op, sizeof(float)); // the destination is written as float*
+}
+
+struct ggml_tensor * ggml_gdp_net(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * decay,
+        struct ggml_tensor  * state,
+        int64_t               n_snap) {
+    int64_t ne2[2];
+    GGML_ASSERT(gdp_net_check(q, k, v, beta, decay, state, NULL, n_snap, ne2) && "ggml_gdp_net: invalid shapes, types or strides");
+
+    const int64_t ne[4] = { ne2[0], ne2[1], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_snap);
+    ggml_set_op_params_i32(result, 1, GGML_GDP_MODE_STANDARD);
+
+    result->op     = GGML_OP_GDP_NET;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = beta;
+    result->src[4] = decay;
+    result->src[5] = state;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_gdp_net_tapefold(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * conv_state,
+        struct ggml_tensor  * tape,
+        struct ggml_tensor  * conv_w,
+        struct ggml_tensor  * ctrl,
+        struct ggml_tensor  * lparams,
+        struct ggml_tensor  * raw_q,
+        struct ggml_tensor  * raw_k,
+        struct ggml_tensor  * raw_v,
+        struct ggml_tensor  * raw_beta,
+        struct ggml_tensor  * raw_alpha,
+        struct ggml_tensor  * raw_wg,
+        int64_t               H,
+        int64_t               D,
+        int64_t               Dv,
+        int64_t               R,
+        int64_t               T,
+        int64_t               max_tape,
+        float                 l2_eps,
+        float                 rms_eps,
+        float                 decay_min) {
+    int64_t ne2[2];
+    GGML_ASSERT(gdp_tapefold_check(
+            state, conv_state, tape, conv_w, ctrl, lparams,
+            raw_q, raw_k, raw_v, raw_beta, raw_alpha, raw_wg,
+            H, D, Dv, R, T, max_tape, l2_eps, rms_eps, decay_min, ne2) &&
+            "ggml_gdp_net_tapefold: invalid shapes, types or strides");
+
+    const int64_t ne[4] = { ne2[0], ne2[1], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) max_tape);
+    ggml_set_op_params_i32(result, 1, GGML_GDP_MODE_TAPEFOLD);
+    ggml_set_op_params_i32(result, 2, (int32_t) H);
+    ggml_set_op_params_i32(result, 3, (int32_t) D);
+    ggml_set_op_params_i32(result, 4, (int32_t) Dv);
+    ggml_set_op_params_i32(result, 5, (int32_t) R);
+    ggml_set_op_params_i32(result, 6, (int32_t) T);
+    ggml_set_op_params_f32(result, 7, l2_eps);
+    ggml_set_op_params_f32(result, 8, rms_eps);
+    ggml_set_op_params_f32(result, 9, decay_min);
+
+    result->op      = GGML_OP_GDP_NET;
+    result->src[0]  = state;
+    result->src[1]  = conv_state;
+    result->src[2]  = tape;
+    result->src[3]  = conv_w;
+    result->src[4]  = ctrl;
+    result->src[5]  = lparams;
+    result->src[6]  = raw_q;
+    result->src[7]  = raw_k;
+    result->src[8]  = raw_v;
+    result->src[9]  = raw_beta;
+    result->src[10] = raw_alpha;
+    result->src[11] = raw_wg;
+
+    return result;
+}
+
+void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens) {
+    GGML_ASSERT(gdp->op == GGML_OP_GDP_NET && ggml_get_op_params_i32(gdp, 1) == GGML_GDP_MODE_STANDARD);
+    GGML_ASSERT(lens->type == GGML_TYPE_I32 && ggml_is_contiguous(lens) && gdp_aligned(lens, sizeof(int32_t)));
+    GGML_ASSERT(ggml_nelements(lens) == gdp->src[5]->ne[3]);
+    gdp->src[6] = lens;
+}
+
+// ggml_m5_res ([M5-RES])
+
+// F32, contiguous, ne = {n0, n1, 1, 1} exactly (the documented shape), 4-byte aligned data and view offset
+static bool m5_res_f32_shape(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           (t->data == NULL || (uintptr_t) t->data % sizeof(float) == 0) &&
+           (t->view_src == NULL || t->view_offs % sizeof(float) == 0);
+}
+
+// shared by the constructor and ggml_m5_res_valid; the shape of the result is derived from the sources
+static bool m5_res_check(
+        const struct ggml_tensor * streams, const struct ggml_tensor * update, const struct ggml_tensor * mix,
+        const struct ggml_tensor * wscale, const struct ggml_tensor * rd0, const struct ggml_tensor * gamma0,
+        const struct ggml_tensor * rd1, const struct ggml_tensor * gamma1, float eps, int64_t out_ne[3]) {
+    if (streams == NULL || streams->type != GGML_TYPE_F32 || !(eps >= 0.0f)) {
+        return false;
+    }
+    const int64_t E = streams->ne[0];
+    const int64_t T = streams->ne[2];
+    if (E < 1 || E > GGML_M5_RES_MAX_EMBD || streams->ne[1] != 3 || T < 1 || T > INT32_MAX || streams->ne[3] != 1) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (streams->nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    if (streams->data != NULL && (uintptr_t) streams->data % sizeof(float) != 0) {
+        return false;
+    }
+    if (streams->view_src != NULL && streams->view_offs % sizeof(float) != 0) {
+        return false;
+    }
+    const bool has_update = update != NULL;
+    if (has_update) {
+        if (update->type != GGML_TYPE_F32 || update->ne[0] != E || update->ne[1] != T || update->ne[2] != 1 || update->ne[3] != 1 ||
+            update->nb[0] != sizeof(float) || update->nb[1] % sizeof(float) != 0 ||
+            (update->data != NULL && (uintptr_t) update->data % sizeof(float) != 0) ||
+            (update->view_src != NULL && update->view_offs % sizeof(float) != 0)) {
+            return false;
+        }
+        if (!m5_res_f32_shape(mix, 3, 3) || !m5_res_f32_shape(wscale, 3, 1)) {
+            return false;
+        }
+    } else if (mix != NULL || wscale != NULL) {
+        return false;
+    }
+    if (!m5_res_f32_shape(rd0, 3, 1) || !m5_res_f32_shape(gamma0, E, 1)) {
+        return false;
+    }
+    if ((rd1 == NULL) != (gamma1 == NULL)) {
+        return false;
+    }
+    int64_t n_read = 1;
+    if (rd1 != NULL) {
+        if (!m5_res_f32_shape(rd1, 3, 1) || !m5_res_f32_shape(gamma1, E, 1)) {
+            return false;
+        }
+        n_read = 2;
+    }
+    out_ne[0] = E;
+    out_ne[1] = (has_update ? 3 : 0) + n_read;
+    out_ne[2] = T;
+    return true;
+}
+
+struct ggml_tensor * ggml_m5_res(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * update,
+        struct ggml_tensor  * mix,
+        struct ggml_tensor  * wscale,
+        struct ggml_tensor  * rd0,
+        struct ggml_tensor  * gamma0,
+        struct ggml_tensor  * rd1,
+        struct ggml_tensor  * gamma1,
+        float                 eps) {
+    int64_t ne[3];
+    GGML_ASSERT(m5_res_check(streams, update, mix, wscale, rd0, gamma0, rd1, gamma1, eps, ne));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+
+    result->op     = GGML_OP_M5_RES;
+    result->src[0] = streams;
+    result->src[1] = update;
+    result->src[2] = mix;
+    result->src[3] = wscale;
+    result->src[4] = rd0;
+    result->src[5] = gamma0;
+    result->src[6] = rd1;
+    result->src[7] = gamma1;
+
+    int32_t params[3] = { 0, rd1 != NULL ? 2 : 1, update != NULL ? 1 : 0 };
+    memcpy(params + 0, &eps, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+bool ggml_m5_res_valid(const struct ggml_tensor * op) {
+    if (op == NULL || op->op != GGML_OP_M5_RES || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    float eps;
+    memcpy(&eps, op->op_params, sizeof(float));
+    int64_t ne[3];
+    if (!m5_res_check(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], op->src[7], eps, ne)) {
+        return false;
+    }
+    for (int i = 8; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL) {
+            return false;
+        }
+    }
+    const int32_t n_read = ggml_get_op_params_i32(op, 1);
+    const int32_t has_up = ggml_get_op_params_i32(op, 2);
+    return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == ne[2] && op->ne[3] == 1 &&
+           n_read == (op->src[6] != NULL ? 2 : 1) && has_up == (op->src[1] != NULL ? 1 : 0);
+}
+
+struct ggml_tensor * ggml_m5_res_streams(struct ggml_context * ctx, struct ggml_tensor * res) {
+    GGML_ASSERT(res->op == GGML_OP_M5_RES && ggml_get_op_params_i32(res, 2) == 1);
+    return ggml_view_3d(ctx, res, res->ne[0], 3, res->ne[2], res->nb[1], res->nb[2], 0);
+}
+
+struct ggml_tensor * ggml_m5_res_read(struct ggml_context * ctx, struct ggml_tensor * res, int j) {
+    GGML_ASSERT(res->op == GGML_OP_M5_RES && j >= 0 && j < ggml_get_op_params_i32(res, 1));
+    const int slot = (ggml_get_op_params_i32(res, 2) == 1 ? 3 : 0) + j;
+    return ggml_view_2d(ctx, res, res->ne[0], res->ne[2], res->nb[2], (size_t) slot*res->nb[1]);
+}
+
+// ggml_m5_moe (Mistral 5 Nano routed experts: up, clamped squared ReLU, down, weighted sum)
+
+int32_t ggml_m5_moe_mode(const struct ggml_tensor * t) {
+    GGML_ASSERT(t->op == GGML_OP_M5_MOE);
+    return ggml_get_op_params_i32(t, 0);
+}
+
+// the one validator of GGML_OP_M5_MOE nodes, see ggml.h; never reads a source it has not checked for NULL
+static bool ggml_m5_moe_pos(const struct ggml_tensor * t) {
+    return t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0;
+}
+
+static bool ggml_m5_moe_valid_group(const struct ggml_tensor * x, const struct ggml_tensor * const * g) {
+    const struct ggml_tensor * ids = g[0], * map = g[1], * up = g[2], * dn = g[3], * rs = g[4];
+    if (!ids || !up || !dn || !ggml_m5_moe_pos(ids) || !ggml_m5_moe_pos(up) || !ggml_m5_moe_pos(dn)) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) ||
+            ids->nb[1] < (size_t) ids->ne[0] * sizeof(int32_t) || ids->ne[1] != x->ne[1]) {
+        return false;
+    }
+    if (up->ne[3] != 1 || dn->ne[3] != 1 || up->ne[0] != x->ne[0] || dn->ne[1] != x->ne[0] || up->ne[1] != dn->ne[0] || up->ne[2] != dn->ne[2]) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {   // rows dense in the type, experts at least one matrix apart (extents of every read)
+        const struct ggml_tensor * w = i == 0 ? up : dn;
+        if (w->nb[0] != ggml_type_size(w->type) || w->ne[0] % ggml_blck_size(w->type) != 0 ||
+                w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->nb[2] < w->nb[1] * (size_t) w->ne[1]) {
+            return false;
+        }
+    }
+    if (map && (map->type != GGML_TYPE_F32 || !ggml_is_contiguous(map) || !ggml_m5_moe_pos(map) || map->ne[0] < 2 || map->ne[1] != 1 || map->ne[2] != 1 || map->ne[3] != 1)) {
+        return false;
+    }
+    if (rs && (rs->type != GGML_TYPE_F32 || !ggml_is_contiguous(rs) || rs->ne[0] != ids->ne[0] || rs->ne[1] != ids->ne[1] || rs->ne[2] != 2 || rs->ne[3] != 1)) {
+        return false;
+    }
+    return true;
+}
+
+bool ggml_m5_moe_valid(const struct ggml_tensor * t) {
+    if (!t || t->op != GGML_OP_M5_MOE || t->type != GGML_TYPE_F32 || !ggml_m5_moe_pos(t)) {
+        return false;
+    }
+    const int32_t mode = ggml_get_op_params_i32(t, 0);
+    const float f1 = ggml_get_op_params_f32(t, 1), f2 = ggml_get_op_params_f32(t, 2);
+    switch (mode) {
+        case GGML_M5_MOE_ACT: {
+            const struct ggml_tensor * a = t->src[0];
+            return a && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_are_same_shape(a, t) && ggml_is_contiguous(t) &&
+                   f1 > 0.0f && f1 < INFINITY;
+        }
+        case GGML_M5_MOE_REDUCE: {
+            const struct ggml_tensor * y0 = t->src[0], * wts = t->src[1], * nw = t->src[2], * y1 = t->src[3];
+            if (!y0 || !wts || y0->type != GGML_TYPE_F32 || wts->type != GGML_TYPE_F32 || !ggml_m5_moe_pos(y0) || y0->ne[3] != 1 ||
+                    !ggml_is_contiguous(y0) || !ggml_is_contiguous(wts) || ggml_nelements(wts) != y0->ne[1] * y0->ne[2]) {
+                return false;
+            }
+            if (y1 && (y1->type != GGML_TYPE_F32 || !ggml_are_same_shape(y0, y1) || !ggml_is_contiguous(y1))) {
+                return false;
+            }
+            if (nw && (nw->type != GGML_TYPE_F32 || !ggml_is_contiguous(nw) || ggml_nelements(nw) != y0->ne[0] || !(f2 >= 0.0f && f2 < INFINITY))) {
+                return false;
+            }
+            return t->ne[0] == y0->ne[0] && t->ne[1] == y0->ne[2] && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+        }
+        case GGML_M5_MOE_EXPERTS: {
+            const struct ggml_tensor * x = t->src[0];
+            if (!x || x->type != GGML_TYPE_F32 || !ggml_m5_moe_pos(x) || !ggml_is_contiguous(x) || x->ne[2] != 1 || x->ne[3] != 1 ||
+                    !(f1 > 0.0f && f1 < INFINITY) || !ggml_is_contiguous(t)) {
+                return false;
+            }
+            if (!ggml_m5_moe_valid_group(x, (const struct ggml_tensor * const *) &t->src[1])) {
+                return false;
+            }
+            const bool two = t->src[6] != NULL;
+            if (two) {
+                if (!ggml_m5_moe_valid_group(x, (const struct ggml_tensor * const *) &t->src[6]) ||
+                        t->src[6]->ne[0] != t->src[1]->ne[0] || t->src[8]->ne[1] != t->src[3]->ne[1]) {
+                    return false;
+                }
+            } else if (t->src[7] || t->src[8] || t->src[9] || t->src[10]) {
+                return false;
+            }
+            return t->ne[0] == x->ne[0] && t->ne[1] == t->src[1]->ne[0] && t->ne[2] == x->ne[1] && t->ne[3] == 1;
+        }
+        default:
+            return false;
+    }
+}
+
+static void ggml_m5_moe_check_group(const struct ggml_tensor * x, const struct ggml_m5_moe_group * g) {
+    GGML_ASSERT(g && g->ids && g->up && g->down);
+    GGML_ASSERT(g->ids->type == GGML_TYPE_I32 && g->ids->ne[2] == 1 && g->ids->ne[3] == 1 && g->ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(g->ids->ne[1] == x->ne[1]);
+    GGML_ASSERT(g->up->ne[0] == x->ne[0] && g->down->ne[1] == x->ne[0] && g->up->ne[1] == g->down->ne[0]);
+    GGML_ASSERT(g->up->ne[2] == g->down->ne[2] && g->up->ne[3] == 1 && g->down->ne[3] == 1);
+    if (g->map) {
+        GGML_ASSERT(g->map->type == GGML_TYPE_F32 && ggml_is_contiguous(g->map) && g->map->ne[0] >= 2 &&
+                    g->map->ne[1] == 1 && g->map->ne[2] == 1 && g->map->ne[3] == 1); // one-dimensional, as documented
+    }
+    if (g->rs) {
+        GGML_ASSERT(g->rs->type == GGML_TYPE_F32 && ggml_is_contiguous(g->rs));
+        GGML_ASSERT(g->rs->ne[0] == g->ids->ne[0] && g->rs->ne[1] == g->ids->ne[1] && g->rs->ne[2] == 2 && g->rs->ne[3] == 1);
+    }
+}
+
+struct ggml_tensor * ggml_m5_moe_experts(
+        struct ggml_context            * ctx,
+        struct ggml_tensor             * x,
+        const struct ggml_m5_moe_group * g0,
+        const struct ggml_m5_moe_group * g1,
+        float                            limit) {
+    GGML_ASSERT(x && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(limit > 0.0f);
+    ggml_m5_moe_check_group(x, g0);
+    if (g1) {
+        ggml_m5_moe_check_group(x, g1);
+        GGML_ASSERT(g1->ids->ne[0] == g0->ids->ne[0] && g1->up->ne[1] == g0->up->ne[1]);
+    }
+
+    const int64_t ne[4] = { x->ne[0], g0->ids->ne[0], x->ne[1], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, GGML_M5_MOE_EXPERTS);
+    ggml_set_op_params_f32(result, 1, limit);
+
+    result->op     = GGML_OP_M5_MOE;
+    result->src[0] = x;
+    const struct ggml_m5_moe_group * gs[2] = { g0, g1 };
+    for (int i = 0; i < 2; ++i) {
+        if (gs[i]) {
+            result->src[1 + 5*i] = gs[i]->ids;
+            result->src[2 + 5*i] = gs[i]->map;
+            result->src[3 + 5*i] = gs[i]->up;
+            result->src[4 + 5*i] = gs[i]->down;
+            result->src[5 + 5*i] = gs[i]->rs;
+        }
+    }
+    GGML_ASSERT(ggml_m5_moe_valid(result));
+    return result;
+}
+
+struct ggml_tensor * ggml_m5_moe_act(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 limit) {
+    GGML_ASSERT(a && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && limit > 0.0f);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    ggml_set_op_params_i32(result, 0, GGML_M5_MOE_ACT);
+    ggml_set_op_params_f32(result, 1, limit);
+
+    result->op     = GGML_OP_M5_MOE;
+    result->src[0] = a;
+    GGML_ASSERT(ggml_m5_moe_valid(result));
+    return result;
+}
+
+struct ggml_tensor * ggml_m5_moe_reduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * y0,
+        struct ggml_tensor  * y1,
+        struct ggml_tensor  * wts,
+        struct ggml_tensor  * norm_w,
+        float                 eps) {
+    GGML_ASSERT(y0 && wts && y0->type == GGML_TYPE_F32 && wts->type == GGML_TYPE_F32);
+    GGML_ASSERT(y0->ne[3] == 1 && ggml_is_contiguous(y0) && ggml_is_contiguous(wts));
+    GGML_ASSERT(ggml_nelements(wts) == y0->ne[1] * y0->ne[2]);
+    if (y1) {
+        GGML_ASSERT(y1->type == GGML_TYPE_F32 && ggml_are_same_shape(y0, y1) && ggml_is_contiguous(y1));
+    }
+    if (norm_w) {
+        GGML_ASSERT(norm_w->type == GGML_TYPE_F32 && ggml_nelements(norm_w) == y0->ne[0] && ggml_is_contiguous(norm_w));
+        GGML_ASSERT(eps >= 0.0f);
+    }
+
+    const int64_t ne[4] = { y0->ne[0], y0->ne[2], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, GGML_M5_MOE_REDUCE);
+    ggml_set_op_params_f32(result, 2, eps);
+
+    result->op     = GGML_OP_M5_MOE;
+    result->src[0] = y0;
+    result->src[1] = wts;
+    result->src[2] = norm_w;
+    result->src[3] = y1;
+    GGML_ASSERT(ggml_m5_moe_valid(result));
     return result;
 }
 
@@ -10537,6 +11446,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQ4_1S:  result = quantize_tq4_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF25_V3:     result = quantize_aif25_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF25_V3_128: result = quantize_aif25_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIF35_V3:     result = quantize_aif35_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIF35_V3_128: result = quantize_aif35_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);

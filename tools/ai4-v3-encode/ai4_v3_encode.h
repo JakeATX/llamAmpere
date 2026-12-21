@@ -11,6 +11,8 @@
 //   - GGML_TYPE_AIT2_U2/512/U(2.025–2.125 bpw, H256/H128, L=16 1MAD C=0xC3CCD12D, ROLL=64)
 //   - GGML_TYPE_AIF25_V3     (2.5625 bpw, type 155, SPAN=256, H256, 46-lvl IH3, ROLL=31)
 //   - GGML_TYPE_AIF25_V3_128 (2.6250 bpw, type 156, SPAN=128, H128, 46-lvl IH3, ROLL=31)
+//   - GGML_TYPE_AIF35_V3     (3.5625 bpw, type 157, SPAN=256, H256, 61-lvl IH4, ROLL=31)
+//   - GGML_TYPE_AIF35_V3_128 (3.6250 bpw, type 158, SPAN=128, H128, 61-lvl IH4, ROLL=31)
 //   - GGML_TYPE_AIT3_U2/512/U(3.025–3.125 bpw, H256/H128, L=16 1MAD C=0x87D8D12D, ROLL=64)
 //   - GGML_TYPE_AIT4_U2/512/U(4.025–4.125 bpw, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
 //   - GGML_TYPE_AIT5_U       (5.1250 bpw, type 114, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
@@ -21,9 +23,9 @@ enum ai4_v3_ldlq_mode {
     AI4_V3_LDLQ_MM_VITERBI = 1, // Inter-128 Block-LDLQ + intra-128 MM-Viterbi proximal polish on exact S_ch
     AI4_V3_LDLQ_SUBBLK16   = 2, // Inter-128 Block-LDLQ + intra-128 sub-block windowed Viterbi-LDLQ (blk_w=16)
     AI4_V3_LDLQ_SUBBLK32   = 3, // Inter-128 Block-LDLQ + intra-128 sub-block windowed Viterbi-LDLQ (blk_w=32)
-    AI4_V3_LDLQ_AUTO       = 4, // Default: AIF25 SUBBLK16/MM; AITk preserves blk128 + MM-Viterbi unchanged
+    AI4_V3_LDLQ_AUTO       = 4, // Default struct mode: AIF25 SUBBLK16/MM; AITk blk128 + MM-Viterbi (CLI balanced/hq defaults select AUTO_BLK8)
     AI4_V3_LDLQ_BLK8       = 5, // Explicit: inter-128 Block-LDLQ + intra-128 8-col tile-to-tile LDLQ for AITk
-    AI4_V3_LDLQ_AUTO_BLK8  = 6, // Opt-in auto: AITk switches to BLK8 on outlier Hessians (max/med>500 or gain>1.5 dB), else MM
+    AI4_V3_LDLQ_AUTO_BLK8  = 6, // Standard CLI auto: AITk switches to BLK8 on outlier Hessians (max/med>500 or gain>1.5 dB), else MM
 };
 
 struct ai4_v3_encode_opts {
@@ -35,10 +37,13 @@ struct ai4_v3_encode_opts {
     int               mm_iters        = 2;      // Intra-128 MM-Viterbi proximal iterations (strictly monotonic)
     bool              hess_scale      = true;   // Exact Hessian-weighted optimal scale & full-row polish
     int               refine_passes   = 2;      // Scale + Viterbi refinement passes per span (1 or 2)
+    bool              use_psp         = true;   // Full-tile Per-Survivor Processing (per-survivor intra-8 causal prefix carry in AITk Viterbi)
     bool              use_pis         = false;
     bool              verify_cpu      = true;
     double            min_cos         = 0.93;
     int               n_threads       = 0;
+    const float *     row_w           = nullptr; // Optional [M] per-row output importance weights (diag(H_out) for MoE / 2D diag-A)
+    int64_t           row_w_len       = 0;       // Safety length check (must equal M when row_w != nullptr)
 };
 
 struct ai4_v3_verify_stats {
@@ -78,12 +83,27 @@ struct ai4_v3_hess_plan {
     std::vector<float> G_sub16;
     std::vector<float> G_sub32;
 
+    // Precomputed per-tile (8-col) exact reverse Cholesky for full-tile Per-Survivor Processing (PSP) on AITk & AIF25_V3:
+    //   - U_tile8 / D_tile8: factored from unconditioned Sk[ct*8..+8] for independent-tile modes (blk128 / AUTO).
+    //   - U_tile8_blk8 / D_tile8_blk8: factored from Schur-conditioned S_ct^{cond} inside G_sub8 (AITk blk8) or G_sub16 (AIF25 subblk16).
+    std::vector<float> U_tile8;      // [(K/128) * 16 * 8 * 8] FP32
+    std::vector<float> D_tile8;      // [(K/128) * 16 * 8] FP32
+    std::vector<float> U_tile8_blk8; // [(K/128) * 16 * 8 * 8] FP32
+    std::vector<float> D_tile8_blk8; // [(K/128) * 16 * 8] FP32
+
     // Precomputed intra-128 exact 2x2 pairwise reverse Cholesky for AI65NL (Sk = G_pair2 * S_2x2 * G_pair2^T):
     //   - G_pair2 [(K/128) * 128 * 128] FP32 (upper-block-triangular with 2x2 identity on diag)
     //   - D_pair2 [(K/128) * 128] FP32 (diagonal weights of the 64 2x2 Schur blocks)
     bool               for_ai65nl = false;
     std::vector<float> G_pair2;
     std::vector<float> D_pair2;
+
+    // Precomputed intra-128 exact 1x1 scalar reverse Cholesky for AI8H (Sk = G_scalar1 * diag(D_scalar1) * G_scalar1^T):
+    //   - G_scalar1 [(K/128) * 128 * 128] FP32 (upper unit triangular)
+    //   - D_scalar1 [(K/128) * 128] FP32 (Schur diagonal weights for weighted sub-scale search)
+    bool               for_ai8h = false;
+    std::vector<float> G_scalar1;
+    std::vector<float> D_scalar1;
 
     // Rotated Hessian blocks for exact Hessian-weighted scale polish:
     // - H_rot_blk [(K/rb) * rb * rb] FP32 (always populated)
@@ -92,10 +112,29 @@ struct ai4_v3_hess_plan {
     std::vector<float> H_rot_full;
 };
 
-// Format string parser/formatter (accepts: ait2/3/4_u2[_512], ait2/3/4/5_u, aif25_v3[_128], ai65nl, q8_0, q6_k).
+#ifdef AI4_V3_TEST
+void ai4_v3_test_aif25_reference(const float * y, float scale, const ai4_v3_hess_plan & plan, uint32_t * words, float * q);
+#endif
+
+// Output-space row Hessian plan for Two-Sided Wavefront LDLQ (YAQA Kronecker Fisher).
+// Factorizes damped H_O [M, M] = U_O * S_O * U_O^T where U_O is upper block-unit-triangular at block size br (multiple of 16).
+struct ai4_v3_row_hess_plan {
+    int64_t            M         = 0;
+    int64_t            br        = 128; // Row block size (multiple of 16)
+    double             damp_used = 0.05;
+    std::vector<float> U_O;             // [M * M] row-major FP32 upper block-unit-triangular
+};
+
+// Format string parser/formatter (accepts: ait2/3/4_u2[_512], ait2/3/4/5_u, aif25_v3[_128], aif35_v3[_128], ai65nl, ai8h, q8_0, q6_k).
 ggml_type ai4_v3_parse_type(const char * name);
 bool      ai4_v3_is_v3_type(ggml_type type);
 bool      ai4_v3_is_aitk_type(ggml_type type);
+inline bool ai4_v3_is_aitk_decode_type(ggml_type type) {
+    return ai4_v3_is_aitk_type(type) || type == GGML_TYPE_AIT2P_U;
+}
+inline bool ai4_v3_is_slab16_decode_type(ggml_type type) {
+    return ai4_v3_is_v3_type(type) || type == GGML_TYPE_AIT2P_U;
+}
 int       ai4_v3_aitk_k(ggml_type type);
 int       ai4_v3_aitk_units(ggml_type type);
 uint32_t  ai4_v3_aitk_mul(ggml_type type);
@@ -127,9 +166,30 @@ bool ai4_v3_build_hess_plan_diag_fp64(
         const double * h_I_diag, int64_t K, int rb, ggml_type type, double damp,
         const float * pis, ai4_v3_hess_plan & plan_out);
 
+// Build FP64 Block Reverse Cholesky row plan from output Fisher H_O [M, M] (for Two-Sided Wavefront LDLQ).
+bool ai4_v3_build_row_hess_plan_fp64(
+        const double * H_O_orig, int64_t M, int64_t br, double damp_out,
+        ai4_v3_row_hess_plan & plan_out);
+
+// Compute exact two-sided quadratic error ratio tr(E^T H_O E H_I) / tr(W^T H_O W H_I) on CPU.
+double ai4_v3_eval_twosided_werr_cpu(
+        const float * W, const float * W_hat,
+        const double * H_I, const double * H_O,
+        int64_t M, int64_t K);
+
 void ai4_v3_finalize_chunk_schur_cpu(
         int64_t bk, const double * Sk_f64, double lam_fallback,
         ai4_v3_hess_plan & plan);
+
+// Compute exact conditional FP16 span scale minimizing J(d) = d^2 <Q_eff,Q_eff>_S - 2*d <Q_eff,Y_eff>_S
+// over exact d* and +-2 FP16 ULPs (with Q_eff = Q(I+N), Y_eff = Y0 + WN). Returns optimal FP16 code.
+uint16_t ai4_v3_conditional_refit_fp16_row(
+        const float * Q_eff_row,
+        const float * Y_eff_row,
+        const float * S_ch_base,
+        int sc_n,
+        uint16_t cur_du_fallback,
+        double * out_best_j);
 
 // Returns true when AITk should use intra-128 8-column tile-to-tile LDLQ (explicit BLK8 or AUTO on outlier Hessian).
 bool ai4_v3_plan_prefers_aitk_blk8(const ai4_v3_hess_plan * plan, const ai4_v3_encode_opts & opts);
@@ -154,6 +214,16 @@ bool ai4_v3_cpu_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes);
 
+// Two-Sided Wavefront LDLQ CPU encoder (when row_plan == nullptr, bit-identical to ai4_v3_cpu_encode_tensor_ex).
+bool ai4_v3_cpu_encode_tensor_twosided(
+        ggml_type type,
+        const float * W, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * col_plan,
+        const ai4_v3_row_hess_plan * row_plan,
+        const float * pis,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst, size_t dst_nbytes);
+
 // CPU-only roundtrip dequantization & integrity verification through unified libggml.
 ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
         ggml_type type,
@@ -168,6 +238,11 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
 bool ai4_v3_build_hess_plan_gpu_fp64(
         const double * H_orig, int64_t K, int rb, ggml_type type, double damp,
         const float * pis, ai4_v3_hess_plan & plan_out);
+
+// GPU-accelerated FP64 Block Reverse Cholesky for output-space row Fisher H_O [M, M].
+bool ai4_v3_build_row_hess_plan_gpu_fp64(
+        const double * H_O_orig, int64_t M, int64_t br, double damp_out,
+        ai4_v3_row_hess_plan & plan_out);
 
 // Legacy CUDA encoder API.
 int ai4_v3_cuda_encode_tensor(
@@ -189,6 +264,23 @@ int ai4_v3_cuda_encode_tensor_ex(
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms = nullptr);
 
+// Two-Sided Wavefront LDLQ GPU encoder (when row_plan == nullptr, bit-identical to ai4_v3_cuda_encode_tensor_ex).
+int ai4_v3_cuda_encode_tensor_twosided(
+        ggml_type type,
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * col_plan,
+        const ai4_v3_row_hess_plan * row_plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms = nullptr);
+
 // L2-flushed real-data GPU microbenchmark comparing all formats.
 int ai4_v3_cuda_self_bench(int64_t M, int64_t K, int iters);
+
+// Release calling thread's cached CUDA factorization scratch (d_A, d_G, cuBLAS handle) cleanly before downstream stages.
+void ai4_v3_cuda_release_thread_cache();
+
+// Test-only failure injection: when >= 1, causes the N-th subsequent CUDA inter-128 LDLQ GEMM call to fail cleanly.
+void ai4_v3_cuda_set_test_fail_next_ldlq(int fail_after_n);
 #endif

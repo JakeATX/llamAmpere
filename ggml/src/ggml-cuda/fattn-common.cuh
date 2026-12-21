@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "topk-hist-direct.cuh"
 #include "q4-fa-fixup-fast.cuh"
 #include "q4-qsa-gate-fuse.cuh"
 #include "l2-hints.cuh"
@@ -1981,6 +1982,13 @@ void launch_fattn(
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     const ggml_tensor * mask    = dst->src[3];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (use_sparse && ncols1 == 1) {
+        if (const ggml_tensor * eff_mask = ggml_cuda_topk_hist_direct_effective_mask(ctx, dst, ncols1)) {
+            mask = eff_mask;
+        }
+    }
+#endif
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst); // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)
 
@@ -2142,7 +2150,12 @@ void launch_fattn(
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
         if (!ggml_cuda_flash_attn_ext_lists_from_rows(ctx, KQV->src[8], mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists,
-                Q->ne[1], ncols1, n_kv_max, int64_t(n_lists))) {
+                Q->ne[1], ncols1, n_kv_max, int64_t(n_lists))
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            && !ggml_cuda_topk_hist_direct_sparse_indices(ctx, KQV, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists,
+                Q->ne[1], ncols1, n_kv_max, int64_t(n_lists))
+#endif
+            ) {
             ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
         }
     }

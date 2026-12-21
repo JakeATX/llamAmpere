@@ -565,7 +565,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
     const size_t row_size  = ggml_row_size(conv_states_all->type, row_count);
 
-    if (cparams.n_rs_seq == 0) {
+    if (cparams.n_rs_seq == 0 || mctx_cur->get_gdp_tapefold()) {
         const int64_t s_idx  = conv_input->ne[0] - conv_states->ne[0];
         const int64_t s_slot = 0;
 
@@ -1248,4 +1248,196 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     }
 
     return output;
+}
+
+// [M5-PORT] NemoChonk: n_upd chained delta-rule updates per token, per-token rollback snapshots.
+//
+// q/k/v/g/b hold n_upd * n_seq_tokens steps per sequence, token-major (steps of one token are adjacent), and the decay of a
+// token sits on its first update only (the caller zeroes the other g), the read q on its last one. The fused delta-net op
+// counts snapshots per step, so the plain-op form chains one op call per kept token instead:
+//   bulk   : the first n_seq_tokens - n_written + 1 tokens in ONE call (all steps chunked, as in prefill)
+//   singles: each of the last n_written - 1 tokens in its own call, so the state after every kept token is a graph node
+// The snapshot of group g (g tokens behind the head, group 0 = the head) is the state after token n_seq_tokens - 1 - g, written
+// with the same cache layout the single-update path uses (ring rows or shift layout), so llama_memory_recurrent rolls back
+// whole tokens. A later fused op (ggml_gdp_net, lane M5-GDP) replaces the chain: same inputs, same snapshot rows.
+// UNCOMPILED.
+ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_upd(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        ggml_tensor *        q,
+        ggml_tensor *        k,
+        ggml_tensor *        v,
+        ggml_tensor *        g,
+        ggml_tensor *        b,
+        ggml_tensor *        s,
+        int                  il,
+        int64_t              n_upd) {
+    GGML_ASSERT(n_upd >= 1);
+    GGML_ASSERT(inp->tree_parent == nullptr && "delta-product layers have no tree recurrence");
+    // a requested --gdn-replay is cleared for this arch at context init (llama-context.cpp) and the memory vetoes it
+    // (n_embd_s_ingredient() == 0), so the snapshot layout below is the only one that can be allocated
+
+    // LLAMA_M5_GDN_PLAIN=1: always the unfused chunking / autoregressive builders (test of the layout the fused op hides)
+    const char * plain_env = getenv("LLAMA_M5_GDN_PLAIN"); // read per graph build, the test toggles it
+    const bool plain_only = plain_env && plain_env[0] && strcmp(plain_env, "0") != 0;
+    auto delta = [&](ggml_tensor * q_, ggml_tensor * k_, ggml_tensor * v_, ggml_tensor * g_, ggml_tensor * b_, ggml_tensor * s_) {
+        if (!plain_only) {
+            return build_delta_net(q_, k_, v_, g_, b_, s_, il);
+        }
+        return q_->ne[2] == 1 ? build_delta_net_autoregressive(q_, k_, v_, g_, b_, s_, il)
+                              : build_delta_net_chunking(q_, k_, v_, g_, b_, s_, il);
+    };
+    // the chunking builder returns a permuted view of chunk-padded storage: only a contiguous tensor has the real
+    // (S_v, H_v, steps, n_seqs) sequence stride that the callers index with
+    auto contiguous = [&](ggml_tensor * x) { return ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x); };
+
+    const auto   kv_head    = inp->head_eff(); // [HYDRA]
+    const int64_t S_v          = s->ne[0];
+    const int64_t H_v          = s->ne[2];
+    const int64_t n_seqs       = s->ne[3];
+    const int64_t n_steps      = q->ne[2];
+    GGML_ASSERT(n_steps % n_upd == 0);
+    const int64_t n_seq_tokens = n_steps / n_upd;
+    const int64_t D            = hparams.n_embd_s(il);
+    GGML_ASSERT(D == S_v * S_v * H_v);
+
+    if (cparams.n_rs_seq == 0) {
+        auto attn_out = delta(q, k, v, g, b, s);
+        cb(attn_out.first,  "attn_output", il);
+        cb(attn_out.second, "new_state", il);
+        ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0, contiguous(attn_out.second),
+                    ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, ssm_states_all->nb[1],
+                        kv_head * ggml_row_size(ssm_states_all->type, D))));
+        return contiguous(attn_out.first);
+    }
+
+    const int64_t K         = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : std::min<int64_t>(n_seq_tokens, K);
+    GGML_ASSERT(n_written >= 1 && n_written <= n_seq_tokens);
+
+    // tokens [t0, t0 + nt) of every sequence, steps still token-major
+    auto piece = [&](ggml_tensor * x, int64_t t0, int64_t nt) {
+        ggml_tensor * view = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], nt * n_upd, n_seqs,
+                x->nb[1], x->nb[2], x->nb[3], (size_t) (t0 * n_upd) * x->nb[2]);
+        return ggml_is_contiguous(view) ? view : ggml_cont(ctx0, view);
+    };
+
+    // fork: keep the same per-token delta calls. Place each state directly in its newest-first rollback row.
+    const char * direct = getenv("LLAMA_NANO_DIRECT_RS");
+    if (direct && strcmp(direct, "1") == 0 && n_seq_tokens > 1 && n_seq_tokens <= 8 && n_written == n_seq_tokens &&
+            n_upd == 3 && !plain_only && cparams.fused_gdn_ch) {
+        const uint32_t mem_size = inp->mctx->get_size();
+        const bool f32 = ssm_states_all->type == GGML_TYPE_F32;
+        std::vector<ggml_tensor *> older;
+        if (!inp->rs_wr) {
+            snapshot_shift_gather(ctx0, gf, inp, ssm_states_all, D, 0, mem_size, older);
+        }
+
+        ggml_tensor * state = s;
+        ggml_tensor * output = nullptr;
+        for (int64_t i = 0; i < n_written; ++i) {
+            const int64_t group = n_written - 1 - i;
+            auto step = delta(piece(q, i, 1), piece(k, i, 1), piece(v, i, 1), piece(g, i, 1), piece(b, i, 1), state);
+            ggml_tensor * result = step.second->view_src;
+            GGML_ASSERT(result && result->op == GGML_OP_GATED_DELTA_NET);
+            // A lower-precision cache must never feed a rounded snapshot back into the next update.
+            auto * src = f32 ? ggml_view_2d(ctx0, result, D, n_seqs, D*sizeof(float), step.second->view_offs)
+                             : ggml_reshape_2d(ctx0, step.second, D, n_seqs);
+            state = step.second;
+            if (inp->rs_wr) {
+                auto * rows = ggml_view_1d(ctx0, inp->rs_wr, n_seqs, group*n_seqs*sizeof(int32_t));
+                auto * all = ggml_reshape_2d(ctx0, ssm_states_all, D, ssm_states_all->ne[1]);
+                auto * written = ggml_set_rows(ctx0, all, src, rows);
+                if (f32) {
+                    result->op_params[4] |= GGML_GDN_FLAG_RING_FINAL;
+                    if (group > 0) {
+                        state = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, written, rows), S_v, S_v, H_v, n_seqs);
+                    }
+                }
+                ggml_build_forward_expand(gf, written);
+            } else {
+                auto * dst = ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, 1, ssm_states_all->nb[1],
+                        mem_size*ssm_states_all->nb[1], (group*mem_size + kv_head)*ssm_states_all->nb[1]);
+                auto * written = ggml_cpy(ctx0, src, dst);
+                if (f32 && group > 0) {
+                    state = ggml_reshape_4d(ctx0, written, S_v, S_v, H_v, n_seqs);
+                }
+                ggml_build_forward_expand(gf, written);
+            }
+            output = i == 0 ? ggml_pad(ctx0, step.first, 0, 0, n_steps - n_upd, 0)
+                            : ggml_set_inplace(ctx0, output, step.first, output->nb[1], output->nb[2], output->nb[3], i*n_upd*output->nb[2]);
+            ggml_build_forward_expand(gf, output);
+        }
+        if (!inp->rs_wr) {
+            snapshot_shift_write(ctx0, gf, inp, ssm_states_all, D, n_seq_tokens, kv_head, mem_size, older);
+        }
+        cb(output, "attn_output", il);
+        return output;
+    }
+
+    std::vector<ggml_tensor *> outs;
+    std::vector<ggml_tensor *> states; // state after each piece, oldest first
+    ggml_tensor * state = s;
+    int64_t t0 = 0;
+    for (int64_t i = 0; i < n_written; ++i) {
+        const int64_t nt = i == 0 ? n_seq_tokens - n_written + 1 : 1;
+        auto res_p = delta(piece(q, t0, nt), piece(k, t0, nt), piece(v, t0, nt),
+                piece(g, t0, nt), piece(b, t0, nt), state);
+        outs.push_back(contiguous(res_p.first));
+        state = contiguous(res_p.second);
+        states.push_back(state);
+        t0 += nt;
+    }
+    GGML_ASSERT(t0 == n_seq_tokens);
+
+    ggml_tensor * output = outs[0];
+    for (size_t i = 1; i < outs.size(); ++i) {
+        output = ggml_concat(ctx0, output, outs[i], 2);
+    }
+    cb(output, "attn_output", il);
+
+    // group g = the state g tokens behind the head
+    ggml_tensor * snaps = nullptr;
+    for (int64_t gi = 0; gi < n_written; ++gi) {
+        ggml_tensor * st = ggml_reshape_3d(ctx0, states[n_written - 1 - gi], D, n_seqs, 1);
+        snaps = snaps ? ggml_concat(ctx0, snaps, st, 2) : st;
+    }
+    cb(snaps, "new_state_snapshots", il);
+
+    write_state_snapshots(inp, ssm_states_all, snaps, n_seq_tokens, il);
+    return output;
+}
+
+void llm_build_delta_net_base::write_state_snapshots(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        ggml_tensor *        snaps,
+        int64_t              n_seq_tokens,
+        int                  il) {
+    const auto     kv_head  = inp->head_eff();
+    const uint32_t mem_size = inp->mctx->get_size();
+    const int64_t  D         = snaps->ne[0];
+    const int64_t  n_seqs    = snaps->ne[1];
+    const int64_t  n_written = snaps->ne[2];
+    GGML_ASSERT(D == (int64_t) hparams.n_embd_s(il));
+    const size_t row_size = ggml_row_size(ssm_states_all->type, D);
+
+    if (inp->rs_wr != nullptr) {
+        // [TAG_RECURRENT_ROLLBACK_RING] snapshot slot g -> cache row inp->rs_wr[g * n_seqs + s]
+        ggml_tensor * src   = ggml_reshape_2d(ctx0, snaps, D, n_seqs * n_written);
+        ggml_tensor * all2d = ggml_reshape_2d(ctx0, ssm_states_all, D, ssm_states_all->ne[1]);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, all2d, src, inp->rs_wr));
+        return;
+    }
+
+    // the older groups move back by n_seq_tokens (snapshot_shift_gather; no-op for n >= K and under rs_shift_skip)
+    std::vector<ggml_tensor *> older;
+    snapshot_shift_gather(ctx0, gf, inp, ssm_states_all, D, 0, mem_size, older);
+
+    ggml_tensor * dst = ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, n_written,
+            ssm_states_all->nb[1], (size_t) mem_size * row_size, (size_t) kv_head * row_size);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, snaps, dst));
+
+    snapshot_shift_write(ctx0, gf, inp, ssm_states_all, D, n_seq_tokens, kv_head, mem_size, older);
 }

@@ -88,6 +88,10 @@ bool ggml_cuda_qsa_prefill_tc_topk_try(ggml_backend_cuda_context &, ggml_tensor 
     return false;
 }
 
+bool ggml_cuda_qsa_prefill_tc_topk_try_ex(ggml_backend_cuda_context &, ggml_tensor *, bool) {
+    return false;
+}
+
 #else // NVIDIA CUDA
 
 namespace {
@@ -670,7 +674,10 @@ static __global__ void __launch_bounds__(256, 3) qsa_prefill_hist_topk_kernel(
         int           * __restrict__ dst,
         const int                    ncols,
         const int                    k,
-        const size_t                 nbm1) {
+        const int                    m_ne1,
+        const int                    m_ne3,
+        const size_t                 nbm1,
+        const size_t                 nbm3) {
     constexpr int      BLOCK    = 256;
     constexpr int      W        = BLOCK / 32;
     constexpr int      BINS     = QPTC_HIST_BINS;
@@ -678,6 +685,7 @@ static __global__ void __launch_bounds__(256, 3) qsa_prefill_hist_topk_kernel(
     constexpr uint32_t KEY_NINF = 0x007fffffu;
 
     __shared__ int32_t  s_hist[BINS];
+    __shared__ int32_t  s_rad_hist[256];
     __shared__ uint32_t s_eq_key[QPTC_EQ_CAP];
     __shared__ int32_t  s_eq_col[QPTC_EQ_CAP];
     __shared__ int32_t  s_warp[W];
@@ -706,7 +714,9 @@ static __global__ void __launch_bounds__(256, 3) qsa_prefill_hist_topk_kernel(
     int lo = 0;
     int hi = ncols;
     if constexpr (HAS_MASK) {
-        const int32_t * mr = (const int32_t *) ((const char *) mask + (size_t) row_id * nbm1);
+        const int r1 = row_id % m_ne1;
+        const int r3 = (row_id / m_ne1) % m_ne3;
+        const int32_t * mr = (const int32_t *) ((const char *) mask + (size_t) r1 * nbm1 + (size_t) r3 * nbm3);
         lo = max(0, min(ncols, (int) mr[0]));
         hi = max(lo, min(ncols, (int) mr[1]));
     }
@@ -874,8 +884,7 @@ static __global__ void __launch_bounds__(256, 3) qsa_prefill_hist_topk_kernel(
     const bool take_all_eq = (count_eq == rem_eq);
     const uint32_t key_min_eq = (uint32_t) b_thresh << 21;
 
-    int32_t * s_out      = s_hist;
-    int32_t * s_rad_hist = s_hist + 1024;
+    int32_t * s_out = s_hist;
 
     if (eq_fits) {
         auto emit_scalar = [&](const uint32_t key, const int col, const bool in) {
@@ -1047,7 +1056,7 @@ static __global__ void __launch_bounds__(256, 3) qsa_prefill_hist_topk_kernel(
             __syncthreads();
         }
 
-        const int n_sort = (k <= 128) ? 128 : ((k <= 256) ? 256 : ((k <= 512) ? 512 : 1024));
+        const int n_sort = (k <= 128) ? 128 : ((k <= 256) ? 256 : ((k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048)));
         qptc_bitonic_sort_smem(s_out, k, n_sort);
         for (int i = tid; i < k; i += BLOCK) {
             out[i] = s_out[i];
@@ -1250,9 +1259,10 @@ bool ggml_cuda_qsa_prefill_tc_indexer_try(
     return true;
 }
 
-bool ggml_cuda_qsa_prefill_tc_topk_try(
+bool ggml_cuda_qsa_prefill_tc_topk_try_ex(
         ggml_backend_cuda_context & ctx,
-        ggml_tensor               * dst) {
+        ggml_tensor               * dst,
+        const bool                  allow_k2048) {
     if (!qptc_topk_enabled() || dst == nullptr || dst->src[0] == nullptr) {
         return false;
     }
@@ -1270,28 +1280,32 @@ bool ggml_cuda_qsa_prefill_tc_topk_try(
     const int64_t       nrows = ggml_nrows(src0);
     const int64_t       k     = dst->ne[0];
 
-    // Prefill only (nrows >= 64): decode (nrows <= 32) stays on Q4_QSA_TOPK_SPLIT / Q4_QSA_TOPK_HIST.
+    const int64_t max_k     = allow_k2048 ? 2048 : 1024;
+    const int64_t min_nrows = allow_k2048 ? 1 : 64;
     if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_I32 ||
         !ggml_is_contiguous(src0) || !ggml_is_contiguous(dst) ||
-        ncols <= 4096 || ncols > (1 << 24) || k < 65 || k > 1024 || k >= ncols ||
-        nrows < 64 || nrows > 65535) {
+        ncols <= 4096 || ncols > (1 << 24) || k < 65 || k > max_k || k >= ncols ||
+        nrows < min_nrows || nrows > 65535) {
         return false;
     }
 
     const ggml_tensor * range_mask = nullptr;
     if (src0->op == GGML_OP_LIGHTNING_INDEXER && src0->view_src == nullptr &&
-        src0->ne[1] == nrows && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src0->ne[2] == 1 && src0->ne[1] * src0->ne[3] == nrows &&
         src0->src[3] != nullptr) {
         const ggml_tensor * m = src0->src[3];
         const bool m_immut = m->op == GGML_OP_NONE ||
             (m->op == GGML_OP_VIEW && m->view_src != nullptr && m->view_src->op == GGML_OP_NONE);
-        const ggml_backend_buffer_type_t m_buft = m->buffer != nullptr ? ggml_backend_buffer_get_type(m->buffer) : nullptr;
+        const ggml_backend_buffer_t m_buf = m->buffer != nullptr ? m->buffer :
+            (m->view_src != nullptr ? m->view_src->buffer : nullptr);
+        const ggml_backend_buffer_type_t m_buft = m_buf != nullptr ? ggml_backend_buffer_get_type(m_buf) : nullptr;
         const bool m_local = m_buft != nullptr &&
             (m_buft == ggml_backend_cuda_buffer_type(device) ||
              m_buft == ggml_backend_cuda_host_buffer_type());
         if (m_immut && m_local && m->type == GGML_TYPE_I32 && m->data != nullptr &&
-            m->ne[0] == 2 && m->ne[1] == nrows && m->ne[2] == 1 && m->ne[3] == 1 &&
-            m->nb[0] == sizeof(int32_t) && ((((uintptr_t) m->data | m->nb[1]) & 3u) == 0u)) {
+            m->ne[0] == 2 && m->ne[1] == src0->ne[1] && m->ne[2] == 1 &&
+            (m->ne[3] == 1 || m->ne[3] == src0->ne[3]) &&
+            m->nb[0] == sizeof(int32_t) && ((((uintptr_t) m->data | m->nb[1] | m->nb[3]) & 3u) == 0u)) {
             range_mask = m;
         }
     }
@@ -1308,10 +1322,11 @@ bool ggml_cuda_qsa_prefill_tc_topk_try(
 
     if (range_mask != nullptr) {
         qsa_prefill_hist_topk_kernel<true><<<(unsigned) nrows, 256, 0, stream>>>(
-            src_d, (const int32_t *) range_mask->data, dst_d, (int) ncols, (int) k, range_mask->nb[1]);
+            src_d, (const int32_t *) range_mask->data, dst_d, (int) ncols, (int) k,
+            (int) range_mask->ne[1], (int) range_mask->ne[3], range_mask->nb[1], range_mask->nb[3]);
     } else {
         qsa_prefill_hist_topk_kernel<false><<<(unsigned) nrows, 256, 0, stream>>>(
-            src_d, nullptr, dst_d, (int) ncols, (int) k, 0);
+            src_d, nullptr, dst_d, (int) ncols, (int) k, 1, 1, 0, 0);
     }
     CUDA_CHECK(cudaGetLastError());
 
@@ -1324,6 +1339,12 @@ bool ggml_cuda_qsa_prefill_tc_topk_try(
         }
     }
     return true;
+}
+
+bool ggml_cuda_qsa_prefill_tc_topk_try(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor               * dst) {
+    return ggml_cuda_qsa_prefill_tc_topk_try_ex(ctx, dst, false);
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

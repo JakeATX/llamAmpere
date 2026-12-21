@@ -4,6 +4,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,14 @@ struct results_perplexity {
     std::vector<float>       logits;
     std::vector<float>       probs;
 };
+
+static bool cache_prior_eval_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_MOE_CACHE_PRIOR_EVAL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 struct results_log_softmax {
     double log_softmax;
@@ -617,6 +626,9 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
                 tokens[seq_start] = token_org;
             }
 
+            if (cache_prior_eval_on() && n_outputs > 0) {
+                llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
+            }
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 LOG_INF("%s : failed to decode\n", __func__);
                 return {tokens, -1, logit_history, prob_history};
@@ -1848,6 +1860,9 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
                 tokens[seq_start] = token_org;
             }
 
+            if (cache_prior_eval_on() && n_outputs > 0) {
+                llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
+            }
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 LOG_ERR("%s : failed to decode\n", __func__);
                 return;

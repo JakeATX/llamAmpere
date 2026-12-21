@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-b1.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
 #include "llama-ink-stream.h"
@@ -33,6 +34,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-nano-q8mv.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
@@ -40,6 +42,7 @@
 #include <cassert>
 #include <cctype>
 #include <cfloat>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -56,6 +59,8 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include "llama-moe-arena.h"
+#include "llama-moe-onegraph.h"
 #include <vector>
 #include <mutex>
 #include <cerrno>
@@ -388,6 +393,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_vllm_decision2(params);
         case LLM_ARCH_CLOVER_MOE:
             return new llama_model_clover_moe(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_QWEN4EXP:
             return new llama_model_qwen4exp(params);
         case LLM_ARCH_MISTRAL3:
@@ -1455,6 +1462,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
             return axis == 1 ? 16 : (type == GGML_TYPE_AIF25_V3 ? 256 : 128);
+        }
+        if (type == GGML_TYPE_AIF35_V3 || type == GGML_TYPE_AIF35_V3_128) {
+            return axis == 1 ? 16 : (type == GGML_TYPE_AIF35_V3 ? 256 : 128);
         }
         // rotated 8-bit formats: a K slice must hold whole rotation blocks.
         //   AI8H: 16-row slabs on M; on K the rotation is H256 when K % 256 == 0, else H128, chosen from the slice's own K
@@ -2622,8 +2632,15 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
         const bool has_split_gu  = layer.ffn_gate_exps_hot && layer.ffn_up_exps_hot &&
                                    layer.ffn_gate_exps_cold && layer.ffn_up_exps_cold;
         const bool has_merged_gu = layer.ffn_gate_up_exps_hot && layer.ffn_gate_up_exps_cold;
-        if (!has_split_gu && !has_merged_gu) {
+        // [M5-PORT] ungated experts (NemoChonk: up, clamped squared ReLU, down) keep only the up projection per bucket
+        const bool has_up_only   = !layer.ffn_gate_exps_hot && !layer.ffn_gate_exps_cold &&
+                                   !layer.ffn_gate_up_exps_hot && !layer.ffn_gate_up_exps_cold &&
+                                   layer.ffn_up_exps_hot && layer.ffn_up_exps_cold;
+        if (!has_split_gu && !has_merged_gu && !has_up_only) {
             throw std::runtime_error(format("moe-bucket: layer %zu: incomplete hot/cold gate/up expert tensors", il));
+        }
+        if (has_up_only && (layer.ffn_up_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold up expert counts mismatch down", il));
         }
         if (has_split_gu && (layer.ffn_gate_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_hot->ne[2] != n_hot ||
                              layer.ffn_gate_exps_cold->ne[2] != n_cold || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
@@ -3266,6 +3283,135 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!props.caps.mmap_support) {
                 ml.use_mmap = false;
                 break;
+            }
+        }
+    }
+
+    // fork (NANOOG, LLAMA_NANO_OG_AUTO=1, off by default): Nano with host experts reads into anonymous memory when it fits the free
+    // RAM so the experts can be page-locked for ONEGRAPH (a read-only file mapping cannot be). One log line either way.
+    nano_og_auto = false; // per model: another model loaded later never changes this one
+    if (llama_arch_is_nano(arch, hparams.indexer_n_head) && llama_moe_og_nano_auto_wanted()) { // Nano only (Flash: 8 indexer heads): the one predicate
+        const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+        const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
+        if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --no-mmap / --mlock given"; }
+        else if (ml.no_alloc)                     { skip = "dry run (no_alloc, --fit)"; }
+        else if (ml.use_moe_arena)                { skip = "the expert arena is on"; }
+        else if (llama_moe_ram_tier_explicit())   { skip = "the RAM tier is explicit"; }
+        else if (llama_moe_nvme_enabled())        { skip = "the NVMe tier is on"; }
+        else if (!has_ot || n_gpu_layers <= 0)    { skip = "no host experts (--cpu-moe / -ot) or no GPU layers"; }
+        else if ((uint32_t) n_gpu_layers < (uint32_t) n_layer_all + 1) { skip = "partial -ngl (layers left on the CPU)"; } // full offload = n_layer_all + 1
+        else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
+        else if ([&] { ggml_backend_dev_props dp; ggml_backend_dev_get_props(devices[0].dev, &dp); return !dp.caps.host_buffer; }()) { skip = "the device has no pinned host buffers (GGML_CUDA_NO_PINNED / backend)"; }
+        else if (ggml_backend_dev_type(devices[0].dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                 strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices[0].dev)), "CUDA") != 0) { skip = "the device is not a CUDA GPU (ONEGRAPH page-locks through CUDA)"; }
+        else if (!params.moe_cache_expected) { skip = "the caller did not confirm an expert cache for this load (only the server path does; --moe-cache off / trace / ...)"; }
+        if (skip) {
+            if (!ml.no_alloc) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: %s: mmap, regular lookups\n", __func__, skip);
+            }
+        } else {
+            // the pinned footprint: the tensors that really land in host memory (an -ot / --cpu-moe override with a host buffer type
+            // matches them by name: experts placed on the GPU and the MTP layer's on the GPU are not counted) plus the token embedding
+            // same rule as the loader: the FIRST override (in order) whose pattern matches the tensor decides its buffer, device overrides
+            // included; Nano hot-bucket names match by their cold name; MTP-block tensors only take an override that names them (nextn / the
+            // block id), like the loader's MTP exception. Routed experts are counted on both sides of the coverage ratio (same name test the
+            // RAM tier uses, no routing tables); every other host allocation goes to host_other.
+            struct ov_rule { std::regex re; bool host; std::string pat; ggml_backend_buffer_type_t buft; };
+            std::vector<ov_rule> rules;
+            for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
+                const bool host = o->buft && (ggml_backend_buft_is_host(o->buft) || strncmp(ggml_backend_buft_name(o->buft), "CPU", 3) == 0); // CPU_REPACK is host memory too
+                rules.push_back({ std::regex(o->pattern), host, o->pattern, o->buft });
+            }
+            size_t exp_bytes = 0, host_other = 0, exp_all = 0; // host routed experts, other host tensors, all routed experts
+            bool overflow = false;
+            auto add = [&](size_t & acc, size_t nb) { if (nb > SIZE_MAX - acc) { overflow = true; } else { acc += nb; } };
+            const int n_main_layers = (int) (ml.n_phys_trunk_layers != UINT32_MAX ? ml.n_phys_trunk_layers : hparams.n_layer()); // the loader's trunk boundary
+            size_t foot_base = 0; // the a7ae48a9d admission figure: every tensor matched by ANY host override (no order, no MTP rule) + the embedding
+            // placement of one tensor name by the loader's rules (first match in order; MTP exception); name = the tensor, mtp/bid its block
+            auto host_of = [&](const std::string & name, bool mtp_gpu, int bid) {
+                std::string match = name;
+                if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
+                    match = match.substr(0, pos) + "_exps_cold." + match.substr(pos + 10);
+                }
+                for (const auto & r : rules) {
+                    if (mtp_gpu && llama_ot_skipped_for_kept_mtp(r.pat.c_str(), r.buft, bid)) {
+                        continue; // the loader's rule: a broad host override does not move a kept-on-GPU MTP block (device overrides do apply)
+                    }
+                    if (std::regex_search(match, r.re)) { return r.host; } // first match wins, host or device
+                }
+                return false;
+            };
+            for (const auto & kv : ml.weights_map) {
+                if (!kv.second.tensor) { continue; }
+                const size_t nb = ggml_nbytes(kv.second.tensor);
+                if (kv.first.find("token_embd.weight") != std::string::npos) { add(host_other, nb); add(foot_base, nb); continue; }
+                { // baseline admission: any host rule matching the (normalized) name counts, in or out of the MTP block
+                    std::string bm = kv.first;
+                    if (const size_t pos = bm.find("_exps_hot."); pos != std::string::npos) { bm = bm.substr(0, pos) + "_exps_cold." + bm.substr(pos + 10); }
+                    for (const auto & r : rules) { if (r.host && std::regex_search(bm, r.re)) { add(foot_base, nb); break; } }
+                }
+                const bool is_exp = llama_moe_ram_tier_is_expert_name(kv.first.c_str());
+                int bid = -1;
+                const bool has_bid = sscanf(kv.first.c_str(), "blk.%d.", &bid) == 1;
+                const bool is_mtp = has_bid && n_main_layers > 0 && bid >= n_main_layers;
+                if (is_mtp && !ml.load_mtp) { continue; } // TENSOR_SKIP: the loader discards the MTP block, it is neither host nor GPU memory
+                const bool mtp_gpu = llama_mtp_kept_on_gpu(ml.load_mtp, is_mtp, /*layer_has_gpu=*/ true); // full offload here: the MTP layer is on a GPU
+                // S1: the loader puts a .scale / .input_scale beside its weight before it looks at the overrides: follow the weight
+                std::string place_name = kv.first;
+                for (const char * suf : { ".input_scale", ".scale" }) {
+                    const size_t sl = strlen(suf);
+                    if (place_name.size() > sl && place_name.compare(place_name.size() - sl, sl, suf) == 0) {
+                        place_name = place_name.substr(0, place_name.size() - sl) + ".weight";
+                        break;
+                    }
+                }
+                const bool host = host_of(place_name, mtp_gpu, bid);
+                if (is_exp) { add(exp_all, nb); }
+                if (host) { add(is_exp ? exp_bytes : host_other, nb); }
+            }
+            // admission uses the larger of the accurate placement and the baseline figure: never engages where a7ae48a9d declined
+            const size_t foot_acc = (overflow || host_other > SIZE_MAX - exp_bytes) ? SIZE_MAX : exp_bytes + host_other;
+            const size_t foot = std::max(foot_acc, foot_base);
+            // headroom (Jake 12-19: "We don't need that much safe floor for nano let it have actual space to run"): 3 GiB by default;
+            // the RAMSAFE value applies only when the user set RAMSAFE (LLAMA_MOE_RAM_HEADROOM[_MIB]); LLAMA_NANO_OG_HEADROOM_GIB overrides
+            size_t headroom = llama_moe_arena::ram_headroom_custom() ? llama_moe_arena::ram_headroom() : ((size_t) 3 << 30);
+            if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0]) {
+                char * end = nullptr;
+                const double g = strtod(hv, &end);
+                if (end != hv && *end == '\0' && g >= 0.0 && g <= 1024.0) { // N5: no inf / overflow
+                    headroom = (size_t) (g * 1073741824.0);
+                } else {
+                    LLAMA_LOG_WARN("%s: [NANOOG] LLAMA_NANO_OG_HEADROOM_GIB=%s is not a number in [0, 1024]: using the default %.1f GiB\n",
+                            __func__, hv, headroom / 1073741824.0);
+                }
+            }
+            size_t avail = llama_moe_arena::available_memory();
+#ifdef _WIN32
+            // an anonymous load is private commit: the commit budget must hold it too (-1 = unknown: mmap)
+            const int64_t commit_mib = llama_moe_arena::commit_headroom_mib();
+            const size_t  commit     = commit_mib < 0 ? 0 : (size_t) commit_mib << 20;
+            avail = std::min(avail, commit);
+#endif
+            // --fit (or a hand -ot) that leaves some experts on the GPU also turns the expert cache off: the anonymous load would be pure RAM cost.
+            // Full offload (--cpu-moe) leaves only the MTP layer's experts off the host (a few %): require >= 90% of the expert bytes on the host.
+            if (exp_all == 0 || overflow) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: cannot size the routed experts (total %zu bytes%s): mmap, regular lookups\n",
+                        __func__, exp_all, overflow ? ", size overflow" : "");
+            } else if (exp_bytes == 0) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: no routed expert is placed in host memory: mmap, regular lookups\n", __func__);
+            } else
+            if (exp_bytes > 0 && exp_all > 0 && exp_bytes < exp_all - exp_all/10) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: partial expert offload (%.1f of %.1f GiB of experts on the host: --fit / -ot): mmap, regular lookups\n",
+                        __func__, exp_bytes / 1073741824.0, exp_all / 1073741824.0);
+            } else
+            if (exp_bytes > 0 && foot != SIZE_MAX && avail > 1 && headroom <= SIZE_MAX - foot && avail >= foot + headroom) {
+                ml.use_mmap = false;
+                nano_og_auto = true;
+                LLAMA_LOG_INFO("%s: [NANOOG] pinned footprint %.1f GiB (experts %.1f + host %.1f) + %.1f GiB headroom fit the free RAM (%.1f GiB): anonymous load, ONEGRAPH on\n",
+                        __func__, foot / 1073741824.0, exp_bytes / 1073741824.0, host_other / 1073741824.0, headroom / 1073741824.0, avail / 1073741824.0);
+            } else {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: pinned footprint %.1f GiB + %.1f GiB headroom do not fit the free RAM (%.1f GiB): mmap, regular lookups\n",
+                        __func__, foot / 1073741824.0, headroom / 1073741824.0, avail / 1073741824.0);
             }
         }
     }
@@ -4187,11 +4333,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // [B1] remember where the expert tensors live in the files, so the layer-major prefill can copy borrowed resident
     // experts back from there (the loader closes its files when it returns)
-    if (const char * e = getenv("LLAMA_B1"); e && atoi(e) != 0) {
+    const char * b1_env_load = getenv("LLAMA_B1");
+    const bool want_b1_src = (b1_env_load && atoi(b1_env_load) != 0) ||
+            (llama_arch_is_nano(arch, hparams.indexer_n_head) &&
+             llama_b1::nano_prefill_enabled() &&
+             llama_b1::nano_model_single_gpu(*this));
+    if (want_b1_src) {
 #ifndef _WIN32
         std::map<uint16_t, int> fd_of;
         for (const auto & [name, w] : ml.weights_map) {
-            if (name.find("_exps") == std::string::npos) {
+            if (name.find("_exps") == std::string::npos ||
+                    (arch == LLM_ARCH_NEMOCHONK && name.find("_exps_perm") != std::string::npos)) {
                 continue;
             }
             auto it = fd_of.find(w.idx);
@@ -5559,6 +5711,92 @@ ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
 
+int32_t llama_model::placement_digest(char * buf, size_t buf_size) const {
+    if (buf == nullptr || buf_size < 48 || no_alloc() || tensors_by_name.empty()) {
+        return -1;
+    }
+
+    uint64_t h1 = 0xcbf29ce484222325ull;
+    uint64_t h2 = 0x9e3779b97f4a7c15ull;
+    auto feed_bytes = [&](const void * data, size_t n) {
+        const auto * p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h1 ^= p[i];
+            h1 *= 0x100000001b3ull;
+            h2 ^= (uint64_t) p[i] + 0x9eu + (h2 >> 12);
+            h2 *= 0x100000001b3ull;
+        }
+    };
+    auto feed_u64 = [&](uint64_t v) {
+        feed_bytes(&v, sizeof(v));
+    };
+    auto feed_str = [&](const char * s) {
+        const char * p = s ? s : "";
+        const size_t n = std::strlen(p);
+        feed_u64((uint64_t) n);
+        feed_bytes(p, n);
+    };
+    auto feed_dev = [&](ggml_backend_dev_t dev) {
+        if (dev == nullptr) {
+            feed_u64(0u);
+            return;
+        }
+        feed_u64(1u);
+        feed_u64((uint64_t) (int) ggml_backend_dev_type(dev));
+        feed_str(ggml_backend_dev_name(dev));
+        feed_str(ggml_backend_dev_description(dev));
+    };
+
+    feed_u64((uint64_t) (int) split_mode());
+    feed_u64((uint64_t) n_gpu_layers());
+    const size_t nd = n_devices();
+    feed_u64((uint64_t) nd);
+    const float * ts = tensor_split();
+    for (size_t i = 0; i < nd; ++i) {
+        const float f = (ts != nullptr && ts[i] != 0.0f) ? ts[i] : 0.0f;
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &f, sizeof(bits));
+        feed_u64((uint64_t) bits);
+    }
+
+    feed_u64((uint64_t) pimpl->dev_layer.size());
+    for (const auto & ld : pimpl->dev_layer) {
+        feed_dev(ld.dev);
+    }
+    feed_dev(pimpl->dev_output.dev);
+
+    std::vector<std::pair<const char *, const ggml_tensor *>> sorted;
+    sorted.reserve(tensors_by_name.size());
+    for (const auto & kv : tensors_by_name) {
+        sorted.emplace_back(kv.first.c_str(), kv.second);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) {
+        return std::strcmp(a.first, b.first) < 0;
+    });
+
+    feed_u64((uint64_t) sorted.size());
+    for (const auto & kv : sorted) {
+        const ggml_tensor * t = kv.second;
+        if (t == nullptr || t->buffer == nullptr) {
+            return -1;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        ggml_backend_dev_t dev = buft != nullptr ? ggml_backend_buft_get_device(buft) : nullptr;
+        feed_str(kv.first);
+        feed_u64((uint64_t) (int) t->type);
+        feed_u64((uint64_t) (t->flags & (GGML_WEIGHT_FLAG_NANO_Q8MV | GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD)));
+        feed_str(buft != nullptr ? ggml_backend_buft_name(buft) : "null");
+        feed_dev(dev);
+    }
+
+    const int n = std::snprintf(buf, buf_size, "%016" PRIx64 "%016" PRIx64 ":%zu:%zu",
+                                h1, h2, pimpl->dev_layer.size(), sorted.size());
+    if (n <= 0 || (size_t) n >= buf_size) {
+        return -1;
+    }
+    return (int32_t) n;
+}
+
 template<typename F>
 static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev, F & fn) {
     ggml_init_params params = {
@@ -6152,7 +6390,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31);
+                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_NEMOCHONK);
                     if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                         // the KDA layers stay recurrent
@@ -6176,13 +6414,25 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
-                               arch == LLM_ARCH_ZONOS3) {
+                               arch == LLM_ARCH_ZONOS3 || arch == LLM_ARCH_NEMOCHONK) {
                         filter_attn = [&](uint32_t il) {
                             return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.mixer_kind(il) != llama_hparams::MIX_REMOVED;
                         };
                         filter_recr = [&](uint32_t il) {
                             return il < hparams.n_layer() && hparams.is_recr(il) && hparams.mixer_kind(il) != llama_hparams::MIX_REMOVED;
                         };
+
+                        if (arch == LLM_ARCH_NEMOCHONK && hparams.indexer_head_size > 0) {
+                            // every sparse-attention layer has its own indexer and its own cache row per token
+                            filter_idx = filter_attn;
+                        }
+
+                        // the NemoChonk MTP draft context holds the MTP block alone: sparse attention with its own indexer
+                        if (arch == LLM_ARCH_NEMOCHONK && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_recr = [&](uint32_t)    { return false; };
+                            filter_idx  = hparams.indexer_head_size > 0 ? llama_memory_hybrid::layer_filter_cb(filter_attn) : nullptr;
+                        }
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             bool trunk_has_qsa = false;
@@ -6575,6 +6825,7 @@ llama_model_params llama_model_default_params() {
         /*.fit_ram_full_arena          =*/ false,
         /*.sj_kvarn                    =*/ false,
         /*.sjkv_heads_veto             =*/ false,
+        /*.moe_cache_expected          =*/ false,
     };
 
     return result;
@@ -6665,6 +6916,13 @@ ggml_backend_dev_t llama_model_dev_layer(const llama_model * model, int32_t il) 
     }
 }
 
+int32_t llama_model_placement_digest(const llama_model * model, char * buf, size_t buf_size) {
+    if (model == nullptr) {
+        return -1;
+    }
+    return model->placement_digest(buf, buf_size);
+}
+
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
@@ -6727,6 +6985,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:
@@ -7414,4 +7673,12 @@ void llama_ple_refresh_prefetch_budget(const struct llama_model * model) {
     if (model) {
         llama_ple_prefetch::refresh_budget(*model);
     }
+}
+
+bool llama_model_is_nano(const struct llama_model * model) {
+    return model != nullptr && llama_arch_is_nano(model->arch, model->hparams.indexer_n_head);
+}
+
+bool llama_model_nano_anon_loaded(const struct llama_model * model) {
+    return model != nullptr && model->nano_og_auto;
 }

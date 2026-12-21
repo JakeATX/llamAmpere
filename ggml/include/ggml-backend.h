@@ -404,6 +404,9 @@ extern "C" {
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
     // Adopt the donor scheduler's compute buffers (same backends and buffer types); the two schedulers must never compute concurrently
     GGML_API bool                       ggml_backend_sched_set_donor(ggml_backend_sched_t sched, ggml_backend_sched_t donor);
+    // Keep host compute buffers private when sharing a donor so CPU input writes cannot race an in-flight donor graph
+    GGML_API bool                       ggml_backend_sched_set_donor_skip_host(ggml_backend_sched_t sched, bool skip_host);
+    GGML_API bool                       ggml_backend_sched_shares_host_buffer(ggml_backend_sched_t sched);
     // Bind caller-owned compute storage after reset. Oversized graphs fail; NULL restores normal allocation.
     // The buffer and its parent must outlive the binding and all submitted work.
     GGML_API bool                       ggml_backend_sched_set_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buffer);
@@ -425,6 +428,9 @@ extern "C" {
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    // fork (NANO-EXACT-PF B4): lower any exact-PF BEGIN..WAIT/WAIT_UP..WAIT_DOWN interval that crosses a scheduler
+    // split (or callback_eval) to synchronous main-stream execution before allocation and CUDA graph capture.
+    GGML_API int                  ggml_backend_sched_lower_moe_exact_splits(struct ggml_cgraph * graph, const int * split_starts, const int * split_ends, int n_splits, bool force_sync);
 
     // Allocate and compute graph on the backend scheduler
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success

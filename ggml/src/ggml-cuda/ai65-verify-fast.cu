@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "ampere-opt.cuh"
 #include "ai65-verify-fast.cuh"
 #include "ai4.cuh"
 #include "unary.cuh"
@@ -737,7 +738,8 @@ k_ai65nl_verify_imma(
         int32_t       * __restrict__ sk_cnt,
         int M,
         int N,
-        int K) {
+        int K,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) uint8_t smem[];
     uint16_t * const s_lut     = reinterpret_cast<uint16_t *>(smem);
@@ -786,7 +788,11 @@ k_ai65nl_verify_imma(
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
             if (idx < 106) {
-                cp_async16_ef(dst + idx * 16, src + idx * 16, pol);
+                if (i < 3 && ef256) {
+                    amp_cp_async_cg16_ef256(dst + idx * 16, src + idx * 16, pol);
+                } else {
+                    cp_async16_ef(dst + idx * 16, src + idx * 16, pol);
+                }
             }
         }
         cp_async_commit();
@@ -950,7 +956,8 @@ k_ai65nl_verify_imma_group(
         const int8_t * __restrict__ Xq,
         const float  * __restrict__ Xs,
         int N,
-        int K) {
+        int K,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) uint8_t smem[];
     uint16_t * const s_lut     = reinterpret_cast<uint16_t *>(smem);
@@ -1008,7 +1015,11 @@ k_ai65nl_verify_imma_group(
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
             if (idx < 106) {
-                cp_async16_ef(dst + idx * 16, src + idx * 16, pol);
+                if (i < 3 && ef256) {
+                    amp_cp_async_cg16_ef256(dst + idx * 16, src + idx * 16, pol);
+                } else {
+                    cp_async16_ef(dst + idx * 16, src + idx * 16, pol);
+                }
             }
         }
         cp_async_commit();
@@ -1126,7 +1137,7 @@ static __device__ __forceinline__ float4 load_f4(const float * p, bool aligned16
     return make_float4(p[0], p[1], p[2], p[3]);
 }
 
-template <bool ALIGNED16>
+template <bool ALIGNED16, bool QPTX = false>
 static __global__ void __launch_bounds__(256) k_act_s128_rot256(
         const float * __restrict__ X, int8_t * __restrict__ Xq, float * __restrict__ Xs, int K, int T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1164,8 +1175,10 @@ static __global__ void __launch_bounds__(256) k_act_s128_rot256(
     const int u  = blk * 2 + (lane >> 4);
     if (hl == 0) Xs[(int64_t) tok * (K >> 7) + u] = amax * (1.0f / 127.0f);
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const uint32_t w0 = q8_pack4(v[0], v[1], v[2], v[3], inv_s);
-    const uint32_t w1 = q8_pack4(v[4], v[5], v[6], v[7], inv_s);
+    const uint32_t w0 = QPTX ? amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], inv_s)
+                             : q8_pack4(v[0], v[1], v[2], v[3], inv_s);
+    const uint32_t w1 = QPTX ? amp_q8_pack4_rn_clamp127(v[4], v[5], v[6], v[7], inv_s)
+                             : q8_pack4(v[4], v[5], v[6], v[7], inv_s);
     const int j  = hl >> 2;
     const int h  = (hl >> 1) & 1;
     const int t0 = (hl & 1) * 2;
@@ -1177,7 +1190,7 @@ static __global__ void __launch_bounds__(256) k_act_s128_rot256(
 #endif
 }
 
-template <bool ALIGNED16>
+template <bool ALIGNED16, bool QPTX = false>
 static __global__ void __launch_bounds__(256) k_act_s128_rot128(
         const float * __restrict__ X, int8_t * __restrict__ Xq, float * __restrict__ Xs, int K, int T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1216,10 +1229,15 @@ static __global__ void __launch_bounds__(256) k_act_s128_rot128(
     }
 #pragma unroll
     for (int m = 1; m < 16; m <<= 1) {
+        const float sign = (hl & m) ? -1.0f : 1.0f;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const float o = __shfl_xor_sync(0xffffffffu, v[q], m);
-            v[q] = (hl & m) ? (o - v[q]) : (v[q] + o);
+            if constexpr (QPTX) {
+                v[q] = amp_fwht_butterfly_fma(v[q], o, sign);
+            } else {
+                v[q] = (hl & m) ? (o - v[q]) : (v[q] + o);
+            }
         }
     }
     float amax = 0.0f;
@@ -1231,8 +1249,10 @@ static __global__ void __launch_bounds__(256) k_act_s128_rot128(
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
     if (hl == 0) Xs[(int64_t) tok * nblocks + blk] = amax * (1.0f / 127.0f);
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const uint32_t w0 = q8_pack4(v[0], v[1], v[2], v[3], inv_s);
-    const uint32_t w1 = q8_pack4(v[4], v[5], v[6], v[7], inv_s);
+    const uint32_t w0 = QPTX ? amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], inv_s)
+                             : q8_pack4(v[0], v[1], v[2], v[3], inv_s);
+    const uint32_t w1 = QPTX ? amp_q8_pack4_rn_clamp127(v[4], v[5], v[6], v[7], inv_s)
+                             : q8_pack4(v[4], v[5], v[6], v[7], inv_s);
     const int j  = hl >> 2;
     const int h  = (hl >> 1) & 1;
     const int t0 = (hl & 1) * 2;
@@ -1246,20 +1266,31 @@ static __global__ void __launch_bounds__(256) k_act_s128_rot128(
 
 static void launch_act_s128(const float * X, int8_t * Xq, float * Xs, int K, int T, cudaStream_t stream) {
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
+    const bool qptx      = ggml_cuda_amp_qptx_on();
     if ((K & 255) == 0) {
         const int tot_warps = T * (K >> 8);
         const int nthr   = (tot_warps <= 82) ? 32 : 256;
         const int w_cta  = nthr >> 5;
         const int blocks = (tot_warps + w_cta - 1) / w_cta;
-        if (aligned16) k_act_s128_rot256<true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
-        else           k_act_s128_rot256<false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        if (qptx) {
+            if (aligned16) k_act_s128_rot256<true,  true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_act_s128_rot256<false, true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        } else {
+            if (aligned16) k_act_s128_rot256<true,  false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_act_s128_rot256<false, false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        }
     } else {
         const int tot_hw = T * (K >> 7);
         const int nthr   = (tot_hw <= 164) ? 32 : 256;
         const int hw_cta = nthr >> 4;
         const int blocks = (tot_hw + hw_cta - 1) / hw_cta;
-        if (aligned16) k_act_s128_rot128<true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
-        else           k_act_s128_rot128<false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        if (qptx) {
+            if (aligned16) k_act_s128_rot128<true,  true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_act_s128_rot128<false, true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        } else {
+            if (aligned16) k_act_s128_rot128<true,  false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_act_s128_rot128<false, false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        }
     }
 }
 
@@ -1436,8 +1467,9 @@ static void launch_imma_impl(
     constexpr int carveout = MAX_SHM ? (int) cudaSharedmemCarveoutMaxShared : 50;
     set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM>),
                       carveout);
+    const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1);
     k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM><<<grid, WARPS * 32, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, sk_part, sk_cnt, M, N, K);
+        W, Xq, Xs, Y, sk_part, sk_cnt, M, N, K, ef256);
 }
 
 template <int WARPS, bool S256>
@@ -1447,8 +1479,9 @@ static void launch_imma_group_impl(
     constexpr int smem_bytes = AI65_LUT_BYTES + WARPS * 2 * AI65_UNIT_BYTES;
     static std::atomic<uint32_t> done{0};
     set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_group<WARPS, S256>), 50);
+    const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1);
     k_ai65nl_verify_imma_group<WARPS, S256><<<total_slabs, WARPS * 32, smem_bytes, stream>>>(
-        desc, Xq, Xs, N, K);
+        desc, Xq, Xs, N, K, ef256);
 }
 
 // =================================================================================================
@@ -1468,7 +1501,8 @@ k_ai65nl_verify_imma_glu(
         int N,
         int K,
         enum ggml_glu_op glu_op,
-        float glu_limit) {
+        float glu_limit,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) uint8_t smem[];
     uint16_t * const s_lut     = reinterpret_cast<uint16_t *>(smem);
@@ -1511,7 +1545,11 @@ k_ai65nl_verify_imma_glu(
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
             if (idx < 106) {
-                cp_async16_ef(dst + idx * 16, src + idx * 16, pol);
+                if (i < 3 && ef256) {
+                    amp_cp_async_cg16_ef256(dst + idx * 16, src + idx * 16, pol);
+                } else {
+                    cp_async16_ef(dst + idx * 16, src + idx * 16, pol);
+                }
             }
         }
         cp_async_commit();
@@ -1643,8 +1681,9 @@ static void launch_imma_glu_impl(
     constexpr int smem_bytes = AI65_LUT_BYTES + WARPS * 2 * AI65_UNIT_BYTES;
     static std::atomic<uint32_t> done{0};
     set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_glu<WARPS, S256>), 50);
+    const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1);
     k_ai65nl_verify_imma_glu<WARPS, S256><<<(unsigned) (M / 16), WARPS * 32, smem_bytes, stream>>>(
-        W_up, W_gate, Xq, Xs, Y, M, N, K, glu_op, glu_limit);
+        W_up, W_gate, Xq, Xs, Y, M, N, K, glu_op, glu_limit, ef256);
 }
 
 // =================================================================================================

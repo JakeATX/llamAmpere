@@ -398,6 +398,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    bool  p_min_cli = false; // an explicit cutoff, including zero, overrides the MTP environment
 
     bool chain = false; // chained drafting: all n_max tokens in one GPU decode (MTP only)
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
@@ -805,6 +806,7 @@ struct common_params {
     bool gdn_replay_explicit         = false;
     bool ubatch_size_explicit        = false;
     bool batch_size_explicit         = false;
+    bool all_logits_tool             = false; // true for embedding/perplexity/imatrix (requests logits on all batch tokens)
     bool spec_draft_depth_explicit   = false;
     bool spec_draft_window_explicit  = false;
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
@@ -1014,6 +1016,9 @@ struct common_params {
     // server params
     int32_t loop_guard_reps     = 100; // 0 disables repetition stopping
     int32_t loop_guard_span     = 400; // stop long stretches with at least four repeats
+    int32_t agent_loop_mode     = 0;  // --agent-loop-guard: 0 off, 1 warn, 2 warn + block repeated failing tool calls
+    int32_t agent_loop_warn     = 3;  // identical failing tool-call attempts before a warning is appended
+    int32_t agent_loop_block    = 5;  // identical failing attempts before a new identical call is blocked
     std::string loop_effort_map;       // --loop-effort-map: optional reasoning_effort -> loop pass count map (e.g. default=1,low=1,medium=2,high=3)
     int32_t port                = 8080;          // server listens on this network port
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port
@@ -1448,8 +1453,12 @@ struct common_gguf_info {
     uint32_t             n_ctx_train         = 0;                            // 0 if unknown
     uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
     uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
+    uint32_t             n_layer_nextn       = 0;                            // <arch>.nextn_predict_layers, 0 if unknown/absent
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
-    uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer_top_k, 0 if unknown/absent
+    uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent
+    uint32_t             indexer_n_head      = 0;                            // <arch>.attention.indexer.head_count, 0 if unknown/absent
+    uint32_t             hc_streams          = 0;                            // <arch>.hyper_connection.count, 0 if unknown/absent
+    uint32_t             n_vocab             = 0;                            // tokenizer.ggml.tokens count, 0 if unknown/absent
     bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
     bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
@@ -1461,7 +1470,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
-    common_init_result(common_params & params, bool model_only = false);
+    common_init_result(common_params & params, bool model_only = false, bool nano_anon_off = false); // nano_anon_off: retry-local (the mmap fallback), never stored in params
+    bool nano_anon_no_cache = false; // fork (NANODEF): the Nano model was loaded anonymously but its context has no ONEGRAPH cache: init stopped right after the context, the caller reloads with mmap
     ~common_init_result();
 
     llama_model * model();
@@ -1483,6 +1493,9 @@ private:
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
+// NOTE (Nano auto default): with the default expert placement a failed LoRA / context / warmup step can return a live result whose model sits in
+// anonymous memory and whose context is null (the server rejects that and exits). Consumers that only need the model (metadata, tokenizer, tools
+// without a context) must pass model_only = true: it never takes the anonymous load.
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 // SJTAIL: Gemma 4 SJ-KVaRN tail default (q8_0, sink inherits); every path that turns common_params into a context calls it

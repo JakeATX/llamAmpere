@@ -73,6 +73,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_AI8H:      name = LLAMA_FTYPE_PREFIX "AI8H (Hadamard 8-bit)"; break;
         case LLAMA_FTYPE_MOSTLY_AI65NL:    name = LLAMA_FTYPE_PREFIX "AI6.5NL (6.625 bpw)"; break;
         case LLAMA_FTYPE_MOSTLY_AIF25_V3:  name = LLAMA_FTYPE_PREFIX "AIF25_V3 - 2.56 bpw zero-SMEM Irwin-Hall"; break;
+        case LLAMA_FTYPE_MOSTLY_AIF35_V3:  name = LLAMA_FTYPE_PREFIX "AIF35_V3 - 3.56 bpw zero-SMEM Irwin-Hall"; break;
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: name = LLAMA_FTYPE_PREFIX "MXFP4 MoE"; break;
         case LLAMA_FTYPE_MOSTLY_NVFP4:     name = LLAMA_FTYPE_PREFIX "NVFP4"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_K:      name = LLAMA_FTYPE_PREFIX "Q2_K - Medium"; break;
@@ -1695,6 +1696,8 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AI8H:    ftype = LLAMA_FTYPE_MOSTLY_AI8H;    break;
             case GGML_TYPE_AIF25_V3:
             case GGML_TYPE_AIF25_V3_128: ftype = LLAMA_FTYPE_MOSTLY_AIF25_V3; break;
+            case GGML_TYPE_AIF35_V3:
+            case GGML_TYPE_AIF35_V3_128: ftype = LLAMA_FTYPE_MOSTLY_AIF35_V3; break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -2253,6 +2256,58 @@ void llama_model_loader::skip_weight_sidecars(const LLM_TN_IMPL & tn) {
     }
 }
 
+// [M5-PORT] The expert offload patterns (--cpu-moe, --n-cpu-moe, --fit, draft overrides) deliberately skip `_exps_hot.` so that the
+// always-resident hot banks of other models stay on the card. NemoChonk's hot group is a bucket (up to ~40% of every layer) that must
+// offload and cache exactly like its `_cold` partner, so for this arch alone a hot tensor is matched by its cold name. Decided per
+// model here, where the architecture is known: no shared state, and every override list (numbered, draft, fit) follows it.
+static std::string nc_override_match_name(llm_arch arch, const std::string & name) {
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        const size_t pos = name.find("_exps_hot.");
+        if (pos != std::string::npos) {
+            return name.substr(0, pos) + "_exps_cold." + name.substr(pos + 10);
+        }
+    }
+    return name;
+}
+
+// [NANOOG shared] A blanket or trunk-wide CPU/host override does not move a kept-on-GPU MTP block: it applies only when the pattern
+// names the block ("nextn" or the block id token, without a wildcard block index). One rule for the loader and the Nano RAM estimator.
+bool llama_ot_skipped_for_kept_mtp(const char * pat, ggml_backend_buffer_type_t buft, int bid) {
+    if (!buft || !(buft == ggml_backend_cpu_buffer_type() || ggml_backend_buft_is_host(buft))) {
+        return false; // a device override always applies
+    }
+    const std::string mtp_bid = std::to_string(bid);
+    const bool has_bid_tok = [&] {
+        for (const std::string & pfx : { "blk." + mtp_bid, "blk\\." + mtp_bid, "blk[.]" + mtp_bid }) {
+            for (const char * hit = strstr(pat, pfx.c_str()); hit != nullptr; hit = strstr(hit + 1, pfx.c_str())) {
+                const unsigned char next = (unsigned char) hit[pfx.size()];
+                if ((next < '0' || next > '9') && next != '?' && next != '*' && next != '{') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }();
+    // Allow tensor-suffix character classes such as `[.]`, rejecting only wildcard block indices.
+    const bool has_wildcard_bid =
+            strstr(pat, "blk.\\d")   != nullptr || strstr(pat, "blk\\.\\d")   != nullptr ||
+            strstr(pat, "blk[.]\\d") != nullptr ||
+            strstr(pat, "blk.[")     != nullptr || strstr(pat, "blk\\.[")     != nullptr ||
+            strstr(pat, "blk[.][")   != nullptr;
+    const bool explicit_mtp = strstr(pat, "nextn") != nullptr || (!has_wildcard_bid && has_bid_tok);
+    return !explicit_mtp;
+}
+
+// the kept-on-GPU MTP condition (load_mtp, an MTP block on a GPU layer, no env opt-out): shared with the Nano RAM estimator
+bool llama_mtp_kept_on_gpu(bool load_mtp, bool is_mtp_layer, bool layer_has_gpu) {
+    if (!(load_mtp && is_mtp_layer && layer_has_gpu)) {
+        return false;
+    }
+    const char * keep = getenv("LLAMA_MTP_KEEP_GPU");
+    const char * shared = getenv("GGML_MOE_CACHE_MTP_SHARED");
+    return (!keep || atoi(keep) != 0) && (!shared || strcmp(shared, "1") != 0);
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -2432,46 +2487,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool is_mtp_layer = tn.bid >= 0 && (uint32_t) tn.bid >= trunk_layers;
         const bool layer_has_gpu = buft_list != buft_list_cpu && !buft_list->empty() &&
             ggml_backend_dev_type(buft_list->front().first) != GGML_BACKEND_DEVICE_TYPE_CPU;
-        const bool mtp_keep_gpu = load_mtp && is_mtp_layer && layer_has_gpu && [&] {
-            const char * keep = getenv("LLAMA_MTP_KEEP_GPU");
-            const char * shared = getenv("GGML_MOE_CACHE_MTP_SHARED");
-            return (!keep || atoi(keep) != 0) && (!shared || strcmp(shared, "1") != 0);
-        }();
+        const bool mtp_keep_gpu = llama_mtp_kept_on_gpu(load_mtp, is_mtp_layer, layer_has_gpu);
 
         // check overrides
-        const std::string mtp_bid = mtp_keep_gpu ? std::to_string(tn.bid) : std::string();
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
-                if (mtp_keep_gpu && overrides->buft &&
-                        (overrides->buft == ggml_backend_cpu_buffer_type() || ggml_backend_buft_is_host(overrides->buft))) {
-                    const char * pat = overrides->pattern;
-                    // Skip blanket or trunk-wide overrides (--cpu-moe, --fit "blk\\.\\d+\\.ffn_...") unless the
-                    // pattern explicitly targets this MTP block id or "nextn".
-                    const bool has_bid_tok = [&] {
-                        for (const std::string & pfx : { "blk." + mtp_bid, "blk\\." + mtp_bid, "blk[.]" + mtp_bid }) {
-                            for (const char * hit = strstr(pat, pfx.c_str()); hit != nullptr; hit = strstr(hit + 1, pfx.c_str())) {
-                                const unsigned char next = (unsigned char) hit[pfx.size()];
-                                if ((next < '0' || next > '9') && next != '?' && next != '*' && next != '{') {
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
-                    }();
-                    // Allow tensor-suffix character classes such as `[.]`, rejecting only wildcard block indices.
-                    const bool has_wildcard_bid =
-                            strstr(pat, "blk.\\d")   != nullptr || strstr(pat, "blk\\.\\d")   != nullptr ||
-                            strstr(pat, "blk[.]\\d") != nullptr ||
-                            strstr(pat, "blk.[")     != nullptr || strstr(pat, "blk\\.[")     != nullptr ||
-                            strstr(pat, "blk[.][")   != nullptr;
-                    const bool explicit_mtp = strstr(pat, "nextn") != nullptr || (!has_wildcard_bid && has_bid_tok);
-                    if (!explicit_mtp) {
-                        continue;
-                    }
+                if (mtp_keep_gpu && llama_ot_skipped_for_kept_mtp(overrides->pattern, overrides->buft, tn.bid)) {
+                    continue;
                 }
                 std::regex pattern(overrides->pattern);
-                if (std::regex_search(tensor_name, pattern)) {
+                if (std::regex_search(nc_override_match_name(llm_kv.arch, tensor_name), pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         // (#201) ... unless this layer otherwise lives on a GPU: the scheduler then op-offloads large
@@ -2566,7 +2592,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const std::string tensor_name = tn.str();
         for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
             std::regex pattern(overrides->pattern);
-            if (std::regex_search(tensor_name, pattern)) {
+            if (std::regex_search(nc_override_match_name(llm_kv.arch, tensor_name), pattern)) {
                 return overrides->buft != ggml_backend_cpu_buffer_type();
             }
         }

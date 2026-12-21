@@ -745,6 +745,7 @@ struct llama_layer {
 
     // metis16 per-pass hyper-connection mixes, attention pass LoRA, expert route embeddings
     struct ggml_tensor * hc_attn_mix         = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr; // nemochonk: stream read of the shortcut MoE input
     struct ggml_tensor * hc_attn_read        = nullptr;
     struct ggml_tensor * hc_attn_write       = nullptr;
     struct ggml_tensor * hc_ffn_mix          = nullptr;
@@ -1072,6 +1073,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr; // nemochonk: final stream read
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 
@@ -1253,6 +1255,8 @@ struct llama_model {
     int64_t t_start_us = 0;
 
     bool has_moe_bucket_splits = false;
+
+    bool nano_og_auto = false; // fork (NANOOG): the loader chose the anonymous load for this model, so ONEGRAPH defaults on (per model, not per process)
     void init_moe_bucket_splits(bool no_alloc = false);
 
     explicit llama_model(const llama_model_params & params);
@@ -1299,6 +1303,7 @@ struct llama_model {
 
     LLAMA_API ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+    int32_t placement_digest(char * buf, size_t buf_size) const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 
@@ -1480,3 +1485,9 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// fork (NANODEF): the Mistral 5 Nano 95B-A7B variant of the NemoChonk arch (4 indexer heads; Flash has 8; unknown variants fail closed). The ONE
+// predicate behind every Nano-only default (ONEGRAPH auto load, ub ceiling with host experts, cache reserve floor); llama_model_is_nano() in llama-ext.h
+static inline bool llama_arch_is_nano(llm_arch arch, uint32_t indexer_n_head) {
+    return arch == LLM_ARCH_NEMOCHONK && indexer_n_head == 4;
+}

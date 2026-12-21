@@ -1,5 +1,6 @@
 #include "../ggml/src/ggml-backend-meta-shard.h" // [TSPVOCAB]
 #include "llama-graph.h"
+#include "ggml-nano-q8mv.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
@@ -8,11 +9,14 @@
 #include "llama-lsa.h"
 #include "llama-split-buft.h"
 #include "../ggml/src/ggml-lsa-recall.h"
+#include "../ggml/src/ggml-nano-mmid2.h"
+#include "ggml-defaults.h"
 #include "llama-lsa-gather.h"
 #include "llama-sampler.h"
 #include "llama-ext.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-draft-vocab-compact.h"
+#include "llama-nano-draft-shortlist.h"
 #include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
@@ -564,6 +568,11 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     res &= pos->ne[0] == params.ubatch.n_tokens*n_pos_per_embd;
 
     return res;
+}
+
+void llm_graph_input_cache_prior::set_input(const llama_ubatch * ubatch) {
+    const float v = moe_cache->cache_prior_exec_begin((int64_t) ubatch->n_tokens, layers);
+    ggml_backend_tensor_set(scale, &v, 0, sizeof(float));
 }
 
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
@@ -1335,8 +1344,8 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    // (e.g. DFlash's KV-injection pass), or skipped when filled directly on GPU by draft-ahead
+    if (!skip_kq_mask && self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
 
@@ -1449,7 +1458,14 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
     res &= tree1seq_live == mctx->tree1seq_live(&params.ubatch);
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    if (!skip_unused || (self_attn_mask.raw && self_attn_mask.raw->buffer)) {
+    if (skip_kq_mask) {
+        res &= params.mtp_ahead_active && params.mtp_ahead_mask != nullptr &&
+               self_attn_mask.raw != nullptr &&
+               self_attn_mask.raw->view_src == params.mtp_ahead_mask &&
+               self_attn_mask.raw->ne[0] == (int64_t) mctx->get_n_kv() &&
+               self_attn_mask.raw->ne[1] == (int64_t) params.ubatch.n_tokens;
+    } else if (!skip_unused || (self_attn_mask.raw && self_attn_mask.raw->buffer)) {
+        res &= !params.mtp_ahead_active;
         res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
     }
 
@@ -2062,8 +2078,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA),
+    // or skipped when filled directly on GPU by draft-ahead (skip_kq_mask = true; device buffer, not host)
+    if (!inp_attn->skip_kq_mask && inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
         mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
@@ -2096,7 +2113,16 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->tree1seq_live == mctx->get_attn()->tree1seq_live(&params.ubatch);
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    if (inp_attn->skip_kq_mask) {
+        res &= params.mtp_ahead_active && params.mtp_ahead_mask != nullptr &&
+               inp_attn->self_attn_mask.raw != nullptr &&
+               inp_attn->self_attn_mask.raw->view_src == params.mtp_ahead_mask &&
+               inp_attn->self_attn_mask.raw->ne[0] == (int64_t) mctx->get_attn()->get_n_kv() &&
+               inp_attn->self_attn_mask.raw->ne[1] == (int64_t) params.ubatch.n_tokens;
+    } else {
+        res &= !params.mtp_ahead_active;
+        res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    }
 
     if (inp_attn->self_sj_kvarn_desc) {
         res &= inp_attn->sj_kvarn_n_kv_streams == mctx->get_attn()->get_sj_kvarn_n_kv_streams();
@@ -2603,6 +2629,34 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     return res;
 }
 
+static bool sampler_has_backend_set_input(llama_sampler * smpl) {
+    if (!smpl || !smpl->iface || !smpl->iface->backend_set_input) {
+        return false;
+    }
+    if (llama_sampler_chain_get(smpl, -1) != nullptr) {
+        const int32_t n = llama_sampler_chain_n(smpl);
+        for (int32_t i = 0; i < n; ++i) {
+            if (sampler_has_backend_set_input(llama_sampler_chain_get(smpl, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+bool llm_graph_input_sampling::sync_before_set_inputs() const {
+    if (!row_inputs.empty() || shard_offs != nullptr) {
+        return true;
+    }
+    for (const auto & entry : samplers) {
+        if (sampler_has_backend_set_input(entry.second)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;
@@ -2613,6 +2667,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    llama_sampler_backend_graph_scope gf_scope(gf);
     for (auto seq_id : active_samplers) {
         if (samplers.find(seq_id) == samplers.end()) {
             continue;
@@ -2708,11 +2763,16 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_mtp_conf    = nullptr;
     t_logits_ref  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
     t_logits_ids  = nullptr;
+    moe_verify_routes.clear();
+    moe_verify_emitted         = false;
+    moe_verify_emitted_layers  = 0;
+    moe_verify_fallback_layers = 0;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -2721,6 +2781,7 @@ void llm_graph_result::reset() {
     t_greedy_rows = nullptr;
     greedy_rows.clear();
     t_sampled_rows.clear();
+    t_sampled_rows_dist.clear();
     sampled_rows.clear();
     t_topk_rows.clear();
     logits_internal = false;
@@ -2733,6 +2794,7 @@ void llm_graph_result::reset() {
 
     inputs.clear();
     mtp_device_input  = false;
+    mtp_ahead_input   = false;
     mtp_mixed_kvonly  = false;
     mtp_mixed_catchup = 0;
     mtp_mixed_outputs = 0;
@@ -2855,6 +2917,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_logits != nullptr && !logits_internal) {
         ggml_set_output(t_logits);
+    }
+    if (t_mtp_conf != nullptr) {
+        ggml_set_output(t_mtp_conf);
     }
     if (t_logits_ref != nullptr) {
         ggml_set_output(t_logits_ref);
@@ -3020,6 +3085,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     draft_vocab_ids  (params.draft_vocab_ids),
     draft_vocab_compact    (params.draft_vocab_compact),
     draft_vocab_compact_src(params.draft_vocab_compact_src),
+    draft_vocab_prefix_src (params.draft_vocab_prefix_src),
     draft_vocab_warned(params.draft_vocab_warned),
     is_reserve       (params.is_reserve),
     mtp_chain_samp   (params.mtp_chain_samp),
@@ -3197,7 +3263,8 @@ ggml_tensor * llm_graph_context::auto_weight_scale(const ggml_tensor * w, bool i
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
-          ggml_tensor * w_s) const {
+          ggml_tensor * w_s,
+                 bool   allow_nano_q8mv_head) const {
     if (w_s == nullptr) {
         w_s = auto_weight_scale(w, false); // [UPSYNC] input_scale is not applied (see below)
     }
@@ -3283,6 +3350,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         }
     } else {
         res = ggml_mul_mat(ctx0, w, cur_mm);
+    }
+
+    if (allow_nano_q8mv_head) {
+        ggml_set_nano_q8mv_allow(res);
     }
 
     if (prec_policy) {
@@ -3436,6 +3507,21 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res = slots == nullptr ?
             ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
             ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
+        // fork: tag eligible routed-expert MUL_MAT_ID decode ops across all architectures
+        // (generalized UP-only MXFP4 / AIF25_V3* default ON on sm_86; LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy disables).
+        if (ids->ne[1] <= 8 &&
+                (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_AIF25_V3 || w->type == GGML_TYPE_AIF25_V3_128)) {
+            static const bool enabled = [] {
+                const char * value = std::getenv("LLAMA_NANO_MMID2");
+                if (value != nullptr && value[0] != '\0') {
+                    return std::atoi(value) != 0;
+                }
+                return !ggml_defaults_legacy();
+            }();
+            if (enabled) {
+                res->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
+            }
+        }
         if (ggml_type_is_exl3_nt(w->type)) {
             ggml_tensor * svh = model.w_scales.get(w);
             ggml_tensor * suh = model.w_scales.get_input(w);
@@ -3697,6 +3783,14 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+// squared-ReLU input with the optional tanh clamp of NemoChonk: relu(limit*tanh(x/limit)); limit <= 0 is plain relu
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -3864,7 +3958,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -4061,9 +4155,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // fork (EXPMIX): deferred-reduce bank calls already have bank ids and skip the router/weights chain
     // so logits keeps a single consumer (preserving router fusion) and dead router ops are not emitted
-    const bool skip_router = moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+    // fork (NANO-EXACT-PF): router-first exact prefetch pre-computes selected_experts_in + moe_early_weights
+    ggml_tensor * early_weights = moe_early_weights;
+    moe_early_weights = nullptr;
+    const bool use_early_router = early_weights != nullptr && selected_experts_in != nullptr && !weight_before_ffn &&
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
             !moe_bucket.on() && moe_hot.hot_map == nullptr;
+    if (use_early_router) {
+        weights = early_weights;
+    }
+    const bool skip_router = use_early_router || (moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
+            !moe_bucket.on() && moe_hot.hot_map == nullptr);
     if (!skip_router) {
 
     if (probs_in == nullptr) {
@@ -4111,7 +4214,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -4124,6 +4227,47 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (arch == LLM_ARCH_GROVEMOE) {
         selection_probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
         cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    // [CACHE-PRIOR] Optional decode-only additive selection bonus for VRAM / warm RAM-tier resident experts.
+    // Applied AFTER architecture-specific selection_probs construction (including GroveMoE) while leaving
+    // `probs` untouched so combination weights always use the model's true unbiased scores.
+    // The bias is multiplied by a graph-input scale that is 1 only for a call the caller tagged GENERATION (every row a
+    // sampled/verify token, 1..8 rows) and 0 for prompt rows, so the topology never depends on the phase (graph reuse
+    // stays valid) and prompt continuations, cropped prefill and mixed batches stay 100% unbiased. The prior is attached
+    // only when every cache bucket of this layer admits the batch shape (else no callback would refresh or account it).
+    if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr &&
+            !cparams.embeddings && !weight_before_ffn &&
+            n_tokens >= 1 && n_tokens <= 8 && n_tokens == n_outputs &&
+            llama_moe_cache_prior_attach_ok(
+                // the same binding lookup as build_moe_cache_slots(); a B2 router sees its experts through the two buckets
+                [&]() {
+                    auto bound = [&](ggml_tensor * dn, ggml_tensor * gu, ggml_tensor * gt) {
+                        const ggml_tensor * rw = dn ? dn : (gu ? gu : gt);
+                        return moe_cache->layer_for_experts(rw, il) >= 0;
+                    };
+                    if (moe_bucket.on()) {
+                        return bound(moe_bucket.down[0], moe_bucket.gate_up[0], moe_bucket.gate[0]) ||
+                               bound(moe_bucket.down[1], moe_bucket.gate_up[1], moe_bucket.gate[1]);
+                    }
+                    return bound(down_exps, gate_up_exps, gate_exps);
+                }(),
+                arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert,
+                moe_cache->cache_prior_admits(il, n_tokens, n_expert_used))) {
+        ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
+        if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
+            if (moe_prior_inp == nullptr) {
+                auto inp = std::make_unique<llm_graph_input_cache_prior>(moe_cache);
+                inp->scale = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+                ggml_set_input(inp->scale);
+                cb(inp->scale, "moe_cache_prior_scale", -1);
+                moe_prior_inp = inp.get();
+                res->add_input(std::move(inp));
+            }
+            moe_prior_inp->layers.push_back(il); // layers that really got the prior (hash-routed layers never do)
+            selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_inp->scale);
+            cb(selection_probs, "ffn_moe_probs_cache_prior", il);
+        }
     }
 
     // select top n_group_used expert groups
@@ -4265,6 +4409,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (pass_scale_gate_up && !gate_up_exps) {
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
     }
+    // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
+    ggml_tensor * early_ids[2] = {};
+    ggml_tensor * early_slots[2] = {};
+    // fork: a late lookup also refills the bank immediately, even if only the acceptance policy is enabled.
+    const bool shared_bank = moe_bucket.on() && moe_cache && moe_cache->og_nano_enabled() &&
+            llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]), moe_cache->get_experts(moe_bucket.down[1]));
+    if (moe_overlap) {
+        const bool allow_early_og_skip = moe_cache != nullptr && moe_cache->og_skip_enabled() && moe_cache->ssd_skip_enabled() &&
+                !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
+                n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
+        if (moe_bucket.on()) {
+            for (int s = 0; s < 2; ++s) {
+                early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
+                if (s == 1 && shared_bank) {
+                    continue;
+                }
+                // [B2] the device skip runs on the cold bucket only: each bucket's lookup sees the token's full weight total,
+                // so skipping in both would let the two lookups drop up to 2x the budget between them.
+                const bool bucket_skip = allow_early_og_skip && s == 1;
+                early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
+                        moe_bucket.down[s], moe_bucket.gate_up[s], false, il,
+                        bucket_skip ? weights : nullptr, bucket_skip, true).slots;
+            }
+        } else {
+            early_slots[0] = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
+                    false, il, allow_early_og_skip ? weights : nullptr, allow_early_og_skip, true).slots;
+        }
+        moe_overlap();
+        moe_overlap = {};
+        for (auto * slots : early_slots) {
+            if (slots) {
+                ggml_build_forward_expand(gf, slots);
+            }
+        }
+    }
+
     // [B2] Static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h):
     // Remap selected_experts -> hot_ids / cold_ids (other bucket or masked -1 gets -1, skipped with exact 0 output),
     // run one fixed-stride MUL_MAT_ID chain per bucket, merge via ggml_add, then apply router weights + reduce.
@@ -4276,9 +4456,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
         ggml_tensor * bucket_out[2] = {};
         bool          bucket_ep2[2] = { false, false };
-        moe_ssd_skip_weights = weights;
+        const bool og_skip_on_b2 = moe_cache != nullptr && moe_cache->og_skip_enabled();
         for (int s = 0; s < 2; ++s) {
-            ggml_tensor * b_ids = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            // [B2] host SSD-skip reconciles jointly across hot+cold buckets; device OG-skip runs on cold bucket only (no down bias)
+            moe_ssd_skip_weights = og_skip_on_b2 ? ((s == 1 && down_exps_b == nullptr) ? weights : nullptr) : weights;
+            ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            moe_bucket_slots = early_slots[s];
             cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
             const int64_t n_bucket = bucket.down[s]->ne[2];
             moe_defer_reduce = true;
@@ -4291,6 +4474,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     b_ids, post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
+            if (s == 0 && (shared_bank || (moe_cache && moe_cache->needs_bucket_order(il)))) {
+                // fork: finish the deferred hot products before a late cold lookup can evict or reuse their slots.
+                ggml_build_forward_expand(gf, bucket_out[0]);
+            }
         }
         moe_ssd_skip_weights = nullptr;
         auto tag_ep_partial = [&](ggml_tensor * t) {
@@ -4586,11 +4773,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     ggml_tensor * stream_slots = stream_ok ? build_moe_stream_slots(selected_experts, il) : nullptr;
     moe_stream_il = stream_slots ? il : -1;
+    const bool og_skip_on = moe_cache != nullptr && moe_cache->og_skip_enabled();
     ggml_tensor * ssd_w = weights != nullptr ? weights : moe_ssd_skip_weights;
+    // the down-bias guard is for the device skip only: the host SSD skip (LLAMA_MOE_OG_SKIP unset) keeps its old gating
     const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
-        !cparams.embeddings && !weight_before_ffn &&
+        !cparams.embeddings && !weight_before_ffn && (down_exps_b == nullptr || !og_skip_on) &&
         n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && ssd_w != nullptr;
-    const llm_graph_moe_cache_slots cache = stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
+    ggml_tensor * ready = moe_bucket_slots ? moe_bucket_slots : early_slots[0];
+    moe_bucket_slots = nullptr;
+    const llm_graph_moe_cache_slots cache = ready ? llm_graph_moe_cache_slots{ ready, nullptr } : stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
                 ssd_w, allow_ssd_skip);
 
@@ -4798,7 +4989,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    cur = ggml_relu(ctx0, cur);
+                    cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
@@ -4817,6 +5008,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        // fork (NANO-EXACT-PF Section 7.3, S3): once WAIT_UP is emitted, WAIT_DOWN handoff is mandatory
+        // so down_exps can never execute before ev_done.
+        ggml_tensor * mm_ids_down = mm_ids;
+        if (cached && moe_og_exact_wait_down != nullptr) {
+            ggml_tensor * up_slots_1d = moe_og_exact_wait_down;
+            const int32_t w_cache_il  = moe_og_exact_wait_down_il;
+            moe_og_exact_wait_down    = nullptr;
+            moe_og_exact_wait_down_il = -1;
+            ggml_build_forward_expand(gf, cur);
+            ggml_tensor * ogw_dn = moe_cache->og_exact_wait_down(ctx0, up_slots_1d, w_cache_il, selected_experts->ne[1], selected_experts->ne[0]);
+            GGML_ASSERT(ogw_dn != nullptr && "[NANO-EXACT-PF] S3: WAIT_DOWN construction failed after WAIT_UP was emitted");
+            ggml_backend_sched_set_tensor_backend(sched, ogw_dn, moe_cache->backend(w_cache_il));
+            cb(ogw_dn, "ffn_moe_og_exact_wait_down", il);
+            ggml_build_forward_expand(gf, ogw_dn);
+            mm_ids_down = ggml_reshape_2d(ctx0, ogw_dn, selected_experts->ne[0], selected_experts->ne[1]);
+        }
+
         // fork: direct path by default (CUDA-first). Metal-only L2 rescale when needed
         // (see llm_sched_needs_moe_f16_act_guard). Mathematically identity on Metal;
         // keeps f16 MUL_MAT_ID acts under 65504. Not combined with the upstream amax rescale.
@@ -4826,10 +5034,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * col_l2 = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur))); // [1, n_expert_used, n_tokens]
             col_l2 = ggml_clamp(ctx0, col_l2, 1e-8f, 1e30f); // guard empty columns against div-by-zero
             ggml_tensor * cur_s = ggml_div(ctx0, ggml_scale(ctx0, cur, f16_safe), col_l2);
-            experts = build_lora_mm_id(down_exps, cur_s, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur_s, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
             experts = ggml_scale(ctx0, ggml_mul(ctx0, experts, col_l2), 1.0f/f16_safe);
         } else {
-            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
         }
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
@@ -4961,12 +5169,37 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
     const int64_t n_embd   = experts->ne[0];
     const int64_t n_tokens = experts->ne[2];
 
+    // fork A3B083 SWP-DRAFTEXP: never sum more expert slices than the tensor holds. A caller may route fewer experts than the
+    // layer's setting (LLAMA_MTP_DRAFT_NEXP on the MTP block); before this the multi-token loop sliced past experts->ne[1].
+    // Every other caller has experts->ne[1] >= the per-layer count, so their graphs are unchanged.
+    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) experts->ne[1]);
+    static const bool small_reduce = [] {
+        const char * value = getenv("LLAMA_MOE_SMALL_REDUCE");
+        return !value || atoi(value) != 0;
+    }();
+    // fork: reorder the weighted, small SUM_ROWS form so the parallel reduction can consume it
+    // (default ON; GGML_CUDA_MOE_REDUCE_PAR=0 or LLAMA_DEFAULTS=legacy disables).
+    static const bool reduce_par = [] {
+        const char * value = getenv("GGML_CUDA_MOE_REDUCE_PAR");
+        if (value && value[0]) {
+            return atoi(value) != 0;
+        }
+        return !ggml_defaults_legacy();
+    }();
+    const bool adjacent = reduce_par && weights && n_tokens >= 1 && n_tokens <= 8 && n_embd % 4 == 0 &&
+            experts->ne[1] >= 2 && experts->ne[1] <= 16 && n_expert_used_il > 1 &&
+            (n_tokens == 1 || (small_reduce && n_expert_used_il == n_expert_used)) &&
+            experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32;
+
     if (weights) {
         // LLAMA_MOE_WEIGHT_INPLACE=1 (explicit opt-in only): prompt batches scale the expert outputs in place, so the
         // weighted copy (n_embd x n_expert_used x n_tokens f32, 400 MiB at 4,096 tokens) does not sit next to the
         // unweighted one in the layer graph. Keep off unless explicitly requested even under LLAMA_LEAN_PROMPT=1
         // (forced in-place views corrupt Qwen4 prompt outputs).
         const bool w_inplace = [] { const char * e = getenv("LLAMA_MOE_WEIGHT_INPLACE"); return e && atoi(e) != 0; }();
+        if (adjacent) {
+            ggml_build_forward_expand(gf, weights);
+        }
         experts = w_inplace && n_tokens > 8 ? ggml_mul_inplace(ctx0, experts, weights) : ggml_mul(ctx0, experts, weights);
         if (w_inplace && n_tokens > 8) {
             static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt) that weights in place;
@@ -4987,14 +5220,6 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
     // classic view/add tree — keep that path for multi-token.
     // Use the per-layer n_expert_used (not the ubatch one) so the graph stays
     // bounded during warmup. ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    // fork A3B083 SWP-DRAFTEXP: never sum more expert slices than the tensor holds. A caller may route fewer experts than the
-    // layer's setting (LLAMA_MTP_DRAFT_NEXP on the MTP block); before this the multi-token loop sliced past experts->ne[1].
-    // Every other caller has experts->ne[1] >= the per-layer count, so their graphs are unchanged.
-    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) experts->ne[1]);
-    static const bool small_reduce = [] {
-        const char * value = getenv("LLAMA_MOE_SMALL_REDUCE");
-        return !value || atoi(value) != 0;
-    }();
     // Small verify batches avoid one add launch per expert. Keep warmup's wider routing unchanged.
     // W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE bit 128 keeps the SUM_ROWS form at 9..64 tokens, so a copy-first verify sums
     // the 8 expert outputs in the order a <= 8-token verify does (not the sequential ADD chain)
@@ -5007,6 +5232,9 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         ggml_tensor * experts_pe = ggml_cont(ctx0, ggml_permute(ctx0, experts, 1, 0, 2, 3));
         ggml_tensor * summed     = ggml_sum_rows(ctx0, experts_pe); // [1, n_embd, 1]
         moe_out = ggml_reshape_2d(ctx0, summed, n_embd, n_tokens);
+        if (adjacent) {
+            ggml_build_forward_expand(gf, moe_out);
+        }
     } else {
         ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
         for (uint32_t i = 0; i < n_expert_used_il; ++i) {
@@ -5048,6 +5276,7 @@ ggml_tensor * llm_graph_context::build_moe_stream_slots(ggml_tensor * selected_e
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
     // the map is a host weight: the scheduler splits here and its copy callback makes the compute stream wait for the slot
     ggml_tensor * slots = ggml_get_rows(ctx0, map, ids); // [1, n_expert_used*n_tokens], equal to ids
     if (!ggml_backend_supports_op(moe_stream->backend(), slots)) {
@@ -5104,7 +5333,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 bool   cpu_part,
                  int   il,
          ggml_tensor * weights,
-                bool   allow_ssd_skip) const {
+                bool   allow_ssd_skip,
+                bool   early_only) const {
     if (moe_cache == nullptr) {
         return { nullptr, nullptr };
     }
@@ -5115,10 +5345,22 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     }
     // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
     moe_cache->set_decode_weights(cache_il, allow_ssd_skip ? weights : nullptr);
+    const bool want_verify = res->get_moe_verify_prefix() > 0;
+
+    // fork: fallback replay also needs the routes of layers without a slot map.
+    if (ubatch.verify_collect_ids) {
+        ggml_tensor * routes = ggml_cont(ctx0, selected_experts);
+        ggml_set_output(routes);
+        ggml_build_forward_expand(gf, routes);
+        res->moe_verify_routes.emplace_back(cache_il, routes);
+    }
 
     ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(cache_il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = moe_cache->get_slot_map(cache_il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
+        if (want_verify) {
+            res->moe_verify_fallback_layers++;
+        }
         return { nullptr, nullptr };
     }
     for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -5127,11 +5369,17 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         }
         ggml_tensor * experts = moe_cache->get_experts(w);
         if (experts == nullptr) {
+            if (want_verify) {
+                res->moe_verify_fallback_layers++;
+            }
             return { nullptr, nullptr };
         }
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
         ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         if (!ggml_backend_supports_op(moe_cache->backend(cache_il), ggml_mul_mat_id(ctx0, experts, b, selected_experts))) {
+            if (want_verify) {
+                res->moe_verify_fallback_layers++;
+            }
             return { nullptr, nullptr };
         }
     }
@@ -5141,19 +5389,122 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         ids_2d = ggml_cont(ctx0, ids_2d);
     }
 
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1, S3): once EXACT_BEGIN has been emitted before attention,
+    // joining its copy stream is MANDATORY -- never silently fall through to ordinary demand resolution.
+    // When BEGIN carries down_bank in src[3] (Section 7.3 projection pipelining), emit WAIT_UP here so
+    // up_exps + activation overlap with down_exps copies, and hand off WAIT_DOWN to build_experts before down_exps.
+    ggml_tensor * exact_begin  = moe_og_exact_pending;
+    ggml_tensor * exact_ids_1d = moe_og_exact_ids_1d;
+    moe_og_exact_pending      = nullptr;
+    moe_og_exact_ids_1d       = nullptr;
+    moe_og_exact_wait_down    = nullptr;
+    moe_og_exact_wait_down_il = -1;
+    if (exact_begin != nullptr) {
+        GGML_ASSERT(cpu_map == nullptr && n_tokens == 1 && selected_experts->ne[0] <= GGML_MOE_OG_MAX_IDS &&
+                "[NANO-EXACT-PF] S3: mismatched graph state after EXACT_BEGIN was emitted");
+        const bool proj_pipe = (exact_begin->op_params[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
+        if (proj_pipe) {
+            ggml_tensor * ogw_up = moe_cache->og_exact_wait_up(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d);
+            GGML_ASSERT(ogw_up != nullptr && "[NANO-EXACT-PF] S3: WAIT_UP construction failed after EXACT_BEGIN was emitted");
+            ggml_backend_sched_set_tensor_backend(sched, ogw_up, moe_cache->backend(cache_il));
+            cb(ogw_up, "ffn_moe_og_exact_wait_up", il);
+            ggml_build_forward_expand(gf, ogw_up);
+            moe_og_exact_wait_down    = ogw_up;
+            moe_og_exact_wait_down_il = cache_il;
+            return { ggml_reshape_2d(ctx0, ogw_up, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+        }
+        ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d);
+        GGML_ASSERT(ogw != nullptr && "[NANO-EXACT-PF] S3: WAIT construction failed after EXACT_BEGIN was emitted");
+        ggml_backend_sched_set_tensor_backend(sched, ogw, moe_cache->backend(cache_il));
+        cb(ogw, "ffn_moe_og_exact_wait", il);
+        ggml_build_forward_expand(gf, ogw);
+        return { ggml_reshape_2d(ctx0, ogw, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+    }
+
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1): decode lookups read a device copy of the slot maps; a host worker serves
     // the misses, so no split starts here (nullptr when off or not applicable: the regular lookup below).
     // moe-onegraph.cu handles negative/sentinel masked B2 bucket IDs directly (outputting -1 with 0 misses),
     // so ONEGRAPH runs directly on raw 1D bucket IDs without extra sentinel-clamping graph ops.
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
-            n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
+            n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= moe_cache->og_id_limit()) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
-        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+        // fork (NANO-EXACT-PF B5/S1/S2/Blocker #5/#6): acceptance-aware verify & checkpoint-replay path uses
+        // normalized metadata from llm_graph_params (matching allow_reuse() verbatim; 0 when disabled/ineligible).
+        const int32_t v_guar   = res->get_moe_verify_prefix();
+        const int32_t v_skip   = res->get_moe_verify_skip_prefix();
+        const bool    v_replay = res->get_moe_verify_is_replay();
+        const bool v_shape_ok = v_skip >= 0 && v_skip <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, v_guar,
+                        ggml_moe_og_verify_pack_meta(v_skip, v_replay ? 1 : 0)) != 0;
+        const int64_t n_spec_max = (v_shape_ok && !v_replay)
+            ? (n_tokens - v_guar) * selected_experts->ne[0] : 0;
+        if (v_shape_ok && ubatch.n_seqs_unq == 1 &&
+                n_spec_max <= moe_cache->og_exact_vstage_slots() &&
+                moe_cache->og_exact_verify_active(cache_il)) {
+            if (ggml_tensor * ogv = moe_cache->og_exact_verify(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], v_guar, v_skip, v_replay)) {
+                ggml_backend_sched_set_tensor_backend(sched, ogv, moe_cache->backend(cache_il));
+                cb(ogv, "ffn_moe_og_exact_verify", il);
+                ggml_build_forward_expand(gf, ogv);
+                res->moe_verify_emitted = true;
+                res->moe_verify_emitted_layers++;
+                return { ggml_reshape_2d(ctx0, ogv, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            }
+        }
+        if (want_verify) {
+            res->moe_verify_fallback_layers++;
+        }
+        // fork (ONEGRAPH skip): the router weights, flat in the ids' order, when the device skip is on (flag off: nullptr, graph unchanged).
+        // Gate out projections whose kernels do not tolerate negative (-1) masked IDs (native TQ4_1S / TQ3_1S) or have expert LoRA.
+        bool og_skip_safe = allow_ssd_skip && weights != nullptr && moe_cache->og_skip_enabled() && weights->type == GGML_TYPE_F32 &&
+                ggml_nelements(weights) == ggml_nelements(ids_2d);
+        if (og_skip_safe) {
+            for (const ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+                if (!w) {
+                    continue;
+                }
+                if (w->type == GGML_TYPE_TQ4_1S || w->type == GGML_TYPE_TQ3_1S) {
+                    og_skip_safe = false;
+                    break;
+                }
+                if (loras) {
+                    for (const auto & lora : *loras) {
+                        if (lora.first != nullptr && lora.first->has_weight(w)) {
+                            og_skip_safe = false;
+                            break;
+                        }
+                    }
+                }
+                if (!og_skip_safe) {
+                    break;
+                }
+            }
+        }
+        ggml_tensor * og_w = og_skip_safe
+            ? ggml_reshape_1d(ctx0, ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights), ggml_nelements(weights)) : nullptr; // no copy when already contiguous
+        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w)) {
+            if (moe_cache->needs_bucket_order(il)) {
+                og->op_params[8] = 1; // preserve bank order under concurrent graph optimization
+            }
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);
-            return { ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            auto * slots = ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]);
+            if (early_only) {
+                // Keep the copy stream's inputs alive through the join, including when IDs or skip weights were made contiguous.
+                og->op_params[5] = GGML_MOE_OG_EARLY;
+                slots->src[1] = og_ids;
+                if (og_w) {
+                    slots->src[2] = og_w;
+                }
+            }
+            return { slots, nullptr };
         }
+    } else if (want_verify) {
+        res->moe_verify_fallback_layers++;
+    }
+
+    if (early_only) {
+        return { nullptr, nullptr };
     }
 
     // [B2] When slot_map carries an extra sentinel row at index n_exp (value -1) for static 2-bucket
@@ -5955,6 +6306,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+        // [UNION-SFA] Opt-in (GGML_CUDA_UNION_SFA=1, default OFF): mark plain sparse FA nodes whose
+        // N in [2..4] verify rows per stream strictly share one seq-id with contiguous positions.
+        if (llm_graph_union_sfa_enabled() && !kv_rows && !tree_mask && !ragged &&
+                sj_kvarn_pending.body == nullptr && sinks == nullptr && !lsa_lse_req &&
+                cur->src[3] != nullptr && cur->src[3]->type == GGML_TYPE_F16 && cur->src[8] == nullptr &&
+                max_bias == 0.0f && softcap == 0.0f && n_kv_max > 0 &&
+                q->ne[1] >= 2 && q->ne[1] <= 4 &&
+                q->ne[3] == (int64_t) ubatch.n_seqs && q->ne[1] == (int64_t) ubatch.n_seq_tokens &&
+                llm_graph_ubatch_union_sfa_contig_seqs(ubatch)) {
+            ggml_flash_attn_ext_set_union_contig_seq(cur);
+        }
         if (lsa_lse_req) { // LLAMA_LSA_COMP=2 (opt-in): row log-sum-exp output (plain and SJ-KVaRN FA)
             lsa_lse = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q->ne[2], q->ne[1], q->ne[3]);
             ggml_format_name(lsa_lse, "lsa_lse-%d", il);
@@ -13670,6 +14032,15 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (cparams.mtp_confidence && n_outputs > 0) {
+            // fork: measure the unfiltered head before any top-k, temperature or request-specific sampling.
+            auto * logits = res->t_logits;
+            GGML_ASSERT(logits->ne[0] == model.vocab.n_tokens() && logits->ne[1] == n_outputs);
+            auto * probs = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, logits), 1, logits->ne[0], n_outputs);
+            auto * best = ggml_reshape_2d(ctx0, ggml_argmax(ctx0, logits), 1, n_outputs);
+            res->t_mtp_conf = ggml_get_rows(ctx0, probs, best);
+            ggml_build_forward_expand(gf, res->t_mtp_conf);
+        }
     }
     if (res->t_logits_ref != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits_ref);
@@ -13915,6 +14286,9 @@ void llm_graph_context::build_sampling() const {
             ? t_logits : ggml_pad(ctx0, t_logits, 0, 1, 0, 0);
 
     // upstream: give stateful backend sampler chains a chance to reset before the graph is rebuilt
+    // Scope to this cgraph so VGRAPH slots do not clobber each other's per-graph sampler input tensors.
+    sampling_input->gf = gf;
+    llama_sampler_backend_graph_scope gf_scope(gf);
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
@@ -13995,6 +14369,38 @@ void llm_graph_context::build_sampling() const {
             res->t_sampled_rows[seq_id] = data.sampled;
             res->sampled_rows[seq_id].assign(rows.begin(), rows.end());
 
+            if (!argmax_only && !ids_map && data.probs != nullptr &&
+                    data.probs->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(data.probs) &&
+                    data.probs->ne[0] > 0 && data.probs->ne[1] == n_rows) {
+                const int64_t k_cand = data.probs->ne[0];
+                ggml_tensor * t_row_cands = nullptr;
+                if (data.candidates != nullptr && data.candidates->type == GGML_TYPE_I32 &&
+                        ggml_is_contiguous(data.candidates) &&
+                        data.candidates->ne[0] == k_cand && data.candidates->ne[1] == n_rows) {
+                    t_row_cands = data.candidates;
+                }
+                if (t_row_cands != nullptr || k_cand == t_logits->ne[0]) {
+                    ggml_format_name(data.probs, "sampled_probs_rows_%d", seq_id);
+                    ggml_build_forward_expand(gf, data.probs);
+
+                    ggml_tensor * t_row_logits = nullptr;
+                    if (data.logits != nullptr && data.logits->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(data.logits) &&
+                            data.logits->ne[0] == k_cand && data.logits->ne[1] == n_rows) {
+                        t_row_logits = data.logits;
+                        ggml_format_name(t_row_logits, "sampled_logits_rows_%d", seq_id);
+                        ggml_build_forward_expand(gf, t_row_logits);
+                    }
+                    if (t_row_cands != nullptr) {
+                        ggml_format_name(t_row_cands, "sampled_cands_rows_%d", seq_id);
+                        ggml_build_forward_expand(gf, t_row_cands);
+                    }
+
+                    res->t_sampled_rows_dist[seq_id] = { data.probs, t_row_logits, t_row_cands };
+                }
+            }
+
             continue;
         }
 
@@ -14065,7 +14471,7 @@ void llm_graph_context::build_sampling() const {
             ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(gf, i), backend_sampler);
         }
     }
-    res->logits_internal = all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
+    res->logits_internal = !cparams.mtp_confidence && all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
 
     // TODO: Call llama_sampler_accept_ggml after all samplers have been applied.
     /*
@@ -14189,6 +14595,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_compact(
     if (head_s) {
         logits = ggml_mul(ctx0, logits, head_s);
     }
+    // [M5-RES] the one ENGAGED line of the AI8H shortlist head: a real (non-reserve) draft graph is scoring the shortlist rows
+    if (head_w->type == GGML_TYPE_AI8H && llama_m5_draft_shortlist_enabled() && !is_reserve) {
+        static std::atomic<int> told{-1};
+        if (llama_log_once(told)) {
+            LLAMA_LOG_WARN("%s: [M5-RES] ENGAGED draft shortlist head (draft graph built, once per process): the draft graph scores %lld of %lld output rows (%s rows decoded from the %s head, "
+                    "%.1f of %.1f MiB read per draft step); verification still reads the full head\n", __func__,
+                    (long long) n_sel, (long long) head_w->ne[1], ggml_type_name(draft_vocab_compact->type), ggml_type_name(head_w->type),
+                    ggml_nbytes(draft_vocab_compact) / 1048576.0, ggml_nbytes(head_w) / 1048576.0);
+        }
+    }
     return logits;
 }
 
@@ -14201,6 +14617,8 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
     }
     // [#81] a compact head built from this head replaces the hadamard_head / head_layout outcomes
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
+    // [NANO-SHORTLIST] zero-copy prefix view [0, n_sel) of existing head_w (0 extra weight VRAM)
+    const bool prefix  = !compact && draft_vocab_prefix_src != nullptr && draft_vocab_prefix_src == head_w;
     bool head2_q8_full = false;
     if (!compact && head_w->type == GGML_TYPE_Q8_0) {
         using head2_reg_fn = bool (*)(const ggml_tensor *);
@@ -14208,9 +14626,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
         head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
         head2_q8_full = is_h2 != nullptr && is_h2(head_w);
     }
-    const bool full_head = !compact && (llama_draft_vocab_full_head(head_w) || head2_q8_full);
+    const bool full_head = !compact && !prefix && (llama_draft_vocab_full_head(head_w) || head2_q8_full);
     if (!compact && hadamard_rotations && hadamard_rotations->count(head_w)) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HADAMARD, "the output head is Hadamard-rotated");
+    }
+    if (prefix && head2_q8_full) {
+        return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "HEAD2 bit-plane output head cannot use prefix view");
     }
     if (loras && !loras->empty()) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_LORA, "a LoRA adapter is loaded");
@@ -14221,19 +14642,46 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
     if (draft_vocab_ids->ne[0] >= head_w->ne[1]) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "the map has as many rows as the head");
     }
-    if (!compact && !full_head) {
+    if (prefix) {
+        const char * why = nullptr;
+        if (!ggml_is_contiguous(head_w) || ggml_n_dims(head_w) != 2) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "head is not a contiguous 2D matrix");
+        }
+        if (!llama_nano_draft_shortlist_prefix_type_ok(
+                head_w->type, head_w->ne[0], head_w->ne[1], draft_vocab_ids->ne[0], head_w->nb[1], &why)) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why ? why : "head type unsupported for prefix slice");
+        }
+    } else if (!compact && !full_head) {
         if (const char * why = draft_vocab_direct(head_w)) {
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
     }
     // fork: Reserve graphs precede sampler setup; real compact output rows need a backend sampler.
+    std::map<llama_seq_id, int32_t> seq_out_count;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (!ubatch.output[i]) {
             continue;
         }
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
-            if (!is_reserve && samplers.find(ubatch.seq_id[i][j]) == samplers.end()) {
-                return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+            if (!is_reserve) {
+                const llama_seq_id sid = ubatch.seq_id[i][j];
+                if (!prefix) {
+                    if (samplers.find(sid) == samplers.end()) {
+                        return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                    }
+                    continue;
+                }
+                const auto it = samplers.find(sid);
+                if (it == samplers.end()) {
+                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                }
+                const int32_t tk = llama_sampler_topk_only_k(it->second);
+                if (tk > 0 && tk > draft_vocab_ids->ne[0]) {
+                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "backend top-k exceeds shortlist size");
+                }
+                if (++seq_out_count[sid] > 1 && tk > 0) {
+                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "multi-row top-k sequence cannot use shortlisted logits");
+                }
             }
         }
     }
@@ -14244,6 +14692,31 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
                 ctx0, build_lora_mm(head_w, cur, head_s), draft_vocab_ids);
         cb(logits, "draft_vocab_logits", -1);
         res->t_logits_ids = draft_vocab_ids;
+        return logits;
+    }
+
+    if (prefix) {
+        const int64_t n_sel = draft_vocab_ids->ne[0];
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_sel, head_w->nb[1], 0);
+        ggml_set_name(head_sub, "draft_vocab_prefix_head");
+        ggml_tensor * logits = ggml_mul_mat(ctx0, head_sub, cur); // [n_sel, n_outputs]
+        if (head_s) {
+            logits = ggml_mul(ctx0, logits, head_s);
+        }
+        cb(logits, "draft_vocab_logits", -1);
+        res->t_logits_ids = draft_vocab_ids;
+        if (!is_reserve) {
+            static std::atomic<int> told{-1};
+            if (llama_log_once(told)) {
+                const double read_mib = (double) n_sel * (double) head_w->nb[1] / 1048576.0;
+                const double full_mib = (double) ggml_nbytes(head_w) / 1048576.0;
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy draft prefix shortlist (once per process): "
+                        "scoring %lld of %lld rows of %s (%s, %.1f of %.1f MiB read/step, 0.0 MiB extra weight VRAM); "
+                        "target verify keeps full vocab\n",
+                        __func__, (long long) n_sel, (long long) head_w->ne[1],
+                        ggml_get_name(head_w), ggml_type_name(head_w->type), read_mib, full_mib);
+            }
+        }
         return logits;
     }
 
@@ -14317,7 +14790,8 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "tensor split: the in-graph MTP chain keeps the full head");
     }
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
-    const bool full_head = !compact && llama_draft_vocab_full_head(head_w);
+    const bool prefix  = !compact && draft_vocab_prefix_src != nullptr && draft_vocab_prefix_src == head_w;
+    const bool full_head = !compact && !prefix && llama_draft_vocab_full_head(head_w);
     if (!compact && hadamard_rotations && hadamard_rotations->count(head_w)) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HADAMARD, "the output head is Hadamard-rotated");
     }
@@ -14330,7 +14804,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
     if (draft_vocab_ids->ne[0] >= head_w->ne[1]) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "the map has as many rows as the head");
     }
-    if (!compact && !full_head) {
+    if (prefix) {
+        const char * why = nullptr;
+        if (!ggml_is_contiguous(head_w) || ggml_n_dims(head_w) != 2) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "head is not a contiguous 2D matrix");
+        }
+        if (!llama_nano_draft_shortlist_prefix_type_ok(
+                head_w->type, head_w->ne[0], head_w->ne[1], draft_vocab_ids->ne[0], head_w->nb[1], &why)) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why ? why : "head type unsupported for prefix slice");
+        }
+    } else if (!compact && !full_head) {
         if (const char * why = draft_vocab_direct(head_w)) {
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
@@ -14339,6 +14822,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
     GGML_ASSERT(n_rows >= 1);
     if (full_head) {
         return llama_draft_vocab_gather_logits(ctx0, build_lora_mm(head_w, cur, head_s), draft_vocab_ids);
+    }
+    if (prefix) {
+        const int64_t n_sel = draft_vocab_ids->ne[0];
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_sel, head_w->nb[1], 0);
+        ggml_set_name(head_sub, "draft_vocab_prefix_head");
+        ggml_tensor * logits = ggml_mul_mat(ctx0, head_sub, cur);
+        if (head_s) {
+            logits = ggml_mul(ctx0, logits, head_s);
+        }
+        return logits;
     }
     if (compact) {
         return build_draft_vocab_compact(head_w, head_s, cur);

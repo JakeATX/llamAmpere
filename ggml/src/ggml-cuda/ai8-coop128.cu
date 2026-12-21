@@ -1044,3 +1044,6 @@ void ggml_cuda_ai8_coop128_reset_fire_count(void) {
     g_ai8h_coop_fire[0].store(0, std::memory_order_relaxed);
     g_ai8h_coop_fire[1].store(0, std::memory_order_relaxed);
 }
+
+// [M5-RES] AI8H verify group (2..8 tokens sharing one activation quantize), off by default: GGML_CUDA_M5_AI8H_VGROUP=1
+#include "m5-ai8h-vgroup.inc"

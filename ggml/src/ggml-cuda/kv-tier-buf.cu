@@ -1,5 +1,6 @@
 #include "kv-tier-buf.cuh"
 #include "elastic-buf.cuh"
+#include "sjkvarn-seal-keep.cuh"
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
 
@@ -2012,6 +2013,7 @@ static void kv_tier_refresh_written_range(kv_tier_buffer * b, kv_tier_tensor * e
 // ============================================================================
 
 static void kv_tier_buf_free(ggml_backend_buffer_t buffer) {
+    ggml_cuda_sj_kvarn_seal_keep_on_buffer_free(buffer);
     auto * b = static_cast<kv_tier_buffer *>(buffer->context);
     {
         std::lock_guard<std::mutex> lock(g_kv_tier_buffers_mutex);
@@ -2145,6 +2147,7 @@ static void kv_tier_buf_set_tensor(
     if (size == 0) {
         return;
     }
+    ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(tensor, offset, size);
     auto * b = static_cast<kv_tier_buffer *>(buffer->context);
     auto * e = kv_tier_entry(tensor);
     ggml_cuda_set_device(b->device);
@@ -2305,6 +2308,7 @@ static void kv_tier_buf_memset_tensor(
     if (size == 0) {
         return;
     }
+    ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(tensor, offset, size);
     auto * b = static_cast<kv_tier_buffer *>(buffer->context);
     auto * e = kv_tier_entry(tensor);
     ggml_cuda_set_device(b->device);
@@ -2387,6 +2391,7 @@ static void kv_tier_buf_memset_tensor(
 }
 
 static void kv_tier_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_cuda_sj_kvarn_seal_keep_on_buffer_clear(buffer);
     auto * b = static_cast<kv_tier_buffer *>(buffer->context);
     b->clear_val = value;
     if (b->stage != GGML_KV_TIER_STAGE1_FULL_VRAM) {

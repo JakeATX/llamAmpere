@@ -1,4 +1,5 @@
 #include "sjkvarn-seal.cuh"
+#include "sjkvarn-seal-keep.cuh"
 #include "kv-tier-buf.cuh"
 #include "qsa-resident.cuh"
 #include "turbo-quant.cuh"
@@ -941,6 +942,12 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_ASSERT((int64_t) ggml_nelements(dst) == (int64_t) p.rec_bytes * p.hkv * n_groups);
     }
 
+    const bool seal_keep_emu = ggml_cuda_sj_kvarn_seal_keep_emu_enabled();
+    if (seal_keep_emu && (turbo4_body || p.trellis || master != nullptr || p.bits_k != 4 || p.bits_v != 4)) {
+        GGML_LOG_ERROR("SEALTOP5 phase-1 EMU: seal supports 4/4 scalar SJ-KVaRN bodies only\n");
+        abort();
+    }
+
     if (p.trellis) {
         ggml_cuda_sj_kvarn_trellis_cb_init();
     }
@@ -1012,6 +1019,10 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             (const char *) k->data, (const char *) v->data, output, seal_desc, p);
     }
     CUDA_CHECK(cudaGetLastError());
+    if (seal_keep_emu) {
+        ggml_cuda_sj_kvarn_seal_keep_on_seal(ctx, dst, k, p.n_groups_max > 0 ? desc : nullptr,
+            p.D, p.G, p.hkv, n_groups, p.rec_bytes);
+    }
     if (master) {
         sj_kvarn_lowbits::strip_master_layout ml;
         GGML_ASSERT(sj_kvarn_lowbits::make_strip_master_layout(p.bits_k, p.bits_v, ml));

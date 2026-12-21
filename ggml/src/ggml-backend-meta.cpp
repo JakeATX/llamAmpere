@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-nano-q8mv.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-runtime-switch.h"
@@ -223,6 +224,9 @@ static bool ggml_backend_meta_dev_same_simple_devs(ggml_backend_dev_t a, ggml_ba
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_LSA_PREFETCH) {
         return false;
+    }
+    if (op->op == GGML_OP_GDP_NET || op->op == GGML_OP_SPARSE_MQA) {
+        return false; // no split-state rule for GDP_NET/SPARSE_MQA yet (-sm tensor): refuse instead of aborting in the split-state switch
     }
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -1785,6 +1789,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_QWEN4_ATTN_GATE_MUL:
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
+            case GGML_OP_M5_RES:
             case GGML_OP_LSA_BLOCK_SELECT:
             case GGML_OP_LSA_UNIT_LSE: {
                 // depth mix / loop gate read the replicated stream; LSA_UNIT_LSE and LSA_BLOCK_SELECT read the
@@ -2593,7 +2598,8 @@ static size_t ggml_backend_meta_slab_rows(const ggml_tensor * tensor) {
     } else if (ggml_ai4_rate(tensor->type) != 0 || tensor->type == GGML_TYPE_AIF25_U || tensor->type == GGML_TYPE_AIF25_U2 ||
             tensor->type == GGML_TYPE_AIF175_U2 || tensor->type == GGML_TYPE_AIF25_U2_512 ||
             tensor->type == GGML_TYPE_AI65NL || tensor->type == GGML_TYPE_AI8H ||
-            tensor->type == GGML_TYPE_AIF25_V3 || tensor->type == GGML_TYPE_AIF25_V3_128) {
+            tensor->type == GGML_TYPE_AIF25_V3 || tensor->type == GGML_TYPE_AIF25_V3_128 ||
+            tensor->type == GGML_TYPE_AIF35_V3 || tensor->type == GGML_TYPE_AIF35_V3_128) {
         slab = 16;
     }
     if (!on || slab == 1) {
@@ -4666,6 +4672,33 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             if (n_subgraphs > 1 && !logged_l2pf_scan.exchange(true, std::memory_order_relaxed)) {
                 GGML_LOG_WARN("%s: AR_L2PF matched %d of %zu AllReduce boundaries to next MUL_MAT\n",
                     __func__, n_l2pf_bound, n_subgraphs - 1);
+            }
+        }
+    }
+
+    // fork: a cached plan retains simple tensors even when permissions change at the same graph UID.
+    static const bool nano = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV")) &&
+                             !ggml_nano_q8mv_q8p_env_on(getenv("GGML_CUDA_Q8P"));
+    if (nano) {
+        auto sync_flags = [](ggml_tensor * dst, const ggml_tensor * src) {
+            const int32_t changed = (dst->flags ^ src->flags) & GGML_NANO_Q8MV_FLAG_MASK;
+            if (changed) {
+                dst->flags ^= changed;
+            }
+        };
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0) {
+                continue;
+            }
+            for (size_t j = 0; j < n_backends; ++j) {
+                ggml_tensor * simple = backend_ctx->backend_configs[j].nodes[i];
+                sync_flags(simple, node);
+                ggml_tensor * sw = simple->src[0];
+                for (const ggml_tensor * w = node->src[0]; w && sw && w != sw; w = w->view_src) {
+                    sync_flags(sw, w);
+                    sw = sw->view_src;
+                }
             }
         }
     }

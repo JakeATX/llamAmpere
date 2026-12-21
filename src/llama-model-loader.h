@@ -351,3 +351,7 @@ struct llama_model_loader {
 
     void print_info() const;
 };
+
+// [NANOOG shared] see llama-model-loader.cpp
+bool llama_ot_skipped_for_kept_mtp(const char * pat, ggml_backend_buffer_type_t buft, int bid);
+bool llama_mtp_kept_on_gpu(bool load_mtp, bool is_mtp_layer, bool layer_has_gpu);

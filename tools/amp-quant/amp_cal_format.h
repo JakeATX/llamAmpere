@@ -9,7 +9,8 @@
 namespace amp {
 
 static constexpr char     AMPCAL_MAGIC[8]   = { 'A', 'M', 'P', 'C', 'A', 'L', '0', '1' };
-static constexpr uint32_t AMPCAL_VERSION    = 2u;          // v2: little-endian marker + per-group & meta/TOC SHA-256
+static constexpr uint32_t AMPCAL_VERSION_V2 = 2u;          // v2: little-endian marker + per-group & meta/TOC SHA-256
+static constexpr uint32_t AMPCAL_VERSION    = 3u;          // v3: adds PLE full SHA-256 identity + raw_expert_counts separate from Kish n_eff
 static constexpr uint32_t AMPCAL_ENDIAN_LE  = 0x01020304u; // little-endian format contract
 static constexpr int64_t  AMPCAL_MAX_K      = (1LL << 20); // 1,048,576 columns hard safety cap
 static constexpr int64_t  AMPCAL_MAX_EXPS   = (1LL << 16); // 65,536 experts hard safety cap
@@ -92,7 +93,8 @@ struct AmpHessGroupData {
     double                shared_ntok = 0.0;
     std::vector<float>    shared_triu_f32;
     std::vector<double>   diag_f64;
-    std::vector<uint64_t> expert_counts;
+    std::vector<uint64_t> expert_counts;     // Kish effective sample counts n_eff for shrinkage & rare-damp
+    std::vector<uint64_t> raw_expert_counts; // Raw unweighted routing hit counts per expert (popularity / telemetry)
     std::vector<float>    expert_triu_f32;
 };
 
@@ -111,6 +113,8 @@ struct AmpHessTocEntry {
 struct AmpCalMetadata {
     std::array<uint8_t, 32>      model_sha256{}; // Sampled structural+payload GGUF fingerprint
     uint64_t                     model_file_size = 0;
+    std::array<uint8_t, 32>      ple_sha256{};   // Full streaming SHA-256 of optional external --ple GGUF (zeros if unused)
+    uint64_t                     ple_file_size   = 0;
     std::string                  arch;
     uint64_t                     n_tokens_cal    = 0;
     uint32_t                     n_chunks        = 0;
@@ -156,6 +160,7 @@ public:
     void close();
 
     const AmpCalMetadata & meta() const { return meta_; }
+    uint32_t version() const { return version_; }
     const std::array<uint8_t, 32> & meta_toc_sha256() const { return meta_toc_sha256_; }
 
     uint32_t find_group_for_tensor(const std::string & tensor_name) const;
@@ -169,7 +174,13 @@ public:
             std::vector<double> & H_full_out,
             std::vector<double> & h_diag_out);
 
+    static bool reconstruct_slice_diag(
+            const AmpHessGroupData & g,
+            int64_t expert_idx,
+            std::vector<double> & h_diag_out);
+
 private:
+    uint32_t                                  version_ = 0;
     std::string                               path_;
     uint64_t                                  file_size_ = 0;
     AmpCalMetadata                            meta_;
@@ -178,7 +189,20 @@ private:
     std::unordered_map<uint32_t, size_t>      group_to_toc_idx_;
 };
 
+// True for 3D MoE tensor roles whose input basis is arbitrarily permuted per expert (e.g. ffn_down_exps),
+// meaning cross-expert pooling of off-diagonal Hessians (H_pool) or coordinate-specific diagonals is invalid.
+inline bool amp_is_unaligned_moe_name(const std::string & name) {
+    return name.find("ffn_down_exps") != std::string::npos ||
+           name.find("ffn_down_exp.") != std::string::npos ||
+           name.find(".down_exps.")   != std::string::npos ||
+           name.find(".w2_exps.")     != std::string::npos;
+}
+
 uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2);
 int32_t  amp_parse_layer_idx(const std::string & name);
+
+double   amp_initial_damp(const std::vector<double> & h_diag);
+// Adaptive initial Tikhonov damping for under-sampled MoE experts (returns base_init_d when disabled or well-sampled).
+double   amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp);
 
 } // namespace amp

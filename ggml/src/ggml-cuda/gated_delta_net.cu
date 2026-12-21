@@ -2165,7 +2165,9 @@ static bool ggml_cuda_op_gated_delta_net_impl(
     // state holds s0 only [S_v, S_v, H, n_seqs].
     const int  K           = ggml_get_op_params_i32(dst, 0);
     const int  emit_mode   = ggml_get_op_params_i32(dst, 1);
-    const bool keep_rs     = (K > 1) || (emit_mode != 0);
+    // fork: the final-only store assumes row zero. A fused single snapshot must honor the ring index too.
+    const bool ring_final = cache && cache->slot_rows && (dst->op_params[4] & GGML_GDN_FLAG_RING_FINAL);
+    const bool keep_rs     = (K > 1) || (emit_mode != 0) || ring_final;
     const bool emit_ingr   = (emit_mode != 0);
     const bool record_ingr = !emit_ingr || !ggml_gated_delta_net_get_no_record(dst);
 

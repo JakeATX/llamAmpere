@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-kv-tier.h"
 #include "llama-memory.h"
+#include "ggml-gpu-mask.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -69,6 +70,15 @@ bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector
 bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
                                 const char ** tag = nullptr, bool * has_host_ref = nullptr);
 void llama_kq_mask_deferred_fill_host(const ggml_tensor * t);
+
+// [NANO-GPU-MASK] LLAMA_NANO_GPU_MASK=1 / GGML_CUDA_GPU_MASK=1: generalized F16/F32 causal + SWA
+// deferred GPU mask intervals (llama-kv-cache.cpp). Off by default.
+bool llama_gpu_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<ggml_gpu_mask_row> && rows,
+                                 const char * tag = "gpu_mask", bool has_host_ref = false);
+bool llama_gpu_mask_deferred_get(const ggml_tensor * t, std::vector<ggml_gpu_mask_row> & rows, int64_t * n_kv,
+                                 const char ** tag = nullptr, bool * has_host_ref = nullptr);
+void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t);
+void llama_gpu_mask_deferred_drop(const ggml_tensor * t);
 
 // [RADIX-PFX] read end of the single-sequence state reads on this thread: cells at positions >= it are not placed
 // (<= 0 = the whole state, the default). Set only around llama_state_seq_set_data_upto.
@@ -633,6 +643,13 @@ public:
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
 
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1):
+    // O(1) check that cells [0..base_pos-1] hold contiguous seq_id with empty staging cells [base_pos..base_pos+n_extra-1]
+    // and that SJ-KVaRN (if active) will not seal or wrap during staging; commit accepted rows without re-evaluation.
+    bool ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, int32_t n_extra) const;
+    bool ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t n_keep_catchup,
+            int32_t scratch_cell, bool keep_draft_row, llama_context * lctx);
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -652,6 +669,9 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // fork: exact per-row causal cell range [lo, hi) (I32 [2, n_tok_s, 1, n_stream]) when KV cells form a contiguous monotonic prefix
+    bool can_use_causal_mrange(const llama_ubatch * ubatch, uint32_t n_kv, bool causal_attn, bool is_reserve, const slot_info * sinfo = nullptr) const;
+    bool set_input_causal_mrange(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv, bool causal_attn, const slot_info * sinfo = nullptr) const;
     // fork: the dense KQ mask fill behind set_input_attn_mask (rows: upstream kv_rows, nullptr = all n_kv cells)
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
             const int32_t * rows = nullptr, bool block_uniform = false, bool allow_defer = true) const;
@@ -1493,6 +1513,9 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    uint32_t get_n_stream_cur() const;
+    bool can_use_causal_mrange(const llama_ubatch * ubatch, bool causal_attn, bool is_reserve) const;
+    bool set_input_causal_mrange(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     // fork compat: dense mask without kv_rows
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;

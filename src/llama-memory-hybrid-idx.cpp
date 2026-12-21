@@ -319,8 +319,17 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // streams, since cell j is the same token in both.
         const bool rotating_k = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 ||
                                 type_k == GGML_TYPE_TQ5_0    || type_k == GGML_TYPE_TQ6_0;
-        const ggml_type type_k_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_k;
-        const ggml_type type_v_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_v; // no V rows are cached
+        ggml_type type_k_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_k;
+        ggml_type type_v_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_v; // no V rows are cached
+        // NemoChonk: the model's indexer keys are FP8 (dsa.fp8_indexer), Jake 12-17: 8-bit indexer keys on every target.
+        // Q8_0 has a GET_ROWS kernel and a lightning-indexer scorer on CUDA and CPU, and is not a rotating type, so it
+        // also fits beside an SJ-KVaRN attention cache. LLAMA_NC_IDX_TYPE=f16 restores 16-bit keys.
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            const char * e = std::getenv("LLAMA_NC_IDX_TYPE");
+            const bool want_f16 = e != nullptr && std::strcmp(e, "f16") == 0;
+            const bool q8_ok    = model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0;
+            type_k_idx = type_v_idx = (want_f16 || !q8_ok) ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
+        }
         const bool      unified_idx = unified && !sj_kvarn.enabled();
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n", __func__, kv_size, ggml_type_name(type_k_idx));
@@ -1031,6 +1040,42 @@ bool llama_memory_hybrid_idx::tree1seq_commit(llama_context * lctx, llama_seq_id
         return ok_attn && ok_idx;
     }
     return ok_attn;
+}
+
+bool llama_memory_hybrid_idx::ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, int32_t n_extra) const {
+    if (has_idx_ring()) {
+        return false;
+    }
+    if (!get_mem_attn() || !get_mem_attn()->ahead_can_stage(seq_id, base_pos, n_extra)) {
+        return false;
+    }
+    if (!get_mem_recr() || !get_mem_recr()->ahead_can_stage(seq_id, base_pos)) {
+        return false;
+    }
+    if (mem_idx && !mem_idx->ahead_can_stage(seq_id, base_pos, n_extra)) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t n_keep_catchup,
+        int32_t scratch_cell, bool keep_draft_row, llama_context * lctx) {
+    const int32_t total = n_keep_catchup + (keep_draft_row ? 1 : 0);
+    if (!ahead_can_stage(seq_id, base_pos, total)) {
+        return false;
+    }
+    const bool ok_attn = get_mem_attn()->ahead_commit_rows(seq_id, base_pos, n_keep_catchup, scratch_cell, keep_draft_row, lctx);
+    if (!ok_attn) {
+        return false;
+    }
+    if (mem_idx) {
+        const bool ok_idx = mem_idx->ahead_commit_rows(seq_id, base_pos, n_keep_catchup, scratch_cell, keep_draft_row, lctx);
+        if (!ok_idx) {
+            return false;
+        }
+        mem_idx_stale_set(seq_id, base_pos > 0 ? mem_idx_stale_pos(seq_id, base_pos) : 0);
+    }
+    return get_mem_recr()->ahead_commit_rows(seq_id, base_pos, total);
 }
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {

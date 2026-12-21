@@ -5,6 +5,9 @@
 
 struct common_speculative;
 
+// Resolve the cutoff on the MTP implementation's private copy of the draft parameters.
+bool common_speculative_mtp_head_confidence(common_params_speculative_draft & draft, const char * arch);
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 
@@ -146,6 +149,19 @@ struct common_speculative_draft_params {
     // draft length produced earlier in this round (e.g. hybrid n-gram / copy-first) before neural drafting
     int32_t round_draft_len = 0;
 
+    void apply_mtp_min(int32_t minimum, bool batch_draft, bool head_confidence) const {
+        // fork: dropping a sampled prefix based on a later confidence stop would bias rejection sampling.
+        if ((batch_draft || head_confidence) && result_q && !result_q->empty() && !result_q->front().empty()) {
+            return;
+        }
+        if (result->size() < (size_t) (n_min >= 0 ? n_min : minimum)) {
+            result->clear();
+            if (result_q) {
+                result_q->clear();
+            }
+        }
+    }
+
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -182,6 +198,17 @@ void common_speculative_ingraph_end(common_speculative * spec, bool ok);
 bool common_speculative_ingraph_ckpt_state(const common_speculative * spec, llama_seq_id seq_id, int32_t idx,
         std::vector<uint8_t> & data);
 
+// GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+struct ggml_mtp_ahead_pq_input;
+bool common_speculative_draft_ahead_enabled(const common_speculative * spec);
+bool common_speculative_draft_ahead_arm_verify(common_speculative * spec, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft);
+bool common_speculative_draft_ahead_arm_verify_pq(common_speculative * spec, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft,
+        const struct ggml_mtp_ahead_pq_input * pq_in);
+bool common_speculative_draft_ahead_launch(common_speculative * spec);
+void common_speculative_draft_ahead_invalidate(common_speculative * spec, int32_t miss_reason);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
@@ -190,6 +217,11 @@ void common_speculative_draft(common_speculative * spec);
 // rule's count under mode-biased MTP); -1 = n_accepted (default beat kept count).
 // n_drafted keeps the attempted width across a checkpoint restore (-1 uses the drafter's current state).
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl = -1, int32_t n_drafted = -1);
+// [XBYTE] (LLAMA_SPEC_XBYTE=1, default off) the cost-aware draft depth of seq_id's coming round, in [0, cap]: 0 = run a
+// plain step (no draft), > 0 = draft at most that many tokens. Call once at the start of each round of the slot (the
+// call also closes the previous round's timing). -1 = off or no drafter with it (use the usual depth). cap < 0: this
+// round starts without a pick (reused draft); its timing is dropped.
+int32_t common_speculative_xbyte_plan(common_speculative * spec, llama_seq_id seq_id, int32_t cap);
 void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_id seq_id, int32_t n_real);
 
 // [Q4S-TREE] commit a winning tree leaf column into the MTP drafter before common_speculative_accept():

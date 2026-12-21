@@ -25,6 +25,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-arch.h"
 #include "test-gguf-kv.h"
+#include "test-portable-env.h"
 
 #include <cmath>
 #include <cstdio>

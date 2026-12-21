@@ -43,6 +43,7 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +52,12 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <stdlib.h>
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+static int unsetenv(const char * name) { return _putenv_s(name, ""); }
+#endif
 
 static int g_fail = 0;
 
@@ -522,9 +529,104 @@ static void test_ai_local_slab_hot_refresh() {
     printf("  AI65NL single-slab F32 + Q4_0 bit-exact vs bulk, AIT4 excluded: ok\n");
 }
 
+// (g) [M5-RES] Mistral 5 Nano's head is AI8H: the drafter's shortlist rows are decoded from the AI8H slabs. K = 3072 (Nano), 512 rows,
+// a shuffled shortlist with boundary rows. The decoded f32 rows must equal ggml_ai8h_dequantize_slab exactly; the Q6_K / Q4_0 rows within
+// the quantizer bounds; the shortlist logits against the full head's logits on the same ids (host double reference); and the switch
+// LLAMA_M5_DRAFT_SHORTLIST is off by default.
+static void test_m5_ai8h_shortlist() {
+    printf("=== [M5-RES] AI8H shortlist head (K 3072) ===\n");
+    unsetenv("LLAMA_M5_DRAFT_SHORTLIST");
+    check(!llama_m5_draft_shortlist_enabled(), "LLAMA_M5_DRAFT_SHORTLIST is off by default");
+    setenv("LLAMA_M5_DRAFT_SHORTLIST", "1", 1);
+    check(llama_m5_draft_shortlist_enabled(), "LLAMA_M5_DRAFT_SHORTLIST=1 switches it on");
+    setenv("LLAMA_M5_DRAFT_SHORTLIST", "0", 1);
+    check(!llama_m5_draft_shortlist_enabled(), "LLAMA_M5_DRAFT_SHORTLIST=0 is the kill value");
+    // the production eligibility decision (llama_draft_head_is_ai, called by llama_context::init_draft_vocab): a non-Qwen4 AI8H head
+    // is an AI slab head only with the switch on; Qwen4 and the v1 types are unchanged by it
+    check(!llama_draft_head_is_ai(false, GGML_TYPE_AI8H), "non-Qwen4 AI8H head: not eligible with the switch unset");
+    check(llama_draft_head_is_ai(true,  GGML_TYPE_AI8H), "Qwen4 AI8H head: eligible with the switch unset");
+    check(llama_draft_head_is_ai(false, GGML_TYPE_AI65NL), "AI65NL head: eligible with the switch unset");
+    setenv("LLAMA_M5_DRAFT_SHORTLIST", "0", 1);
+    check(!llama_draft_head_is_ai(false, GGML_TYPE_AI8H), "non-Qwen4 AI8H head: not eligible with the switch at 0");
+    setenv("LLAMA_M5_DRAFT_SHORTLIST", "1", 1);
+    check(llama_draft_head_is_ai(false, GGML_TYPE_AI8H), "non-Qwen4 AI8H head: eligible with the switch at 1");
+    check(!llama_draft_head_is_ai(false, GGML_TYPE_Q6_K), "a plain head is not an AI slab head");
+    unsetenv("LLAMA_M5_DRAFT_SHORTLIST");
+    // the default compact types must fit the head width (init_draft_vocab validates them and falls back to the full head)
+    check(llama_draft_compact_type_ok(GGML_TYPE_Q6_K, 3072), "Q6_K fits K 3072");
+    check(!llama_draft_compact_type_ok(GGML_TYPE_Q6_K, 3200), "Q6_K does not fit K 3200 (AI8H takes any multiple of 128)");
+    check(llama_draft_compact_type_ok(GGML_TYPE_Q4_0, 3200), "Q4_0 fits K 3200");
+
+    const int64_t K = 3072, N = 512;
+    check(llama_is_ai_local_slab_type(GGML_TYPE_AI8H), "AI8H is a local slab type");
+    const size_t sb = llama_ai_slab_nbytes(GGML_TYPE_AI8H, K);
+    check(sb > 0, "AI8H slab bytes");
+    std::mt19937 rng(8888);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+    std::vector<uint8_t> head((size_t) (N / 16) * sb);
+    std::vector<float> slab((size_t) 16 * K);
+    for (int64_t g = 0; g < N / 16; ++g) {
+        for (float & v : slab) { v = nd(rng); }
+        check(ggml_ai8h_quantize_slab(slab.data(), K, head.data() + (size_t) g * sb, sb), "AI8H quantize slab");
+    }
+    std::vector<int32_t> ids = { 0, 511, 16, 15, 255, 256, 100, 101, 300, 17, 400, 33, 34, 35, 480 };
+    const int64_t n_sel = (int64_t) ids.size();
+    llama_draft_compact_src src;
+    src.data = head.data();
+    src.type = GGML_TYPE_AI8H;
+    src.K    = K;
+    src.N    = N;
+
+    // reference rows straight from the slab decoder
+    std::vector<float> ref((size_t) n_sel * K), row((size_t) 16 * K);
+    for (int64_t i = 0; i < n_sel; ++i) {
+        check(ggml_ai8h_dequantize_slab(head.data(), K, ids[i] / 16, row.data()), "AI8H dequantize slab");
+        memcpy(ref.data() + (size_t) i * K, row.data() + (size_t) (ids[i] % 16) * K, (size_t) K * sizeof(float));
+    }
+    std::vector<float> x(K);
+    for (float & v : x) { v = nd(rng) * 10.0f; }
+    std::vector<double> y_ref(n_sel);
+    for (int64_t i = 0; i < n_sel; ++i) {
+        double a = 0; for (int64_t k = 0; k < K; ++k) a += (double) ref[(size_t) i * K + k] * x[k];
+        y_ref[i] = a;
+    }
+
+    struct bound { ggml_type t; double nmse_row; double nmse_logit; };
+    for (const bound & b : { bound{ GGML_TYPE_F32, 1e-12, 1e-12 }, bound{ GGML_TYPE_Q6_K, 2e-3, 3e-3 }, bound{ GGML_TYPE_Q4_0, 3e-2, 5e-2 } }) {
+        check(llama_draft_compact_type_ok(b.t, K), "compact type fits K 3072");
+        std::vector<uint8_t> out((size_t) n_sel * ggml_row_size(b.t, K));
+        check(llama_draft_compact_build(src, ids.data(), n_sel, b.t, out.data(), 2), "AI8H compact build");
+        std::vector<float> back((size_t) n_sel * K);
+        for (int64_t i = 0; i < n_sel; ++i) {
+            if (b.t == GGML_TYPE_F32) {
+                memcpy(back.data() + (size_t) i * K, out.data() + (size_t) i * K * sizeof(float), (size_t) K * sizeof(float));
+            } else {
+                ggml_get_type_traits(b.t)->to_float(out.data() + (size_t) i * ggml_row_size(b.t, K), back.data() + (size_t) i * K, K);
+            }
+        }
+        double num = 0, den = 0;
+        for (size_t i = 0; i < back.size(); ++i) { num += (double) (back[i] - ref[i]) * (back[i] - ref[i]); den += (double) ref[i] * ref[i]; }
+        double ln = 0, ld = 0;
+        for (int64_t i = 0; i < n_sel; ++i) {
+            double a = 0; for (int64_t k = 0; k < K; ++k) a += (double) back[(size_t) i * K + k] * x[k];
+            ln += (a - y_ref[i]) * (a - y_ref[i]); ld += y_ref[i] * y_ref[i];
+        }
+        printf("  %-5s rows NMSE %.3e (bound %.0e), shortlist logits NMSE %.3e (bound %.0e)\n", ggml_type_name(b.t), num / den, b.nmse_row, ln / ld, b.nmse_logit);
+        check(num / den <= b.nmse_row, "AI8H compact rows within the quantizer bound");
+        check(ln / ld <= b.nmse_logit, "AI8H shortlist logits within bound of the full-head logits");
+    }
+    // bytes per draft step, the point of the shortlist (estimates from sizes, K 3072, 262144 rows)
+    const double full = (double) (262144 / 16) * (double) sb;
+    for (int64_t n : { 65536, 32768, 16384 }) {
+        printf("  %6lld rows: Q6_K %.0f MB, Q4_0 %.0f MB per draft step vs %.0f MB for the full AI8H head\n", (long long) n,
+               n * ggml_row_size(GGML_TYPE_Q6_K, K) / 1e6, n * ggml_row_size(GGML_TYPE_Q4_0, K) / 1e6, full / 1e6);
+    }
+}
+
 int main() {
     ggml_backend_load_all();
     test_ai_local_slab_hot_refresh();
+    test_m5_ai8h_shortlist();
     std::vector<ggml_backend_t> backends;
     if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
         backends.push_back(ggml_backend_dev_init(cpu, nullptr));

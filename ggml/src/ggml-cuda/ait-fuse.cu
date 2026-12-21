@@ -867,6 +867,16 @@ bool ggml_cuda_ait_fuse_act_enabled() {
     return on;
 }
 
+// GGML_CUDA_AIT_FUSE_ACT=2: only the 0-ULP SwiGLU + activation-prep fusion. The RMS_NORM and GDN gated-norm
+// fusions round differently from the separate ops, so they stay off in this mode.
+static bool ait_fuse_norm_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_AIT_FUSE_ACT");
+        return e != nullptr && std::atoi(e) != 0 && std::atoi(e) != 2;
+    }();
+    return on;
+}
+
 bool ggml_cuda_ait_fuse_lookup(
         ggml_backend_cuda_context & ctx,
         const float               * X,
@@ -1066,7 +1076,7 @@ int ggml_cuda_try_add_rms_norm_mul_ait(
         const ggml_cgraph         * look_graph,
         int                         look_skip_begin,
         int                         look_skip_end) {
-    if (!ggml_cuda_ait_fuse_act_enabled() || !ait_fuse_ctx_ok(ctx) || i + 2 >= cgraph->n_nodes) {
+    if (!ait_fuse_norm_enabled() || !ait_fuse_ctx_ok(ctx) || i + 2 >= cgraph->n_nodes) {
         return 0;
     }
     ggml_tensor * add = cgraph->nodes[i];
@@ -1088,7 +1098,7 @@ bool ggml_cuda_try_rms_norm_mul_ait(
         const ggml_cgraph         * look_graph,
         int                         look_skip_begin,
         int                         look_skip_end) {
-    if (!ggml_cuda_ait_fuse_act_enabled() || !ait_fuse_ctx_ok(ctx) || i + 1 >= cgraph->n_nodes) {
+    if (!ait_fuse_norm_enabled() || !ait_fuse_ctx_ok(ctx) || i + 1 >= cgraph->n_nodes) {
         return false;
     }
     ggml_tensor * rms = cgraph->nodes[i];
@@ -1106,7 +1116,7 @@ int ggml_cuda_try_gdn_norm_gate_ait(
         const ggml_cgraph         * look_graph,
         int                         look_skip_begin,
         int                         look_skip_end) {
-    if (!ggml_cuda_ait_fuse_act_enabled() || !ait_fuse_ctx_ok(ctx) || i + 3 >= cgraph->n_nodes) {
+    if (!ait_fuse_norm_enabled() || !ait_fuse_ctx_ok(ctx) || i + 3 >= cgraph->n_nodes) {
         return 0;
     }
     const ggml_tensor * rms  = cgraph->nodes[i];

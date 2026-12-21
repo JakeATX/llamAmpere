@@ -10,11 +10,13 @@
 #include "llama-memory.h"
 #include "llama-mtp-vocab.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-og-exact.h"
 #include "llama-peer-experts.h"
 #include "llama-d1.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
+#include "ggml-mtp-draft-ahead.h"
 
 #include <array>
 #include <atomic>
@@ -92,6 +94,8 @@ struct llama_context {
     // and host work as synchronize(), but async d1 rows (LLAMA_D1_FUSED=1) are not drained here: the per-row wait is
     // d1->on_read_row(). Writers and full-buffer readers keep synchronize(). Same as synchronize() when no rows are async.
     void synchronize_read();
+    bool og_active() const; // fork (NANODEF): a ONEGRAPH cache is live in this context
+    void og_check_result(); // fork (ONEGRAPH): abort if a lookup of the synchronized work timed out (no-op without ONEGRAPH)
     void synchronize_impl(bool drain_d1);
 
     // [#250] PARSAMPLE: set by llama_synchronize_hold after a full synchronize; synchronize() is a no-op while it is set
@@ -161,6 +165,8 @@ struct llama_context {
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+    void set_mtp_confidence(bool enabled);
+    float get_mtp_confidence(int32_t i);
     bool copy_embeddings_nextn(float * dst, int32_t first, int32_t count);
     bool release_embeddings_nextn(int32_t first, int32_t count);
 
@@ -227,6 +233,7 @@ struct llama_context {
     bool prompt_warm_join();
     bool prompt_warm_running() const { return pp_warm_thread.joinable(); }
     LLAMA_API size_t moe_cache_bytes() const;
+    bool moe_cache_xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const; // [XBYTE]
     void set_next_decode_phase(enum llama_decode_phase phase);
     // fork PPLAN: one-shot count of the prompt rows that follow the next decode() in later calls (llama_set_next_prompt_rows)
     void set_next_prompt_rows(int32_t n_rows_after);
@@ -294,7 +301,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   allow_moe_verify = false);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -341,6 +349,11 @@ struct llama_context {
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
     int mtp_device_feedback_decode_ext(const llama_batch_ext & batch);
     void mtp_device_feedback_set_src_row(int32_t src_row);
+    void mtp_device_feedback_stats(uint32_t * n_continue, uint32_t * n_small_upload, uint32_t * n_host_extract) const {
+        if (n_continue) { *n_continue = mtp_feedback.n_continue; }
+        if (n_small_upload) { *n_small_upload = mtp_feedback.n_small_upload; }
+        if (n_host_extract) { *n_host_extract = mtp_feedback.n_host_extract; }
+    }
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
     void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
     bool mtp_pipe_init();
@@ -354,6 +367,29 @@ struct llama_context {
     bool mtp_pipe_stats(uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel) const;
     void mtp_pipe_input(llm_graph_input_embd_h & input);
     void mtp_pipe_publish(uint32_t seq, llama_token token);
+
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    bool mtp_ahead_init(llama_context & target);
+    bool mtp_ahead_is_enabled() const { return mtp_ahead.enabled && !mtp_ahead.failed; }
+    bool mtp_ahead_arm_verify(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
+            const llama_token * draft_ids, int32_t n_draft,
+            const ggml_mtp_ahead_pq_input * pq_in = nullptr);
+    bool mtp_ahead_launch(llama_context & target, const float * host_carry_h);
+    bool mtp_ahead_in_flight() const { return mtp_ahead.in_flight; }
+    bool mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_accepted, llama_token actual_anchor,
+            llama_pos actual_draft_pos, int32_t n_cap, bool single_slot, bool stopped_or_eos,
+            bool prefill_interrupted, bool grammar_or_mask_changed, bool vocab_or_sampler_changed,
+            int32_t * out_sample_idx);
+    void mtp_ahead_discard(int32_t miss_reason);
+    void mtp_ahead_invalidate_carry() {
+        mtp_ahead.carry_h_valid = false;
+        mtp_ahead.carry_h_pos   = -1;
+    }
+    void mtp_ahead_log_stats(bool force) const;
+    bool mtp_ahead_ensure_mask(const llama_memory_context_i * mctx);
+    bool mtp_ahead_prep_launch(const llama_memory_context_i * mctx);
+    void mtp_ahead_capture_verify(const llm_graph_result * res, const llama_ubatch & ubatch,
+            ggml_tensor * t_h_nextn, bool write_h_nextn);
 
     // [SPLITOVL] LLAMA_SPLIT_OVERLAP=1: overlapped verify windows under -sm layer on 2+ cards (see llama-split-overlap.cpp)
     bool    split_overlap_init();
@@ -511,6 +547,8 @@ public:
     // the last `n_hot` entries become adaptive slots, see llama_draft_vocab_observe/refresh
     // dry_bytes != nullptr: size the id map + compact head only (no_alloc fit pass of a single-card MTP drafter), no allocation
     void init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes = nullptr);
+    // [NANO-SHORTLIST] opt-in LLAMA_NANO_DRAFT_SHORTLIST=<K|file> for nemochonk MTP draft contexts (0 extra weight VRAM)
+    void init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes = nullptr);
 
     // adaptive draft-vocabulary tail (request granularity, must not race with a graph)
     void    draft_vocab_observe(const llama_token * toks, size_t n);
@@ -531,6 +569,7 @@ public:
     std::string d1_counters_delta() { return d1 ? d1->summary_delta() : std::string(); }
 
     // fork (INKCACHEUX): a request finished; per-request cache line and heat save (no-op with the flags unset)
+    bool moe_cache_verify(int32_t root, int32_t width, int32_t kept);
     void moe_cache_request_end();
 
 private:
@@ -654,6 +693,13 @@ public:
     llama_pos spec_leaf_pos  = -1;
     int32_t   spec_leaf_hits = 0;
 
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): per-sequence armed verify metadata and submitted/detached owners
+    llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+    bool     moe_verify_collect(const llama_ubatch & ubatch, const llm_graph_result & res);
+    uint64_t moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    uint64_t moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay);
+    bool     moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
+
 private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     // Declared before moe_cache: ONEGRAPH's destructor synchronizes these backends.
@@ -663,6 +709,7 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+    buffer_view<float> mtp_confidence = {nullptr, 0};
 
     // opt-in LoopCD-Logits reference output buffer (empty when disabled)
     std::vector<float>   logits_ref;
@@ -747,6 +794,8 @@ private:
         // from; set for EXL3 heads (or LLAMA_DRAFT_VOCAB_COMPACT=1), see llama-draft-vocab-compact.h
         ggml_tensor           * compact     = nullptr;
         const ggml_tensor     * compact_src = nullptr;
+        // [NANO-SHORTLIST] zero-copy prefix slice [0, n_sel) of this head tensor via ggml_view_2d (0 extra weight VRAM)
+        const ggml_tensor     * prefix_src  = nullptr;
         bool                    compact_raw = false; // [DSPINE2] compact rows are raw copies of compact_src rows
         bool                    compact_ai  = false; // [DRAFT-HOT-AI] compact rows refresh from local-slab AI+ compact_src
         // fork (Q4ARCH-G4): no_alloc fit estimate for Q4 compact head outside draft_one_card_dev
@@ -874,6 +923,11 @@ private:
         bool capture_only = false;
         int32_t src_row = -1;
         int32_t next_src_row = -1;
+        // [GEMMA4-FB] counters read by the test hook and the one-shot ENGAGED log
+        uint32_t n_continue = 0;      // continuation steps that ran from the staged row
+        uint32_t n_small_upload = 0;  // step-0 uploads done by the stream-ordered small upload
+        uint32_t n_host_extract = 0;  // host hidden-row extractions (the download the staged row replaces)
+        bool engaged_logged = false;
     } mtp_feedback;
     // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: persistent 1-row device carry + per-call prompt pass state
     struct {
@@ -915,6 +969,83 @@ private:
         bool (*row_wait)(ggml_backend_t, ggml_tensor *, const uint32_t *, uint32_t, const float *, uint32_t *, uint64_t) = nullptr;
         uint64_t n_steps = 0, n_deferred = 0, n_cancel = 0;
     } mtp_pipe;
+    // GPU Tail Speculative Draft-Ahead source snapshot on ctx_tgt (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    struct {
+        bool armed_next_decode = false;
+        bool captured          = false;
+        llama_seq_id seq_id    = 0;
+        llama_pos    base_pos  = -1;
+        llama_token  tok_0     = LLAMA_TOKEN_NULL;
+        int32_t      n_draft   = 0;
+        llama_token  draft_ids[GGML_MTP_AHEAD_MAX_DRAFT] = {};
+        llama_context *         dft_peer = nullptr;
+        ggml_backend_t          backend = nullptr;
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           t_verify_ids     = nullptr; // I32 [GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_tensor *           t_verify_h       = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_tensor *           t_verify_p_probs = nullptr; // F32 [GGML_MTP_AHEAD_PQ_MAX_K * (MAX_DRAFT + 1)] (when EXACT_PQ=1)
+        ggml_tensor *           t_verify_p_cands = nullptr; // I32 [GGML_MTP_AHEAD_PQ_MAX_K * (MAX_DRAFT + 1)] (when EXACT_PQ=1)
+        bool                    pq_captured      = false;
+        bool                    pq_armed         = false;
+        int32_t                 pq_k             = 0;
+        ggml_mtp_ahead_pq_input pq_host          = {};
+        ggml_backend_event_ptr  ev_verify_done;
+    } mtp_ahead_src;
+    // GPU Tail Speculative Draft-Ahead private scratch & state on ctx_dft (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    struct {
+        bool enabled         = false;
+        bool failed          = false;
+        bool active          = false; // true only while draft-ahead decode() is building/submitting on stream_dft
+        bool in_flight       = false; // true while GPU draft-ahead is executing or waiting to be consumed/discarded
+        bool carry_h_valid   = false;
+        llama_pos carry_h_pos = -1;   // verify base_pos for which t_carry_h holds h[base_pos - 1]
+        bool has_embd_gather = false;
+        bool tok_embd_host   = false;
+        bool exact_pq        = false; // true when LLAMA_MTP_AHEAD_EXACT_PQ=1
+        bool pq_active       = false; // true for current launch when exact p/q inputs are captured & uploaded
+        llama_context * tgt  = nullptr;
+        ggml_backend_t  backend = nullptr;
+        ggml_context_ptr        ctx_scratch;
+        ggml_backend_buffer_ptr buf_scratch;
+        ggml_tensor *           t_tokens   = nullptr; // I32 [GGML_MTP_AHEAD_MAX_ROWS]
+        ggml_tensor *           t_embd     = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_ROWS]
+        ggml_tensor *           t_h        = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_ROWS]
+        ggml_tensor *           t_carry_h  = nullptr; // F32 [n_embd]
+        ggml_tensor *           t_meta_dev = nullptr; // I32 [sizeof(ggml_mtp_ahead_meta) / 4]
+        ggml_tensor *           t_pq_in    = nullptr; // I32 [sizeof(ggml_mtp_ahead_pq_input) / 4] (when EXACT_PQ=1)
+        ggml_context_ptr        ctx_mask;
+        ggml_backend_buffer_ptr buf_mask;
+        ggml_tensor *           t_mask     = nullptr; // F16 [mask_n_kv_cap, GGML_MTP_AHEAD_MAX_ROWS]
+        int32_t                 mask_n_kv_cap = 0;
+        ggml_backend_buffer_ptr buf_meta_host;
+        ggml_mtp_ahead_meta *   h_meta_pinned = nullptr;
+        ggml_backend_event_ptr  ev_done;
+        bool (*prep_fn)(
+                ggml_backend_t, const ggml_mtp_ahead_params *,
+                const int32_t *, const float *, const float *,
+                const void *, bool,
+                ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+                ggml_mtp_ahead_meta *, ggml_mtp_ahead_meta *,
+                const float *, const int32_t *, const ggml_mtp_ahead_pq_input *) = nullptr;
+        bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
+        void (*upload_flush)(ggml_backend_t) = nullptr;
+        void (*unmap_host_fn)(void *, int32_t) = nullptr;
+        const void * tok_embd_dev_ptr     = nullptr;
+        void *       tok_embd_cleanup_ptr = nullptr;
+        int32_t      tok_embd_cleanup_mode = 0;
+        llama_seq_id seq_id       = 0;
+        llama_pos    base_pos     = -1;
+        llama_token  tok_0        = LLAMA_TOKEN_NULL;
+        int32_t      n_draft      = 0;
+        int32_t      scratch_cell = -1;
+        llama_token  draft_ids[GGML_MTP_AHEAD_MAX_DRAFT] = {};
+        uint64_t n_launches    = 0;
+        uint64_t n_pq_launches = 0;
+        uint64_t n_hits        = 0;
+        uint64_t n_misses      = 0;
+        uint64_t n_miss_reasons[GGML_MTP_AHEAD_MISS_COUNT] = {};
+    } mtp_ahead;
     std::vector<ggml_backend_buffer_ptr> mtp_input_uploads;
     size_t mtp_input_upload_next = 0;
     ggml_backend_event_ptr mtp_input_upload_done;
@@ -974,7 +1105,9 @@ private:
     int64_t  ink_stream_t0_us  = 0;
     uint32_t ink_stream_rows_max = 0; // largest ubatch run while armed
     int      ink_stream_fails = 0;    // arm failures in a row; at 2 the streamer stops trying
-    bool     ink_rows_cap = false;    // Inkling with host experts: prompt rows stay at 512 unless the streamer is armed
+    bool     ink_rows_cap = false;    // Inkling/Qwen4 with host experts: prompt rows stay at 512 unless the streamer is armed
+    bool     moe_boot_rows_cap = false; // single-GPU host-offloaded MoE with dynamic ub: boot reserve capped at 512 rows, prompt grows via ub_fit_rows
+    bool     nano_b1_cap  = false;    // Nano with default-ON LLAMA_NANO_B1_PREFILL: keep full decode MoE cache at -ub 2048/4096
     // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
     bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off
     bool     ink_loan_grown = false;  // the cache holds the loan (sized from free VRAM at the small reserve)
@@ -1252,7 +1385,13 @@ private:
     bool b1_kv_scratch_bind(int32_t l0, int32_t l1, bool preflight = false);
 
     bool b1_off_logged = false; // the once-per-context note on why B1 is not used was printed
-    bool b1_mc_suspended = false; // this call freed the MoE expert cache's pool (made again in b1_end)
+    bool b1_mc_suspended = false; // this call freed the scheduler MoE expert cache's pool (made again in b1_end)
+    bool b1_ctx_moe_suspended = false; // this call suspended the context MoE cache for layer-major prefill (resumed in b1_cache_resume)
+    bool b1_ctx_moe_resume_pending = false; // retry context MoE cache resume on next eligible boundary if an earlier resume stepped down/failed
+    uint32_t b1_ctx_moe_retry_ctr = 0;
+    size_t b1_ctx_moe_orig_size = 0; // original context MoE cache size before B1 suspension
+    void b1_trim_gpu_pools();
+    void b1_cache_resume_pending(uint32_t n_tokens_all);
     struct {
         bool          active = false;   // the graph being built is a B1 graph (memory already applied)
         int32_t       il0    = 0;
@@ -1334,6 +1473,7 @@ private:
     int64_t b1_pp_inputs_us = 0;
     int64_t b1_pp_submit_us = 0;
     static bool b1_cache_eval(ggml_tensor * tensor, bool ask, void * user_data);
+    static bool og_checked_eval(ggml_tensor * tensor, bool ask, void * user_data); // fork (ONEGRAPH B1)
     struct b1_warm_job;
     bool b1_cache_warm_prepare(b1_warm_job & job);
     void b1_cache_profile_load();

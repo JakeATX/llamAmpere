@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "ampere-opt.cuh"
 #include "ai65-coop128.cuh"
 #include "ai65a16.cuh"
 #include "ai65-verify-fast.cuh"
@@ -445,7 +446,7 @@ static __device__ __forceinline__ float4 ai65c_load_f4(const float * p, bool ali
     return make_float4(p[0], p[1], p[2], p[3]);
 }
 
-template <bool ALIGNED16>
+template <bool ALIGNED16, bool QPTX = false>
 static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot256(
         const float * __restrict__ X,
         int8_t      * __restrict__ Xq,
@@ -501,18 +502,24 @@ static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot256(
     }
 
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    auto pack4 = [&](int q0) -> uint32_t {
-        uint32_t w = 0u;
+    uint32_t w0, w1;
+    if constexpr (QPTX) {
+        w0 = amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], inv_s);
+        w1 = amp_q8_pack4_rn_clamp127(v[4], v[5], v[6], v[7], inv_s);
+    } else {
+        auto pack4 = [&](int q0) -> uint32_t {
+            uint32_t w = 0u;
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            int qi = __float2int_rn(v[q0 + b] * inv_s);
-            qi = max(-127, min(127, qi));
-            w |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (b * 8);
-        }
-        return w;
-    };
-    const uint32_t w0 = pack4(0);
-    const uint32_t w1 = pack4(4);
+            for (int b = 0; b < 4; ++b) {
+                int qi = __float2int_rn(v[q0 + b] * inv_s);
+                qi = max(-127, min(127, qi));
+                w |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (b * 8);
+            }
+            return w;
+        };
+        w0 = pack4(0);
+        w1 = pack4(4);
+    }
 
     const int j  = hl >> 2;
     const int h  = (hl >> 1) & 1;
@@ -524,7 +531,7 @@ static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot256(
     out_u32[t1 * 8 + j * 2 + h] = w1;
 }
 
-template <bool ALIGNED16>
+template <bool ALIGNED16, bool QPTX = false>
 static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot128(
         const float * __restrict__ X,
         int8_t      * __restrict__ Xq,
@@ -573,10 +580,15 @@ static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot128(
     }
 #pragma unroll
     for (int m = 1; m < 16; m <<= 1) {
+        const float sign = (hl & m) ? -1.0f : 1.0f;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const float o = __shfl_xor_sync(0xffffffffu, v[q], m);
-            v[q] = (hl & m) ? (o - v[q]) : (v[q] + o);
+            if constexpr (QPTX) {
+                v[q] = amp_fwht_butterfly_fma(v[q], o, sign);
+            } else {
+                v[q] = (hl & m) ? (o - v[q]) : (v[q] + o);
+            }
         }
     }
 
@@ -595,18 +607,24 @@ static __global__ void __launch_bounds__(256) k_ai65nl_act_s128_rot128(
     }
 
     const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    auto pack4 = [&](int q0) -> uint32_t {
-        uint32_t w = 0u;
+    uint32_t w0, w1;
+    if constexpr (QPTX) {
+        w0 = amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], inv_s);
+        w1 = amp_q8_pack4_rn_clamp127(v[4], v[5], v[6], v[7], inv_s);
+    } else {
+        auto pack4 = [&](int q0) -> uint32_t {
+            uint32_t w = 0u;
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            int qi = __float2int_rn(v[q0 + b] * inv_s);
-            qi = max(-127, min(127, qi));
-            w |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (b * 8);
-        }
-        return w;
-    };
-    const uint32_t w0 = pack4(0);
-    const uint32_t w1 = pack4(4);
+            for (int b = 0; b < 4; ++b) {
+                int qi = __float2int_rn(v[q0 + b] * inv_s);
+                qi = max(-127, min(127, qi));
+                w |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (b * 8);
+            }
+            return w;
+        };
+        w0 = pack4(0);
+        w1 = pack4(4);
+    }
 
     const int j  = hl >> 2;
     const int h  = (hl >> 1) & 1;
@@ -624,20 +642,31 @@ static void launch_ai65nl_act_s128(
         return;
     }
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
+    const bool qptx      = ggml_cuda_amp_qptx_on();
     if ((K & 255) == 0) {
         const int tot_warps = T * (K >> 8);
         const int nthr   = (tot_warps <= 82) ? 32 : 256;
         const int w_cta  = nthr >> 5;
         const int blocks = (tot_warps + w_cta - 1) / w_cta;
-        if (aligned16) k_ai65nl_act_s128_rot256<true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
-        else           k_ai65nl_act_s128_rot256<false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        if (qptx) {
+            if (aligned16) k_ai65nl_act_s128_rot256<true,  true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_ai65nl_act_s128_rot256<false, true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        } else {
+            if (aligned16) k_ai65nl_act_s128_rot256<true,  false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_ai65nl_act_s128_rot256<false, false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        }
     } else {
         const int tot_hw = T * (K >> 7);
         const int nthr   = (tot_hw <= 164) ? 32 : 256;
         const int hw_cta = nthr >> 4;
         const int blocks = (tot_hw + hw_cta - 1) / hw_cta;
-        if (aligned16) k_ai65nl_act_s128_rot128<true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
-        else           k_ai65nl_act_s128_rot128<false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        if (qptx) {
+            if (aligned16) k_ai65nl_act_s128_rot128<true,  true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_ai65nl_act_s128_rot128<false, true ><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        } else {
+            if (aligned16) k_ai65nl_act_s128_rot128<true,  false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+            else           k_ai65nl_act_s128_rot128<false, false><<<blocks, nthr, 0, stream>>>(X, Xq, Xs, K, T);
+        }
     }
 }
 
@@ -811,7 +840,8 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         int64_t ldy,
         int N,
         int K,
-        const ai65_mmv_id_args idm) {
+        const ai65_mmv_id_args idm,
+        bool ef256 = false) {
     static_assert(!ID || CG == 1, "mmv ID uses CG=1 (bn=8)");
     constexpr int UNIT_BYTES = 1696;
     constexpr int LUT_BYTES  = (LUT_MODE == 2) ? 4096 : 0;
@@ -891,7 +921,12 @@ static __global__ void __launch_bounds__(WARPS * 32) k_ai65nl_mmv(
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
             if (idx < 106) {
-                ai65c_cp_async16_ef(dst + idx * 16, src + idx * 16, l2_policy);
+                // Passes i=0..2 load 512 B contiguous each (>=256 B); pass i=3 loads 160 B (<256 B).
+                if (i < 3 && ef256) {
+                    amp_cp_async_cg16_ef256(dst + idx * 16, src + idx * 16, l2_policy);
+                } else {
+                    ai65c_cp_async16_ef(dst + idx * 16, src + idx * 16, l2_policy);
+                }
             }
         }
         ai4k::cp_async_commit();
@@ -1130,7 +1165,8 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
         int M,
         int N,
         int K,
-        const ai4k::idmap idm) {
+        const ai4k::idmap idm,
+        int swizzle_gm = 0) {
     constexpr int M_SLABS       = 8;
     constexpr int THREADS       = 256;
     constexpr int NTI           = BN / 8;             // 16 for BN=128, 8 for BN=64
@@ -1158,12 +1194,19 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
     const int g    = lane >> 2; // 0..7
     const int t    = lane & 3;  // 0..3
 
-    const int slab0 = blockIdx.x * M_SLABS;
+    int m_tile = static_cast<int>(blockIdx.x);
+    int n_tile = static_cast<int>(blockIdx.y);
+    if constexpr (!ID) {
+        amp_l2_swizzle_2d(m_tile, n_tile, static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), swizzle_gm, m_tile, n_tile);
+    } else {
+        (void) swizzle_gm;
+    }
+    const int slab0 = m_tile * M_SLABS;
     const int nslab = M / 16;
     const int nk    = K >> 7;   // K / 128 units
     const int64_t unit_stride = static_cast<int64_t>(nk) * UNIT_BYTES;
 
-    int n0 = blockIdx.y * BN;
+    int n0 = n_tile * BN;
     if constexpr (ID) {
         if (static_cast<int>(blockIdx.y) >= idm.hdr[1]) {
             return;
@@ -1406,7 +1449,7 @@ static __global__ void __launch_bounds__(256, MINB) gemm_s8_ai65nl_v2(
 //   BM=32 (2 slabs), BN=64, BK=128, 4 warps = 2 M-slabs x 2 N-halves (32 cols/warp).
 //   Eliminates the N=33..256 SM-underfill cliff on 82-SM RTX 3090 (4x more CTAs than BM=128
 //   while still reading W ONLY ONCE for N<=64!), 23.7 KB SMEM -> 4 CTAs/SM (16 warps/SM).
-template <int STAGES, int LUT_MODE>
+template <int STAGES, int LUT_MODE, bool SWIZZLE = false>
 static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai65nl_v2_bm32(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -1415,7 +1458,8 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
         int64_t ldy,
         int M,
         int N,
-        int K) {
+        int K,
+        int swizzle_gm = 0) {
     constexpr int M_SLABS        = 2;
     constexpr int BN             = 64;
     constexpr int THREADS        = 128;
@@ -1442,13 +1486,21 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
     const int g    = lane >> 2; // 0..7
     const int t    = lane & 3;  // 0..3
 
-    const int slab0 = static_cast<int>(blockIdx.x) * M_SLABS;
     const int nslab = M / 16;
     const int nk    = K >> 7;
     const int64_t unit_stride = static_cast<int64_t>(nk) * UNIT_BYTES;
 
-    const int n0 = static_cast<int>(blockIdx.y) * BN;
-    N = min(BN, N - n0);
+    int slab0_init, n0_init;
+    {
+        int m_tile = static_cast<int>(blockIdx.x);
+        int n_tile = static_cast<int>(blockIdx.y);
+        if constexpr (SWIZZLE) {
+            amp_l2_swizzle_2d(m_tile, n_tile, static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), swizzle_gm, m_tile, n_tile);
+        }
+        slab0_init = m_tile * M_SLABS;
+        n0_init    = n_tile * BN;
+    }
+    N = min(BN, N - n0_init);
 
     const uint32_t r_mag = (LUT_MODE == 0) ? static_cast<uint32_t>(__ldg(d_ai65_rmag_s8 + lane)) : 0u;
     if constexpr (LUT_MODE == 2) {
@@ -1467,8 +1519,8 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
         if (i < W_CHUNKS) {
             const int sm_s = i / 106;
             const int chk  = i - sm_s * 106;
-            w_ok[r]        = (slab0 + sm_s) < nslab;
-            w_base_ptrs[r] = w_ok[r] ? (W + static_cast<int64_t>(slab0 + sm_s) * unit_stride + chk * 16) : W;
+            w_ok[r]        = (slab0_init + sm_s) < nslab;
+            w_base_ptrs[r] = w_ok[r] ? (W + static_cast<int64_t>(slab0_init + sm_s) * unit_stride + chk * 16) : W;
             w_smem_offs[r] = sm_s * UNIT_BYTES + chk * 16;
         } else {
             w_ok[r]        = false;
@@ -1487,14 +1539,14 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
         const int p   = i & 7;
         const int xp  = p ^ (col & 7);
         x_ok[it]        = (col < N);
-        const int xrow  = x_ok[it] ? (n0 + col) : 0;
+        const int xrow  = x_ok[it] ? (n0_init + col) : 0;
         x_base_ptrs[it] = Xq + static_cast<int64_t>(xrow) * K + p * 16;
         x_smem_offs[it] = col * 128 + xp * 16;
     }
 
     const bool xs_active = (tid < BN);
     const bool xs_ok     = (tid < N);
-    const int  xs_row    = (xs_active && xs_ok) ? (n0 + tid) : 0;
+    const int  xs_row    = (xs_active && xs_ok) ? (n0_init + tid) : 0;
     const float * const xs_base_ptr = Xs + static_cast<int64_t>(xs_row) * nk;
 
     auto issue_stage = [&](int kc, int st_off) {
@@ -1606,8 +1658,18 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
 
     ai4k::cp_async_wait<0>();
 
-    if (slab0 + ms < nslab) {
-        const int r0 = (slab0 + ms) * 16 + g;
+    int slab0_epi, n0_epi;
+    {
+        int m_tile = static_cast<int>(blockIdx.x);
+        int n_tile = static_cast<int>(blockIdx.y);
+        if constexpr (SWIZZLE) {
+            amp_l2_swizzle_2d(m_tile, n_tile, static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), swizzle_gm, m_tile, n_tile);
+        }
+        slab0_epi = m_tile * M_SLABS;
+        n0_epi    = n_tile * BN;
+    }
+    if (slab0_epi + ms < nslab) {
+        const int r0 = (slab0_epi + ms) * 16 + g;
         const int r1 = r0 + 8;
 #pragma unroll
         for (int u = 0; u < NTI_W; ++u) {
@@ -1615,12 +1677,12 @@ static __global__ void __launch_bounds__(128, (STAGES == 2) ? 4 : 2) gemm_s8_ai6
             const int c0 = nt * 8 + 2 * t;
             const int c1 = c0 + 1;
             if (c0 < N) {
-                const int64_t yc0 = static_cast<int64_t>(n0 + c0);
+                const int64_t yc0 = static_cast<int64_t>(n0_epi + c0);
                 Y[yc0 * ldy + r0] = acc[u][0];
                 Y[yc0 * ldy + r1] = acc[u][2];
             }
             if (c1 < N) {
-                const int64_t yc1 = static_cast<int64_t>(n0 + c1);
+                const int64_t yc1 = static_cast<int64_t>(n0_epi + c1);
                 Y[yc1 * ldy + r0] = acc[u][1];
                 Y[yc1 * ldy + r1] = acc[u][3];
             }
@@ -1651,13 +1713,26 @@ static void launch_ai65nl_gemm_v2_bm32_impl(
     constexpr int STAGE_BYTES = 2 * 1696 + 64 * 128 + 64 * 4;
     constexpr int smem_bytes  = ((LUT_MODE == 2) ? 4096 : 0) + STAGES * STAGE_BYTES;
     const int x_blocks = (M + 31) / 32;
+    const int nsm = (device >= 0 && device < ggml_cuda_info().device_count)
+        ? ggml_cuda_info().devices[device].nsm : 82;
+    const int swizzle_gm = ggml_cuda_amp_l2_swizzle_on()
+        ? amp_l2_swizzle_group_m(x_blocks, y_blocks, 2LL * (K >> 7) * 1696LL, 64LL * K, nsm) : 0;
     const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(y_blocks));
-    static std::atomic<uint32_t> smem_done{0};
-    ai65nl_coop_set_smem_once(
-        smem_done, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2_bm32<STAGES, LUT_MODE>),
-        smem_bytes, static_cast<int>(cudaSharedmemCarveoutMaxShared));
-    gemm_s8_ai65nl_v2_bm32<STAGES, LUT_MODE><<<grid, 128, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, M, N, K);
+    if (swizzle_gm > 0) {
+        static std::atomic<uint32_t> smem_done_sw{0};
+        ai65nl_coop_set_smem_once(
+            smem_done_sw, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2_bm32<STAGES, LUT_MODE, true>),
+            smem_bytes, static_cast<int>(cudaSharedmemCarveoutMaxShared));
+        gemm_s8_ai65nl_v2_bm32<STAGES, LUT_MODE, true><<<grid, 128, smem_bytes, stream>>>(
+            W, Xq, Xs, Y, ldy, M, N, K, swizzle_gm);
+    } else {
+        static std::atomic<uint32_t> smem_done{0};
+        ai65nl_coop_set_smem_once(
+            smem_done, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2_bm32<STAGES, LUT_MODE, false>),
+            smem_bytes, static_cast<int>(cudaSharedmemCarveoutMaxShared));
+        gemm_s8_ai65nl_v2_bm32<STAGES, LUT_MODE, false><<<grid, 128, smem_bytes, stream>>>(
+            W, Xq, Xs, Y, ldy, M, N, K, 0);
+    }
 }
 
 template <int STAGES>
@@ -1686,7 +1761,8 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
         int M,
         int N,
         int K,
-        int split_k) {
+        int split_k,
+        int swizzle_gm = 0) {
     constexpr int M_SLABS        = 4;
     constexpr int THREADS        = 128;
     constexpr int NTI            = BN / 8;               // 8 (BN=64) or 16 (BN=128) N-tiles of 8 cols
@@ -1720,11 +1796,14 @@ static __global__ void __launch_bounds__(128, (BN == 64 && STAGES == 2) ? 3 : ((
     const int g    = lane >> 2; // 0..7
     const int t    = lane & 3;  // 0..3
 
-    const int slab0 = static_cast<int>(blockIdx.x) * M_SLABS;
+    int m_tile = static_cast<int>(blockIdx.x);
+    int n_tile = static_cast<int>(blockIdx.y);
+    amp_l2_swizzle_2d(m_tile, n_tile, static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), swizzle_gm, m_tile, n_tile);
+    const int slab0 = m_tile * M_SLABS;
     const int nslab = M / 16;
     const int64_t unit_stride = static_cast<int64_t>(nk) * UNIT_BYTES;
 
-    const int n0 = static_cast<int>(blockIdx.y) * BN;
+    const int n0 = n_tile * BN;
     N = min(BN, N - n0);
 
     const uint32_t r_mag = (LUT_MODE == 0) ? static_cast<uint32_t>(__ldg(d_ai65_rmag_s8 + lane)) : 0u;
@@ -1897,6 +1976,11 @@ static void launch_ai65nl_gemm_v2_bm64_impl(
     constexpr int STAGE_BYTES = 4 * 1696 + BN * 128 + BN * 4;
     constexpr int smem_bytes  = ((LUT_MODE == 2) ? 4096 : 0) + STAGES * STAGE_BYTES;
     const int x_blocks = (M + 63) / 64;
+    const int nsm = (device >= 0 && device < ggml_cuda_info().device_count)
+        ? ggml_cuda_info().devices[device].nsm : 82;
+    const int sk_div = (SPLITK && split_k > 1) ? split_k : 1;
+    const int swizzle_gm = ggml_cuda_amp_l2_swizzle_on()
+        ? amp_l2_swizzle_group_m(x_blocks, y_blocks, (4LL * (K >> 7) * 1696LL) / sk_div, (static_cast<int64_t>(BN) * K) / sk_div, nsm) : 0;
     const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(y_blocks),
                     static_cast<unsigned>(SPLITK ? split_k : 1));
     static std::atomic<uint32_t> smem_done{0};
@@ -1904,7 +1988,7 @@ static void launch_ai65nl_gemm_v2_bm64_impl(
         smem_done, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2_bm64<BN, STAGES, LUT_MODE, SPLITK>),
         smem_bytes, static_cast<int>(cudaSharedmemCarveoutMaxShared));
     gemm_s8_ai65nl_v2_bm64<BN, STAGES, LUT_MODE, SPLITK><<<grid, 128, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, M, N, K, split_k);
+        W, Xq, Xs, Y, ldy, M, N, K, split_k, swizzle_gm);
 }
 
 template <int BN, int STAGES>
@@ -1943,8 +2027,9 @@ static void launch_ai65nl_mmv_impl(
         smem_done, device, reinterpret_cast<const void *>(k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE>),
         smem_bytes, 50);
     const ai65_mmv_id_args id_a = { idm.hdr, idm.exps, idm.off, idm.rows, idm.cols, idm.tiles, idm.nb02 };
+    const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1) && (ID || N <= 8);
     k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE><<<grid, WARPS * 32, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, N, K, id_a);
+        W, Xq, Xs, Y, ldy, N, K, id_a, ef256);
 }
 
 template <int WARPS, int CG, bool ID>
@@ -1968,13 +2053,17 @@ static void launch_ai65nl_gemm_v2_impl(
     constexpr int smem_bytes  = ((LUT_MODE == 2) ? 4096 : 0) + STAGES * STAGE_BYTES;
     constexpr int MINB = (BN == 64 && STAGES == 2) ? 2 : 1;
     const int x_blocks = (M + 127) / 128;
+    const int nsm = (device >= 0 && device < ggml_cuda_info().device_count)
+        ? ggml_cuda_info().devices[device].nsm : 82;
+    const int swizzle_gm = (!ID && ggml_cuda_amp_l2_swizzle_on())
+        ? amp_l2_swizzle_group_m(x_blocks, y_blocks, 8LL * (K >> 7) * 1696LL, static_cast<int64_t>(BN) * K, nsm) : 0;
     const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(y_blocks));
     static std::atomic<uint32_t> smem_done{0};
     ai65nl_coop_set_smem_once(
         smem_done, device, reinterpret_cast<const void *>(gemm_s8_ai65nl_v2<BN, ID, STAGES, LUT_MODE, MINB>),
         smem_bytes, static_cast<int>(cudaSharedmemCarveoutMaxShared));
     gemm_s8_ai65nl_v2<BN, ID, STAGES, LUT_MODE, MINB><<<grid, 256, smem_bytes, stream>>>(
-        W, Xq, Xs, Y, ldy, M, N, K, idm);
+        W, Xq, Xs, Y, ldy, M, N, K, idm, swizzle_gm);
 }
 
 template <int BN, bool ID, int STAGES>

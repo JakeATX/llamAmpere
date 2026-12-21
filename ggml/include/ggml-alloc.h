@@ -82,6 +82,9 @@ GGML_API bool ggml_gallocr_reserve_planned(ggml_gallocr_t galloc);
 // Let galloc adopt the donor's compute buffers when they are large enough instead of allocating its own.
 // Only valid when the two allocators' graphs never execute concurrently (the caller must synchronize).
 GGML_API void ggml_gallocr_set_donor(ggml_gallocr_t galloc, ggml_gallocr_t donor);
+// Keep host compute buffers private when sharing a donor (device buffers stay shared; host inputs can be
+// written on CPU without racing an in-flight donor graph on another stream). Applies on subsequent reserves.
+GGML_API void ggml_gallocr_set_donor_skip_host(ggml_gallocr_t galloc, bool skip_host);
 GGML_API bool ggml_gallocr_shares_buffer(ggml_gallocr_t galloc, int buffer_id);
 // Bind caller-owned compute storage. Discard prior graph tensors and synchronize their work before changing the binding.
 // Oversized graphs fail; NULL restores normal allocation. The buffer must outlive the binding.

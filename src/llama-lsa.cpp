@@ -9,6 +9,20 @@
 #include "gguf.h"
 
 #include <array>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 extern "C" {
 #include "../vendor/hash/sha256/sha256.h"
 }
@@ -72,6 +86,38 @@ static double lsa_env_f64(const char * name, double def) {
 static std::string lsa_env_str(const char * name) {
     const char * v = getenv(name);
     return v ? std::string(v) : std::string();
+}
+
+// Opens the LSA map for reading, or returns nullptr when it is not a regular file. Used by the config probe AND the real load
+// (lsa_load_host): a FIFO / device / named pipe with no writer blocks a plain open forever. POSIX: non-blocking open, then fstat on
+// the opened descriptor (no replace-after-check race). Windows: UTF-8 aware ggml_fopen, then GetFileType must say FILE_TYPE_DISK.
+static FILE * lsa_open_map_file(const char * path) {
+#if !defined(_WIN32)
+    const int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        return nullptr;
+    }
+    struct stat st;
+    FILE * f = nullptr;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        f = fdopen(fd, "rb");
+    }
+    if (!f) {
+        close(fd);
+    }
+    return f;
+#else
+    FILE * f = ggml_fopen(path, "rb");
+    if (f) {
+        // a named pipe whose server never writes would block the first fread: only disk files are maps (checked on the open handle)
+        const HANDLE h = (HANDLE) _get_osfhandle(_fileno(f));
+        if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK) {
+            fclose(f);
+            f = nullptr;
+        }
+    }
+    return f;
+#endif
 }
 
 llama_lsa_config llama_lsa_cfg_from_env() {
@@ -279,6 +325,31 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_MODE set but LLAMA_LSA_MAP is empty, LSA stays off\n", __func__);
             c.mode = llama_lsa_config::OFF;
         }
+        // T20-FIXES: a map file that is not there. Before, LSA stayed "on" here, the map loader logged one ERROR on first
+        // use and the prompt-cache state code threw "cannot identify the LSA map" mid-request. Now it is one clear
+        // warning at start and LSA is off for the whole process. LLAMA_LSA_MISSING_MAP_OFF=0 restores the old path.
+        if (c.mode != llama_lsa_config::OFF && !c.map_path.empty() && !c.mapless_probe() &&
+                lsa_env_i64("LLAMA_LSA_MISSING_MAP_OFF", 1) != 0) {
+            // open for reading with the loader's own UTF-8 aware call, read one byte: covers a missing file, a directory
+            // and a file the server account cannot read (a malformed but readable file still goes to the loader)
+            bool readable = false;
+            FILE * f = lsa_open_map_file(c.map_path.c_str());
+            if (f) {
+                char b1;
+                const size_t n = fread(&b1, 1, 1, f);
+                readable = n == 1 || (feof(f) && !ferror(f));
+                fclose(f);
+            }
+            if (!readable) {
+                c.missing_map = c.map_path;
+                c.mode = llama_lsa_config::OFF;
+                c.j3 = false;
+                c.j3_lead = false;
+                c.multi = false;
+                c.multi_batch = false;
+                c.multi_reuse = 0;
+            }
+        }
         // Adaptive 51K-floor controller: default ON whenever LSA is enabled (LLAMA_LSA_ADAPT=0 restores flat-keep mode).
         const bool lsa_on = c.mode != llama_lsa_config::OFF;
         c.adapt           = lsa_on && lsa_env_i64("LLAMA_LSA_ADAPT", 1) != 0;
@@ -293,6 +364,18 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             // built inside the server's memory-fit dry run, whose logger drops WARN
         }
         return c;
+}
+
+void llama_lsa_warn_missing_map_once() {
+    const auto & cfg = llama_lsa_cfg();
+    static std::atomic<bool> done{false};
+    if (cfg.missing_map.empty() || done.exchange(true)) {
+        return;
+    }
+    LLAMA_LOG_WARN("%s: [LSA-MAP] ENGAGED: LSA map file \"%s\" (from LLAMA_LSA_MAP / --attn-sparse-map) cannot be opened for reading "
+                   "(missing, a directory or no permission), so LSA is OFF for this run and attention uses the full KV cache. Put the map "
+                   "beside the model, or fix --attn-sparse-map / LLAMA_LSA_MAP, or set LLAMA_LSA_MODE=off to silence this.\n",
+                   __func__, cfg.missing_map.c_str());
 }
 
 const llama_lsa_config & llama_lsa_cfg() {
@@ -1080,7 +1163,13 @@ lsa_host_map & lsa_map() {
 
 bool lsa_load_host(lsa_host_map & m, const std::string & path) {
     gguf_init_params params = { /*.no_alloc =*/ false, /*.ctx =*/ &m.host_ctx };
-    m.gguf = gguf_init_from_file(path.c_str(), params);
+    // the checked, already open regular file goes to the GGUF reader (never the pathname again: a FIFO swapped in after the config
+    // probe would block gguf_init_from_file forever); gguf_init_from_file_ptr leaves the stream to us
+    FILE * mf = lsa_open_map_file(path.c_str());
+    m.gguf = mf ? gguf_init_from_file_ptr(mf, params) : nullptr;
+    if (mf) {
+        fclose(mf);
+    }
     if (!m.gguf) {
         LLAMA_LOG_ERROR("%s: cannot read LSA map %s, LSA stays off\n", __func__, path.c_str());
         return false;
@@ -1108,6 +1197,12 @@ bool lsa_load_host(lsa_host_map & m, const std::string & path) {
 }
 
 } // namespace
+
+// test hook: load a map through the production loader into a throwaway host map (the process-wide map and config are untouched)
+bool llama_lsa_test_load_map(const char * path) {
+    lsa_host_map m;
+    return lsa_load_host(m, path);
+}
 
 static std::array<uint8_t, SHA256_DIGEST_SIZE> lsa_map_identity() {
     const auto & cfg = llama_lsa_cfg();
@@ -2194,13 +2289,13 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
         // change) and every block from p0 on is gathered from rows decoded from here on. This is the server's
         // rollback to a context checkpoint (multi-turn prompt reuse), which sits at a batch start.
         const int64_t lo  = std::max<int64_t>(s.ring_hi - n_ring, s.ring_lo);
-        const bool    far = (p0/B)*B < lo;
+        const bool    far_rewind = (p0/B)*B < lo;
         if (p0 == 0) {
             s.ring_lo = 0;
-        } else if (far && p0 % B == 0 && p0 <= s.ring_hi && seq >= 0 && seq == s.ring_seq) {
+        } else if (far_rewind && p0 % B == 0 && p0 <= s.ring_hi && seq >= 0 && seq == s.ring_seq) {
             // same sequence only: the means and the ring are one set per K cache tensor, shared by all its sequences
             s.ring_lo = p0; // ring rows for positions below p0 are stale from now on
-        } else if (far || p0 > s.ring_hi) {
+        } else if (far_rewind || p0 > s.ring_hi) {
             bool was_on = false;
             for (auto & en : lsa_means()) {
                 was_on = was_on || en.second.built != UINT64_MAX;

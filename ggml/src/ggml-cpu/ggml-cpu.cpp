@@ -3,8 +3,12 @@
 #include "ggml-cpu.h"
 #include "ggml-tree1seq.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "exl3.h"
 #include "exl3-buun.h"
+#include "gdp-net.h"
+#include "m5-res.h"
+#include "m5-moe.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -454,12 +458,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
     }
 
-    // AIF25_V3 / AIF25_V3_128: 16-row slabs supporting MUL_MAT (2D/3D/4D) and MUL_MAT_ID only.
-    if (ggml_is_aif25_v3(op->type)) {
+    // AIF25_V3 / AIF35_V3: 16-row slabs supporting MUL_MAT (2D/3D/4D) and MUL_MAT_ID only.
+    if (ggml_is_aif25_v3(op->type) || ggml_is_aif35_v3(op->type)) {
         return false;
     }
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        if (op->src[i] && ggml_is_aif25_v3(op->src[i]->type)) {
+        if (op->src[i] && (ggml_is_aif25_v3(op->src[i]->type) || ggml_is_aif35_v3(op->src[i]->type))) {
             if (i != 0 || (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID)) {
                 return false;
             }
@@ -477,6 +481,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_SPARSE_MQA:
+            return ggml_sparse_mqa_valid(op); // e.g. a TQ6_0 cache with strides CUDA cannot load is fine here
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
@@ -514,18 +520,33 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16) &&
                    (op->src[3]->type == GGML_TYPE_F32 || op->src[3]->type == GGML_TYPE_F16 || op->src[3]->type == GGML_TYPE_BF16) &&
                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32);
+        case GGML_OP_M5_MOE:
+            return ggml_cpu_m5_moe_supports(op);
         case GGML_OP_DFLASH2_CONV:
             return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op);
+        case GGML_OP_M5_RES:
+            return ggml_cpu_m5_res_supports(op);
         case GGML_OP_MUL_MAT:
             if (ggml_is_aif25_v3(src0->type)) {
                 const int span = ggml_aif25_v3_span(src0->type);
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                        src0->ne[0] > 0 && src0->ne[0] % span == 0 &&
                        src0->ne[1] > 0 && src0->ne[1] % AIF25_V3_SLAB_ROWS == 0 &&
+                       src0->nb[0] == ggml_type_size(src0->type) &&
+                       src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) &&
+                       src1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+                       src0->ne[2] > 0 && src0->ne[3] > 0 &&
+                       src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0;
+            }
+            if (ggml_is_aif35_v3(src0->type)) {
+                const int span = ggml_aif35_v3_span(src0->type);
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       src0->ne[0] > 0 && src0->ne[0] % span == 0 &&
+                       src0->ne[1] > 0 && src0->ne[1] % AIF35_V3_SLAB_ROWS == 0 &&
                        src0->nb[0] == ggml_type_size(src0->type) &&
                        src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) &&
                        src1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
@@ -561,6 +582,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                        src0->ne[3] == 1 && src1->ne[3] == 1 &&
                        src0->ne[0] > 0 && src0->ne[0] % span == 0 &&
                        src0->ne[1] > 0 && src0->ne[1] % AIF25_V3_SLAB_ROWS == 0 &&
+                       src0->nb[0] == ggml_type_size(src0->type) &&
+                       src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) &&
+                       src1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+            }
+            if (ggml_is_aif35_v3(src0->type)) {
+                const int span = ggml_aif35_v3_span(src0->type);
+                const struct ggml_tensor * ids = op->src[2];
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       ids && ids->type == GGML_TYPE_I32 &&
+                       src0->ne[3] == 1 && src1->ne[3] == 1 &&
+                       src0->ne[0] > 0 && src0->ne[0] % span == 0 &&
+                       src0->ne[1] > 0 && src0->ne[1] % AIF35_V3_SLAB_ROWS == 0 &&
                        src0->nb[0] == ggml_type_size(src0->type) &&
                        src0->nb[1] == ggml_row_size(src0->type, src0->ne[0]) &&
                        src1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
@@ -630,6 +663,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_ssm_conv_tree_parent_valid(op);
         case GGML_OP_GATED_DELTA_NET:
             return ggml_gated_delta_net_tree_parent_valid(op);
+        case GGML_OP_GDP_NET:
+            return ggml_cpu_gdp_net_supports(op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
