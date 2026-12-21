@@ -778,7 +778,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     // LLAMA_VERIFY_RAGGED: every set is one sequence and all of them fit with unequal row counts -> take every remaining
     // row in one ragged ubatch (stream-major, increasing seq ids) instead of advancing all sets by the shortest one.
     // Every set is emptied, so n_keep_tail holds; strict / set_ok must accept the whole list.
-    if (ragged_rows_max > 0 && sequential && split_pos_grid == 0 && n_seqs > 1) {
+    if (ragged_rows_max > 0 && sequential && split_pos_grid == 0 && split_pos_spots.empty() && n_seqs > 1) {
         std::vector<uint32_t> rows(n_seqs);
         std::vector<llama_seq_id> seqs;
         bool ok = true;
@@ -846,7 +846,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             break;
         }
 
-        if (split_pos_grid > 0) {
+        if (split_pos_grid > 0 || !split_pos_spots.empty()) {
             bool on_grid = false;
             for (uint32_t s = 0; s < n_seqs && !on_grid; ++s) {
                 const auto & m = seq_set_map[cur_seq_set[s]];
@@ -1052,6 +1052,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     split_pos_grid   = 0;
+    split_pos_spots.clear();
     ragged_rows_max  = 0;
     ragged_total_max = 0;
 

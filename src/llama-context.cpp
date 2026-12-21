@@ -15252,6 +15252,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // in-call checkpoints: split ubatches at armed checkpoint positions on single-sequence batches
+    // so non-ubatch-aligned spots (e.g. near-end n_tokens - n_ubatch - 4 under LLAMA_B1_CKPT_IN_PASS)
+    // end a ubatch cleanly for capture_ubatch()
+    if (!ckpt_caps.empty() && ckpt_seq >= 0) {
+        bool solo_ckpt_seq = true;
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != ckpt_seq) {
+                solo_ckpt_seq = false;
+                break;
+            }
+        }
+        if (solo_ckpt_seq) {
+            std::vector<llama_pos> ckpt_split_spots;
+            ckpt_split_spots.reserve(ckpt_caps.size());
+            for (const auto & c : ckpt_caps) {
+                if (!c.failed && c.n_tokens > 0) {
+                    ckpt_split_spots.push_back(c.n_tokens);
+                }
+            }
+            balloc->set_split_pos_spots(std::move(ckpt_split_spots));
+        }
+    }
+
     llama_memory_context_ptr mctx;
 
     while (true) {

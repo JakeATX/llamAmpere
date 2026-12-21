@@ -5,6 +5,7 @@
 #include "llama-arch.h"
 #include "llama-cparams.h"
 
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <set>
@@ -224,6 +225,15 @@ public:
     // memory whose per-ubatch state follows the cell of the ubatch start, e.g. the SJ-KVaRN sealed end)
     void set_split_pos_grid(uint32_t grid) { split_pos_grid = grid; }
 
+    // armed in-call checkpoint positions (sorted ascending, empty = off): a ubatch never continues
+    // past a token whose position matches a spot, so unaligned in-call checkpoint spots end a ubatch
+    // cleanly for capture_ubatch()
+    void set_split_pos_spots(std::vector<llama_pos> spots) {
+        std::sort(spots.begin(), spots.end());
+        spots.erase(std::unique(spots.begin(), spots.end()), spots.end());
+        split_pos_spots = std::move(spots);
+    }
+
     // LLAMA_VERIFY_RAGGED: split_equal may take every sequence set's remaining rows as one ragged ubatch when they all
     // fit (llama_verify_ragged_fits) and differ; 0 = off (default)
     void set_split_ragged(uint32_t rows_max, uint32_t total_max) { ragged_rows_max = rows_max; ragged_total_max = total_max; }
@@ -268,14 +278,21 @@ private:
     void clear();
 
     uint32_t split_pos_grid = 0;
+    std::vector<llama_pos> split_pos_spots;
     uint32_t split_cut      = 0;
 
     uint32_t ragged_rows_max  = 0;
     uint32_t ragged_total_max = 0;
 
-    // true if the token at batch index idx starts a new grid cell (a ubatch must not continue into it)
+    // true if the token at batch index idx starts a new grid cell or an armed in-call checkpoint spot
+    // (a ubatch must not continue into it)
     bool split_on_grid(int32_t idx) const {
-        return split_pos_grid > 0 && batch.pos[idx] > 0 && batch.pos[idx] % (llama_pos) split_pos_grid == 0;
+        const llama_pos p = batch.pos[idx];
+        if (split_pos_grid > 0 && p > 0 && p % (llama_pos) split_pos_grid == 0) {
+            return true;
+        }
+        return !split_pos_spots.empty() &&
+                std::binary_search(split_pos_spots.begin(), split_pos_spots.end(), p);
     }
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
