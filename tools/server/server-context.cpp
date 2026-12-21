@@ -6650,12 +6650,22 @@ private:
                     if (!params_base.kv_unified || !params_base.slot_ctx.empty()) {
                         return;
                     }
-                    const size_t n_ctx_all = llama_n_ctx(ctx_tgt);
+                    // the room the restore needs is counted as CB admission counts it (LLAMA_SERVER_CB=1: busy slots
+                    // claim their admission claim, the pool is the CB budget); otherwise cells held now against the
+                    // pool (the paged capacity when that is smaller than n_ctx)
+                    const int64_t cb_pool  = cb.on ? cb_pool_cells() : 0;
+                    const uint32_t cap_pos = llama_elastic_kv_capacity_pos(ctx_tgt);
+                    const size_t n_ctx_all = cb_pool > 0 ? (size_t) cb_pool
+                                           : (cap_pos > 0 ? std::min<size_t>(llama_n_ctx(ctx_tgt), cap_pos) : (size_t) llama_n_ctx(ctx_tgt));
                     for (;;) {
                         size_t used = 0;
                         server_slot * pick = nullptr;
                         for (auto & o : slots) {
                             if (&o == ret) {
+                                continue;
+                            }
+                            if (cb_pool > 0 && o.is_processing() && o.task && !o.task->params.warm) {
+                                used += (size_t) cb.busy_claim(cb_task_claim(*o.task, cb_pool), (int64_t) o.prompt.n_tokens());
                                 continue;
                             }
                             used += o.prompt.n_tokens();
