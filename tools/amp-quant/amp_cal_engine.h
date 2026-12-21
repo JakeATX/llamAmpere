@@ -87,6 +87,8 @@ struct AmpCalOptions {
     double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
     bool        verbose         = false;
     AmpProgressCb progress_cb;             // Optional live progress callback (used by interactive TUI)
+    bool        tmask           = false;   // EXTREV-MTOKLOSS: -f/--probe-file are masked agent sessions (amp_tmask.h);
+                                           // Pass-2 probe scores only model-written positions. Pass-1 Hessians unchanged.
 };
 
 struct AmpCalSummary {

@@ -166,6 +166,7 @@ public:
         std::vector<int32_t> ids;                // [total_targets]
         std::vector<float>   probs;              // [total_targets] true full-vocab probs on S
         std::vector<float>   p_tail;             // [n_tok] exact 1 - sum(probs) for primary term (KL in mode 0/2, EAR in mode 1)
+        std::vector<float>   token_w;            // EXTREV-MTOKLOSS: optional [n_tok] per-token loss weight (empty = all 1, unchanged)
     };
     using AmpBuildCudaTargetsFn = std::function<bool(int32_t n_tok, int32_t n_vocab, CudaLogitTargets & out)>;
     void set_cuda_logit_targets_fn(AmpBuildCudaTargetsFn fn);
@@ -282,6 +283,8 @@ struct AmpYaqaOptions {
     uint64_t      seed            = 20261208ULL;
     bool          verbose         = false;
     AmpProgressCb progress_cb;
+    bool          tmask           = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); output
+                                           // Fisher seeded only at model-written positions, normalized per target token
 };
 
 struct AmpYaqaSummary {

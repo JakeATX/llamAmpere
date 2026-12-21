@@ -60,6 +60,8 @@ struct AmpKlPolishOptions {
     bool          cpu_only         = false;
     bool          verbose          = false;
     AmpProgressCb progress_cb;
+    bool          tmask            = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); train loss
+                                            // and validation metrics use model-written positions only
 };
 
 struct AmpKlPolishSummary {

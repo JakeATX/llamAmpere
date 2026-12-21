@@ -42,6 +42,8 @@ static void print_usage(const char * prog) {
            "  --sampler-min-p <float>    Runtime sampler min-p (default: 0.0)\n"
            "  --probe-tokens <N>         Tokens used for sensitivity probing (default: 4096)\n"
            "  --probe-max <N>            Max tensors to directly probe (0 = all, default: 0)\n"
+           "  --tmask                    -f / --probe-file are masked agent sessions (tmask_build.py): the Pass-2 probe scores\n"
+           "                             only model-written (assistant) positions; Pass-1 Hessians still use every token (default: off)\n"
            "  --agentic-weight           Enable 4x structural/tool/code/<think> token weighting + 3x high-entropy probe weighting\n"
            "  --structural-weight <W>    Weight multiplier [1..16] for tool/JSON/code/<think> tokens in Hessian & probe (default: 1.0)\n"
            "  --entropy-weight <W>       Weight multiplier [1..16] for high-entropy branching tokens in probe (default: 1.0)\n"
@@ -170,6 +172,8 @@ int main(int argc, char ** argv) {
             opts.probe_tokens = std::atoll(argv[++i]);
         } else if (a == "--probe-max" && i + 1 < argc) {
             opts.probe_max_count = std::atoi(argv[++i]);
+        } else if (a == "--tmask") {
+            opts.tmask = true;
         } else if (a == "--agentic-weight") {
             opts.structural_token_weight = 4.0;
             opts.high_entropy_weight     = 3.0;
