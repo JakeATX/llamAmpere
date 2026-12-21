@@ -116,6 +116,10 @@ struct llama_model_loader {
     bool router_bf16_exact_check(const char * name) const;
     // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 and t is a Flash-Next HC projection weight
     bool hc_q8_wanted(llm_tensor t) const;
+    // [MTPQ4] LLAMA_MTP_Q4=1 (default off): weight matrices of the MTP block (layers >= n_phys_trunk_layers, draft only)
+    // stored on CUDA as Q4_0, quantized from the file type at load; the GGUF and the trunk are unchanged
+    bool mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const;
+    std::set<const ggml_tensor *> mtp_q4_tensors;
     std::set<const ggml_tensor *> arena_tensors;
     // fork (PINHOST): host expert tensors read into the model's one direct buffer, not into a mapping or a CPU buffer
     std::set<const ggml_tensor *> ink_host_tensors;
