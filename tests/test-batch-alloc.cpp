@@ -1682,6 +1682,24 @@ static void test_split_pos_spots(testing & t) {
         t.assert_true("[5,13)",  spans[1] == std::make_pair<llama_pos, llama_pos>(5, 13));
         t.assert_true("[13,14)", spans[2] == std::make_pair<llama_pos, llama_pos>(13, 14));
     });
+
+    t.test("keep_tail_overrides_close_spot", [&](testing & t) {
+        // Documents the keep_tail contract that the server's n_end - pos >= ckpt_min_tail guard depends on:
+        // a spot leaving fewer than keep_tail tokens is absorbed so the tail invariant always holds.
+        batch_builder bb;
+        for (llama_pos p = 0; p < 21; ++p) {
+            bb.add(p, {0}, false);
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_split_pos_spots({ 18 });
+
+        const auto spans = collect_ends(ba, 8, /*keep_tail=*/ 4, /*simple=*/ false);
+        t.assert_equal((size_t) 3, spans.size());
+        t.assert_true("[0,8)",   spans[0] == std::make_pair<llama_pos, llama_pos>(0, 8));
+        t.assert_true("[8,16)",  spans[1] == std::make_pair<llama_pos, llama_pos>(8, 16));
+        t.assert_true("[16,21)", spans[2] == std::make_pair<llama_pos, llama_pos>(16, 21));
+    });
 }
 
 int main(int argc, char ** argv) {

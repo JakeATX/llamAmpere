@@ -210,6 +210,7 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_ROUTER_EPILOGUE_FUSE", "off": "0", "legacy_off": true, "why": "single-launch fused sigmoid-MoE router epilogue (+2.0..+3.2% decode, 0.000000 KLD drift; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_MMID_DOWN",           "off": "0", "legacy_off": true, "why": "sm_86 large-K MXFP4 routed-expert down-proj decode kernel (+1.5..+1.6% decode, bit-exact n=1..7; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_B1_PREFILL",          "off": "0", "legacy_off": true, "why": "Nano layer-major prefill (+190% 98K prefill, preserves decode MoE cache at ub 4096; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_B1_CKPT_IN_PASS",          "off": "0", "legacy_off": true, "why": "capture near-end prompt checkpoint (n_tokens - n_ubatch - 4) inside single B1 prefill pass (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "legacy_off": true, "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "apply_env": [

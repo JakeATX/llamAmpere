@@ -15254,8 +15254,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // in-call checkpoints: split ubatches at armed checkpoint positions on single-sequence batches
     // so non-ubatch-aligned spots (e.g. near-end n_tokens - n_ubatch - 4 under LLAMA_B1_CKPT_IN_PASS)
-    // end a ubatch cleanly for capture_ubatch()
-    if (!ckpt_caps.empty() && ckpt_seq >= 0) {
+    // end a ubatch cleanly for capture_ubatch() (LLAMA_B1_CKPT_IN_PASS=0 or LLAMA_DEFAULTS=legacy off)
+    static const bool b1_ckpt_in_pass_split = [] {
+        const char * e = std::getenv("LLAMA_B1_CKPT_IN_PASS");
+        if (e != nullptr && *e != '\0') {
+            return std::atoi(e) != 0;
+        }
+        return !ggml_defaults_legacy();
+    }();
+    if (b1_ckpt_in_pass_split && !ckpt_caps.empty() && ckpt_seq >= 0) {
         bool solo_ckpt_seq = true;
         for (const auto & tok : batch_inp.tokens) {
             if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != ckpt_seq) {

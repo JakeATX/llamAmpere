@@ -12137,11 +12137,6 @@ private:
                             ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
                         }
                     }
-                    if (do_checkpoint && ckpt_in_call_enabled()) {
-                        SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d, in_pass %d\n",
-                                ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft(),
-                                (int) (!sj_align && ckpt_in_pass_enabled() && ckpt_min_tail >= 0));
-                    }
                     auto ckpt_target_floor = [&](int64_t q) {
                         const llama_pos base = sj_kvarn_ckpt_floor((llama_pos) q);
                         llama_pos f = base;
@@ -12486,6 +12481,11 @@ private:
                     const int64_t end_tail_spot = n_task - std::min<int64_t>(n_batch, 4);
                     const bool b1_ckpt_in_pass  = !sj_align && ckpt_in_pass_enabled() && ckpt_min_tail >= 0 &&
                             !slot.task->params.warm && eval_cache_end == 0;
+                    if (do_checkpoint && ckpt_in_call_enabled()) {
+                        SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d, in_pass %d\n",
+                                ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft(),
+                                (int) b1_ckpt_in_pass);
+                    }
 
                     auto ckpt_in_call_end_ub = [&](int64_t pos) {
                         if (!b1_ckpt_in_pass || pos <= ckpt_call0 || pos != end_ub_spot || end_ub_spot == end_tail_spot) {
@@ -12598,10 +12598,11 @@ private:
                                 const bool in_call_end_ub = !is_tail && ckpt_in_call_end_ub(pos);
                                 const bool ckpt_plan_in_call_ok = model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
                                 if (in_call_end_ub) {
+                                    const int end_kind = ckpt_plan_hit(pos, std::min<int64_t>(pos + n_ubatch, n_task));
                                     batch.ckpt_spots.push_back((llama_pos) pos);
-                                    batch.ckpt_branch.push_back(hit_kind >= 0 && hit_kind <= 3);
-                                    batch.ckpt_pinned.push_back(hit_kind == 0);
-                                    batch.ckpt_reason.push_back(hit_kind >= 0 ? ckpt_plan_names[hit_kind] : "end");
+                                    batch.ckpt_branch.push_back(end_kind >= 0 && end_kind <= 3);
+                                    batch.ckpt_pinned.push_back(end_kind == 0);
+                                    batch.ckpt_reason.push_back(end_kind >= 0 ? ckpt_plan_names[end_kind] : "end");
                                 } else if (hit_kind >= 0 && !end_or_tail && ckpt_plan_in_call_ok) {
                                     batch.ckpt_spots.push_back((llama_pos) pos);
                                     batch.ckpt_branch.push_back(hit_kind <= 3);
@@ -12674,6 +12675,9 @@ private:
                                         const int64_t pos = slot.prompt.n_tokens();
                                         if (pos == end_ub_spot && !ckpt_msg_has_existing(pos) && ckpt_in_call_end_ub(pos)) {
                                             batch.ckpt_spots.push_back((llama_pos) pos);
+                                            batch.ckpt_branch.push_back(false);
+                                            batch.ckpt_pinned.push_back(false);
+                                            batch.ckpt_reason.push_back("end");
                                         } else {
                                             should_break = true;
                                         }
