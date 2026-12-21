@@ -4337,7 +4337,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_MOE_MIRROR_DIR"));
     add_opt(common_arg(
         {"--moe-cache-prior"}, "FLOAT",
-        "decode-only additive router prior bonus for VRAM-cached MoE experts (default: 0 = off; prompt processing stays 100% unbiased)",
+        "decode-only additive router prior bonus for VRAM-cached MoE experts (default: 0 = off; 0.04 on Mistral 5 Nano, 0.10 fast opt-in, 0 = exact unbiased; prompt processing stays 100% unbiased)",
         [](common_params &, const std::string & value) {
             char * end = nullptr;
             errno = 0;

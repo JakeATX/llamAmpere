@@ -28,6 +28,30 @@
 #include <immintrin.h>
 #endif
 
+#if defined(_MSC_VER)
+#define CS_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define CS_RESTRICT __restrict__
+#else
+#define CS_RESTRICT
+#endif
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#define CS_HAS_AVX2_FMA 1
+#else
+#define CS_HAS_AVX2_FMA 0
+#endif
+
+static inline void cs_prefetch_t0(const void * p) {
+#if defined(_MSC_VER) && (defined(__x86_64__) || defined(_M_X64))
+    _mm_prefetch((const char *) p, _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#else
+    (void) p;
+#endif
+}
+
 namespace {
 
 using clk = std::chrono::steady_clock;
@@ -131,9 +155,9 @@ static const int8_t k_fp4_vals[16] = {
 };
 
 // Quantize n (multiple of 32) floats into Q8_0 blocks (also stores float d_f32[] for zero-cost scale loads & zero-block skipping).
-static void quantize_q8_0_fast(const float * __restrict__ x, cs_block_q8_0 * __restrict__ y, float * __restrict__ y_df, int64_t n) {
+static void quantize_q8_0_fast(const float * CS_RESTRICT x, cs_block_q8_0 * CS_RESTRICT y, float * CS_RESTRICT y_df, int64_t n) {
     const int64_t nb = n / 32;
-#if defined(__AVX2__) && defined(__FMA__)
+#if CS_HAS_AVX2_FMA
     const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 v_inv127 = _mm256_set1_ps(1.0f / 127.0f);
     (void) v_inv127;
@@ -196,7 +220,7 @@ static void quantize_q8_0_fast(const float * __restrict__ x, cs_block_q8_0 * __r
 #endif
 }
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if CS_HAS_AVX2_FMA
 static inline float hsum_f32_8(__m256 x) {
     __m128 res = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
     res = _mm_add_ps(res, _mm_movehl_ps(res, res));
@@ -208,10 +232,10 @@ static inline float hsum_f32_8(__m256 x) {
 template <int NT, bool SKIP_ZERO>
 static inline void mxfp4_row_dot_nt_avx2(
         int nb,
-        const cs_block_mxfp4 * __restrict__ x,
+        const cs_block_mxfp4 * CS_RESTRICT x,
         const cs_block_q8_0 * const (&y)[NT],
         const float * const (&y_df)[NT],
-        const float * __restrict__ e8m0_lut,
+        const float * CS_RESTRICT e8m0_lut,
         float (&out)[NT]) {
     const __m128i v_lut = _mm_loadu_si128((const __m128i *) k_fp4_vals);
     const __m128i v_m4  = _mm_set1_epi8(0x0f);
@@ -249,13 +273,13 @@ static inline void mxfp4_row_dot_nt_avx2(
 #endif
 
 static void mxfp4_rows_dot_batch(
-        const char * __restrict__ w_base, size_t row_bytes,
+        const char * CS_RESTRICT w_base, size_t row_bytes,
         int64_t r0, int64_t r1, int64_t K, int nt,
         const cs_block_q8_0 * const * y, const float * const * y_df,
         float * const * o, bool skip_zero) {
     const int nb = (int) (K / 32);
     const float * e8m0 = e8m0_half_table();
-#if defined(__AVX2__) && defined(__FMA__)
+#if CS_HAS_AVX2_FMA
     auto dispatch = [&](auto nt_tag) {
         constexpr int NT = decltype(nt_tag)::value;
         const cs_block_q8_0 * yp[NT];
@@ -264,7 +288,7 @@ static void mxfp4_rows_dot_batch(
         for (int64_t r = r0; r < r1; ++r) {
             const auto * xr = (const cs_block_mxfp4 *) (w_base + (size_t) r * row_bytes);
             if (r + 2 < r1) {
-                __builtin_prefetch(w_base + (size_t) (r + 2) * row_bytes, 0, 3);
+                cs_prefetch_t0(w_base + (size_t) (r + 2) * row_bytes);
             }
             float res[NT];
             if (skip_zero) {
@@ -308,12 +332,12 @@ static void mxfp4_rows_dot_batch(
 // AIF25_V3 AVX2 VPMADDUBSW host kernels (bit-exact match to ggml-cpu/aif25v3-avx2.cpp & GPU kernel)
 // =================================================================================================
 
+#if CS_HAS_AVX2_FMA
 static const uint32_t k_aif25_sign_bits[8] = {
     0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced2a1bu,
     0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au
 };
 
-#if defined(__AVX2__) && defined(__FMA__)
 static inline __m256 aif25_fwht8_avx2(__m256 v) {
     __m256 s = _mm256_permute_ps(v, 0xB1);
     v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xAA);
@@ -337,8 +361,8 @@ static const float * aif25_sign_table() {
 
 // Rotate + Q8_1 quantize + pack ONE span (256 or 128 floats) into AVX2 VPMADDUBSW order.
 static void aif25_rotate_pack_span_q8_1_avx2(
-        const float * __restrict__ x_sp, int span,
-        int8_t * __restrict__ xq_sp, float * __restrict__ xd_sp, float * __restrict__ xs_sp) {
+        const float * CS_RESTRICT x_sp, int span,
+        int8_t * CS_RESTRICT xq_sp, float * CS_RESTRICT xd_sp, float * CS_RESTRICT xs_sp) {
     alignas(32) float rot[256];
     const float * sg = aif25_sign_table();
     const float norm = (span == 256) ? 0.0625f : 0.08838834764831845f;
@@ -481,7 +505,7 @@ static inline void aif25_decode_ih3_128_avx2(const uint32_t rp[10], __m256i w_ou
     }
 }
 
-static inline int32_t aif25_dot_ih3_128_predecoded_avx2(const __m256i w[4], const int8_t * __restrict__ x128) {
+static inline int32_t aif25_dot_ih3_128_predecoded_avx2(const __m256i w[4], const int8_t * CS_RESTRICT x128) {
     const __m256i v_ones = _mm256_set1_epi16(1);
     const __m256i p0 = _mm256_maddubs_epi16(w[0], _mm256_loadu_si256((const __m256i *) (x128 +  0)));
     const __m256i p1 = _mm256_maddubs_epi16(w[1], _mm256_loadu_si256((const __m256i *) (x128 + 32)));
@@ -499,7 +523,7 @@ static inline int32_t aif25_dot_ih3_128_predecoded_avx2(const __m256i w[4], cons
 // Sequential-read slab dot product (streams chunk bytes linearly row 0..15, bit-exact to aif25v3-avx2.cpp).
 template <int NT, bool SKIP_ZERO>
 static void aif25_slab_dot_nt_avx2(
-        int span, const uint8_t * __restrict__ slab, int64_t K,
+        int span, const uint8_t * CS_RESTRICT slab, int64_t K,
         const int8_t * const (&xq)[NT], const float * const (&xd)[NT], const float * const (&xs)[NT],
         float * const (&os)[NT]) {
     const int sc_n       = span / AIF25_V3_CHUNK_K;
@@ -523,7 +547,7 @@ static void aif25_slab_dot_nt_avx2(
         const uint8_t * blk = slab + (size_t) sp * blk_b;
         if (sp + 2 < n_span) {
             const uint8_t * pf = slab + (size_t) (sp + 2) * blk_b;
-            for (size_t off = 0; off < blk_b; off += 64) { __builtin_prefetch(pf + off, 0, 3); }
+            for (size_t off = 0; off < blk_b; off += 64) { cs_prefetch_t0(pf + off); }
         }
         float d_row[AIF25_V3_SLAB_ROWS];
         for (int r = 0; r < AIF25_V3_SLAB_ROWS; ++r) {
@@ -564,7 +588,7 @@ static void aif25_slab_dot_nt_avx2(
 static void aif25_rotate_pack_x_q8_1_fast(
         ggml_type type, const float * x, int64_t K,
         int8_t * xq, float * xd, float * xs) {
-#if defined(__AVX2__) && defined(__FMA__)
+#if CS_HAS_AVX2_FMA
     const int span = ggml_aif25_v3_span(type);
     const int sc_n = span / AIF25_V3_CHUNK_K;
     for (int64_t sp = 0; sp < K / span; ++sp) {
@@ -579,7 +603,7 @@ static void aif25_slab_dot_batch(
         ggml_type type, const uint8_t * slab, int64_t K, int nt,
         const int8_t * const * xq, const float * const * xd, const float * const * xs,
         float * const * os, bool skip_zero) {
-#if defined(__AVX2__) && defined(__FMA__)
+#if CS_HAS_AVX2_FMA
     const int span = ggml_aif25_v3_span(type);
     auto dispatch = [&](auto nt_tag) {
         constexpr int NT = decltype(nt_tag)::value;
@@ -654,6 +678,8 @@ static std::vector<int> discover_pool_cpus(bool smt) {
             }
         }
     }
+#else
+    (void) smt;
 #endif
     return avail;
 }
