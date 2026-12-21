@@ -9,6 +9,7 @@
 #include "server-prefix-borrow.h"
 #include "server-loop-guard.h"
 #include "server-warm-stagger.h"
+#include "server-chunkstall.h"
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
 #include "server-common.h"
@@ -3785,6 +3786,12 @@ private:
         uint64_t    slot_state = 0;
     };
     server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
+    // SWP-CHUNKSTALL (LLAMA_SERVER_CHUNKSTALL=1, default off): cap prompt work per round while writers wait, see header
+    server_chunkstall             chunkstall = server_chunkstall::from_env();
+    int32_t                       chunkstall_round_writer_rows = 0; // this round's writer rows (set by pre_decode)
+    int32_t                       chunkstall_round_prompt_rows = 0; // this round's prompt rows (set by pre_decode)
+    bool                          chunkstall_round_ok          = true; // false: the round was cut short (cancel / error)
+    int64_t                       chunkstall_round_wait_us     = 0;    // heat-gate waits inside the round (not prompt cost)
     std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
     // --keep-warm N (opt-in, default 0 = off): keep GPU clocks boosted between requests via optional CUDA hooks
@@ -10494,6 +10501,12 @@ private:
             }
         }
 
+        const int64_t chunkstall_t0 = chunkstall.on ? ggml_time_us() : 0;
+        chunkstall_round_writer_rows = 0;
+        chunkstall_round_prompt_rows = 0;
+        chunkstall_round_ok          = true;
+        chunkstall_round_wait_us     = 0;
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -10557,7 +10570,9 @@ private:
                     has_prompt = batch.tokens[i].is_prompt;
                 }
                 if (has_prompt) {
+                    const int64_t t_wait0 = ggml_time_us();
                     const int64_t waited = server_heat_gate_wait(heat_cfg, [this]() { return heat_nvml.read(); }, heat_stats);
+                    chunkstall_round_wait_us += ggml_time_us() - t_wait0;
                     if (waited > 0) {
                         SRV_INF("heat gate: waited %" PRId64 " ms before a prompt chunk (now %d C, gate %d/%d C; pauses %" PRIu64 ", timeouts %" PRIu64 ")\n",
                                 waited, heat_stats.last_c, heat_cfg.high_c, heat_cfg.low_c, heat_stats.n_pauses, heat_stats.n_timeout);
@@ -10579,6 +10594,7 @@ private:
                 if (prefill_cancel_stopped) {
                     // every request in this batch was cancelled and its slot released: nothing left to process
                     prefill_cancel_stopped = false;
+                    chunkstall_round_ok = false;
                     break;
                 }
 #ifdef DEBUG_TIMINGS
@@ -10598,6 +10614,7 @@ private:
             } catch (const std::exception & e) {
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
+                chunkstall_round_ok = false;
                 break; // stop any further processing
             }
 
@@ -10607,8 +10624,14 @@ private:
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                chunkstall_round_ok = false;
                 break; // stop any further processing
             }
+        }
+
+        if (chunkstall.on && chunkstall_round_ok && batch.size() > 0) {
+            chunkstall.observe(chunkstall_round_writer_rows, chunkstall_round_prompt_rows,
+                    (ggml_time_us() - chunkstall_t0 - chunkstall_round_wait_us) / 1000.0);
         }
     }
 
@@ -10814,13 +10837,23 @@ private:
             return slot.prompt_checkpoint_restored && slot.state == SLOT_STATE_PROCESSING_PROMPT;
         });
 
+        // SWP-CHUNKSTALL: writers waiting this round (state only; whether they join the batch is decided below)
+        const bool chunkstall_writers_waiting = chunkstall.on && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_GENERATING && slot.task &&
+                   slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME;
+        });
+        // a checkpoint-restored prompt never shares a batch with writers; with CHUNKSTALL the rounds alternate (one
+        // capped chunk of the prompt alone, then one writer step alone) instead of the writers sitting out the whole read
+        const bool chunkstall_restored_writers = chunkstall_writers_waiting && chunkstall.restored &&
+                has_checkpoint_restored_prompt && chunkstall.restored_round_is_writers();
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
 
-            if (has_checkpoint_restored_prompt) {
+            if (has_checkpoint_restored_prompt && !chunkstall_restored_writers) {
                 return;
             }
 
@@ -11299,6 +11332,16 @@ private:
         // non-batched GENERATING slots) gives the prompt its full batch, as without the knob
         if (mix_prompt_ubatches > 0 && !generating.empty() && mix_batch0 > 0) {
             mix_prompt_cap = mix_prompt_ubatches * n_ubatch;
+        }
+        // SWP-CHUNKSTALL: while writers wait (in this batch, or sitting out for a checkpoint-restored prompt), the call
+        // holds at most one chunk of rows in total; the writers' rows count against it, as they do against n_batch
+        bool chunkstall_capped_round = false;
+        const bool chunkstall_restored_on = has_checkpoint_restored_prompt && chunkstall.restored;
+        if (chunkstall_writers_waiting && (mix_batch0 > 0 || chunkstall_restored_on)) {
+            const int32_t chunk = chunkstall.pick(n_ubatch, n_batch);
+            const int32_t cap   = server_chunkstall::prompt_cap(chunk, mix_batch0);
+            mix_prompt_cap = mix_prompt_cap >= 0 ? std::min(mix_prompt_cap, cap) : cap;
+            chunkstall_capped_round = true;
         }
         auto mix_capped = [&]() {
             return mix_prompt_cap >= 0 && batch.size() - mix_batch0 >= mix_prompt_cap;
@@ -12543,7 +12586,7 @@ private:
                         // writers are waiting: this call's prompt share is used up (LLAMA_SERVER_MIX_PROMPT_UBATCHES)
                         // never for a DECISION prompt (kept in one call), a cold eval-cache builder (keeps the cold
                         // prefill's batch boundaries) or a shared-wait slot
-                        if (mix_capped() && n_decision_first < 0 && eval_cache_end == 0 && !wait_shared) {
+                        if (mix_capped() && n_decision_first < 0 && eval_cache_end == 0 && !wait_shared && slot.can_split()) {
                             SLT_INF(slot, "mix prompt cap: %d prompt tokens this call, %d of %d read, writers waiting\n",
                                     (int) (batch.size() - mix_batch0), (int) slot.prompt.n_tokens(), (int) slot.task->n_tokens());
                             break;
@@ -12928,6 +12971,32 @@ private:
                     slot_batched = &slot;
                 }
             });
+        }
+
+        chunkstall_round_writer_rows = mix_batch0;
+        chunkstall_round_prompt_rows = batch.size() - mix_batch0;
+        if (chunkstall_capped_round) {
+            chunkstall_log_round(mix_batch0, batch.size() - mix_batch0, chunkstall_restored_on, chunkstall_restored_writers);
+        }
+    }
+
+    // SWP-CHUNKSTALL proof line (first capped round that reads prompt rows) + a stats line every 256 capped rounds
+    void chunkstall_log_round(int32_t writer_rows, int32_t prompt_rows, bool restored, bool restored_writers) {
+        if (prompt_rows <= 0 && !restored_writers) {
+            return;
+        }
+        ++chunkstall.n_capped_rounds;
+        if (!chunkstall.engaged_logged && prompt_rows > 0) {
+            chunkstall.engaged_logged = true;
+            SRV_INF("[CHUNKSTALL] ENGAGED: %d prompt rows next to %d writer rows (%s), chunk %d rows (max %d, min %d, target %.0f ms)\n",
+                    prompt_rows, writer_rows, restored ? "restored prompt, alternating rounds" : "shared batch", chunkstall.cur,
+                    chunkstall.eff_max(llama_n_ubatch(ctx_tgt), llama_n_batch(ctx_tgt)),
+                    chunkstall.eff_min(llama_n_ubatch(ctx_tgt), llama_n_batch(ctx_tgt)), chunkstall.target_ms);
+        }
+        if (chunkstall.n_capped_rounds % 256 == 0) {
+            SRV_INF("[CHUNKSTALL] rounds %" PRIu64 ", chunk %d rows, writer step %.1f ms, prompt %.4f ms/row, restored rounds prompt %" PRIu64 " / writers %" PRIu64 "\n",
+                    chunkstall.n_capped_rounds, chunkstall.cur, chunkstall.t_dec_ms, chunkstall.ms_per_row,
+                    chunkstall.n_restored_prompt, chunkstall.n_restored_writer);
         }
     }
 
