@@ -1975,6 +1975,10 @@ struct common_prompt_checkpoint {
     // [CKMSG] pinned checkpoint (end of first system message, LLAMA_CKPT_MSG): kept by eviction and RAM thinning
     bool pinned = false;
 
+    // [FUREUSE] reply-start checkpoint of a request that ended with a user message (LLAMA_CKPT_FUREUSE=1): a later
+    // request whose template drops that turn's reasoning resumes here; kept by eviction like pinned (last few only)
+    bool turn_pin = false;
+
     llama_pos pos_min;
     llama_pos pos_max;
 

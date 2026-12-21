@@ -5340,6 +5340,7 @@ void common_prompt_checkpoint::clear() {
 
     branch = false;
     pinned = false;
+    turn_pin = false;
 
     data_tgt.clear();
     data_dft.clear();
