@@ -11951,6 +11951,9 @@ private:
                     s->stats.n_grammar_cut    += gs.n_cut;
                     s->stats.n_grammar_forced += gs.n_forced;
                     s->stats.t_grammar_us     += gs.t_us;
+                    if (gs.n_cut > 0 || gs.n_forced > 0) {
+                        common_speculative_discard_log(spec.get(), s->id); // the drafter's (q, token) rows no longer describe this draft
+                    }
                     if (gs.t_us > 0 && first_grammar) {
                         SLT_WRN(*s, "spec grammar forced: engaged (cut %d, forced %d this round)\n", gs.n_cut, gs.n_forced);
                     }

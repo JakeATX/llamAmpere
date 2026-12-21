@@ -84,6 +84,47 @@ static float spec_conf_stop_th() {
 
 // Effective confidence stop gate: LLAMA_SPEC_DGATE (per-depth, mode=kept|top1) when enabled,
 // otherwise uniform LLAMA_SPEC_CONF_STOP (mode=kept). When LLAMA_SPEC_DGATE is invalid, gates are disabled.
+// CONF-CAL (opt-in: LLAMA_SPEC_CONF_CAL, see speculative-confcal.h): the threshold is measured, not typed.
+// Returns the process-wide calibrator, or nullptr when off (unset, invalid, or LLAMA_SPEC_DGATE malformed).
+// With LLAMA_SPEC_DGATE on, the two compose (see spec_gate_thr): drop gate for slot K >= 2 = max(DGATE sK / droplast, x*),
+// stop gates (stopK) are DGATE only, and x* is calibrated on the DGATE running-product mode (kept or top1).
+static common_spec_confcal * spec_confcal() {
+    static common_spec_confcal * cc = [] () -> common_spec_confcal * {
+        common_spec_confcal_opts o;
+        std::string err;
+        const char * raw = getenv("LLAMA_SPEC_CONF_CAL");
+        if (!common_spec_confcal_parse(raw, o, err)) {
+            LOG_WRN("spec: LLAMA_SPEC_CONF_CAL='%s' invalid (%s); calibrated stop off\n", raw, err.c_str());
+            return nullptr;
+        }
+        if (!o.enabled) {
+            return nullptr;
+        }
+        const auto & dg = common_spec_dgate_cfg();
+        if (dg.invalid) {
+            LOG_WRN("spec: LLAMA_SPEC_CONF_CAL off: LLAMA_SPEC_DGATE is malformed (all confidence gates disabled)\n");
+            return nullptr;
+        }
+        if (dg.enabled) {
+            LOG_INF("spec: LLAMA_SPEC_CONF_CAL composes with LLAMA_SPEC_DGATE: drop gate = max(DGATE, x*), stop gates DGATE only, "
+                    "x* calibrated on mode=%s\n", dg.mode_name());
+        }
+        const char * cs = getenv("LLAMA_SPEC_CONF_STOP");
+        if (cs && *cs && strcmp(cs, "0") != 0) {
+            LOG_WRN("spec: LLAMA_SPEC_CONF_CAL overrides LLAMA_SPEC_CONF_STOP='%s'\n", cs);
+        }
+        LOG_INF("spec: LLAMA_SPEC_CONF_CAL on (c %.3f, n0 %.1f, explore %d, refresh %d, timed %d)\n",
+                (double) o.c_fallback, (double) o.n0, o.explore, o.refresh, o.timed ? 1 : 0);
+        return new common_spec_confcal(o);
+    }();
+    return cc;
+}
+
+// rounds log their per-slot (qmax, qkept) when LLAMA_SPEC_DGATE_LOG or LLAMA_SPEC_CONF_CAL needs them
+static bool spec_slot_log_on() {
+    return common_spec_dgate_log_enabled() || spec_confcal() != nullptr;
+}
+
 static bool spec_gate_enabled() {
     const auto & dg = common_spec_dgate_cfg();
     if (dg.enabled) {
@@ -92,17 +133,27 @@ static bool spec_gate_enabled() {
     if (dg.invalid) {
         return false;
     }
+    if (spec_confcal()) {
+        return true;
+    }
     return spec_conf_stop_th() > 0.0f;
 }
 
-// drop gate before keeping 1-based slot K; is_last = K is the round's draft cap (LLAMA_SPEC_DGATE droplast)
-static float spec_gate_thr(int slot_1based, bool is_last = false) {
+// drop gate before keeping 1-based slot K; is_last = K is the round's draft cap (LLAMA_SPEC_DGATE droplast).
+// use_cal = false: a walk that cannot feed the CONF_CAL calibrator (no per-slot q rows) uses DGATE / CONF_STOP only.
+// Precedence with both LLAMA_SPEC_DGATE and LLAMA_SPEC_CONF_CAL on: the stricter (larger) drop threshold wins.
+static float spec_gate_thr(int slot_1based, bool is_last = false, bool use_cal = true) {
     const auto & dg = common_spec_dgate_cfg();
     if (dg.enabled) {
-        return dg.threshold(slot_1based, is_last);
+        const float t = dg.threshold(slot_1based, is_last);
+        const auto * cc = use_cal && slot_1based >= 2 ? spec_confcal() : nullptr;
+        return cc ? std::max(t, cc->threshold()) : t;
     }
     if (dg.invalid) {
         return 0.0f;
+    }
+    if (const auto * cc = use_cal ? spec_confcal() : nullptr) {
+        return slot_1based >= 2 ? cc->threshold() : 0.0f;
     }
     return slot_1based >= 2 ? spec_conf_stop_th() : 0.0f;
 }
@@ -2883,7 +2934,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     static const float stop_th = [] { const char * e = getenv("LLAMA_DSPARK_STOP"); return e ? (float) atof(e) : 0.0f; }();
                     double conf = 1.0;
                     double conf_prod = 1.0; // CONF_STOP / DGATE: running product over kept slots (q_i(d_i) or max q_i)
-                    const bool gate_on   = spec_gate_enabled();
+                    // CONF_CAL needs the per-slot q rows to calibrate; the tree_greedy walk keeps none, so x* is not applied there (DGATE still is)
+                    const bool gate_on   = spec_gate_enabled() && !(tree_greedy && !common_spec_dgate_cfg().enabled && spec_confcal() != nullptr);
                     const bool gate_top1 = spec_gate_is_top1();
                     float q_feat[common_inkdepth::MAXD] = {}; // INKDEPTH: slot qmax (pre-draw, depends on slots < i only)
                     const float * h = llama_get_embeddings_nextn(ctx_dft);
@@ -2923,7 +2975,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             break;
                         }
                         if (gate_on) {
-                            const float thr = spec_gate_thr((int) i, i == ds_i_end - 1);
+                            const float thr = spec_gate_thr((int) i, i == ds_i_end - 1, !tree_greedy);
                             if (thr > 0.0f && conf_prod * qmax < thr) {
                                 if (!tree_greedy) {
                                     dp.result_q->pop_back();
@@ -6037,7 +6089,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     return;
                 }
 
-                const bool dgate_log_on = common_spec_dgate_log_enabled();
+                const bool dgate_log_on = spec_slot_log_on();
                 if (dgate_log_on) {
                     if (dgate_log_slots.size() < n_seq) {
                         dgate_log_slots.resize(n_seq);
@@ -6285,7 +6337,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         const float * lp = llama_get_logits(ctx_dft);
                         const bool gate_on      = spec_gate_enabled();
                         const bool gate_top1    = spec_gate_is_top1();
-                        const bool dgate_log_on = common_spec_dgate_log_enabled();
+                        const bool dgate_log_on = spec_slot_log_on();
                         if (dgate_log_on && dgate_log_slots.size() < n_seq) {
                             dgate_log_slots.resize(n_seq);
                         }
@@ -6656,7 +6708,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const bool gate_on      = spec_gate_enabled();
         const bool gate_top1    = spec_gate_is_top1();
-        const bool dgate_log_on = common_spec_dgate_log_enabled();
+        const bool dgate_log_on = spec_slot_log_on();
         if (dgate_log_on) {
             if (dgate_log_slots.size() < n_seq) {
                 dgate_log_slots.resize(n_seq);
@@ -9700,7 +9752,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     result->occ = common_spec_occdraft_params::from_env();
     (void) common_spec_dgate_cfg();
-    result->dgate_log.init(n_seq);
+    result->dgate_log.init(n_seq, spec_confcal(), spec_gate_is_top1());
     if (result->occ.on) {
         LOG_INF("%s: occupancy draft counts (LLAMA_SPEC_OCCDRAFT): on, theta = %.3f, floor = %.3f, min = %d, min busy = %d, %s lengths\n",
                 __func__, result->occ.theta, result->occ.floor_p, result->occ.min_keep, result->occ.min_busy,
@@ -10301,13 +10353,14 @@ static void common_speculative_occdraft_apply(common_speculative * spec, const s
 
 // lookup confidence, after the model drafter drafted for seq_id: note its block for calibration, then (LLAMA_SPEC_LOOKCONF_BRANCH)
 // replace the block's tail by the copy chain when the chain is expected to pay more (see speculative-lookconf.h)
-static void common_speculative_lookconf_branch_seq(common_speculative * spec, llama_seq_id seq_id) {
+// returns true only when a lookup branch was spliced into the draft (the round then mixes two drafters)
+static bool common_speculative_lookconf_branch_seq(common_speculative * spec, llama_seq_id seq_id) {
     auto & dp = spec->dparams[seq_id];
     auto & ls = spec->lookconf_seq[seq_id];
     auto & cs = spec->copy_state[seq_id];
     cs.on_draft(0, 0); // no stale split from an earlier branched round
     if (dp.prompt == nullptr || dp.result == nullptr) {
-        return;
+        return false;
     }
     const int32_t n_hist = (int32_t) dp.prompt->size();
     std::vector<llama_token> block = *dp.result;
@@ -10324,12 +10377,12 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
     }
     const common_speculative_impl * impl = spec->impl_last[seq_id];
     if (block.empty() || impl == nullptr) {
-        return; // no block: nothing to calibrate on or to branch from
+        return false; // no block: nothing to calibrate on or to branch from
     }
     ls.note_draft(spec->lookconf, n_hist, block, q);
     // the copy tail (--spec-copy-tail) owns the block's tail when it is on; only the copy-first stand-in drafter branches
     if (!spec->lookconf.branch || spec->copy.tail > 0 || impl != spec->first_impl || ls.chain.empty() || dp.n_first_max <= 0) {
-        return;
+        return false;
     }
     const int32_t n_block   = (int32_t) block.size();
     const int32_t max_total = std::min(dp.n_first_max, std::max(n_block, spec->lookconf.branch_max));
@@ -10337,7 +10390,7 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
     const int32_t W = common_spec_lookconf_branch(spec->lookconf, block, q, ls.chain, ls.conf,
             ls.drafter.value(0.6, spec->lookconf.prior_n), ls.kd(), max_total, &k);
     if (W <= 0) {
-        return;
+        return false;
     }
     dp.result->assign(block.begin(), block.begin() + k);
     dp.result->insert(dp.result->end(), ls.chain.begin() + k, ls.chain.begin() + k + W);
@@ -10350,7 +10403,7 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
         }
         cs.on_first_draft(W);
         ls.n_branch_span++;
-        return;
+        return true;
     }
     // block prefix + lookup tail: the tail rows carry no candidates (id match), as the copy tail
     if (dp.result_q && !dp.result_q->empty()) {
@@ -10358,6 +10411,7 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
         dp.result_q->resize(k + W);
     }
     cs.on_draft(k, W);
+    return true;
 }
 
 void common_speculative_draft(common_speculative * spec) {
@@ -10651,11 +10705,20 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
-    std::vector<char> dgate_log_seq; // sequences drafting in this call (LLAMA_SPEC_DGATE_LOG only)
+    std::vector<char> dgate_log_seq; // sequences drafting in this call (LLAMA_SPEC_DGATE_LOG / LLAMA_SPEC_CONF_CAL)
     if (spec->dgate_log.enabled) {
         dgate_log_seq.resize(dparams.size(), 0);
+        size_t n_active = 0;
         for (size_t i = 0; i < dparams.size(); ++i) {
             dgate_log_seq[i] = dparams[i].drafting;
+            n_active += dparams[i].drafting ? 1 : 0;
+        }
+        // round cost is only fitted on solo rounds: with several users drafting together the wall time is shared
+        const int64_t t_now = n_active == 1 ? ggml_time_us() : 0;
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            if (dparams[i].drafting) { // a slot that is not drafting may still have a round in flight: leave its stamp
+                spec->dgate_log.stamp((llama_seq_id) i, t_now);
+            }
         }
         for (auto & impl : spec->impls) {
             std::fill(impl->dgate_log_cap.begin(), impl->dgate_log_cap.end(), -1); // drafters report this round's cap
@@ -10739,17 +10802,17 @@ void common_speculative_draft(common_speculative * spec) {
         if (!lc_seq[i]) {
             continue;
         }
-        common_speculative_lookconf_branch_seq(spec, (llama_seq_id) i);
+        lc_seq[i] = common_speculative_lookconf_branch_seq(spec, (llama_seq_id) i) ? 1 : 0; // from here: 1 = branched
     }
 
-    // per-round tuning log (LLAMA_SPEC_DGATE_LOG): record each drafted slot's (qmax, qkept) before copy-tail appends
+    // per-round tuning log (LLAMA_SPEC_DGATE_LOG, also the CONF_CAL feed): record each drafted slot's (qmax, qkept) before copy-tail appends
     if (!dgate_log_seq.empty()) {
         for (size_t i = 0; i < dgate_log_seq.size(); ++i) {
             if (!dgate_log_seq[i]) {
                 continue;
             }
             const auto & dp = dparams[i];
-            if (dp.result == nullptr || dp.result->empty()) {
+            if (dp.result == nullptr || dp.result->empty() || (!lc_seq.empty() && lc_seq[i])) { // rounds with a spliced lookup branch mix two drafters
                 spec->dgate_log.clear_pending((llama_seq_id) i);
                 continue;
             }
@@ -10908,9 +10971,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         // copy mode: the drafter and its depth controller are judged on their own block; tokens accepted past
         // it came from the lookup tail. accept() still gets the full count (it selects the verify row to resume from)
         uint16_t n_acc_stat = n_accepted;
+        bool tail_round = false;
         if (seq_id >= 0 && seq_id < (llama_seq_id) spec->copy_state.size()) {
             auto & cs = spec->copy_state[seq_id];
             const bool had_tail = cs.n_tail > 0;
+            tail_round = had_tail;
             const int32_t n_block = cs.n_block;
             const int32_t acc_block = cs.on_accept(n_accepted);
             if (had_tail) {
@@ -10927,7 +10992,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         }
 
         if (spec->dgate_log.enabled) {
-            spec->dgate_log.on_accept(seq_id, n_acc_stat, n_drafted);
+            spec->dgate_log.on_accept(seq_id, n_acc_stat, n_drafted, tail_round ? 0 : ggml_time_us());
         }
 
         if (n_acc_stat > 0) {
@@ -11008,6 +11073,12 @@ bool common_speculative_restore_state(common_speculative * spec, llama_seq_id se
     }
     common_speculative_set_state(spec, seq_id, data);
     return common_speculative_get_state(spec, seq_id, restored) && restored == data;
+}
+
+void common_speculative_discard_log(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec != nullptr) {
+        spec->dgate_log.clear_pending(seq_id);
+    }
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {
@@ -11179,6 +11250,11 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     common_speculative_type_to_str(impl->type).c_str(),
                     impl->n_conf_stops,
                     impl->n_gen_drafts);
+        }
+        if (const auto * cc = spec_confcal()) {
+            if (impl->n_gen_drafts > 0) {
+                LOG_INF("statistics %16s: conf_cal %s\n", common_speculative_type_to_str(impl->type).c_str(), cc->summary().c_str());
+            }
         }
         impl->print_extra_stats();
     }

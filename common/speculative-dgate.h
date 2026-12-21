@@ -61,6 +61,7 @@
 
 #include "llama.h"
 #include "log.h"
+#include "speculative-confcal.h"
 
 #include <algorithm>
 #include <array>
@@ -388,6 +389,10 @@ inline bool common_spec_dgate_log_enabled() {
 struct common_spec_dgate_logger {
     bool        enabled       = false;
     bool        write_warned  = false;
+    // LLAMA_SPEC_CONF_CAL: feed every verified round to the calibrator (no file needed)
+    common_spec_confcal * cc  = nullptr;
+    bool                  cc_top1 = false; // calibrate x_j on the top-1 product (LLAMA_SPEC_DGATE mode=top1), else the kept product
+    std::vector<int64_t>  t_start; // per seq: wall time at the start of the in-flight round (us), 0 = unknown
     uint64_t    next_round_id = 0;
     std::string path;
 
@@ -405,15 +410,28 @@ struct common_spec_dgate_logger {
         flush_all();
     }
 
-    void init(uint32_t n_seq) {
+    void init(uint32_t n_seq, common_spec_confcal * calib = nullptr, bool calib_top1 = false) {
         path = common_spec_dgate_log_path();
-        enabled = !path.empty();
+        cc = calib;
+        cc_top1 = calib_top1;
+        enabled = !path.empty() || cc != nullptr;
         if (!enabled) {
             return;
         }
         pending.assign(n_seq, {});
         pending_cap.assign(n_seq, -1);
         buf.assign(n_seq, {});
+        t_start.assign(n_seq, 0);
+    }
+
+    void stamp(llama_seq_id seq_id, int64_t now_us) {
+        if (!enabled || seq_id < 0) {
+            return;
+        }
+        if ((size_t) seq_id >= t_start.size()) {
+            t_start.resize((size_t) seq_id + 1, 0);
+        }
+        t_start[(size_t) seq_id] = now_us;
     }
 
     void clear_pending(llama_seq_id seq_id) {
@@ -422,6 +440,9 @@ struct common_spec_dgate_logger {
         }
         pending[(size_t) seq_id].clear();
         pending_cap[(size_t) seq_id] = -1;
+        if ((size_t) seq_id < t_start.size()) {
+            t_start[(size_t) seq_id] = 0;
+        }
     }
 
     void set_pending(llama_seq_id seq_id, std::vector<std::pair<float, float>> && slots, int cap = -1) {
@@ -438,7 +459,7 @@ struct common_spec_dgate_logger {
         pending_cap[idx] = cap;
     }
 
-    void on_accept(llama_seq_id seq_id, uint16_t n_accepted, int32_t n_drafted) {
+    void on_accept(llama_seq_id seq_id, uint16_t n_accepted, int32_t n_drafted, int64_t now_us = 0) {
         if (!enabled || seq_id < 0 || (size_t) seq_id >= pending.size()) {
             return;
         }
@@ -455,6 +476,35 @@ struct common_spec_dgate_logger {
         }
         const size_t n_d = slots.size();
         const size_t n_a = std::min<size_t>(n_accepted, n_d);
+
+        const int64_t t0 = idx < t_start.size() ? t_start[idx] : 0;
+        if (idx < t_start.size()) {
+            t_start[idx] = 0;
+        }
+        if (cc != nullptr && n_d <= 64) { // rounds longer than 64 slots do not occur (n_max <= 16)
+            // x_j = prod_{i<j} q_i(d_i) * max q_j (pre-draw confidence of slot j; top1 mode: prod_{i<j} max q_i * max q_j),
+            // the same product the gate compares; skip rounds without drafter probabilities
+            float  xs[64];
+            float  prod = 1.0f;
+            bool   ok = true;
+            for (size_t j = 0; j < n_d && ok; ++j) {
+                const float qa = slots[j].first, qb = slots[j].second;
+                if (!(std::isfinite(qa) && qa >= 0.0f && qa <= 1.001f && std::isfinite(qb) && qb >= 0.0f && qb <= 1.001f)) { // softmax rounding may give 1.0000001
+                    ok = false;
+                    break;
+                }
+                xs[j] = std::min(1.0f, prod * slots[j].first);
+                prod *= std::min(1.0f, cc_top1 ? slots[j].first : slots[j].second);
+            }
+            if (ok) {
+                cc->observe(xs, (int) n_d, (int) n_a, (t0 > 0 && now_us > t0) ? now_us - t0 : -1);
+            }
+        }
+        if (path.empty()) {
+            slots.clear();
+            pending_cap[idx] = -1;
+            return;
+        }
 
         std::string & out = buf[idx];
         char tmp[64];
