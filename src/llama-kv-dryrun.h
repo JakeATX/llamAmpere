@@ -28,15 +28,21 @@ static inline void llama_kv_cells_purge_extra(
         std::vector<uint32_t> & out) {
     out.clear();
 
-    // the highest position each sequence loses to the ubatch (as apply_ubatch: an occupied target has one sequence)
+    // the highest position each sequence loses to the ubatch, as apply_ubatch: every owner of an occupied target
+    // (one owner, or several when an SWA-masked shared prefix cell is reused, upstream #32309)
     llama_pos pos_max_rm[LLAMA_MAX_SEQ];
     std::fill(pos_max_rm, pos_max_rm + LLAMA_MAX_SEQ, -1);
     bool any = false;
     for (const uint32_t idx : idxs) {
-        if (!cells.is_empty(idx) && cells.seq_count(idx) == 1) {
-            const llama_seq_id seq = cells.seq_get(idx);
-            pos_max_rm[seq] = std::max(pos_max_rm[seq], cells.pos_get(idx));
-            any = true;
+        if (cells.is_empty(idx)) {
+            continue;
+        }
+        const auto & owners = cells.seq_get_all(idx);
+        for (llama_seq_id seq = 0; seq < LLAMA_MAX_SEQ; ++seq) {
+            if (owners.test(seq)) {
+                pos_max_rm[seq] = std::max(pos_max_rm[seq], cells.pos_get(idx));
+                any = true;
+            }
         }
     }
     if (!any) {

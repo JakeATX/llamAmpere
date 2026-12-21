@@ -5888,7 +5888,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 static constexpr llama_token sj_kvarn_ple_embd_marker = LLAMA_TOKEN_NULL - 1;
 
 // upstream #32309 kill switch: LLAMA_KV_SWA_SHARED_REUSE=0 keeps SWA cells shared by several sequences occupied (old behaviour)
-static bool kv_swa_shared_reuse_enabled() {
+bool llama_kv_swa_shared_reuse_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_KV_SWA_SHARED_REUSE");
         return !(e && strcmp(e, "0") == 0);
@@ -5897,7 +5897,7 @@ static bool kv_swa_shared_reuse_enabled() {
 }
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
-    const bool swa_shared_reuse = kv_swa_shared_reuse_enabled();
+    const bool swa_shared_reuse = llama_kv_swa_shared_reuse_enabled();
 
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {

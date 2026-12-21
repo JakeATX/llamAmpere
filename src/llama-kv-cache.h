@@ -103,6 +103,10 @@ struct llama_kv_rot_drafter_scope {
     bool prev;
 };
 
+// upstream #32309: a cell shared by several sequences may be reused once it is SWA-masked for all of them
+// (default on; LLAMA_KV_SWA_SHARED_REUSE=0 restores the old single-owner rule)
+bool llama_kv_swa_shared_reuse_enabled();
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

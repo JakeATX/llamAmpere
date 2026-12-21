@@ -7,7 +7,9 @@ presets, so Nano (nemochonk, no preset) and the 27B image / think-loop / n_cmpl 
 Every setting comes from the environment (the TESTQ job script sets it):
   TAG        row id; output goes to $OUT (default /mnt/data/surge/wq/tq/out/$TAG)
   BIN        dir with llama-server            MODEL   gguf path           ARGS   server args (no -m/--port)
-  MODE       speed | greedy | boot | loop
+  MODE       speed | mu | greedy | boot | loop
+  USERS      mu: concurrent users (default 4); each user gets the prompt rotated by i/USERS of its length (no shared prefix)
+             unless SHARED=1 (all users the same prompt: shared-prefix case). mu headline = total generated tokens / wall per seed
   AENV_A/B   'K=V K=V' env per arm (all GGML_/LLAMA_ vars from the caller are dropped first)
   VISITS     arm order, one server boot each (speed default 'A B B A', greedy 'A B A', boot/loop 'A B')
   SEEDS      speed/loop seeds per visit (default 1,2)       NTOK  max reply tokens (speed 5200, greedy 256, boot 64)
@@ -38,9 +40,9 @@ OUT = E('OUT', f'/mnt/data/surge/wq/tq/out/{TAG}')
 BIN = E('BIN', ''); MODEL = E('MODEL', ''); ARGS = shlex.split(E('ARGS', ''))
 GPU = (E('CUDA_VISIBLE_DEVICES', '0') or '0').split(',')[0]
 PORT = int(E('PORT', str(18871 + 10 * int(GPU if GPU.isdigit() else 0))))
-VISITS = E('VISITS', {'speed': 'A B B A', 'greedy': 'A B A'}.get(MODE, 'A B')).split()
+VISITS = E('VISITS', {'speed': 'A B B A', 'mu': 'A B B A', 'greedy': 'A B A'}.get(MODE, 'A B')).split()
 SEEDS = [int(s) for s in E('SEEDS', '1,2').split(',') if s]
-NTOK = int(E('NTOK', {'speed': '5200', 'greedy': '256', 'boot': '64'}.get(MODE, '2048')))
+NTOK = int(E('NTOK', {'speed': '5200', 'mu': '5200', 'greedy': '256', 'boot': '64'}.get(MODE, '2048')))
 PROMPT = E('PROMPT', '/mnt/data/surge/nanobest/s100.txt')
 REQ_EXTRA = json.loads(E('REQ_EXTRA', '{}') or '{}')
 IMG = E('IMG', '')
@@ -127,6 +129,28 @@ def cell(text, seed, greedy):
             'think_closed': bool(tm.get('think_loop_closed')), 'think_period': tm.get('think_loop_period')}
 
 
+def mu_cell(seed):
+    n = int(E('USERS', '4')); out = [None] * n
+    def one(u):
+        t = PTEXT if E('SHARED', '0') == '1' else PTEXT[u * len(PTEXT) // n:] + '\n' + PTEXT[:u * len(PTEXT) // n]
+        try:
+            out[u] = cell(t, seed * 100 + u, False)
+        except Exception as ex:
+            out[u] = ex
+    t0 = time.time(); th = [threading.Thread(target=one, args=(u,)) for u in range(n)]
+    [x.start() for x in th]; [x.join() for x in th]; wall = time.time() - t0
+    bad = [o for o in out if isinstance(o, Exception)]
+    if bad:
+        raise RuntimeError(f'mu user failed: {bad[0]}')
+    gen = sum(o['n_gen'] or 0 for o in out)
+    dn = sum(o['draft_n'] or 0 for o in out); da = sum(o['draft_acc'] or 0 for o in out)
+    print(f'  MU seed={seed} users={n} wall={wall:.1f}s total_gen={gen} per-user dec={[round(o["dec"] or 0, 1) for o in out]} '
+          f'prefill={[round(o["pp"] or 0, 1) for o in out]} finish={[o["finish"] for o in out]}', flush=True)
+    return {'wall': wall, 'texts': [o['texts'][0] if o['texts'] else '' for o in out], 'n_choices': n, 'finish': [o['finish'][0] if o['finish'] else None for o in out],
+            'dec': gen / wall, 'pp': min(o['pp'] or 0 for o in out), 'n_gen': gen, 'n_prompt': sum(o['n_prompt'] or 0 for o in out),
+            'draft_n': dn, 'draft_acc': da, 'think_closed': False, 'think_period': None}
+
+
 def visit(k, arm):
     d = f'{OUT}/v{k}.{arm}'; os.makedirs(d, exist_ok=True); log = f'{d}/server.log'
     env = {kk: vv for kk, vv in os.environ.items() if not re.match(r'^(GGML|LLAMA|TURBO|IK2|AI4)_', kk)}
@@ -152,7 +176,10 @@ def visit(k, arm):
         if not res['err']:
             res['boot_s'] = time.time() - t0
             try:
-                if MODE in ('speed', 'loop'):
+                if MODE == 'mu':
+                    for s in SEEDS:
+                        res['cells'].append(('mu', s, mu_cell(s)))
+                elif MODE in ('speed', 'loop'):
                     for s in SEEDS:
                         res['cells'].append(('long', s, cell(PTEXT, s, False)))
                 elif MODE == 'greedy':
@@ -269,7 +296,7 @@ for r in R:
         if c['draft_n']:
             acc[r['arm']].append(c['draft_acc'] / c['draft_n'])
         cp.append(copy_frac(c['texts'][0] if c['texts'] else '', PTEXT))
-        if (c['n_gen'] or 0) < min(NTOK, 5120) and c['finish'] and c['finish'][0] != 'length':
+        if MODE == 'speed' and (c['n_gen'] or 0) < min(NTOK, 5120) and c['finish'] and c['finish'][0] != 'length':
             print(f'NOTE v{r["k"]}.{r["arm"]} seed {s}: reply stopped at {c["n_gen"]} tokens ({c["finish"]})')
 seeds = sorted(set(dec['A']) & set(dec['B']))
 if not seeds:

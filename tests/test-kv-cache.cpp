@@ -2,6 +2,7 @@
 #include "llama-model.h"
 
 #include "llama-kv-cells.h"
+#include "../src/llama-kv-dryrun.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -159,6 +160,24 @@ static void test_kv_swa_shared_prefix_reuse() {
     printf("kv-cache SWA shared-prefix cells reused: 22 tokens through an 8-cell unified cache\n");
 }
 
+// the prepare() dry run must list every cell apply_ubatch purges when a shared prefix cell is reused (Neon P0)
+static void test_kv_purge_extra_shared_owner() {
+    llama_kv_cells cells;
+    cells.resize(8);
+    for (uint32_t i = 0; i < 4; ++i) {           // cells 0..3: positions 0..3, shared by seq 0 and seq 1
+        cells.pos_set(i, (llama_pos) i);
+        cells.seq_add(i, 0);
+        cells.seq_add(i, 1);
+    }
+    cells.pos_set(4, 4); cells.seq_add(4, 0);    // seq 0 went on alone
+    std::vector<uint32_t> out;
+    llama_kv_cells_purge_extra(cells, { 2 }, 0, out);  // the ubatch reuses shared cell 2 (pos 2)
+    GGML_ASSERT((out == std::vector<uint32_t>{ 0, 1 }));
+    llama_kv_cells_purge_extra(cells, { 2 }, 1, out);  // one sink: position 0 is never purged
+    GGML_ASSERT((out == std::vector<uint32_t>{ 1 }));
+    printf("kv-dryrun purge_extra lists the cells of every owner of a reused shared cell\n");
+}
+
 int main() {
     llama_backend_init();
 
@@ -246,6 +265,7 @@ int main() {
 
     test_kv_cells_seq_rm_matches_scan();
     test_kv_swa_shared_prefix_reuse();
+    test_kv_purge_extra_shared_owner();
 
     llama_backend_free();
     return 0;
