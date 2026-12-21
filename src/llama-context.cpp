@@ -3264,11 +3264,26 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
         if (cparams.moe_cache_size > 0) {
             // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache
-            // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1 or LLAMA_MOE_KVTAIL=1)
+            // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1, LLAMA_MOE_KVTAIL=1,
+            // or kv_lend_banks is true because this context actually has unmapped elastic KV tail to lend)
             const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
+            bool kv_lend_banks = false;
+            if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                    llama_kv_moe_lend_enabled()) {
+                const llama_kv_cache * kv_chk = llama_sj_kvarn_cache(memory.get());
+                const llama_kv_cache * idx_chk = nullptr;
+                if (const auto * hy_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
+                    idx_chk = hy_idx->get_mem_idx();
+                } else if (const auto * msa = dynamic_cast<const llama_kv_cache_msa *>(memory.get())) {
+                    idx_chk = msa->get_idx();
+                }
+                const bool body_has_tail = kv_chk && kv_chk->elastic_on() && kv_chk->elastic_reserved() > kv_chk->elastic_mapped();
+                const bool idx_has_tail  = idx_chk && idx_chk->elastic_idx_on() && idx_chk->elastic_idx_reserved() > idx_chk->elastic_idx_mapped();
+                kv_lend_banks = body_has_tail || idx_has_tail;
+            }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets);
+                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets, kv_lend_banks);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {
@@ -3381,6 +3396,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
             if (idx_kv && idx_kv->elastic_idx_on()) {
                 elastic_idx_kv = idx_kv;
+                idx_kv->set_elastic_fit_keep_mib(cparams.fit_margin_free_mib);
                 if (elastic_boot_rows == 0) {
                     elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
                 }
@@ -18692,6 +18708,10 @@ void llama_context::b1_cache_resume() {
             } else {
                 b1_ctx_moe_resume_pending = false;
                 b1_ctx_moe_orig_size = 0;
+            }
+            if (kv_moe_lender.active && !moe_cache->suspended() && !moe_cache->kvtail_armed()) {
+                // Any resize() path above disarmed kvtail; re-arm for remaining unmapped KV tail (or disarm cleanly).
+                kv_moe_lend_rearm("b1-resize");
             }
         } else {
             b1_ctx_moe_resume_pending = false;

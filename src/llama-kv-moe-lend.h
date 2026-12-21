@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 // Parse LLAMA_KV_MOE_LEND with explicit override support (used both from env and unit tests).
 static inline bool llama_kv_moe_lend_enabled_from(
@@ -286,3 +287,170 @@ struct llama_kv_moe_lender {
         return full_reset || calls_since_drop >= cooldown_calls;
     }
 };
+
+// Per-stream shrink planner for multi-stream elastic caches (e.g. 8-bit indexer KV):
+// evaluates hysteresis & cooldown independently for each stream s, using boot_cells for stream 0
+// and 0 for streams s > 0 so idle secondary streams can always unmap cleanly back to 0 MiB.
+// Returns true if at least one stream shrinks; streams that do not qualify keep their current count.
+static inline bool llama_kv_moe_lend_plan_stream_shrink(
+        const llama_kv_moe_lender   & lender,
+        const std::vector<uint32_t> & cur_cells,
+        const std::vector<uint32_t> & want_cells,
+        uint32_t                      step_cells,
+        uint32_t                      boot_cells_s0,
+        bool                          full_reset,
+        std::vector<uint32_t>       & target_out) {
+    target_out = cur_cells;
+    bool any_shrink = false;
+    const size_t ns = std::min(cur_cells.size(), want_cells.size());
+    for (size_t s = 0; s < ns; ++s) {
+        if (cur_cells[s] <= want_cells[s]) {
+            continue;
+        }
+        const uint32_t boot_s = (s == 0 ? boot_cells_s0 : 0u);
+        if (lender.should_shrink(cur_cells[s], want_cells[s], step_cells, boot_s, full_reset)) {
+            target_out[s] = want_cells[s];
+            any_shrink = true;
+        }
+    }
+    return any_shrink;
+}
+
+// Decide whether a kvtail_drop() lowering a group's live slots from old_live -> new_live
+// invalidates cached graphs / graph plans sized for batches up to max_batch.
+static inline bool llama_kv_moe_lend_needs_graph_reset(
+        int32_t old_live,
+        int32_t new_live,
+        int64_t max_batch,
+        int64_t n_expert_used,
+        int64_t ep_lim) {
+    if (new_live >= old_live) {
+        return false;
+    }
+    const int64_t batch_cap = (max_batch > 0 && n_expert_used > 0)
+            ? std::min<int64_t>(max_batch * n_expert_used, ep_lim > 0 ? ep_lim : (max_batch * n_expert_used))
+            : 0;
+    return batch_cap > 0 && (int64_t) new_live < batch_cap;
+}
+
+// Compute post-resize re-arm decision (e.g. after B1 step-down resize() disarmed kvtail):
+// returns true and writes new_floor_bytes if the cache still has bytes above the floor needed for
+// remaining unmapped KV tail; returns false if the cache is already at or below that floor.
+static inline bool llama_kv_moe_lend_rearm_floor(
+        size_t   cur_moe_bytes,
+        size_t   remaining_kv_unmapped_bytes,
+        size_t & new_floor_bytes) {
+    new_floor_bytes = cur_moe_bytes;
+    if (cur_moe_bytes == 0 || remaining_kv_unmapped_bytes == 0) {
+        return false;
+    }
+    new_floor_bytes = llama_kv_moe_lend_compute_floor_bytes(cur_moe_bytes, remaining_kv_unmapped_bytes, 0);
+    return new_floor_bytes < cur_moe_bytes;
+}
+
+// Pure per-stream desired cell calculator for elastic contiguous 8-bit indexer KV caches.
+// Shared directly between llama_kv_cache::elastic_idx_compute_want() and CPU regression tests:
+//   - Merges per-stream used_max_p1 with optional batch extra_raw
+//   - Applies pad_step rounding (nk_kv_pad_step) and step_cells quantization
+//   - Retains source streams referenced by pending deferred seq_cp() chains (sc_ssrc -> sc_sdst)
+//     so prepare/shrink never unmaps a pending copy source before update() runs
+//   - Optionally applies active_sinfo n_kv across both explicit strm[] and [s0..s1]
+static inline std::vector<uint32_t> llama_kv_moe_lend_compute_idx_want(
+        uint32_t                      n_stream,
+        uint32_t                      kv_rows,
+        uint32_t                      pad_step,
+        uint32_t                      step_cells,
+        uint32_t                      boot_cells_s0,
+        const std::vector<uint32_t> & used_p1,
+        const std::vector<uint32_t> * extra_raw,
+        const std::vector<uint32_t> & sc_ssrc,
+        const std::vector<uint32_t> & sc_sdst,
+        const std::vector<uint32_t> & sc_n_cells,
+        uint32_t                      sinfo_n_kv,
+        const std::vector<uint32_t> * sinfo_strms,
+        uint32_t                      sinfo_s0,
+        uint32_t                      sinfo_s1,
+        bool                          has_sinfo_range,
+        bool                        * full_reset_out = nullptr) {
+    if (full_reset_out != nullptr) {
+        *full_reset_out = true;
+    }
+    const uint32_t pad = std::max<uint32_t>(256u, pad_step);
+    std::vector<uint32_t> want(n_stream, 0);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        uint32_t used_end = s < used_p1.size() ? used_p1[s] : 0u;
+        if (extra_raw != nullptr && s < extra_raw->size()) {
+            used_end = std::max(used_end, (*extra_raw)[s]);
+        }
+        const uint32_t min_c = (s == 0 ? boot_cells_s0 : 0u);
+        if (used_end > 0 || min_c > 0) {
+            const uint32_t padded = used_end > 0
+                    ? (uint32_t) std::min<uint64_t>(kv_rows, std::max<uint64_t>(pad, (((uint64_t) used_end + pad - 1u) / pad) * pad))
+                    : 0u;
+            want[s] = llama_kv_moe_lend_quantize_cells(padded, step_cells, min_c, kv_rows);
+        }
+    }
+    // Retain source streams referenced by pending deferred seq_cp() chains (reverse order handles 0 -> 1 -> 2).
+    {
+        std::vector<uint32_t> chain_need = want;
+        const size_t n_sc = std::min(sc_ssrc.size(), sc_sdst.size());
+        for (size_t i = n_sc; i > 0; --i) {
+            const size_t k = i - 1;
+            const uint32_t ssrc = sc_ssrc[k];
+            const uint32_t sdst = sc_sdst[k];
+            if (ssrc < n_stream && sdst < n_stream) {
+                const uint32_t copy_cells = (k < sc_n_cells.size())
+                        ? sc_n_cells[k]
+                        : (sdst < used_p1.size() ? used_p1[sdst] : 0u);
+                const uint32_t need_cells = std::max(copy_cells, chain_need[sdst]);
+                if (need_cells > 0) {
+                    const uint32_t padded = (uint32_t) std::min<uint64_t>(kv_rows,
+                            std::max<uint64_t>(pad, (((uint64_t) need_cells + pad - 1u) / pad) * pad));
+                    const uint32_t q = llama_kv_moe_lend_quantize_cells(padded, step_cells, 0u, kv_rows);
+                    chain_need[ssrc] = std::max(chain_need[ssrc], q);
+                    want[ssrc]       = std::max(want[ssrc], q);
+                }
+            }
+        }
+    }
+    if (sinfo_n_kv > 0) {
+        if (sinfo_strms != nullptr) {
+            for (const uint32_t s : *sinfo_strms) {
+                if (s < n_stream) {
+                    const uint32_t q = llama_kv_moe_lend_quantize_cells(sinfo_n_kv, step_cells, s == 0 ? boot_cells_s0 : 0u, kv_rows);
+                    want[s] = std::max(want[s], q);
+                }
+            }
+        }
+        if (has_sinfo_range) {
+            for (uint32_t s = sinfo_s0; s <= sinfo_s1 && s < n_stream; ++s) {
+                const uint32_t q = llama_kv_moe_lend_quantize_cells(sinfo_n_kv, step_cells, s == 0 ? boot_cells_s0 : 0u, kv_rows);
+                want[s] = std::max(want[s], q);
+            }
+        }
+    }
+    if (full_reset_out != nullptr) {
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t min_c = (s == 0 ? boot_cells_s0 : 0u);
+            if (want[s] > min_c) {
+                *full_reset_out = false;
+                break;
+            }
+        }
+    }
+    return want;
+}
+
+// Cap gate for elastic indexer KV mapping under a fit margin target:
+// returns true when either no explicit fit floor is configured (fit_floor == 0) or
+// dev_free retains at least min_keep bytes AFTER mapping `need` bytes.
+static inline bool llama_kv_moe_lend_idx_fits_cap(
+        size_t dev_free,
+        size_t fit_floor,
+        size_t min_keep,
+        size_t need) {
+    if (fit_floor == 0) {
+        return true;
+    }
+    return dev_free >= min_keep && (dev_free - min_keep) >= need;
+}

@@ -27,7 +27,7 @@ public:
     // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
     // dev_budgets: optional per-device byte budgets (overrides total `size` splitting when non-empty; LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still win)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
-                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
+                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {}, bool kv_lend_banks = false);
     ~llama_moe_cache();
 #ifdef LLAMA_MOE_CACHE_TEST
     static LLAMA_API bool test_rejected_resize();
@@ -109,7 +109,7 @@ public:
     // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1): on a suspended cache just resized past what fits, keep live only
     // the slots of live_bytes (the rest retired, mapped later by kvtail_grow); false: not here, nothing changed
     bool   kvtail_prearm(size_t floor_bytes, size_t live_bytes);
-    size_t kvtail_drop(size_t bytes);
+    size_t kvtail_drop(size_t bytes, bool * needs_graph_reset = nullptr);
     size_t kvtail_grow(size_t bytes);
     size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
     size_t kvtail_retired() const;   // bytes kvtail_grow() could map

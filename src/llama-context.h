@@ -1159,6 +1159,7 @@ private:
     llama_kv_cache * elastic_idx_kv = nullptr; // 8-bit indexer KV VMM buffer (LLAMA_KV_MOE_LEND=1)
     llama_kv_moe_lender kv_moe_lender;         // on-demand KV -> MoE cache lending controller (v0.9.3)
     void     kv_moe_lend_init_boot();
+    void     kv_moe_lend_rearm(const char * why);
     void     kv_moe_lend_try_return(ggml_backend_dev_t dev, bool full_reset, const char * why);
     // fork (VISDYN): active temporary VRAM borrow state (token-owned, stream-scoped, strictly reversible)
     struct vram_borrow_state_t {

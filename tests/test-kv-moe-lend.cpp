@@ -7,11 +7,15 @@
 #include "llama-moe-kvtail.h"
 #include "llama-moe-cache-lru.h"
 
+#include "ggml.h"
+#include "ggml-backend.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <utility>
@@ -825,6 +829,199 @@ static void test_non_vmm_fallback() {
     CHECK(out.empty());
 }
 
+// ---- Regression Test 9 (P0 #1): Q8_0 multi-stream partial seq_cp via ggml_view_2d ----
+
+static void test_reg_p0_1_q8_view_2d_copy() {
+    // Mirrors llama-kv-cache.cpp deferred seq_cp for elastic_idx_on():
+    // Q8_0 tensor [128, 64, 2] (row = 136 bytes; 64 rows per stream; 2 streams).
+    // Copy only n_copy = 20 rows from stream 0 -> stream 1 using ggml_view_2d and verify:
+    //   1) exact quantized byte size (20 * 136 = 2720 B, never elements-vs-bytes overflow),
+    //   2) rows [0..20) copied bit-for-bit,
+    //   3) rows [20..64) on stream 1 untouched (simulating unmapped tail pages!).
+    const int64_t  ne0     = 128;
+    const uint32_t kv_rows = 64;
+    const uint32_t n_strm  = 2;
+    const uint32_t n_copy  = 20;
+
+    ggml_init_params p = { 16 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(p);
+    CHECK(ctx != nullptr);
+    ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, ne0, kv_rows, n_strm);
+    CHECK(k != nullptr);
+    const size_t row_b = ggml_row_size(GGML_TYPE_Q8_0, ne0);
+    CHECK(row_b == 136);
+    CHECK(k->nb[1] == row_b);
+    CHECK(k->nb[2] == (size_t) kv_rows * row_b);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+    CHECK(buf != nullptr);
+
+    auto * base = (uint8_t *) k->data;
+    // Fill stream 0 [0..n_copy) with deterministic pattern, [n_copy..kv_rows) with 0xEE poison
+    for (uint32_t r = 0; r < kv_rows; ++r) {
+        std::memset(base + (size_t) r * row_b, r < n_copy ? (int) (0x10u + r) : 0xEE, row_b);
+    }
+    // Fill entire stream 1 with 0x55 sentinel
+    std::memset(base + k->nb[2], 0x55, k->nb[2]);
+
+    ggml_tensor * src_v = ggml_view_2d(ctx, k, k->ne[0], n_copy, k->nb[1], 0 * k->nb[2]);
+    ggml_tensor * dst_v = ggml_view_2d(ctx, k, k->ne[0], n_copy, k->nb[1], 1 * k->nb[2]);
+    ggml_backend_view_init(src_v);
+    ggml_backend_view_init(dst_v);
+    CHECK(ggml_nbytes(src_v) == (size_t) n_copy * row_b);
+    CHECK(ggml_nbytes(dst_v) == (size_t) n_copy * row_b);
+    ggml_backend_tensor_copy(src_v, dst_v);
+
+    // Verify rows [0..n_copy) copied accurately and rows [n_copy..kv_rows) untouched!
+    for (uint32_t r = 0; r < kv_rows; ++r) {
+        const uint8_t want = r < n_copy ? (uint8_t) (0x10u + r) : 0x55u;
+        const uint8_t * dst_row = base + k->nb[2] + (size_t) r * row_b;
+        for (size_t b = 0; b < row_b; ++b) {
+            CHECK(dst_row[b] == want);
+            if (dst_row[b] != want) {
+                break;
+            }
+        }
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
+// ---- Regression Test 10 (P0 #2 + P2 #2): deferred seq_cp retention, pad_step, and [s0..s1] coverage ----
+
+static void test_reg_p0_2_deferred_seq_cp_retention() {
+    const uint32_t n_stream = 4;
+    const uint32_t kv_rows  = 1048576;
+    const uint32_t step     = 16384;
+    const uint32_t boot_s0  = 16384;
+    const uint32_t pad_step = 256;
+
+    // Stream 0 was seq_rm'd (used_p1[0] == 0) while a chained deferred seq_cp (0 -> 1 -> 2, 40000 cells)
+    // is still pending in sc_info! elastic_idx_compute_want MUST retain streams 0 and 1 at >= 49152
+    // so elastic_kv_prepare() never unmaps a pending copy source before update() runs.
+    const std::vector<uint32_t> used_p1    = { 0, 0, 40000, 0 };
+    const std::vector<uint32_t> sc_ssrc    = { 0, 1 };
+    const std::vector<uint32_t> sc_sdst    = { 1, 2 };
+    const std::vector<uint32_t> sc_n_cells = { 40000, 40000 };
+    bool full_reset = true;
+    const auto want = llama_kv_moe_lend_compute_idx_want(
+            n_stream, kv_rows, pad_step, step, boot_s0,
+            used_p1, nullptr, sc_ssrc, sc_sdst, sc_n_cells,
+            0, nullptr, 0, 0, false, &full_reset);
+    CHECK(want.size() == 4);
+    CHECK(want[0] == 49152); // retained despite used_p1[0] == 0!
+    CHECK(want[1] == 49152); // retained by reverse-chain propagation!
+    CHECK(want[2] == 49152);
+    CHECK(want[3] == 0);
+    CHECK(!full_reset);      // must NOT trigger full_reset while sc_info retains streams!
+
+    // Also verify P2 #2: active_sinfo [s0..s1] covers interior stream 1 even when strm[] only lists {0, 2}!
+    const std::vector<uint32_t> empty_sc;
+    const std::vector<uint32_t> used_zero = { 0, 0, 0, 0 };
+    const std::vector<uint32_t> strms = { 0, 2 };
+    const auto want_sinfo = llama_kv_moe_lend_compute_idx_want(
+            n_stream, kv_rows, pad_step, step, boot_s0,
+            used_zero, nullptr, empty_sc, empty_sc, empty_sc,
+            32768, &strms, /*s0=*/0, /*s1=*/2, /*has_sinfo_range=*/true, &full_reset);
+    CHECK(want_sinfo[0] == 32768);
+    CHECK(want_sinfo[1] == 32768); // interior stream in [s0..s1] covered!
+    CHECK(want_sinfo[2] == 32768);
+    CHECK(want_sinfo[3] == 0);
+}
+
+// ---- Regression Test 11 (P1 #3): fit_margin_free_mib cap gate on elastic indexer growth ----
+
+static void test_reg_p1_3_fit_margin_cap_gate() {
+    constexpr size_t MiB = size_t(1) << 20;
+    const size_t fit_floor = 1024 * MiB; // headed 8/10/12 GB cap margin
+    const size_t min_keep  = std::max(size_t(128) * MiB, fit_floor);
+    const size_t need      = 64 * MiB;
+
+    // Below min_keep + need -> MUST refuse mapping (prevents headed VRAM cap overrun!)
+    CHECK(!llama_kv_moe_lend_idx_fits_cap(1050 * MiB, fit_floor, min_keep, need));
+    CHECK(!llama_kv_moe_lend_idx_fits_cap(1087 * MiB, fit_floor, min_keep, need));
+    // Exactly at min_keep + need -> allowed
+    CHECK( llama_kv_moe_lend_idx_fits_cap(1088 * MiB, fit_floor, min_keep, need));
+    CHECK( llama_kv_moe_lend_idx_fits_cap(2048 * MiB, fit_floor, min_keep, need));
+    // Unset fit_floor (0) -> never artificially blocks
+    CHECK( llama_kv_moe_lend_idx_fits_cap(32 * MiB, 0, 128 * MiB, need));
+}
+
+// ---- Regression Test 12 (P1 #4): per-stream shrink evaluation & s > 0 boot floor == 0 ----
+
+static void test_reg_p1_4_per_stream_shrink_and_secondary_floor() {
+    const uint32_t step = 16384;
+    const uint32_t boot_s0 = 16384;
+    llama_kv_moe_lender lender;
+    lender.init(4096, 8192, 4096, 1000, 1000, 500, /*hyst_steps=*/2, /*cooldown=*/8);
+
+    // Case A: After cooldown, stream 0 drops by 1 step (< hyst=2, MUST NOT shrink),
+    // stream 1 drops by 4 steps (>= hyst=2, MUST shrink), stream 2 stays flat, stream 3 drops to 0 (MUST shrink to 0).
+    lender.note_reclaim(1024, 2048, 100000);
+    for (int i = 0; i < 8; ++i) { lender.tick_call(65536, 2048); }
+    const std::vector<uint32_t> cur_a  = { 4 * step, 6 * step, 3 * step, 1 * step };
+    const std::vector<uint32_t> want_a = { 3 * step, 2 * step, 3 * step, 0u       };
+    std::vector<uint32_t> target_a;
+    CHECK(llama_kv_moe_lend_plan_stream_shrink(lender, cur_a, want_a, step, boot_s0, false, target_a));
+    CHECK(target_a[0] == 4 * step); // did NOT shrink (1 step < hyst=2)
+    CHECK(target_a[1] == 2 * step); // shrunk (4 steps >= hyst=2)
+    CHECK(target_a[2] == 3 * step); // unchanged
+    CHECK(target_a[3] == 0u);       // secondary stream (s > 0) shrunk all the way to 0!
+
+    // Case B: During cooldown (calls_since_drop == 0), idle secondary stream s > 0 resetting to 0
+    // MUST still unmap cleanly (its own boot floor is 0, NOT boot_s0!), while partial drops wait for cooldown.
+    lender.note_reclaim(512, 2560, 100000);
+    CHECK(lender.calls_since_drop == 0);
+    const std::vector<uint32_t> cur_b  = { 4 * step, 6 * step, 1 * step, 0u };
+    const std::vector<uint32_t> want_b = { 2 * step, 2 * step, 0u,       0u };
+    std::vector<uint32_t> target_b;
+    CHECK(llama_kv_moe_lend_plan_stream_shrink(lender, cur_b, want_b, step, boot_s0, false, target_b));
+    CHECK(target_b[0] == 4 * step); // waiting on cooldown
+    CHECK(target_b[1] == 6 * step); // waiting on cooldown
+    CHECK(target_b[2] == 0u);       // secondary stream reset to its boot floor (0) immediately!
+    CHECK(target_b[3] == 0u);
+}
+
+// ---- Regression Test 13 (P1 #6): B1 step-down resize() re-arm or clean disarm ----
+
+static void test_reg_p1_6_b1_resize_rearm() {
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t GiB = size_t(1) << 30;
+
+    // Cache stepped down to 4.5 GiB with 2.0 GiB unmapped KV tail remaining -> re-arm with floor = 4.5 GiB - 2.0 GiB - 64 MiB.
+    size_t new_floor = 0;
+    CHECK(llama_kv_moe_lend_rearm_floor(4608 * MiB, 2048 * MiB, new_floor));
+    CHECK(new_floor == (4608 - 2048 - 64) * MiB);
+
+    // Remaining unmapped KV tail is 0 (KV already 100% mapped) -> disarm cleanly (false).
+    CHECK(!llama_kv_moe_lend_rearm_floor(4 * GiB, 0, new_floor));
+    CHECK(new_floor == 4 * GiB);
+
+    // Cache is 0 -> disarm cleanly (false).
+    CHECK(!llama_kv_moe_lend_rearm_floor(0, 2 * GiB, new_floor));
+}
+
+// ---- Regression Test 14 (P1 #7): n_live capacity & graph reset when n_live drops below max_batch * n_used ----
+
+static void test_reg_p1_7_live_cap_and_graph_reset() {
+    // Example: max_batch=512, n_expert_used=8, ep_lim=128 -> batch_cap = min(4096, 128) = 128.
+    // Dropping 1000 -> 600 stays >= 128 -> NO graph reset needed.
+    CHECK(!llama_kv_moe_lend_needs_graph_reset(1000, 600, 512, 8, 128));
+    // Dropping 200 -> 128 stays >= 128 -> NO graph reset needed.
+    CHECK(!llama_kv_moe_lend_needs_graph_reset(200, 128, 512, 8, 128));
+    // Dropping 200 -> 96 crosses below 128 -> MUST reset graphs & gf_res_prev!
+    CHECK( llama_kv_moe_lend_needs_graph_reset(200, 96, 512, 8, 128));
+    // Dropping 96 -> 64 (still below 128) -> MUST reset graphs & gf_res_prev!
+    CHECK( llama_kv_moe_lend_needs_graph_reset(96, 64, 512, 8, 128));
+    // No drop (64 -> 64) -> NO graph reset.
+    CHECK(!llama_kv_moe_lend_needs_graph_reset(64, 64, 512, 8, 128));
+
+    // Also test case where max_batch * n_used < ep_lim (e.g., max_batch=8, n_used=4, ep_lim=128 -> cap=32).
+    CHECK(!llama_kv_moe_lend_needs_graph_reset(64, 32, 8, 4, 128));
+    CHECK( llama_kv_moe_lend_needs_graph_reset(64, 24, 8, 4, 128));
+}
+
 int main() {
     test_kill_switch_and_defaults();
     test_boot_borrow_and_floor();
@@ -834,11 +1031,17 @@ int main() {
     test_multislot_seq_rm();
     test_oom_floor_fallback();
     test_non_vmm_fallback();
+    test_reg_p0_1_q8_view_2d_copy();
+    test_reg_p0_2_deferred_seq_cp_retention();
+    test_reg_p1_3_fit_margin_cap_gate();
+    test_reg_p1_4_per_stream_shrink_and_secondary_floor();
+    test_reg_p1_6_b1_resize_rearm();
+    test_reg_p1_7_live_cap_and_graph_reset();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test-kv-moe-lend: %d FAILED\n", g_fail);
         return 1;
     }
-    std::fprintf(stderr, "test-kv-moe-lend: ALL 8 SUITES OK\n");
+    std::fprintf(stderr, "test-kv-moe-lend: ALL 14 SUITES OK\n");
     return 0;
 }

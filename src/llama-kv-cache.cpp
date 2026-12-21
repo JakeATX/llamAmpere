@@ -1049,7 +1049,7 @@ llama_kv_cache::llama_kv_cache(
     elastic_kv_lend_active  = kv_lend_req;
     const uint32_t idx_lend_step = llama_kv_moe_lend_step_pos();
     const bool elastic_idx_req = llama_kv_moe_lend_idx_enabled() && has_host_moe &&
-            !sj_kvarn.enabled() && !v_trans && !other && offload &&
+            !sj_kvarn.enabled() && is_mla && !v_trans && !other && offload &&
             kv_stream_stage_bytes == 0 && idx_ring_rows == 0 && !k_host_mapped &&
             !is_indexer && model.devices.size() == 1 && kv_size > idx_lend_step &&
             name_tag != nullptr && std::strcmp(name_tag, "idx_") == 0;
@@ -5849,12 +5849,12 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                         if (!src || !dst || src->view_src == nullptr || src->view_src->buffer != elastic_idx_buf) {
                             continue;
                         }
-                        const size_t copy_bytes = (size_t) std::min<uint32_t>(n_cells, (uint32_t) src->ne[1]) * src->nb[1];
-                        if (copy_bytes == 0) {
+                        const uint32_t n_copy = std::min<uint32_t>(n_cells, (uint32_t) src->ne[1]);
+                        if (n_copy == 0) {
                             continue;
                         }
-                        ggml_tensor * src_v = ggml_view_1d(cctx.get(), src->view_src, (int64_t) copy_bytes, (size_t) ssrc * src->view_src->nb[2]);
-                        ggml_tensor * dst_v = ggml_view_1d(cctx.get(), dst->view_src, (int64_t) copy_bytes, (size_t) sdst * dst->view_src->nb[2]);
+                        ggml_tensor * src_v = ggml_view_2d(cctx.get(), src->view_src, src->ne[0], n_copy, src->nb[1], (size_t) ssrc * src->view_src->nb[2]);
+                        ggml_tensor * dst_v = ggml_view_2d(cctx.get(), dst->view_src, dst->ne[0], n_copy, dst->nb[1], (size_t) sdst * dst->view_src->nb[2]);
                         ggml_backend_view_init(src_v);
                         ggml_backend_view_init(dst_v);
                         ggml_backend_tensor_copy(src_v, dst_v);

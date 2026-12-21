@@ -787,6 +787,10 @@ public:
     uint32_t elastic_idx_step_cells() const { return elastic_idx_step; }
     uint32_t elastic_idx_boot_cells_count() const { return elastic_idx_boot_cells; }
     const std::vector<uint32_t> & elastic_idx_mapped_vec() const { return elastic_idx_mapped_cells; }
+    std::vector<uint32_t> elastic_idx_compute_want(
+            const slot_info             * active_sinfo,
+            const std::vector<uint32_t> * extra_raw      = nullptr,
+            bool                        * full_reset_out = nullptr) const;
     bool   elastic_idx_fit_cells(const std::vector<uint32_t> & want_cells, bool allow_unmap);
     bool   elastic_idx_sync(const slot_info * active_sinfo, bool allow_unmap);
     bool   elastic_idx_ensure_stream_cells(uint32_t strm, uint32_t n_cells);
