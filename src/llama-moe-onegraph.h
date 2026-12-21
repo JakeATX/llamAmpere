@@ -29,10 +29,12 @@
 bool llama_moe_og_nano_auto_wanted(); // not LLAMA_NANO_OG_AUTO=0 and LLAMA_MOE_ONEGRAPH unset
 
 struct llama_moe_og {
-    // serve(rec, copies, upd): runs on the worker under mu. It plans the lookup and appends the copies of the missing
+    // serve(rec, copies, upd, cs_slot): runs on the worker under mu. It plans the lookup and appends the copies of the missing
     // experts plus incremental (table_index, new_slot) updates. Returns 1 if it changed the slot maps, else 0.
+    // cs_slot is non-null only when GGML_MOE_CPU_SPLIT=1 and rec.need != 0.
     using serve_fn        = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
-                                              std::vector<std::pair<int32_t, int32_t>> & upd)>;
+                                              std::vector<std::pair<int32_t, int32_t>> & upd,
+                                              ggml_moe_og_cs_slot * cs_slot)>;
     // verify_serve_fn (Section 9): verify-aware MTP multi-row planner under mu; may populate out_slots[] with
     // temporary staging slots [n_slots, n_slots + vstage_slots) without mutating slot maps.
     using verify_serve_fn = std::function<int(const ggml_moe_og_rec & rec, int32_t n_guaranteed,
@@ -60,7 +62,8 @@ struct llama_moe_og {
     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                  const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
                                  int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0,
-                                 bool pre_pinned = false, bool enable_exact_pf = false, bool enable_idle_pf = false);
+                                 bool pre_pinned = false, bool enable_exact_pf = false, bool enable_idle_pf = false,
+                                 bool enable_cpu_split = false);
     ~llama_moe_og();
 
     int active_mode() const { return mode_val; }
@@ -69,6 +72,8 @@ struct llama_moe_og {
     int32_t prefetch_k() const { return pf_k_val; }
     bool exact_pf_active() const { return exact_pf_on && ring_dev != nullptr && mode_val == 1; }
     bool exact_verify_active() const { return exact_pf_active() && vstage_slots > 0 && (bool) verify_serve; }
+    bool cpu_split_active() const { return cs_ring != nullptr && mode_val == 1; }
+    ggml_moe_og_cs_ring * cpu_split_ring() const { return cs_ring; }
     // Blocker #4: true only while worker is serving a GGML_MOE_OG_REC_EXACT request under mu.
     bool in_exact_serve() const { return cur_serve_exact; }
 
@@ -87,8 +92,11 @@ struct llama_moe_og {
     ggml_tensor * dev_map() const { return map; }
     ggml_tensor * dev_ctrl() const { return ctrl; }
 
-    // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]
-    ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
+    // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]; x_latent is optional [K1, T] for CPU-split
+    ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used,
+            ggml_tensor * x_latent = nullptr) const;
+    // ONEGRAPH CPU-split join node: splices host-computed outputs into GPU down output [K1, R, T]
+    ggml_tensor * cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
     // non-blocking async layer-ahead prefetch submit node for predicted experts of `tgt_layer` (map row `tgt_row`)
     ggml_tensor * prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const;
     // exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1): two-phase BEGIN (before mixer) and WAIT/WAIT_UP/WAIT_DOWN
@@ -152,11 +160,13 @@ private:
     ggml_backend_buffer_t buf_ring        = nullptr;
     ggml_backend_buffer_t buf_pf_ring     = nullptr;
     ggml_backend_buffer_t buf_exact_ext   = nullptr;
+    ggml_backend_buffer_t buf_cs_ring     = nullptr;
     ggml_tensor * map             = nullptr; // I32 [n_expert, n_rows]
     ggml_tensor * ctrl            = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_tensor * pf_tags         = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K]
     ggml_tensor * pf_stamp        = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS]
     ggml_tensor * exact_stats_dev = nullptr; // I8  [sizeof(ggml_moe_og_exact_stats)] in GPU VRAM (read once at teardown)
+    ggml_tensor * cs_layer_seq    = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS] in GPU VRAM (CPU-split active seq per layer)
     ggml_context * ctx_remap = nullptr;          // PFPRIOR
     ggml_backend_buffer_t buf_remap = nullptr;   // PFPRIOR
     ggml_tensor * pf_remap = nullptr;            // PFPRIOR: I32 [n_route, n_rows]
@@ -166,6 +176,7 @@ private:
     ggml_moe_og_ring        * ring_dev    = nullptr; // device address of the ring (may differ from ring on WDDM)
     ggml_moe_og_pf_ring     * pf_ring     = nullptr;
     ggml_moe_og_exact_ext   * exact_ext   = nullptr;
+    ggml_moe_og_cs_ring     * cs_ring     = nullptr;
     bool exact_pf_on = false;
     bool cur_serve_exact = false;
     int32_t vstage_slots = 0;

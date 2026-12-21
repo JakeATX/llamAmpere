@@ -48,7 +48,7 @@ bool llama_moe_og::is_explicit() {
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
                                     int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned, bool enable_exact_pf,
-                                    bool enable_idle_pf) {
+                                    bool enable_idle_pf, bool enable_cpu_split) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -278,7 +278,33 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         }
     }
 
-    const size_t n_dev_tensors = og->pf_ring ? 4 : (og->exact_pf_on ? 3 : 2);
+    if (enable_cpu_split && mode_val == 1) {
+        og->buf_cs_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_cs_ring));
+        if (og->buf_cs_ring && ggml_backend_buffer_get_type(og->buf_cs_ring) == host_buft) {
+            auto * cs_host = (ggml_moe_og_cs_ring *) ggml_backend_buffer_get_base(og->buf_cs_ring);
+            void * cs_dev  = host_alias(main, cs_host, sizeof(ggml_moe_og_cs_ring));
+            if (cs_dev != nullptr) {
+                memset(cs_host, 0, sizeof(ggml_moe_og_cs_ring));
+                const char * ta = getenv("GGML_MOE_CPU_SPLIT_TIMEOUT_ABORT");
+                cs_host->timeout_abort = (ta && atoi(ta) != 0) ? 1 : 0;
+                cs_host->enabled       = 1;
+                og->cs_ring            = cs_host;
+                og->ring->cs_ring_ptr  = (uint64_t) (uintptr_t) cs_dev;
+            } else {
+                ggml_backend_buffer_free(og->buf_cs_ring);
+                og->buf_cs_ring = nullptr;
+                LLAMA_LOG_WARN("%s: [ONEGRAPH-CPU-SPLIT] off: sidecar ring has no device address\n", __func__);
+            }
+        } else {
+            if (og->buf_cs_ring) {
+                ggml_backend_buffer_free(og->buf_cs_ring);
+                og->buf_cs_ring = nullptr;
+            }
+            LLAMA_LOG_WARN("%s: [ONEGRAPH-CPU-SPLIT] off: no pinned host memory for sidecar ring\n", __func__);
+        }
+    }
+
+    const size_t n_dev_tensors = (og->pf_ring ? 4 : (og->exact_pf_on ? 3 : 2)) + (og->cs_ring ? 1 : 0);
     const int64_t ctrl_bytes = og->exact_pf_on ? GGML_MOE_OG_CTRL_BYTES_EXACT : GGML_MOE_OG_CTRL_BYTES;
     ggml_init_params params = { n_dev_tensors * ggml_tensor_overhead(), nullptr, true };
     og->ctx_dev = ggml_init(params);
@@ -296,6 +322,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         ggml_set_name(og->pf_tags,  "moe_og.pf_tags");
         ggml_set_name(og->pf_stamp, "moe_og.pf_stamp");
     }
+    if (og->cs_ring) {
+        og->cs_layer_seq = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_MAX_LAYERS);
+        ggml_set_name(og->cs_layer_seq, "moe_og.cs_layer_seq");
+    }
     og->buf_dev = ggml_backend_alloc_ctx_tensors_from_buft(og->ctx_dev, buft);
     if (!og->buf_dev) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: no device memory for the slot table\n", __func__);
@@ -310,6 +340,9 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     if (og->pf_ring && og->pf_tags && og->pf_stamp) {
         ggml_moe_og_store_rel(&og->pf_ring->d_tags_ptr,  (uint64_t) (uintptr_t) og->pf_tags->data);
         ggml_moe_og_store_rel(&og->pf_ring->d_stamp_ptr, (uint64_t) (uintptr_t) og->pf_stamp->data);
+    }
+    if (og->cs_ring && og->cs_layer_seq && og->cs_layer_seq->data) {
+        ggml_moe_og_store_rel(&og->cs_ring->d_layer_seq_ptr, (uint64_t) (uintptr_t) og->cs_layer_seq->data);
     }
 
     og->table.assign((size_t) n_expert*n_rows, 0);
@@ -386,12 +419,36 @@ llama_moe_og::~llama_moe_og() {
     if (buf_dev)       { ggml_backend_buffer_free(buf_dev); }
     if (buf_pf_ring)   { ggml_backend_buffer_free(buf_pf_ring); }
     if (buf_exact_ext) { ggml_backend_buffer_free(buf_exact_ext); }
+    if (buf_cs_ring)   { ggml_backend_buffer_free(buf_cs_ring); }
     if (buf_ring)      { ggml_backend_buffer_free(buf_ring); }
     if (ctx_dev)       { ggml_free(ctx_dev); }
 }
 
-ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
-    return ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used,
+        ggml_tensor * x_latent) const {
+    ggml_tensor * node = ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+    if (node && x_latent && cs_ring) {
+        node->src[4] = x_latent;
+        node->src[5] = cs_layer_seq;
+    }
+    return node;
+}
+
+ggml_tensor * llama_moe_og::cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+    if (!cs_ring || !cs_layer_seq || !ring_dev || !experts || experts->type != GGML_TYPE_F32 || !ggml_is_contiguous(experts)) {
+        return nullptr;
+    }
+    ggml_tensor * node = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, experts->ne[0], experts->ne[1], experts->ne[2]);
+    int32_t op_p[8] = { row, layer, n_slots, n_used, 2000, GGML_MOE_OG_MODE_CPU_JOIN, 0, 0 };
+    const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
+    memcpy(op_p + 6, &ring_i, sizeof(ring_i));
+    memcpy(node->op_params, op_p, sizeof(op_p));
+    node->op     = GGML_OP_MOE_OG_SLOTS;
+    node->src[0] = experts;
+    node->src[1] = map;
+    node->src[2] = ctrl;
+    node->src[3] = cs_layer_seq;
+    return node;
 }
 
 ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used,
@@ -925,7 +982,9 @@ void llama_moe_og::run() {
                             copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
                 } else {
                     cur_serve_exact = exact_pf_on && ((rec_ext.flags & GGML_MOE_OG_REC_EXACT) != 0);
-                    changed = serve(rec, copies, raw_upd);
+                    ggml_moe_og_cs_slot * cs_slot = (cs_ring != nullptr && rec.need != 0 && !cur_serve_exact)
+                        ? &cs_ring->slot[s % GGML_MOE_OG_CS_RING] : nullptr;
+                    changed = serve(rec, copies, raw_upd, cs_slot);
                     cur_serve_exact = false;
                 }
                 upd.clear();
