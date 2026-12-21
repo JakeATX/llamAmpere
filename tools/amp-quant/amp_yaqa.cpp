@@ -1264,6 +1264,11 @@ struct AmpReverseTape::Impl {
     int                             n_threads           = 4;
     int32_t                         n_vocab             = 0;
     int32_t                         pos_offset          = 0;
+    int32_t                         continue_from       = -1; // EXTREV-LONGCAL one-shot (see set_continue_from)
+    int64_t                         base_val_cap        = 16777216LL; // EXTREV-LONGCAL set_capture_limits
+    uint64_t                        large_cap_budget    = 0;
+    uint64_t                        large_cap_used      = 0;
+    bool                            large_cap_warned    = false;
     bool                            parallel_logit_grad = false;
     bool                            profile_first_seq   = false;
     int32_t                         seq_call_count      = 0;
@@ -1384,6 +1389,15 @@ void AmpReverseTape::set_target_weights(const std::unordered_set<std::string> & 
 void AmpReverseTape::set_use_cuda(bool use_cuda) { impl_->use_cuda = use_cuda; }
 void AmpReverseTape::set_n_threads(int n_threads) { impl_->n_threads = std::max(1, n_threads); }
 void AmpReverseTape::set_n_vocab(int32_t n_vocab) { impl_->n_vocab = n_vocab; }
+
+void AmpReverseTape::set_capture_limits(int64_t base_val_cap, uint64_t large_budget_bytes) {
+    impl_->base_val_cap     = (base_val_cap > 0) ? base_val_cap : 16777216LL;
+    impl_->large_cap_budget = large_budget_bytes;
+}
+
+void AmpReverseTape::set_continue_from(int32_t base_pos) {
+    impl_->continue_from = (base_pos >= 0) ? base_pos : -1;
+}
 void AmpReverseTape::set_enable_gdn_grad(bool enable) {
     if (impl_->enable_gdn_grad != enable) {
         impl_->enable_gdn_grad = enable;
@@ -1470,7 +1484,21 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     ++imp.cap_nodes_taken;
     ggml_backend_buffer_t tbuf = tensor_backing_buffer(t);
     const bool big_y_cap = (nd.op == GGML_OP_MUL_MAT_ID || nd.op == GGML_OP_MUL_MAT) && (bool) imp.need_linear_y_fn;
-    const int64_t val_cap = big_y_cap ? 67108864LL : 16777216LL;
+    int64_t val_cap = big_y_cap ? std::max<int64_t>(67108864LL, imp.base_val_cap) : imp.base_val_cap;
+    // EXTREV-LONGCAL: oversized float nodes (deep K/V views) are captured within a per-sequence host-RAM budget.
+    bool large_cap = false;
+    if ((want & Impl::CAP_NEED_VAL) && nel > val_cap && imp.large_cap_budget > 0 && tbuf &&
+        (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16)) {
+        if (imp.large_cap_used + (uint64_t) nel * sizeof(float) <= imp.large_cap_budget) {
+            val_cap   = nel;
+            large_cap = true;
+        } else if (!imp.large_cap_warned) {
+            imp.large_cap_warned = true;
+            fprintf(stderr, "[amp-tape] WARNING: large-node capture budget %.2f GiB exhausted at node '%s' (%lld elems); "
+                            "later oversized nodes are not captured\n",
+                    (double) imp.large_cap_budget / 1073741824.0, t->name, (long long) nel);
+        }
+    }
     if ((want & Impl::CAP_NEED_VAL) && nel > 0 && nel <= val_cap && tbuf) {
         if (t->type == GGML_TYPE_I32) {
             capture_tensor_i32(t, nd.val_i32);
@@ -1478,6 +1506,7 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
             capture_tensor_i64(t, nd.val_i64);
         } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
             nd.has_val = capture_tensor_f32(t, nd.val_f32, val_cap);
+            if (large_cap && nd.has_val) imp.large_cap_used += (uint64_t) nel * sizeof(float);
         }
     }
 
@@ -1557,6 +1586,10 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.cb_d2h_ms  = 0.0;
     imp.cap_nodes_taken = 0;
     imp.n_dropped_ops = 0;
+    imp.large_cap_used = 0;
+    imp.large_cap_warned = false;
+    const int32_t cont_base = imp.continue_from; // EXTREV-LONGCAL: -1 = normal (clear memory, positions from 0)
+    imp.continue_from = -1;
     imp.skip_lm_head_capture = true;
     imp.ms_mulmat_deq = 0.0;
     imp.ms_mulmat_gemm = 0.0;
@@ -1566,7 +1599,9 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.gpu_direct_hits = 0;
     imp.gpu_flash_hits = 0;
 
-    const int64_t cap_key = ((int64_t) n_tok << 32) | (int64_t) (uint32_t) n_prefix;
+    // Continued calls share one profile per n_tok (bit 31 marker); nodes whose size differs are captured anyway.
+    const int64_t cap_key = (cont_base >= 0) ? (((int64_t) n_tok << 32) | (int64_t) 0x80000000u)
+                                             : (((int64_t) n_tok << 32) | (int64_t) (uint32_t) n_prefix);
     auto cpit = imp.cap_profiles.find(cap_key);
     imp.active_cap_prof = (cpit != imp.cap_profiles.end()) ? &cpit->second : nullptr;
     ++imp.seq_call_count;
@@ -1578,7 +1613,11 @@ double AmpReverseTape::run_sequence_backward_draws(
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
     imp.n_vocab = n_vocab;
 
-    llama_memory_clear(llama_get_memory(lctx), true);
+    const int32_t base_pos = (cont_base >= 0) ? cont_base : 0;
+    if (cont_base < 0) {
+        llama_memory_clear(llama_get_memory(lctx), true);
+    }
+    imp.pos_offset = base_pos;
     common_batch batch(lctx);
     if (prefix_toks && n_prefix > 0) {
         const int32_t pchunk = std::max<int32_t>(1, std::min<int32_t>(n_tok, (int32_t) llama_n_batch(lctx)));
@@ -1587,14 +1626,14 @@ double AmpReverseTape::run_sequence_backward_draws(
             const int32_t cur = std::min<int32_t>(pchunk, n_prefix - pos);
             batch.clear();
             for (int32_t k = 0; k < cur; ++k) {
-                batch.add(prefix_toks[pos + k], pos + k, 0, /*output=*/false);
+                batch.add(prefix_toks[pos + k], base_pos + pos + k, 0, /*output=*/false);
             }
             if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
                 if (err_out) *err_out = "prefix prefill failed in reverse tape";
                 return -1.0;
             }
         }
-        imp.pos_offset = n_prefix;
+        imp.pos_offset = base_pos + n_prefix;
     }
 
     batch.clear();
@@ -1815,6 +1854,8 @@ bool AmpReverseTape::eval_cgraph_backward(
     imp.cb_d2h_ms = 0.0;
     imp.cap_nodes_taken = 0;
     imp.n_dropped_ops = 0;
+    imp.large_cap_used = 0;
+    imp.large_cap_warned = false;
     imp.active_cap_prof = nullptr;
     imp.skip_lm_head_capture = false;
     imp.n_vocab = 0;
@@ -4769,6 +4810,12 @@ std::string amp_compute_yaqa_cache_hex(
     ysha.update_pod(opts.yaqa_draws);
     ysha.update_pod(opts.max_yaqa_m);
     ysha.update_pod(opts.seed);
+    if (opts.depth_sched.enabled) {
+        // EXTREV-LONGCAL: hashed only when ON (OFF fingerprints unchanged).
+        ysha.update_str("depth-sched-v1:");
+        ysha.update_pod(opts.depth_sched.min_pos);
+        ysha.update_pod(opts.depth_sched.max_pos);
+    }
     const uint8_t y_gdn    = opts.enable_gdn_grad ? 1u : 0u;
     const uint8_t y_kcb    = opts.keep_cal_b ? 1u : 0u;
     const uint8_t y_moe    = opts.include_moe_diag ? 1u : 0u;
@@ -4891,7 +4938,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const uint64_t total_load_sz = (model_src.total_size_bytes > 0) ? model_src.total_size_bytes : model_sz;
     const int32_t eff_ngl = (opts.n_gpu_layers >= 0)
         ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
-        : amp_estimate_auto_ngl(opts.model_path, total_load_sz, opts.cpu_only, opts.vram_budget_gib, 3.0);
+        : amp_estimate_auto_ngl(opts.model_path, total_load_sz, opts.cpu_only, opts.vram_budget_gib,
+                                3.0 + (opts.depth_sched.enabled   // EXTREV-LONGCAL: F32 KV up to the band end
+                                       ? amp_depth_kv_cache_gib(opts.model_path,
+                                             std::min<int64_t>(131072, opts.depth_sched.max_pos > 0 ? opts.depth_sched.max_pos : 131072), 4.0)
+                                       : 0.0));
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = eff_ngl;
@@ -4945,6 +4996,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const char * chat_tmpl = llama_model_chat_template(model, nullptr);
     const int64_t tok_pool_cap = std::clamp<int64_t>(opts.n_tokens, 4096LL, 4194304LL);
     std::vector<llama_token> all_toks;
+    std::vector<std::vector<llama_token>> depth_docs; // EXTREV-LONGCAL: whole docs, only kept when depth_sched is on
+    std::vector<std::vector<uint8_t>>     depth_docs_tgt; // token flags per depth doc (only with depth + tmask)
     std::vector<uint8_t> all_tgt; // EXTREV-MTOKLOSS token flags (only when opts.tmask)
     if (opts.tmask) {
         AmpTmaskCorpus tc;
@@ -4956,6 +5009,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
         calib_text.clear();
         calib_text.shrink_to_fit();
+        if (opts.depth_sched.enabled) {
+            // EXTREV-LONGCAL x MTOKLOSS: deep windows come from whole sessions; keep their target flags aligned.
+            depth_docs     = tc.docs;
+            depth_docs_tgt = tc.docs_tgt;
+        }
         all_toks = std::move(tc.flat);
         all_tgt  = std::move(tc.flat_tgt);
         // Masked windows skip context-only stretches, so keep the whole file (up to the 4M safety cap), not n_tokens.
@@ -4968,6 +5026,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         std::vector<std::vector<llama_token>> dummy_docs;
         amp_tokenize_calib_docs_preserving_controls(
             vocab, amp_split_calib_text_docs_with_delims(calib_text), dummy_docs, all_toks);
+        if (opts.depth_sched.enabled) depth_docs = std::move(dummy_docs);
         calib_text.clear();
         calib_text.shrink_to_fit();
         if ((int64_t) all_toks.size() > tok_pool_cap) {
@@ -4999,14 +5058,83 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         return sum;
     }
     const int32_t seq_len = std::clamp<int32_t>(opts.seq_len, 32, 512);
-    const int64_t n_seqs  = std::max<int64_t>(1, opts.n_tokens / seq_len);
+
+    // EXTREV-LONGCAL: Fisher windows sampled inside the depth band of long docs. Each doc is prefilled once (forward
+    // only) up to its first window; later windows of the same doc continue the context (tape.set_continue_from).
+    struct DepthWin { size_t doc; int32_t start; int32_t prev_end; }; // prev_end < 0 = first window of its doc
+    std::vector<DepthWin> depth_wins;
+    std::vector<std::vector<uint8_t>> depth_docs_lmask; // logit masks per depth doc (only with depth + tmask)
+    int32_t depth_ctx = 0;
+    if (opts.depth_sched.enabled) {
+        if (depth_docs.empty()) {
+            // Built-in corpus: ask for genuine long segments reaching the band.
+            AmpCalibMixRecipe drec;
+            drec.frac_deep_100k = 0.5;
+            drec.deep_ctx_len   = std::max<int32_t>(opts.depth_sched.max_pos, opts.depth_sched.min_pos + 8 * seq_len);
+            const size_t dbytes = (size_t) std::min<int64_t>(64LL << 20, std::max<int64_t>(8LL << 20, (int64_t) drec.deep_ctx_len * 12LL));
+            for (const auto & seg : build_calibration_segments(dbytes, drec)) {
+                if (!seg.is_deep) continue;
+                std::vector<llama_token> st = amp_tokenize_calib_segment(vocab, chat_tmpl, seg, nullptr);
+                if (!st.empty()) depth_docs.push_back(std::move(st));
+            }
+        }
+        const int32_t ctx_train = llama_model_n_ctx_train(model);
+        const int64_t len_cap = std::min<int64_t>(131072, ctx_train > 0 ? (int64_t) ctx_train : 131072);
+        std::vector<size_t> lens;
+        for (const auto & d : depth_docs) lens.push_back((size_t) std::min<int64_t>((int64_t) d.size(), len_cap));
+        const std::vector<AmpDepthPlanEntry> plan = amp_plan_depth_windows(lens, seq_len, opts.depth_sched, opts.n_tokens);
+        for (const auto & e : plan) {
+            int32_t prev_end = -1;
+            for (int32_t st : e.starts) {
+                depth_wins.push_back({ e.doc, st, prev_end });
+                prev_end = st + seq_len;
+            }
+            depth_ctx = std::max<int32_t>(depth_ctx, e.starts.back() + seq_len + 1);
+        }
+        if (opts.tmask) {
+            // EXTREV-LONGCAL x MTOKLOSS: keep only deep windows holding a model-written logit position; re-chain prev_end.
+            depth_docs_lmask.resize(depth_docs.size());
+            for (size_t d = 0; d < depth_docs.size(); ++d) depth_docs_lmask[d] = amp_tmask_logit_mask(depth_docs_tgt[d]);
+            std::vector<DepthWin> kept;
+            for (const auto & w : depth_wins) {
+                if (amp_tmask_count(depth_docs_lmask[w.doc], (size_t) w.start, (size_t) seq_len) == 0) continue;
+                const int32_t prev = (!kept.empty() && kept.back().doc == w.doc) ? kept.back().start + seq_len : -1;
+                kept.push_back({ w.doc, w.start, prev });
+            }
+            printf("[amp-yaqa] DEPTH-SAMPLE x TMASK: %zu of %zu deep windows hold model-written positions\n", kept.size(), depth_wins.size());
+            depth_wins.swap(kept);
+        }
+        printf("[amp-yaqa] DEPTH-SAMPLE ENGAGED: band=%s | %zu/%zu docs reach the band | %zu Fisher windows x %d tok | ctx=%d\n",
+               amp_depth_schedule_str(opts.depth_sched).c_str(), plan.size(), depth_docs.size(), depth_wins.size(), seq_len, depth_ctx);
+        fflush(stdout);
+        if (depth_wins.empty()) {
+            llama_model_free(model);
+            sum.error_msg = "YAQA --depth-sample " + amp_depth_schedule_str(opts.depth_sched) +
+                            (opts.tmask ? ": no deep window in the band holds a model-written (--tmask) position"
+                                        : ": no calibration document reaches the band");
+            return sum;
+        }
+        if ((int64_t) depth_wins.size() * seq_len < opts.n_tokens) {
+            printf("[amp-yaqa] DEPTH-SAMPLE WARNING: band capacity %lld < %lld Fisher tokens requested; using what fits\n",
+                   (long long) depth_wins.size() * seq_len, (long long) opts.n_tokens);
+        }
+    }
+    const int64_t n_seqs  = depth_wins.empty() ? std::max<int64_t>(1, opts.n_tokens / seq_len) : (int64_t) depth_wins.size();
 
     // EXTREV-MTOKLOSS: windows that hold model-written positions; logit grads are seeded only there and scaled by
     // sqrt(positions / targets) so the Fisher factors stay a per-target-token mean (the finalize divides by positions).
     std::vector<uint8_t> tm_lmask;
     std::vector<size_t>  tm_wins;
     float                tm_gscale = 1.0f;
-    if (opts.tmask) {
+    if (opts.tmask && !depth_wins.empty()) {
+        uint64_t n_tgt_visited = 0;
+        for (const auto & w : depth_wins) n_tgt_visited += amp_tmask_count(depth_docs_lmask[w.doc], (size_t) w.start, (size_t) seq_len);
+        const double c = (double) (n_seqs * (int64_t) seq_len) / (double) std::max<uint64_t>(1, n_tgt_visited);
+        tm_gscale = (float) std::sqrt(c);
+        printf("[amp-yaqa] TMASK ENGAGED (deep windows): %llu model-written positions over %lld seqs (%.1f%%), grad scale %.4f\n",
+               (unsigned long long) n_tgt_visited, (long long) n_seqs, 100.0 / c, (double) tm_gscale);
+        fflush(stdout);
+    } else if (opts.tmask) {
         tm_lmask = amp_tmask_logit_mask(all_tgt);
         tm_wins  = amp_tmask_window_starts(all_toks.size(), seq_len, tm_lmask);
         if (tm_wins.empty()) {
@@ -5042,12 +5170,20 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     tape.set_use_cuda(!opts.cpu_only);
     tape.set_n_threads(nt);
     tape.set_n_vocab(llama_vocab_n_tokens(vocab));
+    if (!depth_wins.empty()) {
+        // EXTREV-LONGCAL: deep K/V views (d * kv_len * n_head_kv > 16M elems at 50-100K) must be captured for the
+        // FLASH_ATTN_EXT VJP; allow them within half of free host RAM per sequence.
+        const uint64_t av = get_available_host_ram_bytes();
+        const uint64_t budget = (av > 0) ? av / 2u : (8ULL << 30);
+        tape.set_capture_limits(16777216LL, budget);
+        printf("[amp-yaqa] DEPTH-SAMPLE tape: large-node capture budget %.2f GiB/sequence\n", (double) budget / 1073741824.0);
+    }
     tape.set_enable_gdn_grad(opts.enable_gdn_grad);
     tape.set_strict_unhandled(opts.strict_tape);
     tape.set_parallel_logit_grad(true);
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx             = (uint32_t) seq_len;
+    cparams.n_ctx             = (uint32_t) (depth_wins.empty() ? seq_len : depth_ctx);
     cparams.n_batch           = (uint32_t) seq_len;
     cparams.n_ubatch          = (uint32_t) seq_len;
     cparams.n_threads         = nt;
@@ -5320,10 +5456,16 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             }
 
             for (int64_t sq = 0; sq < n_seqs; ++sq) {
+                const DepthWin * dwin = depth_wins.empty() ? nullptr : &depth_wins[(size_t) sq];
                 const size_t avail_n = all_toks.size();
-                const size_t base_off = opts.tmask ? tm_wins[(size_t) sq % tm_wins.size()] : (size_t) sq * (size_t) seq_len;
-                for (int32_t k = 0; k < seq_len; ++k) {
-                    seq_toks[(size_t) k] = all_toks[(base_off + (size_t) k) % avail_n];
+                const size_t base_off = dwin ? 0 : (opts.tmask ? tm_wins[(size_t) sq % tm_wins.size()] : (size_t) sq * (size_t) seq_len);
+                if (dwin) {
+                    const auto & ddoc = depth_docs[dwin->doc];
+                    std::copy(ddoc.begin() + dwin->start, ddoc.begin() + dwin->start + seq_len, seq_toks.begin());
+                } else {
+                    for (int32_t k = 0; k < seq_len; ++k) {
+                        seq_toks[(size_t) k] = all_toks[(base_off + (size_t) k) % avail_n];
+                    }
                 }
 
                 // Deterministic per-(seq, tok, draw_idx) RNG: 100% thread-safe under parallel_logit_grad=true!
@@ -5333,7 +5475,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                               ((uint64_t) (t + 1) * 0xBF58476D1CE4E5B9ULL) ^
                                               ((uint64_t) (draw_idx + 1) * 0x94D049BB133111EBULL);
                     if (opts.tmask) {
-                        if (!tm_lmask[(base_off + (size_t) t) % avail_n]) {
+                        const uint8_t is_tgt = dwin ? depth_docs_lmask[dwin->doc][(size_t) dwin->start + (size_t) t]
+                                                    : tm_lmask[(base_off + (size_t) t) % avail_n];
+                        if (!is_tgt) {
                             std::fill(gz_out, gz_out + n_vocab, 0.0f);
                             return 0.0;
                         }
@@ -5793,8 +5937,21 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 };
 
                 std::string terr;
+                const llama_token * dpre = nullptr;
+                int32_t n_dpre = 0;
+                if (dwin) {
+                    const auto & ddoc = depth_docs[dwin->doc];
+                    if (dwin->prev_end < 0) {
+                        dpre = ddoc.data();                       // fresh doc: clear memory, prefill [0, start)
+                        n_dpre = dwin->start;
+                    } else {
+                        tape.set_continue_from(dwin->prev_end);   // same doc: keep [0, prev_end), prefill the gap
+                        dpre = ddoc.data() + dwin->prev_end;
+                        n_dpre = dwin->start - dwin->prev_end;
+                    }
+                }
                 const double nll = tape.run_sequence_backward_draws(
-                    lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr);
+                    lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr, dpre, n_dpre);
                 if (nll < 0.0) {
                     ofs.close();
                     std::error_code ec; fs::remove(tmp_p, ec);

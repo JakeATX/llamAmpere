@@ -2,6 +2,7 @@
 
 #include "amp_cal_format.h"
 #include "amp_default_calib.h"
+#include "amp_depth_sched.h"
 
 #include "llama.h"
 
@@ -87,6 +88,13 @@ struct AmpCalOptions {
     double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
     bool        verbose         = false;
     AmpProgressCb progress_cb;             // Optional live progress callback (used by interactive TUI)
+    // EXTREV-LONGCAL (default OFF = unchanged behaviour): sample Pass-1B Hessians (and, with depth_probe, the
+    // Pass-2 probe) only at positions [depth_sched.min_pos, max_pos) of long unpacked documents.
+    AmpDepthSchedule depth_sched;
+    int32_t     depth_win        = 512;   // Hessian window length inside the band (windows spread evenly over the band)
+    bool        depth_probe      = true;  // Also score the Pass-2 probe at deep positions (only when depth_sched.enabled)
+    int32_t     depth_probe_span = 1024;  // Contiguous scored span per probe doc (cost per probed tensor = docs x span)
+    int32_t     depth_probe_docs = 4;     // Max docs (state snapshots) used by the deep probe
     bool        tmask           = false;   // EXTREV-MTOKLOSS: -f/--probe-file are masked agent sessions (amp_tmask.h);
                                            // Pass-2 probe scores only model-written positions. Pass-1 Hessians unchanged.
 };
@@ -99,6 +107,10 @@ struct AmpCalSummary {
     uint64_t    deep_unique_tokens        = 0;
     uint64_t    deep_repeated_tokens      = 0;
     uint64_t    self_gen_tokens_generated = 0;
+    uint64_t    depth_sampled_tokens      = 0; // EXTREV-LONGCAL: Hessian tokens taken inside the depth band
+    uint64_t    depth_prefill_tokens      = 0; // EXTREV-LONGCAL: forward-only tokens run to reach the band
+    uint32_t    depth_docs_used           = 0;
+    uint64_t    depth_probe_positions     = 0;
     int32_t     ub_used                   = 0;
     int32_t     deep_ctx_achieved         = 0;
     int32_t     ngl_used                  = 0;

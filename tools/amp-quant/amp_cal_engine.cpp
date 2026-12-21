@@ -1885,6 +1885,17 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(opts.structural_token_weight);
     s.update_pod(opts.high_entropy_weight);
     s.update_pod(opts.high_entropy_nats);
+    if (opts.depth_sched.enabled) {
+        // EXTREV-LONGCAL: only hashed when ON, so OFF fingerprints stay byte-identical to the base.
+        s.update_str("depth-sched-v1:");
+        s.update_pod(opts.depth_sched.min_pos);
+        s.update_pod(opts.depth_sched.max_pos);
+        s.update_pod(opts.depth_win);
+        const uint8_t dprobe = opts.depth_probe ? 1u : 0u;
+        s.update_pod(dprobe);
+        s.update_pod(opts.depth_probe_span);
+        s.update_pod(opts.depth_probe_docs);
+    }
     if (opts.tmask) {
         s.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
     }
@@ -1912,7 +1923,13 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     // Build calibration recipe & text/segments (user file OR upgraded 40/25/20/15 + 10% @ 100K built-in corpus).
     AmpCalibMixRecipe recipe;
     recipe.legacy_uniform = opts.legacy_mix;
-    recipe.frac_deep_100k = opts.legacy_mix ? 0.0 : std::clamp(opts.deep_frac, 0.0, 0.50);
+    // EXTREV-LONGCAL: with a depth schedule the deep pass may take the whole budget (same-budget A/B vs short slices).
+    const bool depth_on = opts.depth_sched.enabled && !opts.legacy_mix;
+    if (opts.depth_sched.enabled && opts.legacy_mix) {
+        sum.error_msg = "--depth-sample needs the v2 calibration mix (not --calib-mix legacy)";
+        return sum;
+    }
+    recipe.frac_deep_100k = opts.legacy_mix ? 0.0 : std::clamp(opts.deep_frac, 0.0, depth_on ? 1.0 : 0.50);
     recipe.deep_ctx_len   = opts.deep_ctx_len;
 
     std::string calib_text;
@@ -1969,7 +1986,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     llama_backend_init();
 
     const bool want_deep = (!opts.legacy_mix && recipe.frac_deep_100k > 0.0 && opts.n_tokens >= 32768);
-    const double headroom_gib = want_deep ? 3.5 : 2.5;
+    double headroom_gib = want_deep ? 3.5 : 2.5;
+    if (opts.depth_sched.enabled && !opts.legacy_mix && opts.run_probe && opts.depth_probe) {
+        // EXTREV-LONGCAL: the deep probe context holds an F16 KV cache up to the band end; reserve it on top.
+        const int64_t pctx = std::min<int64_t>(131072, opts.depth_sched.max_pos > 0 ? opts.depth_sched.max_pos
+                                                                                     : std::max<int64_t>(opts.deep_ctx_len, opts.depth_sched.min_pos + 4096));
+        const double kv_gib = amp_depth_kv_cache_gib(opts.model_path, pctx, 2.0);
+        headroom_gib += kv_gib;
+        printf("[llama-amp-cal] DEPTH-PROBE VRAM: reserving +%.2f GiB F16 KV for a %lld-token probe context\n", kv_gib, (long long) pctx);
+    }
 
     AmpModelSource model_src;
     {
@@ -2031,6 +2056,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     // Tokenize calibration documents into short/medium sequences + deep continuous sequences + disjoint probe pool.
     std::vector<std::vector<llama_token>> short_docs;
     std::vector<std::vector<llama_token>> deep_docs;
+    std::vector<std::vector<uint8_t>>     deep_docs_tgt; // EXTREV-LONGCAL x MTOKLOSS: token flags of deep_docs (depth + tmask only)
     std::vector<llama_token> tokens; // Flat pool used for discovery & disjoint probe slice
 
     for (auto & sg : self_gen_seqs) {
@@ -2045,6 +2071,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     std::vector<uint8_t> tokens_tgt; // EXTREV-MTOKLOSS: token-level model-written flags for `tokens` (only when opts.tmask)
     if (!opts.calib_text_path.empty()) {
         std::vector<std::vector<llama_token>> split_toks;
+        std::vector<std::vector<uint8_t>>     split_tgt; // tmask only
         std::vector<llama_token> file_flat_toks;
         if (opts.tmask) {
             AmpTmaskCorpus tc;
@@ -2061,6 +2088,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                    100.0 * ts.target_frac, (unsigned long long) ts.n_spans);
             fflush(stdout);
             split_toks = std::move(tc.docs);
+            if (depth_on) split_tgt = std::move(tc.docs_tgt);
             file_flat_toks = std::move(tc.flat);
             tokens_tgt = std::move(tc.flat_tgt);
         } else {
@@ -2069,16 +2097,22 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         tokens.insert(tokens.end(), file_flat_toks.begin(), file_flat_toks.end());
 
-        const int32_t deep_doc_thresh = std::min<int32_t>(std::max<int32_t>(4096, opts.deep_ctx_len / 6), 16384);
-        for (auto & ft : split_toks) {
+        // EXTREV-LONGCAL: with a depth schedule only docs that reach the band (+1 window) are deep docs.
+        const int32_t deep_doc_thresh = depth_on
+            ? (int32_t) std::min<int64_t>(INT32_MAX, (int64_t) opts.depth_sched.min_pos + (int64_t) std::max<int32_t>(1, opts.depth_win))
+            : std::min<int32_t>(std::max<int32_t>(4096, opts.deep_ctx_len / 6), 16384);
+        for (size_t si = 0; si < split_toks.size(); ++si) {
+            auto & ft = split_toks[si];
             if (want_deep && (int32_t) ft.size() >= deep_doc_thresh) {
+                if (si < split_tgt.size()) deep_docs_tgt.push_back(std::move(split_tgt[si]));
                 deep_docs.push_back(std::move(ft));
             } else {
                 short_docs.push_back(std::move(ft));
             }
         }
         // If custom file had only shorter documents, compose coherent deep-context sequences without wrapping/repeating.
-        if (want_deep && deep_docs.empty() && !short_docs.empty() && tokens.size() >= 32768u) {
+        // (Not with a depth schedule: packed unrelated docs are not a coherent deep session.)
+        if (want_deep && !depth_on && deep_docs.empty() && !short_docs.empty() && tokens.size() >= 32768u) {
             const size_t target_len = (size_t) std::clamp<int32_t>(opts.deep_ctx_len, 8192, 131072);
             const llama_token eos_sep = llama_vocab_eos(vocab);
             auto is_ctrl_fn = [&](llama_token tk) { return llama_vocab_is_control(vocab, tk); };
@@ -2123,6 +2157,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         return sum;
     }
     std::vector<llama_token> probe_file_tokens;
+    std::vector<std::vector<llama_token>> probe_file_docs;     // EXTREV-LONGCAL deep probe only
+    std::vector<std::vector<uint8_t>>     probe_file_docs_tgt; // their token flags (deep probe + tmask only)
     std::vector<uint8_t> probe_file_tgt; // EXTREV-MTOKLOSS (only when opts.tmask)
     if (opts.run_probe && !opts.probe_text_path.empty() && opts.tmask) {
         AmpTmaskCorpus pc;
@@ -2132,11 +2168,21 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             sum.error_msg = "--probe-file: " + terr;
             return sum;
         }
+        if (depth_on && opts.depth_probe) {
+            // EXTREV-LONGCAL x MTOKLOSS: deep probe docs keep their per-token target flags.
+            probe_file_docs     = pc.docs;
+            probe_file_docs_tgt = pc.docs_tgt;
+        }
         probe_file_tokens = std::move(pc.flat);
         probe_file_tgt = std::move(pc.flat_tgt);
         probe_text.clear();
         probe_text.shrink_to_fit();
     } else if (opts.run_probe && !opts.probe_text_path.empty()) {
+        if (depth_on && opts.depth_probe) {
+            std::vector<llama_token> pflat_unused;
+            amp_tokenize_calib_docs_preserving_controls(
+                vocab, amp_split_calib_text_docs_with_delims(probe_text), probe_file_docs, pflat_unused);
+        }
         probe_file_tokens = common_tokenize(vocab, probe_text, /*add_special=*/false, /*parse_special=*/true);
         probe_text.clear();
         probe_text.shrink_to_fit();
@@ -2491,6 +2537,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         ? (int64_t) std::llround((double) opts.n_tokens * recipe.frac_deep_100k)
         : 0LL;
     const int64_t short_target = std::max<int64_t>(0, opts.n_tokens - deep_target);
+    if (depth_on && deep_target <= 0) {
+        // EXTREV-LONGCAL: never fall back to a silent shallow run when depth sampling was asked for.
+        llama_model_free(model);
+        sum.error_msg = !want_deep
+            ? "--depth-sample needs --tokens >= 32768 and --deep-frac > 0"
+            : "--depth-sample " + amp_depth_schedule_str(opts.depth_sched) +
+              ": no calibration document reaches the band (need docs >= MIN + --depth-win tokens)";
+        return sum;
+    }
 
     // 1A: Short & Medium Multi-Domain Documents (dynamic ub=4096, SJ-KVaRN 4/4 KV, strided output logits)
     std::vector<size_t> short_doc_offs(short_docs.size(), 0u);
@@ -2630,9 +2685,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     if (deep_target > 0 && !deep_docs.empty()) {
         const int32_t raw_train = llama_model_n_ctx_train(model);
         const int32_t model_ctx_train = (raw_train > 0) ? raw_train : opts.deep_ctx_len;
-        const int32_t want_deep_ctx = std::min<int32_t>(
-            std::min<int32_t>(opts.deep_ctx_len, model_ctx_train),
-            (int32_t) std::min<int64_t>(deep_target, 131072LL));
+        // EXTREV-LONGCAL: the context must reach the band end, whatever the sampled-token budget is.
+        const int32_t want_deep_ctx = depth_on
+            ? std::min<int32_t>({ std::max<int32_t>(opts.deep_ctx_len, opts.depth_sched.max_pos), model_ctx_train, 131072 })
+            : std::min<int32_t>(
+                std::min<int32_t>(opts.deep_ctx_len, model_ctx_train),
+                (int32_t) std::min<int64_t>(deep_target, 131072LL));
         int32_t deep_ub = 0, deep_ctx = 0;
         bool deep_used_sjkvarn4 = false;
         llama_context * lctx_deep = init_cal_context_dynamic_ub(
@@ -2641,8 +2699,46 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             if (sum.ub_used == 0) sum.ub_used = deep_ub;
             const llama_token eos_sep = llama_vocab_eos(vocab);
             auto is_ctrl_fn = [&](llama_token tk) { return llama_vocab_is_control(vocab, tk); };
-            const std::vector<std::vector<llama_token>> deep_seqs =
-                amp_pack_deep_context_sequences(deep_docs, (size_t) deep_ctx, eos_sep, is_ctrl_fn, 0u);
+            // EXTREV-LONGCAL: with a depth schedule each deep doc runs alone (unpacked, truncated to the context) and
+            // only the planned in-band windows feed the Hessians; the rest of the doc is a forward-only prefill.
+            std::vector<std::vector<uint8_t>> depth_masks;
+            const std::vector<std::vector<llama_token>> deep_seqs = depth_on
+                ? [&]() {
+                    std::vector<size_t> lens;
+                    lens.reserve(deep_docs.size());
+                    for (const auto & d : deep_docs) lens.push_back(std::min<size_t>(d.size(), (size_t) deep_ctx));
+                    const int32_t dwin = std::max<int32_t>(16, opts.depth_win);
+                    const std::vector<AmpDepthPlanEntry> plan = amp_plan_depth_windows(lens, dwin, opts.depth_sched, deep_target);
+                    std::vector<std::vector<llama_token>> out;
+                    for (const auto & e : plan) {
+                        depth_masks.push_back(amp_depth_doc_mask(e, dwin));
+                        const auto & src = deep_docs[e.doc];
+                        out.emplace_back(src.begin(), src.begin() + (ptrdiff_t) depth_masks.back().size());
+                    }
+                    printf("[llama-amp-cal] DEPTH-SAMPLE Pass 1B: band=%s win=%d ctx=%d | %zu/%zu deep docs reach the band | "
+                           "planned %lld sampled tokens (budget %lld)\n",
+                           amp_depth_schedule_str(opts.depth_sched).c_str(), dwin, deep_ctx, plan.size(), deep_docs.size(),
+                           (long long) amp_depth_plan_tokens(plan, dwin), (long long) deep_target);
+                    if (amp_depth_plan_tokens(plan, dwin) < deep_target) {
+                        printf("[llama-amp-cal] DEPTH-SAMPLE WARNING: band capacity %lld < deep budget %lld; the rest is topped up "
+                               "from SHORT docs (add longer sessions or lower --tokens for a pure-depth run)\n",
+                               (long long) amp_depth_plan_tokens(plan, dwin), (long long) deep_target);
+                    }
+                    if (opts.depth_sched.max_pos > deep_ctx) {
+                        printf("[llama-amp-cal] DEPTH-SAMPLE WARNING: context %d < band end %d (VRAM/n_ctx_train cap); band truncated\n",
+                               deep_ctx, opts.depth_sched.max_pos);
+                    }
+                    return out;
+                }()
+                : amp_pack_deep_context_sequences(deep_docs, (size_t) deep_ctx, eos_sep, is_ctrl_fn, 0u);
+            if (depth_on && deep_seqs.empty()) {
+                llama_free(lctx_deep);
+                llama_model_free(model);
+                sum.error_msg = "--depth-sample " + amp_depth_schedule_str(opts.depth_sched) +
+                                ": no calibration document reaches the band (need docs >= MIN + --depth-win tokens and --deep-ctx >= MAX)";
+                return sum;
+            }
+            sum.depth_docs_used = depth_on ? (uint32_t) deep_seqs.size() : 0u;
             printf("[llama-amp-cal] Pass 1B deep-context streaming: target=%lld tokens | ctx_cap=%d | seqs=%zu | ub=%d | KV=%s\n",
                    (long long) deep_target, deep_ctx, deep_seqs.size(), deep_ub, deep_used_sjkvarn4 ? "SJ-KVaRN-4/4" : "default");
             fflush(stdout);
@@ -2658,7 +2754,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 // Clear KV ONCE per unique deep sequence, then stream linearly without ever wrapping!
                 llama_memory_clear(llama_get_memory(lctx_deep), true);
                 int32_t pos = 0;
-                const int32_t seq_cap = (int32_t) std::min<int64_t>({
+                const std::vector<uint8_t> * dmask = depth_on ? &depth_masks[dseq_idx] : nullptr;
+                const int32_t seq_cap = dmask ? (int32_t) dmask->size() : (int32_t) std::min<int64_t>({
                     (int64_t) deep_ctx,
                     (int64_t) seq.size(),
                     deep_target - (int64_t) deep_toks
@@ -2666,7 +2763,35 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 max_depth_seen = std::max(max_depth_seen, seq_cap);
 
                 while (pos < seq_cap) {
-                    const int32_t step_n = std::min<int32_t>(deep_ub, seq_cap - pos);
+                    int32_t step_n = std::min<int32_t>(deep_ub, seq_cap - pos);
+                    if (dmask) {
+                        // Split ubatches at band-window edges: every ubatch is either fully sampled or fully prefill.
+                        const uint8_t v0 = (*dmask)[(size_t) pos];
+                        int32_t run = 1;
+                        while (run < step_n && (*dmask)[(size_t) (pos + run)] == v0) ++run;
+                        step_n = run;
+                        if (!v0) {
+                            // Forward-only prefill to reach the band: no Hessian callbacks, one output row.
+                            cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+                            deep_batch.clear();
+                            for (int32_t k = 0; k < step_n; ++k) {
+                                const llama_token raw_tk = seq[(size_t) pos + (size_t) k];
+                                const llama_token tk = (pos == 0) ? apply_sink_if_needed(k, raw_tk) : raw_tk;
+                                deep_batch.add(tk, pos + k, 0, k + 1 == step_n);
+                            }
+                            const int prc = llama_process(lctx_deep, LLAMA_PROCESS_TYPE_DECODE, deep_batch.get());
+                            cb_ctx.phase = CalCallbackContext::PHASE_COLLECT;
+                            if (prc != 0 || cb_ctx.had_error) {
+                                sum.error_msg = cb_ctx.had_error ? cb_ctx.error_msg : "depth prefill failed at pos " + std::to_string(pos);
+                                llama_free(lctx_deep);
+                                llama_model_free(model);
+                                return sum;
+                            }
+                            pos += step_n;
+                            sum.depth_prefill_tokens += (uint64_t) step_n;
+                            continue;
+                        }
+                    }
                     const int32_t out_stride = std::max<int32_t>(1, step_n / 128);
                     deep_batch.clear();
                     std::vector<float> deep_sqrt_w, deep_out_sqrt_w;
@@ -2725,6 +2850,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     pos                    += step_n;
                     deep_toks              += (uint64_t) step_n;
                     sum.deep_unique_tokens += (uint64_t) step_n;
+                    if (dmask) sum.depth_sampled_tokens += (uint64_t) step_n;
                     total_toks             += (uint64_t) step_n;
                     ++chunks_done;
 
@@ -2747,12 +2873,22 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                    (unsigned long long) sum.deep_unique_tokens,
                    (unsigned long long) sum.deep_repeated_tokens,
                    sum.deep_ctx_achieved);
+            if (depth_on) {
+                printf("[llama-amp-cal] DEPTH-SAMPLE ENGAGED: band=%s docs=%u sampled=%llu prefill=%llu (Hessian tokens only from the band)\n",
+                       amp_depth_schedule_str(opts.depth_sched).c_str(), sum.depth_docs_used,
+                       (unsigned long long) sum.depth_sampled_tokens, (unsigned long long) sum.depth_prefill_tokens);
+            }
             fflush(stdout);
             if ((int64_t) total_toks < opts.n_tokens && !short_docs.empty()) {
                 printf("[llama-amp-cal] Unique deep sequences exhausted at %llu/%lld tokens; topping up via short/medium pass\n",
                        (unsigned long long) total_toks, (long long) opts.n_tokens);
                 if (!run_short_pass(opts.n_tokens, "short top-up after unique deep docs")) return sum;
             }
+        } else if (depth_on) {
+            // EXTREV-LONGCAL: never turn a depth-sampled run into a silent shallow one.
+            llama_model_free(model);
+            sum.error_msg = "--depth-sample: deep-context init failed (VRAM tight); lower -ngl / --vram-budget or the band end";
+            return sum;
         } else {
             printf("[llama-amp-cal] WARNING: deep-context context init failed (VRAM tight); recovering missing tokens via short/medium pass\n");
             if ((int64_t) total_toks < opts.n_tokens && !run_short_pass(opts.n_tokens, "fallback short top-up")) {
@@ -2939,8 +3075,63 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         ProbeResolveCtx probe_res;
         probe_res.allowed_names = &gguf_tensor_names;
 
+        // EXTREV-LONGCAL deep probe: contiguous scored spans placed inside the depth band of long docs. Each doc is
+        // prefilled once with clean weights and its state is snapshotted; every probe pass restores the snapshot and
+        // runs only the scored span, so the perturbed tensor acts at real depth (prefix KV/state stays clean).
+        const bool deep_probe_on = depth_on && opts.depth_probe;
+        const std::vector<std::vector<llama_token>> & dprobe_src = (deep_probe_on && !probe_file_docs.empty()) ? probe_file_docs : deep_docs;
+        // EXTREV-LONGCAL x MTOKLOSS: with --tmask the deep probe scores only model-written positions of its docs.
+        const std::vector<std::vector<uint8_t>> & dprobe_tgt = (&dprobe_src == &probe_file_docs) ? probe_file_docs_tgt : deep_docs_tgt;
+        if (deep_probe_on && opts.tmask && dprobe_tgt.size() != dprobe_src.size()) {
+            llama_model_free(model);
+            sum.error_msg = "--depth-sample with --tmask: deep probe docs have no target flags";
+            return sum;
+        }
+        std::vector<AmpDepthPlanEntry> dprobe_plan;
+        int32_t dprobe_stride = std::max<int32_t>(1, opts.probe_stride);
+        int32_t dprobe_ctx    = p_chunk;
+        if (deep_probe_on) {
+            const int32_t ctx_train = llama_model_n_ctx_train(model);
+            const int64_t len_cap   = std::min<int64_t>(131072, ctx_train > 0 ? (int64_t) ctx_train : 131072);
+            std::vector<size_t> lens;
+            for (const auto & d : dprobe_src) lens.push_back((size_t) std::min<int64_t>((int64_t) d.size(), len_cap));
+            const int32_t n_docs_cap = std::max<int32_t>(1, opts.depth_probe_docs);
+            const int64_t budget = std::min<int64_t>(opts.probe_tokens, (int64_t) n_docs_cap * (int64_t) std::max<int32_t>(p_chunk, opts.depth_probe_span));
+            dprobe_plan = amp_plan_depth_windows(lens, p_chunk, opts.depth_sched, budget, /*contiguous=*/true, (size_t) n_docs_cap);
+            if (max_probe_pos < 1) {
+                llama_model_free(model);
+                sum.error_msg = "--depth-sample probe: no room for any probe position (host RAM too low); use --depth-no-probe";
+                return sum;
+            }
+            // Each doc scores ceil(span_doc / stride) positions (apos == span_beg always scores): keep the total <= max_probe_pos.
+            if ((int64_t) dprobe_plan.size() > (int64_t) max_probe_pos) dprobe_plan.resize((size_t) max_probe_pos);
+            auto scored_positions = [&](int32_t stride) -> int64_t {
+                int64_t n = 0;
+                for (const auto & e : dprobe_plan) {
+                    const int64_t sp = (int64_t) e.starts.size() * p_chunk;
+                    n += (sp + stride - 1) / stride;
+                }
+                return n;
+            };
+            const int64_t span_toks = amp_depth_plan_tokens(dprobe_plan, p_chunk);
+            int32_t max_doc_span = 1;
+            for (const auto & e : dprobe_plan) max_doc_span = std::max<int32_t>(max_doc_span, (int32_t) e.starts.size() * p_chunk);
+            // At stride == max_doc_span every doc scores exactly 1 position, and docs <= max_probe_pos: the loop ends.
+            while (dprobe_stride < max_doc_span && scored_positions(dprobe_stride) > (int64_t) max_probe_pos) ++dprobe_stride;
+            for (const auto & e : dprobe_plan) dprobe_ctx = std::max<int32_t>(dprobe_ctx, e.starts.back() + p_chunk + 1);
+            printf("[llama-amp-cal] DEPTH-PROBE plan: band=%s source=%s | docs=%zu span=%lld tok stride=%d ctx=%d\n",
+                   amp_depth_schedule_str(opts.depth_sched).c_str(),
+                   (&dprobe_src == &probe_file_docs) ? "--probe-file docs" : "calibration deep docs (in-sample; pass --probe-file for held-out)",
+                   dprobe_plan.size(), (long long) span_toks, dprobe_stride, dprobe_ctx);
+            if (dprobe_plan.empty()) {
+                llama_model_free(model);
+                sum.error_msg = "--depth-sample probe: no probe document reaches the band (use --depth-no-probe or longer --probe-file docs)";
+                return sum;
+            }
+        }
+
         llama_context_params pparams = llama_context_default_params();
-        pparams.n_ctx             = (uint32_t) p_chunk;
+        pparams.n_ctx             = (uint32_t) (deep_probe_on ? dprobe_ctx : p_chunk);
         pparams.n_batch           = (uint32_t) p_chunk;
         pparams.n_ubatch          = (uint32_t) p_chunk;
         pparams.n_threads         = cb_ctx.n_threads;
@@ -2950,8 +3141,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         pparams.cb_eval           = probe_resolve_callback;
         pparams.cb_eval_user_data = &probe_res;
 
-        llama_context * lctx_probe = probe_sched.chunk_starts.empty() ? nullptr : llama_init_from_model(model, pparams);
-        if (probe_sched.chunk_starts.empty()) {
+        const bool probe_has_work = deep_probe_on ? !dprobe_plan.empty() : !probe_sched.chunk_starts.empty();
+        llama_context * lctx_probe = !probe_has_work ? nullptr : llama_init_from_model(model, pparams);
+        if (deep_probe_on && probe_has_work && !lctx_probe) {
+            llama_model_free(model);
+            sum.error_msg = "--depth-sample probe: llama_init_from_model failed for n_ctx=" + std::to_string(dprobe_ctx) +
+                            " (lower the band end, -ngl, or use --depth-no-probe)";
+            return sum;
+        }
+        if (!probe_has_work) {
             // RAM budget exhausted or empty probe pool — already warned above when max_probe_pos < 1.
         } else if (!lctx_probe) {
             printf("[llama-amp-cal] WARNING: llama_init_from_model failed for probe context; continuing without probe table\n");
@@ -3050,18 +3248,162 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 return true;
             };
 
+            // EXTREV-LONGCAL: clean-weight state snapshot at the first scored position of each planned doc.
+            std::vector<std::vector<uint8_t>> dprobe_snaps;
+            if (deep_probe_on) {
+                uint64_t snap_bytes = 0;
+                const uint64_t snap_cap = get_available_host_ram_bytes() / 4u;
+                for (size_t di = 0; di < dprobe_plan.size(); ++di) {
+                    const auto & doc = dprobe_src[dprobe_plan[di].doc];
+                    const int32_t first = dprobe_plan[di].starts.front();
+                    llama_memory_clear(llama_get_memory(lctx_probe), true);
+                    bool ok = true;
+                    for (int32_t pos = 0; pos < first && ok; pos += p_chunk) {
+                        const int32_t cur = std::min<int32_t>(p_chunk, first - pos);
+                        pbatch.clear();
+                        for (int32_t k = 0; k < cur; ++k) {
+                            const llama_token tk = (pos == 0) ? apply_sink_if_needed(k, doc[(size_t) (pos + k)]) : doc[(size_t) (pos + k)];
+                            pbatch.add(tk, pos + k, 0, k + 1 == cur);
+                        }
+                        ok = (llama_process(lctx_probe, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()) == 0);
+                    }
+                    std::vector<uint8_t> snap;
+                    const size_t snap_sz = ok ? llama_state_seq_get_size(lctx_probe, 0) : 0;
+                    if (ok && snap_cap > 0 && snap_bytes + snap_sz > snap_cap) {
+                        printf("[llama-amp-cal] DEPTH-PROBE WARNING: state snapshots would exceed 25%% of free RAM (%.2f GiB); "
+                               "using %zu of %zu docs\n", (double) snap_cap / 1073741824.0, di, dprobe_plan.size());
+                        dprobe_plan.resize(di);
+                        break;
+                    }
+                    if (ok) {
+                        snap.resize(snap_sz);
+                        ok = !snap.empty() && llama_state_seq_get_data(lctx_probe, snap.data(), snap.size(), 0) == snap.size();
+                    }
+                    if (!ok) {
+                        llama_free(lctx_probe);
+                        llama_model_free(model);
+                        sum.error_msg = "--depth-sample probe: prefill/snapshot failed for probe doc " + std::to_string(di);
+                        return sum;
+                    }
+                    snap_bytes += snap.size();
+                    dprobe_snaps.push_back(std::move(snap));
+                }
+                if (dprobe_snaps.empty()) {
+                    llama_free(lctx_probe);
+                    llama_model_free(model);
+                    sum.error_msg = "--depth-sample probe: not enough host RAM for even one deep state snapshot";
+                    return sum;
+                }
+                printf("[llama-amp-cal] DEPTH-PROBE ENGAGED: %zu doc snapshot(s), %.2f GiB host RAM, first scored depth %d\n",
+                       dprobe_snaps.size(), (double) snap_bytes / 1073741824.0, dprobe_plan.front().starts.front());
+                fflush(stdout);
+            }
+
+            // Same scoring as run_probe_pass, on the deep spans (old lambda untouched so the OFF path is unchanged).
+            auto run_probe_pass_deep = [&](std::vector<ProbePosExact> * refs_out,
+                                           const std::vector<ProbePosExact> * refs_in,
+                                           double * kld_out,
+                                           AmpProbeDiagMetrics * diag_out = nullptr) -> bool {
+                double kld_sum = 0.0;
+                double w_sum   = 0.0;
+                std::vector<double>  pos_klds;
+                std::vector<float>   pos_p_top;
+                std::vector<uint8_t> pos_same_top;
+                size_t ref_idx = 0;
+                const bool need_ent = (probe_ent_w > 1.0 + 1e-6);
+                for (size_t di = 0; di < dprobe_snaps.size(); ++di) {
+                    const auto & e   = dprobe_plan[di];
+                    const auto & doc = dprobe_src[e.doc];
+                    llama_memory_clear(llama_get_memory(lctx_probe), true);
+                    const auto & snap = dprobe_snaps[di];
+                    if (llama_state_seq_set_data(lctx_probe, snap.data(), snap.size(), 0) != snap.size()) return false;
+                    const int32_t span_beg = e.starts.front();
+                    const int32_t span_end = e.starts.back() + p_chunk;
+                    const std::vector<uint8_t> * dtgt = opts.tmask ? &dprobe_tgt[e.doc] : nullptr;
+                    int64_t last_scored = INT64_MIN / 2;
+                    for (int32_t cpos = span_beg; cpos < span_end; cpos += p_chunk) {
+                        const int32_t cur = std::min<int32_t>(p_chunk, span_end - cpos);
+                        pbatch.clear();
+                        std::vector<std::pair<int32_t, llama_token>> scored_pos;
+                        for (int32_t k = 0; k < cur; ++k) {
+                            const int32_t apos = cpos + k;
+                            // tmask: logits at apos score only if token apos+1 is model-written, thinned to >= stride apart.
+                            const bool score = dtgt
+                                ? ((size_t) apos + 1 < dtgt->size() && (*dtgt)[(size_t) apos + 1] != 0 &&
+                                   (int64_t) apos - last_scored >= dprobe_stride)
+                                : (((apos - span_beg) % dprobe_stride) == 0);
+                            if (score) last_scored = apos;
+                            const llama_token tk = (apos == 0) ? apply_sink_if_needed(0, doc[0]) : doc[(size_t) apos];
+                            pbatch.add(tk, apos, 0, score);
+                            if (score) {
+                                const llama_token target_tk = ((size_t) apos + 1 < doc.size()) ? doc[(size_t) apos + 1] : -1;
+                                scored_pos.push_back({ k, target_tk });
+                            }
+                        }
+                        if (llama_process(lctx_probe, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()) != 0) return false;
+                        for (const auto & sp_entry : scored_pos) {
+                            const float * logits = llama_get_logits_ith(lctx_probe, sp_entry.first);
+                            if (!logits) return false;
+                            if (refs_out) {
+                                ProbePosExact ref;
+                                build_exact_ref(logits, n_vocab, opts.probe_metric, probe_sp, ref, need_ent);
+                                refs_out->push_back(std::move(ref));
+                            } else if (refs_in && ref_idx < refs_in->size()) {
+                                double pw = 1.0;
+                                if (probe_struct_w > 1.0 + 1e-6 && sp_entry.second >= 0) {
+                                    char pbuf[128];
+                                    const int pn = llama_token_to_piece(vocab, sp_entry.second, pbuf, sizeof(pbuf), 0, true);
+                                    if (pn > 0 && amp_classify_structural_token_piece(std::string(pbuf, (size_t) std::min<int>(pn, (int) sizeof(pbuf))))) {
+                                        pw *= probe_struct_w;
+                                    }
+                                }
+                                if (need_ent && (*refs_in)[ref_idx].entropy >= probe_ent_thr) {
+                                    pw *= probe_ent_w;
+                                }
+                                int32_t q_top = 0;
+                                const double mval = eval_probe_metric(logits, n_vocab, (*refs_in)[ref_idx], opts.probe_metric, probe_sp,
+                                                                      diag_out ? &q_top : nullptr);
+                                kld_sum += pw * mval;
+                                w_sum   += pw;
+                                if (diag_out) {
+                                    pos_klds.push_back(mval);
+                                    pos_p_top.push_back((*refs_in)[ref_idx].base_p_top);
+                                    pos_same_top.push_back(q_top == (*refs_in)[ref_idx].base_top ? 1u : 0u);
+                                }
+                            }
+                            ++ref_idx;
+                        }
+                    }
+                }
+                if (refs_out) sum.depth_probe_positions = refs_out->size();
+                if (kld_out) {
+                    *kld_out = (w_sum > 0.0) ? (kld_sum / w_sum) : 0.0;
+                }
+                if (diag_out && refs_in) {
+                    *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top);
+                }
+                return true;
+            };
+            auto run_probe_dispatch = [&](std::vector<ProbePosExact> * refs_out,
+                                          const std::vector<ProbePosExact> * refs_in,
+                                          double * kld_out,
+                                          AmpProbeDiagMetrics * diag_out = nullptr) -> bool {
+                return deep_probe_on ? run_probe_pass_deep(refs_out, refs_in, kld_out, diag_out)
+                                     : run_probe_pass(refs_out, refs_in, kld_out, diag_out);
+            };
+
             std::vector<ProbePosExact> base_refs;
             double unpert_kld = 0.0;
             AmpProbeDiagMetrics base_diag;
             // Blocker #1: Re-resolve live weight pointers from Pass 2's own lctx_probe during baseline pass!
             probe_res.active = true;
-            const bool base_ok = run_probe_pass(&base_refs, nullptr, nullptr) && !base_refs.empty();
+            const bool base_ok = run_probe_dispatch(&base_refs, nullptr, nullptr) && !base_refs.empty();
             probe_res.active = false;
             if (!base_ok) {
                 printf("[llama-amp-cal] WARNING: baseline probe pass failed; continuing without probe table\n");
             } else {
                 // Measure unperturbed repeatability noise floor (rejects noisy probes indistinguishable from floor).
-                if (!run_probe_pass(nullptr, &base_refs, &unpert_kld, &base_diag) || !std::isfinite(unpert_kld)) {
+                if (!run_probe_dispatch(nullptr, &base_refs, &unpert_kld, &base_diag) || !std::isfinite(unpert_kld)) {
                     unpert_kld = 0.0;
                 }
                 const double noise_floor = (unpert_kld > 1e-9) ? (3.0 * unpert_kld) : 0.0;
@@ -3152,11 +3494,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         // GPU-resident tensor: RAII guard guarantees exact restoration even on failure!
                         DevDataRestoreGuard restore_guard(w, clean_bytes.data(), nb);
                         ggml_backend_tensor_set(w, noisy_bytes.data(), 0, nb);
-                        probe_ok = run_probe_pass(nullptr, &base_refs, &delta_kld, &pdiag);
+                        probe_ok = run_probe_dispatch(nullptr, &base_refs, &delta_kld, &pdiag);
                     } else {
                         // Host tensor (potentially read-only mmap): RAII guard guarantees pointer restoration!
                         HostDataSwapGuard swap_guard(w, noisy_bytes.data());
-                        probe_ok = run_probe_pass(nullptr, &base_refs, &delta_kld, &pdiag);
+                        probe_ok = run_probe_dispatch(nullptr, &base_refs, &delta_kld, &pdiag);
                     }
 
                     if (probe_ok && std::isfinite(delta_kld)) {

@@ -28,6 +28,13 @@ static void print_usage(const char * prog) {
            "  --calib-mix <v2|legacy>    v2: 40/25/20/15 + 10%% @ 100K (default); legacy: 25/25/25/25 short chunks\n"
            "  --deep-frac <float>        Fraction of tokens at continuous deep context (default: 0.10)\n"
            "  --deep-ctx <N>             Target continuous deep-context length (default: 100000)\n"
+           "  --depth-sample <MIN:MAX>   Calibrate at depth (default off): Pass-1B Hessians only from positions [MIN,MAX)\n"
+           "                             of long unpacked docs (e.g. 50k:100k agent sessions); earlier positions are a\n"
+           "                             forward-only prefill. --deep-frac may then go up to 1.0 (all Hessian tokens deep)\n"
+           "  --depth-win <N>            Sampled window length inside the band (default: 512)\n"
+           "  --depth-no-probe           Keep the Pass-2 probe on short chunks (default with --depth-sample: probe at depth)\n"
+           "  --depth-probe-span <N>     Contiguous scored span per deep probe doc (default: 1024)\n"
+           "  --depth-probe-docs <N>     Max deep probe docs / state snapshots (default: 4)\n"
            "  --self-gen                 Generate on-policy tokens directly from target model and blend in\n"
            "  --self-gen-tokens <N>      Number of on-policy tokens for --self-gen (default: 8192)\n"
            "  --self-gen-out <path>      Optional cache file for --self-gen text\n"
@@ -133,6 +140,32 @@ int main(int argc, char ** argv) {
             opts.deep_frac = std::atof(argv[++i]);
         } else if (a == "--deep-ctx" && i + 1 < argc) {
             opts.deep_ctx_len = std::atoi(argv[++i]);
+        } else if (a == "--depth-sample" && i + 1 < argc) {
+            std::string derr;
+            if (!amp::amp_parse_depth_schedule(argv[++i], opts.depth_sched, &derr)) {
+                fprintf(stderr, "ERROR: %s\n", derr.c_str());
+                return 1;
+            }
+        } else if (a == "--depth-win" && i + 1 < argc) {
+            opts.depth_win = std::atoi(argv[++i]);
+            if (opts.depth_win < 16) {
+                fprintf(stderr, "ERROR: --depth-win must be >= 16\n");
+                return 1;
+            }
+        } else if (a == "--depth-no-probe") {
+            opts.depth_probe = false;
+        } else if (a == "--depth-probe-span" && i + 1 < argc) {
+            opts.depth_probe_span = std::atoi(argv[++i]);
+            if (opts.depth_probe_span < 32) {
+                fprintf(stderr, "ERROR: --depth-probe-span must be >= 32\n");
+                return 1;
+            }
+        } else if (a == "--depth-probe-docs" && i + 1 < argc) {
+            opts.depth_probe_docs = std::atoi(argv[++i]);
+            if (opts.depth_probe_docs < 1) {
+                fprintf(stderr, "ERROR: --depth-probe-docs must be >= 1\n");
+                return 1;
+            }
         } else if (a == "--self-gen") {
             opts.self_gen = true;
         } else if (a == "--self-gen-tokens" && i + 1 < argc) {
@@ -257,6 +290,12 @@ int main(int argc, char ** argv) {
     if (!res.ok) {
         fprintf(stderr, "[llama-amp-cal] ERROR: %s\n", res.error_msg.c_str());
         return 2;
+    }
+    if (opts.depth_sched.enabled) {
+        printf("[llama-amp-cal] DEPTH-SAMPLE band=%s docs=%u sampled=%llu prefill=%llu probe_positions=%llu\n",
+               amp::amp_depth_schedule_str(opts.depth_sched).c_str(), res.depth_docs_used,
+               (unsigned long long) res.depth_sampled_tokens, (unsigned long long) res.depth_prefill_tokens,
+               (unsigned long long) res.depth_probe_positions);
     }
 
     printf("[llama-amp-cal] DONE in %.2f s | arch=%s | tokens=%llu (deep=%llu@%d, selfgen=%llu) | ub=%d | %.0f tok/s | "

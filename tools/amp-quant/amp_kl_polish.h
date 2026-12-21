@@ -38,6 +38,7 @@ struct AmpKlPolishOptions {
     int32_t       val_every          = 8;      // Evaluate validation every N steps (default: 8)
     int32_t       seq_len            = 512;    // Tokens per supervised backward window
     double        deep_frac          = 0.0;    // Opt-in fraction [0..0.75] of polish seqs run as prefilled long-context windows (default OFF)
+    AmpDepthSchedule depth_sched;            // EXTREV-LONGCAL (default off): deep polish windows sit at positions [min_pos, max_pos) of long docs
     int32_t       deep_ctx           = 4608;   // Max total context length (prefix + seq_len) for long-context polish windows
     int64_t       train_tokens       = 196608; // Training token pool for polishing (96 * 4 * 512)
     int64_t       val_tokens         = 4096;   // Disjoint held-out validation tokens for strict early-stop/revert guard
