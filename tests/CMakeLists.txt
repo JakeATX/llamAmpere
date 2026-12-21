@@ -290,6 +290,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-lookconf.cpp)
     llama_build_and_test(test-spec-dgate.cpp)     # DGATE: LLAMA_SPEC_DGATE parser
     llama_build_and_test(test-spec-xbyte.cpp)     # [XBYTE] cost-aware draft depth (pure, no model)
+    llama_build_and_test(test-spec-cohort.cpp)    # fixed-width multi-user draft cohort (pure, no model)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
