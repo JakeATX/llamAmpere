@@ -100,9 +100,23 @@ bool llama_kv_cache::swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std:
         }
         keep.push_back(i);
         const llama_pos p = cells.pos_get(i);
-        if (cells.seq_count(i) == 1 && p >= (llama_pos) n_swa_sink &&
-                llama_hparams::is_masked_swa(n_swa, swa_type, p, cells.seq_pos_max(cells.seq_get(i)) + 1)) {
-            masked.emplace_back(p, i);
+        if (p < (llama_pos) n_swa_sink) {
+            continue;
+        }
+        if (cells.seq_count(i) == 1) {
+            if (llama_hparams::is_masked_swa(n_swa, swa_type, p, cells.seq_pos_max(cells.seq_get(i)) + 1)) {
+                masked.emplace_back(p, i);
+            }
+        } else if (llama_kv_swa_shared_reuse_enabled()) {
+            // upstream #32309: a cell shared by several sequences goes once it is masked for every one of them
+            const auto & owners = cells.seq_get_all(i);
+            bool all = true;
+            for (llama_seq_id s = 0; all && s < LLAMA_MAX_SEQ; ++s) {
+                all = !owners.test(s) || llama_hparams::is_masked_swa(n_swa, swa_type, p, cells.seq_pos_max(s) + 1);
+            }
+            if (all) {
+                masked.emplace_back(p, i);
+            }
         }
     }
     if (keep.size() > n_new) {

@@ -4455,41 +4455,28 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         uint32_t new_head = cells.size();
 
-        // fork (bookkeep): visit only the indexed positions in the removed range.
+        // fork (bookkeep) = upstream #32380: visit only the cells of seq_id in the removed range (kv-cells seq_pos index),
+        // not all cells. LLAMA_BOOKKEEP_KV=0 is the kill switch back to the scan; tests/test-kv-cache.cpp proves both
+        // leave identical cell bookkeeping.
         static const bool bookkeep_kv = [] {
             const char * e = getenv("LLAMA_BOOKKEEP_KV");
-            return !(e && strcmp(e, "0") == 0);  // default on (owner 2026-10-22); 0 turns it off
+            const bool on = !(e && strcmp(e, "0") == 0);  // default on (owner 2026-10-22); 0 turns it off
+            LLAMA_LOG_INFO("[BOOKKEEP] seq_rm: %s\n", on ? "seq_pos index walk (upstream #32380)" : "O(n_cells) scan (LLAMA_BOOKKEEP_KV=0)");
+            return on;
         }();
-        if (bookkeep_kv) {
-            const auto & positions = cells.seq_pos_get(seq_id);
-            auto it = positions.lower_bound({p0, 0});
-            while (it != positions.end() && it->first < p1) {
-                const uint32_t i = (it++)->second;
-                if (cells.seq_rm(i, seq_id)) {
-                    if (!in_prepare) {
-                        invalidate_idx_ring_cell(seq_to_stream[seq_id], i);
-                    }
-                    new_head = std::min(new_head, i);
-                }
+        const uint32_t strm = seq_to_stream[seq_id];
+        auto on_empty = [&](uint32_t i) {
+            if (!in_prepare) {
+                invalidate_idx_ring_cell(strm, i);
             }
+        };
+        if (bookkeep_kv) {
+            new_head = cells.seq_rm(seq_id, p0, p1, on_empty);
         } else {
             // fork: SJ-KVaRN positions never decrease along the cells, so only the cells [cell_of(p0), cell_of(p1)) can match
-            const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(seq_to_stream[seq_id], p0) : 0;
-            const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(seq_to_stream[seq_id], p1) : cells.size();
-            for (uint32_t i = i_beg; i < i_end; ++i) {
-                if (!cells.pos_in(i, p0, p1)) {
-                    continue;
-                }
-
-                if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                    if (!in_prepare) {
-                        invalidate_idx_ring_cell(seq_to_stream[seq_id], i);
-                    }
-                    if (new_head == cells.size()) {
-                        new_head = i;
-                    }
-                }
-            }
+            const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(strm, p0) : 0;
+            const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(strm, p1) : cells.size();
+            new_head = cells.seq_rm_scan(seq_id, p0, p1, i_beg, i_end, on_empty);
         }
 
         // If we freed up a slot, set head to it so searching can start there.
@@ -5903,7 +5890,17 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 // fork: keep M-RoPE embedding rows distinct from text tokens that share their PLE token ID.
 static constexpr llama_token sj_kvarn_ple_embd_marker = LLAMA_TOKEN_NULL - 1;
 
+// upstream #32309 kill switch: LLAMA_KV_SWA_SHARED_REUSE=0 keeps SWA cells shared by several sequences occupied (old behaviour)
+bool llama_kv_swa_shared_reuse_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_KV_SWA_SHARED_REUSE");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    return on;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
+    const bool swa_shared_reuse = llama_kv_swa_shared_reuse_enabled();
 
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -6126,6 +6123,28 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             can_use = true;
                         }
                     }
+                } else if (!can_use && swa_shared_reuse && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                    // upstream #32309: the cell is shared by several sequences (e.g. a common prompt copied with seq_cp in a
+                    // unified cache): reuse it once it is SWA-masked for every one of them. Without this the shared cells stay
+                    // occupied forever and the SWA cache runs out of slots once the shared prefix grows past the padding.
+                    // The attention sinks [0, n_swa_sink) are kept, as for a single owner. Kill switch LLAMA_KV_SWA_SHARED_REUSE=0.
+                    const llama_pos pos_cell = cells.pos_get(idx);
+                    const auto &    seq_set  = cells.seq_get_all(idx);
+
+                    can_use = pos_cell >= (llama_pos) n_swa_sink;
+                    for (uint32_t seq_id_cell = 0; can_use && seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
+                        if (seq_set.test(seq_id_cell) &&
+                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            can_use = false;
+                        }
+                    }
+                    if (can_use) {
+                        static std::atomic<bool> logged { false };
+                        if (!logged.exchange(true)) {
+                            LLAMA_LOG_INFO("[SWASHARE] ENGAGED: reusing an SWA-masked cell shared by %d sequences (pos %d, upstream #32309)\n",
+                                    cells.seq_count(idx), pos_cell);
+                        }
+                    }
                 }
 
                 if (!scratch.limits.empty() && idx >= scratch.limits[seq_to_stream[seq_id]]) {
@@ -6200,12 +6219,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             const auto idx = sinfo.idxs[s][ii];
 
             if (!cells.is_empty(idx)) {
-                assert(cells.seq_count(idx) == 1);
+                // the cell can be shared by several sequences (upstream #32309, see find_slot): every owner gets its
+                // overwritten positions purged below (one owner: unchanged)
+                const auto &    seq_set = cells.seq_get_all(idx);
+                const llama_pos pos     = cells.pos_get(idx);
 
-                const llama_seq_id seq_id = cells.seq_get(idx);
-                const llama_pos    pos    = cells.pos_get(idx);
-
-                seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
+                    if (seq_set.test(seq_id)) {
+                        seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                    }
+                }
 
                 cells.rm(idx);
             }
