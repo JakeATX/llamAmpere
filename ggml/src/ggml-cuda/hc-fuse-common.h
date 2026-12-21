@@ -7,15 +7,17 @@
 #include <cstdint>
 #include <cstring>
 
-// [NANO-HC-FUSE] Opt-in multi-token (T = 1..8) hyper-connection residual + RMSNorm fusion
+// [NANO-HC-FUSE] Multi-token (decode T=1..8 and prefill T<=65536) hyper-connection residual + RMSNorm fusion
 // for 3-stream hyper-connection graphs (e.g., Mistral 5 NemoChonk Nano: E = 3072, 3 streams).
-// Controlled by GGML_CUDA_NANO_HC_FUSE=1 (default OFF).
+// Controlled by GGML_CUDA_NANO_HC_FUSE=1 (and GGML_CUDA_NANO_HC_FUSE_PREFILL=0 to cap at T<=8).
 
-static constexpr int     GGML_CUDA_HC_FUSE_STREAMS   = 3;
-static constexpr int64_t GGML_CUDA_HC_FUSE_MIN_EMBD  = 64;
-static constexpr int64_t GGML_CUDA_HC_FUSE_MAX_EMBD  = 8192;
-static constexpr int64_t GGML_CUDA_HC_FUSE_MAX_TOK   = 8;
-static constexpr int     GGML_CUDA_HC_FUSE_BLOCK_DIM = 1024;
+static constexpr int     GGML_CUDA_HC_FUSE_STREAMS         = 3;
+static constexpr int64_t GGML_CUDA_HC_FUSE_MIN_EMBD        = 64;
+static constexpr int64_t GGML_CUDA_HC_FUSE_MAX_EMBD        = 8192;
+static constexpr int64_t GGML_CUDA_HC_FUSE_MAX_TOK         = 8;
+static constexpr int64_t GGML_CUDA_HC_FUSE_PREFILL_MAX_TOK = 65536;
+static constexpr int     GGML_CUDA_HC_FUSE_BLOCK_DIM       = 1024;
+static constexpr int     GGML_CUDA_HC_FUSE_PF_BLOCK_DIM    = 512;
 
 enum ggml_cuda_hc_fuse_kind {
     GGML_CUDA_HC_FUSE_NONE = 0,
@@ -100,7 +102,8 @@ static inline bool ggml_cuda_hc_fuse_match_read_tail(const ggml_cgraph * cgraph,
                                                      ggml_tensor *& out_dst,
                                                      int64_t & out_E,
                                                      int64_t & out_T,
-                                                     float & out_eps) {
+                                                     float & out_eps,
+                                                     int64_t max_tok = GGML_CUDA_HC_FUSE_MAX_TOK) {
     if (r0 + 4 > cgraph->n_nodes) {
         return false;
     }
@@ -148,7 +151,7 @@ static inline bool ggml_cuda_hc_fuse_match_read_tail(const ggml_cgraph * cgraph,
     const int64_t E = rs->ne[0];
     const int64_t T = rs->ne[1];
     if (E < GGML_CUDA_HC_FUSE_MIN_EMBD || E > GGML_CUDA_HC_FUSE_MAX_EMBD || (E % 4) != 0 ||
-            T < 1 || T > GGML_CUDA_HC_FUSE_MAX_TOK || E * T != N) {
+            T < 1 || T > max_tok || E * T != N) {
         return false;
     }
     if (rn->src[0] != rs || rn->ne[0] != E || rn->ne[1] != T || rn->ne[2] != 1 || rn->ne[3] != 1) {
@@ -186,7 +189,8 @@ static inline bool ggml_cuda_hc_fuse_match_read_tail(const ggml_cgraph * cgraph,
     return true;
 }
 
-static inline bool ggml_cuda_match_hc_mix_node(const ggml_tensor * node, ggml_cuda_hc_fuse_match & m) {
+static inline bool ggml_cuda_match_hc_mix_node(const ggml_tensor * node, ggml_cuda_hc_fuse_match & m,
+                                               int64_t max_tok = GGML_CUDA_HC_FUSE_MAX_TOK) {
     m = {};
     if (!ggml_cuda_hc_fuse_mm_no_hint(node) || node->view_src != nullptr) {
         return false;
@@ -203,7 +207,7 @@ static inline bool ggml_cuda_match_hc_mix_node(const ggml_tensor * node, ggml_cu
     }
     const int64_t N = streams->ne[1];
     if (streams->ne[0] != GGML_CUDA_HC_FUSE_STREAMS || streams->ne[2] != 1 || streams->ne[3] != 1 ||
-            N < GGML_CUDA_HC_FUSE_MIN_EMBD || N > GGML_CUDA_HC_FUSE_MAX_EMBD * GGML_CUDA_HC_FUSE_MAX_TOK ||
+            N < GGML_CUDA_HC_FUSE_MIN_EMBD || N > GGML_CUDA_HC_FUSE_MAX_EMBD * max_tok ||
             (N % 4) != 0) {
         return false;
     }
@@ -222,7 +226,8 @@ static inline bool ggml_cuda_match_hc_mix_node(const ggml_tensor * node, ggml_cu
 // Pure topology + shape matcher (safe during both graph_optimize when data==nullptr and eval).
 // Tries patterns longest-first: WMRN (7-8 nodes) -> WRN (6-7 nodes) -> WA (2 nodes) -> RN (4 nodes).
 // Returns total matched node count (0 if no multi-node match).
-static inline int ggml_cuda_match_hc_fuse_graph(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_fuse_match & m) {
+static inline int ggml_cuda_match_hc_fuse_graph(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_fuse_match & m,
+                                                int64_t max_tok = GGML_CUDA_HC_FUSE_MAX_TOK) {
     m = {};
     if (cgraph == nullptr || i < 0 || i >= cgraph->n_nodes) {
         return 0;
@@ -258,7 +263,7 @@ static inline int ggml_cuda_match_hc_fuse_graph(const ggml_cgraph * cgraph, int 
                     p_mix->ne[0] == GGML_CUDA_HC_FUSE_STREAMS && p_mix->ne[1] == N &&
                     p_mix->ne[2] == 1 && p_mix->ne[3] == 1 &&
                     N >= GGML_CUDA_HC_FUSE_MIN_EMBD &&
-                    N <= GGML_CUDA_HC_FUSE_MAX_EMBD * GGML_CUDA_HC_FUSE_MAX_TOK &&
+                    N <= GGML_CUDA_HC_FUSE_MAX_EMBD * max_tok &&
                     (N % 4) == 0) {
 
                 // 1) Try WMRN: p_wu, dst, p_mix_next, [opt_view], sum, rs, rn, out
@@ -283,7 +288,7 @@ static inline int ggml_cuda_match_hc_fuse_graph(const ggml_cgraph * cgraph, int 
                             ggml_tensor * out_t = nullptr;
                             int64_t E = 0, T = 0;
                             float eps = 0.0f;
-                            if (!ggml_cuda_hc_fuse_match_read_tail(cgraph, r0, dst, N, s_chk, read_w, norm_w, out_t, E, T, eps)) {
+                            if (!ggml_cuda_hc_fuse_match_read_tail(cgraph, r0, dst, N, s_chk, read_w, norm_w, out_t, E, T, eps, max_tok)) {
                                 continue;
                             }
                             const int n_nodes = 7 + has_opt;
@@ -343,7 +348,7 @@ static inline int ggml_cuda_match_hc_fuse_graph(const ggml_cgraph * cgraph, int 
                         ggml_tensor * out_t = nullptr;
                         int64_t E = 0, T = 0;
                         float eps = 0.0f;
-                        if (!ggml_cuda_hc_fuse_match_read_tail(cgraph, r0, dst, N, s_chk, read_w, norm_w, out_t, E, T, eps)) {
+                        if (!ggml_cuda_hc_fuse_match_read_tail(cgraph, r0, dst, N, s_chk, read_w, norm_w, out_t, E, T, eps, max_tok)) {
                             continue;
                         }
                         const int n_nodes = 6 + has_opt;
@@ -413,7 +418,7 @@ static inline int ggml_cuda_match_hc_fuse_graph(const ggml_cgraph * cgraph, int 
         ggml_tensor * out_t = nullptr;
         int64_t E = 0, T = 0;
         float eps = 0.0f;
-        if (ggml_cuda_hc_fuse_match_read_tail(cgraph, i, nullptr, 0, streams, read_w, norm_w, out_t, E, T, eps)) {
+        if (ggml_cuda_hc_fuse_match_read_tail(cgraph, i, nullptr, 0, streams, read_w, norm_w, out_t, E, T, eps, max_tok)) {
             const enum ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
             const int outs[1] = { i + 3 };
             if (ggml_can_fuse_subgraph(cgraph, i, 4, ops, outs, 1)) {

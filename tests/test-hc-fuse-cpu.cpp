@@ -27,11 +27,11 @@ struct hc_counts {
     int mix  = 0;
 };
 
-static hc_counts scan_graph(const ggml_cgraph * gf) {
+static hc_counts scan_graph(const ggml_cgraph * gf, int64_t max_tok = GGML_CUDA_HC_FUSE_MAX_TOK) {
     hc_counts c;
     for (int i = 0; i < gf->n_nodes; ++i) {
         ggml_cuda_hc_fuse_match m;
-        const int n = ggml_cuda_match_hc_fuse_graph(gf, i, m);
+        const int n = ggml_cuda_match_hc_fuse_graph(gf, i, m, max_tok);
         if (n >= 2) {
             switch (m.kind) {
                 case GGML_CUDA_HC_FUSE_WMRN: ++c.wmrn; break;
@@ -43,7 +43,7 @@ static hc_counts scan_graph(const ggml_cgraph * gf) {
             i += n - 1;
             continue;
         }
-        if (ggml_cuda_match_hc_mix_node(gf->nodes[i], m)) {
+        if (ggml_cuda_match_hc_mix_node(gf->nodes[i], m, max_tok)) {
             ++c.mix;
         }
     }
@@ -52,7 +52,8 @@ static hc_counts scan_graph(const ggml_cgraph * gf) {
 
 // Replicate src/models/nemochonk.cpp exact read() and write() lambdas across 4 layers
 // (2 dense + 2 MoE layers + final head_read) and verify 100% HC pattern coverage.
-static int test_nemochonk_topology(int64_t E, int64_t T, bool expect_match) {
+static int test_nemochonk_topology(int64_t E, int64_t T, bool expect_match,
+                                   int64_t max_tok = GGML_CUDA_HC_FUSE_MAX_TOK) {
     std::vector<uint8_t> mem(64 * 1024 * 1024);
     ggml_init_params p = { mem.size(), mem.data(), true };
     ggml_context * ctx = ggml_init(p);
@@ -121,7 +122,7 @@ static int test_nemochonk_topology(int64_t E, int64_t T, bool expect_match) {
     ggml_tensor * head = read(hc_head_read, output_norm);
     ggml_build_forward_expand(gf, head);
 
-    const hc_counts c = scan_graph(gf);
+    const hc_counts c = scan_graph(gf, max_tok);
     if (expect_match) {
         // Expected across 4 layers (2 dense + 2 MoE) + final head_read:
         //   4 attn->ffn writes: ALL 4 match WMRN (p_wu + dst + p_mix_ffn + opt_view w_ffn + sum_ffn + rs + rn + out)
@@ -134,7 +135,7 @@ static int test_nemochonk_topology(int64_t E, int64_t T, bool expect_match) {
         CHECK(c.rn   == 3, "expected 3 RN matches (layer0 attn + 2 MoE shortcuts)");
         CHECK(c.mix  == 4, "expected 4 standalone MIX matches");
         CHECK(c.wa   == 0, "expected 0 WA fallbacks in full nemochonk topology");
-    } else if (E * T <= GGML_CUDA_HC_FUSE_MAX_EMBD * GGML_CUDA_HC_FUSE_MAX_TOK) {
+    } else if (E * T <= GGML_CUDA_HC_FUSE_MAX_EMBD * max_tok) {
         // T > 8 but N = E*T <= 65536: RMSNorm patterns (WMRN/WRN/RN) must reject T > 8;
         // standalone WA/MIX safely cover N <= 65536.
         CHECK(c.wmrn == 0 && c.wrn == 0 && c.rn == 0, "expected 0 norm matches for T > 8");
@@ -465,6 +466,9 @@ int main() {
         return 1;
     }
     if (test_nemochonk_topology(3072, 22, false) != 0) {
+        return 1;
+    }
+    if (test_nemochonk_topology(3072, 4096, true, GGML_CUDA_HC_FUSE_PREFILL_MAX_TOK) != 0) {
         return 1;
     }
     if (test_nemochonk_topology(8192, 4, true) != 0) {

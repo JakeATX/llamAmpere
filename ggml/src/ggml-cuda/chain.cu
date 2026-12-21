@@ -34,6 +34,7 @@ static __global__ void k_elem_chain(const float * __restrict__ src,
             case TQ_CHAIN_RELU:     v = fmaxf(v, 0.0f); break;
             case TQ_CHAIN_NEG:      v = -v; break;
             case TQ_CHAIN_SQR:      v = v * v; break;
+            case TQ_CHAIN_TANH:     v = tanhf(v); break;
             default: break;
         }
     }
@@ -57,6 +58,7 @@ static __device__ __forceinline__ float chain_apply_op(
         case TQ_CHAIN_RELU:     return fmaxf(v, 0.0f);
         case TQ_CHAIN_NEG:      return -v;
         case TQ_CHAIN_SQR:      return v * v;
+        case TQ_CHAIN_TANH:     return tanhf(v);
         default:                return v;
     }
 }
@@ -97,6 +99,32 @@ static __global__ void k_elem_chain_vec4(const float4 * src,
     dst[i] = v;
 }
 
+static __device__ __forceinline__ float relu_softcap_sqr_f32(float x, float inv_cap, float cap) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    const float t = tanhf(x * inv_cap) * cap;
+    return t * t;
+}
+
+static __global__ void k_relu_softcap_sqr_vec4(const float4 * __restrict__ src,
+                                               float4 * __restrict__ dst,
+                                               const float inv_cap,
+                                               const float cap,
+                                               const int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
+    if (i >= n4) {
+        return;
+    }
+    const float4 v = src[i];
+    float4 o;
+    o.x = relu_softcap_sqr_f32(v.x, inv_cap, cap);
+    o.y = relu_softcap_sqr_f32(v.y, inv_cap, cap);
+    o.z = relu_softcap_sqr_f32(v.z, inv_cap, cap);
+    o.w = relu_softcap_sqr_f32(v.w, inv_cap, cap);
+    dst[i] = o;
+}
+
 void ggml_cuda_op_elem_chain(ggml_backend_cuda_context & ctx,
                              const float * src, float * dst, int64_t n,
                              const tq_chain_desc & desc) {
@@ -106,6 +134,23 @@ void ggml_cuda_op_elem_chain(ggml_backend_cuda_context & ctx,
     }();
     if (use_vec4 && desc.src_s1 == desc.src_ne0 && n >= 4096 && (n % 4) == 0 &&
             ((uintptr_t) src & 15u) == 0u && ((uintptr_t) dst & 15u) == 0u) {
+        // Fast path for clamped squared-ReLU: SCALE(1/L) -> TANH -> SCALE(L) -> RELU -> SQR.
+        // Skips tanhf on all x <= 0.0f (bit-exact with softcap -> relu -> sqr for positive L).
+        if (desc.n_ops == 5 &&
+                desc.code[0] == TQ_CHAIN_SCALE && desc.code[1] == TQ_CHAIN_TANH &&
+                desc.code[2] == TQ_CHAIN_SCALE && desc.code[3] == TQ_CHAIN_RELU &&
+                desc.code[4] == TQ_CHAIN_SQR &&
+                desc.other[0] == nullptr && desc.other[1] == nullptr && desc.other[2] == nullptr &&
+                desc.other[3] == nullptr && desc.other[4] == nullptr &&
+                desc.p1[0] == 0.0f && desc.p1[2] == 0.0f &&
+                desc.p0[0] > 0.0f && desc.p0[2] > 0.0f) {
+            const int64_t n4 = n / 4;
+            const int64_t nblocks = (n4 + TQ_CHAIN_BLOCK - 1) / TQ_CHAIN_BLOCK;
+            k_relu_softcap_sqr_vec4<<<(unsigned) nblocks, TQ_CHAIN_BLOCK, 0, ctx.stream()>>>(
+                (const float4 *) src, (float4 *) dst, desc.p0[0], desc.p0[2], n4);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         bool aligned = true;
         for (int k = 0; k < desc.n_ops; ++k) {
             if (desc.other[k] != nullptr && !desc.bcast[k] && (((uintptr_t) desc.other[k] & 15u) != 0u)) {

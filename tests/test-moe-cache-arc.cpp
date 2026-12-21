@@ -452,6 +452,141 @@ static void test_pfprior_floor_preservation() {
     }
 }
 
+static void test_pfprior_soft_decay() {
+    const int32_t n_layer  = 1;
+    const int32_t n_expert = 256;
+    const int32_t n_slots  = 32;
+    const int32_t topk     = 1;
+
+    auto configure_ranked = [&](test_cache_harness & h, double keep, int floor_cls, float soft_mult) {
+        h.lru.prior_rank.assign(h.lru.crf.size(), 0);
+        h.lru.prior_keep      = keep;
+        h.lru.prior_limit     = (int32_t) (keep * h.lru.n_slots);
+        h.lru.prior_class     = floor_cls;
+        h.lru.prior_soft_mult = soft_mult;
+        for (int32_t e = 0; e < 8; ++e) {
+            h.lru.prior_rank[e] = e + 1;
+        }
+    };
+
+    // (c) SOFT_MULT=1.0 with no prior is bit-identical to plain ClassLRU baseline (same resident set & victims).
+    {
+        test_cache_harness base, sm1;
+        base.init(n_layer, n_expert, n_slots, /*use_arc=*/false);
+        sm1.init(n_layer, n_expert, n_slots, /*use_arc=*/false);
+        sm1.lru.prior_soft_mult = 1.0f;
+        std::mt19937 rng(123);
+        for (int step = 0; step < 300; ++step) {
+            const int32_t e = (int32_t) (rng() % n_expert);
+            base.step(0, { e }, 1, topk);
+            sm1.step(0, { e }, 1, topk);
+            CHECK(base.lru.key_of == sm1.lru.key_of);
+            CHECK(base.lru.list_of == sm1.lru.list_of);
+            CHECK(base.lru.clock == sm1.lru.clock);
+        }
+        CHECK(sm1.lru.verify_invariants());
+    }
+
+    // (a) With SOFT_MULT=4.0 on ClassLRU, ranked coding experts survive interleaved chat/prose eviction pressure
+    // much longer than unranked experts of identical initial recency and CRF.
+    auto run_interleaved_survival = [&](float soft_mult, int floor_cls, int n_chat_tokens, bool expect_floor) -> std::pair<int, int> {
+        test_cache_harness h;
+        h.init(n_layer, n_expert, n_slots, /*use_arc=*/false);
+        configure_ranked(h, /*keep=*/0.25, floor_cls, soft_mult); // prior_limit = 8 (experts 0..7)
+        // Warm 8 coding-ranked experts (0..7) and 8 unranked control experts (8..15) identically.
+        for (int32_t e = 0; e < 16; ++e) {
+            h.step(0, { e }, 1, topk);
+        }
+        // Verify hard-floor vs soft-decay classification directly.
+        CHECK(h.lru.is_prior_floor(0) == expect_floor);
+        CHECK(h.lru.is_prior_soft(0) == (soft_mult > 1.0f));
+        // Fill remaining 16 slots with chat experts 16..31.
+        for (int32_t e = 16; e < 32; ++e) {
+            h.step(0, { e }, 1, topk);
+        }
+        // Stream n_chat_tokens unique non-coding experts (starting at 32) with zero references to 0..15.
+        for (int i = 0; i < n_chat_tokens; ++i) {
+            const int32_t e = 32 + (i % (n_expert - 32));
+            h.step(0, { e }, 1, topk);
+        }
+        CHECK(h.lru.verify_invariants());
+        int ranked_alive = 0, unranked_alive = 0;
+        for (int32_t e = 0; e < 8; ++e) { ranked_alive += h.lru.resident(0, e) ? 1 : 0; }
+        for (int32_t e = 8; e < 16; ++e) { unranked_alive += h.lru.resident(0, e) ? 1 : 0; }
+        return { ranked_alive, unranked_alive };
+    };
+
+    // After 20 non-coding tokens (>16 slots past 0..15), unranked experts 8..15 are all evicted, while
+    // SOFT_MULT=4.0 keeps all 8 coding experts alive (effective age ~1/4 of chat experts).
+    const auto soft_mid = run_interleaved_survival(/*soft_mult=*/4.0f, /*floor_cls=*/7, /*n_chat_tokens=*/20, false);
+    const auto base_mid = run_interleaved_survival(/*soft_mult=*/1.0f, /*floor_cls=*/0, /*n_chat_tokens=*/20, true);
+    CHECK(base_mid.first == 0 && base_mid.second == 0);
+    CHECK(soft_mid.first == 8 && soft_mid.second == 0);
+
+    // Also test exact within-list ordering when unranked and soft-boosted share class 0:
+    // after 100 chat tokens with active chat cycling over 24 slots (age_chat <= 24), coding age >= 100 > 4 * 24,
+    // so SOFT_MULT=4.0 cleanly evicts ALL 8 coding experts, whereas hard floor (class 7 = 128x) keeps ALL 8 locked!
+    auto run_sustained_non_coding = [&](float soft_mult, int floor_cls, int n_chat_tokens) -> int {
+        test_cache_harness h;
+        h.init(n_layer, n_expert, n_slots, /*use_arc=*/false);
+        configure_ranked(h, /*keep=*/0.25, floor_cls, soft_mult);
+        for (int32_t e = 0; e < 8; ++e) {
+            h.step(0, { e }, 1, topk);
+        }
+        // Sustained non-coding session cycling through 32 disjoint chat experts (100% fills cache without coding).
+        for (int i = 0; i < n_chat_tokens; ++i) {
+            h.step(0, { 32 + (i % 32) }, 1, topk);
+        }
+        CHECK(h.lru.verify_invariants());
+        int alive = 0;
+        for (int32_t e = 0; e < 8; ++e) {
+            alive += h.lru.resident(0, e) ? 1 : 0;
+        }
+        return alive;
+    };
+
+    const int soft_after_long = run_sustained_non_coding(/*soft_mult=*/4.0f, /*floor_cls=*/7, /*n_chat_tokens=*/400);
+    const int hard_after_long = run_sustained_non_coding(/*soft_mult=*/1.0f, /*floor_cls=*/7, /*n_chat_tokens=*/400);
+    CHECK(hard_after_long == 8);
+    CHECK(soft_after_long == 0);
+
+    // Resize preservation: prior_soft_mult and prior_limit survive init() (resize).
+    {
+        test_cache_harness h;
+        h.init(n_layer, n_expert, n_slots, /*use_arc=*/false);
+        configure_ranked(h, /*keep=*/0.25, 7, 4.0f);
+        h.lru.init(n_layer, n_expert, 64);
+        CHECK(h.lru.prior_soft_mult == 4.0f);
+        CHECK(h.lru.prior_limit == 16);
+    }
+
+    // (d) Under ARC, soft-ranked experts are NOT permanently locked in Pass 1 and age out under sustained
+    // non-coding traffic whose working set promotes into T2 (repeated accesses).
+    {
+        test_cache_harness arc;
+        arc.init(n_layer, n_expert, n_slots, /*use_arc=*/true);
+        configure_ranked(arc, /*keep=*/0.25, 7, 4.0f);
+        for (int32_t e = 0; e < 8; ++e) {
+            arc.step(0, { e }, 1, topk);
+        }
+        CHECK(arc.lru.is_prior_soft(0) && !arc.lru.is_prior_floor(0));
+        // Cycle through 32 disjoint non-coding experts repeatedly so they become hot T2 residents and displace coding.
+        for (int i = 0; i < 400; ++i) {
+            arc.step(0, { 32 + (i % 32) }, 1, topk, /*scan_hint=*/0);
+        }
+        CHECK(arc.lru.verify_invariants());
+        int alive = 0;
+        for (int32_t e = 0; e < 8; ++e) {
+            alive += arc.lru.resident(0, e) ? 1 : 0;
+        }
+        CHECK(alive == 0);
+        CHECK(arc.lru.arc_floor_saves == 0);
+    }
+
+    printf("[test_pfprior_soft_decay] PASS (baseline identical, soft4x mid=%d/8 vs base=%d/8, long=%d/8 vs hard=%d/8, resize+ARC ok)\n",
+            soft_mid.first, base_mid.first, soft_after_long, hard_after_long);
+}
+
 static void test_snapshot_kvtail_and_resident_api() {
     test_cache_harness arc;
     arc.init(2, 32, 16, /*use_arc=*/true);
@@ -845,6 +980,7 @@ int main() {
     test_scan_resistance();
     test_adaptive_target_convergence();
     test_pfprior_floor_preservation();
+    test_pfprior_soft_decay();
     test_snapshot_kvtail_and_resident_api();
     test_ghost_removed_on_external_move();
     test_multiuser_verify_not_scan();

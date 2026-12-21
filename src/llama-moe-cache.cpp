@@ -619,6 +619,7 @@ struct llama_moe_cache::impl {
     // Device tensors [n_expert] F32 live in each device's persistent prior_buf (1 KiB/layer; immune to resize/KVTAIL).
     float    prior_vram_bonus = 0.0f;
     float    prior_ram_bonus  = 0.0f;
+    int32_t  prior_protect_top = 0;
     bool     prior_on         = false;
     bool     prior_engaged_logged = false;
     bool     prior_dirty_all  = false;
@@ -1273,6 +1274,20 @@ struct llama_moe_cache::impl {
             ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
         prior_vram_bonus = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_BONUS");
         prior_ram_bonus  = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS");
+        prior_protect_top = 0;
+        if (const char * pt = getenv("LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP"); pt && pt[0]) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(pt, &end, 10);
+            if (errno != 0 || end == pt || *end != '\0' || v < 0 || v > 64) {
+                if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] bad LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP '%s' (want 0..64): using 0\n",
+                            __func__, pt);
+                }
+            } else {
+                prior_protect_top = (int32_t) v;
+            }
+        }
         if (prior_ram_bonus > 0.0f && ram_tier == nullptr) {
             if (!no_alloc) {
                 LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_RAM_BONUS=%.4f ignored: RAM tier inactive\n",
@@ -1282,9 +1297,16 @@ struct llama_moe_cache::impl {
         }
         prior_n_expert = (int32_t) model.hparams.n_expert;
         prior_on       = (prior_vram_bonus > 0.0f || prior_ram_bonus > 0.0f) && prior_n_expert > 0 && (!tsplit || ep2);
+        if (prior_on && prior_protect_top >= n_expert_used && n_expert_used > 0) {
+            if (!no_alloc) {
+                LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP=%d >= n_expert_used=%d: disabling cache prior (all picks stay unbiased)\n",
+                        __func__, prior_protect_top, n_expert_used);
+            }
+            prior_on = false;
+        }
         if (prior_on && !no_alloc) {
-            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f (prompt processing 100%% unbiased)\n",
-                    __func__, prior_vram_bonus, prior_ram_bonus);
+            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f protect_top=%d (prompt processing 100%% unbiased)\n",
+                    __func__, prior_vram_bonus, prior_ram_bonus, prior_protect_top);
         }
         if (ssd_skip_budget > 0.0f && og_skip_on && !no_alloc) {
             LLAMA_LOG_WARN("%s: [OG-SKIP] low-weight cold-route skipping on the DEVICE inside ONEGRAPH (decode only, lossy): rank_floor=%d budget=%.2f, unscaled weights\n",
@@ -3881,6 +3903,17 @@ struct llama_moe_cache::impl {
                         moe_cache_lru::n_class - 1, floor_cls);
             }
         }
+        double soft_mult = 1.0;
+        if (const char * sm = getenv("LLAMA_MOE_CACHE_PRIOR_SOFT_MULT"); sm && sm[0]) {
+            char * end = nullptr;
+            errno = 0;
+            const double v = strtod(sm, &end);
+            if (errno == 0 && end && *end == 0 && std::isfinite(v) && v >= 1.0 && v <= 1024.0) {
+                soft_mult = v;
+            } else {
+                LLAMA_LOG_WARN("%s: [PFPRIOR] bad LLAMA_MOE_CACHE_PRIOR_SOFT_MULT '%s' (want 1..1024): using 1.0\n", __func__, sm);
+            }
+        }
         const int32_t n_route = (int32_t) model.hparams.n_expert;
         // bucket maps of split layers, read once: router id -> local id (or -1) for the hot and the cold bank
         std::vector<std::vector<int32_t>> bmap[2];
@@ -3966,6 +3999,7 @@ struct llama_moe_cache::impl {
             auto & lru = g.lru;
             lru.prior_rank.assign(lru.crf.size(), 0);
             lru.prior_class = floor_cls;
+            lru.prior_soft_mult = (float) soft_mult;
             lru.prior_keep = keep;
             lru.prior_limit = (int32_t) (keep * g.n_slots);
             for (size_t k = 0; k < u.size(); ++k) {
@@ -3991,9 +4025,15 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior has no protected keys at this cache size (keep %.2f)\n", __func__, keep);
             return;
         }
-        LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get class floor %d (keep %.2f of each "
-                "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, floor_cls, keep, n_lines,
-                n_used, n_skip);
+        if (soft_mult > 1.0) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get soft decay %.2fx (keep %.2f of each "
+                    "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, soft_mult, keep, n_lines,
+                    n_used, n_skip);
+        } else {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get class floor %d (keep %.2f of each "
+                    "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, floor_cls, keep, n_lines,
+                    n_used, n_skip);
+        }
     }
 
     // the slot map and the slot owners agree both ways, for every group: slot s holds key k <=> slot_map[layer(k)][expert(k)] == s.
@@ -5956,8 +5996,10 @@ struct llama_moe_cache::impl {
                             const double tier = lru.is_prior_floor(key) ? -3.0 : (c == moe_cache_lru::ARC_LIST_T2 ? -2.0 : -1.0);
                             score.push_back({ tier - (double) pos * 1e-7, key });
                         } else {
-                            const int64_t age = lru.clock[lru.key_layer(key)] - lru.last_use[key];
-                            score.push_back({ std::ldexp((double) age, -c), key });
+                            const int64_t age  = lru.clock[lru.key_layer(key)] - lru.last_use[key];
+                            const double  base = std::ldexp((double) age, -c);
+                            const double  mult = lru.is_prior_soft(key) ? (double) lru.prior_soft_mult : 1.0;
+                            score.push_back({ base / mult, key });
                         }
                     }
                 }
@@ -7302,6 +7344,10 @@ bool llama_moe_cache::cache_prior_enabled() const {
     return pimpl->prior_on;
 }
 
+int32_t llama_moe_cache::cache_prior_protect_top() const {
+    return pimpl->prior_protect_top;
+}
+
 ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
     if (!pimpl->prior_on || pimpl->is_suspended || model_il < 0 || (size_t) model_il >= pimpl->prior_bias.size()) {
         return nullptr;
@@ -7352,8 +7398,8 @@ float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens, const std::vecto
     }
     if (og_log_il >= 0) {
         m.prior_engaged_logged = true;
-        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, nonzero_experts=%d/%d, onegraph=1)\n",
-                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, og_log_nz, m.prior_n_expert);
+        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, nonzero_experts=%d/%d, onegraph=1)\n",
+                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, m.prior_protect_top, og_log_nz, m.prior_n_expert);
     }
     return on ? 1.0f : 0.0f;
 }
