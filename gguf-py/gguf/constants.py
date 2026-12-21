@@ -8117,8 +8117,9 @@ KEY_GENERAL_TYPE_SPACE           = Keys.General.TYPE_SPACE
 # [TYPEMAP] on-disk ggml type IDs that upstream llama.cpp assigns to another type (mirror of gguf.cpp's table).
 # Files written by this project that hold an ID in 43..60 carry Keys.General.TYPE_SPACE = GGML_TYPE_SPACE_LOCAL and are
 # read as is; in an unstamped file these IDs take the upstream meaning (local meaning is KV-cache only).
+# The EXL3 IDs that reuse retired AI+ IDs (70-75, 86, 87, 96-100) are stamped too: unstamped, they are refused at load.
 GGML_TYPE_SPACE_LOCAL = "llamampere-1"
-GGML_TYPE_SPACE_STAMP_RANGE = range(43, 61)
+GGML_TYPE_SPACE_STAMP_RANGE = frozenset(range(43, 61)) | frozenset((70, 71, 72, 73, 74, 75, 86, 87, 96, 97, 98, 99, 100))
 GGML_UPSTREAM_TYPE_REMAP: dict[int, int] = {
     43: 60,  # upstream F8_E4M3 -> local F8_E4M3 (local 43 = TURBO2_0, KV-cache only)
 }
