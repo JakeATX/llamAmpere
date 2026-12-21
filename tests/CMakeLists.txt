@@ -306,6 +306,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-moe-cache-policy.cpp) # [INKCACHEUX] expert-cache controls, heat file, miss split fit (pure, no model)
     llama_build_and_test(test-moe-cache-arc.cpp LINK llama)
     target_include_directories(test-moe-cache-arc PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-moe-cache-replay.cpp LINK llama) # [EXPTRACE-REPLAY] MCT1 reader + policy replay
+    target_include_directories(test-moe-cache-replay PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/moe-cache-replay)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)

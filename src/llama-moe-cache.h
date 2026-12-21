@@ -177,6 +177,10 @@ public:
     bool   ssd_skip_enabled() const;
     void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
 
+    // fork (EXPTRACE-REPLAY): LLAMA_MOE_CACHE_TRACE_SCORES is recording: the graph keeps the router's selection scores (the
+    // argsort input) as an output so the lookup callback can write them; false (and nothing changes) when unset
+    bool          trace_scores_enabled() const;
+
     // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
