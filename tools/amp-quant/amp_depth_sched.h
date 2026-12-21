@@ -65,4 +65,9 @@ int64_t amp_depth_plan_tokens(const std::vector<AmpDepthPlanEntry> & plan, int32
 // Per-position 0/1 mask for one planned doc: mask[p] = 1 for p inside a planned window, length = last window end.
 std::vector<uint8_t> amp_depth_doc_mask(const AmpDepthPlanEntry & e, int32_t win_len);
 
+// KV-cache size estimate (GiB) for n_ctx tokens at bytes_per_elem, from GGUF metadata only (no model load).
+// Counts attention layers via a per-layer head_count_kv array (0 = recurrent layer) or <arch>.full_attention_interval;
+// otherwise all layers (an over-estimate for hybrids/SWA). Returns 0 when the metadata cannot be read.
+double amp_depth_kv_cache_gib(const std::string & model_path, int64_t n_ctx, double bytes_per_elem);
+
 } // namespace amp

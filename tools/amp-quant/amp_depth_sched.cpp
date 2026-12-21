@@ -1,5 +1,7 @@
 #include "amp_depth_sched.h"
 
+#include "gguf.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -178,6 +180,84 @@ std::vector<uint8_t> amp_depth_doc_mask(const AmpDepthPlanEntry & e, int32_t win
         std::fill(m.begin() + st, m.begin() + st + win_len, (uint8_t) 1u);
     }
     return m;
+}
+
+static bool gguf_get_int_any(const struct gguf_context * gf, int64_t id, int64_t & out) {
+    switch (gguf_get_kv_type(gf, id)) {
+        case GGUF_TYPE_UINT8:  out = gguf_get_val_u8(gf, id);  return true;
+        case GGUF_TYPE_INT8:   out = gguf_get_val_i8(gf, id);  return true;
+        case GGUF_TYPE_UINT16: out = gguf_get_val_u16(gf, id); return true;
+        case GGUF_TYPE_INT16:  out = gguf_get_val_i16(gf, id); return true;
+        case GGUF_TYPE_UINT32: out = gguf_get_val_u32(gf, id); return true;
+        case GGUF_TYPE_INT32:  out = gguf_get_val_i32(gf, id); return true;
+        case GGUF_TYPE_UINT64: out = (int64_t) gguf_get_val_u64(gf, id); return true;
+        case GGUF_TYPE_INT64:  out = gguf_get_val_i64(gf, id); return true;
+        default: return false;
+    }
+}
+
+// Scalar -> n copies; integer array -> its values. Empty on failure.
+static std::vector<int64_t> gguf_get_per_layer(const struct gguf_context * gf, const std::string & key, int64_t n_layer) {
+    std::vector<int64_t> v;
+    const int64_t id = gguf_find_key(gf, key.c_str());
+    if (id < 0) return v;
+    if (gguf_get_kv_type(gf, id) == GGUF_TYPE_ARRAY) {
+        const enum gguf_type at = gguf_get_arr_type(gf, id);
+        const size_t n = gguf_get_arr_n(gf, id);
+        const void * d = gguf_get_arr_data(gf, id);
+        if (!d) return v;
+        for (size_t i = 0; i < n; ++i) {
+            if      (at == GGUF_TYPE_INT32)  v.push_back(((const int32_t  *) d)[i]);
+            else if (at == GGUF_TYPE_UINT32) v.push_back(((const uint32_t *) d)[i]);
+            else return {};
+        }
+        return v;
+    }
+    int64_t x = 0;
+    if (gguf_get_int_any(gf, id, x)) v.assign((size_t) std::max<int64_t>(0, n_layer), x);
+    return v;
+}
+
+double amp_depth_kv_cache_gib(const std::string & model_path, int64_t n_ctx, double bytes_per_elem) {
+    if (n_ctx <= 0 || bytes_per_elem <= 0.0) return 0.0;
+    struct gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/nullptr };
+    struct gguf_context * gf = gguf_init_from_file(model_path.c_str(), gp);
+    if (!gf) return 0.0;
+    double gib = 0.0;
+    const int64_t aid = gguf_find_key(gf, "general.architecture");
+    if (aid >= 0 && gguf_get_kv_type(gf, aid) == GGUF_TYPE_STRING) {
+        const std::string arch = gguf_get_val_str(gf, aid);
+        int64_t n_layer = 0, n_embd = 0, fai = 0;
+        const int64_t bid = gguf_find_key(gf, (arch + ".block_count").c_str());
+        const int64_t eid = gguf_find_key(gf, (arch + ".embedding_length").c_str());
+        const int64_t fid = gguf_find_key(gf, (arch + ".full_attention_interval").c_str());
+        if (bid >= 0) gguf_get_int_any(gf, bid, n_layer);
+        if (eid >= 0) gguf_get_int_any(gf, eid, n_embd);
+        if (fid >= 0) gguf_get_int_any(gf, fid, fai);
+        const std::vector<int64_t> n_head    = gguf_get_per_layer(gf, arch + ".attention.head_count", n_layer);
+        const std::vector<int64_t> n_head_kv = gguf_get_per_layer(gf, arch + ".attention.head_count_kv", n_layer);
+        const std::vector<int64_t> k_len     = gguf_get_per_layer(gf, arch + ".attention.key_length", n_layer);
+        const std::vector<int64_t> v_len     = gguf_get_per_layer(gf, arch + ".attention.value_length", n_layer);
+        const bool kv_is_array = [&] {
+            const int64_t id = gguf_find_key(gf, (arch + ".attention.head_count_kv").c_str());
+            return id >= 0 && gguf_get_kv_type(gf, id) == GGUF_TYPE_ARRAY;
+        }();
+        double elems_per_tok = 0.0;
+        for (int64_t il = 0; il < n_layer; ++il) {
+            if (!kv_is_array && fai > 1 && ((il + 1) % fai) != 0) continue; // recurrent layer of a hybrid
+            const int64_t hkv = (il < (int64_t) n_head_kv.size()) ? n_head_kv[(size_t) il]
+                              : ((il < (int64_t) n_head.size()) ? n_head[(size_t) il] : 0);
+            if (hkv <= 0) continue;
+            const int64_t nh  = (il < (int64_t) n_head.size() && n_head[(size_t) il] > 0) ? n_head[(size_t) il] : hkv;
+            const int64_t hd  = (n_embd > 0 && nh > 0) ? n_embd / nh : 128;
+            const int64_t kl  = (il < (int64_t) k_len.size() && k_len[(size_t) il] > 0) ? k_len[(size_t) il] : hd;
+            const int64_t vl  = (il < (int64_t) v_len.size() && v_len[(size_t) il] > 0) ? v_len[(size_t) il] : kl;
+            elems_per_tok += (double) hkv * (double) (kl + vl);
+        }
+        gib = elems_per_tok * (double) n_ctx * bytes_per_elem / (1024.0 * 1024.0 * 1024.0);
+    }
+    gguf_free(gf);
+    return gib;
 }
 
 } // namespace amp

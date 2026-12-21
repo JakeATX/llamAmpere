@@ -1961,7 +1961,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     llama_backend_init();
 
     const bool want_deep = (!opts.legacy_mix && recipe.frac_deep_100k > 0.0 && opts.n_tokens >= 32768);
-    const double headroom_gib = want_deep ? 3.5 : 2.5;
+    double headroom_gib = want_deep ? 3.5 : 2.5;
+    if (opts.depth_sched.enabled && !opts.legacy_mix && opts.run_probe && opts.depth_probe) {
+        // EXTREV-LONGCAL: the deep probe context holds an F16 KV cache up to the band end; reserve it on top.
+        const int64_t pctx = std::min<int64_t>(131072, opts.depth_sched.max_pos > 0 ? opts.depth_sched.max_pos
+                                                                                     : std::max<int64_t>(opts.deep_ctx_len, opts.depth_sched.min_pos + 4096));
+        const double kv_gib = amp_depth_kv_cache_gib(opts.model_path, pctx, 2.0);
+        headroom_gib += kv_gib;
+        printf("[llama-amp-cal] DEPTH-PROBE VRAM: reserving +%.2f GiB F16 KV for a %lld-token probe context\n", kv_gib, (long long) pctx);
+    }
 
     AmpModelSource model_src;
     {
@@ -2805,6 +2813,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                        (unsigned long long) total_toks, (long long) opts.n_tokens);
                 if (!run_short_pass(opts.n_tokens, "short top-up after unique deep docs")) return sum;
             }
+        } else if (depth_on) {
+            // EXTREV-LONGCAL: never turn a depth-sampled run into a silent shallow one.
+            llama_model_free(model);
+            sum.error_msg = "--depth-sample: deep-context init failed (VRAM tight); lower -ngl / --vram-budget or the band end";
+            return sum;
         } else {
             printf("[llama-amp-cal] WARNING: deep-context context init failed (VRAM tight); recovering missing tokens via short/medium pass\n");
             if ((int64_t) total_toks < opts.n_tokens && !run_short_pass(opts.n_tokens, "fallback short top-up")) {
@@ -2989,8 +3002,26 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             const int32_t n_docs_cap = std::max<int32_t>(1, opts.depth_probe_docs);
             const int64_t budget = std::min<int64_t>(opts.probe_tokens, (int64_t) n_docs_cap * (int64_t) std::max<int32_t>(p_chunk, opts.depth_probe_span));
             dprobe_plan = amp_plan_depth_windows(lens, p_chunk, opts.depth_sched, budget, /*contiguous=*/true, (size_t) n_docs_cap);
+            if (max_probe_pos < 1) {
+                llama_model_free(model);
+                sum.error_msg = "--depth-sample probe: no room for any probe position (host RAM too low); use --depth-no-probe";
+                return sum;
+            }
+            // Each doc scores ceil(span_doc / stride) positions (apos == span_beg always scores): keep the total <= max_probe_pos.
+            if ((int64_t) dprobe_plan.size() > (int64_t) max_probe_pos) dprobe_plan.resize((size_t) max_probe_pos);
+            auto scored_positions = [&](int32_t stride) -> int64_t {
+                int64_t n = 0;
+                for (const auto & e : dprobe_plan) {
+                    const int64_t sp = (int64_t) e.starts.size() * p_chunk;
+                    n += (sp + stride - 1) / stride;
+                }
+                return n;
+            };
             const int64_t span_toks = amp_depth_plan_tokens(dprobe_plan, p_chunk);
-            while (span_toks > 0 && (span_toks + dprobe_stride - 1) / dprobe_stride > max_probe_pos) ++dprobe_stride;
+            int32_t max_doc_span = 1;
+            for (const auto & e : dprobe_plan) max_doc_span = std::max<int32_t>(max_doc_span, (int32_t) e.starts.size() * p_chunk);
+            // At stride == max_doc_span every doc scores exactly 1 position, and docs <= max_probe_pos: the loop ends.
+            while (dprobe_stride < max_doc_span && scored_positions(dprobe_stride) > (int64_t) max_probe_pos) ++dprobe_stride;
             for (const auto & e : dprobe_plan) dprobe_ctx = std::max<int32_t>(dprobe_ctx, e.starts.back() + p_chunk + 1);
             printf("[llama-amp-cal] DEPTH-PROBE plan: band=%s source=%s | docs=%zu span=%lld tok stride=%d ctx=%d\n",
                    amp_depth_schedule_str(opts.depth_sched).c_str(),
@@ -3141,8 +3172,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         ok = (llama_process(lctx_probe, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()) == 0);
                     }
                     std::vector<uint8_t> snap;
+                    const size_t snap_sz = ok ? llama_state_seq_get_size(lctx_probe, 0) : 0;
+                    if (ok && snap_cap > 0 && snap_bytes + snap_sz > snap_cap) {
+                        printf("[llama-amp-cal] DEPTH-PROBE WARNING: state snapshots would exceed 25%% of free RAM (%.2f GiB); "
+                               "using %zu of %zu docs\n", (double) snap_cap / 1073741824.0, di, dprobe_plan.size());
+                        dprobe_plan.resize(di);
+                        break;
+                    }
                     if (ok) {
-                        snap.resize(llama_state_seq_get_size(lctx_probe, 0));
+                        snap.resize(snap_sz);
                         ok = !snap.empty() && llama_state_seq_get_data(lctx_probe, snap.data(), snap.size(), 0) == snap.size();
                     }
                     if (!ok) {
@@ -3150,12 +3188,6 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         llama_model_free(model);
                         sum.error_msg = "--depth-sample probe: prefill/snapshot failed for probe doc " + std::to_string(di);
                         return sum;
-                    }
-                    if (snap_cap > 0 && snap_bytes + snap.size() > snap_cap) {
-                        printf("[llama-amp-cal] DEPTH-PROBE WARNING: state snapshots would exceed 25%% of free RAM (%.2f GiB); "
-                               "using %zu of %zu docs\n", (double) snap_cap / 1073741824.0, di, dprobe_plan.size());
-                        dprobe_plan.resize(di);
-                        break;
                     }
                     snap_bytes += snap.size();
                     dprobe_snaps.push_back(std::move(snap));

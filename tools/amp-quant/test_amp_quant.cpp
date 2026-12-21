@@ -7373,6 +7373,12 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
         }
     }
 
+    {
+        // 1 layer x 2 kv heads x (64 + 64) = 256 elems/token -> 1M tokens at F32 = 1.0 GiB exactly.
+        const double g = amp::amp_depth_kv_cache_gib(f_m.string(), 1048576, 4.0);
+        AMP_CHECK(std::fabs(g - 1.0) < 1e-9, "LONGCAL KV-cache VRAM estimate from GGUF metadata");
+        AMP_CHECK(amp::amp_depth_kv_cache_gib((work / "missing.gguf").string(), 1048576, 4.0) == 0.0, "LONGCAL KV estimate: unreadable file -> 0");
+    }
     amp::AmpDepthSchedule band;
     amp::amp_parse_depth_schedule("4000:9000", band, nullptr);
     const fs::path f_cal_d = work / "depth.ampcal";
@@ -7454,9 +7460,14 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
             std::unordered_set<std::string> allowed = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
                                                         "blk.0.attn_output.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
                                                         "blk.0.ffn_down.weight", "output.weight" };
-            auto run_case = [&](bool cont) -> double {
+            // cap_mode: 0 = default limits; 1 = base cap 4096 elems + large budget (oversized nodes via the budget path);
+            //           2 = base cap 4096 + tiny budget (oversized nodes dropped -> strict tape must fail)
+            auto run_case = [&](bool cont, int cap_mode = 0) -> double {
                 amp::AmpReverseTape tape;
                 tape.set_allowed_weights(allowed);
+                tape.set_strict_unhandled(true);
+                if (cap_mode == 1) tape.set_capture_limits(4096, 1ULL << 30);
+                if (cap_mode == 2) tape.set_capture_limits(4096, 4096);
                 tape.set_use_cuda(false);
                 tape.set_n_threads(4);
                 tape.set_n_vocab(llama_vocab_n_tokens(vocab));
@@ -7499,6 +7510,11 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
             const double l_cont  = run_case(true);
             AMP_CHECK(l_fresh > 0.0 && l_cont > 0.0 && std::fabs(l_fresh - l_cont) <= 1e-5 * std::max(1.0, l_fresh),
                       "LONGCAL tape continue_from window == fresh-prefix window (same loss)");
+            const double l_big = run_case(true, 1);
+            AMP_CHECK(l_big > 0.0 && std::fabs(l_big - l_cont) <= 1e-5 * std::max(1.0, l_cont),
+                      "LONGCAL tape large-node budget path captures oversized nodes (same loss)");
+            const double l_tiny = run_case(true, 2);
+            AMP_CHECK(l_tiny < 0.0, "LONGCAL tape with exhausted large-node budget -> strict tape fails loudly");
             llama_model_free(lm);
         }
     }
@@ -7523,13 +7539,21 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
     }
 
     // KL polish (heal) targets at depth.
+#ifdef _WIN32
+    const fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize.exe";
+#else
     const fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+#endif
     if (fs::exists(q_exe)) {
         const fs::path f_stud = work / "student.gguf";
         const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_m.string() + "\" -o \"" + f_stud.string() +
             "\" --bpw 6.5 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 -t 4 --cpu-only --no-verify > \"" +
             (work / "qstud.log").string() + "\" 2>&1";
+#ifdef _WIN32
+        const bool q_ok = std::system(("\"" + qcmd + "\"").c_str()) == 0 && fs::exists(f_stud); // cmd.exe strips one outer quote pair
+#else
         const bool q_ok = std::system(qcmd.c_str()) == 0 && fs::exists(f_stud);
+#endif
         AMP_CHECK(q_ok, "LONGCAL quantized tiny student ok");
         if (q_ok) {
             amp::AmpKlPolishOptions ko;

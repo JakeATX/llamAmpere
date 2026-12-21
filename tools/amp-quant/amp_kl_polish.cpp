@@ -1090,12 +1090,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     const bool    pdepth    = opts.depth_sched.enabled;
     const double  deep_frac = pdepth ? ((opts.deep_frac > 0.0) ? std::clamp(opts.deep_frac, 0.0, 1.0) : 0.5)
                                      : std::clamp(opts.deep_frac, 0.0, 0.75);
-    const int32_t max_ctx   = pdepth
-        ? std::clamp<int32_t>((opts.depth_sched.max_pos > 0) ? opts.depth_sched.max_pos
-                                                            : std::max<int32_t>(opts.deep_ctx, opts.depth_sched.min_pos + seq_len),
-                              seq_len * 2, 131072)
+    // Open-ended band ("MIN:"): start from 131072 and shrink to the deepest planned window below.
+    int32_t       max_ctx   = pdepth
+        ? std::clamp<int32_t>((opts.depth_sched.max_pos > 0) ? opts.depth_sched.max_pos : 131072, seq_len * 2, 131072)
         : ((deep_frac > 0.0) ? std::clamp<int32_t>(opts.deep_ctx, seq_len * 2, 8192) : seq_len);
     const int32_t nt = (opts.n_threads > 0) ? opts.n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
+    // EXTREV-LONGCAL: teacher/student contexts hold an F32 KV cache up to max_ctx; reserve it in the auto -ngl headroom.
+    const double depth_kv_gib_t = pdepth ? amp_depth_kv_cache_gib(opts.teacher_model_path, max_ctx, 4.0) : 0.0;
 
     auto prefill_prefix = [&](llama_context * ctx, common_batch & batch, const std::vector<llama_token> & prefix) -> bool {
         const int32_t n_pre = (int32_t) prefix.size();
@@ -1117,7 +1118,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     {
         const int32_t t_ngl = (opts.n_gpu_layers >= 0)
             ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
-            : amp_estimate_auto_ngl(opts.teacher_model_path, t_size, opts.cpu_only, opts.vram_budget_gib, 3.0);
+            : amp_estimate_auto_ngl(opts.teacher_model_path, t_size, opts.cpu_only, opts.vram_budget_gib, 3.0 + depth_kv_gib_t);
 
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = t_ngl;
@@ -1183,6 +1184,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         std::vector<int32_t>   train_dslot((size_t) n_train_s, -1), val_dslot((size_t) n_val_s, -1);
         std::vector<DepthSlot> train_dwins, val_dwins;
         if (pdepth) {
+            const int32_t t_ctx_train = llama_model_n_ctx_train(tmodel);
+            if (t_ctx_train > 0) max_ctx = std::max<int32_t>(seq_len * 2, std::min<int32_t>(max_ctx, t_ctx_train));
             std::vector<size_t> lens;
             std::vector<size_t> elig;
             for (size_t d = 0; d < depth_docs.size(); ++d) {
@@ -1231,6 +1234,10 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             };
             mark(n_train_s, train_dslot, false, train_dwins);
             mark(n_val_s,   val_dslot,   true,  val_dwins);
+            int32_t deepest = seq_len * 2;
+            for (const auto & w : train_dwins) deepest = std::max<int32_t>(deepest, w.start + seq_len + 1);
+            for (const auto & w : val_dwins)   deepest = std::max<int32_t>(deepest, w.start + seq_len + 1);
+            max_ctx = std::min<int32_t>(max_ctx, deepest);
         }
         int64_t train_need = 0, val_need = 0;
         int64_t n_train_deep = 0, n_val_deep = 0;
@@ -1533,7 +1540,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     const int32_t s_ngl = (opts.n_gpu_layers >= 0)
         ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
-        : amp_estimate_auto_ngl(opts.student_gguf_path, s_size, opts.cpu_only, opts.vram_budget_gib, 3.0);
+        : amp_estimate_auto_ngl(opts.student_gguf_path, s_size, opts.cpu_only, opts.vram_budget_gib,
+                                3.0 + (pdepth ? amp_depth_kv_cache_gib(opts.student_gguf_path, max_ctx, 4.0) : 0.0));
 
     llama_model_params smp = llama_model_default_params();
     smp.n_gpu_layers = s_ngl;
@@ -1557,6 +1565,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     tape.set_use_cuda(!opts.cpu_only);
     tape.set_n_threads(nt);
     tape.set_n_vocab(n_vocab);
+    if (pdepth) {
+        // EXTREV-LONGCAL: deep K/V views exceed the default 16M-elem capture cap; allow them within half of free host RAM.
+        const uint64_t av = get_available_host_ram_bytes();
+        const uint64_t budget = (av > 0) ? av / 2u : (8ULL << 30);
+        tape.set_capture_limits(16777216LL, budget);
+        printf("[amp-kl-polish] DEPTH-SAMPLE tape: large-node capture budget %.2f GiB/sequence\n", (double) budget / 1073741824.0);
+    }
     tape.set_enable_gdn_grad(opts.enable_gdn_grad);
     tape.set_strict_unhandled(opts.strict_tape);
     tape.set_parallel_logit_grad(true);

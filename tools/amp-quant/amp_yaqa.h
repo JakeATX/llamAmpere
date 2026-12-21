@@ -143,6 +143,11 @@ public:
     // and records toks after them. Used to walk several deep windows of one long document with a single prefill.
     // Default (never called) = unchanged behaviour.
     void set_continue_from(int32_t base_pos);
+    // EXTREV-LONGCAL: node values above base_val_cap elements (default 16M) are normally not captured. With
+    // large_budget_bytes > 0, such nodes (e.g. K/V views of a 50-100K-token cache feeding FLASH_ATTN_EXT) ARE captured
+    // while their F32 bytes in one sequence stay within the budget; past it, capture stops (strict tape then fails
+    // loudly). Default (never called) = unchanged behaviour.
+    void set_capture_limits(int64_t base_val_cap, uint64_t large_budget_bytes);
     void set_enable_gdn_grad(bool enable);
     void set_strict_unhandled(bool strict);
     size_t n_dropped_ops() const;

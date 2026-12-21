@@ -1264,6 +1264,10 @@ struct AmpReverseTape::Impl {
     int32_t                         n_vocab             = 0;
     int32_t                         pos_offset          = 0;
     int32_t                         continue_from       = -1; // EXTREV-LONGCAL one-shot (see set_continue_from)
+    int64_t                         base_val_cap        = 16777216LL; // EXTREV-LONGCAL set_capture_limits
+    uint64_t                        large_cap_budget    = 0;
+    uint64_t                        large_cap_used      = 0;
+    bool                            large_cap_warned    = false;
     bool                            parallel_logit_grad = false;
     bool                            profile_first_seq   = false;
     int32_t                         seq_call_count      = 0;
@@ -1385,6 +1389,11 @@ void AmpReverseTape::set_use_cuda(bool use_cuda) { impl_->use_cuda = use_cuda; }
 void AmpReverseTape::set_n_threads(int n_threads) { impl_->n_threads = std::max(1, n_threads); }
 void AmpReverseTape::set_n_vocab(int32_t n_vocab) { impl_->n_vocab = n_vocab; }
 
+void AmpReverseTape::set_capture_limits(int64_t base_val_cap, uint64_t large_budget_bytes) {
+    impl_->base_val_cap     = (base_val_cap > 0) ? base_val_cap : 16777216LL;
+    impl_->large_cap_budget = large_budget_bytes;
+}
+
 void AmpReverseTape::set_continue_from(int32_t base_pos) {
     impl_->continue_from = (base_pos >= 0) ? base_pos : -1;
 }
@@ -1474,7 +1483,21 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     ++imp.cap_nodes_taken;
     ggml_backend_buffer_t tbuf = tensor_backing_buffer(t);
     const bool big_y_cap = (nd.op == GGML_OP_MUL_MAT_ID || nd.op == GGML_OP_MUL_MAT) && (bool) imp.need_linear_y_fn;
-    const int64_t val_cap = big_y_cap ? 67108864LL : 16777216LL;
+    int64_t val_cap = big_y_cap ? std::max<int64_t>(67108864LL, imp.base_val_cap) : imp.base_val_cap;
+    // EXTREV-LONGCAL: oversized float nodes (deep K/V views) are captured within a per-sequence host-RAM budget.
+    bool large_cap = false;
+    if ((want & Impl::CAP_NEED_VAL) && nel > val_cap && imp.large_cap_budget > 0 && tbuf &&
+        (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16)) {
+        if (imp.large_cap_used + (uint64_t) nel * sizeof(float) <= imp.large_cap_budget) {
+            val_cap   = nel;
+            large_cap = true;
+        } else if (!imp.large_cap_warned) {
+            imp.large_cap_warned = true;
+            fprintf(stderr, "[amp-tape] WARNING: large-node capture budget %.2f GiB exhausted at node '%s' (%lld elems); "
+                            "later oversized nodes are not captured\n",
+                    (double) imp.large_cap_budget / 1073741824.0, t->name, (long long) nel);
+        }
+    }
     if ((want & Impl::CAP_NEED_VAL) && nel > 0 && nel <= val_cap && tbuf) {
         if (t->type == GGML_TYPE_I32) {
             capture_tensor_i32(t, nd.val_i32);
@@ -1482,6 +1505,7 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
             capture_tensor_i64(t, nd.val_i64);
         } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
             nd.has_val = capture_tensor_f32(t, nd.val_f32, val_cap);
+            if (large_cap && nd.has_val) imp.large_cap_used += (uint64_t) nel * sizeof(float);
         }
     }
 
@@ -1561,6 +1585,8 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.cb_d2h_ms  = 0.0;
     imp.cap_nodes_taken = 0;
     imp.n_dropped_ops = 0;
+    imp.large_cap_used = 0;
+    imp.large_cap_warned = false;
     const int32_t cont_base = imp.continue_from; // EXTREV-LONGCAL: -1 = normal (clear memory, positions from 0)
     imp.continue_from = -1;
     imp.skip_lm_head_capture = true;
@@ -1827,6 +1853,8 @@ bool AmpReverseTape::eval_cgraph_backward(
     imp.cb_d2h_ms = 0.0;
     imp.cap_nodes_taken = 0;
     imp.n_dropped_ops = 0;
+    imp.large_cap_used = 0;
+    imp.large_cap_warned = false;
     imp.active_cap_prof = nullptr;
     imp.skip_lm_head_capture = false;
     imp.n_vocab = 0;
@@ -4899,7 +4927,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const uint64_t total_load_sz = (model_src.total_size_bytes > 0) ? model_src.total_size_bytes : model_sz;
     const int32_t eff_ngl = (opts.n_gpu_layers >= 0)
         ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
-        : amp_estimate_auto_ngl(opts.model_path, total_load_sz, opts.cpu_only, opts.vram_budget_gib, 3.0);
+        : amp_estimate_auto_ngl(opts.model_path, total_load_sz, opts.cpu_only, opts.vram_budget_gib,
+                                3.0 + (opts.depth_sched.enabled   // EXTREV-LONGCAL: F32 KV up to the band end
+                                       ? amp_depth_kv_cache_gib(opts.model_path,
+                                             std::min<int64_t>(131072, opts.depth_sched.max_pos > 0 ? opts.depth_sched.max_pos : 131072), 4.0)
+                                       : 0.0));
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = eff_ngl;
@@ -5044,6 +5076,14 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     tape.set_use_cuda(!opts.cpu_only);
     tape.set_n_threads(nt);
     tape.set_n_vocab(llama_vocab_n_tokens(vocab));
+    if (!depth_wins.empty()) {
+        // EXTREV-LONGCAL: deep K/V views (d * kv_len * n_head_kv > 16M elems at 50-100K) must be captured for the
+        // FLASH_ATTN_EXT VJP; allow them within half of free host RAM per sequence.
+        const uint64_t av = get_available_host_ram_bytes();
+        const uint64_t budget = (av > 0) ? av / 2u : (8ULL << 30);
+        tape.set_capture_limits(16777216LL, budget);
+        printf("[amp-yaqa] DEPTH-SAMPLE tape: large-node capture budget %.2f GiB/sequence\n", (double) budget / 1073741824.0);
+    }
     tape.set_enable_gdn_grad(opts.enable_gdn_grad);
     tape.set_strict_unhandled(opts.strict_tape);
     tape.set_parallel_logit_grad(true);
