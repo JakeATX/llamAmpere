@@ -170,10 +170,11 @@ if (LLAMA_LLGUIDANCE)
 endif ()
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # these call llama_context / llama_memory_hybrid internals that a Windows DLL does not export
     llama_build(test-recurrent-state-rollback.cpp)
+    llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
+    llama_build(test-dspine-rollback.cpp)
 endif ()
-llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
-llama_build(test-dspine-rollback.cpp)
 llama_build(test-fit-recurrent-noalloc.cpp)
 llama_build(test-spec-grammar-draft.cpp) # --spec-grammar-forced: draft cut/fill checks; needs a model vocab (argv[1])
 llama_build(test-output-buffer-reuse.cpp)
@@ -196,20 +197,26 @@ llama_build_and_test(test-expmix.cpp) # [EXPMIX] hot/cold expert banks = the one
 llama_build_and_test(test-gdn-prefix-lanes.cpp LABEL "turbo") # [TAG_GDN_REPLAY_LANES] per-lane prefix mask
 llama_build_and_test(test-sjkvarn-codec.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-codec PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-llama_build_and_test(test-sjkvarn-attn.cpp LABEL "turbo")
-target_include_directories(test-sjkvarn-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-llama_build_and_test(test-sjkvarn-seal-keep.cpp LABEL "turbo")
-target_include_directories(test-sjkvarn-seal-keep PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-sjkvarn-attn.cpp LABEL "turbo")
+    target_include_directories(test-sjkvarn-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_build_and_test(test-sjkvarn-seal-keep.cpp LABEL "turbo")
+    target_include_directories(test-sjkvarn-seal-keep PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 llama_build_and_test(test-sjkvarn-pair128.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-pair128 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-sjkvarn-fused-rot.cpp LABEL "turbo")
-llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
-target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
+    target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 llama_build_and_test(test-kvcal-fit.cpp LABEL "turbo") # [KVCAL] SJWU transform fitter math
 target_include_directories(test-kvcal-fit PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/tools/kvcal)
-llama_build_and_test(test-verify-ragged.cpp)
-llama_build_and_test(test-sjkvarn-split.cpp LABEL "turbo")
-target_include_directories(test-sjkvarn-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-verify-ragged.cpp)
+    llama_build_and_test(test-sjkvarn-split.cpp LABEL "turbo")
+    target_include_directories(test-sjkvarn-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 llama_build_and_test(test-tspvocab-shard.cpp LABEL "tsplit")
 target_include_directories(test-tspvocab-shard PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 set_tests_properties(test-tspvocab-shard PROPERTIES SKIP_RETURN_CODE 77)
@@ -226,16 +233,22 @@ target_include_directories(test-prompt-cache-evict PRIVATE ${PROJECT_SOURCE_DIR}
 llama_build_and_test(test-warm-stagger.cpp LABEL "turbo")
 target_include_directories(test-warm-stagger PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 # LLAMA_LSA_RESIDENT=auto slot sizing (pure function, no model)
-llama_build_and_test(test-lsa-resident-fit.cpp LABEL "turbo")
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-lsa-resident-fit.cpp LABEL "turbo")
+endif()
 # Meta-backend custom per-device resident buffer types (CPU + 2-card CUDA)
 llama_build_and_test(test-meta-resident-buft.cpp LABEL "turbo")
 # Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto): 3-stage VMM cutover + unified LSA/QSA controller (CPU + CUDA VMM)
-llama_build_and_test(test-kv-tier.cpp LABEL "turbo")
-target_include_directories(test-kv-tier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-kv-tier.cpp LABEL "turbo")
+    target_include_directories(test-kv-tier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 # FLASH_ATTN_EXT src[9]: upstream kv_rows vs the LSA LSE output (accessors)
 llama_build_and_test(test-lsa-src9.cpp LABEL "turbo")
 # [D1] exact head rescore: select, sidecar checks, scope, row states, threaded == serial (pure, no model)
-llama_build_and_test(test-d1-rescore.cpp LABEL "turbo")
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-d1-rescore.cpp LABEL "turbo")
+endif()
 llama_build_and_test(test-head2.cpp) # [HEAD2] CPU reference of the exact two-stage head (optional args: model.gguf rows)
 llama_build_and_test(test-hotcold-head.cpp) # [Q4-HOTCOLD-HEAD] split hot/cold AI65NL+OUTCOLD bounds, permutation, & CUDA parity
 target_include_directories(test-hotcold-head PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
@@ -871,12 +884,14 @@ if (NOT WIN32)
     llama_build_and_test(test-moe-nvme-stripe.cpp ../src/llama-moe-nvme.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_include_directories(test-moe-nvme-stripe PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
-llama_build_and_test(test-gdn-replay-split.cpp)
-# [TAG_GDN_REPLAY_LANES] short static rounds: joined (SHORT=1) and split (SHORT=1 SHORT_JOIN=0)
-llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short)
-set_tests_properties(test-gdn-replay-split-short PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1")
-llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short-nojoin)
-set_tests_properties(test-gdn-replay-split-short-nojoin PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1;LLAMA_GDN_REPLAY_SHORT_JOIN=0")
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-gdn-replay-split.cpp)
+    # [TAG_GDN_REPLAY_LANES] short static rounds: joined (SHORT=1) and split (SHORT=1 SHORT_JOIN=0)
+    llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short)
+    set_tests_properties(test-gdn-replay-split-short PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1")
+    llama_test(test-gdn-replay-split NAME test-gdn-replay-split-short-nojoin)
+    set_tests_properties(test-gdn-replay-split-short-nojoin PROPERTIES ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1;LLAMA_GDN_REPLAY_SHORT_JOIN=0")
+endif()
 llama_build_and_test(test-add-rms-q8.cpp) # [#46] skips without a GPU backend
 llama_build_and_test(test-hc-norm-fuse.cpp) # [HCPN] skips without a GPU backend
 llama_build_and_test(test-exl3-ffn-bridge.cpp) # [#74] skips without a GPU backend
@@ -1011,7 +1026,9 @@ llama_build_and_test(test-moe-cache-fit.cpp)
 llama_build_and_test(test-moe-r2-plan.cpp)   # route 2: card slots sized by real AI+ bytes
 llama_build_and_test(test-moe-expert-keep.cpp) # [#215/#217] CPU-only expert keep policy
 llama_build_and_test(test-decode-phase.cpp)     # one-shot decode tag gates the #217 trunk keep map
-llama_build_and_test(test-fit-extra.cpp)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-fit-extra.cpp)
+endif()
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
 llama_build_and_test(test-moe-bucket.cpp)
@@ -1037,10 +1054,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-model-mmap.cpp)
 endif()
 
-if (BUILD_SHARED_LIBS)
+if (BUILD_SHARED_LIBS AND NOT WIN32) # llama-mmap.cpp calls llama_moe_arena, which a Windows DLL does not export
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
-else()
+elseif (NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
 endif()
 
@@ -1135,8 +1152,10 @@ add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 # TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
-llama_build_and_test(test-turbo-quant.c LABEL "turbo")
-llama_build_and_test(test-drama3-rope.cpp)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-turbo-quant.c LABEL "turbo")
+    llama_build_and_test(test-drama3-rope.cpp)
+endif()
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
@@ -1152,7 +1171,7 @@ if (TARGET gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-if (NOT LLAMA_USE_SYSTEM_GGML)
+if (NOT LLAMA_USE_SYSTEM_GGML AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS)) # llama_log_internal is not exported from a Windows DLL
     add_executable(test-ple-cache test-ple-cache.cpp ../src/llama-ple-cache.cpp ../src/llama-moe-arena.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_link_libraries(test-ple-cache PRIVATE llama ggml ggml-cpu ggml-base)
     target_compile_features(test-ple-cache PRIVATE cxx_std_17)
@@ -1391,11 +1410,15 @@ target_compile_features(test-mtp-draft-ahead-cpu PRIVATE cxx_std_17)
 llama_test(test-mtp-draft-ahead-cpu LABEL "main;cpu")
 
 # CPU regression test for hybrid KV input skip_kq_mask / non-host draft-ahead mask
-llama_build_and_test(test-mtp-draft-ahead-mask.cpp LABEL "main")
-target_include_directories(test-mtp-draft-ahead-mask PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-mtp-draft-ahead-mask.cpp LABEL "main")
+    target_include_directories(test-mtp-draft-ahead-mask PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 
 # CPU parity test for exact p/q GPU draft-ahead acceptance & anchor prediction (LLAMA_MTP_AHEAD_EXACT_PQ=1)
-llama_build_and_test(test-mtp-draft-ahead-pq.cpp LABEL "main")
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-mtp-draft-ahead-pq.cpp LABEL "main")
+endif()
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)
@@ -1469,11 +1492,13 @@ endif()
 llama_test(test-ampere-l2-opt-cpu LABEL "main;cpu")
 
 # Standalone CPU reference + CUDA host-emulation parity test for clean-room GDP-TAPE-FOLD
-add_executable(test-gdp-tapefold-cpu test-gdp-tapefold-cpu.cpp)
-target_link_libraries(test-gdp-tapefold-cpu PRIVATE ggml)
-target_include_directories(test-gdp-tapefold-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
-target_compile_features(test-gdp-tapefold-cpu PRIVATE cxx_std_17)
-llama_test(test-gdp-tapefold-cpu LABEL "main;cpu")
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    add_executable(test-gdp-tapefold-cpu test-gdp-tapefold-cpu.cpp)
+    target_link_libraries(test-gdp-tapefold-cpu PRIVATE ggml)
+    target_include_directories(test-gdp-tapefold-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-gdp-tapefold-cpu PRIVATE cxx_std_17)
+    llama_test(test-gdp-tapefold-cpu LABEL "main;cpu")
+endif()
 
 # Pure-CPU unit tests for opt-in NemoChonk Nano layer-major prefill planning & env gating
 add_executable(test-nano-b1-prefill test-nano-b1-prefill.cpp)
