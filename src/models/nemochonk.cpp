@@ -179,20 +179,32 @@ static bool nc_idx_prefill_active(int64_t n_tok_s) {
     return nc_idx_prefill_enabled() && n_tok_s > NC_IDX_PREFILL_MIN_TOKENS;
 }
 
-static int64_t nc_idx_prefill_tile() {
-    static const int64_t tile = [] {
-        const char * e = getenv("LLAMA_NANO_IDX_TILE");
-        if (e == nullptr || e[0] == '\0') {
-            return (int64_t) 32;
-        }
+static int64_t nc_idx_prefill_tile(int64_t n_kv, int64_t n_stream, bool b1_slice) {
+    const char * e = getenv("LLAMA_NANO_IDX_TILE");
+    if (e != nullptr && e[0] != '\0') {
         char * end = nullptr;
         const long v = strtol(e, &end, 10);
-        if (end == e || *end != '\0' || v < 1) {
-            return (int64_t) 32;
+        if (end != e && *end == '\0' && v >= 1) {
+            return std::max<int64_t>((int64_t) 16, std::min<int64_t>((int64_t) v, 4096));
         }
-        return std::max<int64_t>((int64_t) 16, std::min<int64_t>((int64_t) v, 4096));
-    }();
-    return tile;
+        return 32;
+    }
+    const char * adapt_e = getenv("LLAMA_NANO_IDX_ADAPT_TILE");
+    const bool adapt_on = (adapt_e != nullptr && adapt_e[0] != '\0')
+            ? (atoi(adapt_e) != 0)
+            : !ggml_defaults_legacy();
+    if (!adapt_on) {
+        return 32;
+    }
+    // Size the indexer score sub-tile adaptively so [n_kv, tile, 1, n_stream] F32 stays bounded while collapsing
+    // 1,187-node tile=32 graphs and routing tile > 32 to single-launch 11-bit histogram Top-K (zero pool scratch).
+    // B1 slices run with MoE cache suspended (128 MiB -> tile=256 @ 104K, 512 @ 64K, 64 @ 512K);
+    // normal/reserve/small-card graphs keep a 32 MiB budget (tile=32 @ >=200K -> zero extra reserve VRAM).
+    const int64_t budget_bytes = b1_slice ? (128LL << 20) : (32LL << 20);
+    const int64_t row_bytes    = std::max<int64_t>(1, n_kv) * std::max<int64_t>(1, n_stream) * (int64_t) sizeof(float);
+    const int64_t raw_rows     = budget_bytes / row_bytes;
+    const int64_t rounded      = (raw_rows / 32) * 32;
+    return std::max<int64_t>((int64_t) 32, std::min<int64_t>(rounded, 512));
 }
 
 static bool nc_idx_want_mrange(
@@ -879,7 +891,8 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         ggml_tensor * lid_mask = use_mrange
                 ? inp_idx->mrange
                 : (mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-        const int64_t idx_tile = nc_idx_prefill_tile();
+        const bool    b1_slice = !(b1_il0 == 0 && (b1_il1 < 0 || b1_il1 == (int) n_layer));
+        const int64_t idx_tile = nc_idx_prefill_tile(n_kv_i, n_stream, b1_slice);
         const bool    sub_tile = idx_pf_on && n_tok_s > idx_tile &&
                 ((uint64_t) n_tok_s * (uint64_t) n_top_k * sizeof(int32_t) < (uint64_t) (1u << 30));
 
