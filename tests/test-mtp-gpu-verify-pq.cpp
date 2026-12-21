@@ -889,6 +889,41 @@ static void test_end_to_end_decode_pq(const std::string & model_path) {
     assert(st.n_extra > 0);
     assert(st.sum_min > 0.0);
 
+    // Also verify mode-biased (--spec-mb-mtp, spec_lossy=true) works with backend verify
+    // (sampled_backend_has_probs supplies CPU target probabilities for verify_pq + mode-bias rescue).
+    {
+        assert(llama_set_sampler(ctx, 0, nullptr));
+        common_params_sampling mb_params = sparams;
+        mb_params.spec_lossy    = true;
+        mb_params.spec_mb_kappa = 3.0f;
+        assert(common_sampler_supports_backend_verify(mb_params));
+        common_sampler * smpl_mb = common_sampler_init(model, mb_params);
+        llama_sampler * mb_chain = common_sampler_get_backend_verify(smpl_mb);
+        assert(mb_chain != nullptr);
+        assert(llama_set_sampler(ctx, 0, mb_chain));
+        assert(common_sampler_backend_verify_ready(smpl_mb));
+
+        for (int32_t round = 0; round < 20; ++round) {
+            llama_memory_seq_rm(llama_get_memory(ctx), -1, -1, -1);
+            assert(llama_decode(ctx, batch) == 0);
+            llama_synchronize(ctx);
+
+            llama_tokens draft(n_draft);
+            for (int32_t j = 0; j < n_draft; ++j) {
+                draft[j] = sample_discrete(draft_q[j], uni(rng_d));
+            }
+            const auto accepted = common_sampler_sample_and_accept_n_pq(smpl_mb, ctx, idxs, draft, draft_q, false);
+            assert(accepted.size() >= 1 && accepted.size() <= (size_t) n_rows);
+        }
+        const auto & st_mb = common_sampler_get_pq_stats(smpl_mb);
+        printf("  e2e backend_verify spec_lossy=true pq_stats: n_pos=%zu n_match=%zu n_extra=%zu n_lossy=%zu n_mb_weighted=%zu  OK\n",
+                st_mb.n_pos, st_mb.n_match, st_mb.n_extra, st_mb.n_lossy, st_mb.n_mb_weighted);
+        assert(st_mb.n_pos > 0);
+        assert(st_mb.n_mb_weighted == st_mb.n_pos);
+        assert(llama_set_sampler(ctx, 0, nullptr));
+        common_sampler_free(smpl_mb);
+    }
+
     // Also verify greedy backend verify stays compact (no probs/logits exported for argmax chains)
     assert(llama_set_sampler(ctx, 0, nullptr));
     common_params_sampling gparams;

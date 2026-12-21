@@ -7294,8 +7294,10 @@ private:
                     }
                 }
             }
-            // Beat needs the target probabilities and the residual draw on the CPU.
-            if (slot.can_speculate() && !task.params.sampling.spec_lossy && (!slot_has_pen || pen_linear_ok) &&
+            // Multi-row backend verify exports post-truncation target probabilities (sampled_backend_has_probs),
+            // so both exact and mode-biased (spec_lossy / --spec-mb-mtp) p/q verification run on CPU while
+            // supplying GPU verify IDs and distributions to LLAMA_MTP_DRAFT_AHEAD.
+            if (slot.can_speculate() && (!slot_has_pen || pen_linear_ok) &&
                     (gpu_verify_ok || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
                 if (!speculative_sampler && gpu_verify_ok && server_mtp_gpu_verify_sampled_enabled()) {
@@ -13367,9 +13369,14 @@ private:
                                 }
                             }
                         }
-                        draft_ahead_armed = common_speculative_draft_ahead_arm_verify_pq(
-                                spec.get(), slot.id, batch.view.tokens[0].pos[0],
-                                batch.view.tokens[0].id, slot.spec_draft.data(), n_d, pq_ptr);
+                        // On temp > 0 sampled requests, launching draft-ahead without pq_ptr (e.g. hybrid-ngram
+                        // point-mass spans or active reasoning-budget forcing) predicts greedy ID-match and misses
+                        // p/q verification on nearly every round; only arm when greedy or exact/mode-biased pq is ready.
+                        if (slot.task->params.sampling.temp <= 0.0f || pq_ptr != nullptr) {
+                            draft_ahead_armed = common_speculative_draft_ahead_arm_verify_pq(
+                                    spec.get(), slot.id, batch.view.tokens[0].pos[0],
+                                    batch.view.tokens[0].id, slot.spec_draft.data(), n_d, pq_ptr);
+                        }
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());

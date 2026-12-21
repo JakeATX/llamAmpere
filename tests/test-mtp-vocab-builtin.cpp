@@ -145,6 +145,31 @@ static void check_ordered() {
         GGML_ASSERT(llama_mtp_vocab_parse_auto_tag("map.txt") == nullptr);
     }
 
+    // Calibrated Mistral 5 Nano (nemochonk) opt-in tagged shortlists: nano32h / nano48h / nano64h with 2,048 hot slots
+    {
+        const uint64_t n_fp = 0x63740d28969f6279ULL;
+        const struct { const char * tag; int64_t n_sel; } cases[] = {
+            { "nano32h", 32768 },
+            { "nano48h", 49152 },
+            { "nano64h", 65536 },
+        };
+        for (const auto & tc : cases) {
+            GGML_ASSERT(std::strcmp(llama_mtp_vocab_parse_auto_tag((std::string("auto:") + tc.tag).c_str()), tc.tag) == 0);
+            const auto * nb = llama_mtp_vocab_builtin_find_tagged(n_fp, 262144, "nemochonk", tc.tag, n_hot);
+            GGML_ASSERT(nb != nullptr && nb->n_sel == tc.n_sel && n_hot == 2048 && nb->ordered_ids != nullptr);
+            const auto n_ids = llama_mtp_vocab_builtin_ids(*nb); // throws on duplicate or OOB id
+            GGML_ASSERT((int64_t) n_ids.size() == tc.n_sel);
+            GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(n_fp ^ 1, 262144, "nemochonk", tc.tag, n_hot) == nullptr && n_hot == 0);
+            GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(n_fp, 262145, "nemochonk", tc.tag, n_hot) == nullptr && n_hot == 0);
+            GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(n_fp, 262144, "qwen35", tc.tag, n_hot) == nullptr && n_hot == 0);
+        }
+        // Explicit opt-in only: default "auto" (tag == nullptr / "") and generic lookups must not return them
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(n_fp, 262144, "nemochonk", nullptr, n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(n_fp, 262144, "nemochonk", "", n_hot) == nullptr && n_hot == 0);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find(n_fp, 262144, "nemochonk", 0) == nullptr);
+        GGML_ASSERT(llama_mtp_vocab_builtin_find(n_fp, 262144, "nemochonk", 65536) == nullptr);
+    }
+
     for (const auto & bad_ids : { std::vector<int32_t>{ 1, 1, 2 }, std::vector<int32_t>{ 0, -1, 2 }, std::vector<int32_t>{ 0, 1, 8 } }) {
         auto bad = *b;
         bad.n_vocab = 8;

@@ -4527,6 +4527,23 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    // Keep SJ-KVaRN's visible cell frontier st.N in sync after suffix trims above the sealed end B
+    // (e.g. speculative draft / draft-ahead rollbacks via seq_rm(seq, base_pos, -1)).
+    if (sj_kvarn.enabled() && !sj_kvarn_swa && p1 > p0) {
+        const uint32_t s_beg = seq_id >= 0 ? seq_to_stream[seq_id] : 0;
+        const uint32_t s_end = seq_id >= 0 ? s_beg + 1 : n_stream;
+        for (uint32_t s = s_beg; s < s_end; ++s) {
+            if (s < sj_kvarn_st.size()) {
+                const uint32_t new_n = v_cells[s].used_max_p1();
+                auto & st = sj_kvarn_st[s];
+                if (st.N > new_n && (st.B_pending == st.B || st.B_pending <= new_n)) {
+                    st.N        = new_n;
+                    st.exact_at = -1;
+                }
+            }
+        }
+    }
+
     // re-validate INKLSA indices per stream whenever a stream becomes completely empty (e.g. llama-server slot reset via seq_rm(seq, 0, -1))
     {
         std::vector<const ggml_tensor *> ks;
@@ -14656,10 +14673,19 @@ bool llama_kv_cache::ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, in
         }
         const auto & st = sj_kvarn_st[0];
         if ((uint32_t) base_pos < sj_kvarn.sink ||
+                (uint32_t) base_pos < st.B ||
                 st.B_pending != st.B ||
+                st.draining ||
                 st.N != (uint32_t) base_pos ||
-                st.N + (uint32_t) n_extra > st.B + sj_kvarn.tail_max ||
-                (st.N - st.B) + (uint32_t) n_extra >= sj_kvarn_cap) {
+                ((uint32_t) base_pos - st.B) + (uint32_t) n_extra >= sj_kvarn_cap) {
+            return false;
+        }
+        // Speculative staging runs decode(b) and immediately rolls back CPU KV metadata via seq_rm(),
+        // so the staged batch must not trigger a seal (handles both fixed-tail tail_max == 0 and adaptive tail).
+        uint32_t B_next        = st.B;
+        bool     draining_next = st.draining;
+        sj_kvarn_step_seal(st.B, st.draining, (uint32_t) base_pos, (uint32_t) n_extra, B_next, draining_next);
+        if (B_next != st.B || draining_next) {
             return false;
         }
     }
