@@ -41,6 +41,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -210,6 +211,100 @@ std::vector<size_t> llama_moe_cache_plan_auto_budgets(
         const std::vector<llama_moe_cache_dev_auto_input> & devs,
         size_t min_device_bytes,
         size_t slack_bytes);
+
+// fork (MOEOOM): the single-GPU automatic cache size, as pure arithmetic (llama_context moves its numbers through
+// these two functions; tests/test-moe-cache-bootfit.cpp pins them to the sizes the server logs).
+//   reserve = 900 + 256 margin + 2 KiB per ctx cell + 1.9 MiB per ubatch row above 512 (1 KiB and 1.45 MiB under the
+//   DeepSeek V4.1 EP2 cache) + swa_extra + extra (drafter, vision projector)
+//   size    = min(free - (reserve + kv_tier_extra), host_cap)
+struct llama_moe_cache_auto_reserve_in {
+    uint32_t n_ctx         = 0;
+    uint32_t boot_rows     = 0;     // prompt rows the boot scratch holds (512 when the streamer caps the rows, else -ub)
+    double   swa_extra_mib = 0.0;
+    double   extra_mib     = 0.0;
+    bool     ep2           = false;
+};
+double llama_moe_cache_auto_reserve_mib(const llama_moe_cache_auto_reserve_in & in);
+double llama_moe_cache_auto_size_mib(double free_mib, double reserve_mib, double kv_tier_extra_mib, double host_cap_mib);
+
+// fork (MOEOOM): the automatic cache is sized before the prompt compute buffer exists, from an estimate that does not
+// know every graph (host experts read through the scheduler's op-offload staging made a 7,250 MiB buffer on a card with
+// 7,022 MiB free). When the boot reserve fails with an automatic cache, llama_context measures the buffer, asks this
+// function how far the cache must shrink, rebuilds it and reserves again.
+//   fits            the buffer and its headroom already fit beside the cache (nothing to shrink)
+//   new_cache_bytes the cache that leaves need + headroom + later free; 0 = no cache can stay (below min_cache_bytes)
+// force_min_bytes: the reserve already failed, so shrink by at least this much even when the numbers say it fits
+// (fragmentation, a scratch pool the measurement does not see); 0 asks the plain question.
+struct llama_moe_cache_boot_fit_in {
+    size_t cache_bytes     = 0;  // VRAM the cache holds now
+    size_t free_bytes      = 0;  // free VRAM now: cache allocated, compute buffer not
+    size_t need_bytes      = 0;  // measured compute buffer on the cache's device
+    size_t headroom_bytes  = 0;  // the prompt scratch headroom (kernel temporaries; 256 MiB at least)
+    size_t later_bytes     = 0;  // drafter + vision projector + KV-tier reserve, allocated after this context
+    size_t min_cache_bytes = 0;  // below this the automatic cache stays off
+    size_t step_bytes      = 0;  // new size is a multiple of this (0 = 1)
+    size_t force_min_bytes = 0;
+};
+struct llama_moe_cache_boot_fit_out {
+    bool   fits            = false;
+    size_t shortfall_bytes = 0;  // how much more VRAM the buffer needs than is free beside the cache
+    size_t new_cache_bytes = 0;
+};
+llama_moe_cache_boot_fit_out llama_moe_cache_boot_fit(const llama_moe_cache_boot_fit_in & in);
+
+// fork (MOEOOM): true when LLAMA_MOE_CACHE_DEV_MIB or LLAMA_MOE_CACHE_SLOTS fixes the cache size; the cache then ignores the
+// automatic budget, so such a cache is explicit and the boot retry must never resize it
+bool llama_moe_cache_env_sizes_explicit(int32_t n_layer);
+
+// fork (MOECACHE-FIT): LLAMA_MOE_CACHE_KEEP_FREE_MIB=N (default unset = 0 = off; 1..65536 MiB, else 0): free VRAM an
+// automatic expert cache must leave after startup, also on boots that fit (the boot check cuts the cache, the cache loan
+// of the small-card prompt streamer keeps at least N MiB free). Read once per call.
+size_t llama_moe_cache_keep_free_mib();
+
+// fork (MOEOOM): the boot retry as one small controller with injectable steps (llama_context supplies the real ones, the
+// unit test supplies a simulated card). Contract:
+//   - cfg.enabled == false: ops.reserve runs once and nothing else is called (the old code path, switch LLAMA_MOE_CACHE_BOOT_RETRY=0)
+//   - the first reserve succeeds: return, nothing else is called (configurations that boot keep their cache)
+//   - a failed reserve: cut the cache (llama_moe_cache_boot_fit), rebuild, reserve again
+//   - a reserve that succeeds after a cut must still leave headroom + later bytes free beside the buffer, else cut again
+//   - at most LLAMA_MOE_BOOT_MAX_RESERVES reserves in all; a rebuild that does not hold fewer bytes ends the retry
+// headroom = max(the failure's scratch headroom, cfg.margin_bytes): the fit / SMALLFIT margin the first sizing kept
+constexpr int LLAMA_MOE_BOOT_MAX_RESERVES = 4;
+struct llama_moe_boot_fail {
+    size_t need_bytes     = 0; // measured compute buffer on the cache's device
+    size_t free_bytes     = 0; // free VRAM beside the cache when the reserve failed
+    size_t headroom_bytes = 0; // the prompt scratch headroom for this card
+};
+// fork (MOECACHE-FIT): keep_bytes = a floor of free VRAM beside the buffer (besides later_bytes) once the controller
+// cuts: production passes max(1,024 MiB, LLAMA_MOE_CACHE_KEEP_FREE_MIB); 0 = the MOEOOM rule (scratch headroom / margin).
+// check_first: also judge a first reserve that worked (LLAMA_MOE_CACHE_KEEP_FREE_MIB set, default off): a boot that
+// fits but leaves less than headroom + later free is cut like a reserve that worked after a cut.
+struct llama_moe_boot_cfg {
+    bool   enabled         = true;
+    size_t later_bytes     = 0;
+    size_t margin_bytes    = 0;
+    size_t keep_bytes      = 0;
+    bool   check_first     = false;
+    size_t min_cache_bytes = 0;
+    size_t step_bytes      = 0;
+    size_t force_min_bytes = 0;
+    int    max_reserves    = LLAMA_MOE_BOOT_MAX_RESERVES;
+};
+struct llama_moe_boot_ops {
+    std::function<bool(llama_moe_boot_fail &)> reserve;  // true: reserved; false: no room (fills the failure)
+    std::function<size_t()>                    cache_bytes; // VRAM the cache holds now
+    std::function<size_t()>                    free_bytes;  // free VRAM now (after a good reserve: beside the buffer)
+    std::function<size_t(size_t)>              rebuild;     // free scheduler + cache, rebuild at N bytes (0 = off); returns bytes held now
+    std::function<void(size_t before, size_t planned, size_t actual, const llama_moe_boot_fail &)> on_shrunk; // optional, after the allocation is confirmed
+};
+struct llama_moe_boot_result {
+    bool        ok          = false;
+    int         reserves    = 0;
+    int         shrinks     = 0;
+    bool        short_keep  = false; // check_first only: accepted below the floor (no further cut possible, never failed)
+    const char * why        = "";
+};
+llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const llama_moe_boot_ops & ops);
 
 // Explicit total budget (--moe-cache-mib N) distribution across GPUs with water-filling surplus
 // redistribution: devices whose proportional share exceeds their host expert cap (or free VRAM cap
