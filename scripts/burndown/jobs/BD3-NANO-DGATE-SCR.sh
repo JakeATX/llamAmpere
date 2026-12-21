@@ -7,5 +7,5 @@
 #   outside, copy8 > 0.30 or |delta| > 10% = INVALID-SUSPECT (raw rows first). GAIN = B > A by > 1% on both seeds -> 6-seed gate row;
 #   FLAT / LOSS -> keep off, MEASURED with the numbers (second look before any MEASURED-NEGATIVE).
 source /home/jakek/v093surge/wt-burndown-tests/scripts/burndown/jobs/_common.sh; bd_sha; bd_ram 48
-srvab TAG=BD3-NANO-DGATE-SCR OUT=$OUTB/BD3-NANO-DGATE-SCR MODE=speed BIN=$BIN MODEL=$NANO ARGS="$NANOARGS -c 104448" PROMPT=$S100 \
+srvab TAG=BD3-NANO-DGATE-SCR OUT=$OUTB/BD3-NANO-DGATE-SCR MODE=speed BIN=$BIN MODEL=$NANO ARGS="$NANOARGS -np 1 -c 104448" PROMPT=$S100 \
   SEEDS=1,2 VISITS='A B B A' DEC_RANGE=35,120 AENV_A='' AENV_B='LLAMA_SPEC_DGATE=g7sd' ENGAGE_B='spec: LLAMA_SPEC_DGATE enabled' SHOW='dgate_stops'
