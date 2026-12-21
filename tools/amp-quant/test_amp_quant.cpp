@@ -36,6 +36,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <vector>
 
@@ -7216,6 +7217,345 @@ static void test_m5_alloc_switch_off_unchanged() {
     printf("  [PASS] test_m5_alloc_switch_off_unchanged\n");
 }
 
+
+// =================================================================================================
+// EXTREV-LONGCAL: depth-sampling schedule, depth-sampled calibration / probe / YAQA / polish, tape continuation
+// =================================================================================================
+static void test_extrev_longcal_depth(const std::string & self_exe) {
+    printf("[test] EXTREV-LONGCAL depth schedule + depth-sampled cal/probe/YAQA/polish (CPU, synthetic)\n");
+    // ---- 1. parser ----
+    {
+        amp::AmpDepthSchedule s;
+        std::string err;
+        AMP_CHECK(amp::amp_parse_depth_schedule("50000:100000", s, &err) && s.enabled && s.min_pos == 50000 && s.max_pos == 100000,
+                  "LONGCAL parse 50000:100000");
+        AMP_CHECK(amp::amp_parse_depth_schedule("50k:100K", s, &err) && s.min_pos == 50000 && s.max_pos == 100000, "LONGCAL parse 50k:100K");
+        AMP_CHECK(amp::amp_parse_depth_schedule("50k", s, &err) && s.enabled && s.min_pos == 50000 && s.max_pos == 0, "LONGCAL parse MIN only");
+        AMP_CHECK(amp::amp_parse_depth_schedule("50k:", s, &err) && s.enabled && s.max_pos == 0, "LONGCAL parse MIN:");
+        AMP_CHECK(amp::amp_parse_depth_schedule("off", s, &err) && !s.enabled, "LONGCAL parse off");
+        AMP_CHECK(!amp::amp_parse_depth_schedule("100:50", s, &err), "LONGCAL reject MAX<=MIN");
+        AMP_CHECK(!amp::amp_parse_depth_schedule("a:b", s, &err), "LONGCAL reject non-numeric");
+        AMP_CHECK(!amp::amp_parse_depth_schedule("1:2:3", s, &err), "LONGCAL reject 3 fields");
+        AMP_CHECK(!amp::amp_parse_depth_schedule("-5:10", s, &err), "LONGCAL reject negative");
+        AMP_CHECK(!amp::amp_parse_depth_schedule("99999999k:", s, &err), "LONGCAL reject int32 overflow");
+        AMP_CHECK(amp::amp_depth_schedule_str(amp::AmpDepthSchedule{}) == "off", "LONGCAL str off");
+    }
+    // ---- 2. band helpers + planner ----
+    {
+        amp::AmpDepthSchedule s;
+        amp::amp_parse_depth_schedule("50000:100000", s, nullptr);
+        AMP_CHECK(!amp::amp_depth_pos_in_band(49999, s) && amp::amp_depth_pos_in_band(50000, s) &&
+                  amp::amp_depth_pos_in_band(99999, s) && !amp::amp_depth_pos_in_band(100000, s), "LONGCAL band edges");
+        AMP_CHECK(amp::amp_depth_doc_capacity(120000, 512, s) == 97 && amp::amp_depth_doc_capacity(50300, 512, s) == 0 &&
+                  amp::amp_depth_doc_capacity(80000, 512, s) == 58, "LONGCAL capacity");
+        const std::vector<size_t> lens = { 120000, 30000, 80000, 100000 };
+        const auto plan = amp::amp_plan_depth_windows(lens, 512, s, 100 * 512);
+        bool ok = plan.size() == 3 && plan[0].doc == 0 && plan[1].doc == 2 && plan[2].doc == 3;
+        int64_t nwin = 0;
+        size_t qmin = SIZE_MAX, qmax = 0;
+        for (const auto & e : plan) {
+            nwin += (int64_t) e.starts.size();
+            qmin = std::min(qmin, e.starts.size());
+            qmax = std::max(qmax, e.starts.size());
+            for (size_t j = 0; j < e.starts.size(); ++j) {
+                const int32_t st = e.starts[j];
+                ok = ok && st >= 50000 && st + 512 <= 100000 && (size_t) st + 512 <= lens[e.doc];
+                if (j > 0) ok = ok && st >= e.starts[j - 1] + 512; // ascending, non-overlapping
+            }
+        }
+        AMP_CHECK(ok && nwin == 100 && qmax - qmin <= 1, "LONGCAL planner: eligible docs only, in band, no overlap, even split");
+        AMP_CHECK(amp::amp_depth_plan_tokens(plan, 512) == 100 * 512, "LONGCAL plan tokens == budget");
+        // spread: doc 0 windows reach both ends of its band
+        AMP_CHECK(plan[0].starts.front() == 50000 && plan[0].starts.back() > 90000, "LONGCAL windows spread over the whole band");
+        // saturation
+        const auto full = amp::amp_plan_depth_windows(lens, 512, s, 1LL << 40);
+        AMP_CHECK(amp::amp_depth_plan_tokens(full, 512) == (97 + 58 + 97) * 512LL, "LONGCAL planner saturates at band capacity");
+        // water-filling: short doc saturates, others take the rest
+        const auto wf = amp::amp_plan_depth_windows({ 50600, 120000 }, 512, s, 40 * 512);
+        AMP_CHECK(wf.size() == 2 && wf[0].starts.size() == 1 && wf[1].starts.size() == 39, "LONGCAL water-filling");
+        // contiguous (probe) layout: back to back, depth rotates across docs
+        const auto ct = amp::amp_plan_depth_windows(lens, 256, s, 3 * 1024, true, 3);
+        bool cok = ct.size() == 3;
+        for (const auto & e : ct) {
+            for (size_t j = 1; j < e.starts.size(); ++j) cok = cok && e.starts[j] == e.starts[j - 1] + 256;
+        }
+        AMP_CHECK(cok && ct[0].starts.front() == 50000 && ct[2].starts.back() + 256 > 99000 && ct[2].starts.back() + 256 <= 100000,
+                  "LONGCAL contiguous probe layout (depth rotates 50K -> ~100K)");
+        const auto md = amp::amp_plan_depth_windows(lens, 512, s, 100 * 512, false, 2);
+        AMP_CHECK(md.size() == 2, "LONGCAL max_docs cap");
+        const auto m0 = amp::amp_depth_doc_mask(plan[1], 512);
+        int64_t ones = 0;
+        for (uint8_t v : m0) ones += v;
+        AMP_CHECK(m0.size() == (size_t) plan[1].starts.back() + 512 && ones == (int64_t) plan[1].starts.size() * 512, "LONGCAL doc mask");
+        AMP_CHECK(amp::amp_plan_depth_windows(lens, 512, amp::AmpDepthSchedule{}, 100 * 512).empty(), "LONGCAL off -> empty plan");
+    }
+
+    // ---- 3. tiny dense llama, long docs: depth-sampled calibration + deep probe, tape continuation, YAQA, polish ----
+    const fs::path work = fs::temp_directory_path() / "test_extrev_longcal";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+    const fs::path f_m   = work / "tiny_llama_long.gguf";
+    const fs::path f_txt = work / "long_sessions.txt";
+    const int64_t D = 1024, FF = 2048, V = 260; // FFN >= 2M elems so YAQA has eligible (non-structural) linears
+    {
+        struct ggml_init_params mp = { 96u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        std::mt19937 rng(20261221u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        auto mk = [&](const char * nm, int64_t ne0, int64_t ne1) {
+            ggml_tensor * t = (ne1 == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, ne0) : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, ne0, ne1);
+            ggml_set_name(t, nm);
+            float * p = reinterpret_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (ne1 == 1) ? 1.0f : nd(rng);
+            return t;
+        };
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+        gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+        gguf_set_val_u32(gf, "llama.context_length", 16384u);
+        gguf_set_val_u32(gf, "llama.embedding_length", (uint32_t) D);
+        gguf_set_val_u32(gf, "llama.feed_forward_length", (uint32_t) FF);
+        gguf_set_val_u32(gf, "llama.block_count", 1u);
+        gguf_set_val_u32(gf, "llama.attention.head_count", 16u);
+        gguf_set_val_u32(gf, "llama.attention.head_count_kv", 2u);
+        gguf_set_val_u32(gf, "llama.rope.dimension_count", 64u);
+        gguf_set_val_f32(gf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        std::vector<std::string> toks = { "<unk>", "<s>", "</s>", "<|endoftext|>" };
+        std::vector<int32_t> ttypes = { 2, 3, 3, 3 };
+        for (int b = 0; b < 256; ++b) {
+            char bn[16];
+            std::snprintf(bn, sizeof(bn), "<0x%02X>", b);
+            toks.emplace_back(bn);
+            ttypes.push_back(6);
+        }
+        std::vector<const char *> tc;
+        for (const auto & t : toks) tc.push_back(t.c_str());
+        std::vector<float> tscores(toks.size(), 0.0f);
+        gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tc.data(), tc.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+        gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+        gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+        gguf_add_tensor(gf, mk("token_embd.weight", D, V));
+        gguf_add_tensor(gf, mk("output_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("output.weight", D, V));
+        gguf_add_tensor(gf, mk("blk.0.attn_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_q.weight", D, D));
+        gguf_add_tensor(gf, mk("blk.0.attn_k.weight", D, 128));
+        gguf_add_tensor(gf, mk("blk.0.attn_v.weight", D, 128));
+        gguf_add_tensor(gf, mk("blk.0.attn_output.weight", D, D));
+        gguf_add_tensor(gf, mk("blk.0.ffn_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("blk.0.ffn_gate.weight", D, FF));
+        gguf_add_tensor(gf, mk("blk.0.ffn_up.weight", D, FF));
+        gguf_add_tensor(gf, mk("blk.0.ffn_down.weight", FF, D));
+        gguf_write_to_file(gf, f_m.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(mctx);
+    }
+    {
+        // 4 "sessions" of ~10K byte tokens each (byte-fallback vocab: ~1 token per byte).
+        std::ofstream tf(f_txt, std::ios::binary | std::ios::trunc);
+        std::mt19937 trng(7u);
+        static const char * words[] = { "tool", "call", "read", "file", "edit", "diff", "json", "assistant", "user", "result",
+                                        "def", "return", "class", "import", "error", "fix", "test", "pass", "grep", "ls" };
+        for (int d = 0; d < 4; ++d) {
+            size_t n = 0;
+            while (n < 10000) {
+                const char * w = words[trng() % 20];
+                tf << w << ((trng() % 9 == 0) ? "\n" : " ");
+                n += std::strlen(w) + 1;
+            }
+            tf << "<|endoftext|>";
+        }
+    }
+
+    amp::AmpDepthSchedule band;
+    amp::amp_parse_depth_schedule("4000:9000", band, nullptr);
+    const fs::path f_cal_d = work / "depth.ampcal";
+    {
+        amp::AmpCalOptions co;
+        co.model_path       = f_m.string();
+        co.out_path         = f_cal_d.string();
+        co.calib_text_path  = f_txt.string();
+        co.n_tokens         = 32768;
+        co.chunk_size       = 512;
+        co.deep_frac        = 1.0;
+        co.deep_ctx_len     = 10000;
+        co.depth_sched      = band;
+        co.depth_win        = 256;
+        co.run_probe        = true;
+        co.probe_tokens     = 512;
+        co.probe_max_count  = 3;
+        co.depth_probe_span = 256;
+        co.depth_probe_docs = 2;
+        co.cpu_only         = true;
+        co.n_threads        = 4;
+        const amp::AmpCalSummary cs = amp::amp_run_calibration(co);
+        if (!cs.ok) fprintf(stderr, "  LONGCAL depth cal error: '%s'\n", cs.error_msg.c_str());
+        // 4 docs x (9000-4000)/256 = 19 windows -> 76 x 256 = 19456 sampled; prefill 4 x 4000 (windows fill the band).
+        AMP_CHECK(cs.ok && cs.depth_docs_used == 4u && cs.depth_sampled_tokens == 19456u && cs.depth_prefill_tokens == 16000u,
+                  "LONGCAL Pass 1B samples only in-band tokens (19456 sampled, 16000 prefill, 4 docs)");
+        AMP_CHECK(cs.ok && cs.depth_probe_positions > 0u && cs.n_probes > 0u, "LONGCAL deep probe scored positions and wrote probes");
+        AMP_CHECK(cs.ok && cs.tokens_processed >= 32768u, "LONGCAL short top-up fills the rest of the budget");
+    }
+    {
+        // Band nobody reaches -> clear error (fail fast, no silent shallow run).
+        amp::AmpCalOptions co;
+        co.model_path      = f_m.string();
+        co.out_path        = (work / "nope.ampcal").string();
+        co.calib_text_path = f_txt.string();
+        co.n_tokens        = 32768;
+        co.chunk_size      = 512;
+        co.deep_frac       = 1.0;
+        co.deep_ctx_len    = 10000;
+        amp::amp_parse_depth_schedule("15000:16000", co.depth_sched, nullptr);
+        co.run_probe       = false;
+        co.cpu_only        = true;
+        co.n_threads       = 4;
+        const amp::AmpCalSummary cs = amp::amp_run_calibration(co);
+        AMP_CHECK(!cs.ok && cs.error_msg.find("reaches the band") != std::string::npos, "LONGCAL unreachable band -> error");
+    }
+    {
+        // OFF: depth fields stay zero (behaviour of the base path).
+        amp::AmpCalOptions co;
+        co.model_path      = f_m.string();
+        co.out_path        = (work / "off.ampcal").string();
+        co.calib_text_path = f_txt.string();
+        co.n_tokens        = 32768;
+        co.chunk_size      = 512;
+        co.run_probe       = true;
+        co.probe_tokens    = 512;
+        co.probe_max_count = 3;
+        co.cpu_only        = true;
+        co.n_threads       = 4;
+        const amp::AmpCalSummary cs = amp::amp_run_calibration(co);
+        AMP_CHECK(cs.ok && cs.depth_docs_used == 0u && cs.depth_sampled_tokens == 0u && cs.depth_prefill_tokens == 0u &&
+                  cs.depth_probe_positions == 0u, "LONGCAL off: no depth path taken");
+    }
+
+    // Tape continuation == fresh prefix (same KV, same chunking) for the same window.
+    {
+        llama_model_params lp = llama_model_default_params();
+        lp.n_gpu_layers = 0;
+        llama_model * lm = llama_model_load_from_file(f_m.string().c_str(), lp);
+        AMP_CHECK(lm != nullptr, "LONGCAL load tiny model");
+        if (lm) {
+            const llama_vocab * vocab = llama_model_get_vocab(lm);
+            std::string txt;
+            {
+                std::ifstream ifs(f_txt, std::ios::binary);
+                txt.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            }
+            const std::vector<llama_token> doc = common_tokenize(vocab, txt.substr(0, 4000), false, true);
+            std::unordered_set<std::string> allowed = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+                                                        "blk.0.attn_output.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+                                                        "blk.0.ffn_down.weight", "output.weight" };
+            auto run_case = [&](bool cont) -> double {
+                amp::AmpReverseTape tape;
+                tape.set_allowed_weights(allowed);
+                tape.set_use_cuda(false);
+                tape.set_n_threads(4);
+                tape.set_n_vocab(llama_vocab_n_tokens(vocab));
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 512; cp.n_batch = 32; cp.n_ubatch = 32; cp.n_threads = 4; cp.n_threads_batch = 4;
+                cp.type_k = GGML_TYPE_F32; cp.type_v = GGML_TYPE_F32; cp.sj_kvarn_bits_k = 0; cp.sj_kvarn_bits_v = 0;
+                cp.op_offload = false;
+                cp.cb_eval = amp::AmpReverseTape::eval_callback;
+                cp.cb_eval_user_data = &tape;
+                llama_context * lc = llama_init_from_model(lm, cp);
+                if (!lc) return -1.0;
+                amp::AmpLogitGradFn fn = [&](int32_t t, const float * lg, int32_t nv, float * gz) -> double {
+                    (void) t;
+                    double mx = lg[0];
+                    for (int32_t i = 1; i < nv; ++i) mx = std::max(mx, (double) lg[i]);
+                    double se = 0.0;
+                    for (int32_t i = 0; i < nv; ++i) se += std::exp((double) lg[i] - mx);
+                    for (int32_t i = 0; i < nv; ++i) gz[i] = (float) (std::exp((double) lg[i] - mx) / se);
+                    gz[5] -= 1.0f;
+                    return -(((double) lg[5] - mx) - std::log(se));
+                };
+                amp::AmpBackwardHooks hooks;
+                hooks.on_linear = [](const std::string &, const ggml_tensor *, const float *, const float *, const float *, int64_t, int64_t, int64_t) {};
+                std::string terr;
+                double loss = -1.0;
+                if (cont) {
+                    // window A at [64,96) with fresh prefix [0,64), then continue: gap [96,128) + window B at [128,160)
+                    if (tape.run_sequence_backward(lc, doc.data() + 64, 32, fn, hooks, &terr, doc.data(), 64) >= 0.0) {
+                        tape.set_continue_from(96);
+                        loss = tape.run_sequence_backward(lc, doc.data() + 128, 32, fn, hooks, &terr, doc.data() + 96, 32);
+                    }
+                } else {
+                    loss = tape.run_sequence_backward(lc, doc.data() + 128, 32, fn, hooks, &terr, doc.data(), 128);
+                }
+                if (loss < 0.0) fprintf(stderr, "  LONGCAL tape error: '%s'\n", terr.c_str());
+                llama_free(lc);
+                return loss;
+            };
+            const double l_fresh = run_case(false);
+            const double l_cont  = run_case(true);
+            AMP_CHECK(l_fresh > 0.0 && l_cont > 0.0 && std::fabs(l_fresh - l_cont) <= 1e-5 * std::max(1.0, l_fresh),
+                      "LONGCAL tape continue_from window == fresh-prefix window (same loss)");
+            llama_model_free(lm);
+        }
+    }
+
+    // YAQA Fisher at depth (exercises first-window prefill + continued windows).
+    {
+        amp::AmpYaqaOptions yo;
+        yo.model_path      = f_m.string();
+        yo.cal_path        = f_cal_d.string();
+        yo.out_path        = (work / "depth.ampyaqa").string();
+        yo.calib_text_path = f_txt.string();
+        yo.depth_sched     = band;
+        yo.iters           = 1;
+        yo.n_tokens        = 256;
+        yo.seq_len         = 32;
+        yo.yaqa_draws      = 1;
+        yo.cpu_only        = true;
+        yo.n_threads       = 4;
+        const amp::AmpYaqaSummary ys = amp::amp_run_yaqa_collection(yo);
+        if (!ys.ok) fprintf(stderr, "  LONGCAL YAQA depth error: '%s'\n", ys.error_msg.c_str());
+        AMP_CHECK(ys.ok && ys.n_tensors > 0u && fs::exists(work / "depth.ampyaqa"), "LONGCAL YAQA Fisher sampled at depth ok");
+    }
+
+    // KL polish (heal) targets at depth.
+    const fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+    if (fs::exists(q_exe)) {
+        const fs::path f_stud = work / "student.gguf";
+        const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_m.string() + "\" -o \"" + f_stud.string() +
+            "\" --bpw 6.5 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 -t 4 --cpu-only --no-verify > \"" +
+            (work / "qstud.log").string() + "\" 2>&1";
+        const bool q_ok = std::system(qcmd.c_str()) == 0 && fs::exists(f_stud);
+        AMP_CHECK(q_ok, "LONGCAL quantized tiny student ok");
+        if (q_ok) {
+            amp::AmpKlPolishOptions ko;
+            ko.teacher_model_path = f_m.string();
+            ko.student_gguf_path  = f_stud.string();
+            ko.calib_text_path    = f_txt.string();
+            ko.depth_sched        = band;
+            ko.n_steps            = 2;
+            ko.seqs_per_step      = 1;
+            ko.seq_len            = 32;
+            ko.train_tokens       = 64;
+            ko.val_tokens         = 64;
+            ko.strict_tape        = true;
+            ko.cpu_only           = true;
+            ko.n_threads          = 4;
+            const amp::AmpKlPolishSummary ks = amp::amp_run_kl_polish(ko);
+            if (!ks.ok) fprintf(stderr, "  LONGCAL polish depth error: '%s'\n", ks.error_msg.c_str());
+            AMP_CHECK(ks.ok, "LONGCAL KL polish with heal targets at depth ok");
+        }
+    } else {
+        printf("  [SKIP] LONGCAL polish (llama-amp-quantize not next to the test binary)\n");
+    }
+    if (std::getenv("AMP_TEST_KEEP_LONGCAL") == nullptr) fs::remove_all(work, ec); // keep for base-vs-branch identity runs
+    else printf("  LONGCAL kept work dir %s\n", work.string().c_str());
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -7223,6 +7563,14 @@ int main(int argc, char ** argv) {
     }
 
     printf("=== test-amp-quant (mode=%s) ===\n", cpu_only ? "cpu-only" : "cpu+cuda");
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--only-longcal") {
+            test_extrev_longcal_depth(argv[0]);
+            if (g_failures == 0) printf("=== LONGCAL TESTS PASSED ===\n");
+            else                 printf("=== LONGCAL TESTS FAILED (%d) ===\n", g_failures);
+            return g_failures == 0 ? 0 : 1;
+        }
+    }
     test_sha256();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();
@@ -7253,6 +7601,7 @@ int main(int argc, char ** argv) {
     test_m5_tiers_repack_and_alloc();
     test_m5_alloc_switch_off_unchanged();
     test_m5_encode_cli(argv[0], cpu_only);
+    test_extrev_longcal_depth(argv[0]);
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");

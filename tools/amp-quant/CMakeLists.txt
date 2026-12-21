@@ -9,6 +9,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_cal_format.cpp
     amp_graph_inspect.cpp
     amp_default_calib.cpp
+    amp_depth_sched.cpp
     amp_cal_engine.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp

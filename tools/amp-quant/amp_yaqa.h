@@ -138,6 +138,11 @@ public:
     void set_use_cuda(bool use_cuda);
     void set_n_threads(int n_threads);
     void set_n_vocab(int32_t n_vocab);
+    // EXTREV-LONGCAL: one-shot. The NEXT run_sequence_backward(_draws) call keeps the context memory (KV/SSM state of
+    // positions [0, base_pos)) instead of clearing it, prefills its prefix_toks at positions [base_pos, base_pos + n_prefix)
+    // and records toks after them. Used to walk several deep windows of one long document with a single prefill.
+    // Default (never called) = unchanged behaviour.
+    void set_continue_from(int32_t base_pos);
     void set_enable_gdn_grad(bool enable);
     void set_strict_unhandled(bool strict);
     size_t n_dropped_ops() const;
@@ -258,6 +263,7 @@ struct AmpYaqaOptions {
     std::string   cal_path;                // Existing .ampcal (provides topology + iter-0 B factors)
     std::string   out_path;                // Output .ampyaqa file
     std::string   calib_text_path;         // Optional custom text (else built-in 40/25/20/15 corpus)
+    AmpDepthSchedule depth_sched;          // EXTREV-LONGCAL: default off; on = Fisher windows only inside [min_pos, max_pos) of long docs
     AmpYaqaLevel  level           = AMP_YAQA_TOKEN;
     AmpYaqaTarget target          = AMP_YAQA_TARGET_FULL; // Default: full-vocab Fisher
     int32_t       sampler_top_k   = 20;

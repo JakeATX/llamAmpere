@@ -1086,8 +1086,15 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     llama_backend_init();
     const int32_t seq_len   = std::clamp<int32_t>(opts.seq_len, 32, 512);
-    const double  deep_frac = std::clamp(opts.deep_frac, 0.0, 0.75);
-    const int32_t max_ctx   = (deep_frac > 0.0) ? std::clamp<int32_t>(opts.deep_ctx, seq_len * 2, 8192) : seq_len;
+    // EXTREV-LONGCAL: with a depth schedule the deep share defaults to 0.5 and the context reaches the band end.
+    const bool    pdepth    = opts.depth_sched.enabled;
+    const double  deep_frac = pdepth ? ((opts.deep_frac > 0.0) ? std::clamp(opts.deep_frac, 0.0, 1.0) : 0.5)
+                                     : std::clamp(opts.deep_frac, 0.0, 0.75);
+    const int32_t max_ctx   = pdepth
+        ? std::clamp<int32_t>((opts.depth_sched.max_pos > 0) ? opts.depth_sched.max_pos
+                                                            : std::max<int32_t>(opts.deep_ctx, opts.depth_sched.min_pos + seq_len),
+                              seq_len * 2, 131072)
+        : ((deep_frac > 0.0) ? std::clamp<int32_t>(opts.deep_ctx, seq_len * 2, 8192) : seq_len);
     const int32_t nt = (opts.n_threads > 0) ? opts.n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
 
     auto prefill_prefix = [&](llama_context * ctx, common_batch & batch, const std::vector<llama_token> & prefix) -> bool {
@@ -1128,10 +1135,12 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         n_vocab = llama_vocab_n_tokens(vocab);
 
         std::vector<llama_token> all_toks;
+        std::vector<std::vector<llama_token>> depth_docs; // EXTREV-LONGCAL: kept only when depth_sched is on
         {
             std::vector<std::vector<llama_token>> dummy_docs;
             amp_tokenize_calib_docs_preserving_controls(
                 vocab, amp_split_calib_text_docs_with_delims(calib_text), dummy_docs, all_toks);
+            if (pdepth) depth_docs = std::move(dummy_docs);
         }
         if (all_toks.empty()) {
             llama_model_free(tmodel);
@@ -1144,6 +1153,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         // Build per-sequence prefix-length schedules (default deep_frac == 0 -> all 0, bit-identical to Round 2)
         auto build_prefix_plan = [&](int64_t n_seqs) -> std::vector<int32_t> {
             std::vector<int32_t> pref((size_t) n_seqs, 0);
+            if (pdepth) return pref; // EXTREV-LONGCAL: deep windows come from whole docs (planned below), not the flat stream
             if (deep_frac <= 0.0 || max_ctx <= seq_len) return pref;
             const int64_t n_deep = std::max<int64_t>(1, (int64_t) std::llround((double) n_seqs * deep_frac));
             const int32_t max_p  = std::max<int32_t>(seq_len, ((max_ctx - seq_len) / seq_len) * seq_len);
@@ -1166,10 +1176,73 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
         const std::vector<int32_t> train_pref = build_prefix_plan(n_train_s);
         const std::vector<int32_t> val_pref   = build_prefix_plan(n_val_s);
+
+        // EXTREV-LONGCAL: which seqs are deep (same spread as the prefix plan) and where their windows sit.
+        // Train and val use disjoint docs whenever >= 2 docs reach the band.
+        struct DepthSlot { size_t doc; int32_t start; };
+        std::vector<int32_t>   train_dslot((size_t) n_train_s, -1), val_dslot((size_t) n_val_s, -1);
+        std::vector<DepthSlot> train_dwins, val_dwins;
+        if (pdepth) {
+            std::vector<size_t> lens;
+            std::vector<size_t> elig;
+            for (size_t d = 0; d < depth_docs.size(); ++d) {
+                lens.push_back(std::min<size_t>(depth_docs[d].size(), (size_t) max_ctx));
+                if (amp_depth_doc_capacity((int64_t) lens.back(), seq_len, opts.depth_sched) >= 1) elig.push_back(d);
+            }
+            if (elig.empty()) {
+                llama_model_free(tmodel);
+                sum.error_msg = "KL polish --depth-sample " + amp_depth_schedule_str(opts.depth_sched) +
+                                ": no calibration document reaches the band (need long sessions in the polish calib file)";
+                return sum;
+            }
+            if (elig.size() < 2) {
+                llama_model_free(tmodel);
+                sum.error_msg = "KL polish --depth-sample: need >= 2 docs reaching the band (train and val use disjoint sessions)";
+                return sum;
+            }
+            const size_t n_val_docs = std::max<size_t>(1, elig.size() / 8);
+            auto plan_side = [&](bool val_side, int64_t n_deep, std::vector<DepthSlot> & out) {
+                std::vector<size_t> sub_lens(lens.size(), 0);
+                for (size_t i = 0; i < elig.size(); ++i) {
+                    const bool is_val_doc = (i >= elig.size() - n_val_docs);
+                    if (is_val_doc == val_side) sub_lens[elig[i]] = lens[elig[i]];
+                }
+                const auto plan = amp_plan_depth_windows(sub_lens, seq_len, opts.depth_sched, n_deep * (int64_t) seq_len);
+                // Round-robin across docs so consecutive deep seqs come from different sessions and depths.
+                size_t max_w = 0;
+                for (const auto & e : plan) max_w = std::max(max_w, e.starts.size());
+                for (size_t j = 0; j < max_w; ++j) {
+                    for (const auto & e : plan) {
+                        if (j < e.starts.size()) out.push_back({ e.doc, e.starts[j] });
+                    }
+                }
+            };
+            auto mark = [&](int64_t n_seqs, std::vector<int32_t> & slot, bool val_side, std::vector<DepthSlot> & wins) {
+                const int64_t n_deep = std::max<int64_t>(1, (int64_t) std::llround((double) n_seqs * deep_frac));
+                plan_side(val_side, n_deep, wins);
+                int64_t k = 0;
+                for (int64_t i = 0; i < n_seqs && k < (int64_t) wins.size(); ++i) {
+                    if ((((i + 1) * n_deep) / n_seqs) > ((i * n_deep) / n_seqs)) slot[(size_t) i] = (int32_t) k++;
+                }
+                if (k < n_deep) {
+                    printf("[amp-kl-polish] DEPTH-SAMPLE WARNING: %s band capacity gives %lld of %lld deep windows\n",
+                           val_side ? "val" : "train", (long long) k, (long long) n_deep);
+                }
+            };
+            mark(n_train_s, train_dslot, false, train_dwins);
+            mark(n_val_s,   val_dslot,   true,  val_dwins);
+        }
         int64_t train_need = 0, val_need = 0;
         int64_t n_train_deep = 0, n_val_deep = 0;
         for (int32_t p : train_pref) { train_need += (int64_t) p + seq_len; if (p > 0) ++n_train_deep; }
         for (int32_t p : val_pref)   { val_need   += (int64_t) p + seq_len; if (p > 0) ++n_val_deep; }
+        if (pdepth) {
+            for (int32_t v : train_dslot) if (v >= 0) ++n_train_deep;
+            for (int32_t v : val_dslot)   if (v >= 0) ++n_val_deep;
+            printf("[amp-kl-polish] DEPTH-SAMPLE ENGAGED: band=%s ctx=%d | deep seqs train=%lld val=%lld (heal targets at depth)\n",
+                   amp_depth_schedule_str(opts.depth_sched).c_str(), max_ctx, (long long) n_train_deep, (long long) n_val_deep);
+            fflush(stdout);
+        }
         const int64_t need_toks = train_need + val_need;
         if ((int64_t) all_toks.size() < need_toks) {
             const std::vector<llama_token> base_toks = all_toks;
@@ -1205,15 +1278,16 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
         const int32_t teacher_topk = (opts.loss_type == AMP_POLISH_KL_P999 || opts.loss_type == AMP_POLISH_KL_EAR100) ? KL_P999_TOPK : KL_TOPK;
         common_batch tbatch(tctx);
+        const std::vector<llama_token> * slice_src = &all_toks; // EXTREV-LONGCAL: a whole doc for deep windows
         auto collect_slice = [&](int64_t start_tok, int32_t n_pre, TeacherSeqCache & out) -> bool {
             if (n_pre > 0) {
-                out.prefix_toks.assign(all_toks.begin() + (ptrdiff_t) start_tok,
-                                       all_toks.begin() + (ptrdiff_t) (start_tok + n_pre));
+                out.prefix_toks.assign(slice_src->begin() + (ptrdiff_t) start_tok,
+                                       slice_src->begin() + (ptrdiff_t) (start_tok + n_pre));
             } else {
                 out.prefix_toks.clear();
             }
-            out.toks.assign(all_toks.begin() + (ptrdiff_t) (start_tok + n_pre),
-                            all_toks.begin() + (ptrdiff_t) (start_tok + n_pre + seq_len));
+            out.toks.assign(slice_src->begin() + (ptrdiff_t) (start_tok + n_pre),
+                            slice_src->begin() + (ptrdiff_t) (start_tok + n_pre + seq_len));
             llama_memory_clear(llama_get_memory(tctx), true);
             if (n_pre > 0 && !prefill_prefix(tctx, tbatch, out.prefix_toks)) return false;
             tbatch.clear();
@@ -1327,7 +1401,17 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             const int64_t gap = (n_tot > 1) ? ((slack * s) / (n_tot - 1)) : 0;
             const int64_t start_pos = cum_win + gap;
             TeacherSeqCache & dst_seq = is_val ? val_seqs[(size_t) va_ord] : train_seqs[(size_t) tr_ord];
-            if (!collect_slice(start_pos, np, dst_seq)) {
+            const int32_t dslot = pdepth ? (is_val ? val_dslot[(size_t) va_ord] : train_dslot[(size_t) tr_ord]) : -1;
+            bool slice_ok;
+            if (dslot >= 0) {
+                const DepthSlot & ds = is_val ? val_dwins[(size_t) dslot] : train_dwins[(size_t) dslot];
+                slice_src = &depth_docs[ds.doc];
+                slice_ok  = collect_slice(0, ds.start, dst_seq); // prefix = doc[0, start), window = doc[start, start + seq_len)
+                slice_src = &all_toks;
+            } else {
+                slice_ok = collect_slice(start_pos, np, dst_seq);
+            }
+            if (!slice_ok) {
                 llama_free(tctx); llama_model_free(tmodel);
                 sum.error_msg = is_val
                     ? "teacher val forward failed during KL polish Pass A"
