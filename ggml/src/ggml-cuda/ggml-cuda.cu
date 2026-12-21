@@ -1,4 +1,7 @@
 #include "ggml-cuda.h"
+#include "host-wait-policy.h"
+
+#include <chrono>
 #include "qsa-resident.cuh"
 #include "ggml-cuda-kv-stream-testing.h"
 #include "moe-devsort.cuh"
@@ -1023,6 +1026,22 @@ static ggml_cuda_device_info ggml_cuda_init() {
         if (prop.major == 12 && prop.minor == 1) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
+        } else if (ggml_cuda_host_wait_policy::get().on()) {
+            // MEGAK3-SPIN (LLAMA_CUDA_SPIN, default off): host-wait schedule for discrete GPUs, see host-wait-policy.h
+            const auto & hw = ggml_cuda_host_wait_policy::get();
+            const unsigned int flag = hw.mode == ggml_cuda_host_wait_policy::SPIN  ? cudaDeviceScheduleSpin :
+                                      hw.mode == ggml_cuda_host_wait_policy::YIELD ? cudaDeviceScheduleYield :
+                                                                                     cudaDeviceScheduleBlockingSync;
+            CUDA_CHECK(cudaSetDevice(physical_id));
+            const cudaError_t err = cudaSetDeviceFlags(flag);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError(); // a context already exists: keep its schedule, the bounded poll still applies
+                GGML_LOG_WARN("  Device %d: LLAMA_CUDA_SPIN=%s: cudaSetDeviceFlags failed (%s), schedule unchanged\n",
+                              id, ggml_cuda_host_wait_policy::mode_name(hw.mode), cudaGetErrorString(err));
+            } else {
+                GGML_LOG_INFO("  Device %d: host wait %s, poll %lld us before the blocking sync (LLAMA_CUDA_SPIN)\n",
+                              id, ggml_cuda_host_wait_policy::mode_name(hw.mode), (long long) hw.spin_us);
+            }
         }
 
 #endif  // defined(GGML_USE_HIP)
@@ -7233,6 +7252,34 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+// MEGAK3-SPIN: bounded poll before a blocking wait (LLAMA_CUDA_SPIN on + LLAMA_CUDA_SPIN_US > 0). Polls on the thread that
+// is already waiting; true = the work finished inside the budget, false = the caller does its usual blocking sync.
+template <typename Query>
+static bool ggml_cuda_host_wait_poll(Query query) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(query);
+    return false;
+#else
+    const auto & hw = ggml_cuda_host_wait_policy::get();
+    if (!hw.on() || hw.spin_us <= 0) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    while (true) {
+        const cudaError_t st = query();
+        if (st == cudaSuccess) {
+            return true;
+        }
+        if (st != cudaErrorNotReady) {
+            return false; // let the blocking sync report the error through CUDA_CHECK
+        }
+        if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count() >= hw.spin_us) {
+            return false;
+        }
+    }
+#endif
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
@@ -7240,7 +7287,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
         cudaError_t status;
         while ((status = cudaStreamQuery(cuda_ctx->stream())) == cudaErrorNotReady) { moe_cs_help(); }
         CUDA_CHECK(status);
-    } else {
+    } else if (!ggml_cuda_host_wait_poll([&]() { return cudaStreamQuery(cuda_ctx->stream()); })) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
     }
 
@@ -28202,6 +28249,9 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
+    if (ggml_cuda_host_wait_poll([&]() { return cudaEventQuery((cudaEvent_t)event->context); })) {
+        return;
+    }
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
