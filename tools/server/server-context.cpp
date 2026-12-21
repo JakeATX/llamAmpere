@@ -1381,6 +1381,50 @@ static bool server_rtb_costdepth() {
     return v;
 }
 
+// [FUREUSE] LLAMA_CKPT_FUREUSE=1 (default off; needs LLAMA_CKPT_MSG, the default): follow-up reuse when the chat
+// template (or the client) drops the reasoning of earlier replies. A request whose last message is a user message
+// starts a turn; its reply starts at the prompt end. When the next user turn re-renders that turn's replies without
+// their reasoning, the cached state diverges right there (Qwen-style templates: 1-2 tokens before the prompt end,
+// inside the generation prompt; Mistral-style: at the prompt end). A checkpoint LLAMA_CKPT_FUREUSE_TAIL (default 4)
+// tokens before the prompt end of each turn-start request is taken (exact, also under SJ-KVaRN) and kept through the
+// tool loop that follows (eviction skips it like the system-end pin); only the newest LLAMA_CKPT_FUREUSE_KEEP
+// (default 2) turn checkpoints stay kept. Without it the shortest-gap eviction of a long tool loop can drop that
+// checkpoint and the restore falls back to an older one (more tokens re-read). Off: no change at all.
+static bool server_ckpt_fureuse_on() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CKPT_FUREUSE");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }();
+    return v;
+}
+
+static int64_t server_ckpt_fureuse_tail() {
+    static const int64_t v = [] {
+        const char * e = getenv("LLAMA_CKPT_FUREUSE_TAIL");
+        const long long n = e && *e ? atoll(e) : 4;
+        return (int64_t) std::clamp<long long>(n, 1LL, 4096LL);
+    }();
+    return v;
+}
+
+static size_t server_ckpt_fureuse_keep() {
+    static const size_t v = [] {
+        const char * e = getenv("LLAMA_CKPT_FUREUSE_KEEP");
+        const long long n = e && *e ? atoll(e) : 2;
+        return (size_t) std::clamp<long long>(n, 1LL, 64LL);
+    }();
+    return v;
+}
+
+// [FUREUSE] a chat request starts a turn when its last message is a user message (tool results are role "tool")
+static bool server_fureuse_turn_start(const json & data) {
+    if (!data.contains("messages") || !data.at("messages").is_array() || data.at("messages").empty()) {
+        return false;
+    }
+    const json & last = data.at("messages").back();
+    return last.is_object() && last.contains("role") && last.at("role").is_string() && last.at("role").get<std::string>() == "user";
+}
+
 // LLAMA_RTB_CKPTGAP=1 (default off): prompt checkpoints spread over the whole checkpoint budget. Along a long prompt
 // the spacing is n_prompt / (budget - 3) (3 kept for the end spots), floored at LLAMA_RTB_CKPTGAP_MIN (1024) and capped
 // at --checkpoint-min-step, so an edit in the middle of a long prompt resumes near it. A full list drops the
@@ -9068,6 +9112,51 @@ private:
         return ok;
     }
 
+    // [FUREUSE] keep the newest checkpoint at or before the reply start (prompt end minus LLAMA_CKPT_FUREUSE_TAIL) of a
+    // turn-start request through the tool loop that follows; only the newest LLAMA_CKPT_FUREUSE_KEEP stay kept
+    size_t fureuse_n_hit = 0;
+
+    void fureuse_keep(server_slot & slot) {
+        const int64_t n      = slot.prompt.n_tokens();
+        const int64_t target = n - server_ckpt_fureuse_tail();
+        common_prompt_checkpoint * best = nullptr;
+        for (auto & cp : slot.prompt.checkpoints) {
+            if (!cp.empty() && cp.n_tokens <= target && (best == nullptr || cp.n_tokens > best->n_tokens)) {
+                best = &cp;
+            }
+        }
+        if (best == nullptr) {
+            SLT_INF(slot, "[FUREUSE] no checkpoint at or before n_tokens = %" PRId64 " to keep for this turn\n", target);
+            return;
+        }
+        best->turn_pin = true;
+        best->branch   = true;
+        // only the newest turns stay kept
+        for (;;) {
+            size_t n_pin = 0;
+            common_prompt_checkpoint * oldest = nullptr;
+            for (auto & cp : slot.prompt.checkpoints) {
+                if (cp.turn_pin) {
+                    n_pin++;
+                    if (oldest == nullptr || cp.n_tokens < oldest->n_tokens) {
+                        oldest = &cp;
+                    }
+                }
+            }
+            if (n_pin <= server_ckpt_fureuse_keep() || oldest == nullptr) {
+                break;
+            }
+            oldest->turn_pin = false;
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            SRV_WRN("[FUREUSE] turn checkpoints ENGAGED: first kept at n_tokens = %" PRId64 " (prompt end %" PRId64 ", LLAMA_CKPT_FUREUSE)\n",
+                    best->n_tokens, n);
+        }
+        SLT_INF(slot, "[FUREUSE] kept turn checkpoint at n_tokens = %" PRId64 " (prompt end %" PRId64 ", %" PRId64 " before it, %zu checkpoints)\n",
+                best->n_tokens, n, n - best->n_tokens, slot.prompt.checkpoints.size());
+    }
+
     // [CKREPLY] outcome of the prompt-end and reply-end checkpoints for the next prompt of the same slot: HIT = the
     // resume restored that checkpoint; LIVE = the live state was reused (no checkpoint needed); UNUSABLE = the common
     // prefix covers it but another checkpoint (or none) was used (e.g. an exact resend: one token must be evaluated);
@@ -9160,6 +9249,7 @@ private:
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
         bool superseded_pinned = false;
         bool superseded_branch = false;
+        bool superseded_turn   = false; // [FUREUSE]
         if (!server_rtb_ckptgap() && !ckpt_msg_on()) {
             int64_t last = -1;
             for (auto it = slot.prompt.checkpoints.begin();
@@ -9185,6 +9275,7 @@ private:
                 if (it->n_tokens == n_tokens_new) {
                     superseded_pinned = superseded_pinned || it->pinned;
                     superseded_branch = superseded_branch || it->branch;
+                    superseded_turn   = superseded_turn   || it->turn_pin;
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
                     slot.ckpt_recycle(*it);
                     it = slot.prompt.checkpoints.erase(it);
@@ -9328,7 +9419,7 @@ private:
             int64_t best_gap = INT64_MAX;
             for (int pass = 0; pass < 2 && victim >= ord.size(); ++pass) {
                 for (size_t k = 0; k + 1 < ord.size(); ++k) {
-                    if (ord[k]->pinned) {
+                    if (ord[k]->pinned || ord[k]->turn_pin) { // [FUREUSE] turn_pin is only set with LLAMA_CKPT_FUREUSE=1
                         continue;
                     }
                     if (pass == 0 && ord[k]->branch) {
@@ -9350,7 +9441,7 @@ private:
                     }
                 }
             }
-            if (victim >= ord.size() && !ord.back()->pinned) {
+            if (victim >= ord.size() && !ord.back()->pinned && !ord.back()->turn_pin) {
                 victim   = ord.size() - 1;
                 best_gap = -1;
             }
@@ -9395,6 +9486,7 @@ private:
         if (ckpt_msg_on()) {
             if (superseded_pinned) { cur.pinned = true; }
             if (superseded_branch) { cur.branch = true; }
+            if (superseded_turn)   { cur.turn_pin = true; }
         }
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
@@ -11954,6 +12046,12 @@ private:
                                                     SLT_INF(slot, "[CKMSG] resume from checkpoint at n_tokens = %" PRId64 " (common prefix %d, n_past = %d, %d prompt tokens)\n",
                                                             it->n_tokens, n_prefix, n_past, slot.task->n_tokens());
                                                 }
+                                                if (it->turn_pin) { // [FUREUSE] only set with LLAMA_CKPT_FUREUSE=1
+                                                    fureuse_n_hit++;
+                                                    SLT_INF(slot, "[FUREUSE] resume from kept turn checkpoint at n_tokens = %" PRId64 ": common prefix %d, "
+                                                            "%" PRId64 " tokens re-read past the divergence (%zu turn resumes so far)\n",
+                                                            it->n_tokens, n_prefix, (int64_t) n_prefix - it->n_tokens, fureuse_n_hit);
+                                                }
                                                 if (getenv("LLAMA_GH171_DIAG")) {
                                                     SLT_WRN(slot, "[GH171DIAG] restored checkpoint pos %d..%d n_tokens %" PRId64 " (n_prefix %d, n_past %d, pos_next %d, sj_end tgt %d dft %d, %zu ckpts) tgt mem %d..%d\n",
                                                             it->pos_min, it->pos_max, it->n_tokens, n_prefix, n_past, pos_next,
@@ -12567,6 +12665,9 @@ private:
                     };
 
                     // [CKREPLY] a tail rung: prompt end minus one of ckpt_tail_offsets() (LLAMA_CKPT_TAIL / LLAMA_CKPT_REPLY)
+                    // [FUREUSE] the turn-start rung (only for a request that ends with a user message)
+                    const int64_t fureuse_off = (ckpt_msg && server_ckpt_fureuse_on() && slot.task->params.fureuse_turn_start)
+                            ? server_ckpt_fureuse_tail() : 0;
                     auto ckpt_tail_spot = [&](int64_t pos) -> bool {
                         if (pos <= 0 || pos >= n_task || pos < ckpt_msg_min_gap) {
                             return false;
@@ -12576,7 +12677,7 @@ private:
                                 return true;
                             }
                         }
-                        return false;
+                        return fureuse_off > 0 && pos + fureuse_off == n_task;
                     };
 
                     auto ckpt_msg_is_end_spot = [&](int64_t pos) -> bool {
@@ -12704,6 +12805,12 @@ private:
                                 n_end = p;
                             }
                         }
+                        if (fureuse_off > 0) { // [FUREUSE]
+                            const int64_t p = n_task - fureuse_off;
+                            if (p > pos && p < n_end && p >= ckpt_msg_min_gap && !ckpt_msg_has_existing(p)) {
+                                n_end = p;
+                            }
+                        }
                         return n_end - pos >= ckpt_min_tail;
                     };
 
@@ -12722,6 +12829,12 @@ private:
                         }
                         for (int64_t off : ckpt_tail_offsets()) {
                             const int64_t p = n_task - off;
+                            if (p > pos && p < n_end && p >= ckpt_msg_min_gap && !ckpt_msg_has_existing(p)) {
+                                n_end = p;
+                            }
+                        }
+                        if (fureuse_off > 0) { // [FUREUSE]
+                            const int64_t p = n_task - fureuse_off;
                             if (p > pos && p < n_end && p >= ckpt_msg_min_gap && !ckpt_msg_has_existing(p)) {
                                 n_end = p;
                             }
@@ -14554,6 +14667,13 @@ private:
                 // [CKREPLY] prompt-end checkpoint: the memory holds exactly the prompt here
                 if (ckpt_reply_on() && ckreply_take(slot, "prompt-end")) {
                     slot.ckreply_pend_n = slot.prompt.n_tokens();
+                }
+
+                // [FUREUSE] keep this turn's reply-start checkpoint through the tool loop that follows
+                if (server_ckpt_fureuse_on() && ckpt_msg_on() && params_base.n_ctx_checkpoints > 0 &&
+                        slot.task->params.fureuse_turn_start &&
+                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
+                    fureuse_keep(slot);
                 }
 
                 // prompt evaluated for next-token prediction
@@ -16402,6 +16522,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+            if (server_ckpt_fureuse_on()) {
+                task.params.fureuse_turn_start = server_fureuse_turn_start(data); // [FUREUSE]
+            }
 
             task.id_slot = local_id_slot;
             sse_ping_interval = task.params.sse_ping_interval;

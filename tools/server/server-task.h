@@ -152,6 +152,9 @@ struct task_params {
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
+    // [FUREUSE] the chat request ends with a user message (a new turn, not a tool result); set only with LLAMA_CKPT_FUREUSE=1
+    bool fureuse_turn_start = false;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
