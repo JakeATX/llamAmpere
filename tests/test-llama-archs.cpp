@@ -190,6 +190,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --ckpt-restore           Check checkpoint reuse and save/erase/restore against a cold read, bit for bit (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -359,6 +360,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer   = 4;
     }
     n_layer = std::max(n_layer, n_layer_min);
+    // generated-model shape overrides (default unset = unchanged): wider heads for caches that need 128/256/512-channel
+    // heads (SJ-KVaRN), used by the erase/restore exactness repro (--ckpt-restore)
+    if (const char * e = getenv("TEST_ARCHS_N_EMBD")) { n_embd  = (uint32_t) atoi(e); }
+    if (const char * e = getenv("TEST_ARCHS_N_HEAD")) { n_head  = (uint32_t) atoi(e); n_head_kv = std::min(n_head_kv, n_head); }
     const uint32_t n_embd_head = n_embd / n_head;
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
@@ -2840,6 +2845,192 @@ static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float s
     return ok ? 0 : 1;
 }
 
+
+// [ERASE-RESTORE-PROB] erase/restore exactness, the server's prompt-cache path in library calls. A prompt of N tokens is
+// read cold (batches of n_batch, one batch boundary at the checkpoint spot c, as the server ends a batch at a checkpoint),
+// then K tokens are decoded greedily. The same prompt is then read again with a partial checkpoint taken at c, the reply
+// decoded, and the server's reuse done: restore the checkpoint (PARTIAL_ONLY), the SJ-KVaRN prefill cut at c, seq_rm(c, -1),
+// read [c, N) again and decode the reply. A third pass saves the whole sequence, erases it, restores it and repeats the
+// checkpoint reuse (slot save -> erase -> restore). Every logits row of the reply must be bit-identical to the cold pass.
+// env: CKR_N (prompt, default 1000), CKR_K (reply, 8), CKR_UB (n_ubatch, 128), CKR_B (n_batch, 256), CKR_C (checkpoint
+// spot, default the last multiple of n_ubatch at or below N - 4 - n_ubatch, like the server's near-end spot).
+struct ckr_case { llm_arch arch; bool moe; uint32_t n_embd; uint32_t n_head; bool sj; };
+
+static int ckr_env(const char * k, int d) { const char * e = getenv(k); return e ? atoi(e) : d; }
+
+static void ckr_setenv(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+}
+
+static int test_ckpt_restore_exact(const std::string & arch_filter, const size_t seed, const float stdev) {
+    // [ERPROB] the exact checkpoint layout is opt-in in the library; this test checks it (=0 shows the base behaviour)
+    if (getenv("LLAMA_CKPT_KEEP_LAYOUT") == nullptr) {
+        ckr_setenv("LLAMA_CKPT_KEEP_LAYOUT", "1");
+    }
+    const int N  = ckr_env("CKR_N", 1000);
+    const int K  = ckr_env("CKR_K", 8);
+    const int UB = ckr_env("CKR_UB", 128);
+    const int NB = ckr_env("CKR_B", 256);
+    int C = ckr_env("CKR_C", -1);
+    if (C < 0) {
+        C = ((N - 4 - UB) / UB) * UB;
+    }
+    const ckr_case cases[] = {
+        { LLM_ARCH_QWEN35,        false, 512, 2, false }, // 27B family, plain KV
+        { LLM_ARCH_QWEN35,        false, 512, 2, true  },
+        { LLM_ARCH_QWEN35MOE,     true,  512, 2, false },
+        { LLM_ARCH_QWEN35MOE,     true,  512, 2, true  },
+        { LLM_ARCH_INKLING2,      true,  512, 4, false },
+        { LLM_ARCH_INKLING2,      true,  512, 4, true  }, // Inkling ships SJ-KVaRN 4/4
+        { LLM_ARCH_INKLING2_LOOP, true,  512, 4, false },
+        { LLM_ARCH_INKLING2_LOOP, true,  512, 4, true  },
+        { LLM_ARCH_NEMOCHONK,     true,  0,   0, false }, // Nano
+        { LLM_ARCH_NEMOCHONK,     true,  512, 2, true  }, // Nano ships SJ-KVaRN 4/4 (256-channel heads)
+    };
+    int n_fail = 0, n_run = 0;
+    for (const auto & cs : cases) {
+        if (!arch_matches(arch_filter, cs.arch)) {
+            continue;
+        }
+        if (cs.sj && ckr_env("CKR_SJ", 1) == 0) {
+            continue;
+        }
+        if (cs.n_embd > 0) {
+            ckr_setenv("TEST_ARCHS_N_EMBD", std::to_string(cs.n_embd).c_str());
+            ckr_setenv("TEST_ARCHS_N_HEAD", std::to_string(cs.n_head).c_str());
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(cs.arch, cs.moe);
+        ckr_setenv("TEST_ARCHS_N_EMBD", nullptr);
+        ckr_setenv("TEST_ARCHS_N_HEAD", nullptr);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = GGML_PAD(N + K + 2*UB, 256); cp.n_threads = 4; cp.n_threads_batch = 4;
+        cp.n_ubatch = UB; cp.n_batch = NB; cp.n_seq_max = 1;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        if (cs.sj) {
+            cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 4;
+            cp.sj_kvarn_sink = 64;
+            cp.sj_kvarn_tail = (uint32_t) ckr_env("CKR_TAIL", 256);
+            cp.sj_kvarn_tail_max = (uint32_t) ckr_env("CKR_TAIL_MAX", 384);
+        }
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        const char * name = llama_arch_name(cs.arch);
+        if (!lctx) {
+            printf("ckpt-restore %-14s %-5s: context refused (skipped)\n", name, cs.sj ? "sj44" : "plain");
+            continue;
+        }
+        llama_context * ctx = lctx.get();
+        llama_memory_t mem = llama_get_memory(ctx);
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<llama_token> prompt(N);
+        for (int i = 0; i < N; i++) {
+            prompt[i] = (llama_token) ((7*i*i + 3*i + 11) % (int) n_vocab);
+        }
+        // read prompt[from, to) in batches of nb (default NB), breaking at `brk`; the last token's logits only
+        auto read = [&](int from, int to, int brk, int nb = 0) {
+            nb = nb > 0 ? nb : NB;
+            int p = from;
+            while (p < to) {
+                int end = std::min(to, p + nb);
+                if (brk > p && brk < end) {
+                    end = brk;
+                }
+                common_batch batch(ctx);
+                for (int i = p; i < end; i++) {
+                    batch.add(prompt[i], i, 0, i == to - 1);
+                }
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("decode failed");
+                }
+                p = end;
+            }
+        };
+        // greedy reply of K tokens from the last logits row; returns every logits row
+        auto reply = [&](std::vector<float> & rows) {
+            rows.clear();
+            const float * l = llama_get_logits_ith(ctx, -1);
+            for (int k = 0; k < K; k++) {
+                rows.insert(rows.end(), l, l + n_vocab);
+                const llama_token t = (llama_token) (std::max_element(l, l + n_vocab) - l);
+                common_batch batch(ctx);
+                batch.add(t, N + k, 0, true);
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("decode failed");
+                }
+                l = llama_get_logits_ith(ctx, -1);
+            }
+        };
+        auto cmp = [&](const std::vector<float> & a, const std::vector<float> & b, const char * what) {
+            double md = 0.0;
+            size_t nd = 0;
+            for (size_t i = 0; i < std::min(a.size(), b.size()); i++) {
+                if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                    nd++;
+                    md = std::max(md, (double) fabsf(a[i] - b[i]));
+                }
+            }
+            const bool ok = a.size() == b.size() && nd == 0;
+            printf("ckpt-restore %-14s %-5s N=%d c=%d ub=%d b=%d cold_b=%d: %-34s %s (%zu of %zu logits differ, max |d| %.3g)\n",
+                    name, cs.sj ? "sj44" : "plain", N, C, UB, NB, ckr_env("CKR_COLD_B", NB), what, ok ? "EXACT" : "DIFFERS", nd, a.size(), md);
+            n_fail += !ok;
+        };
+        // a server context checkpoint (LLAMA_CKPT_KEEP_LAYOUT decides the SWA layout, on in this test unless set)
+        const llama_state_seq_flags PART = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        // cold; CKR_COLD_B: the cold reads use smaller batches (a prompt ubatch the dynamic ub ladder stepped down)
+        const int cold_b = ckr_env("CKR_COLD_B", NB);
+        std::vector<float> cold, cold2, got;
+        llama_memory_clear(mem, true);
+        read(0, N, C, cold_b);
+        reply(cold);
+        llama_memory_clear(mem, true);
+        read(0, N, C, cold_b);
+        reply(cold2);
+        cmp(cold, cold2, "cold vs cold (control)");
+        // first request with a checkpoint at C
+        llama_memory_clear(mem, true);
+        read(0, C, -1);
+        std::vector<uint8_t> ckpt(llama_state_seq_get_size_ext(ctx, 0, PART));
+        ckpt.resize(llama_state_seq_get_data_ext(ctx, ckpt.data(), ckpt.size(), 0, PART));
+        read(C, N, -1);
+        reply(got);
+        cmp(cold, got, "first request (checkpoint taken)");
+        auto reuse = [&](const char * what) {
+            if (llama_state_seq_set_data_ext(ctx, ckpt.data(), ckpt.size(), 0, PART) != ckpt.size()) {
+                throw std::runtime_error("checkpoint restore failed");
+            }
+            llama_sj_kvarn_prefill_cut(ctx, 0, C);
+            if (!llama_memory_seq_rm(mem, 0, C, -1)) {
+                printf("ckpt-restore %-14s %-5s: seq_rm(%d, -1) refused\n", name, cs.sj ? "sj44" : "plain", C);
+                n_fail++;
+                return;
+            }
+            read(C, N, -1);
+            reply(got);
+            cmp(cold, got, what);
+        };
+        reuse("checkpoint reuse (cache on, P)");
+        // slot save -> erase -> restore, then the same reuse
+        std::vector<uint8_t> full(llama_state_seq_get_size(ctx, 0));
+        full.resize(llama_state_seq_get_data(ctx, full.data(), full.size(), 0));
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        if (llama_state_seq_set_data(ctx, full.data(), full.size(), 0) != full.size()) {
+            throw std::runtime_error("full restore failed");
+        }
+        reuse("save, erase, restore + reuse (R)");
+        n_run++;
+    }
+    printf("ckpt-restore: %d case(s), %d failure(s)\n", n_run, n_fail);
+    if (n_run == 0) {
+        printf("ckpt-restore: no case ran (FAIL)\n");
+        return 1;
+    }
+    return n_fail;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2854,6 +3045,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool ckpt_restore = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2923,6 +3115,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--ckpt-restore") == 0) {
+            ckpt_restore = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2943,6 +3137,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (ckpt_restore) {
+            return test_ckpt_restore_exact(arch_filter, seed, stdev);
         }
         int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {

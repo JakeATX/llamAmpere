@@ -11449,10 +11449,35 @@ void llama_kv_cache::state_write_stream_loop(
     }
 }
 
+// [ERPROB] LLAMA_CKPT_KEEP_LAYOUT=1 (default off = unchanged): a partial (context checkpoint) save of a sliding-window
+// ring keeps the cell layout, as a slot save file does. The restored cells go back to their saved indices, so attention
+// sums over the same cells in the same order as the run that took the checkpoint, and checkpoint reuse reads bit for bit
+// like a cold run (without it, Inkling 2 F16 and Inkling 2 loop checkpoint reuse differ from cold by rounding).
+// Opt-in because it changes the PARTIAL_ONLY blob of SWA caches: save and restore must use the same setting, and
+// checkpoints persisted by an older build (disk prompt cache, eval cache, slot sidecars) do not load with it on.
+// Only for a ring (cache smaller than the window per sequence + 16384 cells): a --swa-full cache would store every
+// masked cell of the context.
+llama_state_seq_flags llama_kv_cache::ckpt_keep_layout(llama_state_seq_flags flags, llama_seq_id seq_id) const {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_CKPT_KEEP_LAYOUT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!on || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || seq_id < 0 || swa_type == LLAMA_SWA_TYPE_NONE ||
+            v_cells.empty()) {
+        return flags;
+    }
+    const uint64_t ring_max = (uint64_t) n_swa * std::max<size_t>(seq_to_stream.size(), 1) + 16384;
+    if ((uint64_t) v_cells[0].size() > ring_max) {
+        return flags;
+    }
+    return flags | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT;
+}
+
 void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_id seq_id,
         llama_state_seq_flags flags, std::vector<std::vector<uint32_t>> & saved_cells_out) const {
     GGML_ASSERT(!other && idx_ring_rows > 0);
     tree1seq_async_sync();
+    flags = ckpt_keep_layout(flags, seq_id);
     saved_cells_out.assign(n_stream, {});
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
@@ -11467,6 +11492,7 @@ void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    flags = ckpt_keep_layout(flags, seq_id);
     if (llama_hydra_active(model) && seq_id < 0) {
         throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context state_write (seq_id == -1) is not supported; save per sequence");
     }
@@ -11514,6 +11540,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    flags = ckpt_keep_layout(flags, seq_id);
     scratch_cancel();
     // restored K bypasses the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1: only the restored
     // sequence's stream (its caches are keyed by the sequence id; the other slots keep theirs)
@@ -11576,6 +11603,7 @@ void llama_kv_cache::state_read_sinfo(
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
     scratch_cancel();
+    flags = ckpt_keep_layout(flags, seq_id); // [ERPROB] (also reached directly from hybrid_idx)
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;

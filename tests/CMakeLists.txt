@@ -468,6 +468,12 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
 endif()
 
+# [ERPROB] checkpoint reuse and save/erase/restore read bit for bit like a cold run (Inkling, Nano, qwen35; CPU)
+if (GGML_CPU)
+    llama_test(test-llama-archs NAME test-ckpt-restore-exact LABEL "main behavior backend"
+        ARGS --ckpt-restore -s 1)
+endif()
+
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
 file(MAKE_DIRECTORY "${MODEL_DIR}")
 

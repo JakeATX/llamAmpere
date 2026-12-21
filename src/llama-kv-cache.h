@@ -363,6 +363,8 @@ public:
             idx_ring_cell[strm][cell % idx_ring_rows] = UINT32_MAX;
         }
     }
+    // [ERPROB] LLAMA_CKPT_KEEP_LAYOUT=1: partial saves of an SWA ring keep the cell layout
+    llama_state_seq_flags ckpt_keep_layout(llama_state_seq_flags flags, llama_seq_id seq_id) const;
     void     state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
                     std::vector<std::vector<uint32_t>> & saved_cells_out) const;
     ggml_tensor * get_k_storage(int32_t il) const;
