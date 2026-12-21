@@ -54,6 +54,7 @@ struct AmpTmaskCorpus {
 };
 
 // Tokenize a whole masked file. Fails if the text has no markers, a document is malformed, or no target token remains.
+// The first token of each document is never a target (nothing in the session predicts it).
 bool amp_tmask_tokenize_corpus(
         const std::string & text,
         const AmpTmaskTokenizeFn & tokenize,

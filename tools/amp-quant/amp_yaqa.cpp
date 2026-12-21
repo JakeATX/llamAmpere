@@ -4879,7 +4879,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             return sum;
         }
     }
-    if (opts.tmask && calib_text.empty()) {
+    if (opts.tmask && (calib_text.empty() || !amp_tmask_text_has_markers(calib_text))) {
         sum.error_msg = "YAQA --tmask needs a masked calibration text file (tools/amp-quant/tmask_build.py)";
         return sum;
     }
@@ -4958,9 +4958,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         calib_text.shrink_to_fit();
         all_toks = std::move(tc.flat);
         all_tgt  = std::move(tc.flat_tgt);
-        if ((int64_t) all_toks.size() > tok_pool_cap) {
-            all_toks.resize((size_t) tok_pool_cap);
-            all_tgt.resize((size_t) tok_pool_cap);
+        // Masked windows skip context-only stretches, so keep the whole file (up to the 4M safety cap), not n_tokens.
+        constexpr size_t kTmaskPoolCap = 4194304u;
+        if (all_toks.size() > kTmaskPoolCap) {
+            all_toks.resize(kTmaskPoolCap);
+            all_tgt.resize(kTmaskPoolCap);
         }
     } else if (calib_text.size() >= 256) {
         std::vector<std::vector<llama_token>> dummy_docs;
@@ -5012,6 +5014,15 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             sum.error_msg = "YAQA --tmask: no " + std::to_string(seq_len) + "-token window holds a model-written position";
             return sum;
         }
+        const size_t tm_n_avail = tm_wins.size();
+        // More target windows than sequences: spread the picks over the whole file; fewer: cycle them.
+        if ((int64_t) tm_wins.size() > n_seqs) {
+            std::vector<size_t> spread((size_t) n_seqs);
+            for (int64_t sq = 0; sq < n_seqs; ++sq) {
+                spread[(size_t) sq] = tm_wins[(size_t) ((sq * (int64_t) tm_wins.size()) / n_seqs)];
+            }
+            tm_wins.swap(spread);
+        }
         uint64_t n_tgt_visited = 0;
         for (int64_t sq = 0; sq < n_seqs; ++sq) {
             n_tgt_visited += amp_tmask_count(tm_lmask, tm_wins[(size_t) sq % tm_wins.size()], (size_t) seq_len);
@@ -5019,7 +5030,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         const double c = (double) (n_seqs * (int64_t) seq_len) / (double) std::max<uint64_t>(1, n_tgt_visited);
         tm_gscale = (float) std::sqrt(c);
         printf("[amp-yaqa] TMASK ENGAGED: %zu target window(s) of %d, %llu model-written positions over %lld seqs (%.1f%%), grad scale %.4f\n",
-               tm_wins.size(), seq_len, (unsigned long long) n_tgt_visited, (long long) n_seqs,
+               tm_n_avail, seq_len, (unsigned long long) n_tgt_visited, (long long) n_seqs,
                100.0 / c, (double) tm_gscale);
         fflush(stdout);
     }

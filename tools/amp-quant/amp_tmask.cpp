@@ -106,6 +106,9 @@ bool amp_tmask_tokenize_corpus(
             df.insert(df.end(), st.size(), sp.target ? 1u : 0u);
         }
         if (dt.empty()) continue;
+        // The first token of a session has no in-session predictor (the previous session's last token would
+        // otherwise "predict" it in the flat pool), so it is never a target.
+        df[0] = 0u;
         out.flat.insert(out.flat.end(), dt.begin(), dt.end());
         out.flat_tgt.insert(out.flat_tgt.end(), df.begin(), df.end());
         out.docs.push_back(std::move(dt));

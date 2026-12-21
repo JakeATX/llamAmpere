@@ -7350,6 +7350,9 @@ static void test_tmask_model_written_targets() {
                   "tmask: token flags mark exactly the model-written bytes");
         const auto st = amp::amp_tmask_stats(c);
         AMP_CHECK(st.n_docs == 2u && st.n_spans == 2u && std::fabs(st.target_frac - 3.0 / 8.0) < 1e-12, "tmask: stats");
+        AMP_CHECK(amp::amp_tmask_tokenize_corpus("<|amp_tgt|>AB<|/amp_tgt|>c", btok, c, &e) &&
+                  c.flat_tgt == std::vector<uint8_t>({ 0, 1, 0 }) && c.n_target == 1u,
+                  "tmask: a session's first token is never a target (no in-session predictor)");
         AMP_CHECK(!amp::amp_tmask_tokenize_corpus("no markers at all", btok, c, &e), "tmask: unmarked text fails closed");
         AMP_CHECK(!amp::amp_tmask_tokenize_corpus("ctx only<|amp_doc|>more ctx", btok, c, &e), "tmask: zero targets fails closed");
         AMP_CHECK(!amp::amp_tmask_tokenize_corpus("a<|amp_doc|>b<|amp_tgt|>c", btok, c, &e) && e.find("document 1") != std::string::npos,
@@ -7435,6 +7438,7 @@ int main(int argc, char ** argv) {
 
     printf("=== test-amp-quant (mode=%s) ===\n", cpu_only ? "cpu-only" : "cpu+cuda");
     test_sha256();
+    test_tmask_model_written_targets();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();
     test_graph_inspector_dag();
@@ -7464,7 +7468,6 @@ int main(int argc, char ** argv) {
     test_m5_tiers_repack_and_alloc();
     test_m5_alloc_switch_off_unchanged();
     test_m5_encode_cli(argv[0], cpu_only);
-    test_tmask_model_written_targets();
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");
