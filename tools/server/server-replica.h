@@ -50,6 +50,32 @@ common_params server_replica_make_params_for_test(
         int replica_slots,
         int total_slots);
 
+// TSP-DPENGINE RAM guard (explicit -sm replica / --replicas N only; LLAMA_REPLICA_RAM_CHECK=0 skips it). Every replica loads
+// its own copy of the weights that stay in host RAM (--cpu-moe, --n-cpu-moe, -ot ...=CPU, -ngl below the block count): Nano's
+// host experts sit in a private anonymous buffer per load (src/llama-ink-host.cpp), so N replicas cost N copies.
+struct server_replica_ram_tensor {
+    std::string name;
+    uint64_t    bytes = 0;
+};
+struct server_replica_ram_override {
+    std::string pattern;
+    bool        host = false; // the override's buffer type is host memory
+};
+// Bytes of host-placed weights for ONE replica. First matching override wins (as the loader); on nemochonk an _exps_hot.
+// tensor matches by its _exps_cold. name; a host override skips the kept-on-GPU MTP blocks (last n_mtp) unless it names
+// them ("nextn" or "blk.<id>"); ngl >= 0 below n_layer puts blocks [0, n_layer - ngl) on the host.
+uint64_t server_replica_host_bytes(const std::vector<server_replica_ram_tensor> & tensors,
+                                   const std::vector<server_replica_ram_override> & overrides,
+                                   const std::string & arch, uint32_t n_layer, uint32_t n_mtp, int32_t n_gpu_layers,
+                                   int * n_host_tensors = nullptr);
+// "" when n_replicas x (per_replica + overhead) fits avail - margin (avail == 0: unknown, no check); else the refusal text
+std::string server_replica_ram_verdict(uint64_t per_replica, int n_replicas, uint64_t overhead, uint64_t avail,
+                                       uint64_t margin);
+uint64_t server_replica_available_ram(); // MemAvailable (Linux) / ullAvailPhys (Windows); 0 = unknown
+// whole check from params (GGUF header only): "" = fits / not applicable / LLAMA_REPLICA_RAM_CHECK=0; else the refusal.
+// Env: LLAMA_REPLICA_RAM_OVERHEAD_MIB (per replica, default 4096), LLAMA_REPLICA_RAM_MARGIN_MIB (default 8192).
+std::string server_replica_ram_check(const common_params & p, int n_replicas);
+
 struct server_replica_plan {
     bool ok          = true;
     bool use_replica = false;
