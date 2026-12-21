@@ -4551,10 +4551,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         static const int64_t k_draft = [] {
             const char * e = getenv("LLAMA_MTP_DRAFT_NEXP");
             if (!e || !*e) {
-                // SWP-DRAFTEXP: the generic name; also read here so the cache-serve check below sizes for the same k
-                e = getenv("LLAMA_SPEC_DRAFT_TOPK");
-            }
-            if (!e || !*e) {
                 return (int64_t) 0;
             }
             char * end = nullptr;
@@ -4569,6 +4565,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             }
             n_used = k_draft;
         }
+    }
+    // SWP-DRAFTEXP: LLAMA_SPEC_DRAFT_TOPK (cparams.moe_draft_topk, MTP draft context only, logged at context creation) caps
+    // it the same way here, so the cache-serve check below sizes for the k that build_moe_ffn routes
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.moe_draft_topk > 0 && cparams.moe_draft_topk < n_used &&
+            n_expert_used < n_expert) {
+        n_used = cparams.moe_draft_topk;
     }
 
     if (fl.has_moe_bucket_split()) {

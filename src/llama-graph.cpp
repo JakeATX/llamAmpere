@@ -4168,15 +4168,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
             !moe_bucket.on() && moe_hot.hot_map == nullptr);
     // fork (SWP-DRAFTEXP, LLAMA_SPEC_DRAFT_TOPK=N, cparams.moe_draft_topk): an MTP draft context routes through the top N of
-    // the layer's experts. Only plain router calls qualify (no caller-supplied ids, no hot/bucket/split banks, no warmup
-    // that routes every expert, no GroveMoE / Llama 4 special routing), so every other call builds exactly as before.
+    // the layer's experts. Only the outer router call qualifies (no caller-supplied ids, no weight override, not the
+    // warmup that routes every expert, no GroveMoE / Llama 4 special routing, no B1 layer-major phase). Hot / [B2] bucket /
+    // EXPMIX split layers are covered: their outer call routes here and hands the same N to its inner bank calls and to
+    // build_moe_reduce (as qwen4exp's LLAMA_MTP_DRAFT_NEXP already does). Every other call builds exactly as before.
     // With norm_w the N weights renormalise to 1 like the full top-k; without it they are rescaled to the full top-k
     // sum (draft_sel_full below), so the routed output keeps its magnitude. The verify context never takes this path.
     int64_t       draft_k_full   = 0;
     ggml_tensor * draft_sel_full = nullptr;
     if (cparams.moe_draft_topk > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !skip_router &&
-            selected_experts_in == nullptr && moe_weights_override == nullptr && moe_hot.hot_map == nullptr &&
-            !moe_bucket.on() && !moe_split.on() && !weight_before_ffn && arch != LLM_ARCH_GROVEMOE &&
+            selected_experts_in == nullptr && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 &&
+            !weight_before_ffn && arch != LLM_ARCH_GROVEMOE &&
             n_expert_used > cparams.moe_draft_topk && n_expert_used < n_expert) {
         draft_k_full  = n_expert_used;
         n_expert_used = cparams.moe_draft_topk;
