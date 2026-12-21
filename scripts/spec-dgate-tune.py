@@ -398,6 +398,12 @@ def main():
     if b <= 0:
         sys.exit("cost slope B=%.3f <= 0: wider rounds are not dearer in this log; gates cannot pay (check the log)" % b)
     draft_ms = args.draft_ms if args.draft_ms is not None else b / 3.0
+    if not (0.0 <= draft_ms <= b):
+        sys.exit("--draft-ms %.3f outside [0, B=%.3f]: the draft step cannot cost more than a whole extra position" %
+                 (draft_ms, b))
+    if a - (b - draft_ms) <= 0:
+        sys.exit("cost model base %.3f ms <= 0 (A=%.3f too small for B=%.3f): check --cost / the log" %
+                 (a - (b - draft_ms), a, b))
     print("cost model: round = %.2f + %.3f * n_draft ms (%s); draft step %.3f ms%s" %
           (a, b, src, draft_ms, "" if args.draft_ms is not None else " (estimate: B/3)"))
 
@@ -408,6 +414,9 @@ def main():
 
     for dm in sorted({draft_ms, 0.0, b / 2.0}):
         model = Model(a, b, dm)
+        if model.base <= 0:
+            print("\n[sensitivity] draft step %.3f ms skipped: base %.3f ms <= 0" % (dm, model.base))
+            continue
         best = tune(train, model, max_depth, args.passes, Cfg("kept"))
         best2 = tune(train, model, max_depth, args.passes, preset("g7sd"))
         if evaluate(best2, train, model)[0] / evaluate(best2, train, model)[1] > \

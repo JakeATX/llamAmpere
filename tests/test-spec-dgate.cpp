@@ -1,12 +1,14 @@
 // per-depth draft gates (common/speculative-dgate.h): LLAMA_SPEC_DGATE parser, presets, slot mapping, stop/drop
 // replay semantics (mirrored by scripts/spec-dgate-tune.py --selftest) and the DGATE_LOG cap field
 #include "speculative-dgate.h"
+#include "test-portable-env.h"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 
 static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
@@ -126,12 +128,12 @@ int main() {
 
     // DGATE_LOG line format: the optional trailing cap field
     {
-        char path[] = "/tmp/test-spec-dgate-XXXXXX";
-        const int fd = mkstemp(path);
-        CHECK(fd >= 0);
-        if (fd >= 0) {
-            close(fd);
-            setenv("LLAMA_SPEC_DGATE_LOG", path, 1);
+        const std::string path = (std::filesystem::temp_directory_path() /
+                ("test-spec-dgate-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                 ".log")).string();
+        std::remove(path.c_str());
+        {
+            setenv("LLAMA_SPEC_DGATE_LOG", path.c_str(), 1);
             {
                 common_spec_dgate_logger lg;
                 lg.init(2);
@@ -157,7 +159,7 @@ int main() {
                 std::fprintf(stderr, "log got:\n%s", got.c_str());
             }
             CHECK(got == want);
-            unlink(path);
+            std::remove(path.c_str());
         }
     }
 

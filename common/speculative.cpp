@@ -6043,6 +6043,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         dgate_log_slots.resize(n_seq);
                     }
                     dgate_log_slots[seq_one].clear();
+                    dgate_set_log_cap(seq_one, n_chain);
                 }
 
                 const int stride = 2;
