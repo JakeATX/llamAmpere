@@ -2835,7 +2835,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
 bool llama_model_loader::mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const {
     static const bool on = [] { const char * e = getenv("LLAMA_MTP_Q4"); return e && strcmp(e, "1") == 0; }();
-    if (!on || n_phys_trunk_layers == UINT32_MAX || tn.bid < 0 || (uint32_t) tn.bid < n_phys_trunk_layers) {
+    if (!on || n_phys_trunk_layers == UINT32_MAX || tn.bid < 0 || (uint32_t) tn.bid < n_phys_trunk_layers ||
+            tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0) {
         return false;
     }
     switch (tn.tensor) {
@@ -2851,7 +2852,7 @@ bool llama_model_loader::mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor
     }
     switch (t_meta.type) {
         // plain wider-than-4.5-bpw types only (no rotated / slab / EXL3 forms: their decoded rows are not the weights)
-        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+        case GGML_TYPE_F16: case GGML_TYPE_BF16:
         case GGML_TYPE_Q8_0: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
             break;
         default:
@@ -3549,13 +3550,20 @@ bool llama_model_loader::load_all_data(
             const size_t source_size = ggml_nbytes(weight->tensor);
             std::vector<uint8_t> staging(use_mmap ? 0 : source_size);
             const auto * source = static_cast<const uint8_t *>(load_data_range(*weight, 0, source_size, staging.data()));
-            std::vector<float> f32(ggml_nelements(cur));
-            const size_t src_row = ggml_row_size(weight->tensor->type, n_per_row);
-            for (int64_t r = 0; r < nrows; ++r) {
-                tt->to_float(source + r * src_row, f32.data() + r * n_per_row, n_per_row);
-            }
+            // 64 rows at a time: Q4_0 rows are independent, so the bytes match a whole-tensor quantize
+            const int64_t chunk   = 64;
+            const size_t  src_row = ggml_row_size(weight->tensor->type, n_per_row);
+            const size_t  dst_row = ggml_row_size(GGML_TYPE_Q4_0, n_per_row);
+            std::vector<float>   f32(chunk * n_per_row);
             std::vector<uint8_t> q(n_size);
-            const size_t written = ggml_quantize_chunk(GGML_TYPE_Q4_0, f32.data(), q.data(), 0, nrows, n_per_row, nullptr);
+            size_t written = 0;
+            for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
+                const int64_t nr = std::min(chunk, nrows - r0);
+                for (int64_t r = 0; r < nr; ++r) {
+                    tt->to_float(source + (r0 + r) * src_row, f32.data() + r * n_per_row, n_per_row);
+                }
+                written += ggml_quantize_chunk(GGML_TYPE_Q4_0, f32.data(), q.data() + r0 * dst_row, 0, nr, n_per_row, nullptr);
+            }
             GGML_ASSERT(written == n_size);
             ggml_backend_tensor_set(cur, q.data(), 0, n_size);
             size_done += source_size;
