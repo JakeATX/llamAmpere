@@ -198,6 +198,8 @@ def main():
 
     rng = random.Random(a.seed)
     text = ''.join(open(f, errors='replace').read() for f in sorted(glob.glob(a.src)))
+    if not text and (a.mode == 'speed' or a.start_tokens > 0):
+        sys.exit('keepthink_session: --src %r matched no text: the session would run without padding or tool results' % a.src)
     def piece(n):
         if n <= 0 or not text:
             return ''

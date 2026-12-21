@@ -2004,6 +2004,8 @@ struct server_slot {
         return res;
     }
 
+    int keepthink_id = -1; // [KEEPTHINK] store id of this slot, set at its first recorded reply
+
     void prompt_clear() {
         live_prefix_reused = false;
         sj_kvarn_accepted_end = -1;
@@ -2015,6 +2017,9 @@ struct server_slot {
 
         llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before checkpoints are freed
         prompt.clear();
+        if (keepthink_id >= 0) { // [KEEPTHINK] every clear site: the cache no longer holds this slot's replies
+            server_keepthink_store().revalidate(keepthink_id, 0, [](size_t) { return (llama_token) 0; });
+        }
         t_kv_nonempty_us = 0; // fork (ELASTICMEM): KV emptied
         n_prompt_prev    = 0;
         bump_prompt_state();
@@ -8172,6 +8177,7 @@ private:
             const llama_token t = cache[(size_t) i];
             h = keepthink_hash(&t, 1, h);
         }
+        slot.keepthink_id = keepthink_slot_id(slot);
         server_keepthink_store().record(keepthink_slot_id(slot), slot.task->id, slot.n_ctx, gen_start, h, std::move(head));
     }
 
@@ -12226,6 +12232,9 @@ private:
                         }
 
                         slot.prompt.tokens.keep_first(n_past);
+                        if (server_keepthink_enabled() && slot.keepthink_id >= 0) {
+                            keepthink_revalidate(slot); // [KEEPTHINK] a new prompt cut the cache: drop what it no longer holds
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -16615,7 +16624,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             if (server_ckpt_fureuse_on()) {
                 task.params.fureuse_turn_start = server_fureuse_turn_start(data); // [FUREUSE]
             }
-            if (server_keepthink_enabled() && data.contains("__keepthink") && data.at("__keepthink").is_object()) {
+            if (server_keepthink_enabled() && data.contains("__keepthink") && data.at("__keepthink").is_object() &&
+                    (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_RESP ||
+                     res_type == TASK_RESPONSE_TYPE_ANTHROPIC)) { // chat endpoints only: they erase a client copy
                 const json & kt = data.at("__keepthink"); // [KEEPTHINK] set by oaicompat_chat_params_parse only
                 task.params.keepthink_n_reinserted = json_value(kt, "n_reinserted", 0);
                 task.params.keepthink_n_added      = json_value(kt, "n_tokens_added", 0);

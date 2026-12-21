@@ -14,6 +14,9 @@
 #include "common.h"
 #include "llama.h"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -308,6 +311,27 @@ static void test_template(const sim & S, const std::string & label) {
         kw.clear();
         r = apply(S, st.store, msgs, kw);
         CHECK(r.st.n_missing == 0, "[%s] canonical args: missing %d", label.c_str(), r.st.n_missing);
+        // re-serialized with the object keys in another order (a client that round-trips through a map)
+        msgs = strip(history);
+        {
+            const auto obj = nlohmann::ordered_json::parse(msgs[first_call].tool_calls[0].arguments);
+            nlohmann::ordered_json rev = nlohmann::ordered_json::object();
+            rev["zz_extra_first"] = 1; // force a different first key even for single-key arguments
+            for (auto it = obj.rbegin(); it != obj.rend(); ++it) {
+                rev[it.key()] = it.value();
+            }
+            rev.erase("zz_extra_first");
+            msgs[first_call].tool_calls[0].arguments = rev.dump();
+        }
+        kw.clear();
+        r = apply(S, st.store, msgs, kw);
+        CHECK(r.st.n_missing == 0, "[%s] reordered args: missing %d", label.c_str(), r.st.n_missing);
+        // a cleared slot (prompt_clear) drops every entry of that slot
+        sim_state st3;
+        run_session(S, st3, (label + "/clear").c_str());
+        const size_t n_before = st3.store.size();
+        st3.store.revalidate(0, 0, [](size_t) { return (llama_token) 0; });
+        CHECK(n_before > 0 && st3.store.size() == 0, "[%s] clear: %zu -> %zu entries", label.c_str(), n_before, st3.store.size());
     }
     {   // ambiguous: the same answer text recorded with another reasoning on another task
         sim_state st2;

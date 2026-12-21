@@ -29,7 +29,7 @@ uint64_t keepthink_hash(const llama_token * toks, size_t n, uint64_t h) {
 
 static std::string keepthink_canon_args(const std::string & args) {
     try {
-        return nlohmann::ordered_json::parse(args).dump();
+        return nlohmann::json::parse(args).dump(); // sorted keys: a client may re-serialize in any order
     } catch (...) {
         return args;
     }
