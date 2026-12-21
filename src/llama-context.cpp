@@ -5547,7 +5547,9 @@ void llama_context::moe_boot_reserve_failed(uint32_t n_tokens, uint32_t n_seqs, 
     for (size_t i = 0; i < backend_ptrs.size() && bi == SIZE_MAX; ++i) {
         if (backend_ptrs[i] == backend_tsplit_sampler) { continue; }
         ggml_backend_dev_t d = ggml_backend_get_device(backend_ptrs[i]);
-        if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU && (!moe_boot.auto_sized || d == moe_boot.dev)) {
+        const auto dtype = d ? ggml_backend_dev_type(d) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        if ((dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) && // as the auto-size
+                (!moe_boot.auto_sized || d == moe_boot.dev)) {
             bi = i;
             dev = d;
         }
@@ -5588,16 +5590,26 @@ void llama_context::sched_reserve_boot() {
     moe_boot.scope   = true;
     struct scope_end { decltype(moe_boot) & b; ~scope_end() { b.scope = false; b.armed = false; } } scope_guard{ moe_boot };
     // an automatic cache only: explicit sizes (--moe-cache-mib, DEV_MIB, SLOTS) are never changed (auto_sized stays false)
-    moe_boot.armed = moe_boot.enabled && moe_cache && moe_boot.auto_sized && !model.no_alloc() &&
-            !ink_stream && !ink_loan && !elastic_kv && !ub_loan_active && !(memory && llama_sj_kvarn_cache(memory.get()) &&
-            llama_sj_kvarn_cache(memory.get())->kv_tier_on()) &&
-            !kv_stream_phase_arena.configured && !moe_peer && !compute_peer; // fork (MOECACHE-FIT): v0.9.3 owners of the scheduler/cache
-    if (moe_cache && moe_boot.auto_sized && !model.no_alloc()) {
-        // fork (MOECACHE-FIT): say once whether the boot check covers this automatic cache (boot-matrix evidence)
+    llama_moe_boot_arm_in arm;
+    arm.enabled    = moe_boot.enabled;
+    arm.has_cache  = moe_cache != nullptr;
+    arm.auto_sized = moe_boot.auto_sized; // an automatic cache only: explicit sizes are never changed
+    arm.no_alloc   = model.no_alloc();
+    arm.ink_stream = ink_stream != nullptr;
+    arm.ink_loan   = ink_loan;
+    arm.elastic_kv = elastic_kv != nullptr;
+    arm.ub_loan    = ub_loan_active;
+    arm.kv_tier    = memory && llama_sj_kvarn_cache(memory.get()) && llama_sj_kvarn_cache(memory.get())->kv_tier_on();
+    // the phase arena exists from the constructor on but is only `configured` inside sched_reserve(): check both
+    arm.phase_arena_exists     = kv_stream_phase_arena.arena != nullptr;
+    arm.phase_arena_configured = kv_stream_phase_arena.configured;
+    arm.moe_peer     = moe_peer != nullptr;     // fork (MOECACHE-FIT): v0.9.3 owners of the scheduler/cache
+    arm.compute_peer = compute_peer != nullptr;
+    moe_boot.armed = llama_moe_boot_armed(arm);
+    if (llama_moe_boot_log_arming(arm)) { // fork (MOECACHE-FIT): say once whether the boot check covers this cache; =0: no line
         LLAMA_LOG_INFO("%s: [MOEOOM] boot retry %s for the automatic MoE cache (%.0f MiB)%s\n", __func__,
                        moe_boot.armed ? "armed" : "NOT armed", moe_cache->allocated_bytes() / 1048576.0,
-                       moe_boot.armed ? "" : !moe_boot.enabled ? ": LLAMA_MOE_CACHE_BOOT_RETRY=0"
-                                         : ": the prompt streamer / cache loan / elastic KV / KV loan / KV tier / phase arena / peer owns it");
+                       moe_boot.armed ? "" : ": the prompt streamer / cache loan / elastic KV / KV loan / KV tier / phase arena / peer owns it");
     }
     if (!moe_boot.armed) {
         sched_reserve(); // the old path; with an explicit cache a failed reserve also prints what would fit
@@ -5616,6 +5628,7 @@ void llama_context::sched_reserve_boot() {
     // (default off) also judges a boot that fits: one that leaves less than N MiB is cut to N (never failed).
     const size_t keep_free_mib = llama_moe_cache_keep_free_mib();
     cfg.keep_bytes      = std::max<size_t>(1024, keep_free_mib) << 20;
+    cfg.first_keep_bytes = keep_free_mib << 20; // a boot that fits is judged against N itself (N in 1..1023 too)
     cfg.check_first     = keep_free_mib > 0;
     llama_moe_boot_ops ops;
     ops.reserve = [this](llama_moe_boot_fail & f) {
@@ -5650,6 +5663,11 @@ void llama_context::sched_reserve_boot() {
                 moe_cache->calibrate(cparams.n_threads, cparams.n_threads_batch);
             }
         }
+        if (!moe_cache) {
+            // no cache stays: keep the scheduler's own expert cache off too (sched_reserve() enables it once moe_cache
+            // is null), or the VRAM this cut freed would go to a second cache
+            cparams.moe_cache_mode = llama_moe_boot_mode_after_rebuild(false, cparams.moe_cache_mode);
+        }
         sched_need_reserve = true; // sched_reserve() cleared it before it failed
         return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;
     };
@@ -5665,8 +5683,10 @@ void llama_context::sched_reserve_boot() {
     if (res.ok && res.short_keep) {
         size_t f = 0, t = 0;
         ggml_backend_dev_memory(moe_boot.dev, &f, &t);
-        LLAMA_LOG_WARN("%s: [MOEOOM] LLAMA_MOE_CACHE_KEEP_FREE_MIB=%zu not met (%s): %.0f MiB free beside the buffer, %.0f MiB for the "
-                       "drafter / vision projector; the boot is kept as it stands\n", __func__, keep_free_mib, res.why, f / MiB, moe_boot.later_mib);
+        LLAMA_LOG_WARN("%s: [MOEOOM] free-VRAM floor not met (%s; floor = LLAMA_MOE_CACHE_KEEP_FREE_MIB=%zu on a boot that fit, "
+                       "else %zu MiB after a failed reserve): %.0f MiB free beside the buffer, %.0f MiB for the drafter / vision "
+                       "projector; the boot is kept as it stands\n", __func__, res.why, keep_free_mib, cfg.keep_bytes >> 20, f / MiB,
+                       moe_boot.later_mib);
     }
     if (!res.ok) {
         LLAMA_LOG_ERROR("%s: [MOEOOM] the boot retry gave up after %d reserves, %d cache cuts: %s\n", __func__, res.reserves, res.shrinks, res.why);

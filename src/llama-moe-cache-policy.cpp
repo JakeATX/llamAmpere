@@ -620,6 +620,15 @@ bool llama_moe_cache_env_sizes_explicit(int32_t n_layer) {
     return ux.slots > 0 || !ux.dev_mib.empty();
 }
 
+bool llama_moe_boot_log_arming(const llama_moe_boot_arm_in & a) {
+    return a.enabled && a.has_cache && a.auto_sized && !a.no_alloc;
+}
+
+bool llama_moe_boot_armed(const llama_moe_boot_arm_in & a) {
+    return llama_moe_boot_log_arming(a) && !a.ink_stream && !a.ink_loan && !a.elastic_kv && !a.ub_loan && !a.kv_tier &&
+            !a.phase_arena_exists && !a.phase_arena_configured && !a.moe_peer && !a.compute_peer;
+}
+
 llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const llama_moe_boot_ops & ops) {
     llama_moe_boot_result res;
     llama_moe_boot_fail fail;
@@ -631,10 +640,11 @@ llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const l
     }
     size_t headroom_seen = 0;
     bool ever_failed = false;
-    // fork (MOECACHE-FIT): a boot whose reserves all worked (only the check_first floor asked for a cut) is never failed:
-    // when no further cut is possible it is accepted as it stands, short of the floor (res.short_keep)
-    auto accept_short = [&](bool state_valid) {
-        if (ever_failed) {
+    // fork (MOECACHE-FIT): when no further cut is possible and the last reserve worked, the boot is accepted as it stands,
+    // short of the floor (res.short_keep), also after an earlier failed reserve: it booted, as it would with no cache.
+    // A last reserve that failed after a failure stays failed (the old throw).
+    auto accept_short = [&](bool state_valid, bool last_ok) {
+        if (ever_failed && !last_ok) {
             return false;
         }
         if (!state_valid) {
@@ -658,7 +668,9 @@ llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const l
         in.later_bytes     = cfg.later_bytes;
         in.min_cache_bytes = cfg.min_cache_bytes;
         in.step_bytes      = cfg.step_bytes;
-        const size_t headroom = std::max({ headroom_seen, cfg.margin_bytes, cfg.keep_bytes });
+        // the check_first floor (KEEP_FREE_MIB as set) until a reserve fails; after a failure the cut floor (max(1,024, N))
+        const size_t keep = (!ever_failed && cfg.first_keep_bytes > 0) ? cfg.first_keep_bytes : cfg.keep_bytes;
+        const size_t headroom = std::max({ headroom_seen, cfg.margin_bytes, keep });
         in.headroom_bytes  = headroom;
         if (ok) {
             if (res.shrinks == 0 && !cfg.check_first) {
@@ -679,13 +691,13 @@ llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const l
             res.why = "the prompt compute buffer does not fit";
         }
         if (res.reserves >= cfg.max_reserves) {
-            accept_short(ok);
+            accept_short(ok, ok);
             return res;
         }
         const size_t before = ops.cache_bytes();
         if (before == 0) {
             res.why = "no cache left to cut";
-            accept_short(ok);
+            accept_short(ok, ok);
             return res;
         }
         in.cache_bytes = before;
@@ -693,7 +705,7 @@ llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const l
         const size_t actual = ops.rebuild(plan.new_cache_bytes);
         if (actual >= before) {
             res.why = "the rebuilt cache did not shrink";
-            accept_short(false); // the rebuild freed the scheduler: reserve once more
+            accept_short(false, ok); // the rebuild freed the scheduler: reserve once more (if the last reserve worked)
             return res;
         }
         res.shrinks++;
