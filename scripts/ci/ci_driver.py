@@ -488,6 +488,7 @@ run_row() {{
   if [[ -e "$O" ]]; then mv -T "$O" "$O.partial.$BASHPID.$RANDOM"; fi
   mkdir -p "$O"
   nvidia-smi -i "$G" --query-gpu=name,power.limit --format=csv,noheader > "$O/card.txt"
+  bash "$H/unlock-state.sh" "$G" > "$O/unlock.txt" 2>/dev/null || echo "unlock=unknown" > "$O/unlock.txt"  # UNLOCK-GATE-LABEL
   start=$(date "+%F %T")
   ( while :; do nvidia-smi -i "$G" --query-gpu=memory.used --format=csv,noheader,nounits || true; sleep .5; done ) > "$O/vram.txt" 2>/dev/null &
   vp=$!
@@ -577,6 +578,7 @@ def harness_files(full,kinds):
         if name.endswith('.py'): compile(src,name,'exec')
         files[name] = src
     files['ci_driver.py'] = Path(__file__).read_text()
+    files['unlock-state.sh'] = Path(HERE, 'unlock-state.sh').read_text()  # UNLOCK-GATE-LABEL: every row records unlock=on/off
     if 'nanospeed' in kinds: files['nano_abba.sh'] = Path(HERE, 'nano_abba.sh').read_text()
     if not kinds.intersection({'mu','rent'}): return files
     for name in ('mixprofile.py','q88profile.py','manifest.json','q88/manifest.json'):
@@ -1199,6 +1201,7 @@ exit 1
     ident,mu = rent_rows(r)
     remote_cmd = ('set -euo pipefail; export D=/ci H=/ci/h G=0 G0=0 CUDA_VISIBLE_DEVICES=0 BASEBIN=/ci/base CANDBIN=/ci/cand; '
                   'mkdir -p /ci/out/ident /ci/out/mu; '
+                  'for d in ident mu; do bash /ci/h/unlock-state.sh 0 > /ci/out/$d/unlock.txt 2>/dev/null || echo unlock=unknown > /ci/out/$d/unlock.txt; done; '
                   f'cd /ci/cand; grep -Eq "(^| )commit={sha9}( |$)" .rbuild2; sha256sum -c /ci/cand.runtime.sha256; '
                   f'cd /ci/base; grep -Eq "(^| )commit={b9}( |$)" .rbuild2; sha256sum -c /ci/{base}.runtime.sha256; '
                   'cd /ci; nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > /ci/out/vram.txt & '
@@ -1235,7 +1238,7 @@ awk -F', *' 'NR!=1 || $1 !~ /{card}$/ || $2+0<150 || $3+0<{gb*1024-256} || $3+0>
 "${{SCP[@]}}" {cand}/llama-server {cand}/lib*.so* {cand}/.rbuild2 "root@$host:/ci/cand/"
 "${{SCP[@]}}" {base_bins}/llama-server {base_bins}/lib*.so* {base_bins}/.rbuild2 "root@$host:/ci/base/"
 "${{SCP[@]}}" {root}/{{cand,{base}}}.runtime.sha256 "root@$host:/ci/"
-"${{SCP[@]}}" {root}/harness/{{ident,inkbench,q4mux3,mixprofile,q88profile}}.py "root@$host:/ci/h/"
+"${{SCP[@]}}" {root}/harness/{{ident,inkbench,q4mux3,mixprofile,q88profile}}.py {root}/harness/unlock-state.sh "root@$host:/ci/h/"
 "${{SCP[@]}}" {root}/harness/q88/manifest.json "root@$host:/ci/h/q88/"
 "${{SCP[@]}}" {root}/harness/q88/ink/*.json "root@$host:/ci/h/q88/ink/"
 "${{SCP[@]}}" {WIKI} "root@$host:/mnt/data/inkflags/data/"
@@ -1539,6 +1542,10 @@ def parse(rowp,o):
     if os.path.exists(o+'/result.json'): return 0
     rc=logtxt(o+'/rc').strip(); card=logtxt(o+'/card.txt').strip(); pk=peak(o)
     flags=[]; res=dict(rc=rc,card=card,peak_vram_mib=pk,flags=flags)
+    # UNLOCK-GATE-LABEL: unlocked cards run FP16/BF16 tensor-core paths faster than stock ones; every number says which it was
+    ul=logtxt(o+'/unlock.txt').strip().splitlines(); m=re.fullmatch(r'unlock=(on|off|mixed|unknown)',ul[0] if ul else '')
+    res['unlock']=m[1] if m else 'unknown'
+    if len(ul)>1: res['unlock_detail']=ul[1][:300]
     try:
         r = json.loads(Path(rowp).read_text()); k=r['kind']
         require(rc=='0',f'row exit {rc or "unknown"}')
@@ -1619,7 +1626,7 @@ def write_handoff(st, root, final=False):
     rows.sort(key=lambda r: (r['tier'], order.get(r['host'], 9), r['id']))
     jstate = {n: (job_state(st,n) if final or j['host']!='home' else ('queued' if j['path'] else 'unknown')) for n,j in st['jobs'].items()}
     byrow = {rid: (n, jstate[n]) for n, j in st['jobs'].items() for rid in j['rows']}
-    tab = ['| tier | check | model | file/preset | card + PL | users x ctx | cache | result | number(s) | seeds | link |', '|---|---|---|---|---|---|---|---|---|---|---|']
+    tab = ['| tier | check | model | file/preset | card + PL + unlock | users x ctx | cache | result | number(s) | seeds | link |', '|---|---|---|---|---|---|---|---|---|---|---|']
     open_rows = 0; counts = {}
     for r in rows:
         res = rjson(f'{root}/out/{r["id"]}/result.json')
@@ -1638,7 +1645,7 @@ def write_handoff(st, root, final=False):
         nums = nums.replace('|', '/').replace('\n', ' ')[:700]
         link = res.get('link') or f'{root}/out/{r["id"]}/'
         if link.startswith('/'): link = 'file://' + link
-        tab.append(f'| {r["tier"]} | {r["check"]} | {r["model"]} | {r["file"]} | {str(res.get("card") or "-").replace(chr(10),", ")} | {r["users_ctx"]} | {r["cache"]} | {res["result"]} | {nums} | {r["seeds"]} | {link} |')
+        tab.append(f'| {r["tier"]} | {r["check"]} | {r["model"]} | {r["file"]} | {str(res.get("card") or "-").replace(chr(10),", ")}{" unlock="+res["unlock"] if res.get("unlock") else ""} | {r["users_ctx"]} | {r["cache"]} | {res["result"]} | {nums} | {r["seeds"]} | {link} |')
     waits = []
     for n,j in st['jobs'].items():
         if jstate[n] not in ('queued','running'): continue

@@ -10,6 +10,9 @@ set -euo pipefail
 : "${BASEBIN:?}" "${CANDBIN:?}" "${O:?}" "${NANO_MODEL:?}" "${NANO_CLIENT:?}" "${NANO_ARGS:?}"
 PORT=${NANO_PORT:-19951}
 mkdir -p "$O/visits"
+# UNLOCK-GATE-LABEL: the CI job writes $O/unlock.txt per row; a hand run reads it here (nvidia-smi index in G, else every card)
+[[ -s "$O/unlock.txt" ]] || bash "$(dirname "$0")/unlock-state.sh" "${G:-}" > "$O/unlock.txt" 2>/dev/null || echo "unlock=unknown" > "$O/unlock.txt"
+echo "LABEL $(head -n 1 "$O/unlock.txt")"
 pid=
 stop() {
   if [[ -n $pid ]]; then
