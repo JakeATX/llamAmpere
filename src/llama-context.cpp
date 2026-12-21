@@ -5655,6 +5655,86 @@ void llama_context::sched_reserve_boot() {
     }
 }
 
+// fork (PPRETRY-PARITY): everything a new (or retained) scheduler needs after sched_reserve() builds it: the KV-loan
+// compute buffers, the MTP compute-buffer donor and shared scratch pool / cuBLAS handle, the expert-cache layer
+// backends and budget (configure_moe), the expert-cache donor and the copy callbacks. The first setup and the
+// pipeline-parallel OOM retry both call it, so the retry scheduler matches the first one.
+void llama_context::sched_setup(bool configure_moe, int moe_cache_mode_i, bool borrow_experts, const char * caller) {
+    const ggml_moe_cache_mode moe_cache_mode = (ggml_moe_cache_mode) moe_cache_mode_i;
+    if (ub_loan_active && ub_loan_backend) {
+        // fork UBDEFAULT: this reserve places the GPU compute buffer in the borrowed KV-tail views.
+        std::vector<ggml_backend_buffer_t> buffers;
+        for (const auto & view : ub_loan_views) {
+            buffers.push_back(view.get());
+        }
+        for (const auto & own : ub_loan_owned) { // fork (UBSTEP): empty unless LLAMA_UB_STEP_FINE=1 topped the loan up
+            buffers.push_back(own.get());
+        }
+        ggml_backend_sched_reset(sched.get());
+        if (!ggml_backend_sched_set_buffers(sched.get(), ub_loan_backend, buffers.data(), (int) buffers.size())) {
+            throw std::runtime_error("cannot place prompt compute in the KV loan");
+        }
+    }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->sched) {
+        if (!ggml_backend_sched_set_donor(sched.get(), compute_peer->sched.get())) {
+            LLAMA_LOG_WARN("%s: could not share compute buffers with the peer context\n", caller);
+        } else {
+            if (ggml_mtp_draft_ahead_enabled()) {
+                // Keep host compute buffers (e.g. CUDA_Host inputs: k_idxs, v_idxs, s_copy, out_ids) private so
+                // draft-ahead CPU set_inputs() never overwrites an in-flight target verify graph's host inputs.
+                // Device VRAM compute buffers stay shared (0 MiB extra VRAM).
+                ggml_backend_sched_set_donor_skip_host(sched.get(), true);
+            }
+            if (const char * env = getenv("LLAMA_SHARED_POOL"); env == nullptr || env[0] != '0') {
+            // [FIT12 overhead] also share the backends' scratch pools (op temporaries outside the compute buffer):
+            // the two contexts already synchronize each other before every compute, so one pool serves both and its
+            // high-water mark is the larger of the two instead of the sum. Default on; LLAMA_SHARED_POOL=0 opts out.
+            using share_pool_fn_t = bool (*)(ggml_backend_t, ggml_backend_t);
+            for (auto & b : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+                if (dev == nullptr) {
+                    continue;
+                }
+                auto fn = (share_pool_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_share_pool");
+                // fork (Q4ARCH-G4): also share cuBLAS/cuBLASLt handle + workspace with the serialized peer on Qwen4 MTP
+                auto blas_fn = (llama_q4_mtp_ub_enabled(model) && !mtp_prefill_async && !mtp_scratch_enabled) ?
+                        (share_pool_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_share_blas") : nullptr;
+                if (fn == nullptr && blas_fn == nullptr) {
+                    continue;
+                }
+                for (auto & pb : compute_peer->backends) {
+                    if (ggml_backend_get_device(pb.get()) == dev) {
+                        if (fn != nullptr && !fn(b.get(), pb.get())) {
+                            LLAMA_LOG_WARN("%s: could not share the scratch pool of %s with the peer context\n", caller, ggml_backend_dev_name(dev));
+                        }
+                        if (blas_fn != nullptr && !blas_fn(b.get(), pb.get())) {
+                            LLAMA_LOG_WARN("%s: could not share the cuBLAS handle of %s with the peer context\n", caller, ggml_backend_dev_name(dev));
+                        }
+                        break;
+                    }
+                }
+            }
+            }
+        }
+    }
+    if (configure_moe) {
+        llama_sched_set_moe_layer_backends(sched.get(), model, backends);
+        ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
+        ggml_backend_sched_moe_cache_prefetch_configure(sched.get(), cparams.moe_prefetch);
+    }
+    if (borrow_experts && compute_peer->sched &&
+            !ggml_backend_sched_set_moe_cache_donor(sched.get(), compute_peer->sched.get())) {
+        throw std::runtime_error("failed to share the target expert cache with the MTP context");
+    }
+    if (borrow_experts) { LLAMA_LOG_INFO("%s: MTP experts borrow the target cache session\n", caller); }
+    sync_moe_keep();
+    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this); // upstream: counts/traces graph reallocations
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled()) {
+        ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
+    }
+}
+
 void llama_context::sched_reserve(bool suspend_prompt_cache) {
     sampler_reserve_check();
     if (!sched_need_reserve) {
@@ -5821,78 +5901,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         sched_pipeline_parallel = cparams.pipeline_parallel;
         sched_op_offload = cparams.op_offload;
     }
-    if (ub_loan_active && ub_loan_backend) {
-        // fork UBDEFAULT: this reserve places the GPU compute buffer in the borrowed KV-tail views.
-        std::vector<ggml_backend_buffer_t> buffers;
-        for (const auto & view : ub_loan_views) {
-            buffers.push_back(view.get());
-        }
-        for (const auto & own : ub_loan_owned) { // fork (UBSTEP): empty unless LLAMA_UB_STEP_FINE=1 topped the loan up
-            buffers.push_back(own.get());
-        }
-        ggml_backend_sched_reset(sched.get());
-        if (!ggml_backend_sched_set_buffers(sched.get(), ub_loan_backend, buffers.data(), (int) buffers.size())) {
-            throw std::runtime_error("cannot place prompt compute in the KV loan");
-        }
-    }
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->sched) {
-        if (!ggml_backend_sched_set_donor(sched.get(), compute_peer->sched.get())) {
-            LLAMA_LOG_WARN("%s: could not share compute buffers with the peer context\n", __func__);
-        } else {
-            if (ggml_mtp_draft_ahead_enabled()) {
-                // Keep host compute buffers (e.g. CUDA_Host inputs: k_idxs, v_idxs, s_copy, out_ids) private so
-                // draft-ahead CPU set_inputs() never overwrites an in-flight target verify graph's host inputs.
-                // Device VRAM compute buffers stay shared (0 MiB extra VRAM).
-                ggml_backend_sched_set_donor_skip_host(sched.get(), true);
-            }
-            if (const char * env = getenv("LLAMA_SHARED_POOL"); env == nullptr || env[0] != '0') {
-            // [FIT12 overhead] also share the backends' scratch pools (op temporaries outside the compute buffer):
-            // the two contexts already synchronize each other before every compute, so one pool serves both and its
-            // high-water mark is the larger of the two instead of the sum. Default on; LLAMA_SHARED_POOL=0 opts out.
-            using share_pool_fn_t = bool (*)(ggml_backend_t, ggml_backend_t);
-            for (auto & b : backends) {
-                ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
-                if (dev == nullptr) {
-                    continue;
-                }
-                auto fn = (share_pool_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_share_pool");
-                // fork (Q4ARCH-G4): also share cuBLAS/cuBLASLt handle + workspace with the serialized peer on Qwen4 MTP
-                auto blas_fn = (llama_q4_mtp_ub_enabled(model) && !mtp_prefill_async && !mtp_scratch_enabled) ?
-                        (share_pool_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_share_blas") : nullptr;
-                if (fn == nullptr && blas_fn == nullptr) {
-                    continue;
-                }
-                for (auto & pb : compute_peer->backends) {
-                    if (ggml_backend_get_device(pb.get()) == dev) {
-                        if (fn != nullptr && !fn(b.get(), pb.get())) {
-                            LLAMA_LOG_WARN("%s: could not share the scratch pool of %s with the peer context\n", __func__, ggml_backend_dev_name(dev));
-                        }
-                        if (blas_fn != nullptr && !blas_fn(b.get(), pb.get())) {
-                            LLAMA_LOG_WARN("%s: could not share the cuBLAS handle of %s with the peer context\n", __func__, ggml_backend_dev_name(dev));
-                        }
-                        break;
-                    }
-                }
-            }
-            }
-        }
-    }
-    if (!preserve_cache) {
-        llama_sched_set_moe_layer_backends(sched.get(), model, backends);
-        ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
-        ggml_backend_sched_moe_cache_prefetch_configure(sched.get(), cparams.moe_prefetch);
-    }
-    if (borrow_experts && compute_peer->sched &&
-            !ggml_backend_sched_set_moe_cache_donor(sched.get(), compute_peer->sched.get())) {
-        throw std::runtime_error("failed to share the target expert cache with the MTP context");
-    }
-    if (borrow_experts) { LLAMA_LOG_INFO("%s: MTP experts borrow the target cache session\n", __func__); }
-    sync_moe_keep();
-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
-    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this); // upstream: counts/traces graph reallocations
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled()) {
-        ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
-    }
+    sched_setup(/*configure_moe=*/ !preserve_cache, (int) moe_cache_mode, borrow_experts, __func__);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -6147,6 +6156,17 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(),
                                   model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+        // PPRETRY-PARITY test hook: LLAMA_PPRETRY_FORCE=1 (default off) treats the first pipeline-parallel reserve of
+        // this context as failed, so a GPU row can exercise the retry path without a real OOM
+        static const bool pp_force_retry = [] {
+            const char * e = getenv("LLAMA_PPRETRY_FORCE");
+            return e != nullptr && *e != '\0' && atoi(e) != 0;
+        }();
+        if (gf && pp_force_retry && cparams.pipeline_parallel && !model.no_alloc() && !pp_retry_forced) {
+            pp_retry_forced = true;
+            LLAMA_LOG_WARN("%s: [PPRETRY] LLAMA_PPRETRY_FORCE: treating the pipeline-parallel reserve as failed\n", __func__);
+            gf = nullptr;
+        }
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n",
@@ -6157,15 +6177,15 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 b1_mc_suspended = false;
                 sched_node_capacity = node_capacity;
                 sched_pipeline_parallel = false;
-                ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
-                ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled()) {
-                    ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
-                }
-                llama_sched_set_moe_layer_backends(sched.get(), model, backends);
-                ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
-                ggml_backend_sched_moe_cache_prefetch_configure(sched.get(), cparams.moe_prefetch);
-                sync_moe_keep();
+                sched_cache_mode = (int) moe_cache_mode;
+                sched_cache_budget_mib = cparams.moe_cache_budget_mib;
+                sched_op_offload = cparams.op_offload;
+                // the same setup as the first pass (KV loan, MTP donor + shared pool, expert cache + its donor)
+                sched_setup(/*configure_moe=*/ true, (int) moe_cache_mode, borrow_experts, __func__);
+                LLAMA_LOG_INFO("%s: [PPRETRY] retry scheduler set up like the first pass (ub_loan=%d, mtp_donor=%d, "
+                               "moe_cache_donor=%d)\n", __func__, (int) (ub_loan_active && ub_loan_backend != nullptr),
+                               (int) (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->sched),
+                               (int) (borrow_experts && compute_peer != nullptr && compute_peer->sched));
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {

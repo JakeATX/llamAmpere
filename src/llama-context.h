@@ -75,6 +75,8 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
+    void sched_setup(bool configure_moe, int moe_cache_mode, bool borrow_experts, const char * caller); // PPRETRY-PARITY
+    bool pp_retry_forced = false; // PPRETRY-PARITY: LLAMA_PPRETRY_FORCE already used on this context
     // fork (MOEOOM): the first reserve of the constructor; with an automatic MoE cache that leaves no room for the
     // prompt compute buffer it shrinks the cache to what the measured buffer allows and reserves again
     void sched_reserve_boot();
