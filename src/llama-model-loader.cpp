@@ -8,6 +8,7 @@
 #include "llama-hparams.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
+#include "llama-load-parallel.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -3386,6 +3387,36 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // fork (SWP-LOADFAST, opt-in LLAMA_LOAD_PARALLEL=N): host-buffer tensors that the loop below reads with read()
+    // (no mapping: --no-mmap and the Nano anonymous load, where the host experts are most of the file) are read by N
+    // pread workers in the background while the loop uploads the device tensors; the loop waits for each one where it
+    // used to read it. Same bytes at the same addresses; validation and progress stay in the loop. Off = old path.
+    std::unique_ptr<llama_load_parallel> par_read;
+    std::unordered_map<const ggml_tensor *, size_t> par_job;
+    const auto par_start = std::chrono::steady_clock::now();
+    if (const int n_par = llama_load_parallel_threads(); n_par > 1 && tensor_source == nullptr) {
+        std::vector<llama_load_parallel::job> jobs;
+        for (auto * cur : tensors) {
+            const auto * weight = get_weight(ggml_get_name(cur));
+            if (!weight || arena_tensors.count(cur) || !cur->buffer || !cur->data || !ggml_backend_buffer_is_host(cur->buffer)) { continue; }
+            if (cur->type == GGML_TYPE_BF16 && weight->tensor->type == GGML_TYPE_F32) { continue; } // router conversion (never host)
+            if (cur->type == GGML_TYPE_Q8_0 && weight->tensor->type == GGML_TYPE_BF16) { continue; } // HC compaction (never host)
+            // the loop's route: from_mapping = (use_mmap || lazy) && !direct_overlay && !ink_host (direct_overlay is never host)
+            if ((use_mmap || lazy.has(cur)) && !ink_host_tensors.count(cur)) { continue; }
+            const auto & file = files.at(weight->idx);
+            if (file->has_direct_io()) { continue; } // O_DIRECT needs aligned reads: keep read_raw
+            par_job[cur] = jobs.size();
+            jobs.push_back({ file->file_id(), weight->offs, cur->data, ggml_nbytes(cur) });
+        }
+        if (jobs.size() > 1) {
+            par_read = std::make_unique<llama_load_parallel>(std::move(jobs), n_par);
+            LLAMA_LOG_INFO("%s: [LOADFAST] %zu host tensors read by %d parallel readers (LLAMA_LOAD_PARALLEL)\n", __func__,
+                    par_read->n_jobs(), n_par);
+        } else {
+            par_job.clear();
+        }
+    }
+
     size_t router_bf16_bytes = 0;
     size_t router_bf16_count = 0;
     size_t hc_q8_bytes = 0;
@@ -3519,8 +3550,12 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                if (const auto it = par_job.find(cur); par_read && it != par_job.end()) {
+                    par_read->wait(it->second); // SWP-LOADFAST: read in the background (same bytes)
+                } else {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                }
                 if (tensor_source != nullptr) {
                     tensor_source->load(cur, true);
                 } else if (check_tensors) {
@@ -3651,6 +3686,11 @@ bool llama_model_loader::load_all_data(
     for (auto * event : events) {
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
+    }
+    if (par_read) {
+        par_read->wait_all();
+        LLAMA_LOG_INFO("%s: [LOADFAST] parallel host reads %.2f MiB, load loop done %.2f s after they started\n", __func__,
+                par_read->bytes_read() / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - par_start).count());
     }
     if (upload_bytes || preread_bytes) {
         LLAMA_LOG_INFO("%s: [LOADFAST] copied %.2f MiB from the mapping into device buffers in %.2f s (parallel pre-read %.2f MiB in %.2f s)\n",
