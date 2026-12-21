@@ -1,6 +1,7 @@
 #include "sampling.h"
 
 #include "common.h"
+#include "chat.h"
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
@@ -612,6 +613,14 @@ struct common_sampler * common_sampler_init(
         throw std::invalid_argument("penalty_present must be finite");
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
+    if (common_chat_upstream_enabled() && !common_grammar_value(params.grammar).empty()) {
+        // [LLAMA_CHAT_UPSTREAM] upstream rule: a grammar can end only on EOG, so a banned EOG leaves no candidate
+        for (const auto & b : params.logit_bias) {
+            if (b.bias == -INFINITY && llama_vocab_is_eog(vocab, b.token)) {
+                throw std::invalid_argument("EOG tokens cannot be banned when a grammar is set");
+            }
+        }
+    }
     llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
 
     lparams.no_perf = params.no_perf;
@@ -664,6 +673,9 @@ struct common_sampler * common_sampler_init(
                     break;
                 }
                 default:
+                    if (common_chat_upstream_enabled()) {
+                        throw std::runtime_error("unknown grammar trigger type: " + std::to_string(trigger.type));
+                    }
                     GGML_ASSERT(false && "unknown trigger type");
             }
         }
