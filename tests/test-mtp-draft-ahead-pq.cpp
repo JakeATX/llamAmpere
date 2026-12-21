@@ -694,11 +694,32 @@ static void test_sampler_peek_pq_draws() {
         common_sampler_free(smpl);
     }
 
-    // 3. Mode-biased (spec_lossy=true): ineligible -> returns false
+    // 3. Mode-biased (spec_lossy=true): eligible & non-mutating (verify_pq uses identical pq_rng draws before rescue)
+    {
+        common_params_sampling sp;
+        sp.temp       = 1.0f;
+        sp.top_k      = 20;
+        sp.top_p      = 0.95f;
+        sp.seed       = 12345u;
+        sp.spec_lossy = true;
+        common_sampler * smpl = common_sampler_init(model, sp);
+        assert(smpl != nullptr);
+        double d1[4] = {}, d2[4] = {};
+        assert(common_sampler_peek_pq_draws(smpl, d1, 4));
+        assert(common_sampler_peek_pq_draws(smpl, d2, 4));
+        for (int i = 0; i < 4; ++i) {
+            assert(d1[i] == d2[i]);
+            assert(d1[i] >= 0.0 && d1[i] < 1.0);
+        }
+        common_sampler_free(smpl);
+    }
+
+    // 3b. Mode-biased + adaptive_p: ineligible -> returns false
     {
         common_params_sampling sp;
         sp.temp       = 1.0f;
         sp.spec_lossy = true;
+        sp.samplers   = { COMMON_SAMPLER_TYPE_ADAPTIVE_P };
         common_sampler * smpl = common_sampler_init(model, sp);
         assert(smpl != nullptr);
         double d[4] = {};

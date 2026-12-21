@@ -1366,9 +1366,9 @@ bool common_sampler_greedy_backend_ready(const struct common_sampler * gsmpl) {
 }
 
 bool common_sampler_supports_backend_verify(const common_params_sampling & params) {
-    if (params.spec_lossy) {
-        return false; // [LA3] beat needs the target probabilities and residual draw on the CPU (from 1559f5410)
-    }
+    // Note: spec_lossy (--spec-mb-mtp) is supported because multi-row backend verify exports
+    // post-truncation probabilities/candidates (sampled_backend_has_probs = true), allowing CPU
+    // mode-biased p/q verification identically to topk_backend while unblocking LLAMA_MTP_DRAFT_AHEAD.
     if (params.temp <= 0.0f) {
         return false; // greedy chains use common_sampler_get_greedy_backend
     }
@@ -2466,10 +2466,12 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
     if (!common_sampler_pq_supported(gsmpl) ||
             gsmpl->grmr != nullptr ||
             gsmpl->rbudget != nullptr ||
-            gsmpl->params.spec_lossy ||
             common_sampler_rtb_hash_enabled()) {
         return false;
     }
+    // Under spec_lossy (--spec-mb-mtp), verify_pq consumes pq_rng identically for exact p/q
+    // accept/residual before any mode-bias rescue; on the rare rescue rounds actual_accepted > predicted,
+    // so ggml_mtp_ahead_check_hit detects MISS_ACCEPT_MISMATCH and falls back cleanly.
     std::mt19937 rng_copy = gsmpl->pq_rng;
     for (int32_t i = 0; i < n_draws; ++i) {
         // Fresh stateless distribution per draw matches common_sampler_verify_pq_impl.
