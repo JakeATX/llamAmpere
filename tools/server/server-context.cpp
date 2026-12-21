@@ -1806,6 +1806,8 @@ struct server_slot {
     bool prompt_checkpoint_restored = false;
     // [CKPLAN] id of the task whose checkpoint plan was logged
     int ckpt_plan_logged_task = -1;
+    // [CKMSG1] cached tokens shared with the task's prompt before any checkpoint restore (-1 = not measured)
+    int64_t ckpt_msg_prefix_seen = -1;
     // [CKREPLY] n_tokens of the prompt-end / reply-end checkpoints the last task left (-1 = none); the next task's
     // common prefix is compared against them (hit / miss log). Kept across tasks, not cleared by reset().
     int64_t ckreply_pend_n = -1;
@@ -5686,6 +5688,17 @@ private:
             }
         }
 
+        {
+            const char * e = getenv("LLAMA_CKPT_MSG");
+            const bool set = e != nullptr && *e != '\0';
+            SRV_INF("[CKMSG1] message-start checkpoints: %s\n",
+                    set ? (atoi(e) != 0 ? "always on (LLAMA_CKPT_MSG=1)" : "off (LLAMA_CKPT_MSG=0)")
+                        : !ckpt_msg_on() ? "off (legacy checkpoint opt-in env set)"
+                        : params_base.n_parallel == 1
+                            ? "single slot: only for prompts that continue the cached prompt (cold prompts skip them, "
+                              "saves the per-prompt checkpoint cost; LLAMA_CKPT_MSG=1 forces always on)"
+                            : "on (multi-slot default)");
+        }
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
@@ -9584,6 +9597,14 @@ private:
         return on;
     }
 
+    // [CKMSG1] true when LLAMA_CKPT_MSG is unset and the server has one slot: the message-start checkpoints are then
+    // taken only for prompts that continue the slot's cached prompt. An explicit LLAMA_CKPT_MSG=0/1 overrides it.
+    bool ckpt_msg_np1_gated() const {
+        const char * e = getenv("LLAMA_CKPT_MSG");
+        const bool unset = e == nullptr || *e == '\0';
+        return unset && params_base.n_parallel == 1 && ckpt_msg_on();
+    }
+
     static int64_t ckpt_msg_min() {
         static const int64_t v = [] {
             const char * e = getenv("LLAMA_CKPT_MSG_MIN");
@@ -12527,6 +12548,7 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            slot.ckpt_msg_prefix_seen = n_prefix; // [CKMSG1]
                             // [CKREPLY] what the resume below used: a checkpoint search ran / the n_tokens restored
                             bool    ckreply_searched = false;
                             int64_t ckreply_used     = -1;
@@ -13202,7 +13224,20 @@ private:
                         }
                     }
 
-                    const bool ckpt_msg = ckpt_msg_on();
+                    // [CKMSG1] single slot, LLAMA_CKPT_MSG unset: the message-start and end checkpoints are taken only when
+                    // this prompt continues what the slot already holds (shared prefix >= LLAMA_CKPT_MSG_MIN); a cold prompt
+                    // (fresh benchmark prompt, new unrelated chat) gets the plain checkpoints as with LLAMA_CKPT_MSG=0
+                    bool ckpt_msg = ckpt_msg_on();
+                    if (ckpt_msg && ckpt_msg_np1_gated() && slot.ckpt_msg_prefix_seen >= 0 &&
+                            slot.ckpt_msg_prefix_seen < ckpt_msg_min()) {
+                        ckpt_msg = false;
+                        static std::atomic<bool> ckmsg1_logged{false};
+                        if (ckpt_possible && !ckmsg1_logged.exchange(true)) {
+                            SRV_INF("[CKMSG1] cold prompt (shared prefix %" PRId64 " < %d): message-start checkpoints skipped for it "
+                                    "(single slot; LLAMA_CKPT_MSG=1 always takes them)\n",
+                                    slot.ckpt_msg_prefix_seen, (int) ckpt_msg_min());
+                        }
+                    }
                     if (ckpt_possible && ckpt_msg) {
                         static std::atomic<bool> ckmsg_logged{false};
                         if (!ckmsg_logged.exchange(true)) {
