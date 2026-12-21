@@ -1037,7 +1037,18 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
     if (!ggml_sparse_mqa_prefer_gather((int64_t) mctx_cur->get_n_kv(), n_tokens, top_k->ne[0])) {
                                                             *why = "masked tiled pass preferred at this depth (GGML_SMQA_XOVER)"; return nullptr; }
     if (p.desc == nullptr || p.desc->ne[1] != 1 || mctx_cur->tree1seq_live(&ubatch)) { *why = "descriptor/tree mask"; return nullptr; }
-    if (inp->skip_kq_mask)                                { *why = "custom attention mask (MTP draft-ahead)"; return nullptr; }
+    if (inp->skip_kq_mask) {
+        // MTP draft-ahead supplies a GPU-filled F16 mask [0..base_pos+k] U {scratch_cell} (at most n_tokens-1
+        // rejected cells masked to -inf). Lightning indexer forces masked cells to -inf before top_k, so when
+        // every query row has strictly > top_k unmasked cells (base_pos >= top_k, padded n_kv >= top_k + 512 for
+        // graph reuse safety), top_k never selects a rejected cell and SMQA's causal bound (<= scratch_cell) is exact.
+        if (!res->mtp_ahead_input || !ubatch.pos ||
+                (int64_t) ubatch.pos[0] < top_k->ne[0] ||
+                (int64_t) mctx_cur->get_n_kv() < top_k->ne[0] + 512) {
+            *why = "custom attention mask (MTP draft-ahead)";
+            return nullptr;
+        }
+    }
     // Mirror the CUDA backend checks (ggml_sparse_mqa_cuda_ok) before adding any node so an unsupported view/body falls back
     // to masked flash attention instead of silently running the op on the CPU backend.
     const size_t kv_row_bytes = ggml_row_size(K->type, 256);
