@@ -200,7 +200,7 @@ R"ARCHJSON(
       "parallel": 1,
       "env_on": [
         {"env": "LLAMA_INK_KV44",                 "off": "0", "legacy_off": true, "why": "SJ-KVaRN 4/4 KV cache default for NemoChonk (=0 or LLAMA_DEFAULTS=legacy = F16)"},
-        {"env": "LLAMA_M5_SMQA",                  "off": "0", "legacy_off": true, "why": "sparse MQA gather for single-slot SJ-KVaRN 4/4 decode/draft <=8 tok (HOME 350 W: code +13.5%, docs +11.6%; =0 or LLAMA_DEFAULTS=legacy off; =2 opt-in prefill)"},
+        {"env": "LLAMA_M5_SMQA",                  "off": "0", "legacy_off": true, "why": "sparse MQA gather for SJ-KVaRN 4/4 decode/draft <=8 tok/stream (single & multi-stream; =0 or LLAMA_DEFAULTS=legacy off; =2 opt-in prefill)"},
         {"env": "GGML_CUDA_MOE_REDUCE_PAR",       "off": "0", "legacy_off": true, "why": "sm_80+ bit-exact parallel MoE expert combine (-34.5% two-bank combine; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "GGML_CUDA_TOPK_REDUX",           "off": "0", "legacy_off": true, "why": "sm_80+ bit-exact warp-reduction router top-k (-3.2..-8.2%; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_HOST_LITE1",               "off": "0", "legacy_off": true, "why": "single-thread submit for tiny lite CPU graph parts (+0.5 tok/s Nano / +2.7% Qwen4 / +7.3% Inkling, bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},

@@ -34351,6 +34351,7 @@ struct test_sparse_mqa : public test_case {
         SC_TIES,    // q = 0: all scores tie exactly; the result is the mean of V over the picks, in any pick order
         SC_CAUSAL,  // prefill: picks drawn from the whole context, the ones past each query's bound must be ignored
         SC_EMPTY,   // no valid pick for some queries: zeros
+        SC_HETERO,  // heterogeneous multi-stream depths: sealed + shallower sealed + unsealed ring-only (B==S) + tiny/sink-only
     };
 
     const int64_t T;        // query tokens per stream
@@ -34372,8 +34373,21 @@ struct test_sparse_mqa : public test_case {
         : T(T), ns(ns), S(S), n_groups(n_groups), n_ring(n_ring), topk(topk), ring_type(ring_type), f16_sink(f16_sink),
           sc(sc), cap(std::max<int64_t>(n_ring, 64)) {}
 
+    int64_t n_groups_s(int64_t s) const {
+        if (sc != SC_HETERO) { return n_groups; }
+        if (s == 0) { return n_groups; }
+        if (s == 1) { return n_groups / 2; }
+        return 0; // streams >= 2: unsealed (B == S) alongside sealed streams in the same batch
+    }
     int64_t B() const { return S + n_groups*G; }
-    int64_t N_s(int64_t s) const { return B() + n_ring - 37*s; }  // stream s is shorter by 37 ring positions
+    int64_t B_s(int64_t s) const { return S + n_groups_s(s)*G; }
+    int64_t N_s(int64_t s) const {
+        if (sc != SC_HETERO) { return B() + n_ring - 37*s; }  // stream s is shorter by 37 ring positions
+        if (s == 0) { return B_s(0) + n_ring; }
+        if (s == 1) { return B_s(1) + std::max<int64_t>(T, n_ring / 2); }
+        if (s == 2) { return S + std::max<int64_t>(T, std::min<int64_t>(n_ring, 48)); }
+        return std::max<int64_t>(T, std::min<int64_t>(S, T + 2));
+    }
     int64_t n_rec_pool() const { return ns*std::max<int64_t>(n_groups, 1) + 2; }
     int64_t desc_n() const { return GGML_SJKVARN_DESC_N_ENTRIES + std::max<int64_t>(n_groups, 1); }
     int64_t rec_bytes() const { return (int64_t) ggml_sj_kvarn_rec_bytes((int32_t) D, (int32_t) G, 4, 4); }
@@ -34468,7 +34482,7 @@ struct test_sparse_mqa : public test_case {
                 std::vector<int32_t> dd((size_t) desc_n()*ns, 0);
                 for (int64_t s = 0; s < ns; ++s) {
                     int32_t * d = dd.data() + s*desc_n();
-                    d[GGML_SJKVARN_DESC_S] = (int32_t) S; d[GGML_SJKVARN_DESC_CAP] = (int32_t) cap; d[GGML_SJKVARN_DESC_B] = (int32_t) B();
+                    d[GGML_SJKVARN_DESC_S] = (int32_t) S; d[GGML_SJKVARN_DESC_CAP] = (int32_t) cap; d[GGML_SJKVARN_DESC_B] = (int32_t) B_s(s);
                     d[GGML_SJKVARN_DESC_N] = (int32_t) N_s(s); d[GGML_SJKVARN_DESC_QPOS0] = (int32_t) (N_s(s) - T);
                     d[GGML_SJKVARN_DESC_G] = (int32_t) G; d[GGML_SJKVARN_DESC_D] = (int32_t) D;
                     d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) rec_bytes(); d[GGML_SJKVARN_DESC_HKV] = 1;
@@ -34476,7 +34490,7 @@ struct test_sparse_mqa : public test_case {
                     d[GGML_SJKVARN_DESC_TYPE_K] = ring_type; d[GGML_SJKVARN_DESC_TYPE_V] = ring_type;
                     d[GGML_SJKVARN_DESC_SINK_TYPE] = f16_sink ? GGML_TYPE_F16 : 0;
                     d[GGML_SJKVARN_DESC_TABLE] = 1;
-                    for (int64_t g = 0; g < n_groups; ++g) {
+                    for (int64_t g = 0; g < n_groups_s(s); ++g) {
                         d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[s*n_groups + g];
                     }
                 }
@@ -34521,12 +34535,13 @@ struct test_sparse_mqa : public test_case {
                             case SC_FEW:    add_range(0, lim); n = std::min<size_t>(37, pool.size()); break;
                             case SC_CAUSAL: add_range(0, N); n = std::min<size_t>(topk, pool.size()); break;  // some are past the bound
                             case SC_EMPTY:  add_range(0, lim); n = (t2 % 2 == 0) ? 0 : std::min<size_t>(5, pool.size()); break;
+                            case SC_HETERO: add_range(0, lim); n = std::min<size_t>(topk, pool.size()); break;
                         }
                         if (sc != SC_ALL) {
                             std::shuffle(pool.begin(), pool.end(), rng);
                         }
                         for (size_t i = 0; i < n; ++i) { row[i] = pool[i]; }
-                        if (sc == SC_FEW || sc == SC_EMPTY) { // picks the top-k of a masked row returns: at or past the bound
+                        if (sc == SC_FEW || sc == SC_EMPTY || sc == SC_HETERO) { // picks the top-k of a masked row returns: at or past the bound
                             for (size_t i = n; i < std::min<size_t>(n + 5, topk) && lim + (int64_t) (i - n) < N; ++i) {
                                 row[i] = (int32_t) (lim + (int64_t) (i - n));
                             }
@@ -56638,6 +56653,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new sm(8, 1, 8, 24, 200, 512,  rt, false, sm::SC_RANDOM));   // draft width 8
             test_cases.emplace_back(new sm(1, 3, 8, 24, 200, 1024, rt, true,  sm::SC_RANDOM));   // 3 streams, shared pool, other lengths
             test_cases.emplace_back(new sm(2, 4, 8, 12, 150, 256,  rt, false, sm::SC_RANDOM));   // 4 users
+            test_cases.emplace_back(new sm(1, 2, 8, 32, 200, 2048, rt, true,  sm::SC_RANDOM));   // 2 users pure tg, Nano topk=2048
+            test_cases.emplace_back(new sm(1, 4, 8, 32, 200, 2048, rt, false, sm::SC_RANDOM));   // 4 users pure tg, Nano topk=2048
+            test_cases.emplace_back(new sm(3, 4, 8, 24, 200, 2048, rt, true,  sm::SC_RANDOM));   // 4 users x 3 verify (12 tok), Nano topk=2048
+            test_cases.emplace_back(new sm(3, 4, 8, 24, 200, 2048, rt, true,  sm::SC_HETERO));   // 4 users mixed sealed/unsealed/sink-only depths
             test_cases.emplace_back(new sm(1, 1, 16, 4, 300, 256,  rt, true,  sm::SC_TAIL));     // sink and ring rows only
             test_cases.emplace_back(new sm(1, 1, 8, 24, 200, 1024, rt, false, sm::SC_TIES));     // exactly tied scores
             test_cases.emplace_back(new sm(33, 1, 8, 24, 200, 512, rt, true,  sm::SC_CAUSAL));   // prefill, picks past the bound ignored
