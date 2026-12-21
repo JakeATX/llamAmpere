@@ -5,12 +5,14 @@
 #include "gguf.h"
 #include "speculative.h"
 #include "speculative-hybrid-ngram.h"
+#include "test-portable-env.h"
 
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
@@ -679,7 +681,7 @@ static void test_rs_wide_disabled_and_nemochonk_default() {
 
     // 2. Verify nemochonk arch-defaults sets LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE=0,
     //    honoring user=1 override and LLAMA_DEFAULTS=legacy.
-    const std::string tmp_gguf = "/tmp/test_nemochonk_rs_wide_default.gguf";
+    const std::string tmp_gguf = (std::filesystem::temp_directory_path() / "test_nemochonk_rs_wide_default.gguf").string();
     {
         struct gguf_context * gctx = gguf_init_empty();
         assert(gctx != nullptr);
