@@ -2666,6 +2666,10 @@ static void ckr_setenv(const char * k, const char * v) {
 }
 
 static int test_ckpt_restore_exact(const std::string & arch_filter, const size_t seed, const float stdev) {
+    // [ERPROB] the exact checkpoint layout is opt-in in the library; this test checks it (=0 shows the base behaviour)
+    if (getenv("LLAMA_CKPT_KEEP_LAYOUT") == nullptr) {
+        ckr_setenv("LLAMA_CKPT_KEEP_LAYOUT", "1");
+    }
     const int N  = ckr_env("CKR_N", 1000);
     const int K  = ckr_env("CKR_K", 8);
     const int UB = ckr_env("CKR_UB", 128);
@@ -2773,9 +2777,8 @@ static int test_ckpt_restore_exact(const std::string & arch_filter, const size_t
                     name, cs.sj ? "sj44" : "plain", N, C, UB, NB, ckr_env("CKR_COLD_B", NB), what, ok ? "EXACT" : "DIFFERS", nd, a.size(), md);
             n_fail += !ok;
         };
-        // CKR_KEEP=1: the checkpoint keeps the cell layout (LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT), as the server's fix does
-        const llama_state_seq_flags PART = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
-                (ckr_env("CKR_KEEP", 0) ? LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT : 0);
+        // a server context checkpoint (LLAMA_CKPT_KEEP_LAYOUT decides the SWA layout, on in this test unless set)
+        const llama_state_seq_flags PART = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
         // cold; CKR_COLD_B: the cold reads use smaller batches (a prompt ubatch the dynamic ub ladder stepped down)
         const int cold_b = ckr_env("CKR_COLD_B", NB);
         std::vector<float> cold, cold2, got;
@@ -2820,6 +2823,10 @@ static int test_ckpt_restore_exact(const std::string & arch_filter, const size_t
         n_run++;
     }
     printf("ckpt-restore: %d case(s), %d failure(s)\n", n_run, n_fail);
+    if (n_run == 0) {
+        printf("ckpt-restore: no case ran (FAIL)\n");
+        return 1;
+    }
     return n_fail;
 }
 
