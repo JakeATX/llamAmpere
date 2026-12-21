@@ -12407,6 +12407,7 @@ static int ggml_cuda_fuse_elem_chain(ggml_backend_cuda_context & ctx, const ggml
                     case GGML_UNARY_OP_GELU:     code = TQ_CHAIN_GELU;     return true;
                     case GGML_UNARY_OP_RELU:     code = TQ_CHAIN_RELU;     return true;
                     case GGML_UNARY_OP_NEG:      code = TQ_CHAIN_NEG;      return true;
+                    case GGML_UNARY_OP_TANH:     code = TQ_CHAIN_TANH;     return true;
                     default: return false;
                 }
             default: return false;
