@@ -4,6 +4,7 @@
 #include "mmq-prefill.cuh"
 #include "mmq-q8pf.cuh"
 #include "mmq-sklast.cuh"
+#include "mxfp4-k128.cuh"
 #include "q8p.cuh"
 #include "quantize.cuh"
 #include "dense-tc.cuh"
@@ -448,6 +449,7 @@ static void ggml_cuda_mul_mat_q_impl(
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const bool use_bf16       = src0->type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_BF16;
     const bool use_nvfp4_k128 = src0->type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_F16 && ampere_mma_available(cc);
+    const bool use_mxfp4_k128 = ggml_cuda_mxfp4_k128_wants_d128(src0, src1, ids, convrot, paired_src0, fusion, cc, smpbo, prec_src1);
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : (use_bf16 ? sizeof(block_bf16_mmq) : sizeof(block_q8_1_mmq));
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : (use_bf16 ? QK_BF16_MMQ            : QK8_1_MMQ);
 
@@ -513,10 +515,10 @@ static void ggml_cuda_mul_mat_q_impl(
         args.planar_q8 = q8p_planar_x;
         // fork: prefill can consume a swizzled producer buffer without quantizing it again.
         // fork: a paired product (paired_src0) reads the same q8_1 buffer in the default layout, so it keeps the default path.
-        const bool use_mmq_prefill = !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !paired_src0 && !gate && ggml_cuda_should_use_mmq_prefill(args);
+        const bool use_mmq_prefill = !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !use_mxfp4_k128 && !paired_src0 && !gate && ggml_cuda_should_use_mmq_prefill(args);
         const char * prequantized = use_mmq_prefill ? ggml_cuda_mmq_prefill_q8_lookup(ctx, src1, dst, ne10_padded) : nullptr;
         // [PREFILL-GLUE] an opt-in fused GLU / RMS_NORM producer wrote this exact q8_1 layout (same bytes as quantize_mmq_q8_1_cuda)
-        if (prequantized == nullptr && !convrot && !use_native_fp4 && !paired_src0 && !gate && ne12 == 1 && ne13 == 1) {
+        if (prequantized == nullptr && !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !use_mxfp4_k128 && !paired_src0 && !gate && ne12 == 1 && ne13 == 1) {
             ggml_cuda_prefill_mmq_take(ctx, src1, ne11, ne10, ne10_padded, (int) mmq_get_q8_1_ds_layout(src0->type),
                                        use_mmq_prefill, prequantized);
         }
@@ -525,7 +527,8 @@ static void ggml_cuda_mul_mat_q_impl(
         if (prequantized == nullptr && !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 &&
                 !paired_src0 && !gate && ne12 == 1 && ne13 == 1 &&
                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (int64_t) (src1->nb[1] / ts_src1) == ne10) {
-            const int pf_param = (int) mmq_get_q8_1_ds_layout(src0->type) | (use_mmq_prefill ? 0x10 : 0);
+            const int pf_ds = use_mxfp4_k128 ? (int) MMQ_Q8_1_DS_LAYOUT_D1_128 : (int) mmq_get_q8_1_ds_layout(src0->type);
+            const int pf_param = pf_ds | (use_mmq_prefill ? 0x10 : 0);
             const int pf_rc = ggml_cuda_pf_act_acquire(
                     ctx, GGML_CUDA_PF_ACT_MMQ_DENSE, pf_param,
                     src1->data, (size_t) ne11 * (size_t) ne10 * sizeof(float),
@@ -563,7 +566,7 @@ static void ggml_cuda_mul_mat_q_impl(
             } else if (use_bf16) {
                 quantize_mmq_bf16_cuda(src1_d, nullptr, q8_write_ptr, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
-            } else if (use_nvfp4_k128) {
+            } else if (use_nvfp4_k128 || use_mxfp4_k128) {
                 quantize_mmq_q8_1_d128_cuda(src1_d, nullptr, q8_write_ptr, ne10, s11, s12, s13, ne10_padded,
                                             ne11, ne12, ne13, stream);
             } else {
@@ -574,9 +577,11 @@ static void ggml_cuda_mul_mat_q_impl(
         }
 
         // fork PFG-4 (GGML_CUDA_MMQ_Q8PF=1, default off): dense Q8_0 prompt GEMM (mmq-q8pf.cu) on the default q8_1 activation
-        const bool use_q8pf = !q8p_planar_x && !use_mmq_prefill && !convrot && !use_native_fp4 && !paired_src0 && !gate &&
+        const bool use_q8pf = !q8p_planar_x && !use_mmq_prefill && !use_mxfp4_k128 && !convrot && !use_native_fp4 && !paired_src0 && !gate &&
                               ggml_cuda_should_use_mmq_q8pf(args);
-        if (use_mmq_prefill) {
+        if (use_mxfp4_k128) {
+            ggml_cuda_mul_mat_q_mxfp4_k128(ctx, args, stream);
+        } else if (use_mmq_prefill) {
             ggml_cuda_mul_mat_q_prefill(args, stream);
             ctx.fusion_stats.mmq_prefill++;
         } else if (use_q8pf) {
@@ -689,7 +694,8 @@ static void ggml_cuda_mul_mat_q_impl(
     if (dedup_bcast && !has_route_skip_chk && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 &&
             n_expert_used < 256 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
             (int64_t) (src1->nb[2] / ts_src1) == ne10 && ids_src1_ptr != ids_src1.get()) {
-        const int pf_param = (int) mmq_get_q8_1_ds_layout(src0->type) | ((int) n_expert_used << 8) | ((int) J_best << 16);
+        const int pf_ds = use_mxfp4_k128 ? (int) MMQ_Q8_1_DS_LAYOUT_D1_128 : (int) mmq_get_q8_1_ds_layout(src0->type);
+        const int pf_param = pf_ds | ((int) n_expert_used << 8) | ((int) J_best << 16);
         pf_sc_rc = ggml_cuda_pf_act_acquire(
                 ctx, GGML_CUDA_PF_ACT_MMQ_SCATTER, pf_param,
                 src1->data, (size_t) ne12 * (size_t) ne10 * sizeof(float),
@@ -724,7 +730,7 @@ static void ggml_cuda_mul_mat_q_impl(
                 quantize_mmq_bf16_cuda(src1_d, ids_src1_ptr, id_q8_ptr, ne10, s11, s12, s13,
                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
-        } else if (use_nvfp4_k128) {
+        } else if (use_nvfp4_k128 || use_mxfp4_k128) {
             if (dedup_bcast) {
                 quantize_scatter_mmq_q8_1_d128_cuda(src1_d, ids_src1_ptr, id_q8_ptr, ne10,
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
@@ -771,7 +777,11 @@ static void ggml_cuda_mul_mat_q_impl(
         tiles_v063 ? ne02*ntx_v063 : ntj, J_best, fusion_device, /*ncols_max =*/ ne12, /*tiles_v063 =*/ tiles_v063,
         /*planar_q8 =*/ q8p_planar_x};
 
-    launch_products(args);
+    if (use_mxfp4_k128) {
+        ggml_cuda_mul_mat_q_mxfp4_k128(ctx, args, stream);
+    } else {
+        launch_products(args);
+    }
 
     // [EP2C] routes with id < 0 got no compact column, so no tile wrote their dst slots: zero them.
     {
