@@ -1703,6 +1703,7 @@ double AmpReverseTape::run_sequence_backward_draws(
 
     double total_loss_sum = 0.0;
     ggml_backend_buffer_t lm_buf = tensor_backing_buffer(lm_head_w);
+    (void) lm_buf; // read only in CUDA builds
     const ggml_tensor * lm_src1 = imp.nodes[(size_t) lm_head_idx].src[1];
 
     for (int32_t draw_idx = 0; draw_idx < eff_draws; ++draw_idx) {
@@ -2636,6 +2637,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         G_in_tmp.assign((size_t) T * (size_t) K, 0.0f);
                         bool mm_done = false;
                         ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
+                        (void) w_buf; // read only in CUDA builds
 #ifdef GGML_USE_CUDA
                         if (imp.use_cuda && (int64_t) T * M * K >= 65536LL) {
                             const auto gt0 = std::chrono::steady_clock::now();
@@ -2889,6 +2891,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         std::vector<float> gin_ex_all((size_t) total_ns * (size_t) K, 0.0f);
                         bool mmid_done = false;
                         ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
+                        (void) w_buf; // read only in CUDA builds
 #ifdef GGML_USE_CUDA
                         if (imp.use_cuda && is_model_w && (int64_t) total_ns * M * K >= 65536LL &&
                             w->data && w_buf &&

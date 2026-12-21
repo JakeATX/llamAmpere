@@ -1,3 +1,6 @@
+// assert() is the check here: keep it in Release (CI) builds too
+#undef NDEBUG
+
 // Pure-CPU verification harness for GPU Tail Speculative Draft-Ahead
 // (LLAMA_MTP_DRAFT_AHEAD=1, default OFF). Zero CUDA calls, runs fast on CPU.
 

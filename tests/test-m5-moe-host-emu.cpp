@@ -92,7 +92,16 @@ static float vec_dot_nvfp4_q8_1(const void * vbq, const block_q8_1 * y, const in
     return (float) sum;
 }
 #include <thread>
+// the kernel source keeps its #pragma unroll lines (nvcc); a host compiler ignores them (-Wunknown-pragmas, an error
+// under LLAMA_FATAL_WARNINGS)
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
 #include "m5-moe-kern.cuh"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 // ---------------------------------------------------------------------------------------------- launch
 static void launch(const m5_params & P, int phase, int grid, int resident) {

@@ -414,10 +414,18 @@ void ggml_cpu_exl3_int8_finish(const int32_t * raw, int rows, const float * q, c
     for (int i = 0; i < had_size; ++i) out[i] = value[i]*had_scale*GGML_FP16_TO_FP32(svh[i]);
 }
 #else
+// stubs: the int8 path is compiled out (callers check ggml_cpu_exl3_int8_supports() first)
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-noreturn"
+#endif
 int ggml_cpu_exl3_int8_prepare(const float *, const ggml_fp16_t *, int64_t, float *, int32_t *, float *, int32_t *) { GGML_ABORT("unsupported"); }
 void ggml_cpu_exl3_int8_dot(enum ggml_type, const void *, int64_t, int, const int32_t *, int64_t, int64_t, int64_t, int32_t *) { GGML_ABORT("unsupported"); }
 void ggml_cpu_exl3_int8_dot_rows(enum ggml_type, const void *, int64_t, int, const int32_t * const *, int64_t, int64_t, int64_t, int32_t *) { GGML_ABORT("unsupported"); }
 void ggml_cpu_exl3_int8_finish(const int32_t *, int, const float *, const int32_t *, const ggml_fp16_t *, float *) { GGML_ABORT("unsupported"); }
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #endif
 
 bool ggml_cpu_exl3_nt_supports(const ggml_tensor * dst) {

@@ -269,42 +269,42 @@ static void test_gguf_loader_and_cli() {
     {
         common_params params;
         const char * argv1[] = { "test", "-m", "dummy.gguf", "--control-vector-mode", "project" };
-        CHECK(common_params_parse(5, (char **) argv1, params, LLAMA_EXAMPLE_COMMON), "parse --control-vector-mode project");
+        CHECK(common_params_parse(5, const_cast<char **>(argv1), params, LLAMA_EXAMPLE_COMMON), "parse --control-vector-mode project");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_PROJECT, "mode == PROJECT");
 
         const char * argv2[] = { "test", "-m", "dummy.gguf", "--cvec-mode", "project-pos" };
-        CHECK(common_params_parse(5, (char **) argv2, params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode project-pos");
+        CHECK(common_params_parse(5, const_cast<char **>(argv2), params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode project-pos");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_PROJECT_POS, "mode == PROJECT_POS");
 
         const char * argv3[] = { "test", "-m", "dummy.gguf", "--cvec-mode", "add" };
-        CHECK(common_params_parse(5, (char **) argv3, params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode add");
+        CHECK(common_params_parse(5, const_cast<char **>(argv3), params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode add");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_ADD, "mode == ADD");
 
         const char * argv4[] = { "test", "-m", "dummy.gguf", "--decensor", "--decensor-dir", "/tmp/dec_cache", "--decensor-strength", "0.85", "--decensor-repo", "owner/dec-maps" };
-        CHECK(common_params_parse(10, (char **) argv4, params, LLAMA_EXAMPLE_COMMON), "parse bare --decensor flags");
+        CHECK(common_params_parse(10, const_cast<char **>(argv4), params, LLAMA_EXAMPLE_COMMON), "parse bare --decensor flags");
         CHECK(params.decensor_spec == "auto", "bare --decensor defaults to auto");
         CHECK(params.decensor_dir == "/tmp/dec_cache", "decensor_dir match");
         CHECK(params.decensor_repo == "owner/dec-maps", "decensor_repo match");
         CHECK(std::fabs(params.decensor_strength - 0.85f) < 1e-6f, "decensor_strength == 0.85");
 
         const char * argv5[] = { "test", "-m", "dummy.gguf", "--decensor", "pull:qwen4-35b-a3b" };
-        CHECK(common_params_parse(5, (char **) argv5, params, LLAMA_EXAMPLE_COMMON), "parse --decensor pull:family");
+        CHECK(common_params_parse(5, const_cast<char **>(argv5), params, LLAMA_EXAMPLE_COMMON), "parse --decensor pull:family");
         CHECK(params.decensor_spec == "pull:qwen4-35b-a3b", "decensor_spec == pull:qwen4-35b-a3b");
 
         const char * argv6[] = { "test", "-m", "dummy.gguf", "--decensor", "hf:owner/repo:swift.gguf" };
-        CHECK(common_params_parse(5, (char **) argv6, params, LLAMA_EXAMPLE_COMMON), "parse --decensor hf:repo:file");
+        CHECK(common_params_parse(5, const_cast<char **>(argv6), params, LLAMA_EXAMPLE_COMMON), "parse --decensor hf:repo:file");
         CHECK(params.decensor_spec == "hf:owner/repo:swift.gguf", "decensor_spec == hf:owner/repo:swift.gguf");
 
         const char * argv7[] = { "test", "-m", "dummy.gguf", "--decensor", "/tmp/local_map.gguf" };
-        CHECK(common_params_parse(5, (char **) argv7, params, LLAMA_EXAMPLE_COMMON), "parse --decensor local path");
+        CHECK(common_params_parse(5, const_cast<char **>(argv7), params, LLAMA_EXAMPLE_COMMON), "parse --decensor local path");
         CHECK(params.decensor_spec == "/tmp/local_map.gguf", "decensor_spec == local path");
 
         const char * argv8[] = { "test", "-m", "dummy.gguf", "--decensor", "off" };
-        CHECK(common_params_parse(5, (char **) argv8, params, LLAMA_EXAMPLE_COMMON), "parse --decensor off");
+        CHECK(common_params_parse(5, const_cast<char **>(argv8), params, LLAMA_EXAMPLE_COMMON), "parse --decensor off");
         CHECK(params.decensor_spec.empty(), "decensor off clears spec");
 
         const char * argv9[] = { "test", "-m", "dummy.gguf", "--auto-decensor" };
-        CHECK(common_params_parse(4, (char **) argv9, params, LLAMA_EXAMPLE_COMMON), "parse --auto-decensor alias");
+        CHECK(common_params_parse(4, const_cast<char **>(argv9), params, LLAMA_EXAMPLE_COMMON), "parse --auto-decensor alias");
         CHECK(params.decensor_spec == "auto", "--auto-decensor alias sets auto");
     }
 

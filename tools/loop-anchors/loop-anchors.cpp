@@ -23,6 +23,11 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32) && !defined(__MINGW32__)
+// the Windows CRT has no setenv
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+#endif
+
 struct anchor_cb_data {
     std::string        name;     // "loop_anchor-<layer>"
     std::vector<float> scratch;

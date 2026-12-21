@@ -5,6 +5,10 @@ function(llama_add_compile_flags)
         if (CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
             list(APPEND C_FLAGS   -Werror)
             list(APPEND CXX_FLAGS -Werror)
+            # the fork marks llama_batch_init/free, llama_batch_get_one, llama_decode/encode deprecated (llama_batch_ext,
+            # llama_process) while ~100 files still call them: keep those visible as warnings, not build errors
+            list(APPEND C_FLAGS   -Wno-error=deprecated-declarations)
+            list(APPEND CXX_FLAGS -Wno-error=deprecated-declarations)
         elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
             add_compile_options(/WX)
         endif()

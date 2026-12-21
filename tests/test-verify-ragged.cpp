@@ -278,7 +278,7 @@ static void test_ragged_inkrel_cpu(const std::vector<uint32_t> & rows, int64_t n
     const float scale = 1.0f / std::sqrt((float) D);
     ggml_tensor * fa_rag = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
     if (snk) {
-        ggml_flash_attn_ext_add_sinks(fa_rag, snk);
+        ggml_flash_attn_ext_set_sinks(fa_rag, snk);
     }
     ggml_prec_set_acc(fa_rag, GGML_PREC_F32);
     ggml_flash_attn_ext_set_inkrel(fa_rag, tab, rp, gate);
@@ -302,7 +302,7 @@ static void test_ragged_inkrel_cpu(const std::vector<uint32_t> & rows, int64_t n
 
         ggml_tensor * fa_s = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, scale, 0.0f, 0.0f);
         if (snk) {
-            ggml_flash_attn_ext_add_sinks(fa_s, snk);
+            ggml_flash_attn_ext_set_sinks(fa_s, snk);
         }
         ggml_prec_set_acc(fa_s, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(fa_s, ts, ps, gs);

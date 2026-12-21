@@ -835,7 +835,7 @@ static std::vector<float> run_ggml_cpu_ref(const TestDataset & ds, float scale) 
     }
 
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, kr, vr, m, scale, 0.0f, 0.0f);
-    if (snk) ggml_flash_attn_ext_add_sinks(out, snk);
+    if (snk) ggml_flash_attn_ext_set_sinks(out, snk);
     ggml_flash_attn_ext_set_sj_kvarn(out, bt, desc, 4, 4, ds.n_kv_pad);
     if (ds.fused_rot) ggml_flash_attn_ext_set_sj_kvarn_rot(out, 256);
     ggml_prec_set_acc(out, GGML_PREC_F32);
