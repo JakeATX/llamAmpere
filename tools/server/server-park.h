@@ -81,6 +81,8 @@ struct server_park_pool {
     // the least recently parked/used entry (front, skipping protect_uid) leaves the pool: into the RAM prompt cache
     // when it takes it, else dropped. Returns false when no entry can leave.
     bool evict_front(server_prompt_cache * cache);
+    // one entry leaves the pool the same way (demoted into the RAM prompt cache, else dropped)
+    void evict(server_prompt_cache * cache, std::list<server_park_entry>::iterator it);
 
     // every entry into the RAM prompt cache (before a disk flush / sleep)
     void demote_all(server_prompt_cache * cache);

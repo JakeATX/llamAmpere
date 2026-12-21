@@ -2099,6 +2099,7 @@ struct server_slot {
         float f_sim_best  = slot_bad ? -1.0f : float(lcp_slot) / tokens_new.size();
 
         auto best = pool.entries.end();
+        int  lcp_best = -1;
         for (auto it = pool.entries.begin(); it != pool.entries.end(); ++it) {
             if (loop_mismatch(it->prompt.loop_passes) || it->prompt.tokens.size() == 0) {
                 continue;
@@ -2119,11 +2120,47 @@ struct server_slot {
                 }
                 f_keep_best = f_keep;
                 f_sim_best  = f_sim;
+                lcp_best    = lcp;
                 best = it;
+            }
+        }
+        if (cache != nullptr && best == pool.entries.end()) {
+            // [CKSYS] a parked conversation that shares only its pinned system-end checkpoint with the new chat
+            // (f_keep < 0.25): the RAM path owns that load (copy the checkpoint, keep the entry), so it moves there
+            static const int64_t pin_min = [] {
+                const char * e = getenv("LLAMA_CKPT_PIN_HIT_MIN");
+                return (int64_t) (e && *e ? std::max(0LL, atoll(e)) : 2048LL);
+            }();
+            for (auto it = pool.entries.begin(); pin_min > 0 && it != pool.entries.end(); ++it) {
+                if (loop_mismatch(it->prompt.loop_passes)) {
+                    continue;
+                }
+                const int64_t lcp = (int64_t) it->prompt.tokens.get_common_prefix(tokens_new);
+                bool pin_hit = false;
+                for (const auto & cp : it->prompt.checkpoints) {
+                    pin_hit |= cp.pinned && cp.n_tokens >= pin_min && cp.n_tokens <= lcp && !cp.empty();
+                }
+                if (pin_hit) {
+                    SLT_INF(*this, "park: conversation with %d tokens shares a pinned checkpoint: handed to the RAM prompt cache\n", it->prompt.n_tokens());
+                    pool.evict(cache, it);
+                    break;
+                }
             }
         }
         if (best == pool.entries.end()) {
             return 0;
+        }
+        if (cache != nullptr && f_sim_best < 1.0f) {
+            // a RAM entry (e.g. a longer turn demoted from the pool) that shares more with the new prompt wins: prompt_load takes it
+            for (const auto & st : cache->states) {
+                if (loop_mismatch(st.prompt.loop_passes)) {
+                    continue;
+                }
+                const size_t lcp = st.prompt.tokens.get_common_prefix(tokens_new);
+                if ((int) lcp > lcp_best && 4 * lcp >= st.prompt.tokens.size()) {
+                    return 0;
+                }
+            }
         }
 
         if (make_room) {
@@ -6582,7 +6619,11 @@ private:
                         }
                         bool covered = false;
                         if (pick->park_save(*park_pool, prompt_cache.get(), "idle slot, to make room for a restore", &covered) == 0 && !covered) {
-                            return;
+                            // the pool cannot take it next to the protected pick: the RAM prompt cache keeps it instead
+                            if (pick->prompt_save(*prompt_cache, true) == nullptr) {
+                                return; // nowhere to keep it: never clear the only copy
+                            }
+                            prompt_cache->update(); // a staged (disk-tier) save is spilled before the next one
                         }
                         park_pool->n_idle_park++;
                         pick->prompt_clear();

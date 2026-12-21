@@ -48,7 +48,6 @@ static int test_random(uint32_t seed) {
     std::vector<int> owner(cap / server_park_arena::ALIGN, -1);
     std::deque<span> live; // front = least recently used
     int next_id = 0;
-    std::vector<int> ids;
     for (int step = 0; step < 20000; ++step) {
         const bool do_alloc = live.empty() || (rng() % 100) < 55;
         if (do_alloc) {
