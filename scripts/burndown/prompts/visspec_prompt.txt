@@ -1,0 +1,1 @@
+Describe this image in full detail. First transcribe every label, number and text you can see. Then explain what it shows, what the trends or relationships are, what is unusual, and what questions a careful reader should ask about it. Then write a long, structured report (at least 3,000 words) with sections, a summary table in Markdown, and a list of possible errors in the image.

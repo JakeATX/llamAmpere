@@ -1,0 +1,1 @@
+Think step by step before you answer. List every prime number between 1 and 400, then for each one say whether it is a twin prime, then count the twin prime pairs, then check your count again from the start, then give the final count.
