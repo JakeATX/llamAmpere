@@ -9,6 +9,9 @@
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-mtp-vocab-builtin.h"
+#include "llama-mtp-vocab.h"
+
+#include <fstream>
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -2554,6 +2557,7 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 
 static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
+static void llama_outcold_release(const llama_model * model, const ggml_tensor * output);
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_shared<impl>()) {
     if (params.tensor_borrow_from) {
@@ -2759,6 +2763,7 @@ llama_model::~llama_model() {
     ple_warm.reset();
     llama_head2_release(output);        // release two-stage head CUDA/host state before tearing down model buffers
     llama_hotcold_head_release(output); // release split hot/cold CUDA state before tearing down model buffers
+    llama_outcold_release(this, output); // [OUTCOLD] counters + cold copy (the last model using the head)
     // Unpin host experts before moe_bank unregister and before pimpl destroys backing buffers/mappings.
     // When a tensor borrower shares pimpl, ~impl() preserves the exact reverse teardown order.
     if (pimpl && pimpl.use_count() == 1) {
@@ -3087,8 +3092,12 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
 
 static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
 static bool llama_hotcold_head_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd);
+static bool llama_outcold_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd);
+static void llama_outcold_add_user(const llama_model * model, const ggml_tensor * output);
+static bool llama_outcold_is_prepared(const ggml_tensor * output);
 static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
+static void llama_outcold_release(const llama_model * model, const ggml_tensor * output);
 static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs);
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
@@ -4386,7 +4395,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool head2_on   = llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
     const bool hotcold_on = !head2_on && llama_hotcold_head_prepare(this, output, tok_embd);
-    load_head_hotword((head2_on || hotcold_on) ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
+    const bool outcold_on = !head2_on && !hotcold_on &&
+                            (llama_outcold_prepare(this, output, tok_embd) || llama_outcold_is_prepared(output));
+    load_head_hotword((head2_on || hotcold_on || outcold_on) ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
 
     if (const char * q8p_env = getenv("GGML_CUDA_Q8P"); q8p_env != nullptr && atoi(q8p_env) != 0) {
         std::vector<ggml_context *> q8p_ctxs;
@@ -4573,6 +4584,148 @@ static void llama_hotcold_head_release(const ggml_tensor * output) {
     using release_fn = void (*)(const ggml_tensor *);
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     release_fn fn = reg ? (release_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_hotcold_head_release") : nullptr;
+    if (fn != nullptr) {
+        fn(output);
+    }
+}
+
+// prepared heads and the models that use them (the preparing model + models that borrow the head via tensor_borrow_from);
+// the last user to go releases the cold copy, so a lender freed before its borrower keeps the head consistent
+static std::mutex                                                      g_outcold_users_mu;
+static std::map<const ggml_tensor *, std::set<const llama_model *>>   g_outcold_users;
+
+static bool llama_outcold_is_prepared(const ggml_tensor * output) {
+    std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+    return output != nullptr && g_outcold_users.count(output) > 0;
+}
+
+static void llama_outcold_add_user(const llama_model * model, const ggml_tensor * output) {
+    std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+    auto it = g_outcold_users.find(output);
+    if (it != g_outcold_users.end()) {
+        it->second.insert(model);
+    }
+}
+
+// [OUTCOLD] GGML_CUDA_OUTCOLD=1 (default off): usage-ranked hot/cold AI8H output head, runtime only (no file change).
+// Hot rows (control/EOG, then the usage ranking: GGML_CUDA_OUTCOLD_RANK=<llama-mtp-vocab-v1 file> or the built-in calibrated
+// list for the tokenizer) keep their AI8H rows; cold rows get a 4-bit (or 2-bit) copy and are rescored exactly from the
+// original rows whenever they could matter (sampler top-k, or p >= e^-L). Knobs: GGML_CUDA_OUTCOLD_NHOT (65536),
+// _BITS (4|2), _Z (6), _L (12), _TOPK (20, counters only), _CMAX (4096), _VERIFY (0).
+static bool llama_outcold_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd) {
+    const char * env = getenv("GGML_CUDA_OUTCOLD");
+    if (env == nullptr || atoi(env) == 0 || model == nullptr || model->no_alloc()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+        if (g_outcold_users.count(output)) {
+            return false; // borrowed head, already prepared by the lender (user added at borrow time)
+        }
+    }
+    const char * why = nullptr;
+    if (output == nullptr || output == tok_embd) {
+        why = "no separate output head";
+    } else if (output->type != GGML_TYPE_AI8H) {
+        why = "only AI8H heads are supported (AI65NL heads: GGML_CUDA_Q4_HOTCOLD_HEAD)";
+    } else if (model->output_s != nullptr) {
+        why = "head has an external row scale tensor";
+    } else if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        why = "tensor split heads are not supported";
+    } else if (model->hadamard_rotations.count(output) || model->hadamard_inverses.count(output)) {
+        why = "the output head has an external Hadamard rotation";
+    } else if (getenv("LLAMA_D1_HEAD") && *getenv("LLAMA_D1_HEAD")) {
+        why = "LLAMA_D1_HEAD reads the head";
+    }
+    using prepare_fn = bool (*)(ggml_tensor *, const int32_t *, int64_t, int64_t, int, float, float, int, int, int);
+    prepare_fn fn = nullptr;
+    if (why == nullptr) {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        fn = reg ? (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_outcold_prepare") : nullptr;
+        if (fn == nullptr) {
+            why = "no CUDA backend";
+        }
+    }
+    if (why != nullptr) {
+        LLAMA_LOG_WARN("%s: GGML_CUDA_OUTCOLD=%s ignored: %s\n", __func__, env, why);
+        return false;
+    }
+    const auto env_f = [](const char * name, double def) {
+        const char * v = getenv(name);
+        return v && *v ? atof(v) : def;
+    };
+    const int64_t M       = output->ne[1];
+    const int64_t n_tok   = (int64_t) model->vocab.n_tokens();
+    const int64_t n_hot   = (int64_t) env_f("GGML_CUDA_OUTCOLD_NHOT", 65536.0);
+
+    std::vector<int32_t> hot_ids;
+    for (int64_t id = 0; id < std::min(M, n_tok); ++id) {
+        if (model->vocab.is_control((llama_token) id) || model->vocab.is_eog((llama_token) id)) {
+            hot_ids.push_back((int32_t) id);
+        }
+    }
+    std::string rank_src;
+    if (const char * rank = getenv("GGML_CUDA_OUTCOLD_RANK"); rank && *rank) {
+        try {
+            std::ifstream in(rank);
+            if (!in) {
+                throw std::runtime_error("cannot open the file");
+            }
+            const llama_mtp_vocab_map map = llama_mtp_vocab_read(in, n_tok);
+            if (map.n_vocab != n_tok) {
+                throw std::runtime_error("vocabulary size does not match the model");
+            }
+            hot_ids.insert(hot_ids.end(), map.ids.begin(), map.ids.end());
+            rank_src = rank;
+        } catch (const std::exception & ex) {
+            LLAMA_LOG_WARN("%s: GGML_CUDA_OUTCOLD ignored: GGML_CUDA_OUTCOLD_RANK=%s: %s\n", __func__, rank, ex.what());
+            return false;
+        }
+    } else {
+        const uint64_t fp = llama_model_tokenizer_fingerprint(model);
+        int32_t tag_hot = 0;
+        const llama_mtp_vocab_builtin * b = llama_mtp_vocab_builtin_find_tagged(fp, n_tok, llm_arch_name(model->arch), "nano64h", tag_hot);
+        if (b == nullptr) {
+            b = llama_mtp_vocab_builtin_find(fp, n_tok, llm_arch_name(model->arch), 0);
+        }
+        if (b != nullptr) {
+            const std::vector<int32_t> ids = llama_mtp_vocab_builtin_ids(*b);
+            hot_ids.insert(hot_ids.end(), ids.begin(), ids.end());
+            rank_src = b->name;
+        } else {
+            rank_src = "ascending token ids (no usage ranking for this tokenizer)";
+        }
+    }
+    if (!fn(output, hot_ids.data(), (int64_t) hot_ids.size(), n_hot, (int) env_f("GGML_CUDA_OUTCOLD_BITS", 4.0),
+            (float) env_f("GGML_CUDA_OUTCOLD_Z", 6.0), (float) env_f("GGML_CUDA_OUTCOLD_L", 12.0),
+            (int) env_f("GGML_CUDA_OUTCOLD_TOPK", 20.0), (int) env_f("GGML_CUDA_OUTCOLD_CMAX", 4096.0),
+            (int) env_f("GGML_CUDA_OUTCOLD_VERIFY", 0.0))) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+        g_outcold_users[output].insert(model);
+    }
+    LLAMA_LOG_INFO("%s: [OUTCOLD] on for %s (%" PRId64 " hot rows requested), hot ranking: %s\n", __func__, output->name, n_hot,
+                   rank_src.c_str());
+    return true;
+}
+
+static void llama_outcold_release(const llama_model * model, const ggml_tensor * output) {
+    if (output == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+        auto it = g_outcold_users.find(output);
+        if (it == g_outcold_users.end() || it->second.erase(model) == 0 || !it->second.empty()) {
+            return;
+        }
+        g_outcold_users.erase(it);
+    }
+    using release_fn = void (*)(const ggml_tensor *);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    release_fn fn = reg ? (release_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_outcold_release") : nullptr;
     if (fn != nullptr) {
         fn(output);
     }
@@ -5267,6 +5420,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
             if (tn.tensor == LLM_TENSOR_OUTPUT) {
                 params.tensor_borrow_from->output_borrowed = true; // [HEADLOAN] a borrowed head is never lent
+                llama_outcold_add_user(this, donor);                 // [OUTCOLD] no-op unless the lender prepared it
             }
             tensors_by_name.emplace_back(donor->name, donor);
             return donor;
