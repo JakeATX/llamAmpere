@@ -23,6 +23,8 @@
 
 bool g_ggml_cuda_outcold_on = false;
 
+#define OC_TCHUNK 64 // columns per forward chunk: bounds scratch to ~17 MiB + 64 x N_hot x 4 B
+
 namespace {
 
 struct oc_counters {
@@ -364,7 +366,7 @@ static __global__ void __launch_bounds__(256, 2) k_oc_cold(
             const int64_t p  = n_hot + cr;
             dst[(size_t) col * (size_t) sd + perm[p]] = acc[i];
             const float2 e = err[cr];
-            if (acc[i] + z * e.x * xnc[q] + 0.00048828125f * e.y * xnc[q] >= tauc[q]) {
+            if (!(acc[i] + z * e.x * xnc[q] + 0.00048828125f * e.y * xnc[q] < tauc[q])) { // NaN approx -> rescored
                 const int slot = atomicAdd(&cnt[col], 1);
                 if (slot < cmax) cand[(size_t) col * (size_t) cmax + slot] = (int32_t) p;
             }
@@ -448,15 +450,33 @@ static __global__ void k_oc_stats(const int32_t * __restrict__ cnt, const int32_
         ck   += __shfl_xor_sync(0xFFFFFFFFu, ck, o);
     }
     if (threadIdx.x == 0) {
-        c->calls         += 1;
-        c->cols          += (unsigned long long) T;
-        c->cand          += cand;
-        c->overflow_cols += ov;
-        c->coldtopk_cols += ck;
+        atomicAdd(&c->calls, 1ull);
+        atomicAdd(&c->cols, (unsigned long long) T);
+        atomicAdd(&c->cand, cand);
+        atomicAdd(&c->overflow_cols, ov);
+        atomicAdd(&c->coldtopk_cols, ck);
     }
 }
 
 static size_t oc_cold_smem(int K) { return (size_t) 8 * (size_t) (K + 8) * sizeof(half); }
+
+// The dynamic smem limit is a per-function attribute: only ever raise it (heads with different K share the kernels).
+static bool oc_raise_smem_limit(int device, int bits, size_t smem) {
+    static std::mutex mu;
+    static size_t     hw[GGML_CUDA_MAX_DEVICES][2] = {};
+    std::lock_guard<std::mutex> lock(mu);
+    size_t & cur = hw[device][bits == 4 ? 1 : 0];
+    if (smem <= cur) {
+        return true;
+    }
+    const cudaError_t err = bits == 4 ? cudaFuncSetAttribute(k_oc_cold<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)
+                                      : cudaFuncSetAttribute(k_oc_cold<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (err != cudaSuccess) {
+        return false;
+    }
+    cur = smem;
+    return true;
+}
 
 } // namespace
 
@@ -485,63 +505,76 @@ bool ggml_cuda_outcold_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_ABORT("[OUTCOLD] unsupported head product %s (device %d/%d, src1 %s [%" PRId64 ", %" PRId64 ", %" PRId64 "])",
                    dst->name, ctx.device, e->device, ggml_type_name(src1->type), src1->ne[0], src1->ne[1], src1->ne[2]);
     }
-    const int T = (int) T64;
+    const int T_all = (int) T64;
     const int K = (int) e->K;
     const int64_t sd = (int64_t) (dst->nb[1] / sizeof(float));
-    float * d = (float *) dst->data;
     cudaStream_t stream = ctx.stream();
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int cmax = e->p.cmax;
-
-    ggml_cuda_pool_alloc<float>   x_rot(ctx.pool(), (size_t) T * K);
-    ggml_cuda_pool_alloc<half>    x16(ctx.pool(), (size_t) T * K);
-    ggml_cuda_pool_alloc<float>   fbuf(ctx.pool(), (size_t) 3 * T);                  // xn | tau | tau_stat
-    ggml_cuda_pool_alloc<float>   y_hot(ctx.pool(), (size_t) T * (size_t) e->N_hot);
-    ggml_cuda_pool_alloc<int32_t> ibuf(ctx.pool(), (size_t) 2 * T);                  // cnt | colflag
-    ggml_cuda_pool_alloc<int32_t> cand(ctx.pool(), (size_t) T * (size_t) cmax);
-    float   * xn = fbuf.get(), * tau = xn + T, * tau_stat = tau + T;
-    int32_t * cnt = ibuf.get(), * colflag = cnt + T;
-
-    const int64_t s11 = src1->nb[1] / (int64_t) sizeof(float);
-    const int64_t s12 = src1->nb[2] / (int64_t) sizeof(float);
-    const int64_t s13 = src1->nb[3] / (int64_t) sizeof(float);
-    ai8h_launch_rotate_fp32((const float *) src1->data, x_rot.get(), K, (int) src1->ne[1], (int) src1->ne[2], T, s11, s12, s13, stream);
-    k_oc_prep_x<<<T, 256, 0, stream>>>(x_rot.get(), x16.get(), xn, K);
-
-    ggml_tensor hd = {};
-    hd.type  = GGML_TYPE_F32;
-    hd.op    = GGML_OP_MUL_MAT;
-    hd.ne[0] = e->N_hot; hd.ne[1] = src1->ne[1]; hd.ne[2] = 1; hd.ne[3] = 1;
-    hd.nb[0] = sizeof(float); hd.nb[1] = hd.nb[0] * hd.ne[0]; hd.nb[2] = hd.nb[1] * hd.ne[1]; hd.nb[3] = hd.nb[2];
-    hd.data  = y_hot.get();
-    hd.src[0] = &e->hot_view;
-    hd.src[1] = const_cast<ggml_tensor *>(src1);
-    ggml_cuda_op_mul_mat_ai8h(ctx, &e->hot_view, src1, &hd);
-
-    CUDA_CHECK(cudaMemsetAsync(cnt, 0, (size_t) 2 * T * sizeof(int32_t), stream));
-    k_oc_finalize<<<T, 1024, 0, stream>>>(y_hot.get(), e->d_perm, d, sd, e->N_hot, oc_block_size(e->N_hot),
-                                          ggml_get_op_params_i32(dst, 4), e->p.L, e->p.topk_stats, tau, tau_stat);
-
-    const int64_t n_tiles = e->N_cold / OC_TILE_ROWS;
-    const dim3 gc((unsigned) std::max<int64_t>(1, std::min<int64_t>((n_tiles + 7) / 8, (int64_t) 2 * nsm)), (unsigned) ((T + 7) / 8));
-    const size_t smem = oc_cold_smem(K);
-    if (e->p.bits == 4) {
-        k_oc_cold<4><<<gc, 256, smem, stream>>>(e->d_cold, e->d_err, e->d_perm, x16.get(), xn, tau, d, sd, T, K, n_tiles,
-                                                e->N_hot, e->p.z, cand.get(), cnt, cmax);
-    } else {
-        k_oc_cold<2><<<gc, 256, smem, stream>>>(e->d_cold, e->d_err, e->d_perm, x16.get(), xn, tau, d, sd, T, K, n_tiles,
-                                                e->N_hot, e->p.z, cand.get(), cnt, cmax);
-    }
-    const dim3 gr((unsigned) std::max(1, (2 * nsm) / std::min(T, 2 * nsm)), (unsigned) T);
+    const int32_t budget = ggml_get_op_params_i32(dst, 4);
     const uint8_t * base = (const uint8_t *) e->t->data;
-    k_oc_rescore<<<gr, 256, 0, stream>>>(base, x_rot.get(), e->d_perm, cand.get(), cnt, cmax, e->N_hot, e->N_cold, K, d, sd,
-                                         tau_stat, colflag, e->d_cnt);
-    if (e->p.verify) {
-        const dim3 gv((unsigned) std::max(1, (4 * nsm) / std::min(T, 4 * nsm)), (unsigned) T);
-        k_oc_verify<<<gv, 256, 0, stream>>>(base, x_rot.get(), e->d_perm, e->d_err, xn, tau, e->N_hot, e->N_cold, K, d, sd,
-                                            e->p.z, e->d_cnt);
+    const int64_t n_tiles = e->N_cold / OC_TILE_ROWS;
+    const size_t smem = oc_cold_smem(K);
+
+    // columns in chunks so the scratch stays bounded for long batches (perplexity, logits for every token)
+    const int TC = std::min(T_all, OC_TCHUNK);
+    ggml_cuda_pool_alloc<float>   x_rot(ctx.pool(), (size_t) TC * K);
+    ggml_cuda_pool_alloc<half>    x16(ctx.pool(), (size_t) TC * K);
+    ggml_cuda_pool_alloc<float>   fbuf(ctx.pool(), (size_t) 3 * TC);                 // xn | tau | tau_stat
+    ggml_cuda_pool_alloc<float>   y_hot(ctx.pool(), (size_t) TC * (size_t) e->N_hot);
+    ggml_cuda_pool_alloc<int32_t> ibuf(ctx.pool(), (size_t) 2 * TC);                 // cnt | colflag
+    ggml_cuda_pool_alloc<int32_t> cand(ctx.pool(), (size_t) TC * (size_t) cmax);
+    float   * xn = fbuf.get(), * tau = xn + TC, * tau_stat = tau + TC;
+    int32_t * cnt = ibuf.get(), * colflag = cnt + TC;
+    const int64_t s11 = src1->nb[1] / (int64_t) sizeof(float);
+
+    for (int c0 = 0; c0 < T_all; c0 += TC) {
+        const int T = std::min(TC, T_all - c0);
+        float * d = (float *) dst->data + (size_t) c0 * (size_t) sd;
+
+        ggml_tensor x1 = *src1;
+        x1.data  = (char *) src1->data + (size_t) c0 * src1->nb[1];
+        x1.ne[1] = T;
+        x1.nb[2] = x1.nb[1] * (size_t) T;
+        x1.nb[3] = x1.nb[2];
+        x1.view_src = nullptr;
+        x1.view_offs = 0;
+
+        ai8h_launch_rotate_fp32((const float *) x1.data, x_rot.get(), K, T, 1, T, s11, s11 * T, s11 * T, stream);
+        k_oc_prep_x<<<T, 256, 0, stream>>>(x_rot.get(), x16.get(), xn, K);
+
+        ggml_tensor hd = {};
+        hd.type  = GGML_TYPE_F32;
+        hd.op    = GGML_OP_MUL_MAT;
+        hd.ne[0] = e->N_hot; hd.ne[1] = T; hd.ne[2] = 1; hd.ne[3] = 1;
+        hd.nb[0] = sizeof(float); hd.nb[1] = hd.nb[0] * hd.ne[0]; hd.nb[2] = hd.nb[1] * hd.ne[1]; hd.nb[3] = hd.nb[2];
+        hd.data  = y_hot.get();
+        hd.src[0] = &e->hot_view;
+        hd.src[1] = &x1;
+        ggml_cuda_op_mul_mat_ai8h(ctx, &e->hot_view, &x1, &hd);
+
+        CUDA_CHECK(cudaMemsetAsync(cnt, 0, (size_t) 2 * T * sizeof(int32_t), stream));
+        k_oc_finalize<<<T, 1024, 0, stream>>>(y_hot.get(), e->d_perm, d, sd, e->N_hot, oc_block_size(e->N_hot), budget, e->p.L,
+                                              e->p.topk_stats, tau, tau_stat);
+
+        const dim3 gc((unsigned) std::max<int64_t>(1, std::min<int64_t>((n_tiles + 7) / 8, (int64_t) 2 * nsm)), (unsigned) ((T + 7) / 8));
+        if (e->p.bits == 4) {
+            k_oc_cold<4><<<gc, 256, smem, stream>>>(e->d_cold, e->d_err, e->d_perm, x16.get(), xn, tau, d, sd, T, K, n_tiles,
+                                                    e->N_hot, e->p.z, cand.get(), cnt, cmax);
+        } else {
+            k_oc_cold<2><<<gc, 256, smem, stream>>>(e->d_cold, e->d_err, e->d_perm, x16.get(), xn, tau, d, sd, T, K, n_tiles,
+                                                    e->N_hot, e->p.z, cand.get(), cnt, cmax);
+        }
+        const dim3 gr((unsigned) std::max(1, (2 * nsm) / std::min(T, 2 * nsm)), (unsigned) T);
+        k_oc_rescore<<<gr, 256, 0, stream>>>(base, x_rot.get(), e->d_perm, cand.get(), cnt, cmax, e->N_hot, e->N_cold, K, d, sd,
+                                             tau_stat, colflag, e->d_cnt);
+        if (e->p.verify) {
+            const dim3 gv((unsigned) std::max(1, (4 * nsm) / std::min(T, 4 * nsm)), (unsigned) T);
+            k_oc_verify<<<gv, 256, 0, stream>>>(base, x_rot.get(), e->d_perm, e->d_err, xn, tau, e->N_hot, e->N_cold, K, d, sd,
+                                                e->p.z, e->d_cnt);
+        }
+        k_oc_stats<<<1, 32, 0, stream>>>(cnt, colflag, T, cmax, e->d_cnt);
     }
-    k_oc_stats<<<1, 32, 0, stream>>>(cnt, colflag, T, cmax, e->d_cnt);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -553,7 +586,7 @@ bool ggml_cuda_outcold_prepare(ggml_tensor * t, int device, const int32_t * hot_
     const int cc = ggml_cuda_info().devices[device].cc;
     if (t == nullptr || t->type != GGML_TYPE_AI8H || t->data == nullptr) {
         why = "not an AI8H head";
-    } else if (t->ne[2] != 1 || t->ne[3] != 1 || t->view_src != nullptr || K % AI8H_SPAN != 0 || K > 6016 || M % 16 != 0 || M < 32) {
+    } else if (t->ne[2] != 1 || t->ne[3] != 1 || t->view_src != nullptr || K <= 0 || K % AI8H_SPAN != 0 || K > 6016 || M % 16 != 0 || M < 32) {
         why = "unsupported head shape";
     } else if (ggml_nbytes(t) != (size_t) (M / 16) * ai8h_slab_nbytes(K)) {
         why = "unexpected AI8H byte size";
@@ -605,9 +638,7 @@ bool ggml_cuda_outcold_prepare(ggml_tensor * t, int device, const int32_t * hot_
               cudaMalloc((void **) &e->d_perm, (size_t) M * sizeof(int32_t)) == cudaSuccess &&
               cudaMalloc((void **) &e->d_cnt, sizeof(oc_counters)) == cudaSuccess &&
               cudaMemset(e->d_cnt, 0, sizeof(oc_counters)) == cudaSuccess;
-    const size_t smem = oc_cold_smem((int) K);
-    ok = ok && (p.bits == 4 ? cudaFuncSetAttribute(k_oc_cold<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)
-                            : cudaFuncSetAttribute(k_oc_cold<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)) == cudaSuccess;
+    ok = ok && oc_raise_smem_limit(device, p.bits, oc_cold_smem((int) K));
     if (!ok) {
         (void) cudaGetLastError();
         GGML_LOG_WARN("[OUTCOLD] %s not prepared: device allocation of %.1f MiB failed\n", t->name, (double) e->cold_bytes / 1048576.0);
@@ -656,7 +687,7 @@ bool ggml_cuda_outcold_prepare(ggml_tensor * t, int device, const int32_t * hot_
     e->hot_view.nb[3] = e->hot_view.nb[2];
     e->hot_view.view_src = nullptr;
     e->hot_view.view_offs = 0;
-    snprintf(e->hot_view.name, sizeof(e->hot_view.name), "%s.outcold_hot", t->name);
+    snprintf(e->hot_view.name, sizeof(e->hot_view.name), "%.48s.oc_hot", t->name);
 
     {
         std::lock_guard<std::mutex> lock(g_oc_mu);
