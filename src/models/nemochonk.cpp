@@ -414,15 +414,11 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     }
 
     // the fused linear-attention op keeps a 128 x 64 state per head instead of the padded 128 x 128; the choice sizes the
-    // recurrent cache rows, so it is made here and not per graph
+    // recurrent cache rows, so it is made here and not per graph. Under -sm tensor, GDP layers split 50/50 by whole
+    // 4-head units (falling back cleanly to mirrored GDP if H is not divisible by 4 * n_devices).
     hparams.ssm_gdp_tapefold = nc_gdp_tapefold_requested();
     hparams.ssm_gdp_fused    = nc_gdp_fused_requested() || hparams.ssm_gdp_tapefold;
     if (hparams.ssm_gdp_fused) {
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error(hparams.ssm_gdp_tapefold
-                    ? "LLAMA_M5_GDP_TAPEFOLD=1 does not support -sm tensor (layer split only)"
-                    : "LLAMA_M5_GDP_FUSED=1 does not support -sm tensor (layer split only)");
-        }
 #ifdef LLAMA_M5_HAVE_GDP_NET
         if (hparams.ssm_gdp_tapefold) {
             LLAMA_LOG_INFO("%s: [GDP-TAPEFOLD] LLAMA_M5_GDP_TAPEFOLD=1: deferred tape-fold + SMEM-fused GDP, 1-plane state %u x %u x %u per layer (max_tape=%d)\n",
@@ -942,6 +938,14 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         // plain-op scorer (Flash: 8 heads). The h x tokens x cells intermediate is 16 GiB for 2048 tokens over 262144 cells
         // and its element count overflows the int of the CUDA unary kernels, so it is built per tile of query tokens
         // (at most 2^28 elements, 1 GiB, per intermediate) and the tiles are concatenated along the token axis
+        if (!is_reserve && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_nemochonk_alt_attn_enabled()) {
+            static std::atomic<int> logged_unfused_lid{-1};
+            if (llama_log_once(logged_unfused_lid)) {
+                LLAMA_LOG_WARN("%s: alternating-card DSA running plain-op indexer fallback (d=%lld, h=%lld); "
+                        "extra per-tile AllReduce occurs unless fused lightning indexer is active\n",
+                        __func__, (long long) d, (long long) h);
+            }
+        }
         ggml_tensor * score = nullptr;
         const int64_t tile  = llama_nc_indexer_tile(n_tok_s, h, n_kv_i, n_stream);
         auto * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [d, n_kv, 1, n_stream]

@@ -8762,7 +8762,29 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     return res;
 }
 
-static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGraph_t cuda_graph, bool use_exact_prio = false) {
+static bool ggml_cuda_graph_evict_lru_one(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * keep) {
+    if (cuda_ctx == nullptr) {
+        return false;
+    }
+    auto lru = cuda_ctx->cuda_graphs.end();
+    for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ++it) {
+        const ggml_cuda_graph * g = it->second.get();
+        if (g == keep || g->instance == nullptr) {
+            continue;
+        }
+        if (lru == cuda_ctx->cuda_graphs.end() || g->last_used_time < lru->second->last_used_time) {
+            lru = it;
+        }
+    }
+    if (lru == cuda_ctx->cuda_graphs.end()) {
+        return false;
+    }
+    ++cuda_ctx->n_lru_evictions;
+    cuda_ctx->cuda_graphs.erase(lru);
+    return true;
+}
+
+static cudaError_t ggml_cuda_graph_instantiate_exec_raw(cudaGraphExec_t * instance, cudaGraph_t cuda_graph, bool use_exact_prio = false) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
     // fork MOEGAP: GGML_CUDA_GRAPH_NODE_PRIORITY=1 (default off) keeps the priority each kernel was captured
     // with. Without it a replayed graph runs every node at one priority, so the hit-first expert copies (captured
@@ -8773,8 +8795,7 @@ static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGra
         return v && std::strcmp(v, "1") == 0;
     }();
     if (node_prio || ggml_cuda_moe_table_prefetch_enabled() || use_exact_prio) {
-        CUDA_CHECK(cudaGraphInstantiateWithFlags(instance, cuda_graph, cudaGraphInstantiateFlagUseNodePriority));
-        return;
+        return cudaGraphInstantiateWithFlags(instance, cuda_graph, cudaGraphInstantiateFlagUseNodePriority);
     }
 #else
     GGML_UNUSED(use_exact_prio);
@@ -8782,34 +8803,73 @@ static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGra
         GGML_ABORT("GGML_MOE_TABLE_PREFETCH requires CUDA >= 11.7 for captured node priorities");
     }
 #endif
-    CUDA_CHECK(cudaGraphInstantiate(instance, cuda_graph, NULL, NULL, 0));
+    return cudaGraphInstantiate(instance, cuda_graph, NULL, NULL, 0);
 }
 
-static void ggml_cuda_graph_instantiate_impl(ggml_cuda_graph * graph, bool use_exact_prio = false) {
-    ggml_cuda_graph_instantiate_exec(&graph->instance, graph->graph, use_exact_prio);
+static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGraph_t cuda_graph, bool use_exact_prio = false) {
+    CUDA_CHECK(ggml_cuda_graph_instantiate_exec_raw(instance, cuda_graph, use_exact_prio));
+}
+
+static bool ggml_cuda_graph_instantiate_impl(
+        ggml_cuda_graph * graph,
+        ggml_backend_cuda_context * cuda_ctx = nullptr,
+        bool use_exact_prio = false) {
+    cudaError_t err = ggml_cuda_graph_instantiate_exec_raw(&graph->instance, graph->graph, use_exact_prio);
+    if (err == cudaErrorMemoryAllocation && cuda_ctx != nullptr) {
+        (void) cudaGetLastError();
+        const int batches[] = {16, 64, 512, 4096};
+        for (int batch : batches) {
+            int evicted = 0;
+            while (evicted < batch && ggml_cuda_graph_evict_lru_one(cuda_ctx, graph)) {
+                ++evicted;
+            }
+            if (evicted == 0) {
+                break;
+            }
+            err = ggml_cuda_graph_instantiate_exec_raw(&graph->instance, graph->graph, use_exact_prio);
+            if (err == cudaSuccess) {
+                return true;
+            }
+            if (err != cudaErrorMemoryAllocation) {
+                break;
+            }
+            (void) cudaGetLastError();
+        }
+        if (err == cudaErrorMemoryAllocation) {
+            static std::atomic<int> oom_logged{-1};
+            if (ggml_log_once(oom_logged)) {
+                GGML_LOG_WARN("%s: cudaGraphInstantiate OOM after LRU graph eviction; falling back to eager execution\n", __func__);
+            }
+            graph->instance = nullptr;
+            return false;
+        }
+    }
+    CUDA_CHECK(err);
+    return true;
 }
 
 // [HOSTGAP08] GGML_CUDA_GRAPH_LOG=1 also logs the device memory each instantiate takes (cudaMemGetInfo before/after,
 // so other allocations at the same moment would show too): the small-card fit needs the graph cost per card class.
 // fork (ELASTICMEM): when cuda_ctx is passed (first instantiate of a graph key), measure the delta once per key.
-static void ggml_cuda_graph_instantiate(
+static bool ggml_cuda_graph_instantiate(
         ggml_cuda_graph * graph,
-        const ggml_backend_cuda_context * cuda_ctx = nullptr,
+        ggml_backend_cuda_context * cuda_ctx = nullptr,
         uint64_t graph_key = 0) {
     const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) ||
             ggml_cuda_moe_og_exact_graph_key_has_prio(cuda_ctx, graph_key);
     const bool log_on  = ggml_cuda_graph_log_on();
     const bool measure = cuda_ctx != nullptr && ggml_cuda_graph_mem_should_measure(cuda_ctx, graph_key);
     if (!log_on && !measure) {
-        ggml_cuda_graph_instantiate_impl(graph, use_exact_prio);
-        return;
+        return ggml_cuda_graph_instantiate_impl(graph, cuda_ctx, use_exact_prio);
     }
     size_t free0 = 0, free1 = 0, total = 0;
     const bool got0 = cudaMemGetInfo(&free0, &total) == cudaSuccess;
     if (!got0) {
         (void) cudaGetLastError();
     }
-    ggml_cuda_graph_instantiate_impl(graph, use_exact_prio);
+    if (!ggml_cuda_graph_instantiate_impl(graph, cuda_ctx, use_exact_prio)) {
+        return false;
+    }
     const bool got1 = got0 && cudaMemGetInfo(&free1, &total) == cudaSuccess;
     if (got0 && !got1) {
         (void) cudaGetLastError();
@@ -8818,7 +8878,7 @@ static void ggml_cuda_graph_instantiate(
         ggml_cuda_graph_mem_record(cuda_ctx, graph_key, got1 && free0 > free1 ? free0 - free1 : 0);
     }
     if (!log_on) {
-        return;
+        return true;
     }
     static std::atomic<int64_t> n_inst{0};
     static std::atomic<int64_t> total_kib{0};
@@ -8836,9 +8896,10 @@ static void ggml_cuda_graph_instantiate(
     const int64_t sum = total_kib += kib;
     GGML_LOG_INFO("cuda_graph: instantiate %lld: %zu nodes, device memory %+lld KiB (sum over instantiates %lld KiB), free %zu MiB\n",
         (long long) n, n_nodes, (long long) kib, (long long) sum, free1_log >> 20);
+    return true;
 }
 
-static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key) {
+static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     GGML_ASSERT(!graph->share); // [GRAPHSHARE] shared executables are updated by ggml_cuda_graph_share_load only
 
@@ -8861,9 +8922,10 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
+        return ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
+        return true;
     }
 }
 
@@ -9334,7 +9396,7 @@ static void ggml_cuda_graph_share_detach(ggml_cuda_graph * graph) {
 // update the shared executable to this graph's parameters (graph->instance then points at it). An executable a failed
 // update destroyed is re-created here from this graph's own capture. When the update fails, the executable is destroyed
 // (its contents are unknown, as upstream treats a failed update; the next holder re-creates it) and false is returned.
-static bool ggml_cuda_graph_share_update(const ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
+static bool ggml_cuda_graph_share_update(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     ggml_cuda_graph_shared_exec * sx = graph->share.get();
     if (sx->exec == nullptr) {
         const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) ||
@@ -9370,7 +9432,7 @@ static bool ggml_cuda_graph_share_update(const ggml_backend_cuda_context * cuda_
 
 // before a launch without a capture: make the shared executable hold this graph's parameters; when that fails the graph
 // gets a private executable
-static void ggml_cuda_graph_share_load(const ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
+static void ggml_cuda_graph_share_load(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     if (!graph->share) {
         return;
     }
@@ -25508,13 +25570,17 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     ggml_cuda_graph_share_load(cuda_ctx, graph, graph_key);
                 }
             } else {
+                bool inst_ok = true;
                 if (graph->instance == nullptr) { // Create executable graph from captured graph.
                     ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
-                    ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
-                }
-                if (cuda_graph_update_required) { // Update graph executable
+                    inst_ok = ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
+                } else if (cuda_graph_update_required) { // Update graph executable
                     ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
-                    ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+                    inst_ok = ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+                }
+                if (!inst_ok || graph->instance == nullptr) {
+                    ggml_cuda_graph_invalidate_entry(graph);
+                    return ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, 0, preplanned_aux_runs);
                 }
             }
             // Launch graph (and, for a graph captured in chunks, the chunks after the first, in order)

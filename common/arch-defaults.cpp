@@ -217,6 +217,7 @@ R"ARCHJSON(
       ],
       "apply_env": [
         {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
+        {"env": "GGML_CUDA_TOPK_SELECT",      "value": "1",     "why": "zero-scratch radix select for k=2048 sparse-attention top-k: avoids ~450+ MiB CUB sort fallback OOM on 100K prefill and speeds up deep decode (=0 kill switch)"},
         {"env": "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "value": "0", "cap_default": true, "why": "keep hybrid 4-gram relay in-place (<= rs_cap) on NemoChonk so wide w15/w23/w31 rounds do not trigger 286-544 ms offloaded-MoE miss storms + non-SMQA fallback + GDP checkpoint/replay stalls (=1 or LLAMA_DEFAULTS=legacy restores wide AIMD)"},
         {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "sm80_only": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; sm_80+ layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0 or LLAMA_DEFAULTS=legacy off)"},

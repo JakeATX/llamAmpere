@@ -225,8 +225,8 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_LSA_PREFETCH) {
         return false;
     }
-    if (op->op == GGML_OP_GDP_NET || op->op == GGML_OP_SPARSE_MQA) {
-        return false; // no split-state rule for GDP_NET/SPARSE_MQA yet (-sm tensor): refuse instead of aborting in the split-state switch
+    if (op->op == GGML_OP_SPARSE_MQA) {
+        return false; // no split-state rule for SPARSE_MQA yet (-sm tensor): refuse instead of aborting in the split-state switch
     }
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -851,6 +851,20 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
     return -1;
 }
 
+struct ggml_backend_meta_repeat_info {
+    struct seg {
+        int64_t  len;
+        uint32_t nr;
+    };
+    seg     segs[16] = {};
+    size_t  n_segs   = 0;
+    int64_t total    = 0;
+    bool    ok       = false;
+};
+
+static ggml_backend_meta_repeat_info ggml_backend_meta_resolve_split_repeat_info(
+        const ggml_tensor * t, std::map<const ggml_tensor *, ggml_backend_meta_repeat_info> & memo);
+
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 // tensors whose split state is being computed on this thread, outermost first (recursion depth = size)
@@ -951,6 +965,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
             return src_ss[0];
         }
+        if (src_ss[0].axis == concat_axis && src_ss[1].axis == concat_axis &&
+                concat_axis >= 0 && concat_axis < GGML_MAX_DIMS) {
+            // Concatenating two head-split projections along their split axis (e.g. NemoChonk GDP
+            // q | k | v before ssm_conv1d): each device concatenates its own matching head shards;
+            // the post-switch ratio check enforces identical per-device proportions on both inputs.
+            return {concat_axis, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -1014,6 +1035,28 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 int64_t base_ne_in = 1;
                 for (int dim = 0; dim <= src_ss[0].axis; dim++) {
                     base_ne_in *= tensor->src[0]->ne[dim];
+                }
+                // When a dim-0 split compute tensor came from a single-segment repeated weight (e.g. NemoChonk
+                // ssm_beta [H*R, N] with nr=R reshaped to [H, R, N] or [1, H, T*R, S], for both N > 1 and N == 1),
+                // each device holds nr repeats of (ne_local/nr), so unfolding into the exact repeat unit splits on
+                // that dim (checked before the outermost-dim shortcut which triggers when N == 1).
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
+                        tensor->src[0]->ne[0] > tensor->ne[0]) {
+                    std::map<const ggml_tensor *, ggml_backend_meta_repeat_info> memo;
+                    const ggml_backend_meta_repeat_info ri = ggml_backend_meta_resolve_split_repeat_info(tensor->src[0], memo);
+                    if (ri.ok && ri.n_segs == 1 && ri.segs[0].nr > 1 && base_ne_in % ri.segs[0].nr == 0) {
+                        const int64_t unit = base_ne_in / ri.segs[0].nr;
+                        int64_t prod = 1;
+                        for (int dim = 0; dim < GGML_MAX_DIMS; dim++) {
+                            prod *= tensor->ne[dim];
+                            if (prod == unit) {
+                                return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
+                            }
+                            if (prod > unit) {
+                                break;
+                            }
+                        }
+                    }
                 }
                 if (src_ss[0].n_segments == 1) {
                     base_ne_in /= src_ss[0].nr[0];
@@ -1084,12 +1127,69 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 return src_ss[0];
             }
         }
+        // If src[0] has a repeated/segmented split layout (e.g. NemoChonk GDP ssm_conv output
+        // [q | k0..k2 | v0..v2] viewed as [width, H, steps, N] for both N > 1 and N == 1), a
+        // non-permuted view whose inner stride matches one segment period splits on that inner
+        // head dim (before the contiguous-reshape fallback, which collapses N == 1 sub-slices).
+        if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
+            int outer_dim = -1;
+            for (int dim = 1; dim < GGML_MAX_DIMS-1; dim++) {
+                if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
+                    outer_dim = dim;
+                    break;
+                }
+            }
+            if (outer_dim > 0) {
+                std::map<const ggml_tensor *, ggml_backend_meta_repeat_info> memo;
+                const ggml_backend_meta_repeat_info ri = ggml_backend_meta_resolve_split_repeat_info(tensor->src[0], memo);
+                if (ri.ok && ri.total > 0 && (ri.n_segs > 1 || ri.segs[0].nr > 1)) {
+                    const size_t src_span = (size_t) tensor->src[0]->ne[axis] * tensor->src[0]->nb[axis];
+                    const size_t t_span   = (size_t) tensor->ne[outer_dim] * tensor->nb[outer_dim];
+                    const size_t offs     = tensor->src[0]->nb[axis+1] > 0 ? (tensor->view_offs % tensor->src[0]->nb[axis+1]) : tensor->view_offs;
+                    size_t seg_start = 0;
+                    for (size_t s = 0; s < ri.n_segs; s++) {
+                        const uint64_t num = (uint64_t) src_span * (uint64_t) ri.segs[s].len;
+                        if (num % (uint64_t) ri.total != 0) {
+                            break;
+                        }
+                        const size_t seg_bytes = (size_t) (num / (uint64_t) ri.total);
+                        const size_t seg_end   = seg_start + seg_bytes;
+                        if (offs >= seg_start && offs <= seg_end && t_span <= seg_end - offs) {
+                            const uint32_t nr_s = ri.segs[s].nr;
+                            if (nr_s >= 1 && seg_bytes % nr_s == 0) {
+                                const size_t period = seg_bytes / nr_s;
+                                if (period > 0 && period < tensor->src[0]->nb[axis+1] &&
+                                        (offs - seg_start) % period == 0 && t_span % period == 0) {
+                                    for (int d = 0; d < outer_dim; d++) {
+                                        if (tensor->nb[d+1] == period) {
+                                            return {ggml_backend_meta_split_axis(d), {0}, {1}, 1};
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        seg_start = seg_end;
+                    }
+                }
+            }
+        }
         if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
             return handle_reshape(src_ss);
         }
         if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
             for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
                 if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
+                    return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
+                }
+            }
+            for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
+                // Strided slice stepping by whole multiples of src->nb[axis+1] (e.g. every R-th step),
+                // with view_offs aligned to a whole step boundary.
+                if (tensor->ne[dim] * tensor->nb[dim] == tensor->src[0]->nb[axis+1] &&
+                        tensor->src[0]->nb[axis+1] > 0 &&
+                        tensor->nb[dim+1] % tensor->src[0]->nb[axis+1] == 0 &&
+                        tensor->view_offs % tensor->src[0]->nb[axis+1] == 0) {
                     return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
                 }
             }
@@ -1318,6 +1418,63 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // state shape is [S_v, S_v, H_v, n_seqs] (s0 only); the heads dim is its own axis 2,
         // so a head-aligned split on the input cache lands on axis 2 here.
         GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0);
+        return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+    };
+
+    auto handle_gdp_net = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        const int32_t mode = ggml_get_op_params_i32(tensor, 1);
+        if (mode == GGML_GDP_MODE_TAPEFOLD) {
+            const int32_t T = ggml_get_op_params_i32(tensor, 6);
+            GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED); // ctrl
+            if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                for (int i = 1; i < 12; i++) {
+                    GGML_ASSERT(tensor->src[i] == nullptr || src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
+            GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0); // state
+            GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0); // conv_state
+            GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_0); // tape
+            GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1); // conv_w
+            if (T == 0) {
+                // Flush-only node has dummy [1, 1] output; each device flushes its own H_local heads in-place.
+                for (int i = 5; i < 12; i++) {
+                    GGML_ASSERT(tensor->src[i] == nullptr);
+                }
+                for (size_t j = 0; j < n_bufs; j++) {
+                    auto sum_ne = [&](int idx) -> int64_t {
+                        int64_t s_tot = 0;
+                        for (size_t s = 0; s < src_ss[idx].n_segments; s++) {
+                            s_tot += src_ss[idx].ne[s*n_bufs + j] * src_ss[idx].nr[s];
+                        }
+                        return s_tot;
+                    };
+                    const int64_t s0 = sum_ne(0);
+                    GGML_ASSERT(s0 * tensor->src[1]->ne[0] == sum_ne(1) * tensor->src[0]->ne[0]);
+                    GGML_ASSERT(s0 * tensor->src[2]->ne[0] == sum_ne(2) * tensor->src[0]->ne[0]);
+                    GGML_ASSERT(s0 * tensor->src[3]->ne[1] == sum_ne(3) * tensor->src[0]->ne[0]);
+                }
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
+            for (int i = 5; i < 12; i++) {
+                GGML_ASSERT(tensor->src[i] != nullptr && src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_0);
+            }
+            return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+        }
+        GGML_ASSERT(mode == GGML_GDP_MODE_STANDARD);
+        GGML_ASSERT(tensor->src[6] == nullptr || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED); // optional lens
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            for (int i = 1; i < 6; i++) {
+                GGML_ASSERT(src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        }
+        GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1); // q     [D, H, N]
+        GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1); // k     [D, H, R, N]
+        GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1); // v     [Dv, H, R, N]
+        GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_0); // beta  [H, R, N]
+        GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0); // decay [H, N]
+        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2); // state [D, Dv, H, S]
         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
     };
 
@@ -1730,6 +1887,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_GATED_DELTA_NET: {
                 split_state = handle_gated_delta_net(src_ss);
+            } break;
+            case GGML_OP_GDP_NET: {
+                split_state = handle_gdp_net(src_ss);
             } break;
             case GGML_OP_LIGHTNING_INDEXER: {
                 split_state = handle_lightning_indexer(src_ss);
@@ -2221,6 +2381,21 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 // Every rank writes 0.0f on masked cells so no -1e30f sentinel enters AllReduce (safe under BF16 and Q8
                 // wires); callers restore -1e30f on masked cells from the mirrored mask after reduction.
                 ggml_set_op_params_i32(t_ij, 5, 1);
+            }
+        } else if (tensor->op == GGML_OP_GDP_NET &&
+                ggml_get_op_params_i32(tensor, 1) == GGML_GDP_MODE_TAPEFOLD &&
+                tensor->src[0] != nullptr && ggml_backend_buffer_is_meta(tensor->src[0]->buffer)) {
+            const ggml_backend_meta_split_state s0_ss = ggml_backend_meta_get_split_state(stc, tensor->src[0], /*assume_sync =*/ true);
+            if (s0_ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                int64_t s0_j = 0;
+                for (size_t s = 0; s < s0_ss.n_segments; s++) {
+                    s0_j += s0_ss.ne[s*n_simple_bufs + j] * s0_ss.nr[s];
+                }
+                const int64_t h_full = ggml_get_op_params_i32(tensor, 2);
+                GGML_ASSERT(h_full > 0 && tensor->src[0]->ne[0] > 0 && (h_full * s0_j) % tensor->src[0]->ne[0] == 0);
+                const int64_t h_local = (h_full * s0_j) / tensor->src[0]->ne[0];
+                GGML_ASSERT(h_local > 0);
+                ggml_set_op_params_i32(t_ij, 2, (int32_t) h_local);
             }
         }
         ggml_set_name(t_ij, tensor->name);
@@ -3796,17 +3971,6 @@ static bool ggml_backend_meta_is_gather_mul_mat(const ggml_tensor * node) {
         ggml_backend_meta_get_split_state(node->src[1], /*assume_sync =*/ false).axis == GGML_BACKEND_SPLIT_AXIS_0;
 }
 
-struct ggml_backend_meta_repeat_info {
-    struct seg {
-        int64_t  len;
-        uint32_t nr;
-    };
-    seg     segs[16] = {};
-    size_t  n_segs   = 0;
-    int64_t total    = 0;
-    bool    ok       = false;
-};
-
 // Recover segment repeat layout of a dim-split compute tensor (split_state flattens nr to 1 on compute ops).
 static ggml_backend_meta_repeat_info ggml_backend_meta_resolve_split_repeat_info(
         const ggml_tensor * t, std::map<const ggml_tensor *, ggml_backend_meta_repeat_info> & memo) {
@@ -3851,6 +4015,10 @@ static ggml_backend_meta_repeat_info ggml_backend_meta_resolve_split_repeat_info
         }
     } else if (t->op == GGML_OP_GATED_DELTA_NET) {
         res = ggml_backend_meta_resolve_split_repeat_info(t->src[5], memo);
+    } else if (t->op == GGML_OP_GDP_NET) {
+        res = ggml_backend_meta_resolve_split_repeat_info(t->src[0], memo);
+    } else if (t->op == GGML_OP_SSM_CONV) {
+        res = ggml_backend_meta_resolve_split_repeat_info(t->src[1], memo);
     } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
         res = ggml_backend_meta_resolve_split_repeat_info(t->src[0], memo);
     } else if (t->op == GGML_OP_VIEW || (t->op == GGML_OP_NONE && t->view_src != nullptr)) {
@@ -4362,8 +4530,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         if (n_subgraphs > 1) {
             // Under -sm tensor each token executes ~n_subgraphs subgraphs per GPU across decode/verify
             // shapes (27B has 226 distinct graphs vs the default 64). Raise the CUDA graph cache floor
-            // automatically so all per-token subgraphs fit (explicit GGML_CUDA_GRAPH_MAX still overrides).
-            const size_t want_graphs = std::min<size_t>(2048, std::max<size_t>(1024, 4 * n_subgraphs));
+            // automatically so hot per-token subgraphs fit, while capping it on tight VRAM (< 4 GiB free)
+            // so CUDA driver graph allocations do not crowd 24 GB headroom (explicit GGML_CUDA_GRAPH_MAX still overrides).
+            size_t min_free_mib = SIZE_MAX;
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_backend_dev_t simple_dev = ggml_backend_get_device(backend_ctx->backend_configs[j].backend);
+                if (simple_dev != nullptr && ggml_backend_dev_type(simple_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    size_t f = 0, t = 0;
+                    ggml_backend_dev_memory(simple_dev, &f, &t);
+                    if (t > 0) {
+                        min_free_mib = std::min<size_t>(min_free_mib, f >> 20);
+                    }
+                }
+            }
+            const size_t want_graphs =
+                    (min_free_mib < 4096) ? std::min<size_t>(256, std::max<size_t>(192, 2 * n_subgraphs)) :
+                                            std::min<size_t>(2048, std::max<size_t>(1024, 4 * n_subgraphs));
             if (want_graphs > backend_ctx->graph_cache_min_sent) {
                 typedef void (*set_graph_cache_min_t)(ggml_backend_t, size_t);
                 for (size_t j = 0; j < n_backends; j++) {
@@ -4907,7 +5089,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (cgraph_ij->n_nodes == 0) {
                     continue;
                 }
-                if (!skip_first && !pre_gather && !backend_ctx->subgraphs[i].post_allreduce && !bcj.cgraphs[i].has_compute) {
+                if (!skip_first && !pre_gather && !bcj.cgraphs[i].has_compute) {
                     continue;
                 }
                 ggml_tensor * mm_node    = nullptr;
@@ -5151,10 +5333,11 @@ static bool ggml_backend_meta_ai_mmv_group_barrier(const struct ggml_tensor * no
         if (axis == GGML_BACKEND_SPLIT_AXIS_0) {
             return true; // row-split weight -> SPLIT_AXIS_PARTIAL -> AllReduce boundary
         }
-        if (axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && node->src[1] != nullptr &&
+        if ((axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || axis == GGML_BACKEND_SPLIT_AXIS_NONE) &&
+                node->src[1] != nullptr &&
                 node->src[1]->op != GGML_OP_MUL && node->src[1]->op != GGML_OP_RMS_NORM &&
                 node->src[1]->op != GGML_OP_ADD) {
-            return true; // conservative pre_gather guard (mirrored weight reading non-norm activation)
+            return true; // conservative pre_gather / double-NONE AllReduce boundary guard
         }
     }
     return false;

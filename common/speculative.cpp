@@ -9229,6 +9229,30 @@ common_speculative_init_result::common_speculative_init_result(
         if (!has_draft) {
             common_speculative_mtp_cparams(params, cparams);
             if (cparams.draft_attn_window > 0) {
+                char arch_buf[32] = {};
+                const bool is_nemochonk = model_tgt != nullptr &&
+                        llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
+                        std::strcmp(arch_buf, "nemochonk") == 0;
+                if (is_nemochonk) {
+                    const bool had_sj = cparams.sj_kvarn_bits_k > 0 || cparams.sj_kvarn_bits_v > 0;
+                    if (had_sj) {
+                        // llama_model::create_memory() requires a plain (non-SJ-KVaRN) KV ring for draft_attn_window > 0.
+                        cparams.sj_kvarn_bits_k      = 0;
+                        cparams.sj_kvarn_bits_v      = 0;
+                        cparams.sj_kvarn_tail_max    = 0;
+                        cparams.sj_kvarn_flush_chunk = 0;
+                    }
+                    if (params.speculative.draft.cache_type_k == GGML_TYPE_COUNT &&
+                            (had_sj || params.speculative.draft.cache_type_sj_kvarn_default ||
+                             cparams.type_k == GGML_TYPE_F16 || cparams.type_k == GGML_TYPE_BF16)) {
+                        cparams.type_k = GGML_TYPE_Q8_0;
+                    }
+                    if (params.speculative.draft.cache_type_v == GGML_TYPE_COUNT &&
+                            (had_sj || params.speculative.draft.cache_type_sj_kvarn_default ||
+                             cparams.type_v == GGML_TYPE_F16 || cparams.type_v == GGML_TYPE_BF16)) {
+                        cparams.type_v = GGML_TYPE_Q8_0;
+                    }
+                }
                 LOG_INF("%s: MTP draft attention window = %d, sink = %d\n",
                         __func__, cparams.draft_attn_window, cparams.draft_attn_sink);
             }

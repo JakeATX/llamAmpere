@@ -1593,11 +1593,31 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (!model.no_alloc() && !getenv("LLAMA_LEAN_PROMPT")) {
         bool lean = false;
         size_t free = 0, total = 0;
-        if (model.hparams.n_expert > 0 && !model.devices.empty() &&
-            ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            const char * e = getenv("LLAMA_UB_SMALL_CARD_FREE_MIB");
-            ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
-            lean = card_is_small_total && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
+        if (model.hparams.n_expert > 0 && !model.devices.empty()) {
+            const auto dtype = ggml_backend_dev_type(model.devices[0].dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
+            } else if (dtype == GGML_BACKEND_DEVICE_TYPE_META) {
+                const size_t n_phys = ggml_backend_meta_dev_n_devs(model.devices[0].dev);
+                size_t min_free = SIZE_MAX;
+                for (size_t p = 0; p < n_phys; ++p) {
+                    ggml_backend_dev_t pdev = ggml_backend_meta_dev_simple_dev(model.devices[0].dev, p);
+                    if (!pdev || ggml_backend_dev_type(pdev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    size_t pf = 0, pt = 0;
+                    ggml_backend_dev_memory(pdev, &pf, &pt);
+                    if (pf < min_free) {
+                        min_free = pf;
+                        total    = pt;
+                    }
+                }
+                if (min_free != SIZE_MAX) {
+                    free = min_free;
+                }
+            }
+            if (total > 0) {
+                const char * e = getenv("LLAMA_UB_SMALL_CARD_FREE_MIB");
+                lean = card_is_small_total && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
+            }
         }
 #ifdef _WIN32
         _putenv_s("LLAMA_LEAN_PROMPT", lean ? "1" : "0");
