@@ -21,6 +21,8 @@ Every setting comes from the environment (the TESTQ job script sets it):
   FORBID_B   ERE that must be in no B log (false-fire check)       REQUIRE  ERE that must be in every log (both arms)
   SHOW       ERE: matching log lines are echoed per visit (e.g. the MoE cache size line)
   CARD_MIB   card size used for 'free' (default: nvidia-smi total; set 8192/10240/12288 for a VRAM-cap small-card emulation)
+  BALLAST_MIB  subtracted from every nvidia-smi sample (VRAM-cap emulation ballast = ceiling - cap)
+  BOOT_LONG  boot mode: 1 = the boot turn is PROMPT + BOOT_MSG (filled context)
   VRAM_CAP_MIB  peak card memory limit (default 23552)      MIN_FREE_MIB  boot mode: card free after the cells (default 0)
   DEC_RANGE  'lo,hi' plausible decode tok/s (speed; default 20,170); outside = INVALID-SUSPECT
   WANT_SHA   required commit prefix of $BIN/.rbuild2 commit= (exit 5 before any boot)
@@ -51,6 +53,9 @@ ENG, FORB, REQ, SHOW = E('ENGAGE_B', ''), E('FORBID_B', ''), E('REQUIRE', ''), E
 DEFAULT_BAD = r'CUDA error|out of memory|failed to allocate|GGML_ASSERT|Segmentation fault|graph_reserve.*fail|NaN detected'
 BAD = E('FORBID', DEFAULT_BAD)
 CAP = int(E('VRAM_CAP_MIB', '23552')); MIN_FREE = int(E('MIN_FREE_MIB', '0'))
+# GGML_CUDA_VRAM_CAP_MIB emulation holds a never-freed ballast of (ceiling - cap) MiB that nvidia-smi counts; the fit rule
+# (ggml-cuda.cu) is card-wide use minus the ballast. BALLAST_MIB is subtracted from every 1 Hz sample before peak/cap/free.
+BALLAST = int(E('BALLAST_MIB', '0'))
 DLO, DHI = (float(x) for x in E('DEC_RANGE', '20,170').split(','))
 BOOT_S, CELL_S = int(E('BOOT_S', '900')), int(E('CELL_S', '3600'))
 ARMENV = {'A': E('AENV_A', ''), 'B': E('AENV_B', '')}
@@ -164,7 +169,7 @@ def visit(k, arm):
 
     def sampler():
         while not stop[0]:
-            u, t = card_used(); peak[0] = max(peak[0], u); total[0] = int(E('CARD_MIB', '0')) or t or total[0]; time.sleep(1)
+            u, t = card_used(); u = u - BALLAST if u >= 0 else u; peak[0] = max(peak[0], u); total[0] = int(E('CARD_MIB', '0')) or t or total[0]; time.sleep(1)
     th = threading.Thread(target=sampler, daemon=True); th.start()
     p = subprocess.Popen(cmd, env=env, stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
     res = {'arm': arm, 'k': k, 'cells': [], 'err': ''}
@@ -188,7 +193,9 @@ def visit(k, arm):
                     if E('SHORT', '1') == '1':
                         res['cells'].append(('short', 0, cell(SHORT_MSG, 0, True)))
                 else:
-                    res['cells'].append(('boot', 0, cell(E('BOOT_MSG', SHORT_MSG), 0, True)))
+                    bm = E('BOOT_MSG', SHORT_MSG)
+                    # BOOT_LONG=1: the boot turn is the PROMPT text + BOOT_MSG (a filled context, worst case for the fit)
+                    res['cells'].append(('boot', 0, cell(PTEXT + '\n\n' + bm if E('BOOT_LONG', '0') == '1' else bm, 0, True)))
             except Exception as ex:
                 res['err'] = f'request failed: {ex}'
     finally:
