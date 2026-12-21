@@ -2179,7 +2179,8 @@ static int64_t pin_hit_min() {
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max,
-        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev, int32_t required_loop_passes) {
+        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev, int32_t required_loop_passes,
+        const std::function<void(size_t)> * make_room) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
     const auto loop_mismatch = [required_loop_passes](int32_t entry_passes) {
@@ -2486,9 +2487,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         return true;
     }
 
+    // RESTORE-ORDER: the caller frees KV cells for the pick; the pick is held out of `states` meanwhile, so a save the caller
+    // makes (and any eviction it triggers) cannot take it. It comes back at the back (most recently used).
+    const auto room_for_pick = [&]() {
+        if (make_room == nullptr || !*make_room || it_best == states.end()) {
+            return;
+        }
+        std::list<server_prompt_cache_state> held;
+        held.splice(held.begin(), states, it_best);
+        (*make_room)(it_best->prompt.tokens.size());
+        states.splice(states.end(), held, it_best);
+    };
+
     if (it_best != states.end() && best_pin_hit) {
         // [CKSYS] a sibling chat's entry shared only up to its pinned checkpoint: write a copy into the slot and keep the entry
         // (that chat's own cache stays whole), taking only the checkpoints inside the common prefix
+        room_for_pick();
         const int64_t t_start = ggml_time_us();
         if (!restore(*it_best, ctx_tgt, ctx_dft, id_slot, spec, /*keep=*/ true)) {
             states.erase(it_best); // GH #245: see the plain RAM restore below
@@ -2512,6 +2526,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     if (it_best != states.end()) {
+        room_for_pick();
         const int64_t t_start = ggml_time_us();
         const size_t  n_bytes = it_best->size(); // restore() may release the state buffers
 
