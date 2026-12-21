@@ -2792,6 +2792,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
+    // [MTPQ4] LLAMA_MTP_Q4=1 (default off; draft-side only, changes acceptance, not the verified output): the MTP block
+    // matrices (Q5_0 / Q8_0 on the 27B P76 file, 282 MiB) are read on every draft step; stored as Q4_0 they are 4.5 bpw.
+    bool mtp_q4 = false;
+    if (dev && !is_lazy && !ggml_backend_buft_is_host(buft) &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 && mtp_q4_wanted(tn, t_meta)) {
+        t_meta.type = GGML_TYPE_Q4_0;
+        t_meta.nb[0] = ggml_type_size(t_meta.type);
+        t_meta.nb[1] = ggml_row_size(t_meta.type, t_meta.ne[0]);
+        for (size_t dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+            t_meta.nb[dim] = t_meta.nb[dim - 1] * t_meta.ne[dim - 1];
+        }
+        mtp_q4 = true;
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -2806,6 +2820,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+    if (mtp_q4) {
+        mtp_q4_tensors.insert(tensor);
+    }
 
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
@@ -2814,6 +2831,36 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+bool llama_model_loader::mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const {
+    static const bool on = [] { const char * e = getenv("LLAMA_MTP_Q4"); return e && strcmp(e, "1") == 0; }();
+    if (!on || n_phys_trunk_layers == UINT32_MAX || tn.bid < 0 || (uint32_t) tn.bid < n_phys_trunk_layers ||
+            tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0) {
+        return false;
+    }
+    switch (tn.tensor) {
+        // the dense projections only: never routers, norms, indexers, experts (already 4-bit on Nano) or the head
+        case LLM_TENSOR_ATTN_Q: case LLM_TENSOR_ATTN_K: case LLM_TENSOR_ATTN_V: case LLM_TENSOR_ATTN_QKV:
+        case LLM_TENSOR_ATTN_OUT:
+        case LLM_TENSOR_FFN_GATE: case LLM_TENSOR_FFN_UP: case LLM_TENSOR_FFN_DOWN:
+        case LLM_TENSOR_FFN_GATE_SHEXP: case LLM_TENSOR_FFN_UP_SHEXP: case LLM_TENSOR_FFN_DOWN_SHEXP:
+        case LLM_TENSOR_NEXTN_EH_PROJ:
+            break;
+        default:
+            return false;
+    }
+    switch (t_meta.type) {
+        // plain wider-than-4.5-bpw types only (no rotated / slab / EXL3 forms: their decoded rows are not the weights)
+        case GGML_TYPE_F16: case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
+            break;
+        default:
+            return false;
+    }
+    return ggml_n_dims(&t_meta) == 2 && ggml_is_contiguous(&t_meta) &&
+            t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0 &&
+            ggml_row_size(GGML_TYPE_Q4_0, t_meta.ne[0]) < ggml_row_size(t_meta.type, t_meta.ne[0]);
 }
 
 bool llama_model_loader::hc_q8_wanted(const llm_tensor t) const {
@@ -3421,6 +3468,8 @@ bool llama_model_loader::load_all_data(
     size_t router_bf16_count = 0;
     size_t hc_q8_bytes = 0;
     size_t hc_q8_count = 0;
+    size_t mtp_q4_bytes = 0;
+    size_t mtp_q4_count = 0;
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
@@ -3486,6 +3535,41 @@ bool llama_model_loader::load_all_data(
             size_done += source_size;
             hc_q8_bytes += source_size - n_size;
             ++hc_q8_count;
+            continue;
+        }
+
+        // [MTPQ4] an MTP block matrix that create_tensor placed as Q4_0 (LLAMA_MTP_Q4=1): dequantize, quantize row by row
+        if (mtp_q4_tensors.count(cur) && weight->tensor->type != cur->type) {
+            const int64_t n_per_row = cur->ne[0];
+            const int64_t nrows     = ggml_nelements(cur) / n_per_row;
+            const auto *  tt        = ggml_get_type_traits(weight->tensor->type);
+            if (!cur->data || !cur->buffer || ggml_backend_buffer_is_host(cur->buffer) || tt->to_float == nullptr ||
+                    ggml_nelements(cur) != ggml_nelements(weight->tensor) || weight->tensor->ne[0] != n_per_row) {
+                throw std::runtime_error(format("invalid Q4_0 MTP allocation for '%s'", cur->name));
+            }
+            const size_t source_size = ggml_nbytes(weight->tensor);
+            std::vector<uint8_t> staging(use_mmap ? 0 : source_size);
+            const auto * source = static_cast<const uint8_t *>(load_data_range(*weight, 0, source_size, staging.data()));
+            // 64 rows at a time: Q4_0 rows are independent, so the bytes match a whole-tensor quantize
+            const int64_t chunk   = 64;
+            const size_t  src_row = ggml_row_size(weight->tensor->type, n_per_row);
+            const size_t  dst_row = ggml_row_size(GGML_TYPE_Q4_0, n_per_row);
+            std::vector<float>   f32(chunk * n_per_row);
+            std::vector<uint8_t> q(n_size);
+            size_t written = 0;
+            for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
+                const int64_t nr = std::min(chunk, nrows - r0);
+                for (int64_t r = 0; r < nr; ++r) {
+                    tt->to_float(source + (r0 + r) * src_row, f32.data() + r * n_per_row, n_per_row);
+                }
+                written += ggml_quantize_chunk(GGML_TYPE_Q4_0, f32.data(), q.data() + r0 * dst_row, 0, nr, n_per_row, nullptr);
+            }
+            GGML_ASSERT(written == n_size);
+            ggml_backend_tensor_set(cur, q.data(), 0, n_size);
+            size_done += source_size;
+            mtp_q4_bytes += source_size - n_size;
+            ++mtp_q4_count;
+            LLAMA_LOG_DEBUG("%s: [MTPQ4] %s %s -> q4_0\n", __func__, cur->name, ggml_type_name(weight->tensor->type));
             continue;
         }
 
@@ -3673,6 +3757,10 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
+    if (mtp_q4_count) {
+        LLAMA_LOG_INFO("%s: [MTPQ4] LLAMA_MTP_Q4: %zu MTP block matrices stored as Q4_0 on CUDA (draft only), %.2f MiB less weight storage\n",
+                __func__, mtp_q4_count, mtp_q4_bytes / 1048576.0);
+    }
     if (hc_q8_count) {
         LLAMA_LOG_INFO("%s: LLAMA_QWEN_HC_Q8: %zu HC tensors stored as Q8_0 on CUDA, %.2f MiB less weight storage\n",
                 __func__, hc_q8_count, hc_q8_bytes / 1048576.0);

@@ -8,6 +8,7 @@ Every setting comes from the environment (the TESTQ job script sets it):
   TAG        row id; output goes to $OUT (default /mnt/data/surge/wq/tq/out/$TAG)
   BIN        dir with llama-server            MODEL   gguf path           ARGS   server args (no -m/--port)
   MODE       speed | mu | greedy | boot | loop
+  ACC_TOL    speed: fail (ACC-DROP) when mean acceptance B - A < -ACC_TOL (0.01 = 1 point); INVALID without draft stats
   USERS      mu: concurrent users (default 4); each user gets the prompt rotated by i/USERS of its length (no shared prefix)
              unless SHARED=1 (all users the same prompt: shared-prefix case). mu headline = total generated tokens / wall per seed
   AENV_A/B   'K=V K=V' env per arm (all GGML_/LLAMA_ vars from the caller are dropped first)
@@ -318,6 +319,14 @@ if abs(d) > SUSP:
     sus.append(f'delta {d:+.1f}% > {SUSP:g}% (one change rarely moves speed this much)')
 if sus:
     print('VERDICT INVALID-SUSPECT ' + '; '.join(sus) + ' (look at the raw rows first)'); sys.exit(0)
+ACC_TOL = E('ACC_TOL', '')
+if ACC_TOL and acc['A'] and acc['B']:
+    dacc = st.mean(acc['B']) - st.mean(acc['A'])
+    print(f'ACC B - A {dacc:+.4f} (tolerance -{float(ACC_TOL):g})')
+    if dacc < -float(ACC_TOL):
+        print(f'VERDICT ACC-DROP acceptance {dacc * 100:+.2f} points (> {float(ACC_TOL) * 100:g} points), decode {d:+.2f}%'); sys.exit(0)
+elif ACC_TOL:
+    print('VERDICT INVALID ACC_TOL set but no draft acceptance in A or B (drafter not running?)'); sys.exit(0)
 same = all(x > 0 for x in per) or all(x < 0 for x in per)
 w = 'GAIN' if d > 1 and same else 'LOSS' if d < -1 and same else 'FLAT'
 print(f'VERDICT {w} decode {d:+.2f}% over {len(seeds)} paired seed(s) (screen; a gate needs 6 seeds ABBA)')
