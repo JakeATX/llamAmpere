@@ -1481,6 +1481,8 @@ struct llama_moe_cache::impl {
                 } else {
                     trace_scores = fopen(sp, "wb");
                     if (trace_scores == nullptr) {
+                        fclose(trace); // the dtor does not run for a throwing ctor
+                        trace = nullptr;
                         throw std::runtime_error(std::string("failed to open the MoE cache score trace ") + sp);
                     }
                     const uint32_t n_layer_u = (uint32_t) layers.size();

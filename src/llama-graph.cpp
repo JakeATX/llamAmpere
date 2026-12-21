@@ -4300,8 +4300,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
         // fork (EXPTRACE-REPLAY): with LLAMA_MOE_CACHE_TRACE_SCORES the cache lookup reads the scores the experts were picked
-        // from; an output is never reused by the allocator, so they are still there at the lookup (a view is not marked)
-        if (moe_cache != nullptr && selection_probs->view_src == nullptr && moe_cache->trace_scores_enabled()) {
+        // from; an output is never reused by the allocator, so they are still there at the lookup (a view is not marked).
+        // Only the <= 8-row ubatches the recorder writes: prompt chunks keep their buffers reusable.
+        if (moe_cache != nullptr && n_tokens <= 8 && selection_probs->view_src == nullptr && moe_cache->trace_scores_enabled()) {
             ggml_set_output(selection_probs);
         }
     }

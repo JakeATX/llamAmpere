@@ -351,7 +351,7 @@ int main(int argc, char ** argv) {
             const double ms = upload_ms(r, l);
             printf("  %12.3f", ms);
             if (base_ms >= 0.0) {
-                printf(" %9.2f", 1000.0 / (base_ms + ms));
+                printf(" %9.2f", base_ms + ms > 0.0 ? 1000.0 / (base_ms + ms) : -1.0);
             }
         }
         printf("\n");
@@ -428,7 +428,7 @@ int main(int argc, char ** argv) {
             for (size_t k = 0; k < links.size(); ++k) {
                 const double ms = upload_ms(r, links[k]);
                 fprintf(f, "%s\"%s\": {\"gbps\": %.3f, \"upload_ms\": %.6f, \"est_tps\": %.4f}", k ? ", " : "", js(links[k].name).c_str(),
-                        links[k].gbps, ms, base_ms >= 0.0 ? 1000.0 / (base_ms + ms) : -1.0);
+                        links[k].gbps, ms, base_ms >= 0.0 && base_ms + ms > 0.0 ? 1000.0 / (base_ms + ms) : -1.0);
             }
             fprintf(f, "}}%s\n", i + 1 < results.size() ? "," : "");
         }

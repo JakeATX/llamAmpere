@@ -170,8 +170,14 @@ static void by_hand(const std::vector<lookup> & recs, uint32_t n_layer, const st
 }
 
 int main() {
-    const char * tmpdir = getenv("TMPDIR");
-    const std::string dir = tmpdir && tmpdir[0] ? tmpdir : "/tmp";
+    std::string dir = "/tmp";
+    for (const char * v : { "TMPDIR", "TEMP", "TMP" }) {
+        const char * t = getenv(v);
+        if (t && t[0]) {
+            dir = t;
+            break;
+        }
+    }
     const std::string path = dir + "/test-moe-cache-replay-" + std::to_string(std::random_device{}()) + ".mct";
     const uint32_t n_layer = 6, n_used = 4, n_expert = 64;
     const std::vector<int32_t> layers = { 1, 2, 4, 5 }; // layers 0 and 3 are dense (not in the group)
@@ -423,9 +429,30 @@ int main() {
         c.reset_per_file = true;
         CHECK(mct_replayer(t2, c).run(two, err));
         CHECK(two.small.hits == 2 * one.small.hits && two.small.misses == 2 * one.small.misses);
+        c.nextpf = 8; // per-file NEXTPF counters add up over the predictor restarts
+        mct_result pf1, pf2;
+        CHECK(mct_replayer(tr, c).run(pf1, err));
+        CHECK(mct_replayer(t2, c).run(pf2, err));
+        CHECK(pf2.pf_experts == 2 * pf1.pf_experts && pf2.pf_used == 2 * pf1.pf_used && pf1.pf_experts > 0);
+        c.nextpf = 0;
         c.reset_per_file = false;
         CHECK(mct_replayer(t2, c).run(sess, err));
         CHECK(sess.small.misses != two.small.misses); // the cache state carries into the second file (the hot set drifts, so not fewer)
+    }
+
+    // an expert id outside the group is rejected by the reader (no out-of-range slot map or prefetch writes)
+    {
+        std::vector<lookup> bad = make_lookups(5, layers, n_expert, n_used, 3);
+        bad[7].ids[1] = (int32_t) n_expert;
+        const std::string pb = path + ".badid";
+        write_mct(pb, n_layer, n_used, n_expert, layers, nb2, 128, bad);
+        mct_trace tb;
+        CHECK(!mct_read(pb, tb, err) && err.find("expert id") != std::string::npos);
+        bad[7].ids[1] = -1;
+        write_mct(pb, n_layer, n_used, n_expert, layers, nb2, 128, bad);
+        mct_trace tb2;
+        CHECK(!mct_read(pb, tb2, err));
+        remove(pb.c_str());
     }
 
     // score traces (LLAMA_MOE_CACHE_TRACE_SCORES) and the decode router bias replay

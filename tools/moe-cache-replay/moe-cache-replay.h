@@ -157,6 +157,17 @@ static bool mct_read(const std::string & path, mct_trace & tr, std::string & err
         tr = std::move(h);
     }
     tr.file_start.push_back(tr.recs.size());
+    // the expert count of each layer's group (the largest group's for a layer in none): every id must be below it
+    uint32_t max_expert = 0;
+    std::vector<uint32_t> layer_expert(tr.n_layer, 0);
+    for (const mct_group & g : tr.groups) {
+        max_expert = std::max(max_expert, g.n_expert);
+        for (int32_t il : g.layers) {
+            if (il >= 0 && (uint32_t) il < tr.n_layer) {
+                layer_expert[il] = g.n_expert;
+            }
+        }
+    }
     while (pos < data.size()) {
         int32_t rec[3];
         if (data.size() - pos < sizeof(rec)) {
@@ -174,6 +185,15 @@ static bool mct_read(const std::string & path, mct_trace & tr, std::string & err
         tr.ids.resize(tr.ids.size() + rec[2]);
         memcpy(tr.ids.data() + r.off, data.data() + pos, (size_t) rec[2] * 4);
         pos += (size_t) rec[2] * 4;
+        const uint32_t ne = layer_expert[rec[0]] > 0 ? layer_expert[rec[0]] : max_expert;
+        for (uint32_t i = 0; i < r.n_ids; ++i) {
+            const int32_t e = tr.ids[r.off + i];
+            if (e < 0 || (uint32_t) e >= ne) {
+                err = path + ": record " + std::to_string(tr.recs.size() - tr.file_start.back()) + " has expert id " +
+                      std::to_string(e) + " outside 0.." + std::to_string(ne) + " (masked or corrupt routes are not supported)";
+                return false;
+            }
+        }
         tr.recs.push_back(r);
     }
     return true;
@@ -330,6 +350,13 @@ static int32_t mct_slots_for_mib(const mct_group & g, double mib, int32_t n_extr
     return lo >= n_expert_used ? (int32_t) lo : 0;
 }
 
+// appends a warning once (a reset per file or a repeated lookup does not repeat it)
+static void add_warn(mct_result & res, const std::string & w) {
+    if (res.warn.find(w) == std::string::npos) {
+        res.warn += w;
+    }
+}
+
 class mct_replayer {
 public:
     mct_replayer(const mct_trace & tr, const mct_config & cfg) : tr(tr), cfg(cfg) {}
@@ -344,6 +371,9 @@ public:
         for (size_t ir = 0; ir < tr.recs.size(); ++ir) {
             if (cfg.reset_per_file && next_file < tr.file_start.size() && ir == tr.file_start[next_file]) {
                 next_file++;
+                if (prefetch) {
+                    res.pf_used += prefetch->n_used; // setup() starts a new predictor
+                }
                 if (!setup(res, err)) {
                     return false;
                 }
@@ -351,7 +381,7 @@ public:
             step(tr.recs[ir], res);
         }
         if (prefetch) {
-            res.pf_used = prefetch->n_used;
+            res.pf_used += prefetch->n_used;
         }
         return true;
     }
@@ -370,7 +400,8 @@ private:
     std::vector<int32_t> group_of;   // [n_layer] -1: not cached
     std::vector<uint64_t> cpu_acc;   // [n_layer] CPU-share carry
     int32_t first_layer = -1;
-    uint64_t tokens_seen = 0;
+    uint64_t tokens_seen = 0; // decode tokens of this file (or run)
+    bool     counting = true;
     uint32_t cpu_share_q = 0;
     std::unique_ptr<llama_moe_prefetch> prefetch;
     std::vector<uint32_t> pf_pred;
@@ -435,7 +466,7 @@ private:
         }
         if (!cfg.prior_path.empty()) {
             if (cpu_tier) {
-                res.warn += "PFPRIOR is off with a CPU share (as in prior_load); ";
+                add_warn(res, "PFPRIOR is off with a CPU share (as in prior_load); ");
             } else if (!load_prior(res, err)) {
                 return false;
             }
@@ -467,6 +498,7 @@ private:
             pf_gen = 0;
         }
         tokens_seen = 0;
+        counting = cfg.skip_tokens <= 0;
         warned_scores = false;
         return true;
     }
@@ -504,8 +536,8 @@ private:
             n_used++;
         }
         if (n_bad > 0 || n_used == 0) {
-            res.warn += "prior " + cfg.prior_path + ": " + std::to_string(n_bad) + " bad lines, " + std::to_string(n_used) +
-                " usable of " + std::to_string(n_lines) + ": prior off (as the server); ";
+            add_warn(res, "prior " + cfg.prior_path + ": " + std::to_string(n_bad) + " bad lines, " + std::to_string(n_used) +
+                " usable of " + std::to_string(n_lines) + ": prior off (as the server); ");
             return true;
         }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -551,15 +583,19 @@ private:
             snapshot();
         }
         if (il == first_layer) {
-            tokens_seen += n_tok;
-            if (tokens_seen > (uint64_t) cfg.skip_tokens) {
+            // --skip-tokens counts decode (<= 8-row) tokens only; prompt chunks before the warm-up ends are not counted either
+            if (small_ub) {
+                tokens_seen += n_tok;
+            }
+            counting = cfg.skip_tokens <= 0 || tokens_seen > (uint64_t) cfg.skip_tokens;
+            if (counting) {
                 (small_ub ? res.tokens_small : res.tokens_large) += n_tok;
             }
         }
         if (ig < 0) {
             return; // the layer has no cache in this configuration
         }
-        const bool count = tokens_seen > (uint64_t) cfg.skip_tokens;
+        const bool count = counting;
         cgroup & g = groups[ig];
         const mct_group & tg = tr.groups[ig];
         // mirrors get_slot_map(): the cache serves a lookup only up to max_batch tokens and when its experts fit the slots
@@ -587,7 +623,7 @@ private:
         };
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids, r.n_ids, n_tok, n_used, g.n_zero, n_cpu, fills, cpu, n_hit, true, 0, nullptr, nullptr)) {
-            res.warn += "a lookup selected more experts than there are slots; ";
+            add_warn(res, "a lookup selected more experts than there are slots; ");
             return;
         }
         if (count) {
@@ -653,7 +689,7 @@ private:
         if (n_sc != (int32_t) tg.n_expert || n_sc < n_used) {
             if (!warned_scores) {
                 warned_scores = true;
-                res.warn += "score rows do not match the group's experts (bucket split?): those lookups keep the recorded ids; ";
+                add_warn(res, "score rows do not match the group's experts (bucket split?): those lookups keep the recorded ids; ");
             }
             return rec_ids;
         }
@@ -723,7 +759,9 @@ private:
             pf_gen = 1;
         }
         for (int32_t e : pred) {
-            pf_pred[e] = pf_gen;
+            if (e >= 0 && (size_t) e < pf_pred.size()) {
+                pf_pred[e] = pf_gen;
+            }
         }
         moe_cache_lru & lru = g.lru;
         auto keep = [&](int32_t s) {
