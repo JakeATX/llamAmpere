@@ -225,5 +225,95 @@ class EmpiricalBayesAntiOverfitTests(unittest.TestCase):
         self.assertAlmostEqual(tr, 0.90, places=6)
 
 
+GOLDEN_LEGACY = {  # compute_round2_interaction_scores at c3469e3ec, default config, input in test_legacy_golden_values
+    "code": {"blk.0.attn_v.weight|AIT2_U_U2W512": 1.0, "blk.0.attn_v.weight|AIT3_U_U2W512": 0.51,
+             "blk.1.ffn_up.weight|AIT2_U_U2W512": 1.05, "blk.1.ffn_up.weight|AIT3_U_U2W512": 0.3},
+    "web": {"blk.0.attn_v.weight|AIT2_U_U2W512": 1.5, "blk.0.attn_v.weight|AIT3_U_U2W512": 0.0,
+            "blk.1.ffn_up.weight|AIT2_U_U2W512": 0.9750000000000001, "blk.1.ffn_up.weight|AIT3_U_U2W512": 0.3},
+}
+
+class Round2SelfTermTests(unittest.TestCase):
+    """EXTREV-GRADALLOC: g_dot at the round-1 file holds the module's own error; the cross term must not."""
+
+    FMTS = ["AIT2_U_U2W512", "AIT3_U_U2W512", "AIT4_U_U2W512"]
+
+    def _module(self, seed, cross_scale=0.0, k1_idx=0):
+        # One synthetic module: input Hessian H (K x K, SPD), independent per-width errors (trellis-like, cos ~ 0),
+        # gradient at the round-1 file G = H E_k1 (own error) + G_cross (other modules' errors).
+        rng = np.random.default_rng(seed)
+        M, K = 16, 96
+        A = rng.standard_normal((K, K))
+        H = A @ A.T / K + 0.1 * np.eye(K)
+        E = {f: rng.standard_normal((M, K)) * 0.5 ** (2 * i) for i, f in enumerate(self.FMTS)}
+        k1 = self.FMTS[k1_idx]
+        G_cross = cross_scale * rng.standard_normal((M, K))
+        G = E[k1] @ H + G_cross
+        s = {f: 0.5 * float(np.sum((E[f] @ H) * E[f])) for f in self.FMTS}
+        gdot = {f: float(np.sum(G * (E[f] - E[k1]))) for f in self.FMTS}
+        s_eta = {f: 0.5 * float(np.sum(((E[f] - E[k1]) @ H) * (E[f] - E[k1]))) for f in self.FMTS}
+        true_cross = {f: float(np.sum(G_cross * (E[f] - E[k1]))) for f in self.FMTS}
+        name = "blk.0.ffn_up.weight"
+        tensors = classify_tensors([(name, 1024, 1024, 1)])
+        r1 = {"web": {(name, f): s[f] for f in self.FMTS}}
+        qctx = {"web": {(name, f): s[f] for f in self.FMTS}}
+        g = {"web": {(name, f): gdot[f] for f in self.FMTS}}
+        eta = {"web": {(name, f): s_eta[f] for f in self.FMTS}}
+        return name, tensors, {name: list(self.FMTS)}, {name: k1}, r1, qctx, g, eta, s, true_cross
+
+    def test_exact_mode_removes_self_term(self):
+        # No cross-layer coupling: the right round-2 score is the plain quadratic score for every width.
+        for seed, k1_idx in [(1, 0), (2, 1), (3, 2)]:
+            name, tensors, fmts, picks, r1, qctx, g, eta, s, _ = self._module(seed, 0.0, k1_idx)
+            cfg = SensitivityConfig(r2_self_term="exact")
+            adj = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g, cfg, r2_eta_fisher=eta)
+            for f in self.FMTS:
+                self.assertAlmostEqual(adj["web"][(name, f)], s[f], delta=1e-9 * max(s[f], 1.0), msg=(seed, f))
+            # Without measured eta Fisher, rho = 0 (uncorrelated codes) is close but not exact: the residual is
+            # alpha * the sampled cross product, small next to the removed bias alpha * (s(k) + s(k1)).
+            adj0 = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g, cfg)
+            k1 = picks[name]
+            for f in self.FMTS:
+                self.assertLess(abs(adj0["web"][(name, f)] - s[f]), 0.05 * (s[f] + s[k1]) + 1e-12, msg=(seed, f))
+
+    def test_exact_mode_keeps_true_cross_term(self):
+        name, tensors, fmts, picks, r1, qctx, g, eta, s, true_cross = self._module(7, cross_scale=0.02)
+        cfg = SensitivityConfig(r2_self_term="exact", r2_grad_alpha=1.0)
+        adj = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g, cfg, r2_eta_fisher=eta)
+        for f in self.FMTS:
+            cap = 0.5 * max(s[f], s[picks[name]])
+            want = max(0.0, s[f] + float(np.clip(true_cross[f], -cap, cap)))
+            self.assertAlmostEqual(adj["web"][(name, f)], want, delta=1e-9 * max(want, 1.0), msg=f)
+
+    def test_legacy_mode_has_self_term_bias(self):
+        # Documents the defect the exact mode fixes; legacy stays the default and is unchanged.
+        name, tensors, fmts, picks, r1, qctx, g, eta, s, _ = self._module(1, 0.0, k1_idx=1)  # round 1 picked 3-bit
+        legacy = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g)
+        dflt = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g, SensitivityConfig())
+        self.assertEqual(legacy, dflt)
+        down = (name, "AIT2_U_U2W512")
+        # A 3 -> 2 bit move is under-priced by alpha * (s2 + s3) ~ 37% of its loss, with no cross-layer reason.
+        self.assertLess(legacy["web"][down], 0.7 * s["AIT2_U_U2W512"])
+        exact = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g,
+                                                  SensitivityConfig(r2_self_term="exact"), r2_eta_fisher=eta)
+        self.assertAlmostEqual(exact["web"][down], s["AIT2_U_U2W512"], delta=1e-9 * s["AIT2_U_U2W512"])
+
+    def test_legacy_golden_values(self):
+        # Pinned output of the pre-EXTREV-GRADALLOC function (c3469e3ec) on a fixed input: flag-off identity.
+        raw_t = [("blk.0.attn_v.weight", 1024, 1024, 1), ("blk.1.ffn_up.weight", 1024, 1024, 1)]
+        tensors = classify_tensors(raw_t)
+        f2, f3 = "AIT2_U_U2W512", "AIT3_U_U2W512"
+        fmts = {t.name: [f2, f3] for t in tensors}
+        picks = {"blk.0.attn_v.weight": f2, "blk.1.ffn_up.weight": f3}
+        r1 = {d: {("blk.0.attn_v.weight", f2): 1.0, ("blk.0.attn_v.weight", f3): 0.3,
+                  ("blk.1.ffn_up.weight", f2): 1.05, ("blk.1.ffn_up.weight", f3): 0.3} for d in ("code", "web")}
+        qctx = {"web": {("blk.0.attn_v.weight", f2): 2.0, ("blk.0.attn_v.weight", f3): 0.4,
+                        ("blk.1.ffn_up.weight", f2): 0.9, ("blk.1.ffn_up.weight", f3): 0.3}}
+        g = {"web": {("blk.0.attn_v.weight", f3): -2.2, ("blk.1.ffn_up.weight", f2): 0.4},
+             "code": {("blk.0.attn_v.weight", f3): -0.1, ("blk.1.ffn_up.weight", f2): -0.3}}
+        adj = compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g)
+        want = GOLDEN_LEGACY
+        self.assertEqual({d: {f"{k[0]}|{k[1]}": v for k, v in adj[d].items()} for d in adj}, want)
+
+
 if __name__ == "__main__":
     unittest.main()
