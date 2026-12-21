@@ -3,6 +3,7 @@
 #include "amp_default_calib.h"
 #include "amp_graph_inspect.h"
 #include "amp_portability.h"
+#include "amp_tmask.h"
 #include "kld-topk.h"
 
 #include "ai4_v3_encode.h"
@@ -4780,6 +4781,9 @@ std::string amp_compute_yaqa_cache_hex(
         const std::string tag = amp_yaqa_mask_policy_tag();
         if (!tag.empty()) ysha.update_str(tag);
     }
+    if (opts.tmask) {
+        ysha.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
+    }
     return Sha256::to_hex(ysha.finish());
 }
 
@@ -4875,6 +4879,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             return sum;
         }
     }
+    if (opts.tmask && calib_text.empty()) {
+        sum.error_msg = "YAQA --tmask needs a masked calibration text file (tools/amp-quant/tmask_build.py)";
+        return sum;
+    }
+    if (!opts.tmask && amp_tmask_text_has_markers(calib_text)) {
+        printf("[amp-yaqa] %s\n", amp_tmask_off_warning());
+    }
 
     llama_backend_init();
     const uint64_t total_load_sz = (model_src.total_size_bytes > 0) ? model_src.total_size_bytes : model_sz;
@@ -4934,7 +4945,24 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const char * chat_tmpl = llama_model_chat_template(model, nullptr);
     const int64_t tok_pool_cap = std::clamp<int64_t>(opts.n_tokens, 4096LL, 4194304LL);
     std::vector<llama_token> all_toks;
-    if (calib_text.size() >= 256) {
+    std::vector<uint8_t> all_tgt; // EXTREV-MTOKLOSS token flags (only when opts.tmask)
+    if (opts.tmask) {
+        AmpTmaskCorpus tc;
+        std::string terr;
+        if (!amp_tmask_tokenize_corpus_vocab(vocab, calib_text, tc, &terr)) {
+            llama_model_free(model);
+            sum.error_msg = "YAQA " + terr;
+            return sum;
+        }
+        calib_text.clear();
+        calib_text.shrink_to_fit();
+        all_toks = std::move(tc.flat);
+        all_tgt  = std::move(tc.flat_tgt);
+        if ((int64_t) all_toks.size() > tok_pool_cap) {
+            all_toks.resize((size_t) tok_pool_cap);
+            all_tgt.resize((size_t) tok_pool_cap);
+        }
+    } else if (calib_text.size() >= 256) {
         std::vector<std::vector<llama_token>> dummy_docs;
         amp_tokenize_calib_docs_preserving_controls(
             vocab, amp_split_calib_text_docs_with_delims(calib_text), dummy_docs, all_toks);
@@ -4970,6 +4998,31 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     }
     const int32_t seq_len = std::clamp<int32_t>(opts.seq_len, 32, 512);
     const int64_t n_seqs  = std::max<int64_t>(1, opts.n_tokens / seq_len);
+
+    // EXTREV-MTOKLOSS: windows that hold model-written positions; logit grads are seeded only there and scaled by
+    // sqrt(positions / targets) so the Fisher factors stay a per-target-token mean (the finalize divides by positions).
+    std::vector<uint8_t> tm_lmask;
+    std::vector<size_t>  tm_wins;
+    float                tm_gscale = 1.0f;
+    if (opts.tmask) {
+        tm_lmask = amp_tmask_logit_mask(all_tgt);
+        tm_wins  = amp_tmask_window_starts(all_toks.size(), seq_len, tm_lmask);
+        if (tm_wins.empty()) {
+            llama_model_free(model);
+            sum.error_msg = "YAQA --tmask: no " + std::to_string(seq_len) + "-token window holds a model-written position";
+            return sum;
+        }
+        uint64_t n_tgt_visited = 0;
+        for (int64_t sq = 0; sq < n_seqs; ++sq) {
+            n_tgt_visited += amp_tmask_count(tm_lmask, tm_wins[(size_t) sq % tm_wins.size()], (size_t) seq_len);
+        }
+        const double c = (double) (n_seqs * (int64_t) seq_len) / (double) std::max<uint64_t>(1, n_tgt_visited);
+        tm_gscale = (float) std::sqrt(c);
+        printf("[amp-yaqa] TMASK ENGAGED: %zu target window(s) of %d, %llu model-written positions over %lld seqs (%.1f%%), grad scale %.4f\n",
+               tm_wins.size(), seq_len, (unsigned long long) n_tgt_visited, (long long) n_seqs,
+               100.0 / c, (double) tm_gscale);
+        fflush(stdout);
+    }
 
     const int32_t nt = (opts.n_threads > 0) ? opts.n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
 
@@ -5257,7 +5310,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
             for (int64_t sq = 0; sq < n_seqs; ++sq) {
                 const size_t avail_n = all_toks.size();
-                const size_t base_off = (size_t) sq * (size_t) seq_len;
+                const size_t base_off = opts.tmask ? tm_wins[(size_t) sq % tm_wins.size()] : (size_t) sq * (size_t) seq_len;
                 for (int32_t k = 0; k < seq_len; ++k) {
                     seq_toks[(size_t) k] = all_toks[(base_off + (size_t) k) % avail_n];
                 }
@@ -5268,6 +5321,22 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                               ((uint64_t) (sq + 1) * 0x9E3779B97F4A7C15ULL) ^
                                               ((uint64_t) (t + 1) * 0xBF58476D1CE4E5B9ULL) ^
                                               ((uint64_t) (draw_idx + 1) * 0x94D049BB133111EBULL);
+                    if (opts.tmask) {
+                        if (!tm_lmask[(base_off + (size_t) t) % avail_n]) {
+                            std::fill(gz_out, gz_out + n_vocab, 0.0f);
+                            return 0.0;
+                        }
+                        const double lt = (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20)
+                            ? amp_yaqa_sample_fisher_grad_sparse(
+                                  logits, n_vocab, opts.target,
+                                  opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
+                                  1, rng_seed, gz_out)
+                            : amp_yaqa_sample_fisher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                        if (lt >= 0.0) {
+                            for (int32_t v = 0; v < n_vocab; ++v) gz_out[v] *= tm_gscale;
+                        }
+                        return lt;
+                    }
                     if (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20) {
                         return amp_yaqa_sample_fisher_grad_sparse(
                             logits, n_vocab, opts.target,

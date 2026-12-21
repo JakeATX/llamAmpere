@@ -3,6 +3,7 @@
 #include "amp_default_calib.h"
 #include "amp_graph_inspect.h"
 #include "amp_portability.h"
+#include "amp_tmask.h"
 #include "kld-topk.h"
 
 #include "common.h"
@@ -1884,6 +1885,9 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(opts.structural_token_weight);
     s.update_pod(opts.high_entropy_weight);
     s.update_pod(opts.high_entropy_nats);
+    if (opts.tmask) {
+        s.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
+    }
     return Sha256::to_hex(s.finish());
 }
 
@@ -1939,6 +1943,27 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             sum.error_msg = "probe text file is too small (< 128 bytes)";
             return sum;
         }
+    }
+    // EXTREV-MTOKLOSS: --tmask needs a masked custom corpus; refuse combinations whose targets are undefined.
+    if (opts.tmask) {
+        if (opts.calib_text_path.empty()) {
+            sum.error_msg = "--tmask needs -f <masked calibration text> (tools/amp-quant/tmask_build.py)";
+            return sum;
+        }
+        if (opts.self_gen) {
+            sum.error_msg = "--tmask cannot be combined with --self-gen (self-generated text has no role spans)";
+            return sum;
+        }
+        if (!amp_tmask_text_has_markers(calib_text)) {
+            sum.error_msg = std::string("--tmask is on but '") + opts.calib_text_path + "' has no " + AMP_TMASK_ON + " markers";
+            return sum;
+        }
+        if (!probe_text.empty() && !amp_tmask_text_has_markers(probe_text)) {
+            sum.error_msg = std::string("--tmask is on but --probe-file '") + opts.probe_text_path + "' has no " + AMP_TMASK_ON + " markers";
+            return sum;
+        }
+    } else if (amp_tmask_text_has_markers(calib_text) || amp_tmask_text_has_markers(probe_text)) {
+        printf("[llama-amp-cal] %s\n", amp_tmask_off_warning());
     }
 
     llama_backend_init();
@@ -2017,11 +2042,31 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     const char * chat_tmpl = llama_model_chat_template(model, nullptr);
     size_t n_templated_segs = 0;
+    std::vector<uint8_t> tokens_tgt; // EXTREV-MTOKLOSS: token-level model-written flags for `tokens` (only when opts.tmask)
     if (!opts.calib_text_path.empty()) {
-        const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text);
         std::vector<std::vector<llama_token>> split_toks;
         std::vector<llama_token> file_flat_toks;
-        amp_tokenize_calib_docs_preserving_controls(vocab, doc_splits, split_toks, file_flat_toks);
+        if (opts.tmask) {
+            AmpTmaskCorpus tc;
+            std::string terr;
+            if (!amp_tmask_tokenize_corpus_vocab(vocab, calib_text, tc, &terr)) {
+                llama_model_free(model);
+                sum.error_msg = terr;
+                return sum;
+            }
+            const AmpTmaskStats ts = amp_tmask_stats(tc);
+            printf("[llama-amp-cal] TMASK ENGAGED: %llu session(s), %llu tokens, %llu model-written (%.1f%%), %llu span(s); "
+                   "probe scores model-written positions only, Pass-1 Hessians use all tokens\n",
+                   (unsigned long long) ts.n_docs, (unsigned long long) ts.n_tokens, (unsigned long long) ts.n_target,
+                   100.0 * ts.target_frac, (unsigned long long) ts.n_spans);
+            fflush(stdout);
+            split_toks = std::move(tc.docs);
+            file_flat_toks = std::move(tc.flat);
+            tokens_tgt = std::move(tc.flat_tgt);
+        } else {
+            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text);
+            amp_tokenize_calib_docs_preserving_controls(vocab, doc_splits, split_toks, file_flat_toks);
+        }
         tokens.insert(tokens.end(), file_flat_toks.begin(), file_flat_toks.end());
 
         const int32_t deep_doc_thresh = std::min<int32_t>(std::max<int32_t>(4096, opts.deep_ctx_len / 6), 16384);
@@ -2078,7 +2123,20 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         return sum;
     }
     std::vector<llama_token> probe_file_tokens;
-    if (opts.run_probe && !opts.probe_text_path.empty()) {
+    std::vector<uint8_t> probe_file_tgt; // EXTREV-MTOKLOSS (only when opts.tmask)
+    if (opts.run_probe && !opts.probe_text_path.empty() && opts.tmask) {
+        AmpTmaskCorpus pc;
+        std::string terr;
+        if (!amp_tmask_tokenize_corpus_vocab(vocab, probe_text, pc, &terr)) {
+            llama_model_free(model);
+            sum.error_msg = "--probe-file: " + terr;
+            return sum;
+        }
+        probe_file_tokens = std::move(pc.flat);
+        probe_file_tgt = std::move(pc.flat_tgt);
+        probe_text.clear();
+        probe_text.shrink_to_fit();
+    } else if (opts.run_probe && !opts.probe_text_path.empty()) {
         probe_file_tokens = common_tokenize(vocab, probe_text, /*add_special=*/false, /*parse_special=*/true);
         probe_text.clear();
         probe_text.shrink_to_fit();
@@ -2089,7 +2147,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
     }
     const int64_t min_needed = opts.n_tokens + ((opts.run_probe && opts.probe_text_path.empty()) ? opts.probe_tokens : 0);
-    if ((int64_t) tokens.size() < min_needed) {
+    if (opts.tmask) {
+        amp_tmask_repeat_to(tokens, tokens_tgt, (size_t) std::max<int64_t>(0, min_needed));
+    } else if ((int64_t) tokens.size() < min_needed) {
         const std::vector<llama_token> base_toks = tokens;
         const size_t base_n = base_toks.size();
         tokens.reserve((size_t) min_needed);
@@ -2851,8 +2911,26 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             }
         }
         const size_t ppool_end = probe_pool_off + probe_pool_len;
-        const AmpProbeSchedule probe_sched = amp_plan_probe_schedule(
-            candidate_starts, p_chunk, ppool_end, std::max<int32_t>(1, opts.probe_stride), max_probe_pos);
+        AmpProbeSchedule probe_sched;
+        if (opts.tmask) {
+            // EXTREV-MTOKLOSS: only chunks that hold model-written positions, and only those positions are scored.
+            const std::vector<uint8_t> pool_lmask = amp_tmask_logit_mask(probe_file_tokens.empty() ? tokens_tgt : probe_file_tgt);
+            candidate_starts = amp_tmask_probe_chunk_starts(probe_pool_off, probe_pool_len, p_chunk, p_chunks, pool_lmask);
+            probe_sched = amp_plan_probe_schedule_masked(
+                candidate_starts, p_chunk, ppool_end, std::max<int32_t>(1, opts.probe_stride), max_probe_pos, pool_lmask);
+            printf("[llama-amp-cal] TMASK probe: %zu chunk(s), %lld model-written position(s) scored (pool %zu tokens, %llu targets)\n",
+                   probe_sched.chunk_starts.size(), (long long) probe_sched.total_positions, probe_pool_len,
+                   (unsigned long long) amp_tmask_count(pool_lmask, probe_pool_off, probe_pool_len));
+            fflush(stdout);
+        } else {
+            probe_sched = amp_plan_probe_schedule(
+                candidate_starts, p_chunk, ppool_end, std::max<int32_t>(1, opts.probe_stride), max_probe_pos);
+        }
+        if (opts.tmask && max_probe_pos >= 1 && probe_sched.total_positions <= 0) {
+            llama_model_free(model);
+            sum.error_msg = "--tmask: the probe pool has no model-written positions in any probe chunk";
+            return sum;
+        }
         if (max_probe_pos < 1 || probe_sched.total_positions <= 0) {
             printf("[llama-amp-cal] WARNING: skipping Pass-2 probe (RAM-derived position budget=%lld)\n",
                    (long long) max_probe_pos);

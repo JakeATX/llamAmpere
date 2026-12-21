@@ -744,6 +744,16 @@ static bool launch_gpu_dequant_rows_to_f32(
 
 // In-place per-token tail-lumped KL (mode=0), smooth Charbonnier EAR (mode=1), or hybrid KL + w*EAR (mode=2) over full vocab.
 // Reads logits from d_gz [T, V] and overwrites d_gz [T, V] with exact analytical dL/dz.
+// EXTREV-MTOKLOSS: scale row t of the logit gradient by w[t] (w == 0 writes exact zeros).
+__global__ void amp_tmask_row_scale_kernel(float * gz, int32_t V, const float * w) {
+    const int32_t t = blockIdx.x;
+    const float wt = w[t];
+    float * row = gz + (size_t) t * (size_t) V;
+    for (int32_t v = threadIdx.x; v < V; v += blockDim.x) {
+        row[v] = (wt == 0.0f) ? 0.0f : row[v] * wt;
+    }
+}
+
 __global__ void amp_lumped_logit_grad_kernel(
         float * __restrict__ d_gz,
         int32_t n_vocab,
@@ -1429,7 +1439,9 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
     const bool has_klc = (targets.mode == 2 && (int32_t) targets.kl_counts.size() == T);
     const size_t n_klc = has_klc ? (size_t) T : 0u;
     const size_t n_aux_ints = n_off + n_ids + n_klc;
-    const size_t n_aux_flts = n_ids + (size_t) T;
+    const bool has_tw = !targets.token_w.empty();
+    if (has_tw && (int32_t) targets.token_w.size() != T) return false;
+    const size_t n_aux_flts = n_ids + (size_t) T + (has_tw ? (size_t) T : 0u);
     const size_t n_loss_f32 = (size_t) T * 2u;
 
     if (!s.reserve(s.d_a, s.cap_a, n_gz) ||
@@ -1482,7 +1494,13 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
     double lsum = 0.0;
     for (int32_t t = 0; t < T; ++t) {
         if (h_loss[(size_t) t] < 0.0 || !std::isfinite(h_loss[(size_t) t])) return false;
-        lsum += h_loss[(size_t) t];
+        lsum += has_tw ? (double) targets.token_w[(size_t) t] * h_loss[(size_t) t] : h_loss[(size_t) t];
+    }
+    if (has_tw) {
+        float * d_tw = d_ptl + (size_t) T;
+        if (cudaMemcpy(d_tw, targets.token_w.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        amp_tmask_row_scale_kernel<<<T, 256>>>(s.d_a, V, d_tw);
+        if (cudaGetLastError() != cudaSuccess) return false;
     }
 
     // Stream lm_head from GPU VRAM (or host-staged via d_wslice) into d_b and accumulate d_Gz @ d_b -> d_c [T, K_embd]
