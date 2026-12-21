@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <vector>
+
 struct common_speculative;
 
 // Resolve the cutoff on the MTP implementation's private copy of the draft parameters.
@@ -25,6 +27,26 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
 
 // convert type to string
 std::string common_speculative_type_to_str(enum common_speculative_type type);
+
+// cut a draft after its first end-of-generation token: nothing after it can be kept, so it is not worth verifying.
+// draft_q (per-token candidates, may be shorter or empty) follows. Returns the number of tokens removed.
+template <typename IsEog>
+size_t common_speculative_cut_after_eog(llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q,
+        IsEog && is_eog) {
+    size_t n = 0;
+    while (n < draft.size() && !is_eog(draft[n])) {
+        ++n;
+    }
+    if (n + 1 >= draft.size()) {
+        return 0;
+    }
+    const size_t removed = draft.size() - (n + 1);
+    draft.resize(n + 1);
+    if (draft_q.size() > draft.size()) {
+        draft_q.resize(draft.size());
+    }
+    return removed;
+}
 
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
