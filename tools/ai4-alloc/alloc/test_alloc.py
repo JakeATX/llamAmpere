@@ -284,6 +284,13 @@ class Round2SelfTermTests(unittest.TestCase):
             want = max(0.0, s[f] + float(np.clip(true_cross[f], -cap, cap)))
             self.assertAlmostEqual(adj["web"][(name, f)], want, delta=1e-9 * max(want, 1.0), msg=f)
 
+    def test_exact_mode_requires_grad_dot(self):
+        name, tensors, fmts, picks, r1, qctx, g, eta, s, _ = self._module(5)
+        del g["web"][(name, "AIT4_U_U2W512")]
+        with self.assertRaises(KeyError):
+            compute_round2_interaction_scores(tensors, fmts, picks, r1, qctx, g,
+                                              SensitivityConfig(r2_self_term="exact"), r2_eta_fisher=eta)
+
     def test_legacy_mode_has_self_term_bias(self):
         # Documents the defect the exact mode fixes; legacy stays the default and is unchanged.
         name, tensors, fmts, picks, r1, qctx, g, eta, s, _ = self._module(1, 0.0, k1_idx=1)  # round 1 picked 3-bit

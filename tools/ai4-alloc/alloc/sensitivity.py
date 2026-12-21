@@ -462,7 +462,9 @@ def _round2_scores_exact(
                 if fmt == k1:
                     cross = 0.0
                 else:
-                    g_dot = r2_grad_dot_delta.get(d, {}).get(key, 0.0)
+                    if key not in r2_grad_dot_delta.get(d, {}):
+                        raise KeyError(f"r2_self_term=exact needs grad_dot_delta[{d!r}][{key}]")
+                    g_dot = r2_grad_dot_delta[d][key]
                     eta_d = (r2_eta_fisher or {}).get(d, {})
                     if key in eta_d:
                         s_eta = max(float(eta_d[key]), 0.0)
