@@ -10,6 +10,7 @@
 #include "server-loop-guard.h"
 #include "server-warm-stagger.h"
 #include "server-chunkstall.h"
+#include "server-cb.h"
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
 #include "server-common.h"
@@ -3820,6 +3821,9 @@ private:
     server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
     // SWP-CHUNKSTALL (LLAMA_SERVER_CHUNKSTALL=1, default off): cap prompt work per round while writers wait, see header
     server_chunkstall             chunkstall = server_chunkstall::from_env();
+    // CB-ONECARD-96U (LLAMA_SERVER_CB=1, default off): KV budget admission + FIFO wait queue + draft gate, see server-cb.h
+    server_cb                     cb = server_cb::from_env();
+    int64_t                       cb_t_log_us = 0;
     int32_t                       chunkstall_round_writer_rows = 0; // this round's writer rows (set by pre_decode)
     int32_t                       chunkstall_round_prompt_rows = 0; // this round's prompt rows (set by pre_decode)
     bool                          chunkstall_round_ok          = true; // false: the round was cut short (cancel / error)
@@ -5475,7 +5479,8 @@ private:
                         callback_slot_state(replica_id, s->id, false, &toks, s->t_last_used);
                     }
                 }
-                queue_tasks.pop_deferred_task(id_slot, !params_base.slot_ctx.empty());
+                // CB-ONECARD-96U: a release frees budget for any waiting request, so every one is tried again in order
+                queue_tasks.pop_deferred_task(id_slot, !params_base.slot_ctx.empty() || cb.on);
             };
 
             slot.callback_on_save = [this](const llama_tokens & toks) {
@@ -7121,6 +7126,85 @@ private:
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
+    // CB-ONECARD-96U: the budget covers one unified KV pool. Split KV (one stream per slot, -c / -np cells each) and
+    // --slot-ctx (own D-share admission) keep their own limits; there only MAX_ACTIVE and the queue apply.
+    bool cb_budget_on() const {
+        return cb.on && params_base.kv_unified && params_base.slot_ctx.empty();
+    }
+
+    int64_t cb_pool_cells() const {
+        if (!cb_budget_on()) {
+            return 0;
+        }
+        return cb.pool((int64_t) llama_n_ctx(ctx_tgt), (int64_t) llama_elastic_kv_capacity_pos(ctx_tgt));
+    }
+
+    int64_t cb_task_claim(const server_task & t, int64_t pool) const {
+        const int64_t n_pred = t.params.n_predict != -1 ? t.params.n_predict : params_base.n_predict;
+        const int64_t cap    = pool > 0 ? std::min<int64_t>(pool, n_ctx_slot()) : (int64_t) n_ctx_slot();
+        return cb.claim((int64_t) t.n_tokens(), n_pred, t.need_sampling(), cap);
+    }
+
+    // returns true when the task was deferred (waits for budget / a slot) or answered (503); the caller stops there
+    bool cb_admission_hold(server_task & task) {
+        if (!cb.on) {
+            return false;
+        }
+        if (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL &&
+                task.type != SERVER_TASK_TYPE_EMBEDDING && task.type != SERVER_TASK_TYPE_RERANK) {
+            return false;
+        }
+        cb.prune([this](int id) { return queue_tasks.has_task(id); }, task.id);
+
+        const int64_t pool     = cb_pool_cells();
+        int32_t       n_active = 0;
+        int64_t       reserved = 0;
+        for (const auto & s : slots) {
+            if (!s.is_processing() || (s.task && s.task->params.warm)) {
+                continue; // a warm prefill is stopped for any foreground request
+            }
+            ++n_active;
+            if (s.task) {
+                reserved += cb.busy_claim(cb_task_claim(*s.task, pool), (int64_t) s.prompt.n_tokens());
+            }
+        }
+        const int32_t n_new    = 1 + (int32_t) task.child_tasks.size();
+        const int64_t need     = cb_task_claim(task, pool) * n_new;
+        const int32_t act_max  = cb.max_active > 0 ? std::min<int32_t>(cb.max_active, params_base.n_parallel) : 0;
+        const auto    v        = cb.decide(task.id, need, reserved, pool, n_active, act_max, n_new);
+
+        if (!cb.engaged_logged) {
+            cb.engaged_logged = true;
+            SRV_INF("[CB] ENGAGED: pool %lld cells (%s), gen reserve %d, margin %d, max active %d, queue max %d, fifo %d, "
+                    "draft off above %d / on at %d\n",
+                    (long long) pool, cb_budget_on() ? "unified budget" : "no budget: split KV or --slot-ctx",
+                    cb.gen_reserve, cb.margin, act_max > 0 ? act_max : params_base.n_parallel, cb.queue_max, (int) cb.fifo,
+                    cb.spec_off_above, cb.spec_on_at);
+        }
+        const int64_t t_now = ggml_time_us();
+        if (v != server_cb::ADMIT && (cb_t_log_us == 0 || t_now - cb_t_log_us > 10 * 1000 * 1000)) {
+            cb_t_log_us = t_now;
+            SRV_INF("[CB] task %d %s: need %lld + held %lld > pool %lld or %d/%d active; %zu waiting "
+                    "(admitted %llu, waited %llu, defers budget %llu active %llu fifo %llu, 503 %llu)\n",
+                    task.id, server_cb::verdict_name(v), (long long) need, (long long) reserved, (long long) pool,
+                    n_active, act_max > 0 ? act_max : params_base.n_parallel, cb.waiting.size(),
+                    (unsigned long long) cb.n_admitted, (unsigned long long) cb.n_waited,
+                    (unsigned long long) cb.n_wait_budget, (unsigned long long) cb.n_wait_active,
+                    (unsigned long long) cb.n_wait_fifo, (unsigned long long) cb.n_rejected);
+        }
+        switch (v) {
+            case server_cb::ADMIT:
+                return false;
+            case server_cb::REJECT_FULL:
+                send_error(task, string_format("server busy: %d requests are waiting for KV room (LLAMA_SERVER_CB_QUEUE_MAX)",
+                        cb.queue_max), ERROR_TYPE_UNAVAILABLE);
+                return true;
+            default:
+                queue_tasks.defer(std::move(task));
+                return true;
+        }
+    }
+
     bool try_clear_idle_slots() {
         bool res = false;
 
@@ -9641,6 +9725,11 @@ private:
                         }
                     }
 
+                    // CB-ONECARD-96U (LLAMA_SERVER_CB=1): wait for KV budget / an active place, in arrival order
+                    if (cb_admission_hold(task)) {
+                        break;
+                    }
+
                     // any foreground request stops background warm prefill first, so it never waits
                     // for more than the ubatch that is already in flight
                     stop_warm_slots("new request", server_warm_stagger::STOP_NEW_REQUEST);
@@ -10553,6 +10642,10 @@ private:
         LLAMA_HOSTPROF_SCOPE("srv.update_slots");
         retry_parked_warm(); // no-op unless LLAMA_SERVER_WARM_STAGGER parked a task
         slot_ctx_share_update();
+        // CB-ONECARD-96U: a waiting request that was cancelled must not hold the ones behind it until the next release
+        if (cb.on && !cb.waiting.empty() && cb.prune([this](int id) { return queue_tasks.has_task(id); }, -1) > 0) {
+            queue_tasks.pop_deferred_task(-1, true);
+        }
 
         llama_set_decode_phase(ctx_tgt, LLAMA_DECODE_PHASE_AUTOMATIC);
         if (ctx_dft) {
@@ -11074,6 +11167,18 @@ private:
             }
         }
 
+        // CB-ONECARD-96U draft gate (LLAMA_SERVER_CB_SPEC_OFF_ABOVE): above N generating users fresh rounds are plain steps
+        bool cb_spec_ok = true;
+        if (cb.on && spec && cb.spec_off_above > 0) {
+            const bool was_off = cb.spec_off;
+            cb_spec_ok = cb.spec_allowed((int32_t) generating.size());
+            if (was_off != cb.spec_off) {
+                SRV_INF("[CB] draft %s: %zu users generating (off above %d, on at %d; %llu plain rounds so far)\n",
+                        cb.spec_off ? "OFF" : "back ON", generating.size(), cb.spec_off_above, cb.spec_on_at,
+                        (unsigned long long) cb.n_spec_off_rounds);
+            }
+        }
+
         iterate(generating, [&](server_slot & slot) {
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -11092,6 +11197,12 @@ private:
                     if (fresh && xb >= 0) {
                         n_draft_max = xb;
                     }
+                }
+                // CB-ONECARD-96U draft gate: a fresh round becomes a plain step (same path as an XBYTE depth-0 round); a
+                // slot holding a partial draft or a replay finishes it first
+                if (!cb_spec_ok && draft_budget[slot.id] < 0 && slot.spec_draft.empty() && !slot.spec_smpl_after_verify &&
+                        slot.spec_replay_prefix.empty()) {
+                    n_draft_max = 0;
                 }
 
                 if (n_draft_max > 0) {
