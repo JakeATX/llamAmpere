@@ -177,7 +177,7 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 static bool server_restore_order_enabled() {
     static const bool v = [] {
         const char * e = getenv("LLAMA_SERVER_RESTORE_ORDER");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
     }();
     return v;
 }
@@ -1998,9 +1998,11 @@ struct server_slot {
                 n, saved->prompt.checkpoints.size(), lcp);
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t required_loop_passes = 0) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t required_loop_passes = 0,
+            const std::function<void(size_t)> & make_room = nullptr) {
         loop_guard = {};
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev, required_loop_passes);
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev, required_loop_passes,
+                                     make_room ? &make_room : nullptr);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -6675,14 +6677,15 @@ private:
                 const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
                 // [PARK] the pool is searched before the RAM cache (1 = restored, 0 = no pick, -1 = failed)
                 const int park_res = park_pool ? ret->park_load(*park_pool, prompt_cache.get(), task.tokens, req_loop_passes, park_make_room) : 0;
-                if (park_res == 0 && server_restore_order_enabled()) {
-                    // RESTORE-ORDER (default on, LLAMA_SERVER_RESTORE_ORDER=0 = old order): a unified KV pool that cannot
-                    // hold this prompt next to the idle slots saves and clears the least recently used idle slots BEFORE the
-                    // RAM restore. Old order: the restore failed ("failed to find N available cells", entry lost) and the
-                    // conversation was read again; the idle slots were cleared only after the launch. A pool with room: no-op.
-                    make_kv_room(ret, task.tokens.size(), park_pool != nullptr);
+                // RESTORE-ORDER (default on, LLAMA_SERVER_RESTORE_ORDER=0 = old order): when the RAM cache picks an entry that a
+                // full unified KV pool cannot hold next to the idle slots, the least recently used idle slots are saved and
+                // cleared BEFORE it is restored (the pick is held out of the cache meanwhile). Old order: the restore failed
+                // ("failed to find N available cells", entry lost) and the conversation was read again. No pick / room: no-op.
+                std::function<void(size_t)> ram_make_room;
+                if (server_restore_order_enabled()) {
+                    ram_make_room = [&](size_t need) { make_kv_room(ret, need, park_pool != nullptr); };
                 }
-                if (park_res < 0 || (park_res == 0 && !ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes))) {
+                if (park_res < 0 || (park_res == 0 && !ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes, ram_make_room))) {
                     ret->prompt_clear();
                 } else {
                     if (parked_uid != 0) {
@@ -7558,6 +7561,17 @@ private:
         const uint32_t cap_pos   = llama_elastic_kv_capacity_pos(ctx_tgt);
         const size_t   n_ctx_all = cb_pool > 0 ? (size_t) cb_pool
                                  : (cap_pos > 0 ? std::min<size_t>(llama_n_ctx(ctx_tgt), cap_pos) : (size_t) llama_n_ctx(ctx_tgt));
+        // the RAM cache already holds this whole prompt (prompt_save returns no entry then): clearing loses nothing
+        const auto ram_covers = [&](const server_prompt & p) {
+            for (const auto & st : prompt_cache->states) {
+                if ((size_t) st.prompt.tokens.get_common_prefix(p.tokens) == p.tokens.size() &&
+                        (st.prompt.loop_passes <= 0 || p.loop_passes <= 0 || st.prompt.loop_passes == p.loop_passes)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::unordered_set<const server_slot *> kept; // idle slots that could not be saved: never cleared, the next one is tried
         for (;;) {
             size_t used = 0;
             server_slot * pick = nullptr;
@@ -7570,7 +7584,8 @@ private:
                     continue;
                 }
                 used += o.prompt.n_tokens();
-                if (!o.is_processing() && o.prompt.n_tokens() > 0 && (pick == nullptr || o.t_last_used < pick->t_last_used)) {
+                if (!o.is_processing() && o.prompt.n_tokens() > 0 && kept.count(&o) == 0 &&
+                        (pick == nullptr || o.t_last_used < pick->t_last_used)) {
                     pick = &o;
                 }
             }
@@ -7578,14 +7593,19 @@ private:
                 return;
             }
             bool covered = false;
-            if (!park || (pick->park_save(*park_pool, prompt_cache.get(), "idle slot, to make room for a restore", &covered) == 0 && !covered)) {
-                // the park pool is off or cannot take it next to a protected pick: the RAM prompt cache keeps it
-                if (pick->prompt_save(*prompt_cache, true) == nullptr) {
-                    return; // nowhere to keep it: never clear the only copy
-                }
-                prompt_cache->update(); // a staged (disk-tier) save is spilled before the next one
-            }
+            bool parked  = false;
             if (park) {
+                parked = pick->park_save(*park_pool, prompt_cache.get(), "idle slot, to make room for a restore", &covered) != 0 || covered;
+            }
+            if (!parked) {
+                // the park pool is off or cannot take it next to a protected pick: the RAM prompt cache keeps it
+                if (pick->prompt_save(*prompt_cache, true) != nullptr) {
+                    prompt_cache->update(); // a staged (disk-tier) save is spilled before the next one
+                } else if (!ram_covers(pick->prompt)) {
+                    kept.insert(pick); // nowhere to keep it: never clear the only copy
+                    continue;
+                }
+            } else {
                 park_pool->n_idle_park++;
             }
             SLT_INF(*pick, "saved and cleared idle slot (%d tokens) before a restore of %zu tokens: %zu + %zu > %zu KV cells\n",
