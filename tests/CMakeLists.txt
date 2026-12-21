@@ -293,6 +293,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-spec-tree1seq-hybrid PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-spec-lookconf.cpp)
     llama_build_and_test(test-spec-dgate.cpp)     # DGATE: LLAMA_SPEC_DGATE parser
+    llama_build_and_test(test-spec-cinf.cpp)      # CINF calibrated copy gate + LLAMA_SPEC_SUFFIX automaton (pure, no model)
     llama_build_and_test(test-spec-xbyte.cpp)     # [XBYTE] cost-aware draft depth (pure, no model)
     llama_build_and_test(test-spec-cohort.cpp)    # fixed-width multi-user draft cohort (pure, no model)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)

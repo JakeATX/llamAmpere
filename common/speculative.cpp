@@ -8252,6 +8252,7 @@ struct common_speculative {
 
     // hybrid 4-gram prompt-lookup relay (--spec-hybrid-ngram, LLAMA_SPEC_HYBRID_NGRAM), see speculative-hybrid-ngram.h
     common_spec_hybrid_ngram_params             hybrid_ngram {};
+    common_spec_cinf_params                     cinf {}; // LLAMA_SPEC_CINF / LLAMA_SPEC_SUFFIX (speculative-cinf.h), default off
     std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state {}; // [n_seq]
     common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 
@@ -9843,6 +9844,20 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
         }
     }
+    {
+        const auto cx = common_spec_cinf_params::from_env();
+        if (cx.on || cx.suffix) {
+            if (result->hybrid_ngram_impl != nullptr && result->hybrid_ngram.enabled) {
+                result->cinf = cx;
+                LOG_INF("%s: copy relay: calibrated gate (LLAMA_SPEC_CINF) %s, suffix automaton (LLAMA_SPEC_SUFFIX) %s "
+                        "(min=%d, rho=%.3f, rho_wide=%.3f@>%d rows, delta=%.3f, rs_pen=%.2f, margin=%.2f, max_tokens=%d)\n",
+                        __func__, cx.on ? "on" : "off", cx.suffix ? "on" : "off", cx.min_len, cx.rho, cx.rho_wide,
+                        cx.rows_fast, cx.delta, cx.rs_pen, cx.margin, cx.max_tokens);
+            } else {
+                LOG_WRN("%s: LLAMA_SPEC_CINF / LLAMA_SPEC_SUFFIX set but the hybrid copy relay is not engaged: ignored\n", __func__);
+            }
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -10406,7 +10421,7 @@ void common_speculative_draft(common_speculative * spec) {
             hs.cooled_last = false;
             if (dp.prompt != nullptr && dp.n_hybrid_ngram_max > 0) {
                 llama_tokens span = hs.propose(spec->hybrid_ngram, dp.prompt->data(), (int32_t) dp.prompt->size(),
-                        dp.id_last, dp.n_hybrid_ngram_max, dp.n_hybrid_ngram_rs_cap);
+                        dp.id_last, dp.n_hybrid_ngram_max, dp.n_hybrid_ngram_rs_cap, &spec->cinf);
                 if (!span.empty()) {
                     if (require_all_hits) {
                         pending_spans[i] = std::move(span);
@@ -10905,6 +10920,12 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             }
         }
 
+        // calibrated copy gate: a drafter round (relay, copy-first and copy-json spans returned above) feeds the
+        // drafter's measured rate the gate compares copies against; with a copy tail, only the drafter's own block
+        if (spec->cinf.on && seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size() && n_drafted > 0) {
+            spec->hybrid_ngram_state[seq_id].cinf.on_model_round(spec->cinf, n_acc_stat, n_drafted);
+        }
+
         if (spec->dgate_log.enabled) {
             spec->dgate_log.on_accept(seq_id, n_acc_stat, n_drafted);
         }
@@ -11009,6 +11030,20 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     i, hs.n_lookups, hs.n_hits, hs.n_rounds, hs.n_gen, hs.n_acc,
                     hs.n_gen > 0 ? 100.0 * (double) hs.n_acc / (double) hs.n_gen : 0.0,
                     hs.n_full, hs.n_poor, hs.n_cooled, hs.max_k);
+        }
+    }
+
+    if (spec->cinf.on || spec->cinf.suffix) {
+        for (size_t i = 0; i < spec->hybrid_ngram_state.size(); ++i) {
+            const auto & cx = spec->hybrid_ngram_state[i].cinf;
+            if (cx.n_match == 0 && cx.n_sam == 0 && cx.n_scored == 0) {
+                continue;
+            }
+            LOG_INF("statistics copy gate: seq = %zu, #matches = %" PRIu64 ", #copied = %" PRIu64 ", #automaton = %" PRIu64
+                    ", max match = %d, shadow tokens = %" PRIu64 "/%" PRIu64 " (%.1f%%), drafter acc/round = %.2f\n",
+                    i, cx.n_match, cx.n_copy, cx.n_sam, cx.max_len, cx.n_tok_ok, cx.n_tok_ck,
+                    cx.n_tok_ck > 0 ? 100.0 * (double) cx.n_tok_ok / (double) cx.n_tok_ck : 0.0,
+                    cx.model_n > 0 ? cx.model_acc / cx.model_n : 0.0);
         }
     }
 
