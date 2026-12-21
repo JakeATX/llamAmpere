@@ -920,17 +920,99 @@ static void test_multi_round(llama_model * model) {
     printf("  [PASS] Regime G: 8 consecutive tree verify + compact rounds\n");
 }
 
+static void test_ahead_stage_and_seq_rm(llama_model * model) {
+    // Regime H: fixed-tail SJ-KVaRN (tail_max == 0, Nano default) + suffix seq_rm() st.N sync
+    // + ahead_can_stage() / ahead_commit_rows() across a seal boundary.
+    {
+        const sj_cfg cfg = { "4/4 fixed-tail ahead", 4, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, 256, 0, 0, 0 };
+        llama_context * ctx = make_ctx(model, cfg, 1, 128, 128, 2048);
+        llama_kv_cache * kv = cache_of(ctx);
+
+        // Prefill [0, 512) in 128-token ubatches: last ubatch starts at pos0=384, so B stays 128 (sink).
+        decode_range(ctx, 0, 512, 128, 11);
+        require(kv->get_sj_kvarn_sealed_end(0) == 128, "fixed-tail prefill B should be 128");
+        require(kv->get_sj_kvarn_visible_end() == 512, "fixed-tail prefill N should be 512");
+        // At pos=512 with B=128, tail=256, group=128: a seal (B -> 256) is due, so ahead_can_stage must decline.
+        require(!kv->ahead_can_stage(0, 512, 4), "ahead_can_stage must decline at fixed-tail seal boundary");
+
+        // Normal decode at pos=512 triggers the seal (B -> 256, N -> 513).
+        decode_range(ctx, 512, 513, 1, 11);
+        require(kv->get_sj_kvarn_sealed_end(0) == 256, "fixed-tail post-seal B should be 256");
+        require(kv->get_sj_kvarn_visible_end() == 513, "fixed-tail post-seal N should be 513");
+        // Next seal is not due until pos=640 (256 + 256 + 128), so tail_max == 0 must allow staging.
+        require(kv->ahead_can_stage(0, 513, 4), "ahead_can_stage must allow fixed-tail non-seal pos");
+
+        // Speculative draft writes [513, 516) then rolls back via seq_rm(0, 513, -1): st.N must drop back to 513.
+        decode_range(ctx, 513, 516, 3, 12);
+        require(kv->get_sj_kvarn_visible_end() == 516, "spec draft N should be 516");
+        require(llama_memory_seq_rm(llama_get_memory(ctx), 0, 513, -1), "suffix seq_rm above B failed");
+        require(kv->get_sj_kvarn_visible_end() == 513, "suffix seq_rm above B must sync st.N back to 513");
+        require(kv->ahead_can_stage(0, 513, 4), "ahead_can_stage must stay true after suffix seq_rm rollback");
+
+        // Full draft-ahead lifecycle: stage 4 rows [513..516], roll back CPU metadata, commit 2 catchup + 1 draft row.
+        decode_range(ctx, 513, 517, 4, 13);
+        require(kv->get_sj_kvarn_sealed_end(0) == 256, "staged draft-ahead decode must not advance B");
+        require(llama_memory_seq_rm(llama_get_memory(ctx), 0, 513, -1), "draft-ahead rollback seq_rm failed");
+        require(kv->get_sj_kvarn_visible_end() == 513, "draft-ahead rollback must restore st.N");
+        require(kv->ahead_can_stage(0, 513, 3), "ahead_can_stage must allow commit after rollback");
+        require(kv->ahead_commit_rows(0, 513, 2, 516, true, ctx), "ahead_commit_rows failed on fixed-tail SJ-KVaRN");
+        require(kv->get_sj_kvarn_visible_end() == 516, "ahead_commit_rows must advance st.N to 516");
+
+        // Advance up to the next seal boundary (pos=640) and verify decline -> seal -> re-allow.
+        decode_range(ctx, 516, 640, 31, 14);
+        require(kv->get_sj_kvarn_sealed_end(0) == 256, "B should still be 256 before pos=640");
+        require(!kv->ahead_can_stage(0, 640, 4), "ahead_can_stage must decline at next fixed-tail seal boundary");
+        decode_range(ctx, 640, 641, 1, 14);
+        require(kv->get_sj_kvarn_sealed_end(0) == 384, "seal at pos=640 must advance B to 384");
+        require(kv->ahead_can_stage(0, 641, 4), "ahead_can_stage must re-allow after seal");
+
+        llama_free(ctx);
+    }
+
+    // Adaptive-tail SJ-KVaRN (tail=256, tail_max=512): allow below tail_max, decline once due, sync N on seq_rm.
+    {
+        const sj_cfg cfg = { "4/4 adaptive-tail ahead", 4, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, 256, 512, 0, 0 };
+        llama_context * ctx = make_ctx(model, cfg, 1, 128, 128, 2048);
+        llama_kv_cache * kv = cache_of(ctx);
+
+        decode_range(ctx, 0, 636, 128, 21);
+        require(kv->get_sj_kvarn_sealed_end(0) == 128, "adaptive prefill B should be 128");
+        require(kv->ahead_can_stage(0, 636, 4), "adaptive-tail below B + tail_max (640) must allow");
+        decode_range(ctx, 636, 639, 3, 22);
+        require(llama_memory_seq_rm(llama_get_memory(ctx), 0, 636, -1), "adaptive suffix seq_rm failed");
+        require(kv->get_sj_kvarn_visible_end() == 636, "adaptive suffix seq_rm must sync st.N");
+        require(kv->ahead_can_stage(0, 636, 4), "adaptive-tail must allow after seq_rm");
+
+        decode_range(ctx, 636, 640, 4, 23);
+        require(!kv->ahead_can_stage(0, 640, 4), "adaptive-tail at B + tail_max (640) must decline");
+
+        llama_free(ctx);
+    }
+
+    printf("  [PASS] Regime H: SJ-KVaRN ahead_can_stage + suffix seq_rm st.N sync (fixed + adaptive tail)\n");
+}
+
 int main(int argc, char ** argv) {
-    bool check_lsa = false;
+    bool check_lsa   = false;
+    bool check_ahead = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--check-lsa") == 0) {
             check_lsa = true;
+        } else if (strcmp(argv[i], "--check-ahead") == 0) {
+            check_ahead = true;
         }
     }
 
     llama_backend_init();
     try {
         llama_model * model = make_model();
+        if (check_ahead) {
+            test_ahead_stage_and_seq_rm(model);
+            llama_model_free(model);
+            llama_backend_free();
+            printf("test-sjkvarn-tree1seq (--check-ahead): PASS\n");
+            return 0;
+        }
         if (check_lsa) {
             const sj_cfg cfg = { "4/4 LSA", 4, 4, GGML_TYPE_F32, GGML_TYPE_TQ6_0, GGML_TYPE_F16, 256, 512, 0, 0 };
             llama_context * ctx = make_ctx(model, cfg);
@@ -953,6 +1035,7 @@ int main(int argc, char ** argv) {
         test_sink_straddle(model);
         test_declined_split_ubatch(model);
         test_multi_round(model);
+        test_ahead_stage_and_seq_rm(model);
         llama_model_free(model);
     } catch (const std::exception & err) {
         fprintf(stderr, "FAIL: %s\n", err.what());

@@ -739,8 +739,78 @@ static void test_sampler_peek_pq_draws() {
         common_sampler_free(smpl);
     }
 
+    // 5. Reasoning budget (Nano default chat template answer-reserve lifecycle with no_reopen ban):
+    //    FORCING -> ineligible; once forced end sequence completes (REASONING_BUDGET_DONE),
+    //    pq + common_sampler_peek_pq_draws become eligible & non-mutating again (pq=1 ready),
+    //    while bare backend_verify remains guarded when a start-token ban is active.
+    {
+        common_params_sampling sp;
+        sp.temp                   = 1.0f;
+        sp.top_k                  = 20;
+        sp.top_p                  = 0.95f;
+        sp.seed                   = 777u;
+        sp.spec_lossy             = true;
+        sp.reasoning_budget_start  = { 1 };        // e.g. [THINK]
+        sp.reasoning_budget_end    = { { 2 } };    // e.g. [/THINK]
+        sp.reasoning_budget_forced = { 2 };
+        sp.reasoning_budget_tokens = 2;
+        common_sampler * smpl = common_sampler_init(model, sp);
+        assert(smpl != nullptr);
+        // Enter COUNTING (start token 1), exhaust budget (2 tokens), enter FORCING
+        common_sampler_accept(smpl, 1, true);
+        common_sampler_accept(smpl, 3, true);
+        common_sampler_accept(smpl, 4, true);
+        double d1[4] = {}, d2[4] = {};
+        assert(!common_sampler_peek_pq_draws(smpl, d1, 4));
+        assert(common_sampler_get_backend_verify(smpl) == nullptr);
+        // Block reopen (as answer reserve does on Nano) and complete forced end token 2 -> DONE
+        assert(common_sampler_reasoning_block_reopen(smpl));
+        common_sampler_accept(smpl, 2, true);
+        std::vector<llama_token> done_bans;
+        assert(common_sampler_reasoning_done_bans(smpl, done_bans) && done_bans.size() == 1 && done_bans[0] == 1);
+        assert(common_sampler_pq_supported(smpl));
+        assert(common_sampler_peek_pq_draws(smpl, d1, 4));
+        assert(common_sampler_peek_pq_draws(smpl, d2, 4));
+        for (int i = 0; i < 4; ++i) {
+            assert(d1[i] == d2[i]);
+            assert(d1[i] >= 0.0 && d1[i] < 1.0);
+        }
+        // Bare backend_verify stays nullptr when done_bans is non-empty so GPU cannot ignore the [THINK] ban
+        assert(common_sampler_get_backend_verify(smpl) == nullptr);
+        common_sampler_free(smpl);
+    }
+
+    // 5b. Reasoning budget DONE without no_reopen (can still re-enter COUNTING on a new start tag):
+    //     both peek_pq_draws and get_backend_verify stay ineligible until reopen is blocked.
+    {
+        common_params_sampling sp;
+        sp.temp                   = 1.0f;
+        sp.top_k                  = 20;
+        sp.top_p                  = 0.95f;
+        sp.seed                   = 888u;
+        sp.spec_lossy             = true;
+        sp.reasoning_budget_start  = { 1 };
+        sp.reasoning_budget_end    = { { 2 } };
+        sp.reasoning_budget_forced = { 2 };
+        sp.reasoning_budget_tokens = 1;
+        common_sampler * smpl = common_sampler_init(model, sp);
+        assert(smpl != nullptr);
+        common_sampler_accept(smpl, 1, true); // COUNTING
+        common_sampler_accept(smpl, 2, true); // natural end -> DONE, but no_reopen is false
+        double d[4] = {};
+        std::vector<llama_token> done_bans;
+        assert(!common_sampler_reasoning_done_bans(smpl, done_bans));
+        assert(!common_sampler_peek_pq_draws(smpl, d, 4));
+        assert(common_sampler_get_backend_verify(smpl) == nullptr);
+        // Once reopen is blocked, DONE with 1-token ban becomes pq-eligible
+        assert(common_sampler_reasoning_block_reopen(smpl));
+        assert(common_sampler_reasoning_done_bans(smpl, done_bans) && done_bans.size() == 1);
+        assert(common_sampler_peek_pq_draws(smpl, d, 4));
+        common_sampler_free(smpl);
+    }
+
     llama_model_free(model);
-    printf("  [6/6] common_sampler_peek_pq_draws (non-mutating + greedy/lossy/grammar gates): PASS\n");
+    printf("  [6/6] common_sampler_peek_pq_draws (non-mutating + greedy/lossy/grammar/rbudget-DONE gates): PASS\n");
 }
 
 int main() {

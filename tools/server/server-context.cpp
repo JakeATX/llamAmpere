@@ -13369,9 +13369,14 @@ private:
                                 }
                             }
                         }
-                        draft_ahead_armed = common_speculative_draft_ahead_arm_verify_pq(
-                                spec.get(), slot.id, batch.view.tokens[0].pos[0],
-                                batch.view.tokens[0].id, slot.spec_draft.data(), n_d, pq_ptr);
+                        // On temp > 0 sampled requests, launching draft-ahead without pq_ptr (e.g. hybrid-ngram
+                        // point-mass spans or active reasoning-budget forcing) predicts greedy ID-match and misses
+                        // p/q verification on nearly every round; only arm when greedy or exact/mode-biased pq is ready.
+                        if (slot.task->params.sampling.temp <= 0.0f || pq_ptr != nullptr) {
+                            draft_ahead_armed = common_speculative_draft_ahead_arm_verify_pq(
+                                    spec.get(), slot.id, batch.view.tokens[0].pos[0],
+                                    batch.view.tokens[0].id, slot.spec_draft.data(), n_d, pq_ptr);
+                        }
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());

@@ -1407,8 +1407,20 @@ bool common_sampler_supports_backend_verify(const common_params_sampling & param
     return true;
 }
 
+static bool common_sampler_rbudget_is_done_passthrough(const struct common_sampler * gsmpl, bool require_no_bans) {
+    if (!gsmpl || !gsmpl->rbudget) {
+        return true;
+    }
+    std::vector<llama_token> done_bans;
+    if (!common_reasoning_budget_done_bans(gsmpl->rbudget, done_bans)) {
+        return false;
+    }
+    return !require_no_bans || done_bans.empty();
+}
+
 struct llama_sampler * common_sampler_get_backend_verify(struct common_sampler * gsmpl) {
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || !common_sampler_supports_backend_verify(gsmpl->params)) {
+    if (!gsmpl || gsmpl->grmr || !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ true) ||
+            !common_sampler_supports_backend_verify(gsmpl->params)) {
         return nullptr;
     }
     if (!llama_sampler_backend_supports_rows(gsmpl->chain)) {
@@ -2451,7 +2463,8 @@ bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
     if (gsmpl->grmr && !common_sampler_pq_grammar_enabled()) {
         return false;
     }
-    if (gsmpl->rbudget && !common_sampler_pq_grammar_enabled() && !common_sampler_q4s_dq_enabled()) {
+    if (gsmpl->rbudget && !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ false) &&
+            !common_sampler_pq_grammar_enabled() && !common_sampler_q4s_dq_enabled()) {
         return false;
     }
     const auto & params = gsmpl->params;
@@ -2465,7 +2478,7 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
     }
     if (!common_sampler_pq_supported(gsmpl) ||
             gsmpl->grmr != nullptr ||
-            gsmpl->rbudget != nullptr ||
+            !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ false) ||
             common_sampler_rtb_hash_enabled()) {
         return false;
     }
