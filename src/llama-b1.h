@@ -155,6 +155,60 @@ public:
         }
         return 1536;
     }
+    // [PINCH] Group page-aligned carry slot sizes into contiguous [off, end) cudaHostRegister chunks
+    // so NO single carry tensor (e.g. 144 MiB on Mistral 5 Nano at -c 524288) ever straddles two
+    // separate cudaHostRegister registrations (which causes cudaMemcpyAsync invalid argument).
+    static inline std::vector<std::pair<size_t, size_t>> plan_carry_pin_chunks(
+            const std::vector<size_t> & slot_sizes, size_t target_chunk_bytes) {
+        std::vector<std::pair<size_t, size_t>> chunks;
+        size_t cur_off = 0;
+        size_t cur_len = 0;
+        for (size_t sz : slot_sizes) {
+            if (sz == 0) {
+                continue;
+            }
+            cur_len += sz;
+            if (cur_len >= target_chunk_bytes) {
+                chunks.push_back({ cur_off, cur_off + cur_len });
+                cur_off += cur_len;
+                cur_len = 0;
+            }
+        }
+        if (cur_len > 0) {
+            chunks.push_back({ cur_off, cur_off + cur_len });
+        }
+        return chunks;
+    }
+
+    // Verify every carry transfer [offs[i], offs[i] + nbytes[i]) lies completely inside a single
+    // registered chunk [c_beg, c_end) (required both for fresh allocations and carry_chunk_spare reuse).
+    static inline bool carry_pin_chunks_cover(
+            const std::vector<std::pair<size_t, size_t>> & chunks,
+            const std::vector<size_t> & slot_offs,
+            const std::vector<size_t> & slot_nbytes) {
+        if (slot_offs.size() != slot_nbytes.size() || chunks.empty()) {
+            return false;
+        }
+        for (size_t i = 0; i < slot_offs.size(); ++i) {
+            const size_t off = slot_offs[i];
+            const size_t nb  = slot_nbytes[i];
+            if (nb == 0) {
+                continue;
+            }
+            auto it = std::upper_bound(
+                chunks.begin(), chunks.end(), off,
+                [](size_t val, const std::pair<size_t, size_t> & c) { return val < c.first; });
+            if (it == chunks.begin()) {
+                return false;
+            }
+            --it;
+            if (off < it->first || off > it->second || nb > it->second - off) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Below ~16K tokens/pass, host carry reduces total PCIe traffic compared to small VRAM macro-chunks
     // because 28 MoE layers (~45 GB) amortized over <16K tokens exceeds 29x2x36 KiB/tok wide-residual traffic.
     static size_t nano_vram_carry_min_tokens() { return 16384; }
@@ -404,6 +458,7 @@ private:
         size_t size = 0;
         ggml_backend_buffer_t buf = nullptr;   // CPU view of ptr (does not own it)
         void (*unpin)(void *) = nullptr;
+        std::vector<std::pair<size_t, size_t>> chunks; // [off, end) whole-slot registration spans
         std::vector<void *> pinned;            // chunk starts, written by the helper thread only
         std::thread th;
         std::mutex mu;
@@ -414,7 +469,7 @@ private:
         int64_t wait_us = 0;                   // copies blocked on the helper
     };
     std::unique_ptr<carry_chunk_pin> carry_chunk, carry_chunk_spare;
-    bool carry_chunk_alloc(size_t bytes);
+    bool carry_chunk_alloc(size_t bytes, std::vector<std::pair<size_t, size_t>> chunks);
     static void carry_chunk_free(std::unique_ptr<carry_chunk_pin> & c);
     void carry_pin_wait(size_t ub);
     std::vector<size_t> carry_host_offs; // per ubatch of the call

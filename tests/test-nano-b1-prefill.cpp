@@ -140,6 +140,45 @@ int main() {
     CHECK(llama_b1::smaller_nano_ubatch(1024) == 512,  "1024 should step down to 512");
     CHECK(llama_b1::smaller_nano_ubatch(512)  == 0,    "512 should terminate step-down at 0");
 
+    // 4. Whole-slot cudaHostRegister chunk planning & spare-buffer reuse coverage (512K 144 MiB Nano carry fix)
+    {
+        const size_t target_32m = size_t(32) << 20;
+        const size_t slot_144m  = size_t(144) << 20; // 4096 tok x 3072 x 3 x 4B = 144 MiB
+        std::vector<size_t> nano_slots(24, slot_144m);
+        const auto chunks_144 = llama_b1::plan_carry_pin_chunks(nano_slots, target_32m);
+        CHECK(chunks_144.size() == 24, "24 x 144 MiB slots with 32 MiB target must produce 24 whole-slot chunks");
+        std::vector<size_t> offs_144(24), nb_144(24, slot_144m);
+        for (size_t i = 0; i < 24; ++i) {
+            offs_144[i] = i * slot_144m;
+            CHECK(chunks_144[i].first == i * slot_144m && chunks_144[i].second == (i + 1) * slot_144m,
+                  "each 144 MiB chunk must match exact slot bounds");
+            CHECK((chunks_144[i].first % 65536u) == 0 && ((chunks_144[i].second - chunks_144[i].first) % 65536u) == 0,
+                  "each chunk must be 64 KiB page-aligned");
+        }
+        CHECK(llama_b1::carry_pin_chunks_cover(chunks_144, offs_144, nb_144),
+              "144 MiB slots must be covered without straddling");
+
+        // Spare reuse with different slot stride (e.g. 108 MiB) straddles 144 MiB chunk boundary -> MUST reject!
+        const size_t slot_108m = size_t(108) << 20;
+        std::vector<size_t> offs_bad = { 0, slot_108m, 2 * slot_108m };
+        std::vector<size_t> nb_bad   = { slot_108m, slot_108m, slot_108m };
+        CHECK(!llama_b1::carry_pin_chunks_cover(chunks_144, offs_bad, nb_bad),
+              "straddling spare-buffer reuse must be rejected");
+
+        // Small 4 MiB slots pack 8 per 32 MiB chunk + 3-slot tail chunk
+        const size_t slot_4m = size_t(4) << 20;
+        std::vector<size_t> small_slots(19, slot_4m);
+        const auto chunks_4 = llama_b1::plan_carry_pin_chunks(small_slots, target_32m);
+        CHECK(chunks_4.size() == 3, "19 x 4 MiB slots must pack into 3 chunks (32+32+12 MiB)");
+        CHECK(chunks_4[0].first == 0 && chunks_4[0].second == (size_t(32) << 20), "chunk 0 = 32 MiB");
+        CHECK(chunks_4[1].first == (size_t(32) << 20) && chunks_4[1].second == (size_t(64) << 20), "chunk 1 = 32 MiB");
+        CHECK(chunks_4[2].first == (size_t(64) << 20) && chunks_4[2].second == (size_t(76) << 20), "chunk 2 = 12 MiB");
+        std::vector<size_t> offs_4(19), nb_4(19, slot_4m);
+        for (size_t i = 0; i < 19; ++i) { offs_4[i] = i * slot_4m; }
+        CHECK(llama_b1::carry_pin_chunks_cover(chunks_4, offs_4, nb_4),
+              "packed 4 MiB slots must all be covered");
+    }
+
     if (g_failures > 0) {
         fprintf(stderr, "test-nano-b1-prefill: %d failures\n", g_failures);
         return 1;

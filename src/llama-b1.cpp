@@ -455,16 +455,16 @@ void llama_b1::drop_carry_spare() {
 }
 
 // [PINCH] plain RAM + a helper thread that page-locks it chunk by chunk from the front (the order layer 0 stores the
-// ubatches); false = no pin entry point or no memory, the caller pins the whole buffer up front as before
-bool llama_b1::carry_chunk_alloc(size_t bytes) {
+// ubatches) along exact whole-slot boundaries so no carry tensor ever straddles two cudaHostRegister regions;
+// false = no pin entry point or no memory, the caller pins the whole buffer up front as before
+bool llama_b1::carry_chunk_alloc(size_t bytes, std::vector<std::pair<size_t, size_t>> chunks) {
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     auto pin   = (bool (*)(void *, size_t)) (reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin")   : nullptr);
     auto unpin = (void (*)(void *))         (reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin") : nullptr);
-    if (!pin || !unpin || bytes == 0) {
+    if (!pin || !unpin || bytes == 0 || chunks.empty()) {
         return false;
     }
     const size_t align = 2u << 20;
-    const size_t chunk = (size_t) std::clamp<int64_t>(b1_env_int("LLAMA_B1_CARRY_PIN_CHUNK_MB", 32), 2, 1024) << 20;
     auto c = std::make_unique<carry_chunk_pin>();
     c->size = (bytes + align - 1) / align * align;
     c->ptr = llama_aligned_alloc(align, c->size);
@@ -476,13 +476,22 @@ bool llama_b1::carry_chunk_alloc(size_t bytes) {
         llama_aligned_free(c->ptr);
         return false;
     }
-    c->unpin = unpin;
+    c->unpin  = unpin;
+    c->chunks = std::move(chunks);
     carry_chunk_pin * cp = c.get();
-    c->th = std::thread([cp, pin, chunk]() {
+    c->th = std::thread([cp, pin]() {
         const int64_t t0 = ggml_time_us();
         bool ok = true;
-        for (size_t off = 0; off < cp->size && !cp->stop.load(std::memory_order_relaxed); off += chunk) {
-            const size_t n = std::min(chunk, cp->size - off);
+        for (const auto & rg : cp->chunks) {
+            if (cp->stop.load(std::memory_order_relaxed)) {
+                break;
+            }
+            const size_t off = rg.first;
+            const size_t end = std::min(rg.second, cp->size);
+            if (end <= off) {
+                continue;
+            }
+            const size_t n = end - off;
             void * p = (char *) cp->ptr + off;
             if (ok && pin(p, n)) {
                 cp->pinned.push_back(p);
@@ -493,7 +502,7 @@ bool llama_b1::carry_chunk_alloc(size_t bytes) {
             }
             {
                 std::lock_guard<std::mutex> lk(cp->mu);
-                cp->done.store(off + n, std::memory_order_release);
+                cp->done.store(end, std::memory_order_release);
             }
             cp->cv.notify_all();
         }
@@ -890,10 +899,12 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     const char * hc_env = getenv("LLAMA_B1_HOST_CARRY");
     const int64_t host_carry_mode = ffn_requested ? 0 :
             (hc_env && *hc_env ? atoll(hc_env) : (nano_prefill ? 1 : 0));
+    const size_t host_align = std::max<size_t>(align, (size_t) 65536);
+    const size_t host_carry_slot_bytes = b1_align_up(carry_bytes, host_align);
     size_t host_carry_total = 0;
     size_t host_carry_budget = SIZE_MAX;
     for (uint32_t n : ub_n) {
-        host_carry_total += b1_align_up((size_t) n * n_embd * n_hc * sizeof(float), align);
+        host_carry_total += b1_align_up((size_t) n * n_embd * n_hc * sizeof(float), host_align);
     }
 
     // For Nano wide-residual (3 x n_embd F32 = 36 KiB/tok), VRAM macro-chunking (>= 16K tok/pass)
@@ -922,15 +933,15 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             const int64_t ram = ram_now + (carry_pin_spare ? (int64_t) ggml_backend_buffer_get_size(carry_pin_spare) : 0) +
                     (carry_chunk_spare ? (int64_t) carry_chunk_spare->size : 0);
             const size_t max_carry = nano_carry_max_bytes();
-            const size_t fit = nano_fit_host_carry_group(ram > 0 ? (uint64_t) ram : 0, carry_bytes, max_carry, g_max);
+            const size_t fit = nano_fit_host_carry_group(ram > 0 ? (uint64_t) ram : 0, host_carry_slot_bytes, max_carry, g_max);
             if (fit == 0) {
                 LLAMA_LOG_WARN("%s: [NANO-B1] host carry needs at least %.1f MiB pinned RAM (MemAvailable %.1f MiB, 5 GiB floor); "
-                        "staying with VRAM carry\n", __func__, carry_bytes / 1048576.0, ram / 1048576.0);
+                        "staying with VRAM carry\n", __func__, host_carry_slot_bytes / 1048576.0, ram / 1048576.0);
             } else {
                 const size_t hc_g = fit;
-                host_carry_budget = hc_g * carry_bytes;
+                host_carry_budget = hc_g * host_carry_slot_bytes;
                 if (hc_g < nub) {
-                    host_carry_total = hc_g * carry_bytes;
+                    host_carry_total = hc_g * host_carry_slot_bytes;
                     bounded_host_carry = true;
                 }
                 carry_host = true;
@@ -1063,7 +1074,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     }
     if ((bounded_host_carry || (nano_prefill && g_sel < nub)) && carry_host) {
         bounded_host_carry = bounded_host_carry || (nano_prefill && g_sel < nub);
-        host_carry_total = g_sel * carry_bytes;
+        host_carry_total = g_sel * host_carry_slot_bytes;
     }
     if (adaptive_passes) {
         size_t pass_tokens = 0;
@@ -1205,12 +1216,35 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
 
     if (carry_host) {
         const int64_t t_alloc0 = ggml_time_us();
+        carry_host_offs.resize(nub);
+        std::vector<size_t> carry_ub_nbytes(nub);
+        std::vector<size_t> unique_slot_sizes;
+        if (bounded_host_carry) {
+            unique_slot_sizes.assign(g_sel, host_carry_slot_bytes);
+            for (size_t u = 0; u < nub; ++u) {
+                carry_ub_nbytes[u] = (size_t) ub_n[u] * n_embd * n_hc * sizeof(float);
+                carry_host_offs[u] = (u % g_sel) * host_carry_slot_bytes;
+            }
+        } else {
+            unique_slot_sizes.reserve(nub);
+            size_t offs = 0;
+            for (size_t u = 0; u < nub; ++u) {
+                const size_t nb = (size_t) ub_n[u] * n_embd * n_hc * sizeof(float);
+                const size_t sz = b1_align_up(nb, host_align);
+                carry_ub_nbytes[u] = nb;
+                carry_host_offs[u] = offs;
+                unique_slot_sizes.push_back(sz);
+                offs += sz;
+            }
+        }
         ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
         bool reused = false;
         const char * chunked_env = getenv("LLAMA_B1_CARRY_PIN_CHUNKED");
         const bool chunked = chunked_env && *chunked_env ? (atoll(chunked_env) > 0) : nano_prefill;
+        const size_t pin_chunk_target = (size_t) std::clamp<int64_t>(b1_env_int("LLAMA_B1_CARRY_PIN_CHUNK_MB", 32), 2, 1024) << 20;
         if (chunked && carry_chunk_spare && carry_chunk_spare->size >= host_carry_total &&
-                carry_chunk_spare->size <= host_carry_budget) {
+                carry_chunk_spare->size <= host_carry_budget &&
+                carry_pin_chunks_cover(carry_chunk_spare->chunks, carry_host_offs, carry_ub_nbytes)) {
             carry_chunk     = std::move(carry_chunk_spare); // [PINCH] same call; its helper may still be pinning
             carry_host_buf  = carry_chunk->buf;
             reused = true;
@@ -1222,7 +1256,8 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             reused = true;
         } else {
             drop_carry_spare();
-            if (chunked && buft_host && carry_chunk_alloc(host_carry_total)) {
+            auto pin_chunks = chunked ? plan_carry_pin_chunks(unique_slot_sizes, pin_chunk_target) : std::vector<std::pair<size_t, size_t>>{};
+            if (chunked && buft_host && carry_chunk_alloc(host_carry_total, std::move(pin_chunks))) {
                 carry_host_buf = carry_chunk->buf;
             } else {
                 carry_host_buf = buft_host ? ggml_backend_buft_alloc_buffer(buft_host, host_carry_total) : nullptr;
@@ -1233,12 +1268,6 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                     __func__, host_carry_total/1048576.0);
             release_plan();
             return false;
-        }
-        carry_host_offs.resize(nub);
-        size_t offs = 0;
-        for (size_t u = 0; u < nub; ++u) {
-            carry_host_offs[u] = bounded_host_carry ? (u % g_sel) * carry_bytes : offs;
-            offs += b1_align_up((size_t) ub_n[u] * n_embd * n_hc * sizeof(float), align);
         }
         st.bytes_carry_host = host_carry_total;
         carry_pend[0] = carry_pend[1] = SIZE_MAX;
