@@ -493,6 +493,7 @@ run_row() {{
   vp=$!
   echo "ROW $id start $(date -u +%T) timeout $to"
   (cd "$O" && O="$O" /usr/bin/python3 -IB "$H/ci_driver.py" supervise "$to" "$cmd") > "$O/run.log" 2>&1 || rc=$?
+  rm -rf "$O/teacher"  # nanokld teacher (24 GiB): its in-row trap does not run when supervise SIGKILLs on timeout
   kill "$vp" 2>/dev/null || true
   wait "$vp" 2>/dev/null || true
   echo "$rc" > "$O/rc"
@@ -863,10 +864,10 @@ def main_run(a):
             if r['kind']=='launch':
                 r['id'] += '-offline'
                 r['check'] += ' offline only'
-    need_kld = any(r['kind'] in ('kld','nanokld') and not r['missing'] for r in rows)
-    tools = ['llama-server'] + (['llama-kld-depth','llama-perplexity'] if need_kld else [])
+    # Always build + pin the KLD tools: a later T1/T2 on the same commit must never need to change a pinned bin dir (Neon P0).
+    tools = ['llama-server','llama-kld-depth','llama-perplexity']
     base_bins = st.get('base_bins') or find_bins(b9)
-    if not base_bins or (need_kld and not all(os.path.isfile(base_bins+'/'+t) for t in tools)):
+    if not base_bins or not all(os.path.isfile(base_bins+"/"+t) for t in tools):
         base_bins = root+'/build-base/bin'
     if not re.fullmatch(r'/[\w/.-]+',base_bins): raise SystemExit('invalid base path')
     P(f'base (prev release) = {base} {bfull}; Taichi base bins = {base_bins}')
@@ -1142,7 +1143,7 @@ def sync_home(root,hroot,cand,hcand,base_bins,hbase,pending):
     sums = ''.join(hashlib.sha256(Path(root,p).read_bytes()).hexdigest()+'  '+p+'\n' for p in files)
     sh(['rsync','-aR','--ignore-existing',*files,f'{HOME_SSH}:{hroot}/'],cwd=root,check=True,timeout=300)
     base = 'base-full' if base_bins==root+'/build-base/bin' else 'base'
-    nano = any(r['model']=='nano' for _,host,_,rows,*_rest in pending if host=='home' for r in rows)
+    nano = any(r['kind'] in ('nanospeed','nanokld') for _,host,_,rows,*_rest in pending if host=='home' for r in rows)
     pins = (f"test -e nano.sha256 || sha256sum {' '.join(NANO_PINNED)} >nano.sha256\nsha256sum --quiet -c nano.sha256") if nano else ''
     sh([*remote,f'''set -e
 cd {hroot}
@@ -1622,7 +1623,7 @@ def write_handoff(st, root, final=False):
     open_rows = 0; counts = {}
     for r in rows:
         res = rjson(f'{root}/out/{r["id"]}/result.json')
-        if not isinstance(res,dict) or res.get('result') not in ('PASS','FAIL','NOT-RUN','SUSPECT'):
+        if not isinstance(res,dict) or res.get('result') not in ('PASS','FAIL','NOT-RUN','SUSPECT','PARTIAL'):
             if os.path.exists(f'{root}/out/{r["id"]}/result.json'): res = dict(result='FAIL',numbers='invalid result file')
             elif r['kind'] == 'manual': res = dict(result='NOT-RUN', numbers=r['note'])
             elif r['missing']: res = dict(result='NOT-RUN', numbers='missing: ' + '; '.join(r['missing']))
