@@ -200,8 +200,8 @@ public:
 
     // Threshold on x_j for slots >= 2 (0 = no gate). Lock-free read for the draft loop.
     float threshold() const {
-        int r = explore_reads_a_.load(std::memory_order_relaxed);
-        while (r > 0 && !explore_reads_a_.compare_exchange_weak(r, r - 1, std::memory_order_relaxed)) {
+        int r = explore_reads_a_.load(std::memory_order_acquire);
+        while (r > 0 && !explore_reads_a_.compare_exchange_weak(r, r - 1, std::memory_order_acquire, std::memory_order_acquire)) {
         }
         return r > 0 ? thr_explore_.load(std::memory_order_relaxed) : thr_eff_.load(std::memory_order_relaxed);
     }
@@ -241,7 +241,7 @@ private:
         // below x*, so the bins that the gate keeps out get data: a quarter of a high x*, half of a low one
         thr_explore_.store(x_star_ > 0.5f ? 0.25f : 0.5f * x_star_, std::memory_order_relaxed);
         if (explore_reads_ > 0) { // a new trigger opens the window ...
-            explore_reads_a_.store(explore_reads_, std::memory_order_relaxed);
+            explore_reads_a_.store(explore_reads_, std::memory_order_release);
             explore_reads_ = 0;
             explore_until_ = n_rounds_ + 2;
         } else if (n_rounds_ > explore_until_) { // ... and it closes after two more observed rounds, whatever is left of its reads

@@ -113,8 +113,8 @@ static common_spec_confcal * spec_confcal() {
         if (cs && *cs && strcmp(cs, "0") != 0) {
             LOG_WRN("spec: LLAMA_SPEC_CONF_CAL overrides LLAMA_SPEC_CONF_STOP='%s'\n", cs);
         }
-        LOG_INF("spec: LLAMA_SPEC_CONF_CAL on (c %.3f, n0 %.1f, explore %d, refresh %d)\n",
-                (double) o.c_fallback, (double) o.n0, o.explore, o.refresh);
+        LOG_INF("spec: LLAMA_SPEC_CONF_CAL on (c %.3f, n0 %.1f, explore %d, refresh %d, timed %d)\n",
+                (double) o.c_fallback, (double) o.n0, o.explore, o.refresh, o.timed ? 1 : 0);
         return new common_spec_confcal(o);
     }();
     return cc;
@@ -10353,13 +10353,14 @@ static void common_speculative_occdraft_apply(common_speculative * spec, const s
 
 // lookup confidence, after the model drafter drafted for seq_id: note its block for calibration, then (LLAMA_SPEC_LOOKCONF_BRANCH)
 // replace the block's tail by the copy chain when the chain is expected to pay more (see speculative-lookconf.h)
-static void common_speculative_lookconf_branch_seq(common_speculative * spec, llama_seq_id seq_id) {
+// returns true only when a lookup branch was spliced into the draft (the round then mixes two drafters)
+static bool common_speculative_lookconf_branch_seq(common_speculative * spec, llama_seq_id seq_id) {
     auto & dp = spec->dparams[seq_id];
     auto & ls = spec->lookconf_seq[seq_id];
     auto & cs = spec->copy_state[seq_id];
     cs.on_draft(0, 0); // no stale split from an earlier branched round
     if (dp.prompt == nullptr || dp.result == nullptr) {
-        return;
+        return false;
     }
     const int32_t n_hist = (int32_t) dp.prompt->size();
     std::vector<llama_token> block = *dp.result;
@@ -10376,12 +10377,12 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
     }
     const common_speculative_impl * impl = spec->impl_last[seq_id];
     if (block.empty() || impl == nullptr) {
-        return; // no block: nothing to calibrate on or to branch from
+        return false; // no block: nothing to calibrate on or to branch from
     }
     ls.note_draft(spec->lookconf, n_hist, block, q);
     // the copy tail (--spec-copy-tail) owns the block's tail when it is on; only the copy-first stand-in drafter branches
     if (!spec->lookconf.branch || spec->copy.tail > 0 || impl != spec->first_impl || ls.chain.empty() || dp.n_first_max <= 0) {
-        return;
+        return false;
     }
     const int32_t n_block   = (int32_t) block.size();
     const int32_t max_total = std::min(dp.n_first_max, std::max(n_block, spec->lookconf.branch_max));
@@ -10389,7 +10390,7 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
     const int32_t W = common_spec_lookconf_branch(spec->lookconf, block, q, ls.chain, ls.conf,
             ls.drafter.value(0.6, spec->lookconf.prior_n), ls.kd(), max_total, &k);
     if (W <= 0) {
-        return;
+        return false;
     }
     dp.result->assign(block.begin(), block.begin() + k);
     dp.result->insert(dp.result->end(), ls.chain.begin() + k, ls.chain.begin() + k + W);
@@ -10402,7 +10403,7 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
         }
         cs.on_first_draft(W);
         ls.n_branch_span++;
-        return;
+        return true;
     }
     // block prefix + lookup tail: the tail rows carry no candidates (id match), as the copy tail
     if (dp.result_q && !dp.result_q->empty()) {
@@ -10410,6 +10411,7 @@ static void common_speculative_lookconf_branch_seq(common_speculative * spec, ll
         dp.result_q->resize(k + W);
     }
     cs.on_draft(k, W);
+    return true;
 }
 
 void common_speculative_draft(common_speculative * spec) {
@@ -10800,7 +10802,7 @@ void common_speculative_draft(common_speculative * spec) {
         if (!lc_seq[i]) {
             continue;
         }
-        common_speculative_lookconf_branch_seq(spec, (llama_seq_id) i);
+        lc_seq[i] = common_speculative_lookconf_branch_seq(spec, (llama_seq_id) i) ? 1 : 0; // from here: 1 = branched
     }
 
     // per-round tuning log (LLAMA_SPEC_DGATE_LOG, also the CONF_CAL feed): record each drafted slot's (qmax, qkept) before copy-tail appends
@@ -10810,7 +10812,7 @@ void common_speculative_draft(common_speculative * spec) {
                 continue;
             }
             const auto & dp = dparams[i];
-            if (dp.result == nullptr || dp.result->empty() || (!lc_seq.empty() && lc_seq[i])) { // lookup-branch rounds mix two drafters
+            if (dp.result == nullptr || dp.result->empty() || (!lc_seq.empty() && lc_seq[i])) { // rounds with a spliced lookup branch mix two drafters
                 spec->dgate_log.clear_pending((llama_seq_id) i);
                 continue;
             }
