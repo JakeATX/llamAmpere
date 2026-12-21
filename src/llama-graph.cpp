@@ -4167,6 +4167,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool skip_router = use_early_router || (moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
             !moe_bucket.on() && moe_hot.hot_map == nullptr);
+    // fork (SWP-DRAFTEXP, LLAMA_SPEC_DRAFT_TOPK=N, cparams.moe_draft_topk): an MTP draft context routes through the top N of
+    // the layer's experts. Only the outer router call qualifies (no caller-supplied ids, no weight override, not the
+    // warmup that routes every expert, no GroveMoE / Llama 4 special routing, no B1 layer-major phase). Hot / [B2] bucket /
+    // EXPMIX split layers are covered: their outer call routes here and hands the same N to its inner bank calls and to
+    // build_moe_reduce (as qwen4exp's LLAMA_MTP_DRAFT_NEXP already does). Every other call builds exactly as before.
+    // With norm_w the N weights renormalise to 1 like the full top-k; without it they are rescaled to the full top-k
+    // sum (draft_sel_full below), so the routed output keeps its magnitude. The verify context never takes this path.
+    int64_t       draft_k_full   = 0;
+    ggml_tensor * draft_sel_full = nullptr;
+    if (cparams.moe_draft_topk > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !skip_router &&
+            selected_experts_in == nullptr && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 &&
+            !weight_before_ffn && arch != LLM_ARCH_GROVEMOE &&
+            n_expert_used > cparams.moe_draft_topk && n_expert_used < n_expert) {
+        draft_k_full  = n_expert_used;
+        n_expert_used = cparams.moe_draft_topk;
+    }
+
     if (!skip_router) {
 
     if (probs_in == nullptr) {
@@ -4299,6 +4316,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        if (draft_k_full > 0 && !norm_w && gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            // SWP-DRAFTEXP: the full top-k of the same descending sort, only to sum its weights (the first N are the N used)
+            ggml_tensor * sorted = selected_experts->src[0];
+            draft_sel_full = ggml_view_2d(ctx0, sorted, draft_k_full, n_tokens, sorted->nb[1], 0);
+        }
         // fork (EXPTRACE-REPLAY): with LLAMA_MOE_CACHE_TRACE_SCORES the cache lookup reads the scores the experts were picked
         // from; an output is never reused by the allocator, so they are still there at the lookup (a view is not marked).
         // Only the <= 8-row ubatches the recorder writes: prompt chunks keep their buffers reusable.
@@ -4316,6 +4338,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
+
+    if (draft_sel_full != nullptr) {
+        // SWP-DRAFTEXP without norm_w: scale the N kept weights so they sum to what the full top-k summed
+        ggml_tensor * w_full = ggml_get_rows(ctx0, probs, draft_sel_full); // [1, draft_k_full, n_tokens]
+        ggml_tensor * s_full = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, w_full, draft_k_full, n_tokens)); // [1, n_tokens]
+        ggml_tensor * w_kept = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+        ggml_tensor * s_kept = ggml_clamp(ctx0, ggml_sum_rows(ctx0, w_kept), 6.103515625e-5, INFINITY);
+        w_kept  = ggml_mul(ctx0, w_kept, ggml_div(ctx0, s_full, s_kept));
+        weights = ggml_reshape_3d(ctx0, w_kept, 1, n_expert_used, n_tokens);
+        cb(weights, "ffn_moe_weights_draft_topk", il);
+    }
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // the weights are indexed by the experts, the ids below select the adjugate experts

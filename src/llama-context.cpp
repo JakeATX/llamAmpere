@@ -1871,6 +1871,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
+    // fork (SWP-DRAFTEXP): LLAMA_SPEC_DRAFT_TOPK=N routes the MoE layers of the MTP draft context through their top N
+    // experts (weights renormalised over the N; see build_moe_ffn). Draft only: the verify context keeps the full top-k,
+    // so the output is unchanged and only draft acceptance and draft time move. Unset/empty/0 = off; invalid = off + warning.
+    cparams.moe_draft_topk = 0;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        if (const char * e = getenv("LLAMA_SPEC_DRAFT_TOPK"); e && e[0] != '\0') {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(e, &end, 10);
+            if (errno != 0 || end == e || *end != '\0' || v < 0 || v > 4096) {
+                LLAMA_LOG_WARN("%s: SWP-DRAFTEXP: LLAMA_SPEC_DRAFT_TOPK='%s' is not an integer in 0..4096, ignored (off)\n", __func__, e);
+            } else if (v > 0) {
+                cparams.moe_draft_topk = (int32_t) v;
+                LLAMA_LOG_INFO("%s: SWP-DRAFTEXP: MTP draft MoE layers route their top %d experts (LLAMA_SPEC_DRAFT_TOPK; "
+                        "layers with <= %d experts used are unchanged; verify is unchanged)\n", __func__, (int) v, (int) v);
+            }
+        }
+    }
+
     // expert keep policy (#215 draft, lossless for the output; #217 trunk map, lossy)
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         if (params.moe_draft_keep >= 0) {
