@@ -4,7 +4,7 @@
 Commands:
   plan    --stats STATS.json --target-bpw B [--target-bytes N] [--menu u2w512|u2|u2w384|group]
           [--allocator eb_frco|fisher|eb_probe|raw_rco|local_mse|static|uniform]
-          [--ffn-floor-bpw 2.0] [--disp-lambda 0.25] [--unc-z 0.0]
+          [--ffn-floor-bpw 2.0] [--disp-lambda 0.25] [--unc-z 0.0] [--r2-self-term legacy|exact] [--r2-err-corr 0.0]
           [--out-plan PLAN.json] [--out-tensor-list LIST.txt]
   pareto  --stats STATS.json --target-bpw B [--out PARETO.json]
   export-tensor-list PLAN.json OUT.txt
@@ -64,7 +64,8 @@ def load_stats(path: str):
         "round2": {                                                                     # optional
           "round1_picks": {tensor_name: fmt_name},
           "qctx_fisher": {domain: {tensor_name: {fmt_name: float}}},
-          "grad_dot_delta": {domain: {tensor_name: {fmt_name: float}}}
+          "grad_dot_delta": {domain: {tensor_name: {fmt_name: float}}},
+          "eta_fisher": {domain: {tensor_name: {fmt_name: float}}}   # optional, read only with --r2-self-term exact
         }
       }
     """
@@ -192,9 +193,18 @@ def build_plan_from_stats(
         r1_picks = r2["round1_picks"]
         qctx_f = {d: _flatten_nested(r2["qctx_fisher"][d]) for d in domains}
         gdot = {d: _flatten_nested(r2["grad_dot_delta"][d]) for d in domains}
-        per_dom_scores = compute_round2_interaction_scores(
-            tensors, formats_by_tensor, r1_picks, per_dom_scores, qctx_f, gdot, cfg
-        )
+        if cfg.r2_self_term == "legacy":
+            per_dom_scores = compute_round2_interaction_scores(
+                tensors, formats_by_tensor, r1_picks, per_dom_scores, qctx_f, gdot, cfg
+            )
+        else:
+            eta_raw = r2.get("eta_fisher") or {}
+            eta_f = {d: _flatten_nested(eta_raw[d]) for d in domains if d in eta_raw}
+            per_dom_scores = compute_round2_interaction_scores(
+                tensors, formats_by_tensor, r1_picks, per_dom_scores, qctx_f, gdot, cfg, r2_eta_fisher=eta_f
+            )
+            meta["r2_self_term"] = cfg.r2_self_term
+            meta["r2_eta_fisher"] = bool(eta_f)
         trust_ref = r1_picks
         max_changed = max(2, int(round(trust_max_frac * len(tensors))))
 
@@ -239,6 +249,8 @@ def cmd_plan(a):
         fisher_gamma=a.fisher_gamma,
         r2_grad_alpha=a.r2_grad_alpha,
         r2_curv_blend=a.r2_curv_blend,
+        r2_self_term=a.r2_self_term,
+        r2_err_corr=a.r2_err_corr,
     )
     res, tensors, meta = build_plan_from_stats(
         data, mode, menu,
@@ -357,6 +369,11 @@ def main():
     p.add_argument("--fisher-gamma", type=float, default=1.0)
     p.add_argument("--r2-grad-alpha", type=float, default=0.35)
     p.add_argument("--r2-curv-blend", type=float, default=0.50)
+    p.add_argument("--r2-self-term", default="legacy", choices=["legacy", "exact"],
+                   help="eb_frco_r2 only: 'exact' removes the module's own error from g_dot (EXTREV-GRADALLOC); "
+                        "default 'legacy' is unchanged")
+    p.add_argument("--r2-err-corr", type=float, default=0.0,
+                   help="with --r2-self-term exact and no eta_fisher in stats: assumed H-weighted error cosine")
     p.add_argument("--trust-max-frac", type=float, default=0.35)
     p.add_argument("--out-plan")
     p.add_argument("--out-tensor-list")

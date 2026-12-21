@@ -50,6 +50,11 @@ class SensitivityConfig:
     r2_grad_alpha: float = 0.35        # damping on first-order cross-layer gradient term
     r2_curv_blend: float = 0.50        # blend between BF16 Fisher (0) and Quantized-Context Fisher (1)
     r2_require_domain_agree: bool = True  # shrink cross-layer gradient toward 0 when domains disagree
+    # Round-2 self-term handling (EXTREV-GRADALLOC). "legacy" (default) = cross_term = g_dot - (s_quad(k) - s_quad(k1)),
+    # unchanged. "exact" = cross_term = g_dot + s_eta(k) - (s_qctx(k) - s_qctx(k1)), which removes the module's own
+    # error from g_dot exactly; s_eta from measured eta Fisher if given, else from r2_err_corr (rho).
+    r2_self_term: str = "legacy"
+    r2_err_corr: float = 0.0           # assumed H-weighted cosine of the errors at k and k1 when eta Fisher is absent
     # Numerical floor
     eps: float = 1e-12
 
@@ -340,6 +345,7 @@ def compute_round2_interaction_scores(
     r2_qctx_fisher: Dict[str, Dict[Tuple[str, str], float]],
     r2_grad_dot_delta: Dict[str, Dict[Tuple[str, str], float]],
     cfg: Optional[SensitivityConfig] = None,
+    r2_eta_fisher: Optional[Dict[str, Dict[Tuple[str, str], float]]] = None,
 ) -> Dict[str, Dict[Tuple[str, str], float]]:
     """Compute Round-2 Quantized-Context adjusted sensitivity per domain.
 
@@ -361,6 +367,11 @@ def compute_round2_interaction_scores(
       well-posed and monotone.
     """
     cfg = cfg or SensitivityConfig()
+    if cfg.r2_self_term == "exact":
+        return _round2_scores_exact(tensors, formats_by_tensor, round1_picks, r1_bf16_scores,
+                                    r2_qctx_fisher, r2_grad_dot_delta, cfg, r2_eta_fisher)
+    if cfg.r2_self_term != "legacy":
+        raise ValueError(f"unknown r2_self_term {cfg.r2_self_term!r} (legacy|exact)")
     domains = sorted(r1_bf16_scores.keys())
     blend = float(np.clip(cfg.r2_curv_blend, 0.0, 1.0))
     alpha = float(cfg.r2_grad_alpha)
@@ -405,4 +416,71 @@ def compute_round2_interaction_scores(
 
                 out[d][key] = max(0.0, s_quad + cross_clamped)
 
+    return out
+
+
+def _round2_scores_exact(
+    tensors: Sequence[TensorInfo],
+    formats_by_tensor: Dict[str, List[str]],
+    round1_picks: Dict[str, str],
+    r1_bf16_scores: Dict[str, Dict[Tuple[str, str], float]],
+    r2_qctx_fisher: Dict[str, Dict[Tuple[str, str], float]],
+    r2_grad_dot_delta: Dict[str, Dict[Tuple[str, str], float]],
+    cfg: SensitivityConfig,
+    r2_eta_fisher: Optional[Dict[str, Dict[Tuple[str, str], float]]],
+) -> Dict[str, Dict[Tuple[str, str], float]]:
+    """Round-2 scores with the module's own error removed from g_dot exactly (r2_self_term="exact").
+
+    G^(1) at the round-1 file holds this module's own error: G = G_cross + H E_k1. With eta = E_k - E_k1:
+        g_dot = <G_cross, eta> + <H E_k1, E_k> - 2 s(k1)
+        s_eta = 0.5 <eta, H eta> = s(k) + s(k1) - <H E_k1, E_k>
+    so  <G_cross, eta> = g_dot + s_eta - (s(k) - s(k1))  for any correlation between E_k and E_k1.
+    The legacy form g_dot - (s(k) - s(k1)) equals this minus s_eta: for uncorrelated (trellis) errors that is a
+    -(s(k) + s(k1)) bias on every move away from k1. s(.) here is the quantized-context Fisher, the curvature that
+    matches G^(1). Missing s_eta is estimated from rho = cfg.r2_err_corr: s_eta = s(k) + s(k1) - 2 rho sqrt(s(k) s(k1)).
+    Damping (alpha), domain sign agreement (on the cross term itself) and the 0.5 * max cap are as in legacy.
+    """
+    domains = sorted(r1_bf16_scores.keys())
+    blend = float(np.clip(cfg.r2_curv_blend, 0.0, 1.0))
+    alpha = float(cfg.r2_grad_alpha)
+    rho = float(np.clip(cfg.r2_err_corr, -1.0, 1.0))
+    out: Dict[str, Dict[Tuple[str, str], float]] = {d: {} for d in domains}
+
+    for t in tensors:
+        k1 = round1_picks[t.name]
+        k1_key = (t.name, k1)
+        for fmt in formats_by_tensor.get(t.name, []):
+            key = (t.name, fmt)
+            vals = {}
+            for d in domains:
+                s_bf16 = r1_bf16_scores[d].get(key, 0.0)
+                s_qctx = r2_qctx_fisher.get(d, {}).get(key, s_bf16)
+                s_k1_bf16 = r1_bf16_scores[d].get(k1_key, 0.0)
+                s_k1_qctx = r2_qctx_fisher.get(d, {}).get(k1_key, s_k1_bf16)
+                s_quad = (1.0 - blend) * s_bf16 + blend * s_qctx
+                s_k1_quad = (1.0 - blend) * s_k1_bf16 + blend * s_k1_qctx
+                if fmt == k1:
+                    cross = 0.0
+                else:
+                    if key not in r2_grad_dot_delta.get(d, {}):
+                        raise KeyError(f"r2_self_term=exact needs grad_dot_delta[{d!r}][{key}]")
+                    g_dot = r2_grad_dot_delta[d][key]
+                    eta_d = (r2_eta_fisher or {}).get(d, {})
+                    if key in eta_d:
+                        s_eta = max(float(eta_d[key]), 0.0)
+                    else:
+                        s_eta = max(s_qctx + s_k1_qctx - 2.0 * rho * math.sqrt(max(s_qctx * s_k1_qctx, 0.0)), 0.0)
+                    cross = g_dot + s_eta - (s_qctx - s_k1_qctx)
+                if not math.isfinite(cross):
+                    raise ValueError(f"non-finite round-2 cross term for {key} in domain {d!r}")
+                vals[d] = (s_quad, s_k1_quad, cross)
+            if cfg.r2_require_domain_agree and len(domains) > 1:
+                signs = [1.0 if vals[d][2] > 0 else (-1.0 if vals[d][2] < 0 else 0.0) for d in domains]
+                agree = abs(sum(signs)) / len(domains)
+            else:
+                agree = 1.0
+            for d in domains:
+                s_quad, s_k1_quad, cross = vals[d]
+                cap = 0.5 * max(s_quad, s_k1_quad, 1e-12)
+                out[d][key] = max(0.0, s_quad + float(np.clip(alpha * agree * cross, -cap, cap)))
     return out
