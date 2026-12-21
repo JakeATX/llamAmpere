@@ -31,6 +31,7 @@
 // tests/gdp-net-host-emu.cpp includes this file with GDP_NET_HOST_EMU defined to run the kernel body on the host.
 #ifndef GDP_NET_HOST_EMU
 #include "gdp-net.cuh"
+#include "gdp-prefill-wy.cuh"
 #include "gdp-tapefold.cuh"
 #endif
 
@@ -350,6 +351,41 @@ bool ggml_cuda_gdp_net_supported(const ggml_tensor * op) {
 #endif
 }
 
+static void gdp_record_dispatch(ggml_backend_cuda_context & ctx, bool rank3, const char * path) {
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(ctx.stream(), &cap);
+    const int idx = rank3 ? 1 : 0;
+    static std::atomic<uint32_t> printed[GGML_CUDA_MAX_DEVICES]; // bits 0/1: eager, 2/3: capture, 4/5: unknown
+    if (cap_err != cudaSuccess) {
+        cudaGetLastError();
+        g_gdp_cap_unknown[dev][idx].fetch_add(1, std::memory_order_relaxed);
+        const uint32_t bit = 1u << (4 + idx);
+        if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            fprintf(stderr, "[M5-GDP] gdp_net CUDA: launch accepted on device %d (capture status unknown: %s): path=%s arithmetic=%s\n",
+                    dev, cudaGetErrorString(cap_err), path, rank3 ? "rank3" : "sequential");
+        }
+    } else if (cap != cudaStreamCaptureStatusNone) {
+        g_gdp_captures[dev][idx].fetch_add(1, std::memory_order_relaxed);
+        const uint32_t bit = 1u << (2 + idx);
+        if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            fprintf(stderr, "[M5-GDP] gdp_net CUDA: kernel captured into a CUDA graph on device %d (not yet executed): path=%s arithmetic=%s\n",
+                    dev, path, rank3 ? "rank3" : "sequential");
+        }
+    } else {
+        g_gdp_eager[dev][idx].fetch_add(1, std::memory_order_relaxed);
+        const uint32_t bit = 1u << idx;
+        if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged on device %d: kernel enqueued, path=%s arithmetic=%s "
+                            "(GGML_CUDA_GDP_RANK3=1 selects the one-pass rank-3 arithmetic, off by default)\n",
+                    dev, path, rank3 ? "rank3" : "sequential");
+        }
+    }
+}
+
 template <int NW, int NC, int TILE, bool RANK3>
 static void gdp_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const char * path) {
     const ggml_tensor * q = dst->src[0];
@@ -379,39 +415,7 @@ static void gdp_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
         1.0f / sqrtf((float) GDP_D));
     CUDA_CHECK(cudaGetLastError());
 
-    // after the launch call was accepted: count eager enqueues, graph captures, and unknown capture-status queries
-    // separately (submission counts only, not proof of execution), and print once per device, arithmetic and mode.
-    const int dev = ctx.device;
-    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        const cudaError_t cap_err = cudaStreamIsCapturing(ctx.stream(), &cap);
-        const int idx = RANK3 ? 1 : 0;
-        static std::atomic<uint32_t> printed[GGML_CUDA_MAX_DEVICES]; // bits 0/1: eager, 2/3: capture, 4/5: unknown
-        if (cap_err != cudaSuccess) {
-            cudaGetLastError();
-            g_gdp_cap_unknown[dev][idx].fetch_add(1, std::memory_order_relaxed);
-            const uint32_t bit = 1u << (4 + idx);
-            if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-                fprintf(stderr, "[M5-GDP] gdp_net CUDA: launch accepted on device %d (capture status unknown: %s): path=%s arithmetic=%s\n",
-                        dev, cudaGetErrorString(cap_err), path, RANK3 ? "rank3" : "sequential");
-            }
-        } else if (cap != cudaStreamCaptureStatusNone) {
-            g_gdp_captures[dev][idx].fetch_add(1, std::memory_order_relaxed);
-            const uint32_t bit = 1u << (2 + idx);
-            if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-                fprintf(stderr, "[M5-GDP] gdp_net CUDA: kernel captured into a CUDA graph on device %d (not yet executed): path=%s arithmetic=%s\n",
-                        dev, path, RANK3 ? "rank3" : "sequential");
-            }
-        } else {
-            g_gdp_eager[dev][idx].fetch_add(1, std::memory_order_relaxed);
-            const uint32_t bit = 1u << idx;
-            if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-                fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged on device %d: kernel enqueued, path=%s arithmetic=%s "
-                                "(GGML_CUDA_GDP_RANK3=1 selects the one-pass rank-3 arithmetic, off by default)\n",
-                        dev, path, RANK3 ? "rank3" : "sequential");
-            }
-        }
-    }
+    gdp_record_dispatch(ctx, RANK3, path);
 }
 
 void ggml_cuda_gdp_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -424,6 +428,11 @@ void ggml_cuda_gdp_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int64_t T     = dst->src[0]->ne[2] / dst->src[5]->ne[3];
     const bool    rank3 = gdp_rank3_env();
+
+    if (T >= 32 && !rank3 && ggml_cuda_gdp_prefill_wy_try(ctx, dst)) {
+        gdp_record_dispatch(ctx, false, "prefill-wy");
+        return;
+    }
 
     if (T == 1) {
         rank3 ? gdp_launch<2, 2, 1, true >(ctx, dst, "decode") : gdp_launch<2, 2, 1, false>(ctx, dst, "decode");

@@ -12,6 +12,7 @@
 #include "ggml-defaults.h"
 #include "llama-nano-draft-shortlist.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -35,7 +36,7 @@ static bool nc_gdp_tapefold_requested() {
 }
 
 // LLAMA_M5_SMQA (default 1; =0 or LLAMA_DEFAULTS=legacy off): sparse MQA op for the 8 sparse attention layers (lane M5-ATTN, wired by M5-WIRE-ATTN).
-// Strict values: unset/"" = 1 (0 under LLAMA_DEFAULTS=legacy), "0" = off, "1" = decode/draft (<= 8 tokens), "2" = decode + prefill. Any other value warns once and stays off.
+// Strict values: unset/"" = 1 (0 under LLAMA_DEFAULTS=legacy), "0" = off, "1" = decode/draft (<= 8 tokens/stream, single & multi-stream), "2" = decode + prefill. Any other value warns once and stays off.
 static int nc_smqa_mode() {
     const char * e = getenv("LLAMA_M5_SMQA");
     if (e == nullptr || e[0] == '\0') {
@@ -179,20 +180,32 @@ static bool nc_idx_prefill_active(int64_t n_tok_s) {
     return nc_idx_prefill_enabled() && n_tok_s > NC_IDX_PREFILL_MIN_TOKENS;
 }
 
-static int64_t nc_idx_prefill_tile() {
-    static const int64_t tile = [] {
-        const char * e = getenv("LLAMA_NANO_IDX_TILE");
-        if (e == nullptr || e[0] == '\0') {
-            return (int64_t) 32;
-        }
+static int64_t nc_idx_prefill_tile(int64_t n_kv, int64_t n_stream, bool b1_slice) {
+    const char * e = getenv("LLAMA_NANO_IDX_TILE");
+    if (e != nullptr && e[0] != '\0') {
         char * end = nullptr;
         const long v = strtol(e, &end, 10);
-        if (end == e || *end != '\0' || v < 1) {
-            return (int64_t) 32;
+        if (end != e && *end == '\0' && v >= 1) {
+            return std::max<int64_t>((int64_t) 16, std::min<int64_t>((int64_t) v, 4096));
         }
-        return std::max<int64_t>((int64_t) 16, std::min<int64_t>((int64_t) v, 4096));
-    }();
-    return tile;
+        return 32;
+    }
+    const char * adapt_e = getenv("LLAMA_NANO_IDX_ADAPT_TILE");
+    const bool adapt_on = (adapt_e != nullptr && adapt_e[0] != '\0')
+            ? (atoi(adapt_e) != 0)
+            : !ggml_defaults_legacy();
+    if (!adapt_on) {
+        return 32;
+    }
+    // Size the indexer score sub-tile adaptively so [n_kv, tile, 1, n_stream] F32 stays bounded while collapsing
+    // 1,187-node tile=32 graphs and routing tile > 32 to single-launch 11-bit histogram Top-K (zero pool scratch).
+    // B1 slices run with MoE cache suspended (128 MiB -> tile=256 @ 104K, 512 @ 64K, 64 @ 512K);
+    // normal/reserve/small-card graphs keep a 32 MiB budget (tile=32 @ >=200K -> zero extra reserve VRAM).
+    const int64_t budget_bytes = b1_slice ? (128LL << 20) : (32LL << 20);
+    const int64_t row_bytes    = std::max<int64_t>(1, n_kv) * std::max<int64_t>(1, n_stream) * (int64_t) sizeof(float);
+    const int64_t raw_rows     = budget_bytes / row_bytes;
+    const int64_t rounded      = (raw_rows / 32) * 32;
+    return std::max<int64_t>((int64_t) 32, std::min<int64_t>(rounded, 512));
 }
 
 static bool nc_idx_want_mrange(
@@ -401,15 +414,11 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     }
 
     // the fused linear-attention op keeps a 128 x 64 state per head instead of the padded 128 x 128; the choice sizes the
-    // recurrent cache rows, so it is made here and not per graph
+    // recurrent cache rows, so it is made here and not per graph. Under -sm tensor, GDP layers split 50/50 by whole
+    // 4-head units (falling back cleanly to mirrored GDP if H is not divisible by 4 * n_devices).
     hparams.ssm_gdp_tapefold = nc_gdp_tapefold_requested();
     hparams.ssm_gdp_fused    = nc_gdp_fused_requested() || hparams.ssm_gdp_tapefold;
     if (hparams.ssm_gdp_fused) {
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error(hparams.ssm_gdp_tapefold
-                    ? "LLAMA_M5_GDP_TAPEFOLD=1 does not support -sm tensor (layer split only)"
-                    : "LLAMA_M5_GDP_FUSED=1 does not support -sm tensor (layer split only)");
-        }
 #ifdef LLAMA_M5_HAVE_GDP_NET
         if (hparams.ssm_gdp_tapefold) {
             LLAMA_LOG_INFO("%s: [GDP-TAPEFOLD] LLAMA_M5_GDP_TAPEFOLD=1: deferred tape-fold + SMEM-fused GDP, 1-plane state %u x %u x %u per layer (max_tape=%d)\n",
@@ -659,7 +668,7 @@ struct nanopf_exact_handoff {
 static thread_local nanopf_exact_handoff nanopf_exact;
 
 ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x, ggml_tensor * routed, int il) {
-    const auto & l = model.layers[il];
+    const auto & l = lw(il);
 
     const nanopf_exact_handoff ex = nanopf_exact;
     nanopf_exact = {};
@@ -749,7 +758,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         ggml_tensor * k,
         ggml_tensor * v,
         int           il) {
-    const auto & l = model.layers[il];
+    const auto & l = lw(il);
     const auto * mctx_cur = inp->mctx;
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr && mctx_idx->get_n_kv() == mctx_cur->get_n_kv() &&
@@ -879,7 +888,8 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         ggml_tensor * lid_mask = use_mrange
                 ? inp_idx->mrange
                 : (mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-        const int64_t idx_tile = nc_idx_prefill_tile();
+        const bool    b1_slice = !(b1_il0 == 0 && (b1_il1 < 0 || b1_il1 == (int) n_layer));
+        const int64_t idx_tile = nc_idx_prefill_tile(n_kv_i, n_stream, b1_slice);
         const bool    sub_tile = idx_pf_on && n_tok_s > idx_tile &&
                 ((uint64_t) n_tok_s * (uint64_t) n_top_k * sizeof(int32_t) < (uint64_t) (1u << 30));
 
@@ -895,7 +905,12 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         if (sub_tile) {
             // Sub-tile indexer score + top-k along the query axis so only [n_kv, idx_tile] F32 scores exist at once
             // (e.g. 64 MiB @ 512K, tile=32 instead of 2.0 GiB @ 512K, ub=1024).
-            top_k = ggml_fill_inplace(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_top_k, n_tok_s, 1, n_stream), 0.0f);
+            // Under -sm tensor with alternating-card DSA (ALT_ATTN=1), tk_t is SPLIT_AXIS_NONE on the owning GPU;
+            // concatenate tiles on that GPU instead of SET-ing into a MIRRORED pre-allocated tensor.
+            const bool alt_tensor = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_nemochonk_alt_attn_enabled();
+            if (!alt_tensor) {
+                top_k = ggml_fill_inplace(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_top_k, n_tok_s, 1, n_stream), 0.0f);
+            }
             for (int64_t t0 = 0; t0 < n_tok_s; t0 += idx_tile) {
                 const int64_t tt = std::min<int64_t>(idx_tile, n_tok_s - t0);
                 auto * iq_t = ggml_view_4d(ctx0, iq, d, h, tt, n_stream,
@@ -908,8 +923,12 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
                 res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, sc_t, il});
                 auto * tk_t = ggml_top_k(ctx0, sc_t, n_top_k);
                 ggml_top_k_radix_hint(tk_t);
-                top_k = ggml_set_inplace(ctx0, top_k, tk_t, top_k->nb[1], top_k->nb[2], top_k->nb[3], t0 * top_k->nb[1]);
-                ggml_build_forward_expand(gf, top_k);
+                if (alt_tensor) {
+                    top_k = top_k ? ggml_concat(ctx0, top_k, tk_t, 1) : tk_t;
+                } else {
+                    top_k = ggml_set_inplace(ctx0, top_k, tk_t, top_k->nb[1], top_k->nb[2], top_k->nb[3], t0 * top_k->nb[1]);
+                    ggml_build_forward_expand(gf, top_k);
+                }
             }
         } else {
             auto * score = ggml_lightning_indexer(ctx0, iq, ik, iw, lid_mask);
@@ -928,6 +947,14 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         // plain-op scorer (Flash: 8 heads). The h x tokens x cells intermediate is 16 GiB for 2048 tokens over 262144 cells
         // and its element count overflows the int of the CUDA unary kernels, so it is built per tile of query tokens
         // (at most 2^28 elements, 1 GiB, per intermediate) and the tiles are concatenated along the token axis
+        if (!is_reserve && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_nemochonk_alt_attn_enabled()) {
+            static std::atomic<int> logged_unfused_lid{-1};
+            if (llama_log_once(logged_unfused_lid)) {
+                LLAMA_LOG_WARN("%s: alternating-card DSA running plain-op indexer fallback (d=%lld, h=%lld); "
+                        "extra per-tile AllReduce occurs unless fused lightning indexer is active\n",
+                        __func__, (long long) d, (long long) h);
+            }
+        }
         ggml_tensor * score = nullptr;
         const int64_t tile  = llama_nc_indexer_tile(n_tok_s, h, n_kv_i, n_stream);
         auto * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [d, n_kv, 1, n_stream]
@@ -961,11 +988,13 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         const char * why = nullptr;
         ggml_tensor * out = build_dsa_smqa(inp, q, K, V, top_k, n_stream, il, &why);
         if (out != nullptr) {
-            const uint32_t bit = n_tokens == 1 ? 1u : (n_tokens <= 8 ? 2u : 4u);
+            const uint32_t width_bit = n_tok_s == 1 ? 1u : (n_tok_s <= 8 ? 2u : 4u);
+            const uint32_t bit = n_stream > 1 ? (width_bit << 3) : width_bit;
             if (nc_smqa_width_once(bit)) {
-                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED sparse MQA (LLAMA_M5_SMQA=%d, width=%s; chosen at graph build, not proof of a run): reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once per width class)\n",
-                        __func__, smqa_mode, n_tokens == 1 ? "decode-1" : (n_tokens <= 8 ? "draft-2..8" : "prefill"),
-                        (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens, (long long) K->ne[2]);
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED sparse MQA (LLAMA_M5_SMQA=%d, width=%s; chosen at graph build, not proof of a run): reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens [%lld streams x %lld tok/stream], cache rows %lld; logged once per width class)\n",
+                        __func__, smqa_mode, n_tok_s == 1 ? "decode-1" : (n_tok_s <= 8 ? "draft-2..8" : "prefill"),
+                        (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens,
+                        (long long) n_stream, (long long) n_tok_s, (long long) K->ne[2]);
             }
             return finish_dsa_out(inp, out, V, il);
         }
@@ -996,7 +1025,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
 
 ggml_tensor * llm_build_nemochonk_base::finish_dsa_out(
         llm_graph_input_attn_kv * inp, ggml_tensor * out, ggml_tensor * V, int il) {
-    const auto & l = model.layers[il];
+    const auto & l = lw(il);
     out = build_attn_turbo_v_out(out, V, il);
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot[il]) {
@@ -1007,13 +1036,13 @@ ggml_tensor * llm_build_nemochonk_base::finish_dsa_out(
 
 // The sparse MQA path of build_dsa. Returns the attention output [256*16, n_tokens] (cache basis undone), or nullptr with *why
 // set when this layer / ubatch shape is not supported (the caller then builds the plain masked attention; nothing has been
-// added to the graph in that case). Single stream, single sequence, SJ-KVaRN scalar 4/4 body, F16 or Q8_0 ring.
+// added to the graph in that case). Single or multi-stream (1:1 equal streams, contiguous stream ids), SJ-KVaRN scalar 4/4 body,
+// F16 or Q8_0 ring.
 ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
         llm_graph_input_attn_kv * inp, ggml_tensor * q, ggml_tensor * K, ggml_tensor * V, ggml_tensor * top_k,
         int64_t n_stream, int il, const char ** why) {
     const auto * mctx_cur = inp->mctx;
     auto & p = sj_kvarn_pending;
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR)    { *why = "tensor-split multi-GPU (-sm tensor) is not supported"; return nullptr; }
     if (p.body == nullptr)                                { *why = "no SJ-KVaRN body (plain cache)"; return nullptr; }
     if (p.selected != nullptr || p.wush_ao != nullptr || p.kunrot || p.inksj || p.half_side >= 0 || p.swa_plain || mctx_cur->is_sj_kvarn_swa()) {
                                                             *why = "SJ-KVaRN variant (QSA / WUSH / INKKV / half / SWA) not covered"; return nullptr; }
@@ -1021,31 +1050,62 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
                                                             *why = "body is not scalar 4/4"; return nullptr; }
     const int32_t sj_group = (int32_t) mctx_cur->get_sj_kvarn().group;
     if (sj_group != 128)                                  { *why = "SJ-KVaRN group size is not 128 (CUDA op requires G=128)"; return nullptr; }
-    if (n_stream != 1 || (p.n_kv_streams && p.n_kv_streams->size() > 1) || ubatch.n_seqs_unq > 1 || ubatch.is_ragged() || ubatch.is_pos_2d()) {
-                                                            *why = "more than one stream or sequence or 2D pos in the ubatch"; return nullptr; }
+    if (n_stream < 1 || n_tokens % n_stream != 0 || !ubatch.equal_seqs() || ubatch.is_ragged() || ubatch.is_pos_2d()) {
+                                                            *why = "ragged, unequal streams, or 2D pos in the ubatch"; return nullptr; }
+    if (ubatch.n_seqs != (uint32_t) n_stream || ubatch.n_seqs_unq != (uint32_t) n_stream) {
+                                                            *why = "sequence-to-stream mapping is not 1:1"; return nullptr; }
+    if (p.n_kv_streams != nullptr && !p.n_kv_streams->empty() && (int64_t) p.n_kv_streams->size() != n_stream) {
+                                                            *why = "SJ-KVaRN stream count mismatch"; return nullptr; }
+    if (p.stream_ids != nullptr && !p.stream_ids->empty()) {
+        if ((int64_t) p.stream_ids->size() != n_stream)   { *why = "active stream count mismatch"; return nullptr; }
+        const uint32_t strm_min = p.strm_min != UINT32_MAX
+                ? p.strm_min
+                : *std::min_element(p.stream_ids->begin(), p.stream_ids->end());
+        for (int64_t s = 0; s < n_stream; ++s) {
+            if ((*p.stream_ids)[(size_t) s] != strm_min + (uint32_t) s) {
+                                                            *why = "non-contiguous or reordered stream ids"; return nullptr;
+            }
+        }
+    }
+    const int64_t T = n_tokens / n_stream;
     if (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) { *why = "ring/sink K type is not F16 or Q8_0"; return nullptr; }
     if (V->type != K->type)                               { *why = "K and V ring types differ"; return nullptr; }
     if (q->ne[0] != 256 || q->ne[1] != 16 || K->ne[0] != 256 || V->ne[0] != 256 ||
-            K->ne[1] != 1 || V->ne[1] != 1 || K->ne[2] < 1 || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1) {
-                                                            *why = "head layout is not 16 x 256 with one K/V head"; return nullptr; }
+            K->ne[1] != 1 || V->ne[1] != 1 || K->ne[2] < 1 || V->ne[2] != K->ne[2] || K->ne[3] != n_stream || V->ne[3] != n_stream) {
+                                                            *why = "head layout is not 16 x 256 with one K/V head per stream"; return nullptr; }
     // tiered KV (--kv-tier): the body may sit in hybrid storage whose evicted records need the tier's device-map lookup; the sparse
     // kernel reads the body pointer directly. Refuse for the whole tier-enabled lifetime so a captured graph cannot turn unsafe.
     if (mctx_cur->kv_tier_on())                           { *why = "tiered KV storage (--kv-tier) is on"; return nullptr; }
     if (!cparams.causal_attn)                             { *why = "non-causal attention (the op always applies the causal bound)"; return nullptr; }
-    if (!ggml_smqa_dims_ok_impl(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
-    if (n_tokens > 8 && nc_smqa_mode() != 2)              { *why = "prefill gather is opt-in (LLAMA_M5_SMQA=2): larger compute buffer"; return nullptr; }
-    if (!ggml_sparse_mqa_prefer_gather((int64_t) mctx_cur->get_n_kv(), n_tokens, top_k->ne[0])) {
+    if (!ggml_smqa_dims_ok_impl(top_k->ne[0], T, n_stream)) { *why = "top-k or token/stream count outside the op limits (top-k <= 4096, T/ns <= 65535, scratch)"; return nullptr; }
+    if (T > 8 && nc_smqa_mode() != 2)                     { *why = "prefill gather is opt-in (LLAMA_M5_SMQA=2): larger compute buffer"; return nullptr; }
+    if (!ggml_sparse_mqa_prefer_gather((int64_t) mctx_cur->get_n_kv(), T, top_k->ne[0])) {
                                                             *why = "masked tiled pass preferred at this depth (GGML_SMQA_XOVER)"; return nullptr; }
-    if (p.desc == nullptr || p.desc->ne[1] != 1 || mctx_cur->tree1seq_live(&ubatch)) { *why = "descriptor/tree mask"; return nullptr; }
-    if (inp->skip_kq_mask)                                { *why = "custom attention mask (MTP draft-ahead)"; return nullptr; }
+    if (p.desc == nullptr || p.desc->ne[1] != n_stream || mctx_cur->tree1seq_live(&ubatch)) { *why = "descriptor/tree mask"; return nullptr; }
+    if (inp->skip_kq_mask) {
+        // MTP draft-ahead supplies a GPU-filled F16 mask [0..base_pos+k] U {scratch_cell} (at most n_tokens-1
+        // rejected cells masked to -inf). Lightning indexer forces masked cells to -inf before top_k, so when
+        // every query row has strictly > top_k unmasked cells (base_pos >= top_k, padded n_kv >= top_k + 512 for
+        // graph reuse safety), top_k never selects a rejected cell and SMQA's causal bound (<= scratch_cell) is exact.
+        if (n_stream != 1 || !res->mtp_ahead_input || !ubatch.pos ||
+                (int64_t) ubatch.pos[0] < top_k->ne[0] ||
+                (int64_t) mctx_cur->get_n_kv() < top_k->ne[0] + 512) {
+            *why = "custom attention mask (MTP draft-ahead)";
+            return nullptr;
+        }
+    }
     // Mirror the CUDA backend checks (ggml_sparse_mqa_cuda_ok) before adding any node so an unsupported view/body falls back
     // to masked flash attention instead of silently running the op on the CPU backend.
     const size_t kv_row_bytes = ggml_row_size(K->type, 256);
+    const size_t k_span = (size_t) (K->ne[2] - 1)*K->nb[2] + kv_row_bytes;
+    const size_t v_span = (size_t) (V->ne[2] - 1)*V->nb[2] + kv_row_bytes;
     if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type) ||
             K->nb[2] < kv_row_bytes || V->nb[2] < kv_row_bytes ||
+            (n_stream > 1 && (K->nb[3] < k_span || V->nb[3] < v_span)) ||
             !ggml_smqa_view_ok(K, 16) || !ggml_smqa_view_ok(V, 16)) {
                                                             *why = "K/V ring layout or alignment rejected by CUDA op"; return nullptr; }
-    if (top_k->type != GGML_TYPE_I32 || top_k->nb[0] != sizeof(int32_t) || !ggml_smqa_view_ok(top_k, 4) ||
+    if (top_k->type != GGML_TYPE_I32 || top_k->nb[0] != sizeof(int32_t) ||
+            top_k->ne[1] != T || top_k->ne[2] != 1 || top_k->ne[3] != n_stream || !ggml_smqa_view_ok(top_k, 4) ||
             p.desc->type != GGML_TYPE_I32 || p.desc->nb[0] != sizeof(int32_t) || p.desc->ne[0] < GGML_SJKVARN_DESC_N_ENTRIES ||
             !ggml_smqa_view_ok(p.desc, 4)) {
                                                             *why = "indices/descriptor alignment or type rejected by CUDA op"; return nullptr; }
@@ -1057,25 +1117,24 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
                                                             *why = "q alignment or stride rejected by CUDA op"; return nullptr; }
 
     const int group = p.rot_group ? p.rot_group : 256;
-    const int64_t T = n_tokens;
     // q is in the cache basis already unless the FA node would have rotated it itself (fused rotation)
     if (p.fused_rot) {
         q = ggml_turbo_wht(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), 0, group, nullptr);
     }
     if (!ggml_is_contiguous(q)) { q = ggml_cont(ctx0, q); }
     if (q->type != GGML_TYPE_F32) { q = ggml_cast(ctx0, q, GGML_TYPE_F32); }
-    q = ggml_reshape_4d(ctx0, q, 256, 16, T, 1);
-    // K/V [d, 1, rows, 1] -> [d, rows, 1, 1], the layout of the op
+    q = ggml_reshape_4d(ctx0, q, 256, 16, T, n_stream);
+    // K/V [d, 1, rows, ns] -> [d, rows, 1, ns], the layout of the op
     auto * k = ggml_permute(ctx0, K, 0, 2, 1, 3);
     auto * v = ggml_permute(ctx0, V, 0, 2, 1, 3);
-    auto * idx = ggml_reshape_4d(ctx0, top_k, top_k->ne[0], T, 1, 1);
+    auto * idx = ggml_is_contiguous(top_k) ? ggml_reshape_4d(ctx0, top_k, top_k->ne[0], T, 1, n_stream) : top_k;
     auto * op = ggml_sparse_mqa(ctx0, q, k, v, idx, p.desc, 1.0f/sqrtf(float(n_embd_head_k)));
-    ggml_sparse_mqa_set_sj_kvarn(op, p.body, p.bits_k, p.bits_v, (int32_t) mctx_cur->get_sj_kvarn().group);
+    ggml_sparse_mqa_set_sj_kvarn(op, p.body, p.bits_k, p.bits_v, sj_group);
     cb(op, "smqa_out", il);
     p = {}; // consumed, as build_attn_mha does
-    // output is in the cache basis: undo the rotation
-    ggml_tensor * out = ggml_turbo_wht(ctx0, op, 1, group, nullptr);
-    return ggml_reshape_2d(ctx0, out, 256*16, T);
+    // output is in the cache basis: undo the rotation (3D contiguous view matches single-stream WHT)
+    ggml_tensor * out = ggml_turbo_wht(ctx0, ggml_reshape_3d(ctx0, op, 256, 16, n_tokens), 1, group, nullptr);
+    return ggml_reshape_2d(ctx0, out, 256*16, n_tokens);
 }
 
 // linear attention layer. Three chained delta updates per token (Householder-style), one q read after the last.
@@ -1514,7 +1573,32 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
     const int il = hparams.n_layer();
-    const auto & l = model.layers[il];
+    if (weight_remap != nullptr && !weight_remap->empty()) {
+        mtp_layer_il = il;
+        mtp_layer_remapped = model.layers[il];
+        auto rm = [&](ggml_tensor *& t) { t = remap_weight(t); };
+        auto & lr = mtp_layer_remapped;
+        rm(lr.attn_norm);
+        rm(lr.wq); rm(lr.wk); rm(lr.wv); rm(lr.wo);
+        rm(lr.indexer_q_norm); rm(lr.indexer_q_norm_b);
+        rm(lr.indexer_k_norm); rm(lr.indexer_k_norm_b);
+        rm(lr.indexer_attn_q_b); rm(lr.indexer_attn_k); rm(lr.indexer_proj);
+        rm(lr.ffn_norm); rm(lr.ffn_pre_exp_norm);
+        rm(lr.ffn_gate_inp); rm(lr.ffn_exp_probs_b);
+        rm(lr.ffn_latent_down); rm(lr.ffn_latent_up); rm(lr.ffn_routed_norm);
+        rm(lr.ffn_up_shexp); rm(lr.ffn_down_shexp);
+        rm(lr.ffn_up_exps); rm(lr.ffn_down_exps);
+        rm(lr.ffn_exps_perm);
+        rm(lr.ffn_up_exps_hot); rm(lr.ffn_down_exps_hot);
+        rm(lr.ffn_up_exps_cold); rm(lr.ffn_down_exps_cold);
+        rm(lr.ffn_exps_bucket_hot_map); rm(lr.ffn_exps_bucket_cold_map);
+        rm(lr.nextn.eh_proj); rm(lr.nextn.enorm); rm(lr.nextn.hnorm);
+        rm(lr.nextn.shared_head_norm);
+    }
+    const auto & l = lw(il);
+    ggml_tensor * tok_embd_w = remap_weight(model.tok_embd);
+    ggml_tensor * head_w     = remap_weight(model.output);
+    ggml_tensor * head_s     = remap_weight(model.output_s);
 
     GGML_ASSERT(l.nextn.eh_proj && l.nextn.enorm && l.nextn.hnorm && l.nextn.shared_head_norm &&
             "MTP block missing, load the model with MTP enabled");
@@ -1530,7 +1614,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
         } else {
             GGML_ASSERT(params.mtp_ahead_tokens != nullptr);
             ggml_tensor * tok_v = ggml_view_1d(ctx0, params.mtp_ahead_tokens, n_tokens, 0);
-            e = ggml_get_rows(ctx0, model.tok_embd, tok_v);
+            e = ggml_get_rows(ctx0, tok_embd_w, tok_v);
         }
         cb(e, "mtp_tok_embd", il);
         h = ggml_view_2d(ctx0, params.mtp_ahead_h, hparams.n_embd, n_tokens,
@@ -1544,7 +1628,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
         ggml_set_input(inp->embd);
 
-        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp->tokens) : inp->embd;
+        e = ubatch.token ? ggml_get_rows(ctx0, tok_embd_w, inp->tokens) : inp->embd;
         cb(e, "mtp_tok_embd", il);
 
         inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
@@ -1626,11 +1710,9 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit map);
+    // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit --spec-draft-vocab-map);
     // target verify graph always scores the full 262,144-token head so p/q stays exact
-    // flag OFF: the draft head stays full even with an explicit map (unchanged behavior)
-    static const bool nano_shortlist_on = llama_nano_draft_shortlist_env().mode != LLAMA_NANO_DRAFT_SHORTLIST_OFF;
-    ggml_tensor * logits = nano_shortlist_on ? build_draft_vocab_logits(model.output, model.output_s, cur) : nullptr;
-    res->t_logits = logits ? logits : build_lora_mm(model.output, cur, model.output_s);
+    ggml_tensor * logits = (draft_vocab_ids != nullptr) ? build_draft_vocab_logits(head_w, head_s, cur) : nullptr;
+    res->t_logits = logits ? logits : build_lora_mm(head_w, cur, head_s);
     cb(res->t_logits, "result_output", -1);
 }

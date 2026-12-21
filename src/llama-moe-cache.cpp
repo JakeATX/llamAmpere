@@ -904,8 +904,9 @@ struct llama_moe_cache::impl {
 
     void cache_prior_account_and_refresh(int32_t cil, const int32_t * sel_ids, size_t n_sel, int64_t n_tok,
                                          const moe_cache_lru & lru_for_keys) {
-        if (n_tok > 8) {
+        if (n_tok > LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS) {
             prior_dirty_all = true;
+            prior_upd.clear();
             return;
         }
         const int32_t model_il = (int32_t) ((size_t) cil % n_model_layers);

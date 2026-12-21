@@ -690,6 +690,18 @@ static bool wg_ar_pipeline_capture_safe(const ggml_cuda_ar_pipeline * p) {
 }
 
 static int64_t wg_effective_batch_rows(const ggml_cgraph * cgraph) {
+    // Prefer the first projection weight MUL_MAT / MUL_MAT_ID with K > 16 so small hyper-connection
+    // stream-mixing weights (e.g. [3] x [3, n_embd, T]) do not report n_embd * T rows on decode steps.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) &&
+                n->src[0] != nullptr && n->src[1] != nullptr &&
+                n->src[0]->ne[0] > 16 &&
+                n->src[0]->buffer != nullptr &&
+                ggml_backend_buffer_get_usage(n->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return n->op == GGML_OP_MUL_MAT_ID ? n->src[1]->ne[2] : n->src[1]->ne[1] * n->src[1]->ne[2] * n->src[1]->ne[3];
+        }
+    }
     const int64_t r = ggml_cuda_whole_graph_batch_rows(cgraph);
     if (r >= 0) {
         return r;
@@ -1302,6 +1314,11 @@ int ggml_backend_cuda_whole_graph_try_compute(
         entry->last_use       = wg->tick;
 
         if (!ar_plan.ok) {
+            if (ggml_cuda_whole_graph_log_enabled()) {
+                GGML_LOG_WARN("%s: [WHOLEGRAPH] ar_plan declined uid=%llu (rows=%lld, subgraphs=%zu, ar=%d, ring3=%d)\n",
+                              __func__, (unsigned long long) uid, (long long) batch_rows, n_subgraphs,
+                              ar_plan.n_total_ar, ar_plan.n_ring3_ar);
+            }
             entry->disabled = true;
             wg->stat_fallbacks++;
             return 0;
@@ -1324,6 +1341,11 @@ int ggml_backend_cuda_whole_graph_try_compute(
                 ggml_cuda_set_device(wg->devices[j]);
                 for (size_t i = 0; i < n_subgraphs; ++i) {
                     if (!ggml_cuda_whole_graph_check_compat(subgraphs_per_dev[j][i])) {
+                        if (ggml_cuda_whole_graph_log_enabled()) {
+                            GGML_LOG_WARN("%s: [WHOLEGRAPH] check_compat declined uid=%llu (dev=%zu, sg=%zu/%zu, nodes=%d)\n",
+                                          __func__, (unsigned long long) uid, j, i, n_subgraphs,
+                                          subgraphs_per_dev[j][i] ? subgraphs_per_dev[j][i]->n_nodes : -1);
+                        }
                         entry->disabled = true;
                         entry->logical_nodes.clear();
                         wg->stat_fallbacks++;

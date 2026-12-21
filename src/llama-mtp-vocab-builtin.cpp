@@ -31,6 +31,16 @@ static const llama_mtp_vocab_builtin k_builtin_q4df49k = {
     "qwen4-dflash2-49152-h512", "Qwen4", "qwen4exp", 0x4f951848e41f4b37ULL, 248320, 49152, nullptr, k_q4df49k_ids,
 };
 
+// Mistral 5 Nano (nemochonk) calibrated English/code/agentic shortlists with 2,048 trailing live OOV hot slots.
+#include "llama-mtp-vocab-builtin-nano.inc"
+
+static const llama_mtp_vocab_builtin_tagged k_nano_tagged_builtins[] = {
+    { "nano32h", 2048, { "mistral5-nano-32768-h2048", "Mistral-5-Nano", "nemochonk", 0x63740d28969f6279ULL, 262144, 32768, nullptr, k_nano32h_ids } },
+    { "nano48h", 2048, { "mistral5-nano-49152-h2048", "Mistral-5-Nano", "nemochonk", 0x63740d28969f6279ULL, 262144, 49152, nullptr, k_nano48h_ids } },
+    { "nano64h", 2048, { "mistral5-nano-65536-h2048", "Mistral-5-Nano", "nemochonk", 0x63740d28969f6279ULL, 262144, 65536, nullptr, k_nano64h_ids } },
+    { nullptr, 0, { nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr } },
+};
+
 const llama_mtp_vocab_builtin * llama_mtp_vocab_builtins() {
     return k_builtins;
 }
@@ -158,6 +168,18 @@ const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_tagged(uint64_t tok
             std::strcmp(key, k_builtin_q4df49k.arch) == 0) {
         n_hot = 512;
         return &k_builtin_q4df49k;
+    }
+    // Explicit opt-in auto:nano32h / auto:nano48h / auto:nano64h (never matched by default "auto").
+    if (tag != nullptr && tag[0] != '\0') {
+        for (const llama_mtp_vocab_builtin_tagged * t = k_nano_tagged_builtins; t->tag != nullptr; ++t) {
+            if (std::strcmp(t->tag, tag) == 0 &&
+                    t->b.tok_fp == tok_fp &&
+                    t->b.n_vocab == n_vocab &&
+                    std::strcmp(t->b.arch, key) == 0) {
+                n_hot = t->n_hot;
+                return &t->b;
+            }
+        }
     }
     const bool want_default = tag == nullptr || tag[0] == '\0';
     for (const llama_mtp_vocab_builtin_tagged * t = k_tagged_builtins; t->tag != nullptr; ++t) {
