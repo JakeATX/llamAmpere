@@ -1,7 +1,7 @@
 # BURNDOWN-TESTS (v0.9.3 surge) shared settings, sourced by the BD3-*.sh job scripts. Override BIN / NANO / WANT_SHA from the submit env.
 W=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)   # the scripts/burndown dir of the worktree this file is in
-BIN=${BIN:-/home/jakek/v093surge/build-int/bin}          # int/v093-surge build (rbuild2 stamp .rbuild2 commit=7a958488c...)
-WANT_SHA=${WANT_SHA:-7a958488c}
+BIN=${BIN:-/home/jakek/v093surge/build-int/bin}          # int/v093-surge build (rbuild2 stamp .rbuild2 commit=4d5f8f73f...)
+WANT_SHA=${WANT_SHA:-4d5f8f73f}
 NANO=${NANO:-/mnt/data/surge/pfprior/model/nano-3.4.gguf} # Taichi Nano stand-in; HOME: NANO=/mnt/models/nano-v092rc/nano-3.6-S4a.gguf
 Q27=/home/jakek/qwen38-bench/models/mixbase-p76/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf
 NANOARGS="-ngl 99 -fa on -ctk sjkvarn4 -ctv sjkvarn4 --cpu-moe -t 8 -lv 4"
