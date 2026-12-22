@@ -2,6 +2,7 @@
 
 #include "arch-defaults.h"
 #include "common.h"
+#include "ggml-aif25v3.h"
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
@@ -3335,7 +3336,7 @@ static void common_params_fit_impl(
                     const bool fast = ty == GGML_TYPE_F32 || ty == GGML_TYPE_F16 || ty == GGML_TYPE_BF16 ||
                         (ty >= GGML_TYPE_Q4_0 && ty <= GGML_TYPE_MXFP4) ||
                         ty == GGML_TYPE_NVFP4 || ty == GGML_TYPE_Q1_0 || ty == GGML_TYPE_Q2_0 ||
-                        ty == GGML_TYPE_F8_E4M3;
+                        ty == GGML_TYPE_F8_E4M3 || ggml_is_aif25_v3(ty);
                     if (!fast) {
                         has_slow_cpu_experts = true;
                         break;

@@ -3022,7 +3022,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         const double total_mib = (double) total / (1024.0 * 1024.0);
                         LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
                                        "weights + KV + context %.0f MiB; reserve %.0f = compute est %.0f + base margin 256 + ub %.0f + swa %.0f + "
-                                       "extra %.0f + smallfit %.0f (boot slack %.0f) + nano floor %.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
+                                       "extra %.0f + smallfit %.0f (boot slack %.0f) + nano adj %+.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
                                        total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0,
                                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9, swa_extra, extra,
@@ -18662,7 +18662,10 @@ void llama_context::b1_cache_resume_pending(uint32_t n_tokens_all) {
             }
         }
         const size_t gap = b1_ctx_moe_orig_size - cur_sz;
-        if (free_vram < gap + (size_t(512) << 20)) {
+        const size_t keep = cparams.fit_margin_free_mib > 0
+                ? std::max(size_t(512) << 20, ((size_t) cparams.fit_margin_free_mib + 128u) << 20)
+                : (size_t(512) << 20);
+        if (free_vram < gap + keep) {
             return;
         }
     }

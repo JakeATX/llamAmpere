@@ -1064,7 +1064,7 @@ bool common_speculative_apply_model_default(common_params & params) {
 
     if (common_speculative_family_default_skip_small_gpu(spec, arch, n_nextn, min_gpu_mib)) {
         LOG_INF("speculative: built-in MTP drafter auto-disabled for %s on %zu MiB GPU (<= 12 GB) to preserve MoE expert cache VRAM; "
-                "pass --spec-type draft-mtp-adaptive (or LLAMA_ARG_SPEC_TYPE=draft-mtp-adaptive) to opt back in\n",
+                "pass --spec-type draft-mtp-adaptive --spec-draft-n-min-adaptive 2 (or LLAMA_ARG_SPEC_TYPE=draft-mtp-adaptive) to opt back in\n",
                 arch.c_str(), min_gpu_mib);
         return true;
     }
