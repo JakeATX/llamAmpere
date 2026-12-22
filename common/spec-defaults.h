@@ -48,6 +48,9 @@ bool common_speculative_family_default_skip_small_gpu(
         uint32_t n_nextn,
         size_t min_gpu_mib);
 
+// true when a model family's auto-MTP default must be skipped for multi-slot offloaded-MoE runs
+// (currently nemochonk with -np > 1 and CPU/offloaded MoE experts; explicit --spec-type still opts in)
+bool common_speculative_family_default_skip_mu_offload(const common_params & params, const std::string & arch);
 // read general.architecture and <arch>.nextn_predict_layers from the GGUF header of params.model.path (no tensor
 // data) and apply the family default, logging one INFO line when it fires
 // call after the model path is resolved and before the model is loaded, so that -fit and the context sizing see

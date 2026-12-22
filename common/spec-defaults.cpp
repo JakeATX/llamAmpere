@@ -1004,6 +1004,27 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params) {
     return true;
 }
 
+bool common_speculative_family_default_skip_mu_offload(const common_params & params, const std::string & arch) {
+    if (arch != "nemochonk" || params.n_parallel <= 1) {
+        return false;
+    }
+    if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
+            params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON ||
+            params.moe_cache.mode == COMMON_MOE_CACHE_MODE_SOFT) {
+        return true;
+    }
+    for (const auto & tbo : params.tensor_buft_overrides) {
+        if (tbo.pattern == nullptr) {
+            break;
+        }
+        if (tbo.buft != nullptr && ggml_backend_buft_is_host(tbo.buft) &&
+                (std::strstr(tbo.pattern, "exps") != nullptr || std::strstr(tbo.pattern, "ffn_") != nullptr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
@@ -1066,6 +1087,12 @@ bool common_speculative_apply_model_default(common_params & params) {
         LOG_INF("speculative: built-in MTP drafter auto-disabled for %s on %zu MiB GPU (<= 12 GB) to preserve MoE expert cache VRAM; "
                 "pass --spec-type draft-mtp-adaptive --spec-draft-n-min-adaptive 2 (or LLAMA_ARG_SPEC_TYPE=draft-mtp-adaptive) to opt back in\n",
                 arch.c_str(), min_gpu_mib);
+        return true;
+    }
+
+    if (common_speculative_family_default_skip_mu_offload(params, arch)) {
+        LOG_INF("speculative: built-in MTP auto-default skipped for %s (-np %d > 1 with offloaded MoE experts; "
+                "pass --spec-type draft-mtp-adaptive to opt in)\n", arch.c_str(), params.n_parallel);
         return true;
     }
 
