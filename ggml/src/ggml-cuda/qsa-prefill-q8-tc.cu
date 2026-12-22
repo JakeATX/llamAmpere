@@ -6,6 +6,7 @@
 // Ablation knob: GGML_CUDA_QSA_Q8_TC_SINGLE=1 uses 1-pass int8 Q instead of split-INT8 Q (default 0).
 
 #include "qsa-prefill-q8-tc.cuh"
+#include "nano-qsa-imma.cuh"
 
 #include <atomic>
 #include <climits>
@@ -1166,6 +1167,11 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
 
     const bool rotate      = (dst->op_params[0] & 1) != 0;
     const bool single_pass = q8tc_single_pass_enabled();
+
+    if (ggml_cuda_nano_qsa_decode_imma_try(
+            ctx, dst, kp, kstride, kstream, krows, rows_skip_dead, rotate, single_pass)) {
+        return true;
+    }
 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
