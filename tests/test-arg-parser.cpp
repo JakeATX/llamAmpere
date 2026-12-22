@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "arch-defaults.h"
 #include "common.h"
 #include "download.h"
 #include "llama.h"
@@ -302,6 +303,41 @@ static void test(void) {
         check_fit({"binary_name"}, true, true, false);   // unset: base behaviour
         common_set_env("LLAMA_ARG_FIT", saved_fit);
         common_set_env("LLAMA_LAUNCHER_FIT_RAM", saved_launcher);
+    }
+
+    // v0.9.2.2 bug-bash targeted assertions: nemochonk single-slot, LLAMA_DEFAULTS=legacy arch-defaults, --decensor-strength
+    {
+        assert( common_arch_single_slot_default("nemochonk"));
+        assert( common_arch_single_slot_default("qwen4exp"));
+        assert( common_arch_single_slot_default("inkling2"));
+        assert( common_arch_single_slot_default("inkling2_loop"));
+        assert(!common_arch_single_slot_default("llama"));
+        assert(!common_arch_single_slot_default("qwen35"));
+
+        assert( common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/false));
+        assert(!common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/true));
+        assert( common_arch_defaults_enabled_from("",      /*defaults_legacy=*/false));
+        assert(!common_arch_defaults_enabled_from("",      /*defaults_legacy=*/true));
+        assert(!common_arch_defaults_enabled_from("0",     /*defaults_legacy=*/false));
+        assert( common_arch_defaults_enabled_from("1",     /*defaults_legacy=*/true));
+
+        auto parse_ds = [&](const std::string & val, float & out_s) {
+            common_params parsed;
+            std::vector<std::string> args = { "binary_name", "--decensor-strength", val };
+            const bool ok = common_params_parse(args.size(), list_str_to_char(args).data(), parsed, LLAMA_EXAMPLE_SERVER);
+            out_s = parsed.decensor_strength;
+            return ok;
+        };
+        float ds = -1.0f;
+        assert(!parse_ds("nan",    ds));
+        assert(!parse_ds("inf",    ds));
+        assert(!parse_ds("-inf",   ds));
+        assert(!parse_ds("-0.1",   ds));
+        assert(!parse_ds("1.0abc", ds));
+        assert(!parse_ds("",       ds));
+        assert( parse_ds("0",      ds) && ds == 0.0f);
+        assert( parse_ds("0.0",    ds) && ds == 0.0f);
+        assert( parse_ds("1.5",    ds) && std::fabs(ds - 1.5f) < 1e-6f);
     }
 
     {
