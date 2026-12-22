@@ -200,7 +200,7 @@ R"ARCHJSON(
       "parallel": 1,
       "env_on": [
         {"env": "LLAMA_INK_KV44",                 "off": "0", "legacy_off": true, "why": "SJ-KVaRN 4/4 KV cache default for NemoChonk (=0 or LLAMA_DEFAULTS=legacy = F16)"},
-        {"env": "LLAMA_M5_SMQA",                  "off": "0", "legacy_off": true, "why": "sparse MQA gather for single-slot SJ-KVaRN 4/4 decode/draft <=8 tok (HOME 350 W: code +13.5%, docs +11.6%; =0 or LLAMA_DEFAULTS=legacy off; =2 opt-in prefill)"},
+        {"env": "LLAMA_M5_SMQA",                  "off": "0", "legacy_off": true, "why": "sparse MQA gather for SJ-KVaRN 4/4 decode/draft <=8 tok/stream (single & multi-stream; =0 or LLAMA_DEFAULTS=legacy off; =2 opt-in prefill)"},
         {"env": "GGML_CUDA_MOE_REDUCE_PAR",       "off": "0", "legacy_off": true, "why": "sm_80+ bit-exact parallel MoE expert combine (-34.5% two-bank combine; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "GGML_CUDA_TOPK_REDUX",           "off": "0", "legacy_off": true, "why": "sm_80+ bit-exact warp-reduction router top-k (-3.2..-8.2%; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_HOST_LITE1",               "off": "0", "legacy_off": true, "why": "single-thread submit for tiny lite CPU graph parts (+0.5 tok/s Nano / +2.7% Qwen4 / +7.3% Inkling, bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
@@ -217,6 +217,10 @@ R"ARCHJSON(
       ],
       "apply_env": [
         {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
+        {"env": "GGML_CUDA_TOPK_SELECT",      "value": "1",     "why": "zero-scratch radix select for k=2048 sparse-attention top-k: avoids ~450+ MiB CUB sort fallback OOM on 100K prefill and speeds up deep decode (=0 kill switch)"},
+        {"env": "LLAMA_MOE_CACHE_PRIOR_BONUS","value": "0.04",  "cap_default": true, "why": "4% flat decode-only VRAM cache-prior bias on offloaded Mistral 5 Nano (prompt stays 100% unbiased; --moe-cache-prior 0.10 fast opt-in, --moe-cache-prior 0 exact unbiased, or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_MOE_CPU_SPLIT",         "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "no_tsplit": true, "why": "native ONEGRAPH CPU-split for single-slot single-card Mistral 5 Nano (np=1 only; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "value": "0", "cap_default": true, "why": "keep hybrid 4-gram relay in-place (<= rs_cap) on NemoChonk so wide w15/w23/w31 rounds do not trigger 286-544 ms offloaded-MoE miss storms + non-SMQA fallback + GDP checkpoint/replay stalls (=1 or LLAMA_DEFAULTS=legacy restores wide AIMD)"},
         {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "sm80_only": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; sm_80+ layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_DRAFT_AHEAD",      "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "overlapped GPU draft-ahead paired with EXACT_PQ=1 and GPU_VERIFY=1 (24 GB 1-card 1-slot <=160K ctx only; =0 or LLAMA_DEFAULTS=legacy off)"},
@@ -1001,6 +1005,15 @@ static void apply_capability_defaults(const common_params & params, const common
     if (caps.all_sm80_plus && caps.has_gdp_r3 && !caps.is_tensor_split && caps.single_slot) {
         set_if_unset("LLAMA_M5_GDP_TAPEFOLD", "1");
     }
+    // Keep hybrid 4-gram relay strictly in-place (<= rs_cap) on NemoChonk (avoids 286-544 ms wide w15/w23/w31 spikes)
+    if (caps.arch == "nemochonk") {
+        set_if_unset("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "0");
+        set_if_unset("LLAMA_MOE_CACHE_PRIOR_BONUS", "0.04");
+    }
+    // Native ONEGRAPH CPU-split for Mistral 5 Nano (scoped strictly to np=1, single-card, layer-split)
+    if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split) {
+        set_if_unset("GGML_MOE_CPU_SPLIT", "1");
+    }
     // Frequency-ranked Tekken 262K BPE draft shortlist (nemochonk single-block MTP)
     if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
@@ -1035,7 +1048,8 @@ void common_arch_defaults_apply(const common_params & params) {
             "LLAMA_NANO_GPU_MASK", "GGML_CUDA_GPU_MASK", "GGML_CUDA_NANO_HC_FUSE",
             "GGML_CUDA_TOPK_HIST_DIRECT", "LLAMA_M5_GDP_TAPEFOLD", "LLAMA_NANO_DRAFT_SHORTLIST",
             "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY",
-            "LLAMA_MTP_AUTO_CTX_MAX"}) {
+            "LLAMA_MTP_AUTO_CTX_MAX", "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE",
+            "LLAMA_MOE_CACHE_PRIOR_BONUS", "GGML_MOE_CPU_SPLIT"}) {
         note_env(cap_env);
     }
     const json * row = arch_row(arch);

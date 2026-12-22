@@ -135,6 +135,7 @@ add_library(${TARGET}
     speculative.cpp
     speculative.h
     speculative-xbyte.h
+    speculative-cohort.h
     speculative-copy-json.h
     speculative-hybrid-ngram.h
     visspec.h

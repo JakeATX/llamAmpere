@@ -1,6 +1,8 @@
 #undef NDEBUG
 
+#include "arch-defaults.h"
 #include "common.h"
+#include "gguf.h"
 #include "speculative.h"
 #include "speculative-hybrid-ngram.h"
 
@@ -8,7 +10,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <random>
+#include <string>
 #include <vector>
 
 typedef std::vector<llama_token> toks;
@@ -636,6 +641,127 @@ static void test_spec_max_helper(void) {
     printf("  test_spec_max_helper OK\n");
 }
 
+static void test_rs_wide_disabled_and_nemochonk_default() {
+    // 1. With rs_wide = false, even after >= 10 consecutive full-accept w3 streaks (>= 30 streak_toks > rs_wide_min_toks=21),
+    //    AIMD must NEVER jump to w15/w23/w31 and must stay strictly <= rs_cap (3).
+    common_spec_hybrid_ngram_params cfg;
+    cfg.enabled          = true;
+    cfg.rs_wide          = false;
+    cfg.k_start          = 7;
+    cfg.k_step           = 8;
+    cfg.k_max            = 31;
+    cfg.rs_step_streak   = 2;
+    cfg.rs_wide_min_toks = 21;
+    cfg.cold_min         = 4;
+    cfg.hot_min          = 4;
+
+    common_spec_hybrid_ngram_state st;
+    toks hist;
+    for (int i = 0; i < 64; ++i) {
+        hist.push_back(100 + i);
+    }
+    // Append a matching suffix so every lookup hits at cold_min=4
+    for (int i = 0; i < 8; ++i) {
+        hist.push_back(100 + i);
+    }
+    const int32_t rs_cap = 3;
+    for (int r = 0; r < 12; ++r) {
+        const llama_token id_last = 100 + 8 + r * (rs_cap + 1);
+        auto span = st.propose(cfg, hist.data(), (int32_t) hist.size(), id_last, /*cap=*/31, /*rs_cap=*/rs_cap);
+        assert((int32_t) span.size() == rs_cap);
+        st.on_draft((int32_t) span.size());
+        st.on_accept(cfg, (int32_t) span.size(), (int32_t) span.size());
+        hist.push_back(id_last);
+        for (llama_token t : span) {
+            hist.push_back(t);
+        }
+    }
+    assert(st.max_k == rs_cap);
+
+    // 2. Verify nemochonk arch-defaults sets LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE=0,
+    //    LLAMA_MOE_CACHE_PRIOR_BONUS=0.04, and GGML_MOE_CPU_SPLIT=1 (np=1 only),
+    //    honoring explicit user overrides and LLAMA_DEFAULTS=legacy.
+    const std::string tmp_gguf = (std::filesystem::temp_directory_path() / "test_nemochonk_rs_wide_default.gguf").string();
+    {
+        struct gguf_context * gctx = gguf_init_empty();
+        assert(gctx != nullptr);
+        gguf_set_val_str(gctx, "general.architecture", "nemochonk");
+        assert(gguf_write_to_file(gctx, tmp_gguf.c_str(), true));
+        gguf_free(gctx);
+    }
+    auto restore_env = [](const char * k, const char * old_v) {
+        test_set_env(k, old_v);
+    };
+    const char * old_wide  = std::getenv("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE");
+    const std::string old_wide_s = old_wide ? old_wide : "";
+    const char * old_prior = std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS");
+    const std::string old_prior_s = old_prior ? old_prior : "";
+    const char * old_cs    = std::getenv("GGML_MOE_CPU_SPLIT");
+    const std::string old_cs_s = old_cs ? old_cs : "";
+    const char * old_def   = std::getenv("LLAMA_DEFAULTS");
+    const std::string old_def_s = old_def ? old_def : "";
+
+    common_params p;
+    p.model.path = tmp_gguf;
+    p.n_parallel = 1;
+
+    // Default nemochonk (np=1) -> sets RS_WIDE=0, CACHE_PRIOR=0.04, CPU_SPLIT=1
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", nullptr);
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", nullptr);
+    test_set_env("GGML_MOE_CPU_SPLIT", nullptr);
+    test_set_env("LLAMA_DEFAULTS", nullptr);
+    common_arch_defaults_rearm();
+    common_arch_defaults_apply(p);
+    assert(!common_spec_hybrid_ngram_params::rs_wide_enabled());
+    assert(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr &&
+           std::strcmp(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS"), "0.04") == 0);
+    assert(std::getenv("GGML_MOE_CPU_SPLIT") != nullptr &&
+           std::strcmp(std::getenv("GGML_MOE_CPU_SPLIT"), "1") == 0);
+
+    // Multi-user (np=2) -> CPU_SPLIT stays unset, CACHE_PRIOR still 0.04
+    p.n_parallel = 2;
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", nullptr);
+    test_set_env("GGML_MOE_CPU_SPLIT", nullptr);
+    test_set_env("LLAMA_DEFAULTS", nullptr);
+    common_arch_defaults_rearm();
+    common_arch_defaults_apply(p);
+    assert(std::getenv("GGML_MOE_CPU_SPLIT") == nullptr);
+    assert(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr &&
+           std::strcmp(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS"), "0.04") == 0);
+
+    // Explicit user overrides -> preserved
+    p.n_parallel = 1;
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "1");
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", "0");
+    test_set_env("GGML_MOE_CPU_SPLIT", "0");
+    test_set_env("LLAMA_DEFAULTS", nullptr);
+    common_arch_defaults_rearm();
+    common_arch_defaults_apply(p);
+    assert(common_spec_hybrid_ngram_params::rs_wide_enabled());
+    assert(std::strcmp(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS"), "0") == 0);
+    assert(std::strcmp(std::getenv("GGML_MOE_CPU_SPLIT"), "0") == 0);
+
+    // LLAMA_DEFAULTS=legacy -> does not set RS_WIDE=0, CACHE_PRIOR, or CPU_SPLIT
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", nullptr);
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", nullptr);
+    test_set_env("GGML_MOE_CPU_SPLIT", nullptr);
+    test_set_env("LLAMA_DEFAULTS", "legacy");
+    common_arch_defaults_rearm();
+    common_arch_defaults_apply(p);
+    assert(common_spec_hybrid_ngram_params::rs_wide_enabled());
+    assert(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") == nullptr);
+    assert(std::getenv("GGML_MOE_CPU_SPLIT") == nullptr);
+
+    restore_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", old_wide ? old_wide_s.c_str() : nullptr);
+    restore_env("LLAMA_MOE_CACHE_PRIOR_BONUS", old_prior ? old_prior_s.c_str() : nullptr);
+    restore_env("GGML_MOE_CPU_SPLIT", old_cs ? old_cs_s.c_str() : nullptr);
+    restore_env("LLAMA_DEFAULTS", old_def ? old_def_s.c_str() : nullptr);
+    common_arch_defaults_rearm();
+    std::remove(tmp_gguf.c_str());
+
+    printf("  test_rs_wide_disabled_and_nemochonk_default OK\n");
+}
+
 int main(void) {
     printf("test-spec-hybrid-ngram: running...\n");
     test_index_correctness_and_edge_cases();
@@ -644,6 +770,7 @@ int main(void) {
     test_deep_context_dflash_cold_min();
     test_500k_scaling_and_latency();
     test_spec_max_helper();
+    test_rs_wide_disabled_and_nemochonk_default();
     printf("test-spec-hybrid-ngram: ALL TESTS PASSED\n");
     return 0;
 }

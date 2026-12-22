@@ -15,16 +15,18 @@
 | **Inkling 2 Mini** | [24 GB (5.4 & 4.4 bpw + drafter)](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF) · [12 GB (4.1 bpw)](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF) · [8 & 10 GB (3.7 bpw)](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF) (vision `mmproj` in every repo) | Natively looped MoE with presets `24ink`, `12ink`, `10ink`, `8ink`; dynamic `--loop-effort-map` per-request loop scaling (#182); up to 614K context on 24 GB and 213K–262K on 8–12 GB; full 256K DSpark drafter context on 24 GB 1-user; page-locked host experts on Linux small cards |
 | **Qwen3.8 27B Dense** (Swift 1.5) | [24 GB (4.2 bpw)](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4) · [16 & 12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3) · [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) · [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB) · Looped: [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4-Looped-GGUF), [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF) | Built-in MTP drafter + Ampere weight formats (including `19.99 GB` 5.79 bpw near-lossless 5-bit v2 tier); lossless `v0.9.1` single-card & default P2P 2-card speedups; presets `24dense`–`8dense` (`-np 2..4` on `12/16/24dense`); adaptive LSA with CUDA graph reuse + host KV offload (`180K–262K` on 8–12 GB); automatic 2-card `--split-mode tensor` (KLD `0.00045`) |
 | **DeepSeek-V4.1-Flash & Qwen3.8 Flash-Next** | Standard multi-part giant MoE GGUFs (`552B` / `125B`) + optional NVMe Engram `--ple` | Bounded hot-expert pinned RAM tier (`--moe-ram-mib`, `#196`) + direct SSD streaming (`5.86 GiB/s`), multi-GPU MoE cache splitting (`#123`), 2-card Expert Parallelism over direct P2P (`4 × 250K` context on 48 GB VRAM + 96 GB RAM), and `scripts/flash-next-server.sh` |
-| **Gemma 4 31B, Mistral 5 (NemoChonk) & Nanbeige 4.3 3B** | Standard GGUF files (e.g., Gemma 4 `IQ4_XS` + MTP + `mmproj-F16.gguf`; Mistral 5 NemoChonk; Nanbeige `Q4_K_M` + DFlash 2) | Automatic 4-bit `SJ-KVaRN` KV cache across all three; single-pass layer-major prefill (`+190%` at 98K), sparse MQA decode, and fused router/MXFP4 kernels on Mistral 5 NemoChonk; fast 512-wide attention & 2-card MTP pinning on Gemma 4 31B; automatic DFlash 2 + 128-wide split-half attention on Nanbeige 4.3 3B (`5.31×` faster than stock 8-bit KV at 100K) |
+| **Gemma 4 31B, Mistral 5 (NemoChonk) & Nanbeige 4.3 3B** | Standard GGUF files (e.g., Gemma 4 `IQ4_XS` + MTP + `mmproj-F16.gguf`; Mistral 5 Nano 41.3 GiB; Nanbeige `Q4_K_M` + DFlash 2) | Automatic 4-bit `SJ-KVaRN` KV cache across all three; on Mistral 5 Nano: Ampere K=128 MXFP4->INT8 & FP16 Tensor-Core sparse-MQA prefill (**3,003 tok/s** at 96K), 1-card default 4% cache-prior + single-user CPU-split, and 2-card hybrid P2P (**129.7** 1u / **251.6 tok/s** 4u at 100K); fast 512-wide attention & 2-card MTP pinning on Gemma 4 31B; automatic DFlash 2 + 128-wide split-half attention on Nanbeige 4.3 3B (`5.31×` faster than stock 8-bit KV at 100K) |
 
-## Verified Speeds & Quality (v0.9.1 / v0.9.2)
+## Verified Speeds & Quality (v0.9.2.1)
 
-Benchmarked at ~100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Benchmarked at ~96K–100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### 24 GB & Dual-24 GB RTX 3090 Headlines
 
 | Model & Setup | Card(s) | Decode 100K (tok/s) | Prefill 100K (tok/s) | Max Context | Quality (KLD / Top-1 vs. BF16) |
 |---|---|---:|---:|---:|---|
+| **Mistral 5 Nano** (41.3 GiB, **2-card P2P: 1-user / 4-user**) | 2× RTX 3090 | **129.7** *(1u)* / **251.6** *(4u, `--spec-type none`)* | Hybrid P2P | 131,072+ | Unbiased (`--moe-cache-prior 0`) |
+| **Mistral 5 Nano** (41.3 GiB, **1-card, 1-user**) | 1× RTX 3090 | **109.2** *(4% default, 2-seed interim)* · **117.4** *(10% fast opt-in, 6-seed)* | **3,003** *(96K cold · `3,170` pure)* | 131,072+ | 4-bit SJ-KVaRN KV (`--moe-cache-prior 0` for exact unbiased) |
 | **Qwen4-35B-A3B** 24 GB HQ (4.6 bpw + DFlash 2/MTP, **2-card, 4-user Replica**) | 2× RTX 3090 | **893.0** *(headless · `728.5` mixed desktop)* | 6,864 *(per-card)* | 262,144/card | **0.017 / 95.6%** (`-18.9%` vs. `UD-IQ4_XS`) |
 | **Qwen4-35B-A3B** 24 GB HQ (4.6 bpw + DFlash 2/MTP, **1-user / 4-user**) | 1× RTX 3090 | **370.0 / 413.6** | **6,864** | 500,224 *(1u)* · 428,672 *(4u)* | **0.017 / 95.6%** |
 | **Qwen4-35B-A3B** 6-bit XL (30.45 GB, **2-card, 4-user Tensor Split**) | 2× RTX 3090 | **314.1** *(`+58.8%`; `+2.5%` P2P decode)* | **4,768** *(`+12.5%` P2P)* | 428,672 | **0.0091 / 96.8%** |
@@ -66,7 +68,7 @@ Use only one tensor unlock at a time.
 
 ## Quick Start
 
-1. Download the **Linux tar** (Ubuntu 22.04+), **Windows zip** (`llama-server.exe`, bundled CUDA 12.4 runtime), or **Docker image** (`ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.2`) from [Releases](https://github.com/JakeATX/llamAmpere/releases). Needs an RTX 30-series GPU and NVIDIA driver R550+ (no separate CUDA toolkit needed).
+1. Download the **Linux tar** (Ubuntu 22.04+), **Windows zip** (`llama-server.exe`, bundled CUDA 12.4 runtime), or **Docker image** (`ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.2.1`) from [Releases](https://github.com/JakeATX/llamAmpere/releases). Needs an RTX 30-series GPU and NVIDIA driver R550+ (no separate CUDA toolkit needed).
 2. Download a model from the lineup above (`hf download <repo> --local-dir models`).
 3. Start `llama-server` (or `llama-server.exe` on Windows — identical flags). Listens at `http://127.0.0.1:8080` with an OpenAI-compatible API and web UI. Explicit flags override presets; do not pass `-b` or `-ub`.
 4. Open http://localhost:8080 in a browser for the chat UI.
@@ -99,14 +101,18 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
-## What's New in v0.9.2
+## What's New in v0.9.2.1
 
-- **Mistral 5 (NemoChonk) Support & Lossless Ampere Acceleration:** Full support with **4-bit SJ-KVaRN KV cache** and **sparse MQA decode** default-ON, single-pass layer-major prefill with in-pass checkpoint capture (**+190%** faster ~98K prefill), prefill indexer acceleration, fused sigmoid-MoE router epilogue (`+2.0–3.2%` decode, `0.000000` KLD drift), and Ampere large-K MXFP4 down-projection (`+1.5–1.6%` decode, bit-exact `n=1..7`).
-- **Cross-Model Lossless Defaults & New Low-Bit Formats:** Turns proven bit-exact Ampere kernels ON by default (parallel MoE reduction, warp-redux top-k routing, small-K MoE up-projection, single-GPU early-demand MoE prefetch, narrow 1-slot MTP catch-up with 4-bit KV, shared grammar rules, and >= 16 GB speculative CUDA graph reuse), unifies single-GPU MoE boot cache reservation so dynamic micro-batching scales cleanly to 2048/4096, and adds a **3.5625 bpw** zero-shared-memory format, 3D MoE shared-header formats, and 2-bucket fixed-stride hot/cold expert splits.
-- **Server Protection & Async Disk Prompt Cache:** Opt-in multi-turn **Agent Failure-Loop Guard** (warns and blocks repeating failing tool calls while letting working calls proceed) and opt-in **Async Prompt-Cache Disk Tier** (background disk spills and cleanup off the main generation loop).
-- **Stability & Community Fixes (including `v0.9.1.1` & `v0.9.1.2` on `main`):** Fixed idle-slot abort after failed prompt-cache restore (#245), full `EXL3-KFC` safetensors loading + CPU-offloaded half-bit & mixed expert execution (#242), Dynamic Tiered KV host-RAM floor scaling (#237), `llama-app` & Windows/MSVC test target builds (#203, #229), Docker build context (#243), and embedded Web UI in the Linux tar (`http://localhost:8080`).
+- **Mistral 5 Nano Single-Card Prefill & Decode Acceleration:**
+  - **3,003 tok/s 96K Cold Prefill** (`3,170 tok/s` pure prefill) on RTX 3090 via a default-ON Ampere K=128 MXFP4-to-INT8 Tensor Core prefill GEMM, FP16 Tensor-Core sparse-MQA prefill, TF32 chunk-parallel linear-attention prefill, fused 3-stream hyper-connections, and fused softcap+ReLU² kernels.
+  - **1-Card Decode & Cache-Prior Defaults:** Sets **4% flat decode-only cache-prior bias** (`--moe-cache-prior 0.04`) as the Mistral 5 Nano default (**109.2 tok/s** at 96K, 2-seed interim pending 6-seed confirmation), with `--moe-cache-prior 0.10` available as a fast opt-in (**117.4 tok/s**, 6-seed), `--moe-cache-prior 0` for exact unbiased decoding, and `--moe-cache-prior-protect-top` for opt-in top-rank protection. Prompt processing always stays 100% unbiased.
+  - **Single-User CPU-Split & Speculative Polish:** Adds native single-graph host AVX2+FMA CPU-split for offloaded Mistral 5 Nano experts (scoped to `-np 1` single-card runs), calibrated Nano draft shortlists, multi-stream sparse-MQA decode, and unblocked exact-probability GPU draft-ahead with 4-bit SJ-KVaRN KV.
+- **Mistral 5 Nano 2× RTX 3090 Hybrid P2P Acceleration:**
+  - Hybrid tensor-split MoE/linear-attention with alternating-card sparse attention, local 1-card MTP drafting, and 100K/4-user OOM fixes reaches **129.7 tok/s** (1-user) and **251.6 tok/s** (4-user with `--spec-type none`) at 100K context on 2× RTX 3090 with 0% cache-prior bias.
+- **Mistral 5 Nano Runtime `--decensor`, High-Context Reserve & On-Demand KV-to-MoE Lending:**
+  - Adds full runtime `--decensor` support for Mistral 5 Nano (compatible with the `794 KiB` map published in the Hugging Face repo), trims high-context auto-cache reservations and lends unused KV-cache VRAM on demand to the MoE expert cache (reclaiming up to ~816 MiB at 512K / ~2 GiB at 1M), and fixes a single-card host-carry pinning crash when reserving 512K+ context.
 
-Full `v0.9.2` + `v0.9.1` notes, contributors, and downloads: **[WHATS_NEW.md](WHATS_NEW.md)**. Earlier versions (`v0.9.1.x`, `v0.9.0.x`, `v0.8.x`, `v0.7.x`): **[docs/CHANGELOG.md](docs/CHANGELOG.md)**.
+Full `v0.9.2.1` + `v0.9.2` notes, contributors, and downloads: **[WHATS_NEW.md](WHATS_NEW.md)**. Earlier versions (`v0.9.1.x`, `v0.9.0.x`, `v0.8.x`, `v0.7.x`): **[docs/CHANGELOG.md](docs/CHANGELOG.md)**.
 
 ## License, Community & Credits
 

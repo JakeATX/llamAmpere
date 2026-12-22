@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
@@ -26,7 +27,7 @@ public:
     // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
     // dev_budgets: optional per-device byte budgets (overrides total `size` splitting when non-empty; LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still win)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
-                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
+                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {}, bool kv_lend_banks = false);
     ~llama_moe_cache();
 #ifdef LLAMA_MOE_CACHE_TEST
     static LLAMA_API bool test_rejected_resize();
@@ -108,10 +109,16 @@ public:
     // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1): on a suspended cache just resized past what fits, keep live only
     // the slots of live_bytes (the rest retired, mapped later by kvtail_grow); false: not here, nothing changed
     bool   kvtail_prearm(size_t floor_bytes, size_t live_bytes);
-    size_t kvtail_drop(size_t bytes);
+    size_t kvtail_drop(size_t bytes, bool * needs_graph_reset = nullptr);
     size_t kvtail_grow(size_t bytes);
     size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
     size_t kvtail_retired() const;   // bytes kvtail_grow() could map
+    bool    kvtail_armed() const;
+    bool    kvtail_supported() const;
+    int32_t kvtail_live_slots() const;
+    int32_t kvtail_total_slots() const;
+    int32_t kvtail_floor_slots() const;
+    size_t  kvtail_mapped_bytes() const;
 
     // fork (SURGE-PROMPT): whether the scheduler offloads large ops on host weights (cparams.op_offload). Only read by the
     // few-row CPU tier (LLAMA_MOE_CACHE_FEWROW_CPU): with it off, the CPU part of a prompt chunk stays on the CPU.
@@ -127,7 +134,10 @@ public:
     void   request_end();
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
     // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.
-    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * skip_weights = nullptr) const;
+    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+            ggml_tensor * skip_weights = nullptr, ggml_tensor * x_latent = nullptr) const;
+    bool          og_cpu_split_layer_ok(int32_t il) const;
+    ggml_tensor * og_cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t il, int64_t n_expert_used) const;
     bool          og_skip_enabled() const; // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1 + LLAMA_MOE_SSD_SKIP_BUDGET): the device drops low-weight cold routes
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
     bool          og_prefetch_active() const;
@@ -180,6 +190,7 @@ public:
     // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
+    int32_t       cache_prior_protect_top() const;
     ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
     // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
     // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
@@ -270,16 +281,24 @@ static inline bool llama_moe_cache_prior_all_resident(const std::vector<uint8_t>
     return true;
 }
 
-// Pure call-level Cache-Prior gate (unit-tested directly): the 1..8 row limit is on the WHOLE tagged llama_decode call
-// (n_tokens_all), not on the microbatches it is split into, so -ub never changes which calls get the prior.
+// Maximum rows in a single GENERATION-tagged decode/verify call/ubatch eligible for Cache-Prior.
+// Covers multi-user decode and speculative verify batches (e.g. np=4 x 3..8 = 12..32, np=8 x 4..8 = 32..64).
+// Prompt processing stays 100% unbiased via the mandatory GENERATION phase tag (prompt and mixed batches set
+// generation_tag = false -> scale 0.0f) and n_tokens == n_outputs.
+static constexpr int64_t LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS = 64;
+
+// Pure call-level Cache-Prior gate (unit-tested directly): the 1..LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS row limit is on the
+// WHOLE tagged llama_decode call (n_tokens_all), not on the microbatches it is split into, so -ub never changes which
+// calls get the prior.
 static inline bool llama_moe_cache_prior_call_ok(bool generation_tag, int64_t n_tokens_all) {
-    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= 8;
+    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS;
 }
 
 // Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
-// of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
+// of 1..LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS rows. Position and output counts cannot tell a one-token prompt continuation
+// from decode, the tag can.
 static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {
-    return generation_tag && n_tokens >= 1 && n_tokens <= 8;
+    return generation_tag && n_tokens >= 1 && n_tokens <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS;
 }
 
 // Pure graph attach used by build_moe_ffn (unit-tested directly): the bias is always multiplied by a graph-input
@@ -287,6 +306,27 @@ static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n
 static inline ggml_tensor * llama_moe_cache_prior_apply(
         ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * prior_b, ggml_tensor * scale) {
     return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
+}
+
+// Top-rank-protected decode-only Cache-Prior selection:
+// keeps the top `protect_top` experts from the UNBIASED router scores unchanged, fills the remaining
+// `n_expert_used - protect_top` tail slots in order from `unbiased + scale * prior_b` strictly
+// deduplicated against the protected top-R indices, and returns contiguous [n_expert_used, n_tokens] I32.
+// Zero host syncs, CUDA-graph safe; when scale == 0 (prefill / PROMPT), yields unbiased top-K.
+// Caller must ensure 1 <= protect_top < n_expert_used <= unbiased->ne[0].
+static inline ggml_tensor * llama_moe_cache_prior_apply_protect_top(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b, ggml_tensor * scale,
+        int32_t n_expert_used, int32_t protect_top) {
+    const int64_t E = unbiased->ne[0];
+    const int64_t T = unbiased->ne[1];
+    ggml_tensor * biased    = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
+    ggml_tensor * top_r_c   = ggml_cont(ctx, ggml_argsort_top_k(ctx, unbiased, protect_top));
+    ggml_tensor * biased_3d = ggml_reshape_3d(ctx, biased, 1, E, T);
+    ggml_tensor * neg_inf   = ggml_fill(ctx, ggml_reshape_3d(ctx, ggml_cast(ctx, top_r_c, GGML_TYPE_F32), 1, protect_top, T), -INFINITY);
+    ggml_tensor * masked_3d = ggml_set_rows(ctx, biased_3d, neg_inf, top_r_c);
+    ggml_tensor * masked_2d = ggml_reshape_2d(ctx, masked_3d, E, T);
+    ggml_tensor * tail_c    = ggml_cont(ctx, ggml_argsort_top_k(ctx, masked_2d, n_expert_used - protect_top));
+    return ggml_concat(ctx, top_r_c, tail_c, 0);
 }
 
 // Pure decode-only Cache-Prior bonus builder (unit-tested directly):

@@ -1185,6 +1185,7 @@ int main(int argc, char ** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        bool a_rest = false;
         if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
         else if (a == "--tui")                                      use_tui       = true;
         else if (a == "--preset" && i + 1 < argc)                   preset_name   = argv[++i];
@@ -1325,7 +1326,11 @@ int main(int argc, char ** argv) {
         else if (a == "--sampler-temp" && i + 1 < argc)             sampler_temp  = std::atof(argv[++i]);
         else if (a == "--sampler-top-p" && i + 1 < argc)            sampler_top_p = std::atof(argv[++i]);
         else if (a == "--sampler-min-p" && i + 1 < argc)            sampler_min_p = std::atof(argv[++i]);
-        else if (a == "--compact-cal")                              compact_cal   = true;
+        else a_rest = true;
+        // MSVC stops at about 128 nested blocks (C1061, "blocks nested too deeply") and every else-if is one more:
+        // the option chain continues in a second chain (same order, same matches)
+        if (!a_rest) continue;
+        if (a == "--compact-cal")                                   compact_cal   = true;
         else if (a == "--max-acc-ram" && i + 1 < argc)              max_acc_ram   = std::atof(argv[++i]);
         else if (a == "--vram-budget" && i + 1 < argc)              vram_budget   = std::atof(argv[++i]);
         else if (a == "--no-cal")                                   no_cal        = true;

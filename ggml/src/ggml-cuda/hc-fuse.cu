@@ -14,7 +14,9 @@
 #include "hc-fuse.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
+#include "ggml-defaults.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -113,8 +115,8 @@ static bool hc_fuse_validate_ptrs(const ggml_backend_cuda_context & ctx, const g
 // CUDA Kernels
 // ============================================================================
 
-template <int MAX_ITERS, bool DO_MIX_NEXT>
-static __global__ void __launch_bounds__(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1)
+template <int BLOCK_DIM, int MAX_ITERS, bool DO_MIX_NEXT>
+static __global__ void __launch_bounds__(BLOCK_DIM, BLOCK_DIM <= 512 ? 3 : 1)
 k_hc_write_add_read_norm(const float * __restrict__ p_mix,
                          const float * __restrict__ w,
                          const float * __restrict__ u,
@@ -126,9 +128,9 @@ k_hc_write_add_read_norm(const float * __restrict__ p_mix,
                          float * __restrict__ out,
                          const int E,
                          const float eps) {
-    const int tid      = (int) threadIdx.x;
-    const int tok      = (int) blockIdx.x;
-    const int base_col = tok * E;
+    const int     tid      = (int) threadIdx.x;
+    const int64_t tok      = (int64_t) blockIdx.x;
+    const int64_t base_col = tok * (int64_t) E;
 
     const float w0 = w[0], w1 = w[1], w2 = w[2];
     const float r0 = read_w[0], r1 = read_w[1], r2 = read_w[2];
@@ -147,10 +149,10 @@ k_hc_write_add_read_norm(const float * __restrict__ p_mix,
 
 #pragma unroll
     for (int it = 0; it < MAX_ITERS; ++it) {
-        const int e = tid + it * GGML_CUDA_HC_FUSE_BLOCK_DIM;
+        const int e = tid + it * BLOCK_DIM;
         if (e < E) {
-            const int col = base_col + e;
-            const int off = col * GGML_CUDA_HC_FUSE_STREAMS;
+            const int64_t col = base_col + e;
+            const int64_t off = col * GGML_CUDA_HC_FUSE_STREAMS;
 
             // explicit round-to-nearest mul then add (no FMA contraction): bit-identical to unfused
             // MUL_MAT(w[1,3], u[1,N]) (K=1, one rounded product) followed by ADD(p_mix, p_wu)
@@ -175,32 +177,32 @@ k_hc_write_add_read_norm(const float * __restrict__ p_mix,
         }
     }
 
-    __shared__ float s_sum[GGML_CUDA_HC_FUSE_BLOCK_DIM / WARP_SIZE];
-    sum_sq = block_reduce<block_reduce_method::SUM, GGML_CUDA_HC_FUSE_BLOCK_DIM>(sum_sq, s_sum);
+    __shared__ float s_sum[BLOCK_DIM / WARP_SIZE];
+    sum_sq = block_reduce<block_reduce_method::SUM, BLOCK_DIM>(sum_sq, s_sum);
 
     const float mean  = sum_sq / (float) E;
     const float scale = rsqrtf(mean + eps);
 
 #pragma unroll
     for (int it = 0; it < MAX_ITERS; ++it) {
-        const int e = tid + it * GGML_CUDA_HC_FUSE_BLOCK_DIM;
+        const int e = tid + it * BLOCK_DIM;
         if (e < E) {
             out[base_col + e] = (scale * y_reg[it]) * norm_w[e];
         }
     }
 }
 
-template <int MAX_ITERS>
-static __global__ void __launch_bounds__(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1)
+template <int BLOCK_DIM, int MAX_ITERS>
+static __global__ void __launch_bounds__(BLOCK_DIM, BLOCK_DIM <= 512 ? 3 : 1)
 k_hc_read_norm(const float * __restrict__ streams,
                const float * __restrict__ read_w,
                const float * __restrict__ norm_w,
                float * __restrict__ out,
                const int E,
                const float eps) {
-    const int tid      = (int) threadIdx.x;
-    const int tok      = (int) blockIdx.x;
-    const int base_col = tok * E;
+    const int     tid      = (int) threadIdx.x;
+    const int64_t tok      = (int64_t) blockIdx.x;
+    const int64_t base_col = tok * (int64_t) E;
 
     const float r0 = read_w[0], r1 = read_w[1], r2 = read_w[2];
 
@@ -209,24 +211,24 @@ k_hc_read_norm(const float * __restrict__ streams,
 
 #pragma unroll
     for (int it = 0; it < MAX_ITERS; ++it) {
-        const int e = tid + it * GGML_CUDA_HC_FUSE_BLOCK_DIM;
+        const int e = tid + it * BLOCK_DIM;
         if (e < E) {
-            const int off = (base_col + e) * GGML_CUDA_HC_FUSE_STREAMS;
+            const int64_t off = (base_col + e) * GGML_CUDA_HC_FUSE_STREAMS;
             const float y = r0 * streams[off + 0] + r1 * streams[off + 1] + r2 * streams[off + 2];
             y_reg[it] = y;
             sum_sq += y * y;
         }
     }
 
-    __shared__ float s_sum[GGML_CUDA_HC_FUSE_BLOCK_DIM / WARP_SIZE];
-    sum_sq = block_reduce<block_reduce_method::SUM, GGML_CUDA_HC_FUSE_BLOCK_DIM>(sum_sq, s_sum);
+    __shared__ float s_sum[BLOCK_DIM / WARP_SIZE];
+    sum_sq = block_reduce<block_reduce_method::SUM, BLOCK_DIM>(sum_sq, s_sum);
 
     const float mean  = sum_sq / (float) E;
     const float scale = rsqrtf(mean + eps);
 
 #pragma unroll
     for (int it = 0; it < MAX_ITERS; ++it) {
-        const int e = tid + it * GGML_CUDA_HC_FUSE_BLOCK_DIM;
+        const int e = tid + it * BLOCK_DIM;
         if (e < E) {
             out[base_col + e] = (scale * y_reg[it]) * norm_w[e];
         }
@@ -238,38 +240,36 @@ k_hc_write_add(const float * __restrict__ p_mix,
                const float * __restrict__ w,
                const float * __restrict__ u,
                float * __restrict__ dst,
-               const int N) {
-    const int col = (int) blockIdx.x * 256 + (int) threadIdx.x;
-    if (col >= N) {
-        return;
-    }
+               const int64_t N) {
     const float w0 = w[0], w1 = w[1], w2 = w[2];
-    const float ue = u[col];
-    const int off  = col * GGML_CUDA_HC_FUSE_STREAMS;
-    dst[off + 0] = __fadd_rn(p_mix[off + 0], __fmul_rn(w0, ue)); // no FMA: matches unfused MUL_MAT + ADD
-    dst[off + 1] = __fadd_rn(p_mix[off + 1], __fmul_rn(w1, ue));
-    dst[off + 2] = __fadd_rn(p_mix[off + 2], __fmul_rn(w2, ue));
+    const int64_t stride = (int64_t) gridDim.x * 256;
+    for (int64_t col = (int64_t) blockIdx.x * 256 + threadIdx.x; col < N; col += stride) {
+        const float ue = u[col];
+        const int64_t off = col * GGML_CUDA_HC_FUSE_STREAMS;
+        dst[off + 0] = __fadd_rn(p_mix[off + 0], __fmul_rn(w0, ue)); // no FMA: matches unfused MUL_MAT + ADD
+        dst[off + 1] = __fadd_rn(p_mix[off + 1], __fmul_rn(w1, ue));
+        dst[off + 2] = __fadd_rn(p_mix[off + 2], __fmul_rn(w2, ue));
+    }
 }
 
 static __global__ void __launch_bounds__(256, 4)
 k_hc_mix(const float * __restrict__ mix,
          const float * __restrict__ streams,
          float * __restrict__ dst,
-         const int N) {
-    const int col = (int) blockIdx.x * 256 + (int) threadIdx.x;
-    if (col >= N) {
-        return;
-    }
+         const int64_t N) {
     const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
     const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
     const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
-    const int off   = col * GGML_CUDA_HC_FUSE_STREAMS;
-    const float s0  = streams[off + 0];
-    const float s1  = streams[off + 1];
-    const float s2  = streams[off + 2];
-    dst[off + 0] = m00 * s0 + m01 * s1 + m02 * s2;
-    dst[off + 1] = m10 * s0 + m11 * s1 + m12 * s2;
-    dst[off + 2] = m20 * s0 + m21 * s1 + m22 * s2;
+    const int64_t stride = (int64_t) gridDim.x * 256;
+    for (int64_t col = (int64_t) blockIdx.x * 256 + threadIdx.x; col < N; col += stride) {
+        const int64_t off = col * GGML_CUDA_HC_FUSE_STREAMS;
+        const float s0  = streams[off + 0];
+        const float s1  = streams[off + 1];
+        const float s2  = streams[off + 2];
+        dst[off + 0] = m00 * s0 + m01 * s1 + m02 * s2;
+        dst[off + 1] = m10 * s0 + m11 * s1 + m12 * s2;
+        dst[off + 2] = m20 * s0 + m21 * s1 + m22 * s2;
+    }
 }
 
 static void hc_fuse_log_once(const ggml_backend_cuda_context & ctx, const ggml_cuda_hc_fuse_match & m) {
@@ -282,6 +282,21 @@ static void hc_fuse_log_once(const ggml_backend_cuda_context & ctx, const ggml_c
     }
 }
 
+static bool hc_fuse_prefill_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_NANO_HC_FUSE_PREFILL");
+        if (e != nullptr && e[0] != '\0') {
+            return atoi(e) != 0;
+        }
+        return !ggml_defaults_legacy();
+    }();
+    return on;
+}
+
+static int64_t hc_fuse_max_tok() {
+    return hc_fuse_prefill_enabled() ? GGML_CUDA_HC_FUSE_PREFILL_MAX_TOK : GGML_CUDA_HC_FUSE_MAX_TOK;
+}
+
 static void hc_fuse_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_fuse_match & m) {
     cudaStream_t stream = ctx.stream();
     hc_fuse_log_once(ctx, m);
@@ -289,16 +304,25 @@ static void hc_fuse_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_f
     switch (m.kind) {
         case GGML_CUDA_HC_FUSE_WMRN: {
             const dim3 grid((unsigned int) m.n_tokens, 1, 1);
-            const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
-            if (m.n_embd <= 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
-                k_hc_write_add_read_norm<3, true><<<grid, block, 0, stream>>>(
+            if (m.n_tokens > GGML_CUDA_HC_FUSE_MAX_TOK && m.n_embd <= 6 * GGML_CUDA_HC_FUSE_PF_BLOCK_DIM) {
+                const dim3 block(GGML_CUDA_HC_FUSE_PF_BLOCK_DIM, 1, 1);
+                k_hc_write_add_read_norm<GGML_CUDA_HC_FUSE_PF_BLOCK_DIM, 6, true><<<grid, block, 0, stream>>>(
+                        (const float *) m.p_mix->data, (const float *) m.w->data,
+                        (const float *) m.u->data, (const float *) m.mix->data,
+                        (const float *) m.read_w->data, (const float *) m.norm_w->data,
+                        (float *) m.dst->data, (float *) m.p_mix_next->data,
+                        (float *) m.out->data, (int) m.n_embd, m.eps);
+            } else if (m.n_embd <= 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
+                const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
+                k_hc_write_add_read_norm<GGML_CUDA_HC_FUSE_BLOCK_DIM, 3, true><<<grid, block, 0, stream>>>(
                         (const float *) m.p_mix->data, (const float *) m.w->data,
                         (const float *) m.u->data, (const float *) m.mix->data,
                         (const float *) m.read_w->data, (const float *) m.norm_w->data,
                         (float *) m.dst->data, (float *) m.p_mix_next->data,
                         (float *) m.out->data, (int) m.n_embd, m.eps);
             } else {
-                k_hc_write_add_read_norm<8, true><<<grid, block, 0, stream>>>(
+                const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
+                k_hc_write_add_read_norm<GGML_CUDA_HC_FUSE_BLOCK_DIM, 8, true><<<grid, block, 0, stream>>>(
                         (const float *) m.p_mix->data, (const float *) m.w->data,
                         (const float *) m.u->data, (const float *) m.mix->data,
                         (const float *) m.read_w->data, (const float *) m.norm_w->data,
@@ -310,16 +334,25 @@ static void hc_fuse_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_f
         }
         case GGML_CUDA_HC_FUSE_WRN: {
             const dim3 grid((unsigned int) m.n_tokens, 1, 1);
-            const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
-            if (m.n_embd <= 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
-                k_hc_write_add_read_norm<3, false><<<grid, block, 0, stream>>>(
+            if (m.n_tokens > GGML_CUDA_HC_FUSE_MAX_TOK && m.n_embd <= 6 * GGML_CUDA_HC_FUSE_PF_BLOCK_DIM) {
+                const dim3 block(GGML_CUDA_HC_FUSE_PF_BLOCK_DIM, 1, 1);
+                k_hc_write_add_read_norm<GGML_CUDA_HC_FUSE_PF_BLOCK_DIM, 6, false><<<grid, block, 0, stream>>>(
+                        (const float *) m.p_mix->data, (const float *) m.w->data,
+                        (const float *) m.u->data, nullptr,
+                        (const float *) m.read_w->data, (const float *) m.norm_w->data,
+                        (float *) m.dst->data, nullptr,
+                        (float *) m.out->data, (int) m.n_embd, m.eps);
+            } else if (m.n_embd <= 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
+                const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
+                k_hc_write_add_read_norm<GGML_CUDA_HC_FUSE_BLOCK_DIM, 3, false><<<grid, block, 0, stream>>>(
                         (const float *) m.p_mix->data, (const float *) m.w->data,
                         (const float *) m.u->data, nullptr,
                         (const float *) m.read_w->data, (const float *) m.norm_w->data,
                         (float *) m.dst->data, nullptr,
                         (float *) m.out->data, (int) m.n_embd, m.eps);
             } else {
-                k_hc_write_add_read_norm<8, false><<<grid, block, 0, stream>>>(
+                const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
+                k_hc_write_add_read_norm<GGML_CUDA_HC_FUSE_BLOCK_DIM, 8, false><<<grid, block, 0, stream>>>(
                         (const float *) m.p_mix->data, (const float *) m.w->data,
                         (const float *) m.u->data, nullptr,
                         (const float *) m.read_w->data, (const float *) m.norm_w->data,
@@ -331,14 +364,21 @@ static void hc_fuse_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_f
         }
         case GGML_CUDA_HC_FUSE_RN: {
             const dim3 grid((unsigned int) m.n_tokens, 1, 1);
-            const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
-            if (m.n_embd <= 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
-                k_hc_read_norm<3><<<grid, block, 0, stream>>>(
+            if (m.n_tokens > GGML_CUDA_HC_FUSE_MAX_TOK && m.n_embd <= 6 * GGML_CUDA_HC_FUSE_PF_BLOCK_DIM) {
+                const dim3 block(GGML_CUDA_HC_FUSE_PF_BLOCK_DIM, 1, 1);
+                k_hc_read_norm<GGML_CUDA_HC_FUSE_PF_BLOCK_DIM, 6><<<grid, block, 0, stream>>>(
+                        (const float *) m.streams->data, (const float *) m.read_w->data,
+                        (const float *) m.norm_w->data, (float *) m.out->data,
+                        (int) m.n_embd, m.eps);
+            } else if (m.n_embd <= 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
+                const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
+                k_hc_read_norm<GGML_CUDA_HC_FUSE_BLOCK_DIM, 3><<<grid, block, 0, stream>>>(
                         (const float *) m.streams->data, (const float *) m.read_w->data,
                         (const float *) m.norm_w->data, (float *) m.out->data,
                         (int) m.n_embd, m.eps);
             } else {
-                k_hc_read_norm<8><<<grid, block, 0, stream>>>(
+                const dim3 block(GGML_CUDA_HC_FUSE_BLOCK_DIM, 1, 1);
+                k_hc_read_norm<GGML_CUDA_HC_FUSE_BLOCK_DIM, 8><<<grid, block, 0, stream>>>(
                         (const float *) m.streams->data, (const float *) m.read_w->data,
                         (const float *) m.norm_w->data, (float *) m.out->data,
                         (int) m.n_embd, m.eps);
@@ -347,8 +387,8 @@ static void hc_fuse_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_f
             break;
         }
         case GGML_CUDA_HC_FUSE_WA: {
-            const int N = (int) m.n_cols;
-            const dim3 grid((unsigned int) ((N + 255) / 256), 1, 1);
+            const int64_t N = m.n_cols;
+            const dim3 grid((unsigned int) std::min<int64_t>((N + 255) / 256, 65535LL), 1, 1);
             const dim3 block(256, 1, 1);
             k_hc_write_add<<<grid, block, 0, stream>>>(
                     (const float *) m.p_mix->data, (const float *) m.w->data,
@@ -357,8 +397,8 @@ static void hc_fuse_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_f
             break;
         }
         case GGML_CUDA_HC_FUSE_MIX: {
-            const int N = (int) m.n_cols;
-            const dim3 grid((unsigned int) ((N + 255) / 256), 1, 1);
+            const int64_t N = m.n_cols;
+            const dim3 grid((unsigned int) std::min<int64_t>((N + 255) / 256, 65535LL), 1, 1);
             const dim3 block(256, 1, 1);
             k_hc_mix<<<grid, block, 0, stream>>>(
                     (const float *) m.mix->data, (const float *) m.streams->data,
@@ -387,7 +427,7 @@ int ggml_cuda_try_fuse_hc(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
         return 0;
     }
     ggml_cuda_hc_fuse_match m;
-    const int n_nodes = ggml_cuda_match_hc_fuse_graph(cgraph, i, m);
+    const int n_nodes = ggml_cuda_match_hc_fuse_graph(cgraph, i, m, hc_fuse_max_tok());
     if (n_nodes < 2) {
         return 0;
     }
@@ -406,7 +446,7 @@ bool ggml_cuda_try_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * node) {
         return false;
     }
     ggml_cuda_hc_fuse_match m;
-    if (!ggml_cuda_match_hc_mix_node(node, m)) {
+    if (!ggml_cuda_match_hc_mix_node(node, m, hc_fuse_max_tok())) {
         return false;
     }
     if (!hc_fuse_validate_ptrs(ctx, m)) {
@@ -421,9 +461,10 @@ void ggml_cuda_hc_fuse_add_alloc_deps(const ggml_cgraph * cgraph,
     if (!ggml_cuda_hc_fuse_enabled() || cgraph == nullptr || params == nullptr || params->add_alloc_dep == nullptr) {
         return;
     }
+    const int64_t max_tok = hc_fuse_max_tok();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_hc_fuse_match m;
-        const int n_nodes = ggml_cuda_match_hc_fuse_graph(cgraph, i, m);
+        const int n_nodes = ggml_cuda_match_hc_fuse_graph(cgraph, i, m, max_tok);
         if (n_nodes < 2) {
             continue;
         }

@@ -174,7 +174,9 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
     auto direct_of = [&](int fd) {
         for (const auto & p : direct_fd) { if (p.first == fd) { return p.second; } }
         int d = -1;
-#ifdef O_DIRECT
+#ifndef O_DIRECT
+        (void) want_direct; // no O_DIRECT (macOS): always buffered reads
+#else
         if (want_direct) {
             const std::string path = "/proc/self/fd/" + std::to_string(fd);
             d = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
@@ -619,12 +621,18 @@ llama_moe_arena::llama_moe_arena(size_t bytes) : size(bytes) {
         if (thp == 1 && free_huge < size / 2) {
             LLAMA_LOG_WARN("%s: THP not requested: %zu GiB of free 2 MiB blocks for a %zu GiB arena (LLAMA_MOE_ARENA_THP=2 asks anyway)\n",
                     __func__, free_huge >> 30, size >> 30);
+#ifdef MADV_HUGEPAGE
         } else if (madvise(data, size, MADV_HUGEPAGE) == 0) {
             thp_requested = true;
             LLAMA_LOG_INFO("%s: THP requested for %zu GiB arena (%zu GiB free 2 MiB blocks)\n", __func__, size >> 30, free_huge >> 30);
         } else {
             LLAMA_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed: %s\n", __func__, strerror(errno));
         }
+#else
+        } else {
+            LLAMA_LOG_WARN("%s: THP not available on this platform (no MADV_HUGEPAGE)\n", __func__);
+        }
+#endif
     } else {
         data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (data == MAP_FAILED) { data = nullptr; throw std::bad_alloc(); }

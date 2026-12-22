@@ -1,0 +1,69 @@
+#pragma once
+
+// ONEGRAPH CPU-split host execution pool for gate-less ReLU^2 MoE experts (e.g. Mistral 5 Nano MXFP4 + AIF25_V3).
+// Controlled by GGML_MOE_CPU_SPLIT=1 (default OFF). Runs missed experts on a pinned spinning CPU pool in parallel
+// with GPU attention, GPU hit compute, and remaining PCIe copies inside ONEGRAPH with zero graph splits.
+
+#include "ggml.h"
+#include "ggml-moe-onegraph.h"
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+struct llama_moe_og_cs_plan_item {
+    int32_t expert = -1;
+    int32_t count  = 0;
+};
+
+struct llama_moe_og_cs_job {
+    uint64_t              seq      = 0;
+    int32_t               layer    = -1;
+    int32_t               n_exp    = 0;
+    int32_t               n_route  = 0;
+    int32_t               n_tokens = 0;
+    int32_t               expert[GGML_MOE_OG_CS_MAX_EXPERTS] = {};
+    int32_t               first[GGML_MOE_OG_CS_MAX_EXPERTS + 1] = {};
+    int32_t               tok_of[GGML_MOE_OG_CS_MAX_ROUTES] = {};
+    ggml_moe_og_cs_slot * slot     = nullptr;
+};
+
+class llama_moe_og_cpu_pool {
+public:
+    static bool enabled();
+
+    llama_moe_og_cpu_pool();
+    ~llama_moe_og_cpu_pool();
+
+    // Register a cached gate-less ReLU^2 MoE layer (up + down, MXFP4 or AIF25_V3/AIF25_V3_128).
+    // Returns true if this layer can be executed on the host pool.
+    bool register_layer(int32_t cache_il, const ggml_tensor * up, const ggml_tensor * down, float relu_clamp);
+
+    // Start the pinned worker threads and run startup calibration probes on registered layers.
+    bool start_and_probe(bool early_demand);
+
+    bool is_running() const;
+    bool layer_ok(int32_t cache_il) const;
+    int  num_threads() const;
+    int  min_misses() const;
+
+    // Partition missed experts of a lookup into CPU-computed vs GPU-uploaded.
+    // `misses` contains distinct missed experts and their route counts in this lookup.
+    // Populates `cpu_experts` with the subset assigned to the CPU (order: fewest routes first).
+    void plan_split(int32_t cache_il, const std::vector<llama_moe_og_cs_plan_item> & misses,
+                    std::vector<int32_t> & cpu_experts);
+
+    // Enqueue a CPU-split job onto the lock-free SPSC ring (called by ONEGRAPH worker thread).
+    // Non-blocking: wakes the pinned pool and returns immediately.
+    void submit(const llama_moe_og_cs_job & job);
+
+    // Drain any in-flight CPU jobs (called on quiesce / teardown).
+    void drain();
+
+    // Log final host + GPU join telemetry summary.
+    void log_summary(const ggml_moe_og_cs_ring * cs_ring) const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};

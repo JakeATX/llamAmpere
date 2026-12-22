@@ -18,8 +18,10 @@
 #include <unordered_set>
 #include <vector>
 
-// Type ids of the retired pre-format-2 AI+ family (AI4, AI*_U, AI*_S and two private A/B controls). They have no
-// decoder or encoder any more: a file that names one is refused at load, and no tool may write one.
+// Type ids of the retired pre-format-2 AI+ family (AI4, AI*_U, AI*_S and two private A/B controls). Those files were
+// never stamped with general.ggml_type_space, and an unstamped file that names one of these ids is refused at load.
+// Since the n-tile-major EXL3 types (EXL3M_2..7, EXL3_3_5, EXL3_MIX, EXL3N128_3..7) reuse the same ids, a writer stamps
+// any file holding one, and a stamped file reads them as this build's EXL3 types.
 static const char * gguf_deprecated_ai_type_name(int64_t type) {
     switch (type) {
         case 70:  return "AI4";
@@ -67,10 +69,11 @@ static const gguf_type_remap_entry * gguf_type_remap_find(int64_t disk_id) {
     return nullptr;
 }
 
-// local weight-type IDs inside upstream's growth range: a writer stamps files that hold one of them
+// a writer stamps files that hold one of these IDs: local weight types inside upstream's growth range, and the EXL3
+// types that reuse retired AI+ IDs (an unstamped file with one of those is a retired AI+ file)
 static bool gguf_type_id_needs_space_stamp(enum ggml_type type) {
     const int t = (int) type;
-    return t >= 43 && t <= 60;
+    return (t >= 43 && t <= 60) || gguf_deprecated_ai_type_name(t) != nullptr;
 }
 
 #define GGUF_MAX_STRING_LENGTH  (1024*1024*1024)
@@ -498,8 +501,10 @@ bool gguf_read_emplace_helper(const struct gguf_reader & gr, std::vector<struct 
 }
 
 // check a tensor's type against its shape and set nb[]; logs and returns false on a bad type
-static bool gguf_check_tensor_type_set_nb(struct ggml_tensor & info) {
-    if (const char * dep = gguf_deprecated_ai_type_name((int64_t) info.type)) {
+// local_type_space: the file carries this build's general.ggml_type_space stamp
+static bool gguf_check_tensor_type_set_nb(struct ggml_tensor & info, bool local_type_space) {
+    const char * dep = local_type_space ? nullptr : gguf_deprecated_ai_type_name((int64_t) info.type);
+    if (dep) {
         GGML_LOG_ERROR("%s: deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type (tensor '%s')\n",
             __func__, dep, (int) info.type, info.name);
         return false;
@@ -842,7 +847,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             const bool defer_type = !local_type_space && gguf_type_remap_find((int64_t) info.t.type) != nullptr;
             if (defer_type) {
                 deferred_type_ids.push_back((int64_t) ctx->info.size());
-            } else if (!gguf_check_tensor_type_set_nb(info.t)) {
+            } else if (!gguf_check_tensor_type_set_nb(info.t, local_type_space)) {
                 ok = false;
                 break;
             }
@@ -928,7 +933,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                     continue;
                 }
                 ctx->info[ti].t.type = chosen;
-                if (!gguf_check_tensor_type_set_nb(ctx->info[ti].t)) {
+                if (!gguf_check_tensor_type_set_nb(ctx->info[ti].t, local_type_space)) {
                     ok = false;
                     break;
                 }
@@ -1586,9 +1591,6 @@ void gguf_add_tensor(
              struct gguf_context * ctx,
         const struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor);
-    if (const char * dep = gguf_deprecated_ai_type_name((int64_t) tensor->type)) {
-        GGML_ABORT("deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type", dep, (int) tensor->type);
-    }
     if (gguf_find_tensor(ctx, tensor->name) != -1) {
         GGML_ABORT("duplicate tensor name: %s", tensor->name);
     }
@@ -1609,9 +1611,6 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
         GGML_ABORT("tensor not found: %s", name);
     }
     struct ggml_tensor * tensor = &ctx->info[tensor_id].t;
-    if (const char * dep = gguf_deprecated_ai_type_name((int64_t) type)) {
-        GGML_ABORT("deprecated AI+ format %s (type %d) is no longer supported; re-encode with a current type", dep, (int) type);
-    }
     if (gguf_type_id_needs_space_stamp(type)) {
         gguf_set_val_str(ctx, GGUF_KEY_GENERAL_TYPE_SPACE, GGUF_TYPE_SPACE_LOCAL); // [TYPEMAP]
     }

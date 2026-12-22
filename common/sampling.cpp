@@ -1366,9 +1366,9 @@ bool common_sampler_greedy_backend_ready(const struct common_sampler * gsmpl) {
 }
 
 bool common_sampler_supports_backend_verify(const common_params_sampling & params) {
-    if (params.spec_lossy) {
-        return false; // [LA3] beat needs the target probabilities and residual draw on the CPU (from 1559f5410)
-    }
+    // Note: spec_lossy (--spec-mb-mtp) is supported because multi-row backend verify exports
+    // post-truncation probabilities/candidates (sampled_backend_has_probs = true), allowing CPU
+    // mode-biased p/q verification identically to topk_backend while unblocking LLAMA_MTP_DRAFT_AHEAD.
     if (params.temp <= 0.0f) {
         return false; // greedy chains use common_sampler_get_greedy_backend
     }
@@ -1407,8 +1407,20 @@ bool common_sampler_supports_backend_verify(const common_params_sampling & param
     return true;
 }
 
+static bool common_sampler_rbudget_is_done_passthrough(const struct common_sampler * gsmpl, bool require_no_bans) {
+    if (!gsmpl || !gsmpl->rbudget) {
+        return true;
+    }
+    std::vector<llama_token> done_bans;
+    if (!common_reasoning_budget_done_bans(gsmpl->rbudget, done_bans)) {
+        return false;
+    }
+    return !require_no_bans || done_bans.empty();
+}
+
 struct llama_sampler * common_sampler_get_backend_verify(struct common_sampler * gsmpl) {
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || !common_sampler_supports_backend_verify(gsmpl->params)) {
+    if (!gsmpl || gsmpl->grmr || !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ true) ||
+            !common_sampler_supports_backend_verify(gsmpl->params)) {
         return nullptr;
     }
     if (!llama_sampler_backend_supports_rows(gsmpl->chain)) {
@@ -2451,7 +2463,8 @@ bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
     if (gsmpl->grmr && !common_sampler_pq_grammar_enabled()) {
         return false;
     }
-    if (gsmpl->rbudget && !common_sampler_pq_grammar_enabled() && !common_sampler_q4s_dq_enabled()) {
+    if (gsmpl->rbudget && !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ false) &&
+            !common_sampler_pq_grammar_enabled() && !common_sampler_q4s_dq_enabled()) {
         return false;
     }
     const auto & params = gsmpl->params;
@@ -2465,11 +2478,13 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
     }
     if (!common_sampler_pq_supported(gsmpl) ||
             gsmpl->grmr != nullptr ||
-            gsmpl->rbudget != nullptr ||
-            gsmpl->params.spec_lossy ||
+            !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ false) ||
             common_sampler_rtb_hash_enabled()) {
         return false;
     }
+    // Under spec_lossy (--spec-mb-mtp), verify_pq consumes pq_rng identically for exact p/q
+    // accept/residual before any mode-bias rescue; on the rare rescue rounds actual_accepted > predicted,
+    // so ggml_mtp_ahead_check_hit detects MISS_ACCEPT_MISMATCH and falls back cleanly.
     std::mt19937 rng_copy = gsmpl->pq_rng;
     for (int32_t i = 0; i < n_draws; ++i) {
         // Fresh stateless distribution per draw matches common_sampler_verify_pq_impl.

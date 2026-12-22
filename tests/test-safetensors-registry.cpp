@@ -164,7 +164,7 @@ const char * mxfp8_config =
 const char * fp8_group_config =
     R"({"quantization_config":{"quant_method":"compressed-tensors","format":"float-quantized","config_groups":{"group_0":{"targets":["module"],"input_activations":{"actorder":null,"block_structure":null,"dynamic":true,"group_size":32,"num_bits":8,"scale_dtype":"torch.bfloat16","strategy":"group","symmetric":true,"type":"float","zp_dtype":null},"weights":{"actorder":null,"block_structure":null,"dynamic":false,"group_size":32,"num_bits":8,"scale_dtype":"torch.bfloat16","strategy":"group","symmetric":true,"type":"float","zp_dtype":null}}}}})";
 
-const char * w4a8_fp8_config =
+[[maybe_unused]] const char * w4a8_fp8_config =
     R"({"quantization_config":{"quant_method":"compressed-tensors","format":"pack-quantized","config_groups":{"w4a8":{"format":"pack-quantized","targets":["module"],"input_activations":{"actorder":null,"block_structure":null,"dynamic":true,"group_size":null,"num_bits":8,"observer":null,"strategy":"token","symmetric":true,"type":"float"},"output_activations":null,"weights":{"actorder":null,"block_structure":null,"dynamic":false,"group_size":128,"num_bits":4,"observer":"minmax","strategy":"group","symmetric":true,"type":"int"}}}}})";
 
 const char * w8a8_config =
@@ -176,7 +176,7 @@ const char * w8a8_static_config =
 const char * w8a8_static_asym_config =
     R"({"quantization_config":{"quant_method":"compressed-tensors","format":"int-quantized","config_groups":{"int8":{"targets":["module"],"input_activations":{"actorder":null,"block_structure":null,"dynamic":false,"group_size":null,"num_bits":8,"strategy":"tensor","symmetric":false,"type":"int","zp_dtype":"torch.int8"},"weights":{"actorder":"static","block_structure":null,"dynamic":false,"group_size":null,"num_bits":8,"strategy":"channel","symmetric":true,"type":"int"}}}}})";
 
-const char * w4a8_config =
+[[maybe_unused]] const char * w4a8_config =
     R"({"quantization_config":{"quant_method":"compressed-tensors","format":"int-quantized","config_groups":{"int4":{"targets":["module"],"input_activations":{"actorder":null,"block_structure":null,"dynamic":true,"group_size":null,"num_bits":8,"strategy":"token","symmetric":true,"type":"int"},"weights":{"actorder":"static","block_structure":null,"dynamic":false,"group_size":128,"num_bits":4,"strategy":"group","symmetric":true,"type":"int"}}}}})";
 
 const char * awq_config =
@@ -218,7 +218,7 @@ const char * gptq_g32_config =
 const char * gptq_per_channel_config =
     R"({"quantization_config":{"bits":4,"desc_act":true,"group_size":-1,"quant_method":"gptq","sym":true}})";
 
-const char * gptq_act_order_config =
+[[maybe_unused]] const char * gptq_act_order_config =
     R"({"quantization_config":{"bits":4,"checkpoint_format":"gptq","desc_act":true,"group_size":128,"pack_dtype":"int32","quant_method":"gptq","sym":true}})";
 
 const char * gptq_int8_config =
@@ -227,7 +227,7 @@ const char * gptq_int8_config =
 const char * autoround_config =
     R"({"quantization_config":{"autoround_version":"0.12.3","bits":4,"data_type":"int","group_size":128,"iters":0,"packing_format":"auto_round:auto_gptq","quant_method":"auto-round","sym":true}})";
 
-const char * bnb_nf4_config =
+[[maybe_unused]] const char * bnb_nf4_config =
     R"({"quantization_config":{"_load_in_4bit":true,"_load_in_8bit":false,"bnb_4bit_compute_dtype":"bfloat16","bnb_4bit_quant_storage":"uint8","bnb_4bit_quant_type":"nf4","bnb_4bit_use_double_quant":true,"load_in_4bit":true,"load_in_8bit":false,"llm_int8_skip_modules":["lm_head"],"quant_method":"bitsandbytes"}})";
 
 const char * bnb_int8_config =
@@ -236,7 +236,7 @@ const char * bnb_int8_config =
 const char * eetq_config =
     R"({"quantization_config":{"bits":8,"quant_method":"eetq","weights":"int8","zero_point":false}})";
 
-const char * bnb_fp4_config =
+[[maybe_unused]] const char * bnb_fp4_config =
     R"({"quantization_config":{"bnb_4bit_compute_dtype":"bfloat16","bnb_4bit_quant_storage":"uint8","bnb_4bit_quant_type":"fp4","bnb_4bit_use_double_quant":false,"load_in_4bit":true,"load_in_8bit":false,"quant_method":"bitsandbytes"}})";
 
 const char * packed_int_config =
@@ -912,7 +912,7 @@ int main(int argc, char ** argv) try {
     {
         // Tokenizer-free DFlash2 exports use either bare or model.-prefixed
         // names. Keep EXL3 auxiliaries and learned convolution/selector bytes.
-        for (const std::string prefix : {std::string(), std::string("model.")}) {
+        for (const std::string & prefix : {std::string(), std::string("model.")}) {
             const auto path = dir.path / (prefix.empty() ? "dflash2-bare" : "dflash2-prefixed");
             std::vector<uint8_t> signs(512), scales(256);
             for (size_t i = 1; i < signs.size(); i += 2) signs[i] = 0xbc; // F16 -1
@@ -2412,7 +2412,7 @@ int main(int argc, char ** argv) try {
             llama_safetensors_metadata_sink processed_sink;
             // Deliberately oppose the template/default to catch precedence bugs.
             const bool expected = processors.size() > 1;
-            llama_safetensors_bpe_policy policy{"fixture", 4, 0, 1, std::nullopt};
+            llama_safetensors_bpe_policy policy{"fixture", 4, 0, 1, std::nullopt, false, {}, false}; // the defaults, spelled out
             policy.add_bos_token = !expected;
             llama_safetensors_emit_bpe_tokenizer(processed_sink, processed, policy, std::nullopt);
             gguf_context_ptr result(processed_sink.release());

@@ -12,6 +12,15 @@
 #include <string_view>
 #include <thread>
 
+// -Werror builds (LLAMA_FATAL_WARNINGS): gcc 13+ flags require_tensor(registry, name + "...") as a dangling reference
+// (it returns into the registry, not into the temporary name)
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#if !defined(__clang__) && __GNUC__ >= 13
+#pragma GCC diagnostic ignored "-Wdangling-reference"
+#endif
+#endif
+
 namespace {
 
 bool ends_with(std::string_view value, std::string_view suffix) {
@@ -3996,3 +4005,7 @@ void llama_safetensors_quant_adapters::validate_complete() const {
         }
     }
 }
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif

@@ -742,6 +742,8 @@ public:
     uint32_t elastic_paged_min_groups(uint32_t n_tokens) const; // lowest mapped bound covering n_tokens from sj_kvarn_free
     uint32_t elastic_paged_want(uint32_t n_tokens) const; // groups to have mapped before a call of n_tokens tokens
     uint32_t elastic_step_groups() const { return elastic_step; }
+    uint32_t elastic_boot_groups_count() const { return elastic_boot_groups > 0 ? elastic_boot_groups : elastic_step; }
+    bool     elastic_kv_lend_on() const { return elastic_kv_lend_active; }
     size_t   elastic_keep_line(ggml_backend_dev_t dev) const; // fit free target + max(0, transient_peak - cur) + 64 MiB
     bool     elastic_can_map_groups(uint32_t g) const;        // single keep-line cap check used by every MU map site
     bool     elastic_fit_groups(uint32_t g, bool shrink); // map exactly g groups/head (shrink only if `shrink`)
@@ -773,6 +775,25 @@ public:
     size_t sj_lazy_mapped_bytes()   const;
     size_t sj_lazy_reserved_bytes() const;
     void   vmm_pool_bind_backend(ggml_backend_t be);
+
+    // On-demand VMM backing for contiguous 8-bit indexer KV (LLAMA_KV_MOE_LEND=1, e.g. Mistral 5 Nano mem_idx):
+    // keeps k->nb[1] contiguous (zero kernel changes) while mapping only [0, mapped_cells[s]) per stream.
+    bool   elastic_idx_on() const { return elastic_idx_buf != nullptr; }
+    ggml_backend_dev_t elastic_idx_device() const;
+    size_t elastic_idx_mapped() const;
+    size_t elastic_idx_reserved() const;
+    size_t elastic_idx_live_bytes() const;
+    size_t elastic_idx_need_bytes(const std::vector<uint32_t> & want_cells) const;
+    uint32_t elastic_idx_step_cells() const { return elastic_idx_step; }
+    uint32_t elastic_idx_boot_cells_count() const { return elastic_idx_boot_cells; }
+    const std::vector<uint32_t> & elastic_idx_mapped_vec() const { return elastic_idx_mapped_cells; }
+    std::vector<uint32_t> elastic_idx_compute_want(
+            const slot_info             * active_sinfo,
+            const std::vector<uint32_t> * extra_raw      = nullptr,
+            bool                        * full_reset_out = nullptr) const;
+    bool   elastic_idx_fit_cells(const std::vector<uint32_t> & want_cells, bool allow_unmap);
+    bool   elastic_idx_sync(const slot_info * active_sinfo, bool allow_unmap);
+    bool   elastic_idx_ensure_stream_cells(uint32_t strm, uint32_t n_cells);
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
@@ -884,7 +905,12 @@ private:
     ggml_backend_buffer_t elastic_buf = nullptr;
     uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
     uint32_t elastic_fit_keep_mib = 0;
-    bool     elastic_boot_partial = false, elastic_map_capped = false;
+    bool     elastic_boot_partial = false, elastic_map_capped = false, elastic_kv_lend_active = false;
+    ggml_backend_buffer_t elastic_idx_buf = nullptr;
+    uint32_t elastic_idx_step = 0, elastic_idx_boot_cells = 0;
+    size_t   elastic_idx_row_bytes = 0;
+    bool     elastic_idx_boot_partial = false;
+    std::vector<uint32_t> elastic_idx_mapped_cells;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
     std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()
 

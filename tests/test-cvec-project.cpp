@@ -269,42 +269,42 @@ static void test_gguf_loader_and_cli() {
     {
         common_params params;
         const char * argv1[] = { "test", "-m", "dummy.gguf", "--control-vector-mode", "project" };
-        CHECK(common_params_parse(5, (char **) argv1, params, LLAMA_EXAMPLE_COMMON), "parse --control-vector-mode project");
+        CHECK(common_params_parse(5, const_cast<char **>(argv1), params, LLAMA_EXAMPLE_COMMON), "parse --control-vector-mode project");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_PROJECT, "mode == PROJECT");
 
         const char * argv2[] = { "test", "-m", "dummy.gguf", "--cvec-mode", "project-pos" };
-        CHECK(common_params_parse(5, (char **) argv2, params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode project-pos");
+        CHECK(common_params_parse(5, const_cast<char **>(argv2), params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode project-pos");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_PROJECT_POS, "mode == PROJECT_POS");
 
         const char * argv3[] = { "test", "-m", "dummy.gguf", "--cvec-mode", "add" };
-        CHECK(common_params_parse(5, (char **) argv3, params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode add");
+        CHECK(common_params_parse(5, const_cast<char **>(argv3), params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode add");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_ADD, "mode == ADD");
 
         const char * argv4[] = { "test", "-m", "dummy.gguf", "--decensor", "--decensor-dir", "/tmp/dec_cache", "--decensor-strength", "0.85", "--decensor-repo", "owner/dec-maps" };
-        CHECK(common_params_parse(10, (char **) argv4, params, LLAMA_EXAMPLE_COMMON), "parse bare --decensor flags");
+        CHECK(common_params_parse(10, const_cast<char **>(argv4), params, LLAMA_EXAMPLE_COMMON), "parse bare --decensor flags");
         CHECK(params.decensor_spec == "auto", "bare --decensor defaults to auto");
         CHECK(params.decensor_dir == "/tmp/dec_cache", "decensor_dir match");
         CHECK(params.decensor_repo == "owner/dec-maps", "decensor_repo match");
         CHECK(std::fabs(params.decensor_strength - 0.85f) < 1e-6f, "decensor_strength == 0.85");
 
         const char * argv5[] = { "test", "-m", "dummy.gguf", "--decensor", "pull:qwen4-35b-a3b" };
-        CHECK(common_params_parse(5, (char **) argv5, params, LLAMA_EXAMPLE_COMMON), "parse --decensor pull:family");
+        CHECK(common_params_parse(5, const_cast<char **>(argv5), params, LLAMA_EXAMPLE_COMMON), "parse --decensor pull:family");
         CHECK(params.decensor_spec == "pull:qwen4-35b-a3b", "decensor_spec == pull:qwen4-35b-a3b");
 
         const char * argv6[] = { "test", "-m", "dummy.gguf", "--decensor", "hf:owner/repo:swift.gguf" };
-        CHECK(common_params_parse(5, (char **) argv6, params, LLAMA_EXAMPLE_COMMON), "parse --decensor hf:repo:file");
+        CHECK(common_params_parse(5, const_cast<char **>(argv6), params, LLAMA_EXAMPLE_COMMON), "parse --decensor hf:repo:file");
         CHECK(params.decensor_spec == "hf:owner/repo:swift.gguf", "decensor_spec == hf:owner/repo:swift.gguf");
 
         const char * argv7[] = { "test", "-m", "dummy.gguf", "--decensor", "/tmp/local_map.gguf" };
-        CHECK(common_params_parse(5, (char **) argv7, params, LLAMA_EXAMPLE_COMMON), "parse --decensor local path");
+        CHECK(common_params_parse(5, const_cast<char **>(argv7), params, LLAMA_EXAMPLE_COMMON), "parse --decensor local path");
         CHECK(params.decensor_spec == "/tmp/local_map.gguf", "decensor_spec == local path");
 
         const char * argv8[] = { "test", "-m", "dummy.gguf", "--decensor", "off" };
-        CHECK(common_params_parse(5, (char **) argv8, params, LLAMA_EXAMPLE_COMMON), "parse --decensor off");
+        CHECK(common_params_parse(5, const_cast<char **>(argv8), params, LLAMA_EXAMPLE_COMMON), "parse --decensor off");
         CHECK(params.decensor_spec.empty(), "decensor off clears spec");
 
         const char * argv9[] = { "test", "-m", "dummy.gguf", "--auto-decensor" };
-        CHECK(common_params_parse(4, (char **) argv9, params, LLAMA_EXAMPLE_COMMON), "parse --auto-decensor alias");
+        CHECK(common_params_parse(4, const_cast<char **>(argv9), params, LLAMA_EXAMPLE_COMMON), "parse --auto-decensor alias");
         CHECK(params.decensor_spec == "auto", "--auto-decensor alias sets auto");
     }
 
@@ -380,6 +380,98 @@ static void test_decensor_math_and_cache() {
     std::remove(fb.c_str());
 }
 
+static void run_stream_first_project_case(
+        ggml_backend_t backend,
+        const char * backend_name,
+        int n_embd,
+        int n_stream,
+        int n_tokens,
+        int n_dir,
+        float scale) {
+    std::mt19937 rng(777 + n_tokens * 19 + n_dir * 5);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<float> raw_d((size_t) n_embd * n_dir);
+    for (float & v : raw_d) {
+        v = nd(rng);
+    }
+    std::vector<float> ortho_d((size_t) n_embd * n_dir);
+    std::vector<float> ortho_dt((size_t) n_embd * n_dir);
+    const int32_t n_valid = llama_adapter_cvec::orthonormalize_layer(
+            raw_d.data(), n_embd, n_dir, scale, ortho_d.data(), ortho_dt.data());
+    CHECK(n_valid == n_dir, "stream-first orthonormalize_layer count mismatch");
+
+    // Stream-first layout: [n_stream, n_embd * n_tokens], index (s, e + t*n_embd) -> s + (t*n_embd + e)*n_stream
+    std::vector<float> x_sf((size_t) n_stream * n_embd * n_tokens);
+    for (float & v : x_sf) {
+        v = nd(rng);
+    }
+
+    const size_t ctx_size = ggml_tensor_overhead() * 64 + ggml_graph_overhead();
+    ggml_init_params gp = { ctx_size, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    CHECK(ctx != nullptr, "ggml_init failed (stream-first)");
+
+    ggml_tensor * t_sf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_stream, (int64_t) n_embd * n_tokens);
+    ggml_tensor * t_d  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_dir);
+    ggml_tensor * t_dt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_dir, n_embd);
+
+    ggml_tensor * s3     = ggml_reshape_3d(ctx, t_sf, n_stream, n_embd, n_tokens);
+    ggml_tensor * s_embd = ggml_cont(ctx, ggml_permute(ctx, s3, 1, 0, 2, 3));
+    s_embd               = llama_adapter_cvec::build_project_graph(ctx, s_embd, t_d, t_dt, LLAMA_CVEC_MODE_PROJECT);
+    ggml_tensor * s_back = ggml_cont(ctx, ggml_permute(ctx, s_embd, 1, 0, 2, 3));
+    ggml_tensor * t_out  = ggml_reshape_2d(ctx, s_back, n_stream, (int64_t) n_embd * n_tokens);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, t_out);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    CHECK(buf != nullptr, "alloc failed (stream-first)");
+
+    ggml_backend_tensor_set(t_sf, x_sf.data(),     0, x_sf.size()     * sizeof(float));
+    ggml_backend_tensor_set(t_d,  ortho_d.data(),  0, ortho_d.size()  * sizeof(float));
+    ggml_backend_tensor_set(t_dt, ortho_dt.data(), 0, ortho_dt.size() * sizeof(float));
+
+    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "stream-first graph compute failed");
+
+    std::vector<float> y_sf(x_sf.size());
+    ggml_backend_tensor_get(t_out, y_sf.data(), 0, y_sf.size() * sizeof(float));
+
+    double max_err = 0.0;
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int s = 0; s < n_stream; ++s) {
+            std::vector<double> xvec(n_embd), ref(n_embd);
+            for (int e = 0; e < n_embd; ++e) {
+                xvec[e] = (double) x_sf[(size_t) ((t * n_embd + e) * n_stream + s)];
+                ref[e]  = xvec[e];
+            }
+            for (int j = 0; j < n_dir; ++j) {
+                const float * dj = ortho_d.data() + (size_t) j * n_embd;
+                double dp = 0.0;
+                for (int e = 0; e < n_embd; ++e) {
+                    dp += xvec[e] * (double) dj[e];
+                }
+                for (int e = 0; e < n_embd; ++e) {
+                    ref[e] -= (double) scale * dp * (double) dj[e];
+                }
+            }
+            for (int e = 0; e < n_embd; ++e) {
+                const double got = (double) y_sf[(size_t) ((t * n_embd + e) * n_stream + s)];
+                max_err = std::max(max_err, std::fabs(got - ref[e]));
+            }
+        }
+    }
+
+    if (max_err >= 1e-4) {
+        std::fprintf(stderr, "[FAIL] backend=%s stream-first (nt=%d k=%d): max_err=%.3e\n",
+                backend_name, n_tokens, n_dir, max_err);
+        g_failures++;
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -413,6 +505,11 @@ int main() {
                 }
             }
         }
+
+        // Stream-first hyper-connection [n_stream=3, n_embd * nt] decode (nt=1) and prefill (nt=8)
+        run_stream_first_project_case(be, name, 256, 3, 1, 3, 1.0f);
+        run_stream_first_project_case(be, name, 256, 3, 8, 3, 1.0f);
+        run_stream_first_project_case(be, name, 256, 3, 4, 3, 0.5f);
 
         // Verify zero-column handling in orthonormalize_layer
         std::vector<float> zero_col(64 * 3, 0.0f);

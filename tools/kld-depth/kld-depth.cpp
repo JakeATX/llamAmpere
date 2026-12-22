@@ -616,7 +616,7 @@ int main(int argc, char ** argv) {
         if (score_batch > 0 && start >= first_scored && decode_tag) {
             llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
             n_tagged++;
-            if (end - start <= 8) {
+            if (end - start <= 64) {
                 n_tagged_eligible++;
             }
         }
@@ -832,7 +832,7 @@ int main(int argc, char ** argv) {
     llama_perf_context_print(ctx);
     llama_backend_free();
     if (decode_tag) {
-        LOG_INF("KLD_DECODE_TAG: %d scored batches tagged GENERATION, %d of them 1..8 rows (prior-eligible); a prior arm with 0 here measured nothing\n",
+        LOG_INF("KLD_DECODE_TAG: %d scored batches tagged GENERATION, %d of them 1..64 rows (prior-eligible); a prior arm with 0 here measured nothing\n",
                 n_tagged, n_tagged_eligible);
     }
     return 0;

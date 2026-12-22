@@ -10,6 +10,7 @@
 #include "llama-memory.h"
 #include "llama-mtp-vocab.h"
 #include "llama-moe-cache.h"
+#include "llama-kv-moe-lend.h"
 #include "llama-moe-og-exact.h"
 #include "llama-peer-experts.h"
 #include "llama-d1.h"
@@ -1154,7 +1155,12 @@ private:
     // fork (SURGE-cache, elastic KV, LLAMA_ELASTIC_KV=1; llama-kv-elastic.cpp): before a decode call, map the KV record
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
-    llama_kv_cache * elastic_kv = nullptr;
+    llama_kv_cache * elastic_kv     = nullptr;
+    llama_kv_cache * elastic_idx_kv = nullptr; // 8-bit indexer KV VMM buffer (LLAMA_KV_MOE_LEND=1)
+    llama_kv_moe_lender kv_moe_lender;         // on-demand KV -> MoE cache lending controller (v0.9.3)
+    void     kv_moe_lend_init_boot();
+    void     kv_moe_lend_rearm(const char * why);
+    void     kv_moe_lend_try_return(ggml_backend_dev_t dev, bool full_reset, const char * why);
     // fork (VISDYN): active temporary VRAM borrow state (token-owned, stream-scoped, strictly reversible)
     struct vram_borrow_state_t {
         bool               active               = false;

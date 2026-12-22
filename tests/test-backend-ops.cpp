@@ -16146,7 +16146,9 @@ static bool nano_q8mv_spawn_abort_child(const std::vector<nano_q8mv_env_change> 
     std::vector<char *> envp;
     for (auto & v : vars) { envp.push_back(&v[0]); }
     envp.push_back(nullptr);
-    std::unique_ptr<FILE, decltype(&fclose)> log(tmpfile(), fclose);
+    // a deleter type, not decltype(&fclose): glibc's fclose carries attributes that a template argument drops (-Wignored-attributes)
+    struct file_closer { void operator()(FILE * f) const { if (f) { fclose(f); } } };
+    std::unique_ptr<FILE, file_closer> log(tmpfile());
     if (!log || g_tbo_self_exe.empty()) { return false; }
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) { return false; }
@@ -30376,7 +30378,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 GGML_ASSERT(ns >= 2 && ns <= GGML_SJKVARN_MAX_STREAMS);
                 GGML_ASSERT(ms_n_kv.empty() || (int64_t) ms_n_kv.size() == ns);
                 ggml_tensor * o = ggml_flash_attn_ext(ctx, qq, k, v, m, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
-                ggml_flash_attn_ext_add_sinks(o, sinks);
+                ggml_flash_attn_ext_set_sinks(o, sinks);
                 ggml_flash_attn_ext_set_sj_kvarn(o, body, desc, bits_k, bits_v, (int32_t) n_kv_pad());
                 std::vector<int32_t> n_kv_arr(ns);
                 for (int64_t s = 0; s < ns; ++s) {
@@ -30447,7 +30449,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                     ggml_tensor * ms = ggml_view_4d(ctx, m, m->ne[0], m->ne[1], 1, 1, m->nb[1], m->nb[2], m->nb[3], s*m->nb[3]);
                     ggml_tensor * ds = ggml_view_1d(ctx, desc, desc_n(), s*desc->nb[1]);
                     ggml_tensor * o = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
-                    ggml_flash_attn_ext_add_sinks(o, sinks);
+                    ggml_flash_attn_ext_set_sinks(o, sinks);
                     ggml_flash_attn_ext_set_sj_kvarn(o, body, ds, bits_k, bits_v, (int32_t) n_kv_pad());
                     ggml_flash_attn_ext_set_n_kv_max(o, compact_bound);
                     ggml_prec_set_acc(o, GGML_PREC_F32);
@@ -30461,7 +30463,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 }
             } else {
                 ggml_tensor * o = ggml_flash_attn_ext(ctx, qq, k, v, m, 1.0f/sqrtf((float) D), 0.0f, attn_options ? 2.0f : 0.0f);
-                ggml_flash_attn_ext_add_sinks(o, sinks);
+                ggml_flash_attn_ext_set_sinks(o, sinks);
                 ggml_flash_attn_ext_set_sj_kvarn(o, body, desc, bits_k, bits_v, (int32_t) n_kv_pad());
                 ggml_flash_attn_ext_set_n_kv_max(o, compact_bound);
                 ggml_prec_set_acc(o, GGML_PREC_F32);
@@ -31450,7 +31452,7 @@ struct test_flash_attn_ext : public test_case {
         }
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
-        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_sinks(out, s);
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         if (row_groups != 0) {
             ggml_flash_attn_ext_set_row_groups(out, row_groups);
@@ -31468,7 +31470,7 @@ struct test_flash_attn_ext : public test_case {
             ggml_tensor * mp = new_tensor_kq_mask_packed(ctx, kv, nb, 1, nr23[1]);
             ggml_set_name(mp, "mp");
             ggml_tensor * out_p = ggml_flash_attn_ext(ctx, q, k, v, mp, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
-            ggml_flash_attn_ext_add_sinks(out_p, s);
+            ggml_flash_attn_ext_set_sinks(out_p, s);
             ggml_flash_attn_ext_set_n_kv_max(out_p, n_kv_max);
             ggml_prec_set_acc(out_p, prec);
             out = ggml_concat(ctx, out, out_p, 0);
@@ -32599,7 +32601,7 @@ struct test_flash_attn_ext_sj_kvarn_wide_verify_append : public test_case {
 
             const float softcap = decline == W5_DECLINE_SOFTCAP ? 2.0f : 0.0f;
             ggml_tensor * fa = ggml_flash_attn_ext(ctx, q_p, k_p, v_p, m, 1.0f / sqrtf((float) D), 0.0f, softcap);
-            ggml_flash_attn_ext_add_sinks(fa, sinks);
+            ggml_flash_attn_ext_set_sinks(fa, sinks);
             ggml_flash_attn_ext_set_sj_kvarn(fa, body, desc, 4, 4, (int32_t) n_kv_pad());
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             // ggml_flash_attn_ext_set_sj_kvarn_rot asserts that a TURBO4_0 body never carries the fused rotation (grouped
@@ -34351,6 +34353,7 @@ struct test_sparse_mqa : public test_case {
         SC_TIES,    // q = 0: all scores tie exactly; the result is the mean of V over the picks, in any pick order
         SC_CAUSAL,  // prefill: picks drawn from the whole context, the ones past each query's bound must be ignored
         SC_EMPTY,   // no valid pick for some queries: zeros
+        SC_HETERO,  // heterogeneous multi-stream depths: sealed + shallower sealed + unsealed ring-only (B==S) + tiny/sink-only
     };
 
     const int64_t T;        // query tokens per stream
@@ -34372,8 +34375,21 @@ struct test_sparse_mqa : public test_case {
         : T(T), ns(ns), S(S), n_groups(n_groups), n_ring(n_ring), topk(topk), ring_type(ring_type), f16_sink(f16_sink),
           sc(sc), cap(std::max<int64_t>(n_ring, 64)) {}
 
+    int64_t n_groups_s(int64_t s) const {
+        if (sc != SC_HETERO) { return n_groups; }
+        if (s == 0) { return n_groups; }
+        if (s == 1) { return n_groups / 2; }
+        return 0; // streams >= 2: unsealed (B == S) alongside sealed streams in the same batch
+    }
     int64_t B() const { return S + n_groups*G; }
-    int64_t N_s(int64_t s) const { return B() + n_ring - 37*s; }  // stream s is shorter by 37 ring positions
+    int64_t B_s(int64_t s) const { return S + n_groups_s(s)*G; }
+    int64_t N_s(int64_t s) const {
+        if (sc != SC_HETERO) { return B() + n_ring - 37*s; }  // stream s is shorter by 37 ring positions
+        if (s == 0) { return B_s(0) + n_ring; }
+        if (s == 1) { return B_s(1) + std::max<int64_t>(T, n_ring / 2); }
+        if (s == 2) { return S + std::max<int64_t>(T, std::min<int64_t>(n_ring, 48)); }
+        return std::max<int64_t>(T, std::min<int64_t>(S, T + 2));
+    }
     int64_t n_rec_pool() const { return ns*std::max<int64_t>(n_groups, 1) + 2; }
     int64_t desc_n() const { return GGML_SJKVARN_DESC_N_ENTRIES + std::max<int64_t>(n_groups, 1); }
     int64_t rec_bytes() const { return (int64_t) ggml_sj_kvarn_rec_bytes((int32_t) D, (int32_t) G, 4, 4); }
@@ -34468,7 +34484,7 @@ struct test_sparse_mqa : public test_case {
                 std::vector<int32_t> dd((size_t) desc_n()*ns, 0);
                 for (int64_t s = 0; s < ns; ++s) {
                     int32_t * d = dd.data() + s*desc_n();
-                    d[GGML_SJKVARN_DESC_S] = (int32_t) S; d[GGML_SJKVARN_DESC_CAP] = (int32_t) cap; d[GGML_SJKVARN_DESC_B] = (int32_t) B();
+                    d[GGML_SJKVARN_DESC_S] = (int32_t) S; d[GGML_SJKVARN_DESC_CAP] = (int32_t) cap; d[GGML_SJKVARN_DESC_B] = (int32_t) B_s(s);
                     d[GGML_SJKVARN_DESC_N] = (int32_t) N_s(s); d[GGML_SJKVARN_DESC_QPOS0] = (int32_t) (N_s(s) - T);
                     d[GGML_SJKVARN_DESC_G] = (int32_t) G; d[GGML_SJKVARN_DESC_D] = (int32_t) D;
                     d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) rec_bytes(); d[GGML_SJKVARN_DESC_HKV] = 1;
@@ -34476,7 +34492,7 @@ struct test_sparse_mqa : public test_case {
                     d[GGML_SJKVARN_DESC_TYPE_K] = ring_type; d[GGML_SJKVARN_DESC_TYPE_V] = ring_type;
                     d[GGML_SJKVARN_DESC_SINK_TYPE] = f16_sink ? GGML_TYPE_F16 : 0;
                     d[GGML_SJKVARN_DESC_TABLE] = 1;
-                    for (int64_t g = 0; g < n_groups; ++g) {
+                    for (int64_t g = 0; g < n_groups_s(s); ++g) {
                         d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[s*n_groups + g];
                     }
                 }
@@ -34521,12 +34537,13 @@ struct test_sparse_mqa : public test_case {
                             case SC_FEW:    add_range(0, lim); n = std::min<size_t>(37, pool.size()); break;
                             case SC_CAUSAL: add_range(0, N); n = std::min<size_t>(topk, pool.size()); break;  // some are past the bound
                             case SC_EMPTY:  add_range(0, lim); n = (t2 % 2 == 0) ? 0 : std::min<size_t>(5, pool.size()); break;
+                            case SC_HETERO: add_range(0, lim); n = std::min<size_t>(topk, pool.size()); break;
                         }
                         if (sc != SC_ALL) {
                             std::shuffle(pool.begin(), pool.end(), rng);
                         }
                         for (size_t i = 0; i < n; ++i) { row[i] = pool[i]; }
-                        if (sc == SC_FEW || sc == SC_EMPTY) { // picks the top-k of a masked row returns: at or past the bound
+                        if (sc == SC_FEW || sc == SC_EMPTY || sc == SC_HETERO) { // picks the top-k of a masked row returns: at or past the bound
                             for (size_t i = n; i < std::min<size_t>(n + 5, topk) && lim + (int64_t) (i - n) < N; ++i) {
                                 row[i] = (int32_t) (lim + (int64_t) (i - n));
                             }
@@ -35773,7 +35790,7 @@ struct test_q4_qsa_gate_fuse : public test_case {
             ggml_tensor * fa   = ggml_flash_attn_ext(ctx_op, q_fa, k_fa, v_fa, mask, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             if (sj_mode > 0) {
-                ggml_flash_attn_ext_add_sinks(fa, sinks);
+                ggml_flash_attn_ext_set_sinks(fa, sinks);
                 ggml_flash_attn_ext_set_sj_kvarn(fa, body, desc, 4, 4, (int32_t) sj_n_kv_pad());
                 ggml_flash_attn_ext_set_n_kv_max(fa, sj_compact_bound());
                 ggml_flash_attn_ext_set_sj_kvarn_rot(fa, 256);
@@ -46310,7 +46327,7 @@ struct test_flash_attn_ext_inkrel : public test_case {
         const float scale = 1.0f/sqrtf((float) D);
 
         ggml_tensor * a = ggml_flash_attn_ext(ctx, qp, kp, vp, m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a, sk);
+        ggml_flash_attn_ext_set_sinks(a, sk);
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(a, tb, rp, gt);
         a = ggml_reshape_2d(ctx, a, D*H, T);
@@ -46320,7 +46337,7 @@ struct test_flash_attn_ext_inkrel : public test_case {
         kb = ggml_cont(ctx, ggml_permute(ctx, kb, 2, 0, 1, 3));                     // [kv, T, H]
         ggml_tensor * mh = ggml_cast(ctx, ggml_add(ctx, kb, ggml_cast(ctx, m, GGML_TYPE_F32)), GGML_TYPE_F16);
         ggml_tensor * b = ggml_flash_attn_ext(ctx, qp, kp, vp, mh, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(b, sk);
+        ggml_flash_attn_ext_set_sinks(b, sk);
         ggml_prec_set_acc(b, GGML_PREC_F32);
         b = ggml_reshape_2d(ctx, b, D*H, T);
         if (gt) {
@@ -46888,7 +46905,7 @@ struct test_flash_attn_ext_inkmu : public test_case {
             ggml_permute(ctx, vc, 0, 2, 1, 3), m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         if (sinks) {
             ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
-            ggml_flash_attn_ext_add_sinks(a, sk);
+            ggml_flash_attn_ext_set_sinks(a, sk);
         }
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_set_name(a, "out");
@@ -46991,7 +47008,7 @@ struct test_flash_attn_ext_inkrag : public test_case {
         ggml_tensor * a = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         if (sinks) {
             ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
-            ggml_flash_attn_ext_add_sinks(a, sk);
+            ggml_flash_attn_ext_set_sinks(a, sk);
         }
         ggml_prec_set_acc(a, GGML_PREC_F32);
 
@@ -47108,12 +47125,12 @@ struct test_flash_attn_ext_inkrag_equal : public test_case {
         ggml_tensor * m_rag = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_permute(ctx, m4, 0, 1, 3, 2)), kv, S*T, H, 1);
 
         ggml_tensor * a_rag = ggml_flash_attn_ext(ctx, q_rag, k, v, m_rag, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_rag, sk);
+        ggml_flash_attn_ext_set_sinks(a_rag, sk);
         ggml_prec_set_acc(a_rag, GGML_PREC_F32);
         ggml_flash_attn_ext_set_row_groups(a_rag, (1u << 0) | (1u << 5) | (1u << 10) | (1u << 15));
 
         ggml_tensor * a_stk = ggml_flash_attn_ext(ctx, q4, k, v, m4, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_stk, sk);
+        ggml_flash_attn_ext_set_sinks(a_stk, sk);
         ggml_prec_set_acc(a_stk, GGML_PREC_F32);
 
         ggml_tensor * h0 = ggml_reshape_1d(ctx, a_rag, ggml_nelements(a_rag));
@@ -47293,7 +47310,7 @@ struct test_flash_attn_ext_inkragrel : public test_case {
         ggml_tensor * a = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         if (sinks) {
             ggml_tensor * sk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H); ggml_set_name(sk, "s");
-            ggml_flash_attn_ext_add_sinks(a, sk);
+            ggml_flash_attn_ext_set_sinks(a, sk);
         }
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(a, tab, rp, gt);
@@ -47412,7 +47429,7 @@ struct test_flash_attn_ext_inkragrel_equiv : public test_case {
         if (gt) { ggml_set_name(gt, "gate"); }
 
         ggml_tensor * fa_rag = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(fa_rag, sk);
+        ggml_flash_attn_ext_set_sinks(fa_rag, sk);
         ggml_prec_set_acc(fa_rag, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(fa_rag, tab, rp, gt);
         uint32_t groups = 0u;
@@ -47437,7 +47454,7 @@ struct test_flash_attn_ext_inkragrel_equiv : public test_case {
             ggml_tensor * gs = gt ? ggml_view_2d(ctx, gt, D*H, r, gt->nb[1], (size_t) off * gt->nb[1]) : nullptr;
 
             ggml_tensor * fa_s = ggml_flash_attn_ext(ctx, qs, ks, vs, ms, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(fa_s, sk);
+            ggml_flash_attn_ext_set_sinks(fa_s, sk);
             ggml_prec_set_acc(fa_s, GGML_PREC_F32);
             ggml_flash_attn_ext_set_inkrel(fa_s, ts, ps, gs);
             ggml_tensor * hs = ggml_reshape_1d(ctx, fa_s, ggml_nelements(fa_s));
@@ -47599,7 +47616,7 @@ struct test_flash_attn_ext_inksr_ident : public test_case {
         if (sk) { ggml_set_name(sk, "s"); }
 
         ggml_tensor * a8 = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a8, sk);
+        ggml_flash_attn_ext_set_sinks(a8, sk);
         ggml_prec_set_acc(a8, GGML_PREC_F32);
 
         ggml_tensor * q_lo = ggml_view_4d(ctx, q, D, 4, H, S, q->nb[1], q->nb[2], q->nb[3], 0);
@@ -47608,11 +47625,11 @@ struct test_flash_attn_ext_inksr_ident : public test_case {
         ggml_tensor * m_hi = ggml_view_4d(ctx, m, kv, 4, H, S, m->nb[1], m->nb[2], m->nb[3], 4*m->nb[1]);
 
         ggml_tensor * a_lo = ggml_flash_attn_ext(ctx, q_lo, k, v, m_lo, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_lo, sk);
+        ggml_flash_attn_ext_set_sinks(a_lo, sk);
         ggml_prec_set_acc(a_lo, GGML_PREC_F32);
 
         ggml_tensor * a_hi = ggml_flash_attn_ext(ctx, q_hi, k, v, m_hi, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(a_hi, sk);
+        ggml_flash_attn_ext_set_sinks(a_hi, sk);
         ggml_prec_set_acc(a_hi, GGML_PREC_F32);
 
         ggml_tensor * a4 = ggml_concat(ctx, a_lo, a_hi, 2);
@@ -49186,7 +49203,7 @@ struct test_wstable_identity : public test_case {
 
             ggml_tensor * qw = ggml_permute(ctx, q, 0, 2, 1, 3);
             ggml_tensor * aw = ggml_flash_attn_ext(ctx, qw, kp, vp, m, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(aw, sk);
+            ggml_flash_attn_ext_set_sinks(aw, sk);
             ggml_prec_set_acc(aw, GGML_PREC_F32);
             ggml_flash_attn_ext_set_inkrel(aw, tb, rp, gt);
 
@@ -49196,7 +49213,7 @@ struct test_wstable_identity : public test_case {
             ggml_tensor * rpr = ggml_view_2d(ctx, rp, kv, T_ref, rp->nb[1], 0);
             ggml_tensor * gtr = ggml_view_2d(ctx, gt, D * H, T_ref, gt->nb[1], 0);
             ggml_tensor * ar  = ggml_flash_attn_ext(ctx, qr, kp, vp, mr, scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(ar, sk);
+            ggml_flash_attn_ext_set_sinks(ar, sk);
             ggml_prec_set_acc(ar, GGML_PREC_F32);
             ggml_flash_attn_ext_set_inkrel(ar, tbr, rpr, gtr);
 
@@ -56638,6 +56655,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new sm(8, 1, 8, 24, 200, 512,  rt, false, sm::SC_RANDOM));   // draft width 8
             test_cases.emplace_back(new sm(1, 3, 8, 24, 200, 1024, rt, true,  sm::SC_RANDOM));   // 3 streams, shared pool, other lengths
             test_cases.emplace_back(new sm(2, 4, 8, 12, 150, 256,  rt, false, sm::SC_RANDOM));   // 4 users
+            test_cases.emplace_back(new sm(1, 2, 8, 32, 200, 2048, rt, true,  sm::SC_RANDOM));   // 2 users pure tg, Nano topk=2048
+            test_cases.emplace_back(new sm(1, 4, 8, 32, 200, 2048, rt, false, sm::SC_RANDOM));   // 4 users pure tg, Nano topk=2048
+            test_cases.emplace_back(new sm(3, 4, 8, 24, 200, 2048, rt, true,  sm::SC_RANDOM));   // 4 users x 3 verify (12 tok), Nano topk=2048
+            test_cases.emplace_back(new sm(3, 4, 8, 24, 200, 2048, rt, true,  sm::SC_HETERO));   // 4 users mixed sealed/unsealed/sink-only depths
             test_cases.emplace_back(new sm(1, 1, 16, 4, 300, 256,  rt, true,  sm::SC_TAIL));     // sink and ring rows only
             test_cases.emplace_back(new sm(1, 1, 8, 24, 200, 1024, rt, false, sm::SC_TIES));     // exactly tied scores
             test_cases.emplace_back(new sm(33, 1, 8, 24, 200, 512, rt, true,  sm::SC_CAUSAL));   // prefill, picks past the bound ignored

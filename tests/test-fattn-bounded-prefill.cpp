@@ -41,6 +41,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -430,7 +431,7 @@ static built_graph build_graph(ggml_backend_t backend, const case_def & c, const
     g.ctx = ggml_init(pg);
     g.out = ggml_flash_attn_ext(g.ctx, q, k, v, m, 1.0f/sqrtf((float) c.D), c.max_bias, 0.0f);
     if (s) {
-        ggml_flash_attn_ext_add_sinks(g.out, s);
+        ggml_flash_attn_ext_set_sinks(g.out, s);
     }
     ggml_prec_set_acc(g.out, GGML_PREC_F32);
     GGML_ASSERT(ggml_nbytes(g.out) == ggml_nbytes(backing));
@@ -562,6 +563,7 @@ static void plan_lines(ggml_backend_dev_t dev, const arm_def & arm, int & n_fail
     }
 }
 
+#ifndef _WIN32 // the child arm runs only in a fork()ed process (POSIX write/ssize_t); main() skips on Windows
 static int child_main(const arm_def & arm, int out_fd) {
     if (arm.env) {
         setenv("GGML_CUDA_PREFILL_KV_MIB", arm.env, 1);
@@ -705,6 +707,7 @@ static int child_main(const arm_def & arm, int out_fd) {
     fflush(stdout);
     return n_fail == 0 ? 0 : 1;
 }
+#endif // !_WIN32
 
 int main() {
 #ifdef _WIN32

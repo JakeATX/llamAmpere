@@ -1951,6 +1951,7 @@ struct llm_graph_amax_src1 {
 struct llm_graph_moe_cache_slots {
     ggml_tensor * slots;   // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, or nullptr
     ggml_tensor * cpu_ids; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    bool          og_cs_emitted = false; // true iff ONEGRAPH lookup attached x_latent for CPU-split join after down
 };
 
 struct llm_graph_context {
@@ -2174,6 +2175,7 @@ struct llm_graph_context {
     // fork: expand independent attention between demand lookups and their consumers.
     mutable std::function<void()> moe_overlap;
     mutable ggml_tensor * moe_bucket_slots = nullptr;
+    mutable bool          moe_bucket_cs    = false;
     mutable bool          moe_defer_reduce     = false;
     mutable llm_graph_input_cache_prior * moe_prior_inp = nullptr; // [CACHE-PRIOR] graph input (scale + attached layers) shared by all layers
     mutable ggml_tensor * moe_ssd_skip_weights = nullptr; // [B2][SSD-SKIP] router weights forwarded only to build_moe_cache_slots
@@ -2373,7 +2375,8 @@ struct llm_graph_context {
                      int   il,
              ggml_tensor * weights = nullptr,
                     bool   allow_ssd_skip = false,
-                    bool   early_only = false) const;
+                    bool   early_only = false,
+             ggml_tensor * x_latent = nullptr) const;
 
     //
     // inputs

@@ -7,6 +7,7 @@
 // usage: test-inkrel-dummy -m <generated inkling2-moe.gguf>
 
 #include "llama.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <clocale>

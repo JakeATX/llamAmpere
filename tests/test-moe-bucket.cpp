@@ -984,13 +984,15 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
         ggml_cgraph * gf = ggml_new_graph(ctx_g);
         ggml_tensor * probs = ggml_sigmoid(ctx_g, t_logits);
         ggml_tensor * sel_p = prior_vec ? llama_moe_cache_prior_apply(ctx_g, probs, t_prior, t_scale) : probs;
-        ggml_tensor * ids   = ggml_argsort_top_k(ctx_g, sel_p, k);
+        ggml_tensor * ids   = ggml_cont(ctx_g, ggml_argsort_top_k(ctx_g, sel_p, k));
         ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, rows);
         ggml_tensor * w     = ggml_get_rows(ctx_g, p3d, ids);
         ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, k, rows);
         ggml_tensor * wsum  = ggml_scale_bias(ctx_g, ggml_sum_rows(ctx_g, w2d), 1.0f, 1e-20f);
         ggml_tensor * wnorm = ggml_div(ctx_g, w2d, wsum);
 
+        ggml_set_output(ids);
+        ggml_set_output(wnorm);
         ggml_build_forward_expand(gf, ids);
         ggml_build_forward_expand(gf, wnorm);
         ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
@@ -1040,8 +1042,10 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u, 1u }),  "separate gate + up + down all on GPU is resident");
     CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u }),      "merged gate_up + down all on GPU is resident");
     {
-        // a 9-token GENERATION call at n_ubatch=4 splits 4+4+1: the call gate (n_tokens_all) rejects it for every microbatch,
-        // while an 8-token call at n_ubatch=4 (4+4) and a 3-token call keep the prior for every microbatch
+        // call-level gate (n_tokens_all <= LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS = 64) governs every microbatch:
+        // multi-user decode/verify batches (e.g. np=4 x 3 = 12, np=4 x 4 = 16, np=8 x 8 = 64) keep the prior,
+        // while calls > 64 rows (65 split across -ub 16) and ANY prompt/mixed call (generation_tag=false) stay unbiased.
+        static_assert(LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS == 64, "expected lifted multi-user decode/verify cap");
         auto scales = [](bool gen, int64_t n_all, int64_t n_ub) {
             std::vector<int> sc;
             for (int64_t done = 0; done < n_all; done += n_ub) {
@@ -1050,24 +1054,33 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
             }
             return sc;
         };
-        CHECK((scales(true, 9, 4) == std::vector<int>{ 0, 0, 0 }), "9-token GENERATION call at -ub 4 is unbiased in every microbatch");
-        CHECK((scales(true, 8, 4) == std::vector<int>{ 1, 1 }),    "8-token GENERATION call at -ub 4 gets the prior in every microbatch");
-        CHECK((scales(true, 3, 4) == std::vector<int>{ 1 }),       "3-token GENERATION call gets the prior");
-        CHECK((scales(false, 3, 4) == std::vector<int>{ 0 }),      "a prompt call never does");
+        CHECK((scales(true, 65, 16) == std::vector<int>{ 0, 0, 0, 0, 0 }), "65-token GENERATION call at -ub 16 is unbiased in every microbatch");
+        CHECK((scales(true, 64, 16) == std::vector<int>{ 1, 1, 1, 1 }),    "64-token GENERATION call at -ub 16 gets the prior in every microbatch");
+        CHECK((scales(true, 12, 12) == std::vector<int>{ 1 }),             "12-token multi-user verify (np=4 x 3) GENERATION call gets the prior");
+        CHECK((scales(true,  8,  4) == std::vector<int>{ 1, 1 }),          "8-token GENERATION call at -ub 4 gets the prior in every microbatch");
+        CHECK((scales(true,  3,  4) == std::vector<int>{ 1 }),             "3-token GENERATION call gets the prior");
+        CHECK((scales(false, 3,  4) == std::vector<int>{ 0 }),             "a 3-token prompt call never gets the prior");
+        CHECK((scales(false, 12, 12) == std::vector<int>{ 0 }),            "a 12-token prompt/mixed call never gets the prior");
+        CHECK((scales(false, 64, 16) == std::vector<int>{ 0, 0, 0, 0 }),   "a 64-token prompt call never gets the prior");
     }
 
-    // eligibility contract of the production predicate
+    // eligibility contract of the production predicate: prompt processing ALWAYS 100% unbiased across all batch widths
     CHECK(!llama_moe_cache_prior_eligible(false, 1),  "an untagged/PROMPT one-token call (cropped prefill, prompt continuation) is unbiased");
     CHECK(!llama_moe_cache_prior_eligible(false, 4),  "an untagged/PROMPT four-row call with logits for every row is unbiased");
-    CHECK(!llama_moe_cache_prior_eligible(true, 9) && !llama_moe_cache_prior_eligible(true, 0), "GENERATION outside 1..8 rows is unbiased");
-    CHECK(llama_moe_cache_prior_eligible(true, 1) && llama_moe_cache_prior_eligible(true, 8), "GENERATION 1..8 rows gets the prior");
+    CHECK(!llama_moe_cache_prior_eligible(false, 12), "an untagged/PROMPT 12-row call (prefill or mixed prompt+decode) is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(false, 32), "an untagged/PROMPT 32-row call is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(false, 64), "an untagged/PROMPT 64-row call is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(true, 65) && !llama_moe_cache_prior_eligible(true, 0), "GENERATION outside 1..64 rows is unbiased");
+    CHECK(llama_moe_cache_prior_eligible(true, 1) && llama_moe_cache_prior_eligible(true, 8) &&
+          llama_moe_cache_prior_eligible(true, 12) && llama_moe_cache_prior_eligible(true, 32) &&
+          llama_moe_cache_prior_eligible(true, 64), "GENERATION 1..64 rows gets the prior (covers np=4..8 multi-user verify)");
 
     std::vector<std::vector<int32_t>> ids_s, ids_z, ids_a, ids_e;
     std::vector<std::vector<float>>   w_s,   w_z,   w_a,   w_e;
     if (run_ggml_router(nullptr,       1, { { true, 1 } }, ids_s, w_s) != 0) return 1;
     if (run_ggml_router(&bonus_zero,   1, { { true, 1 } }, ids_z, w_z) != 0) return 1;
     // ONE graph, reused across: decode, prompt continuation at a positive position (PROMPT tag, 1 row and 4 rows),
-    // an oversized generation batch, and decode again (a reused graph must not keep the previous phase)
+    // and decode again (a reused graph must not keep the previous phase)
     if (run_ggml_router(&bonus_active, 1, { { true, 1 }, { false, 1 }, { false, 1 }, { true, 1 }, { true, 1 } }, ids_a, w_a) != 0) return 1;
     if (run_ggml_router(&bonus_evicted, 1, { { true, 1 } }, ids_e, w_e) != 0) return 1;
 
@@ -1080,17 +1093,32 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     CHECK(ids_stock == ids_a[2] && w_stock == w_a[2], "a second prompt call on the same graph must stay unbiased");
     CHECK(ids_a[3] == ids_decode && w_a[3] == w_decode, "decode between prompt calls on one graph gets the prior");
     {
-        // real multi-row tensors (4 rows = a prompt tail with logits for every row; 9 rows = oversized generation batch)
-        std::vector<std::vector<int32_t>> i4, i9, s4, s9; std::vector<std::vector<float>> w4, w9, sw4, sw9;
-        if (run_ggml_router(nullptr,       4, { { false, 4 } }, s4, sw4) != 0) return 1;
-        if (run_ggml_router(&bonus_active, 4, { { false, 4 }, { true, 4 } }, i4, w4) != 0) return 1;
-        if (run_ggml_router(nullptr,       9, { { true, 9 } }, s9, sw9) != 0) return 1;
-        if (run_ggml_router(&bonus_active, 9, { { true, 9 } }, i9, w9) != 0) return 1;
+        // real multi-row tensors:
+        // - 4 rows (prompt tail vs generation)
+        // - 12 rows (np=4 x 3 speculative verify: PROMPT stays 100% unbiased, GENERATION engages prior on every row,
+        //   subsequent PROMPT on the SAME reused graph reverts to 100% unbiased stock)
+        // - 65 rows (over the lifted 64-row cap: stays 100% unbiased)
+        std::vector<std::vector<int32_t>> i4, i12, i65, s4, s12, s65;
+        std::vector<std::vector<float>>   w4, w12, w65, sw4, sw12, sw65;
+        if (run_ggml_router(nullptr,       4, { { false,  4 } }, s4,  sw4)  != 0) return 1;
+        if (run_ggml_router(&bonus_active, 4, { { false,  4 }, { true,  4 } }, i4, w4) != 0) return 1;
+        if (run_ggml_router(nullptr,      12, { { false, 12 } }, s12, sw12) != 0) return 1;
+        if (run_ggml_router(&bonus_active,12, { { false, 12 }, { true, 12 }, { false, 12 } }, i12, w12) != 0) return 1;
+        if (run_ggml_router(nullptr,      65, { { true,  65 } }, s65, sw65) != 0) return 1;
+        if (run_ggml_router(&bonus_active,65, { { true,  65 } }, i65, w65) != 0) return 1;
         const std::vector<int32_t> top_s4(s4[0].begin(), s4[0].begin() + k), top_i4p(i4[0].begin(), i4[0].begin() + k),
                                    top_i4g(i4[1].begin(), i4[1].begin() + k);
         CHECK(top_i4p == top_s4 && w4[0] == sw4[0], "4-row prompt call (PROMPT tag) must stay 100% unbiased");
         CHECK(top_i4g != top_s4, "4-row GENERATION call gets the prior (selection shifts from e=13 to e=11)");
-        CHECK(i9[0] == s9[0] && w9[0] == sw9[0], "9-row generation batch is over the cap: unbiased");
+        CHECK(i12[0] == s12[0] && w12[0] == sw12[0], "12-row prompt/mixed call (PROMPT tag) must stay 100% unbiased");
+        CHECK(i12[2] == s12[0] && w12[2] == sw12[0], "12-row prompt call AFTER generation on the same reused graph must stay 100% unbiased");
+        for (int r = 0; r < 12; ++r) {
+            const auto row_beg = i12[1].begin() + r * k;
+            const auto row_end = row_beg + k;
+            CHECK(std::find(row_beg, row_end, 11) != row_end && std::find(row_beg, row_end, 13) == row_end,
+                  "12-row multi-user verify (GENERATION) must engage prior on every row");
+        }
+        CHECK(i65[0] == s65[0] && w65[0] == sw65[0], "65-row generation batch is over the 64-row cap: unbiased");
     }
     CHECK(ids_decode == ids_a[4] && w_decode == w_a[4], "decode after a prompt call on the same graph must get the prior again");
     CHECK(ids_stock[0] == 14 && ids_stock[3] == 13, "stock baseline must pick e=14 and border cold e=13");
@@ -1108,6 +1136,183 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     CHECK(ids_e[0] == ids_stock && w_e[0] == w_stock, "evicting e=11 must invalidate prior and revert routing to stock");
 
     printf("  [PASS] test_cache_prior_routing (production attach helpers on one reused graph: zero-bonus, prompt phases unbiased, B2+EP2 shift, unbiased weights, eviction revert)\n");
+    return 0;
+}
+
+// Verify top-rank-protected Cache-Prior router subgraph (llama_moe_cache_prior_apply_protect_top) on real ggml_cgraph:
+//   (a) R=0 matches existing prior_bias output bit-for-bit;
+//   (b) R=2 and R=4 with huge bonus=10.0 keep unbiased top-R IDs 100% on every token (T=1, 5, 12);
+//   (c) zero duplicate IDs in any token's K picks;
+//   (d) remaining K-R tail IDs match biased ranking strictly excluding protected top-R;
+//   (e) final normalized weights use true unbiased sigmoid probs for the selected IDs;
+//   (f) prefill (GENERATION=0 -> scale=0.0f) on the same reused graph stays 100% unbiased.
+static int test_cache_prior_protect_top(ggml_backend_t cpu) {
+    constexpr int64_t E = 16;
+    constexpr int32_t K = 10; // matches Mistral 5 Nano n_expert_used
+
+    auto inv_sigmoid = [](float p) { return std::log(p / (1.0f - p)); };
+
+    // Build distinct per-row logits across up to 12 rows so multi-token batches route differently per token.
+    auto make_logits = [&](int64_t rows) {
+        std::vector<float> v((size_t) (E * rows), 0.0f);
+        for (int64_t r = 0; r < rows; ++r) {
+            // Deterministic distinct scores per expert and row (shifted cyclically so top-R differs per token).
+            for (int64_t e = 0; e < E; ++e) {
+                const int64_t rank_idx = (e + r * 3) % E;
+                const float p = 0.05f + 0.88f * ((float) (E - 1 - rank_idx) / (float) (E - 1));
+                v[(size_t) (r * E + e)] = inv_sigmoid(p);
+            }
+        }
+        return v;
+    };
+
+    // Huge bonus (+10.0) placed on the lowest-scoring experts for row 0 (and varying others) so R=0 completely flips top-R!
+    std::vector<float> huge_bonus((size_t) E, 0.0f);
+    huge_bonus[10] = 10.0f;
+    huge_bonus[11] = 10.0f;
+    huge_bonus[12] = 10.0f;
+    huge_bonus[13] = 10.0f;
+    huge_bonus[14] = 10.0f;
+    huge_bonus[15] = 10.0f;
+
+    auto run_graph = [&](int32_t protect_top, const std::vector<float> & logits_v, const std::vector<float> & bonus_v,
+                         int64_t rows, const std::vector<float> & scales,
+                         std::vector<std::vector<int32_t>> & ids_all, std::vector<std::vector<float>> & w_all) -> int {
+        ggml_init_params p = { 8 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * t_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, rows);
+        ggml_tensor * t_prior  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * t_scale  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        ggml_backend_tensor_set(t_logits, logits_v.data(), 0, ggml_nbytes(t_logits));
+        ggml_backend_tensor_set(t_prior,  bonus_v.data(),  0, ggml_nbytes(t_prior));
+
+        ggml_context * ctx_g = ggml_init(p);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_tensor * probs = ggml_sigmoid(ctx_g, t_logits);
+        ggml_tensor * ids   = nullptr;
+        if (protect_top > 0) {
+            ids = llama_moe_cache_prior_apply_protect_top(ctx_g, probs, t_prior, t_scale, K, protect_top);
+        } else {
+            ggml_tensor * sel_p = llama_moe_cache_prior_apply(ctx_g, probs, t_prior, t_scale);
+            ids = ggml_cont(ctx_g, ggml_argsort_top_k(ctx_g, sel_p, K));
+        }
+        ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, rows);
+        ggml_tensor * w     = ggml_get_rows(ctx_g, p3d, ids);
+        ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, K, rows);
+        ggml_tensor * wsum  = ggml_scale_bias(ctx_g, ggml_sum_rows(ctx_g, w2d), 1.0f, 1e-20f);
+        ggml_tensor * wnorm = ggml_div(ctx_g, w2d, wsum);
+
+        ggml_set_output(ids);
+        ggml_set_output(wnorm);
+        ggml_build_forward_expand(gf, ids);
+        ggml_build_forward_expand(gf, wnorm);
+        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc protect-top router graph");
+
+        ids_all.assign(scales.size(), {});
+        w_all.assign(scales.size(), {});
+        for (size_t c = 0; c < scales.size(); ++c) {
+            ggml_backend_tensor_set(t_scale, &scales[c], 0, sizeof(float));
+            ggml_backend_graph_compute(cpu, gf);
+            ids_all[c].resize((size_t) K * (size_t) rows);
+            w_all[c].resize((size_t) K * (size_t) rows);
+            ggml_backend_tensor_get(ids,   ids_all[c].data(), 0, ids_all[c].size() * sizeof(int32_t));
+            ggml_backend_tensor_get(wnorm, w_all[c].data(),   0, w_all[c].size()   * sizeof(float));
+        }
+
+        ggml_gallocr_free(allocr);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return 0;
+    };
+
+    for (int64_t rows : { 1LL, 5LL, 12LL }) {
+        const auto logits_v = make_logits(rows);
+        std::vector<std::vector<int32_t>> ids_r0, ids_r2, ids_r4;
+        std::vector<std::vector<float>>   w_r0,   w_r2,   w_r4;
+        // Sequence on ONE reused graph: prefill(0) -> decode(1) -> prefill(0) -> decode(1)
+        const std::vector<float> seq = { 0.0f, 1.0f, 0.0f, 1.0f };
+        if (run_graph(0, logits_v, huge_bonus, rows, seq, ids_r0, w_r0) != 0) return 1;
+        if (run_graph(2, logits_v, huge_bonus, rows, seq, ids_r2, w_r2) != 0) return 1;
+        if (run_graph(4, logits_v, huge_bonus, rows, seq, ids_r4, w_r4) != 0) return 1;
+
+        // (a) R=0 sanity: huge bonus overrides unbiased picks at decode (scale=1)
+        if (rows == 1) {
+            CHECK(ids_r0[1][0] != ids_r0[0][0], "R=0 with huge bonus must override top-1");
+        }
+
+        auto check_protect = [&](int32_t R, const std::vector<std::vector<int32_t>> & ids_all,
+                                 const std::vector<std::vector<float>> & w_all) -> int {
+            // (f) prefill (c=0 and c=2) must be 100% identical to unbiased R=0 scale=0.
+            CHECK(ids_all[0] == ids_r0[0] && w_all[0] == w_r0[0], "prefill before decode must match unbiased stock");
+            CHECK(ids_all[2] == ids_r0[0] && w_all[2] == w_r0[0], "prefill after decode on same graph must match unbiased stock");
+            // Decode consistency across repeated decode calls on same graph.
+            CHECK(ids_all[1] == ids_all[3] && w_all[1] == w_all[3], "repeated decode calls on same graph must match");
+
+            for (int64_t r = 0; r < rows; ++r) {
+                // Compute reference unbiased & biased probs for row r.
+                std::vector<float> unb((size_t) E), bia((size_t) E);
+                for (int64_t e = 0; e < E; ++e) {
+                    unb[(size_t) e] = 1.0f / (1.0f + std::exp(-logits_v[(size_t) (r * E + e)]));
+                    bia[(size_t) e] = unb[(size_t) e] + huge_bonus[(size_t) e];
+                }
+                std::vector<int32_t> order_unb((size_t) E);
+                for (int32_t e = 0; e < E; ++e) { order_unb[(size_t) e] = e; }
+                std::stable_sort(order_unb.begin(), order_unb.end(), [&](int32_t a, int32_t b) { return unb[a] > unb[b]; });
+
+                std::vector<uint8_t> in_top((size_t) E, 0u);
+                // (b) Top-R IDs match unbiased routing 100% on every token.
+                for (int32_t j = 0; j < R; ++j) {
+                    const int32_t got = ids_all[1][(size_t) (r * K + j)];
+                    CHECK(got == order_unb[(size_t) j], "protected top-R pick must match unbiased routing 100%%");
+                    in_top[(size_t) got] = 1u;
+                }
+                // (d) Remaining K-R tail IDs match biased ranking excluding top-R.
+                std::vector<int32_t> order_tail;
+                for (int32_t e = 0; e < E; ++e) {
+                    if (!in_top[(size_t) e]) { order_tail.push_back(e); }
+                }
+                std::stable_sort(order_tail.begin(), order_tail.end(), [&](int32_t a, int32_t b) { return bia[a] > bia[b]; });
+                for (int32_t j = R; j < K; ++j) {
+                    const int32_t got = ids_all[1][(size_t) (r * K + j)];
+                    CHECK(got == order_tail[(size_t) (j - R)], "tail pick must match biased ranking excluding top-R");
+                }
+                // (c) Zero duplicate IDs in any token's K picks.
+                std::vector<uint8_t> seen((size_t) E, 0u);
+                float sum_p = 0.0f;
+                for (int32_t j = 0; j < K; ++j) {
+                    const int32_t id = ids_all[1][(size_t) (r * K + j)];
+                    CHECK(id >= 0 && id < E && seen[(size_t) id] == 0u, "zero duplicate IDs allowed in K picks");
+                    seen[(size_t) id] = 1u;
+                    sum_p += unb[(size_t) id];
+                }
+                // (e) Final weights match unbiased sigmoid probs normalized.
+                for (int32_t j = 0; j < K; ++j) {
+                    const int32_t id = ids_all[1][(size_t) (r * K + j)];
+                    const float exp_w = unb[(size_t) id] / (sum_p + 1e-20f);
+                    CHECK(std::fabs(w_all[1][(size_t) (r * K + j)] - exp_w) < 1e-5f, "weights must use true unbiased probs");
+                }
+            }
+            return 0;
+        };
+
+        if (check_protect(2, ids_r2, w_r2) != 0) return 1;
+        if (check_protect(4, ids_r4, w_r4) != 0) return 1;
+    }
+
+    // Also verify R=0 zero-bonus matches unbiased stock bit-for-bit.
+    {
+        const auto logits_v = make_logits(5);
+        const std::vector<float> zero_bonus((size_t) E, 0.0f);
+        std::vector<std::vector<int32_t>> ids_z;
+        std::vector<std::vector<float>>   w_z;
+        if (run_graph(0, logits_v, zero_bonus, 5, { 0.0f, 1.0f }, ids_z, w_z) != 0) return 1;
+        CHECK(ids_z[0] == ids_z[1] && w_z[0] == w_z[1], "R=0 with zero bonus must be bit-identical to unbiased stock");
+    }
+
+    printf("  [PASS] test_cache_prior_protect_top (T=1/5/12, R=0/2/4, huge bonus=10.0, 100%% top-R preservation, 0 dupes, unbiased weights, prefill unchanged)\n");
     return 0;
 }
 
@@ -1315,6 +1520,7 @@ int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     int rc = run_all_for(cpu, "CPU");
     if (rc == 0) rc = test_cache_prior_routing(cpu);
+    if (rc == 0) rc = test_cache_prior_protect_top(cpu);
     if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
     ggml_backend_free(cpu);
     if (rc != 0) {
