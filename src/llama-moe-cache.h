@@ -45,6 +45,11 @@ public:
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const;
+    int64_t       get_max_batch() const;
+    bool          pp_direct_enabled() const;
+    // Signature of per-layer [PP-DIRECT] readiness for large batches (> max_batch); returns 0 when n_tokens <= max_batch
+    // or no layer is eligible/complete so decode graph reuse is unaffected and cold->warm->evict transitions always rebuild.
+    uint64_t      pp_direct_sig(int64_t n_tokens, int64_t n_expert_used) const;
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

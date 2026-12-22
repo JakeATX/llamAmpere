@@ -11,6 +11,7 @@
 #include "../src/llama-moe-cache.h"
 #include "../src/llama-moe-cache-lru.h"
 #include "../src/llama-moe-cache-policy.h"
+#include "../src/llama-moe-reserve.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1812,6 +1813,46 @@ static int test_lru_prefill_fill_only() {
     return 0;
 }
 
+static int test_pp_direct_helpers() {
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(10752, 32, 10, 32), "n_tokens == max_batch must decline");
+    CHECK(llama_moe_cache_pp_direct_bounds_ok(10752, 1024, 10, 32), "ub=1024 Nano must pass");
+    CHECK(llama_moe_cache_pp_direct_bounds_ok(10752, 4096, 10, 32), "ub=4096 Nano must pass");
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(32769, 1024, 10, 32), "bank_ne2 > 32768 must decline");
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(32768, 65536, 16, 32), "max_tiles > 65535 must decline");
+
+    moe_cache_lru lru;
+    lru.init(2, 4, 7); // 1 short
+    std::vector<std::vector<int32_t>> maps(2, std::vector<int32_t>(5, lru.empty));
+    for (int32_t il = 0; il < 2; ++il) {
+        maps[il][4] = -1; // B2 sentinel ignored
+        lru.slot_map[il] = maps[il].data();
+    }
+    for (int32_t e = 0; e < 4; ++e) {
+        lru.commit_empty_slot(lru.pop_empty_slot(), 0, e);
+    }
+    for (int32_t e = 0; e < 3; ++e) {
+        lru.commit_empty_slot(lru.pop_empty_slot(), 1, e);
+    }
+    CHECK(lru.layer_all_resident(0), "complete layer passes (sentinel ignored)");
+    CHECK(!lru.layer_all_resident(1), "partial layer declines");
+    lru.n_dead = 1;
+    CHECK(!lru.layer_all_resident(0), "retired kvtail slot declines");
+    lru.n_dead = 0;
+    CHECK(lru.verify_invariants(), "pp-direct invariants ok");
+
+    constexpr size_t MiB = 1024ull * 1024ull;
+    // Near-full GPU (89 MiB short): trims 105 MiB (incl. 16 MiB pad), stays >= reserve_512.
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(22166 * MiB, 2719 * MiB, 19536 * MiB, 1746 * MiB) == 2614 * MiB,
+          "near-full GPU reserve trim matches expected 105 MiB");
+    // Surplus GPU and partial-fit 2x 12 GB remain untouched.
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(19800 * MiB, 2719 * MiB, 16443 * MiB, 1746 * MiB) == 2719 * MiB,
+          "surplus GPU untouched");
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(10000 * MiB, 2719 * MiB, 18000 * MiB, 1746 * MiB) == 2719 * MiB,
+          "partial-fit GPU untouched");
+    printf("  test_pp_direct_helpers: OK\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1863,6 +1904,7 @@ int main() {
     if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
     if (rc == 0) rc = test_multigpu_2bucket_auto_size();
     if (rc == 0) rc = test_lru_prefill_fill_only();
+    if (rc == 0) rc = test_pp_direct_helpers();
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);

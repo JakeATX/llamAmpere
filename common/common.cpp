@@ -3659,17 +3659,26 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
         const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
         const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
+        const char * pp_dir_env = getenv("LLAMA_MOE_CACHE_PP_DIRECT");
+        const bool pp_dir_on = (pp_dir_env && pp_dir_env[0]) ? (atoi(pp_dir_env) != 0) : !ggml_defaults_legacy();
+        const bool nano_mgpu_pp_direct = pp_dir_on && !nano_b1_on && !params.embedding &&
+                cparams.op_offload && !moe_cap_off &&
+                (qwen4_auto_cache_on || params.moe_cache_size > 0) &&
+                llama_model_n_devices(model) > 1 && params.split_mode == LLAMA_SPLIT_MODE_LAYER;
         const int32_t uc_v = nano_ub_env();
         int32_t target = 0;
         if (!nano_off) {
             if (uc_v > 0) {
                 target = uc_v;
-            } else if ((ggml_defaults_legacy() || cparams.op_offload || moe_cap_off) && !nano_b1_on) {
+            } else if ((ggml_defaults_legacy() || cparams.op_offload || moe_cap_off) && !nano_b1_on && !nano_mgpu_pp_direct) {
                 target = 1024;
             }
         }
         if (nano_b1_on && !nano_off && uc_v <= 0) {
             LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                    __func__, cparams.n_ubatch);
+        } else if (nano_mgpu_pp_direct && !nano_off && uc_v <= 0) {
+            LOG_INF("%s: [NANOUB] LLAMA_MOE_CACHE_PP_DIRECT: keeping dynamic ub ceiling %d on multi-GPU layer split (reserve stays capped at 1024 rows; LLAMA_MOE_CACHE_PP_DIRECT=0 restores 1024 cap)\n",
                     __func__, cparams.n_ubatch);
         }
         if (uc_v > 0 && !nano_off) {
