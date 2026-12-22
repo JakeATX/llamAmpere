@@ -18,6 +18,8 @@ Every setting comes from the environment (the TESTQ job script sets it):
   REQ_EXTRA  JSON merged into every request (e.g. {"n_cmpl":2} or {"repeat_penalty":0.7})
   IMG        image path: the prompt is sent with this image (vision turn)
   CTX_FILE   text put before the image / prompt (deep context), cut to CTX_TOK tokens by the server's own tokenizer (0 = whole file)
+  WARM_TOK   speed: N > 0 = one untimed N-token reply on the same prompt after each boot (fills the expert cache); the timed reply then reuses the
+             prompt, and its prefill figure is the one of the untimed request
   FILL       mu: 1 = each user's prompt is first read untimed into its own slot; tok/s is then the timed round only (warm server)
   FOLLOW     speed / mu: 1 = when a reply stops before 5,120 tokens, ask to go on (max 4 more turns, cached prompt); tok/s = all tokens / all decode time
   ENGAGE_B   ERE that must be in the server log of EVERY B visit and of NO A visit (else NOT-ENGAGED)
@@ -172,6 +174,13 @@ def long_cell(text, seed, ctx=None, extra={}):
     return c
 
 
+def warm_cell(text, seed, n):
+    w = cell(text, 9000, False, None, {'max_tokens': n})
+    c = long_cell(text, seed, None, {'cache_prompt': True})
+    c['pp'], c['n_prompt'], c['warm_dec'] = w['pp'], w['n_prompt'], w['dec']
+    return c
+
+
 def mu_cell(seed):
     n = int(E('USERS', '4')); out = [None] * n
     def one(u):
@@ -239,7 +248,7 @@ def visit(k, arm):
                         res['cells'].append(('mu', s, mu_cell(s)))
                 elif MODE in ('speed', 'loop'):
                     for s in SEEDS:
-                        res['cells'].append(('long', s, long_cell(PTEXT, s) if MODE == 'speed' else cell(PTEXT, s, False)))
+                        res['cells'].append(('long', s, warm_cell(PTEXT, s, int(E('WARM_TOK'))) if MODE == 'speed' and E('WARM_TOK', '0') != '0' else long_cell(PTEXT, s) if MODE == 'speed' else cell(PTEXT, s, False)))
                 elif MODE == 'greedy':
                     res['cells'].append(('long', 0, cell(PTEXT, 0, True)))
                     if E('SHORT', '1') == '1':
