@@ -59,8 +59,10 @@ int32_t common_decensor_compute_layer_basis(
         float * out_basis);
 
 // Resolve, pull/load/extract (cached), and attach the projective decensor control vector to ctx.
+// If out_identity is non-null and a map is applied, writes its resolved identity and layer range.
 bool common_decensor_apply(
         struct llama_model * model,
         struct llama_context * ctx,
         const std::string & model_path,
-        const common_decensor_params & dparams);
+        const common_decensor_params & dparams,
+        std::string * out_identity = nullptr);

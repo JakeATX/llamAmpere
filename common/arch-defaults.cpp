@@ -438,12 +438,19 @@ R"ARCHJSON(
 )ARCHJSON"
 };
 
+bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legacy) {
+    if (env_val && env_val[0] != '\0') {
+        return env_val[0] != '0';
+    }
+    return !defaults_legacy;
+}
+
 bool common_arch_defaults_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_ARCH_DEFAULTS");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    return common_arch_defaults_enabled_from(getenv("LLAMA_ARCH_DEFAULTS"), ggml_defaults_legacy());
+}
+
+bool common_arch_single_slot_default(const std::string & arch) {
+    return arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || arch == "nemochonk";
 }
 
 static const json & arch_table() {
@@ -494,23 +501,35 @@ std::string common_arch_of_model(const std::string & path) {
 }
 
 size_t common_arch_min_gpu_total_mib(const common_params & params) {
-    size_t min_total = 0;
-    auto consider = [&](ggml_backend_dev_t dev) {
+    std::vector<ggml_backend_dev_t> gpus;
+    auto push_gpu = [&](ggml_backend_dev_t dev) {
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             return;
         }
-        size_t free = 0, total = 0;
-        ggml_backend_dev_memory(dev, &free, &total);
-        min_total = min_total ? std::min(min_total, total) : total;
+        gpus.push_back(dev);
     };
     if (!params.devices.empty()) {
         for (auto * dev : params.devices) {
-            consider(dev);
+            if (dev == nullptr) {
+                break;
+            }
+            push_gpu(dev);
         }
     } else {
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            consider(ggml_backend_dev_get(i));
+            push_gpu(ggml_backend_dev_get(i));
         }
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < gpus.size()) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(gpus[(size_t) params.main_gpu], &free, &total);
+        return total >> 20;
+    }
+    size_t min_total = 0;
+    for (ggml_backend_dev_t dev : gpus) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        min_total = min_total ? std::min(min_total, total) : total;
     }
     return min_total >> 20;
 }
@@ -819,7 +838,7 @@ static common_runtime_caps probe_runtime_caps(const common_params & params) {
         caps.has_compress_ratios = info.has_compress_ratios;
         caps.has_gdp_r3          = (info.arch == "nemochonk");
     }
-    caps.single_slot     = params.n_parallel <= 1;
+    caps.single_slot     = params.n_parallel == 1;
     caps.is_tensor_split = params.split_mode == LLAMA_SPLIT_MODE_TENSOR;
     caps.single_card     = common_arch_target_gpu_count(params) <= 1;
     caps.card_24g        = std::strcmp(card_class(params), "24g") == 0;

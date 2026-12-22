@@ -4933,7 +4933,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.decensor_dir = value;
         }
-    ));
+    ).set_env("LLAMA_DECENSOR_CACHE"));
     add_opt(common_arg(
         {"--decensor-repo"}, "REPO",
         "Hugging Face repo (owner/repo) for --decensor pull (default: LLAMA_DECENSOR_REPO)",
@@ -4945,7 +4945,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
         "linear projection strength for --decensor (default: 1.0)",
         [](common_params & params, const std::string & value) {
-            params.decensor_strength = std::stof(value);
+            char * end = nullptr;
+            errno = 0;
+            const float v = std::strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f) {
+                throw std::invalid_argument("expected a finite non-negative float for --decensor-strength");
+            }
+            params.decensor_strength = v;
         }
     ));
     add_opt(common_arg(

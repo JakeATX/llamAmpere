@@ -1935,6 +1935,9 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        if (spec) {
+            common_speculative_draft_ahead_invalidate(spec, GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+        }
         live_prefix_reused = false;
         sj_kvarn_accepted_end = -1;
         sj_kvarn_idle_pending = false;
@@ -2551,6 +2554,9 @@ struct server_slot {
         if (is_processing()) {
             GGML_ASSERT(task);
 
+            if (spec) {
+                common_speculative_draft_ahead_invalidate(spec, GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+            }
             draft_vocab_observe_generated();
             common_speculative_dgate_flush(spec, id);
 
@@ -4103,8 +4109,9 @@ private:
         if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
             add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
         }
-        if (!params_base.decensor_spec.empty() && params_base.control_vectors.empty()) {
-            add("decensor", params_base.decensor_spec + string_format("@%g", params_base.decensor_strength));
+        if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
+            const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
+            add("decensor", id + string_format("@%g", params_base.decensor_strength));
         }
 
         add_kv("", params_base);
@@ -5680,7 +5687,11 @@ private:
             if (disk_cache_enabled) {
                 std::string dir = params_base.cache_disk_path;
                 if (dir.empty()) {
+#ifdef _WIN32
+                    dir = common_prompt_cache_default_dir().u8string();
+#else
                     dir = common_prompt_cache_default_dir().string();
+#endif
                 }
 
                 const size_t limit = params_base.cache_disk_mib < 0 ? 0 : 1024ull*1024ull*(size_t) params_base.cache_disk_mib;
@@ -10756,7 +10767,7 @@ private:
                     n_keep += 1;
                 }
 
-                n_keep = std::min(slot.n_ctx - 4, n_keep);
+                n_keep = std::max(0, std::min(slot.n_ctx - 4, n_keep));
 
                 const int n_left    = slot.prompt.n_tokens() - n_keep;
                 int       n_discard = slot.task->params.n_discard ? slot.task->params.n_discard : (n_left / 2);
