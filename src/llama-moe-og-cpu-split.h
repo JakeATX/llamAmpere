@@ -32,6 +32,9 @@ class llama_moe_og_cpu_pool {
 public:
     static bool enabled();
 
+    static std::vector<int> discover_pool_cpus_for_test(bool smt);
+    static int default_pool_threads(size_t n_cpus);
+
     llama_moe_og_cpu_pool();
     ~llama_moe_og_cpu_pool();
 

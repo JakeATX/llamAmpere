@@ -261,15 +261,15 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     }
     // ONEGRAPH CPU-split: zero PCIe reads on all-hit layers! Only touch cs_ring on misses when x_latent is attached.
     if (d_layer_seq != nullptr && layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) {
-        if (!miss) {
+        if (!miss || x_latent == nullptr || x_n_embd <= 0 || x_n_embd > GGML_MOE_OG_CS_MAX_EMBD) {
             if (t == 0) { d_layer_seq[layer] = 0ULL; }
         } else {
             ggml_moe_og_cs_ring * cs_ring = (ggml_moe_og_cs_ring *) (uintptr_t) ring->cs_ring_ptr;
+            const int n_tok = (n_used > 0 && (n_ids % n_used) == 0) ? (n_ids / n_used) : 0;
             const int min_m = (cs_ring != nullptr && cs_ring->enabled != 0)
                 ? (cs_ring->min_misses > 0 ? cs_ring->min_misses : 1) : 0x7fffffff;
             if (cs_ring != nullptr && cs_ring->enabled != 0 && n_miss_routes >= min_m &&
-                    x_latent != nullptr && x_n_embd > 0 && x_n_embd <= GGML_MOE_OG_CS_MAX_EMBD) {
-                const int n_tok = n_ids / n_used;
+                    n_tok > 0 && n_tok <= GGML_MOE_OG_CS_MAX_TOKENS) {
                 ggml_moe_og_cs_slot * cs_slot = &cs_ring->slot[seq % GGML_MOE_OG_CS_RING];
                 const int total_f = n_tok * x_n_embd;
                 if ((total_f & 3) == 0 && (((uintptr_t) x_latent | (uintptr_t) cs_slot->x) & 15) == 0) {
@@ -319,6 +319,9 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                 }
             }
             __threadfence_system();
+        }
+        if (state != 1 && d_layer_seq != nullptr && layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) {
+            d_layer_seq[layer] = 0ULL;
         }
         ctrl[2] = state;
     }
@@ -666,28 +669,38 @@ static __global__ void k_moe_og_cpu_join(
                 const int b = cs_ready ? (int) (*(const volatile int8_t *) &cs_slot->route_to_cpu[q]) : -1;
                 if (b >= 0 && b < GGML_MOE_OG_CS_MAX_ROUTES) {
                     const unsigned long long t0 = og_now_ns();
+                    bool timed_out = false;
                     while (og_ld_volatile_u64((const unsigned long long *) &cs_slot->done) < seq) {
 #if __CUDA_ARCH__ >= 700
                         __nanosleep(256);
 #endif
                         if (og_now_ns() - t0 > timeout_ns) {
+                            timed_out = true;
                             if (b == 0) {
                                 atomicAdd((unsigned long long *) &cs_ring->gpu_timeouts, 1ULL);
                             }
+                            if (*(volatile unsigned long long *) &ring->error == 0) {
+                                *(volatile unsigned long long *) &ring->error = seq;
+                            }
+                            __threadfence_system();
                             if (cs_ring->timeout_abort) {
-                                __threadfence_system();
                                 __trap();
                             }
                             break;
                         }
                     }
-                    if (b == 0) {
-                        atomicAdd((unsigned long long *) &cs_ring->gpu_wait_ns, og_now_ns() - t0);
-                        atomicAdd((unsigned long long *) &cs_ring->gpu_joins, 1ULL);
+                    if (timed_out) {
+                        s_cpu_b   = -2;
+                        s_cpu_ptr = nullptr;
+                    } else {
+                        if (b == 0) {
+                            atomicAdd((unsigned long long *) &cs_ring->gpu_wait_ns, og_now_ns() - t0);
+                            atomicAdd((unsigned long long *) &cs_ring->gpu_joins, 1ULL);
+                        }
+                        __threadfence_system();
+                        s_cpu_b   = b;
+                        s_cpu_ptr = cs_slot->out + (size_t) b * (size_t) K1;
                     }
-                    __threadfence_system();
-                    s_cpu_b   = b;
-                    s_cpu_ptr = cs_slot->out + (size_t) b * (size_t) K1;
                 }
             }
         }
@@ -699,6 +712,10 @@ static __global__ void k_moe_og_cpu_join(
         const float * c_row = s_cpu_ptr;
         for (int c = t; c < K1; c += blockDim.x) {
             d_row[c] = __ldcv(c_row + c);
+        }
+    } else if (s_cpu_b == -2) {
+        for (int c = t; c < K1; c += blockDim.x) {
+            d_row[c] = 0.0f;
         }
     } else if (src != dst) {
         const float * s_row = src + (size_t) q * (size_t) K1;
@@ -743,18 +760,29 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (!op || !ggml_is_contiguous(op)) {
         return false;
     }
+    auto og_d_layer_seq_valid = [](const ggml_tensor * s) {
+        return s != nullptr && s->type == GGML_TYPE_I64 && ggml_is_contiguous(s) &&
+               ggml_nelements(s) >= GGML_MOE_OG_PF_MAX_LAYERS &&
+               (s->data == nullptr || (((uintptr_t) s->data & 7u) == 0u));
+    };
     const int32_t * p0 = (const int32_t *) op->op_params;
     if (p0[5] == GGML_MOE_OG_MODE_CPU_JOIN) {
         const ggml_tensor * src = op->src[0];
         const ggml_tensor * map = op->src[1];
         const ggml_tensor * ctrl = op->src[2];
+        const ggml_tensor * lseq = op->src[3];
         int64_t ring_i = 0;
         memcpy(&ring_i, p0 + 6, sizeof(ring_i));
         return op->type == GGML_TYPE_F32 && src != nullptr && src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) &&
                map != nullptr && ctrl != nullptr && ring_i != 0 &&
-               op->ne[0] == src->ne[0] && op->ne[1] == src->ne[1] && op->ne[2] == src->ne[2] && op->ne[3] == 1 &&
+               p0[1] >= 0 && p0[1] < GGML_MOE_OG_PF_MAX_LAYERS &&
+               (lseq == nullptr || og_d_layer_seq_valid(lseq)) &&
+               op->ne[0] == src->ne[0] && op->ne[1] == src->ne[1] && op->ne[2] == src->ne[2] &&
+               op->ne[3] == 1 && src->ne[3] == 1 &&
                op->ne[0] > 0 && op->ne[0] <= GGML_MOE_OG_CS_MAX_EMBD &&
-               op->ne[1] * op->ne[2] > 0 && op->ne[1] * op->ne[2] <= GGML_MOE_OG_CS_MAX_ROUTES;
+               op->ne[1] > 0 && op->ne[2] > 0 &&
+               op->ne[1] <= GGML_MOE_OG_CS_MAX_ROUTES && op->ne[2] <= GGML_MOE_OG_CS_MAX_ROUTES &&
+               op->ne[1] * op->ne[2] <= GGML_MOE_OG_CS_MAX_ROUTES;
     }
     if (op->type != GGML_TYPE_I32) {
         return false;
@@ -807,9 +835,16 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
         }
         if (op->src[4] != nullptr) { // optional ONEGRAPH CPU-split latent input [K1, T]
             const ggml_tensor * xl = op->src[4];
+            const int64_t n_tok = n_ids / n_used;
             if (xl->type != GGML_TYPE_F32 || !ggml_is_contiguous(xl) ||
+                    n_tok <= 0 || n_tok > GGML_MOE_OG_CS_MAX_TOKENS ||
                     xl->ne[0] <= 0 || xl->ne[0] > GGML_MOE_OG_CS_MAX_EMBD ||
-                    xl->ne[1] != n_ids / n_used || xl->ne[2] != 1 || xl->ne[3] != 1) {
+                    xl->ne[1] != n_tok || xl->ne[2] != 1 || xl->ne[3] != 1) {
+                return false;
+            }
+        }
+        if (op->src[5] != nullptr) {
+            if (!og_d_layer_seq_valid(op->src[5]) || layer >= GGML_MOE_OG_PF_MAX_LAYERS) {
                 return false;
             }
         }

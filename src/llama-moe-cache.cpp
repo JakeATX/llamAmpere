@@ -2489,7 +2489,9 @@ struct llama_moe_cache::impl {
             for (int32_t i = 0; i < rec.n_ids; ++i) { cs_slot->route_to_cpu[i] = -1; }
             cs_slot->n_route = 0;
             const bool can_cs = og_cs_pool && og_cs_pool->layer_ok(il) && ram_tier == nullptr &&
-                    verify_rows.empty() && rec.n_ids <= GGML_MOE_OG_CS_MAX_ROUTES;
+                    verify_rows.empty() && rec.n_used > 0 && (rec.n_ids % rec.n_used) == 0 &&
+                    (rec.n_ids / rec.n_used) <= GGML_MOE_OG_CS_MAX_TOKENS &&
+                    rec.n_ids <= GGML_MOE_OG_CS_MAX_ROUTES;
             if (can_cs) {
                 const int32_t * smap = g.lru.slot_map[ci];
                 std::vector<llama_moe_og_cs_plan_item> misses;

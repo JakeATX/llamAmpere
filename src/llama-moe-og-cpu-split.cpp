@@ -712,10 +712,19 @@ static inline float m5_relu_clamp_sqr(float z, float limit, float inv_limit) {
 static std::vector<int> discover_pool_cpus(bool smt) {
     std::vector<int> avail;
 #if defined(__linux__)
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool have_aff = sched_getaffinity(0, sizeof(allowed), &allowed) == 0;
+    const int hw_n = (int) std::thread::hardware_concurrency();
+    const int scan_n = have_aff ? CPU_SETSIZE : std::min(hw_n, CPU_SETSIZE);
     std::set<std::pair<int, int>> seen;
-    const int n = (int) std::thread::hardware_concurrency();
     std::vector<int> leaders;
-    for (int c = 0; c < n; ++c) {
+    std::vector<int> allowed_list;
+    for (int c = 0; c < scan_n; ++c) {
+        if (have_aff && !CPU_ISSET(c, &allowed)) {
+            continue;
+        }
+        allowed_list.push_back(c);
         int core = -1, pkg = 0;
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
         if (FILE * f = std::fopen((base + "core_id").c_str(), "r")) { if (std::fscanf(f, "%d", &core) != 1) { core = -1; } std::fclose(f); }
@@ -723,8 +732,11 @@ static std::vector<int> discover_pool_cpus(bool smt) {
         if (core < 0) { leaders.clear(); break; }
         if (seen.insert({pkg, core}).second) { leaders.push_back(c); }
     }
+    if (leaders.empty() && !allowed_list.empty()) {
+        leaders = allowed_list;
+    }
     // Skip core 0 (OS/card thread) and core 1 when >= 4 cores (ONEGRAPH doorbell worker); pick highest cores first.
-    const size_t skip_n = leaders.size() >= 6 ? 2 : (leaders.size() >= 3 ? 1 : 0);
+    const size_t skip_n = leaders.size() >= 4 ? 2 : (leaders.size() >= 3 ? 1 : 0);
     for (size_t i = leaders.size(); i-- > skip_n;) {
         avail.push_back(leaders[i]);
     }
@@ -743,7 +755,10 @@ static std::vector<int> discover_pool_cpus(bool smt) {
                 int hi = lo;
                 if (*c == '-') { ++c; hi = (int) std::strtol(c, &c, 10); }
                 for (int v = lo; v <= hi; ++v) {
-                    if (v != avail[i]) { avail.push_back(v); }
+                    if (v != avail[i] && (!have_aff || (v >= 0 && v < CPU_SETSIZE && CPU_ISSET(v, &allowed))) &&
+                            std::find(avail.begin(), avail.end(), v) == avail.end()) {
+                        avail.push_back(v);
+                    }
                 }
             }
         }
@@ -912,7 +927,11 @@ struct llama_moe_og_cpu_pool::impl {
                 float hbuf[4][64];
                 float * op[4];
                 for (int t = 0; t < nt; ++t) {
-                    const int ti = tok_slot[cur_job.tok_of[q0 + t]];
+                    const int tok = cur_job.tok_of[q0 + t];
+                    const int ti  = (tok >= 0 && tok < GGML_MOE_OG_CS_MAX_TOKENS) ? tok_slot[tok] : -1;
+                    if (ti < 0) {
+                        return;
+                    }
                     yp[t]  = xq_mxfp4.data() + (size_t) ti * k_blk;
                     dfp[t] = xd_mxfp4.data() + (size_t) ti * k_blk;
                     op[t]  = hbuf[t];
@@ -942,7 +961,11 @@ struct llama_moe_og_cpu_pool::impl {
                 const float * xdp[4], * xsp[4];
                 float hbuf[4][256];
                 for (int t = 0; t < nt; ++t) {
-                    const int ti = tok_slot[cur_job.tok_of[q0 + t]];
+                    const int tok = cur_job.tok_of[q0 + t];
+                    const int ti  = (tok >= 0 && tok < GGML_MOE_OG_CS_MAX_TOKENS) ? tok_slot[tok] : -1;
+                    if (ti < 0) {
+                        return;
+                    }
                     xqp[t] = xq_aif25.data() + (size_t) ti * GGML_MOE_OG_CS_MAX_EMBD;
                     xdp[t] = xd_aif25.data() + (size_t) ti * k_ch;
                     xsp[t] = xs_aif25.data() + (size_t) ti * k_ch;
@@ -1118,14 +1141,39 @@ struct llama_moe_og_cpu_pool::impl {
             cur_layer = (cur_job.layer >= 0 && cur_job.layer < (int) layers.size() && layers[cur_job.layer].ok)
                 ? &layers[cur_job.layer] : nullptr;
 
-            if (cur_layer && cur_job.n_exp > 0 && cur_job.n_route > 0 && cur_job.slot != nullptr) {
+            bool job_ok = cur_layer != nullptr && cur_job.slot != nullptr &&
+                cur_job.n_exp > 0 && cur_job.n_exp <= GGML_MOE_OG_CS_MAX_EXPERTS &&
+                cur_job.n_route > 0 && cur_job.n_route <= GGML_MOE_OG_CS_MAX_ROUTES &&
+                cur_job.slot->n_tokens > 0 && cur_job.slot->n_tokens <= GGML_MOE_OG_CS_MAX_TOKENS &&
+                cur_job.slot->n_embd == (int32_t) cur_layer->K1 &&
+                cur_job.first[0] == 0 && cur_job.first[cur_job.n_exp] == cur_job.n_route;
+            if (job_ok) {
+                for (int ei = 0; ei < cur_job.n_exp; ++ei) {
+                    if (cur_job.expert[ei] < 0 || cur_job.expert[ei] >= cur_layer->n_expert ||
+                            cur_job.first[ei] < 0 || cur_job.first[ei + 1] < cur_job.first[ei] ||
+                            cur_job.first[ei + 1] > cur_job.n_route) {
+                        job_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (job_ok) {
+                for (int r = 0; r < cur_job.n_route; ++r) {
+                    if (cur_job.tok_of[r] < 0 || cur_job.tok_of[r] >= cur_job.slot->n_tokens) {
+                        job_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if (job_ok) {
                 const layer_desc & L = *cur_layer;
                 // Deduplicate & quantize unique input tokens (K1 = 768 -> ~0.5-1 us total!)
                 n_tok_uniq = 0;
                 for (int t = 0; t < GGML_MOE_OG_CS_MAX_TOKENS; ++t) { tok_slot[t] = -1; }
                 for (int r = 0; r < cur_job.n_route; ++r) {
                     const int tok = cur_job.tok_of[r];
-                    if (tok >= 0 && tok < GGML_MOE_OG_CS_MAX_TOKENS && tok_slot[tok] < 0) {
+                    if (tok_slot[tok] < 0) {
                         tok_slot[tok] = n_tok_uniq;
                         tok_list[n_tok_uniq++] = tok;
                     }
@@ -1244,6 +1292,15 @@ bool llama_moe_og_cpu_pool::enabled() {
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
+std::vector<int> llama_moe_og_cpu_pool::discover_pool_cpus_for_test(bool smt) {
+    return discover_pool_cpus(smt);
+}
+
+int llama_moe_og_cpu_pool::default_pool_threads(size_t n_cpus) {
+    const int raw_def = n_cpus > 0 ? (int) n_cpus : std::max(1, (int) std::thread::hardware_concurrency() / 2 - 1);
+    return std::max(1, std::min(raw_def, 8));
+}
+
 llama_moe_og_cpu_pool::llama_moe_og_cpu_pool() : pimpl(new impl()) {}
 
 llama_moe_og_cpu_pool::~llama_moe_og_cpu_pool() {
@@ -1277,15 +1334,32 @@ bool llama_moe_og_cpu_pool::register_layer(int32_t cache_il, const ggml_tensor *
     const int64_t F  = up->ne[1];
     const int64_t E  = up->ne[2];
     if (K1 <= 0 || K1 > GGML_MOE_OG_CS_MAX_EMBD || F <= 0 || F > impl::MAX_F || E <= 0 ||
+            up->ne[3] != 1 || down->ne[3] != 1 ||
             down->ne[0] != F || down->ne[1] != K1 || down->ne[2] != E) {
         return false;
     }
-    if (is_mxfp4 && (K1 % 32 != 0 || F % 64 != 0 || K1 % 16 != 0)) {
-        return false;
+    if (is_mxfp4) {
+        if (K1 % 32 != 0 || F % 64 != 0 || K1 % 16 != 0) {
+            return false;
+        }
+        const size_t up_min_rb = ggml_row_size(up->type, K1);
+        const size_t dn_min_rb = ggml_row_size(down->type, F);
+        if (up->nb[0] != ggml_type_size(up->type) || down->nb[0] != ggml_type_size(down->type) ||
+                up->nb[1] < up_min_rb || down->nb[1] < dn_min_rb ||
+                up->nb[2] < up->nb[1] * (size_t) F || down->nb[2] < down->nb[1] * (size_t) K1) {
+            return false;
+        }
     }
     if (is_aif25) {
         const int span = ggml_aif25_v3_span(up->type);
         if (span == 0 || K1 % span != 0 || F % span != 0 || K1 % AIF25_V3_SLAB_ROWS != 0 || F % AIF25_V3_SLAB_ROWS != 0) {
+            return false;
+        }
+        const size_t up_slab = ggml_aif25_v3_slab_nbytes(up->type, K1);
+        const size_t dn_slab = ggml_aif25_v3_slab_nbytes(down->type, F);
+        if (!ggml_is_contiguous(up) || !ggml_is_contiguous(down) ||
+                up->nb[2] < (size_t) (F / AIF25_V3_SLAB_ROWS) * up_slab ||
+                down->nb[2] < (size_t) (K1 / AIF25_V3_SLAB_ROWS) * dn_slab) {
             return false;
         }
     }
@@ -1339,7 +1413,7 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     const bool smt = env_int("GGML_MOE_CPU_SPLIT_SMT", 0, 0, 1) != 0;
     std::vector<int> cpus = discover_pool_cpus(smt);
     const int max_cpus    = !cpus.empty() ? (int) cpus.size() : std::max(1, (int) std::thread::hardware_concurrency());
-    const int def_threads = !cpus.empty() ? (int) cpus.size() : std::max(1, (int) std::thread::hardware_concurrency() / 2 - 1);
+    const int def_threads = llama_moe_og_cpu_pool::default_pool_threads(cpus.size());
     pimpl->threads        = std::min(max_cpus, env_int("GGML_MOE_CPU_SPLIT_THREADS", def_threads, 1, 64));
     pimpl->spin_us      = env_int("GGML_MOE_CPU_SPLIT_SPIN_US", 50000, 0, 60000000);
     pimpl->max_exp      = env_int("GGML_MOE_CPU_SPLIT_MAX_EXPERTS", 4, 1, GGML_MOE_OG_CS_MAX_EXPERTS);
