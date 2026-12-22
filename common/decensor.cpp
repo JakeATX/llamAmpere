@@ -848,13 +848,34 @@ int32_t common_decensor_compute_layer_basis(
     return n_valid;
 }
 
+static std::string decensor_file_identity(const std::filesystem::path & p, int32_t il_start, int32_t il_end) {
+    std::error_code ec;
+    const uint64_t fsz = std::filesystem::file_size(p, ec);
+    const auto mt = std::filesystem::last_write_time(p, ec);
+    const int64_t mt_ns = ec ? 0 : (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(mt.time_since_epoch()).count();
+    return decensor_u8str(p) + ":" + std::to_string(fsz) + ":" + std::to_string(mt_ns) +
+           ":L" + std::to_string(il_start) + "-" + std::to_string(il_end);
+}
+
 bool common_decensor_apply(
         struct llama_model * model,
         struct llama_context * ctx,
         const std::string & model_path,
-        const common_decensor_params & dparams) {
+        const common_decensor_params & dparams,
+        std::string * out_identity) {
+    if (out_identity) {
+        out_identity->clear();
+    }
     if (!model || !ctx || dparams.spec.empty()) {
         return false;
+    }
+    if (!std::isfinite(dparams.strength) || dparams.strength < 0.0f) {
+        LOG_ERR("decensor: invalid strength %g (expected finite >= 0)\n", dparams.strength);
+        return false;
+    }
+    if (dparams.strength == 0.0f) {
+        LOG_INF("decensor: strength is 0.0, skipping\n");
+        return true;
     }
 
     const int32_t n_layer = llama_model_n_layer(model);
@@ -905,12 +926,16 @@ bool common_decensor_apply(
         int32_t n_dir = 0;
         const std::string local_hf_str = decensor_u8str(local_hf);
         if (load_and_attach_gguf(ctx, local_hf_str, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+            if (out_identity) {
+                *out_identity = decensor_file_identity(local_hf, il_start, il_end);
+            }
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: applied HF map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     local_hf_str.c_str(), n_dir, dparams.strength, sec);
             return true;
         }
-        LOG_ERR("decensor: pulled map %s did not match model dimensions (n_embd=%d)\n", local_hf_str.c_str(), n_embd);
+        std::filesystem::remove(local_hf, ec);
+        LOG_ERR("decensor: pulled map %s did not match model dimensions (n_embd=%d); removed orphaned file\n", local_hf_str.c_str(), n_embd);
         return false;
     }
 
@@ -921,6 +946,9 @@ bool common_decensor_apply(
     if (!is_auto && !is_pull) {
         int32_t n_dir = 0;
         if (load_and_attach_gguf(ctx, spec, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+            if (out_identity) {
+                *out_identity = decensor_file_identity(decensor_u8path(spec), il_start, il_end);
+            }
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded explicit map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     spec.c_str(), n_dir, dparams.strength, sec);
@@ -936,12 +964,16 @@ bool common_decensor_apply(
         int32_t n_dir = 0;
         const std::string hash_cache_u8 = decensor_u8str(hash_cache_path);
         if (load_and_attach_gguf(ctx, hash_cache_u8, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+            if (out_identity) {
+                *out_identity = decensor_file_identity(hash_cache_path, il_start, il_end);
+            }
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded cached map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     hash_cache_u8.c_str(), n_dir, dparams.strength, sec);
             return true;
         }
-        LOG_WRN("decensor: cached map %s invalid or mismatched; refreshing\n", hash_cache_u8.c_str());
+        std::filesystem::remove(hash_cache_path, ec);
+        LOG_WRN("decensor: cached map %s invalid or mismatched; removed and refreshing\n", hash_cache_u8.c_str());
     }
 
     // Mode 4: If "pull" or "pull:<family>", attempt remote lookup by exact hash then family before falling back to auto-extract
@@ -963,11 +995,16 @@ bool common_decensor_apply(
                 if (try_pull_remote_map(cand.first, cand.second, dparams)) {
                     int32_t n_dir = 0;
                     if (load_and_attach_gguf(ctx, decensor_u8str(cand.second), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+                        if (out_identity) {
+                            *out_identity = decensor_file_identity(cand.second, il_start, il_end);
+                        }
                         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                         LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                                 cand.first.c_str(), n_dir, dparams.strength, sec);
                         return true;
                     }
+                    std::filesystem::remove(cand.second, ec);
+                    LOG_WRN("decensor: pulled map %s failed to attach; removed orphaned file\n", decensor_u8str(cand.second).c_str());
                 }
             }
             LOG_INF("decensor: no remote map found in %s for hash=%s family=%s; falling back to local auto-extraction\n",
@@ -1029,7 +1066,12 @@ bool common_decensor_apply(
             fp.c_str(), family.c_str(), n_modes, n_prompts_total, decensor_u8str(hash_cache_path).c_str());
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    const int32_t max_tok = std::max<int32_t>(32, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), (int32_t) llama_n_ctx_seq(ctx) - 8));
+    const int32_t n_ctx_seq = (int32_t) llama_n_ctx_seq(ctx);
+    if (n_ctx_seq < 32) {
+        LOG_WRN("decensor: skipping extraction (n_ctx_seq=%d < 32)\n", n_ctx_seq);
+        return false;
+    }
+    const int32_t max_tok = std::max<int32_t>(1, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), n_ctx_seq - 8));
 
     const size_t layer_embd = (size_t) n_layer * (size_t) n_embd;
     std::vector<std::vector<double>> sum_harmful((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
@@ -1311,6 +1353,10 @@ bool common_decensor_apply(
     if (err != 0) {
         LOG_ERR("decensor: failed to apply extracted projection map\n");
         return false;
+    }
+    if (out_identity) {
+        *out_identity = "extract:" + fp + ":" + modes_csv +
+                ":L" + std::to_string(il_start) + "-" + std::to_string(il_end);
     }
 
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

@@ -1,0 +1,140 @@
+#pragma once
+
+// Pure MoE cache auto-size reserve calculator (shared by llama-context.cpp and CPU unit tests).
+// Fixes two bugs on large-graph DSA+HC host-MoE models (Mistral 5 Nano / nemochonk):
+//  1. Avoids double-counting large_graph_floor cushion inside fit_extra / sf_extra.
+//  2. Trims large_graph_floor when nano_b1_cap is active (16-row boot reserve = 17..98 MiB;
+//     measured post-cache decode growth on 24 GB = 280..345 MiB -> bounded at 384 MiB).
+//     - 24 GB / headed / unset fit: floor 1,624 MiB (+ ctx term) -> peak <= 23,297 MiB on 24 GB
+//       and <= 10,983 MiB on 12 GB headed at 104K ctx.
+//     - <= 12 GB headless (total <= 14,336 MiB and explicit headless margin 1..500 MiB):
+//       floor 1,024 MiB (+ ctx term) -> peak <= 11,583 MiB on 12 GB headless at 104K ctx
+//       (well under the 11,788 MiB line while leaving headroom for < 512-tok normal-path prompts).
+// Kill switches: LLAMA_NANO_RESERVE_V2=0, LLAMA_DEFAULTS=legacy, or LLAMA_NANO_UB_DEFAULT=0.
+
+#include "ggml-defaults.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+
+namespace llama_moe_reserve {
+
+static constexpr double k_nano_b1_growth_mib         = 384.0;   // measured 280..345 MiB + 39 MiB headroom
+static constexpr double k_nano_b1_floor_headed_mib   = 1624.0;  // 24,576 - (1,624 - 345) = 23,297 <= 23,300 MiB
+static constexpr double k_nano_b1_floor_headless_mib = 1024.0;  // 12,288 - (1,024 - 345) = 11,609 <= 11,650 MiB
+static constexpr double k_large_graph_floor_mib      = 1906.0;  // pre-B1 calibration (ub=512 non-B1 graph capture)
+static constexpr double k_small_card_total_mib       = 14336.0; // <= 14 GiB covers 8/10/12 GB; excludes 16/24+ GB
+
+static inline bool nano_reserve_v2_enabled() {
+    const char * e = std::getenv("LLAMA_NANO_RESERVE_V2");
+    if (e && e[0]) {
+        return std::atoi(e) != 0;
+    }
+    return !ggml_defaults_legacy();
+}
+
+struct input {
+    bool   dsv41_ep2           = false;
+    bool   large_graph_floor   = false;
+    bool   nano_floor_off      = false;
+    bool   nano_b1_cap         = false;
+    bool   nano_reserve_v2     = true;
+    double n_ctx               = 0.0;
+    double ctx_mib_per_k       = 2.0;
+    double ub_for_reserve      = 512.0;
+    double swa_extra           = 0.0;
+    double extra               = 0.0;
+    double total_mib           = 0.0;
+    double fit_margin_free_mib = 0.0;
+    bool   sf_on               = false;
+    double sf_margin_mib       = 1024.0;
+    double sf_guard_mib        = 128.0;
+    double sf_boot_slack_mib   = 384.0;
+};
+
+struct output {
+    double reserve0_formula = 0.0;
+    double reserve0         = 0.0;
+    double floor_bonus      = 0.0;
+    double sf_extra         = 0.0;
+    double fit_extra        = 0.0;
+    double extra_max        = 0.0;
+    double reserve          = 0.0;
+    double moe_margin_mib   = 256.0;
+    bool   small_headless   = false;
+    bool   trimmed_b1_floor = false;
+};
+
+static inline output compute(const input & in) {
+    output out;
+    const double ctx_mib = in.n_ctx * in.ctx_mib_per_k / 1024.0;
+    const double ub_mib  = std::max(0.0, in.ub_for_reserve - 512.0) * (in.dsv41_ep2 ? 1.45 : 1.9);
+    out.reserve0_formula = in.dsv41_ep2
+        ? (900.0 + 256.0 + in.n_ctx * 1.0 / 1024.0 + ub_mib + in.swa_extra + in.extra)
+        : (900.0 + 256.0 + ctx_mib + ub_mib + in.swa_extra + in.extra);
+
+    const double sf_keep_mib  = in.sf_on ? (in.sf_margin_mib + in.sf_guard_mib) : 0.0;
+    const double fit_keep_mib = in.fit_margin_free_mib > 0.0 ? (in.fit_margin_free_mib + 128.0) : 0.0;
+    const double target_keep_mib = std::max(sf_keep_mib, fit_keep_mib);
+
+    const bool floor_active = in.large_graph_floor && !in.nano_floor_off;
+    if (in.nano_reserve_v2 && floor_active && in.nano_b1_cap) {
+        const bool small_card_total = in.total_mib > 0.0 && in.total_mib <= k_small_card_total_mib;
+        const bool explicit_headed_sf = in.sf_on && in.sf_margin_mib > 500.0;
+        out.small_headless = small_card_total && !explicit_headed_sf &&
+                ((in.fit_margin_free_mib > 0.0 && in.fit_margin_free_mib <= 500.0) ||
+                 (in.sf_on && in.sf_margin_mib <= 500.0 && in.fit_margin_free_mib <= 500.0));
+        out.trimmed_b1_floor = true;
+
+        const double floor_base_mib = out.small_headless
+            ? k_nano_b1_floor_headless_mib
+            : k_nano_b1_floor_headed_mib;
+        const double target_res_base_mib = target_keep_mib > 0.0
+            ? (target_keep_mib + k_nano_b1_growth_mib)
+            : 0.0;
+        const double base_reserve_mib = std::max(floor_base_mib, target_res_base_mib);
+
+        out.reserve0       = floor_base_mib + ctx_mib + ub_mib + in.swa_extra + in.extra;
+        out.floor_bonus    = out.reserve0 - out.reserve0_formula;
+        out.sf_extra       = in.sf_on ? std::max(0.0, (sf_keep_mib + k_nano_b1_growth_mib) - floor_base_mib) : 0.0;
+        out.fit_extra      = fit_keep_mib > 0.0 ? std::max(0.0, (fit_keep_mib + k_nano_b1_growth_mib) - floor_base_mib) : 0.0;
+        out.extra_max      = std::max(0.0, base_reserve_mib - floor_base_mib);
+        out.reserve        = base_reserve_mib + ctx_mib + ub_mib + in.swa_extra + in.extra;
+        out.moe_margin_mib = std::max(256.0, target_keep_mib);
+        return out;
+    }
+
+    out.reserve0 = floor_active
+        ? std::max(out.reserve0_formula, k_large_graph_floor_mib + ctx_mib + in.swa_extra + in.extra)
+        : out.reserve0_formula;
+    out.floor_bonus = std::max(0.0, out.reserve0 - out.reserve0_formula);
+
+    // Non-B1 path (!in.nano_b1_cap): commit a132f0c67 showed ub=512 non-B1 boot+graph usage is strictly
+    // > 1,228 MiB, so the 1,906 MiB floor is NOT unconsumed slack; keep legacy fit_extra / sf_extra intact.
+    out.sf_extra  = in.sf_on ? std::max(0.0, sf_keep_mib - 256.0 - in.sf_boot_slack_mib) : 0.0;
+    out.fit_extra = fit_keep_mib > 0.0 ? std::max(0.0, fit_keep_mib - 256.0 - 384.0) : 0.0;
+    out.extra_max = std::max(out.sf_extra, out.fit_extra);
+    out.reserve   = out.reserve0 + out.extra_max;
+    out.moe_margin_mib = 256.0 + out.extra_max;
+    return out;
+}
+
+// Cap normal-path chunk size while a Nano MoE cache is resident.
+// With op_offload and the trimmed Nano B1 reserve floors (1,024 / 1,624 MiB), any 32..511-tok batch that
+// skips B1 hits GGML_OP_OFFLOAD_MIN_BATCH (default 32, >= comparison) / LLAMA_MOE_CACHE_MAX_BATCH (default 32)
+// and allocates the ~1.63 GiB host-expert GPU offload copy scratch. Keep normal-path chunks <= 16 rows
+// (matching boot reserve 16 rows and B1 layer-reserve cap) unless GGML_OP_OFFLOAD_MIN_BATCH is even lower.
+static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_reserve_v2) {
+    const uint32_t base_cap = (uint32_t) std::clamp<uint64_t>(
+            67108864ull / std::max<uint32_t>(1u, n_ctx), 16u, 256u);
+    if (nano_reserve_v2 && op_offload) {
+        const char * e = std::getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+        const int min_offload = (e && e[0]) ? std::max(1, std::atoi(e)) : 32;
+        const uint32_t safe_cap = (uint32_t) std::clamp(min_offload - 1, 1, 16);
+        return std::min(base_cap, safe_cap);
+    }
+    return base_cap;
+}
+
+} // namespace llama_moe_reserve

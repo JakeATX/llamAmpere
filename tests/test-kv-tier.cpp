@@ -244,6 +244,18 @@ static void test_51072_floor_and_small_card_stage() {
         CHECK(out.stage_units > 0);
         CHECK(out.enable_admit_2hit);
     }
+    // GH #252: Stage 1->2 cutover with stage_units == 0 MUST keep enable_admit_2hit == false even when s_target < safe_read_units!
+    {
+        auto in = make_base_in(8192, 1024, 204800, false);
+        in.keep_floor_cells = 16384;
+        in.keep_cur_cells   = 32768;
+        in.vmm_mapped_bytes = 640 * MiB;
+        in.stage_unit_bytes = 0; // force stage_units == 0
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.stage_units == 0);
+        CHECK(!out.enable_admit_2hit);
+    }
     // R2-H5: Stage 3 live resize must NEVER double-count already-allocated metadata/staging, and must
     // NOT shrink when headroom >= 0; under external pressure (headroom < 0), shrink only by deficit & obey floor!
     {
@@ -469,7 +481,7 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         CHECK(out_large.budget_infeasible);
         CHECK(out_large.floor_clamped);
     }
-    // R4-M3: 2-hit admission enabled when S_target < safe_read_units even with stage_unit_bytes == 0!
+    // GH #252 (supersedes R4-M3): 2-hit admission MUST stay OFF when stage_units == 0 (avoids PCIe host-RAM read cliff)!
     {
         auto in = make_base_in(8192, 900, 262144);
         in.keep_cur_cells   = 98304;
@@ -477,7 +489,28 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
         CHECK(out.stage_units == 0u);
-        CHECK(out.enable_admit_2hit);
+        CHECK(!out.enable_admit_2hit);
+    }
+    // GH #252: peak-admission trim of stage_units -> 0 MUST also clear enable_admit_2hit!
+    {
+        llama_kv_tier_step_out dec;
+        dec.action            = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+        dec.eff_reserve_bytes = 1024 * MiB;
+        dec.stage_units       = 64u;
+        dec.enable_admit_2hit = true;
+        llama_kv_tier_budget_est est{};
+        est.cutover_peak_extra_bytes = 512 * MiB;
+        est.pinned_host_total_bytes  = 64 * MiB;
+        llama_kv_tier_finalize_peak_admission(
+                dec, est, /*free_vram_bytes=*/1280 * MiB, /*host_avail_bytes=*/16 * GiB,
+                /*host_pinned_inflight_bytes=*/0, /*host_floor_bytes=*/5 * GiB,
+                [](llama_kv_tier_budget_est * out_est) {
+                    out_est->cutover_peak_extra_bytes = 128 * MiB;
+                    out_est->pinned_host_total_bytes  = 32 * MiB;
+                });
+        CHECK(dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(dec.stage_units == 0u);
+        CHECK(!dec.enable_admit_2hit);
     }
     // R5-H5 + R6-H2: Repacked codec rate-coupled proactive runway + dynamic bounded pacing over sustained prefill ramp!
     // Simulates Astra's exact scenario: 6 GiB sealed, 16 MiB/step sustained growth, 32 MiB base quantum (<= 128 MiB cap).
@@ -1512,15 +1545,22 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             std::vector<uint8_t> restored(ref0.size(), 0);
             ggml_backend_tensor_get(t0, restored.data(), 0, restored.size());
             CHECK(std::memcmp(restored.data(), ref0.data(), ref0.size()) == 0);
-            // R4-M3: Fill all 8 hot slots, then verify 2-hit admission works with stage_units == 0!
+            // GH #252 (supersedes R4-M3): with stage_units == 0, 2-hit admission MUST be suppressed
+            // so cold reads never get table[u] == -1 (uncoalesced mapped host-RAM reads over PCIe).
             const int32_t fill8[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
             CHECK(p.test_resolve(buf, t0, fill8, nullptr, 8, nullptr, nullptr, 0));
             const int32_t cold21[1] = { 21 };
             int32_t tbl1[1] = { 99 }, tbl2[1] = { 99 };
             CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl1, nullptr, 0));
-            CHECK(tbl1[0] == -1); // 1st hit rejected by 2-hit filter -> host fallback (-1) with stage_units == 0!
+            CHECK(tbl1[0] >= 0); // 1st hit admitted directly into hot slot (no -1 host-RAM fallback)
             CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl2, nullptr, 0));
-            CHECK(tbl2[0] >= 0);  // 2nd hit admitted to hot slot!
+            CHECK(tbl2[0] >= 0); // 2nd hit stays resident in hot slot
+            // Explicit update_policy(..., admit_2hit=true) with stage_units == 0 must also stay suppressed.
+            const int32_t cold22[1] = { 22 };
+            int32_t tbl3[1] = { 99 };
+            CHECK(p.update_pol(buf, 1u, /*admit_2hit=*/true, 1u));
+            CHECK(p.test_resolve(buf, t0, cold22, nullptr, 1, tbl3, nullptr, 0));
+            CHECK(tbl3[0] >= 0);
         }
 
         // R5-B1 + R6-M2: Production-path peer-preservation restore regression!

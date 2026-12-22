@@ -881,12 +881,29 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
     return true;
 }
 
+static std::atomic<int32_t> g_kv_tier_pause_depth{0};
+
+void llama_kv_tier_runtime::pause_push() {
+    g_kv_tier_pause_depth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void llama_kv_tier_runtime::pause_pop() {
+    int32_t prev = g_kv_tier_pause_depth.load(std::memory_order_acquire);
+    while (prev > 0 && !g_kv_tier_pause_depth.compare_exchange_weak(
+            prev, prev - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+bool llama_kv_tier_runtime::is_paused() {
+    return g_kv_tier_pause_depth.load(std::memory_order_acquire) > 0;
+}
+
 bool llama_kv_tier_runtime::evaluate(
         int64_t kv_size_cells, int64_t n_kv_cells, uint32_t n_sealed_records,
         uint32_t groups_needed, uint32_t n_active_streams,
         int64_t keep_cur_cells, int64_t sinks_cells, int64_t tail_window_cells,
         ggml_backend * fallback_be, int64_t lsa_window_cells) {
-    if (entries.empty()) {
+    if (entries.empty() || is_paused()) {
         return true;
     }
     const auto & cfg = llama_kv_tier_cfg();
@@ -1092,6 +1109,7 @@ bool llama_kv_tier_runtime::evaluate(
                         const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
                             dec.stage_units = 0;
+                            dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
                             est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
                         }
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
@@ -1134,15 +1152,11 @@ bool llama_kv_tier_runtime::evaluate(
                                 }
                             }
                             if (best_cand > 0) {
-                                const int64_t keep_c     = entry_keep_cur > 0 ? std::min(kv_c, std::max<int64_t>(entry_floor_cells, entry_keep_cur)) : std::min(kv_c, std::max<int64_t>(0, entry_floor_cells));
-                                const int64_t one_step_c = llama_kv_tier_sat_min_cells(keep_c, sinks_cells, entry_window_cells, kv_c);
-                                const int64_t one_step_u = std::min(total_u, (one_step_c + int64_t(e.spec.unit_cells) - 1) / int64_t(e.spec.unit_cells));
-                                const int64_t safe_u     = std::min(total_u, (int64_t) std::ceil(1.25 * double(one_step_u)));
                                 dec.target_hot_units  = best_cand;
                                 dec.target_hot_cells  = int64_t(best_cand) * int64_t(e.spec.unit_cells);
                                 dec.stage_units       = 0;
                                 dec.floor_clamped     = (best_cand <= eff_min);
-                                dec.enable_admit_2hit = (int64_t(best_cand) < safe_u);
+                                dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
                                 plan_est              = best_est;
                             }
                         }
@@ -1259,7 +1273,8 @@ bool llama_kv_tier_runtime::evaluate(
                         kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_update_policy"));
                 if (pol_fn) {
                     // SJ-KVaRN sink rows already live permanently on-card in dedicated sink rows (not in body records).
-                    pol_fn(e.buf, dec.protect, dec.enable_admit_2hit, 0u);
+                    // GH #252: never enable 2-hit admission when the Stage 3 buffer has no staging slots.
+                    pol_fn(e.buf, dec.protect, dec.enable_admit_2hit && (st.stage_units > 0u), 0u);
                 }
                 // R4-H4 + WDDM jitter debounce: Shrink as far as the hard cell floor permits whenever
                 // target_hot_units reclaims >= 1 physical 2 MiB VMM page (requiring either a severe deficit

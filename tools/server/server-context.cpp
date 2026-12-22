@@ -167,6 +167,17 @@ extern "C" {
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// RESTORE-ORDER (bug fix, default on): with a unified KV pool too full for the returning conversation, the least recently
+// used idle slots are saved and cleared before the RAM prompt-cache restore, not after the launch.
+// LLAMA_SERVER_RESTORE_ORDER=0 = the old order (restore first: it fails, the conversation is read again).
+static bool server_restore_order_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_RESTORE_ORDER");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return v;
+}
+
 // LLAMA_SERVER_PREFILL_CANCEL=1: a prompt-only decode whose requests were all cancelled (client gone) stops before
 // its next ubatch instead of running to the end of the batch. Unset or 0 = off (default)
 static bool server_prefill_cancel() {
@@ -1723,6 +1734,8 @@ struct server_slot {
     bool prompt_checkpoint_restored = false;
     // [CKPLAN] id of the task whose checkpoint plan was logged
     int ckpt_plan_logged_task = -1;
+    // [CKMSG1] cached tokens shared with the task's prompt before any checkpoint restore (-1 = not measured)
+    int64_t ckpt_msg_prefix_seen = -1;
     // [CKREPLY] n_tokens of the prompt-end / reply-end checkpoints the last task left (-1 = none); the next task's
     // common prefix is compared against them (hit / miss log). Kept across tasks, not cleared by reset().
     int64_t ckreply_pend_n = -1;
@@ -1915,9 +1928,11 @@ struct server_slot {
                 n, saved->prompt.checkpoints.size(), lcp);
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t required_loop_passes = 0) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t required_loop_passes = 0,
+            const std::function<void(size_t)> & make_room = nullptr) {
         loop_guard = {};
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev, required_loop_passes);
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev, required_loop_passes,
+                                     make_room ? &make_room : nullptr);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1935,6 +1950,9 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        if (spec) {
+            common_speculative_draft_ahead_invalidate(spec, GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+        }
         live_prefix_reused = false;
         sj_kvarn_accepted_end = -1;
         sj_kvarn_idle_pending = false;
@@ -2551,6 +2569,9 @@ struct server_slot {
         if (is_processing()) {
             GGML_ASSERT(task);
 
+            if (spec) {
+                common_speculative_draft_ahead_invalidate(spec, GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+            }
             draft_vocab_observe_generated();
             common_speculative_dgate_flush(spec, id);
 
@@ -3183,6 +3204,18 @@ public:
 
             const int64_t t_start = ggml_time_us();
 
+            // GH #252: suppress kv-tier Stage 1->2 cutover and Stage 3 shrinking while the transient projector borrows VRAM.
+            struct kv_tier_pause_guard {
+                bool active = true;
+                ~kv_tier_pause_guard() {
+                    if (active) {
+                        llama_kv_tier_pause_pop();
+                    }
+                }
+            };
+            llama_kv_tier_pause_push();
+            kv_tier_pause_guard pause_guard;
+
             selfcommit_sync_release();
             llama_sched_release(ctx_tgt);
             if (ctx_dft) {
@@ -3207,6 +3240,7 @@ public:
                 return nullptr;
             }
 
+            pause_guard.active = false; // ownership transfers to swap.release
             SRV_INF("mmproj vram swap: projector on GPU after %.0f ms\n",
                     (ggml_time_us() - t_start) / 1000.0);
             return gpu;
@@ -3215,6 +3249,7 @@ public:
         swap.release = [](mtmd_context * gpu) {
             const int64_t t_start = ggml_time_us();
             mtmd_free(gpu);
+            llama_kv_tier_pause_pop();
             SRV_DBG("mmproj vram swap: projector released after %.0f ms\n",
                     (ggml_time_us() - t_start) / 1000.0);
         };
@@ -4103,8 +4138,9 @@ private:
         if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
             add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
         }
-        if (!params_base.decensor_spec.empty() && params_base.control_vectors.empty()) {
-            add("decensor", params_base.decensor_spec + string_format("@%g", params_base.decensor_strength));
+        if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
+            const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
+            add("decensor", id + string_format("@%g", params_base.decensor_strength));
         }
 
         add_kv("", params_base);
@@ -5288,6 +5324,17 @@ private:
             }
         }
 
+        {
+            const char * e = getenv("LLAMA_CKPT_MSG");
+            const bool set = e != nullptr && *e != '\0';
+            SRV_INF("[CKMSG1] message-start checkpoints: %s\n",
+                    set ? (atoi(e) != 0 ? "always on (LLAMA_CKPT_MSG=1)" : "off (LLAMA_CKPT_MSG=0)")
+                        : !ckpt_msg_on() ? "off (legacy checkpoint opt-in env set)"
+                        : params_base.n_parallel == 1
+                            ? "single slot: only for prompts that continue the cached prompt (cold prompts skip them, "
+                              "saves the per-prompt checkpoint cost; LLAMA_CKPT_MSG=1 forces always on)"
+                            : "on (multi-slot default)");
+        }
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
@@ -5680,7 +5727,11 @@ private:
             if (disk_cache_enabled) {
                 std::string dir = params_base.cache_disk_path;
                 if (dir.empty()) {
+#ifdef _WIN32
+                    dir = common_prompt_cache_default_dir().u8string();
+#else
                     dir = common_prompt_cache_default_dir().string();
+#endif
                 }
 
                 const size_t limit = params_base.cache_disk_mib < 0 ? 0 : 1024ull*1024ull*(size_t) params_base.cache_disk_mib;
@@ -6229,7 +6280,15 @@ private:
                 prompt_cache->pending_tokens = prompt_cache->pending_base = nullptr;
 
                 const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
-                if (!ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes)) {
+                // RESTORE-ORDER (default on, LLAMA_SERVER_RESTORE_ORDER=0 = old order): when the RAM cache picks an entry that a
+                // full unified KV pool cannot hold next to the idle slots, the least recently used idle slots are saved and
+                // cleared BEFORE it is restored (the pick is held out of the cache meanwhile). No pick / room: no-op.
+                std::function<void(size_t)> ram_make_room;
+                if (server_restore_order_enabled() && params_base.cache_idle_slots &&
+                        params_base.kv_unified && params_base.slot_ctx.empty()) {
+                    ram_make_room = [&](size_t need) { make_kv_room(ret, need); };
+                }
+                if (!ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes, ram_make_room)) {
                     ret->prompt_clear();
                 } else {
                     ret->prompt_reclaim_checkpoints(*prompt_cache, saved, task.tokens);
@@ -8754,6 +8813,60 @@ private:
         return on;
     }
 
+    // RESTORE-ORDER: free least recently used idle slots in a unified KV pool so `ret` can restore `need` tokens.
+    void make_kv_room(server_slot * ret, size_t need) {
+        if (!prompt_cache || !params_base.kv_unified || !params_base.slot_ctx.empty()) {
+            return;
+        }
+        const uint32_t cap_pos   = llama_elastic_kv_capacity_pos(ctx_tgt);
+        const size_t   n_ctx_all = cap_pos > 0 ? std::min<size_t>(llama_n_ctx(ctx_tgt), cap_pos) : (size_t) llama_n_ctx(ctx_tgt);
+        // the RAM cache already holds this whole prompt (prompt_save returns no entry then): clearing loses nothing
+        const auto ram_covers = [&](const server_prompt & p) {
+            for (const auto & st : prompt_cache->states) {
+                if ((size_t) st.prompt.tokens.get_common_prefix(p.tokens) == p.tokens.size() &&
+                        (st.prompt.loop_passes <= 0 || p.loop_passes <= 0 || st.prompt.loop_passes == p.loop_passes)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::unordered_set<const server_slot *> kept; // idle slots that could not be saved: never cleared, the next one is tried
+        for (;;) {
+            size_t used = 0;
+            server_slot * pick = nullptr;
+            for (auto & o : slots) {
+                if (&o == ret) {
+                    continue;
+                }
+                used += o.prompt.n_tokens();
+                if (!o.is_processing() && o.prompt.n_tokens() > 0 && kept.count(&o) == 0 &&
+                        (pick == nullptr || o.t_last_used < pick->t_last_used)) {
+                    pick = &o;
+                }
+            }
+            if (used + need <= n_ctx_all || pick == nullptr) {
+                return;
+            }
+            if (pick->prompt_save(*prompt_cache, true) != nullptr) {
+                prompt_cache->update(); // a staged (disk-tier) save is spilled before the next one
+            } else if (!ram_covers(pick->prompt)) {
+                kept.insert(pick); // nowhere to keep it: never clear the only copy
+                continue;
+            }
+            SLT_INF(*pick, "saved and cleared idle slot (%d tokens) before a restore of %zu tokens: %zu + %zu > %zu KV cells\n",
+                    pick->prompt.n_tokens(), need, used, need, n_ctx_all);
+            pick->prompt_clear();
+        }
+    }
+
+    // [CKMSG1] true when LLAMA_CKPT_MSG is unset and the server has one slot: the message-start checkpoints are then
+    // taken only for prompts that continue the slot's cached prompt. An explicit LLAMA_CKPT_MSG=0/1 overrides it.
+    bool ckpt_msg_np1_gated() const {
+        const char * e = getenv("LLAMA_CKPT_MSG");
+        const bool unset = e == nullptr || *e == '\0';
+        return unset && params_base.n_parallel == 1 && ckpt_msg_on();
+    }
+
     static int64_t ckpt_msg_min() {
         static const int64_t v = [] {
             const char * e = getenv("LLAMA_CKPT_MSG_MIN");
@@ -10756,7 +10869,7 @@ private:
                     n_keep += 1;
                 }
 
-                n_keep = std::min(slot.n_ctx - 4, n_keep);
+                n_keep = std::max(0, std::min(slot.n_ctx - 4, n_keep));
 
                 const int n_left    = slot.prompt.n_tokens() - n_keep;
                 int       n_discard = slot.task->params.n_discard ? slot.task->params.n_discard : (n_left / 2);
@@ -11564,6 +11677,7 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            slot.ckpt_msg_prefix_seen = n_prefix; // [CKMSG1]
                             // [CKREPLY] what the resume below used: a checkpoint search ran / the n_tokens restored
                             bool    ckreply_searched = false;
                             int64_t ckreply_used     = -1;
@@ -12226,7 +12340,20 @@ private:
                         }
                     }
 
-                    const bool ckpt_msg = ckpt_msg_on();
+                    // [CKMSG1] single slot, LLAMA_CKPT_MSG unset: the message-start and end checkpoints are taken only when
+                    // this prompt continues what the slot already holds (shared prefix >= LLAMA_CKPT_MSG_MIN); a cold prompt
+                    // (fresh benchmark prompt, new unrelated chat) gets the plain checkpoints as with LLAMA_CKPT_MSG=0
+                    bool ckpt_msg = ckpt_msg_on();
+                    if (ckpt_msg && ckpt_msg_np1_gated() && slot.ckpt_msg_prefix_seen >= 0 &&
+                            slot.ckpt_msg_prefix_seen < ckpt_msg_min()) {
+                        ckpt_msg = false;
+                        static std::atomic<bool> ckmsg1_logged{false};
+                        if (ckpt_possible && !ckmsg1_logged.exchange(true)) {
+                            SRV_INF("[CKMSG1] cold prompt (shared prefix %" PRId64 " < %d): message-start checkpoints skipped for it "
+                                    "(single slot; LLAMA_CKPT_MSG=1 always takes them)\n",
+                                    slot.ckpt_msg_prefix_seen, (int) ckpt_msg_min());
+                        }
+                    }
                     if (ckpt_possible && ckpt_msg) {
                         static std::atomic<bool> ckmsg_logged{false};
                         if (!ckmsg_logged.exchange(true)) {

@@ -897,7 +897,11 @@ struct server_prompt_cache {
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0,
-            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr, int32_t required_loop_passes = 0);
+            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr, int32_t required_loop_passes = 0,
+            const std::function<void(size_t)> * make_room = nullptr);
+    // RESTORE-ORDER: make_room (optional) runs right before a RAM entry is restored, with that entry's token count, so the
+    // caller can free KV cells first; the picked entry is held out of `states` meanwhile (no eviction can take it).
+    // Staged and disk picks do not call it.
 
     void update();
 

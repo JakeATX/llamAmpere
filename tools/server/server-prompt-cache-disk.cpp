@@ -29,6 +29,22 @@ static int pc_getpid() { return (int) getpid(); }
 
 namespace fs = std::filesystem;
 
+static fs::path pc_path(const std::string & s) {
+#ifdef _WIN32
+    return fs::u8path(s);
+#else
+    return fs::path(s);
+#endif
+}
+
+static std::string pc_path_str(const fs::path & p) {
+#ifdef _WIN32
+    return p.u8string();
+#else
+    return p.string();
+#endif
+}
+
 std::string server_prompt_cache_routing_key(
         const common_moe_cache_params & params) {
     std::string key = "moe_cache=" + std::to_string((int) params.mode) +
@@ -399,12 +415,12 @@ std::string server_prompt_cache_file_identity(const std::string & path, int spli
     }
 
     std::error_code ec;
-    const uint64_t fsize = std::filesystem::file_size(path, ec);
+    const uint64_t fsize = std::filesystem::file_size(pc_path(path), ec);
     if (ec) {
         throw std::runtime_error("prompt cache: cannot stat model file: " + path);
     }
 
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(pc_path(path), std::ios::binary);
     if (!f) {
         throw std::runtime_error("prompt cache: cannot open model file: " + path);
     }
@@ -529,7 +545,7 @@ struct pc_reader {
 
 static int64_t pc_mtime_ns(const std::string & file) {
     std::error_code ec;
-    const auto t = fs::last_write_time(file, ec);
+    const auto t = fs::last_write_time(pc_path(file), ec);
     if (ec) {
         return 0;
     }
@@ -622,22 +638,22 @@ bool server_prompt_disk_tier::open(const std::string & dir_in, const std::string
     }
 
     std::error_code ec;
-    fs::create_directories(dir_in, ec);
-    if (ec || !fs::is_directory(dir_in, ec)) {
+    fs::create_directories(pc_path(dir_in), ec);
+    if (ec || !fs::is_directory(pc_path(dir_in), ec)) {
         err = "cannot create directory " + dir_in + (ec ? ": " + ec.message() : "");
         return false;
     }
 
     // write probe: a directory that exists but cannot be written would fail on every spill
     {
-        const std::string probe = (fs::path(dir_in) / (".pc-probe-" + std::to_string(pc_getpid()) + ".tmp")).string();
-        FILE * f = fopen(probe.c_str(), "wb");
+        const std::string probe = pc_path_str(pc_path(dir_in) / (".pc-probe-" + std::to_string(pc_getpid()) + ".tmp"));
+        FILE * f = ggml_fopen(probe.c_str(), "wb");
         bool ok = f != nullptr;
         if (f) {
             ok = fwrite("p", 1, 1, f) == 1;
             ok = (fclose(f) == 0) && ok;
         }
-        fs::remove(probe, ec);
+        fs::remove(pc_path(probe), ec);
         if (!ok) {
             err = "directory " + dir_in + " is not writable";
             return false;
@@ -652,7 +668,7 @@ bool server_prompt_disk_tier::open(const std::string & dir_in, const std::string
     if (!space_fn) {
         space_fn = [](const std::string & d, uint64_t & capacity, uint64_t & available) {
             std::error_code ec2;
-            const auto si = fs::space(d, ec2);
+            const auto si = fs::space(pc_path(d), ec2);
             if (ec2) {
                 return false;
             }
@@ -677,12 +693,12 @@ bool server_prompt_disk_tier::parse_header(const std::string & file, server_prom
     bad = false;
 
     std::error_code ec;
-    const uint64_t fsize = fs::file_size(file, ec);
+    const uint64_t fsize = fs::file_size(pc_path(file), ec);
     if (ec) {
         return false; // vanished or unreadable: not ours to delete
     }
 
-    std::ifstream f(file, std::ios::binary);
+    std::ifstream f(pc_path(file), std::ios::binary);
     if (!f) {
         return false;
     }
@@ -816,7 +832,7 @@ void server_prompt_disk_tier::scan(bool initial) {
 
     if (!initial) {
         for (auto it = entries.begin(); it != entries.end();) {
-            if (!fs::exists(it->file, ec)) {
+            if (!fs::exists(pc_path(it->file), ec)) {
                 it = entries.erase(it); // removed by another server sharing the directory
             } else {
                 ++it;
@@ -826,15 +842,15 @@ void server_prompt_disk_tier::scan(bool initial) {
 
     const auto now = fs::file_time_type::clock::now();
 
-    for (fs::directory_iterator di(dir, ec), end; !ec && di != end; di.increment(ec)) {
+    for (fs::directory_iterator di(pc_path(dir), ec), end; !ec && di != end; di.increment(ec)) {
         const auto & de = *di;
         std::error_code ec2;
         if (!de.is_regular_file(ec2)) {
             continue;
         }
 
-        const std::string name = de.path().filename().string();
-        const std::string path = de.path().string();
+        const std::string name = pc_path_str(de.path().filename());
+        const std::string path = pc_path_str(de.path());
 
         if (pc_starts_with(name, ".pc-") && pc_ends_with(name, ".tmp")) {
             // a writer that crashed (or was killed) mid-write leaves its temp file behind
@@ -901,21 +917,21 @@ void server_prompt_disk_tier::remove(std::list<server_prompt_disk_entry>::iterat
 void server_prompt_disk_tier::dispose(const std::string & file) {
     std::error_code ec;
     if (unlink_later) {
-        const fs::path p(file);
-        const std::string trash = (p.parent_path() / (".pc-del-" + p.filename().string() + ".tmp")).string();
-        fs::rename(p, trash, ec);
+        const fs::path p = pc_path(file);
+        const std::string trash = pc_path_str(p.parent_path() / (".pc-del-" + pc_path_str(p.filename()) + ".tmp"));
+        fs::rename(p, pc_path(trash), ec);
         if (!ec) {
             unlink_later(trash);
             return;
         }
     }
-    fs::remove(file, ec);
+    fs::remove(pc_path(file), ec);
 }
 
 void server_prompt_disk_tier::touch(std::list<server_prompt_disk_entry>::iterator it) {
     doomed.erase(it->file); // used again: an in-flight async write no longer removes it
     std::error_code ec;
-    fs::last_write_time(it->file, fs::file_time_type::clock::now(), ec);
+    fs::last_write_time(pc_path(it->file), fs::file_time_type::clock::now(), ec);
     if (!ec) {
         it->mtime = pc_mtime_ns(it->file);
     }
@@ -1214,8 +1230,8 @@ server_prompt_disk_tier::write_prep server_prompt_disk_tier::prepare_write(const
 
     char name[96];
     snprintf(name, sizeof(name), "pc-%016" PRIx64 "-%d-%" PRIu64 ".bin", (uint64_t) t_us, pid, s);
-    plan.file     = (fs::path(dir) / name).string();
-    plan.tmp      = (fs::path(dir) / (std::string(".") + name + ".tmp")).string();
+    plan.file     = pc_path_str(pc_path(dir) / name);
+    plan.tmp      = pc_path_str(pc_path(dir) / (std::string(".") + name + ".tmp"));
     plan.key      = key;
     plan.key_hash = key_hash;
     plan.total    = total;
@@ -1249,7 +1265,7 @@ bool server_prompt_disk_tier::write_file(const write_plan & plan,
     const std::string  & file   = plan.file;
     const uint64_t payload = plan.total - (4 + 4 + 8 + 4 + plan.key.size() + 4 + 8 + stored.size() * sizeof(llama_token) + 8) - 8;
 
-    FILE * f = fopen(tmp.c_str(), "wb");
+    FILE * f = ggml_fopen(tmp.c_str(), "wb");
     if (!f) {
         SRV_WRN("prompt cache disk tier: cannot open %s for writing\n", tmp.c_str());
         return false;
@@ -1298,14 +1314,14 @@ bool server_prompt_disk_tier::write_file(const write_plan & plan,
         } else {
             SRV_WRN("prompt cache disk tier: failed to write %s\n", tmp.c_str());
         }
-        fs::remove(tmp, ec);
+        fs::remove(pc_path(tmp), ec);
         return false;
     }
 
-    fs::rename(tmp, file, ec);
+    fs::rename(pc_path(tmp), pc_path(file), ec);
     if (ec) {
         SRV_WRN("prompt cache disk tier: failed to rename %s: %s\n", tmp.c_str(), ec.message().c_str());
-        fs::remove(tmp, ec);
+        fs::remove(pc_path(tmp), ec);
         return false;
     }
     return true;
@@ -1412,9 +1428,9 @@ bool server_prompt_disk_tier::read(std::list<server_prompt_disk_entry>::iterator
     const std::string file = it->file;
 
     std::error_code ec;
-    const uint64_t fsize = fs::file_size(file, ec);
+    const uint64_t fsize = fs::file_size(pc_path(file), ec);
 
-    FILE * f = ec ? nullptr : fopen(file.c_str(), "rb");
+    FILE * f = ec ? nullptr : ggml_fopen(file.c_str(), "rb");
     if (!f) {
         SRV_WRN("prompt cache disk tier: cannot open %s\n", file.c_str());
         entries.erase(it); // gone (another server evicted it)
@@ -1561,7 +1577,7 @@ server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, 
             before_unlink(f);
         }
         std::error_code ec;
-        fs::remove(f, ec);
+        fs::remove(pc_path(f), ec);
     });
     tier.unlink_later = [this](const std::string & f) { unlinker->push(f); };
     tier.unlink_wait  = [this]() { unlinker->wait(); };

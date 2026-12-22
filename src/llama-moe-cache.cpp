@@ -2489,7 +2489,9 @@ struct llama_moe_cache::impl {
             for (int32_t i = 0; i < rec.n_ids; ++i) { cs_slot->route_to_cpu[i] = -1; }
             cs_slot->n_route = 0;
             const bool can_cs = og_cs_pool && og_cs_pool->layer_ok(il) && ram_tier == nullptr &&
-                    verify_rows.empty() && rec.n_ids <= GGML_MOE_OG_CS_MAX_ROUTES;
+                    verify_rows.empty() && rec.n_used > 0 && (rec.n_ids % rec.n_used) == 0 &&
+                    (rec.n_ids / rec.n_used) <= GGML_MOE_OG_CS_MAX_TOKENS &&
+                    rec.n_ids <= GGML_MOE_OG_CS_MAX_ROUTES;
             if (can_cs) {
                 const int32_t * smap = g.lru.slot_map[ci];
                 std::vector<llama_moe_og_cs_plan_item> misses;
@@ -6337,12 +6339,12 @@ struct llama_moe_cache::impl {
             // fork (ING-S1c item 1 rev3): banks prearmed at the cap never fall back to plain banks of that size (every host
             // expert, which on WDDM can spill into system memory): nothing is allocated, the tail disarms, the caller sizes again
             ggml_backend_buffer_t buf = buft_elastic && alloc_elastic(d) ? d.buf.release() :
-                kvtail_pre ? nullptr : ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), d.buft);
+                (kvtail_pre || kvtail.armed()) ? nullptr : ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), d.buft);
             if (tail) {
                 el_first(nullptr, nullptr, -1); // not consumed when the VMM buffer was not tried
             }
             if (!buf) {
-                if (kvtail_pre) {
+                if (kvtail_pre || kvtail.armed()) {
                     LLAMA_LOG_WARN("%s: [KVTAIL] HEADROOM: the VMM banks did not allocate: no plain banks at the cap, tail disarmed\n", __func__);
                     kvtail_disarm();
                 }
