@@ -1038,6 +1038,47 @@ static void test_reg_p1_7_live_cap_and_graph_reset() {
     CHECK( llama_kv_moe_lend_needs_graph_reset(64, 24, 8, 4, 128));
 }
 
+// ---- Regression Test 15: multi-stream shared batch n_kv alignment prevents idx shrink/remap thrash ----
+
+static void test_reg_idx_shared_batch_no_thrash() {
+    const uint32_t step = 16384;
+    const uint32_t boot_s0 = 16384;
+    llama_kv_moe_lender lender;
+    lender.init(4096, 8192, 4096, 1000, 1000, 500, /*hyst_steps=*/2, /*cooldown=*/8);
+    lender.note_reclaim(1024, 2048, 100000);
+    for (int i = 0; i < 8; ++i) { lender.tick_call(114688, 2048); }
+
+    // 1-step skew (7 vs 6 steps): matches 2u 95.8K/90.5K decode where vmm_preflight_sinfo mapped both to 7 steps.
+    std::vector<uint32_t> want_1step = { 7 * step, 6 * step };
+    const std::vector<uint8_t> in_both = { 1, 1 };
+    llama_kv_moe_lend_align_shared_batch_want(want_1step, in_both, /*full_reset=*/false);
+    CHECK(want_1step[0] == 7 * step && want_1step[1] == 7 * step);
+    std::vector<uint32_t> target;
+    CHECK(!llama_kv_moe_lend_plan_stream_shrink(
+            lender, { 7 * step, 7 * step }, want_1step, step, boot_s0, false, target));
+
+    // 2-step skew (8 vs 6 steps >= hyst_steps=2, post-cooldown): must STILL stay aligned and avoid thrashing!
+    std::vector<uint32_t> want_2step = { 8 * step, 6 * step };
+    llama_kv_moe_lend_align_shared_batch_want(want_2step, in_both, /*full_reset=*/false);
+    CHECK(want_2step[0] == 8 * step && want_2step[1] == 8 * step);
+    CHECK(!llama_kv_moe_lend_plan_stream_shrink(
+            lender, { 8 * step, 8 * step }, want_2step, step, boot_s0, false, target));
+
+    // Interior stream gap [0..2] covered (matches sinfo_s0..sinfo_s1); trailing stream 3 stays 0.
+    std::vector<uint32_t> want_gap = { 8 * step, 0u, 6 * step, 0u };
+    llama_kv_moe_lend_align_shared_batch_want(want_gap, { 1, 0, 1, 0 }, /*full_reset=*/false);
+    CHECK(want_gap[0] == 8 * step && want_gap[1] == 8 * step && want_gap[2] == 8 * step && want_gap[3] == 0u);
+
+    // Single-stream batch leaves idle stream 0 free to shrink to boot/0; full reset leaves all streams untouched.
+    std::vector<uint32_t> want_single = { 0u, 6 * step };
+    llama_kv_moe_lend_align_shared_batch_want(want_single, { 0, 1 }, /*full_reset=*/false);
+    CHECK(want_single[0] == 0u && want_single[1] == 6 * step);
+
+    std::vector<uint32_t> want_reset = { boot_s0, 0u };
+    llama_kv_moe_lend_align_shared_batch_want(want_reset, in_both, /*full_reset=*/true);
+    CHECK(want_reset[0] == boot_s0 && want_reset[1] == 0u);
+}
+
 int main() {
     test_kill_switch_and_defaults();
     test_boot_borrow_and_floor();
@@ -1053,11 +1094,12 @@ int main() {
     test_reg_p1_4_per_stream_shrink_and_secondary_floor();
     test_reg_p1_6_b1_resize_rearm();
     test_reg_p1_7_live_cap_and_graph_reset();
+    test_reg_idx_shared_batch_no_thrash();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test-kv-moe-lend: %d FAILED\n", g_fail);
         return 1;
     }
-    std::fprintf(stderr, "test-kv-moe-lend: ALL 14 SUITES OK\n");
+    std::fprintf(stderr, "test-kv-moe-lend: ALL 15 SUITES OK\n");
     return 0;
 }
