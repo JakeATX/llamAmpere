@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""pair6.py vis|mtpkvc: 6 paired seeds, arm order A B | B A | A B, one card. A suspect row never leaves one arm only: its seed is replaced in
-BOTH arms by a new seed of the same type (at most 2 replacements, every original row stays printed); still suspect = INVALID-SUSPECT.
+"""pair6.py vis|visdeep|dgate|mtpkvc: 6 paired seeds (visdeep 4), arm order A B | B A | A B, one card. A suspect row never leaves one arm only: its seed is replaced in
+BOTH arms by a new seed of the same type (at most 2 replacements, visdeep 1, every original row stays printed); still suspect = INVALID-SUSPECT.
 The two halves share the pairing, printing and rerun rule; only the runner (srvab.py / tqab.sh) and the verdict differ.
-env: TAG, OUT (vis), BIN, WANT_SHA, AENV_A, AENV_B, ENGAGE_B; vis also MODEL, ARGS, COMBOS 'name:image:prompt,...'. Last line: VERDICT."""
+env: TAG, OUT (vis), BIN, WANT_SHA, AENV_A, AENV_B, ENGAGE_B; vis also MODEL, ARGS, COMBOS 'name:image|-:prompt[:context file],...', NPROMPT 'lo,hi' tokens. Last line: VERDICT."""
 import json, math, os, re, statistics as st, subprocess, sys
 
 E = os.environ; KIND = sys.argv[1]; W = os.path.dirname(os.path.abspath(__file__)); TAG = E['TAG']
-TQ = E.get('TQ', '/mnt/data/surge/wq/tq'); MAXREP = 2; rows = {}
+TQ = E.get('TQ', '/mnt/data/surge/wq/tq'); NS = 4 if KIND == 'visdeep' else 6; MAXREP = NS // 3; rows = {}
+DLO, DHI = (float(x) for x in E.get('DEC_OK', '15,170').split(','))
+NPL, NPH = (int(x) for x in E.get('NPROMPT', '1,1000000').split(','))
 
 
 def die(m):
@@ -26,9 +28,9 @@ def selfrep(t, n=8):
     return 1 - len(set(g)) / len(g) if g else 0.0
 
 
-def run_vis(name, img, prompt, seeds, order, tag):
+def run_srv(name, img, prompt, ctx, seeds, order, tag):
     out = f'{E["OUT"]}/{tag}'
-    rc, txt = run([sys.executable, f'{W}/srvab.py'], dict(OUT=out, TAG=f'{TAG}-{tag}', MODE='speed', IMG=img, PROMPT=prompt, VISITS=' '.join(order),
+    rc, txt = run([sys.executable, f'{W}/srvab.py'], dict(OUT=out, TAG=f'{TAG}-{tag}', MODE='speed', IMG='' if img == '-' else img, PROMPT=prompt, CTX_FILE=ctx, VISITS=' '.join(order),
                   SEEDS=','.join(map(str, seeds)), SUSPECT_PCT='1000', DEC_RANGE='1,1000'))
     if rc:
         die(f'{tag}: srvab rc={rc}')
@@ -37,13 +39,17 @@ def run_vis(name, img, prompt, seeds, order, tag):
         if r['err'] or r['bad'] or r['peak'] > 23552 or r['engaged'] != (arm == 'B') or len(r['cells']) != len(seeds):
             die(f'{tag} v{k}.{arm}: err={r["err"]!r} bad={r["bad"]!r} peak={r["peak"]} engaged={r["engaged"]}')
         for _, s, c in r['cells']:
-            acc = c['draft_acc'] / c['draft_n'] if c['draft_n'] else None; why = []; sr = selfrep(c['texts'][0])
+            acc = c['draft_acc'] / c['draft_n'] if c['draft_n'] else None; why = []; sr = max(selfrep(t) for t in c['texts'])
             if (c['n_gen'] or 0) < 5120: why.append(f'only {c["n_gen"]} tokens')
             if sr > 0.15: why.append(f'repeats itself {sr:.2f}')
-            if (arm == 'B') != (acc is not None): why.append('drafter state wrong')
-            if acc is not None and acc > 0.85: why.append(f'acceptance {acc:.2f}')
-            if not 15 <= (c['dec'] or 0) <= 170: why.append(f'decode {c["dec"]}')
-            rows[arm, s] = dict(type=name, dec=c['dec'] or 0, acc=acc, tpr=None, why=why)
+            if (KIND == 'dgate' or arm == 'B') != (acc is not None): why.append('drafter state wrong')
+            if KIND != 'dgate' and acc is not None and acc > 0.85: why.append(f'acceptance {acc:.2f}')
+            if c['copy8'] > 0.30: why.append(f'copies the prompt {c["copy8"]:.2f}')
+            if not NPL <= c['n_prompt'] <= NPH: why.append(f'prompt {c["n_prompt"]} tokens')
+            if not DLO <= (c['dec'] or 0) <= DHI: why.append(f'decode {c["dec"]}')
+            # a round gives the accepted drafts + 1 token, so rounds = tokens - accepted
+            tpr = c['n_gen'] / (c['n_gen'] - c['draft_acc']) if acc is not None else None
+            rows[arm, s] = dict(type=name, dec=c['dec'] or 0, acc=acc, tpr=tpr, why=why, pp=c['pp'], peak=r['peak'], n=c['n_gen'], np=c['n_prompt'], turns=c.get('turns', 1))
 
 
 def run_kvc(seed0, spv, visits, tag):
@@ -78,7 +84,7 @@ def rerun(seeds, fn, step):
     for s in bad:
         print(f'SUSPECT seed {s}: ' + '; '.join(f'{a} {rows[a, s]["why"]}' for a in 'AB' if (a, s) in rows and rows[a, s]['why']) + f' -> both arms again with seed {s + step}')
     if len(bad) > MAXREP:
-        print(f'VERDICT INVALID-SUSPECT {len(bad)} of 6 seeds suspect (max {MAXREP} replacements): the test is wrong, not the feature'); sys.exit(0)
+        print(f'VERDICT INVALID-SUSPECT {len(bad)} of {NS} seeds suspect (max {MAXREP} replacements): the test is wrong, not the feature'); sys.exit(0)
     for i, s in enumerate(bad):
         fn(s, s + step, ['B', 'A'] if i % 2 == 0 else ['A', 'B']); out[out.index(s)] = s + step
     if suspects(out):
@@ -91,29 +97,42 @@ def pairs(seeds, ntypes):
         a, b = rows['A', s], rows['B', s]
         if a['type'] != b['type']: die(f'seed {s} has type {a["type"]} in A and {b["type"]} in B')
         x = f' ms/round A {1000 * a["tpr"] / a["dec"]:.2f} B {1000 * b["tpr"] / b["dec"]:.2f}' if a['tpr'] and b['tpr'] else ''
+        if a.get('pp'): x += f' prefill A {a["pp"]:.0f} B {b["pp"]:.0f} ({a["np"]} tok) peak A {a["peak"]} B {b["peak"]} MiB tokens {a["n"]}/{b["n"]} turns {a["turns"]}/{b["turns"]}'
         print(f'PAIR seed {s} {a["type"]} A {a["dec"]:.2f} B {b["dec"]:.2f} ({100 * (b["dec"] / a["dec"] - 1):+.2f}%) acc A {a["acc"] and round(a["acc"], 3)} B {b["acc"] and round(b["acc"], 3)}{x}')
     cnt = {}
     for s in seeds: cnt[rows['A', s]['type']] = cnt.get(rows['A', s]['type'], 0) + 1
-    if len(cnt) != ntypes or set(cnt.values()) != {6 // ntypes}: die(f'types not balanced: {cnt}')
+    if len(cnt) != ntypes or set(cnt.values()) != {NS // ntypes}: die(f'types not balanced: {cnt}')
 
 
 def stat(name, v):
-    m = st.mean(v); h = 2.571 * st.stdev(v) / math.sqrt(len(v))   # paired t, 5 degrees of freedom
+    m = st.mean(v); h = {4: 3.182, 6: 2.571}[len(v)] * st.stdev(v) / math.sqrt(len(v))   # paired t, n - 1 degrees of freedom
     print(f'STAT {name} mean {m:+.2f}% 95% CI {m - h:+.2f}..{m + h:+.2f}'); return m, m - h, m + h
 
 
 if E.get('DRY') == '1':
     print('VERDICT DRY ok'); sys.exit(0)
-if KIND == 'vis':
-    combos = [c.split(':') for c in E['COMBOS'].split(',')]; seeds = [1, 2, 3, 4, 5, 6]; of = {}
-    for i, (n, im, pr) in enumerate(combos):
-        ss = seeds[2 * i:2 * i + 2]; of.update({s: (n, im, pr) for s in ss}); run_vis(n, im, pr, ss, 'BA' if i % 2 else 'AB', n)
-    seeds = rerun(seeds, lambda s, t, o: run_vis(*of[s], [t], o, f'{of[s][0]}-R{t}'), 10); pairs(seeds, 3)
-    d = [100 * (rows['B', s]['dec'] / rows['A', s]['dec'] - 1) for s in seeds]; m, lo, hi = stat('decode B/A', d)
+if KIND != 'mtpkvc':
+    combos = [(c.split(':') + [''])[:4] for c in E['COMBOS'].split(',')]; seeds = list(range(1, NS + 1)); of = {}; per = NS // len(combos)
+    for i, (n, im, pr, cx) in enumerate(combos):
+        ss = seeds[per * i:per * (i + 1)]; of.update({s: (n, im, pr, cx) for s in ss}); run_srv(n, im, pr, cx, ss, 'BA' if i % 2 else 'AB', n)
+    seeds = rerun(seeds, lambda s, t, o: run_srv(*of[s], [t], o, f'{of[s][0]}-R{t}'), 10); pairs(seeds, len(combos))
+    ratio = lambda f: [100 * (f(rows['B', s]) / f(rows['A', s]) - 1) for s in seeds]
+    d = ratio(lambda r: r['dec']); m, lo, hi = stat('decode B/A', d); up = sum(x > 0 for x in d)
     ty = {t: st.mean(x for s, x in zip(seeds, d) if rows['A', s]['type'] == t) for t in {rows['A', s]['type'] for s in seeds}}
     print('TYPES ' + ' '.join(f'{t} {x:+.1f}%' for t, x in sorted(ty.items())))
-    w = 'PASS' if lo > 1 and sum(x > 0 for x in d) >= 5 and min(ty.values()) > 0 else 'FAIL' if m < 0 or min(ty.values()) < 0 else 'HOLD'
-    print(f'VERDICT {w} decode {m:+.1f}% (95% CI {lo:+.1f}..{hi:+.1f}), {sum(x > 0 for x in d)}/6 pairs faster, worst image {min(ty.values()):+.1f}%')
+    nums = f'decode {m:+.1f}% (95% CI {lo:+.1f}..{hi:+.1f}), {up}/{NS} pairs faster, worst type {min(ty.values()):+.1f}%'
+    if KIND == 'vis':
+        w = 'PASS' if lo > 1 and up >= 5 and min(ty.values()) > 0 else 'FAIL' if m < 0 or min(ty.values()) < 0 else 'HOLD'
+    elif KIND == 'visdeep':
+        p = stat('prefill B/A', ratio(lambda r: r['pp']))[0]; tm = ratio(lambda r: r['np'] / r['pp'] + 5200 / r['dec']); stat('turn time B/A (prefill + 5,200 tokens)', tm)
+        kv = E.get('KVCOVER', 'UNKNOWN'); pk = [max(rows[a, s]['peak'] for s in seeds) for a in 'AB']
+        w = 'FAIL' if m < 0 or st.mean(tm) > 0 else 'PASS' if up == NS and max(tm) < 0 and p >= -10 and kv == 'YES' else 'HOLD'
+        nums += f', prefill {p:+.1f}%, turn time {st.mean(tm):+.1f}%, peak A {pk[0]} B {pk[1]} MiB, drafter KV covers the text before the image: {kv}'
+    else:
+        r = stat('tok/round B/A', ratio(lambda r: r['tpr']))[0]; q = stat('ms per round B/A', ratio(lambda r: r['tpr'] / r['dec']))[0]
+        w = 'INVALID-SUSPECT' if abs(m) > 10 else 'GAIN' if lo > 0 and min(ty.values()) > 0 else 'LOSS' if hi < 0 else 'UNRESOLVED'
+        nums += f'; tok/round {r:+.1f}%, ms/round {q:+.1f}%'
+    print(f'VERDICT {w} {nums}')
 else:
     run_kvc(1, 2, 'A B B A A B', TAG)
     seeds = rerun([1, 2, 3, 4, 5, 6], lambda s, t, o: run_kvc(t, 1, ' '.join(o), f'{TAG}-R{t}'), 6); pairs(seeds, 3)

@@ -17,6 +17,8 @@ Every setting comes from the environment (the TESTQ job script sets it):
   PROMPT     prompt file (default Nano 100K s100.txt)        SHORT=1 also run a fixed ~60-token chat cell (greedy)
   REQ_EXTRA  JSON merged into every request (e.g. {"n_cmpl":2} or {"repeat_penalty":0.7})
   IMG        image path: the prompt is sent with this image (vision turn)
+  CTX_FILE   text put before the image / prompt (deep context), cut to CTX_TOK tokens by the server's own tokenizer (0 = whole file)
+  FOLLOW     speed: 1 = when a reply stops before 5,120 tokens, ask to go on (max 4 more turns, cached prompt); tok/s = all tokens / all decode time
   ENGAGE_B   ERE that must be in the server log of EVERY B visit and of NO A visit (else NOT-ENGAGED)
   FORBID_B   ERE that must be in no B log (false-fire check)       REQUIRE  ERE that must be in every log (both arms)
   SHOW       ERE: matching log lines are echoed per visit (e.g. the MoE cache size line)
@@ -49,6 +51,7 @@ NTOK = int(E('NTOK', {'speed': '5200', 'mu': '5200', 'greedy': '256', 'boot': '6
 PROMPT = E('PROMPT', '/mnt/data/surge/nanobest/s100.txt')
 REQ_EXTRA = json.loads(E('REQ_EXTRA', '{}') or '{}')
 IMG = E('IMG', '')
+CTX_FILE = E('CTX_FILE', ''); CTX_TOK = int(E('CTX_TOK', '0')); FOLLOW = E('FOLLOW', '0') == '1'
 ENG, FORB, REQ, SHOW = E('ENGAGE_B', ''), E('FORBID_B', ''), E('REQUIRE', ''), E('SHOW', '')
 DEFAULT_BAD = r'CUDA error|out of memory|failed to allocate|GGML_ASSERT|Segmentation fault|graph_reserve.*fail|NaN detected'
 BAD = E('FORBID', DEFAULT_BAD)
@@ -62,7 +65,7 @@ ARMENV = {'A': E('AENV_A', ''), 'B': E('AENV_B', '')}
 SHORT_MSG = 'In three short sentences, explain why a binary search needs a sorted array and what happens if it is not sorted.'
 
 os.makedirs(OUT, exist_ok=True)
-for f in [f'{BIN}/llama-server', MODEL, PROMPT] + ([IMG] if IMG else []):
+for f in [f'{BIN}/llama-server', MODEL, PROMPT] + ([IMG] if IMG else []) + ([CTX_FILE] if CTX_FILE else []):
     if not os.path.exists(f):
         print(f'FAIL MISSING {f}'); print('VERDICT INVALID missing input'); sys.exit(3)
 WANT = E('WANT_SHA', '')
@@ -74,8 +77,9 @@ if WANT:
     if not got.startswith(WANT[:9]) and not WANT.startswith(got[:9]):
         print(f'FAIL WANT_SHA {WANT} but {BIN}/.rbuild2 commit={got}'); print('VERDICT INVALID wrong binary'); sys.exit(5)
 PTEXT = open(PROMPT, encoding='utf-8', errors='replace').read()
+CTXT = open(CTX_FILE, encoding='utf-8', errors='replace').read() if CTX_FILE else ''
 print(f'SRVAB {TAG} mode={MODE} gpu={GPU} visits={VISITS} seeds={SEEDS} ntok={NTOK} prompt={PROMPT} ({len(PTEXT)} chars) '
-      f'img={IMG or "-"} A=[{ARMENV["A"]}] B=[{ARMENV["B"]}] engage=/{ENG}/ forbid_b=/{FORB}/', flush=True)
+      f'img={IMG or "-"} ctx={CTX_FILE or "-"}:{CTX_TOK} A=[{ARMENV["A"]}] B=[{ARMENV["B"]}] engage=/{ENG}/ forbid_b=/{FORB}/', flush=True)
 if E('DRY', '0') == '1':
     print('VERDICT DRY ok'); sys.exit(0)
 
@@ -104,12 +108,21 @@ def healthy():
         return False
 
 
+def trim_ctx():
+    global CTXT, CTX_TOK
+    if CTXT and CTX_TOK:
+        ids = post('/tokenize', {'content': CTXT}, 300)['tokens']
+        if len(ids) > CTX_TOK:
+            CTXT = post('/detokenize', {'tokens': ids[:CTX_TOK]}, 300)['content']
+        CTX_TOK = 0
+
+
 def messages(text):
     if not IMG:
-        return [{'role': 'user', 'content': text}]
+        return [{'role': 'user', 'content': CTXT + '\n\n' + text if CTXT else text}]
     mime = 'image/png' if IMG.endswith('.png') else 'image/jpeg'
     uri = f'data:{mime};base64,' + base64.b64encode(open(IMG, 'rb').read()).decode()
-    return [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': text}]}]
+    return [{'role': 'user', 'content': ([{'type': 'text', 'text': CTXT}] if CTXT else []) + [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': text}]}]
 
 
 def copy_frac(reply, src, n=8):
@@ -136,6 +149,24 @@ def cell(text, seed, greedy):
             'dec': tm.get('predicted_per_second'), 'pp': tm.get('prompt_per_second'), 'n_gen': tm.get('predicted_n'),
             'n_prompt': tm.get('prompt_n'), 'draft_n': tm.get('draft_n'), 'draft_acc': tm.get('draft_n_accepted'),
             'think_closed': bool(tm.get('think_loop_closed')), 'think_period': tm.get('think_loop_period')}
+
+
+def long_cell(text, seed):
+    c = cell(text, seed, False)
+    if not FOLLOW:
+        return c
+    ms = 1000 * c['n_gen'] / c['dec']; msgs = messages(text); c['turns'] = 1
+    while c['n_gen'] < 5120 and c['turns'] < 5 and c['finish'][0] == 'stop':
+        msgs += [{'role': 'assistant', 'content': c['texts'][-1].split('\n<<>>\n', 1)[1]},
+                 {'role': 'user', 'content': 'Go on: write the next sections in the same depth. Do not repeat or summarise what you already wrote.'}]
+        body = {'messages': msgs, 'max_tokens': NTOK - c['n_gen'], 'seed': seed * 100 + c['turns'], 'cache_prompt': True, 'stream': False, 'temperature': 1.0}
+        body.update(REQ_EXTRA); r = post('/v1/chat/completions', body, CELL_S); m = r['choices'][0]['message']; tm = r['timings']
+        c['texts'].append((m.get('reasoning_content') or '') + '\n<<>>\n' + (m.get('content') or '')); c['finish'] = [r['choices'][0]['finish_reason']]
+        ms += tm['predicted_ms']; c['n_gen'] += tm['predicted_n']; c['turns'] += 1
+        if tm.get('draft_n'):
+            c['draft_n'] = (c['draft_n'] or 0) + tm['draft_n']; c['draft_acc'] = (c['draft_acc'] or 0) + tm['draft_n_accepted']
+    c['dec'] = 1000 * c['n_gen'] / ms; c['n_choices'] = 1
+    return c
 
 
 def mu_cell(seed):
@@ -185,12 +216,13 @@ def visit(k, arm):
         if not res['err']:
             res['boot_s'] = time.time() - t0
             try:
+                trim_ctx()
                 if MODE == 'mu':
                     for s in SEEDS:
                         res['cells'].append(('mu', s, mu_cell(s)))
                 elif MODE in ('speed', 'loop'):
                     for s in SEEDS:
-                        res['cells'].append(('long', s, cell(PTEXT, s, False)))
+                        res['cells'].append(('long', s, long_cell(PTEXT, s) if MODE == 'speed' else cell(PTEXT, s, False)))
                 elif MODE == 'greedy':
                     res['cells'].append(('long', 0, cell(PTEXT, 0, True)))
                     if E('SHORT', '1') == '1':
@@ -217,14 +249,14 @@ def visit(k, arm):
     for ln in txt.splitlines():
         if (SHOW and re.search(SHOW, ln)) or (ENG and re.search(ENG, ln)):
             print(f'  LOG v{k}.{arm}: {ln.strip()[:240]}')
-    with open(f'{d}/cells.json', 'w') as f:
-        json.dump(res, f, indent=1, default=str)
     for name, s, c in res['cells']:
-        cf = copy_frac(c['texts'][0] if c['texts'] else '', PTEXT)
+        cf = c['copy8'] = max([copy_frac(t, CTXT + '\n' + PTEXT) for t in c['texts']] or [0.0])
         acc = (c['draft_acc'] / c['draft_n']) if c['draft_n'] else None
         print(f'ROW v{k}.{arm} {name} seed={s} dec={c["dec"]} pp={c["pp"]} n_gen={c["n_gen"]} n_prompt={c["n_prompt"]} '
               f'acc={acc if acc is None else round(acc, 3)} copy8={cf:.3f} n_choices={c["n_choices"]} finish={c["finish"]} '
               f'think_closed={c["think_closed"]}/{c["think_period"]} wall={c["wall"]:.1f}s', flush=True)
+    with open(f'{d}/cells.json', 'w') as f:
+        json.dump(res, f, indent=1, default=str)
     print(f'VISIT v{k}.{arm} boot={res.get("boot_s", -1):.0f}s peak={res["peak"]} MiB total={res["total"]} engaged={res["engaged"]} '
           f'bad="{res["bad"]}" forbid_b={res["forbid_hit"]} require_ok={res["req_ok"]} err="{res["err"]}"', flush=True)
     return res
@@ -306,7 +338,7 @@ for r in R:
             dec[r['arm']].setdefault(s, []).append(c['dec']); pp[r['arm']].setdefault(s, []).append(c['pp'] or 0)
         if c['draft_n']:
             acc[r['arm']].append(c['draft_acc'] / c['draft_n'])
-        cp.append(copy_frac(c['texts'][0] if c['texts'] else '', PTEXT))
+        cp.append(c['copy8'])
         if MODE == 'speed' and (c['n_gen'] or 0) < min(NTOK, 5120) and c['finish'] and c['finish'][0] != 'length':
             print(f'NOTE v{r["k"]}.{r["arm"]} seed {s}: reply stopped at {c["n_gen"]} tokens ({c["finish"]})')
 seeds = sorted(set(dec['A']) & set(dec['B']))
