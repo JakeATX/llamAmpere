@@ -129,7 +129,10 @@ def cell(text, seed, greedy):
     ch = r.get('choices', [])
     txts = [((c.get('message') or {}).get('reasoning_content') or '') + '\n<<>>\n' + ((c.get('message') or {}).get('content') or '') for c in ch]
     tm = r.get('timings') or {}
-    return {'wall': time.time() - t0, 'texts': txts, 'n_choices': len(ch), 'finish': [c.get('finish_reason') for c in ch],
+    # logprobs (REQ_EXTRA {"logprobs":true,"top_logprobs":10}): kept per reply as [token, logprob, [[token, logprob] ...]] for vis_ident.py
+    lps = [[[t.get('token'), t.get('logprob'), [[x.get('token'), x.get('logprob')] for x in t.get('top_logprobs') or []]]
+            for t in ((c.get('logprobs') or {}).get('content') or [])] for c in ch]
+    return {'wall': time.time() - t0, 'lps': lps if any(lps) else None, 'texts': txts, 'n_choices': len(ch), 'finish': [c.get('finish_reason') for c in ch],
             'dec': tm.get('predicted_per_second'), 'pp': tm.get('prompt_per_second'), 'n_gen': tm.get('predicted_n'),
             'n_prompt': tm.get('prompt_n'), 'draft_n': tm.get('draft_n'), 'draft_acc': tm.get('draft_n_accepted'),
             'think_closed': bool(tm.get('think_loop_closed')), 'think_period': tm.get('think_loop_period')}
