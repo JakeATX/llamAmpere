@@ -682,6 +682,32 @@ static void test_dspine_adapt() {
     CHECK(st.cur == 15 && std::fabs(st.ema - cfg.up) < 1e-5f, "start_hi state");
 }
 
+static void test_cost_ema() {
+    // Default off: observe() must leave hardcoded table unchanged
+    common_lattice_cost c = common_lattice_cost::defaults();
+    const float v8_before = c.verify_ms(8);
+    const float d_before  = c.draft_ms;
+    c.observe(8, 12.0f, 1.5f);
+    CHECK(!c.ema_seeded && c.verify_ms(8) == v8_before && c.draft_ms == d_before, "ema off must be no-op");
+
+    // Enabled: first observation rescales curve and seeds dense width table
+    c.ema_enabled = true;
+    c.observe(8, 18.2f, 2.5f); // 18.2 is 0.5x of default 36.4 at 8 rows
+    CHECK(c.ema_seeded && c.pts.size() == 16, "ema seeded dense 1..16");
+    CHECK(std::fabs(c.verify_ms(8) - 18.2f) < 1e-4f, "first obs exact at observed width");
+    CHECK(std::fabs(c.verify_ms(1) - 12.4f) < 1e-3f, "unobserved width scaled proportionally");
+    CHECK(std::fabs(c.draft_ms - 2.5f) < 1e-4f, "first draft_ms exact");
+
+    // EMA updates converge smoothly and reject >5x stalls after 3 observations
+    c.observe(8, 28.2f, 4.5f); // obs 2 (alpha=0.2): 0.8*18.2 + 0.2*28.2 = 20.2
+    CHECK(std::fabs(c.verify_ms(8) - 20.2f) < 1e-3f, "ema step 2");
+    c.observe(8, 20.2f, 2.5f); // obs 3
+    const float v8_pre_spike = c.verify_ms(8);
+    const float d_pre_spike  = c.draft_ms;
+    c.observe(8, 500.0f, 200.0f); // extreme stall rejected
+    CHECK(c.verify_ms(8) == v8_pre_spike && c.draft_ms == d_pre_spike, "ema outlier rejected");
+}
+
 int main() {
     test_cost_and_calib();
     test_best_len();
@@ -689,6 +715,7 @@ int main() {
     test_g15_viterbi();
     test_planner_walk();
     test_dspine_adapt();
+    test_cost_ema();
     test_exactness();
     test_mb();
     if (n_fail) {

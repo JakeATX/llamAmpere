@@ -527,6 +527,21 @@ void common_qwen4_dflash2_runtime_defaults(common_params & params) {
     if (!want_tune) {
         return;
     }
+    if (params.speculative.draft.dflash2_glimmer_tune) {
+        if (spec_env_is_off("LLAMA_GLIMMER_DFLASH2_TUNE")) {
+            params.speculative.draft.dflash2_glimmer_tune = false;
+            LOG_INF("speculative: Muse Glimmer DFlash 2 tuning defaults disabled (LLAMA_GLIMMER_DFLASH2_TUNE=0)\n");
+            return;
+        }
+        params.speculative.draft.dflash2_tune = true;
+        LOG_INF("speculative: Muse Glimmer DFlash 2 tuning defaults active (tscale=%.2f, cost_ema=%s, nucleus=%s, pipe=%s, lattice=%s)\n",
+                (double) params.speculative.draft.draft_temp_scale,
+                params.speculative.draft.cost_ema ? "on" : "off",
+                std::getenv("LLAMA_DSPINE_NUCLEUS") ? std::getenv("LLAMA_DSPINE_NUCLEUS") : "1",
+                std::getenv("LLAMA_DSPINE_PIPE") ? std::getenv("LLAMA_DSPINE_PIPE") : "1",
+                std::getenv("LLAMA_SPEC_LATTICE_PLAN") ? std::getenv("LLAMA_SPEC_LATTICE_PLAN") : "1");
+        return;
+    }
     if (spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
         LOG_INF("speculative: Qwen4 DFlash 2 tuning defaults disabled (LLAMA_QWEN4_DFLASH2_TUNE=0)\n");
         return;
@@ -1039,12 +1054,13 @@ bool common_speculative_apply_model_default(common_params & params) {
     if (!common_speculative_family_default_allowed(spec)) {
         const bool has_dflash = spec.has_dft() && (spec.draft.dflash ||
                 std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != spec.types.end());
-        if (has_dflash && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE") && !spec.draft.mparams.path.empty()) {
+        if (has_dflash && !spec.draft.mparams.path.empty()) {
             std::string arch_ex;
             uint32_t n_nextn_ex = 0;
             int32_t block_size = 8;
-            if (common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
-                    arch_ex == "qwen4exp" && spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size)) {
+            const bool meta_ok = common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
+                    spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size);
+            if (meta_ok && arch_ex == "qwen4exp" && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
                 spec.draft.dflash2_tune = true;
                 if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
                     spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
@@ -1067,6 +1083,34 @@ bool common_speculative_apply_model_default(common_params & params) {
                         "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
                         spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
+            } else if (meta_ok && arch_ex == "muse-glimmer" &&
+                    std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr &&
+                    std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0) {
+                // Opt-in for Muse Glimmer 1.5 until 6-seed ABBA gate runs on v0.9.3.
+                // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
+                // and deliberately leaves vocab_map unset (no Qwen4 shortlist for Glimmer's 202K vocab).
+                spec.draft.dflash2_tune         = true;
+                spec.draft.dflash2_glimmer_tune = true;
+                spec.draft.dflash2_cost_prior   = "1:24.6,2:32.0,8:36.3,12:38.0,16:40.0";
+                spec.draft.dflash2_draft_ms_prior = 4.9f;
+                if (!spec_env_is_off("LLAMA_SPEC_COST_EMA")) {
+                    spec.draft.cost_ema = true;
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+                    spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                    spec.draft.probabilistic = true;
+                }
+                if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
+                    spec.draft.draft_temp_scale = 0.85f;
+                }
+                LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (LLAMA_GLIMMER_DFLASH2_TUNE=1, %s): "
+                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s\n",
+                        spec.draft.mparams.path.c_str(), spec.draft.n_max,
+                        spec.draft.probabilistic ? "probabilistic" : "greedy",
+                        (double) spec.draft.draft_temp_scale,
+                        spec.draft.cost_ema ? "on" : "off");
             }
         }
         return true;

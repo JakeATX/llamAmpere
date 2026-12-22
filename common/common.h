@@ -452,6 +452,12 @@ struct common_params_speculative_draft {
     int32_t file_mtp_window    = 0;  // fork (DRAFTCAP): > 0: attention window for an MTP head shipped as a draft file (set only by the
                                      // default 262144 cap when the slot ctx is above it; --spec-draft-window still acts on the in-model head)
     bool    dflash2_tune       = false; // per-instance Qwen4 DFlash 2 tuning defaults (zero process-wide env pollution)
+    bool    dflash2_glimmer_tune = false; // per-instance Muse Glimmer 1.5 DFlash 2 tuning (opt-in LLAMA_GLIMMER_DFLASH2_TUNE=1)
+    float   draft_temp_scale   = 1.0f;  // proposal temperature scale for probabilistic DFlash-2 (exact p/q allows > 0)
+    bool    draft_temp_scale_set = false; // true when --draft-temp-scale / LLAMA_DFLASH2_TSCALE was explicitly provided
+    bool    cost_ema           = false; // online EMA update of lattice verify/draft latency model (LLAMA_SPEC_COST_EMA=1)
+    std::string dflash2_cost_prior;     // optional "rows:ms,..." prior overriding Qwen4's default table when dflash2_tune is active
+    float   dflash2_draft_ms_prior = -1.0f; // optional draft_ms prior (>= 0) overriding Qwen4's default when dflash2_tune is active
 
 };
 

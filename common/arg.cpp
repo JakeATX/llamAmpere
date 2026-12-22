@@ -6583,6 +6583,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--draft-temp-scale", "--spec-draft-temp-scale"}, "SCALE",
+        string_format("scale DFlash-2 proposal temperature relative to target temperature when sampling (exact p/q, default: %.2f)", (double)params.speculative.draft.draft_temp_scale),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v <= 0.0f) {
+                throw std::invalid_argument("--draft-temp-scale must be a finite positive number");
+            }
+            params.speculative.draft.draft_temp_scale = v;
+            params.speculative.draft.draft_temp_scale_set = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_DFLASH2_TSCALE"));
+    add_opt(common_arg(
         {"--spec-grammar-forced"},
         "with a grammar (JSON schema, tool calls): cut each speculative draft at the first token the grammar rejects, "
         "and fill the draft up to its maximum length with the tokens the grammar forces (default: off)",

@@ -16091,6 +16091,10 @@ private:
                     slot.spec_committed_by_w[w] += (uint64_t) ids.size();
                     slot.spec_draft_us_by_w[w]  += (uint64_t) slot.spec_draft_us_pending;
                     slot.spec_verify_us_by_w[w] += (uint64_t) t_decode_pass;
+                    if (t_decode_pass > 0) {
+                        common_speculative_observe_round_ms(spec.get(), slot.id, (int32_t) w + 1,
+                                (float) t_decode_pass * 1e-3f, (float) slot.spec_draft_us_pending * 1e-3f);
+                    }
                     slot.spec_clock.finish(w);
                     if (slot.spec_sample_end_us > 0) {
                         slot.spec_pre_us += (uint64_t) (t_now - slot.spec_sample_end_us);

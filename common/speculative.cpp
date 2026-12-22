@@ -446,6 +446,9 @@ struct common_speculative_impl {
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
+    // Optional online verify/draft latency observation for adaptive cost models (no-op unless enabled).
+    virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
+
     // Called when a higher-priority relay (e.g. hybrid 4-gram or copy-first) supplies the draft for seq_id
     // instead of this drafter, allowing deferred rejected rows at >= pos0 to be pruned before peer flushes.
     virtual void on_skip_draft(llama_seq_id /*seq_id*/, llama_pos /*pos0*/) {}
@@ -1288,6 +1291,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // stay placeholders); mismatch = it fired on a batch that is not the armed draft; dropped = it never fired
     mutable uint64_t n_prestage_armed = 0, n_prestage_patched = 0, n_prestage_partial = 0, n_prestage_mismatch = 0, n_prestage_dropped = 0;
 
+    void observe_round_ms(llama_seq_id /*seq_id*/, int32_t verify_rows, float verify_ms, float draft_ms) override {
+        if (lattice_plan && lattice_cost_ema) {
+            lattice_cost.observe(verify_rows, verify_ms, draft_ms);
+        }
+    }
+
     void prestage_log_counts() const {
         LOG_INF("verify prestage COUNTS: armed %llu patched %llu partial %llu mismatch %llu dropped %llu\n",
                 (unsigned long long) n_prestage_armed, (unsigned long long) n_prestage_patched, (unsigned long long) n_prestage_partial,
@@ -1309,8 +1318,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // [DSPINE-V07] verify-length planner over the lattice (LLAMA_SPEC_LATTICE_PLAN=1, default off): cost model
     // (LLAMA_SPEC_VERIFY_COST="rows:ms,...", LLAMA_SPEC_DRAFT_MS), per-seq acceptance calibration, the drafted
     // tokens' probabilities of the last draft, and a histogram of planned draft lengths
-    bool                              lattice_plan   = false;
-    bool                              dspine_nucleus = false;
+    bool                              lattice_plan     = false;
+    bool                              lattice_cost_ema = false;
+    bool                              dspine_nucleus   = false;
     common_lattice_cost               lattice_cost;
     std::vector<common_lattice_calib> lattice_calib;
     std::vector<std::vector<float>>   lattice_conf;
@@ -1469,7 +1479,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             lattice_plan = true;
             lattice_cost = common_lattice_cost::defaults();
             const char * c = getenv("LLAMA_SPEC_VERIFY_COST");
-            const char * cost_str = c ? c : (this->params.dflash2_tune ? "1:6.95,2:7.62,3:8.39,4:9.33,5:11.54,6:11.04,7:13.72,8:13.53" : nullptr);
+            const char * cost_prior = !this->params.dflash2_cost_prior.empty()
+                ? this->params.dflash2_cost_prior.c_str()
+                : ((this->params.dflash2_tune && !this->params.dflash2_glimmer_tune)
+                        ? "1:6.95,2:7.62,3:8.39,4:9.33,5:11.54,6:11.04,7:13.72,8:13.53"
+                        : nullptr);
+            const char * cost_str = c ? c : cost_prior;
             if (cost_str && !common_lattice_cost::parse(cost_str, lattice_cost)) {
                 throw std::runtime_error("LLAMA_SPEC_VERIFY_COST must be \"rows:ms,rows:ms,...\" with rows increasing");
             }
@@ -1480,9 +1495,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     throw std::runtime_error("LLAMA_SPEC_DRAFT_MS must be a number >= 0");
                 }
                 lattice_cost.draft_ms = v;
-            } else if (this->params.dflash2_tune) {
+            } else if (this->params.dflash2_draft_ms_prior >= 0.0f) {
+                lattice_cost.draft_ms = this->params.dflash2_draft_ms_prior;
+            } else if (this->params.dflash2_tune && !this->params.dflash2_glimmer_tune) {
                 lattice_cost.draft_ms = 1.08f;
             }
+            const char * ema_env = getenv("LLAMA_SPEC_COST_EMA");
+            lattice_cost_ema = ema_env ? (atoi(ema_env) != 0) : this->params.cost_ema;
+            lattice_cost.ema_enabled = lattice_cost_ema;
             lattice_calib.assign(n_seq, common_lattice_calib{});
             lattice_conf.assign(n_seq, {});
             lattice_n_plan.assign(33, 0);
@@ -1490,8 +1510,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (const auto & p : lattice_cost.pts) {
                 pts += string_format("%s%d:%.2f", pts.empty() ? "" : ",", p.first, p.second);
             }
-            LOG_INF("%s: lattice verify-length planner on (LLAMA_SPEC_LATTICE_PLAN): verify ms by rows %s, draft %.2f ms\n",
-                    __func__, pts.c_str(), lattice_cost.draft_ms);
+            LOG_INF("%s: lattice verify-length planner on (LLAMA_SPEC_LATTICE_PLAN): verify ms by rows %s, draft %.2f ms (ema=%s)\n",
+                    __func__, pts.c_str(), lattice_cost.draft_ms, lattice_cost_ema ? "on" : "off");
         }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
@@ -1862,6 +1882,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
             LOG_INF("lattice planner: drafts by planned length (len:count):%s\n", hist.c_str());
+            if (lattice_cost_ema && lattice_cost.ema_seeded) {
+                std::string curve;
+                for (size_t i = 0; i < lattice_cost.pts.size(); ++i) {
+                    if (i < lattice_cost.ema_count.size() && lattice_cost.ema_count[i] > 0) {
+                        curve += string_format(" %d:%.2f(%u)", lattice_cost.pts[i].first, lattice_cost.pts[i].second, lattice_cost.ema_count[i]);
+                    }
+                }
+                LOG_INF("lattice cost EMA: draft %.2f ms (%u obs), observed verify ms (rows:ms(n)):%s\n",
+                        lattice_cost.draft_ms, lattice_cost.draft_ema_count, curve.c_str());
+            }
         }
         if (dspine_adapt) {
             std::string hist;
@@ -2827,20 +2857,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (a request at temperature <= 0 is verified by id-match, so its walk stays greedy)
                 const bool sample = is_dflash2 && params.probabilistic && dp.result_q && dp.temp > 0.0f;
 
-                // greedy keeps temperature 1, sampling uses the target's (optionally scaled by LLAMA_DFLASH2_TSCALE;
-                // exact p/q rejection sampling accepts any positive finite proposal scale with zero output shift)
-                static const float dflash2_tscale = [] {
+                // greedy keeps temperature 1, sampling uses the target's (optionally scaled by --draft-temp-scale /
+                // LLAMA_DFLASH2_TSCALE; exact p/q rejection sampling accepts any positive finite proposal scale with zero output shift)
+                static const std::pair<bool, float> env_tscale = [] {
                     const char * e = getenv("LLAMA_DFLASH2_TSCALE");
                     if (e == nullptr || *e == '\0') {
-                        return 1.0f;
+                        return std::make_pair(false, 1.0f);
                     }
                     char * end = nullptr;
                     const float v = std::strtof(e, &end);
                     if (end == e || *end != '\0' || !std::isfinite(v) || v <= 0.0f) {
-                        return 1.0f;
+                        return std::make_pair(false, 1.0f);
                     }
-                    return v;
+                    return std::make_pair(true, v);
                 }();
+                const float dflash2_tscale = params.draft_temp_scale_set
+                    ? params.draft_temp_scale
+                    : (env_tscale.first ? env_tscale.second : params.draft_temp_scale);
                 const float raw_temp = dp.temp * dflash2_tscale;
                 const float temp = sample
                     ? ((std::isfinite(raw_temp) && raw_temp > 0.0f) ? raw_temp : dp.temp)
@@ -2848,7 +2881,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (sample && dflash2_tscale != 1.0f) {
                     static std::atomic<bool> logged_tscale{false};
                     if (!logged_tscale.exchange(true, std::memory_order_relaxed)) {
-                        LOG_INF("%s: DFlash2 proposal temperature scale ENGAGED (LLAMA_DFLASH2_TSCALE=%.3f): effective q temp %.3f\n",
+                        LOG_INF("%s: DFlash2 proposal temperature scale ENGAGED (scale=%.3f): effective q temp %.3f\n",
                                 __func__, (double) dflash2_tscale, (double) temp);
                     }
                 }
@@ -8367,6 +8400,20 @@ bool common_speculative_media_jump_ok(const common_speculative * spec) {
 
 bool common_speculative_last_round_copy(const common_speculative * spec, llama_seq_id seq_id) {
     return spec != nullptr && seq_id >= 0 && seq_id < (llama_seq_id) spec->last_copy.size() && spec->last_copy[seq_id] != 0;
+}
+
+void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id seq_id,
+        int32_t verify_rows, float verify_ms, float draft_ms) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size()) {
+        return;
+    }
+    if (common_speculative_last_round_copy(spec, seq_id)) {
+        return;
+    }
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+    if (impl != nullptr) {
+        impl->observe_round_ms(seq_id, verify_rows, verify_ms, draft_ms);
+    }
 }
 
 // copy-first controller: the round that just ended was verified with n_accepted accepted of n_drafted

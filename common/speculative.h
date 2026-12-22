@@ -233,6 +233,10 @@ bool common_speculative_commit_tree_leaf(common_speculative * spec, llama_seq_id
 // whether the round last passed to common_speculative_accept for seq_id verified a copy-first span (not the drafter)
 bool common_speculative_last_round_copy(const common_speculative * spec, llama_seq_id seq_id);
 
+// feed measured verify/draft latency (ms) into the online lattice cost EMA when enabled (LLAMA_SPEC_COST_EMA=1)
+void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id seq_id,
+        int32_t verify_rows, float verify_ms, float draft_ms = -1.0f);
+
 // target top-1 probabilities (request-matched) of the tokens one verify round committed; feeds the CDEPTH history.
 // Call once per verify round, not for the re-decode after a checkpoint restore. Unknown entries are negative.
 void common_speculative_note_target_conf(common_speculative * spec, llama_seq_id seq_id, const float * p, size_t n);

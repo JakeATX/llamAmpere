@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <random>
 #include <string>
@@ -27,8 +28,75 @@
 // verify cost model: milliseconds of one target verify of `rows` rows (draft + 1), piecewise linear over the given
 // points, flat outside them; draft_ms is the fixed per-round drafting cost
 struct common_lattice_cost {
+    static constexpr int32_t EMA_MAX_ROWS = 32;
+
     std::vector<std::pair<int32_t, float>> pts; // (rows, ms), rows strictly increasing
     float draft_ms = 5.5f;
+
+    // Optional online round-latency EMA (LLAMA_SPEC_COST_EMA=1 or Muse Glimmer DFlash-2 tuning):
+    // rescales the initial curve on the first valid verify observation, then tracks per-width latency via EMA.
+    bool                  ema_enabled     = false;
+    bool                  ema_seeded      = false;
+    float                 ema_alpha       = 0.2f;
+    std::vector<uint32_t> ema_count;      // per-entry observation counts matching pts
+    uint32_t              draft_ema_count = 0;
+
+    void observe(int32_t verify_rows, float obs_verify_ms, float obs_draft_ms = -1.0f) {
+        if (!ema_enabled) {
+            return;
+        }
+        if (verify_rows >= 1 && verify_rows <= EMA_MAX_ROWS &&
+                std::isfinite(obs_verify_ms) && obs_verify_ms > 0.05f && obs_verify_ms < 5000.0f) {
+            const int32_t target_max = std::max<int32_t>(16, verify_rows);
+            if (!ema_seeded) {
+                const float pred  = verify_ms(verify_rows);
+                const float scale = std::max(0.2f, std::min(5.0f, obs_verify_ms / std::max(pred, 0.1f)));
+                std::vector<std::pair<int32_t, float>> dense;
+                dense.reserve((size_t) target_max);
+                for (int32_t r = 1; r <= target_max; ++r) {
+                    dense.emplace_back(r, verify_ms(r) * scale);
+                }
+                pts = std::move(dense);
+                ema_count.assign(pts.size(), 0);
+                ema_seeded = true;
+            } else if (pts.size() < (size_t) verify_rows) {
+                const float tail = pts.empty() ? obs_verify_ms : pts.back().second;
+                const int32_t start_r = pts.empty() ? 1 : (pts.back().first + 1);
+                for (int32_t r = start_r; r <= verify_rows; ++r) {
+                    pts.emplace_back(r, tail);
+                    ema_count.push_back(0);
+                }
+            }
+            size_t idx = pts.size();
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (pts[i].first == verify_rows) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < pts.size()) {
+                uint32_t & cnt  = ema_count[idx];
+                float    & prev = pts[idx].second;
+                if (cnt == 0) {
+                    prev = obs_verify_ms;
+                    cnt  = 1;
+                } else if (cnt < 3 || (obs_verify_ms <= 5.0f * prev && obs_verify_ms >= 0.2f * prev)) {
+                    prev = (1.0f - ema_alpha) * prev + ema_alpha * obs_verify_ms;
+                    cnt++;
+                }
+            }
+        }
+        if (std::isfinite(obs_draft_ms) && obs_draft_ms >= 0.0f && obs_draft_ms < 1000.0f) {
+            if (draft_ema_count == 0) {
+                draft_ms = obs_draft_ms;
+                draft_ema_count = 1;
+            } else if (draft_ema_count < 3 ||
+                    (obs_draft_ms <= 5.0f * std::max(draft_ms, 0.05f) && obs_draft_ms >= 0.2f * draft_ms)) {
+                draft_ms = (1.0f - ema_alpha) * draft_ms + ema_alpha * obs_draft_ms;
+                draft_ema_count++;
+            }
+        }
+    }
 
     float verify_ms(int32_t rows) const {
         if (pts.empty()) {
