@@ -17,6 +17,7 @@
 #ifndef SMQA_HOST_EMU // tests/sparse-mqa-host-emu.cpp includes this file with emulated CUDA, see there
 #include "sparse-mqa.cuh"
 #include "smqa-prefill-tc.cuh"
+#include "nano-smqa-fast.cuh"
 #include "../ggml-sparse-mqa.h"
 #endif
 
@@ -514,10 +515,16 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool_alloc<int32_t> sorted(ctx.pool(), (size_t) ns*T*P);
     ggml_cuda_pool_alloc<int32_t> counts(ctx.pool(), (size_t) ns*T);
 
+    ggml_cuda_nano_smqa_params nprm;
+    static_assert(sizeof(nprm) == sizeof(prm), "nano_smqa_params layout mismatch");
+    std::memcpy(&nprm, &prm, sizeof(nprm));
+
     {
-        const int nth = std::min(1024, std::max(32, P/2));
-        smqa_sort_kernel<<<dim3(T, ns), nth, (size_t) P*sizeof(int32_t), stream>>>(prm, sorted.get(), counts.get(), P);
-        CUDA_CHECK(cudaGetLastError());
+        if (!ggml_cuda_nano_smqa_sort_try(ctx, nprm, sorted.get(), counts.get(), P, ns, stream)) {
+            const int nth = std::min(1024, std::max(32, P/2));
+            smqa_sort_kernel<<<dim3(T, ns), nth, (size_t) P*sizeof(int32_t), stream>>>(prm, sorted.get(), counts.get(), P);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     // decode (few queries): split the picks of a query over several CTAs; prefill (many queries): one CTA each
@@ -535,13 +542,18 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         part.alloc((size_t) Q*nsplit*SMQA_PART);
     }
 
-    smqa_attn_kernel<<<dim3(nsplit, T, ns), SMQA_THREADS, 0, stream>>>(
-        prm, sorted.get(), counts.get(), P, nsplit, nsplit > 1 ? part.get() : nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    if (!ggml_cuda_nano_smqa_attn_try(
+            ctx, nprm, sorted.get(), counts.get(), P, nsplit, ns, nsplit > 1 ? part.get() : nullptr, stream)) {
+        smqa_attn_kernel<<<dim3(nsplit, T, ns), SMQA_THREADS, 0, stream>>>(
+            prm, sorted.get(), counts.get(), P, nsplit, nsplit > 1 ? part.get() : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     if (nsplit > 1) {
-        smqa_merge_kernel<<<dim3(T, ns), SMQA_THREADS, 0, stream>>>(prm, part.get(), nsplit);
-        CUDA_CHECK(cudaGetLastError());
+        if (!ggml_cuda_nano_smqa_merge_try(ctx, nprm, part.get(), nsplit, ns, stream)) {
+            smqa_merge_kernel<<<dim3(T, ns), SMQA_THREADS, 0, stream>>>(prm, part.get(), nsplit);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 

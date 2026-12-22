@@ -1569,3 +1569,11 @@ target_link_libraries(test-nano-b1-prefill PRIVATE llama ggml)
 target_include_directories(test-nano-b1-prefill PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_compile_features(test-nano-b1-prefill PRIVATE cxx_std_17)
 llama_test(test-nano-b1-prefill LABEL "main;cpu")
+
+if (GGML_CUDA)
+    # GPU parity & microbench harness for NANOSPD-EXPERTS sparse-attention levers
+    add_executable(test-nano-sparse-attn-gpu test-nano-sparse-attn-gpu.cpp)
+    target_link_libraries(test-nano-sparse-attn-gpu PRIVATE ggml ggml-cuda)
+    target_include_directories(test-nano-sparse-attn-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_compile_features(test-nano-sparse-attn-gpu PRIVATE cxx_std_17)
+endif()
