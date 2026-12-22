@@ -1109,6 +1109,7 @@ bool llama_kv_tier_runtime::evaluate(
                         const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
                             dec.stage_units = 0;
+                            dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
                             est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
                         }
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
@@ -1272,7 +1273,8 @@ bool llama_kv_tier_runtime::evaluate(
                         kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_update_policy"));
                 if (pol_fn) {
                     // SJ-KVaRN sink rows already live permanently on-card in dedicated sink rows (not in body records).
-                    pol_fn(e.buf, dec.protect, dec.enable_admit_2hit, 0u);
+                    // GH #252: never enable 2-hit admission when the Stage 3 buffer has no staging slots.
+                    pol_fn(e.buf, dec.protect, dec.enable_admit_2hit && (st.stage_units > 0u), 0u);
                 }
                 // R4-H4 + WDDM jitter debounce: Shrink as far as the hard cell floor permits whenever
                 // target_hot_units reclaims >= 1 physical 2 MiB VMM page (requiring either a severe deficit

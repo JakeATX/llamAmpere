@@ -1532,6 +1532,7 @@ static inline void llama_kv_tier_finalize_peak_admission(
     if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
         // Trim staging buffer so transient cutover peak fits cleanly within headroom!
         dec.stage_units = 0;
+        dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
         reest_no_stage(&plan_est);
     }
     if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {

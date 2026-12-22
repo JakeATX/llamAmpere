@@ -491,6 +491,27 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         CHECK(out.stage_units == 0u);
         CHECK(!out.enable_admit_2hit);
     }
+    // GH #252: peak-admission trim of stage_units -> 0 MUST also clear enable_admit_2hit!
+    {
+        llama_kv_tier_step_out dec;
+        dec.action            = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+        dec.eff_reserve_bytes = 1024 * MiB;
+        dec.stage_units       = 64u;
+        dec.enable_admit_2hit = true;
+        llama_kv_tier_budget_est est{};
+        est.cutover_peak_extra_bytes = 512 * MiB;
+        est.pinned_host_total_bytes  = 64 * MiB;
+        llama_kv_tier_finalize_peak_admission(
+                dec, est, /*free_vram_bytes=*/1280 * MiB, /*host_avail_bytes=*/16 * GiB,
+                /*host_pinned_inflight_bytes=*/0, /*host_floor_bytes=*/5 * GiB,
+                [](llama_kv_tier_budget_est * out_est) {
+                    out_est->cutover_peak_extra_bytes = 128 * MiB;
+                    out_est->pinned_host_total_bytes  = 32 * MiB;
+                });
+        CHECK(dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(dec.stage_units == 0u);
+        CHECK(!dec.enable_admit_2hit);
+    }
     // R5-H5 + R6-H2: Repacked codec rate-coupled proactive runway + dynamic bounded pacing over sustained prefill ramp!
     // Simulates Astra's exact scenario: 6 GiB sealed, 16 MiB/step sustained growth, 32 MiB base quantum (<= 128 MiB cap).
     // Verifies Stage 1 triggers early enough and EVERY SINGLE Stage 2 step stays non-urgent (<= 128 MiB) until Stage 3!

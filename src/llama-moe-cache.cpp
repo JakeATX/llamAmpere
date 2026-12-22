@@ -1094,13 +1094,13 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
          const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks) :
-            kv_lend_on(kv_lend_banks),
-            kvtail_blocks_og(kvtail_on && !kv_lend_banks),
             n_expert_used(model.hparams.n_expert_used_max()),
             n_model_layers(model.layers.size()),
             n_target_layers(model.hparams.n_layer()),
             layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
             cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+            kv_lend_on(kv_lend_banks),
+            kvtail_blocks_og(kvtail_on && !kv_lend_banks),
             ssd_b2_state(model.has_moe_bucket_splits ? model.layers.size() : 0) {
         auto cache_layer_experts = [&](size_t cil) {
             return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], cil >= n_model_layers);

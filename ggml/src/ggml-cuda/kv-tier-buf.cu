@@ -4080,7 +4080,7 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         tm.stage         = GGML_KV_TIER_STAGE2_CUTOVER;
         // Never allow sink_units >= layer_slots (leaves at least 1 evictable slot, prevents CLOCK deadlock).
         tm.sink_units    = (layer_slots > 1u) ? std::min(params->sink_units, layer_slots - 1u) : 0u;
-        tm.admit_2hit    = params->admit_2hit ? 1u : 0u;
+        tm.admit_2hit    = (params->admit_2hit && stage_units > 0u) ? 1u : 0u;
         tm.imp_lookahead = std::max<uint32_t>(1u, std::min<uint32_t>(params->imp_lookahead, 8u));
         if (b->ahead_host_buf != nullptr && b->ahead_host_dev != nullptr && layer_ahead_words > 0) {
             const size_t woff = li * layer_ahead_words;
@@ -4519,7 +4519,7 @@ bool ggml_backend_cuda_kv_tier_update_policy(
     for (auto & e : b->tensors) {
         const uint32_t s_clamped = (e->map.base.slots > 1u)
                 ? std::min(sink_units, e->map.base.slots - 1u) : 0u;
-        const uint32_t a_val = admit_2hit ? 1u : 0u;
+        const uint32_t a_val = (admit_2hit && b->stage_units > 0u) ? 1u : 0u;
         if (e->map.base.protect != p_clamped || e->map.admit_2hit != a_val || e->map.sink_units != s_clamped) {
             e->map.base.protect = p_clamped;
             e->map.admit_2hit   = a_val;

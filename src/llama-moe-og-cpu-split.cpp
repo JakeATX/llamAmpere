@@ -720,16 +720,24 @@ static std::vector<int> discover_pool_cpus(bool smt) {
     std::set<std::pair<int, int>> seen;
     std::vector<int> leaders;
     std::vector<int> allowed_list;
+    bool topo_ok = true;
     for (int c = 0; c < scan_n; ++c) {
         if (have_aff && !CPU_ISSET(c, &allowed)) {
             continue;
         }
         allowed_list.push_back(c);
+        if (!topo_ok) {
+            continue;
+        }
         int core = -1, pkg = 0;
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
         if (FILE * f = std::fopen((base + "core_id").c_str(), "r")) { if (std::fscanf(f, "%d", &core) != 1) { core = -1; } std::fclose(f); }
         if (FILE * f = std::fopen((base + "physical_package_id").c_str(), "r")) { if (std::fscanf(f, "%d", &pkg) != 1) { pkg = 0; } std::fclose(f); }
-        if (core < 0) { leaders.clear(); break; }
+        if (core < 0) {
+            topo_ok = false;
+            leaders.clear();
+            continue;
+        }
         if (seen.insert({pkg, core}).second) { leaders.push_back(c); }
     }
     if (leaders.empty() && !allowed_list.empty()) {
