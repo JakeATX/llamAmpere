@@ -3204,6 +3204,8 @@ public:
 
             const int64_t t_start = ggml_time_us();
 
+            // GH #252: suppress kv-tier Stage 1->2 cutover and Stage 3 shrinking while the transient projector borrows VRAM.
+            llama_kv_tier_pause_push();
             selfcommit_sync_release();
             llama_sched_release(ctx_tgt);
             if (ctx_dft) {
@@ -3224,6 +3226,7 @@ public:
 
             mtmd_context * gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mp);
             if (gpu == nullptr) {
+                llama_kv_tier_pause_pop();
                 SRV_WRN("%s", "mmproj vram swap: could not place the projector on the GPU, encoding on the host\n");
                 return nullptr;
             }
@@ -3236,6 +3239,7 @@ public:
         swap.release = [](mtmd_context * gpu) {
             const int64_t t_start = ggml_time_us();
             mtmd_free(gpu);
+            llama_kv_tier_pause_pop();
             SRV_DBG("mmproj vram swap: projector released after %.0f ms\n",
                     (ggml_time_us() - t_start) / 1000.0);
         };

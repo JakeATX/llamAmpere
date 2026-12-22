@@ -244,6 +244,18 @@ static void test_51072_floor_and_small_card_stage() {
         CHECK(out.stage_units > 0);
         CHECK(out.enable_admit_2hit);
     }
+    // GH #252: Stage 1->2 cutover with stage_units == 0 MUST keep enable_admit_2hit == false even when s_target < safe_read_units!
+    {
+        auto in = make_base_in(8192, 1024, 204800, false);
+        in.keep_floor_cells = 16384;
+        in.keep_cur_cells   = 32768;
+        in.vmm_mapped_bytes = 640 * MiB;
+        in.stage_unit_bytes = 0; // force stage_units == 0
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.stage_units == 0);
+        CHECK(!out.enable_admit_2hit);
+    }
     // R2-H5: Stage 3 live resize must NEVER double-count already-allocated metadata/staging, and must
     // NOT shrink when headroom >= 0; under external pressure (headroom < 0), shrink only by deficit & obey floor!
     {

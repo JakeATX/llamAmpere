@@ -881,12 +881,29 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
     return true;
 }
 
+static std::atomic<int32_t> g_kv_tier_pause_depth{0};
+
+void llama_kv_tier_runtime::pause_push() {
+    g_kv_tier_pause_depth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void llama_kv_tier_runtime::pause_pop() {
+    int32_t prev = g_kv_tier_pause_depth.load(std::memory_order_acquire);
+    while (prev > 0 && !g_kv_tier_pause_depth.compare_exchange_weak(
+            prev, prev - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+bool llama_kv_tier_runtime::is_paused() {
+    return g_kv_tier_pause_depth.load(std::memory_order_acquire) > 0;
+}
+
 bool llama_kv_tier_runtime::evaluate(
         int64_t kv_size_cells, int64_t n_kv_cells, uint32_t n_sealed_records,
         uint32_t groups_needed, uint32_t n_active_streams,
         int64_t keep_cur_cells, int64_t sinks_cells, int64_t tail_window_cells,
         ggml_backend * fallback_be, int64_t lsa_window_cells) {
-    if (entries.empty()) {
+    if (entries.empty() || is_paused()) {
         return true;
     }
     const auto & cfg = llama_kv_tier_cfg();
@@ -1142,7 +1159,7 @@ bool llama_kv_tier_runtime::evaluate(
                                 dec.target_hot_cells  = int64_t(best_cand) * int64_t(e.spec.unit_cells);
                                 dec.stage_units       = 0;
                                 dec.floor_clamped     = (best_cand <= eff_min);
-                                dec.enable_admit_2hit = (int64_t(best_cand) < safe_u);
+                                dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
                                 plan_est              = best_est;
                             }
                         }

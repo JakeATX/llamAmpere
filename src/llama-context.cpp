@@ -24103,6 +24103,14 @@ uint64_t llama_kv_tier_planned_host_bytes(const struct llama_context * ctx) {
     return (kv && kv->kv_tier_on()) ? uint64_t(kv->kv_tier_planned_host_bytes()) : 0;
 }
 
+void llama_kv_tier_pause_push(void) {
+    llama_kv_tier_runtime::pause_push();
+}
+
+void llama_kv_tier_pause_pop(void) {
+    llama_kv_tier_runtime::pause_pop();
+}
+
 enum ggml_type llama_get_kv_cache_type_k(const struct llama_context * ctx) {
     if (!ctx) {
         return GGML_TYPE_COUNT;
