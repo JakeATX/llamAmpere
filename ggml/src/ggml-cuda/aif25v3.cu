@@ -10,6 +10,7 @@
 // =================================================================================================
 
 #include "aif25v3.cuh"
+#include "../ggml-nano-mmid2.h"
 #include "common.cuh"
 #include "ampere-opt.cuh"
 #include "ggml-aif25v3.h"
@@ -2751,7 +2752,8 @@ static void dispatch_moe(
         return;
     }
 
-    const float avg_tok = (float) n_routes / (float) std::max(1, n_exp);
+    const int   n_exp_heur = ggml_mmid_heur_n_exp(dst, n_exp);
+    const float avg_tok    = (float) n_routes / (float) std::max(1, n_exp_heur);
 
     ggml_cuda_pool_alloc<int32_t> d_sorted_xrow(ctx.pool(), (size_t) n_routes);
     ggml_cuda_pool_alloc<int64_t> d_sorted_yoff(ctx.pool(), (size_t) n_routes);

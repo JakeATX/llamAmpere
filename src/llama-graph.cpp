@@ -3514,9 +3514,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         w_s  = nullptr;
         a_ws = nullptr;
     } else {
-        res = slots == nullptr ?
-            ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
-            ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
+        ggml_tensor * bank_w = nullptr;
+        if (slots == nullptr) {
+            res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
+        } else {
+            bank_w = !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w);
+            res = ggml_mul_mat_id(ctx0, bank_w, cur_mm, slots);
+            if (cached && moe_stream_il < 0 && bank_w != nullptr &&
+                    w->ne[2] > 0 && w->ne[2] < bank_w->ne[2] && w->ne[2] <= INT32_MAX &&
+                    ggml_mmid_heur_n_exp_enabled()) {
+                res->op_params[GGML_MMID_HEUR_NEXP_PARAM] = (int32_t) w->ne[2];
+            }
+        }
         // fork: tag eligible routed-expert MUL_MAT_ID decode ops across all architectures
         // (generalized UP-only MXFP4 / AIF25_V3* default ON on sm_86; LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy disables).
         if (ids->ne[1] <= 8 &&
