@@ -2,7 +2,8 @@
 """pair6.py vis|visdeep|dgate|mtpq4|mtpkvc: 6 paired seeds (visdeep, mtpq4: 4), arm order A B | B A | A B, one card. A suspect row never leaves one arm only: its seed is replaced in
 BOTH arms by a new seed of the same type (at most 2 replacements, 1 of 4, every original row stays printed); still suspect = INVALID-SUSPECT.
 The two halves share the pairing, printing and rerun rule; only the runner (srvab.py / tqab.sh) and the verdict differ.
-env: TAG, OUT (vis), BIN, WANT_SHA, AENV_A, AENV_B, ENGAGE_B; vis also MODEL, ARGS, COMBOS 'name:image|-:prompt[:context file],...', NPROMPT 'lo,hi' tokens. Last line: VERDICT."""
+env: TAG, OUT (vis), BIN, WANT_SHA, AENV_A, AENV_B, ENGAGE_B; vis also MODEL, ARGS, COMBOS 'name:image|-:prompt[:context file],...', NPROMPT 'lo,hi' tokens. ALT=1 (2 combos, 6 seeds): one boot per row, arms and prompt types
+alternate seed by seed. A_DEC 'lo,hi': arm A mean must lie there, else the baseline is not the intended config. Last line: VERDICT."""
 import json, math, os, re, statistics as st, subprocess, sys
 
 E = os.environ; KIND = sys.argv[1]; W = os.path.dirname(os.path.abspath(__file__)); TAG = E['TAG']
@@ -36,8 +37,8 @@ def run_srv(name, img, prompt, ctx, seeds, order, tag):
         die(f'{tag}: srvab rc={rc}')
     for k, arm in enumerate(order, 1):
         r = json.load(open(f'{out}/v{k}.{arm}/cells.json'))
-        if r['err'] or r['bad'] or r['peak'] > 23552 or r['engaged'] != (arm == 'B') or len(r['cells']) != len(seeds):
-            die(f'{tag} v{k}.{arm}: err={r["err"]!r} bad={r["bad"]!r} peak={r["peak"]} engaged={r["engaged"]}')
+        if r['err'] or r['bad'] or r['peak'] > 23552 or r['engaged'] != (arm == 'B') or not r['req_ok'] or len(r['cells']) != len(seeds):
+            die(f'{tag} v{k}.{arm}: err={r["err"]!r} bad={r["bad"]!r} peak={r["peak"]} engaged={r["engaged"]} required lines={r["req_ok"]}')
         for _, s, c in r['cells']:
             acc = c['draft_acc'] / c['draft_n'] if c['draft_n'] else None; why = []; sr = max(selfrep(t) for t in c['texts'])
             if (c['n_gen'] or 0) < 5120: why.append(f'only {c["n_gen"]} tokens')
@@ -113,8 +114,13 @@ if E.get('DRY') == '1':
     print('VERDICT DRY ok'); sys.exit(0)
 if KIND != 'mtpkvc':
     combos = [(c.split(':') + [''])[:4] for c in E['COMBOS'].split(',')]; seeds = list(range(1, NS + 1)); of = {}; per = NS // len(combos)
-    for i, (n, im, pr, cx) in enumerate(combos):
-        ss = seeds[per * i:per * (i + 1)]; of.update({s: (n, im, pr, cx) for s in ss}); run_srv(n, im, pr, cx, ss, 'BA' if i % 2 else 'AB', n)
+    if E.get('ALT') == '1':
+        # code AB, docs BA, docs AB, code BA, code AB, docs BA: a slow drift hits both arms and both types alike
+        for s, i, o in zip(seeds, (0, 1, 1, 0, 0, 1), ('AB', 'BA', 'AB', 'BA', 'AB', 'BA')):
+            of[s] = tuple(combos[i]); run_srv(*combos[i], [s], o, f's{s}')
+    else:
+        for i, (n, im, pr, cx) in enumerate(combos):
+            ss = seeds[per * i:per * (i + 1)]; of.update({s: (n, im, pr, cx) for s in ss}); run_srv(n, im, pr, cx, ss, 'BA' if i % 2 else 'AB', n)
     seeds = rerun(seeds, lambda s, t, o: run_srv(*of[s], [t], o, f'{of[s][0]}-R{t}'), 10); pairs(seeds, len(combos))
     ratio = lambda f: [100 * (f(rows['B', s]) / f(rows['A', s]) - 1) for s in seeds]
     d = ratio(lambda r: r['dec']); m, lo, hi = stat('decode B/A', d); up = sum(x > 0 for x in d)
@@ -137,6 +143,12 @@ if KIND != 'mtpkvc':
         r = stat('tok/round B/A', ratio(lambda r: r['tpr']))[0]; q = stat('ms per round B/A', ratio(lambda r: r['tpr'] / r['dec']))[0]
         w = 'INVALID-SUSPECT' if abs(m) > 10 else 'GAIN' if lo > 0 and min(ty.values()) > 0 else 'LOSS' if hi < 0 else 'UNRESOLVED'
         nums += f'; tok/round {r:+.1f}%, ms/round {q:+.1f}%'
+        # arm A alone must be steady: its ms per round within one prompt type may not spread more than 10%
+        spr = max(100 * (max(v) / min(v) - 1) for v in ([1000 * rows['A', s]['tpr'] / rows['A', s]['dec'] for s in seeds if rows['A', s]['type'] == t] for t in ty))
+        am = st.mean(rows['A', s]['dec'] for s in seeds); alo, ahi = (float(x) for x in E.get('A_DEC', '1,1000').split(','))
+        nums = f'A {am:.1f} tok/s, A ms/round spread {spr:.1f}%; ' + nums
+        if not alo <= am <= ahi: w = 'INVALID-BASELINE'
+        elif spr > 10: w = 'HOLD-DRIFT'
     print(f'VERDICT {w} {nums}')
 else:
     run_kvc(1, 2, 'A B B A A B', TAG)
