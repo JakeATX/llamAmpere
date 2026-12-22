@@ -60,6 +60,10 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+    // for large batches on multi-GPU layer split: after uploading [first, last] of w into dst on backend's stream,
+    // opportunistically copy them D2D into empty MoE cache slots (fill-only, never evicts). Commits an expert into
+    // slot_map only once all projections of that layer have been copied into its reserved slot.
+    void    fill_experts_from_dst(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last);
     // fork (GS12 cached-gap row): the count copy_experts would return, read only (no copy, no stats)
     int64_t peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last);
 

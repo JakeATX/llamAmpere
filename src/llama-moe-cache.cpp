@@ -256,6 +256,10 @@ struct llama_moe_cache::impl {
         std::vector<std::vector<int32_t>> ep2_slot_maps[2];
         ggml_tensor * ep2_pass_map = nullptr;
         bool has_bucket_split = false;
+        // [PP-CACHE-FILL] in-flight multi-projection empty-slot reservations during large-batch prefill
+        std::vector<int32_t> pp_slot_of;     // [layers.size() * n_expert], -1 if unreserved (allocated lazily)
+        std::vector<uint8_t> pp_mask_of;     // [layers.size() * n_expert], bitmask of filled projections ip
+        std::vector<int32_t> pp_active_keys; // keys currently reserved awaiting remaining projections
     };
 
     struct layer {
@@ -317,6 +321,49 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+
+    // [PP-CACHE-FILL] Populate empty MoE cache slots during large-batch prefill on multi-GPU layer split
+    // (fill-only, never evicts). Fixes severe PCIe re-upload slowdown when B1 is single-GPU only.
+    // Kill switch: LLAMA_MOE_CACHE_PP_FILL=0 (or LLAMA_DEFAULTS=legacy); =1 forces ON even on 1 GPU.
+    const int pp_fill_env = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_PP_FILL");
+        return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    bool   pp_fill_logged   = false;
+    size_t stats_pp_filled  = 0;
+    size_t stats_pp_fill_b  = 0;
+    size_t stats_pp_discard = 0;
+
+    bool pp_fill_enabled() const {
+        if (pp_fill_env >= 0) {
+            return pp_fill_env != 0;
+        }
+        return !ggml_defaults_legacy() && devices.size() > 1;
+    }
+
+    void pp_fill_discard_pending_group(group & g) {
+        if (g.pp_active_keys.empty()) {
+            return;
+        }
+        // Return in reverse reservation order so low slot indices remain at the front of list 0.
+        for (size_t i = g.pp_active_keys.size(); i > 0; --i) {
+            const int32_t key = g.pp_active_keys[i - 1];
+            const int32_t s   = g.pp_slot_of[(size_t) key];
+            if (s >= 0) {
+                g.lru.push_empty_slot(s);
+                g.pp_slot_of[(size_t) key] = -1;
+                g.pp_mask_of[(size_t) key] = 0;
+                stats_pp_discard++;
+            }
+        }
+        g.pp_active_keys.clear();
+    }
+
+    void pp_fill_discard_pending() {
+        for (group & g : groups) {
+            pp_fill_discard_pending_group(g);
+        }
+    }
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -4642,6 +4689,137 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    void fill_experts_from_dst(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last) {
+        if (!pp_fill_enabled() || is_suspended || is_partial || tsplit || ep2 || cpu_tier_on ||
+                stage_on || round_on || nowait_on || det_on || ram_tier != nullptr || nvme != nullptr ||
+                kvtail.armed() || dst == nullptr || dst->data == nullptr || dst->buffer == nullptr ||
+                ggml_backend_buffer_is_host(dst->buffer) || first < 0 || last < first) {
+            return;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const binding & b = it->second;
+        if (b.il < 0 || (size_t) b.il >= layers.size() || canon[b.il] != b.il) {
+            return;
+        }
+        layer & l = layers[b.il];
+        if (l.ig < 0 || l.experts.empty() || l.experts.size() > 8 || b.ip < 0 || (size_t) b.ip >= l.experts.size()) {
+            return;
+        }
+        group & g = groups[l.ig];
+        if (backend != devices[g.id].backend || g.n_slots <= 0 || g.lru.n_slots != g.n_slots) {
+            return;
+        }
+        // O(1) steady-state exit once every live slot in this group is filled and no reservations remain in flight.
+        if (g.lru.n_filled >= g.lru.n_slots - g.lru.n_dead && g.pp_active_keys.empty()) {
+            return;
+        }
+        ggml_tensor * bank = g.banks[b.ip];
+        if (bank == nullptr || bank->data == nullptr ||
+                w->nb[2] != bank->nb[2] || dst->type != bank->type ||
+                dst->ne[0] != bank->ne[0] || dst->ne[1] != bank->ne[1] ||
+                dst->nb[0] != bank->nb[0] || dst->nb[1] != bank->nb[1] || dst->nb[2] != bank->nb[2] ||
+                last >= g.lru.n_expert || last >= dst->ne[2]) {
+            return;
+        }
+        int32_t * slots = g.lru.slot_map[b.il];
+        if (slots == nullptr) {
+            return;
+        }
+
+        std::unique_lock<std::mutex> og_lock;
+        if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+            og_lock = std::unique_lock<std::mutex>(dev_og->mu);
+        }
+
+        if (g.pp_slot_of.empty()) {
+            const size_t n_keys = g.lru.crf.size();
+            g.pp_slot_of.assign(n_keys, -1);
+            g.pp_mask_of.assign(n_keys, 0);
+        }
+        if (!pp_fill_logged) {
+            pp_fill_logged = true;
+            LLAMA_LOG_WARN("llama_moe_cache: [PP-CACHE-FILL] engaged (LLAMA_MOE_CACHE_PP_FILL=1, devices=%zu): "
+                    "populating empty MoE cache slots during prefill (fill-only, never evicts)\n",
+                    devices.size());
+        }
+
+        const uint8_t bit       = (uint8_t) (1u << b.ip);
+        const uint8_t full_mask = (uint8_t) ((1u << l.experts.size()) - 1u);
+
+        // Pass 1: collect (expert, reserved_slot) pairs needing this projection (fill-only: never evicts).
+        std::vector<std::pair<int64_t, int32_t>> todo;
+        todo.reserve((size_t) (last - first + 1));
+        for (int64_t e = first; e <= last; ++e) {
+            if (slots[e] != g.lru.empty) {
+                continue;
+            }
+            const int32_t key = g.lru.make_key(b.il, (int32_t) e);
+            int32_t s = g.pp_slot_of[(size_t) key];
+            if (s < 0) {
+                s = g.lru.pop_empty_slot();
+                if (s < 0) {
+                    continue; // group is full: keep resident experts untouched
+                }
+                g.pp_slot_of[(size_t) key] = s;
+                g.pp_mask_of[(size_t) key] = 0;
+                g.pp_active_keys.push_back(key);
+            }
+            if ((g.pp_mask_of[(size_t) key] & bit) != 0) {
+                continue;
+            }
+            todo.emplace_back(e, s);
+        }
+        if (todo.empty()) {
+            return;
+        }
+
+        // Pass 2: coalesce consecutive (e + k, s + k) runs into single async D2D copies on backend's stream
+        // (ordered strictly after the caller's H2D upload into dst on the same stream).
+        size_t committed = 0;
+        for (size_t i = 0; i < todo.size(); ) {
+            const int64_t e0 = todo[i].first;
+            const int32_t s0 = todo[i].second;
+            int64_t n = 1;
+            while (i + (size_t) n < todo.size() &&
+                    todo[i + (size_t) n].first == e0 + n &&
+                    todo[i + (size_t) n].second == s0 + (int32_t) n) {
+                n++;
+            }
+            ggml_reset(ctx_views.get());
+            ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  (size_t) e0 * dst->nb[2]);
+            ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], (size_t) s0 * bank->nb[2]);
+            ggml_backend_view_init(src_view);
+            ggml_backend_view_init(dst_view);
+            ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+            stats_pp_fill_b += ggml_nbytes(dst_view);
+
+            for (int64_t k = 0; k < n; ++k) {
+                const int32_t e   = (int32_t) (e0 + k);
+                const int32_t s   = s0 + (int32_t) k;
+                const int32_t key = g.lru.make_key(b.il, e);
+                g.pp_mask_of[(size_t) key] |= bit;
+                if (g.pp_mask_of[(size_t) key] == full_mask) {
+                    g.lru.commit_empty_slot(s, b.il, e);
+                    g.pp_slot_of[(size_t) key] = -1;
+                    g.pp_mask_of[(size_t) key] = 0;
+                    committed++;
+                    stats_pp_filled++;
+                }
+            }
+            i += (size_t) n;
+        }
+        if (committed > 0) {
+            g.pp_active_keys.erase(
+                    std::remove_if(g.pp_active_keys.begin(), g.pp_active_keys.end(),
+                            [&](int32_t k) { return g.pp_slot_of[(size_t) k] < 0; }),
+                    g.pp_active_keys.end());
+            prior_dirty_all = true; // [CACHE-PRIOR] make prefill-filled experts visible on first decode step
+        }
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -4739,6 +4917,7 @@ struct llama_moe_cache::impl {
             split.on_ids(il, sel->src[0]->ne[1]); // fork (INKCACHEUX) #249: layer interval, ids to ids
         }
         const std::unique_lock<std::mutex> og_lock = og_hold_dev(g.id, true); // fork (ONEGRAPH): no-op unless on
+        pp_fill_discard_pending_group(g);
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -5696,6 +5875,7 @@ struct llama_moe_cache::impl {
         if (is_suspended) {
             return 0;
         }
+        pp_fill_discard_pending();
         // each group keeps the same share of its slots, about keep_bytes in all
         size_t all = 0;
         for (const group & g : groups) {
@@ -5777,6 +5957,7 @@ struct llama_moe_cache::impl {
         if (ploan_on && is_suspended && !is_partial) {
             return 0;
         }
+        pp_fill_discard_pending();
         return suspend_locked();
     }
 
@@ -6118,6 +6299,7 @@ struct llama_moe_cache::impl {
         // can ever restore a retired slot into slot_map or list_of.
         og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true);
+        pp_fill_discard_pending();
         bool graph_reset = false;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             groups[ig].verify_pre_snap.valid = false;
@@ -6250,6 +6432,7 @@ struct llama_moe_cache::impl {
         // Blocker #7: clear any pending/detached verify transactions before rebuilding bank slots.
         og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true); // fork (ONEGRAPH): no-op unless on
+        pp_fill_discard_pending();
         int32_t n_dev = 0;
         for (const device & d : devices) {
             n_dev += d.ctx ? 1 : 0;
@@ -6773,6 +6956,10 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
+        if (stats_pp_filled > 0 || stats_pp_discard > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefill cache fill: %zu experts cached (%.2f MiB D2D), %zu pending discarded\n",
+                    stats_pp_filled, stats_pp_fill_b/1024.0/1024.0, stats_pp_discard);
+        }
         if (nvme != nullptr) {
             nvme->print_stats("MoE cache");
         }
@@ -7237,6 +7424,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::fill_experts_from_dst(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last) {
+    pimpl->fill_experts_from_dst(backend, w, dst, first, last);
 }
 
 int64_t llama_moe_cache::peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) {

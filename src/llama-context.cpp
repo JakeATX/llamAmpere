@@ -20317,6 +20317,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             if (next < e) {
                 upload((const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
                 g_pp_upload_bytes.fetch_add((e - next)*expert_size, std::memory_order_relaxed);
+                lctx->moe_cache->fill_experts_from_dst(backend, src, dst, next, e - 1);
             }
             e   += n;
             next = e;
@@ -20329,6 +20330,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (size > 0) {
             upload((const uint8_t *) src->data + offset, offset, size);
             g_pp_upload_bytes.fetch_add(size, std::memory_order_relaxed);
+            if (lctx->moe_cache && dense_cached == 0 && last >= next) {
+                lctx->moe_cache->fill_experts_from_dst(backend, src, dst, next, last);
+            }
         }
 
         first = last + 1;
