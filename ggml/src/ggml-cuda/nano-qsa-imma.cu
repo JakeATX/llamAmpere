@@ -203,7 +203,7 @@ static __device__ __forceinline__ bool nano_qsa_unpack_q8_row_warp(
 
 // Warp-local exact FP32 fallback for 8 keys [start_kv, start_kv + 8) without CTA barriers or SMEM reuse.
 template <bool ROTATE>
-static __device__ __noinline__ void nano_qsa_warp_nonfinite_fallback(
+static __device__ __forceinline__ void nano_qsa_warp_nonfinite_fallback(
         const float   * __restrict__ Q,
         const char    * __restrict__ k_stream_base,
         const half    * __restrict__ M,
@@ -288,7 +288,7 @@ static __device__ __noinline__ void nano_qsa_warp_nonfinite_fallback(
 }
 
 template <bool ROTATE, bool SINGLE_PASS>
-static __global__ void __launch_bounds__(256, 4) k_nano_qsa_decode_imma(
+static __global__ void __launch_bounds__(256, 3) k_nano_qsa_decode_imma(
         const float * __restrict__   Q,
         const char  * __restrict__   K,
         const float * __restrict__   W,
@@ -312,7 +312,6 @@ static __global__ void __launch_bounds__(256, 4) k_nano_qsa_decode_imma(
         const bool                   skip_dead,
         const int32_t * __restrict__ K_rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int N_HEAD    = 4;
     constexpr int SUB_TILES = 2;
     constexpr int KPB       = 8 * 8 * SUB_TILES; // 128 keys/CTA
 
