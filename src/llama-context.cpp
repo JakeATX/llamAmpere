@@ -2909,18 +2909,24 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double swa_extra = reserve_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
                 const uint32_t ub_for_reserve = (reserve_rows_cap || nano_b1_cap) ? 512u : cparams.n_ubatch;
+                const char * nano_ctx_trim_env = getenv("LLAMA_NANO_B1_CTX_RESERVE_TRIM");
+                const bool nano_ctx_trim = is_nano_arch && nano_b1_cap && !nano_floor_off &&
+                        ((nano_ctx_trim_env && nano_ctx_trim_env[0]) ? (atoi(nano_ctx_trim_env) != 0) : !ggml_defaults_legacy());
+                const double ctx_mib_per_k = nano_ctx_trim ? 0.25 : 2.0;
                 const double reserve0_formula = dsv41_ep2
                     ? (900.0 + 256.0 + (double) cparams.n_ctx * 1.0 / 1024.0 +
                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.45 + swa_extra + extra)
-                    : (900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
+                    : (900.0 + 256.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0 +
                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9 + swa_extra + extra);
                 // fork (NANOUB): large-graph DSA+HC models (Nano and similar >=24-layer DSA+HC host-MoE models) need
-                // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs.
+                // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs. With Nano B1 active, long
+                // prompts suspend the MoE cache and normal-path chunks are bounded so lightning-indexer scratch stays
+                // <= 384 MiB (0.25 MiB/1K ctx instead of the dense 2.0 MiB/1K ctx heuristic).
                 const bool large_graph_floor = is_nano_arch ||
                         (moe_boot_rows_cap && model.hparams.n_layer() >= 24 &&
                          model.hparams.indexer_n_head > 0 && model.hparams.dsv4_hc_mult > 0);
                 const double reserve0 = (large_graph_floor && !nano_floor_off)
-                    ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * 2.0 / 1024.0 + swa_extra + extra)
+                    ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0 + swa_extra + extra)
                     : reserve0_formula;
                 // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
                 const llama_smallfit_cfg sf = llama_smallfit_get();
@@ -3004,7 +3010,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                        "weights + KV + context %.0f MiB; reserve %.0f = compute est %.0f + base margin 256 + ub %.0f + swa %.0f + "
                                        "extra %.0f + smallfit %.0f (boot slack %.0f) + nano floor %.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
-                                       total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * 2.0 / 1024.0,
+                                       total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0,
                                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9, swa_extra, extra,
                                        std::max(sf_extra, fit_extra), sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
@@ -12817,9 +12823,10 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->nano_b1_cap &&
             compute_peer->moe_cache != nullptr && compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
         // Target's full decode MoE cache owns VRAM while donor compute stays decode-sized under Nano B1;
-        // keep MTP catch-up chunks bounded (matching target's nano_b1_cap normal-path cap) so disabling
-        // LLAMA_NANO_IDX_PREFILL=0 never asks for a multi-GiB private DSA reserve at ub 4096.
-        rows = std::min(rows, 256u);
+        // keep MTP catch-up chunks bounded so lightning-indexer scratch (6 B * rows * n_ctx) stays <= 384 MiB.
+        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
+                67108864ull / std::max<uint32_t>(1u, compute_peer->cparams.n_ctx), 16u, 256u);
+        rows = std::min(rows, norm_cap);
     }
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->ub_loan_active &&
             compute_peer->ub_peer_rows > 0) {
@@ -12831,9 +12838,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
-        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 256 rows so they fit
-        // beside the full decode MoE cache; eligible >= nano_min_tokens() prompts take B1 below at full -ub.
-        rows = std::min(rows, 256u);
+        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks bounded so lightning-indexer
+        // scratch (6 B * rows * n_ctx) stays <= 384 MiB beside the full decode MoE cache (256 <= 256K, 128 at
+        // 512K, 64 at 1M); eligible >= nano_min_tokens() prompts take B1 below at full -ub.
+        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
+                67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
+        rows = std::min(rows, norm_cap);
     }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
         // fork (SWA-GROW): the loan went back without the window cache (the elastic KV shrank the cache) and this call
@@ -17710,9 +17720,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             }
         }
     }
+    const uint32_t nano_norm_cap = (uint32_t) std::clamp<uint64_t>(
+            67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
     if (!b1) {
         if (nano_b1_want && b1_layer_scratch_active) {
-            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, 256u) : std::min(cparams.n_ubatch, 512u);
+            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, nano_norm_cap) : std::min(cparams.n_ubatch, 512u);
             if (sched_reserve_tokens < fb_rows) {
                 sched_reserve_tokens = fb_rows;
                 sched_need_reserve = true;
@@ -17732,14 +17744,14 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         }
         if (nano_b1 && b1_layer_scratch_active) {
             // Keep b1_layer_scratch_active set until decode_internal() rebuilds ubatches at sched_reserve_tokens.
-            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, 256u) : std::min(cparams.n_ubatch, 512u);
+            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, nano_norm_cap) : std::min(cparams.n_ubatch, 512u);
             if (sched_reserve_tokens < fb_rows) {
                 sched_reserve_tokens = fb_rows;
                 sched_need_reserve = true;
             }
         }
         if ((released_ub_loan || nano_b1) && sched_need_reserve) {
-            const uint32_t cap_rows = (nano_b1 && moe_cache) ? 256u : 512u;
+            const uint32_t cap_rows = (nano_b1 && moe_cache) ? nano_norm_cap : 512u;
             sched_reserve_tokens = std::min(sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch, cap_rows);
             sched_reserve();
         }
