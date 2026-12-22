@@ -13687,6 +13687,9 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
             ggml_cuda_is_view_or_noop(cgraph->nodes[i_act + 1])) {
         return nullptr;
     }
+    if (ggml_cuda_bf16_det_takes(cgraph->nodes[i_act + 1]->src[0])) {
+        return nullptr;   // BF16_DET quantizes privately and does not consume the shared q8 cache (Astra r7)
+    }
     const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i_act,
                                                                   look_skip_begin, look_skip_end);
     if (consumer == GGML_TYPE_COUNT) {
