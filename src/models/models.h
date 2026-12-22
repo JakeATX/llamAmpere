@@ -3055,6 +3055,12 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
 
     ggml_tensor * cached_dsa_mask = nullptr;
     ggml_tensor * gdp_tf_ctrl     = nullptr; // I32 [8, n_seqs]: per-step control block for LLAMA_M5_GDP_TAPEFOLD=1
+
+    int         mtp_layer_il = -1;
+    llama_layer mtp_layer_remapped {};
+    const llama_layer & lw(int il) const {
+        return il == mtp_layer_il ? mtp_layer_remapped : model.layers[il];
+    }
 };
 
 struct llama_model_nemochonk : public llama_model_base {

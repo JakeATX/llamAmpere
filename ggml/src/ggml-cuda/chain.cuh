@@ -21,6 +21,7 @@ enum tq_chain_code {
     TQ_CHAIN_RELU,
     TQ_CHAIN_NEG,
     TQ_CHAIN_SQR,
+    TQ_CHAIN_TANH,
 };
 
 struct tq_chain_desc {

@@ -422,6 +422,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-tsplit-half-sync PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-tsplit-rotblk.cpp LABEL behavior)
     target_include_directories(test-tsplit-rotblk PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_build_and_test(test-nano-hybrid-tp.cpp LABEL behavior)
+    target_include_directories(test-nano-hybrid-tp PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)

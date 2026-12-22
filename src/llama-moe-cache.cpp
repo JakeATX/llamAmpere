@@ -14,6 +14,7 @@
 #include "llama-moe-ram-tier.h"
 #include "llama-moe-onegraph.h"
 #include "llama-moe-og-exact.h"
+#include "llama-moe-og-cpu-split.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-idle-prefetch.h"
 #include "ggml-h2d-budget.h"
@@ -625,6 +626,7 @@ struct llama_moe_cache::impl {
     // Device tensors [n_expert] F32 live in each device's persistent prior_buf (1 KiB/layer; immune to resize/KVTAIL).
     float    prior_vram_bonus = 0.0f;
     float    prior_ram_bonus  = 0.0f;
+    int32_t  prior_protect_top = 0;
     bool     prior_on         = false;
     bool     prior_engaged_logged = false;
     bool     prior_dirty_all  = false;
@@ -1050,7 +1052,8 @@ struct llama_moe_cache::impl {
     // Multi-GPU ONEGRAPH shared portable host-expert pins (declared before og_devs so pins outlive every worker)
     void (*og_shared_unpin)(void *) = nullptr;
     std::vector<void *> og_shared_pins;
-    std::vector<std::unique_ptr<llama_moe_og>> og_devs; // indexed by device id
+    std::vector<std::unique_ptr<llama_moe_og>> og_devs;
+    std::unique_ptr<llama_moe_og_cpu_pool>     og_cs_pool; // indexed by device id
 
     void og_ram_stage_clear() {
         for (auto & d : devices) {
@@ -1279,6 +1282,20 @@ struct llama_moe_cache::impl {
             ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
         prior_vram_bonus = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_BONUS");
         prior_ram_bonus  = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS");
+        prior_protect_top = 0;
+        if (const char * pt = getenv("LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP"); pt && pt[0]) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(pt, &end, 10);
+            if (errno != 0 || end == pt || *end != '\0' || v < 0 || v > 64) {
+                if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] bad LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP '%s' (want 0..64): using 0\n",
+                            __func__, pt);
+                }
+            } else {
+                prior_protect_top = (int32_t) v;
+            }
+        }
         if (prior_ram_bonus > 0.0f && ram_tier == nullptr) {
             if (!no_alloc) {
                 LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_RAM_BONUS=%.4f ignored: RAM tier inactive\n",
@@ -1288,9 +1305,16 @@ struct llama_moe_cache::impl {
         }
         prior_n_expert = (int32_t) model.hparams.n_expert;
         prior_on       = (prior_vram_bonus > 0.0f || prior_ram_bonus > 0.0f) && prior_n_expert > 0 && (!tsplit || ep2);
+        if (prior_on && prior_protect_top >= n_expert_used && n_expert_used > 0) {
+            if (!no_alloc) {
+                LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP=%d >= n_expert_used=%d: disabling cache prior (all picks stay unbiased)\n",
+                        __func__, prior_protect_top, n_expert_used);
+            }
+            prior_on = false;
+        }
         if (prior_on && !no_alloc) {
-            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f (prompt processing 100%% unbiased)\n",
-                    __func__, prior_vram_bonus, prior_ram_bonus);
+            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f protect_top=%d (prompt processing 100%% unbiased)\n",
+                    __func__, prior_vram_bonus, prior_ram_bonus, prior_protect_top);
         }
         if (ssd_skip_budget > 0.0f && og_skip_on && !no_alloc) {
             LLAMA_LOG_WARN("%s: [OG-SKIP] low-weight cold-route skipping on the DEVICE inside ONEGRAPH (decode only, lossy): rank_floor=%d budget=%.2f, unscaled weights\n",
@@ -2083,12 +2107,41 @@ struct llama_moe_cache::impl {
             const int32_t id = active_ids[0];
             auto merged = collect_merged_pins(-1);
             const bool exact_pf_arg = want_exact_pf && want_og == 1;
+            const bool want_cs = llama_moe_og_cpu_pool::enabled() && want_og == 1 && !exact_pf_arg &&
+                    ram_tier == nullptr && model.arch == LLM_ARCH_NEMOCHONK;
             og_devs[id].reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
-                           std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(id, rec, copies, upd); },
+                           std::vector<std::pair<int32_t, int32_t>> & upd,
+                           ggml_moe_og_cs_slot * cs_slot) { return og_serve(id, rec, copies, upd, cs_slot); },
                 [this, id](int32_t * table) { og_snapshot(id, table); },
                 want_og, exact_pf_arg ? 0 : og_pf_k, exact_pf_arg ? 0 : og_pf_budget, /*pre_pinned=*/false, exact_pf_arg,
-                exact_pf_arg ? false : og_idle_pf_on));
+                exact_pf_arg ? false : og_idle_pf_on, want_cs));
+            if (want_cs && og_devs[id] && og_devs[id]->cpu_split_active()) {
+                auto pool = std::make_unique<llama_moe_og_cpu_pool>();
+                int n_reg = 0;
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    const layer & l = layers[il];
+                    if (l.ig < 0 || l.experts.size() != 2) { continue; }
+                    const ggml_tensor * up = nullptr;
+                    const ggml_tensor * dn = nullptr;
+                    for (const ggml_tensor * w : l.experts) {
+                        if (!w) { continue; }
+                        if (strstr(w->name, "up_exps") != nullptr) { up = w; }
+                        else if (strstr(w->name, "down_exps") != nullptr) { dn = w; }
+                    }
+                    if (up && dn && pool->register_layer((int32_t) il, up, dn, model.hparams.relu_clamp)) {
+                        ++n_reg;
+                    }
+                }
+                if (n_reg > 0 && pool->start_and_probe(og_early)) {
+                    og_cs_pool = std::move(pool);
+                    if (ggml_moe_og_cs_ring * csr = og_devs[id]->cpu_split_ring()) {
+                        csr->min_misses = og_cs_pool->min_misses();
+                    }
+                } else {
+                    LLAMA_LOG_WARN("%s: [ONEGRAPH-CPU-SPLIT] off: no eligible Nano layers registered (%d)\n", __func__, n_reg);
+                }
+            }
             if (og_early && og_devs[id] && want_og == 1) {
                 LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank; LLAMA_MOE_OG_EARLY_DEMAND=0 disables)\n",
                         __func__, og_id_limit);
@@ -2162,7 +2215,8 @@ struct llama_moe_cache::impl {
             auto dev_merged = collect_merged_pins(id);
             og_devs[id].reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), dev_merged,
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
-                           std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(id, rec, copies, upd); },
+                           std::vector<std::pair<int32_t, int32_t>> & upd,
+                           ggml_moe_og_cs_slot * cs_slot) { return og_serve(id, rec, copies, upd, cs_slot); },
                 [this, id](int32_t * table) { og_snapshot(id, table); },
                 want_og, /*pf_k=*/0, /*pf_budget=*/0, /*pre_pinned=*/true));
             if (!og_devs[id]) {
@@ -2423,9 +2477,9 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    // fork (ONEGRAPH): the worker's half of copy(): same plan, the GPU does the copies (no CPU part)
+    // fork (ONEGRAPH): the worker's half of copy(): same plan, the GPU does the copies (plus optional CPU-split misses)
     int og_serve(int32_t dev_id, const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
-                 std::vector<std::pair<int32_t, int32_t>> & upd) {
+                 std::vector<std::pair<int32_t, int32_t>> & upd, ggml_moe_og_cs_slot * cs_slot = nullptr) {
         const int32_t il = rec.layer;
         if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || rec.n_used <= 0 ||
                 rec.n_ids <= 0 || rec.n_ids > og_id_limit || rec.n_ids % rec.n_used != 0) {
@@ -2444,18 +2498,83 @@ struct llama_moe_cache::impl {
         if (xbyte_on) {
             xbyte_count(g, ci, rec.ids, (size_t) rec.n_ids, rec.n_used);
         }
+
+        // ONEGRAPH CPU-split: partition missed experts between host CPU pool and GPU PCIe upload without evicting VRAM slots.
+        size_t n_cpu_exp = 0;
+        int32_t eff_ids[GGML_MOE_OG_RECORD_IDS];
+        for (int32_t i = 0; i < rec.n_ids; ++i) { eff_ids[i] = rec.ids[i]; }
+        if (cs_slot != nullptr && cs_slot->seq == rec.seq) {
+            for (int32_t i = 0; i < rec.n_ids; ++i) { cs_slot->route_to_cpu[i] = -1; }
+            cs_slot->n_route = 0;
+            const bool can_cs = og_cs_pool && og_cs_pool->layer_ok(il) && ram_tier == nullptr &&
+                    verify_rows.empty() && rec.n_ids <= GGML_MOE_OG_CS_MAX_ROUTES;
+            if (can_cs) {
+                const int32_t * smap = g.lru.slot_map[ci];
+                std::vector<llama_moe_og_cs_plan_item> misses;
+                misses.reserve(16);
+                for (int32_t i = 0; i < rec.n_ids; ++i) {
+                    const int32_t e = rec.ids[i];
+                    if (e < 0 || e >= g.lru.n_expert || smap[e] < g.n_slots) { continue; }
+                    bool found = false;
+                    for (auto & m : misses) {
+                        if (m.expert == e) { m.count++; found = true; break; }
+                    }
+                    if (!found) { misses.push_back({ e, 1 }); }
+                }
+                std::vector<int32_t> cpu_exps;
+                og_cs_pool->plan_split(il, misses, cpu_exps);
+                if (!cpu_exps.empty()) {
+                    llama_moe_og_cs_job job;
+                    job.seq      = rec.seq;
+                    job.layer    = il;
+                    job.n_exp    = (int32_t) cpu_exps.size();
+                    job.n_tokens = rec.n_ids / rec.n_used;
+                    job.slot     = cs_slot;
+                    int32_t nr = 0;
+                    for (int32_t ei = 0; ei < job.n_exp; ++ei) {
+                        const int32_t e = cpu_exps[ei];
+                        job.expert[ei] = e;
+                        job.first[ei]  = nr;
+                        for (int32_t q = 0; q < rec.n_ids; ++q) {
+                            if (rec.ids[q] == e) {
+                                cs_slot->route_to_cpu[q] = (int8_t) nr;
+                                job.tok_of[nr]           = q / rec.n_used;
+                                eff_ids[q]               = -1;
+                                ++nr;
+                            }
+                        }
+                    }
+                    job.first[job.n_exp] = nr;
+                    job.n_route          = nr;
+                    cs_slot->n_route     = nr;
+                    n_cpu_exp            = (size_t) job.n_exp;
+                    og_cs_pool->submit(job);
+                } else {
+                    ggml_moe_og_store_rel(&cs_slot->done, rec.seq);
+                }
+            } else {
+                ggml_moe_og_store_rel(&cs_slot->done, rec.seq);
+            }
+        }
+
         dev.og_ids.clear();
         dev.og_ids.reserve(rec.n_ids);
         for (int32_t i = 0; i < rec.n_ids; ++i) {
-            if (rec.ids[i] >= 0 && rec.ids[i] < g.lru.n_expert) {
-                dev.og_ids.push_back(rec.ids[i]);
+            if (eff_ids[i] >= 0 && eff_ids[i] < g.lru.n_expert) {
+                dev.og_ids.push_back(eff_ids[i]);
             }
         }
         if (!verify_rows.empty() && ci == il && verify_rows.size() == (size_t) (rec.n_ids / rec.n_used)) {
-            dev.og_ids.assign(rec.ids, rec.ids + rec.n_ids);
+            dev.og_ids.assign(eff_ids, eff_ids + rec.n_ids);
         }
         const bool verify = record_verify(il, ci, rec.n_used, dev.og_ids);
         if (dev.og_ids.empty()) {
+            if (n_cpu_exp > 0) {
+                std::lock_guard<std::mutex> slk(stats_mu);
+                stats & st = (size_t) rec.n_ids <= (size_t) 8 * n_expert_used ? stats_small : stats_large;
+                st.misses += n_cpu_exp;
+                st.cpu    += n_cpu_exp;
+            }
             return 0;
         }
         size_t n_hit = 0;
@@ -2544,9 +2663,10 @@ struct llama_moe_cache::impl {
         }
         {
             std::lock_guard<std::mutex> slk(stats_mu);
-            stats & st = dev.og_ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+            stats & st = (size_t) rec.n_ids <= (size_t) 8*n_expert_used ? stats_small : stats_large;
             st.hits   += n_hit;
-            st.misses += dev.og_fills.size();
+            st.misses += dev.og_fills.size() + n_cpu_exp;
+            st.cpu    += n_cpu_exp;
             st.bytes  += bytes;
             const llama_moe_og * dev_og = og_for_dev(dev_id);
             const bool exact_exec = dev_og != nullptr && dev_og->exact_pf_active() && dev_og->in_exact_serve();
@@ -2726,7 +2846,8 @@ struct llama_moe_cache::impl {
     // fork (ONEGRAPH skip, flag LLAMA_MOE_OG_SKIP=1, off by default): the SSD-skip rule runs on the device inside the ONEGRAPH lookup, so it stacks
     // with the page-locked path (the host skip needs zero slots, which switch ONEGRAPH off). Same knobs: LLAMA_MOE_SSD_SKIP_BUDGET / _RANK_FLOOR.
     const bool og_skip_on = [] { const char * e = getenv("LLAMA_MOE_OG_SKIP"); return e && e[0] && atoi(e) == 1; }();
-    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * skip_weights = nullptr) const {
+    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used,
+            ggml_tensor * skip_weights = nullptr, ggml_tensor * x_latent = nullptr) const {
         if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens < 1 || n_tokens > 8 ||
                 n_tokens*n_used > og_id_limit || n_tokens*n_expert_used > og_id_limit || ggml_nelements(ids) != n_tokens*n_used) {
             return nullptr;
@@ -2737,12 +2858,31 @@ struct llama_moe_cache::impl {
                 (ggml_nelements(ids) > GGML_MOE_OG_MAX_IDS && g.ref.size()*ggml_nelements(ids) > GGML_MOE_OG_MAX_COPY)) {
             return nullptr;
         }
-        ggml_tensor * node = g.n_slots > 0 ? dev_og->slots(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used) : nullptr;
+        ggml_tensor * xl = (x_latent && og_cs_pool && og_cs_pool->layer_ok(il) && dev_og->cpu_split_active()) ? x_latent : nullptr;
+        ggml_tensor * node = g.n_slots > 0 ? dev_og->slots(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, xl) : nullptr;
         if (node && skip_weights && og_skip_on && ssd_skip_budget > 0.0f && ggml_nelements(skip_weights) == ggml_nelements(ids) &&
                 skip_weights->type == GGML_TYPE_F32 && ggml_is_contiguous(skip_weights)) {
             node = ggml_moe_og_slots_skip(ctx, node, skip_weights, ssd_skip_budget, ssd_skip_rank_floor);
         }
         return node;
+    }
+
+    bool og_cpu_split_layer_ok(int32_t il) const {
+        if (is_suspended || !og_cs_pool || !og_cs_pool->layer_ok(il) || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og != nullptr && dev_og->cpu_split_active();
+    }
+
+    ggml_tensor * og_cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t il, int64_t n_used) const {
+        if (!og_cpu_split_layer_ok(il)) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->cpu_join(ctx, experts, canon[il], il, g.n_slots, (int32_t) n_used);
     }
 
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
@@ -3907,6 +4047,17 @@ struct llama_moe_cache::impl {
                         moe_cache_lru::n_class - 1, floor_cls);
             }
         }
+        double soft_mult = 1.0;
+        if (const char * sm = getenv("LLAMA_MOE_CACHE_PRIOR_SOFT_MULT"); sm && sm[0]) {
+            char * end = nullptr;
+            errno = 0;
+            const double v = strtod(sm, &end);
+            if (errno == 0 && end && *end == 0 && std::isfinite(v) && v >= 1.0 && v <= 1024.0) {
+                soft_mult = v;
+            } else {
+                LLAMA_LOG_WARN("%s: [PFPRIOR] bad LLAMA_MOE_CACHE_PRIOR_SOFT_MULT '%s' (want 1..1024): using 1.0\n", __func__, sm);
+            }
+        }
         const int32_t n_route = (int32_t) model.hparams.n_expert;
         // bucket maps of split layers, read once: router id -> local id (or -1) for the hot and the cold bank
         std::vector<std::vector<int32_t>> bmap[2];
@@ -3992,6 +4143,7 @@ struct llama_moe_cache::impl {
             auto & lru = g.lru;
             lru.prior_rank.assign(lru.crf.size(), 0);
             lru.prior_class = floor_cls;
+            lru.prior_soft_mult = (float) soft_mult;
             lru.prior_keep = keep;
             lru.prior_limit = (int32_t) (keep * g.n_slots);
             for (size_t k = 0; k < u.size(); ++k) {
@@ -4017,9 +4169,15 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior has no protected keys at this cache size (keep %.2f)\n", __func__, keep);
             return;
         }
-        LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get class floor %d (keep %.2f of each "
-                "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, floor_cls, keep, n_lines,
-                n_used, n_skip);
+        if (soft_mult > 1.0) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get soft decay %.2fx (keep %.2f of each "
+                    "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, soft_mult, keep, n_lines,
+                    n_used, n_skip);
+        } else {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get class floor %d (keep %.2f of each "
+                    "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, floor_cls, keep, n_lines,
+                    n_used, n_skip);
+        }
     }
 
     // the slot map and the slot owners agree both ways, for every group: slot s holds key k <=> slot_map[layer(k)][expert(k)] == s.
@@ -4231,7 +4389,19 @@ struct llama_moe_cache::impl {
 
     ~impl() {
         // Stop every ONEGRAPH worker before tearing down shared pins, staging buffers, banks, or logging final stats.
+        if (og_cs_pool) {
+            for (auto & p : og_devs) {
+                if (p) { p->quiesce(); }
+            }
+            og_cs_pool->drain();
+            const ggml_moe_og_cs_ring * csr = nullptr;
+            for (const auto & p : og_devs) {
+                if (p && p->cpu_split_ring()) { csr = p->cpu_split_ring(); break; }
+            }
+            og_cs_pool->log_summary(csr);
+        }
         og_devs.clear();
+        og_cs_pool.reset();
         og_shared_pins_clear();
         og_ram_stage_clear();
         if (prefetch) {
@@ -6027,8 +6197,10 @@ struct llama_moe_cache::impl {
                             const double tier = lru.is_prior_floor(key) ? -3.0 : (c == moe_cache_lru::ARC_LIST_T2 ? -2.0 : -1.0);
                             score.push_back({ tier - (double) pos * 1e-7, key });
                         } else {
-                            const int64_t age = lru.clock[lru.key_layer(key)] - lru.last_use[key];
-                            score.push_back({ std::ldexp((double) age, -c), key });
+                            const int64_t age  = lru.clock[lru.key_layer(key)] - lru.last_use[key];
+                            const double  base = std::ldexp((double) age, -c);
+                            const double  mult = lru.is_prior_soft(key) ? (double) lru.prior_soft_mult : 1.0;
+                            score.push_back({ base / mult, key });
                         }
                     }
                 }
@@ -7138,8 +7310,17 @@ void llama_moe_cache::request_end() {
     pimpl->request_end();
 }
 
-ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * skip_weights) const {
-    return pimpl->og_slots(ctx, ids, il, n_tokens, n_expert_used, skip_weights);
+ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+        ggml_tensor * skip_weights, ggml_tensor * x_latent) const {
+    return pimpl->og_slots(ctx, ids, il, n_tokens, n_expert_used, skip_weights, x_latent);
+}
+
+bool llama_moe_cache::og_cpu_split_layer_ok(int32_t il) const {
+    return pimpl->og_cpu_split_layer_ok(il);
+}
+
+ggml_tensor * llama_moe_cache::og_cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t il, int64_t n_expert_used) const {
+    return pimpl->og_cpu_join(ctx, experts, il, n_expert_used);
 }
 
 bool llama_moe_cache::og_skip_enabled() const {
@@ -7377,6 +7558,10 @@ bool llama_moe_cache::cache_prior_enabled() const {
     return pimpl->prior_on;
 }
 
+int32_t llama_moe_cache::cache_prior_protect_top() const {
+    return pimpl->prior_protect_top;
+}
+
 ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
     if (!pimpl->prior_on || pimpl->is_suspended || model_il < 0 || (size_t) model_il >= pimpl->prior_bias.size()) {
         return nullptr;
@@ -7427,8 +7612,8 @@ float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens, const std::vecto
     }
     if (og_log_il >= 0) {
         m.prior_engaged_logged = true;
-        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, nonzero_experts=%d/%d, onegraph=1)\n",
-                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, og_log_nz, m.prior_n_expert);
+        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, nonzero_experts=%d/%d, onegraph=1)\n",
+                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, m.prior_protect_top, og_log_nz, m.prior_n_expert);
     }
     return on ? 1.0f : 0.0f;
 }

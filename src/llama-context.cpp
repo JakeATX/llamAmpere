@@ -1141,7 +1141,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     };
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
-            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP) &&
+            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) &&
             model.hparams.n_layer_nextn == 1 &&
             model.hparams.n_layer() < model.layers.size() &&
             !has_hadamard_weights(model) &&
@@ -1212,6 +1212,15 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     layer.ffn_gate_shexp, layer.ffn_gate_shexp_s,
                     layer.ffn_up_shexp, layer.ffn_up_shexp_s,
                     layer.ffn_down_shexp, layer.ffn_down_shexp_s,
+                    layer.indexer_q_norm, layer.indexer_q_norm_b,
+                    layer.indexer_k_norm, layer.indexer_k_norm_b,
+                    layer.indexer_attn_q_b, layer.indexer_attn_k, layer.indexer_proj,
+                    layer.ffn_norm, layer.ffn_pre_exp_norm, layer.ffn_exp_probs_b,
+                    layer.ffn_latent_down, layer.ffn_latent_up, layer.ffn_routed_norm,
+                    layer.ffn_exps_perm,
+                    layer.ffn_up_exps_hot, layer.ffn_down_exps_hot,
+                    layer.ffn_up_exps_cold, layer.ffn_down_exps_cold,
+                    layer.ffn_exps_bucket_hot_map, layer.ffn_exps_bucket_cold_map,
                     layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
                 };
                 const llama_model * borrow_model = cparams.ctx_other != nullptr ? llama_get_model(cparams.ctx_other) : nullptr;
@@ -1256,11 +1265,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         continue;
                     }
                     ggml_backend_meta_split_state ss {};
-                    const bool is_mirrored = ggml_backend_meta_get_tensor_split_state(t, &ss, nullptr) &&
-                            ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ss.n_segments == 1 && ss.nr[0] == 1;
-                    if (is_mirrored) {
+                    const bool has_ss = ggml_backend_meta_get_tensor_split_state(t, &ss, nullptr) &&
+                            ss.n_segments == 1 && ss.nr[0] == 1;
+                    const bool is_mirrored = has_ss && ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                    const bool is_owned_none = has_ss && ss.axis == GGML_BACKEND_SPLIT_AXIS_NONE &&
+                            (size_t) idx < GGML_BACKEND_META_MAX_DEVICES && ss.ne[(size_t) idx] > 0;
+                    if (is_mirrored || is_owned_none) {
                         if (!model.no_alloc()) {
-                            ggml_tensor * st = ggml_backend_meta_buffer_get_simple_tensor(t, (size_t) idx, /*mirrored_only =*/ true);
+                            ggml_tensor * st = ggml_backend_meta_buffer_get_simple_tensor(t, (size_t) idx, /*mirrored_only =*/ is_mirrored);
                             if (st != nullptr) {
                                 alias_list.emplace_back(t, st);
                                 continue;
@@ -1593,11 +1605,31 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (!model.no_alloc() && !getenv("LLAMA_LEAN_PROMPT")) {
         bool lean = false;
         size_t free = 0, total = 0;
-        if (model.hparams.n_expert > 0 && !model.devices.empty() &&
-            ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            const char * e = getenv("LLAMA_UB_SMALL_CARD_FREE_MIB");
-            ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
-            lean = card_is_small_total && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
+        if (model.hparams.n_expert > 0 && !model.devices.empty()) {
+            const auto dtype = ggml_backend_dev_type(model.devices[0].dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
+            } else if (dtype == GGML_BACKEND_DEVICE_TYPE_META) {
+                const size_t n_phys = ggml_backend_meta_dev_n_devs(model.devices[0].dev);
+                size_t min_free = SIZE_MAX;
+                for (size_t p = 0; p < n_phys; ++p) {
+                    ggml_backend_dev_t pdev = ggml_backend_meta_dev_simple_dev(model.devices[0].dev, p);
+                    if (!pdev || ggml_backend_dev_type(pdev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    size_t pf = 0, pt = 0;
+                    ggml_backend_dev_memory(pdev, &pf, &pt);
+                    if (pf < min_free) {
+                        min_free = pf;
+                        total    = pt;
+                    }
+                }
+                if (min_free != SIZE_MAX) {
+                    free = min_free;
+                }
+            }
+            if (total > 0) {
+                const char * e = getenv("LLAMA_UB_SMALL_CARD_FREE_MIB");
+                lean = card_is_small_total && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
+            }
         }
 #ifdef _WIN32
         _putenv_s("LLAMA_LEAN_PROMPT", lean ? "1" : "0");
@@ -2090,6 +2122,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 for (const auto & [name, t] : model.tensors_by_name) {
                     if (t == model.tok_embd || t->buffer == nullptr) {
                         continue;
+                    }
+                    if (name.size() >= 21 && name.compare(name.size() - 21, 21, ".ffn_exps_perm.weight") == 0) {
+                        continue; // load-time MoE bucket permutation table, never a compute weight
                     }
                     if (ggml_backend_buffer_is_host(t->buffer)) {
                         tsplitbs_host_weight = name.c_str();

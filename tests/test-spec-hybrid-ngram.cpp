@@ -5,7 +5,6 @@
 #include "gguf.h"
 #include "speculative.h"
 #include "speculative-hybrid-ngram.h"
-#include "test-portable-env.h"
 
 #include <cassert>
 #include <chrono>
@@ -680,7 +679,8 @@ static void test_rs_wide_disabled_and_nemochonk_default() {
     assert(st.max_k == rs_cap);
 
     // 2. Verify nemochonk arch-defaults sets LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE=0,
-    //    honoring user=1 override and LLAMA_DEFAULTS=legacy.
+    //    LLAMA_MOE_CACHE_PRIOR_BONUS=0.04, and GGML_MOE_CPU_SPLIT=1 (np=1 only),
+    //    honoring explicit user overrides and LLAMA_DEFAULTS=legacy.
     const std::string tmp_gguf = (std::filesystem::temp_directory_path() / "test_nemochonk_rs_wide_default.gguf").string();
     {
         struct gguf_context * gctx = gguf_init_empty();
@@ -690,38 +690,71 @@ static void test_rs_wide_disabled_and_nemochonk_default() {
         gguf_free(gctx);
     }
     auto restore_env = [](const char * k, const char * old_v) {
-        if (old_v) { setenv(k, old_v, 1); } else { unsetenv(k); }
+        test_set_env(k, old_v);
     };
-    const char * old_wide = std::getenv("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE");
+    const char * old_wide  = std::getenv("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE");
     const std::string old_wide_s = old_wide ? old_wide : "";
-    const char * old_def  = std::getenv("LLAMA_DEFAULTS");
-    const std::string old_def_s  = old_def  ? old_def  : "";
+    const char * old_prior = std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS");
+    const std::string old_prior_s = old_prior ? old_prior : "";
+    const char * old_cs    = std::getenv("GGML_MOE_CPU_SPLIT");
+    const std::string old_cs_s = old_cs ? old_cs : "";
+    const char * old_def   = std::getenv("LLAMA_DEFAULTS");
+    const std::string old_def_s = old_def ? old_def : "";
 
     common_params p;
     p.model.path = tmp_gguf;
+    p.n_parallel = 1;
 
-    // Default nemochonk -> sets RS_WIDE=0
-    unsetenv("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE");
-    unsetenv("LLAMA_DEFAULTS");
+    // Default nemochonk (np=1) -> sets RS_WIDE=0, CACHE_PRIOR=0.04, CPU_SPLIT=1
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", nullptr);
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", nullptr);
+    test_set_env("GGML_MOE_CPU_SPLIT", nullptr);
+    test_set_env("LLAMA_DEFAULTS", nullptr);
     common_arch_defaults_rearm();
     common_arch_defaults_apply(p);
     assert(!common_spec_hybrid_ngram_params::rs_wide_enabled());
+    assert(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr &&
+           std::strcmp(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS"), "0.04") == 0);
+    assert(std::getenv("GGML_MOE_CPU_SPLIT") != nullptr &&
+           std::strcmp(std::getenv("GGML_MOE_CPU_SPLIT"), "1") == 0);
 
-    // Explicit user RS_WIDE=1 -> preserved
-    setenv("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "1", 1);
-    unsetenv("LLAMA_DEFAULTS");
+    // Multi-user (np=2) -> CPU_SPLIT stays unset, CACHE_PRIOR still 0.04
+    p.n_parallel = 2;
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", nullptr);
+    test_set_env("GGML_MOE_CPU_SPLIT", nullptr);
+    test_set_env("LLAMA_DEFAULTS", nullptr);
+    common_arch_defaults_rearm();
+    common_arch_defaults_apply(p);
+    assert(std::getenv("GGML_MOE_CPU_SPLIT") == nullptr);
+    assert(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr &&
+           std::strcmp(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS"), "0.04") == 0);
+
+    // Explicit user overrides -> preserved
+    p.n_parallel = 1;
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "1");
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", "0");
+    test_set_env("GGML_MOE_CPU_SPLIT", "0");
+    test_set_env("LLAMA_DEFAULTS", nullptr);
     common_arch_defaults_rearm();
     common_arch_defaults_apply(p);
     assert(common_spec_hybrid_ngram_params::rs_wide_enabled());
+    assert(std::strcmp(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS"), "0") == 0);
+    assert(std::strcmp(std::getenv("GGML_MOE_CPU_SPLIT"), "0") == 0);
 
-    // LLAMA_DEFAULTS=legacy -> does not set RS_WIDE=0 (stays true)
-    unsetenv("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE");
-    setenv("LLAMA_DEFAULTS", "legacy", 1);
+    // LLAMA_DEFAULTS=legacy -> does not set RS_WIDE=0, CACHE_PRIOR, or CPU_SPLIT
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", nullptr);
+    test_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", nullptr);
+    test_set_env("GGML_MOE_CPU_SPLIT", nullptr);
+    test_set_env("LLAMA_DEFAULTS", "legacy");
     common_arch_defaults_rearm();
     common_arch_defaults_apply(p);
     assert(common_spec_hybrid_ngram_params::rs_wide_enabled());
+    assert(std::getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") == nullptr);
+    assert(std::getenv("GGML_MOE_CPU_SPLIT") == nullptr);
 
     restore_env("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", old_wide ? old_wide_s.c_str() : nullptr);
+    restore_env("LLAMA_MOE_CACHE_PRIOR_BONUS", old_prior ? old_prior_s.c_str() : nullptr);
+    restore_env("GGML_MOE_CPU_SPLIT", old_cs ? old_cs_s.c_str() : nullptr);
     restore_env("LLAMA_DEFAULTS", old_def ? old_def_s.c_str() : nullptr);
     common_arch_defaults_rearm();
     std::remove(tmp_gguf.c_str());

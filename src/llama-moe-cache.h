@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
@@ -127,7 +128,10 @@ public:
     void   request_end();
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
     // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.
-    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * skip_weights = nullptr) const;
+    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+            ggml_tensor * skip_weights = nullptr, ggml_tensor * x_latent = nullptr) const;
+    bool          og_cpu_split_layer_ok(int32_t il) const;
+    ggml_tensor * og_cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t il, int64_t n_expert_used) const;
     bool          og_skip_enabled() const; // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1 + LLAMA_MOE_SSD_SKIP_BUDGET): the device drops low-weight cold routes
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
     bool          og_prefetch_active() const;
@@ -184,6 +188,7 @@ public:
     // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
+    int32_t       cache_prior_protect_top() const;
     ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
     // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
     // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
@@ -299,6 +304,27 @@ static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n
 static inline ggml_tensor * llama_moe_cache_prior_apply(
         ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * prior_b, ggml_tensor * scale) {
     return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
+}
+
+// Top-rank-protected decode-only Cache-Prior selection:
+// keeps the top `protect_top` experts from the UNBIASED router scores unchanged, fills the remaining
+// `n_expert_used - protect_top` tail slots in order from `unbiased + scale * prior_b` strictly
+// deduplicated against the protected top-R indices, and returns contiguous [n_expert_used, n_tokens] I32.
+// Zero host syncs, CUDA-graph safe; when scale == 0 (prefill / PROMPT), yields unbiased top-K.
+// Caller must ensure 1 <= protect_top < n_expert_used <= unbiased->ne[0].
+static inline ggml_tensor * llama_moe_cache_prior_apply_protect_top(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b, ggml_tensor * scale,
+        int32_t n_expert_used, int32_t protect_top) {
+    const int64_t E = unbiased->ne[0];
+    const int64_t T = unbiased->ne[1];
+    ggml_tensor * biased    = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
+    ggml_tensor * top_r_c   = ggml_cont(ctx, ggml_argsort_top_k(ctx, unbiased, protect_top));
+    ggml_tensor * biased_3d = ggml_reshape_3d(ctx, biased, 1, E, T);
+    ggml_tensor * neg_inf   = ggml_fill(ctx, ggml_reshape_3d(ctx, ggml_cast(ctx, top_r_c, GGML_TYPE_F32), 1, protect_top, T), -INFINITY);
+    ggml_tensor * masked_3d = ggml_set_rows(ctx, biased_3d, neg_inf, top_r_c);
+    ggml_tensor * masked_2d = ggml_reshape_2d(ctx, masked_3d, E, T);
+    ggml_tensor * tail_c    = ggml_cont(ctx, ggml_argsort_top_k(ctx, masked_2d, n_expert_used - protect_top));
+    return ggml_concat(ctx, top_r_c, tail_c, 0);
 }
 
 // Pure decode-only Cache-Prior bonus builder (unit-tested directly):

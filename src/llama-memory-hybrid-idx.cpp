@@ -322,15 +322,34 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         ggml_type type_k_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_k;
         ggml_type type_v_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_v; // no V rows are cached
         // NemoChonk: the model's indexer keys are FP8 (dsa.fp8_indexer), Jake 12-17: 8-bit indexer keys on every target.
-        // Q8_0 has a GET_ROWS kernel and a lightning-indexer scorer on CUDA and CPU, and is not a rotating type, so it
-        // also fits beside an SJ-KVaRN attention cache. LLAMA_NC_IDX_TYPE=f16 restores 16-bit keys.
+        // Q8_0 / Q4_0 have GET_ROWS / SET_ROWS kernels and lightning-indexer scorers on CUDA and CPU, and are not
+        // rotating types, so they sit cleanly beside an SJ-KVaRN attention cache. LLAMA_NC_IDX_TYPE=f16|q4_0 overrides
+        // the default Q8_0.
         if (model.arch == LLM_ARCH_NEMOCHONK) {
             const char * e = std::getenv("LLAMA_NC_IDX_TYPE");
             const bool want_f16 = e != nullptr && std::strcmp(e, "f16") == 0;
+            const bool want_q4  = e != nullptr && std::strcmp(e, "q4_0") == 0;
             const bool q8_ok    = model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0;
-            type_k_idx = type_v_idx = (want_f16 || !q8_ok) ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
+            const bool q4_ok    = model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q4_0) == 0;
+            type_k_idx = type_v_idx = want_f16 ? GGML_TYPE_F16
+                                    : (want_q4 && q4_ok) ? GGML_TYPE_Q4_0
+                                    : q8_ok ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
         }
         const bool      unified_idx = unified && !sj_kvarn.enabled();
+
+        if (llama_nemochonk_idx_unified_trap(model.arch, model.split_mode(), unified, sj_kvarn.enabled(), sj_kvarn.shared_pool, n_seq_max)) {
+            const char * ok_env = std::getenv("LLAMA_NC_IDX_UNIFIED_OK");
+            const bool allow_override = ok_env != nullptr && std::atoi(ok_env) != 0;
+            LLAMA_LOG_WARN("%s: --kv-unified with SJ-KVaRN on nemochonk -sm tensor allocates %u separate indexer streams "
+                    "of %u cells each (%ux indexer VRAM; shared indexer pool not yet supported); omit --kv-unified for exact 1x indexer allocation\n",
+                    __func__, n_seq_max, kv_size, n_seq_max);
+            if (!allow_override) {
+                throw std::runtime_error(format(
+                        "nemochonk -sm tensor with SJ-KVaRN does not support --kv-unified for n_seq_max=%u "
+                        "(would allocate %ux indexer VRAM = %u streams x %u cells); omit --kv-unified or set LLAMA_NC_IDX_UNIFIED_OK=1 to override",
+                        n_seq_max, n_seq_max, n_seq_max, kv_size));
+            }
+        }
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n", __func__, kv_size, ggml_type_name(type_k_idx));
 

@@ -414,15 +414,11 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     }
 
     // the fused linear-attention op keeps a 128 x 64 state per head instead of the padded 128 x 128; the choice sizes the
-    // recurrent cache rows, so it is made here and not per graph
+    // recurrent cache rows, so it is made here and not per graph. Under -sm tensor, GDP layers split 50/50 by whole
+    // 4-head units (falling back cleanly to mirrored GDP if H is not divisible by 4 * n_devices).
     hparams.ssm_gdp_tapefold = nc_gdp_tapefold_requested();
     hparams.ssm_gdp_fused    = nc_gdp_fused_requested() || hparams.ssm_gdp_tapefold;
     if (hparams.ssm_gdp_fused) {
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error(hparams.ssm_gdp_tapefold
-                    ? "LLAMA_M5_GDP_TAPEFOLD=1 does not support -sm tensor (layer split only)"
-                    : "LLAMA_M5_GDP_FUSED=1 does not support -sm tensor (layer split only)");
-        }
 #ifdef LLAMA_M5_HAVE_GDP_NET
         if (hparams.ssm_gdp_tapefold) {
             LLAMA_LOG_INFO("%s: [GDP-TAPEFOLD] LLAMA_M5_GDP_TAPEFOLD=1: deferred tape-fold + SMEM-fused GDP, 1-plane state %u x %u x %u per layer (max_tape=%d)\n",
@@ -672,7 +668,7 @@ struct nanopf_exact_handoff {
 static thread_local nanopf_exact_handoff nanopf_exact;
 
 ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x, ggml_tensor * routed, int il) {
-    const auto & l = model.layers[il];
+    const auto & l = lw(il);
 
     const nanopf_exact_handoff ex = nanopf_exact;
     nanopf_exact = {};
@@ -762,7 +758,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         ggml_tensor * k,
         ggml_tensor * v,
         int           il) {
-    const auto & l = model.layers[il];
+    const auto & l = lw(il);
     const auto * mctx_cur = inp->mctx;
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr && mctx_idx->get_n_kv() == mctx_cur->get_n_kv() &&
@@ -909,7 +905,12 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         if (sub_tile) {
             // Sub-tile indexer score + top-k along the query axis so only [n_kv, idx_tile] F32 scores exist at once
             // (e.g. 64 MiB @ 512K, tile=32 instead of 2.0 GiB @ 512K, ub=1024).
-            top_k = ggml_fill_inplace(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_top_k, n_tok_s, 1, n_stream), 0.0f);
+            // Under -sm tensor with alternating-card DSA (ALT_ATTN=1), tk_t is SPLIT_AXIS_NONE on the owning GPU;
+            // concatenate tiles on that GPU instead of SET-ing into a MIRRORED pre-allocated tensor.
+            const bool alt_tensor = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_nemochonk_alt_attn_enabled();
+            if (!alt_tensor) {
+                top_k = ggml_fill_inplace(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_top_k, n_tok_s, 1, n_stream), 0.0f);
+            }
             for (int64_t t0 = 0; t0 < n_tok_s; t0 += idx_tile) {
                 const int64_t tt = std::min<int64_t>(idx_tile, n_tok_s - t0);
                 auto * iq_t = ggml_view_4d(ctx0, iq, d, h, tt, n_stream,
@@ -922,8 +923,12 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
                 res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, sc_t, il});
                 auto * tk_t = ggml_top_k(ctx0, sc_t, n_top_k);
                 ggml_top_k_radix_hint(tk_t);
-                top_k = ggml_set_inplace(ctx0, top_k, tk_t, top_k->nb[1], top_k->nb[2], top_k->nb[3], t0 * top_k->nb[1]);
-                ggml_build_forward_expand(gf, top_k);
+                if (alt_tensor) {
+                    top_k = top_k ? ggml_concat(ctx0, top_k, tk_t, 1) : tk_t;
+                } else {
+                    top_k = ggml_set_inplace(ctx0, top_k, tk_t, top_k->nb[1], top_k->nb[2], top_k->nb[3], t0 * top_k->nb[1]);
+                    ggml_build_forward_expand(gf, top_k);
+                }
             }
         } else {
             auto * score = ggml_lightning_indexer(ctx0, iq, ik, iw, lid_mask);
@@ -942,6 +947,14 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         // plain-op scorer (Flash: 8 heads). The h x tokens x cells intermediate is 16 GiB for 2048 tokens over 262144 cells
         // and its element count overflows the int of the CUDA unary kernels, so it is built per tile of query tokens
         // (at most 2^28 elements, 1 GiB, per intermediate) and the tiles are concatenated along the token axis
+        if (!is_reserve && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llama_nemochonk_alt_attn_enabled()) {
+            static std::atomic<int> logged_unfused_lid{-1};
+            if (llama_log_once(logged_unfused_lid)) {
+                LLAMA_LOG_WARN("%s: alternating-card DSA running plain-op indexer fallback (d=%lld, h=%lld); "
+                        "extra per-tile AllReduce occurs unless fused lightning indexer is active\n",
+                        __func__, (long long) d, (long long) h);
+            }
+        }
         ggml_tensor * score = nullptr;
         const int64_t tile  = llama_nc_indexer_tile(n_tok_s, h, n_kv_i, n_stream);
         auto * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [d, n_kv, 1, n_stream]
@@ -1012,7 +1025,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
 
 ggml_tensor * llm_build_nemochonk_base::finish_dsa_out(
         llm_graph_input_attn_kv * inp, ggml_tensor * out, ggml_tensor * V, int il) {
-    const auto & l = model.layers[il];
+    const auto & l = lw(il);
     out = build_attn_turbo_v_out(out, V, il);
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot[il]) {
@@ -1030,7 +1043,6 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
         int64_t n_stream, int il, const char ** why) {
     const auto * mctx_cur = inp->mctx;
     auto & p = sj_kvarn_pending;
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR)    { *why = "tensor-split multi-GPU (-sm tensor) is not supported"; return nullptr; }
     if (p.body == nullptr)                                { *why = "no SJ-KVaRN body (plain cache)"; return nullptr; }
     if (p.selected != nullptr || p.wush_ao != nullptr || p.kunrot || p.inksj || p.half_side >= 0 || p.swa_plain || mctx_cur->is_sj_kvarn_swa()) {
                                                             *why = "SJ-KVaRN variant (QSA / WUSH / INKKV / half / SWA) not covered"; return nullptr; }
@@ -1523,6 +1535,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
+        if (cvec && cvec->tensor_for(il) != nullptr) {
+            // streams is [n_stream, n_embd * n_tokens]; project each stream along n_embd then restore layout
+            auto * s_in   = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
+            auto * s3     = ggml_reshape_3d(ctx0, s_in, n_stream, n_embd, n_tokens);
+            auto * s_embd = ggml_cont(ctx0, ggml_permute(ctx0, s3, 1, 0, 2, 3));
+            s_embd        = build_cvec(s_embd, il);
+            auto * s_back = ggml_cont(ctx0, ggml_permute(ctx0, s_embd, 1, 0, 2, 3));
+            streams       = ggml_reshape_2d(ctx0, s_back, n_stream, n_embd * n_tokens);
+        }
         cb(streams, "l_out", il);
     }
     if (!b1_last) {
@@ -1561,7 +1582,32 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
     const int il = hparams.n_layer();
-    const auto & l = model.layers[il];
+    if (weight_remap != nullptr && !weight_remap->empty()) {
+        mtp_layer_il = il;
+        mtp_layer_remapped = model.layers[il];
+        auto rm = [&](ggml_tensor *& t) { t = remap_weight(t); };
+        auto & lr = mtp_layer_remapped;
+        rm(lr.attn_norm);
+        rm(lr.wq); rm(lr.wk); rm(lr.wv); rm(lr.wo);
+        rm(lr.indexer_q_norm); rm(lr.indexer_q_norm_b);
+        rm(lr.indexer_k_norm); rm(lr.indexer_k_norm_b);
+        rm(lr.indexer_attn_q_b); rm(lr.indexer_attn_k); rm(lr.indexer_proj);
+        rm(lr.ffn_norm); rm(lr.ffn_pre_exp_norm);
+        rm(lr.ffn_gate_inp); rm(lr.ffn_exp_probs_b);
+        rm(lr.ffn_latent_down); rm(lr.ffn_latent_up); rm(lr.ffn_routed_norm);
+        rm(lr.ffn_up_shexp); rm(lr.ffn_down_shexp);
+        rm(lr.ffn_up_exps); rm(lr.ffn_down_exps);
+        rm(lr.ffn_exps_perm);
+        rm(lr.ffn_up_exps_hot); rm(lr.ffn_down_exps_hot);
+        rm(lr.ffn_up_exps_cold); rm(lr.ffn_down_exps_cold);
+        rm(lr.ffn_exps_bucket_hot_map); rm(lr.ffn_exps_bucket_cold_map);
+        rm(lr.nextn.eh_proj); rm(lr.nextn.enorm); rm(lr.nextn.hnorm);
+        rm(lr.nextn.shared_head_norm);
+    }
+    const auto & l = lw(il);
+    ggml_tensor * tok_embd_w = remap_weight(model.tok_embd);
+    ggml_tensor * head_w     = remap_weight(model.output);
+    ggml_tensor * head_s     = remap_weight(model.output_s);
 
     GGML_ASSERT(l.nextn.eh_proj && l.nextn.enorm && l.nextn.hnorm && l.nextn.shared_head_norm &&
             "MTP block missing, load the model with MTP enabled");
@@ -1577,7 +1623,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
         } else {
             GGML_ASSERT(params.mtp_ahead_tokens != nullptr);
             ggml_tensor * tok_v = ggml_view_1d(ctx0, params.mtp_ahead_tokens, n_tokens, 0);
-            e = ggml_get_rows(ctx0, model.tok_embd, tok_v);
+            e = ggml_get_rows(ctx0, tok_embd_w, tok_v);
         }
         cb(e, "mtp_tok_embd", il);
         h = ggml_view_2d(ctx0, params.mtp_ahead_h, hparams.n_embd, n_tokens,
@@ -1591,7 +1637,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
         ggml_set_input(inp->embd);
 
-        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp->tokens) : inp->embd;
+        e = ubatch.token ? ggml_get_rows(ctx0, tok_embd_w, inp->tokens) : inp->embd;
         cb(e, "mtp_tok_embd", il);
 
         inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
@@ -1675,7 +1721,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit --spec-draft-vocab-map);
     // target verify graph always scores the full 262,144-token head so p/q stays exact
-    ggml_tensor * logits = (draft_vocab_ids != nullptr) ? build_draft_vocab_logits(model.output, model.output_s, cur) : nullptr;
-    res->t_logits = logits ? logits : build_lora_mm(model.output, cur, model.output_s);
+    ggml_tensor * logits = (draft_vocab_ids != nullptr) ? build_draft_vocab_logits(head_w, head_s, cur) : nullptr;
+    res->t_logits = logits ? logits : build_lora_mm(head_w, cur, head_s);
     cb(res->t_logits, "result_output", -1);
 }

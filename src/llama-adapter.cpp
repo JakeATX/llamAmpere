@@ -50,8 +50,8 @@ uint32_t llama_adapter_cvec::get_n_nodes() const {
             n_active++;
         }
     }
-    // ADD uses 1 node/layer; PROJECT/PROJECT_POS uses up to 6 nodes/layer (cont/reshape/mm/relu/mm/reshape/sub)
-    return n_active * (mode == LLAMA_CVEC_MODE_ADD ? 1u : 8u);
+    // ADD uses 1-8 nodes/layer (up to 8 with stream-first permute); PROJECT/PROJECT_POS up to 16 nodes/layer
+    return n_active * (mode == LLAMA_CVEC_MODE_ADD ? 8u : 16u);
 }
 
 ggml_tensor * llama_adapter_cvec::build_project_graph(

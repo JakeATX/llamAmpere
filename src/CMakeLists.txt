@@ -73,6 +73,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-prefetch.cpp
     llama-moe-onegraph.cpp
     llama-moe-og-exact.cpp
+    llama-moe-og-cpu-split.cpp
     llama-ink-stream.cpp
     llama-ink-headloan.cpp
     llama-ink-host.cpp
@@ -167,6 +168,20 @@ endif()
 target_sources(llama PRIVATE ../vendor/hash/sha256/sha256.c)
 set_property(SOURCE ../vendor/hash/sha256/sha256.c APPEND
              PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/hash")
+
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+        NOT CMAKE_GENERATOR_PLATFORM MATCHES "^(ARM64|arm64)$" AND
+        NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+    if (GGML_AVX2)
+        if (MSVC)
+            set_source_files_properties(llama-moe-og-cpu-split.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        else()
+            set_source_files_properties(llama-moe-og-cpu-split.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        endif()
+    elseif (GGML_NATIVE AND NOT MSVC)
+        set_source_files_properties(llama-moe-og-cpu-split.cpp PROPERTIES COMPILE_OPTIONS "-march=native")
+    endif()
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
