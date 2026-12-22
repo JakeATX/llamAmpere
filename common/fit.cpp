@@ -2156,6 +2156,64 @@ static void common_params_fit_impl(
         }
     }
 
+    // fork (KVMU27): a dense model has nothing that lends the unmapped part of the shared KV pool back, so a boot share
+    // below 100% only moves the promise: the context is kept but the pool can never serve it (27B, -np 4, -c 425984 on
+    // 24 GB: the pool stopped at 72% and the 4th 96K user got a 503). Fit the context instead: the largest context whose
+    // whole pool (100% share) keeps the margin. A model with experts keeps the share step-down below (its expert cache
+    // lends the unmapped part and gives it back).
+    {
+        const uint32_t eff_np = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;
+        if (nd == 1 && !sm_tensor && allow_kv_share_stepdown && cparams->offload_kqv &&
+                cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
+                cparams->kv_unified && eff_np > 1 && cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0 &&
+                ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                !llama_kv_pool_share_can_regrow(hp_nex) && llama_elastic_kv_mu_enabled() &&
+                common_get_env("LLAMA_KVMU_CTX_FIT") != "0") {
+            const std::string orig_pct = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+            const uint32_t hi    = cparams->n_ctx;
+            const uint32_t align = 256 * n_streams;
+            const uint32_t lo    = std::max<uint32_t>(n_ctx_min_total, (hi / 2 / align) * align);
+            auto surplus_full = [&](uint32_t c, bool & ok) -> int64_t {
+                cparams->n_ctx = c;
+                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", "100");
+                extra_complete = true;
+                dmds_t d = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(d);
+                ok = d.size() > 1 && extra_complete;
+                return ok ? d[0].free - int64_t(d[0].mb.total()) - margins[0] : 0;
+            };
+            bool ok_lo = false, ok_hi = false;
+            const int64_t s_hi = surplus_full(hi, ok_hi);
+            int64_t s_lo = 0;
+            uint32_t pick = 0;
+            if (ok_hi && s_hi < 0 && hi > lo) {
+                s_lo = surplus_full(lo, ok_lo);
+                if (ok_lo) {
+                    pick = llama_kv_pool_ctx_from_surplus(lo, s_lo, hi, s_hi, align);
+                }
+                for (int it = 0; pick > 0 && it < 12; ++it) {
+                    bool ok = false;
+                    const int64_t s = surplus_full(pick, ok);
+                    if (ok && s >= 0) { break; }
+                    if (pick <= lo) { pick = 0; break; }
+                    pick = llama_kv_pool_ctx_step_down(pick, lo, align);
+                }
+            }
+            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", orig_pct);
+            if (pick > 0 && pick < hi) {
+                cparams->n_ctx = pick;
+                LOG_WRN("%s: [KVMU27] the shared KV pool of this dense model cannot grow past what the card holds after the "
+                        "margin: ctx %" PRIu32 " -> %" PRIu32 " (-np %" PRIu32 ", the whole pool fits with %" PRId64 " MiB margin; "
+                        "a boot share below 100%% would have promised %" PRIu32 " cells the pool never reaches; LLAMA_KVMU_CTX_FIT=0 = old fit)\n",
+                        preset_total_margin ? "card preset fit" : __func__, hi, pick, eff_np, margins[0]/MiB, hi);
+                log_stock_fit();
+                verify_final_fit();
+                return;
+            }
+            cparams->n_ctx = hi; // no smaller context found: leave the old fit path as it was
+        }
+    }
+
     // fork (ELASTICMEM): step single-GPU elastic shared SJ-KVaRN pool boot share (user's LLAMA_ELASTIC_KV_MU_PCT or 80
     // -> ... -> LLAMA_ELASTIC_KV_FIT_MIN_PCT default 50) down before touching any slot context. Kept share stays as floor.
     const uint32_t eff_n_par = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;

@@ -2696,6 +2696,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
                     break;
                 }
+                if (i == ladder.size() && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                        mparams.n_gpu_layers == mparams_before.n_gpu_layers && cparams.n_ctx < cparams_before.n_ctx) {
+                    // fork (KVMU27): the context was lowered to what the whole shared KV pool holds (fit.cpp says why)
+                    COM_INF("draft window %d fits (ctx %u -> %u, margin verified)\n", w, cparams_before.n_ctx, cparams.n_ctx);
+                    break;
+                }
                 if (i == ladder.size()) {
                     COM_WRN("draft window %d: the fit still does not prove the margin (this is the old window)\n", w);
                     break;

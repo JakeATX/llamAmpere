@@ -4,6 +4,7 @@
 // strict page-accurate mock VMM allocator enforcing EVICT-BEFORE-MAP and ZERO LIVE-OVERLAP.
 
 #include "llama-kv-moe-lend.h"
+#include "llama-kv-tier.h"
 #include "llama-moe-kvtail.h"
 #include "llama-moe-cache-lru.h"
 
@@ -1079,8 +1080,53 @@ static void test_reg_idx_shared_batch_no_thrash() {
     CHECK(want_reset[0] == boot_s0 && want_reset[1] == 0u);
 }
 
+
+// ---- KVMU27: dense shared KV pool, a boot share below 100% promises a context the pool never reaches ----
+// Numbers of the 2026-12-22 repro (27B AI4, 24dense, -np 4, -c 425984, RTX 3090): weights 13056, recurrent state 1377,
+// compute 2150, draft+MTP 443, KV (tail ring + records) 952 + 7053 at 425984 cells, free 23971, margin 1024 MiB.
+static void test_kvmu27_dense_pool_ctx() {
+    const int64_t MiB = 1;
+    const int64_t fixed = 13056 + 1377 + 2150 + 443;
+    const double  per_cell = (952.0 + 7053.0) / 425984.0;
+    const int64_t free_mib = 23971, margin = 1024;
+    auto surplus_full = [&](uint32_t c) -> int64_t { // pool mapped at 100%
+        return (free_mib - (fixed + (int64_t) (per_cell * c + 0.5))) - margin;
+    };
+    auto surplus_share = [&](uint32_t c, int pct) -> int64_t {
+        return (free_mib - (fixed + 952 + 1377 * 0 + (int64_t) (7053.0 * c / 425984.0 * pct / 100.0 + 0.5))) - margin;
+    };
+    (void) MiB;
+    // the old fit: the full context does not fit, a 70% boot share does, so the context was kept
+    CHECK(surplus_full(425984) < 0);
+    CHECK(surplus_share(425984, 70) >= 0);
+    // the pool then maps at most the share plus the slack (about 400 MiB at boot): it cannot hold the 385K cells of 4 x 96K
+    const int64_t reach_mib = (int64_t) (7053.0 * 0.70) + std::max<int64_t>(0, surplus_share(425984, 70));
+    CHECK(reach_mib < (int64_t) (7053.0 * 385000.0 / 425984.0));
+    // the new fit: measure at two contexts, take the zero of the line, verify, step down
+    const uint32_t align = 256, hi = 425984, lo = (hi / 2 / align) * align;
+    uint32_t pick = llama_kv_pool_ctx_from_surplus(lo, surplus_full(lo), hi, surplus_full(hi), align);
+    CHECK(pick > lo && pick < hi && pick % align == 0);
+    for (int it = 0; it < 12 && surplus_full(pick) < 0 && pick > lo; ++it) {
+        pick = llama_kv_pool_ctx_step_down(pick, lo, align);
+    }
+    CHECK(surplus_full(pick) >= 0);                           // the whole pool fits with the margin
+    CHECK(surplus_full(pick + 4 * align) < 0 || pick + 4 * align >= hi); // and it is within a few steps of the largest
+    CHECK(pick > (uint32_t) (hi * 0.65) && pick < (uint32_t) (hi * 0.80)); // about 315K cells for this card
+    // four users of pick/4 cells each fit by construction (cells map 1:1 to pool bytes at 100% share)
+    // edge cases: already fits -> the high context; lo over -> 0 (old path); align 0 safe; step-down stops at lo
+    CHECK(llama_kv_pool_ctx_from_surplus(1024, 10, 4096, 5, 256) == 4096);
+    CHECK(llama_kv_pool_ctx_from_surplus(1024, -1, 4096, -5, 256) == 0);
+    CHECK(llama_kv_pool_ctx_from_surplus(1024, 100, 2048, -100, 0) == 1536);
+    CHECK(llama_kv_pool_ctx_step_down(1024, 1024, 256) == 1024);
+    CHECK(llama_kv_pool_ctx_step_down(425984, 212992, 256) < 425984);
+    // only a model with experts has a lender for the unmapped pool
+    CHECK(!llama_kv_pool_share_can_regrow(0));
+    CHECK(llama_kv_pool_share_can_regrow(256));
+}
+
 int main() {
     test_kill_switch_and_defaults();
+    test_kvmu27_dense_pool_ctx();
     test_boot_borrow_and_floor();
     test_grow_100k_to_1m_evict_before_map();
     test_arc_onegraph_invariants();
