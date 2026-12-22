@@ -3650,8 +3650,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // (LLAMA_NANO_UB_DEFAULT=0 off).
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
-        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
-                params.n_parallel <= 1 && !params.embedding;
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
         const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
         const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
         const int32_t uc_v = nano_ub_env();
@@ -3693,16 +3692,18 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables): raise logical
     // n_batch automatically so single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read)
     // instead of slicing at -b 4096.
-    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1), embeddings/perplexity/imatrix, and low-RAM hosts.
+    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1 unless LLAMA_NANO_B1_MU=1), embeddings/perplexity/imatrix, and low-RAM hosts.
     {
-        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
-                params.n_parallel <= 1 && !params.embedding;
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
         const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
         const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
         if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
                 params.n_gpu_layers != 0) {
             uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
-            const uint32_t ctx_eff = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            const uint32_t ctx_raw = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            const uint32_t ctx_eff = (params.kv_unified || cparams.n_seq_max <= 1)
+                ? ctx_raw
+                : ctx_raw / std::max<uint32_t>(1u, cparams.n_seq_max);
             if (ctx_eff > 0) {
                 target_b = std::min(target_b, ctx_eff);
             }

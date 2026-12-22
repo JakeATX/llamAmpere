@@ -11788,6 +11788,41 @@ private:
         const bool chunkstall_restored_writers = chunkstall_writers_waiting && chunkstall.restored &&
                 has_checkpoint_restored_prompt && chunkstall.restored_round_is_writers();
 
+        // LLAMA_NANO_B1_MU=1 (default OFF): isolate a single slot's cold prompt (>= min_tokens) so Nano
+        // layer-major prefill streams experts once per slot instead of once per interleaved ubatch.
+        const bool nano_mu_b1_on = params_base.n_parallel > 1 && !use_mixed_batch() &&
+                ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt) &&
+                llama_nano_b1_mu_enabled();
+        const int64_t nano_mu_b1_min   = nano_mu_b1_on ? llama_nano_b1_mu_min_tokens() : 0;
+        const bool    nano_mu_b1_yield = nano_mu_b1_on && llama_nano_b1_mu_yield_writers();
+        auto slot_is_nano_mu_b1_cand = [&](const server_slot & slot) -> bool {
+            if (!nano_mu_b1_on || !slot.is_processing() || !slot.task) {
+                return false;
+            }
+            if (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) {
+                return false;
+            }
+            if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME ||
+                    slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                return false;
+            }
+            if (warm_hold && slot.task->params.warm) {
+                return false;
+            }
+            if (!slot.task->decision.order.empty() || slot.task->decision.no_batching ||
+                    !slot.inp_embd.empty() || !slot.lora.empty() || slot.task->tokens.has_media()) {
+                return false;
+            }
+            const int64_t cur_pos = (int64_t) slot.prompt.n_tokens();
+            const int64_t n_task  = (int64_t) slot.task->n_tokens();
+            if (cur_pos >= n_task || slot.task->tokens[cur_pos] == LLAMA_TOKEN_NULL) {
+                return false;
+            }
+            return (n_task - cur_pos) >= nano_mu_b1_min;
+        };
+        const bool nano_mu_b1_has_cand = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), slot_is_nano_mu_b1_cand);
+        int32_t nano_mu_b1_solo_slot = -1;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -11795,6 +11830,10 @@ private:
             }
 
             if (has_checkpoint_restored_prompt && !chunkstall_restored_writers) {
+                return;
+            }
+
+            if (nano_mu_b1_yield && nano_mu_b1_has_cand) {
                 return;
             }
 
@@ -12319,12 +12358,19 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate_prompts(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch || mix_capped()) {
+                if (!add_ok || batch.size() >= n_batch || mix_capped() || nano_mu_b1_solo_slot >= 0) {
                     return; // batch is full, skip remaining slots
                 }
 
                 // a batch with in-call checkpoints holds that slot's prompt only (the copies need its ubatches alone)
                 if (batch.ckpt_slot >= 0) {
+                    return;
+                }
+
+                const bool nano_mu_b1_cand = slot_is_nano_mu_b1_cand(slot);
+                // Keep a multi-user B1 cold-prompt candidate isolated from earlier short prompt slots in this batch;
+                // when writers are in the batch (LLAMA_NANO_B1_MU_YIELD_WRITERS=0), do not starve the slot.
+                if (nano_mu_b1_cand && batch.size() > 0 && mix_batch0 == 0) {
                     return;
                 }
 
@@ -13973,6 +14019,11 @@ private:
                     } else if (ckpt_possible && slot.prompt.n_tokens() < slot.task->n_tokens()) {
                         // fork: a later batch of this prompt may start at a checkpoint; fault its buffer in meanwhile
                         slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
+                    }
+                    if (nano_mu_b1_cand && n_tokens_prev == 0 && n_tokens_cur > 0) {
+                        nano_mu_b1_solo_slot = slot.id;
+                        SLT_INF(slot, "[NANO-B1-MU] isolating %d prompt tokens for solo layer-major prefill (writers paused=%d)\n",
+                                (int) n_tokens_cur, (int) (nano_mu_b1_yield && nano_mu_b1_has_cand));
                     }
                 }
 

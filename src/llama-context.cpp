@@ -18037,7 +18037,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     // auto threshold: shorter calls take the normal path. A one-ubatch call also runs layer-major: it moves the same
     // expert bytes as the normal path but overlaps the copies with compute (the server sends the last n_ubatch + 4
     // prompt tokens as their own calls for its context checkpoints)
-    const int64_t min_tok = nano_b1 ? llama_b1::nano_min_tokens() : b1_ctx_env("LLAMA_B1_MIN_TOKENS", 16384);
+    const int64_t min_tok = nano_b1
+            ? (n_seq_max() > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens())
+            : b1_ctx_env("LLAMA_B1_MIN_TOKENS", 16384);
     // fork: let a short continuation of a long prompt use B1, without lowering the fresh-prompt threshold.
     const int64_t tail_min = b1_ctx_env("LLAMA_B1_TAIL_MIN_TOKENS", 0);
     const bool short_tail = small_prompt_card && tail_min >= 512 &&
@@ -18055,12 +18057,13 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         return normal();
     }
 
-    // fork: retained state in another slot conservatively forbids borrowing.
+    // fork: retained state in another slot conservatively forbids borrowing;
+    // opt-in LLAMA_NANO_B1_MU=1 allows a single-sequence Nano cold prompt to stream through B1 while other slots sit idle.
     bool others = false;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max() && !others; ++s) {
         others = s != seq && memory->seq_pos_max(s) >= 0;
     }
-    if (others) {
+    if (others && !(nano_b1 && llama_b1::nano_mu_enabled())) {
         return normal();
     }
     // fork: shrink short tails before any cache loan or memory state change.
@@ -18242,8 +18245,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
              compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
              !compute_peer->mtp_prefill_async && !compute_peer->mtp_scratch_active &&
              (compute_peer->sampler_reserve_check(), compute_peer->sched_need_reserve));
-        b1_kv_scratch_enabled = kv_cold && peer_detached && mtp_scratch_clients.empty() && n_tokens_all <= UINT32_MAX - 512 && b1->n_groups() == 1 && b1_ctx_env("LLAMA_B1_KV_SCRATCH", 0) != 0;
-        b1_lend_scratch = peer_detached && mtp_scratch_clients.empty() && n_tokens_all <= UINT32_MAX - 512 && b1->n_groups() == 1 && b1_ctx_env("LLAMA_B1_LEND_SCRATCH", 0) != 0;
+        b1_kv_scratch_enabled = kv_cold && !others && n_seq_max() <= 1 && peer_detached && mtp_scratch_clients.empty() && n_tokens_all <= UINT32_MAX - 512 && b1->n_groups() == 1 && b1_ctx_env("LLAMA_B1_KV_SCRATCH", 0) != 0;
+        b1_lend_scratch = !others && n_seq_max() <= 1 && peer_detached && mtp_scratch_clients.empty() && n_tokens_all <= UINT32_MAX - 512 && b1->n_groups() == 1 && b1_ctx_env("LLAMA_B1_LEND_SCRATCH", 0) != 0;
         b1_kv_prompt_cells = n_tokens_all + 512;
         b1_kv_outputs = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(n_tokens_all, n_outputs_all));
         const bool kv_scratch_wanted = b1_kv_scratch_enabled, lend_wanted = b1_lend_scratch;

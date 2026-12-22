@@ -99,6 +99,26 @@ public:
         }
         return !ggml_defaults_legacy();
     }
+    // Multi-user serialized single-slot B1 prefill under -np > 1 (LLAMA_NANO_B1_MU=1, default OFF until GPU-verified).
+    static bool nano_mu_enabled() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU");
+        return value && *value && std::atoll(value) != 0;
+    }
+    static bool nano_mu_yield_writers() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_YIELD_WRITERS");
+        if (value && *value) {
+            return std::atoll(value) != 0;
+        }
+        return true;
+    }
+    static bool nano_mu_should_isolate(
+            bool mu_enabled, bool is_eligible, bool has_writers,
+            bool yield_writers, int64_t remaining_tokens, int64_t min_tokens) {
+        if (!mu_enabled || !is_eligible || min_tokens <= 0 || remaining_tokens < min_tokens) {
+            return false;
+        }
+        return !has_writers || yield_writers;
+    }
     static bool nano_model_single_gpu(const llama_model & model) {
         if (model.n_gpu_layers() == 0 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 model.n_layer_loop_slots > 0) {
@@ -115,7 +135,8 @@ public:
     static bool nano_prefill_eligible_raw(
             bool is_nano, bool single_gpu, bool has_host_experts,
             bool op_offload, llama_context_type ctx_type, bool causal_attn,
-            bool embeddings, bool training, uint32_t n_seq_max) {
+            bool embeddings, bool training, uint32_t n_seq_max,
+            bool allow_mu = false) {
         return nano_prefill_enabled() &&
                is_nano &&
                single_gpu &&
@@ -125,13 +146,20 @@ public:
                causal_attn &&
                !embeddings &&
                !training &&
-               n_seq_max <= 1;
+               (n_seq_max <= 1 || allow_mu);
     }
     static bool nano_prefill_eligible(const llama_model & model, const llama_cparams & cparams);
     static int64_t nano_min_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_MIN_TOKENS");
         const int64_t v = value && *value ? std::atoll(value) : 512;
         return std::max<int64_t>(256, v);
+    }
+    static int64_t nano_mu_min_tokens() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_MIN_TOKENS");
+        if (value && *value) {
+            return std::max<int64_t>(256, std::atoll(value));
+        }
+        return nano_min_tokens();
     }
     static int64_t nano_group_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_GROUP");
