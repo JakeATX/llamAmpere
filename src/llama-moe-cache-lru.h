@@ -21,8 +21,8 @@ static inline bool llama_moe_cache_arc_enabled() {
 }
 
 // Bounds check for direct in-place VRAM-cache prefill reads ([PP-DIRECT]):
-// keeps bank expert dimension within ai4k::IDS_MAX_EXPERT (32768) and upper-bounds routing tiles <= 65535
-// even at the narrowest BN=32 tile width (overflow-safe).
+// keeps bank expert dimension within ai4k::IDS_MAX_EXPERT (32768) and upper-bounds routing tiles <= 65534
+// even at the narrowest BN=32 tile width (overflow-safe; reserves +1 for aif25v3 max_tiles boundary).
 static inline bool llama_moe_cache_pp_direct_bounds_ok(
         int64_t bank_ne2, int64_t n_tokens, int64_t n_expert_used, int64_t max_batch) {
     if (bank_ne2 <= 0 || bank_ne2 > 32768 || n_tokens <= max_batch || n_expert_used <= 0) {
@@ -32,7 +32,7 @@ static inline bool llama_moe_cache_pp_direct_bounds_ok(
         return false;
     }
     const int64_t n_pairs = n_tokens * n_expert_used;
-    return n_pairs / 32 <= 65535 - bank_ne2;
+    return n_pairs / 32 <= 65534 - bank_ne2;
 }
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers

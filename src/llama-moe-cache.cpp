@@ -376,7 +376,7 @@ struct llama_moe_cache::impl {
                 l.slot_map->ne[1] < g.lru.n_expert) {
             return false;
         }
-        if (!llama_moe_cache_pp_direct_bounds_ok(g.banks[0]->ne[2], n_tokens, n_expert_used, max_batch)) {
+        if (!llama_moe_cache_pp_direct_bounds_ok(g.banks[0]->ne[2], n_tokens, std::max<int64_t>(n_expert_used, this->n_expert_used), max_batch)) {
             return false;
         }
         llama_moe_og * dev_og = og_for_dev(g.id);
@@ -401,7 +401,7 @@ struct llama_moe_cache::impl {
                     g.banks.empty() || g.banks[0] == nullptr) {
                 continue;
             }
-            if (!llama_moe_cache_pp_direct_bounds_ok(g.banks[0]->ne[2], n_tokens, n_expert_used, max_batch)) {
+            if (!llama_moe_cache_pp_direct_bounds_ok(g.banks[0]->ne[2], n_tokens, std::max<int64_t>(n_expert_used, this->n_expert_used), max_batch)) {
                 continue;
             }
             llama_moe_og * dev_og = og_for_dev(g.id);
@@ -507,6 +507,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
     size_t buf_host_size = 0;
+    bool   buf_host_is_pinned = false;
 
     // pinned staging buffer for selected-expert D2H readback in copy()
     ggml_backend_buffer_ptr buf_ids;
@@ -2044,6 +2045,7 @@ struct llama_moe_cache::impl {
             buft_host = ggml_backend_cpu_buffer_type();
             buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
         }
+        buf_host_is_pinned = (buft_host != ggml_backend_cpu_buffer_type());
         if (!no_alloc) {
             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
@@ -5053,19 +5055,20 @@ struct llama_moe_cache::impl {
 
         // [PP-DIRECT] Large-batch direct VRAM-cache read: every expert of canon[il] is resident in [0, g.n_slots).
         // Skip ids D2H readback, backend synchronize, lru.plan(), weight uploads, and ONEGRAPH mark_dirty().
-        if (n_tok > max_batch && !has_cpu && pp_direct_eligible()) {
+        if (n_tok > max_batch) {
             llama_moe_og * dev_og = og_for_dev(g.id);
             std::unique_lock<std::mutex> og_lock;
             if (dev_og != nullptr) {
                 og_lock = std::unique_lock<std::mutex>(dev_og->mu);
             }
             const int64_t bank_ne2 = (!g.banks.empty() && g.banks[0] != nullptr) ? g.banks[0]->ne[2] : 0;
-            GGML_ASSERT(g.n_slots > 0 && g.lru.n_slots == g.n_slots && g.lru.n_dead == 0 &&
+            GGML_ASSERT(!has_cpu && pp_direct_eligible() &&
+                    g.n_slots > 0 && g.lru.n_slots == g.n_slots && g.lru.n_dead == 0 &&
                     l.slot_map != nullptr && ggml_nbytes(dst) == ggml_nbytes(l.slot_map) &&
-                    llama_moe_cache_pp_direct_bounds_ok(bank_ne2, n_tok, n_used, max_batch) &&
+                    llama_moe_cache_pp_direct_bounds_ok(bank_ne2, n_tok, std::max<int64_t>(n_used, this->n_expert_used), max_batch) &&
                     g.lru.layer_all_resident(ci) &&
-                    "[PP-DIRECT] layer became incomplete between graph build and compute");
-            const bool need_sync_set = devices.size() == 1 && dev_og != nullptr && dev_og->active_mode() == 1 && ids_pinned != nullptr;
+                    "[PP-DIRECT] invalid or incomplete layer reached copy() with n_tok > max_batch");
+            const bool need_sync_set = dev_og != nullptr && dev_og->active_mode() == 1 && buf_host_is_pinned;
             if (need_sync_set) {
                 ggml_backend_tensor_set(dst, g.lru.slot_map[ci], 0, ggml_nbytes(l.slot_map));
             } else {

@@ -3661,7 +3661,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
         const char * pp_dir_env = getenv("LLAMA_MOE_CACHE_PP_DIRECT");
         const bool pp_dir_on = (pp_dir_env && pp_dir_env[0]) ? (atoi(pp_dir_env) != 0) : !ggml_defaults_legacy();
-        const bool nano_mgpu_pp_direct = pp_dir_on && !nano_b1_on && !params.embedding &&
+        const char * ubdef_env = getenv("LLAMA_UBDEFAULT");
+        const char * ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
+        const bool pp_dir_dyn_ub = !(ubdef_env && ubdef_env[0] == '0') &&
+                (!ladder_env || !ladder_env[0] || strcmp(ladder_env, "0") != 0);
+        const bool nano_mgpu_pp_direct = pp_dir_on && pp_dir_dyn_ub && !nano_b1_on &&
+                !params.embedding && !cparams.embeddings &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
                 cparams.op_offload && !moe_cap_off &&
                 (qwen4_auto_cache_on || params.moe_cache_size > 0) &&
                 llama_model_n_devices(model) > 1 && params.split_mode == LLAMA_SPLIT_MODE_LAYER;

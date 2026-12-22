@@ -1245,6 +1245,7 @@ private:
     llama_kv_cache * ub_bound_cache = nullptr, * ub_bound_next_cache = nullptr;
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
+    uint64_t ub_memo_pp_direct_sig = 0; // [PP-DIRECT] cold<->warm signature invalidating stale 60s ub memo
     int64_t ub_memo_us = 0;
     std::vector<ggml_backend_dev_t> ub_kv_tier_protect_full_devs; // physical GPUs where current promoted ub protects full Stage 1 KV
     bool kv_tier_has_active() const;

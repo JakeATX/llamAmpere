@@ -2943,6 +2943,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double swa_extra = reserve_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
                 const bool nano_mgpu_pp_direct = is_nano_arch && !nano_floor_off && !nano_b1_cap &&
+                        ubdefault && dynamic_ubatch && cparams.causal_attn && !cparams.embeddings && !cparams.training &&
                         cparams.op_offload && model.n_devices() > 1 && model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
                         llama_moe_reserve::mgpu_pp_direct_enabled(model.n_devices());
                 const uint32_t ub_for_reserve = (reserve_rows_cap || nano_b1_cap) ? 512u
@@ -13697,8 +13698,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
     // Dynamic Tiered KV: whenever a promoted memo (ub_memo_rows > fit_floor) would change the current reserve
     // (e.g. stepping back up from floor) or live free VRAM is under KV-tier pressure, remeasure in ub_fit_rows().
+    const uint64_t pp_direct_sig_cur = (moe_cache != nullptr && (int64_t) want > moe_cache->get_max_batch())
+            ? moe_cache->pp_direct_sig((int64_t) want, (int64_t) model.hparams.n_expert_used_max())
+            : 0;
     bool memo_hit = exact_fit && want == ub_memo_want && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
-            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) && !vram_reclaim_held() && !kv_tier_reval;
+            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) &&
+            pp_direct_sig_cur == ub_memo_pp_direct_sig && !vram_reclaim_held() && !kv_tier_reval;
     if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
                 ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
         memo_hit = false;
@@ -13843,9 +13848,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             ub_memo_want = want;
             ub_memo_rows = rows;
             ub_memo_bound = ub_bound_next;
+            ub_memo_pp_direct_sig = pp_direct_sig_cur;
             ub_memo_us = ggml_time_us();
         } else if (want == ub_memo_want) {
             ub_memo_want = 0;
+            ub_memo_pp_direct_sig = 0;
         }
     }
     if (rows < previous || trim_packed) {
@@ -14774,6 +14781,15 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 uint32_t ff_max = 0;
                 for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
                 const double per_row = 4.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + 2.0 * (double) ff_max);
+                ink_pool_extra = (size_t) (per_row * rows);
+                floor_ink_extra = (size_t) (per_row * floor);
+            } else if (moe_cache != nullptr && moe_cache->pp_direct_enabled() && rows > floor && model.hparams.n_expert > 0) {
+                // Conservative mul_mat_id temporary CUDA pool scratch (quantized activation / routing temporaries
+                // outside sizes[i]) so warm PP-DIRECT ub promotions stay within <= 23,552 MiB/card.
+                const auto & hp = model.hparams;
+                uint32_t ff_max = 0;
+                for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
+                const double per_row = 1.25 * (double) hp.n_expert_used_max() * (double) std::max(hp.n_embd, ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
                 floor_ink_extra = (size_t) (per_row * floor);
             }

@@ -1818,6 +1818,8 @@ static int test_pp_direct_helpers() {
     CHECK(llama_moe_cache_pp_direct_bounds_ok(10752, 1024, 10, 32), "ub=1024 Nano must pass");
     CHECK(llama_moe_cache_pp_direct_bounds_ok(10752, 4096, 10, 32), "ub=4096 Nano must pass");
     CHECK(!llama_moe_cache_pp_direct_bounds_ok(32769, 1024, 10, 32), "bank_ne2 > 32768 must decline");
+    CHECK(llama_moe_cache_pp_direct_bounds_ok(32768, 32766, 32, 32), "65534 boundary must pass");
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(32768, 32767, 32, 32), "65535 boundary must decline (+1 margin)");
     CHECK(!llama_moe_cache_pp_direct_bounds_ok(32768, 65536, 16, 32), "max_tiles > 65535 must decline");
 
     moe_cache_lru lru;
