@@ -18,7 +18,8 @@ Every setting comes from the environment (the TESTQ job script sets it):
   REQ_EXTRA  JSON merged into every request (e.g. {"n_cmpl":2} or {"repeat_penalty":0.7})
   IMG        image path: the prompt is sent with this image (vision turn)
   CTX_FILE   text put before the image / prompt (deep context), cut to CTX_TOK tokens by the server's own tokenizer (0 = whole file)
-  FOLLOW     speed: 1 = when a reply stops before 5,120 tokens, ask to go on (max 4 more turns, cached prompt); tok/s = all tokens / all decode time
+  FILL       mu: 1 = each user's prompt is first read untimed into its own slot; tok/s is then the timed round only (warm server)
+  FOLLOW     speed / mu: 1 = when a reply stops before 5,120 tokens, ask to go on (max 4 more turns, cached prompt); tok/s = all tokens / all decode time
   ENGAGE_B   ERE that must be in the server log of EVERY B visit and of NO A visit (else NOT-ENGAGED)
   FORBID_B   ERE that must be in no B log (false-fire check)       REQUIRE  ERE that must be in every log (both arms)
   SHOW       ERE: matching log lines are echoed per visit (e.g. the MoE cache size line)
@@ -30,6 +31,7 @@ Every setting comes from the environment (the TESTQ job script sets it):
   WANT_SHA   required commit prefix of $BIN/.rbuild2 commit= (exit 5 before any boot)
   SUSPECT_PCT  speed: |delta| above this = INVALID-SUSPECT (default 10; raise only with a named mechanism)
   BOOT_S     health wait (default 900; Nano host load)      CELL_S  per-request timeout (default 3600)
+Short replies: in speed and mu mode one reply under min(NTOK, 5120) tokens (any seed, user or arm) makes the row VERDICT INVALID-SHORT.
 Exit codes: 0 verdict printed, 6 SMOKEFAIL (first B visit: no ENGAGE_B / boot fail / forbidden line), 9 no GPU lock.
 Last line is always 'VERDICT <WORD> ...' for the feeder.
 """
@@ -117,12 +119,13 @@ def trim_ctx():
         CTX_TOK = 0
 
 
-def messages(text):
+def messages(text, ctx=None):
+    ctx = CTXT if ctx is None else ctx
     if not IMG:
-        return [{'role': 'user', 'content': CTXT + '\n\n' + text if CTXT else text}]
+        return [{'role': 'user', 'content': ctx + '\n\n' + text if ctx else text}]
     mime = 'image/png' if IMG.endswith('.png') else 'image/jpeg'
     uri = f'data:{mime};base64,' + base64.b64encode(open(IMG, 'rb').read()).decode()
-    return [{'role': 'user', 'content': ([{'type': 'text', 'text': CTXT}] if CTXT else []) + [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': text}]}]
+    return [{'role': 'user', 'content': ([{'type': 'text', 'text': ctx}] if ctx else []) + [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': text}]}]
 
 
 def copy_frac(reply, src, n=8):
@@ -134,10 +137,10 @@ def copy_frac(reply, src, n=8):
     return hits / max(1, len(w) - n + 1)
 
 
-def cell(text, seed, greedy):
-    body = {'messages': messages(text), 'max_tokens': NTOK, 'seed': seed, 'cache_prompt': False, 'stream': False}
+def cell(text, seed, greedy, ctx=None, extra={}):
+    body = {'messages': messages(text, ctx), 'max_tokens': NTOK, 'seed': seed, 'cache_prompt': False, 'stream': False}
     body.update({'temperature': 0.0, 'top_k': 1} if greedy else {'temperature': 1.0})
-    body.update(REQ_EXTRA)
+    body.update(REQ_EXTRA); body.update(extra)
     t0 = time.time(); r = post('/v1/chat/completions', body, CELL_S)
     ch = r.get('choices', [])
     txts = [((c.get('message') or {}).get('reasoning_content') or '') + '\n<<>>\n' + ((c.get('message') or {}).get('content') or '') for c in ch]
@@ -151,16 +154,16 @@ def cell(text, seed, greedy):
             'think_closed': bool(tm.get('think_loop_closed')), 'think_period': tm.get('think_loop_period')}
 
 
-def long_cell(text, seed):
-    c = cell(text, seed, False)
+def long_cell(text, seed, ctx=None, extra={}):
+    c = cell(text, seed, False, ctx, extra)
     if not FOLLOW:
         return c
-    ms = 1000 * c['n_gen'] / c['dec']; msgs = messages(text); c['turns'] = 1
+    ms = 1000 * c['n_gen'] / c['dec']; msgs = messages(text, ctx); c['turns'] = 1
     while c['n_gen'] < 5120 and c['turns'] < 5 and c['finish'][0] == 'stop':
         msgs += [{'role': 'assistant', 'content': c['texts'][-1].split('\n<<>>\n', 1)[1]},
                  {'role': 'user', 'content': 'Go on: write the next sections in the same depth. Do not repeat or summarise what you already wrote.'}]
         body = {'messages': msgs, 'max_tokens': NTOK - c['n_gen'], 'seed': seed * 100 + c['turns'], 'cache_prompt': True, 'stream': False, 'temperature': 1.0}
-        body.update(REQ_EXTRA); r = post('/v1/chat/completions', body, CELL_S); m = r['choices'][0]['message']; tm = r['timings']
+        body.update(REQ_EXTRA); body.update({k: v for k, v in extra.items() if k != 'cache_prompt'}); r = post('/v1/chat/completions', body, CELL_S); m = r['choices'][0]['message']; tm = r['timings']
         c['texts'].append((m.get('reasoning_content') or '') + '\n<<>>\n' + (m.get('content') or '')); c['finish'] = [r['choices'][0]['finish_reason']]
         ms += tm['predicted_ms']; c['n_gen'] += tm['predicted_n']; c['turns'] += 1
         if tm.get('draft_n'):
@@ -172,22 +175,36 @@ def long_cell(text, seed):
 def mu_cell(seed):
     n = int(E('USERS', '4')); out = [None] * n
     def one(u):
-        t = PTEXT if E('SHARED', '0') == '1' else PTEXT[u * len(PTEXT) // n:] + '\n' + PTEXT[:u * len(PTEXT) // n]
+        # with CTX_FILE the context is rotated and the task stays whole at the end; without it the prompt itself is rotated
+        rot = lambda x: x if E('SHARED', '0') == '1' else x[u * len(x) // n:] + '\n' + x[:u * len(x) // n]
+        t, cx = (PTEXT, rot(CTXT)) if CTXT else (rot(PTEXT), '')
         try:
-            out[u] = cell(t, seed * 100 + u, False)
+            out[u] = fn(t, cx, u)
         except Exception as ex:
             out[u] = ex
-    t0 = time.time(); th = [threading.Thread(target=one, args=(u,)) for u in range(n)]
-    [x.start() for x in th]; [x.join() for x in th]; wall = time.time() - t0
-    bad = [o for o in out if isinstance(o, Exception)]
-    if bad:
-        raise RuntimeError(f'mu user failed: {bad[0]}')
+    def round_():
+        t0 = time.time(); th = [threading.Thread(target=one, args=(u,)) for u in range(n)]
+        [x.start() for x in th]; [x.join() for x in th]
+        bad = [o for o in out if isinstance(o, Exception)]
+        if bad:
+            raise RuntimeError(f'mu user failed: {bad[0]}')
+        return time.time() - t0
+    fill = E('FILL', '0') == '1'; pin = lambda u: {'id_slot': u, 'cache_prompt': True} if fill else {}
+    fpp = None
+    if fill:
+        fn = lambda t, cx, u: cell(t, 1, False, cx, {**pin(u), 'max_tokens': 1})
+        fw = round_(); fpp = [round(o['pp'] or 0, 1) for o in out]
+        print(f'  FILL seed={seed} wall={fw:.1f}s prompt={[o["n_prompt"] for o in out]} prefill={fpp}', flush=True)
+    fn = lambda t, cx, u: long_cell(t, seed * 100 + u, cx, pin(u))
+    wall = round_()
+    if fill and max(o['n_prompt'] or 0 for o in out) > 8192:
+        raise RuntimeError(f'timed round read the prompt again: {[o["n_prompt"] for o in out]} tokens')
     gen = sum(o['n_gen'] or 0 for o in out)
     dn = sum(o['draft_n'] or 0 for o in out); da = sum(o['draft_acc'] or 0 for o in out)
     print(f'  MU seed={seed} users={n} wall={wall:.1f}s total_gen={gen} per-user dec={[round(o["dec"] or 0, 1) for o in out]} '
           f'prefill={[round(o["pp"] or 0, 1) for o in out]} finish={[o["finish"] for o in out]}', flush=True)
     return {'wall': wall, 'texts': [o['texts'][0] if o['texts'] else '' for o in out], 'n_choices': n, 'finish': [o['finish'][0] if o['finish'] else None for o in out],
-            'dec': gen / wall, 'pp': min(o['pp'] or 0 for o in out), 'n_gen': gen, 'n_prompt': sum(o['n_prompt'] or 0 for o in out),
+            'n_user': [o['n_gen'] or 0 for o in out], 'dec': gen / wall, 'pp': min(fpp or [o['pp'] or 0 for o in out]), 'n_gen': gen, 'n_prompt': sum(o['n_prompt'] or 0 for o in out),
             'draft_n': dn, 'draft_acc': da, 'think_closed': False, 'think_period': None}
 
 
@@ -341,6 +358,12 @@ for r in R:
         cp.append(c['copy8'])
         if MODE == 'speed' and (c['n_gen'] or 0) < min(NTOK, 5120) and c['finish'] and c['finish'][0] != 'length':
             print(f'NOTE v{r["k"]}.{r["arm"]} seed {s}: reply stopped at {c["n_gen"]} tokens ({c["finish"]})')
+# a reply under its token target means the prompt gave no real task or the reply broke off: never a speed result
+goal = min(NTOK, 5120)
+short = [f'v{r["k"]}.{r["arm"]} seed {s}: {min(c.get("n_user") or [c["n_gen"] or 0])}' for r in R for _, s, c in r['cells']
+         if min(c.get('n_user') or [c['n_gen'] or 0]) < goal]
+if short:
+    print(f'VERDICT INVALID-SHORT {len(short)} cell(s) with a reply under {goal} tokens: ' + '; '.join(short[:6])); sys.exit(0)
 seeds = sorted(set(dec['A']) & set(dec['B']))
 if not seeds:
     print('VERDICT INVALID no paired seed'); sys.exit(0)

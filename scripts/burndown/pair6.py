@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""pair6.py vis|visdeep|dgate|mtpkvc: 6 paired seeds (visdeep 4), arm order A B | B A | A B, one card. A suspect row never leaves one arm only: its seed is replaced in
-BOTH arms by a new seed of the same type (at most 2 replacements, visdeep 1, every original row stays printed); still suspect = INVALID-SUSPECT.
+"""pair6.py vis|visdeep|dgate|mtpq4|mtpkvc: 6 paired seeds (visdeep, mtpq4: 4), arm order A B | B A | A B, one card. A suspect row never leaves one arm only: its seed is replaced in
+BOTH arms by a new seed of the same type (at most 2 replacements, 1 of 4, every original row stays printed); still suspect = INVALID-SUSPECT.
 The two halves share the pairing, printing and rerun rule; only the runner (srvab.py / tqab.sh) and the verdict differ.
 env: TAG, OUT (vis), BIN, WANT_SHA, AENV_A, AENV_B, ENGAGE_B; vis also MODEL, ARGS, COMBOS 'name:image|-:prompt[:context file],...', NPROMPT 'lo,hi' tokens. Last line: VERDICT."""
 import json, math, os, re, statistics as st, subprocess, sys
 
 E = os.environ; KIND = sys.argv[1]; W = os.path.dirname(os.path.abspath(__file__)); TAG = E['TAG']
-TQ = E.get('TQ', '/mnt/data/surge/wq/tq'); NS = 4 if KIND == 'visdeep' else 6; MAXREP = NS // 3; rows = {}
+TQ = E.get('TQ', '/mnt/data/surge/wq/tq'); NS = 4 if KIND in ('visdeep', 'mtpq4') else 6; MAXREP = NS // 3; rows = {}
 DLO, DHI = (float(x) for x in E.get('DEC_OK', '15,170').split(','))
 NPL, NPH = (int(x) for x in E.get('NPROMPT', '1,1000000').split(','))
 
@@ -42,7 +42,7 @@ def run_srv(name, img, prompt, ctx, seeds, order, tag):
             acc = c['draft_acc'] / c['draft_n'] if c['draft_n'] else None; why = []; sr = max(selfrep(t) for t in c['texts'])
             if (c['n_gen'] or 0) < 5120: why.append(f'only {c["n_gen"]} tokens')
             if sr > 0.15: why.append(f'repeats itself {sr:.2f}')
-            if (KIND == 'dgate' or arm == 'B') != (acc is not None): why.append('drafter state wrong')
+            if (KIND in ('dgate', 'mtpq4') or arm == 'B') != (acc is not None): why.append('drafter state wrong')
             if KIND != 'dgate' and acc is not None and acc > 0.85: why.append(f'acceptance {acc:.2f}')
             if c['copy8'] > 0.30: why.append(f'copies the prompt {c["copy8"]:.2f}')
             if not NPL <= c['n_prompt'] <= NPH: why.append(f'prompt {c["n_prompt"]} tokens')
@@ -128,6 +128,11 @@ if KIND != 'mtpkvc':
         kv = E.get('KVCOVER', 'UNKNOWN'); pk = [max(rows[a, s]['peak'] for s in seeds) for a in 'AB']
         w = 'FAIL' if m < 0 or st.mean(tm) > 0 else 'PASS' if up == NS and max(tm) < 0 and p >= -10 and kv == 'YES' else 'HOLD'
         nums += f', prefill {p:+.1f}%, turn time {st.mean(tm):+.1f}%, peak A {pk[0]} B {pk[1]} MiB, drafter KV covers the text before the image: {kv}'
+    elif KIND == 'mtpq4':
+        da = [100 * (rows['B', s]['acc'] - rows['A', s]['acc']) for s in seeds]; h = 3.182 * st.stdev(da) / 2; am = st.mean(da)
+        q = stat('ms per round B/A', ratio(lambda r: r['tpr'] / r['dec']))[0]; pk = [max(rows[a, s]['peak'] for s in seeds) for a in 'AB']
+        w = 'INVALID-SUSPECT' if abs(m) > 10 else 'LOSS' if hi < 0 or am + h < -1 else 'PASS' if am >= -1 and m >= 0 else 'UNRESOLVED'
+        nums += f'; acceptance {am:+.2f} points (95% CI {am - h:+.2f}..{am + h:+.2f}), ms/round {q:+.1f}%, peak A {pk[0]} B {pk[1]} MiB'
     else:
         r = stat('tok/round B/A', ratio(lambda r: r['tpr']))[0]; q = stat('ms per round B/A', ratio(lambda r: r['tpr'] / r['dec']))[0]
         w = 'INVALID-SUSPECT' if abs(m) > 10 else 'GAIN' if lo > 0 and min(ty.values()) > 0 else 'LOSS' if hi < 0 else 'UNRESOLVED'

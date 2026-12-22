@@ -1,13 +1,16 @@
 #!/bin/bash
-# TESTQ row MTPQ4-27B-SCR (backlog MEGAK3-MTPQ4): MTP block matrices re-quantized to Q4_0 at load, draft only (LLAMA_MTP_Q4=1, default off).
-# 27B P76 24dense one slot, MTP drafter (the default), A = defaults, B = LLAMA_MTP_Q4=1, same bin. Chat, temp 1, s100 (~100K fill), 5,200 tok.
-# NEEDS: /home/jakek/v093surge/build-int/bin/llama-server /home/jakek/qwen38-bench/models/mixbase-p76/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf /mnt/data/surge/nanobest/s100.txt
-# EST_GPUH: 0.3  TIMEOUT_S: 2700  KIND: G-SCR  RAM_GIB: 20
-# RULE (written before data): visits A B B A, seeds 1,2 (screen, not a gate). ENGAGE: '[MTPQ4] LLAMA_MTP_Q4: 8 MTP block matrices' in every B log
-#   (P76 blk.64: attn_q/k/v/output, ffn_gate/up/down, nextn.eh_proj; any count >= 1 engages), never in A.
-#   PASS = mean draft acceptance B >= A - 0.01 (1 point) AND decode GAIN or FLAT; ACC-DROP or LOSS = MEASURED-NEGATIVE (re-test: imatrix-free
-#   Q4_K / IQ4_NL instead of Q4_0). Expected from bytes: MTP block 282.3 -> 227.9 MiB per draft step (-54.4 MiB, -19%), estimated
-#   -0.3 .. -0.5 ms per round (3..7 draft steps) = +1 .. +2% decode at most; |delta| > 10% = INVALID-SUSPECT. Also report VRAM (peak) A vs B.
-source /home/jakek/v093surge/wt-mtpq4/scripts/burndown/jobs/_common.sh; BIN=${MTPQ4_BIN:-/home/jakek/v093surge/build-int/bin}; WANT_SHA=${MTPQ4_SHA:?set MTPQ4_SHA to the int commit with feat/v093s-mtpq4}; bd_sha
-srvab TAG=MTPQ4-27B-SCR OUT=$OUTB/MTPQ4-27B-SCR MODE=speed VISITS='A B B A' SEEDS=1,2 BIN=$BIN MODEL=$Q27 ARGS="--preset 24dense -lv 4" PROMPT=$S100 \
-  DEC_RANGE=60,140 ACC_TOL=0.01 AENV_A='' AENV_B='LLAMA_MTP_Q4=1' ENGAGE_B='\[MTPQ4\] LLAMA_MTP_Q4: [0-9]+ MTP block matrices' SHOW='MTPQ4|CUDA0 model buffer'
+# TESTQ row MTPQ4-27B-SCR (BL:MEGAK3-MTPQ4; restaged 12-22 with real tasks): 27B 24dense, MTP block matrices re-quantized to Q4_0 at load (B, LLAMA_MTP_Q4=1) vs file types (A).
+# NEEDS: /home/jakek/v093surge/build-int/bin/llama-server /home/jakek/qwen38-bench/models/mixbase-p76/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf /mnt/data/surge/wq/freshprof/fresh/code.txt /mnt/data/surge/wq/freshprof/fresh/docs.txt
+# EST_GPUH: 0.35 (0.45 with a replaced seed)  TIMEOUT_S: 3600  KIND: G-SCR  RAM_GIB: 20
+# SETUP: ~96K tokens of code or docs + a long writing task, 2 types x 2 seeds in both arms, order A B B A, temp 1, 5,120+ tokens. (The first version used
+#   s100.txt, which holds no task, and ran the same 2 seeds twice per arm; 4 different seeds cost the same.)
+# RULE (written before data; pair6.py mtpq4): PASS = mean acceptance not more than 1 point lower and mean decode not lower -> 6-seed gate next.
+#   LOSS = proven slower (95% CI) or proven more than 1 point lower acceptance. UNRESOLVED = otherwise. |mean| > 10% = INVALID-SUSPECT.
+#   Expected from bytes: block 282.3 -> 227.9 MiB per draft step, about +1..+2% at most, VRAM about -54 MiB. Acceptance moves several points per seed
+#   on its own, so 4 pairs can only show a large loss: PASS here means "worth the gate", not "no loss".
+#   Suspect row (short, repeats itself, copies > 30%, acceptance > 0.85, decode outside 70..135) = seed replaced in BOTH arms, at most 1.
+source /home/jakek/v093surge/wt-burndown-tests/scripts/burndown/jobs/_common.sh; bd_sha; T=/mnt/data/surge/wq/freshprof/fresh
+for f in $T/{code,docs}.txt $W/prompts/deep_{code,docs}_prompt.txt; do [ -s $f ] || { echo "FAIL MISSING $f"; echo 'VERDICT INVALID missing input'; exit 3; }; done
+exec env TAG=MTPQ4-27B-SCR OUT=$OUTB/MTPQ4-27B-SCR BIN=$BIN WANT_SHA=$WANT_SHA MODEL=$Q27 ARGS="--preset 24dense -lv 4" FOLLOW=1 CTX_TOK=96000 NPROMPT=90000,104000 DEC_OK=70,135 \
+  COMBOS="code:-:$W/prompts/deep_code_prompt.txt:$T/code.txt,docs:-:$W/prompts/deep_docs_prompt.txt:$T/docs.txt" \
+  AENV_A='LLAMA_DSPINE_DEFAULT=0' AENV_B='LLAMA_DSPINE_DEFAULT=0 LLAMA_MTP_Q4=1' ENGAGE_B='\[MTPQ4\] LLAMA_MTP_Q4: [0-9]+ MTP block matrices' SHOW='MTPQ4|CUDA0 model buffer' $PY $W/pair6.py mtpq4
