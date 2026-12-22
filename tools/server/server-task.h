@@ -878,6 +878,14 @@ struct server_prompt_cache {
     size_t n_ram_ckpt_dropped     = 0; // checkpoints not stored in RAM entries
     size_t bytes_ram_ckpt_dropped = 0;
 
+    // GH #143: partial-prefix resume guard for hybrid/recurrent/SWA models whose live KV cannot be cut arbitrarily.
+    // Configured once at model load; when require_ckpt_on_cut is true, load() skips RAM/staged/disk entries whose
+    // common prefix would discard the entire restored state and fall back to token 0.
+    bool    require_ckpt_on_cut = false;
+    int32_t live_cut_max        = 0;
+    int32_t n_swa_window        = 0;
+    bool    ckpt_needs_dft      = false;
+
     // [#187] state buffers of restored entries, kept for the next save. A fresh multi-GiB buffer costs
     // ~0.4-0.5 s/GiB in first-touch page faults (1.4 s of the 1.7 s save of a 100K tq5_0/turbo4 state);
     // a recycled one only costs the D2H copy. Counted against limit_size, dropped first under pressure.
