@@ -66,6 +66,33 @@ bool ggml_cuda_aif35_v3_id_needs_sync(int, enum ggml_type) {
     return false;
 }
 
+size_t ggml_cuda_moe_aif35_v3_act_bytes(int64_t, int64_t) {
+    return 0;
+}
+
+void ggml_cuda_moe_aif35_v3_quantize(ggml_type, const float *, int64_t, int64_t, char *, cudaStream_t) {
+    GGML_ABORT("GGML_TYPE_AIF35_V3 CUDA kernels require NVIDIA SM >= 8.0");
+}
+
+bool ggml_cuda_moe_aif35_v3_table_supported(ggml_type, int64_t, int64_t, int64_t, int) {
+    return false;
+}
+
+bool ggml_cuda_moe_aif35_v3_table_mmv(
+        const void * const *, ggml_type, const char *, const int32_t *,
+        float *, int64_t, int64_t, int64_t, int64_t, int64_t,
+        int64_t, int, const uint8_t *, int, cudaStream_t,
+        const void * const *, float *, const uint8_t *) {
+    return false;
+}
+
+bool ggml_cuda_moe_aif35_v3_slot_mmv(
+        const void *, ggml_type, const char *, const int32_t *,
+        const int32_t *, float *, int64_t, int64_t, int64_t,
+        int, int, cudaStream_t) {
+    return false;
+}
+
 #else // NVIDIA CUDA
 
 namespace aif35v3 {
@@ -1391,6 +1418,408 @@ k_aif35v3_moe_ballot_dedup(
 }
 
 // =================================================================================================
+// KERNEL 3A: MoE Expert-Cache Slot-Table T=1 Direct Kernel (dp4a, single or paired table/dst)
+//   - Reads per-expert device/mapped pointers from table[e] (and optional table2[e] in upper half of grid.x)
+//   - Optional hit/miss/cpu-split expert filter: skips experts with filter[e] != filter_val without touching dst
+//   - Null table[e] entries (bank placeholders) and invalid ids write 0.0f cleanly
+// =================================================================================================
+template <int SPAN, int WARPS, bool EF = false>
+__global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 8 : ((WARPS <= 8) ? (24 / WARPS) : 2))
+k_aif35v3_moe_table_t1(
+        const void * const * __restrict__ table,
+        const int8_t       * __restrict__ X_q8,
+        const float2       * __restrict__ X_ds,
+        const int32_t      * __restrict__ ids,
+        float              * __restrict__ Y,
+        int M, int K, int n_used, int ne11, int n_exp,
+        const uint8_t      * __restrict__ filter, int filter_val,
+        const void * const * __restrict__ table2,
+        float              * __restrict__ Y2,
+        const uint8_t      * __restrict__ filter2,
+        bool ef256 = false) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ng       = M >> 4;
+    const bool second  = (table2 != nullptr) && ((int) blockIdx.x >= ng);
+    const int slab_idx = second ? ((int) blockIdx.x - ng) : (int) blockIdx.x;
+    const int mbase    = slab_idx * 16;
+    const int s        = (int) blockIdx.y;
+    if (slab_idx >= ng || s >= n_used) return;
+
+    const void * const * cur_table  = second ? table2  : table;
+    float              * cur_Y      = second ? Y2      : Y;
+    const uint8_t      * cur_filter = second ? filter2 : filter;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    const int32_t exp = __ldg(&ids[s]);
+    float * y_ptr     = cur_Y + (int64_t) s * M;
+    if (exp < 0 || exp >= n_exp) {
+        if (!cur_filter || filter_val == 0) {
+            if (tid < 16 && (mbase + tid) < M) {
+                y_ptr[mbase + tid] = 0.0f;
+            }
+        }
+        return;
+    }
+    if (cur_filter && ((int) __ldg(&cur_filter[exp]) != filter_val)) {
+        return;
+    }
+
+    const uint8_t * exp_base = (const uint8_t *) cur_table[exp];
+    if (!exp_base) {
+        if (tid < 16 && (mbase + tid) < M) {
+            y_ptr[mbase + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int nch = K >> 7;
+    const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const uint8_t * my_slab   = exp_base + (int64_t) slab_idx * slab_stride;
+
+    const int slt = s % ne11;
+    const int8_t * xq_cur  = X_q8 + (int64_t) slt * K + (int64_t) warp * 128 + t * 32;
+    const float2 * xds_cur = X_ds + (int64_t) slt * nch + warp;
+
+    __shared__ __align__(16) union {
+        uint32_t pay[WARPS][2][16][14];
+        float    red[WARPS][16][4];
+    } smem;
+
+    constexpr uint32_t SB = (uint32_t) CH_BYTES; // 896 B
+    const uint32_t sh0    = (uint32_t) (t & 1) << 4;
+    const int w_base      = (t * 7) >> 1; // 0, 3, 7, 10
+    const int w4_idx      = (w_base + 4 >= 14) ? (w_base + 4 - 14) : (w_base + 4);
+
+    const uint32_t sm_cp0 = __cvta_generic_to_shared(&smem.pay[warp][0][0][0]) + lane * 16u;
+    const uint32_t sm_cp1 = __cvta_generic_to_shared(&smem.pay[warp][0][0][0]) + 512u + lane * 16u;
+    const uint32_t sm_wa  = __cvta_generic_to_shared(&smem.pay[warp][0][g][w_base]);
+    const uint32_t sm_we  = __cvta_generic_to_shared(&smem.pay[warp][0][g][w4_idx]);
+
+    const int nmy = (nch > warp) ? ((nch - warp + WARPS - 1) / WARPS) : 0;
+
+    SpanStepper<SPAN, WARPS> st_cp, st_sc;
+    st_cp.init(my_slab, warp);
+    st_sc.init(my_slab, warp);
+
+    const bool is_lane24  = (lane < 24);
+    const float bias_t    = (t == 0) ? NEG_BIAS : 0.0f;
+    const uint64_t l2_pol = EF ? amp_l2_policy_evict_first() : 0ull;
+
+    if (nmy > 0) {
+        const uint8_t * pp = st_cp.pay_ptr();
+        aif35v3_cp_chunk896<EF>(sm_cp0, sm_cp1, pp, lane, is_lane24, l2_pol, ef256);
+        cp_async_commit();
+        st_cp.advance();
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    auto eval_row = [&](uint32_t wa, uint32_t wb, uint32_t wc, uint32_t wd, uint32_t we, int4 x_lo, int4 x_hi) -> int {
+        const uint32_t u0 = __funnelshift_r(wa, wb, sh0);
+        const uint32_t u1 = __funnelshift_r(wb, wc, sh0);
+        const uint32_t u2 = __funnelshift_r(wc, wd, sh0);
+        const uint32_t u3 = __funnelshift_r(wd, we, sh0);
+        int dp = 0;
+
+        dp = __dp4a((int) decode_window_1q(u0),                           x_lo.x, dp);
+        dp = __dp4a((int) decode_window_1q(__funnelshift_r(u0, u1, 14u)), x_lo.y, dp);
+        dp = __dp4a((int) decode_window_1q(__funnelshift_r(u0, u1, 28u)), x_lo.z, dp);
+        dp = __dp4a((int) decode_window_1q(__funnelshift_r(u1, u2, 10u)), x_lo.w, dp);
+        dp = __dp4a((int) decode_window_1q(__funnelshift_r(u1, u2, 24u)), x_hi.x, dp);
+        dp = __dp4a((int) decode_window_1q(__funnelshift_r(u2, u3,  6u)), x_hi.y, dp);
+        dp = __dp4a((int) decode_window_1q(__funnelshift_r(u2, u3, 20u)), x_hi.z, dp);
+        dp = __dp4a((int) decode_window_1q(u3 >> 2u),                     x_hi.w, dp);
+
+        return dp;
+    };
+
+    auto step = [&](int slot, bool issue_next) {
+        const uint32_t off = (uint32_t) slot * SB;
+        const uint32_t nxt = (uint32_t) (slot ^ 1) * SB;
+
+        const int4   x_lo = __ldg(reinterpret_cast<const int4 *>(xq_cur +  0));
+        const int4   x_hi = __ldg(reinterpret_cast<const int4 *>(xq_cur + 16));
+        const float2 ds   = __ldg(xds_cur);
+        const half * sp   = st_sc.sc_ptr();
+        const float  wsc0 = __half2float(__ldg(&sp[g]));
+        const float  wsc1 = __half2float(__ldg(&sp[g + 8]));
+
+        cp_async_wait<0>();
+        warpsync_all();
+
+        if (issue_next) {
+            const uint8_t * pp = st_cp.pay_ptr();
+            aif35v3_cp_chunk896<EF>(sm_cp0 + nxt, sm_cp1 + nxt, pp, lane, is_lane24, l2_pol, ef256);
+            cp_async_commit();
+            st_cp.advance();
+        }
+
+        xq_cur  += (int64_t) WARPS * 128;
+        xds_cur += WARPS;
+        st_sc.advance();
+
+        const int dp0 = eval_row(lds_u32(sm_wa + off), lds_u32(sm_wa + off + 4u),
+                                 lds_u32(sm_wa + off + 8u), lds_u32(sm_wa + off + 12u),
+                                 lds_u32(sm_we + off), x_lo, x_hi);
+        const int dp1 = eval_row(lds_u32(sm_wa + off + ROW8_OFF), lds_u32(sm_wa + off + ROW8_OFF + 4u),
+                                 lds_u32(sm_wa + off + ROW8_OFF + 8u), lds_u32(sm_wa + off + ROW8_OFF + 12u),
+                                 lds_u32(sm_we + off + ROW8_OFF), x_lo, x_hi);
+
+        acc0 += wsc0 * __fmaf_rn(ds.y, bias_t, (float) dp0 * ds.x);
+        acc1 += wsc1 * __fmaf_rn(ds.y, bias_t, (float) dp1 * ds.x);
+    };
+
+    int i = 0;
+#pragma unroll 1
+    for (; i + 1 < nmy; i += 2) {
+        step(0, true);
+        step(1, (i + 2) < nmy);
+    }
+    if (i < nmy) {
+        step(0, false);
+    }
+
+    __syncthreads();
+    smem.red[warp][g][t]     = acc0;
+    smem.red[warp][g + 8][t] = acc1;
+    __syncthreads();
+
+    if (tid < 16 && (mbase + tid) < M) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            sum += smem.red[w][tid][0] + smem.red[w][tid][1] + smem.red[w][tid][2] + smem.red[w][tid][3];
+        }
+        y_ptr[mbase + tid] = sum;
+    }
+#else
+    (void) table; (void) X_q8; (void) X_ds; (void) ids; (void) Y;
+    (void) M; (void) K; (void) n_used; (void) ne11; (void) n_exp;
+    (void) filter; (void) filter_val; (void) table2; (void) Y2; (void) filter2; (void) ef256;
+#endif
+}
+
+// =================================================================================================
+// KERNEL 3B: MoE Expert-Cache Slot-Table IMMA Kernel (T >= 2 device-table compute, single or paired)
+//   - Parallel warp-ballot route collection in chunks of <= 32 (0 SMEM overflow for any n_routes)
+//   - Total static SMEM at WARPS=3: 5,376 + 128 + 256 + 8 = 5,768 B (fits 8 blocks/SM in 48 KB)
+// =================================================================================================
+template <int SPAN, int WARPS, bool EF = false>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_aif35v3_moe_table_mmv(
+        const void * const * __restrict__ table,
+        const int8_t       * __restrict__ X_q8,
+        const float2       * __restrict__ X_ds,
+        const int32_t      * __restrict__ ids,
+        float              * __restrict__ Y,
+        int M, int K, int n_used, int n_tok, int ne11, int64_t ids_stride, int n_exp,
+        const uint8_t      * __restrict__ filter, int filter_val,
+        const void * const * __restrict__ table2,
+        float              * __restrict__ Y2,
+        const uint8_t      * __restrict__ filter2,
+        bool ef256 = false) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ng       = M >> 4;
+    const bool second  = (table2 != nullptr) && ((int) blockIdx.x >= ng);
+    const int slab_idx = second ? ((int) blockIdx.x - ng) : (int) blockIdx.x;
+    const int mbase    = slab_idx * 16;
+    const int r0       = (int) blockIdx.y;
+    const int n_routes = n_used * n_tok;
+    if (slab_idx >= ng || r0 >= n_routes) return;
+
+    const void * const * cur_table  = second ? table2  : table;
+    float              * cur_Y      = second ? Y2      : Y;
+    const uint8_t      * cur_filter = second ? filter2 : filter;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    auto read_exp = [&](int route_idx) -> int32_t {
+        const int ss = route_idx % n_used;
+        const int tt = route_idx / n_used;
+        return __ldg(&ids[(int64_t) tt * ids_stride + ss]);
+    };
+
+    const int32_t exp = read_exp(r0);
+    if (exp < 0 || exp >= n_exp) {
+        if (!cur_filter || filter_val == 0) {
+            if (tid < 16 && (mbase + tid) < M) {
+                cur_Y[(int64_t) r0 * M + mbase + tid] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    if (cur_filter && ((int) __ldg(&cur_filter[exp]) != filter_val)) {
+        return;
+    }
+
+    const uint8_t * exp_base = (const uint8_t *) cur_table[exp];
+    if (!exp_base) {
+        if (tid < 16 && (mbase + tid) < M) {
+            cur_Y[(int64_t) r0 * M + mbase + tid] = 0.0f;
+        }
+        return;
+    }
+
+    for (int base = 0; base < r0; base += 32) {
+        const int j = base + lane;
+        const bool dup = (j < r0) && (read_exp(j) == exp);
+        if (__any_sync(0xffffffffu, dup)) {
+            return;
+        }
+    }
+
+    __shared__ __align__(16) MoeEvalSmem<WARPS> smem; // 5,376 B at WARPS=3
+    __shared__ int32_t s_act[32];                     //   128 B
+    __shared__ int64_t s_y[32];                       //   256 B
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_next;                        // total 5,768 B (8 blocks/SM)
+
+    const int nch = K >> 7;
+    const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const uint8_t * my_slab   = exp_base + (int64_t) slab_idx * slab_stride;
+
+    int scan = r0;
+    while (scan < n_routes) {
+        if (warp == 0) {
+            int acc_m = 0;
+            int cur   = scan;
+            while (cur < n_routes) {
+                const int j = cur + lane;
+                const bool hit = (j < n_routes) && (read_exp(j) == exp);
+                const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                const int k = __popc(mask);
+                if (acc_m > 0 && acc_m + k > 32) {
+                    break;
+                }
+                if (hit) {
+                    const int pos = acc_m + __popc(mask & ((1u << lane) - 1u));
+                    const int ss  = j % n_used;
+                    const int tt  = j / n_used;
+                    s_act[pos] = tt * ne11 + (ss % ne11);
+                    s_y[pos]   = (int64_t) j * M;
+                }
+                acc_m += k;
+                cur += 32;
+            }
+            if (lane == 0) {
+                s_cnt  = acc_m;
+                s_next = cur;
+            }
+        }
+        __syncthreads();
+        const int cnt = s_cnt;
+        scan = s_next;
+        for (int done = 0; done < cnt; done += 8) {
+            const int sub = min(8, cnt - done);
+            aif35v3_moe_eval_imma8<SPAN, WARPS, EF>(my_slab, X_q8, X_ds, s_act, s_y, cur_Y, smem, done, sub, mbase, M, K, nch, ef256);
+        }
+    }
+#else
+    (void) table; (void) X_q8; (void) X_ds; (void) ids; (void) Y;
+    (void) M; (void) K; (void) n_used; (void) n_tok; (void) ne11; (void) ids_stride; (void) n_exp;
+    (void) filter; (void) filter_val; (void) table2; (void) Y2; (void) filter2; (void) ef256;
+#endif
+}
+
+// =================================================================================================
+// KERNEL 3C: MoE Expert-Cache Host-Dispatched Slot IMMA Kernel (pool.slab + slot_ids[n_hits])
+//   - Parallel warp-ballot route collection in chunks of <= 32 (0 SMEM overflow for any n_hits)
+// =================================================================================================
+template <int SPAN, int WARPS, bool EF = false>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_aif35v3_moe_cache_slot_mmv(
+        const uint8_t * __restrict__ pool_slab,
+        const int8_t  * __restrict__ X_q8,
+        const float2  * __restrict__ X_ds,
+        const int32_t * __restrict__ slot_ids,
+        const int32_t * __restrict__ act_map,
+        float         * __restrict__ Y,
+        int M, int K, int64_t expert_stride, int n_hits, int act_rows,
+        bool ef256 = false) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int ng    = M >> 4;
+    const int mbase = (int) blockIdx.x * 16;
+    const int r0    = (int) blockIdx.y;
+    if ((int) blockIdx.x >= ng || r0 >= n_hits) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t slot = __ldg(&slot_ids[r0]);
+    if (slot < 0) {
+        if (tid < 16 && (mbase + tid) < M) {
+            Y[(int64_t) r0 * M + mbase + tid] = 0.0f;
+        }
+        return;
+    }
+
+    for (int base = 0; base < r0; base += 32) {
+        const int j = base + lane;
+        const bool dup = (j < r0) && (__ldg(&slot_ids[j]) == slot);
+        if (__any_sync(0xffffffffu, dup)) {
+            return;
+        }
+    }
+
+    __shared__ __align__(16) MoeEvalSmem<WARPS> smem;
+    __shared__ int32_t s_act[32];
+    __shared__ int64_t s_y[32];
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_next;
+
+    const int nch = K >> 7;
+    const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const uint8_t * my_slab   = pool_slab + (int64_t) slot * expert_stride + (int64_t) blockIdx.x * slab_stride;
+
+    int scan = r0;
+    while (scan < n_hits) {
+        if (warp == 0) {
+            int acc_m = 0;
+            int cur   = scan;
+            while (cur < n_hits) {
+                const int j = cur + lane;
+                const bool hit = (j < n_hits) && (__ldg(&slot_ids[j]) == slot);
+                const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                const int k = __popc(mask);
+                if (acc_m > 0 && acc_m + k > 32) {
+                    break;
+                }
+                if (hit) {
+                    const int pos = acc_m + __popc(mask & ((1u << lane) - 1u));
+                    s_act[pos] = act_map ? __ldg(&act_map[j]) : (j % act_rows);
+                    s_y[pos]   = (int64_t) j * M;
+                }
+                acc_m += k;
+                cur += 32;
+            }
+            if (lane == 0) {
+                s_cnt  = acc_m;
+                s_next = cur;
+            }
+        }
+        __syncthreads();
+        const int cnt = s_cnt;
+        scan = s_next;
+        for (int done = 0; done < cnt; done += 8) {
+            const int sub = min(8, cnt - done);
+            aif35v3_moe_eval_imma8<SPAN, WARPS, EF>(my_slab, X_q8, X_ds, s_act, s_y, Y, smem, done, sub, mbase, M, K, nch, ef256);
+        }
+    }
+#else
+    (void) pool_slab; (void) X_q8; (void) X_ds; (void) slot_ids; (void) act_map; (void) Y;
+    (void) M; (void) K; (void) expert_stride; (void) n_hits; (void) act_rows; (void) ef256;
+#endif
+}
+
+// =================================================================================================
 // KERNEL 4: Unified Indirect MoE Tile IMMA Kernel (T = 6..64 / avg_tok <= 6.0)
 // =================================================================================================
 template <int SPAN, int WARPS, bool EF = false>
@@ -2282,6 +2711,161 @@ void ggml_cuda_op_mul_mat_id_aif35_v3(ggml_backend_cuda_context & ctx, ggml_tens
     } else {
         aif35v3::dispatch_moe<128>(ctx, src0, src1, ids, dst);
     }
+}
+
+static size_t aif35v3_moe_ds_bytes(int64_t rows, int64_t K) {
+    const int64_t nch = K >> 7;
+    return GGML_PAD((size_t) rows * (size_t) nch * sizeof(float2), (size_t) 256);
+}
+
+static bool aif35v3_cuda_enabled() {
+    static const bool enabled = aif35v3_env_on("GGML_CUDA_AIF35_V3", true);
+    return enabled;
+}
+
+size_t ggml_cuda_moe_aif35_v3_act_bytes(int64_t rows, int64_t K) {
+    if (rows <= 0 || K < 128 || (K & 127) != 0) {
+        return 0;
+    }
+    return aif35v3_moe_ds_bytes(rows, K) + (size_t) rows * (size_t) K * sizeof(int8_t);
+}
+
+void ggml_cuda_moe_aif35_v3_quantize(
+        ggml_type type, const float * x, int64_t rows, int64_t K, char * out, cudaStream_t stream) {
+    const int span = ggml_aif35_v3_span(type);
+    GGML_ASSERT(span == 256 || span == 128);
+    GGML_ASSERT(rows > 0 && K >= span && (K % span) == 0 && x != nullptr && out != nullptr);
+    const size_t ds_b = aif35v3_moe_ds_bytes(rows, K);
+    float2 * ds_out   = reinterpret_cast<float2 *>(out);
+    int8_t * q_out    = reinterpret_cast<int8_t *>(out + ds_b);
+    if (span == 256) {
+        aif35v3::launch_prep_q8_1<256>(x, q_out, ds_out, (int) K, (int) rows, 1, (int) rows, K, rows * K, rows * K, stream);
+    } else {
+        aif35v3::launch_prep_q8_1<128>(x, q_out, ds_out, (int) K, (int) rows, 1, (int) rows, K, rows * K, rows * K, stream);
+    }
+}
+
+bool ggml_cuda_moe_aif35_v3_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok, int cc) {
+    if (!aif35v3_cuda_enabled()) {
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    const int span = ggml_aif35_v3_span(type);
+    return span != 0 && K >= span && (K % span) == 0 &&
+           M > 0 && (M % AIF35_V3_SLAB_ROWS) == 0 && (M / AIF35_V3_SLAB_ROWS) <= 32767 &&
+           n_tok >= 1 && n_tok <= 64;
+}
+
+bool ggml_cuda_moe_aif35_v3_table_mmv(
+        const void * const * table, ggml_type type, const char * act, const int32_t * ids,
+        float * dst, int64_t K, int64_t M, int64_t n_used, int64_t n_tok, int64_t ne11,
+        int64_t ids_stride, int n_expert, const uint8_t * filter, int filter_val, cudaStream_t stream,
+        const void * const * table2, float * dst2, const uint8_t * filter2) {
+    if (!table || !act || !ids || !dst || !aif35v3_cuda_enabled()) {
+        return false;
+    }
+    const int span = ggml_aif35_v3_span(type);
+    if (span == 0 || K < span || (K % span) != 0 || M <= 0 || (M % AIF35_V3_SLAB_ROWS) != 0) {
+        return false;
+    }
+    if ((table2 != nullptr) != (dst2 != nullptr)) {
+        return false;
+    }
+    if (n_used < 1 || n_used > 64 || n_tok < 1 || n_tok > 64 || ne11 < 1 || ne11 > n_used ||
+        ids_stride < n_used || n_expert < 1) {
+        return false;
+    }
+    const int64_t ng       = M >> 4;
+    const int64_t gx       = table2 ? (2 * ng) : ng;
+    const int64_t n_routes = n_used * n_tok;
+    if (gx > 65535 || n_routes > 65535) {
+        return false;
+    }
+
+    const int64_t act_rows = ne11 * n_tok;
+    const size_t  ds_b     = aif35v3_moe_ds_bytes(act_rows, K);
+    const float2 * x_ds    = reinterpret_cast<const float2 *>(act);
+    const int8_t * x_q8    = reinterpret_cast<const int8_t *>(act + ds_b);
+
+    const int  amp_ef_mode = ggml_cuda_amp_evict_first_mode();
+    const bool amp_ef      = (amp_ef_mode != 0) && (n_tok <= 8);
+    const bool amp_ef256   = (amp_ef_mode == 1);
+
+    if (n_tok == 1) {
+        const dim3 grid((unsigned) gx, (unsigned) n_used);
+        if (span == 256) {
+            if (amp_ef) aif35v3::k_aif35v3_moe_table_t1<256, 4, true ><<<grid, 128, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) ne11, n_expert, filter, filter_val, table2, dst2, filter2, amp_ef256);
+            else        aif35v3::k_aif35v3_moe_table_t1<256, 4, false><<<grid, 128, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) ne11, n_expert, filter, filter_val, table2, dst2, filter2, false);
+        } else {
+            if (amp_ef) aif35v3::k_aif35v3_moe_table_t1<128, 4, true ><<<grid, 128, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) ne11, n_expert, filter, filter_val, table2, dst2, filter2, amp_ef256);
+            else        aif35v3::k_aif35v3_moe_table_t1<128, 4, false><<<grid, 128, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) ne11, n_expert, filter, filter_val, table2, dst2, filter2, false);
+        }
+    } else {
+        const dim3 grid((unsigned) gx, (unsigned) n_routes);
+        if (span == 256) {
+            if (amp_ef) aif35v3::k_aif35v3_moe_table_mmv<256, 3, true ><<<grid, 96, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) n_tok, (int) ne11, ids_stride, n_expert, filter, filter_val, table2, dst2, filter2, amp_ef256);
+            else        aif35v3::k_aif35v3_moe_table_mmv<256, 3, false><<<grid, 96, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) n_tok, (int) ne11, ids_stride, n_expert, filter, filter_val, table2, dst2, filter2, false);
+        } else {
+            if (amp_ef) aif35v3::k_aif35v3_moe_table_mmv<128, 3, true ><<<grid, 96, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) n_tok, (int) ne11, ids_stride, n_expert, filter, filter_val, table2, dst2, filter2, amp_ef256);
+            else        aif35v3::k_aif35v3_moe_table_mmv<128, 3, false><<<grid, 96, 0, stream>>>(table, x_q8, x_ds, ids, dst, (int) M, (int) K, (int) n_used, (int) n_tok, (int) ne11, ids_stride, n_expert, filter, filter_val, table2, dst2, filter2, false);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_moe_aif35_v3_slot_mmv(
+        const void * pool_slab, ggml_type type, const char * act, const int32_t * slot_ids,
+        const int32_t * act_map, float * dst, int64_t K, int64_t M, int64_t expert_stride,
+        int n_hits, int act_rows, cudaStream_t stream) {
+    if (!pool_slab || !act || !slot_ids || !dst || !aif35v3_cuda_enabled()) {
+        return false;
+    }
+    const int span = ggml_aif35_v3_span(type);
+    if (span == 0 || K < span || (K % span) != 0 || M <= 0 || (M % AIF35_V3_SLAB_ROWS) != 0 ||
+        n_hits < 1 || n_hits > 65535 || act_rows < 1 ||
+        (((uintptr_t) pool_slab) & 15u) != 0u || (expert_stride & 15) != 0 ||
+        expert_stride < (int64_t) (ggml_row_size(type, K) * (size_t) M)) {
+        return false;
+    }
+    const int64_t ng = M >> 4;
+    if (ng > 65535) {
+        return false;
+    }
+
+    const size_t  ds_b  = aif35v3_moe_ds_bytes(act_rows, K);
+    const float2 * x_ds = reinterpret_cast<const float2 *>(act);
+    const int8_t * x_q8 = reinterpret_cast<const int8_t *>(act + ds_b);
+
+    const int  amp_ef_mode = ggml_cuda_amp_evict_first_mode();
+    const bool amp_ef      = (amp_ef_mode != 0) && (act_rows <= 64);
+    const bool amp_ef256   = (amp_ef_mode == 1);
+    const dim3 grid((unsigned) ng, (unsigned) n_hits);
+    if (span == 256) {
+        if (amp_ef) {
+            aif35v3::k_aif35v3_moe_cache_slot_mmv<256, 3, true><<<grid, 96, 0, stream>>>(
+                (const uint8_t *) pool_slab, x_q8, x_ds, slot_ids, act_map, dst,
+                (int) M, (int) K, expert_stride, n_hits, act_rows, amp_ef256);
+        } else {
+            aif35v3::k_aif35v3_moe_cache_slot_mmv<256, 3, false><<<grid, 96, 0, stream>>>(
+                (const uint8_t *) pool_slab, x_q8, x_ds, slot_ids, act_map, dst,
+                (int) M, (int) K, expert_stride, n_hits, act_rows, false);
+        }
+    } else {
+        if (amp_ef) {
+            aif35v3::k_aif35v3_moe_cache_slot_mmv<128, 3, true><<<grid, 96, 0, stream>>>(
+                (const uint8_t *) pool_slab, x_q8, x_ds, slot_ids, act_map, dst,
+                (int) M, (int) K, expert_stride, n_hits, act_rows, amp_ef256);
+        } else {
+            aif35v3::k_aif35v3_moe_cache_slot_mmv<128, 3, false><<<grid, 96, 0, stream>>>(
+                (const uint8_t *) pool_slab, x_q8, x_ds, slot_ids, act_map, dst,
+                (int) M, (int) K, expert_stride, n_hits, act_rows, false);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 #endif // NVIDIA CUDA
