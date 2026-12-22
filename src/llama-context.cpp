@@ -12840,9 +12840,10 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->nano_b1_cap &&
             compute_peer->moe_cache != nullptr && compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
         // Target's full decode MoE cache owns VRAM while donor compute stays decode-sized under Nano B1;
-        // keep MTP catch-up chunks bounded so lightning-indexer scratch (6 B * rows * n_ctx) stays <= 384 MiB.
-        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
-                67108864ull / std::max<uint32_t>(1u, compute_peer->cparams.n_ctx), 16u, 256u);
+        // keep MTP catch-up chunks bounded below op_offload (<= 16 rows with reserve v2) and <= 384 MiB DSA scratch.
+        const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
+                compute_peer->cparams.n_ctx, compute_peer->cparams.op_offload,
+                llama_moe_reserve::nano_reserve_v2_enabled());
         rows = std::min(rows, norm_cap);
     }
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->ub_loan_active &&
@@ -12855,11 +12856,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
-        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks bounded so lightning-indexer
-        // scratch (6 B * rows * n_ctx) stays <= 384 MiB beside the full decode MoE cache (256 <= 256K, 128 at
-        // 512K, 64 at 1M); eligible >= nano_min_tokens() prompts take B1 below at full -ub.
-        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
-                67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
+        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 16 rows when op_offload +
+        // reserve v2 are active so 32..511-tok batches never miss moe_cache / trigger the ~1.63 GiB host-expert
+        // GPU offload copy scratch (and always <= 384 MiB lightning-indexer scratch); >= nano_min_tokens() takes B1.
+        const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
+                cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
         rows = std::min(rows, norm_cap);
     }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
@@ -17737,8 +17738,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             }
         }
     }
-    const uint32_t nano_norm_cap = (uint32_t) std::clamp<uint64_t>(
-            67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
+    const uint32_t nano_norm_cap = llama_moe_reserve::nano_norm_cap(
+            cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
     if (!b1) {
         if (nano_b1_want && b1_layer_scratch_active) {
             const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, nano_norm_cap) : std::min(cparams.n_ubatch, 512u);

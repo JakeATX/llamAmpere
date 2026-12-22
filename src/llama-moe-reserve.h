@@ -15,6 +15,7 @@
 #include "ggml-defaults.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 
 namespace llama_moe_reserve {
@@ -109,14 +110,31 @@ static inline output compute(const input & in) {
         : out.reserve0_formula;
     out.floor_bonus = std::max(0.0, out.reserve0 - out.reserve0_formula);
 
-    // Subtract any large_graph_floor cushion already inside reserve0 so fit_extra / sf_extra never double-count it.
-    const double cushion_sub = (in.nano_reserve_v2 && floor_active) ? out.floor_bonus : 0.0;
-    out.sf_extra  = in.sf_on ? std::max(0.0, sf_keep_mib - 256.0 - in.sf_boot_slack_mib - cushion_sub) : 0.0;
-    out.fit_extra = fit_keep_mib > 0.0 ? std::max(0.0, fit_keep_mib - 256.0 - 384.0 - cushion_sub) : 0.0;
+    // Non-B1 path (!in.nano_b1_cap): commit a132f0c67 showed ub=512 non-B1 boot+graph usage is strictly
+    // > 1,228 MiB, so the 1,906 MiB floor is NOT unconsumed slack; keep legacy fit_extra / sf_extra intact.
+    out.sf_extra  = in.sf_on ? std::max(0.0, sf_keep_mib - 256.0 - in.sf_boot_slack_mib) : 0.0;
+    out.fit_extra = fit_keep_mib > 0.0 ? std::max(0.0, fit_keep_mib - 256.0 - 384.0) : 0.0;
     out.extra_max = std::max(out.sf_extra, out.fit_extra);
     out.reserve   = out.reserve0 + out.extra_max;
     out.moe_margin_mib = 256.0 + out.extra_max;
     return out;
+}
+
+// Cap normal-path chunk size while a Nano MoE cache is resident.
+// With op_offload and the trimmed Nano B1 reserve floors (1,024 / 1,624 MiB), any 32..511-tok batch that
+// skips B1 hits GGML_OP_OFFLOAD_MIN_BATCH (default 32, >= comparison) / LLAMA_MOE_CACHE_MAX_BATCH (default 32)
+// and allocates the ~1.63 GiB host-expert GPU offload copy scratch. Keep normal-path chunks <= 16 rows
+// (matching boot reserve 16 rows and B1 layer-reserve cap) unless GGML_OP_OFFLOAD_MIN_BATCH is even lower.
+static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_reserve_v2) {
+    const uint32_t base_cap = (uint32_t) std::clamp<uint64_t>(
+            67108864ull / std::max<uint32_t>(1u, n_ctx), 16u, 256u);
+    if (nano_reserve_v2 && op_offload) {
+        const char * e = std::getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+        const int min_offload = (e && e[0]) ? std::max(1, std::atoi(e)) : 32;
+        const uint32_t safe_cap = (uint32_t) std::clamp(min_offload - 1, 1, 16);
+        return std::min(base_cap, safe_cap);
+    }
+    return base_cap;
 }
 
 } // namespace llama_moe_reserve
