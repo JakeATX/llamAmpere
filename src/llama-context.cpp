@@ -13601,8 +13601,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             rows = llama_ub_fine_max();
         }
         // [PP-PIPE] Keep pipelined n_copies=2 prefill at <= pp_pipe_max_ub (default 2048) so GPU1 stays <= 23,552 MiB.
-        if (prompt && pp_pipe_capable && moe_cache && moe_cache->pp_direct_eligible() &&
-                n_tokens > 2u * pp_pipe_max_ub && rows > pp_pipe_max_ub) {
+        // Only cap when PP-PIPE is actually eligible to overlap (all layers 100% resident and no incompatible features)
+        // so blocked runs never silently pay ub=2048 without overlap.
+        const bool pp_pipe_cap_incompat = compute_peer != nullptr || compute_is_shared() ||
+                d1 != nullptr || ubatch_rows_cb != nullptr || ink_stream != nullptr ||
+                mtp_ingraph.active || split_ovl.enabled || mtp_hidden.enabled ||
+                mtp_feedback.active || mtp_pipe.active || ubatch_abort_cb != nullptr;
+        if (prompt && pp_pipe_capable && !pp_pipe_oom_failed && !pp_pipe_cap_incompat && moe_cache &&
+                n_tokens > 2u * pp_pipe_max_ub && rows > pp_pipe_max_ub &&
+                (int64_t) pp_pipe_max_ub > moe_cache->get_max_batch() &&
+                moe_cache->pp_direct_all_ready((int64_t) pp_pipe_max_ub, (int64_t) model.hparams.n_expert_used_max())) {
             static std::atomic<bool> pp_pipe_ub_logged{false};
             if (!pp_pipe_ub_logged.exchange(true, std::memory_order_relaxed)) {
                 LLAMA_LOG_WARN("%s: [PP-PIPE] capping prompt ubatch %u -> %u rows for pipelined n_copies=2 prefill (LLAMA_MOE_CACHE_PP_PIPE_MAX_UB overrides, LLAMA_MOE_CACHE_PP_PIPE=0 disables)\n",
@@ -15637,6 +15645,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             sched_need_reserve = sched_need_reserve || (ink_stream && ink_stream->armed()); // else the take reserves
         }
     }
+    // [PP-DIRECT-BACKFILL] On 100%-capacity multi-GPU caches, eagerly fill any missing experts before
+    // prompt_buffers_resize() and pp_pipe_want() so Turn 1 reaches 100% residency (cold=0) and PP-PIPE engages.
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && moe_cache && moe_cache->pp_direct_eligible() &&
+            !b1_ffn_scratch_active && !b1_layer_scratch_active &&
+            n_tokens_all > (uint32_t) moe_cache->get_max_batch()) {
+        const int64_t check_tok = (int64_t) std::min<uint32_t>(
+                n_tokens_all, std::max<uint32_t>(cparams.n_ubatch, pp_pipe_max_ub));
+        moe_cache->pp_direct_backfill_missing(check_tok, (int64_t) model.hparams.n_expert_used_max());
+    }
     if (!prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
         return -2;
     }
@@ -16157,13 +16174,58 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             mtp_ingraph.active || split_ovl.enabled || mtp_hidden.enabled ||
             mtp_feedback.active || mtp_pipe.active || ubatch_abort_cb != nullptr;
     auto pp_pipe_want = [&](uint32_t token_span) -> bool {
-        return moe_cache != nullptr &&
+        const bool want = moe_cache != nullptr &&
                llama_moe_reserve::mgpu_pp_pipe_should_engage(
                        pp_pipe_capable, cparams.pipeline_parallel, pp_pipe_oom_failed, b1_mode,
                        moe_cache->pp_direct_eligible(), moe_cache->pp_fill_pending(),
                        moe_cache->pp_direct_all_ready((int64_t) turn_ubatch, (int64_t) model.hparams.n_expert_used_max()),
                        pp_pipe_incompat, token_span, turn_ubatch,
                        moe_cache->get_max_batch(), has_samplers, n_outputs_all);
+        if (!want && pp_pipe_capable && token_span > 2u * turn_ubatch) {
+            static std::atomic<bool> pp_pipe_skip_logged{false};
+            if (!pp_pipe_skip_logged.exchange(true, std::memory_order_relaxed)) {
+                std::string why;
+                if (cparams.pipeline_parallel) {
+                    why = "full pipeline_parallel active";
+                } else if (pp_pipe_oom_failed) {
+                    why = "pp_pipe_oom_failed latch";
+                } else if (b1_mode != 0) {
+                    why = "b1_mode=" + std::to_string(b1_mode);
+                } else if (pp_pipe_incompat) {
+                    why = std::string("incompat=") +
+                          (compute_peer != nullptr ? "compute_peer" :
+                           compute_is_shared() ? "compute_is_shared" :
+                           d1 != nullptr ? "d1" :
+                           ubatch_rows_cb != nullptr ? "ubatch_rows_cb" :
+                           ink_stream != nullptr ? "ink_stream" :
+                           mtp_ingraph.active ? "mtp_ingraph" :
+                           split_ovl.enabled ? "split_ovl" :
+                           mtp_hidden.enabled ? "mtp_hidden" :
+                           mtp_feedback.active ? "mtp_feedback" :
+                           mtp_pipe.active ? "mtp_pipe" : "ubatch_abort_cb");
+                } else if (moe_cache == nullptr) {
+                    why = "moe_cache=null";
+                } else if (!moe_cache->pp_direct_eligible()) {
+                    why = "pp_direct_eligible=false";
+                } else if (moe_cache->pp_fill_pending()) {
+                    why = "pp_pending_total=" + std::to_string(moe_cache->pp_fill_pending_count());
+                } else if ((int64_t) turn_ubatch <= moe_cache->get_max_batch()) {
+                    why = "turn_ubatch=" + std::to_string(turn_ubatch) +
+                          " <= max_batch=" + std::to_string(moe_cache->get_max_batch());
+                } else if (has_samplers && n_outputs_all > 1) {
+                    why = "has_samplers with n_outputs_all=" + std::to_string(n_outputs_all);
+                } else {
+                    why = moe_cache->pp_direct_not_ready_reason(
+                            (int64_t) turn_ubatch, (int64_t) model.hparams.n_expert_used_max());
+                    if (why.empty()) {
+                        why = "unknown";
+                    }
+                }
+                LLAMA_LOG_WARN("%s: [PP-PIPE] not engaging for %u-token prefill (ub=%u): %s\n",
+                        __func__, token_span, turn_ubatch, why.c_str());
+            }
+        }
+        return want;
     };
     struct pipe_pp_scope {
         llama_context * lctx;
