@@ -122,14 +122,7 @@ struct llama_context {
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;
     ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
-    int b1_status() const {
-        if (!b1_tried) { return -1; }
-        if (!b1 || moe_cache_allocated_bytes() > 0) { return 0; }
-        for (bool extract : cparams.embeddings_layer_inp) {
-            if (extract) { return 0; }
-        }
-        return 1;
-    }
+    LLAMA_API int b1_status() const;
     bool prompt_small_card() const { return small_prompt_card; }
 
     uint32_t n_ctx()     const;

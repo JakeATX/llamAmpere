@@ -11108,6 +11108,21 @@ bool llama_context_nano_b1_eligible(const struct llama_context * ctx) {
     return ctx != nullptr && llama_b1::nano_prefill_eligible(ctx->get_model(), ctx->get_cparams());
 }
 
+int llama_context::b1_status() const {
+    if (!b1_tried) { return -1; }
+    if (!b1) { return 0; }
+    const bool nano_b1 = b1->is_nano_prefill();
+    if (!nano_b1 && moe_cache_allocated_bytes() > 0) { return 0; }
+    if (nano_b1 && (cparams.training || !cparams.causal_attn || cparams.pipeline_parallel || mtp_ingraph.active ||
+            !loras->empty() || !model.exl3_sides.empty() || !model.hadamard_inverses.empty())) {
+        return 0;
+    }
+    for (bool extract : cparams.embeddings_layer_inp) {
+        if (extract) { return 0; }
+    }
+    return 1;
+}
+
 void llama_context::og_check_result() {
     if (moe_cache) {
         moe_cache->og_check_result();
