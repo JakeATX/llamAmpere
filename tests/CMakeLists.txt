@@ -1539,6 +1539,18 @@ if (GGML_CPU)
         target_compile_options(test-moe-router-epilogue-cpu PRIVATE -ffp-contract=off)
     endif()
     llama_test(test-moe-router-epilogue-cpu LABEL "main;cpu")
+
+    add_executable(test-code-stickiness test-code-stickiness.cpp)
+    target_link_libraries(test-code-stickiness PRIVATE ggml ggml-base)
+    target_include_directories(test-code-stickiness PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda
+        ${PROJECT_SOURCE_DIR}/ggml/src
+        ${PROJECT_SOURCE_DIR}/src)
+    target_compile_features(test-code-stickiness PRIVATE cxx_std_17)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test-code-stickiness PRIVATE -ffp-contract=off)
+    endif()
+    llama_test(test-code-stickiness LABEL "main;cpu")
 endif()
 
 # [MOESMALL] CPU order checks behind GGML_CUDA_TOPK_REDUX / GGML_CUDA_MOE_REDUCE_PAR (no ggml, no GPU)

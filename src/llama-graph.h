@@ -269,7 +269,8 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
-// [CACHE-PRIOR] scalar F32 [1] multiplied into the router prior: 1 for a GENERATION-tagged decode, else 0
+// [CACHE-PRIOR] scalar F32 [1] multiplied into the router prior: 1 (or smoothly scaled in code-dyn mode) for a
+// GENERATION-tagged decode, else 0; prot_sel/prot_inv are allocated only when dynamic coding-mode stickiness is enabled.
 class llm_graph_input_cache_prior : public llm_graph_input_i {
 public:
     explicit llm_graph_input_cache_prior(const llama_moe_cache * moe_cache) : moe_cache(moe_cache) {}
@@ -284,8 +285,10 @@ public:
     // the value is rewritten on every compute, so the graph is always reusable
     bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
 
-    ggml_tensor * scale = nullptr; // F32 [1]
-    std::vector<int32_t> layers;   // model layers whose router got the prior in this graph
+    ggml_tensor * scale    = nullptr; // F32 [1]
+    ggml_tensor * prot_sel = nullptr; // F32 [1] (optional: 1.0 = protect_high, 0.0 = protect_low)
+    ggml_tensor * prot_inv = nullptr; // F32 [1] (optional: 1.0 - prot_sel)
+    std::vector<int32_t> layers;      // model layers whose router got the prior in this graph
     const llama_moe_cache * moe_cache;
 };
 

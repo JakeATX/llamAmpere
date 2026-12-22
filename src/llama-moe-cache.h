@@ -13,6 +13,7 @@
 
 struct llama_layer;
 struct llama_model;
+struct llama_ubatch;
 struct llama_moe_verify_armed;
 struct llama_moe_verify_tx_tracker;
 struct llama_moe_og_stats;
@@ -198,6 +199,9 @@ public:
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
     int32_t       cache_prior_protect_top() const;
+    bool          cache_prior_code_dyn_enabled() const;
+    int32_t       cache_prior_protect_top_high() const;
+    void          cache_prior_code_reset(int32_t seq_id = -1) const;
     ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
     // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
     // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
@@ -205,6 +209,10 @@ public:
     // Called by the graph input before each compute: returns the scale (1/0) the router prior is multiplied by and
     // snapshots the residency the router will consume (accounting + ENGAGED use the snapshot, not later refreshes).
     float         cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & attached_layers) const;
+    // Extended entry point carrying token/sequence metadata for dynamic coding-mode stickiness (eff_scale in [0, 1],
+    // plus optional binary prot_sel / prot_inv = 1 - prot_sel switching between protect_low and protect_high).
+    float         cache_prior_exec_begin_ex(const llama_ubatch * ubatch, const std::vector<int32_t> & attached_layers,
+                                            float * out_prot_sel, float * out_prot_inv) const;
     // true iff every cache bucket of model layer model_il admits this batch shape (else its refresh callback never runs)
     bool          cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const;
 
@@ -327,6 +335,26 @@ static inline ggml_tensor * llama_moe_cache_prior_apply(
     return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
 }
 
+// Helper building top-K selection with the top `protect_top` picks taken from `unbiased` and the
+// remaining `n_expert_used - protect_top` tail slots taken from `biased` strictly excluding the
+// protected top-R indices. When `protect_top == 0`, returns top-K strictly from `biased`.
+static inline ggml_tensor * llama_moe_cache_prior_protect_top_from_biased(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * biased,
+        int32_t n_expert_used, int32_t protect_top) {
+    if (protect_top <= 0) {
+        return ggml_cont(ctx, ggml_argsort_top_k(ctx, biased, n_expert_used));
+    }
+    const int64_t E = unbiased->ne[0];
+    const int64_t T = unbiased->ne[1];
+    ggml_tensor * top_r_c   = ggml_cont(ctx, ggml_argsort_top_k(ctx, unbiased, protect_top));
+    ggml_tensor * biased_3d = ggml_reshape_3d(ctx, biased, 1, E, T);
+    ggml_tensor * neg_inf   = ggml_fill(ctx, ggml_reshape_3d(ctx, ggml_cast(ctx, top_r_c, GGML_TYPE_F32), 1, protect_top, T), -INFINITY);
+    ggml_tensor * masked_3d = ggml_set_rows(ctx, biased_3d, neg_inf, top_r_c);
+    ggml_tensor * masked_2d = ggml_reshape_2d(ctx, masked_3d, E, T);
+    ggml_tensor * tail_c    = ggml_cont(ctx, ggml_argsort_top_k(ctx, masked_2d, n_expert_used - protect_top));
+    return ggml_concat(ctx, top_r_c, tail_c, 0);
+}
+
 // Top-rank-protected decode-only Cache-Prior selection:
 // keeps the top `protect_top` experts from the UNBIASED router scores unchanged, fills the remaining
 // `n_expert_used - protect_top` tail slots in order from `unbiased + scale * prior_b` strictly
@@ -336,16 +364,26 @@ static inline ggml_tensor * llama_moe_cache_prior_apply(
 static inline ggml_tensor * llama_moe_cache_prior_apply_protect_top(
         ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b, ggml_tensor * scale,
         int32_t n_expert_used, int32_t protect_top) {
-    const int64_t E = unbiased->ne[0];
-    const int64_t T = unbiased->ne[1];
-    ggml_tensor * biased    = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
-    ggml_tensor * top_r_c   = ggml_cont(ctx, ggml_argsort_top_k(ctx, unbiased, protect_top));
-    ggml_tensor * biased_3d = ggml_reshape_3d(ctx, biased, 1, E, T);
-    ggml_tensor * neg_inf   = ggml_fill(ctx, ggml_reshape_3d(ctx, ggml_cast(ctx, top_r_c, GGML_TYPE_F32), 1, protect_top, T), -INFINITY);
-    ggml_tensor * masked_3d = ggml_set_rows(ctx, biased_3d, neg_inf, top_r_c);
-    ggml_tensor * masked_2d = ggml_reshape_2d(ctx, masked_3d, E, T);
-    ggml_tensor * tail_c    = ggml_cont(ctx, ggml_argsort_top_k(ctx, masked_2d, n_expert_used - protect_top));
-    return ggml_concat(ctx, top_r_c, tail_c, 0);
+    ggml_tensor * biased = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
+    return llama_moe_cache_prior_protect_top_from_biased(ctx, unbiased, biased, n_expert_used, protect_top);
+}
+
+// Dynamic coding-mode Cache-Prior selection (fixed graph topology for CUDA graph reuse):
+// selects between `protect_low` (prot_sel=0, prot_inv=1) and `protect_high` (prot_sel=1, prot_inv=0)
+// sharing one `biased = unbiased + scale * prior_b`. Integer IDs (< 2^24) round-trip bit-exactly
+// through F32 on CPU/unfused backends, and the CUDA router epilogue fuses the entire subgraph into
+// one single-block kernel launch that reads `prot_sel` directly.
+// Caller must ensure 0 <= protect_low < protect_high < n_expert_used <= unbiased->ne[0].
+static inline ggml_tensor * llama_moe_cache_prior_apply_protect_top_dyn(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b,
+        ggml_tensor * scale, ggml_tensor * prot_sel, ggml_tensor * prot_inv,
+        int32_t n_expert_used, int32_t protect_low, int32_t protect_high) {
+    ggml_tensor * biased   = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
+    ggml_tensor * sel_low  = llama_moe_cache_prior_protect_top_from_biased(ctx, unbiased, biased, n_expert_used, protect_low);
+    ggml_tensor * sel_high = llama_moe_cache_prior_protect_top_from_biased(ctx, unbiased, biased, n_expert_used, protect_high);
+    ggml_tensor * low_f    = ggml_mul(ctx, ggml_cast(ctx, sel_low,  GGML_TYPE_F32), prot_inv);
+    ggml_tensor * high_f   = ggml_mul(ctx, ggml_cast(ctx, sel_high, GGML_TYPE_F32), prot_sel);
+    return ggml_cast(ctx, ggml_add(ctx, low_f, high_f), GGML_TYPE_I32);
 }
 
 // Pure decode-only Cache-Prior bonus builder (unit-tested directly):

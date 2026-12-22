@@ -571,8 +571,16 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_cache_prior::set_input(const llama_ubatch * ubatch) {
-    const float v = moe_cache->cache_prior_exec_begin((int64_t) ubatch->n_tokens, layers);
+    float ps = 0.0f;
+    float pi = 1.0f;
+    const float v = moe_cache->cache_prior_exec_begin_ex(ubatch, layers, &ps, &pi);
     ggml_backend_tensor_set(scale, &v, 0, sizeof(float));
+    if (prot_sel != nullptr) {
+        ggml_backend_tensor_set(prot_sel, &ps, 0, sizeof(float));
+    }
+    if (prot_inv != nullptr) {
+        ggml_backend_tensor_set(prot_inv, &pi, 0, sizeof(float));
+    }
 }
 
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
@@ -4275,19 +4283,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 moe_cache->cache_prior_admits(il, n_tokens, n_expert_used))) {
         ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
         if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
+            const bool    code_dyn    = moe_cache->cache_prior_code_dyn_enabled() && hparams.n_expert_groups <= 1;
+            const int32_t protect_low = moe_cache->cache_prior_protect_top();
+            const int32_t protect_hi  = moe_cache->cache_prior_protect_top_high();
             if (moe_prior_inp == nullptr) {
                 auto inp = std::make_unique<llm_graph_input_cache_prior>(moe_cache);
                 inp->scale = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
                 ggml_set_input(inp->scale);
                 cb(inp->scale, "moe_cache_prior_scale", -1);
+                if (code_dyn && protect_low >= 0 && protect_low < protect_hi && protect_hi < n_expert_used) {
+                    inp->prot_sel = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+                    ggml_set_input(inp->prot_sel);
+                    cb(inp->prot_sel, "moe_cache_prior_prot_sel", -1);
+                    inp->prot_inv = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+                    ggml_set_input(inp->prot_inv);
+                    cb(inp->prot_inv, "moe_cache_prior_prot_inv", -1);
+                }
                 moe_prior_inp = inp.get();
                 res->add_input(std::move(inp));
             }
             moe_prior_inp->layers.push_back(il); // layers that really got the prior (hash-routed layers never do)
-            const int32_t protect_top = moe_cache->cache_prior_protect_top();
-            if (protect_top > 0 && protect_top < n_expert_used && hparams.n_expert_groups <= 1) {
+            if (code_dyn && moe_prior_inp->prot_sel != nullptr && moe_prior_inp->prot_inv != nullptr &&
+                    protect_low >= 0 && protect_low < protect_hi && protect_hi < n_expert_used) {
+                selected_experts = llama_moe_cache_prior_apply_protect_top_dyn(
+                        ctx0, selection_probs, prior_b, moe_prior_inp->scale,
+                        moe_prior_inp->prot_sel, moe_prior_inp->prot_inv,
+                        n_expert_used, protect_low, protect_hi);
+                cb(selected_experts, "ffn_moe_topk_protect_dyn", il);
+            } else if (protect_low > 0 && protect_low < n_expert_used && hparams.n_expert_groups <= 1) {
                 selected_experts = llama_moe_cache_prior_apply_protect_top(
-                        ctx0, selection_probs, prior_b, moe_prior_inp->scale, n_expert_used, protect_top);
+                        ctx0, selection_probs, prior_b, moe_prior_inp->scale, n_expert_used, protect_low);
                 cb(selected_experts, "ffn_moe_topk_protect", il);
             } else {
                 selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_inp->scale);

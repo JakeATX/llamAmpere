@@ -14436,6 +14436,9 @@ bool llama_context::ink_b1_abandon(llama_memory_context_i * mctx) noexcept {
         hctx->ink_b1_seek(n_ub - 1);
         LLAMA_LOG_WARN("%s: [INKB1] removing memory module entries for seq_id = %d, pos = [0, +inf)\n", __func__, seq);
         memory->seq_rm(seq, -1, -1);
+        if (moe_cache) {
+            moe_cache->cache_prior_code_reset(seq);
+        }
     } catch (...) {
         LLAMA_LOG_ERROR("%s: [INKB1] exception while giving the memory back\n", __func__);
     }
@@ -18397,6 +18400,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             }
             if (!memory->seq_rm(seq, balloc->seq_pos_min(seq), -1)) {
                 memory->seq_rm(seq, -1, -1);
+                if (moe_cache) {
+                    moe_cache->cache_prior_code_reset(seq);
+                }
             }
             return -3;
         }
@@ -18412,6 +18418,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         }
         if (!memory->seq_rm(seq, balloc->seq_pos_min(seq), -1)) {
             memory->seq_rm(seq, -1, -1);
+            if (moe_cache) {
+                moe_cache->cache_prior_code_reset(seq);
+            }
         }
         return -3;
     }
@@ -21729,6 +21738,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id          seq_id,
         io->discard();
         if (io_dev && memory) {
             memory->seq_rm(seq_id, -1, -1);
+            if (moe_cache) {
+                moe_cache->cache_prior_code_reset(seq_id);
+            }
         }
         return 0;
     }
@@ -21859,6 +21871,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id  seq_id,
         LLAMA_LOG_ERROR("%s: failed to restore sequence state: %s\n", __func__, err.what());
         if (memory) {
             memory->seq_rm(seq_id, -1, -1);
+            if (moe_cache) {
+                moe_cache->cache_prior_code_reset(seq_id);
+            }
         }
         return 0;
     }

@@ -17,7 +17,9 @@
 #include "llama-moe-og-exact.h"
 #include "llama-moe-og-cpu-split.h"
 #include "llama-moe-cache-lru.h"
+#include "llama-moe-cache-code-det.h"
 #include "llama-moe-idle-prefetch.h"
+#include "llama-batch.h"
 #include "ggml-h2d-budget.h"
 #include "ggml-defaults.h"
 #include "../ggml/src/ggml-backend-impl.h" // [EP2] ggml_backend_is_meta, ggml_backend_meta_simple_backend, ggml_backend_meta_mirrored_simple_tensor
@@ -733,6 +735,11 @@ struct llama_moe_cache::impl {
     float    prior_vram_bonus = 0.0f;
     float    prior_ram_bonus  = 0.0f;
     int32_t  prior_protect_top = 0;
+    llama_code_mode_config  prior_code_cfg;
+    std::vector<uint8_t>    prior_code_table;
+    mutable llama_code_mode_tracker prior_code_tracker;
+    mutable std::mutex      prior_code_mu;
+    mutable bool            prior_code_dyn_logged = false;
     bool     prior_on         = false;
     bool     prior_engaged_logged = false;
     bool     prior_dirty_all  = false;
@@ -1423,6 +1430,50 @@ struct llama_moe_cache::impl {
         if (prior_on && !no_alloc) {
             LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f protect_top=%d (prompt processing 100%% unbiased)\n",
                     __func__, prior_vram_bonus, prior_ram_bonus, prior_protect_top);
+        }
+        prior_code_cfg = llama_code_mode_config_from_env();
+        if (prior_code_cfg.enabled) {
+            if (!prior_on) {
+                if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR-CODE-DYN] LLAMA_MOE_CACHE_PRIOR_CODE_DYN=1 ignored: cache prior is inactive\n", __func__);
+                }
+                prior_code_cfg.enabled = false;
+            } else if (prior_code_cfg.protect_low >= prior_code_cfg.protect_high ||
+                       prior_code_cfg.protect_high >= n_expert_used) {
+                if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR-CODE-DYN] invalid protect range [%d, %d] for n_expert_used=%d (want 0 <= low < high < K): disabling dynamic mode\n",
+                            __func__, prior_code_cfg.protect_low, prior_code_cfg.protect_high, n_expert_used);
+                }
+                prior_code_cfg.enabled = false;
+            } else {
+                prior_code_tracker.configure(prior_code_cfg);
+                if (!no_alloc) {
+                    const uint32_t n_vocab = model.vocab.n_tokens();
+                    prior_code_table.assign(n_vocab, 0u);
+                    char buf[256];
+                    size_t n_flagged = 0;
+                    for (uint32_t id = 0; id < n_vocab; ++id) {
+                        const llama_token tok = (llama_token) id;
+                        if (model.vocab.is_control(tok) || model.vocab.is_unknown(tok) || model.vocab.is_unused(tok)) {
+                            continue;
+                        }
+                        const bool is_ud = model.vocab.is_user_defined(tok);
+                        const int32_t n = model.vocab.token_to_piece(tok, buf, (int32_t) sizeof(buf), 0, is_ud);
+                        if (n > 0 && (size_t) n <= sizeof(buf)) {
+                            const uint8_t f = llama_code_tok_is_code_piece(std::string_view(buf, (size_t) n));
+                            prior_code_table[id] = f;
+                            n_flagged += f;
+                        }
+                    }
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR-CODE-DYN] enabled: code_toks=%zu/%u (%.1f%%) prot=%d->%d attack=%.2f decay=%.3f enter=%.2f exit=%.2f scale=%.2f->%.2f\n",
+                            __func__, n_flagged, n_vocab,
+                            n_vocab > 0 ? 100.0 * (double) n_flagged / (double) n_vocab : 0.0,
+                            prior_code_cfg.protect_low, prior_code_cfg.protect_high,
+                            prior_code_cfg.alpha_up, prior_code_cfg.decay,
+                            prior_code_cfg.enter_thresh, prior_code_cfg.exit_thresh,
+                            prior_code_cfg.scale_prose, prior_code_cfg.scale_code);
+                }
+            }
         }
         if (ssd_skip_budget > 0.0f && og_skip_on && !no_alloc) {
             LLAMA_LOG_WARN("%s: [OG-SKIP] low-weight cold-route skipping on the DEVICE inside ONEGRAPH (decode only, lossy): rank_floor=%d budget=%.2f, unscaled weights\n",
@@ -7945,7 +7996,23 @@ bool llama_moe_cache::cache_prior_enabled() const {
 }
 
 int32_t llama_moe_cache::cache_prior_protect_top() const {
-    return pimpl->prior_protect_top;
+    return pimpl->prior_code_cfg.enabled ? pimpl->prior_code_cfg.protect_low : pimpl->prior_protect_top;
+}
+
+bool llama_moe_cache::cache_prior_code_dyn_enabled() const {
+    return pimpl->prior_on && pimpl->prior_code_cfg.enabled;
+}
+
+int32_t llama_moe_cache::cache_prior_protect_top_high() const {
+    return pimpl->prior_code_cfg.enabled ? pimpl->prior_code_cfg.protect_high : pimpl->prior_protect_top;
+}
+
+void llama_moe_cache::cache_prior_code_reset(int32_t seq_id) const {
+    if (!pimpl->prior_code_cfg.enabled) {
+        return;
+    }
+    std::lock_guard<std::mutex> clk(pimpl->prior_code_mu);
+    pimpl->prior_code_tracker.reset_seq(seq_id);
 }
 
 ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
@@ -7963,8 +8030,46 @@ void llama_moe_cache::cache_prior_set_decode(bool generation) const {
 }
 
 float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & layers) const {
+    llama_ubatch tmp{};
+    tmp.n_tokens = (uint32_t) std::max<int64_t>(0, n_tokens);
+    return cache_prior_exec_begin_ex(&tmp, layers, nullptr, nullptr);
+}
+
+float llama_moe_cache::cache_prior_exec_begin_ex(
+        const llama_ubatch * ubatch, const std::vector<int32_t> & layers,
+        float * out_prot_sel, float * out_prot_inv) const {
     impl & m = *pimpl;
+    const int64_t n_tokens = ubatch ? (int64_t) ubatch->n_tokens : 0;
     const bool on = m.prior_on && !m.is_suspended && llama_moe_cache_prior_eligible(m.prior_decode_tag, n_tokens);
+
+    float eff_scale = on ? 1.0f : 0.0f;
+    float prot_sel  = 0.0f;
+    float prot_inv  = 1.0f;
+    if (m.prior_code_cfg.enabled) {
+        llama_code_mode_output co;
+        {
+            std::lock_guard<std::mutex> clk(m.prior_code_mu);
+            co = m.prior_code_tracker.update(
+                    on,
+                    ubatch ? ubatch->token    : nullptr,
+                    ubatch ? ubatch->pos      : nullptr,
+                    ubatch ? ubatch->n_seq_id : nullptr,
+                    ubatch ? ubatch->seq_id   : nullptr,
+                    n_tokens,
+                    m.prior_code_table);
+        }
+        eff_scale = on ? co.eff_scale : 0.0f;
+        prot_sel  = on ? co.prot_sel  : 0.0f;
+        prot_inv  = on ? co.prot_inv  : 1.0f;
+        if (on && co.in_code && !m.prior_code_dyn_logged) {
+            m.prior_code_dyn_logged = true;
+            LLAMA_LOG_WARN("%s: [CACHE-PRIOR-CODE-DYN] ENGAGED (code_score=%.3f, protect_top=%d, eff_scale=%.3f)\n",
+                    __func__, co.code_score, co.protect_top, eff_scale);
+        }
+    }
+    if (out_prot_sel) { *out_prot_sel = prot_sel; }
+    if (out_prot_inv) { *out_prot_inv = prot_inv; }
+
     std::vector<int32_t> to_upload;
     int32_t og_log_il = -1;
     int32_t og_log_nz = 0;
@@ -7998,10 +8103,10 @@ float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens, const std::vecto
     }
     if (og_log_il >= 0) {
         m.prior_engaged_logged = true;
-        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, nonzero_experts=%d/%d, onegraph=1)\n",
-                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, m.prior_protect_top, og_log_nz, m.prior_n_expert);
+        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, code_dyn=%d, nonzero_experts=%d/%d, onegraph=1)\n",
+                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, m.prior_protect_top, (int) m.prior_code_cfg.enabled, og_log_nz, m.prior_n_expert);
     }
-    return on ? 1.0f : 0.0f;
+    return eff_scale;
 }
 
 bool llama_moe_cache::cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const {

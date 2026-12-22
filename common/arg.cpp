@@ -4379,6 +4379,52 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP"));
     add_opt(common_arg(
+        {"--moe-cache-prior-code-dyn"}, {"--no-moe-cache-prior-code-dyn"},
+        "decode-only dynamic token-detected coding-mode Cache-Prior protection with exponential decay (default: off; requires --moe-cache-prior > 0)",
+        [](common_params &, bool value) {
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_DYN", value ? "1" : "0");
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_DYN"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-code-prot-low"}, "N",
+        "protect_top value used outside detected coding/JSON mode when --moe-cache-prior-code-dyn is on (default: 0)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || v < 0 || v > 64) {
+                throw std::invalid_argument("expected an integer in [0, 64]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_LOW", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_LOW"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-code-prot-high"}, "N",
+        "protect_top value used inside detected coding/JSON mode when --moe-cache-prior-code-dyn is on (default: 4)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || v < 0 || v > 64) {
+                throw std::invalid_argument("expected an integer in [0, 64]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_HIGH", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_HIGH"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-code-scale"}, "FLOAT",
+        "effective Cache-Prior scale multiplier at full detected coding mode in [0, 1] (default: 1.0; smoothly lerped from prose scale)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 1]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_SCALE_CODE", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_SCALE_CODE"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }

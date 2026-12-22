@@ -22021,19 +22021,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_nano_is_local(*cuda_ctx, rem.weights) &&
                 (!rem.bias        || ggml_cuda_nano_is_local(*cuda_ctx, rem.bias)) &&
                 (!rem.prior_b     || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_b)) &&
-                (!rem.prior_scale || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_scale));
+                (!rem.prior_scale || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_scale)) &&
+                (!rem.prot_sel    || ggml_cuda_nano_is_local(*cuda_ctx, rem.prot_sel)) &&
+                (!rem.prot_inv    || ggml_cuda_nano_is_local(*cuda_ctx, rem.prot_inv));
             const auto aligned4 = [](const ggml_tensor * t) {
                 return !t || ((uintptr_t) t->data % sizeof(float)) == 0;
             };
             const bool align_ok =
                 aligned4(rem.logits) && aligned4(rem.ids) && aligned4(rem.weights) &&
-                aligned4(rem.bias) && aligned4(rem.prior_b) && aligned4(rem.prior_scale);
+                aligned4(rem.bias) && aligned4(rem.prior_b) && aligned4(rem.prior_scale) &&
+                aligned4(rem.prot_sel) && aligned4(rem.prot_inv);
             const bool no_alias =
                 !ink_overlap(rem.ids, rem.weights) &&
-                !ink_overlap(rem.ids->view_src, rem.weights) &&
+                (!rem.ids->view_src || !ink_overlap(rem.ids->view_src, rem.weights)) &&
                 (!rem.bias        || (!ink_overlap(rem.ids, rem.bias)        && !ink_overlap(rem.weights, rem.bias))) &&
                 (!rem.prior_b     || (!ink_overlap(rem.ids, rem.prior_b)     && !ink_overlap(rem.weights, rem.prior_b))) &&
                 (!rem.prior_scale || (!ink_overlap(rem.ids, rem.prior_scale) && !ink_overlap(rem.weights, rem.prior_scale))) &&
+                (!rem.prot_sel    || (!ink_overlap(rem.ids, rem.prot_sel)    && !ink_overlap(rem.weights, rem.prot_sel))) &&
+                (!rem.prot_inv    || (!ink_overlap(rem.ids, rem.prot_inv)    && !ink_overlap(rem.weights, rem.prot_inv))) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, rem.n_nodes, rem.out_nodes, 2, /*is_topk_moe=*/true);
             if (local_ok && align_ok && no_alias) {
                 ggml_cuda_op_router_epilogue(*cuda_ctx, rem);
