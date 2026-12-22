@@ -155,8 +155,7 @@ int main(int argc, char ** argv) {
     llama_context_params ctx_params = llama_context_default_params();
     llama_context * ctx = llama_init_from_model(model, ctx_params);
     if (!ctx) {
-        LOG_ERR("error: could not create context.\n");
-        return 1;
+        LOG_WRN("warning: could not create a context; token pieces are unavailable, use --ids\n");
     }
 
     // read entire prompt from stdin?
