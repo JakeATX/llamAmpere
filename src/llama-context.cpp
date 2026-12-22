@@ -3059,6 +3059,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         moe_boot.dev        = gpu;
                         moe_boot.later_mib  = extra + kv_tier_extra;
                         // the fit target and SMALLFIT margin the first sizing kept free (fit_keep_mib = target + 128 MiB guard)
+                        const double fit_keep_mib = cparams.fit_margin_free_mib > 0 ? (double) cparams.fit_margin_free_mib + 128.0 : 0.0;
                         moe_boot.margin_mib = std::max({ moe_margin_mib, fit_keep_mib, sf.on ? llama_smallfit_keep_mib(sf) : 0.0 });
                         LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
                                        "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
