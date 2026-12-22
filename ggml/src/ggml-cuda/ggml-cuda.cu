@@ -70,6 +70,7 @@
 #include "ggml-cuda/kqtc-fast.cuh"
 #include "ggml-cuda/mmvq-kqrows.cuh"
 #include "ggml-cuda/mmvf-rows.cuh"
+#include "ggml-cuda/nano-fpmv.cuh"
 #include "ggml-cuda/small-gemv.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/nemotron-moe.cuh"
@@ -5456,6 +5457,7 @@ static bool ggml_cuda_tq_mmq_supported(const ggml_tensor * src0, const int cc) {
 // quantize its activation through the MMVQ shared-quantize cache, so the two cannot drift. Checks run in dispatch order.
 enum ggml_cuda_mm_route {
     GGML_CUDA_MM_ROUTE_CUBLAS_FORCED,   // src0 padding cannot be cleared (compute-buffer view), or src1/dst not f32
+    GGML_CUDA_MM_ROUTE_NANO_FPMV,       // [NANO-FPMV] dedicated FP32/BF16 matvec for Nano K=3072/768, N=1..4 (GGML_CUDA_NANO_FPMV=1)
     GGML_CUDA_MM_ROUTE_FROWS,           // [FROWS] narrow F32/F16/BF16 weight at 2..8 columns, R rows per block (GGML_CUDA_FROWS=1)
     GGML_CUDA_MM_ROUTE_MMVF,
     GGML_CUDA_MM_ROUTE_MMVF_TRANSPOSED, // f32 src0 with one row: src1 is the matrix
@@ -5479,6 +5481,9 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
 
     const int64_t ne11 = src1->ne[1];
 
+    if (ggml_cuda_nano_fpmv_wants(src0, src1, dst, cc)) {
+        return GGML_CUDA_MM_ROUTE_NANO_FPMV;
+    }
     if (ggml_cuda_frows_wants(src0, src1, dst, cc)) {
         return GGML_CUDA_MM_ROUTE_FROWS;
     }
@@ -5755,6 +5760,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (route == GGML_CUDA_MM_ROUTE_CUBLAS_FORCED) {   // the cublas helper logs fam=cublas itself
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return;
+    }
+    if (route == GGML_CUDA_MM_ROUTE_NANO_FPMV) {
+        GGML_CUDA_PATH_FAM("nano-fpmv", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_nano_fpmv_mul_mat(ctx, src0, src1, dst);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_FROWS) {
