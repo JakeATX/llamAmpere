@@ -40,6 +40,14 @@ std::string common_speculative_family_defaults_str();
 const common_speculative_family_default * common_speculative_apply_family_default(
         common_params_speculative & spec, const std::string & arch, uint32_t n_nextn);
 
+// returns true when the built-in MTP auto-default is skipped on a small-VRAM GPU (e.g. nemochonk on <= 12 GB)
+// unless the user explicitly requested speculative drafting or LLAMA_DEFAULTS=legacy is set
+bool common_speculative_family_default_skip_small_gpu(
+        const common_params_speculative & spec,
+        const std::string & arch,
+        uint32_t n_nextn,
+        size_t min_gpu_mib);
+
 // read general.architecture and <arch>.nextn_predict_layers from the GGUF header of params.model.path (no tensor
 // data) and apply the family default, logging one INFO line when it fires
 // call after the model path is resolved and before the model is loaded, so that -fit and the context sizing see

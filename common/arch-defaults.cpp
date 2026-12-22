@@ -196,7 +196,7 @@ R"ARCHJSON(
              "why": "auto = the engine's free-MiB rule"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 12-17: KV is SJ-KVaRN 4/4 on every NemoChonk target (LLAMA_INK_KV44 engine default; indexer keys Q8_0 in code)"},
       "spec": null,
-      "spec_note": "built-in MTP head on by default: spec-defaults.cpp row nemochonk (draft-mtp-adaptive)",
+      "spec_note": "built-in MTP head on by default for >= 16 GB GPUs: spec-defaults.cpp row nemochonk (draft-mtp-adaptive); auto-disabled on <= 12 GB GPUs to preserve MoE expert cache VRAM",
       "parallel": 1,
       "env_on": [
         {"env": "LLAMA_INK_KV44",                 "off": "0", "legacy_off": true, "why": "SJ-KVaRN 4/4 KV cache default for NemoChonk (=0 or LLAMA_DEFAULTS=legacy = F16)"},
