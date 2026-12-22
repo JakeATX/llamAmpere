@@ -27,6 +27,7 @@
 #include "ggml-cuda/head-topk.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/ai8a16.cuh"
+#include "ggml-cuda/ai8-verify-fuse.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -126,6 +127,7 @@
 #include "ggml-cuda/nk-nvfp4-tc.cuh"
 #include "ggml-cuda/nk-q8-moe-tc.cuh"
 #include "ggml-cuda/nk-ai65-moe-tc.cuh"
+#include "ggml-cuda/ai65-qwen4-moeglu.cuh"
 #include "ggml-cuda/nk-mask-fill.cuh"
 #include "ggml-cuda/nk-dspark-head.cuh"
 #include "ggml-cuda/nk-dense-tc.cuh"
@@ -15538,7 +15540,7 @@ static bool ink_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a0 < b1 && b0 < a1;
 }
 
-// T=1 fused AI8H gate + up + SwiGLU: { MUL_MAT(AI8H), MUL_MAT(AI8H), GGML_OP_GLU(SWIGLU) } -> 1 kernel launch
+// Fused AI8H gate + up + SwiGLU: T=1 via ai8a16 inline-FWHT, T=2..8 opt-in via IMMA (GGML_CUDA_AI8H_SWIGLU_V=1).
 static int ggml_cuda_try_ai8h_swiglu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_ai8h_swiglu_enabled() || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
@@ -15564,8 +15566,9 @@ static int ggml_cuda_try_ai8h_swiglu(ggml_backend_cuda_context & ctx, ggml_cgrap
     const ggml_tensor * gw = gate->src[0];
     const ggml_tensor * uw = up->src[0];
     const ggml_tensor * src1 = gate->src[1];
+    const bool is_v = src1 && src1->ne[1] >= 2 && src1->ne[1] <= 8 && ggml_cuda_ai8h_swiglu_v_enabled();
     if (!gw || !uw || !src1 || gw->type != GGML_TYPE_AI8H || uw->type != GGML_TYPE_AI8H ||
-            src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+            (src1->ne[1] != 1 && !is_v) || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return 0;
     }
     const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
@@ -15577,7 +15580,7 @@ static int ggml_cuda_try_ai8h_swiglu(ggml_backend_cuda_context & ctx, ggml_cgrap
     if (ink_overlap(glu, src1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
         return 0;
     }
-    return ggml_cuda_ai8a16_swiglu(ctx, gw, uw, src1, glu) ? 2 : 0;
+    return (is_v ? ggml_cuda_ai8h_swiglu_v(ctx, gw, uw, src1, glu) : ggml_cuda_ai8a16_swiglu(ctx, gw, uw, src1, glu)) ? 2 : 0;
 }
 
 // [Q4F-Q8P-GLU] Opt-in fused planar Q8_0 gate + up + SwiGLU for T = 2..8 (GGML_CUDA_Q4F_Q8P_GLU=1, default off).
@@ -21661,6 +21664,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ai65_qwen4_moeglu_enabled() &&
+            !ggml_cuda_moe_cache_device_supports(node, cuda_ctx->device) &&
+            (i + 1 >= cgraph->n_nodes || !ggml_cuda_moe_cache_device_supports(cgraph->nodes[i + 1], cuda_ctx->device))) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_ai65_mg = ggml_cuda_try_fuse_ai65_qwen4_moeglu(cuda_ctx, cgraph, i, is_local);
+        if (n_ai65_mg > 0) {
+            return n_ai65_mg;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_moe_prefill_var_enabled() &&
             !ggml_cuda_moe_cache_device_supports(node, cuda_ctx->device) &&
             (i + 1 >= cgraph->n_nodes || !ggml_cuda_moe_cache_device_supports(cgraph->nodes[i + 1], cuda_ctx->device))) {
@@ -26671,9 +26690,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    if (!disable_fusion && ggml_cuda_q4_ai4_moeglu_enabled()) {
+    if (!disable_fusion && (ggml_cuda_q4_ai4_moeglu_enabled() || ggml_cuda_ai65_qwen4_moeglu_enabled())) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
-            const int n = ggml_cuda_try_fuse_q4_ai4_moeglu(nullptr, cgraph, i);
+            int n = ggml_cuda_q4_ai4_moeglu_enabled() ? ggml_cuda_try_fuse_q4_ai4_moeglu(nullptr, cgraph, i) : 0;
+            if (n <= 0 && ggml_cuda_ai65_qwen4_moeglu_enabled()) {
+                n = ggml_cuda_try_fuse_ai65_qwen4_moeglu(nullptr, cgraph, i);
+            }
             if (n > 0) {
                 ggml_tensor * n0  = cgraph->nodes[i];
                 ggml_tensor * n1  = cgraph->nodes[i + 1];
