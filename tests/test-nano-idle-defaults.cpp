@@ -46,7 +46,7 @@ int main() {
         return v == nullptr || v[0] == '\0';
     };
 
-    // flag unset: untouched
+    // flag unset: follows the one-card CUDA default
     clear_keys();
     {
         common_params p;
@@ -54,7 +54,8 @@ int main() {
         p.n_parallel  = 1;
         p.n_ctx       = 524288;
         common_arch_defaults_apply(p);
-        assert(unset("LLAMA_NK_KV_PAD") && unset("LLAMA_NK_KV_PAD_MIN"));
+        // the kernel set (and with it the coarse pad) is on by default only with one sm_80+ CUDA card
+        assert(unset("LLAMA_NK_KV_PAD") == unset("LLAMA_NANO_KVPAD_AUTO") && unset("LLAMA_NK_KV_PAD_MIN"));
         assert(unset("LLAMA_MTP_DRAFT_AHEAD") && unset("LLAMA_MTP_AUTO_CTX_MAX"));
     }
     // KVPAD on, one slot: both set

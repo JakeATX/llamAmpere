@@ -1052,7 +1052,18 @@ static void apply_capability_defaults(const common_params & params, const common
     if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
     }
-    // LLAMA_NANO_KVPAD_AUTO=1 (default off): coarse decode n_kv pad on one-slot nemochonk. The base 256-cell pad changes the
+    // Nano decode kernel set (one slot, one sm_80+ card): dedicated FP matvecs, small-op fusions, sparse-attention kernels and
+    // the coarse n_kv pad. Measured together on a 3090 Ti at 96K: +11% tok/s against v0.9.2.1, whole-model KLD
+    // unchanged. Each variable =0 turns one off; LLAMA_DEFAULTS=legacy turns all off.
+    if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
+            caps.all_sm80_plus) {
+        for (const char * e : { "GGML_CUDA_NANO_FPMV", "GGML_CUDA_NANO_BUCKET_REMAP", "GGML_CUDA_NANO_HC_FUSE_EXT",
+                "GGML_CUDA_NANO_RELU_SQR_PREP", "GGML_CUDA_NANO_SMQA_MERGE", "GGML_CUDA_NANO_SMQA_SORT",
+                "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN", "GGML_CUDA_NANO_QSA_IMMA", "LLAMA_NANO_KVPAD_AUTO" }) {
+            set_if_unset(e, "1");
+        }
+    }
+    // LLAMA_NANO_KVPAD_AUTO=1 (default on for one slot and one card): coarse decode n_kv pad on one-slot nemochonk. The base 256-cell pad changes the
     // verify and draft graphs every 256 positions (a rebuild plus CUDA graph recapture of 28-60 ms, about 1.0 ms/round
     // at 96K); the existing NEONKERN step (LLAMA_NK_KV_PAD) makes that once per 4,096. LLAMA_NK_KV_PAD_MIN stays at its
     // default (4,096 used cells): below that n_kv stays on the 256 pad, so a prompt of up to 2,048 tokens keeps the dense attention path.
@@ -1093,7 +1104,10 @@ void common_arch_defaults_apply(const common_params & params) {
             "GGML_CUDA_TOPK_HIST_DIRECT", "LLAMA_M5_GDP_TAPEFOLD", "LLAMA_NANO_DRAFT_SHORTLIST",
             "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY",
             "LLAMA_MTP_AUTO_CTX_MAX", "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE",
-            "LLAMA_MOE_CACHE_PRIOR_BONUS", "GGML_MOE_CPU_SPLIT"}) {
+            "LLAMA_MOE_CACHE_PRIOR_BONUS", "GGML_MOE_CPU_SPLIT",
+            "GGML_CUDA_NANO_FPMV", "GGML_CUDA_NANO_BUCKET_REMAP", "GGML_CUDA_NANO_HC_FUSE_EXT", "GGML_CUDA_NANO_RELU_SQR_PREP",
+            "GGML_CUDA_NANO_SMQA_MERGE", "GGML_CUDA_NANO_SMQA_SORT", "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN",
+            "GGML_CUDA_NANO_QSA_IMMA", "LLAMA_NANO_KVPAD_AUTO"}) {
         note_env(cap_env);
     }
     const json * row = arch_row(arch);
