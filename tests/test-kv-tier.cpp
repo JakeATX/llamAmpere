@@ -1545,15 +1545,22 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             std::vector<uint8_t> restored(ref0.size(), 0);
             ggml_backend_tensor_get(t0, restored.data(), 0, restored.size());
             CHECK(std::memcmp(restored.data(), ref0.data(), ref0.size()) == 0);
-            // R4-M3: Fill all 8 hot slots, then verify 2-hit admission works with stage_units == 0!
+            // GH #252 (supersedes R4-M3): with stage_units == 0, 2-hit admission MUST be suppressed
+            // so cold reads never get table[u] == -1 (uncoalesced mapped host-RAM reads over PCIe).
             const int32_t fill8[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
             CHECK(p.test_resolve(buf, t0, fill8, nullptr, 8, nullptr, nullptr, 0));
             const int32_t cold21[1] = { 21 };
             int32_t tbl1[1] = { 99 }, tbl2[1] = { 99 };
             CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl1, nullptr, 0));
-            CHECK(tbl1[0] == -1); // 1st hit rejected by 2-hit filter -> host fallback (-1) with stage_units == 0!
+            CHECK(tbl1[0] >= 0); // 1st hit admitted directly into hot slot (no -1 host-RAM fallback)
             CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl2, nullptr, 0));
-            CHECK(tbl2[0] >= 0);  // 2nd hit admitted to hot slot!
+            CHECK(tbl2[0] >= 0); // 2nd hit stays resident in hot slot
+            // Explicit update_policy(..., admit_2hit=true) with stage_units == 0 must also stay suppressed.
+            const int32_t cold22[1] = { 22 };
+            int32_t tbl3[1] = { 99 };
+            CHECK(p.update_pol(buf, 1u, /*admit_2hit=*/true, 1u));
+            CHECK(p.test_resolve(buf, t0, cold22, nullptr, 1, tbl3, nullptr, 0));
+            CHECK(tbl3[0] >= 0);
         }
 
         // R5-B1 + R6-M2: Production-path peer-preservation restore regression!
