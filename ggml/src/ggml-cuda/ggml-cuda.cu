@@ -23357,25 +23357,26 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
     if (backend != nullptr && via_embd) {
         // Verify a mapped zero-copy device alias actually exists on this device (pin_ro may fall back to unmapped).
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
-        int prev_dev = cuda_ctx->device;
-        const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != cuda_ctx->device;
-        if (!restore_dev) {
+        int prev_dev = -1;
+        if (cudaGetDevice(&prev_dev) != cudaSuccess) {
             (void) cudaGetLastError();
+            return false;
         }
-        if (restore_dev) {
-            (void) cudaSetDevice(cuda_ctx->device);
+        const bool restore_dev = (prev_dev != cuda_ctx->device);
+        if (restore_dev && cudaSetDevice(cuda_ctx->device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
         }
         void * dev_ptr = nullptr;
         const cudaError_t derr = cudaHostGetDevicePointer(&dev_ptr, const_cast<void *>(src0->data), 0);
-        if (derr != cudaSuccess || dev_ptr == nullptr) {
+        if (derr != cudaSuccess) {
             (void) cudaGetLastError();
-            if (restore_dev) {
-                (void) cudaSetDevice(prev_dev);
-            }
-            return false;
         }
-        if (restore_dev) {
-            (void) cudaSetDevice(prev_dev);
+        if (restore_dev && cudaSetDevice(prev_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        if (derr != cudaSuccess || dev_ptr == nullptr) {
+            return false;
         }
     }
     if (backend != nullptr) {

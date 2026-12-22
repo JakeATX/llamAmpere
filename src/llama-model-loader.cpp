@@ -2530,15 +2530,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 has_separate_output = gguf_find_tensor(metadata, "output.weight") != -1;
             }
             if (has_separate_output) {
-                for (const auto & cur : *buft_list_cpu) {
-                    if (ggml_backend_buft_is_host(cur.second)) {
-                        buft = cur.second;
-                        break;
-                    }
-                }
-                if (!buft) {
-                    buft = ggml_backend_cpu_buffer_type();
-                }
+                buft = ggml_backend_cpu_buffer_type();
                 static std::atomic<int> logged_host{-1};
                 if (llama_log_once(logged_host)) {
                     LLAMA_LOG_INFO("%s: [EMBD_HOST] keeping untied %s (%.1f MiB %s) in host RAM (%s)\n",

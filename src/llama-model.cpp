@@ -4708,6 +4708,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 auto pin_rw = !ml.use_mmap
                         ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin")
                         : nullptr;
+                auto pinned = std::make_unique<llama_borrowed_host_pin>();
                 void * pinned_ptr = nullptr;
                 if (pin_ro(pin_ptr, pin_size)) {
                     pinned_ptr = pin_ptr;
@@ -4715,7 +4716,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     pinned_ptr = tok_embd->data;
                 }
                 if (pinned_ptr != nullptr) {
-                    auto pinned   = std::make_unique<llama_borrowed_host_pin>();
                     pinned->data  = pinned_ptr;
                     pinned->unpin = unpin;
                     std::lock_guard<std::mutex> lock(pimpl->borrowed_host_mutex);
