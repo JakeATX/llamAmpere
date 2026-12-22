@@ -110,8 +110,8 @@ Use only one tensor unlock at a time.
   - **Single-User CPU-Split & Speculative Polish:** Adds native single-graph host AVX2+FMA CPU-split for offloaded Mistral 5 Nano experts (scoped to `-np 1` single-card runs), calibrated Nano draft shortlists, multi-stream sparse-MQA decode, and unblocked exact-probability GPU draft-ahead with 4-bit SJ-KVaRN KV.
 - **Mistral 5 Nano 2× RTX 3090 Hybrid P2P Acceleration:**
   - Hybrid tensor-split MoE/linear-attention with alternating-card sparse attention, local 1-card MTP drafting, and 100K/4-user OOM fixes reaches **129.7 tok/s** (1-user) and **251.6 tok/s** (4-user with `--spec-type none`) at 100K context on 2× RTX 3090 with 0% cache-prior bias.
-- **Mistral 5 Nano Runtime `--decensor` & 512K+ Context Stability:**
-  - Adds full runtime `--decensor` support for Mistral 5 Nano (compatible with the `794 KiB` map published in the Hugging Face repo), and fixes a single-card host-carry pinning crash when reserving 512K+ context.
+- **Mistral 5 Nano Runtime `--decensor`, High-Context Reserve & On-Demand KV-to-MoE Lending:**
+  - Adds full runtime `--decensor` support for Mistral 5 Nano (compatible with the `794 KiB` map published in the Hugging Face repo), trims high-context auto-cache reservations and lends unused KV-cache VRAM on demand to the MoE expert cache (reclaiming up to ~816 MiB at 512K / ~2 GiB at 1M), and fixes a single-card host-carry pinning crash when reserving 512K+ context.
 
 Full `v0.9.2.1` + `v0.9.2` notes, contributors, and downloads: **[WHATS_NEW.md](WHATS_NEW.md)**. Earlier versions (`v0.9.1.x`, `v0.9.0.x`, `v0.8.x`, `v0.7.x`): **[docs/CHANGELOG.md](docs/CHANGELOG.md)**.
 

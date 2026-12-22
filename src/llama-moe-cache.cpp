@@ -2,6 +2,7 @@
 #include "llama-moe-bucket.h"
 #include "llama-ext.h"
 #include "llama-moe-kvtail.h"
+#include "llama-kv-moe-lend.h"
 #include "llama-moe-cache-policy.h"
 #include "llama-moe-ramlock.h"
 #include "llama-moe-prefetch.h"
@@ -350,11 +351,16 @@ struct llama_moe_cache::impl {
     using elastic_first_fn = void   (*)(const size_t *, const size_t *, int);
     elastic_first_fn el_first = nullptr;
     const bool kvtail_on = [] { const char * e = getenv("LLAMA_MOE_KVTAIL"); return e && atoi(e) == 1; }();
+    // On-demand KV-to-MoE lending (v0.9.3, LLAMA_KV_MOE_LEND=0 off, LLAMA_DEFAULTS=legacy off):
+    // set only when the context actually has an elastic KV buffer with unmapped boot tail, so non-lending
+    // models (e.g. vision models using VISDYN MoE borrow) keep plain CUDA banks.
+    bool kv_lend_on       = false;
+    bool kvtail_blocks_og = false;
     // fork (ING-S1c, LLAMA_MOE_KVTAIL_PLOAN=1, default off, only read under LLAMA_MOE_KVTAIL=1): tail slots together with
     // LLAMA_INK_PLOAN=1. A streamed prompt keeps a mapped prefix of the LIVE slots only (keep_n <= live), and the resume of
     // a partial loan maps the live ranges again instead of the whole bank (retired slots stay the KV's).
     const bool kvtail_ploan = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_PLOAN"); return e && atoi(e) == 1; }();
-    bool kvtail_ploan_ok() const { return !ploan_on || (kvtail_on && kvtail_ploan); }
+    bool kvtail_ploan_ok() const { return !ploan_on || ((kvtail_on || kv_lend_on) && kvtail_ploan); }
     // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1, default off, under LLAMA_MOE_KVTAIL=1): see kvtail_prearm()
     const bool kvtail_headroom = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_HEADROOM"); return e && atoi(e) == 1; }();
     bool kvtail_pre = false; // armed by kvtail_prearm() on banks not allocated yet: the resume checks the planned offsets
@@ -1093,12 +1099,14 @@ struct llama_moe_cache::impl {
 #endif
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
-         const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets) :
+         const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks) :
             n_expert_used(model.hparams.n_expert_used_max()),
             n_model_layers(model.layers.size()),
             n_target_layers(model.hparams.n_layer()),
             layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
             cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+            kv_lend_on(kv_lend_banks),
+            kvtail_blocks_og(kvtail_on && !kv_lend_banks),
             ssd_b2_state(model.has_moe_bucket_splits ? model.layers.size() : 0) {
         auto cache_layer_experts = [&](size_t cil) {
             return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], cil >= n_model_layers);
@@ -1770,8 +1778,8 @@ struct llama_moe_cache::impl {
         } else if (ploan_on && ploan && !no_alloc) {
             ploan_init(); // fork (PLOAN): only with a prompt streamer (the context says so)
         }
-        if (kvtail_on && ploan && !no_alloc) {
-            kvtail_init(); // fork (ING-S1): VMM banks; a no-op with LLAMA_MOE_KVTAIL unset
+        if ((kvtail_on && ploan && !no_alloc) || (kv_lend_on && !tsplit && !ep2 && !no_alloc)) {
+            kvtail_init(); // VMM banks for tail-slot KV lending; graceful no-op if VMM unavailable
         }
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
         for (device & d : devices) {
@@ -1945,7 +1953,7 @@ struct llama_moe_cache::impl {
         const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
         const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
                 llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
-        const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
+        const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !(kvtail_ok && kvtail_blocks_og)) || nano_auto);
         if (want_og == 0) {
             if (want_exact_pf && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: requires LLAMA_MOE_ONEGRAPH=1\n", __func__);
@@ -1961,7 +1969,7 @@ struct llama_moe_cache::impl {
             }
             return;
         }
-        if (no_alloc || kvtail_ok || n_zero > 0 || round_on || stage_on || fewrow_r > 0 || trace != nullptr) {
+        if (no_alloc || (kvtail_ok && kvtail_blocks_og) || n_zero > 0 || round_on || stage_on || fewrow_r > 0 || trace != nullptr) {
             if ((explicit_og || nano_auto || want_exact_pf) && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: needs no CPU share, KVTAIL, round/staged admission, few-row tier or trace\n", __func__);
             }
@@ -3079,7 +3087,7 @@ struct llama_moe_cache::impl {
                 return false;
             }
             const group & g = groups[l.ig];
-            const int32_t n_cap      = kvtail.armed() ? kvtail.groups[l.ig].n_floor : g.n_slots;
+            const int32_t n_cap      = kvtail.armed() ? kvtail.groups[l.ig].n_live : g.n_slots;
             const int32_t live_slots = g.n_slots - g.lru.n_dead;
             const int64_t ep_lim     = l.slot_map ? (ep2 ? (l.slot_map->ne[1] + 1) / 2 : l.slot_map->ne[1]) : 0;
             if (!llama_moe_og_verify_layer_fits(n_tokens, n_used_max, ep_lim, max_batch, n_cap, live_slots, vstage, is_replay) ||
@@ -4457,9 +4465,9 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        // fork (ING-S1): with tail slots armed the limit is the floor, the count that survives every give-back (a graph
-        // built now must still find its experts' slots after one)
-        const int32_t n_cap = kvtail.armed() ? kvtail.groups[l.ig].n_floor : groups[l.ig].n_slots;
+        // With tail slots armed, cap at current live slots (n_live); kvtail_drop() signals graph/plan reset whenever n_live
+        // drops below max_batch * n_expert_used so cached graphs never assume a larger live capacity.
+        const int32_t n_cap = kvtail.armed() ? kvtail.groups[l.ig].n_live : groups[l.ig].n_slots;
         const int64_t ep_lim = ep2 ? (l.slot_map->ne[1] + 1) / 2 : l.slot_map->ne[1];
         if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, ep_lim) > n_cap) {
             return nullptr;
@@ -5732,7 +5740,9 @@ struct llama_moe_cache::impl {
     void kvtail_init() {
         if (!kvtail_ploan_ok()) {
             // LLAMA_INK_PLOAN keeps its own mapped prefix of the VMM banks: kvtail_arm() refuses
-            LLAMA_LOG_WARN("%s: [KVTAIL] off: not with LLAMA_INK_PLOAN=1\n", __func__);
+            if (kvtail_on) {
+                LLAMA_LOG_WARN("%s: [KVTAIL] off: not with LLAMA_INK_PLOAN=1\n", __func__);
+            }
             return;
         }
         const device * one = nullptr;
@@ -5750,17 +5760,22 @@ struct llama_moe_cache::impl {
         el_mapped = reg ? (elastic_mapped_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_mapped") : nullptr;
         el_page   = reg ? (elastic_page_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_page") : nullptr;
         el_first  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_first_ranges") : nullptr;
-        const bool ok = n_dev == 1 && get_buft && el_set && el_mapped && el_page && el_first && !llama_moe_og::requested() && trace == nullptr;
+        const bool og_ok = !kvtail_blocks_og || !llama_moe_og::requested();
+        const bool ok = n_dev == 1 && !tsplit && !ep2 && get_buft && el_set && el_mapped && el_page && el_first && og_ok && trace == nullptr;
         // fork (ING-S1c): with PLOAN on (LLAMA_MOE_KVTAIL_PLOAN) a refusal here keeps PLOAN's own VMM banks
         buft_elastic = ok ? get_buft(dev) : ploan_on ? buft_elastic : nullptr;
         kvtail_ok    = ok && buft_elastic != nullptr;
         if (!kvtail_ok && ploan_on) {
-            LLAMA_LOG_WARN("%s: [KVTAIL] off: needs one CUDA device with VMM for the banks, no ONEGRAPH, no trace (%d devices hold banks); "
+            LLAMA_LOG_WARN("%s: [KVTAIL] off: needs one CUDA device with VMM for the banks, no trace (%d devices hold banks); "
                            "LLAMA_INK_PLOAN keeps its own banks\n", __func__, n_dev);
-        } else if (buft_elastic) {
-            LLAMA_LOG_WARN("%s: [KVTAIL] on: MoE cache banks in a VMM buffer; slots past the boot size are given back to the KV one by one\n", __func__);
-        } else {
+        } else if (kvtail_ok) {
+            LLAMA_LOG_INFO("%s: [KV-MOE-LEND] MoE cache VMM banks ready (%s; LLAMA_KV_MOE_LEND=0 off)\n",
+                    __func__, kvtail_on ? "LLAMA_MOE_KVTAIL=1" : "on-demand KV lending");
+        } else if (kvtail_on) {
             LLAMA_LOG_WARN("%s: [KVTAIL] off: needs one CUDA device with VMM for the banks, no ONEGRAPH, no trace (%d devices hold banks)\n", __func__, n_dev);
+        } else {
+            LLAMA_LOG_INFO("%s: [KV-MOE-LEND] VMM banks unavailable (%d device(s), tsplit=%d, ep2=%d, vmm=%d): lending disabled cleanly\n",
+                    __func__, n_dev, tsplit ? 1 : 0, ep2 ? 1 : 0, (get_buft && dev && get_buft(dev) != nullptr) ? 1 : 0);
         }
     }
 
@@ -5784,8 +5799,12 @@ struct llama_moe_cache::impl {
             return;
         }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
+            groups[ig].verify_pre_snap.valid = false;
             for (int32_t s = groups[ig].n_slots - 1; s >= kvtail.groups[ig].n_live; --s) {
                 llama_moe_kvtail_revive(groups[ig].lru, s);
+            }
+            if (groups[ig].lru.arc_enabled) {
+                groups[ig].lru.arc_sync_lengths_force();
             }
         }
         kvtail.clear();
@@ -5839,7 +5858,7 @@ struct llama_moe_cache::impl {
         for (const group & g : groups) {
             llama_moe_kvtail_group tg;
             tg.n_slots = g.n_slots;
-            tg.n_pad   = n_zero + n_stage + 1;
+            tg.n_pad   = n_zero + n_stage + n_pf + 1;
             if (g.n_slots > 0) {
                 auto count = [&](size_t bytes) { // the slots a cache of `bytes` gives this group (its share, as resize())
                     return llama_moe_kvtail_count_slots(bytes, cur, n_expert_used, g.n_slots,
@@ -5865,9 +5884,11 @@ struct llama_moe_cache::impl {
         if (!any) {
             return false;
         }
+        og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true);
         int32_t n_moved = 0, n_lost = 0;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
+            groups[ig].verify_pre_snap.valid = false;
             moe_cache_lru & lru = groups[ig].lru;
             // the experts resize(want) would have kept (lowest eviction score, its formula) go below n_live first: the
             // resize to the cap laid the slots out by key, so the retire would otherwise drop the highest layers
@@ -5883,6 +5904,9 @@ struct llama_moe_cache::impl {
             for (int32_t s = groups[ig].n_slots - 1; s >= t.groups[ig].n_live; --s) {
                 n_lost += lru.key_of[s] >= 0 ? 1 : 0;
                 llama_moe_kvtail_retire(lru, s); // a colder expert the resize kept there becomes a miss
+            }
+            if (lru.arc_enabled) {
+                lru.arc_sync_lengths_force();
             }
         }
         kvtail          = std::move(t);
@@ -5900,7 +5924,10 @@ struct llama_moe_cache::impl {
         if (kvtail.armed()) {
             return true; // same banks as when it was armed (a resize disarms)
         }
-        device * one = kvtail_on && kvtail_ploan_ok() && (!ploan_on || kvtail_ok) && !og_any() && trace == nullptr && !is_suspended && !groups.empty() ? kvtail_device() : nullptr;
+        const bool kvtail_allow = kvtail_on || kv_lend_on;
+        const bool og_ok = !kvtail_blocks_og || !og_any();
+        device * one = kvtail_allow && kvtail_ploan_ok() && (!ploan_on || kvtail_ok) && og_ok && !tsplit && !ep2 &&
+                trace == nullptr && !is_suspended && !groups.empty() ? kvtail_device() : nullptr;
         const size_t cur = bank_bytes();
         if (one == nullptr || floor_bytes >= cur) {
             return false;
@@ -5916,7 +5943,7 @@ struct llama_moe_cache::impl {
             llama_moe_kvtail_group tg;
             tg.n_slots = g.n_slots;
             tg.n_live  = g.n_slots;
-            tg.n_pad   = n_zero + n_stage + 1;
+            tg.n_pad   = n_zero + n_stage + n_pf + 1;
             if (g.n_slots > 0) {
                 // the share of floor_bytes this group has now, as resize() would give it
                 const size_t budget = (size_t) ((double) floor_bytes*group_bytes(g, g.n_slots)/cur);
@@ -5983,9 +6010,15 @@ struct llama_moe_cache::impl {
             }
             const int32_t il = lru.key_layer(key);
             const int32_t e  = lru.key_expert(key);
+            const int dst_cls = lru.arc_enabled
+                    ? (lru.list_of[s] == moe_cache_lru::ARC_LIST_T2 ? moe_cache_lru::ARC_LIST_T2 : moe_cache_lru::ARC_LIST_T1)
+                    : lru.class_of(key);
+            if (lru.arc_enabled && (size_t) v < lru.arc_is_scan_slot.size() && (size_t) s < lru.arc_is_scan_slot.size()) {
+                lru.arc_is_scan_slot[v] = lru.arc_is_scan_slot[s];
+            }
             lru.key_of[v] = key;
             lru.slot_map[il][e] = v;
-            lru.move(v, lru.class_of(key));
+            lru.move(v, dst_cls);
             lru.key_of[s] = -1; // the old slot is unused now; the caller retires it
             lru.n_filled--;
             const layer & l = layers[il];
@@ -6017,7 +6050,10 @@ struct llama_moe_cache::impl {
     }
 
     // give back at least `bytes` (as far as the floor allows): returns the bytes unmapped
-    size_t kvtail_drop(size_t bytes) {
+    size_t kvtail_drop(size_t bytes, bool * needs_graph_reset = nullptr) {
+        if (needs_graph_reset != nullptr) {
+            *needs_graph_reset = false;
+        }
         prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         device * one = kvtail.armed() && !is_suspended && bytes > 0 ? kvtail_device() : nullptr;
         if (one == nullptr) {
@@ -6033,21 +6069,43 @@ struct llama_moe_cache::impl {
         if (prefetch) {
             prefetch->wait();
         }
+        // Cancel any pending ONEGRAPH verify transactions before retiring tail slots so no rollback
+        // can ever restore a retired slot into slot_map or list_of.
+        og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true);
+        bool graph_reset = false;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
+            groups[ig].verify_pre_snap.valid = false;
+            int64_t ep_lim = 0;
+            for (int32_t il : groups[ig].layers) {
+                if (layers[il].slot_map != nullptr) {
+                    const int64_t lim = ep2 ? (layers[il].slot_map->ne[1] + 1) / 2 : layers[il].slot_map->ne[1];
+                    ep_lim = std::max(ep_lim, lim);
+                }
+            }
+            if (llama_kv_moe_lend_needs_graph_reset(live[ig], out[ig], max_batch, n_expert_used, ep_lim)) {
+                graph_reset = true;
+            }
             kvtail_keep_hot(groups[ig], out[ig], live[ig]);
             for (int32_t s = live[ig] - 1; s >= out[ig]; --s) {
                 kvtail_n_retired += groups[ig].lru.key_of[s] >= 0 ? 1 : 0;
                 llama_moe_kvtail_retire(groups[ig].lru, s); // the expert reads as a miss from the next lookup on
+            }
+            if (groups[ig].lru.arc_enabled) {
+                groups[ig].lru.arc_sync_lengths_force();
             }
         }
         // only unmaps: set_ranges synchronizes the device first, so no kernel or upload in flight touches the pages
         std::vector<size_t> off, len;
         kvtail.ranges(out, off, len);
         const size_t before = el_mapped(one->buf.get());
-        el_set(one->buf.get(), off.data(), len.data(), (int) off.size());
+        const bool unmap_ok = el_set(one->buf.get(), off.data(), len.data(), (int) off.size());
+        GGML_ASSERT(unmap_ok && "kvtail_drop: unmap-only VMM set_ranges failed");
         kvtail.set_live(out);
         kvtail_n_drop++;
+        if (needs_graph_reset != nullptr) {
+            *needs_graph_reset = graph_reset;
+        }
         const size_t after = el_mapped(one->buf.get());
         return before > after ? before - after : 0;
     }
@@ -6071,10 +6129,15 @@ struct llama_moe_cache::impl {
         if (!el_set(one->buf.get(), off.data(), len.data(), (int) off.size())) {
             return 0;
         }
+        og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
+            groups[ig].verify_pre_snap.valid = false;
             for (int32_t s = out[ig] - 1; s >= live[ig]; --s) {
                 llama_moe_kvtail_revive(groups[ig].lru, s); // unused: the next misses fill it before anything is evicted
+            }
+            if (groups[ig].lru.arc_enabled) {
+                groups[ig].lru.arc_sync_lengths_force();
             }
         }
         kvtail.set_live(out);
@@ -7093,8 +7156,8 @@ bool llama_moe_cache::test_rejected_resize() {
 #endif
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
-                                 const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ploan, moe_prefetch, dev_budgets)) {
+                                 const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ploan, moe_prefetch, dev_budgets, kv_lend_banks)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -7159,8 +7222,8 @@ bool llama_moe_cache::kvtail_prearm(size_t floor_bytes, size_t live_bytes) {
     return pimpl->kvtail_prearm(floor_bytes, live_bytes);
 }
 
-size_t llama_moe_cache::kvtail_drop(size_t bytes) {
-    return pimpl->kvtail_drop(bytes);
+size_t llama_moe_cache::kvtail_drop(size_t bytes, bool * needs_graph_reset) {
+    return pimpl->kvtail_drop(bytes, needs_graph_reset);
 }
 
 size_t llama_moe_cache::kvtail_grow(size_t bytes) {
@@ -7173,6 +7236,53 @@ size_t llama_moe_cache::kvtail_droppable() const {
 
 size_t llama_moe_cache::kvtail_retired() const {
     return pimpl->kvtail.retired();
+}
+
+bool llama_moe_cache::kvtail_armed() const {
+    return pimpl->kvtail.armed();
+}
+
+bool llama_moe_cache::kvtail_supported() const {
+    return pimpl->kvtail_ok && pimpl->kvtail_device() != nullptr;
+}
+
+int32_t llama_moe_cache::kvtail_live_slots() const {
+    int32_t total = 0;
+    if (pimpl->kvtail.armed()) {
+        for (const auto & g : pimpl->kvtail.groups) {
+            total += g.n_live;
+        }
+    } else {
+        for (const auto & g : pimpl->groups) {
+            total += g.n_slots;
+        }
+    }
+    return total;
+}
+
+int32_t llama_moe_cache::kvtail_total_slots() const {
+    int32_t total = 0;
+    for (const auto & g : pimpl->groups) {
+        total += g.n_slots;
+    }
+    return total;
+}
+
+int32_t llama_moe_cache::kvtail_floor_slots() const {
+    int32_t total = 0;
+    if (pimpl->kvtail.armed()) {
+        for (const auto & g : pimpl->kvtail.groups) {
+            total += g.n_floor;
+        }
+    }
+    return total;
+}
+
+size_t llama_moe_cache::kvtail_mapped_bytes() const {
+    if (auto * one = pimpl->kvtail_device()) {
+        return pimpl->el_mapped(one->buf.get());
+    }
+    return pimpl->is_suspended ? 0 : pimpl->bank_bytes();
 }
 
 bool llama_moe_cache::suspended() const {

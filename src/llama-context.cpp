@@ -2928,16 +2928,22 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double swa_extra = reserve_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
                 const uint32_t ub_for_reserve = (reserve_rows_cap || nano_b1_cap) ? 512u : cparams.n_ubatch;
+                const char * nano_ctx_trim_env = getenv("LLAMA_NANO_B1_CTX_RESERVE_TRIM");
+                const bool nano_ctx_trim = is_nano_arch && nano_b1_cap && !nano_floor_off &&
+                        ((nano_ctx_trim_env && nano_ctx_trim_env[0]) ? (atoi(nano_ctx_trim_env) != 0) : !ggml_defaults_legacy());
+                const double ctx_mib_per_k = nano_ctx_trim ? 0.25 : 2.0;
                 // fork (MOEOOM): the arithmetic lives in llama-moe-cache-policy.cpp (pure, unit-tested; same math as before)
                 const double reserve0_formula = llama_moe_cache_auto_reserve_mib({
-                        cparams.n_ctx, ub_for_reserve, swa_extra, extra, dsv41_ep2 });
+                        cparams.n_ctx, ub_for_reserve, swa_extra, extra, dsv41_ep2, ctx_mib_per_k });
                 // fork (NANOUB): large-graph DSA+HC models (Nano and similar >=24-layer DSA+HC host-MoE models) need
-                // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs.
+                // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs. With Nano B1 active, long
+                // prompts suspend the MoE cache and normal-path chunks are bounded so lightning-indexer scratch stays
+                // <= 384 MiB (0.25 MiB/1K ctx instead of the dense 2.0 MiB/1K ctx heuristic).
                 const bool large_graph_floor = is_nano_arch ||
                         (moe_boot_rows_cap && model.hparams.n_layer() >= 24 &&
                          model.hparams.indexer_n_head > 0 && model.hparams.dsv4_hc_mult > 0);
                 const double reserve0 = (large_graph_floor && !nano_floor_off)
-                    ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * 2.0 / 1024.0 + swa_extra + extra)
+                    ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0 + swa_extra + extra)
                     : reserve0_formula;
                 // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
                 const llama_smallfit_cfg sf = llama_smallfit_get();
@@ -3021,7 +3027,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                        "weights + KV + context %.0f MiB; reserve %.0f = compute est %.0f + base margin 256 + ub %.0f + swa %.0f + "
                                        "extra %.0f + smallfit %.0f (boot slack %.0f) + nano floor %.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
-                                       total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * 2.0 / 1024.0,
+                                       total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0,
                                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9, swa_extra, extra,
                                        std::max(sf_extra, fit_extra), sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
@@ -3290,12 +3296,27 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
         if (cparams.moe_cache_size > 0) {
             // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache
-            // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1 or LLAMA_MOE_KVTAIL=1)
+            // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1, LLAMA_MOE_KVTAIL=1,
+            // or kv_lend_banks is true because this context actually has unmapped elastic KV tail to lend)
             const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
             moe_boot.ploan = ploan; // fork (MOEOOM): the boot retry rebuilds the cache the same way
+            bool kv_lend_banks = false;
+            if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                    llama_kv_moe_lend_enabled()) {
+                const llama_kv_cache * kv_chk = llama_sj_kvarn_cache(memory.get());
+                const llama_kv_cache * idx_chk = nullptr;
+                if (const auto * hy_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
+                    idx_chk = hy_idx->get_mem_idx();
+                } else if (const auto * msa = dynamic_cast<const llama_kv_cache_msa *>(memory.get())) {
+                    idx_chk = msa->get_idx();
+                }
+                const bool body_has_tail = kv_chk && kv_chk->elastic_on() && kv_chk->elastic_reserved() > kv_chk->elastic_mapped();
+                const bool idx_has_tail  = idx_chk && idx_chk->elastic_idx_on() && idx_chk->elastic_idx_reserved() > idx_chk->elastic_idx_mapped();
+                kv_lend_banks = body_has_tail || idx_has_tail;
+            }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets);
+                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets, kv_lend_banks);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {
@@ -3399,6 +3420,27 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     return peak > cur ? peak - cur : 0;
                 };
             }
+            // On-demand KV -> MoE lending (v0.9.3): also bind 8-bit indexer KV elastic VMM cache when present.
+            llama_kv_cache * idx_kv = nullptr;
+            if (auto * hy_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                idx_kv = hy_idx->get_mem_idx();
+            } else if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory.get())) {
+                idx_kv = msa->get_idx();
+            }
+            if (idx_kv && idx_kv->elastic_idx_on()) {
+                elastic_idx_kv = idx_kv;
+                idx_kv->set_elastic_fit_keep_mib(cparams.fit_margin_free_mib);
+                if (elastic_boot_rows == 0) {
+                    elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
+                }
+                if (ggml_backend_dev_t idev = idx_kv->elastic_idx_device()) {
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be != backend_tsplit_sampler && ggml_backend_get_device(be) == idev) { idx_kv->elastic_be = be; break; }
+                    }
+                }
+                idx_kv->elastic_make_room         = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
+                idx_kv->elastic_make_room_prepare = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room_prepare(dev, bytes); };
+            }
             if (kv && kv->kv_tier_on()) {
                 // M1 + Meta: Bind every physical CUDA backend (including simple backends inside a -sm tensor Meta backend)
                 // to its matching physical device entry for stream-scoped VMM sync/unmap.
@@ -3449,9 +3491,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         sched_reserve_boot();
 
-        // fork (ELASTICMEM): build per-device VRAM ledger only when the elastic KV pool is active
-        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && elastic_kv && elastic_kv->elastic_on()) {
+        // fork (ELASTICMEM): build per-device VRAM ledger when any elastic KV pool (SJ-KVaRN body or indexer KV) is active
+        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                ((elastic_kv && elastic_kv->elastic_on()) || (elastic_idx_kv && elastic_idx_kv->elastic_idx_on()))) {
             vram_ledger_init();
+            kv_moe_lend_init_boot();
         }
 
         if (!cparams.flash_attn) {
@@ -13002,9 +13046,10 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->nano_b1_cap &&
             compute_peer->moe_cache != nullptr && compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
         // Target's full decode MoE cache owns VRAM while donor compute stays decode-sized under Nano B1;
-        // keep MTP catch-up chunks bounded (matching target's nano_b1_cap normal-path cap) so disabling
-        // LLAMA_NANO_IDX_PREFILL=0 never asks for a multi-GiB private DSA reserve at ub 4096.
-        rows = std::min(rows, 256u);
+        // keep MTP catch-up chunks bounded so lightning-indexer scratch (6 B * rows * n_ctx) stays <= 384 MiB.
+        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
+                67108864ull / std::max<uint32_t>(1u, compute_peer->cparams.n_ctx), 16u, 256u);
+        rows = std::min(rows, norm_cap);
     }
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->ub_loan_active &&
             compute_peer->ub_peer_rows > 0) {
@@ -13016,9 +13061,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
-        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 256 rows so they fit
-        // beside the full decode MoE cache; eligible >= nano_min_tokens() prompts take B1 below at full -ub.
-        rows = std::min(rows, 256u);
+        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks bounded so lightning-indexer
+        // scratch (6 B * rows * n_ctx) stays <= 384 MiB beside the full decode MoE cache (256 <= 256K, 128 at
+        // 512K, 64 at 1M); eligible >= nano_min_tokens() prompts take B1 below at full -ub.
+        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
+                67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
+        rows = std::min(rows, norm_cap);
     }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
         // fork (SWA-GROW): the loan went back without the window cache (the elastic KV shrank the cache) and this call
@@ -15394,8 +15442,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (ink_stream) {
         ink_stream->drop_residents(); // CORERES: elastic KV, the ladder and B1 size this call without the regions of the last one
     }
-    if (elastic_kv) {
-        elastic_kv->elastic_clear_oom();
+    if (elastic_kv || elastic_idx_kv) {
+        if (elastic_kv) {
+            elastic_kv->elastic_clear_oom();
+        }
         if (!elastic_kv_prepare(batch_inp)) {
             return -2;
         }
@@ -17893,9 +17943,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             }
         }
     }
+    const uint32_t nano_norm_cap = (uint32_t) std::clamp<uint64_t>(
+            67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
     if (!b1) {
         if (nano_b1_want && b1_layer_scratch_active) {
-            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, 256u) : std::min(cparams.n_ubatch, 512u);
+            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, nano_norm_cap) : std::min(cparams.n_ubatch, 512u);
             if (sched_reserve_tokens < fb_rows) {
                 sched_reserve_tokens = fb_rows;
                 sched_need_reserve = true;
@@ -17915,14 +17967,14 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         }
         if (nano_b1 && b1_layer_scratch_active) {
             // Keep b1_layer_scratch_active set until decode_internal() rebuilds ubatches at sched_reserve_tokens.
-            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, 256u) : std::min(cparams.n_ubatch, 512u);
+            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, nano_norm_cap) : std::min(cparams.n_ubatch, 512u);
             if (sched_reserve_tokens < fb_rows) {
                 sched_reserve_tokens = fb_rows;
                 sched_need_reserve = true;
             }
         }
         if ((released_ub_loan || nano_b1) && sched_need_reserve) {
-            const uint32_t cap_rows = (nano_b1 && moe_cache) ? 256u : 512u;
+            const uint32_t cap_rows = (nano_b1 && moe_cache) ? nano_norm_cap : 512u;
             sched_reserve_tokens = std::min(sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch, cap_rows);
             sched_reserve();
         }
@@ -18065,21 +18117,30 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         sched_need_reserve = true;
         b1_trim_gpu_pools();
         if (moe_cache && !moe_cache->suspended()) {
-            b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
+            // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
+            // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
+            b1_ctx_moe_orig_size = moe_cache->kvtail_armed()
+                    ? moe_cache->size()
+                    : std::max(b1_ctx_moe_orig_size, moe_cache->size());
             const size_t freed = moe_cache->suspend();
             b1_ctx_moe_suspended = true;
             LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
                     __func__, freed / 1048576.0);
         }
-        // Pre-reserve estimated worst single-layer DSA scratch (F32 scores + F16 mask + activations)
-        // using per-sequence KV capacity (matching init_full_single_seq()), so the initial plan sizes
-        // macro-chunks cleanly without wasting a re-plan.
+        // Pre-reserve estimated worst single-layer DSA scratch so the initial plan sizes macro-chunks cleanly
+        // without wasting a re-plan. When LLAMA_NANO_IDX_PREFILL is active (default ON for ub > 16), the indexer
+        // uses causal mrange + 32-row sub-tiled scoring + 1-bit packed mask (~1.25 GiB @ ub=4096 regardless of n_ctx)
+        // instead of a dense 6 B * ub * n_ctx buffer (12.8 GiB @ 512K / 25.1 GiB @ 1M).
         const size_t max_ub_tok = (size_t) *std::max_element(sizes.begin(), sizes.end());
         const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
         const size_t kv_seq_cells = (hyb && hyb->get_mem_attn())
             ? (size_t) hyb->get_mem_attn()->get_size()
             : (size_t) std::max<uint32_t>(1u, cparams.n_ctx / std::max<uint32_t>(1u, cparams.n_seq_max));
-        const size_t est_dsa_bytes = max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20);
+        const char * idx_pf_env = getenv("LLAMA_NANO_IDX_PREFILL");
+        const bool idx_pf_on = (idx_pf_env && idx_pf_env[0]) ? (atoi(idx_pf_env) != 0) : !ggml_defaults_legacy();
+        const size_t est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u)
+            ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
+            : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
         b1->set_extra_keep(est_dsa_bytes);
     }
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
@@ -18887,6 +18948,10 @@ void llama_context::b1_cache_resume() {
             } else {
                 b1_ctx_moe_resume_pending = false;
                 b1_ctx_moe_orig_size = 0;
+            }
+            if (kv_moe_lender.active && !moe_cache->suspended() && !moe_cache->kvtail_armed()) {
+                // Any resize() path above disarmed kvtail; re-arm for remaining unmapped KV tail (or disarm cleanly).
+                kv_moe_lend_rearm("b1-resize");
             }
         } else {
             b1_ctx_moe_resume_pending = false;

@@ -948,12 +948,20 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                 const char * async_env = getenv("LLAMA_B1_HOST_CARRY_ASYNC");
                 const bool want_async  = async_env && *async_env ? (atoll(async_env) > 0) : true;
                 const int64_t one_mode = b1_env_int("LLAMA_B1_HOST_CARRY_ONE_SLOT", 1);
-                for (int pass = one_mode >= 2 ? 2 : 0; g_fit == 0 && pass < (one_mode > 0 ? 4 : 2); ++pass) {
-                    one_slot    = pass >= 2;
-                    carry_async = want_async && pass % 2 == 0;
-                    if (!want_async && pass % 2 == 0) {
+                // On Nano wide-residual, async host-carry overlap strictly beats a 2nd expert slot:
+                // prefer (2 slots, async) -> (1 slot, async) -> (2 slots, sync) -> (1 slot, sync).
+                static constexpr int k_pass_order[4][2] = { {0, 1}, {1, 1}, {0, 0}, {1, 0} };
+                for (int idx = 0; g_fit == 0 && idx < 4; ++idx) {
+                    const bool try_one   = k_pass_order[idx][0] != 0;
+                    const bool try_async = k_pass_order[idx][1] != 0;
+                    if ((try_one && one_mode <= 0) || (!try_one && one_mode >= 2)) {
                         continue;
                     }
+                    if (try_async && !want_async) {
+                        continue;
+                    }
+                    one_slot    = try_one;
+                    carry_async = try_async;
                     if (try_group(hc_g)) {
                         g_fit = hc_g;
                     }

@@ -575,7 +575,7 @@ double llama_moe_cache_auto_reserve_mib(const llama_moe_cache_auto_reserve_in & 
     const double rows_above = std::max(0.0, (double) in.boot_rows - 512.0);
     return in.ep2
         ? (900.0 + 256.0 + (double) in.n_ctx * 1.0 / 1024.0 + rows_above * 1.45 + in.swa_extra_mib + in.extra_mib)
-        : (900.0 + 256.0 + (double) in.n_ctx * 2.0 / 1024.0 + rows_above * 1.9 + in.swa_extra_mib + in.extra_mib);
+        : (900.0 + 256.0 + (double) in.n_ctx * in.ctx_mib_per_k / 1024.0 + rows_above * 1.9 + in.swa_extra_mib + in.extra_mib);
 }
 
 double llama_moe_cache_auto_size_mib(double free_mib, double reserve_mib, double kv_tier_extra_mib, double host_cap_mib) {

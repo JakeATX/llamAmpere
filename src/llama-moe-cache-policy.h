@@ -223,6 +223,7 @@ struct llama_moe_cache_auto_reserve_in {
     double   swa_extra_mib = 0.0;
     double   extra_mib     = 0.0;
     bool     ep2           = false;
+    double   ctx_mib_per_k = 2.0;   // MiB per 1,024 ctx cells (not used by ep2; 0.25 for Nano with the B1 prefill path)
 };
 double llama_moe_cache_auto_reserve_mib(const llama_moe_cache_auto_reserve_in & in);
 double llama_moe_cache_auto_size_mib(double free_mib, double reserve_mib, double kv_tier_extra_mib, double host_cap_mib);
