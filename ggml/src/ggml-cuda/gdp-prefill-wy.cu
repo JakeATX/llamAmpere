@@ -785,6 +785,7 @@ static __global__ void __launch_bounds__(128, 2) k_gdp_wy_stage1_tf32(
         }
     }
 #else
+    NO_DEVICE_CODE;
     GGML_UNUSED_VARS(q, k, v, beta, decay, ws, H, T, t_wave_base, n_chunks_wave,
                      sq1, sq2, sk1, sk2, sk3, sv1, sv2, sv3, scale);
 #endif
@@ -1060,6 +1061,7 @@ static __global__ void __launch_bounds__(128, 3) k_gdp_wy_stage2_tf32(
         }
     }
 #else
+    NO_DEVICE_CODE;
     GGML_UNUSED_VARS(ws, state_in, state_out, attn, H, T, t_wave_base, n_chunks_wave);
 #endif
 }

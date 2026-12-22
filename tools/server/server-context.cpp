@@ -2309,6 +2309,9 @@ struct server_slot {
     int keepthink_id = -1; // [KEEPTHINK] store id of this slot, set at its first recorded reply
 
     void prompt_clear() {
+        if (spec) {
+            common_speculative_draft_ahead_invalidate(spec, GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+        }
         live_prefix_reused = false;
         sj_kvarn_accepted_end = -1;
         sj_kvarn_idle_pending = false;
@@ -2936,6 +2939,9 @@ struct server_slot {
         if (is_processing()) {
             GGML_ASSERT(task);
 
+            if (spec) {
+                common_speculative_draft_ahead_invalidate(spec, GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+            }
             draft_vocab_observe_generated();
             common_speculative_dgate_flush(spec, id);
 
@@ -3568,6 +3574,18 @@ public:
 
             const int64_t t_start = ggml_time_us();
 
+            // GH #252: suppress kv-tier Stage 1->2 cutover and Stage 3 shrinking while the transient projector borrows VRAM.
+            struct kv_tier_pause_guard {
+                bool active = true;
+                ~kv_tier_pause_guard() {
+                    if (active) {
+                        llama_kv_tier_pause_pop();
+                    }
+                }
+            };
+            llama_kv_tier_pause_push();
+            kv_tier_pause_guard pause_guard;
+
             selfcommit_sync_release();
             llama_sched_release(ctx_tgt);
             if (ctx_dft) {
@@ -3592,6 +3610,7 @@ public:
                 return nullptr;
             }
 
+            pause_guard.active = false; // ownership transfers to swap.release
             SRV_INF("mmproj vram swap: projector on GPU after %.0f ms\n",
                     (ggml_time_us() - t_start) / 1000.0);
             return gpu;
@@ -3600,6 +3619,7 @@ public:
         swap.release = [](mtmd_context * gpu) {
             const int64_t t_start = ggml_time_us();
             mtmd_free(gpu);
+            llama_kv_tier_pause_pop();
             SRV_DBG("mmproj vram swap: projector released after %.0f ms\n",
                     (ggml_time_us() - t_start) / 1000.0);
         };
@@ -4498,8 +4518,9 @@ private:
         if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
             add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
         }
-        if (!params_base.decensor_spec.empty() && params_base.control_vectors.empty()) {
-            add("decensor", params_base.decensor_spec + string_format("@%g", params_base.decensor_strength));
+        if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
+            const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
+            add("decensor", id + string_format("@%g", params_base.decensor_strength));
         }
 
         add_kv("", params_base);
@@ -6122,7 +6143,11 @@ private:
             if (disk_cache_enabled) {
                 std::string dir = params_base.cache_disk_path;
                 if (dir.empty()) {
+#ifdef _WIN32
+                    dir = common_prompt_cache_default_dir().u8string();
+#else
                     dir = common_prompt_cache_default_dir().string();
+#endif
                 }
 
                 const size_t limit = params_base.cache_disk_mib < 0 ? 0 : 1024ull*1024ull*(size_t) params_base.cache_disk_mib;
@@ -6695,7 +6720,8 @@ private:
                 // cleared BEFORE it is restored (the pick is held out of the cache meanwhile). Old order: the restore failed
                 // ("failed to find N available cells", entry lost) and the conversation was read again. No pick / room: no-op.
                 std::function<void(size_t)> ram_make_room;
-                if (server_restore_order_enabled()) {
+                if (server_restore_order_enabled() && (park_pool || (params_base.cache_idle_slots &&
+                        params_base.kv_unified && params_base.slot_ctx.empty()))) {
                     ram_make_room = [&](size_t need) { make_kv_room(ret, need, park_pool != nullptr); };
                 }
                 if (park_res < 0 || (park_res == 0 && !ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes, ram_make_room))) {
@@ -11694,7 +11720,7 @@ private:
                     n_keep += 1;
                 }
 
-                n_keep = std::min(slot.n_ctx - 4, n_keep);
+                n_keep = std::max(0, std::min(slot.n_ctx - 4, n_keep));
 
                 const int n_left    = slot.prompt.n_tokens() - n_keep;
                 int       n_discard = slot.task->params.n_discard ? slot.task->params.n_discard : (n_left / 2);

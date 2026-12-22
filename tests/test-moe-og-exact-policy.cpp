@@ -16,6 +16,7 @@
 #include "llama.h"
 #include "llama-graph.h"
 #include "llama-moe-og-exact.h"
+#include "llama-moe-og-cpu-split.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-cache-policy.h"
 #include "test-moe-og-nemochonk-fixture.h"
@@ -31,6 +32,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
@@ -1996,6 +2000,26 @@ int main() {
         set_env_var("LLAMA_MOE_CACHE_HEAT", nullptr);
 
         printf("ok 14: Blocker #4 exact-gated ONEGRAPH HEAT parity & Should-Fix #4 victim_keep() busy-slot exclusion verified\n");
+    }
+
+    // 15. Track C P0-2: CPU-split discover_pool_cpus honors sched_getaffinity and caps default threads at 8
+    {
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(64) == 8);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 8);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(8) == 8);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(4) == 4);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(1) == 1);
+#if defined(__linux__)
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+            const auto cpus = llama_moe_og_cpu_pool::discover_pool_cpus_for_test(false);
+            for (int c : cpus) {
+                CHECK(c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &allowed));
+            }
+        }
+#endif
+        printf("ok 15: CPU-split pool thread cap (<= 8) & affinity filter verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");

@@ -790,6 +790,7 @@ public:
     size_t elastic_idx_reserved() const;
     size_t elastic_idx_live_bytes() const;
     size_t elastic_idx_need_bytes(const std::vector<uint32_t> & want_cells) const;
+    uint32_t elastic_idx_used_max_p1(uint32_t strm) const;
     uint32_t elastic_idx_step_cells() const { return elastic_idx_step; }
     uint32_t elastic_idx_boot_cells_count() const { return elastic_idx_boot_cells; }
     const std::vector<uint32_t> & elastic_idx_mapped_vec() const { return elastic_idx_mapped_cells; }

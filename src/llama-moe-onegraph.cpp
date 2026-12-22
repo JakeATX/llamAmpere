@@ -439,7 +439,7 @@ ggml_tensor * llama_moe_og::cpu_join(ggml_context * ctx, ggml_tensor * experts, 
         return nullptr;
     }
     ggml_tensor * node = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, experts->ne[0], experts->ne[1], experts->ne[2]);
-    int32_t op_p[8] = { row, layer, n_slots, n_used, 2000, GGML_MOE_OG_MODE_CPU_JOIN, 0, 0 };
+    int32_t op_p[8] = { row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_CPU_JOIN, 0, 0 };
     const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
     memcpy(op_p + 6, &ring_i, sizeof(ring_i));
     memcpy(node->op_params, op_p, sizeof(op_p));

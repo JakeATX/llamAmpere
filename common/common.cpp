@@ -967,8 +967,20 @@ bool fs_is_directory(const std::string & path) {
 }
 
 std::string common_get_env(const std::string & name) {
+#if defined(_WIN32)
+    std::wstring wname;
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), (int) name.size(), NULL, 0);
+    if (wlen > 0) {
+        wname.resize((size_t) wlen);
+        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), (int) name.size(), &wname[0], wlen);
+        const wchar_t * wval = _wgetenv(wname.c_str());
+        return wval == nullptr ? "" : wstring_to_utf8(wval);
+    }
+    return "";
+#else
     const char * value = std::getenv(name.c_str());
     return value == nullptr ? "" : value;
+#endif
 }
 
 void common_set_env(const std::string & name, const std::string & value) {
@@ -1118,10 +1130,11 @@ int32_t common_prompt_cache_ram_auto_mib(uint64_t total, uint64_t available, std
 std::filesystem::path common_prompt_cache_default_dir() try {
     std::filesystem::path base;
 #if defined(_WIN32)
-    base = common_get_env("LOCALAPPDATA"); // upstream removed common_get_path_from_env
-    if (base.empty()) {
+    const wchar_t * wbase = _wgetenv(L"LOCALAPPDATA");
+    if (wbase == nullptr || wbase[0] == L'\0') {
         return {};
     }
+    base = std::filesystem::path(wbase);
 #elif defined(__APPLE__)
     base = get_home_directory() / "Library/Caches";
 #else
@@ -3904,8 +3917,19 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
         dp.is_embedding  = params.embedding;
         dp.restore_cb_eval = params.cb_eval;
         dp.restore_cb_eval_user_data = params.cb_eval_user_data;
-        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
+        std::string dp_id;
+        const bool dp_ok = common_decensor_apply(model, lctx, params.model.path, dp, &dp_id);
+        const std::string & spec = params.decensor_spec;
+        const bool is_explicit_file = spec != "auto" && spec != "on" && spec != "1" && spec != "true" &&
+                spec != "pull" && spec.rfind("pull:", 0) != 0 && spec.rfind("hf:", 0) != 0;
+        if (!dp_ok) {
+            if (is_explicit_file) {
+                throw std::runtime_error("decensor: failed to load explicit decensor map '" + spec + "'");
+            }
             COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
+        } else if (params.decensor_strength > 0.0f && !dp_id.empty()) {
+            res->decensor_applied = true;
+            res->decensor_id      = std::move(dp_id);
         }
     }
 

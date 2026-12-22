@@ -877,6 +877,9 @@ extern "C" {
     LLAMA_API uint64_t llama_model_moe_unpinned_size(const struct llama_model * model);
     // Deferred host RAM bytes that an active Stage 1 Dynamic Tiered KV cache will pin upon Stage 2 cutover.
     LLAMA_API uint64_t llama_kv_tier_planned_host_bytes(const struct llama_context * ctx);
+    // Pause/resume dynamic KV tier cutover and Stage 3 shrinking during transient GPU swaps (e.g. mmproj-vram-swap).
+    LLAMA_API void     llama_kv_tier_pause_push(void);
+    LLAMA_API void     llama_kv_tier_pause_pop(void);
 
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
