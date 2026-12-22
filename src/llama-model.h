@@ -1117,6 +1117,7 @@ struct llama_model {
     std::unique_ptr<llama_ple_cache> ple_cache;
     std::unique_ptr<llama_ple_warm>  ple_warm;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
+    struct ggml_tensor * per_layer_tok_embd_b = nullptr; // optional [ple_head_dim, ple_n_heads] per-head bias of an EXL3 n-gram table (removed before quantization)
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
 
     // limite value embeddings

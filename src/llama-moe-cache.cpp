@@ -158,6 +158,49 @@ size_t llama_moe_cache_host_expert_bytes(const llama_model & model) {
     return total;
 }
 
+static bool llama_moe_cache_is_host_weight_with_data(const ggml_tensor * t) {
+    return t->data != nullptr && llama_moe_cache_is_host_weight(t);
+}
+
+void llama_moe_cache_host_expert_bytes_by_dev(
+        const llama_layer * layers,
+        size_t n_layers,
+        const size_t * layer_dev_idx,
+        const uint8_t * selected_layers,
+        size_t n_selected,
+        size_t n_devices,
+        size_t * out_dev_host_bytes) {
+    if (out_dev_host_bytes == nullptr || n_devices == 0) {
+        return;
+    }
+    std::fill_n(out_dev_host_bytes, n_devices, size_t{0});
+    if (layers == nullptr || layer_dev_idx == nullptr || n_layers == 0) {
+        return;
+    }
+    std::set<const void *> seen_host_ptrs;
+    for (size_t il = 0; il < n_layers; ++il) {
+        if (selected_layers != nullptr && (il >= n_selected || selected_layers[il] == 0)) {
+            continue;
+        }
+        const size_t di = layer_dev_idx[il];
+        if (di >= n_devices) {
+            continue;
+        }
+        const auto & ly = layers[il];
+        for (int b = 0; b < (ly.has_moe_bucket_split() ? 2 : 1); ++b) {
+            const auto exps = llama_moe_cache_layer_experts_bucket(ly, b == 1);
+            if (exps.empty() || !std::all_of(exps.begin(), exps.end(), llama_moe_cache_is_host_weight_with_data)) {
+                continue;
+            }
+            for (const ggml_tensor * w : exps) {
+                if (seen_host_ptrs.insert(w->data).second) {
+                    out_dev_host_bytes[di] += w->nb[1] * w->ne[1] * w->ne[2];
+                }
+            }
+        }
+    }
+}
+
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {

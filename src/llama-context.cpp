@@ -3051,24 +3051,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     // Multi-GPU (-sm layer, issue #123): independently size each GPU's expert cache from its own
                     // free VRAM minus reserve so asymmetric or VRAM-tight cards never throttle roomier GPUs.
                     const size_t nd_m = model.devices.size();
-                    std::vector<size_t> dev_host_bytes(nd_m, 0);
-                    std::set<const void *> seen_host_ptrs;
-                    llama_moe_cache_controls ux_layers;
-                    ux_layers.from_env((int32_t) model.layers.size());
+                    std::vector<size_t> layer_dev_idx(model.layers.size(), nd_m);
                     for (size_t il = 0; il < model.layers.size(); ++il) {
-                        if (!ux_layers.layer_selected((int32_t) il)) { continue; }
-                        const auto & ly = model.layers[il];
-                        std::vector<const ggml_tensor *> exps;
-                        for (const ggml_tensor * w : { ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps }) {
-                            if (w != nullptr) { exps.push_back(w); }
-                        }
-                        if (exps.empty()) { continue; }
-                        const bool all_host = std::all_of(exps.begin(), exps.end(), [](const ggml_tensor * t) {
-                            return t->data && t->buffer &&
-                                ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                                ggml_backend_buffer_is_host(t->buffer);
-                        });
-                        if (!all_host) { continue; }
                         ggml_backend_dev_t ldev = model.dev_layer(il);
                         size_t di = nd_m;
                         for (size_t i = 0; i < nd_m; ++i) {
@@ -3079,12 +3063,19 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
                             continue;
                         }
-                        for (const ggml_tensor * w : exps) {
-                            if (seen_host_ptrs.insert(w->data).second) {
-                                dev_host_bytes[di] += w->nb[1] * w->ne[1] * w->ne[2];
-                            }
-                        }
+                        layer_dev_idx[il] = di;
                     }
+                    llama_moe_cache_controls ux_layers;
+                    ux_layers.from_env((int32_t) model.layers.size());
+                    std::vector<size_t> dev_host_bytes(nd_m, 0);
+                    llama_moe_cache_host_expert_bytes_by_dev(
+                            model.layers.data(),
+                            model.layers.size(),
+                            layer_dev_idx.data(),
+                            ux_layers.layers.empty() ? nullptr : ux_layers.layers.data(),
+                            ux_layers.layers.size(),
+                            nd_m,
+                            dev_host_bytes.data());
                     std::vector<llama_moe_cache_dev_auto_input> auto_in(nd_m);
                     std::vector<double> dev_free_mib(nd_m, 0.0);
                     for (size_t i = 0; i < nd_m; ++i) {
