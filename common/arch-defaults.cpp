@@ -900,6 +900,13 @@ static bool env_explicitly_zero(const char * name) {
     return v != nullptr && v[0] != '\0' && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
 }
 
+// Opt-in switch: set and not 0/off/false/no.
+static bool env_explicitly_on(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
+}
+
 static bool mtp_draft_ahead_pair_killed() {
     return env_explicitly_zero("LLAMA_MTP_DRAFT_AHEAD") ||
            env_explicitly_zero("LLAMA_MTP_AHEAD_EXACT_PQ") ||
@@ -937,7 +944,11 @@ static bool apply_env_entry_skipped(
         return skip("sm_86 CUDA only");
     }
     const uint32_t max_ctx = e.value("max_ctx", (uint32_t) 0);
-    if (max_ctx > 0 && effective_ctx > max_ctx) {
+    // LLAMA_NANO_DA_ANYCTX=1 (default off): the reserved-context bound does not apply to the paired draft-ahead trio on nemochonk
+    // (its scratch follows the live n_kv, not -c); the below-24 GB guard stays.
+    const bool da_anyctx = caps.arch == "nemochonk" && env_explicitly_on("LLAMA_NANO_DA_ANYCTX") &&
+            e.value("paired_group", "") == "mtp_draft_ahead";
+    if (max_ctx > 0 && effective_ctx > max_ctx && !da_anyctx) {
         return skip("context > 160K guard");
     }
     const std::string pg = e.value("paired_group", "");
@@ -1015,13 +1026,16 @@ static void apply_capability_defaults(const common_params & params, const common
     // (mtp_draft_ahead_init) and server-context disable ALL THREE together if --fit expands past 160K.
     if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && caps.single_slot && caps.single_card &&
             caps.card_24g && !caps.is_tensor_split && caps.all_cuda &&
-            (params.n_ctx <= 0 || params.n_ctx <= 163840) && !mtp_draft_ahead_pair_killed()) {
+            (params.n_ctx <= 0 || params.n_ctx <= 163840 || env_explicitly_on("LLAMA_NANO_DA_ANYCTX")) &&
+            !mtp_draft_ahead_pair_killed()) {
         const bool auto_da = !getenv("LLAMA_MTP_DRAFT_AHEAD");
         set_if_unset("LLAMA_MTP_DRAFT_AHEAD",    "1");
         set_if_unset("LLAMA_MTP_AHEAD_EXACT_PQ", "1");
         set_if_unset("LLAMA_MTP_GPU_VERIFY",     "1");
         if (auto_da) {
-            set_if_unset("LLAMA_MTP_AUTO_CTX_MAX", "163840");
+            // LLAMA_NANO_DA_ANYCTX=1 (default off): no reserved-context bound; 4194304 keeps the llama-context
+            // below-24 GB check, which only runs while this variable is set
+            set_if_unset("LLAMA_MTP_AUTO_CTX_MAX", env_explicitly_on("LLAMA_NANO_DA_ANYCTX") ? "4194304" : "163840");
         }
     }
 }
