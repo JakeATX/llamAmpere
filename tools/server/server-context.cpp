@@ -7972,7 +7972,7 @@ private:
             if (gpu_verify_ok && !common_arch_defaults_env_is_user("LLAMA_MTP_GPU_VERIFY")) {
                 const uint32_t n_ctx_cur = ctx_tgt ? llama_n_ctx(ctx_tgt) : 0;
                 const size_t min_mib = common_arch_min_gpu_total_mib(params_base);
-                if (n_ctx_cur > 163840 || (min_mib > 0 && min_mib < 23552)) {
+                if ((n_ctx_cur > 163840 && !common_arch_nano_da_anyctx()) || (min_mib > 0 && min_mib < 23552)) {
                     gpu_verify_ok = false;
                     static std::atomic<bool> logged_gv_guard{false};
                     if (!logged_gv_guard.exchange(true)) {

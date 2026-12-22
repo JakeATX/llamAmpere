@@ -306,6 +306,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-pit-calibration.cpp)     # PITGATE: randomized-PIT law tests (CPU)
     llama_build_and_test(test-sampler-presort-cull.cpp)   # fork LOGITCULL: opt-in pre-sort cull == no cull, bit for bit
     llama_build_and_test(test-spec-beat.cpp)
+    llama_build_and_test(test-nano-idle-defaults.cpp)
     llama_build_and_test(test-spec-occdraft.cpp)
     llama_build_and_test(test-spec-tree1seq.cpp)
     llama_build_and_test(test-moe-og-exact-policy.cpp LINK llama)
