@@ -1151,10 +1151,6 @@ bool llama_kv_tier_runtime::evaluate(
                                 }
                             }
                             if (best_cand > 0) {
-                                const int64_t keep_c     = entry_keep_cur > 0 ? std::min(kv_c, std::max<int64_t>(entry_floor_cells, entry_keep_cur)) : std::min(kv_c, std::max<int64_t>(0, entry_floor_cells));
-                                const int64_t one_step_c = llama_kv_tier_sat_min_cells(keep_c, sinks_cells, entry_window_cells, kv_c);
-                                const int64_t one_step_u = std::min(total_u, (one_step_c + int64_t(e.spec.unit_cells) - 1) / int64_t(e.spec.unit_cells));
-                                const int64_t safe_u     = std::min(total_u, (int64_t) std::ceil(1.25 * double(one_step_u)));
                                 dec.target_hot_units  = best_cand;
                                 dec.target_hot_cells  = int64_t(best_cand) * int64_t(e.spec.unit_cells);
                                 dec.stage_units       = 0;

@@ -2064,7 +2064,7 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         const size_t min_keep = std::max(llama_vram_ledger::keep_margin_bytes(), fit_floor);
         const size_t margin = std::max(min_keep,
                 std::max(llama_smallfit_elastic_keep(sf), fit_keep));
-        auto needs_with_idx = [&](const std::vector<uint32_t> & cur_want) {
+        auto needs_with_idx = [&](uint32_t cur_want) {
             auto out = kv->elastic_need_per_device(cur_want);
             if (idx_on) {
                 bool idx_r = false;

@@ -481,7 +481,7 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         CHECK(out_large.budget_infeasible);
         CHECK(out_large.floor_clamped);
     }
-    // R4-M3: 2-hit admission enabled when S_target < safe_read_units even with stage_unit_bytes == 0!
+    // GH #252 (supersedes R4-M3): 2-hit admission MUST stay OFF when stage_units == 0 (avoids PCIe host-RAM read cliff)!
     {
         auto in = make_base_in(8192, 900, 262144);
         in.keep_cur_cells   = 98304;
@@ -489,7 +489,7 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
         CHECK(out.stage_units == 0u);
-        CHECK(out.enable_admit_2hit);
+        CHECK(!out.enable_admit_2hit);
     }
     // R5-H5 + R6-H2: Repacked codec rate-coupled proactive runway + dynamic bounded pacing over sustained prefill ramp!
     // Simulates Astra's exact scenario: 6 GiB sealed, 16 MiB/step sustained growth, 32 MiB base quantum (<= 128 MiB cap).
