@@ -25,6 +25,8 @@ Major **Mistral 5 Nano (NemoChonk)** Ampere (`sm_86`) prefill, single-card decod
   - **Speculative Decoding & Multi-Stream Sparse MQA:** Calibrated Nano draft shortlists, multi-stream sparse-MQA decode (`n_stream >= 2`), unblocked exact-probability GPU draft-ahead under 4-bit SJ-KVaRN KV, and in-place hybrid n-gram relay caps eliminating wide-round miss stalls.
 - **2× RTX 3090 Hybrid P2P Scaling (129.7 tok/s 1-User / 251.6 tok/s 4-User at 100K):**
   - Adds hybrid tensor-split MoE and linear-attention execution with alternating-card sparse attention, 1-card local MTP drafting, whole-graph hyper-connection fixes, and 100K/4-user OOM prevention (default zero-scratch radix top-k selection, lean prompt planning, and CUDA graph OOM eviction) — reaching **129.7 tok/s** (1-user) and **251.6 tok/s** (4-user with `--spec-type none`) at 100K context on 2× RTX 3090 with 0% cache-prior bias.
+- **Mistral 5 Nano Runtime `--decensor` & 512K+ Host-Carry Pinning Fix:**
+  - Adds runtime `--decensor` support for Mistral 5 Nano (stream-first hyper-connection projection + `[THINK]` extraction, compatible with the `794 KiB` map published in the Hugging Face repo) and fixes a single-card host-carry pinning crash when reserving 512K+ context by aligning pinned host-carry chunks to whole slots.
 
 ---
 
