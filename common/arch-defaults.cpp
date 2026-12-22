@@ -1021,6 +1021,13 @@ static void apply_capability_defaults(const common_params & params, const common
     if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
     }
+    // LLAMA_NANO_KVPAD_AUTO=1 (default off): coarse decode n_kv pad on one-slot nemochonk. The base 256-cell pad changes the
+    // verify and draft graphs every 256 positions (a rebuild plus CUDA graph recapture of 28-60 ms, about 1.0 ms/round
+    // at 96K); the existing NEONKERN step (LLAMA_NK_KV_PAD, from the first decode step) makes that once per 4,096.
+    if (caps.arch == "nemochonk" && caps.single_slot && env_explicitly_on("LLAMA_NANO_KVPAD_AUTO")) {
+        set_if_unset("LLAMA_NK_KV_PAD",     "4096");
+        set_if_unset("LLAMA_NK_KV_PAD_MIN", "0");
+    }
     // Paired-only GPU draft-ahead + exact p/q + GPU verify (nemochonk, 24 GB 1-card 1-slot <=160K ctx).
     // When params.n_ctx == 0 (auto-fit), also publish LLAMA_MTP_AUTO_CTX_MAX=163840 so both llama-context
     // (mtp_draft_ahead_init) and server-context disable ALL THREE together if --fit expands past 160K.
