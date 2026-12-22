@@ -137,4 +137,52 @@ static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_
     return base_cap;
 }
 
+// [PP-DIRECT] Multi-GPU layer-split direct VRAM-cache prefill kill switch (LLAMA_MOE_CACHE_PP_DIRECT).
+// Default ON on multi-GPU (!ggml_defaults_legacy()); =0 disables, =1 forces ON even on 1 GPU.
+static constexpr size_t k_mgpu_pp_direct_max_topup_mib = 256;
+static constexpr size_t k_mgpu_pp_direct_pad_mib       = 16;
+
+static inline int pp_direct_env_override() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_PP_DIRECT");
+    if (e && e[0]) {
+        return std::atoi(e) != 0 ? 1 : 0;
+    }
+    return -1;
+}
+
+static inline bool mgpu_pp_direct_enabled(size_t n_devices) {
+    const int env = pp_direct_env_override();
+    if (env >= 0) {
+        return env != 0;
+    }
+    return !ggml_defaults_legacy() && n_devices > 1;
+}
+
+// Small bounded reserve trim (<= max_topup_bytes, never below reserve_512_bytes) ONLY when a GPU is already
+// nearly able to cache 100% of its host experts so one small shortfall (e.g. 89 MiB on CUDA0) does not force
+// a layer to keep an input_cpy staging buffer and copy_experts() fallback on every prefill ubatch.
+// Partial-fit cards (e.g. 2x 12 GB) are left completely untouched.
+static inline size_t mgpu_pp_direct_reserve_bytes(
+        size_t free_bytes,
+        size_t reserve_bytes,
+        size_t host_bytes,
+        size_t reserve_512_bytes,
+        size_t max_topup_bytes = k_mgpu_pp_direct_max_topup_mib << 20,
+        size_t guard_pad_bytes = k_mgpu_pp_direct_pad_mib << 20) {
+    if (host_bytes == 0 || reserve_bytes <= reserve_512_bytes || max_topup_bytes == 0) {
+        return reserve_bytes;
+    }
+    const size_t need_host = host_bytes > SIZE_MAX - guard_pad_bytes ? SIZE_MAX : host_bytes + guard_pad_bytes;
+    const size_t need_all  = need_host > SIZE_MAX - reserve_bytes ? SIZE_MAX : need_host + reserve_bytes;
+    if (free_bytes >= need_all) {
+        return reserve_bytes; // already fits 100% with margin
+    }
+    const size_t shortfall = need_all - free_bytes;
+    const size_t max_trim  = std::min(max_topup_bytes, reserve_bytes - reserve_512_bytes);
+    if (shortfall > max_trim) {
+        return reserve_bytes; // partial-fit or large shortfall: leave reserve untouched
+    }
+    return reserve_bytes - shortfall;
+}
+
 } // namespace llama_moe_reserve

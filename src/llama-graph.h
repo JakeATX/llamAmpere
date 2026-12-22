@@ -1552,6 +1552,9 @@ struct llm_graph_params {
     // fork AIPFIX ONEPATH: ggml_moe_bank_onepath_live() when the params were taken; a graph built either way is only
     // reused while it holds (the one path drops the bank graph)
     bool moe_onepath_live = false;
+    // [PP-DIRECT] signature of 100%-resident layers reading VRAM cache banks directly on large-batch prefill
+    // (0 for decode <= max_batch or when no layer is complete). Ensures graph rebuilds when fill completes or decode evicts.
+    uint64_t moe_pp_direct_sig = 0;
     // fork (NANO-EXACT-PF B5/Blocker #5/#6): effective single-sequence verify / replay metadata
     // (0 = ordinary demand; >= 1 = EXACT_VERIFY with op_params[8]=prefix, op_params[9]=skip|(replay<<16)).
     int32_t moe_verify_prefix      = 0;
@@ -1716,6 +1719,10 @@ struct llm_graph_params {
         }
 
         if (moe_onepath_live != other.moe_onepath_live) {
+            return false;
+        }
+
+        if (moe_pp_direct_sig != other.moe_pp_direct_sig) {
             return false;
         }
 
