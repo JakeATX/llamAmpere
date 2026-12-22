@@ -63,9 +63,46 @@ static bool nano_smqa_attn_enabled() {
     return on;
 }
 
-static std::atomic<bool> g_nano_smqa_merge_logged{false};
-static std::atomic<bool> g_nano_smqa_sort_logged{false};
-static std::atomic<bool> g_nano_smqa_attn_logged{false};
+static std::atomic<bool>     g_nano_smqa_merge_logged{false};
+static std::atomic<bool>     g_nano_smqa_sort_logged{false};
+static std::atomic<bool>     g_nano_smqa_attn_logged{false};
+static std::atomic<bool>     g_nano_smqa_atexit_reg{false};
+static std::atomic<uint64_t> g_nano_smqa_merge_runs{0};
+static std::atomic<uint64_t> g_nano_smqa_sort_runs{0};
+static std::atomic<uint64_t> g_nano_smqa_attn_runs{0};
+static std::atomic<uint64_t> g_nano_smqa_attn_nsplit1_runs{0};
+static std::atomic<uint64_t> g_nano_smqa_attn_split_runs{0};
+
+static void nano_smqa_log_stats() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const uint64_t n_merge = g_nano_smqa_merge_runs.load(std::memory_order_relaxed);
+    const uint64_t n_sort  = g_nano_smqa_sort_runs.load(std::memory_order_relaxed);
+    const uint64_t n_attn  = g_nano_smqa_attn_runs.load(std::memory_order_relaxed);
+    if (n_merge > 0) {
+        std::fprintf(stderr, "[NANO-SMQA-MERGE] runs=%llu\n", (unsigned long long) n_merge);
+    }
+    if (n_sort > 0) {
+        std::fprintf(stderr, "[NANO-SMQA-SORT] runs=%llu\n", (unsigned long long) n_sort);
+    }
+    if (n_attn > 0) {
+        std::fprintf(stderr, "[NANO-SMQA-ATTN] runs=%llu (nsplit1=%llu split=%llu)\n",
+            (unsigned long long) n_attn,
+            (unsigned long long) g_nano_smqa_attn_nsplit1_runs.load(std::memory_order_relaxed),
+            (unsigned long long) g_nano_smqa_attn_split_runs.load(std::memory_order_relaxed));
+    }
+    if (n_merge > 0 || n_sort > 0 || n_attn > 0) {
+        std::fflush(stderr);
+    }
+}
+
+static void nano_smqa_register_atexit() {
+    if (!g_nano_smqa_atexit_reg.exchange(true, std::memory_order_relaxed)) {
+        std::atexit(nano_smqa_log_stats);
+    }
+}
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -620,6 +657,8 @@ bool ggml_cuda_nano_smqa_sort_try(
         fprintf(stderr, "[NANO-SMQA-SORT] engaged device=%d T=%d ns=%d topk=%d P=%d\n",
                 ctx.device, prm.T, ns, prm.topk, P);
     }
+    nano_smqa_register_atexit();
+    g_nano_smqa_sort_runs.fetch_add(1, std::memory_order_relaxed);
 
     const int nth = std::min(1024, std::max(32, P / 2));
     k_nano_smqa_sort<<<dim3(prm.T, ns), nth, (size_t) P * sizeof(int32_t), stream>>>(prm, out, counts, P);
@@ -654,6 +693,13 @@ bool ggml_cuda_nano_smqa_attn_try(
         fprintf(stderr, "[NANO-SMQA-ATTN] engaged device=%d T=%d ns=%d topk=%d nsplit=%d\n",
                 ctx.device, prm.T, ns, prm.topk, nsplit);
     }
+    nano_smqa_register_atexit();
+    g_nano_smqa_attn_runs.fetch_add(1, std::memory_order_relaxed);
+    if (part == nullptr) {
+        g_nano_smqa_attn_nsplit1_runs.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_nano_smqa_attn_split_runs.fetch_add(1, std::memory_order_relaxed);
+    }
 
     k_nano_smqa_attn<<<dim3(nsplit, prm.T, ns), NANO_SMQA_THREADS, 0, stream>>>(
         prm, sorted, counts, P, nsplit, part);
@@ -685,6 +731,8 @@ bool ggml_cuda_nano_smqa_merge_try(
         fprintf(stderr, "[NANO-SMQA-MERGE] engaged device=%d T=%d ns=%d nsplit=%d\n",
                 ctx.device, prm.T, ns, nsplit);
     }
+    nano_smqa_register_atexit();
+    g_nano_smqa_merge_runs.fetch_add(1, std::memory_order_relaxed);
 
     k_nano_smqa_merge<<<dim3(NANO_SMQA_H, prm.T, ns), NANO_SMQA_THREADS, 0, stream>>>(prm, part, nsplit);
     CUDA_CHECK(cudaGetLastError());

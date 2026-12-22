@@ -42,7 +42,27 @@ static bool nano_topk_sort_enabled() {
     return on;
 }
 
-static std::atomic<bool> g_nano_topk_sort_logged{false};
+static std::atomic<bool>     g_nano_topk_sort_logged{false};
+static std::atomic<bool>     g_nano_topk_sort_atexit_reg{false};
+static std::atomic<uint64_t> g_nano_topk_sort_runs{0};
+
+static void nano_topk_sort_log_stats() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const uint64_t n = g_nano_topk_sort_runs.load(std::memory_order_relaxed);
+    if (n > 0) {
+        std::fprintf(stderr, "[NANO-TOPK-SORT] runs=%llu\n", (unsigned long long) n);
+        std::fflush(stderr);
+    }
+}
+
+static void nano_topk_sort_register_atexit() {
+    if (!g_nano_topk_sort_atexit_reg.exchange(true, std::memory_order_relaxed)) {
+        std::atexit(nano_topk_sort_log_stats);
+    }
+}
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -524,6 +544,8 @@ bool ggml_cuda_nano_topk_finalize_try(
         fprintf(stderr, "[NANO-TOPK-SORT] engaged device=%d nrows=%d ncols=%d k=%d\n",
                 ctx.device, nrows, ncols, k);
     }
+    nano_topk_sort_register_atexit();
+    g_nano_topk_sort_runs.fetch_add(1, std::memory_order_relaxed);
 
     k_nano_topk_hist12_finalize<<<(unsigned) nrows, 512, 0, stream>>>(
         src, g_meta, eq_key, eq_col, dst, ncols, k);

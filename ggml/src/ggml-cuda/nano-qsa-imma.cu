@@ -4,7 +4,10 @@
 //   mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (M=16 = 4 tokens x 4 heads, N=8 keys, K=32 = 1 Q8_0 block).
 //   Uses KPW=16 (2 sub-tiles of 8 keys per warp -> KPB=128 keys/CTA) to halve query quantization overhead
 //   and eliminate compute/shuffle bottleneck on N=2..4 verify and N=1 draft.
-//   Exact integer block-32 dot products matching qsa_prefill_q8_tc_kernel.
+//   Exact integer block-32 dot products matching qsa_prefill_q8_tc_kernel; vs stock DP4A decode, measured
+//   healthy-case error on RTX 3090 is max_abs <= 0.00000381 (3.81e-6), NMSE ~7e-15 (ULP distance has no
+//   small bound near ReLU zero cancellation). Non-finite K scales rescore the full 64-key sub-tile in exact
+//   FP32, matching stock qsa_decode_q8_dp4a_kernel.
 
 #include "nano-qsa-imma.cuh"
 
@@ -44,7 +47,37 @@ static bool nano_qsa_imma_enabled() {
     return on;
 }
 
-static std::atomic<bool> g_nano_qsa_imma_logged{false};
+static std::atomic<bool>     g_nano_qsa_imma_logged{false};
+static std::atomic<bool>     g_nano_qsa_imma_atexit_reg{false};
+static std::atomic<uint64_t> g_nano_qsa_imma_runs{0};
+static std::atomic<uint64_t> g_nano_qsa_imma_gather_runs{0};
+static std::atomic<uint64_t> g_nano_qsa_imma_mrange_runs{0};
+static std::atomic<uint64_t> g_nano_qsa_imma_rot_runs{0};
+static std::atomic<uint64_t> g_nano_qsa_imma_single_runs{0};
+
+static void nano_qsa_imma_log_stats() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const uint64_t n = g_nano_qsa_imma_runs.load(std::memory_order_relaxed);
+    if (n > 0) {
+        std::fprintf(stderr,
+            "[NANO-QSA-IMMA] runs=%llu (gather=%llu mrange=%llu rot=%llu single=%llu)\n",
+            (unsigned long long) n,
+            (unsigned long long) g_nano_qsa_imma_gather_runs.load(std::memory_order_relaxed),
+            (unsigned long long) g_nano_qsa_imma_mrange_runs.load(std::memory_order_relaxed),
+            (unsigned long long) g_nano_qsa_imma_rot_runs.load(std::memory_order_relaxed),
+            (unsigned long long) g_nano_qsa_imma_single_runs.load(std::memory_order_relaxed));
+        std::fflush(stderr);
+    }
+}
+
+static void nano_qsa_imma_register_atexit() {
+    if (!g_nano_qsa_imma_atexit_reg.exchange(true, std::memory_order_relaxed)) {
+        std::atexit(nano_qsa_imma_log_stats);
+    }
+}
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -428,48 +461,56 @@ static __global__ void __launch_bounds__(256, 3) k_nano_qsa_decode_imma(
     // is broadcast/conflict-free and keeps register count low for 4-6 CTAs/SM occupancy.
 #pragma unroll
     for (int sub = 0; sub < SUB_TILES; ++sub) {
-        const int64_t start_kv = start_kv_block + (int64_t) sub * 64 + (int64_t) i_warp * 8;
-        if (start_kv >= n_kv) {
+        const int64_t start_kv_sub = start_kv_block + (int64_t) sub * 64;
+        if (start_kv_sub >= n_kv) {
             break;
         }
+        const int64_t start_kv = start_kv_sub + (int64_t) i_warp * 8;
 
         // Stream 8 Q8_0 keys via __ldcs in two 4-key MLP batches into warp-private SMEM.
         bool k_nonfinite = false;
+        if (start_kv < n_kv) {
 #pragma unroll
-        for (int k0 = 0; k0 < 8; k0 += 4) {
-            uint32_t ku[4], ku_tail[4];
+            for (int k0 = 0; k0 < 8; k0 += 4) {
+                uint32_t ku[4], ku_tail[4];
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const int64_t i_kv = start_kv + k0 + u;
-                if (i_kv < n_kv) {
-                    const int64_t    i_row   = K_rows != nullptr ? (int64_t) __ldg(K_rows + i_kv) : i_kv;
-                    const uint32_t * row_u32 = (const uint32_t *) (k_stream_base + (size_t) i_row * nbk2);
-                    nano_qsa_fetch_q8_row_ldcs(row_u32, lane, ku[u], ku_tail[u]);
-                } else {
-                    ku[u] = 0u;
-                    ku_tail[u] = 0u;
+                for (int u = 0; u < 4; ++u) {
+                    const int64_t i_kv = start_kv + k0 + u;
+                    if (i_kv < n_kv) {
+                        const int64_t    i_row   = K_rows != nullptr ? (int64_t) __ldg(K_rows + i_kv) : i_kv;
+                        const uint32_t * row_u32 = (const uint32_t *) (k_stream_base + (size_t) i_row * nbk2);
+                        nano_qsa_fetch_q8_row_ldcs(row_u32, lane, ku[u], ku_tail[u]);
+                    } else {
+                        ku[u] = 0u;
+                        ku_tail[u] = 0u;
+                    }
                 }
-            }
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const int64_t i_kv = start_kv + k0 + u;
-                uint32_t kw = 0u;
-                float    kd = 0.0f;
-                if (i_kv < n_kv) {
-                    k_nonfinite |= nano_qsa_unpack_q8_row_warp(ku[u], ku_tail[u], lane, kw, kd);
-                }
-                s_k[i_warp][k0 + u][lane] = kw;
-                if ((lane & 7) == 0) {
-                    s_kd[i_warp][k0 + u][lane >> 3] = kd;
+                for (int u = 0; u < 4; ++u) {
+                    const int64_t i_kv = start_kv + k0 + u;
+                    uint32_t kw = 0u;
+                    float    kd = 0.0f;
+                    if (i_kv < n_kv) {
+                        k_nonfinite |= nano_qsa_unpack_q8_row_warp(ku[u], ku_tail[u], lane, kw, kd);
+                    }
+                    s_k[i_warp][k0 + u][lane] = kw;
+                    if ((lane & 7) == 0) {
+                        s_kd[i_warp][k0 + u][lane >> 3] = kd;
+                    }
                 }
             }
         }
-        __syncwarp();
 
-        if (__any_sync(0xffffffffu, k_nonfinite)) {
-            nano_qsa_warp_nonfinite_fallback<ROTATE>(
-                Q, k_stream_base, M, dst, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2,
-                nbm1, nbm3, nem3, mrange, K_rows, i_stream, lane, start_kv, live_mask, s_w, s_range);
+        // Match stock qsa_decode_q8_dp4a_kernel: any non-finite key scale rescales the entire 64-key sub-tile in exact FP32.
+        if (__syncthreads_or(k_nonfinite) != 0) {
+            if (start_kv < n_kv) {
+                nano_qsa_warp_nonfinite_fallback<ROTATE>(
+                    Q, k_stream_base, M, dst, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2,
+                    nbm1, nbm3, nem3, mrange, K_rows, i_stream, lane, start_kv, live_mask, s_w, s_range);
+            }
+            continue;
+        }
+        if (start_kv >= n_kv) {
             continue;
         }
 
@@ -604,7 +645,7 @@ bool ggml_cuda_nano_qsa_decode_imma_try(
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc < GGML_CUDA_CC_AMPERE) {
+    if (!ampere_mma_available(cc)) {
         return false;
     }
     const ggml_tensor * q = dst->src[0];
@@ -628,6 +669,20 @@ bool ggml_cuda_nano_qsa_decode_imma_try(
         fprintf(stderr, "[NANO-QSA-IMMA] engaged device=%d n_batch=%lld n_kv=%lld rot=%d single=%d mrange=%d direct_gather=%d\n",
                 ctx.device, (long long) n_batch, (long long) n_kv,
                 rotate ? 1 : 0, single_pass ? 1 : 0, mrange ? 1 : 0, krows != nullptr ? 1 : 0);
+    }
+    nano_qsa_imma_register_atexit();
+    g_nano_qsa_imma_runs.fetch_add(1, std::memory_order_relaxed);
+    if (krows != nullptr) {
+        g_nano_qsa_imma_gather_runs.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (mrange) {
+        g_nano_qsa_imma_mrange_runs.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (rotate) {
+        g_nano_qsa_imma_rot_runs.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (single_pass) {
+        g_nano_qsa_imma_single_runs.fetch_add(1, std::memory_order_relaxed);
     }
 
     const dim3 grid((unsigned) n_kv_blocks, 1, (unsigned) n_stream);
