@@ -88,11 +88,11 @@ int main() {
     t.test("KV stream quant types are classified", [](testing & t) {
         // TurboQuant: this loop asserts every quantized/f32/f16/bf16 type is
         // classified, including turbo2/3/4 (F16-conversion attention mode).
-        // The fork's own weight-quant TQ/CR types are unrelated to KV cache
-        // storage and are deliberately left unclassified (same as any other
-        // type this doesn't recognize), gracefully falling through to
-        // UNSUPPORTED in ggml_backend_cuda_kv_stream_get_attention_mode
-        // rather than crashing.
+        // The fork's own weight-quant types (TQ/CR, EXL3, AI+, Prism, S4G64)
+        // are unrelated to KV cache storage and are deliberately left
+        // unclassified (same as any other type this doesn't recognize),
+        // gracefully falling through to UNSUPPORTED in
+        // ggml_backend_cuda_kv_stream_get_attention_mode rather than crashing.
         for (int type = 0; type < GGML_TYPE_COUNT; ++type) {
             const ggml_type ggml_type_value = (ggml_type) type;
             if (!ggml_is_quantized(ggml_type_value) &&
@@ -107,11 +107,82 @@ int main() {
                 case GGML_TYPE_Q5_CR:
                 case GGML_TYPE_Q6_CR:
                 case GGML_TYPE_Q8_CR:
+                case GGML_TYPE_EXL3_2:
+                case GGML_TYPE_EXL3_3:
+                case GGML_TYPE_EXL3_4:
+                case GGML_TYPE_EXL3_5:
+                case GGML_TYPE_EXL3_6:
+                case GGML_TYPE_EXL3_7:
+                case GGML_TYPE_EXL3_8:
+                case GGML_TYPE_EXL3B_1:
+                case GGML_TYPE_EXL3B_2:
+                case GGML_TYPE_EXL3B_3:
+                case GGML_TYPE_EXL3B_4:
+                case GGML_TYPE_EXL3B_5:
+                case GGML_TYPE_EXL3B_6:
+                case GGML_TYPE_EXL3B_7:
+                case GGML_TYPE_EXL3B_8:
+                case GGML_TYPE_EXL3M_1:
+                case GGML_TYPE_EXL3M_2:
+                case GGML_TYPE_EXL3M_3:
+                case GGML_TYPE_EXL3M_4:
+                case GGML_TYPE_EXL3M_5:
+                case GGML_TYPE_EXL3M_6:
+                case GGML_TYPE_EXL3M_7:
+                case GGML_TYPE_EXL3M_8:
+                case GGML_TYPE_EXL3T_1:
+                case GGML_TYPE_EXL3T_2:
+                case GGML_TYPE_EXL3T_3:
+                case GGML_TYPE_EXL3T_4:
+                case GGML_TYPE_EXL3T_5:
+                case GGML_TYPE_EXL3T_6:
+                case GGML_TYPE_EXL3T_7:
+                case GGML_TYPE_EXL3T_8:
+                case GGML_TYPE_EXL3_2_5:
+                case GGML_TYPE_EXL3_3_5:
+                case GGML_TYPE_EXL3_MIX:
+                case GGML_TYPE_EXL3N_2:
+                case GGML_TYPE_EXL3N_3:
+                case GGML_TYPE_EXL3N_4:
+                case GGML_TYPE_EXL3N_5:
+                case GGML_TYPE_EXL3N_6:
+                case GGML_TYPE_EXL3N_7:
+                case GGML_TYPE_EXL3N_8:
+                case GGML_TYPE_EXL3N128_2:
+                case GGML_TYPE_EXL3N128_3:
+                case GGML_TYPE_EXL3N128_4:
+                case GGML_TYPE_EXL3N128_5:
+                case GGML_TYPE_EXL3N128_6:
+                case GGML_TYPE_EXL3N128_7:
+                case GGML_TYPE_EXL3N128_8:
+                case GGML_TYPE_AIT2:
+                case GGML_TYPE_AIT3:
+                case GGML_TYPE_AIT4:
+                case GGML_TYPE_AIT2P:
+                case GGML_TYPE_AIT5_U:
+                case GGML_TYPE_AIT2_U:
+                case GGML_TYPE_AIT3_U:
+                case GGML_TYPE_AIT4_U:
+                case GGML_TYPE_AIF25_U:
+                case GGML_TYPE_AIT2P_U:
+                case GGML_TYPE_AIT2_U2:
+                case GGML_TYPE_AIT3_U2:
+                case GGML_TYPE_AIT4_U2:
+                case GGML_TYPE_AIF25_U2:
+                case GGML_TYPE_AIF175_U2:
+                case GGML_TYPE_AIF25_U2_512:
+                case GGML_TYPE_AIT2_U2_512:
+                case GGML_TYPE_AIT3_U2_512:
+                case GGML_TYPE_AIT4_U2_512:
+                case GGML_TYPE_PQ2_0:
+                case GGML_TYPE_PTQ1_0:
                 case GGML_TYPE_AI8H:
                 case GGML_TYPE_S4G64:
                 case GGML_TYPE_AI65NL:
                 case GGML_TYPE_AIF25_V3:
                 case GGML_TYPE_AIF25_V3_128:
+                case GGML_TYPE_AIF35_V3:
+                case GGML_TYPE_AIF35_V3_128:
                     continue;
                 default:
                     break;

@@ -3105,11 +3105,15 @@ struct test_glu : public test_case {
             bool swapped = false)
         : op(op), type(type), ne_a(ne_a), v(v), swapped(swapped) {}
 
-    // [UNARY-VEC] GGML_TEST_UNARY_REQUIRE=1: with GGML_CUDA_UNARY_VEC=1 the packed GLU of a whole-vector row width runs the
-    // vector kernel (not for views, odd widths, SWIGLU_OAI / SWIGLU_CLAMP, which have their own kernels); otherwise it must not
+    // [UNARY-VEC] GGML_TEST_UNARY_REQUIRE=1: with GGML_CUDA_UNARY_VEC=1 the GLU kernel takes the vector path for any
+    // whole-vector row width and stride (including the offset-0 padded view v=1, whose stride is 3*ne_a[0]), except for
+    // odd widths, out-of-range row/vector counts, and SWIGLU_OAI / SWIGLU_CLAMP (which have their own kernels); otherwise it must not
     bool vec_engages() const {
         const int V = type == GGML_TYPE_F32 ? 4 : 8;
-        return !(v & 1) && op != GGML_GLU_OP_SWIGLU_OAI && op != GGML_GLU_OP_SWIGLU_CLAMP && ne_a[0] % 2 == 0 && (ne_a[0] / 2) % V == 0;
+        const int64_t nc = ne_a[0] / 2;
+        const int64_t o = (v & 1) ? 3 * ne_a[0] : ne_a[0];
+        const int64_t nrows = ne_a[1] * ne_a[2] * ne_a[3];
+        return op != GGML_GLU_OP_SWIGLU_OAI && op != GGML_GLU_OP_SWIGLU_CLAMP && ne_a[0] % 2 == 0 && nc % V == 0 && o % V == 0 && nc / V <= INT_MAX && nrows <= 65535;
     }
     static bool env_on(const char * name) { const char * e = getenv(name); return e != nullptr && atoi(e) != 0; }
     const char * required_fusion() override {

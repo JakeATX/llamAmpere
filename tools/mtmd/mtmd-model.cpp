@@ -4139,21 +4139,20 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
         case PROJECTOR_TYPE_MERALION:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
             {
-                n_patches = img->nx();
+                // whisper downscales input token by half after conv1d
+                n_patches = img->nx() / 2;
 
+                if (audio_has_avgpool()) {
+                    // divide by 2 because of nn.AvgPool1d(2, stride=2)
+                    n_patches /= 2;
+                }
+
+                // frame stacking runs after conv1d and avgpool (whisper-enc.cpp, mtmd-graph.cpp)
                 const int proj_stack_factor = hparams.proj_stack_factor;
                 if (audio_has_stack_frames()) {
                     GGML_ASSERT(proj_stack_factor > 0);
                     const int n_len = MTMD_ALIGN(n_patches, proj_stack_factor);
                     n_patches = n_len / proj_stack_factor;
-                }
-
-                // whisper downscales input token by half after conv1d
-                n_patches /= 2;
-
-                if (audio_has_avgpool()) {
-                    // divide by 2 because of nn.AvgPool1d(2, stride=2)
-                    n_patches /= 2;
                 }
             } break;
         case PROJECTOR_TYPE_QWEN3A:
