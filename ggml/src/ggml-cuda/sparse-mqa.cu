@@ -542,9 +542,12 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         part.alloc((size_t) Q*nsplit*SMQA_PART);
     }
 
-    smqa_attn_kernel<<<dim3(nsplit, T, ns), SMQA_THREADS, 0, stream>>>(
-        prm, sorted.get(), counts.get(), P, nsplit, nsplit > 1 ? part.get() : nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    if (!ggml_cuda_nano_smqa_attn_try(
+            ctx, nprm, sorted.get(), counts.get(), P, nsplit, ns, nsplit > 1 ? part.get() : nullptr, stream)) {
+        smqa_attn_kernel<<<dim3(nsplit, T, ns), SMQA_THREADS, 0, stream>>>(
+            prm, sorted.get(), counts.get(), P, nsplit, nsplit > 1 ? part.get() : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     if (nsplit > 1) {
         if (!ggml_cuda_nano_smqa_merge_try(ctx, nprm, part.get(), nsplit, ns, stream)) {

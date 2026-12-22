@@ -20,7 +20,10 @@ namespace {
 
 constexpr int NANO_SMQA_D          = 256;
 constexpr int NANO_SMQA_H          = 16;
+constexpr int NANO_SMQA_CH         = 8;
 constexpr int NANO_SMQA_THREADS    = 256;
+constexpr int NANO_SMQA_QSTRIDE    = 260;
+constexpr int NANO_SMQA_KSTRIDE    = 260;
 constexpr int NANO_SMQA_PART       = NANO_SMQA_H * NANO_SMQA_D + 2 * NANO_SMQA_H;
 constexpr int NANO_SMQA_MAX_NSPLIT = 32;
 
@@ -55,8 +58,14 @@ static bool nano_smqa_sort_enabled() {
     return on;
 }
 
+static bool nano_smqa_attn_enabled() {
+    static const bool on = nano_smqa_parse_env_on(std::getenv("GGML_CUDA_NANO_SMQA_ATTN"));
+    return on;
+}
+
 static std::atomic<bool> g_nano_smqa_merge_logged{false};
 static std::atomic<bool> g_nano_smqa_sort_logged{false};
+static std::atomic<bool> g_nano_smqa_attn_logged{false};
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -200,6 +209,320 @@ static __global__ void __launch_bounds__(1024) k_nano_smqa_sort(
     }
 }
 
+struct nano_smqa_rec_cache {
+    int   rec_i;
+    half2 ksc[4];
+    half2 kzp[4];
+    half  vch[8];
+};
+
+static __device__ __forceinline__ void nano_smqa_ring_row8(
+        const char * row, const int type, const int lane, float (&out)[8]) {
+    if (type == GGML_TYPE_F16) {
+        const half2 * h = (const half2 *) (row + 16 * lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(__ldg(&h[i]));
+            out[2 * i]     = f.x;
+            out[2 * i + 1] = f.y;
+        }
+    } else {
+        const char * blk = row + 34 * (lane >> 2);
+        const float d = __half2float(__ldg((const half *) blk));
+        const int8_t * qs = (const int8_t *) (blk + 2 + 8 * (lane & 3));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = d * (float) __ldg(&qs[i]);
+        }
+    }
+}
+
+static __device__ __forceinline__ void nano_smqa_body_row8_cached(
+        const char * rec, const int rec_i, const int G, const int tk, const int lane,
+        nano_smqa_rec_cache & rc, float (&kf)[8], float (&vf)[8]) {
+    const int c = lane >> 1;
+    const int h = lane & 1;
+    const int strip = tk >> 4;
+    const int tt    = tk & 15;
+
+    const int v_payload = (NANO_SMQA_D / 2) * G;
+    const int k_scale   = v_payload + (NANO_SMQA_D / 2) * G;
+    const int k_zero    = k_scale + 2 * NANO_SMQA_D;
+    const int k_tok     = k_zero  + 2 * NANO_SMQA_D;
+    const int v_ch      = k_tok   + 2 * G;
+    const int v_scale   = v_ch    + 2 * NANO_SMQA_D;
+    const int v_zero    = v_scale + 2 * G;
+
+    if (rc.rec_i != rec_i) {
+        rc.rec_i = rec_i;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            rc.ksc[j] = __ldg((const half2 *) (rec + k_scale + 2 * (j * (NANO_SMQA_D / 4) + 4 * c + 2 * h)));
+            rc.kzp[j] = __ldg((const half2 *) (rec + k_zero  + 2 * (j * (NANO_SMQA_D / 4) + 4 * c + 2 * h)));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            rc.vch[i] = __ldg((const half *) (rec + v_ch + 2 * (i * (NANO_SMQA_D / 8) + 2 * c + h)));
+        }
+    }
+
+    // K: 16-byte aligned uint4 payload load when rec is 16B aligned
+    {
+        const uint32_t * w = (const uint32_t *) (rec + 4 * ((size_t) (strip * (NANO_SMQA_D / 16) + c) * 32 + 4 * (tt & 7)));
+        uint32_t ww[4];
+        if ((((uintptr_t) w) & 15u) == 0u) {
+            const uint4 w4 = __ldg((const uint4 *) w);
+            ww[0] = w4.x; ww[1] = w4.y; ww[2] = w4.z; ww[3] = w4.w;
+        } else {
+            ww[0] = __ldg(&w[0]); ww[1] = __ldg(&w[1]); ww[2] = __ldg(&w[2]); ww[3] = __ldg(&w[3]);
+        }
+        const int l = (tt >> 3) + 2 * h;
+        const float ktok = __half2float(__ldg((const half *) (rec + k_tok + 2 * tk)));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t wj = ww[j];
+            const half2 sc = rc.ksc[j];
+            const half2 zp = rc.kzp[j];
+            const float q0 = (float) ((wj >> (4 * l)) & 15u);
+            const float q1 = (float) ((wj >> (4 * (l + 4))) & 15u);
+            kf[2 * j]     = (q0 * __low2float(sc)  + __low2float(zp))  * ktok;
+            kf[2 * j + 1] = (q1 * __high2float(sc) + __high2float(zp)) * ktok;
+        }
+    }
+
+    // V
+    {
+        const uint32_t * w = (const uint32_t *) (rec + v_payload) + (strip * (NANO_SMQA_D / 16) + c) * 32 + ((tt >> 1) & 3);
+        const int nib = h + 2 * (tt >> 3) + 4 * (tt & 1);
+        const float vs = __half2float(__ldg((const half *) (rec + v_scale + 2 * tk)));
+        const float vz = __half2float(__ldg((const half *) (rec + v_zero  + 2 * tk)));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float q  = (float) ((__ldg(&w[4 * i]) >> (4 * nib)) & 15u);
+            const float ch = __half2float(rc.vch[i]);
+            vf[i] = (q * vs + vz) * ch;
+        }
+    }
+}
+
+// Fast 0-ULP sparse MQA attention kernel:
+// - Hoists descriptor constants out of the pick loop
+// - Caches per-record Kscale/Kzero/Vch across consecutive sorted picks in the same 128-tok record
+// - Uses uint4 __ldg for K payload and __ldg for all KV/metadata reads
+// - Eliminates Sc[] SMEM and the QK->softmax barrier via in-warp 16-lane/head parallel softmax (8x parallel expf)
+static __global__ void __launch_bounds__(NANO_SMQA_THREADS, 2) k_nano_smqa_attn(
+        const ggml_cuda_nano_smqa_params prm,
+        const int32_t * __restrict__ sorted,
+        const int32_t * __restrict__ counts,
+        const int P,
+        const int nsplit,
+        float * __restrict__ part) {
+    const int split = (int) blockIdx.x;
+    const int t     = (int) blockIdx.y;
+    const int s     = (int) blockIdx.z;
+    const int tid   = (int) threadIdx.x;
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+
+    __shared__ __align__(16) float qs[NANO_SMQA_H * NANO_SMQA_QSTRIDE];
+    __shared__ __align__(16) float Ks[NANO_SMQA_CH * NANO_SMQA_KSTRIDE];
+    __shared__ __align__(16) float Vs[NANO_SMQA_CH * NANO_SMQA_D];
+    __shared__ float Pm[NANO_SMQA_H * NANO_SMQA_CH];
+    __shared__ float Al[NANO_SMQA_H];
+    __shared__ float Ls[NANO_SMQA_H];
+    __shared__ int   rv[NANO_SMQA_CH];
+
+    const int32_t * dd = (const int32_t *) (prm.desc + (size_t) s * prm.nbd1);
+    const int d_S         = __ldg(&dd[GGML_SJKVARN_DESC_S]);
+    const int d_cap       = __ldg(&dd[GGML_SJKVARN_DESC_CAP]);
+    const int d_B         = __ldg(&dd[GGML_SJKVARN_DESC_B]);
+    const int d_G         = __ldg(&dd[GGML_SJKVARN_DESC_G]);
+    const int d_has_table = __ldg(&dd[GGML_SJKVARN_DESC_TABLE]);
+    const int d_rec_bytes = __ldg(&dd[GGML_SJKVARN_DESC_RECBYTES]);
+    const bool d_sink_f16 = __ldg(&dd[GGML_SJKVARN_DESC_SINK_TYPE]) == GGML_TYPE_F16;
+
+    const int cnt   = counts[s * prm.T + t];
+    const int per   = (((cnt + nsplit - 1) / nsplit) + NANO_SMQA_CH - 1) / NANO_SMQA_CH * NANO_SMQA_CH;
+    const int begin = split * per;
+    const int end   = min(cnt, begin + per);
+    const int32_t * pk = sorted + (size_t) (s * prm.T + t) * P;
+
+    // Load Q into SMEM (16 heads x 256)
+    {
+        const int h  = tid >> 4;
+        const int d0 = (tid & 15) * 16;
+        const float4 * src  = (const float4 *) (prm.q + (size_t) h * prm.nbq1 + (size_t) t * prm.nbq2 + (size_t) s * prm.nbq3) + (d0 >> 2);
+        float4 * dstq = (float4 *) (qs + h * NANO_SMQA_QSTRIDE + d0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dstq[i] = __ldg(&src[i]);
+        }
+    }
+
+    float acc[NANO_SMQA_H];
+#pragma unroll
+    for (int h = 0; h < NANO_SMQA_H; ++h) {
+        acc[h] = 0.0f;
+    }
+
+    // Per-head softmax state held in the half-warp that computes QK for head h_qk
+    const int h_qk        = tid >> 4;
+    const int r_qk        = (tid & 15) >> 1;
+    const int dh_qk       = tid & 1;
+    const int h_base_lane = (h_qk & 1) << 4;
+    float m_run_h = -INFINITY;
+    float l_run_h = 0.0f;
+
+    nano_smqa_rec_cache rc;
+    rc.rec_i = -1;
+
+    const char * k_stream = prm.k + (size_t) s * prm.nbk3;
+    const char * v_stream = prm.v + (size_t) s * prm.nbv3;
+    const size_t f16_sink_off_k = (size_t) (d_S + d_cap) * prm.nbk1;
+    const size_t f16_sink_off_v = (size_t) (d_S + d_cap) * prm.nbv1;
+
+    for (int c0 = begin; c0 < end; c0 += NANO_SMQA_CH) {
+        // 1. Decode 8 picks (one per warp) into Ks and Vs
+        {
+            const int i = c0 + warp;
+            const int p = (i < end) ? __ldg(&pk[i]) : -1;
+            bool valid  = (i < end) && (i == 0 || p != __ldg(&pk[i - 1]));
+            float kf[8], vf[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kf[e] = 0.0f;
+                vf[e] = 0.0f;
+            }
+            if (valid) {
+                if (p >= d_S && p < d_B) {
+                    const int g     = (p - d_S) / d_G;
+                    const int tk    = (p - d_S) - g * d_G;
+                    const int rec_i = d_has_table ? __ldg(&dd[GGML_SJKVARN_DESC_N_ENTRIES + g]) : g;
+                    if ((unsigned) rec_i < (unsigned) prm.n_rec) {
+                        const char * rec = prm.body + (size_t) rec_i * (size_t) d_rec_bytes;
+                        nano_smqa_body_row8_cached(rec, rec_i, d_G, tk, lane, rc, kf, vf);
+                    } else {
+                        valid = false;
+                    }
+                } else {
+                    const bool f16_sink = (p < d_S) && d_sink_f16;
+                    const int  r_row    = (p < d_S) ? p : d_S + (p - d_S) % d_cap;
+                    const char * kr = f16_sink ? (k_stream + f16_sink_off_k + (size_t) p * NANO_SMQA_D * sizeof(half))
+                                               : (k_stream + (size_t) r_row * prm.nbk1);
+                    const char * vr = f16_sink ? (v_stream + f16_sink_off_v + (size_t) p * NANO_SMQA_D * sizeof(half))
+                                               : (v_stream + (size_t) r_row * prm.nbv1);
+                    const int type = f16_sink ? GGML_TYPE_F16 : prm.type_kv;
+                    nano_smqa_ring_row8(kr, type, lane, kf);
+                    nano_smqa_ring_row8(vr, type, lane, vf);
+                }
+            }
+            float4 * kd = (float4 *) (Ks + warp * NANO_SMQA_KSTRIDE + 8 * lane);
+            float4 * vd = (float4 *) (Vs + warp * NANO_SMQA_D + 8 * lane);
+            kd[0] = make_float4(kf[0], kf[1], kf[2], kf[3]);
+            kd[1] = make_float4(kf[4], kf[5], kf[6], kf[7]);
+            vd[0] = make_float4(vf[0], vf[1], vf[2], vf[3]);
+            vd[1] = make_float4(vf[4], vf[5], vf[6], vf[7]);
+            if (lane == 0) {
+                rv[warp] = valid ? 1 : 0;
+            }
+        }
+        __syncthreads();
+
+        // 2. QK dot products + fused in-warp parallel softmax (0-ULP exact, eliminates Sc[] and 1 barrier)
+        {
+            const float4 * qp = (const float4 *) (qs + h_qk * NANO_SMQA_QSTRIDE + 128 * dh_qk);
+            const float4 * kp = (const float4 *) (Ks + r_qk * NANO_SMQA_KSTRIDE + 128 * dh_qk);
+            float a = 0.0f;
+#pragma unroll 8
+            for (int i = 0; i < 32; ++i) {
+                const float4 x = qp[i];
+                const float4 y = kp[i];
+                a += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+            }
+            a += __shfl_xor_sync(0xffffffffu, a, 1);
+
+            const float sv = (dh_qk == 0 && rv[r_qk]) ? (a * prm.scale) : -INFINITY;
+            float mx = sv;
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+
+            const float m_new = fmaxf(m_run_h, mx);
+            float p = 0.0f;
+            float alpha = 1.0f;
+            if (m_new != -INFINITY) {
+                if (dh_qk == 0) {
+                    p = (sv == -INFINITY) ? 0.0f : expf(sv - m_new);
+                    if (r_qk == 0) {
+                        alpha = (m_run_h == -INFINITY) ? 0.0f : expf(m_run_h - m_new);
+                    }
+                }
+            }
+            if (dh_qk == 0) {
+                Pm[h_qk * NANO_SMQA_CH + r_qk] = p;
+            }
+
+            float ls = 0.0f;
+#pragma unroll
+            for (int rr = 0; rr < NANO_SMQA_CH; ++rr) {
+                const float pr = __shfl_sync(0xffffffffu, p, h_base_lane + 2 * rr);
+                ls += pr;
+            }
+            if (dh_qk == 0) {
+                if (r_qk == 0) {
+                    l_run_h = l_run_h * alpha + ls;
+                    Al[h_qk] = alpha;
+                }
+                m_run_h = m_new;
+            }
+        }
+        __syncthreads();
+
+        // 3. PV accumulation (thread = channel 0..255)
+        {
+            float vv[NANO_SMQA_CH];
+#pragma unroll
+            for (int r = 0; r < NANO_SMQA_CH; ++r) {
+                vv[r] = Vs[r * NANO_SMQA_D + tid];
+            }
+#pragma unroll
+            for (int h = 0; h < NANO_SMQA_H; ++h) {
+                float a = acc[h] * Al[h];
+#pragma unroll
+                for (int r = 0; r < NANO_SMQA_CH; ++r) {
+                    a += Pm[h * NANO_SMQA_CH + r] * vv[r];
+                }
+                acc[h] = a;
+            }
+        }
+        if (c0 + NANO_SMQA_CH < end) {
+            __syncthreads();
+        }
+    }
+
+    if (part == nullptr) {
+        if (dh_qk == 0 && r_qk == 0) {
+            Ls[h_qk] = l_run_h;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < NANO_SMQA_H; ++h) {
+            const float inv = Ls[h] == 0.0f ? 0.0f : 1.0f / Ls[h];
+            *(float *) (prm.dst + (size_t) h * prm.nbo1 + (size_t) t * prm.nbo2 + (size_t) s * prm.nbo3 + (size_t) tid * sizeof(float)) = acc[h] * inv;
+        }
+    } else {
+        float * base = part + ((size_t) (s * prm.T + t) * (size_t) nsplit + (size_t) split) * NANO_SMQA_PART;
+#pragma unroll
+        for (int h = 0; h < NANO_SMQA_H; ++h) {
+            base[h * NANO_SMQA_D + tid] = acc[h];
+        }
+        if (dh_qk == 0 && r_qk == 0) {
+            base[NANO_SMQA_H * NANO_SMQA_D + h_qk]              = m_run_h;
+            base[NANO_SMQA_H * NANO_SMQA_D + NANO_SMQA_H + h_qk] = l_run_h;
+        }
+    }
+}
+
 // Grid: (NANO_SMQA_H=16, T, ns), Block: 256 (d = channel 0..255).
 // Requires 1 < nsplit <= 32.
 static __global__ void __launch_bounds__(NANO_SMQA_THREADS, 4) k_nano_smqa_merge(
@@ -300,6 +623,40 @@ bool ggml_cuda_nano_smqa_sort_try(
 
     const int nth = std::min(1024, std::max(32, P / 2));
     k_nano_smqa_sort<<<dim3(prm.T, ns), nth, (size_t) P * sizeof(int32_t), stream>>>(prm, out, counts, P);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
+}
+
+bool ggml_cuda_nano_smqa_attn_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nano_smqa_params & prm,
+        const int32_t * sorted,
+        const int32_t * counts,
+        int P,
+        int nsplit,
+        int ns,
+        float * part,
+        cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, prm, sorted, counts, P, nsplit, ns, part, stream);
+    return false;
+#else
+    if (!nano_smqa_attn_enabled()) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc < GGML_CUDA_CC_AMPERE || nsplit < 1) {
+        return false;
+    }
+
+    if (!g_nano_smqa_attn_logged.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr, "[NANO-SMQA-ATTN] engaged device=%d T=%d ns=%d topk=%d nsplit=%d\n",
+                ctx.device, prm.T, ns, prm.topk, nsplit);
+    }
+
+    k_nano_smqa_attn<<<dim3(nsplit, prm.T, ns), NANO_SMQA_THREADS, 0, stream>>>(
+        prm, sorted, counts, P, nsplit, part);
     CUDA_CHECK(cudaGetLastError());
     return true;
 #endif

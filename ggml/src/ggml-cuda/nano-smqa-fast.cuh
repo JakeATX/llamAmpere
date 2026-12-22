@@ -9,6 +9,7 @@
 // All levers are default OFF and flag-off byte-identical to stock sparse-mqa.cu:
 //   GGML_CUDA_NANO_SMQA_MERGE=1 : head-parallel merge kernel (grid (16, T, ns), warp-0 SMEM weights, 0-ULP).
 //   GGML_CUDA_NANO_SMQA_SORT=1  : sorted-prefix fast path + warp-bitonic fallback + zero-atomic count (exact).
+//   GGML_CUDA_NANO_SMQA_ATTN=1  : hoisted descriptor, uint4/__ldg KV + record-meta cache, in-warp parallel softmax (0-ULP).
 
 struct ggml_cuda_nano_smqa_params {
     const char * q;    size_t nbq1, nbq2, nbq3;
@@ -35,6 +36,17 @@ bool ggml_cuda_nano_smqa_sort_try(
         int32_t * counts,
         int P,
         int ns,
+        cudaStream_t stream);
+
+bool ggml_cuda_nano_smqa_attn_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nano_smqa_params & prm,
+        const int32_t * sorted,
+        const int32_t * counts,
+        int P,
+        int nsplit,
+        int ns,
+        float * part,
         cudaStream_t stream);
 
 bool ggml_cuda_nano_smqa_merge_try(
