@@ -2372,6 +2372,7 @@ struct server_slot {
     // Under concurrency the draft and decode are shared by every slot in the batch, so each slot is charged
     // the full (critical-path) time.
     int64_t               spec_draft_us_pending = 0;
+    bool                  spec_draft_solo_pending = false; // true iff drafting.size() == 1 for spec_draft_us_pending
     std::vector<uint64_t> spec_draft_us_by_w;
     std::vector<uint64_t> spec_verify_us_by_w;
     server_bookkeep_clock spec_clock; // fork HOSTCPU-2 (LLAMA_BOOKKEEP_TIMING=1)
@@ -2501,6 +2502,7 @@ struct server_slot {
         spec_rounds_by_w.clear();
         spec_committed_by_w.clear();
         spec_draft_us_pending = 0;
+        spec_draft_solo_pending = false;
         spec_draft_us_by_w.clear();
         spec_verify_us_by_w.clear();
         spec_clock = {};
@@ -11108,7 +11110,9 @@ private:
     server_heat_gate_cfg   heat_cfg;
     server_heat_gate_nvml  heat_nvml;
     server_heat_gate_stats heat_stats;
-    int64_t t_decode_pass = 0; // llama_decode + sync wall time (us) of the current update_slots pass, for the per-round split
+    int64_t      t_decode_pass = 0; // llama_decode + sync wall time (us) of the current update_slots pass, for the per-round split
+    int32_t      decode_pass_n_calls  = 0;
+    llama_seq_id decode_pass_solo_seq = -1; // >= 0 iff this pass ran exactly 1 llama_decode of 1 slot with zero prompt tokens
     int64_t t_post_decode = 0;
     int64_t t_sampl       = 0;
     int64_t n_pre_decode  = 0;
@@ -11501,6 +11505,8 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         t_decode_pass = 0;
+        decode_pass_n_calls  = 0;
+        decode_pass_solo_seq = -1;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = tree1seq_view_len(off, std::min(n_batch, batch.size() - off));
 
@@ -12172,6 +12178,7 @@ private:
             const int64_t t_draft = ggml_time_us() - t_draft_start;
             for (server_slot * s : drafting) {
                 s->spec_draft_us_pending = t_draft;
+                s->spec_draft_solo_pending = (drafting.size() == 1);
             }
 
             // --spec-grammar-forced (default off): cut drafts at the first grammar-rejected token and fill up with
@@ -14433,6 +14440,9 @@ private:
                     }
                 }
                 llama_set_next_decode_phase(ctx_tgt, batch_phase);
+                decode_pass_n_calls += 1;
+                decode_pass_solo_seq = (decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
+                        server_view_one_seq(batch.view)) ? batch.view.tokens.front().seq_id : -1;
                 mmproj_rotate_prompt_left = -1; // [GH172]
                 // [SPLITOVL] a single-slot verify longer than the first window runs as pipelined windows
                 // (verify rows only: a prompt chunk keeps its ubatch size)
@@ -16091,9 +16101,11 @@ private:
                     slot.spec_committed_by_w[w] += (uint64_t) ids.size();
                     slot.spec_draft_us_by_w[w]  += (uint64_t) slot.spec_draft_us_pending;
                     slot.spec_verify_us_by_w[w] += (uint64_t) t_decode_pass;
-                    if (t_decode_pass > 0) {
+                    if (t_decode_pass > 0 && decode_pass_solo_seq == slot.id) {
+                        const float obs_draft_ms = (slot.spec_draft_solo_pending && slot.spec_draft_us_pending > 0)
+                                ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f;
                         common_speculative_observe_round_ms(spec.get(), slot.id, (int32_t) w + 1,
-                                (float) t_decode_pass * 1e-3f, (float) slot.spec_draft_us_pending * 1e-3f);
+                                (float) t_decode_pass * 1e-3f, obs_draft_ms);
                     }
                     slot.spec_clock.finish(w);
                     if (slot.spec_sample_end_us > 0) {
@@ -16117,6 +16129,7 @@ private:
                 slot.t_spec_round_last = t_now;
                 slot.spec_clock.start(slot.ctx_tgt, slot.ctx_dft);
                 slot.spec_draft_us_pending = 0;
+                slot.spec_draft_solo_pending = false;
             }
 
             for (size_t k = 0; k < slot.verify_budget_accept.size() && k < n_draft; ++k) {

@@ -86,12 +86,12 @@ struct common_lattice_cost {
                 }
             }
         }
-        if (std::isfinite(obs_draft_ms) && obs_draft_ms >= 0.0f && obs_draft_ms < 1000.0f) {
+        if (std::isfinite(obs_draft_ms) && obs_draft_ms > 0.05f && obs_draft_ms < 1000.0f) {
             if (draft_ema_count == 0) {
                 draft_ms = obs_draft_ms;
                 draft_ema_count = 1;
             } else if (draft_ema_count < 3 ||
-                    (obs_draft_ms <= 5.0f * std::max(draft_ms, 0.05f) && obs_draft_ms >= 0.2f * draft_ms)) {
+                    (obs_draft_ms <= 5.0f * draft_ms && obs_draft_ms >= 0.2f * draft_ms)) {
                 draft_ms = (1.0f - ema_alpha) * draft_ms + ema_alpha * obs_draft_ms;
                 draft_ema_count++;
             }
@@ -292,14 +292,15 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
         std::vector<int32_t> back((size_t) n_pos * K, 0);
         std::vector<float>   lsm(K);
         auto log_softmax_row = [&](const float * sc) {
+            const float t  = (std::isfinite(temp) && temp > 0.0f) ? temp : 1.0f;
             const float mx = *std::max_element(sc, sc + K);
             float sum = 0.0f;
             for (size_t k = 0; k < K; ++k) {
-                sum += std::exp((sc[k] - mx) / temp);
+                sum += std::exp((sc[k] - mx) / t);
             }
             const float lz = std::log(sum);
             for (size_t k = 0; k < K; ++k) {
-                lsm[k] = (sc[k] - mx) / temp - lz;
+                lsm[k] = (sc[k] - mx) / t - lz;
             }
         };
         {

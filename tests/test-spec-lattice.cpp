@@ -690,7 +690,15 @@ static void test_cost_ema() {
     c.observe(8, 12.0f, 1.5f);
     CHECK(!c.ema_seeded && c.verify_ms(8) == v8_before && c.draft_ms == d_before, "ema off must be no-op");
 
-    // Enabled: first observation rescales curve and seeds dense width table
+    // Zero / sub-floor draft_ms must never latch draft_ms to 0
+    c.ema_enabled = true;
+    c.observe(8, 18.2f, 0.0f); // 18.2 is 0.5x of default 36.4 at 8 rows
+    CHECK(c.draft_ema_count == 0 && c.draft_ms == d_before, "zero draft_ms must be ignored");
+    c.observe(8, 18.2f, 0.05f);
+    CHECK(c.draft_ema_count == 0 && c.draft_ms == d_before, "sub-floor draft_ms must be ignored");
+
+    // Enabled: first valid observation rescales curve and seeds dense width table
+    c = common_lattice_cost::defaults();
     c.ema_enabled = true;
     c.observe(8, 18.2f, 2.5f); // 18.2 is 0.5x of default 36.4 at 8 rows
     CHECK(c.ema_seeded && c.pts.size() == 16, "ema seeded dense 1..16");
