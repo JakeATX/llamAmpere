@@ -1490,6 +1490,13 @@ target_include_directories(test-hc-fuse-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 target_compile_features(test-hc-fuse-cpu PRIVATE cxx_std_17)
 llama_test(test-hc-fuse-cpu LABEL "main;cpu")
 
+# Pure-CPU verification harness for [NANO-SMALLOPS] fusions (bucket remap, HC ext, softcap ReLU^2 + S128 prep)
+add_executable(test-nano-smallops-cpu test-nano-smallops-cpu.cpp)
+target_link_libraries(test-nano-smallops-cpu PRIVATE ggml)
+target_include_directories(test-nano-smallops-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(test-nano-smallops-cpu PRIVATE cxx_std_17)
+llama_test(test-nano-smallops-cpu LABEL "main;cpu")
+
 # Pure-CPU & host-emulation verification harness for [TOPK_HIST_DIRECT]
 add_executable(test-topk-hist-direct-cpu test-topk-hist-direct-cpu.cpp)
 target_link_libraries(test-topk-hist-direct-cpu PRIVATE ggml-base)

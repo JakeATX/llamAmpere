@@ -236,6 +236,9 @@
 #include "ggml-cuda/keep-warm.cuh"
 #include "ggml-cuda/mmq-few-exact.cuh"
 #include "ggml-cuda/hc-fuse.cuh"
+#include "ggml-cuda/nano-bucket-remap.cuh"
+#include "ggml-cuda/nano-hc-ext.cuh"
+#include "ggml-cuda/nano-relu-prep.cuh"
 #include "ggml-cuda/topk-hist-direct.cuh"
 #include "ggml.h"
 
@@ -21118,6 +21121,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
         }
     }
+    if ((cgraph->nodes[i]->op == GGML_OP_CONT || cgraph->nodes[i]->op == GGML_OP_CPY) &&
+            ggml_cuda_nano_bucket_remap_enabled()) {
+        const int n_nbr = ggml_cuda_try_fuse_nano_bucket_remap(*cuda_ctx, cgraph, i);
+        if (n_nbr > 0) {
+            return n_nbr;
+        }
+    }
+    if ((cgraph->nodes[i]->op == GGML_OP_ADD || cgraph->nodes[i]->op == GGML_OP_MUL_MAT) &&
+            ggml_cuda_nano_hc_ext_enabled()) {
+        const int n_hce = ggml_cuda_try_fuse_nano_hc_ext(*cuda_ctx, cgraph, i);
+        if (n_hce > 0) {
+            return n_hce;
+        }
+    }
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_hc_fuse_enabled()) {
         const int n_hc = ggml_cuda_try_fuse_hc(*cuda_ctx, cgraph, i);
         if (n_hc > 0) {
@@ -21860,6 +21877,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_router_epilogue(*cuda_ctx, rem);
                 return rem.n_nodes - 1;
             }
+        }
+    }
+
+    // [NANO-RELU-PREP] Opt-in fused clamped squared-ReLU + inline AI65 S128_256 activation prep.
+    if (cgraph->nodes[i]->op == GGML_OP_SCALE && ggml_cuda_nano_relu_prep_enabled()) {
+        const int n_nrp = ggml_cuda_try_fuse_nano_relu_prep(*cuda_ctx, cgraph, i);
+        if (n_nrp > 0) {
+            return n_nrp;
         }
     }
 
@@ -26424,6 +26449,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += n;
             }
         }
+    }
+
+    if (!disable_fusion && ggml_cuda_nano_bucket_remap_enabled()) {
+        ggml_cuda_nano_bucket_remap_add_alloc_deps(cgraph, params);
+    }
+
+    if (!disable_fusion && ggml_cuda_nano_hc_ext_enabled()) {
+        ggml_cuda_nano_hc_ext_add_alloc_deps(cgraph, params);
     }
 
     if (!disable_fusion && ggml_cuda_hc_fuse_enabled()) {
