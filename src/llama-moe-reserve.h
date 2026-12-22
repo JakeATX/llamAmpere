@@ -185,4 +185,67 @@ static inline size_t mgpu_pp_direct_reserve_bytes(
     return reserve_bytes - shortfall;
 }
 
+// [PP-PIPE] Prefill-only pipeline parallelism (sched->n_copies = 2) on multi-GPU layer split with PP-DIRECT.
+// Keeps decode at n_copies = 1 so VGRAPH, CUDA Graph verify reuse, GDNSTATEDST, and output-row trimming stay intact.
+// Kill switch: LLAMA_MOE_CACHE_PP_PIPE=0 (or LLAMA_DEFAULTS=legacy / LLAMA_MOE_CACHE_PP_DIRECT=0).
+static constexpr uint32_t k_mgpu_pp_pipe_default_max_ub = 2048u;
+
+static inline int pp_pipe_env_override() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_PP_PIPE");
+    if (e && e[0]) {
+        return std::atoi(e) != 0 ? 1 : 0;
+    }
+    return -1;
+}
+
+static inline bool mgpu_pp_pipe_enabled(size_t n_devices) {
+    if (!mgpu_pp_direct_enabled(n_devices)) {
+        return false;
+    }
+    const int env = pp_pipe_env_override();
+    if (env >= 0) {
+        return env != 0;
+    }
+    return !ggml_defaults_legacy() && n_devices > 1;
+}
+
+static inline uint32_t mgpu_pp_pipe_max_ub() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+    if (e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 512 && v <= 4096) {
+            return (uint32_t) v;
+        }
+    }
+    return k_mgpu_pp_pipe_default_max_ub;
+}
+
+static inline bool mgpu_pp_pipe_should_engage(
+        bool pp_pipe_capable,
+        bool full_pipeline_parallel,
+        int b1_mode,
+        bool pp_direct_eligible,
+        bool pp_fill_pending,
+        bool pp_direct_all_ready,
+        bool incompatible_feature,
+        uint32_t n_tokens_span,
+        uint32_t turn_ubatch,
+        int64_t max_batch,
+        bool has_samplers,
+        uint32_t n_outputs_all) {
+    if (!pp_pipe_capable || full_pipeline_parallel || b1_mode != 0 || incompatible_feature) {
+        return false;
+    }
+    if (!pp_direct_eligible || pp_fill_pending || !pp_direct_all_ready) {
+        return false;
+    }
+    if (turn_ubatch == 0 || (int64_t) turn_ubatch <= max_batch) {
+        return false;
+    }
+    if (has_samplers && n_outputs_all > 1) {
+        return false;
+    }
+    return (uint64_t) n_tokens_span > 2ull * (uint64_t) turn_ubatch;
+}
+
 } // namespace llama_moe_reserve

@@ -1855,6 +1855,58 @@ static int test_pp_direct_helpers() {
     return 0;
 }
 
+static int test_pp_pipe_predicates() {
+    using llama_moe_reserve::mgpu_pp_pipe_enabled;
+    using llama_moe_reserve::mgpu_pp_pipe_max_ub;
+    using llama_moe_reserve::mgpu_pp_pipe_should_engage;
+
+    unsetenv("LLAMA_DEFAULTS");
+    unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+    CHECK(mgpu_pp_pipe_enabled(2), "default ON on 2 GPUs");
+    CHECK(!mgpu_pp_pipe_enabled(1), "default OFF on 1 GPU");
+    CHECK(mgpu_pp_pipe_max_ub() == 2048u, "default max_ub is 2048");
+
+    setenv("LLAMA_MOE_CACHE_PP_PIPE", "0", 1);
+    CHECK(!mgpu_pp_pipe_enabled(2), "LLAMA_MOE_CACHE_PP_PIPE=0 disables");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE");
+
+    setenv("LLAMA_MOE_CACHE_PP_DIRECT", "0", 1);
+    CHECK(!mgpu_pp_pipe_enabled(2), "LLAMA_MOE_CACHE_PP_DIRECT=0 disables PP-PIPE");
+    unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
+
+    setenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB", "1024", 1);
+    CHECK(mgpu_pp_pipe_max_ub() == 1024u, "max_ub override honored");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+
+    // Boundary checks: strictly prefill-only (n_tokens_span > 2 * turn_ubatch), PP-DIRECT ready, no pending fill.
+    CHECK(mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 4097, 2048, 32, true, 1),
+          "4097 tokens at ub=2048 engages");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 4096, 2048, 32, true, 1),
+          "4096 tokens (== 2*ub) stays serialized");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 8, 2048, 32, true, 8),
+          "decode (8 tokens) never engages");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, true, true, false, 90000, 2048, 32, true, 1),
+          "cold PP-FILL pending serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, false, false, 90000, 2048, 32, true, 1),
+          "incomplete residency serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, false, false, true, false, 90000, 2048, 32, true, 1),
+          "PP-DIRECT ineligible serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, true, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+          "full pipeline_parallel keeps legacy path");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 1, true, false, true, false, 90000, 2048, 32, true, 1),
+          "B1 mode disables PP-PIPE");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 90000, 32, 32, true, 1),
+          "ub <= max_batch serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 90000, 2048, 32, true, 2),
+          "samplers with multiple outputs serialize");
+    CHECK(mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 90000, 2048, 32, false, 90000),
+          "no samplers allows multi-output prefill");
+    printf("  test_pp_pipe_predicates: OK\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1907,6 +1959,7 @@ int main() {
     if (rc == 0) rc = test_multigpu_2bucket_auto_size();
     if (rc == 0) rc = test_lru_prefill_fill_only();
     if (rc == 0) rc = test_pp_direct_helpers();
+    if (rc == 0) rc = test_pp_pipe_predicates();
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);

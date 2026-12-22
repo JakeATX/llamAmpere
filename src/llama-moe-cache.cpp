@@ -388,6 +388,53 @@ struct llama_moe_cache::impl {
                 g.lru.layer_all_resident(canon[il]);
     }
 
+    bool pp_direct_all_ready(int64_t n_tokens, int64_t n_expert_used) const {
+        if (n_tokens <= max_batch || !pp_direct_eligible() ||
+                pp_pending_total.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        for (const auto & kv : layer_of) {
+            if (kv.second.second) {
+                return false; // CPU-split expert layer is not eligible for pipelined PP-DIRECT
+            }
+        }
+        bool any_layer = false;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots <= 0 || g.lru.n_slots != g.n_slots || g.lru.n_dead != 0 ||
+                    g.banks.empty() || g.banks[0] == nullptr) {
+                return false;
+            }
+            if (!llama_moe_cache_pp_direct_bounds_ok(
+                    g.banks[0]->ne[2], n_tokens, std::max<int64_t>(n_expert_used, this->n_expert_used), max_batch)) {
+                return false;
+            }
+            llama_moe_og * dev_og = og_for_dev(g.id);
+            std::unique_lock<std::mutex> og_lock;
+            if (dev_og != nullptr) {
+                og_lock = std::unique_lock<std::mutex>(dev_og->mu);
+            }
+            if (g.n_slots <= 0 || g.lru.n_slots != g.n_slots || g.lru.n_dead != 0 ||
+                    !g.pp_active_keys.empty()) {
+                return false;
+            }
+            for (int32_t il : g.layers) {
+                const layer & l = layers[il];
+                if (l.slot_map == nullptr || l.slot_map->ne[1] < g.lru.n_expert ||
+                        !g.lru.layer_all_resident(canon[il])) {
+                    return false;
+                }
+                any_layer = true;
+            }
+        }
+        for (const layer & l : layers) {
+            if (l.ig < 0 && !l.experts.empty()) {
+                return false;
+            }
+        }
+        return any_layer;
+    }
+
     uint64_t pp_direct_sig(int64_t n_tokens, int64_t n_expert_used) const {
         if (n_tokens <= max_batch || !pp_direct_eligible()) {
             return 0;
@@ -7628,6 +7675,18 @@ int64_t llama_moe_cache::get_max_batch() const {
 
 bool llama_moe_cache::pp_direct_enabled() const {
     return pimpl->pp_direct_enabled();
+}
+
+bool llama_moe_cache::pp_direct_eligible() const {
+    return pimpl->pp_direct_eligible();
+}
+
+bool llama_moe_cache::pp_fill_pending() const {
+    return pimpl->pp_pending_total.load(std::memory_order_acquire) != 0;
+}
+
+bool llama_moe_cache::pp_direct_all_ready(int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->pp_direct_all_ready(n_tokens, n_expert_used);
 }
 
 uint64_t llama_moe_cache::pp_direct_sig(int64_t n_tokens, int64_t n_expert_used) const {

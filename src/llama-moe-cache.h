@@ -47,6 +47,11 @@ public:
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const;
     int64_t       get_max_batch() const;
     bool          pp_direct_enabled() const;
+    bool          pp_direct_eligible() const;
+    bool          pp_fill_pending() const;
+    // True iff every cached MoE layer is 100% resident and PP-DIRECT bounds hold for n_tokens (> max_batch)
+    // with zero pending cold PP-FILL reservations (safe for prefill-only pipeline overlap).
+    bool          pp_direct_all_ready(int64_t n_tokens, int64_t n_expert_used) const;
     // Signature of per-layer [PP-DIRECT] readiness for large batches (> max_batch); returns 0 when n_tokens <= max_batch
     // or no layer is eligible/complete so decode graph reuse is unaffected and cold->warm->evict transitions always rebuild.
     uint64_t      pp_direct_sig(int64_t n_tokens, int64_t n_expert_used) const;

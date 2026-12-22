@@ -4623,43 +4623,7 @@ void ggml_backend_sched_set_moe_expert_keep(
     }
 }
 
-void ggml_backend_sched_free(ggml_backend_sched_t sched) {
-    if (sched == NULL) {
-        return;
-    }
-    free(sched->moe_keep_layer);
-    sched->moe_keep_layer = nullptr;
-    if (sched->moe_cache_session && sched->moe_cache_api.session_destroy) {
-        sched->moe_cache_api.session_destroy(sched->moe_cache_session);
-        sched->moe_skip_tail_session = nullptr;
-        sched->moe_cache_session = NULL;
-    }
-    for (int b = 0; b < sched->n_backends; b++) {
-        for (int c = 0; c < sched->n_copies; c++) {
-            ggml_backend_event_free(sched->events[b][c]);
-        }
-        ggml_backend_event_free(sched->prefetch_events[b]);
-    }
-    ggml_sched_xs_free(sched->xs);
-    sched->xs = NULL;
-    ggml_gallocr_free(sched->galloc);
-    ggml_free(sched->ctx);
-    ggml_hash_set_free(&sched->hash_set);
-    for (int i = 0; i < sched->splits_capacity; i++) {
-        free(sched->splits[i].inputs);
-    }
-    free(sched->splits);
-    free(sched->graph_inputs);
-    free(sched->hv_tensor_backend_ids);
-    free(sched->hv_tensor_copies);
-    free(sched->hv_tensor_requires_copy);
-    free(sched->node_backend_ids);
-    free(sched->leaf_backend_ids);
-    free(sched->prev_node_backend_ids);
-    free(sched->prev_leaf_backend_ids);
-    free(sched->context_buffer);
-    free(sched->graph.nodes);
-    free(sched->graph.leafs);
+static void ggml_backend_sched_free_plans(ggml_backend_sched_t sched) {
     for (int pi = 0; pi < GGML_SCHED_MAX_PLANS; pi++) {
         struct ggml_backend_sched_plan * p = sched->plans[pi];
         if (!p) {
@@ -4683,7 +4647,50 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         free(p->graph.nodes);
         free(p->graph.leafs);
         free(p);
+        sched->plans[pi] = NULL;
     }
+    sched->plan_cur = 0;
+}
+
+void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+    if (sched == NULL) {
+        return;
+    }
+    free(sched->moe_keep_layer);
+    sched->moe_keep_layer = nullptr;
+    if (sched->moe_cache_session && sched->moe_cache_api.session_destroy) {
+        sched->moe_cache_api.session_destroy(sched->moe_cache_session);
+        sched->moe_skip_tail_session = nullptr;
+        sched->moe_cache_session = NULL;
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        for (int c = 0; c < GGML_SCHED_MAX_COPIES; c++) {
+            ggml_backend_event_free(sched->events[b][c]);
+            sched->events[b][c] = NULL;
+        }
+        ggml_backend_event_free(sched->prefetch_events[b]);
+    }
+    ggml_sched_xs_free(sched->xs);
+    sched->xs = NULL;
+    ggml_gallocr_free(sched->galloc);
+    ggml_free(sched->ctx);
+    ggml_hash_set_free(&sched->hash_set);
+    for (int i = 0; i < sched->splits_capacity; i++) {
+        free(sched->splits[i].inputs);
+    }
+    free(sched->splits);
+    free(sched->graph_inputs);
+    free(sched->hv_tensor_backend_ids);
+    free(sched->hv_tensor_copies);
+    free(sched->hv_tensor_requires_copy);
+    free(sched->node_backend_ids);
+    free(sched->leaf_backend_ids);
+    free(sched->prev_node_backend_ids);
+    free(sched->prev_leaf_backend_ids);
+    free(sched->context_buffer);
+    free(sched->graph.nodes);
+    free(sched->graph.leafs);
+    ggml_backend_sched_free_plans(sched);
     free(sched->moe_layer_backend_ids);
     free(sched);
 }
@@ -4835,6 +4842,93 @@ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_copies;
+}
+
+bool ggml_backend_sched_set_n_copies(ggml_backend_sched_t sched, int n_copies) {
+    if (!sched || n_copies < 1 || n_copies > GGML_SCHED_MAX_COPIES) {
+        return false;
+    }
+    if (sched->n_copies == n_copies) {
+        return true;
+    }
+    if (n_copies > 1 && sched->xs && sched->xs->enabled) {
+        return false;
+    }
+    const size_t copies_count = sched->hash_set.size * (size_t) sched->n_backends * (size_t) n_copies;
+    struct ggml_tensor ** new_copies = (struct ggml_tensor **) calloc(copies_count, sizeof(struct ggml_tensor *));
+    if (!new_copies) {
+        return false;
+    }
+    bool created[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES] = {};
+    if (n_copies > 1) {
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_dev_t dev = sched->backends[b]->device;
+            struct ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            const bool need_event = ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && props.caps.events;
+            for (int c = 0; c < n_copies; c++) {
+                if (sched->events[b][c] == NULL) {
+                    sched->events[b][c] = ggml_backend_event_new(dev);
+                    if (sched->events[b][c] == NULL) {
+                        if (need_event) {
+                            for (int rb = 0; rb <= b; rb++) {
+                                for (int rc = 0; rc < n_copies; rc++) {
+                                    if (created[rb][rc]) {
+                                        ggml_backend_event_free(sched->events[rb][rc]);
+                                        sched->events[rb][rc] = NULL;
+                                    }
+                                }
+                            }
+                            free(new_copies);
+                            return false;
+                        }
+                        continue;
+                    }
+                    created[b][c] = true;
+                }
+            }
+        }
+    }
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_free_plans(sched);
+    if (n_copies == 1) {
+        // Match parallel=false scheduler state exactly so decode never waits on leftover pipeline events.
+        for (int b = 0; b < sched->n_backends; b++) {
+            for (int c = 0; c < GGML_SCHED_MAX_COPIES; c++) {
+                if (sched->events[b][c] != NULL) {
+                    ggml_backend_event_free(sched->events[b][c]);
+                    sched->events[b][c] = NULL;
+                }
+            }
+        }
+    }
+    free(sched->hv_tensor_copies);
+    sched->hv_tensor_copies = new_copies;
+    sched->n_copies = n_copies;
+    sched->cur_copy = 0;
+    sched->next_copy = 0;
+    sched->n_splits = 0;
+    sched->moe_cache_device_graph = false;
+    sched->plan_gen++;
+    sched->is_reset = false;
+    ggml_backend_sched_reset(sched);
+    return true;
+}
+
+void ggml_backend_sched_synchronize_cur_copy(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    if (sched->n_copies <= 1 || !sched->is_alloc) {
+        ggml_backend_sched_synchronize(sched);
+        return;
+    }
+    const int c = sched->cur_copy;
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (sched->events[i][c] != NULL) {
+            ggml_backend_event_synchronize(sched->events[i][c]);
+        } else {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+    }
 }
 
 int ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched) {
