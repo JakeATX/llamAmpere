@@ -999,6 +999,11 @@ std::vector<const common_prompt_checkpoint *> server_prompt_keep_checkpoints(
             ++extra_branch_kept;
         }
     }
+    // Always preserve the earliest checkpoint so partial-prefix hits in the first half of a prompt
+    // do not fall all the way back to token 0 once the doubling stride exceeds n_tokens / 2 (GH #143).
+    if (!idx.empty()) {
+        keep[idx.back()] = true;
+    }
     std::vector<const common_prompt_checkpoint *> out;
     for (size_t i = 0; i < all.size(); ++i) {
         if (keep[i]) {
