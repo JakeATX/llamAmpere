@@ -302,12 +302,13 @@ static bool llama_memupd_ladder_reserve_enabled() {
     return on;
 }
 
-// fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
+// fork (KVMU27): hold back the dense shared pool's unmapped promise when the prompt buffer grows (=0 off).
 static bool llama_kvmu_ub_promise_on() {
     const char * e = getenv("LLAMA_KVMU_UB_PROMISE");
     return !(e && e[0] == '0');
 }
 
+// fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
 static uint32_t llama_ub_fit_rows_cfg() {
     static const uint32_t rows = [] {
         const char * e = getenv("LLAMA_UB_FIT_ROWS");
@@ -14689,7 +14690,9 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // not take it: 27B -np 4 on 24 GB grew the compute buffer 2113 -> 2529 MiB on the first long prompt and the pool then
     // stopped 437 MiB short of the announced context. Counted only as long as the pool is unmapped (LLAMA_KVMU_UB_PROMISE=0 off).
     size_t pool_promise = 0;
-    if (elastic_kv != nullptr && elastic_kv->elastic_paged() && llama_kvmu_ub_promise_on()) {
+    // Dense models only: with experts the unmapped part is lent to the expert cache, which gives it back.
+    if (elastic_kv != nullptr && elastic_kv->elastic_paged() && !llama_kv_pool_share_can_regrow(model.hparams.n_expert) &&
+            llama_kvmu_ub_promise_on()) {
         const size_t res = elastic_kv->elastic_reserved(), map = elastic_kv->elastic_mapped();
         pool_promise = res > map ? res - map : 0;
     }
