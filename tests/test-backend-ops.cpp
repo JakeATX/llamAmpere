@@ -46155,6 +46155,10 @@ static void add_s4g64_cases(std::vector<std::unique_ptr<test_case>> & cases) {
         cases.emplace_back(new test_mul_mat_ai4(2048, n, 5120, t));
     }
     cases.emplace_back(new test_mul_mat_ai4(128, 1, 5120, t));
+    // K > 8192 dense non-inline dp4a GEMV path (incl. n=3).
+    for (int64_t n : {1, 3}) {
+        cases.emplace_back(new test_mul_mat_ai4(128, n, 12288, t));
+    }
 
     // MoE routed experts (Inkling 128 top-8, 35B-A3B 256 top-8, small-expert dup/skip, and odd K/64).
     for (int n : {1, 5, 8, 9, 16, 33, 65, 129}) {
@@ -46165,6 +46169,12 @@ static void add_s4g64_cases(std::vector<std::unique_ptr<test_case>> & cases) {
         cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 48, n, 192, true, true, 1));
         cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 8, true,  64, n, 320, false, false, 1));
     }
+    // End-to-end MoE bn=4 dispatch (n=2..4) and K > 8192 T=1 MODE 1 dispatch.
+    for (int n : {2, 3, 4}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 48, n, 512, true,  true,  1));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 8, true,  64, n, 320, false, false, 1));
+    }
+    cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 64, 1, 12288, false, false, 1));
     for (int n : {1, 8, 33, 129}) {
         cases.emplace_back(new test_mul_mat_id_ai4(t, 256, 8, true,  512,  n, 2048));
         cases.emplace_back(new test_mul_mat_id_ai4(t, 256, 8, false, 2048, n, 512, false, false, 1));

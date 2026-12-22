@@ -20,6 +20,7 @@ bool ggml_cuda_s4g64_id_needs_sync(int cc, enum ggml_type type);
 //   GGML_CUDA_S4G64_INLINE_T1=1|0|2 : fuse D*H64 + A8 into single-launch T=1 GEMV (1=auto K<=8192 & slabs*nu<=8192, 2=force K<=8192, 0=off)
 //   GGML_CUDA_S4G64_EVICT_FIRST=1|0 : L2::evict_first streaming hints on 1-shot weight loads (default 1)
 //   GGML_CUDA_S4G64_L2_SWIZZLE=1|0  : 2D L2-aware CTA swizzle on dense prefill (default 1)
+//   GGML_CUDA_S4G64_PF_DEEP=1|0     : deepened single-barrier XOR-swizzled prefill pipeline (default 1)
 #ifdef __cplusplus
 extern "C" {
 #endif
