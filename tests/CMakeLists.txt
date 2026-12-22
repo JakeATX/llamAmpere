@@ -981,7 +981,9 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL)
 
     llama_build(test-exl3-dense-batch.cpp)
     target_link_libraries(test-exl3-dense-batch PRIVATE ggml-cuda)
-    set(EXL3_CUDA_TEST_TARGETS test-exl3-dense-batch)
+    llama_build(test-exl3-int8-parity.cpp) # GH244: int8 kernels vs fp64 oracle per width; run by hand with GGML_EXL3_INT8 unset/0/1/2
+    target_link_libraries(test-exl3-int8-parity PRIVATE ggml-cuda)
+    set(EXL3_CUDA_TEST_TARGETS test-exl3-dense-batch test-exl3-int8-parity)
     if (TARGET test-exl3-buun-cpu)
         list(APPEND EXL3_CUDA_TEST_TARGETS test-exl3-buun-cpu)
     endif()
