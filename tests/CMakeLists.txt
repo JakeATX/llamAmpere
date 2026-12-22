@@ -1572,7 +1572,7 @@ target_include_directories(test-nano-b1-prefill PRIVATE ${PROJECT_SOURCE_DIR}/sr
 target_compile_features(test-nano-b1-prefill PRIVATE cxx_std_17)
 llama_test(test-nano-b1-prefill LABEL "main;cpu")
 
-if (GGML_CUDA)
+if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda directly and uses internals a Windows DLL does not export
     # GPU parity & microbench harness for NANOSPD-EXPERTS sparse-attention levers
     add_executable(test-nano-sparse-attn-gpu test-nano-sparse-attn-gpu.cpp)
     target_link_libraries(test-nano-sparse-attn-gpu PRIVATE ggml ggml-cuda)
