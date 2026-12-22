@@ -5,6 +5,8 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-moe-onegraph.h"
+#include "../ggml/src/ggml-backend-impl.h"
+#include "../src/llama-model.h"
 #include "../src/llama-moe-bucket.h"
 #include "../src/llama-moe-cache.h"
 #include "../src/llama-moe-cache-policy.h"
@@ -1473,6 +1475,245 @@ static int test_og_skip_split_and_80id_bounds() {
     return 0;
 }
 
+static bool mock_dev_buft_is_host(ggml_backend_buffer_type_t) {
+    return false;
+}
+
+static bool mock_host_buft_is_host(ggml_backend_buffer_type_t) {
+    return true;
+}
+
+static int test_multigpu_2bucket_auto_size() {
+    ggml_backend_buffer_type dev_buft = {};
+    dev_buft.iface.is_host = mock_dev_buft_is_host;
+    ggml_backend_buffer dev_buf = {};
+    dev_buf.buft  = &dev_buft;
+    dev_buf.usage = GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+
+    ggml_backend_buffer_type host_buft = {};
+    host_buft.iface.is_host = mock_host_buft_is_host;
+    ggml_backend_buffer host_buf = {};
+    host_buf.buft  = &host_buft;
+    host_buf.usage = GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+
+    ggml_backend_buffer host_compute_buf = {};
+    host_compute_buf.buft  = &host_buft;
+    host_compute_buf.usage = GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+
+    // Distinct non-null opaque addresses (never dereferenced).
+    uintptr_t next_addr = 0x100000u;
+    auto make_t = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, ggml_backend_buffer_t buf, void * data_override = nullptr) {
+        ggml_tensor t = {};
+        t.type  = type;
+        t.ne[0] = ne0;
+        t.ne[1] = ne1;
+        t.ne[2] = ne2;
+        t.ne[3] = 1;
+        t.nb[0] = ggml_type_size(type);
+        t.nb[1] = (size_t) (ne0 / ggml_blck_size(type)) * t.nb[0];
+        t.nb[2] = t.nb[1] * (size_t) ne1;
+        t.nb[3] = t.nb[2] * (size_t) ne2;
+        t.buffer = buf;
+        t.data   = data_override ? data_override : reinterpret_cast<void *>(next_addr);
+        next_addr += 0x100u;
+        return t;
+    };
+    auto tbytes = [](const ggml_tensor & t) -> size_t {
+        return t.nb[1] * (size_t) t.ne[1] * (size_t) t.ne[2];
+    };
+
+    // Layer 0 (CUDA0): static 2-bucket ungated (up+down, like Mistral-5-Nano), BOTH buckets on host (monolithic ptrs null)
+    ggml_tensor perm0 = make_t(GGML_TYPE_I16, 16, 1, 1, &host_buf);
+    ggml_tensor l0_uh = make_t(GGML_TYPE_F32, 64, 32,  4, &host_buf);
+    ggml_tensor l0_dh = make_t(GGML_TYPE_F32, 32, 64,  4, &host_buf);
+    ggml_tensor l0_uc = make_t(GGML_TYPE_F32, 64, 32, 12, &host_buf);
+    ggml_tensor l0_dc = make_t(GGML_TYPE_F32, 32, 64, 12, &host_buf);
+
+    // Layer 1 (CUDA1): static 2-bucket gated (gate+up+down), BOTH buckets on host
+    ggml_tensor perm1 = make_t(GGML_TYPE_I16, 16, 1, 1, &host_buf);
+    ggml_tensor l1_gh = make_t(GGML_TYPE_F32, 64, 32,  6, &host_buf);
+    ggml_tensor l1_uh = make_t(GGML_TYPE_F32, 64, 32,  6, &host_buf);
+    ggml_tensor l1_dh = make_t(GGML_TYPE_F32, 32, 64,  6, &host_buf);
+    ggml_tensor l1_gc = make_t(GGML_TYPE_F32, 64, 32, 10, &host_buf);
+    ggml_tensor l1_uc = make_t(GGML_TYPE_F32, 64, 32, 10, &host_buf);
+    ggml_tensor l1_dc = make_t(GGML_TYPE_F32, 32, 64, 10, &host_buf);
+
+    // Layer 2 (CUDA0): static 2-bucket partial offload (hot on GPU, cold on host) -> only cold counted
+    ggml_tensor perm2 = make_t(GGML_TYPE_I16, 16, 1, 1, &host_buf);
+    ggml_tensor l2_uh = make_t(GGML_TYPE_F32, 64, 32,  4, &dev_buf);
+    ggml_tensor l2_dh = make_t(GGML_TYPE_F32, 32, 64,  4, &dev_buf);
+    ggml_tensor l2_uc = make_t(GGML_TYPE_F32, 64, 32, 12, &host_buf);
+    ggml_tensor l2_dc = make_t(GGML_TYPE_F32, 32, 64, 12, &host_buf);
+
+    // Layer 3 (CUDA1): static 2-bucket mixed hot (up on GPU, down on host -> hot skipped), cold on host (counted)
+    ggml_tensor perm3 = make_t(GGML_TYPE_I16, 16, 1, 1, &host_buf);
+    ggml_tensor l3_uh = make_t(GGML_TYPE_F32, 64, 32,  4, &dev_buf);
+    ggml_tensor l3_dh = make_t(GGML_TYPE_F32, 32, 64,  4, &host_buf);
+    ggml_tensor l3_uc = make_t(GGML_TYPE_F32, 64, 32, 12, &host_buf);
+    ggml_tensor l3_dc = make_t(GGML_TYPE_F32, 32, 64, 12, &host_buf);
+
+    // Layer 4 (CUDA0): static 2-bucket hot on host, cold on GPU -> only hot counted
+    ggml_tensor perm4 = make_t(GGML_TYPE_I16, 16, 1, 1, &host_buf);
+    ggml_tensor l4_guh = make_t(GGML_TYPE_F32, 64, 64,  4, &host_buf);
+    ggml_tensor l4_dh  = make_t(GGML_TYPE_F32, 32, 64,  4, &host_buf);
+    ggml_tensor l4_guc = make_t(GGML_TYPE_F32, 64, 64, 12, &dev_buf);
+    ggml_tensor l4_dc  = make_t(GGML_TYPE_F32, 32, 64, 12, &dev_buf);
+
+    // Layer 5 (CUDA0): looped revisit sharing Layer 0's exact tensor data pointers -> deduplicated (0 extra bytes)
+    ggml_tensor l5_uh = make_t(GGML_TYPE_F32, 64, 32,  4, &host_buf, l0_uh.data);
+    ggml_tensor l5_dh = make_t(GGML_TYPE_F32, 32, 64,  4, &host_buf, l0_dh.data);
+    ggml_tensor l5_uc = make_t(GGML_TYPE_F32, 64, 32, 12, &host_buf, l0_uc.data);
+    ggml_tensor l5_dc = make_t(GGML_TYPE_F32, 32, 64, 12, &host_buf, l0_dc.data);
+
+    // Layer 6 (CUDA1): monolithic (non-2-bucket) on host -> counted as before
+    ggml_tensor l6_u = make_t(GGML_TYPE_F32, 64, 32, 8, &host_buf);
+    ggml_tensor l6_d = make_t(GGML_TYPE_F32, 32, 64, 8, &host_buf);
+
+    // Layer 7 (CUDA0): compute-usage host buffer (not WEIGHTS) -> skipped
+    ggml_tensor l7_u = make_t(GGML_TYPE_F32, 64, 32, 8, &host_compute_buf);
+    ggml_tensor l7_d = make_t(GGML_TYPE_F32, 32, 64, 8, &host_compute_buf);
+
+    // Layer 8 (di = 2 == n_devices, unmapped/CPU) -> skipped
+    ggml_tensor l8_u = make_t(GGML_TYPE_F32, 64, 32, 8, &host_buf);
+    ggml_tensor l8_d = make_t(GGML_TYPE_F32, 32, 64, 8, &host_buf);
+
+    // Layer 9 (CUDA0): static 2-bucket with null data on hot bucket -> hot skipped, cold counted
+    ggml_tensor perm9 = make_t(GGML_TYPE_I16, 16, 1, 1, &host_buf);
+    ggml_tensor l9_uh = make_t(GGML_TYPE_F32, 64, 32, 4, &host_buf);
+    l9_uh.data = nullptr;
+    ggml_tensor l9_dh = make_t(GGML_TYPE_F32, 32, 64, 4, &host_buf);
+    ggml_tensor l9_uc = make_t(GGML_TYPE_F32, 64, 32, 4, &host_buf);
+    ggml_tensor l9_dc = make_t(GGML_TYPE_F32, 32, 64, 4, &host_buf);
+
+    std::vector<llama_layer> layers(10);
+    layers[0].ffn_exps_perm      = &perm0;
+    layers[0].ffn_up_exps_hot    = &l0_uh;
+    layers[0].ffn_down_exps_hot  = &l0_dh;
+    layers[0].ffn_up_exps_cold   = &l0_uc;
+    layers[0].ffn_down_exps_cold = &l0_dc;
+
+    layers[1].ffn_exps_perm      = &perm1;
+    layers[1].ffn_gate_exps_hot  = &l1_gh;
+    layers[1].ffn_up_exps_hot    = &l1_uh;
+    layers[1].ffn_down_exps_hot  = &l1_dh;
+    layers[1].ffn_gate_exps_cold = &l1_gc;
+    layers[1].ffn_up_exps_cold   = &l1_uc;
+    layers[1].ffn_down_exps_cold = &l1_dc;
+
+    layers[2].ffn_exps_perm      = &perm2;
+    layers[2].ffn_up_exps_hot    = &l2_uh;
+    layers[2].ffn_down_exps_hot  = &l2_dh;
+    layers[2].ffn_up_exps_cold   = &l2_uc;
+    layers[2].ffn_down_exps_cold = &l2_dc;
+
+    layers[3].ffn_exps_perm      = &perm3;
+    layers[3].ffn_up_exps_hot    = &l3_uh;
+    layers[3].ffn_down_exps_hot  = &l3_dh;
+    layers[3].ffn_up_exps_cold   = &l3_uc;
+    layers[3].ffn_down_exps_cold = &l3_dc;
+
+    layers[4].ffn_exps_perm         = &perm4;
+    layers[4].ffn_gate_up_exps_hot  = &l4_guh;
+    layers[4].ffn_down_exps_hot     = &l4_dh;
+    layers[4].ffn_gate_up_exps_cold = &l4_guc;
+    layers[4].ffn_down_exps_cold    = &l4_dc;
+
+    layers[5].ffn_exps_perm      = &perm0;
+    layers[5].ffn_up_exps_hot    = &l5_uh;
+    layers[5].ffn_down_exps_hot  = &l5_dh;
+    layers[5].ffn_up_exps_cold   = &l5_uc;
+    layers[5].ffn_down_exps_cold = &l5_dc;
+
+    layers[6].ffn_up_exps   = &l6_u;
+    layers[6].ffn_down_exps = &l6_d;
+
+    layers[7].ffn_up_exps   = &l7_u;
+    layers[7].ffn_down_exps = &l7_d;
+
+    layers[8].ffn_up_exps   = &l8_u;
+    layers[8].ffn_down_exps = &l8_d;
+
+    layers[9].ffn_exps_perm      = &perm9;
+    layers[9].ffn_up_exps_hot    = &l9_uh;
+    layers[9].ffn_down_exps_hot  = &l9_dh;
+    layers[9].ffn_up_exps_cold   = &l9_uc;
+    layers[9].ffn_down_exps_cold = &l9_dc;
+
+    const std::vector<size_t> dev_idx = { 0, 1, 0, 1, 0, 0, 1, 0, 2, 0 };
+    size_t got[2] = { 99, 99 };
+    llama_moe_cache_host_expert_bytes_by_dev(layers.data(), layers.size(), dev_idx.data(), nullptr, 0, 2, got);
+
+    const size_t exp0 = tbytes(l0_uh) + tbytes(l0_dh) + tbytes(l0_uc) + tbytes(l0_dc)
+                      + tbytes(l2_uc) + tbytes(l2_dc)
+                      + tbytes(l4_guh) + tbytes(l4_dh)
+                      + tbytes(l9_uc) + tbytes(l9_dc);
+    const size_t exp1 = tbytes(l1_gh) + tbytes(l1_uh) + tbytes(l1_dh) + tbytes(l1_gc) + tbytes(l1_uc) + tbytes(l1_dc)
+                      + tbytes(l3_uc) + tbytes(l3_dc)
+                      + tbytes(l6_u) + tbytes(l6_d);
+    CHECK(got[0] == exp0, "CUDA0 host bytes must sum 2-bucket full, cold-only, hot-only, dedup looped");
+    CHECK(got[1] == exp1, "CUDA1 host bytes must sum 2-bucket gated, cold-with-mixed-hot, and monolithic");
+
+    // Selected-layer mask filters out unselected layers cleanly.
+    const std::vector<uint8_t> sel = { 0, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
+    size_t got_sel[2] = {};
+    llama_moe_cache_host_expert_bytes_by_dev(layers.data(), layers.size(), dev_idx.data(), sel.data(), sel.size(), 2, got_sel);
+    const size_t exp1_sel = tbytes(l1_gh) + tbytes(l1_uh) + tbytes(l1_dh) + tbytes(l1_gc) + tbytes(l1_uc) + tbytes(l1_dc)
+                          + tbytes(l6_u) + tbytes(l6_d);
+    CHECK(got_sel[0] == 0 && got_sel[1] == exp1_sel, "selected_layers mask must restrict counted layers");
+
+    // Single-GPU monolithic case stays untouched.
+    size_t got_1gpu[1] = {};
+    const size_t dev_idx_1gpu[1] = { 0 };
+    llama_moe_cache_host_expert_bytes_by_dev(&layers[6], 1, dev_idx_1gpu, nullptr, 0, 1, got_1gpu);
+    CHECK(got_1gpu[0] == tbytes(l6_u) + tbytes(l6_d), "1-GPU monolithic layer accounting unchanged");
+
+    // End-to-end auto-budget check matching 2x RTX 3090 static 2-bucket Mistral-5-Nano layout:
+    // non-zero host_bytes on both GPUs must yield positive budgets on both GPUs (never []).
+    constexpr size_t MiB = 1024ull * 1024ull;
+    std::vector<llama_layer> nano_layers(28);
+    std::vector<size_t> nano_devs(28, 0);
+    std::vector<ggml_tensor> nano_tensors;
+    nano_tensors.reserve(28 * 5);
+    for (size_t i = 0; i < 28; ++i) {
+        nano_devs[i] = (i < 15) ? 0 : 1;
+        nano_tensors.push_back(make_t(GGML_TYPE_I16, 512, 1, 1, &host_buf));
+        nano_layers[i].ffn_exps_perm = &nano_tensors.back();
+        // ~640 KiB/row * 16 rows = ~10 MiB? Use realistic dimensions via nb[1]/ne[1]/ne[2] (data never dereferenced).
+        auto mk_scaled = [&](int64_t ne2) {
+            ggml_tensor t = {};
+            t.type   = GGML_TYPE_F32;
+            t.ne[0]  = 1024;
+            t.ne[1]  = 1024;
+            t.ne[2]  = ne2;
+            t.ne[3]  = 1;
+            t.nb[0]  = sizeof(float);
+            t.nb[1]  = 64 * 1024; // 64 KiB/row -> 64 MiB per expert
+            t.nb[2]  = t.nb[1] * (size_t) t.ne[1];
+            t.buffer = &host_buf;
+            t.data   = reinterpret_cast<void *>(next_addr);
+            next_addr += 0x100u;
+            return t;
+        };
+        nano_tensors.push_back(mk_scaled(4));  nano_layers[i].ffn_up_exps_hot    = &nano_tensors.back();
+        nano_tensors.push_back(mk_scaled(4));  nano_layers[i].ffn_down_exps_hot  = &nano_tensors.back();
+        nano_tensors.push_back(mk_scaled(6));  nano_layers[i].ffn_up_exps_cold   = &nano_tensors.back();
+        nano_tensors.push_back(mk_scaled(6));  nano_layers[i].ffn_down_exps_cold = &nano_tensors.back();
+    }
+    size_t nano_host[2] = {};
+    llama_moe_cache_host_expert_bytes_by_dev(nano_layers.data(), nano_layers.size(), nano_devs.data(), nullptr, 0, 2, nano_host);
+    CHECK(nano_host[0] == 15ull * 20ull * 64ull * MiB, "nano CUDA0 15x 2-bucket layers");
+    CHECK(nano_host[1] == 13ull * 20ull * 64ull * MiB, "nano CUDA1 13x 2-bucket layers");
+    const auto budgets = llama_moe_cache_plan_auto_budgets({
+        { 22480 * MiB, 2449 * MiB, nano_host[0] },
+        { 20114 * MiB, 2449 * MiB, nano_host[1] },
+    }, 256 * MiB, 64 * MiB);
+    CHECK(budgets.size() == 2 && budgets[0] == 19264 * MiB && budgets[1] == 16704 * MiB,
+          "2x RTX 3090 2-bucket auto-size must fill both GPUs up to host_bytes + 64 MiB slack");
+
+    printf("  test_multigpu_2bucket_auto_size: OK\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1522,6 +1763,7 @@ int main() {
     if (rc == 0) rc = test_cache_prior_routing(cpu);
     if (rc == 0) rc = test_cache_prior_protect_top(cpu);
     if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
+    if (rc == 0) rc = test_multigpu_2bucket_auto_size();
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);

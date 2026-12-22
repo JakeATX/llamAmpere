@@ -207,7 +207,7 @@ struct llama_moe_cache_dev_auto_input {
     size_t host_bytes    = 0;
 };
 
-std::vector<size_t> llama_moe_cache_plan_auto_budgets(
+LLAMA_API std::vector<size_t> llama_moe_cache_plan_auto_budgets(
         const std::vector<llama_moe_cache_dev_auto_input> & devs,
         size_t min_device_bytes,
         size_t slack_bytes);
