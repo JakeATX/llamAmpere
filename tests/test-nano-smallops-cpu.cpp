@@ -79,7 +79,6 @@ static void test_bucket_remap_case(int64_t E, int64_t n_used, int64_t T, bool st
 
     std::vector<uint16_t> perm((size_t) E);
     int64_t n_hot = E / 4;
-    int64_t n_cold = E - n_hot;
     uint16_t hs = 0, cs = 0;
     for (int64_t e = 0; e < E; ++e) {
         if ((e % 4) == 0 && hs < n_hot) {
@@ -127,7 +126,7 @@ static void test_bucket_remap_case(int64_t E, int64_t n_used, int64_t T, bool st
     int matched = 0;
     ggml_cuda_nano_bucket_remap_match m;
     for (int i = 0; i < gf->n_nodes; ++i) {
-        if (ggml_is_view_op(gf->nodes[i]->op)) {
+        if (ggml_is_view(gf->nodes[i])) {
             continue;
         }
         const int n = ggml_cuda_match_nano_bucket_remap(gf, i, m);
@@ -136,7 +135,8 @@ static void test_bucket_remap_case(int64_t E, int64_t n_used, int64_t T, bool st
             CHECK(m.n_used == n_used);
             CHECK(m.n_tokens == T);
             CHECK(m.n_expert == E);
-            CHECK(m.src_s1 == stride);
+            const int64_t expected_s1 = (strided_view && T > 1) ? stride : n_used;
+            CHECK(m.src_s1 == expected_s1);
             CHECK(m.dst == out);
             i += n - 1;
         }
@@ -235,7 +235,7 @@ static void test_hc_ext_case(int64_t E, int64_t T, bool has_write, bool has_prea
     int matched = 0;
     ggml_cuda_nano_hc_ext_match m;
     for (int i = 0; i < gf->n_nodes; ++i) {
-        if (ggml_is_view_op(gf->nodes[i]->op)) {
+        if (ggml_is_view(gf->nodes[i])) {
             continue;
         }
         const int n = ggml_cuda_match_nano_hc_ext(gf, i, m);

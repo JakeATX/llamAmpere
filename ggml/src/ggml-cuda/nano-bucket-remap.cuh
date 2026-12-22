@@ -3,6 +3,8 @@
 #include "common.cuh"
 #include "nano-bucket-remap-common.h"
 
+struct ggml_backend_graph_optimize_params;
+
 // [NANO-BUCKET-REMAP] Opt-in fused B2 hot/cold MoE bucket ID remap.
 // Controlled by GGML_CUDA_NANO_BUCKET_REMAP=1 (default OFF).
 

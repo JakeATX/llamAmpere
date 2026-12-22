@@ -60,12 +60,11 @@ static inline int ggml_cuda_match_nano_relu_prep(
         return 0;
     }
     if (s0->op != GGML_OP_SCALE || th->op != GGML_OP_UNARY || s1->op != GGML_OP_SCALE ||
-            rl->op != GGML_OP_UNARY || sq->op != GGML_OP_UNARY) {
+            rl->op != GGML_OP_UNARY || sq->op != GGML_OP_SQR) {
         return 0;
     }
     if (ggml_get_unary_op(th) != GGML_UNARY_OP_TANH ||
-            ggml_get_unary_op(rl) != GGML_UNARY_OP_RELU ||
-            ggml_get_unary_op(sq) != GGML_UNARY_OP_SQR) {
+            ggml_get_unary_op(rl) != GGML_UNARY_OP_RELU) {
         return 0;
     }
     const ggml_tensor * src = s0->src[0];
@@ -102,7 +101,7 @@ static inline int ggml_cuda_match_nano_relu_prep(
     }
 
     const enum ggml_op ops[5] = {
-        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR
     };
     const int out_idx[1] = { i + 4 };
     if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, out_idx, 1)) {

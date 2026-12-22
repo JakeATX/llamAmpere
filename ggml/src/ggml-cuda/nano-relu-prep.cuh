@@ -3,6 +3,8 @@
 #include "common.cuh"
 #include "nano-relu-prep-common.h"
 
+struct ggml_backend_graph_optimize_params;
+
 // [NANO-RELU-PREP] Opt-in fused clamped squared-ReLU + inline AI65 S128_256 activation prep.
 // Controlled by GGML_CUDA_NANO_RELU_SQR_PREP=1 (default OFF).
 

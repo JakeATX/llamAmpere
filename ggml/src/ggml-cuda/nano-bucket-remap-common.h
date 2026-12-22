@@ -116,7 +116,7 @@ static inline bool ggml_cuda_nano_bucket_remap_check_subgraph(
                     break;
                 }
             }
-            if (!in_sub && !ggml_is_constant(vs)) {
+            if (!in_sub && vs->op != GGML_OP_NONE) {
                 return false;
             }
             vs = vs->view_src;

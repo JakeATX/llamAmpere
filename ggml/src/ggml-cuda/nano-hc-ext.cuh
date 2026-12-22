@@ -3,6 +3,8 @@
 #include "common.cuh"
 #include "nano-hc-ext-common.h"
 
+struct ggml_backend_graph_optimize_params;
+
 // [NANO-HC-EXT] Opt-in extended 3-stream hyper-connection residual + dual-RMSNorm +
 // pre-add + post-mix + inline AI65 S128 activation prep fusion.
 // Controlled by GGML_CUDA_NANO_HC_FUSE_EXT=1 (default OFF).
