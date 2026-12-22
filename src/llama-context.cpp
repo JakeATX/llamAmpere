@@ -3262,12 +3262,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // [PP-PIPE] Prefill-only pipeline parallelism (n_copies = 2) on multi-GPU layer split with PP-DIRECT.
         // Leaves cparams.pipeline_parallel = false so decode stays at n_copies = 1 with VGRAPH, CUDA Graph verify
         // reuse, GDNSTATEDST, and output-row trimming 100% intact.
+        // Note: do NOT reject model.has_tensor_overrides() here because --cpu-moe / --n-cpu-moe / expert -ot
+        // overrides set it true; PP-PIPE requires cparams.moe_cache_size > 0 and runtime engagement gates strictly
+        // on moe_cache->pp_direct_eligible() && !pp_fill_pending() && pp_direct_all_ready().
         pp_pipe_max_ub = llama_moe_reserve::mgpu_pp_pipe_max_ub();
         bool pp_pipe_ok = !cparams.pipeline_parallel &&
                           llama_moe_reserve::mgpu_pp_pipe_enabled(model.n_devices()) &&
                           model.n_devices() > 1 && model.n_gpu_layers() > model.hparams.n_layer_all &&
                           model.split_mode() == LLAMA_SPLIT_MODE_LAYER && cparams.offload_kqv &&
-                          !model.has_tensor_overrides() &&
                           cparams.moe_cache_size > 0 &&
                           cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                           !cparams.training && !cparams.embeddings && cparams.causal_attn;
