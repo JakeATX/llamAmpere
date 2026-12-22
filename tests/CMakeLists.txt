@@ -1550,7 +1550,8 @@ if (GGML_CPU)
     target_include_directories(test-code-stickiness PRIVATE
         ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda
         ${PROJECT_SOURCE_DIR}/ggml/src
-        ${PROJECT_SOURCE_DIR}/src)
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include)
     target_compile_features(test-code-stickiness PRIVATE cxx_std_17)
     if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(test-code-stickiness PRIVATE -ffp-contract=off)
