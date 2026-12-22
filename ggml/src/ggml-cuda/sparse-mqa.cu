@@ -17,6 +17,7 @@
 #ifndef SMQA_HOST_EMU // tests/sparse-mqa-host-emu.cpp includes this file with emulated CUDA, see there
 #include "sparse-mqa.cuh"
 #include "smqa-prefill-tc.cuh"
+#include "nano-smqa-fast.cuh"
 #include "../ggml-sparse-mqa.h"
 #endif
 
@@ -540,8 +541,13 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     CUDA_CHECK(cudaGetLastError());
 
     if (nsplit > 1) {
-        smqa_merge_kernel<<<dim3(T, ns), SMQA_THREADS, 0, stream>>>(prm, part.get(), nsplit);
-        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_nano_smqa_params nprm;
+        static_assert(sizeof(nprm) == sizeof(prm), "nano_smqa_params layout mismatch");
+        std::memcpy(&nprm, &prm, sizeof(nprm));
+        if (!ggml_cuda_nano_smqa_merge_try(ctx, nprm, part.get(), nsplit, ns, stream)) {
+            smqa_merge_kernel<<<dim3(T, ns), SMQA_THREADS, 0, stream>>>(prm, part.get(), nsplit);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 
