@@ -237,6 +237,7 @@
 #include "ggml-cuda/hc-fuse.cuh"
 #include "ggml-cuda/nano-bucket-remap.cuh"
 #include "ggml-cuda/nano-hc-ext.cuh"
+#include "ggml-cuda/nano-relu-prep.cuh"
 #include "ggml-cuda/topk-hist-direct.cuh"
 #include "ggml.h"
 
@@ -21806,6 +21807,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // [NANO-RELU-PREP] Opt-in fused clamped squared-ReLU + inline AI65 S128_256 activation prep.
+    if (cgraph->nodes[i]->op == GGML_OP_SCALE && ggml_cuda_nano_relu_prep_enabled()) {
+        const int n_nrp = ggml_cuda_try_fuse_nano_relu_prep(*cuda_ctx, cgraph, i);
+        if (n_nrp > 0) {
+            return n_nrp;
+        }
+    }
+
     // Elementwise chain ("midi-kernel"), see ggml_cuda_fuse_elem_chain(). It runs before the
     // tuned fusions below (multi-ADD/MUL, unary+MUL, RELU+SQR) and covers a superset of their
     // patterns; a pure same-layout ADD or MUL run is the one case it hands back to them, since
@@ -26371,6 +26380,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     if (!disable_fusion && ggml_cuda_nano_hc_ext_enabled()) {
         ggml_cuda_nano_hc_ext_add_alloc_deps(cgraph, params);
+    }
+
+    if (!disable_fusion && ggml_cuda_nano_relu_prep_enabled()) {
+        ggml_cuda_nano_relu_prep_add_alloc_deps(cgraph, params);
     }
 
     if (!disable_fusion && ggml_cuda_hc_fuse_enabled()) {
