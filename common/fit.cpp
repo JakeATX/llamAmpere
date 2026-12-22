@@ -2173,6 +2173,14 @@ static void common_params_fit_impl(
             const uint32_t hi    = cparams->n_ctx;
             const uint32_t align = 256 * n_streams;
             const uint32_t lo    = std::max<uint32_t>(n_ctx_min_total, (hi / 2 / align) * align);
+            // the runtime keep line (elastic_kv_prepare) is the fit margin counted from the free memory the process sees; the
+            // preset's target counts it from the card total, so the fit leaves total-free (155 MiB here) less than runtime
+            // keeps. The pool must reach full under the runtime line, so that difference is added back.
+            // LLAMA_KVMU_FIT_EXTRA_MIB (default 270) is what the runtime takes after the fit and the measurement does not show: measured
+            // 27B -np 4 (r2a): free 2028 MiB after boot, pool grew 800 MiB, free bottomed at 1040 instead of 1228 (188 MiB: graphs,
+            // checkpoints, scratch), and the pool then stopped 126 groups (271 MiB) short of its promise (one 128-group step).
+            const std::string post_fit_env = common_get_env("LLAMA_KVMU_FIT_EXTRA_MIB");
+            const int64_t post_fit_mib = std::max<int64_t>(0, post_fit_env.empty() ? 270 : std::atoll(post_fit_env.c_str()));
             auto surplus_full = [&](uint32_t c, bool & ok) -> int64_t {
                 cparams->n_ctx = c;
                 common_set_env("LLAMA_ELASTIC_KV_MU_PCT", "100");
@@ -2180,7 +2188,8 @@ static void common_params_fit_impl(
                 dmds_t d = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
                 add_extra_memory(d);
                 ok = d.size() > 1 && extra_complete;
-                return ok ? d[0].free - int64_t(d[0].mb.total()) - margins[0] : 0;
+                const int64_t pool_margin = llama_kv_pool_margin(margins[0], int64_t(d[0].total), int64_t(d[0].free), preset_total_margin, post_fit_mib * MiB);
+                return ok ? d[0].free - int64_t(d[0].mb.total()) - pool_margin : 0;
             };
             bool ok_lo = false, ok_hi = false;
             const int64_t s_hi = surplus_full(hi, ok_hi);

@@ -1124,9 +1124,44 @@ static void test_kvmu27_dense_pool_ctx() {
     CHECK(llama_kv_pool_share_can_regrow(256));
 }
 
+
+// KVMU27 round 2 (COORD numbers, same card): fit target 869 MiB vs runtime keep 1024 (total 24126, free at fit 23971),
+// boot free 2011.7 with 4428/5495 MiB of the pool mapped (promise 1067), compute buffer 2113 -> 2529 on the first long prompt.
+static void test_kvmu27_keep_line_and_ub_promise() {
+    CHECK(llama_kv_pool_margin(869, 24126, 23971, true, 0) == 1024);   // same keep value as the runtime line
+    CHECK(llama_kv_pool_margin(869, 24126, 23971, false, 0) == 869);   // not a preset margin: unchanged
+    CHECK(llama_kv_pool_margin(869, 24126, 23971, true, 270) == 1294); // + the 270 MiB measured after boot (r2a)
+    // r2a: free 2028 after boot, pool 4308 -> 5108 mapped (+800): free should bottom at 1228, it bottomed at 1040 (188 MiB)
+    CHECK(2028 - 800 - 1040 == 188);
+    CHECK(188 < 270 && 270 - 188 < 128 * 2);                           // default covers it, less than one 128-group step extra
+    // the old state: boot free 2011.7, keep 1024 -> room above the line 987 < promise 1067, and the bigger ub took 416 more
+    const int64_t free_boot = 2011, keep = 1024, promise = 1067, ub_growth = 2529 - 2113;
+    CHECK(free_boot - keep < promise);
+    CHECK(free_boot - keep - ub_growth < promise - 400);               // the pool stopped ~400 MiB short (437 observed)
+    // ub rung check: avail = free + held; 1024 rows need compute 2529 + headroom (keep 1024) once the promise is held back
+    const size_t held = 2113, avail = (size_t) free_boot + held;
+    const size_t av = llama_kv_pool_ub_avail(avail, (size_t) promise);
+    CHECK(av == 3057);
+    CHECK(2529 + 1024 > av);                                           // 1024 rows refused: the pool keeps its room
+    CHECK(llama_kv_pool_ub_avail(10000, 1067) == 8933);                // a roomy card keeps its 1024-row rung
+    CHECK(2529 + 1024 <= llama_kv_pool_ub_avail(10000, 1067));
+    CHECK(llama_kv_pool_ub_avail(500, 1067) == 0);
+    // the fit's pick moves down with the larger margin: 155 MiB at 0.0188 MiB per cell
+    const double per_cell = (952.0 + 7053.0) / 425984.0;
+    const int64_t fixed = 13056 + 1377 + 2150 + 443, free_mib = 23971;
+    auto pick_for = [&](int64_t margin) {
+        const uint32_t align = 256;
+        uint32_t c = (uint32_t) ((free_mib - fixed - margin) / per_cell);
+        return (c / align) * align;
+    };
+    CHECK(pick_for(869) > pick_for(1024) + 7000);
+    CHECK(pick_for(1024) < pick_for(869));
+}
+
 int main() {
     test_kill_switch_and_defaults();
     test_kvmu27_dense_pool_ctx();
+    test_kvmu27_keep_line_and_ub_promise();
     test_boot_borrow_and_floor();
     test_grow_100k_to_1m_evict_before_map();
     test_arc_onegraph_invariants();

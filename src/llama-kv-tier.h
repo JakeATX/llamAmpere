@@ -1036,6 +1036,19 @@ static inline uint32_t llama_kv_pool_ctx_step_down(uint32_t c, uint32_t lo, uint
     return c > lo + d ? c - d : lo;
 }
 
+// fork (KVMU27): the margin the whole shared pool must keep, in the fit's units. The preset target counts the line from
+// the card total (free target = line - (total - free)), runtime keeps the line from the free memory the process sees, so
+// the difference is added back; `extra` is what is allocated after the fit and is not in its measurement.
+static inline int64_t llama_kv_pool_margin(int64_t margin, int64_t total, int64_t free, bool preset_total_margin, int64_t extra) {
+    const int64_t gap = preset_total_margin && total > free ? total - free : 0;
+    return margin + gap + (extra > 0 ? extra : 0);
+}
+
+// prompt-buffer budget (ub_fit_rows) with the pool's still unmapped promise held back
+static inline size_t llama_kv_pool_ub_avail(size_t avail, size_t pool_unmapped) {
+    return avail > pool_unmapped ? avail - pool_unmapped : 0;
+}
+
 struct llama_kv_tier_ub_select_out {
     size_t tier_headroom_bytes = 0;
     bool   protect_full_stage1 = false;

@@ -303,6 +303,11 @@ static bool llama_memupd_ladder_reserve_enabled() {
 }
 
 // fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
+static bool llama_kvmu_ub_promise_on() {
+    const char * e = getenv("LLAMA_KVMU_UB_PROMISE");
+    return !(e && e[0] == '0');
+}
+
 static uint32_t llama_ub_fit_rows_cfg() {
     static const uint32_t rows = [] {
         const char * e = getenv("LLAMA_UB_FIT_ROWS");
@@ -14679,6 +14684,15 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     size_t ploan_kept = llama_ink_ploan_on() && moe_cache && moe_cache->partial() ? moe_cache->kept_bytes() : 0;
     bool trimmed_peer = false;
     bool reclaimed = false; // fork (VISROT)
+    // fork (KVMU27): the shared record pool of several slots keeps part of its promised size unmapped; the context the
+    // server announced needs that memory (and the keep line behind it) when the slots fill. A bigger prompt buffer must
+    // not take it: 27B -np 4 on 24 GB grew the compute buffer 2113 -> 2529 MiB on the first long prompt and the pool then
+    // stopped 437 MiB short of the announced context. Counted only as long as the pool is unmapped (LLAMA_KVMU_UB_PROMISE=0 off).
+    size_t pool_promise = 0;
+    if (elastic_kv != nullptr && elastic_kv->elastic_paged() && llama_kvmu_ub_promise_on()) {
+        const size_t res = elastic_kv->elastic_reserved(), map = elastic_kv->elastic_mapped();
+        pool_promise = res > map ? res - map : 0;
+    }
     for (;;) {
         std::fill(sizes.begin(), sizes.end(), 0);
         const uint32_t outputs = tight ? 0 : std::min(rows, ubloan_outputs_max());
@@ -14762,7 +14776,12 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                     const size_t fit_guard = ((size_t) cparams.fit_margin_free_mib + slack_mib) << 20;
                     headroom = std::max<size_t>(headroom, std::max<size_t>((size_t) 384u << 20, fit_guard));
                 }
-                const size_t avail = sat_add_sz(sat_add_sz(free, held), ploan_kept);
+                size_t avail = sat_add_sz(sat_add_sz(free, held), ploan_kept);
+                if (pool_promise > 0 && rows > floor) {
+                    avail = llama_kv_pool_ub_avail(avail, pool_promise);
+                    headroom = std::max<size_t>(headroom, std::max(llama_vram_ledger::keep_margin_bytes(),
+                            (size_t) cparams.fit_margin_free_mib << 20));
+                }
                 if (rows > floor) {
                     size_t full_req = 0, min_req = 0;
                     bool s1 = false;
