@@ -907,6 +907,10 @@ static bool env_explicitly_on(const char * name) {
            std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
 }
 
+bool common_arch_nano_da_anyctx() {
+    return env_explicitly_on("LLAMA_NANO_DA_ANYCTX");
+}
+
 static bool mtp_draft_ahead_pair_killed() {
     return env_explicitly_zero("LLAMA_MTP_DRAFT_AHEAD") ||
            env_explicitly_zero("LLAMA_MTP_AHEAD_EXACT_PQ") ||
@@ -1023,10 +1027,10 @@ static void apply_capability_defaults(const common_params & params, const common
     }
     // LLAMA_NANO_KVPAD_AUTO=1 (default off): coarse decode n_kv pad on one-slot nemochonk. The base 256-cell pad changes the
     // verify and draft graphs every 256 positions (a rebuild plus CUDA graph recapture of 28-60 ms, about 1.0 ms/round
-    // at 96K); the existing NEONKERN step (LLAMA_NK_KV_PAD, from the first decode step) makes that once per 4,096.
+    // at 96K); the existing NEONKERN step (LLAMA_NK_KV_PAD) makes that once per 4,096. LLAMA_NK_KV_PAD_MIN stays at its
+    // default (4,096 used cells): below that n_kv stays on the 256 pad, so a prompt of up to 2,048 tokens keeps the dense attention path.
     if (caps.arch == "nemochonk" && caps.single_slot && env_explicitly_on("LLAMA_NANO_KVPAD_AUTO")) {
-        set_if_unset("LLAMA_NK_KV_PAD",     "4096");
-        set_if_unset("LLAMA_NK_KV_PAD_MIN", "0");
+        set_if_unset("LLAMA_NK_KV_PAD", "4096");
     }
     // Paired-only GPU draft-ahead + exact p/q + GPU verify (nemochonk, 24 GB 1-card 1-slot <=160K ctx).
     // When params.n_ctx == 0 (auto-fit), also publish LLAMA_MTP_AUTO_CTX_MAX=163840 so both llama-context
@@ -1040,9 +1044,9 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("LLAMA_MTP_AHEAD_EXACT_PQ", "1");
         set_if_unset("LLAMA_MTP_GPU_VERIFY",     "1");
         if (auto_da) {
-            // LLAMA_NANO_DA_ANYCTX=1 (default off): no reserved-context bound; 4194304 keeps the llama-context
-            // below-24 GB check, which only runs while this variable is set
-            set_if_unset("LLAMA_MTP_AUTO_CTX_MAX", env_explicitly_on("LLAMA_NANO_DA_ANYCTX") ? "4194304" : "163840");
+            // LLAMA_NANO_DA_ANYCTX=1 (default off): no reserved-context bound; "0" means no bound in llama-context and keeps
+            // its below-24 GB check, which only runs while this variable is set
+            set_if_unset("LLAMA_MTP_AUTO_CTX_MAX", env_explicitly_on("LLAMA_NANO_DA_ANYCTX") ? "0" : "163840");
         }
     }
 }

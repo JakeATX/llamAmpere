@@ -1,5 +1,5 @@
 // CPU test for the NANOSPD IDLE flags in common/arch-defaults.cpp (default off):
-//   LLAMA_NANO_KVPAD_AUTO=1  -> one-slot nemochonk gets LLAMA_NK_KV_PAD=4096 and LLAMA_NK_KV_PAD_MIN=0
+//   LLAMA_NANO_KVPAD_AUTO=1  -> one-slot nemochonk gets LLAMA_NK_KV_PAD=4096 (LLAMA_NK_KV_PAD_MIN left unset)
 //   LLAMA_NANO_DA_ANYCTX=1   -> no reserved-context bound on the paired draft-ahead trio (CUDA only; a CPU build never sets the trio)
 // Flag unset: none of these variables is touched.
 #ifdef NDEBUG
@@ -65,9 +65,9 @@ int main() {
         p.model.path  = path;
         p.n_parallel  = 1;
         common_arch_defaults_apply(p);
-        printf("KVPAD on, np 1: LLAMA_NK_KV_PAD=%s LLAMA_NK_KV_PAD_MIN=%s\n", common_get_env("LLAMA_NK_KV_PAD").c_str(), common_get_env("LLAMA_NK_KV_PAD_MIN").c_str());
+        printf("KVPAD on, np 1: LLAMA_NK_KV_PAD=%s LLAMA_NK_KV_PAD_MIN=%s (empty = unset)\n", common_get_env("LLAMA_NK_KV_PAD").c_str(), common_get_env("LLAMA_NK_KV_PAD_MIN").c_str());
         assert(common_get_env("LLAMA_NK_KV_PAD") == "4096");
-        assert(common_get_env("LLAMA_NK_KV_PAD_MIN") == "0");
+        assert(unset("LLAMA_NK_KV_PAD_MIN"));   // the 4,096 used-cell floor stays: short prompts keep the dense path
     }
     // KVPAD on, two slots: untouched
     clear_keys();
@@ -90,6 +90,13 @@ int main() {
         common_arch_defaults_apply(p);
         assert(common_get_env("LLAMA_NK_KV_PAD") == "1024");
     }
+    // DA_ANYCTX helper follows the flag
+    clear_keys();
+    assert(!common_arch_nano_da_anyctx());
+    common_set_env("LLAMA_NANO_DA_ANYCTX", "1");
+    assert(common_arch_nano_da_anyctx());
+    common_set_env("LLAMA_NANO_DA_ANYCTX", "0");
+    assert(!common_arch_nano_da_anyctx());
     // KVPAD =0: off
     clear_keys();
     common_set_env("LLAMA_NANO_KVPAD_AUTO", "0");
