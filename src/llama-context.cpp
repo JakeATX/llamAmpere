@@ -17904,15 +17904,20 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
                     __func__, freed / 1048576.0);
         }
-        // Pre-reserve estimated worst single-layer DSA scratch (F32 scores + F16 mask + activations)
-        // using per-sequence KV capacity (matching init_full_single_seq()), so the initial plan sizes
-        // macro-chunks cleanly without wasting a re-plan.
+        // Pre-reserve estimated worst single-layer DSA scratch so the initial plan sizes macro-chunks cleanly
+        // without wasting a re-plan. When LLAMA_NANO_IDX_PREFILL is active (default ON for ub > 16), the indexer
+        // uses causal mrange + 32-row sub-tiled scoring + 1-bit packed mask (~1.25 GiB @ ub=4096 regardless of n_ctx)
+        // instead of a dense 6 B * ub * n_ctx buffer (12.8 GiB @ 512K / 25.1 GiB @ 1M).
         const size_t max_ub_tok = (size_t) *std::max_element(sizes.begin(), sizes.end());
         const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
         const size_t kv_seq_cells = (hyb && hyb->get_mem_attn())
             ? (size_t) hyb->get_mem_attn()->get_size()
             : (size_t) std::max<uint32_t>(1u, cparams.n_ctx / std::max<uint32_t>(1u, cparams.n_seq_max));
-        const size_t est_dsa_bytes = max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20);
+        const char * idx_pf_env = getenv("LLAMA_NANO_IDX_PREFILL");
+        const bool idx_pf_on = (idx_pf_env && idx_pf_env[0]) ? (atoi(idx_pf_env) != 0) : !ggml_defaults_legacy();
+        const size_t est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u)
+            ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
+            : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
         b1->set_extra_keep(est_dsa_bytes);
     }
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
