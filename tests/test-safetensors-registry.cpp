@@ -1351,10 +1351,17 @@ int main(int argc, char ** argv) try {
             const std::string prefix = "model.layers.0.ple.ple_embedding.ngram_embedding.shard_";
             const std::string suffix = trellis ? ".trellis" : ".weight";
             const std::vector<uint8_t> first(3 * words * 2, 17), second(5 * words * 2, 23);
-            write_single_shard_model(ple_path, {
+            // GH244: an exllamav3 n-gram table keeps a per-hash-head F16 bias that the runtime must add back
+            std::vector<uint8_t> head_bias(2 * 160 * 2);
+            for (size_t i = 0; i < 2 * 160; ++i) { head_bias[2 * i] = 0; head_bias[2 * i + 1] = i % 2 ? 0xBD : 0x38; } // -1.25 / 0.5
+            std::vector<tensor_fixture> ple_tensors = {
                 {prefix + "0" + suffix, trellis ? "I16" : "BF16", {3, words}, first},
                 {prefix + "1" + suffix, trellis ? "I16" : "BF16", {5, words}, second},
-            });
+            };
+            if (trellis) {
+                ple_tensors.push_back({"model.layers.0.ple.ple_embedding.ngram_embedding.head_bias", "F16", {2, 160}, head_bias});
+            }
+            write_single_shard_model(ple_path, ple_tensors);
             write_text(ple_path / "tokenizer.json", "{}");
             config["model_type"] = "qwen4_exp";
             config["num_hidden_layers"] = 1;
@@ -1370,6 +1377,18 @@ int main(int argc, char ** argv) try {
                 actual.insert(actual.end(), data, data + size);
             });
             require(actual == expected, "PLE concatenation changed canonical rows");
+            if (trellis) {
+                ggml_type bias_type;
+                std::array<int64_t, GGML_MAX_DIMS> bias_ne;
+                require(importer.describe("per_layer_token_embd.bias", bias_type, bias_ne) && bias_type == GGML_TYPE_F32 &&
+                        bias_ne[0] == 160 && bias_ne[1] == 2, "PLE head bias is not exposed as F32 [dim, heads]");
+                const auto bias = importer.materialize("per_layer_token_embd.bias", bias_type, 2 * 160 * sizeof(float));
+                require(bias.size() == 2 * 160 * sizeof(float), "PLE head bias has the wrong size");
+                const auto * values = reinterpret_cast<const float *>(bias.data());
+                for (size_t i = 0; i < 2 * 160; ++i) {
+                    require(values[i] == (i % 2 ? -1.25f : 0.5f), "PLE head bias value changed");
+                }
+            }
         }
     }
 
