@@ -4200,6 +4200,7 @@ private:
     int32_t                       chunkstall_round_prompt_rows = 0; // this round's prompt rows (set by pre_decode)
     bool                          chunkstall_round_ok          = true; // false: the round was cut short (cancel / error)
     int64_t                       chunkstall_round_wait_us     = 0;    // heat-gate waits inside the round (not prompt cost)
+    bool                          nano_mu_b1_last_was_solo     = false; // alternate one writer turn after solo MU B1 round
     std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
     // --keep-warm N (opt-in, default 0 = off): keep GPU clocks boosted between requests via optional CUDA hooks
@@ -11795,6 +11796,8 @@ private:
                 llama_nano_b1_mu_enabled();
         const int64_t nano_mu_b1_min   = nano_mu_b1_on ? llama_nano_b1_mu_min_tokens() : 0;
         const bool    nano_mu_b1_yield = nano_mu_b1_on && llama_nano_b1_mu_yield_writers();
+        const bool    nano_mu_b1_writer_turn = nano_mu_b1_yield && nano_mu_b1_last_was_solo;
+        nano_mu_b1_last_was_solo = false;
         auto slot_is_nano_mu_b1_cand = [&](const server_slot & slot) -> bool {
             if (!nano_mu_b1_on || !slot.is_processing() || !slot.task) {
                 return false;
@@ -11813,14 +11816,26 @@ private:
                     !slot.inp_embd.empty() || !slot.lora.empty() || slot.task->tokens.has_media()) {
                 return false;
             }
-            const int64_t cur_pos = (int64_t) slot.prompt.n_tokens();
-            const int64_t n_task  = (int64_t) slot.task->n_tokens();
-            if (cur_pos >= n_task || slot.task->tokens[cur_pos] == LLAMA_TOKEN_NULL) {
+            const int64_t n_task = (int64_t) slot.task->n_tokens();
+            if (n_task >= (int64_t) slot.n_ctx) {
+                return false;
+            }
+            const int64_t cur_pos = (slot.state == SLOT_STATE_STARTED)
+                    ? ((slot.task->params.cache_prompt && !slot.task->is_stateless())
+                            ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens)
+                            : 0)
+                    : (int64_t) slot.prompt.n_tokens();
+            if (cur_pos < 0 || cur_pos >= n_task || slot.task->tokens[cur_pos] == LLAMA_TOKEN_NULL) {
                 return false;
             }
             return (n_task - cur_pos) >= nano_mu_b1_min;
         };
-        const bool nano_mu_b1_has_cand = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), slot_is_nano_mu_b1_cand);
+        const bool nano_mu_b1_has_writers = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+            return s.state == SLOT_STATE_GENERATING && s.task &&
+                   s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME;
+        });
+        const bool nano_mu_b1_yield_now = nano_mu_b1_yield && !(nano_mu_b1_writer_turn && nano_mu_b1_has_writers);
+        const bool nano_mu_b1_has_cand  = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), slot_is_nano_mu_b1_cand);
         int32_t nano_mu_b1_solo_slot = -1;
 
         // determine which slots are generating and drafting
@@ -11833,7 +11848,7 @@ private:
                 return;
             }
 
-            if (nano_mu_b1_yield && nano_mu_b1_has_cand) {
+            if (nano_mu_b1_yield_now && nano_mu_b1_has_cand) {
                 return;
             }
 
@@ -12368,9 +12383,12 @@ private:
                 }
 
                 const bool nano_mu_b1_cand = slot_is_nano_mu_b1_cand(slot);
-                // Keep a multi-user B1 cold-prompt candidate isolated from earlier short prompt slots in this batch;
-                // when writers are in the batch (LLAMA_NANO_B1_MU_YIELD_WRITERS=0), do not starve the slot.
-                if (nano_mu_b1_cand && batch.size() > 0 && mix_batch0 == 0) {
+                // Keep a multi-user B1 cold-prompt candidate isolated from earlier short prompt slots and from the
+                // guaranteed writer turn that alternates after a solo B1 round; when LLAMA_NANO_B1_MU_YIELD_WRITERS=0,
+                // writers are not paused and the slot mixes normally to avoid starvation.
+                if (nano_mu_b1_cand && (
+                        (batch.size() > 0 && mix_batch0 == 0) ||
+                        (nano_mu_b1_writer_turn && mix_batch0 > 0))) {
                     return;
                 }
 
@@ -14021,9 +14039,10 @@ private:
                         slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
                     }
                     if (nano_mu_b1_cand && n_tokens_prev == 0 && n_tokens_cur > 0) {
-                        nano_mu_b1_solo_slot = slot.id;
+                        nano_mu_b1_solo_slot     = slot.id;
+                        nano_mu_b1_last_was_solo = true;
                         SLT_INF(slot, "[NANO-B1-MU] isolating %d prompt tokens for solo layer-major prefill (writers paused=%d)\n",
-                                (int) n_tokens_cur, (int) (nano_mu_b1_yield && nano_mu_b1_has_cand));
+                                (int) n_tokens_cur, (int) (nano_mu_b1_yield_now && nano_mu_b1_has_cand));
                     }
                 }
 

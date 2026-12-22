@@ -386,6 +386,8 @@ int main() {
         CHECK(!llama_b1::nano_mu_should_isolate(true, true, false, true, 511, 512), "short prompt < min_tokens must not isolate");
         CHECK(llama_b1::nano_mu_should_isolate(true, true, false, false, 512, 512), "idle writers + >= min_tokens must isolate");
         CHECK(llama_b1::nano_mu_should_isolate(true, true, true, true, 90500, 512), "active writers + yield=1 must isolate");
+        CHECK(!llama_b1::nano_mu_should_isolate(true, true, true, true, 90500, 512, true), "writer_turn after solo round must let writers run");
+        CHECK(llama_b1::nano_mu_should_isolate(true, true, false, true, 90500, 512, true), "writer_turn with no writers must still isolate");
         CHECK(!llama_b1::nano_mu_should_isolate(true, true, true, false, 90500, 512), "active writers + yield=0 must not isolate");
     }
 

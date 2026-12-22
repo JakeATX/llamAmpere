@@ -113,11 +113,12 @@ public:
     }
     static bool nano_mu_should_isolate(
             bool mu_enabled, bool is_eligible, bool has_writers,
-            bool yield_writers, int64_t remaining_tokens, int64_t min_tokens) {
+            bool yield_writers, int64_t remaining_tokens, int64_t min_tokens,
+            bool writer_turn = false) {
         if (!mu_enabled || !is_eligible || min_tokens <= 0 || remaining_tokens < min_tokens) {
             return false;
         }
-        return !has_writers || yield_writers;
+        return !has_writers || (yield_writers && !writer_turn);
     }
     static bool nano_model_single_gpu(const llama_model & model) {
         if (model.n_gpu_layers() == 0 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||

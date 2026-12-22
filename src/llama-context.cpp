@@ -5514,9 +5514,9 @@ static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
     const char * env = model.arch == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
     return !(env && strcmp(env, "0") == 0);
 }
-static int64_t llama_b1_min_tokens(const llama_model & model) {
+static int64_t llama_b1_min_tokens(const llama_model & model, uint32_t n_seq_max = 1) {
     if (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && llama_b1::nano_prefill_enabled()) {
-        return llama_b1::nano_min_tokens();
+        return n_seq_max > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
     }
     const char * env = getenv("LLAMA_B1_MIN_TOKENS");
     return (env && env[0]) ? strtoll(env, nullptr, 10) : 16384;
@@ -13153,14 +13153,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     const char * layer_reserve = getenv("LLAMA_B1_LAYER_RESERVE");
     const char * layer_major = getenv("LLAMA_B1");
+    const int64_t nano_b1_min_tok = n_seq_max() > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
     const bool nano_b1_layer_reserve = llama_b1::nano_prefill_eligible(model, cparams) &&
             !(b1_tried && !b1) &&
-            (int64_t) n_tokens >= llama_b1::nano_min_tokens();
-    if (one_gpu && !ink_armed && !b1_ffn_scratch_active && alone &&
+            single_seq_batch && (alone || llama_b1::nano_mu_enabled()) &&
+            (int64_t) n_tokens >= nano_b1_min_tok;
+    if (one_gpu && !ink_armed && !b1_ffn_scratch_active &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && loras->empty() &&
             model.exl3_sides.empty() && model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0 &&
             (nano_b1_layer_reserve ||
-             (n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
+             (alone && n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
               layer_major && layer_major[0] == '1' && model.arch == LLM_ARCH_QWEN4EXP))) {
         // For Nano layer-major prefill, keep the pre-B1 reserve at <= 16 rows so sched_reserve()
         // never allocates the 1.63 GiB full-layer host-expert copy scratch before b1_prepare() runs.
@@ -13548,7 +13550,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (ub_loan_active && (rows != sched_reserve_tokens || trim_packed || sched_need_reserve ||
                 (ub_loan_cache && !ub_loan_cache->scratch_safe(n_tokens)) ||
                 (ub_loan_peer_cache && !ub_loan_peer_cache->scratch_safe(n_tokens)) ||
-                (b1 && (int64_t) n_tokens >= llama_b1_min_tokens(model)))) {
+                (b1 && (int64_t) n_tokens >= llama_b1_min_tokens(model, cparams.n_seq_max)))) {
         ub_loan_end();
     }
     const uint32_t fit_floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
@@ -14623,7 +14625,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // fork (Q4ARCH-G4): allow Qwen4 MTP prompt ubatches below LLAMA_B1_MIN_TOKENS to take a mixed KV-tail loan
     // while B1 is idle; b1_prepare() releases any loan before B1 starts.
     const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && peer_loan;
-    const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens(model);
+    const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens(model, cparams.n_seq_max);
     const bool loan_ok = allow_loan && !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && (!b1 || (q4_mtp_ub && !b1_may_run));
     // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
@@ -18162,7 +18164,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             : (size_t) std::max<uint32_t>(1u, cparams.n_ctx / std::max<uint32_t>(1u, cparams.n_seq_max));
         const char * idx_pf_env = getenv("LLAMA_NANO_IDX_PREFILL");
         const bool idx_pf_on = (idx_pf_env && idx_pf_env[0]) ? (atoi(idx_pf_env) != 0) : !ggml_defaults_legacy();
-        const size_t est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u)
+        const bool mrange_mu_blocked = cparams.kv_unified && cparams.n_seq_max > 1;
+        const size_t est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
             ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
         b1->set_extra_keep(est_dsa_bytes);
