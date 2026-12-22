@@ -43,6 +43,9 @@
 
 #include <algorithm>
 #include <cassert>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <cctype>
 #include <cfloat>
 #include <cinttypes>
@@ -4650,6 +4653,82 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
         ml.mappings.clear();
+    }
+
+    // [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host: pin untied host-resident token_embd.weight read-only
+    // so small CUDA GET_ROWS lookups read zero-copy over PCIe with zero extra VRAM and no CPU graph split.
+    // Stored in pimpl->borrowed_host_locks so teardown unpins before ctxs_bufs and mappings are freed.
+    if (llama_model_loader::embd_host_enabled() && tok_embd != nullptr) {
+        const bool is_tied = (output == nullptr || output == tok_embd || output->data == tok_embd->data ||
+                std::strcmp(output->name, tok_embd->name) == 0);
+        if (is_tied) {
+            LLAMA_LOG_WARN("%s: [EMBD_HOST] tied or missing separate output head; skipping CUDA host pin for %s\n",
+                    __func__, tok_embd->name);
+        } else if (tok_embd->buffer == nullptr || !ggml_backend_buffer_is_host(tok_embd->buffer)) {
+            LLAMA_LOG_WARN("%s: [EMBD_HOST] %s is not in a host buffer; skipping CUDA host pin\n",
+                    __func__, tok_embd->name);
+        } else if (tok_embd->data != nullptr && tok_embd->ne[2] == 1 && tok_embd->ne[3] == 1 &&
+                tok_embd->nb[0] == ggml_type_size(tok_embd->type) &&
+                std::strcmp(tok_embd->name, "token_embd.weight") == 0 && !devices.empty() &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0) {
+            auto reg      = ggml_backend_dev_backend_reg(devices.front().dev);
+            auto contains = (bool (*)(const void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_contains");
+            auto pin_ro   = (bool (*)(void *, size_t))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_ro");
+            auto unpin    = (void (*)(void *))                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+            const size_t bytes = ggml_nbytes(tok_embd);
+            if (contains && contains(tok_embd->data, bytes)) {
+                LLAMA_LOG_INFO("%s: [EMBD_HOST] %s (%.1f MiB) already pinned for CUDA zero-copy GET_ROWS\n",
+                        __func__, tok_embd->name, bytes / 1048576.0);
+            } else if (pin_ro && unpin) {
+                void * pin_ptr  = tok_embd->data;
+                size_t pin_size = bytes;
+#if defined(__linux__)
+                // Align outward to OS page bounds only when fully covered by an owned mmap region.
+                const long pg_raw = sysconf(_SC_PAGESIZE);
+                if (pg_raw > 0 && bytes > 0) {
+                    const uintptr_t page  = (uintptr_t) pg_raw;
+                    const uintptr_t begin = (uintptr_t) tok_embd->data;
+                    if (bytes <= UINTPTR_MAX - begin && begin + bytes <= UINTPTR_MAX - (page - 1)) {
+                        const uintptr_t p_beg = begin & ~(page - 1);
+                        const uintptr_t p_end = (begin + bytes + page - 1) & ~(page - 1);
+                        for (const auto & mp : pimpl->mappings) {
+                            const uintptr_t m_beg = (uintptr_t) mp->addr();
+                            if (mp->size() <= UINTPTR_MAX - m_beg) {
+                                const uintptr_t m_end = m_beg + mp->size();
+                                if (p_beg >= m_beg && p_end <= m_end) {
+                                    pin_ptr  = (void *) p_beg;
+                                    pin_size = (size_t) (p_end - p_beg);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                auto pin_rw = !ml.use_mmap
+                        ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin")
+                        : nullptr;
+                void * pinned_ptr = nullptr;
+                if (pin_ro(pin_ptr, pin_size)) {
+                    pinned_ptr = pin_ptr;
+                } else if (pin_rw && pin_rw(tok_embd->data, bytes)) {
+                    pinned_ptr = tok_embd->data;
+                }
+                if (pinned_ptr != nullptr) {
+                    auto pinned   = std::make_unique<llama_borrowed_host_pin>();
+                    pinned->data  = pinned_ptr;
+                    pinned->unpin = unpin;
+                    std::lock_guard<std::mutex> lock(pimpl->borrowed_host_mutex);
+                    pimpl->borrowed_host_locks.emplace(tok_embd, std::move(pinned));
+                    LLAMA_LOG_INFO("%s: [EMBD_HOST] pinned untied %s (%.1f MiB %s) for zero-copy CUDA GET_ROWS\n",
+                            __func__, tok_embd->name, bytes / 1048576.0, ggml_type_name(tok_embd->type));
+                } else {
+                    LLAMA_LOG_WARN("%s: [EMBD_HOST] failed to pin %s (%.1f MiB); falling back to CPU GET_ROWS%s\n",
+                            __func__, tok_embd->name, bytes / 1048576.0,
+                            ml.use_mmap ? " (try --load-mode none if driver rejects file-backed mmap)" : "");
+                }
+            }
+        }
     }
 
     // fork [PLERAM] (Jake 12-04: the n-gram table belongs in host RAM, not VRAM and not read lazily from disk). The

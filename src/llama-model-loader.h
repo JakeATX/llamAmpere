@@ -339,6 +339,10 @@ struct llama_model_loader {
     // release a weight's mmap pages
     void unmap_weight(const llama_tensor_weight & w) const;
 
+    // [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host (default off): pin untied token_embd.weight in host RAM
+    // for zero-copy mapped CUDA GET_ROWS without moving tied LM heads off the GPU.
+    static bool embd_host_enabled();
+
     // read a byte range of a weight's data
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;

@@ -4468,6 +4468,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params &, bool value) { common_set_env("GGML_MOE_CPU_SPLIT", value ? "1" : "0"); }
     ));
     add_opt(common_arg(
+        {"--embd-host"}, {"--no-embd-host"},
+        "keep untied token_embd.weight pinned in host RAM and serve small GET_ROWS lookups directly on CUDA "
+        "via zero-copy mapped host memory (default: off; safely declines tied embeddings)",
+        [](common_params &, bool value) { common_set_env("LLAMA_EMBD_HOST", value ? "1" : "0"); }
+    ).set_env("LLAMA_EMBD_HOST"));
+    add_opt(common_arg(
         {"--moe-cpu-share"}, "F",
         "force the CPU share of missed expert projections (0..1, rounded up per layer, within CPU work caps; "
         "requires CPU split, includes partial experts; default: auto)",

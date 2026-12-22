@@ -23280,12 +23280,41 @@ static bool ggml_cuda_q4p_side_enabled() {
     return on;
 }
 
+// [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host (default OFF): zero-copy CUDA GET_ROWS for pinned
+// untied token_embd.weight up to LLAMA_EMBD_HOST_MAX_ROWS (default 32) without moving embeddings to VRAM.
+static bool ggml_cuda_embd_host_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_EMBD_HOST");
+        return e != nullptr && (strcmp(e, "1") == 0 || strcmp(e, "on") == 0 ||
+                strcmp(e, "true") == 0 || strcmp(e, "yes") == 0);
+    }();
+    return on;
+}
+
+static int64_t ggml_cuda_embd_host_max_rows() {
+    static const int64_t max_rows = []() -> int64_t {
+        const char * e = getenv("LLAMA_EMBD_HOST_MAX_ROWS");
+        if (!e || !*e) {
+            return 32;
+        }
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        if (end == e || *end != '\0' || v < 1) {
+            return 32;
+        }
+        return std::min<int64_t>(v, 4096);
+    }();
+    return max_rows;
+}
+
 // [Q4P_ROUND] GGML_CUDA_Q4P_ROUND=1 (default OFF): single-graph zero-sync MTP round.
 // Admits small (<= 16 rows) GGML_OP_GET_ROWS directly on CUDA when src[0] is a plain host
 // weight already page-locked and GPU-mapped via ggml_cuda_host_pin (e.g. token_embd.weight),
 // avoiding CPU splits inside the chained MTP draft graph with zero extra VRAM.
 static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml_tensor * op) {
-    if (!ggml_cuda_q4p_round_enabled() || !op || op->op != GGML_OP_GET_ROWS) {
+    const bool q4p_on  = ggml_cuda_q4p_round_enabled();
+    const bool embd_on = ggml_cuda_embd_host_enabled();
+    if ((!q4p_on && !embd_on) || !op || op->op != GGML_OP_GET_ROWS) {
         return false;
     }
     if (backend != nullptr && !ggml_backend_is_cuda(backend)) {
@@ -23303,7 +23332,16 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
         return false;
     }
     const int64_t nrows = ggml_nrows(op);
-    if (nrows < 1 || nrows > 16) {
+    if (nrows < 1) {
+        return false;
+    }
+    const bool is_tok_embd = strcmp(src0->name, "token_embd.weight") == 0;
+    const bool via_q4p     = q4p_on && nrows <= 16;
+    const bool via_embd    = embd_on && is_tok_embd &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src0->nb[0] == ggml_type_size(src0->type) &&
+            nrows <= ggml_cuda_embd_host_max_rows();
+    if (!via_q4p && !via_embd) {
         return false;
     }
     if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 &&
@@ -23316,11 +23354,39 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
     if (!ggml_cuda_host_pin_contains(src0->data, ggml_nbytes(src0))) {
         return false;
     }
+    if (backend != nullptr && via_embd) {
+        // Verify a mapped zero-copy device alias actually exists on this device (pin_ro may fall back to unmapped).
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+        int prev_dev = cuda_ctx->device;
+        const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != cuda_ctx->device;
+        if (!restore_dev) {
+            (void) cudaGetLastError();
+        }
+        if (restore_dev) {
+            (void) cudaSetDevice(cuda_ctx->device);
+        }
+        void * dev_ptr = nullptr;
+        const cudaError_t derr = cudaHostGetDevicePointer(&dev_ptr, const_cast<void *>(src0->data), 0);
+        if (derr != cudaSuccess || dev_ptr == nullptr) {
+            (void) cudaGetLastError();
+            if (restore_dev) {
+                (void) cudaSetDevice(prev_dev);
+            }
+            return false;
+        }
+        if (restore_dev) {
+            (void) cudaSetDevice(prev_dev);
+        }
+    }
     if (backend != nullptr) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed)) {
+        static std::atomic<bool> logged_q4p{false};
+        static std::atomic<bool> logged_embd{false};
+        if (via_q4p && !logged_q4p.exchange(true, std::memory_order_relaxed)) {
             GGML_LOG_INFO("[Q4P_ROUND] pinned-host GET_ROWS on CUDA engaged (%s, type=%s, rows=%lld)\n",
                     src0->name, ggml_type_name(src0->type), (long long) nrows);
+        } else if (via_embd && !via_q4p && !logged_embd.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[EMBD_HOST] zero-copy host GET_ROWS on CUDA engaged (%s, type=%s, rows=%lld, max_rows=%lld)\n",
+                    src0->name, ggml_type_name(src0->type), (long long) nrows, (long long) ggml_cuda_embd_host_max_rows());
         }
     }
     return true;
