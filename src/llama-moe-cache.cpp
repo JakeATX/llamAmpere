@@ -333,6 +333,7 @@ struct llama_moe_cache::impl {
     size_t stats_pp_filled  = 0;
     size_t stats_pp_fill_b  = 0;
     size_t stats_pp_discard = 0;
+    std::atomic<size_t> pp_pending_total{0};
 
     bool pp_fill_enabled() const {
         if (pp_fill_env >= 0) {
@@ -345,6 +346,7 @@ struct llama_moe_cache::impl {
         if (g.pp_active_keys.empty()) {
             return;
         }
+        size_t n_disc = 0;
         // Return in reverse reservation order so low slot indices remain at the front of list 0.
         for (size_t i = g.pp_active_keys.size(); i > 0; --i) {
             const int32_t key = g.pp_active_keys[i - 1];
@@ -353,10 +355,18 @@ struct llama_moe_cache::impl {
                 g.lru.push_empty_slot(s);
                 g.pp_slot_of[(size_t) key] = -1;
                 g.pp_mask_of[(size_t) key] = 0;
-                stats_pp_discard++;
+                n_disc++;
             }
         }
+        const size_t n_keys = g.pp_active_keys.size();
         g.pp_active_keys.clear();
+        if (n_keys > 0) {
+            pp_pending_total.fetch_sub(n_keys, std::memory_order_release);
+        }
+        if (n_disc > 0) {
+            std::lock_guard<std::mutex> slk(stats_mu);
+            stats_pp_discard += n_disc;
+        }
     }
 
     void pp_fill_discard_pending() {
@@ -2589,6 +2599,7 @@ struct llama_moe_cache::impl {
         if (g.n_slots == 0 || g.id != dev_id) {
             return 0;
         }
+        pp_fill_discard_pending_group(g);
         device & dev = devices[dev_id];
         if ((size_t) rec.n_ids > sizeof(rec.ids)/sizeof(rec.ids[0])) {
             GGML_ABORT("invalid ONEGRAPH route count %d", rec.n_ids);
@@ -2800,6 +2811,7 @@ struct llama_moe_cache::impl {
         if (g.n_slots == 0 || g.id != dev_id) {
             return 0;
         }
+        pp_fill_discard_pending_group(g);
         device & dev = devices[dev_id];
         size_t n_hit = 0;
         const int32_t n_rows = rec.n_ids / rec.n_used;
@@ -4696,6 +4708,9 @@ struct llama_moe_cache::impl {
                 ggml_backend_buffer_is_host(dst->buffer) || first < 0 || last < first) {
             return;
         }
+        if (prefetch) {
+            prefetch->wait();
+        }
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
             return;
@@ -4712,10 +4727,33 @@ struct llama_moe_cache::impl {
         if (backend != devices[g.id].backend || g.n_slots <= 0 || g.lru.n_slots != g.n_slots) {
             return;
         }
-        // O(1) steady-state exit once every live slot in this group is filled and no reservations remain in flight.
+
+        // Acquire dev_og->mu before inspecting n_filled / pp_active_keys so steady-state full ubatches stay O(1)
+        // with zero quiesce. When live empty slots remain (or pending reservations exist), upgrade through
+        // og_hold_dev(g.id, true) (unlocking first so quiesce cannot deadlock) to pause prefetch and mark the
+        // ONEGRAPH device slot map dirty before mutating g.lru / slot_map.
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        std::unique_lock<std::mutex> og_lock;
+        if (dev_og != nullptr) {
+            og_lock = std::unique_lock<std::mutex>(dev_og->mu);
+        }
+        if (is_suspended || is_partial || kvtail.armed() || g.n_slots <= 0 || g.lru.n_slots != g.n_slots) {
+            return;
+        }
         if (g.lru.n_filled >= g.lru.n_slots - g.lru.n_dead && g.pp_active_keys.empty()) {
             return;
         }
+        if (dev_og != nullptr && dev_og->active_mode() == 1) {
+            og_lock.unlock();
+            og_lock = og_hold_dev(g.id, true);
+            if (is_suspended || is_partial || kvtail.armed() || g.n_slots <= 0 || g.lru.n_slots != g.n_slots) {
+                return;
+            }
+            if (g.lru.n_filled >= g.lru.n_slots - g.lru.n_dead && g.pp_active_keys.empty()) {
+                return;
+            }
+        }
+
         ggml_tensor * bank = g.banks[b.ip];
         if (bank == nullptr || bank->data == nullptr ||
                 w->nb[2] != bank->nb[2] || dst->type != bank->type ||
@@ -4727,11 +4765,6 @@ struct llama_moe_cache::impl {
         int32_t * slots = g.lru.slot_map[b.il];
         if (slots == nullptr) {
             return;
-        }
-
-        std::unique_lock<std::mutex> og_lock;
-        if (llama_moe_og * dev_og = og_for_dev(g.id)) {
-            og_lock = std::unique_lock<std::mutex>(dev_og->mu);
         }
 
         if (g.pp_slot_of.empty()) {
@@ -4766,6 +4799,7 @@ struct llama_moe_cache::impl {
                 g.pp_slot_of[(size_t) key] = s;
                 g.pp_mask_of[(size_t) key] = 0;
                 g.pp_active_keys.push_back(key);
+                pp_pending_total.fetch_add(1, std::memory_order_release);
             }
             if ((g.pp_mask_of[(size_t) key] & bit) != 0) {
                 continue;
@@ -4816,6 +4850,7 @@ struct llama_moe_cache::impl {
                     std::remove_if(g.pp_active_keys.begin(), g.pp_active_keys.end(),
                             [&](int32_t k) { return g.pp_slot_of[(size_t) k] < 0; }),
                     g.pp_active_keys.end());
+            pp_pending_total.fetch_sub(committed, std::memory_order_release);
             prior_dirty_all = true; // [CACHE-PRIOR] make prefill-filled experts visible on first decode step
         }
     }
@@ -7866,6 +7901,11 @@ void llama_moe_cache::og_prepare() {
     // Blocker #5: NEVER infer acceptance from another graph starting; detach any active unclosed verify round
     // (rolling back temporary execution-slot borrows with 0 credit) while preserving route rows for explicit commit.
     pimpl->og_exact_verify_detach(-1, 0);
+    // Discard any incomplete multi-projection prefill reservations before ONEGRAPH runs or checks invariants.
+    if (pimpl->pp_pending_total.load(std::memory_order_acquire) != 0) {
+        const impl::og_guard og_lock = pimpl->og_hold(false);
+        pimpl->pp_fill_discard_pending();
+    }
     // [CACHE-PRIOR] no refresh here: the only refresh of a compute is in the synchronized prior input step
     // (cache_prior_exec_begin), immediately before the snapshot, so the router's bonuses and the accounting snapshot are the
     // same bytes. KNOWN LIMITATION: a RAM-tier or KVTAIL residency change that completes after that step and before the
