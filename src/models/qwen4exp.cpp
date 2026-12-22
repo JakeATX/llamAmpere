@@ -354,6 +354,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
             throw std::runtime_error(format("%s must be f32", per_layer_tok_embd_s->name));
         }
+        // exllamav3 n-gram tables are stored with a per-hash-head mean removed; the importer exposes it as this tensor.
+        // A GGUF table is the original table and has none. Without it every gathered row is short by that mean (GH244).
+        per_layer_tok_embd_b = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "bias"),
+                                             { hparams.ple_head_dim, (int64_t) hparams.ple_n_heads }, TENSOR_NOT_REQUIRED);
+        if (per_layer_tok_embd_b && per_layer_tok_embd_b->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("%s must be f32", per_layer_tok_embd_b->name));
+        }
     }
 
     auto load_block = [&](int il, int flags) {
@@ -5168,6 +5175,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         emb = ggml_get_rows(ctx0, table, rows);
     }
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+    if (model.per_layer_tok_embd_b) {
+        // row (token, head) lands at h * ple_head_dim + d of the flattened column, the bias tensor's own layout
+        emb = ggml_add(ctx0, emb, ggml_reshape_2d(ctx0, model.per_layer_tok_embd_b, hparams.ple_head_dim * n_heads, 1));
+    }
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
