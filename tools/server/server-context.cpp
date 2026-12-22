@@ -12356,7 +12356,7 @@ private:
                                     media = input_tokens[i] == LLAMA_TOKEN_NULL;
                                 }
                             }
-                            // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT=1, default off; common/visspec.h): a block drafter
+                            // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT, default on; common/visspec.h): a block drafter
                             // whose cache takes the position jump keeps running; the draft cache gets no image rows
                             // (an MTP-only slot: its SJ-KVaRN draft cache takes the jump)
                             const bool block_sjkvarn = params_base.speculative.draft.sj_kvarn && !common_speculative_supports_process_range(slot.spec);

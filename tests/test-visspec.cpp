@@ -16,9 +16,9 @@ int main() {
             }
         }
     }
-    // the env switch is read once; unset (the test environment) means off
+    // the env switch is read once; unset (the test environment) means on
     if (!std::getenv("LLAMA_VISSPEC_DRAFT")) {
-        assert(!common_visspec_draft_enabled());
+        assert(common_visspec_draft_enabled());
     }
     printf("test-visspec: ok\n");
     return 0;

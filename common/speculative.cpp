@@ -2163,7 +2163,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if ((!has_tokens && !has_embeddings) || (has_embeddings && is_mrope)) {
             return true;
         }
-        // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT=1, default off): on an M-RoPE target no image row is mirrored, also not
+        // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT, default on): on an M-RoPE target no image row is mirrored, also not
         // a one-row image batch (the pinned-position test below needs two rows to see an image)
         if (has_embeddings && skip_media_rows) {
             return true;

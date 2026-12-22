@@ -4,10 +4,10 @@
 
 // fork VISSPEC-DRAFT: keep the drafter running on a request whose prompt holds images, on an M-RoPE target.
 //
-// Today (flag unset) such a request runs without speculation: the server drops the slot's draft sequence and mutes
+// With the flag at 0 such a request runs without speculation: the server drops the slot's draft sequence and mutes
 // the drafter, because a draft cache that only grows by +1 per row cannot hold the position jump an image leaves.
 //
-// LLAMA_VISSPEC_DRAFT=1 (default off; unset or 0 = today's behaviour) keeps the drafter on when it can jump the image:
+// LLAMA_VISSPEC_DRAFT (default on; 0 = previous behaviour) keeps the drafter on when it can jump the image:
 //   - prompt: the image rows are not mirrored into the draft cache. The text rows before and after the image go in at
 //     the target's own positions, so the draft cache has no row for the image span and the first text row after the
 //     image sits max(grid w, grid h) positions past the last one before it (the M-RoPE advance of the image).
@@ -27,7 +27,7 @@
 inline bool common_visspec_draft_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_VISSPEC_DRAFT");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || std::atoi(e) != 0;
     }();
     return on;
 }
