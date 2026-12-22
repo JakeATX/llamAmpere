@@ -554,6 +554,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
     size_t buf_host_size = 0;
+    // [PP-DIRECT] retain pinned-host flag for diagnostics; slot_map uploads stay stream-ordered via set_async.
     bool   buf_host_is_pinned = false;
 
     // pinned staging buffer for selected-expert D2H readback in copy()
@@ -5115,12 +5116,13 @@ struct llama_moe_cache::impl {
                     llama_moe_cache_pp_direct_bounds_ok(bank_ne2, n_tok, std::max<int64_t>(n_used, this->n_expert_used), max_batch) &&
                     g.lru.layer_all_resident(ci) &&
                     "[PP-DIRECT] invalid or incomplete layer reached copy() with n_tok > max_batch");
-            const bool need_sync_set = dev_og != nullptr && dev_og->active_mode() == 1 && buf_host_is_pinned;
-            if (need_sync_set) {
-                ggml_backend_tensor_set(dst, g.lru.slot_map[ci], 0, ggml_nbytes(l.slot_map));
-            } else {
-                ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[ci], 0, ggml_nbytes(l.slot_map));
-            }
+            // [PP-DIRECT] Large-batch direct VRAM-cache read: every expert of canon[il] is resident in [0, g.n_slots).
+            // Skip ids D2H readback, backend synchronize, lru.plan(), weight uploads, and ONEGRAPH mark_dirty().
+            // Always stream-order via ggml_backend_tensor_set_async on backend's stream (after sched->events[b][cur_copy]
+            // wait in ggml_backend_sched_copy_input): sync ggml_backend_tensor_set runs on cudaStreamPerThread and can
+            // race with an earlier copy slot reading dst under prefill-only n_copies=2. Slot maps are immutable during
+            // warm PP-DIRECT (zero eviction, zero LRU mutation, ONEGRAPH never writes slot_map[]).
+            ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[ci], 0, ggml_nbytes(l.slot_map));
             if (!pp_direct_logged.exchange(true, std::memory_order_relaxed)) {
                 LLAMA_LOG_WARN("llama_moe_cache: [PP-DIRECT] engaged (devices=%zu, layer=%d, n_tok=%lld, n_slots=%d): "
                         "direct in-place VRAM bank read (zero copy_experts, zero eviction; LLAMA_MOE_CACHE_PP_DIRECT=0 disables)\n",

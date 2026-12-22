@@ -1858,7 +1858,9 @@ static int test_pp_direct_helpers() {
 static int test_pp_pipe_predicates() {
     using llama_moe_reserve::mgpu_pp_pipe_enabled;
     using llama_moe_reserve::mgpu_pp_pipe_max_ub;
+    using llama_moe_reserve::mgpu_pp_pipe_min_free_bytes;
     using llama_moe_reserve::mgpu_pp_pipe_should_engage;
+    using llama_moe_reserve::mgpu_pp_pipe_tail_must_drop;
 
     unsetenv("LLAMA_DEFAULTS");
     unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
@@ -1881,28 +1883,43 @@ static int test_pp_pipe_predicates() {
     unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
 
     // Boundary checks: strictly prefill-only (n_tokens_span > 2 * turn_ubatch), PP-DIRECT ready, no pending fill.
-    CHECK(mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 4097, 2048, 32, true, 1),
+    CHECK(mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 4097, 2048, 32, true, 1),
           "4097 tokens at ub=2048 engages");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 4096, 2048, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, true, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+          "pp_pipe_oom_failed latch stays OFF");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 4096, 2048, 32, true, 1),
           "4096 tokens (== 2*ub) stays serialized");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 8, 2048, 32, true, 8),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 8, 2048, 32, true, 8),
           "decode (8 tokens) never engages");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, true, true, false, 90000, 2048, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, true, true, false, 90000, 2048, 32, true, 1),
           "cold PP-FILL pending serializes");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, false, false, 90000, 2048, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, false, false, 90000, 2048, 32, true, 1),
           "incomplete residency serializes");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, false, false, true, false, 90000, 2048, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, false, false, true, false, 90000, 2048, 32, true, 1),
           "PP-DIRECT ineligible serializes");
-    CHECK(!mgpu_pp_pipe_should_engage(true, true, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, true, false, 0, true, false, true, false, 90000, 2048, 32, true, 1),
           "full pipeline_parallel keeps legacy path");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 1, true, false, true, false, 90000, 2048, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 1, true, false, true, false, 90000, 2048, 32, true, 1),
           "B1 mode disables PP-PIPE");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 90000, 32, 32, true, 1),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 32, 32, true, 1),
           "ub <= max_batch serializes");
-    CHECK(!mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 90000, 2048, 32, true, 2),
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 2048, 32, true, 2),
           "samplers with multiple outputs serialize");
-    CHECK(mgpu_pp_pipe_should_engage(true, false, 0, true, false, true, false, 90000, 2048, 32, false, 90000),
+    CHECK(mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 2048, 32, false, 90000),
           "no samplers allows multi-output prefill");
+
+    // VRAM headroom floors (24 GiB cap 23,552 MiB + 256 MiB delta; small cards headed -1,024 / headless -500 + 256 MiB).
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(24) << 30, 0) == (size_t(1280) << 20),
+          "24 GiB card requires 1280 MiB free");
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(12) << 30, 1024) == (size_t(1280) << 20),
+          "12 GiB headed requires 1280 MiB free");
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(12) << 30, 500) == (size_t(756) << 20),
+          "12 GiB headless requires 756 MiB free");
+
+    // Tail-chunk drop checks: serialize when remaining tokens or ubatch <= max_batch.
+    CHECK(mgpu_pp_pipe_tail_must_drop(32, 32, 32), "rem == max_batch drops");
+    CHECK(mgpu_pp_pipe_tail_must_drop(100, 32, 32), "ubatch <= max_batch drops");
+    CHECK(!mgpu_pp_pipe_tail_must_drop(33, 2048, 32), "rem > max_batch && ubatch > max_batch stays active");
     printf("  test_pp_pipe_predicates: OK\n");
     return 0;
 }

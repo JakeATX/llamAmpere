@@ -1086,6 +1086,7 @@ private:
     // Decode always runs at n_copies = 1 (cparams.pipeline_parallel stays false).
     bool pp_pipe_capable = false;
     bool pipe_pp_active = false;
+    bool pp_pipe_oom_failed = false;
     uint32_t pp_pipe_max_ub = 2048u;
     bool pp_pipe_gpu_vram_ok() const;
     bool pp_pipe_set_active(bool on, const char * reason);

@@ -11595,7 +11595,11 @@ build_graph:
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
         if (cparams.pipeline_parallel || ggml_backend_sched_get_n_copies(sched.get()) > 1) {
-            ggml_backend_sched_synchronize(sched.get());
+            if (pipe_pp_active && !compute_is_shared() && ggml_backend_sched_get_n_copies(sched.get()) > 1) {
+                ggml_backend_sched_synchronize_cur_copy(sched.get());
+            } else {
+                ggml_backend_sched_synchronize(sched.get());
+            }
         }
 
         n_reused++;
@@ -11670,9 +11674,12 @@ build_graph:
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            if (pipe_pp_active && pp_pipe_set_active(false, "alloc_graph fallback")) {
-                LLAMA_LOG_WARN("%s: [PP-PIPE] n_copies=2 graph allocation failed; rebuilding with n_copies=1\n", __func__);
-                goto build_graph;
+            if (pipe_pp_active) {
+                pp_pipe_oom_failed = true;
+                if (pp_pipe_set_active(false, "alloc_graph fallback")) {
+                    LLAMA_LOG_WARN("%s: [PP-PIPE] n_copies=2 graph allocation failed; latching off and rebuilding with n_copies=1\n", __func__);
+                    goto build_graph;
+                }
             }
             if (mtp_scratch_active) {
                 LLAMA_LOG_INFO("%s: MTP KV scratch no longer fits; retrying with serialized compute\n", __func__);
@@ -11826,7 +11833,7 @@ build_graph:
     }
     if (need_sync_before_set_inputs) {
         if (sched_sync_pending && !mtp_pipe.pending && !(mtp_pipe.active && mtp_feedback.use_previous)) {
-            if (pipe_pp_active && !graph_reused && !compute_is_shared() &&
+            if (pipe_pp_active && !compute_is_shared() &&
                     ggml_backend_sched_get_n_copies(sched.get()) > 1) {
                 // [PP-PIPE] GPU-resident inputs (e.g. nc_idx_mrange) are double-buffered per copy slot in sched->galloc;
                 // wait only on cur_copy so the previous chunk keeps executing on the other GPU.
@@ -16150,7 +16157,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto pp_pipe_want = [&](uint32_t token_span) -> bool {
         return moe_cache != nullptr &&
                llama_moe_reserve::mgpu_pp_pipe_should_engage(
-                       pp_pipe_capable, cparams.pipeline_parallel, b1_mode,
+                       pp_pipe_capable, cparams.pipeline_parallel, pp_pipe_oom_failed, b1_mode,
                        moe_cache->pp_direct_eligible(), moe_cache->pp_fill_pending(),
                        moe_cache->pp_direct_all_ready((int64_t) turn_ubatch, (int64_t) model.hparams.n_expert_used_max()),
                        pp_pipe_incompat, token_span, turn_ubatch,
@@ -16160,7 +16167,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_context * lctx;
         void finish() {
             if (lctx && lctx->pipe_pp_active) {
-                lctx->pp_pipe_set_active(false, "prefill exit");
+                if (!lctx->pp_pipe_set_active(false, "prefill exit")) {
+                    LLAMA_LOG_ERROR("%s: [PP-PIPE] failed to restore scheduler to n_copies=1\n", __func__);
+                    GGML_ABORT("failed to restore scheduler to n_copies=1");
+                }
             }
         }
         ~pipe_pp_scope() { finish(); }
@@ -16288,6 +16298,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache->verify_batch(ubatch.data->batch_idxs);
         }
         const bool single_ubatch_decode = (b1_mode == 0 && n_tokens_prev == 0 && ubatch.n_tokens == n_tokens_all);
+        if (pipe_pp_active && (!moe_cache ||
+                llama_moe_reserve::mgpu_pp_pipe_tail_must_drop(
+                        (int64_t) n_tokens_all - n_tokens_prev, ubatch.n_tokens, moe_cache->get_max_batch()))) {
+            pp_pipe_set_active(false, "tail chunk <= max_batch");
+        }
         const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
         const auto * res = (ubatch_abort || mtp_ig_prep_fail) ? nullptr :
                 process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, single_ubatch_decode);
@@ -16851,11 +16866,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ggml_backend_sched_synchronize(sched.get());
             ubatch_rows_cb(ubatch_rows_cb_user, (int32_t) (n_tokens_prev - ubatch.n_tokens), (int32_t) ubatch.n_tokens);
         }
-        if (pipe_pp_active && (!moe_cache || !moe_cache->pp_direct_eligible() || moe_cache->pp_fill_pending() ||
+        const int64_t rem_tokens = (int64_t) n_tokens_all - n_tokens_prev;
+        if (pipe_pp_active && (!moe_cache || rem_tokens <= moe_cache->get_max_batch() ||
+                !moe_cache->pp_direct_eligible() || moe_cache->pp_fill_pending() ||
                 !moe_cache->pp_direct_all_ready((int64_t) turn_ubatch, (int64_t) model.hparams.n_expert_used_max()))) {
-            pp_pipe_set_active(false, "PP-DIRECT lost readiness");
-        } else if (!pipe_pp_active && n_tokens_prev < (int64_t) n_tokens_all &&
-                pp_pipe_want((uint32_t) ((int64_t) n_tokens_all - n_tokens_prev)) && pp_pipe_gpu_vram_ok()) {
+            pp_pipe_set_active(false,
+                    (!moe_cache || rem_tokens <= moe_cache->get_max_batch()) ? "tail <= max_batch" : "PP-DIRECT lost readiness");
+        } else if (!pipe_pp_active && rem_tokens > 0 &&
+                pp_pipe_want((uint32_t) rem_tokens) && pp_pipe_gpu_vram_ok()) {
             pp_pipe_set_active(true, "PP-DIRECT ready mid-call");
         }
     } while (b1_mode == 1 ? (++b1_i < b1->n_ub() && mctx->b1_seek(b1_i)) :
@@ -23173,7 +23191,6 @@ static bool llama_context_vgraph_env_enabled(
 }
 
 bool llama_context::pp_pipe_gpu_vram_ok() const {
-    constexpr size_t k_card_cap = (size_t) 23552 << 20;
     for (ggml_backend_t backend : backend_ptrs) {
         if (backend == backend_tsplit_sampler) {
             continue;
@@ -23184,12 +23201,11 @@ bool llama_context::pp_pipe_gpu_vram_ok() const {
         }
         size_t free_b = 0, total_b = 0;
         ggml_backend_dev_memory(dev, &free_b, &total_b);
-        const size_t keep_b = total_b > k_card_cap
-            ? (total_b - k_card_cap) + ((size_t) 128 << 20)
-            : ((size_t) 256 << 20);
+        const size_t keep_b = llama_moe_reserve::mgpu_pp_pipe_min_free_bytes(total_b, cparams.fit_margin_free_mib);
         if (free_b < keep_b) {
-            LLAMA_LOG_WARN("%s: [PP-PIPE] skipping n_copies=2 on %s (free %.0f MiB < required %.0f MiB for <= 23,552 MiB cap)\n",
-                           __func__, ggml_backend_dev_name(dev), free_b / 1048576.0, keep_b / 1048576.0);
+            LLAMA_LOG_WARN("%s: [PP-PIPE] skipping n_copies=2 on %s (free %.0f MiB < required %.0f MiB incl. %zu MiB double-buffer headroom)\n",
+                           __func__, ggml_backend_dev_name(dev), free_b / 1048576.0, keep_b / 1048576.0,
+                           llama_moe_reserve::k_mgpu_pp_pipe_delta_mib);
             return false;
         }
     }
@@ -23200,11 +23216,17 @@ bool llama_context::pp_pipe_set_active(bool on, const char * reason) {
     if (!sched || on == pipe_pp_active) {
         return true;
     }
+    if (on && pp_pipe_oom_failed) {
+        return false;
+    }
     const int target_copies = on ? 2 : 1;
     if (!ggml_backend_sched_set_n_copies(sched.get(), target_copies)) {
         if (on) {
             LLAMA_LOG_WARN("%s: [PP-PIPE] failed to switch scheduler to n_copies=2 (%s); staying serialized\n",
                            __func__, reason ? reason : "unknown");
+        } else {
+            LLAMA_LOG_ERROR("%s: [PP-PIPE] failed to restore scheduler to n_copies=1 (%s)\n",
+                            __func__, reason ? reason : "unknown");
         }
         return false;
     }

@@ -189,6 +189,23 @@ static inline size_t mgpu_pp_direct_reserve_bytes(
 // Keeps decode at n_copies = 1 so VGRAPH, CUDA Graph verify reuse, GDNSTATEDST, and output-row trimming stay intact.
 // Kill switch: LLAMA_MOE_CACHE_PP_PIPE=0 (or LLAMA_DEFAULTS=legacy / LLAMA_MOE_CACHE_PP_DIRECT=0).
 static constexpr uint32_t k_mgpu_pp_pipe_default_max_ub = 2048u;
+static constexpr size_t   k_mgpu_pp_pipe_delta_mib      = 256u;
+
+static inline size_t mgpu_pp_pipe_min_free_bytes(size_t total_bytes, int32_t fit_margin_free_mib) {
+    constexpr size_t k_card_cap = (size_t) 23552 << 20;
+    size_t base_keep = 0;
+    if (total_bytes > k_card_cap) {
+        base_keep = total_bytes - k_card_cap;
+    } else {
+        const bool small_headless = fit_margin_free_mib > 0 && fit_margin_free_mib <= 500;
+        base_keep = (size_t) (small_headless ? 500u : 1024u) << 20;
+    }
+    return base_keep + (k_mgpu_pp_pipe_delta_mib << 20);
+}
+
+static inline bool mgpu_pp_pipe_tail_must_drop(int64_t rem_tokens, uint32_t ubatch_tokens, int64_t max_batch) {
+    return rem_tokens <= max_batch || (int64_t) ubatch_tokens <= max_batch;
+}
 
 static inline int pp_pipe_env_override() {
     const char * e = std::getenv("LLAMA_MOE_CACHE_PP_PIPE");
@@ -223,6 +240,7 @@ static inline uint32_t mgpu_pp_pipe_max_ub() {
 static inline bool mgpu_pp_pipe_should_engage(
         bool pp_pipe_capable,
         bool full_pipeline_parallel,
+        bool pp_pipe_oom_failed,
         int b1_mode,
         bool pp_direct_eligible,
         bool pp_fill_pending,
@@ -233,7 +251,7 @@ static inline bool mgpu_pp_pipe_should_engage(
         int64_t max_batch,
         bool has_samplers,
         uint32_t n_outputs_all) {
-    if (!pp_pipe_capable || full_pipeline_parallel || b1_mode != 0 || incompatible_feature) {
+    if (!pp_pipe_capable || full_pipeline_parallel || pp_pipe_oom_failed || b1_mode != 0 || incompatible_feature) {
         return false;
     }
     if (!pp_direct_eligible || pp_fill_pending || !pp_direct_all_ready) {

@@ -1597,6 +1597,7 @@ struct ggml_backend_sched {
     struct ggml_hash_set  hash_set;
     int                 * hv_tensor_backend_ids;   // [hash_set.size]
     struct ggml_tensor ** hv_tensor_copies;        // [hash_set.size][n_backends][n_copies]
+    size_t                hv_tensor_copies_cap;    // allocated elements in hv_tensor_copies
     bool                * hv_tensor_requires_copy; // [hash_set.size] decides if input needs to be copied to each split
 
     int * node_backend_ids; // [graph_size]
@@ -1735,6 +1736,7 @@ struct ggml_backend_sched_plan {
     struct ggml_hash_set  hash_set;
     int                 * hv_tensor_backend_ids;
     struct ggml_tensor ** hv_tensor_copies;
+    size_t                hv_tensor_copies_cap;
     bool                * hv_tensor_requires_copy; // upstream: per hash_set, so per plan
     int * node_backend_ids;
     int * leaf_backend_ids;
@@ -4320,7 +4322,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
     sched->hash_set    = ggml_hash_set_new(graph_size);
     sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
-    sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    sched->hv_tensor_copies_cap    = sched->hash_set.size * (size_t) sched->n_backends * (size_t) sched->n_copies;
+    sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hv_tensor_copies_cap * sizeof(struct ggml_tensor *));
     sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
@@ -4855,9 +4858,13 @@ bool ggml_backend_sched_set_n_copies(ggml_backend_sched_t sched, int n_copies) {
         return false;
     }
     const size_t copies_count = sched->hash_set.size * (size_t) sched->n_backends * (size_t) n_copies;
-    struct ggml_tensor ** new_copies = (struct ggml_tensor **) calloc(copies_count, sizeof(struct ggml_tensor *));
-    if (!new_copies) {
-        return false;
+    const bool need_alloc = copies_count > sched->hv_tensor_copies_cap;
+    struct ggml_tensor ** new_copies = NULL;
+    if (need_alloc) {
+        new_copies = (struct ggml_tensor **) calloc(copies_count, sizeof(struct ggml_tensor *));
+        if (!new_copies) {
+            return false;
+        }
     }
     bool created[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES] = {};
     if (n_copies > 1) {
@@ -4902,8 +4909,11 @@ bool ggml_backend_sched_set_n_copies(ggml_backend_sched_t sched, int n_copies) {
             }
         }
     }
-    free(sched->hv_tensor_copies);
-    sched->hv_tensor_copies = new_copies;
+    if (need_alloc) {
+        free(sched->hv_tensor_copies);
+        sched->hv_tensor_copies = new_copies;
+        sched->hv_tensor_copies_cap = copies_count;
+    }
     sched->n_copies = n_copies;
     sched->cur_copy = 0;
     sched->next_copy = 0;
@@ -5061,7 +5071,8 @@ static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend
     p->hash_set.keys = (struct ggml_tensor **) malloc(hash_size * sizeof(struct ggml_tensor *));
     p->hash_set.used = (ggml_bitset_t *) calloc(ggml_bitset_size(hash_size), sizeof(ggml_bitset_t));
     p->hv_tensor_backend_ids = (int *) malloc(hash_size * sizeof(p->hv_tensor_backend_ids[0]));
-    p->hv_tensor_copies      = (ggml_tensor **) malloc(hash_size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    p->hv_tensor_copies_cap  = hash_size * (size_t) sched->n_backends * (size_t) sched->n_copies;
+    p->hv_tensor_copies      = (ggml_tensor **) malloc(p->hv_tensor_copies_cap * sizeof(struct ggml_tensor *));
     p->hv_tensor_requires_copy = (bool *) malloc(hash_size * sizeof(p->hv_tensor_requires_copy[0]));
     const size_t nodes_size = graph_size + graph_size*GGML_SCHED_MAX_SPLIT_INPUTS*2;
     p->node_backend_ids      = (int *) calloc(nodes_size, sizeof(p->node_backend_ids[0]));
@@ -5131,6 +5142,7 @@ bool ggml_backend_sched_plan_select(ggml_backend_sched_t sched, int slot) {
     GGML_SCHED_PLAN_SWAP(hash_set);
     GGML_SCHED_PLAN_SWAP(hv_tensor_backend_ids);
     GGML_SCHED_PLAN_SWAP(hv_tensor_copies);
+    GGML_SCHED_PLAN_SWAP(hv_tensor_copies_cap);
     GGML_SCHED_PLAN_SWAP(hv_tensor_requires_copy);
     GGML_SCHED_PLAN_SWAP(node_backend_ids);
     GGML_SCHED_PLAN_SWAP(leaf_backend_ids);
