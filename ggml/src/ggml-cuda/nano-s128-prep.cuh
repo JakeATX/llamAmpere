@@ -96,28 +96,78 @@ static inline bool nano_s128_prep_cache_enabled() {
     return on;
 }
 
-// Scan ahead in cgraph for an AI65NL MUL_MAT consumer of `producer` (or a contiguous reshape/view alias).
-// Stops early if any non-view compute node overwrites producer->data.
+static inline bool nano_s128_t1_prequant_on() {
+    static const bool on = nano_s128_env_bool("GGML_CUDA_AI65NL_T1_PREQUANT", true);
+    return on;
+}
+
+static inline int64_t nano_s128_t1_min_mk() {
+    static const int64_t v = []() -> int64_t {
+        const char * e = std::getenv("GGML_CUDA_AI65NL_T1_MIN_MK");
+        if (e == nullptr || e[0] == '\0') {
+            return (int64_t) (32LL * 1024 * 1024);
+        }
+        return std::max<int64_t>(0, (int64_t) std::atoll(e));
+    }();
+    return v;
+}
+
+// Types whose MUL_MAT writes AI4_LAYOUT_PLAIN_256 into ctx.ai_prep_cache (which ai65-verify-fast.cu
+// Pass 2 reuses when flag is off). If such a consumer precedes an AI65NL consumer on the same
+// activation, skipping early S128 prep preserves bit-exact parity with flag-off.
+static inline bool nano_s128_is_plain_prep_writer(enum ggml_type t) {
+    return ggml_ai4_is_unit(t) || ggml_ai4v2_rate(t) > 0 ||
+           t == GGML_TYPE_AIF25_U || t == GGML_TYPE_AIF25_U2 ||
+           t == GGML_TYPE_AIF175_U2 || t == GGML_TYPE_AIF25_U2_512;
+}
+
+// Scan ahead in cgraph for an AI65NL MUL_MAT consumer of `producer` (or a contiguous reshape/view alias)
+// that will actually consume the S128_256 ai_prep_cache entry.
+// - At T == 1, matches ai65-verify-fast.cu's M*K >= GGML_CUDA_AI65NL_T1_MIN_MK (default 32M) rule
+//   across single or grouped AI65NL consumers so small T=1 matvecs do not write unread cache slots.
+// - Refuses if an earlier AIT/AI4/AIF consumer of the same activation would write PLAIN_256 first.
+// - Stops early if any non-view compute node overwrites producer->data.
 static inline bool nano_s128_has_ai65nl_consumer(
-        const ggml_cgraph * cgraph, int start_i, const ggml_tensor * producer, int lookahead = 64) {
-    if (cgraph == nullptr || producer == nullptr || producer->data == nullptr) {
+        const ggml_cgraph * cgraph, int start_i, const ggml_tensor * producer, int T, int lookahead = 64) {
+    if (cgraph == nullptr || producer == nullptr || producer->data == nullptr || T <= 0 || T > 8) {
         return false;
     }
+    if (T == 1 && !nano_s128_t1_prequant_on()) {
+        return false;
+    }
+    const int64_t t1_min_mk = (T == 1) ? nano_s128_t1_min_mk() : 0;
+    int64_t t1_mk_sum = 0;
+
     const int limit = std::min(cgraph->n_nodes, start_i + lookahead);
     for (int j = start_i; j < limit; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n == nullptr || n->op == GGML_OP_NONE) {
             continue;
         }
-        if (n->op == GGML_OP_MUL_MAT && n->src[0] != nullptr && n->src[1] != nullptr &&
-                n->src[0]->type == GGML_TYPE_AI65NL) {
+        if (n->op == GGML_OP_MUL_MAT && n->src[0] != nullptr && n->src[1] != nullptr) {
             const ggml_tensor * s1 = n->src[1];
-            if (s1 == producer) {
-                return true;
-            }
-            if ((s1->op == GGML_OP_RESHAPE || s1->op == GGML_OP_VIEW) &&
-                    s1->src[0] == producer && s1->data == producer->data && ggml_is_contiguous(s1)) {
-                return true;
+            const bool uses_prod = (s1 == producer) ||
+                ((s1->op == GGML_OP_RESHAPE || s1->op == GGML_OP_VIEW) &&
+                 s1->src[0] == producer && s1->data == producer->data && ggml_is_contiguous(s1));
+            if (uses_prod) {
+                const ggml_tensor * w = n->src[0];
+                if (nano_s128_is_plain_prep_writer(w->type)) {
+                    return false;
+                }
+                if (w->type == GGML_TYPE_AI65NL) {
+                    if (T > 1) {
+                        return true;
+                    }
+                    if (w->ne[2] == 1 && w->ne[3] == 1 &&
+                            w->ne[1] > 0 && (w->ne[1] & 15) == 0 &&
+                            w->ne[0] > 0 && (w->ne[0] & 127) == 0 &&
+                            ggml_is_contiguous(w)) {
+                        t1_mk_sum += w->ne[1] * w->ne[0];
+                        if (t1_mk_sum >= t1_min_mk) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         if (n->data == producer->data && n->view_src == nullptr &&
@@ -200,7 +250,7 @@ static inline bool nano_s128_reserve_prep_cache(
 #else
 
 static inline bool nano_s128_has_ai65nl_consumer(
-        const ggml_cgraph *, int, const ggml_tensor *, int = 64) {
+        const ggml_cgraph *, int, const ggml_tensor *, int, int = 64) {
     return false;
 }
 

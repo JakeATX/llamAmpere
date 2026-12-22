@@ -13,22 +13,63 @@
 
 #include "nano-hc-ext.cuh"
 #include "nano-s128-prep.cuh"
+#include "hc-fuse.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
 
-static std::atomic<int> g_nano_hc_ext_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>      g_nano_hc_ext_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>      g_nano_hc_ext_s128_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<uint64_t> g_nhce_cnt_total{0};
+static std::atomic<uint64_t> g_nhce_cnt_write{0};
+static std::atomic<uint64_t> g_nhce_cnt_readonly{0};
+static std::atomic<uint64_t> g_nhce_cnt_preadd{0};
+static std::atomic<uint64_t> g_nhce_cnt_read1{0};
+static std::atomic<uint64_t> g_nhce_cnt_postmix{0};
+static std::atomic<uint64_t> g_nhce_cnt_premix{0};
+static std::atomic<uint64_t> g_nhce_cnt_s128{0};
+static std::atomic<uint64_t> g_nhce_cnt_nos128{0};
+static std::atomic<uint64_t> g_nhce_cnt_wide8{0};
+static std::atomic<bool>     g_nhce_atexit_reg{false};
+
+static void nhce_log_stats() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    std::fprintf(stderr,
+        "[NANO-HC-EXT] STATS total=%llu write=%llu readonly=%llu preadd=%llu read1=%llu postmix=%llu premix=%llu s128=%llu nos128=%llu wide8=%llu\n",
+        (unsigned long long) g_nhce_cnt_total.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_write.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_readonly.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_preadd.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_read1.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_postmix.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_premix.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_s128.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_nos128.load(std::memory_order_relaxed),
+        (unsigned long long) g_nhce_cnt_wide8.load(std::memory_order_relaxed));
+    std::fflush(stderr);
+}
+
+static inline void nhce_register_atexit() {
+    if (!g_nhce_atexit_reg.exchange(true, std::memory_order_relaxed)) {
+        std::atexit(nhce_log_stats);
+    }
+}
 
 static inline void nhce_init_logged() {
     static std::atomic<bool> init{false};
     if (!init.exchange(true, std::memory_order_relaxed)) {
         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
             g_nano_hc_ext_logged[d].store(-1, std::memory_order_relaxed);
+            g_nano_hc_ext_s128_logged[d].store(-1, std::memory_order_relaxed);
         }
     }
 }
@@ -306,13 +347,48 @@ static void nhce_launch(
     cudaStream_t stream = ctx.stream();
     const bool qptx = emit_s128 && ggml_cuda_amp_qptx_on();
 
+    nhce_register_atexit();
     nhce_init_logged();
-    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES &&
-            ggml_log_once(g_nano_hc_ext_logged[ctx.device])) {
-        GGML_LOG_INFO("%s: [NANO-HC-EXT] GGML_CUDA_NANO_HC_FUSE_EXT=1 ENGAGED on CUDA%d (E=%lld, T=%lld, write=%d, preadd=%d, read1=%d, mix=%d(post=%d), s128=%d, nodes=%d)\n",
-                __func__, ctx.device, (long long) m.n_embd, (long long) m.n_tokens,
-                (int) m.has_write, (int) m.has_preadd, (int) m.has_read1,
-                (int) m.has_mix, (int) m.mix_is_post, (int) emit_s128, m.n_nodes);
+    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+        if (ggml_log_once(g_nano_hc_ext_logged[ctx.device])) {
+            GGML_LOG_INFO("%s: [NANO-HC-EXT] GGML_CUDA_NANO_HC_FUSE_EXT=1 ENGAGED on CUDA%d (E=%lld, T=%lld, write=%d, preadd=%d, read1=%d, mix=%d(post=%d), s128=%d, nodes=%d)\n",
+                    __func__, ctx.device, (long long) m.n_embd, (long long) m.n_tokens,
+                    (int) m.has_write, (int) m.has_preadd, (int) m.has_read1,
+                    (int) m.has_mix, (int) m.mix_is_post, (int) emit_s128, m.n_nodes);
+        }
+        if (emit_s128 && ggml_log_once(g_nano_hc_ext_s128_logged[ctx.device])) {
+            GGML_LOG_INFO("%s: [NANO-HC-EXT] S128 ENGAGED on CUDA%d (E=%lld, T=%lld, write=%d, preadd=%d, read1=%d, postmix=%d)\n",
+                    __func__, ctx.device, (long long) m.n_embd, (long long) m.n_tokens,
+                    (int) m.has_write, (int) m.has_preadd, (int) m.has_read1, (int) m.mix_is_post);
+        }
+    }
+
+    g_nhce_cnt_total.fetch_add(1, std::memory_order_relaxed);
+    if (m.has_write) {
+        g_nhce_cnt_write.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_nhce_cnt_readonly.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (m.has_preadd) {
+        g_nhce_cnt_preadd.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (m.has_read1) {
+        g_nhce_cnt_read1.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (m.has_mix) {
+        if (m.mix_is_post) {
+            g_nhce_cnt_postmix.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_nhce_cnt_premix.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (emit_s128) {
+        g_nhce_cnt_s128.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_nhce_cnt_nos128.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (m.n_embd > 3 * GGML_CUDA_HC_FUSE_BLOCK_DIM) {
+        g_nhce_cnt_wide8.fetch_add(1, std::memory_order_relaxed);
     }
 
     const int mask = (m.has_write  ? 8 : 0) |
@@ -351,7 +427,7 @@ bool ggml_cuda_nano_hc_ext_enabled() {
 }
 
 int ggml_cuda_try_fuse_nano_hc_ext(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_nano_hc_ext_enabled()) {
+    if (!ggml_cuda_nano_hc_ext_enabled() || !ggml_cuda_hc_fuse_enabled()) {
         return 0;
     }
     if (ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
@@ -367,7 +443,7 @@ int ggml_cuda_try_fuse_nano_hc_ext(ggml_backend_cuda_context & ctx, const ggml_c
     const bool want_s128 =
         m.n_embd <= GGML_CUDA_NANO_HC_EXT_S128_MAX_EMBD && (m.n_embd & 255) == 0 &&
         m.n_tokens >= 1 && m.n_tokens <= GGML_CUDA_HC_FUSE_MAX_TOK &&
-        nano_s128_has_ai65nl_consumer(cgraph, i + n_nodes, m.out0, 96);
+        nano_s128_has_ai65nl_consumer(cgraph, i + n_nodes, m.out0, (int) m.n_tokens, 96);
 
     // Only intercept when at least one extended capability applies; leave plain WRN/WMRN/RN to hc-fuse.cu.
     const bool has_struct_ext = m.has_preadd || m.has_read1 || m.mix_is_post;
@@ -393,7 +469,8 @@ int ggml_cuda_try_fuse_nano_hc_ext(ggml_backend_cuda_context & ctx, const ggml_c
 void ggml_cuda_nano_hc_ext_add_alloc_deps(
         const ggml_cgraph * cgraph,
         ggml_backend_graph_optimize_params * params) {
-    if (!ggml_cuda_nano_hc_ext_enabled() || cgraph == nullptr || params == nullptr || params->add_alloc_dep == nullptr) {
+    if (!ggml_cuda_nano_hc_ext_enabled() || !ggml_cuda_hc_fuse_enabled() ||
+            cgraph == nullptr || params == nullptr || params->add_alloc_dep == nullptr) {
         return;
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {

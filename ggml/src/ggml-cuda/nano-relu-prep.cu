@@ -3,7 +3,9 @@
 // an AI65NL matmul (shared experts + dense FFN in Mistral 5 Nano).
 // Controlled by GGML_CUDA_NANO_RELU_SQR_PREP=1 (default OFF).
 //
-// Bit-exact vs unfused 5-op chain (and k_relu_softcap_sqr_vec4) + k_act_s128_rot256.
+// Bit-exact vs unfused 5-op chain + k_act_s128_rot256 on int/v093-surge (NaN -> 0.0f; reconcile
+// NaN semantics with chain.cu if dfa2ba901 merges).
+// Exact in-place safe (src == dst): no __restrict__ on src/dst, no add_alloc_dep needed.
 // CUDA-graph safe: zero scratch allocation during capture, zero memset, zero host sync.
 
 #include "nano-relu-prep.cuh"
@@ -13,19 +15,49 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
 
 static constexpr int NANO_RELU_PREP_BLOCK = 256;
 
-static std::atomic<int> g_nano_relu_prep_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>      g_nano_relu_prep_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>      g_nano_relu_prep_s128_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<uint64_t> g_nrp_cnt_s128{0};
+static std::atomic<uint64_t> g_nrp_cnt_vec4{0};
+static std::atomic<uint64_t> g_nrp_cnt_scalar{0};
+static std::atomic<bool>     g_nrp_atexit_reg{false};
+
+static void nrp_log_stats() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const uint64_t s128   = g_nrp_cnt_s128.load(std::memory_order_relaxed);
+    const uint64_t vec4   = g_nrp_cnt_vec4.load(std::memory_order_relaxed);
+    const uint64_t scalar = g_nrp_cnt_scalar.load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+        "[NANO-RELU-PREP] STATS total=%llu s128=%llu vec4=%llu scalar=%llu\n",
+        (unsigned long long) (s128 + vec4 + scalar),
+        (unsigned long long) s128,
+        (unsigned long long) vec4,
+        (unsigned long long) scalar);
+    std::fflush(stderr);
+}
+
+static inline void nrp_register_atexit() {
+    if (!g_nrp_atexit_reg.exchange(true, std::memory_order_relaxed)) {
+        std::atexit(nrp_log_stats);
+    }
+}
 
 static inline void nrp_init_logged() {
     static std::atomic<bool> init{false};
     if (!init.exchange(true, std::memory_order_relaxed)) {
         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
             g_nano_relu_prep_logged[d].store(-1, std::memory_order_relaxed);
+            g_nano_relu_prep_s128_logged[d].store(-1, std::memory_order_relaxed);
         }
     }
 }
@@ -71,12 +103,13 @@ static __device__ __forceinline__ float nrp_relu_softcap_sqr_f32(float x, float 
     return __fmul_rn(t, t);
 }
 
+// No __restrict__ on src/dst: exact in-place aliasing (src == dst) is the common path.
 static __global__ void __launch_bounds__(NANO_RELU_PREP_BLOCK, 4)
-k_nano_relu_softcap_sqr_vec4(const float4 * __restrict__ src,
-                             float4       * __restrict__ dst,
-                             const float                 inv_cap,
-                             const float                 cap,
-                             const int64_t               n4) {
+k_nano_relu_softcap_sqr_vec4(const float4 * src,
+                             float4       * dst,
+                             const float    inv_cap,
+                             const float    cap,
+                             const int64_t  n4) {
     const int64_t i = (int64_t) blockIdx.x * NANO_RELU_PREP_BLOCK + threadIdx.x;
     if (i >= n4) {
         return;
@@ -91,11 +124,11 @@ k_nano_relu_softcap_sqr_vec4(const float4 * __restrict__ src,
 }
 
 static __global__ void __launch_bounds__(NANO_RELU_PREP_BLOCK, 4)
-k_nano_relu_softcap_sqr_scalar(const float * __restrict__ src,
-                               float       * __restrict__ dst,
-                               const float                inv_cap,
-                               const float                cap,
-                               const int64_t              n) {
+k_nano_relu_softcap_sqr_scalar(const float * src,
+                               float       * dst,
+                               const float   inv_cap,
+                               const float   cap,
+                               const int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * NANO_RELU_PREP_BLOCK + threadIdx.x;
     if (i >= n) {
         return;
@@ -106,8 +139,8 @@ k_nano_relu_softcap_sqr_scalar(const float * __restrict__ src,
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 template <bool ALIGNED16, bool QPTX>
 static __global__ void __launch_bounds__(256)
-k_nano_relu_softcap_sqr_s128(const float  * __restrict__ src,
-                             float        * __restrict__ dst,
+k_nano_relu_softcap_sqr_s128(const float  * src,
+                             float        * dst,
                              int8_t       * __restrict__ Xq,
                              float        * __restrict__ Xs,
                              const float                 inv_cap,
@@ -194,16 +227,22 @@ int ggml_cuda_try_fuse_nano_relu_prep(ggml_backend_cuda_context & ctx, const ggm
     bool emit_s128 = false;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (m.ne0 > 0 && (m.ne0 & 255) == 0 && m.n_rows >= 1 && m.n_rows <= 8 &&
-            nano_s128_has_ai65nl_consumer(cgraph, i + n_nodes, m.dst, 16)) {
+            nano_s128_has_ai65nl_consumer(cgraph, i + n_nodes, m.dst, (int) m.n_rows, 16)) {
         emit_s128 = nano_s128_reserve_prep_cache(ctx, m.dst, (int) m.n_rows, (int) m.ne0, Xq, Xs);
     }
 #endif
 
+    nrp_register_atexit();
     nrp_init_logged();
-    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES &&
-            ggml_log_once(g_nano_relu_prep_logged[ctx.device])) {
-        GGML_LOG_INFO("%s: [NANO-RELU-PREP] GGML_CUDA_NANO_RELU_SQR_PREP=1 ENGAGED on CUDA%d (K=%lld, T=%lld, cap=%.1f, s128=%d)\n",
-                __func__, ctx.device, (long long) m.ne0, (long long) m.n_rows, m.cap, (int) emit_s128);
+    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+        if (ggml_log_once(g_nano_relu_prep_logged[ctx.device])) {
+            GGML_LOG_INFO("%s: [NANO-RELU-PREP] GGML_CUDA_NANO_RELU_SQR_PREP=1 ENGAGED on CUDA%d (K=%lld, T=%lld, cap=%.1f, s128=%d)\n",
+                    __func__, ctx.device, (long long) m.ne0, (long long) m.n_rows, m.cap, (int) emit_s128);
+        }
+        if (emit_s128 && ggml_log_once(g_nano_relu_prep_s128_logged[ctx.device])) {
+            GGML_LOG_INFO("%s: [NANO-RELU-PREP] S128 ENGAGED on CUDA%d (K=%lld, T=%lld, cap=%.1f)\n",
+                    __func__, ctx.device, (long long) m.ne0, (long long) m.n_rows, m.cap);
+        }
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -230,6 +269,7 @@ int ggml_cuda_try_fuse_nano_relu_prep(ggml_backend_cuda_context & ctx, const ggm
         }
         CUDA_CHECK(cudaGetLastError());
         ctx.fusion_stats.ai_prep_runs++;
+        g_nrp_cnt_s128.fetch_add(1, std::memory_order_relaxed);
         return n_nodes - 1;
     }
 #endif
@@ -239,30 +279,13 @@ int ggml_cuda_try_fuse_nano_relu_prep(ggml_backend_cuda_context & ctx, const ggm
         const int64_t nblocks = (n4 + NANO_RELU_PREP_BLOCK - 1) / NANO_RELU_PREP_BLOCK;
         k_nano_relu_softcap_sqr_vec4<<<(unsigned int) nblocks, NANO_RELU_PREP_BLOCK, 0, stream>>>(
                 (const float4 *) src_p, (float4 *) dst_p, m.inv_cap, m.cap, n4);
+        g_nrp_cnt_vec4.fetch_add(1, std::memory_order_relaxed);
     } else {
         const int64_t nblocks = (m.n_elems + NANO_RELU_PREP_BLOCK - 1) / NANO_RELU_PREP_BLOCK;
         k_nano_relu_softcap_sqr_scalar<<<(unsigned int) nblocks, NANO_RELU_PREP_BLOCK, 0, stream>>>(
                 src_p, dst_p, m.inv_cap, m.cap, m.n_elems);
+        g_nrp_cnt_scalar.fetch_add(1, std::memory_order_relaxed);
     }
     CUDA_CHECK(cudaGetLastError());
     return n_nodes - 1;
-}
-
-void ggml_cuda_nano_relu_prep_add_alloc_deps(
-        const ggml_cgraph * cgraph,
-        ggml_backend_graph_optimize_params * params) {
-    if (!ggml_cuda_nano_relu_prep_enabled() || cgraph == nullptr || params == nullptr || params->add_alloc_dep == nullptr) {
-        return;
-    }
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_cuda_nano_relu_prep_match m;
-        const int n_nodes = ggml_cuda_match_nano_relu_prep(cgraph, i, m);
-        if (n_nodes != 5) {
-            continue;
-        }
-        if (m.src != nullptr && m.dst != nullptr) {
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(m.src), m.dst);
-        }
-        i += n_nodes - 1;
-    }
 }

@@ -26382,10 +26382,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_nano_hc_ext_add_alloc_deps(cgraph, params);
     }
 
-    if (!disable_fusion && ggml_cuda_nano_relu_prep_enabled()) {
-        ggml_cuda_nano_relu_prep_add_alloc_deps(cgraph, params);
-    }
-
     if (!disable_fusion && ggml_cuda_hc_fuse_enabled()) {
         ggml_cuda_hc_fuse_add_alloc_deps(cgraph, params);
     }

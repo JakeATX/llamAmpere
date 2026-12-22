@@ -11,11 +11,42 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
 
-static std::atomic<int> g_nano_bucket_remap_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>      g_nano_bucket_remap_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<uint64_t> g_nbr_cnt_small64{0};
+static std::atomic<uint64_t> g_nbr_cnt_wide256{0};
+static std::atomic<uint64_t> g_nbr_cnt_strided{0};
+static std::atomic<uint64_t> g_nbr_cnt_contig{0};
+static std::atomic<bool>     g_nbr_atexit_reg{false};
+
+static void nbr_log_stats() {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const uint64_t small64 = g_nbr_cnt_small64.load(std::memory_order_relaxed);
+    const uint64_t wide256 = g_nbr_cnt_wide256.load(std::memory_order_relaxed);
+    const uint64_t strided = g_nbr_cnt_strided.load(std::memory_order_relaxed);
+    const uint64_t contig  = g_nbr_cnt_contig.load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+        "[NANO-BUCKET-REMAP] STATS total=%llu small64=%llu wide256=%llu strided=%llu contig=%llu\n",
+        (unsigned long long) (small64 + wide256),
+        (unsigned long long) small64,
+        (unsigned long long) wide256,
+        (unsigned long long) strided,
+        (unsigned long long) contig);
+    std::fflush(stderr);
+}
+
+static inline void nbr_register_atexit() {
+    if (!g_nbr_atexit_reg.exchange(true, std::memory_order_relaxed)) {
+        std::atexit(nbr_log_stats);
+    }
+}
 
 static inline void nbr_init_logged() {
     static std::atomic<bool> init{false};
@@ -63,6 +94,9 @@ static bool nbr_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a0 < b0 + bl && b0 < a0 + al;
 }
 
+// Note: id < 0 and id == n_expert map to sentinel index n_expert (-> -1) in both paths.
+// Corrupt id > n_expert also clamps to sentinel n_expert (-> -1) here rather than performing
+// an out-of-bounds GET_ROWS read as the unfused chain would.
 static __global__ void __launch_bounds__(256, 4)
 k_nano_bucket_remap(const int32_t * __restrict__ src_ids,
                     const float   * __restrict__ map_f32,
@@ -108,6 +142,7 @@ int ggml_cuda_try_fuse_nano_bucket_remap(ggml_backend_cuda_context & ctx, const 
         return 0;
     }
 
+    nbr_register_atexit();
     nbr_init_logged();
     if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES &&
             ggml_log_once(g_nano_bucket_remap_logged[ctx.device])) {
@@ -128,6 +163,16 @@ int ggml_cuda_try_fuse_nano_bucket_remap(ggml_backend_cuda_context & ctx, const 
             (int) m.src_s1,
             (int) m.n_expert);
     CUDA_CHECK(cudaGetLastError());
+    if (bdim == 64) {
+        g_nbr_cnt_small64.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_nbr_cnt_wide256.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (m.src_s1 != m.n_used) {
+        g_nbr_cnt_strided.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_nbr_cnt_contig.fetch_add(1, std::memory_order_relaxed);
+    }
     return n_nodes - 1;
 }
 

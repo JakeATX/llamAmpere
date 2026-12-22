@@ -156,6 +156,18 @@ static void test_bucket_remap_case(int64_t E, int64_t n_used, int64_t T, bool st
         CHECK(emu[(size_t) k] == ref[k]);
     }
 
+    // Verify out-of-range id >= E clamps to sentinel E (-> -1) in host_emu.
+    {
+        std::vector<int32_t> oor_in = { -1, 0, (int32_t) (E - 1), (int32_t) E, (int32_t) (E + 7) };
+        std::vector<int32_t> oor_out(oor_in.size(), -999);
+        ggml_cuda_nano_bucket_remap_host_emu(
+                oor_in.data(), (const float *) m.map_f32->data, oor_out.data(),
+                (int64_t) oor_in.size(), 1, (int64_t) oor_in.size(), E);
+        CHECK(oor_out[0] == -1);
+        CHECK(oor_out[3] == -1);
+        CHECK(oor_out[4] == -1);
+    }
+
     // Adversarial: mark an intermediate node as OUTPUT -> matcher must reject.
     for (int i = 0; i < gf->n_nodes; ++i) {
         if (gf->nodes[i]->op == GGML_OP_GET_ROWS) {
@@ -375,6 +387,11 @@ static void test_relu_prep_case(int64_t K, int64_t T, float cap) {
             CHECK(fabsf(got - ref[k]) <= 1e-5f);
         }
     }
+
+    // Verify all 5 matched ops are ggml_op_can_inplace (invariant relied on for dropping add_alloc_dep).
+    CHECK(ggml_op_can_inplace(GGML_OP_SCALE));
+    CHECK(ggml_op_can_inplace(GGML_OP_UNARY));
+    CHECK(ggml_op_can_inplace(GGML_OP_SQR));
 
     // Adversarial: mark tanh intermediate as OUTPUT -> must reject
     th->flags |= GGML_TENSOR_FLAG_OUTPUT;
