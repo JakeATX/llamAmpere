@@ -193,9 +193,13 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     llama_token_data_array_partial_sort_impl(cur, npartial, res);
 }
 
+static inline float llama_logit_sort_key(float v) {
+    return std::isnan(v) ? -INFINITY : v;
+}
+
 static void llama_token_data_array_partial_sort_impl(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+        return llama_logit_sort_key(a.logit) > llama_logit_sort_key(b.logit);
     };
 
     constexpr int   nbuckets     = 128;
@@ -213,8 +217,15 @@ static void llama_token_data_array_partial_sort_impl(const llama_token_data_arra
 
     for (int i = 0; i < (int)cur.size; ++i) {
         const float val = cur.data[i].logit;
-        int ib = int(bucket_scale * val + bucket_inter); //nbuckets * (val - bucket_low) / (bucket_high - bucket_low);
-        ib = std::max(0, std::min(nbuckets - 1, ib));
+        int ib;
+        if (std::isnan(val) || val <= bucket_low) {
+            ib = 0;
+        } else if (val >= bucket_high) {
+            ib = nbuckets - 1;
+        } else {
+            ib = int(bucket_scale * val + bucket_inter); //nbuckets * (val - bucket_low) / (bucket_high - bucket_low);
+            ib = std::max(0, std::min(nbuckets - 1, ib));
+        }
         bucket_idx.push_back(ib);
         ++histo[ib];
     }
@@ -252,8 +263,18 @@ static void llama_token_data_array_partial_sort_impl(const llama_token_data_arra
 
 // reduces the size of cur_p to npartial, keeping only the top npartial elements
 static void llama_token_data_array_partial_sort_inplace(llama_token_data_array * cur_p, int npartial) {
+    if (cur_p->size == 0 || npartial <= 0) {
+        if (npartial <= 0) {
+            cur_p->size = 0;
+        }
+        cur_p->sorted = true;
+        return;
+    }
+
+    npartial = std::min(npartial, (int) cur_p->size);
+
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+        return llama_logit_sort_key(a.logit) > llama_logit_sort_key(b.logit);
     };
 
     if (npartial <= 128) {
@@ -359,19 +380,52 @@ static void llama_sampler_softmax_impl(llama_token_data_array * cur_p, bool do_s
         llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
     }
 
-    float max_l = cur_p->data[0].logit;
-    if (!cur_p->sorted) {
-        for (size_t i = 1; i < cur_p->size; ++i) {
-            max_l = std::max(max_l, cur_p->data[i].logit);
+    float  max_l     = -INFINITY;
+    size_t n_pos_inf = 0;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (std::isfinite(l)) {
+            if (l > max_l) {
+                max_l = l;
+            }
+        } else if (l == INFINITY) {
+            ++n_pos_inf;
         }
+    }
+
+    // One or more +Inf logits take all probability mass evenly; NaN and finite entries get 0.
+    if (n_pos_inf > 0) {
+        const float p_inf = 1.0f / (float) n_pos_inf;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            cur_p->data[i].p = (cur_p->data[i].logit == INFINITY) ? p_inf : 0.0f;
+        }
+        return;
+    }
+
+    // All logits are NaN or -Inf: fall back deterministically to uniform finite weights.
+    if (!std::isfinite(max_l)) {
+        const float u = 1.0f / (float) cur_p->size;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            cur_p->data[i].p = u;
+        }
+        return;
     }
 
     float cum_sum = 0.0f;
 
     for (size_t i = 0; i < cur_p->size; ++i) {
-        float p = expf(cur_p->data[i].logit - max_l);
+        const float l = cur_p->data[i].logit;
+        const float p = std::isfinite(l) ? expf(l - max_l) : 0.0f;
         cur_p->data[i].p = p;
         cum_sum += p;
+    }
+
+    if (!(cum_sum > 0.0f) || !std::isfinite(cum_sum)) {
+        const float u = 1.0f / (float) cur_p->size;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            cur_p->data[i].p = u;
+        }
+        return;
     }
 
     for (size_t i = 0; i < cur_p->size; ++i) {
@@ -384,7 +438,7 @@ static void llama_sampler_top_k_impl(llama_token_data_array * cur_p, int32_t k) 
     //     return;
     // }
 
-    if (k <= 0) {
+    if (k <= 0 || cur_p->size == 0) {
         return;
     }
 
