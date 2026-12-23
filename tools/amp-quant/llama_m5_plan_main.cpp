@@ -313,7 +313,7 @@ bool read_budget_file(const std::string & path, uint64_t & expert_bytes_max, std
 
 } // namespace
 
-bool paths_alias(const std::string & x, const std::string & y) {
+static bool paths_alias(const std::string & x, const std::string & y) {
     if (x.empty() || y.empty()) return false;
     std::error_code e1, e2, e3;
     const fs::path px = fs::weakly_canonical(fs::path(x), e1), py = fs::weakly_canonical(fs::path(y), e2);
