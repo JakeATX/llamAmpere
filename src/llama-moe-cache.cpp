@@ -2915,6 +2915,12 @@ struct llama_moe_cache::impl {
             return;
         }
         auto all_merged = collect_merged_pins(-1);
+        if (!llama_moe_og::pin_room(all_merged)) {
+            og_shared_unpin = nullptr;
+            og_devs.clear();
+            og_ram_stage_clear();
+            return;
+        }
         og_shared_pins.reserve(all_merged.size());
         for (const auto & p : all_merged) {
             void * dev_ptr = nullptr;
