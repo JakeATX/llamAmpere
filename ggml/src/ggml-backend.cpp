@@ -3913,6 +3913,9 @@ struct ggml_pipe_tail_split {
     struct ggml_cgraph                  graph    = {};
     std::vector<struct ggml_tensor *>   weight_inputs;
     std::vector<struct ggml_tensor *>   weight_cpys;
+    std::vector<struct ggml_tensor *>   hash_keys;
+    std::vector<ggml_bitset_t>          hash_used;
+    std::vector<int32_t>                use_counts;
 };
 
 struct ggml_pipe_tail_slot {
@@ -4474,6 +4477,30 @@ static bool ggml_pipe_tail_snapshot(
         out_sp.graph.n_leafs = sp->graph.n_leafs;
         out_sp.graph.order   = sp->graph.order;
         out_sp.graph.uid     = sp->graph.uid;
+        const size_t hsz = sp->graph.visited_hash_set.size;
+        if (hsz > 0 && sp->graph.visited_hash_set.used != NULL && sp->graph.visited_hash_set.keys != NULL) {
+            out_sp.hash_keys.assign(hsz, NULL);
+            out_sp.hash_used.assign(ggml_bitset_size(hsz), 0);
+            out_sp.use_counts.assign(hsz, 0);
+            out_sp.graph.visited_hash_set.size = hsz;
+            out_sp.graph.visited_hash_set.used = out_sp.hash_used.data();
+            out_sp.graph.visited_hash_set.keys = out_sp.hash_keys.data();
+            out_sp.graph.use_counts            = sp->graph.use_counts != NULL ? out_sp.use_counts.data() : NULL;
+            for (size_t old_pos = 0; old_pos < hsz; ++old_pos) {
+                if (!ggml_bitset_get(sp->graph.visited_hash_set.used, old_pos)) {
+                    continue;
+                }
+                struct ggml_tensor * remapped = remap(sp->graph.visited_hash_set.keys[old_pos]);
+                if (remapped == NULL) {
+                    continue;
+                }
+                const size_t new_pos = ggml_hash_find_or_insert(&out_sp.graph.visited_hash_set, remapped);
+                GGML_ASSERT(new_pos != GGML_HASHSET_FULL);
+                if (sp->graph.use_counts != NULL) {
+                    out_sp.use_counts[new_pos] = sp->graph.use_counts[old_pos];
+                }
+            }
+        }
         for (int iid = 0; iid < sp->n_inputs; ++iid) {
             struct ggml_tensor * inp = sp->inputs[iid];
             if (ggml_backend_sched_is_host_weight(inp) && sched->hv_tensor_requires_copy[hash_id(inp)]) {
@@ -4487,8 +4514,16 @@ static bool ggml_pipe_tail_snapshot(
     for (size_t i = 0; i < slot.splits.size(); ++i) {
         const auto [n_off, n_cnt] = slot.split_node_ranges[i];
         const auto [l_off, l_cnt] = slot.split_leaf_ranges[i];
-        slot.splits[i].graph.nodes = n_cnt > 0 ? &slot.graph_ptrs[n_off] : NULL;
-        slot.splits[i].graph.leafs = l_cnt > 0 ? &slot.graph_ptrs[l_off] : NULL;
+        auto & sp = slot.splits[i];
+        sp.graph.nodes = n_cnt > 0 ? &slot.graph_ptrs[n_off] : NULL;
+        sp.graph.leafs = l_cnt > 0 ? &slot.graph_ptrs[l_off] : NULL;
+        if (!sp.hash_keys.empty()) {
+            sp.graph.visited_hash_set.used = sp.hash_used.data();
+            sp.graph.visited_hash_set.keys = sp.hash_keys.data();
+            if (!sp.use_counts.empty() && sp.graph.use_counts != NULL) {
+                sp.graph.use_counts = sp.use_counts.data();
+            }
+        }
     }
     slot.stage_items.reserve(raw_stage.size());
     for (const auto & s : raw_stage) {
