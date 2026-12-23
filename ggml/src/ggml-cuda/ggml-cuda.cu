@@ -108,6 +108,8 @@
 #include "ggml-cuda/gumbel-sample.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
+#include "ggml-cuda/pos-mask.cuh"
+#include "ggml-cuda/mmq-act-share.cuh"
 #include "ggml-cuda/mtp-draft-ahead.cuh"
 #include "ggml-cuda/m5-res.cuh"
 #include "ggml-cuda/nano-hc-tail.cuh"
@@ -1901,6 +1903,7 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
     moe_tables_retired.clear();
     moe_slabs.clear();
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_mmq_act_share_free(this);
     ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
 
@@ -1932,6 +1935,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ink_ai4_preq_free(this);
     ggml_cuda_ai4_exp_turbo_free(this);
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_mmq_act_share_free(this);
     ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
     ggml_cuda_moe_og_exact_free(this);
@@ -5940,7 +5944,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return;
         }
         GGML_CUDA_PATH_FAM("mmq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_mmq_act_share_allow(src1 == src1_ ? src1 : nullptr);
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        ggml_cuda_mmq_act_share_allow(nullptr);
         if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] > 1) {
             ctx.fusion_stats.verify_mmq++;
         }
@@ -30434,6 +30440,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_gpu_mask_launch_count") == 0) {
         return (void *) ggml_cuda_gpu_mask_launch_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pos_mask_fill") == 0) {
+        return (void *) ggml_backend_cuda_pos_mask_fill;
     }
     if (strcmp(name, "ggml_backend_cuda_mtp_draft_ahead_prep") == 0) {
         return (void *) ggml_backend_cuda_mtp_draft_ahead_prep;

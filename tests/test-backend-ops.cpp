@@ -53516,6 +53516,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {61*4096 + 1, 3, 1, 1}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 4, 1, 1}, k, true));
     }
+    // GGML_CUDA_TOPK_BISECT=1 (wide rows, k 65-128): several rows, a short last tile, ties, the largest row it takes
+    for (int k : {65, 100, 128}) {
+        for (int nrows : {1, 5, 32}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, nrows, 1, 1}, k));
+        }
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {61*4096 + 1, 3, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 4, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {64*4096, 2, 1, 1}, k, true));
+    }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
     // [QSA tie] the shapes GGML_CUDA_TOPK_TIE_KEY=1 sends to the key paths (default off: these take the default paths):

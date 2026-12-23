@@ -1442,13 +1442,23 @@ struct llama_sampler * common_sampler_get_backend_verify(struct common_sampler *
     return gsmpl->chain;
 }
 
+// LLAMA_TOPK_K128=1 lets the plain (non tool-GPU) top-k handoff export up to 128 candidates per row; pair it with
+// GGML_CUDA_TOPK_BISECT=1 so wide rows at K > 64 take the exact bisection top-k instead of a full-row sort
+static int32_t common_sampler_topk_kmax(const bool tool_gpu) {
+    static const bool k128 = [] {
+        const char * e = std::getenv("LLAMA_TOPK_K128");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return k128 && !tool_gpu ? 128 : 64;
+}
+
 static struct llama_sampler * common_sampler_build_topk_backend(
         struct common_sampler * gsmpl,
         const struct llama_model * model,
         const std::vector<llama_token> & extra_bans) {
     const bool tool_gpu = llama_sampler_tool_gpu_enabled();
     const int32_t eff_k = tool_gpu ? gsmpl->gpu_top_k : gsmpl->fused_top_k;
-    if (eff_k <= 0 || eff_k > 64) {
+    if (eff_k <= 0 || eff_k > common_sampler_topk_kmax(tool_gpu)) {
         return nullptr;
     }
     if (!tool_gpu) {
@@ -1538,7 +1548,7 @@ struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * g
     // [HOSTGAP08] K > 64 keeps the full-row path: the card's wide-row top-k at K > 64 is the radix select or a full sort
     const bool tool_gpu = llama_sampler_tool_gpu_enabled();
     const int32_t eff_k = !gsmpl ? 0 : (tool_gpu ? gsmpl->gpu_top_k : gsmpl->fused_top_k);
-    if (!gsmpl || !model || (!tool_gpu && (gsmpl->grmr || gsmpl->rbudget)) || eff_k <= 0 || eff_k > 64 ||
+    if (!gsmpl || !model || (!tool_gpu && (gsmpl->grmr || gsmpl->rbudget)) || eff_k <= 0 || eff_k > common_sampler_topk_kmax(tool_gpu) ||
             (!tool_gpu && gsmpl->params.temp <= 0.0f) || gsmpl->params.mirostat != 0 || gsmpl->params.n_probs != 0) {
         return nullptr;
     }
@@ -1586,7 +1596,7 @@ bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std
 }
 
 struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model) {
-    if (!gsmpl || !model || gsmpl->grmr || !gsmpl->rbudget || gsmpl->fused_top_k <= 0 || gsmpl->fused_top_k > 64 ||
+    if (!gsmpl || !model || gsmpl->grmr || !gsmpl->rbudget || gsmpl->fused_top_k <= 0 || gsmpl->fused_top_k > common_sampler_topk_kmax(false) ||
             gsmpl->params.temp <= 0.0f || gsmpl->params.mirostat != 0 || gsmpl->params.n_probs != 0) {
         return nullptr;
     }

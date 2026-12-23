@@ -1052,6 +1052,7 @@ llama_build_and_test(test-draft-vocab-hot.cpp)
 llama_build_and_test(test-draft-vocab-compact.cpp)
 llama_build_and_test(test-nano-draft-shortlist.cpp)
 llama_build_and_test(test-spec-tree-light.cpp) # TREELITE-b: leaf layout, leaf conv window graph (CPU), leaf pick
+llama_build_and_test(test-spec-tree-ctx.cpp) # LLAMA_SPEC_TREE_CTX: context-dependent tree width (threshold ramp, verify-cost budget)
 llama_build_and_test(test-nmse-masked-inf.cpp)
 if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build(test-moe-cache.cpp)
@@ -1457,6 +1458,17 @@ target_link_libraries(test-gpu-mask-cpu PRIVATE ggml-base)
 target_include_directories(test-gpu-mask-cpu PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/include)
 target_compile_features(test-gpu-mask-cpu PRIVATE cxx_std_17)
 llama_test(test-gpu-mask-cpu LABEL "main;cpu")
+
+# LLAMA_KQ_POSMASK: position-compare mask descriptor vs the host mask rule, and the kernel's ballot packing (CPU only)
+add_executable(test-pos-mask test-pos-mask.cpp)
+target_link_libraries(test-pos-mask PRIVATE ggml-base)
+target_include_directories(test-pos-mask PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_features(test-pos-mask PRIVATE cxx_std_17)
+llama_test(test-pos-mask LABEL "main;cpu")
+
+add_executable(test-topk-bisect test-topk-bisect.cpp)
+target_compile_features(test-topk-bisect PRIVATE cxx_std_17)
+llama_test(test-topk-bisect LABEL "main;cpu")
 
 # Pure-CPU regression test for per-graph backend sampler input isolation across VGRAPH slots
 if (NOT WIN32)
