@@ -5771,7 +5771,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (src0->type == GGML_TYPE_AI8H) {
         GGML_CUDA_PATH_FAM("ai8h:entry", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_ai8h_act_share_allow(src1 == src1_ ? src1 : nullptr);
         ggml_cuda_op_mul_mat_ai8h(ctx, src0, src1, dst);
+        ggml_cuda_ai8h_act_share_allow(nullptr);
         return;
     }
     if (src0->type == GGML_TYPE_S4G64) {

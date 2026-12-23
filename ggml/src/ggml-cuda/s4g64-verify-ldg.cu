@@ -59,6 +59,7 @@ namespace {
 struct s4g64_share_entry {
     const ggml_tensor * src1     = nullptr;
     const void *        data     = nullptr;
+    int                 kind     = 0;   // 0 = S4G64 D*H64 + A8, 1/2 = AI8H rot-quant (act span 32/128)
     uint64_t            epoch    = 0;
     cudaStream_t        stream   = nullptr;
     int                 K        = 0;
@@ -77,6 +78,7 @@ struct s4g64_share_state {
 };
 
 thread_local const ggml_tensor * g_s4g64_share_allowed = nullptr;
+thread_local const ggml_tensor * g_ai8h_share_allowed  = nullptr;
 std::mutex                                                     g_s4g64_share_mu;
 std::map<const ggml_backend_cuda_context *, s4g64_share_state> g_s4g64_share;
 
@@ -97,17 +99,12 @@ void ggml_cuda_s4g64_act_share_allow(const ggml_tensor * src1) {
     g_s4g64_share_allowed = src1;
 }
 
-char * ggml_cuda_s4g64_act_share(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit) {
-    hit = false;
-    if (!ggml_cuda_s4g64_act_share_enabled() || src1 == nullptr || src1 != g_s4g64_share_allowed ||
-            ctx.scratch_borrowed || ctx.curr_stream_no != 0 || src1->data == nullptr) {
-        return nullptr;
-    }
+static char * act_share_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit, int kind) {
     cudaStream_t stream = ctx.stream();
     std::lock_guard<std::mutex> lock(g_s4g64_share_mu);
     s4g64_share_state & st = g_s4g64_share[&ctx];
     for (auto & e : st.entries) {
-        if (e.ptr != nullptr && e.epoch == ctx.graph_epoch && e.src1 == src1 && e.data == src1->data && e.stream == stream &&
+        if (e.ptr != nullptr && e.epoch == ctx.graph_epoch && e.src1 == src1 && e.data == src1->data && e.stream == stream && e.kind == kind &&
                 e.K == K && e.N == N && e.dev == ctx.device && e.cap >= need) {
             e.last_use = ++st.tick;
             hit = true;
@@ -142,12 +139,47 @@ char * ggml_cuda_s4g64_act_share(ggml_backend_cuda_context & ctx, const ggml_ten
     }
     v->src1     = src1;
     v->data     = src1->data;
+    v->kind     = kind;
     v->epoch    = ctx.graph_epoch;
     v->stream   = stream;
     v->K        = K;
     v->N        = N;
     v->last_use = ++st.tick;
     return v->ptr;
+}
+
+char * ggml_cuda_s4g64_act_share(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit) {
+    hit = false;
+    if (!ggml_cuda_s4g64_act_share_enabled() || src1 == nullptr || src1 != g_s4g64_share_allowed ||
+            ctx.scratch_borrowed || ctx.curr_stream_no != 0 || src1->data == nullptr) {
+        return nullptr;
+    }
+    return act_share_impl(ctx, src1, K, N, need, hit, 0);
+}
+
+// ---- AI8H activation share: attn_k + attn_v (and any other AI8H readers of one src1) quantize it once ----
+bool ggml_cuda_ai8h_act_share_enabled() {
+    static const bool on = [] {
+        const bool v = s4g64_vldg_env_int("GGML_CUDA_AI8H_ACT_SHARE", 0) != 0;
+        if (v) {
+            GGML_LOG_INFO("ai8h: ACT_SHARE ENGAGED (GGML_CUDA_AI8H_ACT_SHARE=1): one rot-quant writer per shared src1\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
+void ggml_cuda_ai8h_act_share_allow(const ggml_tensor * src1) {
+    g_ai8h_share_allowed = src1;
+}
+
+char * ggml_cuda_ai8h_act_share(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit, int act_span) {
+    hit = false;
+    if (!ggml_cuda_ai8h_act_share_enabled() || src1 == nullptr || src1 != g_ai8h_share_allowed ||
+            ctx.scratch_borrowed || ctx.curr_stream_no != 0 || src1->data == nullptr) {
+        return nullptr;
+    }
+    return act_share_impl(ctx, src1, K, N, need, hit, act_span == 128 ? 2 : 1);
 }
 
 void ggml_cuda_s4g64_act_share_free(ggml_backend_cuda_context * ctx) {

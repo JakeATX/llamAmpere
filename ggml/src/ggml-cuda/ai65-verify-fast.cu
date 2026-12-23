@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ampere-opt.cuh"
 #include "ai65-verify-fast.cuh"
+#include "ai65-verify-ldg.cuh"
 #include "ai4.cuh"
 #include "unary.cuh"
 #include "../ggml-ai65nl.h"
@@ -2154,6 +2155,11 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     }
 
     auto dispatch_imma = [&](const int8_t * qp, const float * sp, bool s256) {
+        // GGML_CUDA_AI65NL_VLDG=1: LDG-streaming kernel (no SMEM weight ring); narrow split-K shapes keep SK=2
+        if (!use_sk && ggml_cuda_ai65nl_vldg_enabled() &&
+                ggml_cuda_ai65nl_vldg_try(W, qp, sp, Y, M, K, T, s256, nsm, stream)) {
+            return;
+        }
         const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
         if (use_sk) {
             if (s256) {

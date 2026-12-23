@@ -32,3 +32,9 @@ void ggml_cuda_s4g64_act_share_allow(const ggml_tensor * src1);
 // persistent buffer of >= need bytes for (x_q, xs) of src1; hit = it already holds the writer output for this eval
 char * ggml_cuda_s4g64_act_share(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit);
 void   ggml_cuda_s4g64_act_share_free(ggml_backend_cuda_context * ctx);
+
+// GGML_CUDA_AI8H_ACT_SHARE=1 (default off): AI8H readers of one src1 (attn_k + attn_v) share the rot-quant output
+// (same cache as the S4G64 share, keyed by format so an S4G64 reader of the same src1 never sees AI8H bytes).
+bool ggml_cuda_ai8h_act_share_enabled();
+void ggml_cuda_ai8h_act_share_allow(const ggml_tensor * src1);
+char * ggml_cuda_ai8h_act_share(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit, int act_span);
