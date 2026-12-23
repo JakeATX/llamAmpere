@@ -61,6 +61,7 @@
 #include "spec-tree.h"
 #include "spec-tree1seq.h"
 #include "spec-tree-light.h"
+#include "spec-tree-ctx.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-internal.h"
@@ -4826,6 +4827,11 @@ private:
                 params.speculative.hybrid_ngram = 0;
                 SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode, copy-first and hybrid-ngram off)\n",
                         spec_tree_n, common_spec_tree_branch());
+                if (const auto & tc = common_spec_tree_ctx(); tc.on) {
+                    SRV_INF("tree verify: context throttle on (LLAMA_SPEC_TREE_CTX): min reach %.3f..%.3f over ctx %lld..%lld, "
+                            "%.1f ms verify budget at %.2f..%.2f ms per row\n", tc.grow_lo, tc.grow_hi, (long long) tc.ctx_lo,
+                            (long long) tc.ctx_hi, tc.budget_ms, tc.ms_lo, tc.ms_hi);
+                }
             }
         }
         // TREELITE-b (LLAMA_SPEC_TREE_LIGHT=1, ignored with LLAMA_SPEC_TREE): the chain plus one leaf in the same
@@ -16450,7 +16456,18 @@ private:
         if (n_rows > (size_t) llama_n_ubatch(ctx_tgt) || n_rows > (size_t) llama_n_batch(ctx_tgt)) {
             return;
         }
-        const auto paths = common_spec_tree_build(*marg, draft.size(), spec_tree_n, common_spec_tree_branch());
+        int32_t n_paths   = spec_tree_n;
+        double  min_reach = 0.0;
+        if (const auto & tc = common_spec_tree_ctx(); tc.on) {
+            // LLAMA_SPEC_TREE_CTX: every extra path costs draft.size() + 1 verify rows here
+            const int64_t n_past = (int64_t) slot.prompt.n_tokens();
+            min_reach = common_spec_tree_ctx_min_reach(tc, n_past);
+            n_paths   = std::min<int32_t>(n_paths, common_spec_tree_ctx_max_rows(tc, n_past) / (int32_t) (draft.size() + 1));
+            if (n_paths <= 0) {
+                return;
+            }
+        }
+        const auto paths = common_spec_tree_build(*marg, draft.size(), n_paths, common_spec_tree_branch(), min_reach);
         auto * mem = llama_get_memory(ctx_tgt);
         for (size_t k = 0; k < paths.size(); ++k) {
             common_spec_tree_path p;
@@ -16470,12 +16487,19 @@ private:
     // sequence (handle_last_sampled_token), so no in-place recurrent rollback is needed either (plain KV only).
     void spec_tree1seq_prepare(server_slot & slot) {
         const auto & draft = slot.spec_draft;
-        const int32_t max_cols = std::min<int32_t>({
+        int32_t max_cols = std::min<int32_t>({
             common_tree1seq_cols(),
             (int32_t) llama_n_ubatch(ctx_tgt),
             (int32_t) llama_n_batch(ctx_tgt),
             (int32_t) std::max<int64_t>(0, (int64_t) slot.n_ctx - (int64_t) slot.prompt.n_tokens()),
         });
+        double min_reach = 0.0;
+        if (const auto & tc = common_spec_tree_ctx(); tc.on) {
+            // LLAMA_SPEC_TREE_CTX: one verify row per extra column
+            const int64_t n_past = (int64_t) slot.prompt.n_tokens();
+            min_reach = common_spec_tree_ctx_min_reach(tc, n_past);
+            max_cols  = std::min<int32_t>(max_cols, (int32_t) draft.size() + 1 + common_spec_tree_ctx_max_rows(tc, n_past));
+        }
         if (draft.empty() || slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
                 !slot.spec_replay_prefix.empty() || (int32_t) draft.size() + 1 >= max_cols) {
             return;
@@ -16484,7 +16508,7 @@ private:
         if (!marg || marg->chain.size() < draft.size() || !std::equal(draft.begin(), draft.end(), marg->chain.begin())) {
             return; // not a block draft with candidates (copy span, other drafter, failed walk)
         }
-        const auto paths = common_spec_tree_build(*marg, draft.size(), spec_tree_n, common_spec_tree_branch());
+        const auto paths = common_spec_tree_build(*marg, draft.size(), spec_tree_n, common_spec_tree_branch(), min_reach);
         auto tree = common_tree1seq_build(slot.sampled, draft, paths, max_cols);
         if (tree.size() <= draft.size() + 1) {
             return; // no extra column fits

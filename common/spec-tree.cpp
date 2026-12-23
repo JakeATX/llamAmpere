@@ -81,7 +81,7 @@ int32_t common_spec_tree_branch() {
 }
 
 std::vector<std::vector<llama_token>> common_spec_tree_build(const common_spec_tree_marg & m, size_t n_depth,
-        int32_t n_paths, int32_t n_branch) {
+        int32_t n_paths, int32_t n_branch, double min_reach) {
     std::vector<std::vector<llama_token>> out;
     if (n_paths <= 0 || n_depth == 0 || m.chain.size() < n_depth || m.cand.size() < n_depth) {
         return out;
@@ -115,6 +115,20 @@ std::vector<std::vector<llama_token>> common_spec_tree_build(const common_spec_t
         }
         return true;
     };
+    // log reach probability of the first node of t that is not in the trie yet (+inf if every node is)
+    auto new_reach = [&](const std::vector<llama_token> & t, const std::vector<int32_t> & rank) {
+        std::vector<llama_token> pre;
+        double s = 0.0;
+        for (size_t i = 0; i < t.size(); ++i) {
+            s += lp(i, rank[i]);
+            auto it = kids.find(pre);
+            if (it == kids.end() || !it->second.count(t[i])) {
+                return s;
+            }
+            pre.push_back(t[i]);
+        }
+        return (double) INFINITY;
+    };
     auto keep = [&](const std::vector<llama_token> & t) {
         std::vector<llama_token> pre;
         for (size_t i = 0; i < t.size(); ++i) {
@@ -145,7 +159,7 @@ std::vector<std::vector<llama_token>> common_spec_tree_build(const common_spec_t
         for (size_t i = 0; i < n_depth; ++i) {
             t[i] = cand[i][it.second[i]].id;
         }
-        if (t != chain && fits(t)) {
+        if (t != chain && fits(t) && (min_reach <= 0.0 || new_reach(t, it.second) >= std::log(min_reach))) {
             keep(t);
             out.push_back(t);
         }
