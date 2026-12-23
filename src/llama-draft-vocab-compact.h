@@ -81,6 +81,15 @@ inline bool llama_is_ai_local_slab_type(ggml_type t) {
     return llama_is_ai_slab_type(t) && ggml_ait_rate(t) == 0;
 }
 
+// LLAMA_DRAFT_HOT_RAW=1: adaptive hot slots stay live on a same-type (raw row copy) compact draft head. Default off.
+inline bool llama_draft_hot_raw_enabled() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_DRAFT_HOT_RAW");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 // Opt-in LLAMA_DRAFT_HOT_AI=1 (default off): keep trailing adaptive hot slots live on local-slab AI+ heads
 // (e.g. AI6.5NL / AI8H) when using a compact Q4_0 draft head, refreshing only the replaced 16-row slabs.
 inline bool llama_draft_hot_ai_enabled() {

@@ -4823,7 +4823,11 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             (uint64_t) (head->ne[1] / 16) <= ggml_nbytes(head) / ai_slab_bytes &&
             llama_draft_compact_type_ok(compact_type, head->ne[0]) && compact_type != head->type &&
             llama_draft_hot_ai_enabled();
-    if (use_compact && n_hot > 0 && !q4_plain_live && !q4_ai_live) {
+    // LLAMA_DRAFT_HOT_RAW=1: a same-type compact head (e.g. q8_0 rows from a q8_0 head) keeps the hot tail live;
+    // draft_vocab_apply copies each replaced row out of the head byte for byte (draft-only: the target is unaffected)
+    const bool raw_live = use_compact && n_hot > 0 && llama_draft_hot_raw_enabled() && !is_exl3 && !is_ai && !hc_active &&
+            compact_type == head->type;
+    if (use_compact && n_hot > 0 && !q4_plain_live && !q4_ai_live && !raw_live) {
         // the hot tail repoints ids at request boundaries; the compact rows are built once at load
         LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the compact draft head (static map)\n", __func__, n_hot);
         n_hot = 0;
@@ -4895,6 +4899,11 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;
         draft_vocab.compact_ai  = q4_ai_live;
+        if (raw_live) {
+            draft_vocab.compact_raw = true;
+            LLAMA_LOG_WARN("%s: [DRAFT-HOT-RAW] live adaptive hot slots (%d) ENGAGED for the %s compact head (row copies, LLAMA_DRAFT_HOT_RAW=1)\n",
+                    __func__, n_hot, ggml_type_name(compact_type));
+        }
         if (q4_ai_live && n_hot > 0) {
             LLAMA_LOG_WARN("%s: [DRAFT-HOT-AI] live adaptive hot slots (%d) enabled for %s compact %s head (LLAMA_DRAFT_HOT_AI=1)\n",
                     __func__, n_hot, ggml_type_name(head->type), ggml_type_name(compact_type));
