@@ -20,6 +20,16 @@ extern "C" bool ggml_backend_sched_pipe_tail_defer_input_cb(
         void * user_data,
         bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
         void (*destroy)(void * user_data));
+extern "C" bool ggml_backend_sched_pipe_tail_get_async(
+        ggml_backend_sched_t sched,
+        ggml_backend_t backend,
+        const struct ggml_tensor * src,
+        void * dst,
+        size_t offset,
+        size_t size);
+extern "C" void ggml_backend_sched_pipe_tail_drain_if_backend(
+        ggml_backend_sched_t sched,
+        ggml_backend_t backend);
 
 struct llama_context::b1_warm_job {
     std::vector<ggml_moe_cache_tensor_desc> tensors;
@@ -16540,8 +16550,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings ? res->get_embd() : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+        auto pipe_tail_drain_be = [&](ggml_backend_t be) {
+            if (pipe_pp_active) {
+                ggml_backend_sched_pipe_tail_drain_if_backend(sched.get(), be);
+            }
+        };
 
         if (mtp_hidden.enabled && t_h_nextn && !cparams.embeddings_nextn_masked) {
+            pipe_tail_drain_be(ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn));
             mtp_prefill_capture(t_h_nextn, ubatch);
         }
         // [PREFILLFAST] LLAMA_MTP_B1_HANDOFF: stage this ubatch's rows for the helper when it is one contiguous run
@@ -16556,6 +16572,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 handoff_ub = idxs[j] == idxs[0] + (int32_t) j;
             }
             if (handoff_ub) {
+                pipe_tail_drain_be(ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn));
                 mtp_handoff_capture(t_h_nextn, ubatch);
             }
         }
@@ -16563,6 +16580,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // call's final ubatch in full (later draft rounds read rows from it)
         const bool handoff_last_only = handoff_ub && n_tokens_prev + (int64_t) ubatch.n_tokens < (int64_t) n_tokens_all;
         if (mtp_feedback.active) {
+            pipe_tail_drain_be(t_h_nextn ? ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn) : nullptr);
             mtp_device_feedback_capture(t_h_nextn, ubatch);
         }
 
@@ -16580,6 +16598,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             auto * conf = res->t_mtp_conf;
             GGML_ASSERT(conf && ggml_nelements(conf) == n_outputs && (size_t) (n_outputs_prev + n_outputs) <= mtp_confidence.size);
             auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), conf);
+            pipe_tail_drain_be(backend);
             ggml_backend_tensor_get_async(backend, conf, mtp_confidence.data + n_outputs_prev, 0, ggml_nbytes(conf));
         }
         const bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 &&
@@ -16590,6 +16609,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
+            pipe_tail_drain_be(backend_res);
 
             float * logits_out = logits.data + n_outputs_prev * n_vocab;
 
@@ -16621,6 +16641,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 res->t_logits_ids == nullptr && t_logits->type == GGML_TYPE_F32 &&
                 t_logits->ne[0] == (int64_t) n_vocab && t_logits->ne[1] >= n_outputs && ggml_is_contiguous(t_logits)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            pipe_tail_drain_be(backend_res);
             ggml_backend_buffer_t src_buf = t_logits->view_src ? t_logits->view_src->buffer : t_logits->buffer;
             constexpr int32_t k_max_snap_rows = 32;
             bool snap_copied = false;
@@ -16701,6 +16722,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 logits_ref_applied.size() >= (size_t) (n_outputs_prev + n_outputs)) {
             ggml_backend_t backend_ref = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits_ref);
             GGML_ASSERT(backend_ref != nullptr);
+            pipe_tail_drain_be(backend_ref);
             ggml_backend_tensor_get_async(backend_ref, t_logits_ref, logits_ref.data() + (size_t) n_outputs_prev * n_vocab, 0,
                     (size_t) n_outputs * n_vocab * sizeof(float));
             for (uint32_t k = 0; k < n_outputs; ++k) {
@@ -16721,6 +16743,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (has_h) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), th);
                 GGML_ASSERT(backend_h != nullptr);
+                pipe_tail_drain_be(backend_h);
                 ggml_backend_tensor_get_async(backend_h, th, d1->h_row(n_outputs_prev), 0,
                         (size_t) n_outputs * d1->head->n_embd * sizeof(float));
             }
@@ -16731,6 +16754,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (embd.data && t_embd && n_outputs > 0) {
             ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
             GGML_ASSERT(backend_embd != nullptr);
+            pipe_tail_drain_be(backend_embd);
 
             switch (cparams.pooling_type) {
                 case LLAMA_POOLING_TYPE_NONE:
@@ -16796,6 +16820,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+        if (pipe_pp_active && !cparams.embeddings_layer_inp.empty() &&
+                std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; })) {
+            pipe_tail_drain_be(nullptr);
+        }
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
@@ -16836,6 +16864,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
                     if (mtp_chain_h.rows && mtp_chain_h.backend == backend_h && t_h_nextn->ne[0] == mtp_chain_h.rows->ne[0]) {
+                        pipe_tail_drain_be(backend_h);
                         ggml_tensor dst_v = *mtp_chain_h.rows;
                         dst_v.ne[1]    = n_rows;
                         dst_v.nb[2]    = dst_v.nb[1] * (size_t) n_rows;
@@ -16850,10 +16879,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
                 if (!staged_chain_h_dev) {
                     if (handoff_last_only && !masked) {
-                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + (n_rows - 1)*n_embd,
-                                (size_t) (n_rows - 1)*n_embd*sizeof(float), n_embd*sizeof(float));
+                        const size_t off_b = (size_t) (n_rows - 1) * n_embd * sizeof(float);
+                        const size_t sz_b  = (size_t) n_embd * sizeof(float);
+                        float * dst_p      = embd_nextn_out + (n_rows - 1) * n_embd;
+                        if (!pipe_pp_active || !ggml_backend_sched_pipe_tail_get_async(sched.get(), backend_h, t_h_nextn, dst_p, off_b, sz_b)) {
+                            pipe_tail_drain_be(backend_h);
+                            ggml_backend_tensor_get_async(backend_h, t_h_nextn, dst_p, off_b, sz_b);
+                        }
                     } else {
-                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                        const size_t sz_b = (size_t) n_rows * n_embd * sizeof(float);
+                        if (!pipe_pp_active || !ggml_backend_sched_pipe_tail_get_async(sched.get(), backend_h, t_h_nextn, embd_nextn_out, 0, sz_b)) {
+                            pipe_tail_drain_be(backend_h);
+                            ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, sz_b);
+                        }
                     }
                 }
                 const char * reclaim = getenv("LLAMA_MOE_OUTPUT_RECLAIM");
@@ -16877,6 +16915,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (res->t_greedy_rows) {
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_greedy_rows);
+            pipe_tail_drain_be(backend);
             // Coalesce adjacent rows, including all rows of a single-sequence MTP verification.
             for (size_t i = 0; i < res->greedy_rows.size();) {
                 const uint32_t first = res->greedy_rows[i];
@@ -16895,6 +16934,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         for (const auto & [seq_id, t_sampled_rows] : res->t_sampled_rows) {
             const auto & rows = res->sampled_rows.at(seq_id);
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t_sampled_rows);
+            pipe_tail_drain_be(backend);
             GGML_ASSERT(sampling.sampled.has_data());
             for (size_t i = 0; i < rows.size();) {
                 const uint32_t first = rows[i];
@@ -16920,6 +16960,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ggml_backend_t be_probs  = ggml_backend_sched_get_tensor_backend(sched.get(), dist.probs);
             ggml_backend_t be_logits = dist.logits     ? ggml_backend_sched_get_tensor_backend(sched.get(), dist.logits)     : nullptr;
             ggml_backend_t be_cands  = dist.candidates ? ggml_backend_sched_get_tensor_backend(sched.get(), dist.candidates) : nullptr;
+            pipe_tail_drain_be(be_probs);
+            if (be_logits != be_probs) { pipe_tail_drain_be(be_logits); }
+            if (be_cands != be_probs && be_cands != be_logits) { pipe_tail_drain_be(be_cands); }
             for (size_t i = 0; i < rows.size();) {
                 const uint32_t first = rows[i];
                 const size_t   i0    = i;
@@ -16957,6 +17000,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         for (const auto & [seq_id, tk] : res->t_topk_rows) {
             const auto & rows = res->sampled_rows.at(seq_id);
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), tk.first);
+            pipe_tail_drain_be(backend);
             GGML_ASSERT(sampling.logits.has_data() && sampling.candidates.has_data());
             const size_t K = tk.first->ne[0];
             for (size_t i = 0; i < rows.size();) {
@@ -16982,6 +17026,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // Copy backend sampling output if this ubatch produced any sampling tensors.
         if (has_samplers &&
             (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
+            pipe_tail_drain_be(nullptr);
             const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
             const auto stride            = n_vocab;
 
@@ -16997,6 +17042,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         if (mtp_ahead_src.armed_next_decode && n_tokens_prev == 0 && ubatch.n_tokens == n_tokens_all) {
+            pipe_tail_drain_be(nullptr);
             mtp_ahead_capture_verify(res, ubatch, t_h_nextn, write_h_nextn);
         }
 

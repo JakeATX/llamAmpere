@@ -3920,6 +3920,7 @@ struct ggml_pipe_tail_split {
 
 struct ggml_pipe_tail_slot {
     bool                                    busy          = false;
+    int                                     pending_jobs  = 0;
     int                                     copy_id       = 0;
     int                                     tail_be_id    = -1;
     ggml_backend_t                          tail_backend  = NULL;
@@ -3967,6 +3968,8 @@ struct ggml_pipe_tail_state {
     int                                        head_be_id    = -1;
     int                                        tail_be_id    = -1;
     ggml_backend_t                             tail_backend  = NULL;
+    int                                        last_tail_copy   = -1;
+    bool                                       last_tail_queued = false;
     ggml_pipe_tail_slot                        slots[GGML_SCHED_MAX_COPIES];
     std::deque<ggml_pipe_tail_job>             queue;
     std::unordered_map<const ggml_tensor *, int> tmp_map;
@@ -4062,6 +4065,7 @@ static bool ggml_pipe_tail_run_slot(ggml_pipe_tail_state * st, ggml_pipe_tail_sl
 static void ggml_pipe_tail_worker_main(ggml_pipe_tail_state * st) {
     while (true) {
         ggml_pipe_tail_job job;
+        bool prev_failed = false;
         {
             std::unique_lock<std::mutex> lk(st->mu);
             st->cv.wait(lk, [&] { return st->stop || !st->queue.empty(); });
@@ -4071,13 +4075,14 @@ static void ggml_pipe_tail_worker_main(ggml_pipe_tail_state * st) {
             job = st->queue.front();
             st->queue.pop_front();
             st->worker_active = true;
+            prev_failed = st->failed;
         }
         bool ok = true;
         enum ggml_status ec = GGML_STATUS_SUCCESS;
         if (job.kind == ggml_pipe_tail_job::TAIL_SPLITS) {
             ok = ggml_pipe_tail_run_slot(st, st->slots[job.slot_idx], ec);
         } else {
-            if (job.fn) {
+            if (job.fn && !(job.slot_idx >= 0 && prev_failed)) {
                 ok = job.fn(job.user_data);
                 if (!ok) {
                     ec = GGML_STATUS_FAILED;
@@ -4089,12 +4094,16 @@ static void ggml_pipe_tail_worker_main(ggml_pipe_tail_state * st) {
         }
         {
             std::lock_guard<std::mutex> lk(st->mu);
-            if (job.kind == ggml_pipe_tail_job::TAIL_SPLITS) {
+            if (job.slot_idx >= 0 && job.slot_idx < GGML_SCHED_MAX_COPIES) {
                 auto & slot = st->slots[job.slot_idx];
-                if (slot.stage_used && slot.tail_be_id >= 0 && slot.copy_id >= 0) {
+                if (job.kind == ggml_pipe_tail_job::TAIL_SPLITS &&
+                        slot.stage_used && slot.tail_be_id >= 0 && slot.copy_id >= 0) {
                     st->sched->host_stage_ev_rec[slot.tail_be_id][slot.copy_id] = true;
                 }
-                slot.busy = false;
+                if (slot.pending_jobs > 0) {
+                    slot.pending_jobs--;
+                }
+                slot.busy = slot.pending_jobs > 0;
             }
             if (!ok && !st->failed) {
                 st->failed = true;
@@ -4124,7 +4133,7 @@ static enum ggml_status ggml_backend_sched_pipe_tail_wait_slot(ggml_backend_sche
         return GGML_STATUS_SUCCESS;
     }
     std::unique_lock<std::mutex> lk(st->mu);
-    st->cv.wait(lk, [&] { return !st->slots[c].busy; });
+    st->cv.wait(lk, [&] { return st->slots[c].pending_jobs == 0; });
     return st->failed ? st->last_status : GGML_STATUS_SUCCESS;
 }
 
@@ -4135,6 +4144,7 @@ static void ggml_backend_sched_pipe_tail_drain_internal(ggml_backend_sched_t sch
     }
     std::unique_lock<std::mutex> lk(st->mu);
     st->cv.wait(lk, [&] { return st->queue.empty() && !st->worker_active; });
+    st->last_tail_queued = false;
     if (st->failed) {
         sched->pipe_tail_last_error = st->last_status;
         GGML_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker recorded error status=%d\n", __func__, (int) st->last_status);
@@ -4177,6 +4187,93 @@ extern "C" {
             void * user_data,
             bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
             void (*destroy)(void * user_data));
+    GGML_API bool ggml_backend_sched_pipe_tail_get_async(
+            ggml_backend_sched_t sched,
+            ggml_backend_t backend,
+            const struct ggml_tensor * src,
+            void * dst,
+            size_t offset,
+            size_t size);
+    GGML_API void ggml_backend_sched_pipe_tail_drain_if_backend(
+            ggml_backend_sched_t sched,
+            ggml_backend_t backend);
+}
+
+bool ggml_backend_sched_pipe_tail_get_async(
+        ggml_backend_sched_t sched,
+        ggml_backend_t backend,
+        const struct ggml_tensor * src,
+        void * dst,
+        size_t offset,
+        size_t size) {
+    if (sched == NULL || backend == NULL || src == NULL || dst == NULL || sched->pipe_tail == NULL) {
+        return false;
+    }
+    auto * st = sched->pipe_tail;
+    std::lock_guard<std::mutex> lk(st->mu);
+    const int c = st->last_tail_copy;
+    if (!st->started || st->stop || st->failed || !st->last_tail_queued ||
+            st->tail_backend != backend || c < 0 || c >= GGML_SCHED_MAX_COPIES ||
+            c != sched->cur_copy) {
+        return false;
+    }
+    struct pipe_d2h_job {
+        ggml_backend_t       backend;
+        ggml_backend_event_t dst_ev;
+        struct ggml_tensor   src;
+        void *               dst;
+        size_t               offset;
+        size_t               size;
+    };
+    auto * dj = new pipe_d2h_job{};
+    dj->backend      = backend;
+    dj->dst_ev       = st->slots[c].dst_ev;
+    dj->src          = *src;
+    dj->src.buffer   = src->view_src ? src->view_src->buffer : src->buffer;
+    dj->src.view_src = NULL;
+    dj->dst          = dst;
+    dj->offset       = offset;
+    dj->size         = size;
+    auto run_fn = [](void * p) -> bool {
+        auto * d = (pipe_d2h_job *) p;
+        ggml_backend_tensor_get_async(d->backend, &d->src, d->dst, d->offset, d->size);
+        if (d->dst_ev != NULL) {
+            // Re-record dst_ev after the D2H so copy slot reuse on chunk i+2 cannot overwrite src early.
+            ggml_backend_event_record(d->dst_ev, d->backend);
+        }
+        return true;
+    };
+    auto destroy_fn = [](void * p) { delete (pipe_d2h_job *) p; };
+    st->slots[c].pending_jobs++;
+    st->slots[c].busy = true;
+    ggml_pipe_tail_job job;
+    job.kind      = ggml_pipe_tail_job::OWNED_FN;
+    job.slot_idx  = c;
+    job.user_data = dj;
+    job.fn        = run_fn;
+    job.destroy   = destroy_fn;
+    st->queue.push_back(job);
+    st->cv.notify_one();
+    return true;
+}
+
+void ggml_backend_sched_pipe_tail_drain_if_backend(
+        ggml_backend_sched_t sched,
+        ggml_backend_t backend) {
+    if (sched == NULL || sched->pipe_tail == NULL) {
+        return;
+    }
+    auto * st = sched->pipe_tail;
+    std::unique_lock<std::mutex> lk(st->mu);
+    if (backend != NULL && st->tail_backend != backend) {
+        return;
+    }
+    st->cv.wait(lk, [&] { return st->queue.empty() && !st->worker_active; });
+    st->last_tail_queued = false;
+    if (st->failed) {
+        sched->pipe_tail_last_error = st->last_status;
+        GGML_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker recorded error status=%d\n", __func__, (int) st->last_status);
+    }
 }
 
 bool ggml_backend_sched_pipe_tail_is_capturing(void) {
@@ -5404,6 +5501,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 st->head_be_id = head_be_id;
                 st->tail_be_id = tail_be_id;
                 st->tail_backend = tail_be;
+                st->last_tail_copy = c;
+                st->last_tail_queued = true;
+                slot.pending_jobs++;
                 slot.busy = true;
                 slot.dst_ev_rec = true;
                 ggml_pipe_tail_job job;
