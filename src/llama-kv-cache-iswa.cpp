@@ -417,6 +417,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 pack = true;
             }
         }
+        if (glim_global_only && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+            pack = false; // let llama_kv_cache pack 128->256 head pairs on kv_base while kv_swa stays plain F16
+        }
         if (sj_kvarn.bits_k != 4 || sj_kvarn.bits_v != 4 || sj_kvarn.body_type == GGML_TYPE_I16 ||
                 sj_kvarn.body_type == GGML_TYPE_TURBO4_0 || sj_kvarn.edge_layers != 0 || !sj_kvarn.transform.empty()) {
             throw std::runtime_error("SJ-KVaRN on an iSWA model (Inkling): only 4/4 with the scalar sjkvarn4 body is supported "
