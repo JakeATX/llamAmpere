@@ -387,6 +387,7 @@ struct llama_moe_cache::impl {
     using elastic_page_fn  = size_t (*)(ggml_backend_buffer_t);
     using elastic_first_fn = void   (*)(const size_t *, const size_t *, int);
     elastic_first_fn el_first = nullptr;
+    elastic_first_fn el_solid = nullptr; // ggml_backend_cuda_elastic_solid_ranges (nullptr: older backend, per-page maps)
     const bool kvtail_on = [] { const char * e = getenv("LLAMA_MOE_KVTAIL"); return e && atoi(e) == 1; }();
     // On-demand KV-to-MoE lending (v0.9.3, LLAMA_KV_MOE_LEND=0 off, LLAMA_DEFAULTS=legacy off):
     // set only when the context actually has an elastic KV buffer with unmapped boot tail, so non-lending
@@ -5734,6 +5735,7 @@ struct llama_moe_cache::impl {
         el_mapped = reg ? (elastic_mapped_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_mapped") : nullptr;
         el_page   = reg ? (elastic_page_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_page") : nullptr;
         el_first  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_first_ranges") : nullptr;
+        el_solid  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_solid_ranges") : nullptr;
         const bool og_ok = !kvtail_blocks_og || !llama_moe_og::requested();
         const bool ok = n_dev == 1 && !tsplit && !ep2 && get_buft && el_set && el_mapped && el_page && el_first && og_ok && trace == nullptr;
         // fork (ING-S1c): with PLOAN on (LLAMA_MOE_KVTAIL_PLOAN) a refusal here keeps PLOAN's own VMM banks
@@ -6378,6 +6380,21 @@ struct llama_moe_cache::impl {
                 std::vector<size_t> off, len;
                 kvtail.ranges(kvtail.live(), off, len);
                 el_first(off.data(), len.data(), (int) off.size());
+                // the floor slots (and pads) are never unmapped while the tail is armed (kvtail_drop stops at n_floor;
+                // a resize disarms): the backend may back them with large allocations, so that this map and the unmap
+                // of the next loan are ~50 calls instead of one per 2 MiB page (~0.2 s each way at 12 GiB). Not with a
+                // partial loan (PLOAN keeps any pages) or banks prearmed at the cap (their plan is remapped below).
+                // Opt-in (LLAMA_MOE_KVTAIL_SOLID=1); off: one allocation per page as before.
+                static const bool solid_on = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_SOLID"); return e && atoi(e) == 1; }();
+                if (el_solid && solid_on && !ploan_on && !kvtail_pre) {
+                    std::vector<int32_t> floor(kvtail.groups.size());
+                    for (size_t ig = 0; ig < kvtail.groups.size(); ++ig) {
+                        floor[ig] = kvtail.groups[ig].n_floor;
+                    }
+                    std::vector<size_t> foff, flen;
+                    kvtail.ranges(floor, foff, flen);
+                    el_solid(foff.data(), flen.data(), (int) foff.size());
+                }
             }
             // fork (ING-S1c item 1 rev3): banks prearmed at the cap never fall back to plain banks of that size (every host
             // expert, which on WDDM can spill into system memory): nothing is allocated, the tail disarms, the caller sizes again
@@ -6385,6 +6402,9 @@ struct llama_moe_cache::impl {
                 (kvtail_pre || kvtail.armed()) ? nullptr : ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), d.buft);
             if (tail) {
                 el_first(nullptr, nullptr, -1); // not consumed when the VMM buffer was not tried
+                if (el_solid) {
+                    el_solid(nullptr, nullptr, -1);
+                }
             }
             if (!buf) {
                 if (kvtail_pre || kvtail.armed()) {

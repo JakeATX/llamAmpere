@@ -29937,6 +29937,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             ggml_cuda_elastic_first_ranges(off, len, n);
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_elastic_solid_ranges") == 0) {
+        return (void *) +[](const size_t * off, const size_t * len, int n) {
+            ggml_cuda_elastic_solid_ranges(off, len, n);
+        };
+    }
     if (strcmp(name, "ggml_backend_cuda_elastic_page") == 0) {
         return (void *) +[](ggml_backend_buffer_t buf) -> size_t {
             ggml_cuda_elastic * e = ggml_backend_cuda_buffer_elastic(buf);
