@@ -11,6 +11,7 @@
 #include "mmid.cuh"
 #include "prefill-glue.cuh"
 #include "pf-wave1-cache.cuh"
+#include "mmq-act-share.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -537,13 +538,23 @@ static void ggml_cuda_mul_mat_q_impl(
                 prequantized = pf_q8_dst;
             }
         }
-        if (prequantized == nullptr && pf_q8_dst == nullptr) {
+        char * share_dst = nullptr;
+        if (prequantized == nullptr && pf_q8_dst == nullptr && ne11 < 64 && !convrot && !use_native_fp4 && !use_bf16 &&
+                !use_nvfp4_k128 && !use_mxfp4_k128 && !use_mmq_prefill && !paired_src0 && !gate && ne12 == 1 && ne13 == 1 &&
+                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && ggml_cuda_mmq_act_share_enabled()) {
+            bool hit = false;
+            share_dst = ggml_cuda_mmq_act_share(ctx, src1, (int) mmq_get_q8_1_ds_layout(src0->type), ne10_padded, nbytes_src1_q8_1, hit);
+            if (hit) {
+                prequantized = share_dst;
+            }
+        }
+        if (prequantized == nullptr && pf_q8_dst == nullptr && share_dst == nullptr) {
             src1_q8_1.alloc(nbytes_src1_q8_1);
         }
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
-        char * q8_write_ptr = pf_q8_dst != nullptr ? pf_q8_dst : src1_q8_1.ptr;
+        char * q8_write_ptr = pf_q8_dst != nullptr ? pf_q8_dst : share_dst != nullptr ? share_dst : src1_q8_1.ptr;
         args.y = (const int *) q8_write_ptr;
         args.y_scale = src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr;
 
