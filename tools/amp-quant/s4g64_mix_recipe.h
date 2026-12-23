@@ -428,4 +428,26 @@ inline void print_budget_report(const BudgetSummary & s, const BudgetParams & bp
            s.model_gib, bp.drafter_gib, s.kv_total_gib, s.projected_gib, bp.vram_gib, s.headroom_gib);
 }
 
+// Split a --cal argument (single path or comma-separated list) into out.
+// Rejects empty items (e.g. "", "a,,b", "a,", ",b").
+inline bool append_cal_paths(const std::string & arg, std::vector<std::string> & out, std::string * err = nullptr) {
+    if (arg.empty()) {
+        if (err) *err = "empty --cal path";
+        return false;
+    }
+    size_t start = 0;
+    while (true) {
+        const size_t comma = arg.find(',', start);
+        const std::string tok = (comma == std::string::npos) ? arg.substr(start) : arg.substr(start, comma - start);
+        if (tok.empty()) {
+            if (err) *err = "empty path entry in --cal '" + arg + "'";
+            return false;
+        }
+        out.push_back(tok);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return true;
+}
+
 } // namespace s4q_mix

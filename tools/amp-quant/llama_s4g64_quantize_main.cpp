@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -38,7 +39,7 @@ static void print_usage(const char * prog) {
            "  nvfp4-gptq   : Fair NVFP4 (4.50 bpw + F32 scalar .scale) with identical full-Hessian GPTQ\n"
            "  nvfp4-rtn    : Fair NVFP4 (4.50 bpw + F32 scalar .scale) RTN\n\n"
            "Options:\n"
-           "  --cal <file.ampcal>      Precomputed .ampcal calibration file (full Hessian + topology)\n"
+           "  --cal <file.ampcal>      Precomputed .ampcal calibration file (repeatable or comma-separated for layer shards)\n"
            "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|nvfp4|q8_0|q6_k|f16|bf16|f32|keep>)\n"
            "  --sym7                   Use [-7, 7] instead of [-8, 7] for S4G64 (G4 A/B)\n"
            "  --damp <float>           Relative trace damping (default: 0.01)\n"
@@ -191,7 +192,7 @@ int main(int argc, char ** argv) {
 
     std::string model_path;
     std::string out_path;
-    std::string cal_path;
+    std::vector<std::string> cal_paths;
     std::string mode_str;
     std::string mix_recipe_path;
     std::string tensor_list_path;
@@ -214,7 +215,13 @@ int main(int argc, char ** argv) {
         if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
         else if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if ((a == "-o" || a == "--out")   && i + 1 < argc) out_path   = argv[++i];
-        else if (a == "--cal"  && i + 1 < argc) cal_path = argv[++i];
+        else if (a == "--cal"  && i + 1 < argc) {
+            std::string cerr;
+            if (!s4q_mix::append_cal_paths(argv[++i], cal_paths, &cerr)) {
+                fprintf(stderr, "ERROR: %s\n", cerr.c_str());
+                return 2;
+            }
+        }
         else if (a == "--mode" && i + 1 < argc) mode_str = argv[++i];
         else if (a == "--mix-recipe" && i + 1 < argc) mix_recipe_path = argv[++i];
         else if (a == "--tensor-list" && i + 1 < argc) tensor_list_path = argv[++i];
@@ -330,11 +337,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    if (!dry_run_budget && use_gptq && cal_path.empty() && !allow_unwt) {
+    if (!dry_run_budget && use_gptq && cal_paths.empty() && !allow_unwt) {
         fprintf(stderr, "ERROR: mode '%s' requires --cal <.ampcal> (or pass --allow-unweighted)\n", mode_str.c_str());
         return 2;
     }
-    if (!fold_set) fold_opt = (!cal_path.empty() && use_nvfp4);
+    if (!fold_set) fold_opt = (!cal_paths.empty() && use_nvfp4 && cal_paths.size() == 1u);
 
     std::array<uint8_t, 32> model_sha{};
     uint64_t model_file_size = 0;
@@ -372,26 +379,60 @@ int main(int argc, char ** argv) {
     }
     const int64_t n_main_layers = (n_layers > 0 && n_nextn > 0 && n_nextn < n_layers) ? (n_layers - n_nextn) : -1;
 
-    amp::AmpCalReader cal_reader;
+    std::vector<std::unique_ptr<amp::AmpCalReader>> cal_readers;
+    std::unordered_map<std::string, amp::AmpTensorRecord> cal_topo;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> tensor_cal_owner; // name -> (shard_idx, gid)
     bool have_cal = false;
-    if (!dry_run_budget && !cal_path.empty()) {
-        std::string err;
-        if (!cal_reader.open(cal_path, &err)) {
-            fprintf(stderr, "ERROR: failed opening --cal '%s': %s\n", cal_path.c_str(), err.c_str());
-            gguf_free(gf_in); ggml_free(ggml_in);
-            return 2;
-        }
-        if (cal_reader.meta().model_sha256 != model_sha || cal_reader.meta().model_file_size != model_file_size) {
-            fprintf(stderr, "ERROR: calibration '%s' was created for a different GGUF\n", cal_path.c_str());
-            gguf_free(gf_in); ggml_free(ggml_in);
-            return 2;
+    if (!dry_run_budget && !cal_paths.empty()) {
+        for (size_t si = 0; si < cal_paths.size(); ++si) {
+            auto reader = std::make_unique<amp::AmpCalReader>();
+            std::string err;
+            if (!reader->open(cal_paths[si], &err)) {
+                fprintf(stderr, "ERROR: failed opening --cal '%s': %s\n", cal_paths[si].c_str(), err.c_str());
+                gguf_free(gf_in); ggml_free(ggml_in);
+                return 2;
+            }
+            if (reader->meta().model_sha256 != model_sha || reader->meta().model_file_size != model_file_size) {
+                fprintf(stderr, "ERROR: calibration '%s' was created for a different GGUF\n", cal_paths[si].c_str());
+                gguf_free(gf_in); ggml_free(ggml_in);
+                return 2;
+            }
+            if (!cal_readers.empty() &&
+                (reader->meta().ple_sha256 != cal_readers[0]->meta().ple_sha256 ||
+                 reader->meta().ple_file_size != cal_readers[0]->meta().ple_file_size)) {
+                fprintf(stderr, "ERROR: calibration shard '%s' PLE fingerprint disagrees with '%s'\n",
+                        cal_paths[si].c_str(), cal_paths[0].c_str());
+                gguf_free(gf_in); ggml_free(ggml_in);
+                return 2;
+            }
+            for (const auto & r : reader->meta().topology.tensors) {
+                auto it = cal_topo.find(r.name);
+                if (it == cal_topo.end() ||
+                    (it->second.hess_group_id == UINT32_MAX && r.hess_group_id != UINT32_MAX)) {
+                    cal_topo[r.name] = r;
+                }
+                const uint32_t gid = reader->find_group_for_tensor(r.name);
+                if (gid != UINT32_MAX) {
+                    auto oit = tensor_cal_owner.find(r.name);
+                    if (oit != tensor_cal_owner.end() && oit->second.first != (uint32_t) si) {
+                        fprintf(stderr, "ERROR: duplicate Hessian group for tensor '%s' across --cal shards '%s' and '%s'\n",
+                                r.name.c_str(), cal_paths[oit->second.first].c_str(), cal_paths[si].c_str());
+                        gguf_free(gf_in); ggml_free(ggml_in);
+                        return 2;
+                    }
+                    tensor_cal_owner[r.name] = { (uint32_t) si, gid };
+                }
+            }
+            cal_readers.push_back(std::move(reader));
         }
         have_cal = true;
+        printf("[llama-s4g64-quantize] Loaded %zu .ampcal shard(s): %zu tensors with Hessian groups\n",
+               cal_readers.size(), tensor_cal_owner.size());
     }
-
-    std::unordered_map<std::string, amp::AmpTensorRecord> cal_topo;
-    if (have_cal) {
-        for (const auto & r : cal_reader.meta().topology.tensors) cal_topo[r.name] = r;
+    if (fold_opt && cal_readers.size() > 1u) {
+        fprintf(stderr, "ERROR: --fold requires a single .ampcal file (pass --no-fold with multi-shard --cal)\n");
+        gguf_free(gf_in); ggml_free(ggml_in);
+        return 2;
     }
 
     const ggml_type trunk_type = use_nvfp4 ? GGML_TYPE_NVFP4 : GGML_TYPE_S4G64;
@@ -546,8 +587,8 @@ int main(int argc, char ** argv) {
     if (fold_opt && have_cal) {
         amp::AmpFoldOptions fopts;
         std::string ferr;
-        if (!amp::amp_compute_fold_plan(model_path, gf_in, ggml_in, &cal_reader,
-                                        cal_reader.meta().topology, target_types, fopts, fold_plan, &ferr)) {
+        if (!amp::amp_compute_fold_plan(model_path, gf_in, ggml_in, cal_readers[0].get(),
+                                        cal_readers[0]->meta().topology, target_types, fopts, fold_plan, &ferr)) {
             fprintf(stderr, "ERROR: folding failed: %s\n", ferr.c_str());
             gguf_free(gf_in); ggml_free(ggml_in);
             return 2;
@@ -631,11 +672,13 @@ int main(int argc, char ** argv) {
     std::vector<uint8_t> raw_in, enc_all;
     std::vector<float> W_slice;
 
-    uint32_t cached_gid = UINT32_MAX;
+    uint32_t cached_shard = UINT32_MAX;
+    uint32_t cached_gid   = UINT32_MAX;
     amp::AmpHessGroupData cached_hess;
 
     // Cache up to 4 factored Hessian plans so interleaved siblings (e.g. q/k/v split by attn_output) reuse Cholesky!
     struct PlanCacheEntry {
+        uint32_t shard_idx = UINT32_MAX;
         uint32_t gid = UINT32_MAX;
         int64_t  exp = -1;
         bool     is_nvfp4 = false;
@@ -646,6 +689,7 @@ int main(int argc, char ** argv) {
     std::vector<PlanCacheEntry> plan_cache;
 
     struct AiPlanCacheEntry {
+        uint32_t  shard_idx = UINT32_MAX;
         uint32_t  gid = UINT32_MAX;
         int64_t   exp = -1;
         ggml_type dt  = GGML_TYPE_COUNT;
@@ -710,15 +754,25 @@ int main(int argc, char ** argv) {
         fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
         if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + name);
 
-        const uint32_t gid = have_cal ? cal_reader.find_group_for_tensor(name) : UINT32_MAX;
+        uint32_t shard_idx = UINT32_MAX;
+        uint32_t gid = UINT32_MAX;
+        if (have_cal) {
+            const auto oit = tensor_cal_owner.find(name);
+            if (oit != tensor_cal_owner.end()) {
+                shard_idx = oit->second.first;
+                gid       = oit->second.second;
+            }
+        }
         bool has_group_h = false;
-        if (gid != UINT32_MAX) {
-            if (gid != cached_gid) {
+        if (shard_idx != UINT32_MAX && gid != UINT32_MAX) {
+            if (shard_idx != cached_shard || gid != cached_gid) {
                 std::string herr;
-                if (!cal_reader.load_hess_group(gid, cached_hess, &herr)) {
-                    return fail_write("failed loading Hessian group for " + name + ": " + herr);
+                if (!cal_readers[shard_idx]->load_hess_group(gid, cached_hess, &herr)) {
+                    return fail_write("failed loading Hessian group for " + name + " from '" +
+                                      cal_paths[shard_idx] + "': " + herr);
                 }
-                cached_gid = gid;
+                cached_shard = shard_idx;
+                cached_gid   = gid;
             }
             has_group_h = (cached_hess.K == K);
         }
@@ -757,7 +811,7 @@ int main(int argc, char ** argv) {
             if (is_s4_target && use_gptq && has_group_h) {
                 for (size_t ci = 0; ci < plan_cache.size(); ++ci) {
                     const auto & ce = plan_cache[ci];
-                    if (ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
+                    if (ce.shard_idx == shard_idx && ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
                         ce.is_nvfp4 == dt_is_nvfp4 && ce.K == K && ce.pcol == cur_pcol) {
                         cached_plan_ptr = &ce.plan;
                         break;
@@ -766,7 +820,7 @@ int main(int argc, char ** argv) {
             } else if (is_ai_target && use_gptq && has_group_h) {
                 for (size_t ci = 0; ci < ai_plan_cache.size(); ++ci) {
                     const auto & ce = ai_plan_cache[ci];
-                    if (ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
+                    if (ce.shard_idx == shard_idx && ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
                         ce.dt == dt && ce.rb == ai_rb && ce.K == K && ce.pcol == cur_pcol) {
                         cached_ai_plan_ptr = &ce.plan;
                         break;
@@ -832,7 +886,7 @@ int main(int argc, char ** argv) {
                         return fail_write("ai4_v3 Hessian factorization failed on '" + name + "' -> " + ggml_type_name(dt));
                     }
                     if (ai_plan_cache.size() >= 4u) ai_plan_cache.erase(ai_plan_cache.begin());
-                    ai_plan_cache.push_back({ gid, (E > 1 ? e : -1), dt, ai_rb, K, std::move(cur_pcol), std::move(new_ai_plan) });
+                    ai_plan_cache.push_back({ shard_idx, gid, (E > 1 ? e : -1), dt, ai_rb, K, std::move(cur_pcol), std::move(new_ai_plan) });
                     ai_plan_ptr = &ai_plan_cache.back().plan;
                 }
 
@@ -887,7 +941,7 @@ int main(int argc, char ** argv) {
                     return fail_write("Cholesky/Hessian factorization failed on '" + name + "'");
                 }
                 if (plan_cache.size() >= 4u) plan_cache.erase(plan_cache.begin());
-                plan_cache.push_back({ gid, (E > 1 ? e : -1), dt_is_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
+                plan_cache.push_back({ shard_idx, gid, (E > 1 ? e : -1), dt_is_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
                 plan_ptr = &plan_cache.back().plan;
             }
 
