@@ -234,6 +234,13 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
 bool common_sampler_q4s_dq_enabled();
 
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
+// XTREE (common/spec-xtree.h): one tree column. x ~ p at logits row idx; with a drafted child d and its proposal q
+// (sorted by id, as the draft walk drew it) the exact p/q rule (common_sampler_verify_pq) picks the emitted token, else
+// x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row.
+llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out = nullptr);
+
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
 

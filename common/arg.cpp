@@ -16,6 +16,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "spec-defaults.h"
+#include "spec-xtree.h"
 #include "preset.h"
 #include "preset-auto.h"
 #include "arch-defaults.h"
@@ -6796,6 +6797,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
+    add_opt(common_arg(
+        {"--spec-tree"},
+        "exact tree speculation (default: off): a DFlash 2 draft is verified as a tree of 8..32 rows (drawn chain, "
+        "lattice and prompt-match siblings, ancestor mask), with online draft-probability calibration; the output law "
+        "is unchanged. Tuning via LLAMA_SPEC_XTREE_* (common/spec-xtree.h)",
+        [](common_params &) {
+            common_spec_xtree_force(true);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--attn-sparse"}, "{none,lsa,lsa-pos,lsa-oracle}",
         "EXPERIMENTAL, lossy: latent sparse attention quality probe (default: none). Needs --attn-sparse-map; tuning "

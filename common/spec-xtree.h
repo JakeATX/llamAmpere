@@ -1,0 +1,186 @@
+#pragma once
+// XTREE: exact tree speculation for lattice drafters (DFlash2 / DSpine), opt-in: --spec-tree or LLAMA_SPEC_XTREE=1.
+//
+// The drafter's lattice gives, for every draft position, k candidate tokens and their scores given each candidate of
+// the previous position. From it a tree of up to 32 verify rows (anchor included) is grown best-first by the
+// estimated chance that each node is reached. A node has
+//   - at most one DRAWN child: a token drawn from the node's proposal q (stored on the node), verified by the standard
+//     rejection rule: accept with min(1, p/q), else emit a draw of the residual norm(max(0, p - q));
+//   - any number of FIXED children (best residual-mass lattice candidates, and a prompt-match candidate: the token
+//     that followed the longest earlier match of the current path in the history). A fixed child never changes what
+//     is emitted at its parent; the walk only continues into it when the token already emitted equals it.
+// Every decision that adds a row (and so every draw) is made before the draw and reads only the lattice, the draws
+// already made and statistics of earlier rounds, never the token about to be drawn. So each emitted token is an exact
+// draw of the target distribution p (temp, top_k, top_p, min_p included: p is the target sampler's own law).
+//
+// The tree goes to the target in one sequence (TREE1SEQ layout: column 0 = anchor, the drawn chain = columns 1..L,
+// the rest in depth-first pre-order) with a real ancestor mask.
+//
+// q calibration (LLAMA_SPEC_XTREE_CAL, default on with the tree): q = softmax(scores / (temp * ts_d)) restricted to the
+// request's nucleus of the drafter's own law and trimmed below trim_d * max(q), renormalized. (ts_d, trim_d) per depth
+// bucket are picked online by the observed mean acceptance sum_x min(p(x), q(x)) on the nodes the target verified in
+// earlier rounds (a grid, argmax with a prior). The same q is used for the draw and for the rejection test.
+//
+// Unset or 0: off, nothing changes.
+
+#include "llama.h"
+#include "spec-tree1seq.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+struct common_lattice_cost;
+
+// LLAMA_SPEC_XTREE=1 (or common_spec_xtree_force(true) from --spec-tree)
+bool common_spec_xtree_on();
+void common_spec_xtree_force(bool on);
+
+struct common_spec_xtree_cfg {
+    int32_t max_rows   = 32;    // LLAMA_SPEC_XTREE_ROWS: verify rows incl. the anchor (8..32, multiple of row_step)
+    int32_t min_rows   = 8;     // LLAMA_SPEC_XTREE_MIN_ROWS: first size
+    int32_t row_step   = 8;     // sizes min_rows, +8, ...
+    int32_t max_fixed  = 3;     // LLAMA_SPEC_XTREE_FIXED: fixed lattice children considered per node
+    bool    suffix     = true;  // LLAMA_SPEC_XTREE_SUFFIX: prompt-match candidate
+    int32_t suffix_min = 2;     // shortest match that proposes
+    int32_t suffix_scan = 256;  // LLAMA_SPEC_XTREE_SUFFIX_SCAN: most recent occurrences scanned per lookup
+    bool    pad        = true;  // LLAMA_SPEC_XTREE_PAD: pad to the opened size with distinct root children
+    // growth: "cost" (default) = open the next block of rows when (E + gain) / (cost(S+8) + draft) beats E / (cost(S) + draft);
+    // LLAMA_SPEC_XTREE_GROW=g1,g2,g3 = fixed thresholds on the best pending reach instead (g1 ramps to g1_hi over ctx)
+    bool    grow_fixed = false;
+    float   grow[3]    = { 0.01f, 0.5f, 0.8f };
+    float   grow1_hi   = 0.10f;
+    int64_t ctx_lo     = 16384;
+    int64_t ctx_hi     = 131072;
+    float   grow_margin = 0.0f; // LLAMA_SPEC_XTREE_MARGIN: required relative gain of the cost rule
+    // calibration
+    bool    cal        = true;  // LLAMA_SPEC_XTREE_CAL
+    float   ts0        = 0.85f; // LLAMA_SPEC_XTREE_TS: prior/fixed proposal temperature scale
+    float   trim0      = 0.02f; // LLAMA_SPEC_XTREE_TRIM: prior/fixed tail trim (fraction of max q)
+    int32_t depth_cap  = 0;     // LLAMA_SPEC_XTREE_DEPTH: max depth (0 = the drafter's n_max)
+    int32_t log        = 0;     // LLAMA_SPEC_XTREE_LOG: 1 = summary, 2 = per-round lines
+};
+
+const common_spec_xtree_cfg & common_spec_xtree_get_cfg();
+
+// online q calibration and accept model (per sequence, fed by the verify walk, read by the next build)
+struct common_spec_xtree_calib {
+    static constexpr int ND = 4;   // depth buckets: 1, 2, 3-4, >= 5
+    static constexpr int NT = 9;   // ts grid
+    static constexpr int NC = 4;   // trim grid
+    static const float TS[NT];
+    static const float TRIM[NC];
+
+    double  acc[ND][NT][NC] = {};  // decayed sum of sum_x min(p, q) per grid cell
+    double  w[ND]           = {};  // decayed observation weight
+    double  a_obs[ND]       = {};  // decayed sum of the true alpha of the used q
+    double  a_est[ND]       = {};  // decayed sum of the drafter-estimated alpha (sum min(p_hat, q))
+    double  decay           = 0.998;
+    int32_t min_obs         = 64;
+    uint64_t n_obs          = 0;
+
+    static int bucket(int depth) { return depth <= 1 ? 0 : depth == 2 ? 1 : depth <= 4 ? 2 : 3; }
+
+    // (ts, trim) to use at depth
+    void pick(int depth, float & ts, float & trim) const;
+    // multiplier on the drafter-estimated acceptance (observed / estimated), 1 until there is data
+    float beta(int depth) const;
+};
+
+// one lattice view: rows 1..n_pos at lattice + i * stride, row = [ cand[k] as float ids, scores[k * k] predecessor-major ]
+struct common_spec_xtree_lattice {
+    const float * data   = nullptr;
+    size_t        stride = 0;
+    int32_t       k      = 0;
+    int32_t       n_pos  = 0;
+};
+
+// history index for the prompt-match candidate (bigram -> end positions, appended incrementally)
+struct common_spec_xtree_suffix {
+    std::vector<llama_token> hist;
+    std::unordered_map<uint64_t, std::vector<int32_t>> pos; // key (a, b) -> indices i with hist[i - 1] = a, hist[i] = b
+    // sync with the caller's history (rebuilds when it is not an extension of the indexed one)
+    void sync(const llama_token * toks, size_t n);
+    // next token after the longest match (>= min_len) of hist ++ tail; returns LLAMA_TOKEN_NULL if none; len_out = match length
+    llama_token propose(const std::vector<llama_token> & tail, int32_t min_len, int32_t scan, int32_t & len_out) const;
+};
+
+struct common_spec_xtree_params {
+    float   temp     = 1.0f;   // request temperature
+    int32_t f_top_k  = 0;      // request nucleus (cuts the drafter's own law and q)
+    float   f_top_p  = 1.0f;
+    float   f_min_p  = 0.0f;
+    int32_t max_depth = 7;
+    int64_t n_past   = 0;      // context depth (growth threshold ramp)
+    const common_lattice_cost     * cost  = nullptr;
+    const common_spec_xtree_calib * calib = nullptr;
+    const common_spec_xtree_suffix * sfx  = nullptr;
+    // fixed overrides (tests); < 0 = from cfg / calib
+    float   ts_fixed   = -1.0f;
+    float   trim_fixed = -1.0f;
+};
+
+enum common_spec_xtree_kind : uint8_t {
+    XTREE_ANCHOR = 0,
+    XTREE_DRAWN  = 1,
+    XTREE_FIXED  = 2,
+    XTREE_SUFFIX = 3,
+    XTREE_PAD    = 4,
+};
+
+struct common_spec_xtree {
+    common_tree1seq tree;                         // column layout (see spec-tree1seq.h)
+    std::vector<int32_t> drawn;                   // [col] column of the drawn child, -1 = none
+    std::vector<std::vector<llama_token_data>> q; // [col] proposal of its drawn child (p = q value), empty = none
+    std::vector<uint8_t> kind;                    // [col] common_spec_xtree_kind
+    std::vector<float>   reach;                   // [col] estimated reach chance
+    // per column: depth of its children's lattice row (-1 = none) and that row's candidate ids and scores given the
+    // column's token (copied, so the walk does not need the drafter's buffers)
+    std::vector<int32_t> crow;
+    std::vector<std::vector<llama_token>> cids;
+    std::vector<std::vector<float>>       cscore;
+    // the proposal settings of the build (calibration replays the grid with them)
+    float   temp = 1.0f;
+    int32_t f_top_k = 0;
+    float   f_top_p = 1.0f;
+    float   f_min_p = 0.0f;
+    std::vector<llama_token> chain;               // the drawn path (columns 1..L)
+    std::vector<std::vector<llama_token_data>> chain_q;
+    int32_t n_rows_opened = 0;                    // size opened (incl. padding)
+    int32_t n_pad         = 0;
+    float   exp_tokens    = 0.0f;                 // estimated tokens per round
+
+    size_t size() const { return tree.size(); }
+};
+
+// Build the tree. rng draws the drawn children (one uniform each). anchor = the last committed token (column 0).
+// Returns an empty tree (size 0) when the lattice has no rows.
+common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat, llama_token anchor,
+        const common_spec_xtree_params & prm, std::mt19937 & rng);
+
+// The proposal at a lattice row given a predecessor slot, as the builder makes it (exposed for tests and calibration)
+void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
+        int32_t f_top_k, float f_top_p, float f_min_p, std::vector<llama_token_data> & q, std::vector<float> * p_hat);
+
+// Verify walk from column 0. emit(col, q, d) must return the token the target emits at column col: when q != nullptr,
+// the rejection-sampling result for the drawn token d (accepted d, or a residual draw), else a plain draw of p; it
+// must also accept the token into the target sampler. stop(y) ends the walk on y (EOG / stop strings).
+struct common_spec_xtree_walk_result {
+    std::vector<llama_token> tokens;   // emitted tokens (>= 1)
+    std::vector<int32_t>     cols;     // cols[j] = column holding tokens[j]; size tokens.size() - 1 (the last token is held by
+                                       // no column, or the walk stopped on it)
+    bool    stopped = false;           // stop(y) ended the walk
+    int32_t n_drawn_acc = 0, n_drawn_rej = 0, n_fixed_hit = 0, n_suffix_hit = 0, n_pad_hit = 0;
+};
+
+common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & xt,
+        const std::function<llama_token(int32_t col, const std::vector<llama_token_data> * q, llama_token d)> & emit,
+        const std::function<bool(llama_token)> & stop);
+
+// Feed one verified column to the calibration: p = the target law at that column (filtered, normalized; any order).
+// No-op for columns without a lattice row or without a drawn child.
+void common_spec_xtree_observe(common_spec_xtree_calib & cal, const common_spec_xtree & xt, int32_t col,
+        const llama_token_data * p, size_t n_p);

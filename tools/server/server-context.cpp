@@ -62,6 +62,7 @@
 #include "server-prompt-cache-evict.h"
 #include "spec-tree.h"
 #include "spec-tree1seq.h"
+#include "spec-xtree.h"
 #include "spec-tree-light.h"
 #include "spec-tree-ctx.h"
 #include "mtmd.h"
@@ -1644,6 +1645,12 @@ struct server_slot {
     common_tree1seq      spec_tree1;
     int32_t              spec_tree1_b0 = -1;
     std::vector<int32_t> spec_tree1_cols;
+    // XTREE (--spec-tree): this round's exact tree (nullptr = chain round; owned by the drafter until its next draft)
+    // and per-request stats
+    const common_spec_xtree * spec_xtree = nullptr;
+    int32_t  spec_xtree_rows = 0;  // verify rows of this round's tree (0 = chain)
+    uint64_t xt_rounds = 0, xt_rows = 0, xt_tokens = 0, xt_branch_tokens = 0, xt_declined = 0;
+    uint64_t xt_drawn_acc = 0, xt_drawn_rej = 0, xt_fixed_hit = 0, xt_suffix_hit = 0, xt_pad_hit = 0;
 
     // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree plan, independent leaf RNG, and per-request stats
     bool                 spec_q4s_tree_on         = false;
@@ -2490,6 +2497,10 @@ struct server_slot {
         spec_leaf_chk_max = 0.0f;
         spec_leaf_chk_kld = spec_leaf_chk_kld_max = 0.0;
         spec_tree_rounds = spec_tree_won = spec_tree_tokens = 0;
+        xt_rounds = xt_rows = xt_tokens = xt_branch_tokens = xt_declined = 0;
+        xt_drawn_acc = xt_drawn_rej = xt_fixed_hit = xt_suffix_hit = xt_pad_hit = 0;
+        spec_xtree = nullptr;
+        spec_xtree_rows = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
         pit_on = pit_active = pit_forced = false;
@@ -3125,6 +3136,12 @@ struct server_slot {
                 SLT_INF(*this, "tree verify: %" PRIu64 " / %d rounds with extra paths, %" PRIu64 " extended, %" PRIu64 " tokens from extra paths%s\n",
                         spec_tree_rounds, n_draft_verif_steps, spec_tree_won, spec_tree_tokens,
                         spec_leaf_nonfinite > 0 ? string_format(", %" PRIu64 " discarded (non-finite)", spec_leaf_nonfinite).c_str() : "");
+            }
+            if (xt_rounds > 0) {
+                SLT_INF(*this, "[XTREE] %" PRIu64 " tree rounds, %.2f rows/round, %.3f tokens/round (%" PRIu64 " past the chain), "
+                        "drawn acc %" PRIu64 " rej %" PRIu64 ", fixed hits %" PRIu64 ", prompt-match hits %" PRIu64 ", pad hits %" PRIu64 ", declined %" PRIu64 "\n",
+                        xt_rounds, (double) xt_rows / (double) xt_rounds, (double) xt_tokens / (double) xt_rounds, xt_branch_tokens,
+                        xt_drawn_acc, xt_drawn_rej, xt_fixed_hit, xt_suffix_hit, xt_pad_hit, xt_declined);
             }
             if (spec_leaf_chk_n > 0) {
                 SLT_INF(*this, "[TREELITE-CHECK] total: %" PRIu64 " rows compared, %" PRIu64 " argmax differ, max logit diff %.6f, mean kld %.3e, max kld %.3e, nonfinite %" PRIu64 "\n",
@@ -4325,6 +4342,11 @@ private:
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     int32_t spec_tree_n = 0; // UZU-1T: extra verify paths per round (LLAMA_SPEC_TREE, after the config checks)
     bool spec_tree1seq = false; // TREE1SEQ (LLAMA_TREE1SEQ=1): those paths verify in the slot's own sequence
+    bool spec_xtree    = false; // XTREE (--spec-tree / LLAMA_SPEC_XTREE=1): exact tree of the drafter (implies TREE1SEQ)
+
+    int32_t tree1seq_cols() const {
+        return spec_xtree ? common_spec_xtree_get_cfg().max_rows : common_tree1seq_cols();
+    }
     bool spec_q4s_tree = false; // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree verify
     int32_t spec_hybrid_ngram_max     = 0;    // cached max hybrid 4-gram span from load_model() (0 = off)
     bool    spec_hybrid_ngram_rs_wide = true; // cached LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE from load_model()
@@ -4973,10 +4995,11 @@ private:
         // text only, no tensor split, no synthetic acceptance. Copy mode and copy-first are off with it.
         spec_tree_n = 0;
         spec_tree1seq = false;
+        spec_xtree = false;
         params.n_seq_tree = 0;
-        if (common_spec_tree_paths() > 0) {
+        if (common_spec_tree_paths() > 0 || common_spec_xtree_on()) {
             const char * why = nullptr;
-            if (params.n_parallel != 1 && !common_tree1seq_on()) { // TREE1SEQ needs no extra sequences
+            if (params.n_parallel != 1 && !common_tree1seq_on() && !common_spec_xtree_on()) { // TREE1SEQ needs no extra sequences
                 why = "needs --parallel 1";
             } else if (!params.speculative.has_dft() || spec_mtp_init) {
                 why = "needs a block drafter (-md DSpark), not MTP";
@@ -4988,16 +5011,24 @@ private:
                 why = "not with synthetic acceptance";
             }
             if (why) {
-                SRV_WRN("tree verify (LLAMA_SPEC_TREE=%d) refused: %s; drafts stay chains\n", common_spec_tree_paths(), why);
+                SRV_WRN("tree verify (LLAMA_SPEC_TREE=%d, xtree %d) refused: %s; drafts stay chains\n", common_spec_tree_paths(),
+                        common_spec_xtree_on() ? 1 : 0, why);
             } else {
-                spec_tree_n = common_spec_tree_paths();
+                spec_tree_n = std::max<int32_t>(1, common_spec_tree_paths());
                 params.n_seq_tree = spec_tree_n;
-                if (common_tree1seq_on()) {
+                if (common_spec_xtree_on()) {
+                    // XTREE: the drafter builds the whole tree (8..32 rows); it verifies in the slot's own sequence
+                    spec_xtree    = true;
+                    spec_tree1seq = true;
+                    params.n_seq_tree = 0;
+                    SRV_INF("[XTREE] requested: exact tree speculation, %d..%d rows per round\n",
+                            common_spec_xtree_get_cfg().min_rows, common_spec_xtree_get_cfg().max_rows);
+                } else if (common_tree1seq_on()) {
                     // TREE1SEQ: the paths become columns of each slot's own sequence (the memory check follows the
                     // context creation)
                     spec_tree1seq = true;
                     params.n_seq_tree = 0;
-                    SRV_INF("[TREE1SEQ] requested: tree verify in one sequence, max %d columns per round\n", common_tree1seq_cols());
+                    SRV_INF("[TREE1SEQ] requested: tree verify in one sequence, max %d columns per round\n", tree1seq_cols());
                 }
                 params.speculative.copy_tail    = 0;
                 params.speculative.copy_first   = 0;
@@ -5142,7 +5173,7 @@ private:
         }
         if (spec_tree1seq) {
             // TREE1SEQ: every tree column is an output row of its slot
-            params_base.n_outputs_max_per_seq = std::max<int32_t>(output_limits.per_seq, common_tree1seq_cols());
+            params_base.n_outputs_max_per_seq = std::max<int32_t>(output_limits.per_seq, tree1seq_cols());
             params_base.n_outputs_max = std::min<int32_t>(common_context_n_batch(params_base),
                     std::max<int32_t>(output_limits.total, params_base.n_outputs_max_per_seq * params_base.n_parallel));
         }
@@ -5968,10 +5999,17 @@ private:
             if (why) {
                 SRV_WRN("[TREE1SEQ] refused: %s; drafts stay chains\n", why);
                 spec_tree1seq = false;
+                spec_xtree    = false;
                 spec_tree_n   = 0;
             } else {
-                SRV_INF("[TREE1SEQ] on: %d extra paths per round as columns of the slot's sequence, max %d columns\n",
-                        spec_tree_n, common_tree1seq_cols());
+                if (spec_xtree && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                    // a branch emits tokens past the accepted chain; a checkpoint restore would drop them after the
+                    // sampler already accepted them, so XTREE needs partial rollback
+                    SRV_WRN("%s", "[XTREE] refused: target context needs checkpoints for rollback; plain tree verify\n");
+                    spec_xtree = false;
+                }
+                SRV_INF("[TREE1SEQ] on: %d extra paths per round as columns of the slot's sequence, max %d columns%s\n",
+                        spec_tree_n, tree1seq_cols(), spec_xtree ? " (XTREE exact tree)" : "");
             }
         }
         if (spec_q4s_tree) {
@@ -16217,6 +16255,7 @@ private:
             // [Q4S-TREE] 1-seq multi-leaf exact p/q tree verify result (inactive unless LLAMA_Q4S_TREE=1 drafted leaves)
             common_sampler_tree_pq_result q4s_tr;
             bool          q4s_tree_used   = false;
+            bool          xtree_used      = false; // XTREE: the walk above already took the branch (tree_ext)
             const int32_t q4s_verify_rows = (slot.spec_q4s_tree.n_leaves > 0 && slot.spec_tree1_b0 >= 0)
                 ? (int32_t) slot.spec_tree1.size()
                 : (int32_t) (1 + n_draft);
@@ -16261,7 +16300,64 @@ private:
                         // as the sequential branch below: natural accept count, then the forced-token override (DSPINE-FU S4)
                         slot.spec_n_nat = accepted.size();
                         slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
+                    } else if (slot.spec_xtree != nullptr && slot.spec_tree1_b0 >= 0 &&
+                            slot.spec_tree1.size() == slot.spec_xtree->size() &&
+                            llama_tree1seq_declined(slot.ctx_tgt, slot.id) == nullptr &&
+                            !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
+                            !llama_loopcd_is_active(slot.ctx_tgt) &&
+                            llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) == LLAMA_TOKEN_NULL) {
+                        // XTREE: one exact walk from column 0 over the whole tree (drawn children by p/q rejection,
+                        // fixed children by equality with the emitted token)
+                        const common_spec_xtree & xt = *slot.spec_xtree;
+                        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                        common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
+                        llama_tokens pre;
+                        const auto w = common_spec_xtree_walk(xt,
+                                [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
+                                    const llama_token_data_array * pa = nullptr;
+                                    const llama_token y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
+                                            slot.spec_tree1_b0 - off + col, q, d,
+                                            [&](llama_token id) { return is_stop(id, pre); }, &pa);
+                                    if (cal != nullptr && pa != nullptr) {
+                                        common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);
+                                    }
+                                    return y;
+                                },
+                                [&](llama_token y) {
+                                    const bool st = llama_vocab_is_eog(vocab, y) || is_stop(y, pre);
+                                    pre.push_back(y);
+                                    return st;
+                                });
+                        // the leading chain columns are the chain's accepted drafts; the rest is a branch. k stops at the
+                        // chain length: in pre-order the last chain node's first fixed/prompt-match child is column L+1,
+                        // which is a branch column, not a draft.
+                        size_t k = 0;
+                        const size_t n_chain = slot.spec_draft.size();
+                        while (k < n_chain && k < w.cols.size() && w.cols[k] == (int32_t) k + 1) {
+                            ++k;
+                        }
+                        accepted.assign(w.tokens.begin(), w.tokens.begin() + k + 1);
+                        if (k < w.cols.size()) {
+                            tree_ext.assign(w.tokens.begin() + k + 1, w.tokens.end());
+                            slot.spec_tree1_cols.assign(w.cols.begin() + k, w.cols.end());
+                            tree_k = 0;
+                            slot.xt_branch_tokens += tree_ext.size();
+                        }
+                        slot.xt_rounds     += 1;
+                        slot.xt_rows       += (uint64_t) xt.size();
+                        slot.xt_tokens     += (uint64_t) w.tokens.size();
+                        slot.xt_drawn_acc  += (uint64_t) w.n_drawn_acc;
+                        slot.xt_drawn_rej  += (uint64_t) w.n_drawn_rej;
+                        slot.xt_fixed_hit  += (uint64_t) w.n_fixed_hit;
+                        slot.xt_suffix_hit += (uint64_t) w.n_suffix_hit;
+                        slot.xt_pad_hit    += (uint64_t) w.n_pad_hit;
+                        xtree_used = true;
+                        slot.spec_n_nat  = accepted.size();
+                        slot.spec_forced = false;
                     } else {
+                        if (slot.spec_xtree != nullptr) {
+                            slot.xt_declined += 1;
+                        }
                         const bool use_q4s_tree = slot.spec_q4s_tree.n_leaves > 0 && slot.spec_tree1_b0 >= 0 &&
                                 llama_tree1seq_declined(slot.ctx_tgt, slot.id) == nullptr &&
                                 !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
@@ -16328,7 +16424,7 @@ private:
                 if (common_inkspec_log_on() && !slot.spec_is_replay && !replayed_verify) {
                     inkspec_log_round(slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted.size());
                 }
-                if (!q4s_tree_used && (!slot.spec_tree.empty() || (spec_tree1seq && slot.spec_tree1_b0 >= 0))) {
+                if (!q4s_tree_used && !xtree_used && !slot.spec_xtree && (!slot.spec_tree.empty() || (spec_tree1seq && slot.spec_tree1_b0 >= 0))) {
                     // UZU-1T: the chain missed at depth n0 and the target committed x there: continue on an extra
                     // path that holds x (only with the in-place rollback the paths were built for)
                     const size_t n0 = accepted.size() - 1;
@@ -16687,7 +16783,10 @@ private:
                     if (t_decode_pass > 0 && decode_pass_solo_seq == slot.id) {
                         const float obs_draft_ms = (slot.spec_draft_solo_pending && slot.spec_draft_us_pending > 0)
                                 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f;
-                        common_speculative_observe_round_ms(spec.get(), slot.id, (int32_t) w + 1,
+                        // XTREE: the verify pass held the whole tree (also a declined one: its rows were decoded)
+                        const int32_t obs_rows = spec_xtree && slot.spec_tree1_b0 >= 0 && slot.spec_tree1.size() > 0
+                                ? (int32_t) slot.spec_tree1.size() : (int32_t) w + 1;
+                        common_speculative_observe_round_ms(spec.get(), slot.id, obs_rows,
                                 (float) t_decode_pass * 1e-3f, obs_draft_ms);
                     } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&
                             decode_pass_mu_rows == (int32_t) w + 1) {
@@ -16794,6 +16893,8 @@ private:
                 slot.spec_tree1_b0 = -1;
                 slot.spec_tree1_cols.clear();
             }
+            slot.spec_xtree      = nullptr;
+            slot.spec_xtree_rows = 0;
             slot.spec_q4s_tree = common_q4s_tree_plan();
             if (spec_q4s_tree && !slot.spec_round_restored) {
                 slot.spec_q4s_rounds       += 1;
@@ -17070,8 +17171,14 @@ private:
     // sequence (handle_last_sampled_token), so no in-place recurrent rollback is needed either (plain KV only).
     void spec_tree1seq_prepare(server_slot & slot) {
         const auto & draft = slot.spec_draft;
+        slot.spec_xtree      = nullptr;
+        slot.spec_xtree_rows = 0;
+        if (spec_xtree) {
+            spec_xtree_prepare(slot);
+            return;
+        }
         int32_t max_cols = std::min<int32_t>({
-            common_tree1seq_cols(),
+            tree1seq_cols(),
             (int32_t) llama_n_ubatch(ctx_tgt),
             (int32_t) llama_n_batch(ctx_tgt),
             (int32_t) std::max<int64_t>(0, (int64_t) slot.n_ctx - (int64_t) slot.prompt.n_tokens()),
@@ -17112,6 +17219,35 @@ private:
                     tree.size(), draft.size() + 1, tree.size() - draft.size() - 1, n_full, paths.size());
         }
         slot.spec_tree1 = std::move(tree);
+        slot.spec_tree_rounds += 1;
+    }
+
+    // XTREE: the drafter's exact tree, when its drawn chain is exactly this round's draft (a cut or replaced draft
+    // verifies as a chain; its q rows are the chain's own)
+    void spec_xtree_prepare(server_slot & slot) {
+        const auto & draft = slot.spec_draft;
+        const common_spec_xtree * xt = common_speculative_get_xtree(spec.get(), slot.id);
+        if (xt == nullptr || draft.empty() || slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
+                !slot.spec_replay_prefix.empty() || xt->chain != draft || xt->tree.tok.empty() || xt->tree.tok[0] != slot.sampled ||
+                slot.spec_draft_q.size() != draft.size()) {
+            return;
+        }
+        const int32_t max_cols = std::min<int32_t>({
+            tree1seq_cols(),
+            (int32_t) llama_n_ubatch(ctx_tgt),
+            (int32_t) llama_n_batch(ctx_tgt),
+            (int32_t) std::max<int64_t>(0, (int64_t) slot.n_ctx - (int64_t) slot.prompt.n_tokens() - 1),
+        });
+        if ((int32_t) xt->size() > max_cols || xt->size() <= draft.size() + 1 || !common_tree1seq_valid(xt->tree, draft.size())) {
+            return;
+        }
+        if (slot.xt_rounds == 0 && slot.spec_tree_rounds == 0) {
+            SLT_INF(slot, "[XTREE] first tree verify: %zu rows (chain %zu), est %.2f tokens/round\n",
+                    xt->size(), draft.size(), (double) xt->exp_tokens);
+        }
+        slot.spec_tree1      = xt->tree;
+        slot.spec_xtree      = xt;
+        slot.spec_xtree_rows = (int32_t) xt->size();
         slot.spec_tree_rounds += 1;
     }
 

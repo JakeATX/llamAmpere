@@ -900,6 +900,8 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
+
+    bool tree1seq_live = false; // TREE1SEQ: live tree ubatch (keeps chain and tree graphs distinct)
 };
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {

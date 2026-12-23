@@ -2924,6 +2924,27 @@ static common_sampler_mb_params common_sampler_mb_params_from(const common_param
     return mb;
 }
 
+llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out) {
+    // with a grammar the p/q rule needs the upstream law in cur_p, as in the chain path ([GRAMPQ])
+    const llama_token x = gsmpl->grmr != nullptr ? common_sampler_sample_grammar_law(gsmpl, ctx, idx)
+                                                 : common_sampler_sample(gsmpl, ctx, idx, false);
+    const auto & p = gsmpl->cur_p;
+    const bool have_p = p.size > 0 && p.selected >= 0 && (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
+    llama_token y = x;
+    if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && have_p && common_sampler_pq_supported(gsmpl) &&
+            !gsmpl->params.spec_lossy) {
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+        y = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, false, gsmpl->pq_stats, vocab, is_stop).id;
+    }
+    if (p_out) {
+        *p_out = have_p ? &p : nullptr;
+    }
+    common_sampler_accept(gsmpl, y, true);
+    return y;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx,
         const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
         bool grammar_first, bool replay, int32_t seq, int64_t generated,

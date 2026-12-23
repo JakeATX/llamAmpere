@@ -1727,15 +1727,15 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     this->mctx = mctx;
 
+    bool res = tree1seq_live == mctx->tree1seq_live(&params.ubatch);
+
     if (sj_base) {
         sj_base->mctx = mctx->get_base();
         sj_swa->mctx = mctx->get_swa();
-        bool res = sj_base->can_reuse_impl(params);
+        res &= sj_base->can_reuse_impl(params);
         res &= sj_swa->can_reuse_impl(params);
         return res;
     }
-
-    bool res = true;
 
     if (self_sj_kvarn_desc) {
         res &= sj_kvarn_n_kv_streams == mctx->get_base()->get_sj_kvarn_n_kv_streams();
@@ -11611,6 +11611,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
+    inp->tree1seq_live = mctx_cur->tree1seq_live(&ubatch);
 
     // SJ-KVaRN on both halves (sliding-window SJ caches): each half gets its own full SJ input set. A base-only SJ
     // cache (INKKV: the Inkling DSpark drafter) keeps the shared iSWA inputs below.

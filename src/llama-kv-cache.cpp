@@ -3,6 +3,7 @@
 #include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buft_is_meta (as llama-context.cpp)
 #include "../ggml/src/ggml-sjkvarn-seal-keep.h"
 #include "llama-memory-hybrid.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
@@ -14567,6 +14568,15 @@ ggml_tensor * llama_kv_cache_context::get_sj_kvarn_body(int32_t il) const {
 // TREE1SEQ: tree verify in one sequence (see llama_tree1seq_set in llama.h)
 //
 
+// kill switch LLAMA_TREE1SEQ_SWA=0: refuse trees on the SWA half of an iSWA cache (the pre-port behaviour)
+static bool tree1seq_swa_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_TREE1SEQ_SWA");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 const char * llama_kv_cache::tree1seq_unsupported() const {
     if (other) {
         return "shared-cell KV cache";
@@ -14581,7 +14591,13 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
         return "more than one KV stream";
     }
     if (swa_type != LLAMA_SWA_TYPE_NONE) {
-        return "sliding-window KV";
+        // the SWA half of an iSWA cache (llama_kv_cache_iswa::tree1seq_*): a standard window wider than any tree
+        // hides only cells further back than the tree depth, so the ancestor drops patch over the window mask as on
+        // a full-attention cache. Chunked / symmetric windows and SJ-KVaRN rings over a window stay refused.
+        if (swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa <= (uint32_t) (2*GGML_TREE1SEQ_MAX_DEPTH) || sj_kvarn.enabled() ||
+                !tree1seq_swa_enabled()) {
+            return "sliding-window KV";
+        }
     }
     if (v_trans) {
         return "transposed V (flash attention off)";
@@ -15304,6 +15320,9 @@ bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
     if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
         return kv->tree1seq_armed(seq);
     }
+    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+        return iswa->tree1seq_armed(seq);
+    }
     if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
         return hyb->tree1seq_armed(seq);
     }
@@ -15314,6 +15333,10 @@ void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & 
     // the memory module is the context's (non-const) one; the batch allocator only holds a const view of it
     if (auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem))) {
         kv->tree1seq_check_batch(batch);
+        return;
+    }
+    if (auto * iswa = const_cast<llama_kv_cache_iswa *>(dynamic_cast<const llama_kv_cache_iswa *>(mem))) {
+        iswa->tree1seq_check_batch(batch);
         return;
     }
     if (auto * hyb = const_cast<llama_memory_hybrid *>(dynamic_cast<const llama_memory_hybrid *>(mem))) {

@@ -16,6 +16,7 @@
 #include "sampling.h"
 #include "spec-tree.h"
 #include "spec-tree1seq.h"
+#include "spec-xtree.h"
 #include "spec-tree-light.h"
 #include "spec-pipestop.h"
 #include "speculative-adaptive.h"
@@ -477,6 +478,10 @@ struct common_speculative_impl {
 
     // (optional) UZU-1T: per-depth candidate marginals of the last draft of seq_id (LLAMA_SPEC_TREE), nullptr = none
     virtual const common_spec_tree_marg * tree_marg(llama_seq_id /*seq_id*/) const { return nullptr; }
+
+    // (optional) XTREE: the exact tree of the last draft of seq_id and its calibration state, nullptr = none
+    virtual const common_spec_xtree * xtree(llama_seq_id /*seq_id*/) const { return nullptr; }
+    virtual common_spec_xtree_calib * xtree_calib(llama_seq_id /*seq_id*/) { return nullptr; }
 
     // (optional) per-request extra diagnostics printed from common_speculative_print_stats
     virtual void print_extra_stats() const {}
@@ -1297,6 +1302,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     mutable uint64_t n_prestage_armed = 0, n_prestage_patched = 0, n_prestage_partial = 0, n_prestage_mismatch = 0, n_prestage_dropped = 0;
 
     void observe_round_ms(llama_seq_id /*seq_id*/, int32_t verify_rows, float verify_ms, float draft_ms) override {
+        if (xtree_on) {
+            xtree_cost.observe(verify_rows, verify_ms, draft_ms);
+            return; // XTREE rounds report tree rows: the chain planner's curve keeps chain widths only
+        }
         if (lattice_plan && lattice_cost_ema) {
             lattice_cost.observe(verify_rows, verify_ms, draft_ms);
         }
@@ -1403,6 +1412,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // DFlash2 probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+
+    // XTREE (--spec-tree / LLAMA_SPEC_XTREE=1, default off): the exact tree of the last sampled draft per sequence
+    // (the server verifies it), the per-sequence q calibration and prompt-match index, and a verify cost model over
+    // 1..32 rows (fed with the tree's own row count)
+    bool                                  xtree_on = false;
+    std::vector<common_spec_xtree>        xtrees;
+    std::vector<uint8_t>                  xtree_valid;
+    std::vector<common_spec_xtree_calib>  xtree_cal;
+    std::vector<common_spec_xtree_suffix> xtree_sfx;
+    common_lattice_cost                   xtree_cost;
+    uint64_t xtree_n_built = 0, xtree_rows_sum = 0;
 
     // [DSPINE-V07] verify-length planner over the lattice (LLAMA_SPEC_LATTICE_PLAN=1, default off): cost model
     // (LLAMA_SPEC_VERIFY_COST="rows:ms,...", LLAMA_SPEC_DRAFT_MS), per-seq acceptance calibration, the drafted
@@ -1650,6 +1670,47 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 LOG_INF("%s: [MUPLAN] multi-sequence verify-length planner ON (LLAMA_SPEC_MU_PLAN=1): one shared length per "
                         "multi-sequence round, cost learned from uniform passes, probe every %d rounds\n", __func__, mu_probe_every);
             }
+        }
+        if (is_dflash2 && common_spec_xtree_on()) {
+            xtree_on = true;
+            xtrees.assign(n_seq, common_spec_xtree{});
+            xtree_valid.assign(n_seq, 0);
+            xtree_cal.assign(n_seq, common_spec_xtree_calib{});
+            xtree_sfx.assign(n_seq, common_spec_xtree_suffix{});
+            // cost prior: the lattice planner's curve when it is on (else a flat-ish default), extended to 32 rows with
+            // the slope of its last segment (never flat: a flat tail would make every extra row look free), then
+            // learned online at the tree's own row counts
+            xtree_cost = lattice_plan ? lattice_cost : common_lattice_cost::defaults();
+            if (const char * c = getenv("LLAMA_SPEC_XTREE_COST")) {
+                if (!common_lattice_cost::parse(c, xtree_cost)) {
+                    throw std::runtime_error("LLAMA_SPEC_XTREE_COST must be \"rows:ms,rows:ms,...\" with rows increasing");
+                }
+            }
+            auto & pts = xtree_cost.pts;
+            if (!pts.empty() && pts.back().first < 32) {
+                float slope = 0.0f;
+                if (pts.size() >= 2) {
+                    const auto & a = pts[pts.size() - 2];
+                    const auto & b = pts.back();
+                    slope = (b.second - a.second) / (float) std::max(1, b.first - a.first);
+                }
+                slope = std::max(slope, 0.02f * pts.back().second / (float) std::max(1, pts.back().first));
+                const auto last = pts.back();
+                for (int32_t r : { 24, 32 }) {
+                    if (r > last.first) {
+                        pts.emplace_back(r, last.second + slope * (float) (r - last.first));
+                    }
+                }
+            }
+            xtree_cost.ema_enabled = true;
+            xtree_cost.ema_seeded  = false;
+            xtree_cost.ema_count.clear();
+            std::string xs;
+            for (const auto & p : xtree_cost.pts) {
+                xs += string_format("%s%d:%.2f", xs.empty() ? "" : ",", p.first, p.second);
+            }
+            LOG_INF("%s: XTREE exact tree speculation on: rows %d..%d, verify ms prior %s, draft %.2f ms\n", __func__,
+                    common_spec_xtree_get_cfg().min_rows, common_spec_xtree_get_cfg().max_rows, xs.c_str(), xtree_cost.draft_ms);
         }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
@@ -3260,6 +3321,63 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     tm->chain.clear();
                 }
                 const size_t n_res0 = result.size();
+                if (xtree_on && seq_id < (llama_seq_id) xtrees.size()) {
+                    xtree_valid[seq_id] = 0;
+                }
+                if (xtree_on && sample && n_res0 == 0 && !wp.viterbi && seq_id < (llama_seq_id) xtrees.size()) {
+                    // XTREE: the drawn chain of the exact tree is this round's draft (its q rows are the chain's
+                    // proposals); the server verifies the whole tree when it can and the chain otherwise
+                    const auto & xc = common_spec_xtree_get_cfg();
+                    common_spec_xtree_lattice lat;
+                    lat.data   = lattice + (size_t) beg * n_embd_dec;
+                    lat.stride = (size_t) n_embd_dec;
+                    lat.k      = selector_top_k;
+                    lat.n_pos  = n_pos;
+                    common_spec_xtree_params xp;
+                    xp.temp    = dp.temp > 0.0f ? dp.temp : 1.0f;
+                    if (dp.sampling) {
+                        xp.f_top_k = dp.sampling->top_k;
+                        xp.f_top_p = dp.sampling->top_p;
+                        xp.f_min_p = dp.sampling->min_p;
+                    }
+                    int32_t depth = n_pos;
+                    if (dp.n_max > 0) {
+                        depth = std::min(depth, dp.n_max);
+                    }
+                    if (xc.depth_cap > 0) {
+                        depth = std::min(depth, xc.depth_cap);
+                    }
+                    xp.max_depth = std::min<int32_t>(depth, 8); // GGML_TREE1SEQ_MAX_DEPTH
+                    xp.n_past    = dp.pos0;
+                    xp.cost      = &xtree_cost;
+                    xp.calib     = xc.cal ? &xtree_cal[seq_id] : nullptr;
+                    if (!xc.cal) {
+                        xp.ts_fixed   = dflash2_tscale;
+                        xp.trim_fixed = xc.trim0;
+                    }
+                    if (xc.suffix && dp.prompt) {
+                        auto & sfx = xtree_sfx[seq_id];
+                        sfx.sync(dp.prompt->data(), dp.prompt->size());
+                        xp.sfx = &sfx;
+                    }
+                    auto & xt = xtrees[seq_id];
+                    xt = common_spec_xtree_build(lat, dp.id_last, xp, dflash2_rng[seq_id]);
+                    if (xt.size() >= 2 && !xt.chain.empty()) {
+                        result.insert(result.end(), xt.chain.begin(), xt.chain.end());
+                        if (dp.result_q) {
+                            *dp.result_q = xt.chain_q;
+                        }
+                        xtree_valid[seq_id] = 1;
+                        xtree_n_built  += 1;
+                        xtree_rows_sum += xt.size();
+                        if (xtree_n_built == 1) {
+                            LOG_INF("%s: XTREE first tree: %zu rows (chain %zu, opened %d, pad %d), est %.2f tokens/round\n", __func__,
+                                    xt.size(), xt.chain.size(), xt.n_rows_opened, xt.n_pad, (double) xt.exp_tokens);
+                        }
+                        continue;
+                    }
+                    // no tree (no lattice rows): the plain walk below
+                }
                 if (wp.viterbi && ++g15_select_n == 1) {
                     LOG_INF("%s: GLIM15-F best-path walk ENGAGED (first greedy round, n_pos %d)\n", __func__, n_pos);
                 }
@@ -3748,6 +3866,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return nullptr;
         }
         return &tree_margs[seq_id];
+    }
+
+    const common_spec_xtree * xtree(llama_seq_id seq_id) const override {
+        if (!xtree_on || seq_id < 0 || seq_id >= (llama_seq_id) xtrees.size() || !xtree_valid[seq_id]) {
+            return nullptr;
+        }
+        return &xtrees[seq_id];
+    }
+
+    common_spec_xtree_calib * xtree_calib(llama_seq_id seq_id) override {
+        if (!xtree_on || seq_id < 0 || seq_id >= (llama_seq_id) xtree_cal.size() || !common_spec_xtree_get_cfg().cal) {
+            return nullptr;
+        }
+        return &xtree_cal[seq_id];
     }
 
     // Inkling2 DSpark: the per-sequence context rows travel with the slot state (prompt cache save/restore)
@@ -9225,6 +9357,20 @@ const common_spec_tree_marg * common_speculative_get_tree_marg(const common_spec
         return nullptr;
     }
     return spec->impl_last[seq_id]->tree_marg(seq_id);
+}
+
+const common_spec_xtree * common_speculative_get_xtree(const common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || !spec->impl_last[seq_id]) {
+        return nullptr;
+    }
+    return spec->impl_last[seq_id]->xtree(seq_id);
+}
+
+common_spec_xtree_calib * common_speculative_get_xtree_calib(common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || !spec->impl_last[seq_id]) {
+        return nullptr;
+    }
+    return spec->impl_last[seq_id]->xtree_calib(seq_id);
 }
 
 const std::vector<double> & common_speculative_get_synth_probs(const common_speculative * spec) {
