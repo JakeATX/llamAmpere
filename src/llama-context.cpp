@@ -13,6 +13,7 @@
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../ggml/src/ggml-backend-impl.h" // [TSPLITBS] ggml_backend_is_meta, ggml_backend_meta_simple_backend
+extern "C" enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched);
 
 struct llama_context::b1_warm_job {
     std::vector<ggml_moe_cache_tensor_desc> tensors;
@@ -16472,6 +16473,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (!res) {
             pipe_pp_guard.finish();
+            if (const enum ggml_status tail_ec = ggml_backend_sched_pipe_tail_take_error(sched.get()); tail_ec != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker failed before ubatch cleanup (status=%d)\n", __func__, (int) tail_ec);
+            }
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -17016,6 +17020,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     } while (b1_mode == 1 ? (++b1_i < b1->n_ub() && mctx->b1_seek(b1_i)) :
              b1_mode == 4 ? ink_b1_next(mctx.get(), ++b1_i) : mctx->next());
     pipe_pp_guard.finish();
+    if (const enum ggml_status tail_ec = ggml_backend_sched_pipe_tail_take_error(sched.get()); tail_ec != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker failed during prefill (status=%d)\n", __func__, (int) tail_ec);
+        switch (tail_ec) {
+            case GGML_STATUS_ABORTED:      return 2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            default:                       return -3;
+        }
+    }
 
     if (b1_mode == 4) {
         if (b1_i != ink_b1.n_ub) {

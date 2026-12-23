@@ -4608,40 +4608,42 @@ static void moe_cache_session_leave(void * opaque) {
     g_session_stack.erase(std::next(found).base());
     if (active) {
         std::lock_guard<std::mutex> lock(active->mu);
-        if (active->prefetch_enabled) {
-            if (std::any_of(active->predictions.begin(), active->predictions.end(),
-                    [](const std::shared_ptr<moe_prefetch_copy> & copy) { return copy->published; })) {
-                ggml_cuda_set_device(active->devices[0]->logical);
-                // fork (cachehit): staged slots are read only by compute streams. With swaps on,
-                // wait for those streams, not for the swap copy stream (a whole-device sync here
-                // would stall every scope on the next round's fills).
-                const int n_streams = active->swap_enabled ? active->swap_n_streams.load(std::memory_order_acquire) : 0;
-                if (n_streams > 0 && !active->swap_stream_overflow.load()) {
-                    for (int i = 0; i < n_streams; ++i) {
-                        CUDA_CHECK(cudaStreamSynchronize(active->swap_streams[i]));
+        if (active->active_scopes == 1) {
+            if (active->prefetch_enabled) {
+                if (std::any_of(active->predictions.begin(), active->predictions.end(),
+                        [](const std::shared_ptr<moe_prefetch_copy> & copy) { return copy->published; })) {
+                    ggml_cuda_set_device(active->devices[0]->logical);
+                    // fork (cachehit): staged slots are read only by compute streams. With swaps on,
+                    // wait for those streams, not for the swap copy stream (a whole-device sync here
+                    // would stall every scope on the next round's fills).
+                    const int n_streams = active->swap_enabled ? active->swap_n_streams.load(std::memory_order_acquire) : 0;
+                    if (n_streams > 0 && !active->swap_stream_overflow.load()) {
+                        for (int i = 0; i < n_streams; ++i) {
+                            CUDA_CHECK(cudaStreamSynchronize(active->swap_streams[i]));
+                        }
+                    } else {
+                        CUDA_CHECK(cudaDeviceSynchronize());
                     }
-                } else {
-                    CUDA_CHECK(cudaDeviceSynchronize());
                 }
+                for (const auto & copy : active->predictions) {
+                    moe_prefetch_finish(*active, *copy);
+                    copy->closed = true;
+                    moe_prefetch_log(*copy);
+                }
+                active->predictions.clear();
+                active->last_layer = -1;
+                std::fill(std::begin(active->layer_start), std::end(active->layer_start), 0);
             }
-            for (const auto & copy : active->predictions) {
-                moe_prefetch_finish(*active, *copy);
-                copy->closed = true;
-                moe_prefetch_log(*copy);
-            }
-            active->predictions.clear();
-            active->last_layer = -1;
-            std::fill(std::begin(active->layer_start), std::end(active->layer_start), 0);
+            active->mj_group = -1;
+            active->mj_ids = nullptr;
+            active->mj_pending = 0;
+            active->pc_mask = 0;
+            moe_cache_calibration_on_leave(*active);
         }
-        active->mj_group = -1;
-        active->mj_ids = nullptr;
-        active->mj_pending = 0;
-        active->pc_mask = 0;
-        moe_cache_calibration_on_leave(*active);
         // This is outside CUDA graph capture/replay. The opt-in aggregate
         // diagnostic is separate from the default bounded adaptation below;
         // neither performs a host routing round trip at every layer.
-        if (scope_dispatched && active->device_route_counts && active->device_ready.load()) {
+        if (active->active_scopes == 1 && scope_dispatched && active->device_route_counts && active->device_ready.load()) {
             const uint64_t scopes = ++active->device_stats_scopes;
             // fork (cachehit): GGML_MOE_CACHE_DEVICE_STATS_EVERY=N (default 64) sets the snapshot
             // interval; 0 keeps the counters and resident mask (MISSJOIN) but never syncs here.

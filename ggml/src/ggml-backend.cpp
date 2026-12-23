@@ -1629,6 +1629,7 @@ struct ggml_backend_sched {
     ggml_backend_event_t  host_stage_ev [GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
     bool                  host_stage_ev_rec[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
     struct ggml_pipe_tail_state * pipe_tail;
+    enum ggml_status              pipe_tail_last_error;
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -4082,6 +4083,7 @@ static void ggml_backend_sched_pipe_tail_drain_internal(ggml_backend_sched_t sch
     std::unique_lock<std::mutex> lk(st->mu);
     st->cv.wait(lk, [&] { return st->queue.empty() && !st->worker_active; });
     if (st->failed) {
+        sched->pipe_tail_last_error = st->last_status;
         GGML_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker recorded error status=%d\n", __func__, (int) st->last_status);
     }
 }
@@ -4099,6 +4101,10 @@ static void ggml_backend_sched_pipe_tail_stop(ggml_backend_sched_t sched) {
     if (st->worker.joinable()) {
         st->worker.join();
     }
+    if (st->failed) {
+        sched->pipe_tail_last_error = st->last_status;
+        GGML_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker recorded error status=%d before stop\n", __func__, (int) st->last_status);
+    }
     for (int c = 0; c < GGML_SCHED_MAX_COPIES; ++c) {
         if (st->slots[c].xfer_ev != NULL) {
             ggml_backend_event_free(st->slots[c].xfer_ev);
@@ -4107,6 +4113,26 @@ static void ggml_backend_sched_pipe_tail_stop(ggml_backend_sched_t sched) {
     }
     delete st;
     sched->pipe_tail = NULL;
+}
+
+extern "C" {
+    GGML_API enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched);
+}
+
+enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched) {
+    if (sched == NULL) {
+        return GGML_STATUS_SUCCESS;
+    }
+    if (sched->pipe_tail != NULL) {
+        std::lock_guard<std::mutex> lk(sched->pipe_tail->mu);
+        if (sched->pipe_tail->failed) {
+            sched->pipe_tail_last_error = sched->pipe_tail->last_status;
+            return sched->pipe_tail->last_status;
+        }
+    }
+    const enum ggml_status err = sched->pipe_tail_last_error;
+    sched->pipe_tail_last_error = GGML_STATUS_SUCCESS;
+    return err;
 }
 
 bool ggml_backend_sched_pipe_run_owned(
