@@ -7,6 +7,7 @@
 //   5. Epoch protection and saturation bypass (never overflows budget even when one window > pool capacity).
 //   6. Ranked (layer, expert) STRP warm-seeding without evictions.
 //   7. Multi-thread safety under concurrent ensure / ensure_many / read / epoch stress.
+//   8. [PIPE] ensure_many(ranges, ready): the same loads, slots and bytes as ensure_many(ranges), reported as they land.
 #include "llama-moe-ram-tier.h"
 
 #include <atomic>
@@ -234,6 +235,106 @@ int main() {
         CHECK(tier.empty());
         CHECK(tier.stats().resident == 0);
         CHECK(tier.stats().allocated == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 1p: [PIPE] ensure_many(ranges, ready) loads exactly what ensure_many(ranges) loads: same residency, same slot of
+    // every expert, same counters, byte-exact pool bytes; ready(i) once per range of one resident expert, with the expert
+    // already in the pool; ranges of several experts and bypasses are not reported. With and without reader threads,
+    // with a pool that saturates (bypasses) and one that does not.
+    // -------------------------------------------------------------------------
+    for (int threads : { 1, 2, 4 }) {
+        for (int small : { 0, 1 }) {
+            const size_t budget = small ? align_up_4k(3 * align_up_64(stride_a)) + align_up_4k(3 * align_up_64(stride_b))
+                                        : (size_t) (10u << 20);
+            llama_moe_ram_tier ta(budget, threads), tb(budget, threads);
+            for (llama_moe_ram_tier * t : { &ta, &tb }) {
+                CHECK(t->add(host_a, fd, head_a, stride_a, n_exp, 0, t));
+                CHECK(t->add(host_b, fd, head_b, stride_b, n_exp, 0, t));
+                CHECK(t->finalize(false));
+            }
+            const auto base_a = ta.pin_ranges(), base_b = tb.pin_ranges();
+            CHECK(base_a.size() == base_b.size());
+            auto slot_off = [](const std::vector<std::pair<void *, size_t>> & bases, const void * p) -> long long {
+                for (size_t k = 0; k < bases.size(); ++k) {
+                    const char * b = (const char *) bases[k].first;
+                    if ((const char *) p >= b && (const char *) p < b + bases[k].second) {
+                        return (long long) (k << 40) + ((const char *) p - b);
+                    }
+                }
+                return -1;
+            };
+            std::mt19937 r2(1234 + threads * 10 + small);
+            std::uniform_int_distribution<int> pick(0, (int) n_exp - 1);
+            size_t n_reported = 0, n_unreported = 0;
+            for (int round = 0; round < 150; ++round) {
+                ta.epoch();
+                tb.epoch();
+                std::vector<std::pair<const void *, size_t>> want;
+                const int k = 1 + (round % 5);
+                for (int i = 0; i < k; ++i) {
+                    const int e = pick(r2);
+                    want.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+                    want.emplace_back(host_b + (size_t) e * stride_b, stride_b);
+                }
+                if (round % 7 == 3) {
+                    const int e = pick(r2) % ((int) n_exp - 1);
+                    want.emplace_back(host_a + (size_t) e * stride_a, 2 * stride_a); // two experts: never reported
+                }
+                ta.ensure_many(want);
+                std::vector<int> seen(want.size(), 0);
+                tb.ensure_many(want, [&](size_t i) {
+                    CHECK(i < want.size());
+                    seen[i]++;
+                    const char * pp = (const char *) tb.lookup_resident(want[i].first, want[i].second);
+                    CHECK(pp != nullptr);
+                    if (pp != nullptr) {
+                        const bool is_a = (const char *) want[i].first < host_b;
+                        const size_t o = (size_t) ((const char *) want[i].first - (is_a ? host_a : host_b));
+                        CHECK(memcmp(pp, is_a ? file_a(o) : file_b(o), want[i].second) == 0);
+                    }
+                });
+                for (size_t i = 0; i < want.size(); ++i) {
+                    CHECK(seen[i] <= 1);
+                    const bool one = want[i].second == stride_a || want[i].second == stride_b;
+                    const void * pa = ta.lookup_resident(want[i].first, want[i].second);
+                    const void * pb = tb.lookup_resident(want[i].first, want[i].second);
+                    CHECK((pa == nullptr) == (pb == nullptr));
+                    if (pa != nullptr && pb != nullptr) {
+                        CHECK(slot_off(base_a, pa) == slot_off(base_b, pb));
+                    }
+                    if (seen[i]) {
+                        CHECK(one);
+                        n_reported++;
+                    } else {
+                        CHECK(!one || pb == nullptr); // a resident one-expert range is reported
+                        n_unreported++;
+                    }
+                }
+                for (int e = 0; e < (int) n_exp; ++e) {
+                    CHECK(ta.resident(host_a, e) == tb.resident(host_a, e));
+                    CHECK(ta.resident(host_b, e) == tb.resident(host_b, e));
+                    const void * qa = ta.lookup_resident(host_a + (size_t) e * stride_a, stride_a);
+                    const void * qb = tb.lookup_resident(host_a + (size_t) e * stride_a, stride_a);
+                    if (qa && qb) {
+                        CHECK(slot_off(base_a, qa) == slot_off(base_b, qb));
+                        CHECK(memcmp(qb, file_a((size_t) e * stride_a), stride_a) == 0);
+                    }
+                }
+                const llama_moe_ram_stats sa = ta.stats(), sb2 = tb.stats();
+                CHECK(sa.hits == sb2.hits && sa.misses == sb2.misses && sa.evictions == sb2.evictions);
+                CHECK(sa.bypasses == sb2.bypasses && sa.bytes_read == sb2.bytes_read && sa.resident == sb2.resident);
+            }
+            const llama_moe_ram_stats sb2 = tb.stats();
+            CHECK(sb2.fallbacks == 0);
+            CHECK(n_reported > 0);
+            CHECK(!small || sb2.bypasses > 0);
+            printf("PIPE threads %d %s: %zu ranges reported early, %zu left to the caller, %llu bypasses, %llu evictions\n",
+                   threads, small ? "saturated pool" : "roomy pool", n_reported, n_unreported,
+                   (unsigned long long) sb2.bypasses, (unsigned long long) sb2.evictions);
+            ta.remove(&ta);
+            tb.remove(&tb);
+        }
     }
 
     // -------------------------------------------------------------------------

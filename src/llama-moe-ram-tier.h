@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -152,6 +153,14 @@ public:
 
     // Ensure every single-expert range in `ranges` is loaded into the bounded RAM pool (in parallel).
     void ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges);
+    // [PIPE] the same, and ready(i) runs on the calling thread for each range i of one expert as soon as that expert is
+    // in the pool: the resident ones right after the drive reads start, each read one as it lands while the others still
+    // read. The caller may upload from the pool in ready() (lookup_resident() finds the expert) but must not call
+    // anything else of the tier that loads or reads (ensure, ensure_many, read, stream_batch: the reader pool is held).
+    // Ranges not reported (several experts, not registered, bypassed, loaded by another thread) are the caller's after
+    // the return, as with ensure_many(ranges). Which experts load, into which slots, with which bytes, is the same.
+    void ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges,
+                     const std::function<void(size_t)> & ready);
 
     // Stream a batch of single-expert ranges for bulk prefill WITHOUT evicting hot decode slots:
     // - Resident experts return their pinned RAM-pool pointer (0 SSD read, 0 eviction).

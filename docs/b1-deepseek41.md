@@ -25,6 +25,7 @@ off, and `LLAMA_ARCH_DEFAULTS=0` turns the whole table off. The startup report (
 | `LLAMA_B1_TIER_SCAN` | 32 | - | `LLAMA_B1_TIER_ADMIT` | unprotected tier slots sampled per admission (the lowest-scored one is the victim) |
 | `LLAMA_B1_TIER_DECAY` | 0.5 | - | `LLAMA_B1_TIER_ADMIT` | admission scores are multiplied by this at each prompt |
 | `LLAMA_B1_TIER_KEEP_LENT` | 1 | - | `LLAMA_B1_TIER_ADMIT` | experts the lent VRAM cache refills from are never admission victims (`=0`: they may be; measured +2.5 GB of storage reads at resume) |
+| `LLAMA_MOE_RAM_PIPE` | 0 | - (opt-in) | a MoE cache with a RAM tier (`--moe-ram-mib N`) | decode: the experts of a layer already in the RAM tier go up to the card while its storage misses are read, and each miss goes up as soon as it lands, instead of all after the last read. Same experts, slots and bytes (measured: DeepSeek V4.1 decode +5-9 %, answers identical) |
 | `LLAMA_B1_LAYER_LOG` | 0 | - | `LLAMA_B1=1` | per-layer copy / wait / compute log and RAM-tier counters per call (diagnostic) |
 
 The four variables with a non-zero default (`LLAMA_B1_TIER_SCAN`, `_DECAY`, `_KEEP_LENT`, and the existing
