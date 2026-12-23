@@ -115,7 +115,7 @@ void common_spec_xtree_calib::pick(int depth, float & ts, float & trim) const {
 
 float common_spec_xtree_calib::beta(int depth) const {
     const int b = bucket(depth);
-    if (w[b] < (double) min_obs || a_est[b] <= 0.0) {
+    if (w_a[b] < (double) min_obs || a_est[b] <= 0.0) {
         return 1.0f;
     }
     return (float) std::max(0.3, std::min(1.5, a_obs[b] / a_est[b]));
@@ -293,6 +293,7 @@ struct xnode {
     std::vector<float>    phat;
     bool        has_prop = false;
     float       alpha_hat = 0.0f;
+    float       alpha_raw = 0.0f;
 };
 
 struct xopt {
@@ -391,6 +392,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             for (int32_t s = 0; s < K; ++s) {
                 a += std::min(v.phat[s], qs[s]);
             }
+            v.alpha_raw = (float) std::min(1.0, a);
             v.alpha_hat = (float) std::min(1.0, a * beta);
             heap.push({ v.reach * v.alpha_hat, seq++, id, XTREE_DRAWN, LLAMA_TOKEN_NULL, -1, v.alpha_hat });
             // fixed lattice children: best residual mass max(0, p_hat - q)
@@ -627,6 +629,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
     xt.q.assign(n, {});
     xt.kind.assign(n, 0);
     xt.reach.assign(n, 0.0f);
+    xt.ahat.assign(n, 0.0f);
     xt.crow.assign(n, -1);
     xt.cids.assign(n, {});
     xt.cscore.assign(n, {});
@@ -651,6 +654,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         if (v.drawn >= 0) {
             xt.drawn[c] = col_of[v.drawn];
             xt.q[c]     = v.q;
+            xt.ahat[c]  = v.alpha_raw;
         }
         if (v.has_prop) {
             const int32_t crow = v.depth + 1;
@@ -743,6 +747,7 @@ void common_spec_xtree_observe(common_spec_xtree_calib & cal, const common_spec_
         }
     }
     cal.w[b]     = cal.w[b] * cal.decay + 1.0;
+    cal.w_a[b]   = cal.w_a[b] * cal.decay + 1.0;
     cal.a_obs[b] *= cal.decay;
     cal.a_est[b] *= cal.decay;
     std::vector<llama_token_data> q;
@@ -777,4 +782,17 @@ void common_spec_xtree_observe(common_spec_xtree_calib & cal, const common_spec_
     cal.a_obs[b] += ao;
     cal.a_est[b] += ae;
     cal.n_obs++;
+}
+
+void common_spec_xtree_observe_chain(common_spec_xtree_calib & cal, const common_spec_xtree & xt, int32_t n_accepted) {
+    const int32_t L = (int32_t) xt.chain.size();
+    for (int32_t c = 0; c < L && c <= n_accepted; ++c) {
+        if (c >= (int32_t) xt.drawn.size() || xt.drawn[c] != c + 1 || xt.crow[c] < 0 || xt.ahat[c] <= 0.0f) {
+            break;
+        }
+        const int b = common_spec_xtree_calib::bucket(xt.crow[c]);
+        cal.w_a[b]   = cal.w_a[b] * cal.decay + 1.0;
+        cal.a_obs[b] = cal.a_obs[b] * cal.decay + (c < n_accepted ? 1.0 : 0.0);
+        cal.a_est[b] = cal.a_est[b] * cal.decay + xt.ahat[c];
+    }
 }

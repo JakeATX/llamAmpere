@@ -78,6 +78,7 @@ struct common_spec_xtree_calib {
     double  w[ND]           = {};  // decayed observation weight
     double  a_obs[ND]       = {};  // decayed sum of the true alpha of the used q
     double  a_est[ND]       = {};  // decayed sum of the drafter-estimated alpha (sum min(p_hat, q))
+    double  w_a[ND]         = {};  // decayed weight of the accept model (tree columns and chain rounds)
     double  decay           = 0.998;
     int32_t min_obs         = 64;
     uint64_t n_obs          = 0;
@@ -137,6 +138,7 @@ struct common_spec_xtree {
     std::vector<std::vector<llama_token_data>> q; // [col] proposal of its drawn child (p = q value), empty = none
     std::vector<uint8_t> kind;                    // [col] common_spec_xtree_kind
     std::vector<float>   reach;                   // [col] estimated reach chance
+    std::vector<float>   ahat;                    // [col] drafter-estimated alpha of its drawn child before beta, 0 = none
     // per column: depth of its children's lattice row (-1 = none) and that row's candidate ids and scores given the
     // column's token (copied, so the walk does not need the drafter's buffers)
     std::vector<int32_t> crow;
@@ -184,3 +186,8 @@ common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & x
 // No-op for columns without a lattice row or without a drawn child.
 void common_spec_xtree_observe(common_spec_xtree_calib & cal, const common_spec_xtree & xt, int32_t col,
         const llama_token_data * p, size_t n_p);
+
+// Feed a round that was verified as a plain chain (the tree was not used): n_accepted of the chain's drafts were
+// accepted. Updates only the accept model (one accept/reject outcome per verified depth), so the reach estimates
+// keep learning while the trees stay chain-sized.
+void common_spec_xtree_observe_chain(common_spec_xtree_calib & cal, const common_spec_xtree & xt, int32_t n_accepted);

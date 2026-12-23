@@ -16417,6 +16417,14 @@ private:
                 slot.spec_sample_us += par_done ? (uint64_t) (slot.par_t1_us - slot.par_t0_us)
                                                 : (uint64_t) (slot.spec_sample_end_us - t_sample0);
                 GGML_ASSERT(accepted.size() >= 1);
+                if (spec_xtree && !xtree_used && !replayed_verify && synth_probs.empty() && !slot.spec_is_replay && slot.spec_n_nat >= 1) {
+                    // a round verified as a plain chain still teaches the tree's accept model
+                    const common_spec_xtree * xt = common_speculative_get_xtree(spec.get(), slot.id);
+                    common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
+                    if (xt != nullptr && cal != nullptr && !xt->chain.empty() && xt->chain == slot.spec_draft) {
+                        common_spec_xtree_observe_chain(*cal, *xt, (int32_t) slot.spec_n_nat - 1);
+                    }
+                }
                 if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
                     nan_guard_abort(slot);
                     return;
