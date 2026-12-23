@@ -10199,17 +10199,30 @@ static ggml_tensor * llm_graph_sj_pair_unpack(ggml_context * ctx0, ggml_tensor *
     return ggml_reshape_2d(ctx0, ggml_concat(ctx0, oe, oo, 1), dh*H, T);
 }
 
-// SJKV128 decode split (build_attn): pair nodes of at most 8 rows per KV stream (on average over streams) run as two GQA-g
-// nodes, one per half; those nodes carry neither the pair-packed marker nor the D128 marker, so any g (odd too) is fine.
+// SJKV128 decode split (build_attn): pair nodes of at most 8 rows per KV stream (on average over streams) run as two halves
+// of GQA-g nodes (or 2*n_chunks nodes of GQA-g_sub <= 8 when g > 8 is divisible by n_chunks, e.g. GQA-16 -> 4x GQA-8).
+// Those nodes carry neither the pair-packed marker nor the D128 marker, so any g_sub (odd too) is fine.
 // LLAMA_SJKV_PAIR_SPLIT=0 = off (one GQA-2g node, the general tile build).
-// Only where it helps: the packed ratio 2g is past the decode kernels' 8 head columns and g is within them (g 5..8); at g <= 4
-// the packed node already takes those kernels in one pass over the records, above 8 the halves would still take the tile build.
-static bool llm_graph_sj_pair_split_applies(const ggml_tensor * q, int64_t g, size_t n_kv_streams) {
+// Returns chunks per half (0 = disabled/not applicable; 1 = 2x GQA-g for g in 5..8; >= 2 = 2*n_chunks x GQA-(g/n_chunks) <= 8).
+static int64_t llm_graph_sj_pair_split_chunks(const ggml_tensor * q, int64_t g, size_t n_kv_streams) {
     static const bool on = [] {
         const char * e = getenv("LLAMA_SJKV_PAIR_SPLIT");
         return !(e && *e && atoi(e) == 0);
     }();
-    return on && 2*g > 8 && g <= 8 && q->ne[2] <= 8*(int64_t) std::max<size_t>(1, n_kv_streams);
+    if (!on || 2*g <= 8 || q->ne[2] > 8*(int64_t) std::max<size_t>(1, n_kv_streams)) {
+        return 0;
+    }
+    if (g <= 8) {
+        return 1;
+    }
+    // Split high-GQA halves (e.g. Muse Glimmer 1.5 g=16 -> 2 chunks of 8) so each sub-node fits the <=8-column fast kernels.
+    // Require g_sub >= 2 so prime g > 8 falls back to the tile build instead of emitting 2*g single-head nodes.
+    for (int64_t nc = (g + 7)/8; nc * 2 <= g; ++nc) {
+        if ((g % nc) == 0 && (g / nc) <= 8) {
+            return nc;
+        }
+    }
+    return 0;
 }
 
 // SJKV128-HALF (default on; LLAMA_SJKV_HALF=0 = off): mark each decode-split node with its half (ggml-inksj.h), so a backend
@@ -10611,37 +10624,45 @@ ggml_tensor * llm_graph_context::build_attn(
             // no LSE at >= 128 rows on any SJ-KVaRN body (the expand-to-f16 prefill path would take it and writes none)
             lsa_lse_req = lsa_comp && !vk_pending && lcfg.comp_fast && lsa_means_ok && q->ne[2] <= lcfg.comp_max_t &&
                     !(is_sj_kvarn && q->ne[2] >= 128);
-            if (sj_pair && llm_graph_sj_pair_split_applies(q, sj_pair_H/sj_pair_Hkv, inp->sj_kvarn_n_kv_streams.size()) && kq_b == nullptr &&
+            const int64_t sj_split_chunks = sj_pair
+                    ? llm_graph_sj_pair_split_chunks(q, sj_pair_H/sj_pair_Hkv, inp->sj_kvarn_n_kv_streams.size())
+                    : 0;
+            if (sj_split_chunks > 0 && kq_b == nullptr &&
                     sinks == nullptr && kv_rows == nullptr && v_mla == nullptr && !lsa_applied && lsa_n_units == 1 && !lsa_lse_req) {
-                // SJKV128 decode split: the packed node has GQA 2g over the pair heads (12 on Nanbeige, 16 on Mellum), past
-                // the decode kernels' head-column limit (8), so it falls to the general tile build that walks the records
-                // once per 8-column group. Two nodes, each with the g q heads of one half ([q, 0] or [0, q]), are GQA g
-                // over the same records and take the fast decode kernels; the outputs join back in packed head order.
-                const int64_t P  = sj_pair_Hkv/2;
-                const int64_t g  = q->ne[1]/(2*P);
-                const int64_t T  = q->ne[2];
+                // SJKV128 decode split: the packed node has GQA 2g over the pair heads (12 on Nanbeige, 16 on Mellum,
+                // 32 on Muse Glimmer 1.5), past the decode kernels' head-column limit (8). Split each half into
+                // sj_split_chunks sub-nodes of g_sub <= 8 heads so every sub-node hits the fast decode kernels while
+                // preserving exact packed head order ([side=0 chunks][side=1 chunks]).
+                const int64_t P     = sj_pair_Hkv/2;
+                const int64_t g     = q->ne[1]/(2*P);
+                const int64_t g_sub = g / sj_split_chunks;
+                const int64_t T     = q->ne[2];
                 ggml_tensor * q4 = ggml_reshape_4d(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), q->ne[0], 2*g, P, T);
                 const auto pending = sj_kvarn_pending;
-                ggml_tensor * o[2];
+                ggml_tensor * cat = nullptr;
                 for (int side = 0; side < 2; ++side) {
-                    ggml_tensor * qs = ggml_view_4d(ctx0, q4, q4->ne[0], g, P, T, q4->nb[1], q4->nb[2], q4->nb[3], side*g*q4->nb[1]);
-                    qs = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qs), q4->ne[0], g*P, T);
-                    sj_kvarn_pending = pending; // build_attn_mha consumes it: both nodes read the same records
-                    sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
-                    sj_kvarn_pending.half_side = llm_graph_sj_half_enabled() ? side : -1; // SJKV128-HALF (default on, LLAMA_SJKV_HALF=0 = off)
-                    ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
-                    o[side] = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g, P, T);
+                    for (int64_t ch = 0; ch < sj_split_chunks; ++ch) {
+                        const size_t head_off = (size_t) (side*g + ch*g_sub) * q4->nb[1];
+                        ggml_tensor * qs = ggml_view_4d(ctx0, q4, q4->ne[0], g_sub, P, T, q4->nb[1], q4->nb[2], q4->nb[3], head_off);
+                        qs = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qs), q4->ne[0], g_sub*P, T);
+                        sj_kvarn_pending = pending; // build_attn_mha consumes it: all sub-nodes read the same records
+                        sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
+                        sj_kvarn_pending.half_side = llm_graph_sj_half_enabled() ? side : -1; // SJKV128-HALF (default on, LLAMA_SJKV_HALF=0 = off)
+                        ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
+                        ggml_tensor * o4 = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g_sub, P, T);
+                        cat = cat ? ggml_concat(ctx0, cat, o4, 1) : o4;
+                    }
                 }
-                cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, o[0], o[1], 1), q4->ne[0]*2*g*P, T);
+                cur = ggml_reshape_2d(ctx0, cat, q4->ne[0]*2*g*P, T);
                 sj_split = true;
                 // once per log-once epoch: the fit probes run muted and start a new epoch when they end, so the real
                 // context prints this at default verbosity (a process-wide one-shot was used up by the muted probe)
                 static std::atomic<int> told{-1};
                 const int epoch = ggml_log_once_epoch();
                 if (told.exchange(epoch) != epoch) {
-                    LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as two GQA-%lld nodes "
+                    LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as %lld GQA-%lld nodes "
                             "(LLAMA_SJKV_PAIR_SPLIT=0 = off), half nodes %s (LLAMA_SJKV_HALF=0 = off)\n", __func__, (long long) T,
-                            (long long) g, llm_graph_sj_half_enabled() ? "on" : "off");
+                            (long long) (2*sj_split_chunks), (long long) g_sub, llm_graph_sj_half_enabled() ? "on" : "off");
                 }
             } else {
                 cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
