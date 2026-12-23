@@ -23179,8 +23179,10 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
             }
         }
         if (why.empty() && sj && llama_lsa_cfg().mode != llama_lsa_config::OFF && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
-                model->arch != LLM_ARCH_INKLING2 && model->arch != LLM_ARCH_INKLING2_LOOP && model->arch != LLM_ARCH_DFLASH) {
+                model->arch != LLM_ARCH_INKLING2 && model->arch != LLM_ARCH_INKLING2_LOOP && model->arch != LLM_ARCH_DFLASH &&
+                model->arch != LLM_ARCH_MUSE_GLIMMER) {
             // SJ on both iSWA halves: the SWA half is a bounded ring, and LSA-SJ assumes one cell per position
+            // (Muse Glimmer 1.5 keeps SWA-2048 layers dense Q8_0 and applies LSA only to its 13 full-attention layers).
             why = "SJ-KVaRN on a sliding-window (iSWA) model";
         }
         if (why.empty()) {
@@ -23240,8 +23242,12 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                     why = "K/V pairs other than 4/4 with the scalar sjkvarn4 body (no trellis / turbo4 bodies, lower-bit pairs or non-4/4 edge tiers yet)";
                 } else if (params.sj_kvarn_transform && params.sj_kvarn_transform[0]) {
                     why = "--sjkvarn-transform (WUSH)";
-                } else if (llama_lsa_cfg().mode != llama_lsa_config::OFF && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-                    why = "LSA";
+                } else if (const std::string lsa_pair_why = llama_lsa_check_pair128(
+                        model->arch == LLM_ARCH_MUSE_GLIMMER, params.ctx_type == LLAMA_CONTEXT_TYPE_MTP); !lsa_pair_why.empty()) {
+                    LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: 128-channel K/V heads (layer %u, %u KV heads) are stored as head pairs, "
+                            "which does not support %s; supported: 128-channel heads with an even KV head count, 256- or 512-channel heads\n",
+                            __func__, il, n_kv_h, lsa_pair_why.c_str());
+                    return nullptr;
                 } else if (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN35MOE || model->arch == LLM_ARCH_QWEN4EXP ||
                         model->arch == LLM_ARCH_DFLASH) {
                     why = "this architecture (its graph builds its own 256/512-channel SJ-KVaRN attention)";

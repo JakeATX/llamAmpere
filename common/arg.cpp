@@ -610,6 +610,14 @@ static void common_ink_kv44_default(common_params & params) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         LOG_INF("%s: NemoChonk: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
+    } else if (info.arch == "muse-glimmer" && info.head_k == 128 && info.head_k == info.head_v &&
+            info.n_head_kv > 0 && (info.n_head_kv % 2) == 0 &&
+            (kv44_explicit_on || !ggml_defaults_legacy())) {
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        LOG_INF("%s: Muse Glimmer: SJ-KVaRN 4/4 KV cache (Q8_0 SWA-2048 & tail; default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
     }
 }
 

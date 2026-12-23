@@ -24,9 +24,17 @@ enum class MixFmt {
     S4G64,
     AI65NL,
     AI8H,
+    AIT2_U2_512,
+    AIT3_U2_512,
+    AIT4_U2_512,
+    AIF25_V3,
+    AIF25_V3_128,
+    AIF35_V3,
+    AIF35_V3_128,
     NVFP4,
     Q8_0,
     Q6_K,
+    Q4_0,
     F16,
     BF16,
     F32,
@@ -51,64 +59,96 @@ inline std::string trim_copy(const std::string & s) {
 
 inline MixFmt parse_fmt_name(const std::string & raw) {
     const std::string s = to_lower_copy(trim_copy(raw));
-    if (s == "s4g64")                          return MixFmt::S4G64;
-    if (s == "ai65nl" || s == "ai6.5nl")       return MixFmt::AI65NL;
-    if (s == "ai8h")                           return MixFmt::AI8H;
-    if (s == "nvfp4")                          return MixFmt::NVFP4;
-    if (s == "q8_0")                           return MixFmt::Q8_0;
-    if (s == "q6_k")                           return MixFmt::Q6_K;
-    if (s == "f16")                            return MixFmt::F16;
-    if (s == "bf16")                           return MixFmt::BF16;
-    if (s == "f32")                            return MixFmt::F32;
-    if (s == "keep")                           return MixFmt::KEEP;
+    if (s == "s4g64")                              return MixFmt::S4G64;
+    if (s == "ai65nl" || s == "ai6.5nl")           return MixFmt::AI65NL;
+    if (s == "ai8h")                               return MixFmt::AI8H;
+    if (s == "ait2_u2_512" || s == "ait2u2_512")   return MixFmt::AIT2_U2_512;
+    if (s == "ait3_u2_512" || s == "ait3u2_512")   return MixFmt::AIT3_U2_512;
+    if (s == "ait4_u2_512" || s == "ait4u2_512")   return MixFmt::AIT4_U2_512;
+    if (s == "aif25_v3" || s == "aif25v3")         return MixFmt::AIF25_V3;
+    if (s == "aif25_v3_128" || s == "aif25v3_128") return MixFmt::AIF25_V3_128;
+    if (s == "aif35_v3" || s == "aif35v3")         return MixFmt::AIF35_V3;
+    if (s == "aif35_v3_128" || s == "aif35v3_128") return MixFmt::AIF35_V3_128;
+    if (s == "nvfp4")                              return MixFmt::NVFP4;
+    if (s == "q8_0")                               return MixFmt::Q8_0;
+    if (s == "q6_k")                               return MixFmt::Q6_K;
+    if (s == "q4_0")                               return MixFmt::Q4_0;
+    if (s == "f16")                                return MixFmt::F16;
+    if (s == "bf16")                               return MixFmt::BF16;
+    if (s == "f32")                                return MixFmt::F32;
+    if (s == "keep")                               return MixFmt::KEEP;
     return MixFmt::INVALID;
 }
 
 inline const char * fmt_name(MixFmt f) {
     switch (f) {
-        case MixFmt::S4G64:  return "s4g64";
-        case MixFmt::AI65NL: return "ai65nl";
-        case MixFmt::AI8H:   return "ai8h";
-        case MixFmt::NVFP4:  return "nvfp4";
-        case MixFmt::Q8_0:   return "q8_0";
-        case MixFmt::Q6_K:   return "q6_k";
-        case MixFmt::F16:    return "f16";
-        case MixFmt::BF16:   return "bf16";
-        case MixFmt::F32:    return "f32";
-        case MixFmt::KEEP:   return "keep";
-        default:             return "invalid";
+        case MixFmt::S4G64:        return "s4g64";
+        case MixFmt::AI65NL:       return "ai65nl";
+        case MixFmt::AI8H:         return "ai8h";
+        case MixFmt::AIT2_U2_512:  return "ait2_u2_512";
+        case MixFmt::AIT3_U2_512:  return "ait3_u2_512";
+        case MixFmt::AIT4_U2_512:  return "ait4_u2_512";
+        case MixFmt::AIF25_V3:     return "aif25_v3";
+        case MixFmt::AIF25_V3_128: return "aif25_v3_128";
+        case MixFmt::AIF35_V3:     return "aif35_v3";
+        case MixFmt::AIF35_V3_128: return "aif35_v3_128";
+        case MixFmt::NVFP4:        return "nvfp4";
+        case MixFmt::Q8_0:         return "q8_0";
+        case MixFmt::Q6_K:         return "q6_k";
+        case MixFmt::Q4_0:         return "q4_0";
+        case MixFmt::F16:          return "f16";
+        case MixFmt::BF16:         return "bf16";
+        case MixFmt::F32:          return "f32";
+        case MixFmt::KEEP:         return "keep";
+        default:                   return "invalid";
     }
 }
 
 #ifndef S4Q_MIX_NO_GGML
 inline ggml_type fmt_to_ggml_type(MixFmt f, ggml_type src_type) {
     switch (f) {
-        case MixFmt::S4G64:  return GGML_TYPE_S4G64;
-        case MixFmt::AI65NL: return GGML_TYPE_AI65NL;
-        case MixFmt::AI8H:   return GGML_TYPE_AI8H;
-        case MixFmt::NVFP4:  return GGML_TYPE_NVFP4;
-        case MixFmt::Q8_0:   return GGML_TYPE_Q8_0;
-        case MixFmt::Q6_K:   return GGML_TYPE_Q6_K;
-        case MixFmt::F16:    return GGML_TYPE_F16;
-        case MixFmt::BF16:   return GGML_TYPE_BF16;
-        case MixFmt::F32:    return GGML_TYPE_F32;
-        case MixFmt::KEEP:   return src_type;
-        default:             return GGML_TYPE_COUNT;
+        case MixFmt::S4G64:        return GGML_TYPE_S4G64;
+        case MixFmt::AI65NL:       return GGML_TYPE_AI65NL;
+        case MixFmt::AI8H:         return GGML_TYPE_AI8H;
+        case MixFmt::AIT2_U2_512:  return GGML_TYPE_AIT2_U2_512;
+        case MixFmt::AIT3_U2_512:  return GGML_TYPE_AIT3_U2_512;
+        case MixFmt::AIT4_U2_512:  return GGML_TYPE_AIT4_U2_512;
+        case MixFmt::AIF25_V3:     return GGML_TYPE_AIF25_V3;
+        case MixFmt::AIF25_V3_128: return GGML_TYPE_AIF25_V3_128;
+        case MixFmt::AIF35_V3:     return GGML_TYPE_AIF35_V3;
+        case MixFmt::AIF35_V3_128: return GGML_TYPE_AIF35_V3_128;
+        case MixFmt::NVFP4:        return GGML_TYPE_NVFP4;
+        case MixFmt::Q8_0:         return GGML_TYPE_Q8_0;
+        case MixFmt::Q6_K:         return GGML_TYPE_Q6_K;
+        case MixFmt::Q4_0:         return GGML_TYPE_Q4_0;
+        case MixFmt::F16:          return GGML_TYPE_F16;
+        case MixFmt::BF16:         return GGML_TYPE_BF16;
+        case MixFmt::F32:          return GGML_TYPE_F32;
+        case MixFmt::KEEP:         return src_type;
+        default:                   return GGML_TYPE_COUNT;
     }
 }
 
 inline MixFmt ggml_type_to_fmt(ggml_type t) {
     switch (t) {
-        case GGML_TYPE_S4G64:  return MixFmt::S4G64;
-        case GGML_TYPE_AI65NL: return MixFmt::AI65NL;
-        case GGML_TYPE_AI8H:   return MixFmt::AI8H;
-        case GGML_TYPE_NVFP4:  return MixFmt::NVFP4;
-        case GGML_TYPE_Q8_0:   return MixFmt::Q8_0;
-        case GGML_TYPE_Q6_K:   return MixFmt::Q6_K;
-        case GGML_TYPE_F16:    return MixFmt::F16;
-        case GGML_TYPE_BF16:   return MixFmt::BF16;
-        case GGML_TYPE_F32:    return MixFmt::F32;
-        default:               return MixFmt::INVALID;
+        case GGML_TYPE_S4G64:        return MixFmt::S4G64;
+        case GGML_TYPE_AI65NL:       return MixFmt::AI65NL;
+        case GGML_TYPE_AI8H:         return MixFmt::AI8H;
+        case GGML_TYPE_AIT2_U2_512:  return MixFmt::AIT2_U2_512;
+        case GGML_TYPE_AIT3_U2_512:  return MixFmt::AIT3_U2_512;
+        case GGML_TYPE_AIT4_U2_512:  return MixFmt::AIT4_U2_512;
+        case GGML_TYPE_AIF25_V3:     return MixFmt::AIF25_V3;
+        case GGML_TYPE_AIF25_V3_128: return MixFmt::AIF25_V3_128;
+        case GGML_TYPE_AIF35_V3:     return MixFmt::AIF35_V3;
+        case GGML_TYPE_AIF35_V3_128: return MixFmt::AIF35_V3_128;
+        case GGML_TYPE_NVFP4:        return MixFmt::NVFP4;
+        case GGML_TYPE_Q8_0:         return MixFmt::Q8_0;
+        case GGML_TYPE_Q6_K:         return MixFmt::Q6_K;
+        case GGML_TYPE_Q4_0:         return MixFmt::Q4_0;
+        case GGML_TYPE_F16:          return MixFmt::F16;
+        case GGML_TYPE_BF16:         return MixFmt::BF16;
+        case GGML_TYPE_F32:          return MixFmt::F32;
+        default:                     return MixFmt::INVALID;
     }
 }
 #endif
@@ -126,6 +166,27 @@ inline size_t exact_tensor_nbytes(MixFmt fmt, int64_t K, int64_t M, int64_t E) {
         case MixFmt::AI8H:
             if ((K % 128) != 0 || (M % 16) != 0) return 0;
             return (size_t) E * (size_t) (M / 16) * (size_t) (K / 128) * 2112u;
+        case MixFmt::AIT2_U2_512:
+            if ((K % 512) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 512) * 2080u;
+        case MixFmt::AIT3_U2_512:
+            if ((K % 512) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 512) * 3104u;
+        case MixFmt::AIT4_U2_512:
+            if ((K % 512) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 512) * 4128u;
+        case MixFmt::AIF25_V3:
+            if ((K % 256) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 256) * 1312u;
+        case MixFmt::AIF25_V3_128:
+            if ((K % 128) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 128) * 672u;
+        case MixFmt::AIF35_V3:
+            if ((K % 256) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 256) * 1824u;
+        case MixFmt::AIF35_V3_128:
+            if ((K % 128) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 128) * 928u;
         case MixFmt::NVFP4:
             if ((K % 64) != 0 || (M % 16) != 0) return 0;
             return (size_t) E * (size_t) M * (size_t) (K / 64) * 36u;
@@ -135,6 +196,9 @@ inline size_t exact_tensor_nbytes(MixFmt fmt, int64_t K, int64_t M, int64_t E) {
         case MixFmt::Q6_K:
             if ((K % 256) != 0) return 0;
             return (size_t) E * (size_t) M * (size_t) (K / 256) * 210u;
+        case MixFmt::Q4_0:
+            if ((K % 32) != 0) return 0;
+            return (size_t) E * (size_t) M * (size_t) (K / 32) * 18u;
         case MixFmt::F16:
         case MixFmt::BF16:
             return (size_t) E * (size_t) M * (size_t) K * 2u;
@@ -159,9 +223,17 @@ inline bool validate_shape(MixFmt fmt, int64_t K, int64_t M, int64_t E, std::str
             case MixFmt::S4G64:
             case MixFmt::NVFP4:  oss << " (requires K % 64 == 0 and M % 16 == 0)"; break;
             case MixFmt::AI65NL:
-            case MixFmt::AI8H:   oss << " (requires K % 128 == 0 and M % 16 == 0)"; break;
-            case MixFmt::Q8_0:   oss << " (requires K % 32 == 0)"; break;
-            case MixFmt::Q6_K:   oss << " (requires K % 256 == 0)"; break;
+            case MixFmt::AI8H:
+            case MixFmt::AIF25_V3_128:
+            case MixFmt::AIF35_V3_128: oss << " (requires K % 128 == 0 and M % 16 == 0)"; break;
+            case MixFmt::AIF25_V3:
+            case MixFmt::AIF35_V3:     oss << " (requires K % 256 == 0 and M % 16 == 0)"; break;
+            case MixFmt::AIT2_U2_512:
+            case MixFmt::AIT3_U2_512:
+            case MixFmt::AIT4_U2_512:  oss << " (requires K % 512 == 0 and M % 16 == 0)"; break;
+            case MixFmt::Q8_0:
+            case MixFmt::Q4_0:         oss << " (requires K % 32 == 0)"; break;
+            case MixFmt::Q6_K:         oss << " (requires K % 256 == 0)"; break;
             default: break;
         }
         *err_out = oss.str();
@@ -380,10 +452,12 @@ inline BudgetSummary compute_budget_summary(const std::vector<TensorDesc> & tens
         const int64_t d_eff   = pair128 ? 256 : bp.head_dim;
         const int64_t hkv_eff = pair128 ? (bp.n_head_kv / 2) : bp.n_head_kv;
         const size_t rec_b    = sj_kvarn44_rec_bytes(d_eff, bp.sj_group);
-        const size_t q8_row_b = (size_t) hkv_eff * (size_t) (d_eff / 32) * 34u;
+        const size_t q8_row_b = 2u * (size_t) hkv_eff * (size_t) (d_eff / 32) * 34u; // K + V
 
-        // Upper-bound groups per sequence (matching llama_kv_cache sizing when full ctx is sealed).
-        const int64_t n_groups_full = (bp.kv_ctx + bp.sj_group - 1) / bp.sj_group;
+        // Sealed body groups per sequence (matching llama_kv_cache: newest tail + sink stay in the ring).
+        const int64_t n_groups_full = bp.kv_ctx >= bp.sj_sink + bp.sj_tail + bp.sj_group
+                ? (bp.kv_ctx - bp.sj_sink - bp.sj_tail) / bp.sj_group
+                : 1;
         const int64_t ring_full_rows = bp.sj_sink + bp.sj_tail + bp.sj_group + 2 * bp.n_ubatch;
         const int64_t ring_swa_rows  = (int64_t) pad_up((size_t) std::min(bp.kv_ctx, bp.swa_window + bp.n_ubatch), 256u);
 
@@ -424,7 +498,7 @@ inline void print_budget_report(const BudgetSummary & s, const BudgetParams & bp
     } else {
         printf("  KV         : metadata unavailable (pass --kv-full-layers/--kv-swa-layers/--kv-hkv/--kv-head-dim)\n");
     }
-    printf("  24 GB fit  : model(%.3f) + drafter(%.3f) + KV(%.3f) = %.3f GiB | headroom inside %.2f GiB = %+.3f GiB (pre-compute/graph buffers)\n",
+    printf("  VRAM fit   : model(%.3f) + drafter(%.3f) + KV(%.3f) = %.3f GiB | headroom inside %.3f GiB = %+.3f GiB (pre-compute/graph/LSA-idx)\n",
            s.model_gib, bp.drafter_gib, s.kv_total_gib, s.projected_gib, bp.vram_gib, s.headroom_gib);
 }
 

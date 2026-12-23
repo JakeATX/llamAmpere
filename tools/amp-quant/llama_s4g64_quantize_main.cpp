@@ -40,7 +40,7 @@ static void print_usage(const char * prog) {
            "  nvfp4-rtn    : Fair NVFP4 (4.50 bpw + F32 scalar .scale) RTN\n\n"
            "Options:\n"
            "  --cal <file.ampcal>      Precomputed .ampcal calibration file (repeatable or comma-separated for layer shards)\n"
-           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|nvfp4|q8_0|q6_k|f16|bf16|f32|keep>)\n"
+           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|ait2_u2_512|ait3_u2_512|ait4_u2_512|aif25_v3[_128]|aif35_v3[_128]|nvfp4|q8_0|q6_k|q4_0|f16|bf16|f32|keep>)\n"
            "  --sym7                   Use [-7, 7] instead of [-8, 7] for S4G64 (G4 A/B)\n"
            "  --damp <float>           Relative trace damping (default: 0.01)\n"
            "  --damp-floor <float>     Opt-in floor applied to relative trace damping: eff_damp = max(damp, damp_floor) (default: 0)\n"
@@ -51,6 +51,8 @@ static void print_usage(const char * prog) {
            "  --dry-run-budget         Print exact per-type bytes, trunk bpw, GiB, and 1M-ctx KV headroom without loading weights\n"
            "  --tensor-list <file>     Text list '<name> <K> <M> [E] [src_fmt]' for --dry-run-budget without a GGUF file\n"
            "  --kv-ctx <N>             Context length for --dry-run-budget KV projection (default: 1048576)\n"
+           "  --kv-ubatch <N>          Microbatch size for --dry-run-budget ring sizing (default: 4096)\n"
+           "  --kv-tail <N>            Unsealed tail rows for --dry-run-budget ring sizing (default: 4096)\n"
            "  --kv-full-layers <N>     Override full-attention layer count for --dry-run-budget\n"
            "  --kv-swa-layers <N>      Override SWA layer count for --dry-run-budget\n"
            "  --kv-swa-win <N>         Override SWA window for --dry-run-budget\n"
@@ -230,6 +232,8 @@ int main(int argc, char ** argv) {
         else if (a == "--damp" && i + 1 < argc) damp = std::atof(argv[++i]);
         else if (a == "--damp-floor" && i + 1 < argc) damp_floor = std::atof(argv[++i]);
         else if (a == "--kv-ctx" && i + 1 < argc)         bparams.kv_ctx = std::atoll(argv[++i]);
+        else if (a == "--kv-ubatch" && i + 1 < argc)      bparams.n_ubatch = std::atoll(argv[++i]);
+        else if (a == "--kv-tail" && i + 1 < argc)        bparams.sj_tail = std::atoll(argv[++i]);
         else if (a == "--kv-full-layers" && i + 1 < argc) bparams.full_layers = std::atoll(argv[++i]);
         else if (a == "--kv-swa-layers" && i + 1 < argc)  bparams.swa_layers = std::atoll(argv[++i]);
         else if (a == "--kv-swa-win" && i + 1 < argc)     bparams.swa_window = std::atoll(argv[++i]);
@@ -778,7 +782,7 @@ int main(int argc, char ** argv) {
         }
 
         const bool is_s4_target = (dt == GGML_TYPE_S4G64 || dt == GGML_TYPE_NVFP4);
-        const bool is_ai_target = (dt == GGML_TYPE_AI65NL || dt == GGML_TYPE_AI8H);
+        const bool is_ai_target = ai4_v3_is_v3_type(dt);
         const bool is_trunk_target = is_s4_target || is_ai_target;
         if (use_gptq && is_trunk_target && have_cal && !has_group_h && !allow_unwt) {
             return fail_write("missing Hessian in .ampcal for '" + name + "'");
@@ -890,12 +894,14 @@ int main(int argc, char ** argv) {
                     ai_plan_ptr = &ai_plan_cache.back().plan;
                 }
 
+                const double min_cos_req = (ai4_v3_is_aitk_type(dt) && ai4_v3_aitk_k(dt) <= 2) ? 0.80 :
+                                           (dt == GGML_TYPE_AIF25_V3 || dt == GGML_TYPE_AIF25_V3_128) ? 0.85 : 0.90;
                 ai4_v3_encode_opts aopts;
                 aopts.use_ldlq   = use_gptq && (ai_plan_ptr != nullptr);
                 aopts.ldlq_damp  = eff_damp;
                 aopts.auto_damp  = true;
                 aopts.verify_cpu = false;
-                aopts.min_cos    = 0.90;
+                aopts.min_cos    = min_cos_req;
 
                 bool enc_ok = false;
 #ifdef GGML_USE_CUDA
@@ -913,7 +919,7 @@ int main(int argc, char ** argv) {
                     return fail_write("ai4_v3 encode failed on '" + name + "' -> " + ggml_type_name(dt));
                 }
                 const ai4_v3_verify_stats vst = ai4_v3_verify_dequant_cpu(
-                    dt, W_slice.data(), dst_slice, slice_out_bytes, M, K, 0.90, /*check_all_slabs=*/false);
+                    dt, W_slice.data(), dst_slice, slice_out_bytes, M, K, min_cos_req, /*check_all_slabs=*/false);
                 if (!vst.ok || vst.nan_count > 0) {
                     return fail_write("ai4_v3 verify failed on '" + name + "' (cos=" + std::to_string(vst.min_cos) +
                                       ", nans=" + std::to_string(vst.nan_count) + ")");

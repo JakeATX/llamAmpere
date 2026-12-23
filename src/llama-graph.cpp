@@ -1603,15 +1603,19 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
-        mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
-        if (self_v_idxs) {
-            mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
+    if (plain_base_lsa) {
+        plain_base_lsa->set_input(ubatch);
+    } else {
+        if (self_k_idxs && self_k_idxs->buffer) {
+            mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
+            if (self_v_idxs) {
+                mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
+            }
         }
-    }
 
-    // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+        // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
+        mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -1667,13 +1671,18 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     }
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
-        res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
-      //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
-    }
+    if (plain_base_lsa) {
+        plain_base_lsa->mctx = mctx->get_base();
+        res &= plain_base_lsa->can_reuse_impl(params);
+    } else {
+        if (self_k_idxs && self_k_idxs->buffer) {
+            res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+          //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
-        res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
+        if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+            res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -6932,6 +6941,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             inp->lsa_streams.push_back(std::move(x));
         }
     } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
+            !mctx_cur->is_sj_kvarn_swa() && mctx_cur->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
             (lsa_multi ? lsa_multi_ok : (cparams.kv_unified || ubatch.n_seqs_unq == 1))) {
         // LLAMA_LSA_MULTI: LSA inputs only when every chunk is one in-range sequence (never stream 0's caches for another)
         inp->lsa_stream = lsa_multi_ok ? lsa_chunk_seq(0) : 0;
@@ -10333,8 +10343,10 @@ ggml_tensor * llm_graph_context::build_attn(
         sj_pair_Hkv = k_cur->ne[1];
         GGML_ASSERT(!cparams.training && q_cur->ne[0] == 128 && k_cur->ne[0] == 128 && v_cur->ne[0] == 128 &&
                 v_cur->ne[1] == sj_pair_Hkv && k_cur->ne[3] == 1 && v_cur->ne[3] == 1);
-        GGML_ASSERT(mctx_cur->get_sj_wush(il) == nullptr && inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() &&
-                "SJ-KVaRN head pairs: no WUSH transforms or LSA (refused at context creation)");
+        GGML_ASSERT(mctx_cur->get_sj_wush(il) == nullptr &&
+                ((inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty()) ||
+                 (model.arch == LLM_ARCH_MUSE_GLIMMER && !llama_lsa_cfg().per_head && !llama_lsa_cfg().vk && !llama_lsa_cfg().blk_list)) &&
+                "SJ-KVaRN head pairs: no WUSH transforms, and LSA only on Muse Glimmer shared masked mode (refused at context creation)");
         if (!ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
         q_cur = llm_graph_sj_pair_pack_q(ctx0, q_cur, sj_pair_Hkv);
         cb(q_cur, "q_sj_pair", il);
@@ -10390,7 +10402,7 @@ ggml_tensor * llm_graph_context::build_attn(
     // LLAMA_LSA_VK: this ubatch's K/V rows in the cache basis (plain 256-pt rotation) for the rotated block means
     ggml_tensor * k_lsa_rot = nullptr;
     ggml_tensor * v_lsa_rot = nullptr;
-    if (is_sj_kvarn && sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
+    if (is_sj_kvarn && !sj_pair && sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
             llama_lsa_cfg().vk && llama_lsa_cfg().blk_list) {
         k_lsa_rot = k_cur;
         v_lsa_rot = v_cur;
@@ -11233,6 +11245,9 @@ ggml_tensor * llm_graph_context::build_attn(
         auto * sj_inp = is_swa ? inp->sj_swa.get() : inp->sj_base.get();
         return build_attn(sj_inp, wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, kq_scale, il);
     }
+    if (!is_swa && inp->plain_base_lsa) {
+        return build_attn(inp->plain_base_lsa.get(), wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, kq_scale, il);
+    }
 
     const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
@@ -11465,7 +11480,19 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
     }
 
-    {
+    // Plain (non-SJ) KV cache with LSA on Muse Glimmer 1.5: route full-attention layers through
+    // build_attn_inp_kv_impl so plain q8_0/f16 KV caches engage LSA identically to SJ-KVaRN 4/4,
+    // while leaving the 39 SWA-2048 layers dense with zero LSA inputs.
+    const bool use_plain_base_lsa = model.arch == LLM_ARCH_MUSE_GLIMMER &&
+            !mctx_cur->get_base()->is_sj_kvarn() && !mctx_cur->get_swa()->is_sj_kvarn() &&
+            mctx_cur->get_base()->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
+            mctx_cur->get_swa_mid() == nullptr &&
+            mctx_cur->get_base()->get_sj_src() == nullptr &&
+            llama_lsa_cfg().mode != llama_lsa_config::OFF && !cparams.training &&
+            (cparams.kv_unified || ubatch.n_seqs_unq == 1);
+    if (use_plain_base_lsa) {
+        inp->plain_base_lsa = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_base(), is_reserve, /*is_iswa=*/true);
+    } else {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 

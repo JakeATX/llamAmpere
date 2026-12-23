@@ -176,14 +176,21 @@ def model_full_attn_layers(model_path: Path) -> list[int] | None:
     if arch is None:
         return None
     n_layer = interval = None
+    swa_pattern = None
     for f in r.fields.values():
         if f.name == f"{arch}.block_count":
             n_layer = int(f.parts[f.data[0]][0])
         if f.name == f"{arch}.full_attention_interval":
             interval = int(f.parts[f.data[0]][0])
-    if n_layer is None or interval is None:
+        if f.name == f"{arch}.attention.sliding_window_pattern":
+            swa_pattern = [bool(f.parts[i][0]) for i in f.data]
+    if n_layer is None:
         return None
-    return [il for il in range(n_layer) if (il + 1) % interval == 0]
+    if interval is not None:
+        return [il for il in range(n_layer) if (il + 1) % interval == 0]
+    if swa_pattern is not None and len(swa_pattern) == n_layer:
+        return [il for il, is_swa in enumerate(swa_pattern) if not is_swa]
+    return None
 
 
 def main() -> int:

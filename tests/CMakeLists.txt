@@ -1505,6 +1505,13 @@ target_compile_features(test-lsa-headsplit PRIVATE cxx_std_17)
 llama_test(test-lsa-headsplit LABEL "main;cpu")
 set_tests_properties(test-lsa-headsplit PROPERTIES SKIP_RETURN_CODE 77)
 
+# Pure-CPU verification harness for Muse Glimmer 1.5 SJKV128 head-pair LSA gate and indexing math parity
+add_executable(test-glimmer-lsa-pair128 test-glimmer-lsa-pair128.cpp)
+target_link_libraries(test-glimmer-lsa-pair128 PRIVATE llama ggml ggml-base)
+target_include_directories(test-glimmer-lsa-pair128 PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_features(test-glimmer-lsa-pair128 PRIVATE cxx_std_17)
+llama_test(test-glimmer-lsa-pair128 LABEL "main;cpu")
+
 # Pure-CPU verification harness for [NANO-HC-FUSE] multi-token HC residual + RMSNorm fusion
 add_executable(test-hc-fuse-cpu test-hc-fuse-cpu.cpp)
 target_link_libraries(test-hc-fuse-cpu PRIVATE ggml-base)

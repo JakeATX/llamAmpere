@@ -1,0 +1,47 @@
+# Muse Glimmer 1.5-30B 10 GB Headed Balanced Recipe (reuses 67441068 1M-tok .ampcal shards)
+#
+# Target: real 10 GB card (9,216 MiB headed cap, >= 1.0 GiB headroom), 50K (51,200 tok) on-card KV
+# supporting 250K (256,000 tok) effective context via ~20% (19.5%) LSA + LLAMA_LSA_RESIDENT.
+# KV rule: 8/8 (Q8_0) for 39 SWA-2048 layers + 4,864 full-attn tail (+128 sink); 4/4 sealed body.
+#
+# Exact VRAM budget (ub=1024, tail=4864, --embd-host Q8_0 in RAM = 1.331 GiB, 0 MiB VRAM):
+#   - Trunk (25.164B params): 6,447.7 MiB (6.297 GiB, 2.149 bpw)
+#   - Norms (1D F32):             5.4 MiB (0.005 GiB)
+#   - Output head (v1 fallback uniform aif25_v3): 410.8 MiB (0.401 GiB)
+#     [UPGRADE once output_tier wired in muse-glimmer.cpp + head_tiers_split.py slab support:
+#      top-65,536 incl. common JP+CN at AIT4_U2_512 (209.6 MiB) + tail-136,512 at AIF175_U2 (192.6 MiB)
+#      + 0.8 MiB map = 403.3 MiB (0.394 GiB, -7.5 MiB and ~4-bit on top-64K!)]
+#   - Target 50K on-card KV (13 full 4/4 173.9 + Q8_0 ring 48.3 + 39 SWA-2048 Q8_0 62.2): 284.4 MiB
+#   - Compact DFlash-2 1.75 bpw (S4G64/Q4_0 aux 668.8 MiB; Q8_0 aux 775.6 MiB) + 5x SWA Q8_0 KV: 700.7 MiB
+#   - LSA 256K strip meta (38.2 MiB) + LSA Q4_0 index @ 256K (114.3 MiB): 152.5 MiB
+#   - Total: 8,001.6 MiB / 9,216 MiB -> +1,214.4 MiB (1.186 GiB) headroom!
+#     (With Q8_0 DFlash aux: 8,108.4 MiB -> +1,107.6 MiB headroom;
+#      with tiered head + S4/Q4 DFlash aux: 7,994.1 MiB -> +1,221.9 MiB headroom!)
+#
+# Reuses 67441068's exact cal_0_25.ampcal + cal_26_51.ampcal shards via multi-shard --cal (no merge!).
+
+# 1D norms & biases: keep exact F32
+_norm\.weight$                                                               f32
+
+# RAM-resident token embedding (load with --embd-host / LLAMA_EMBD_HOST=1 or -ot token_embd.weight=CPU)
+^token_embd\.weight$                                                         q8_0
+
+# v1 working single-tensor output head (410.8 MiB; replace via top-64K tiered split in v2)
+^output\.weight$                                                             aif25_v3
+
+# Full-attention K/V projections (13 layers, tiny 43.6 MiB at AI8H): protect 250K recall
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_[kv]\.weight$             ai8h
+
+# Sliding-window K/V projections (39 layers, 67.3 MiB at S4G64)
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             s4g64
+
+# Full-attention Q/O (13 layers): 3.5625 bpw (301.0 MiB); gate: 2.5625 bpw (108.3 MiB)
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output)\.weight$       aif35_v3
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_gate\.weight$             aif25_v3
+
+# Sliding-window Q/O: 2.5625 bpw (649.6 MiB); gate: 2.03125 bpw
+^blk\.[0-9]+\.attn_(q|output)\.weight$                                       aif25_v3
+^blk\.[0-9]+\.attn_gate\.weight$                                             ait2_u2_512
+
+# Dense FFN bulk (82.4% of trunk): 2.03125 bpw AIT2_U2_512
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                    ait2_u2_512
