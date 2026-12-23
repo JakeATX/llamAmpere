@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -27,6 +28,7 @@
 #include <thread>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__linux__)
@@ -3874,6 +3876,38 @@ struct ggml_pipe_tail_stage_item {
     size_t               nbytes;
 };
 
+struct ggml_pipe_tail_cb_item {
+    struct ggml_tensor * dst = NULL;
+    void * user_data = NULL;
+    bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data) = NULL;
+    void (*destroy)(void * user_data) = NULL;
+};
+
+static void ggml_pipe_tail_clear_cbs(std::vector<ggml_pipe_tail_cb_item> & cbs) {
+    for (auto & cb : cbs) {
+        if (cb.destroy != NULL) {
+            cb.destroy(cb.user_data);
+        }
+    }
+    cbs.clear();
+}
+
+static thread_local std::vector<ggml_pipe_tail_cb_item> * t_pipe_tail_capture = NULL;
+
+static void ggml_pipe_tail_log_skip(const char * fmt, ...) {
+    static std::mutex mu;
+    static std::unordered_set<std::string> seen;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.size() < 16 && seen.emplace(buf).second) {
+        GGML_LOG_WARN("[PP-PIPE-TAIL] skip %s\n", buf);
+    }
+}
+
 struct ggml_pipe_tail_split {
     int                                 split_id = 0;
     struct ggml_cgraph                  graph    = {};
@@ -3901,6 +3935,7 @@ struct ggml_pipe_tail_slot {
     ggml_backend_sched_copy_callback        callback_copy = NULL;
     void *                                  callback_copy_user_data = NULL;
     std::vector<ggml_pipe_tail_stage_item>  stage_items;
+    std::vector<ggml_pipe_tail_cb_item>     pre_cbs;
     std::vector<ggml_pipe_tail_split>       splits;
     std::vector<struct ggml_tensor>         tensors;
     std::vector<struct ggml_tensor *>       graph_ptrs;
@@ -3971,6 +4006,21 @@ static bool ggml_pipe_tail_run_slot(ggml_pipe_tail_state * st, ggml_pipe_tail_sl
     if (slot.stage_used && slot.stage_ev != NULL) {
         ggml_backend_event_record(slot.stage_ev, slot.tail_backend);
     }
+    for (size_t i = 0; i < slot.pre_cbs.size(); ++i) {
+        auto & cb = slot.pre_cbs[i];
+        const bool ok = cb.fn != NULL && cb.fn(slot.tail_backend, cb.dst, cb.user_data);
+        if (cb.destroy != NULL) {
+            cb.destroy(cb.user_data);
+            cb.user_data = NULL;
+            cb.destroy = NULL;
+        }
+        if (!ok) {
+            ggml_pipe_tail_clear_cbs(slot.pre_cbs);
+            err_out = GGML_STATUS_FAILED;
+            return false;
+        }
+    }
+    slot.pre_cbs.clear();
     for (auto & sp : slot.splits) {
         const int64_t sp_t0 = slot.pp_trace ? ggml_time_us() : 0;
         for (size_t k = 0; k < sp.weight_inputs.size(); ++k) {
@@ -4106,6 +4156,7 @@ static void ggml_backend_sched_pipe_tail_stop(ggml_backend_sched_t sched) {
         GGML_LOG_ERROR("%s: [PP-PIPE-TAIL] async tail worker recorded error status=%d before stop\n", __func__, (int) st->last_status);
     }
     for (int c = 0; c < GGML_SCHED_MAX_COPIES; ++c) {
+        ggml_pipe_tail_clear_cbs(st->slots[c].pre_cbs);
         if (st->slots[c].xfer_ev != NULL) {
             ggml_backend_event_free(st->slots[c].xfer_ev);
             st->slots[c].xfer_ev = NULL;
@@ -4117,6 +4168,28 @@ static void ggml_backend_sched_pipe_tail_stop(ggml_backend_sched_t sched) {
 
 extern "C" {
     GGML_API enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched);
+    GGML_API bool ggml_backend_sched_pipe_tail_is_capturing(void);
+    GGML_API bool ggml_backend_sched_pipe_tail_defer_input_cb(
+            struct ggml_tensor * dst,
+            void * user_data,
+            bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
+            void (*destroy)(void * user_data));
+}
+
+bool ggml_backend_sched_pipe_tail_is_capturing(void) {
+    return t_pipe_tail_capture != NULL;
+}
+
+bool ggml_backend_sched_pipe_tail_defer_input_cb(
+        struct ggml_tensor * dst,
+        void * user_data,
+        bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
+        void (*destroy)(void * user_data)) {
+    if (t_pipe_tail_capture == NULL || dst == NULL || fn == NULL) {
+        return false;
+    }
+    t_pipe_tail_capture->push_back(ggml_pipe_tail_cb_item{ dst, user_data, fn, destroy });
+    return true;
 }
 
 enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched) {
@@ -4181,9 +4254,19 @@ static bool ggml_pipe_tail_find_partition(
     head_be_id = -1;
     tail_be_id = -1;
     peer_fn_out = NULL;
-    if (sched->n_copies != 2 || !ggml_sched_pipe_threads_enabled() ||
-            sched->callback_eval != NULL || (sched->xs && sched->xs->enabled) ||
-            ggml_sched_upload_kernel_enabled() || sched->n_splits < 3) {
+    if (sched->n_copies != 2 || !ggml_sched_pipe_threads_enabled()) {
+        return false;
+    }
+    if (sched->callback_eval != NULL) {
+        ggml_pipe_tail_log_skip("reason=callback_eval_set");
+        return false;
+    }
+    if (sched->xs && sched->xs->enabled) {
+        ggml_pipe_tail_log_skip("reason=xs_enabled");
+        return false;
+    }
+    if (sched->n_splits < 3) {
+        ggml_pipe_tail_log_skip("reason=n_splits_lt_3 n_splits=%d", sched->n_splits);
         return false;
     }
     const int c = sched->cur_copy;
@@ -4193,6 +4276,7 @@ static bool ggml_pipe_tail_find_partition(
         s++;
     }
     if (s >= sched->n_splits - 1) {
+        ggml_pipe_tail_log_skip("reason=no_head_tail_gpu cpu_splits=%d n_splits=%d", s, sched->n_splits);
         return false;
     }
     head_start = s;
@@ -4201,17 +4285,22 @@ static bool ggml_pipe_tail_find_partition(
         s++;
     }
     if (s >= sched->n_splits) {
+        ggml_pipe_tail_log_skip("reason=single_gpu_splits head=%s n_splits=%d",
+                ggml_backend_name(sched->backends[head_be_id]), sched->n_splits);
         return false;
     }
     tail_start = s;
     tail_be_id = sched->splits[s].backend_id;
     if (tail_be_id == head_be_id) {
+        ggml_pipe_tail_log_skip("reason=same_head_tail_be id=%d", head_be_id);
         return false;
     }
     while (s < sched->n_splits && sched->splits[s].backend_id == tail_be_id) {
         s++;
     }
     if (s != sched->n_splits) {
+        ggml_pipe_tail_log_skip("reason=non_contiguous_tail split=%d be=%s n_splits=%d",
+                s, ggml_backend_name(sched->backends[sched->splits[s].backend_id]), sched->n_splits);
         return false;
     }
     ggml_backend_t head_be = sched->backends[head_be_id];
@@ -4225,14 +4314,21 @@ static bool ggml_pipe_tail_find_partition(
             sched->events[head_be_id][c] == NULL || sched->events[tail_be_id][c] == NULL ||
             sched->splits[tail_start].n_inputs == 0 ||
             tail_be->iface.set_tensor_async == NULL) {
+        ggml_pipe_tail_log_skip("reason=backend_caps head=%s tail=%s ev_h=%d ev_t=%d tail_n_inp=%d set_async=%d",
+                ggml_backend_name(head_be), ggml_backend_name(tail_be),
+                sched->events[head_be_id][c] != NULL ? 1 : 0,
+                sched->events[tail_be_id][c] != NULL ? 1 : 0,
+                sched->splits[tail_start].n_inputs,
+                tail_be->iface.set_tensor_async != NULL ? 1 : 0);
         return false;
     }
     peer_fn_out = (ggml_peer_src_async_fn_t) ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(head_dev), "ggml_backend_cuda_cpy_tensor_peer_src_async");
     if (peer_fn_out == NULL) {
+        ggml_pipe_tail_log_skip("reason=no_peer_src_async_fn head=%s", ggml_backend_name(head_be));
         return false;
     }
-    // Check tail split inputs are strictly peer (head->tail), CPU host-stageable, or callback-handled host weights.
+    // Check tail split inputs are strictly peer (head->tail), CPU host-stageable (or deferred mask cb), or callback-handled host weights.
     for (int sid = tail_start; sid < sched->n_splits; ++sid) {
         struct ggml_backend_sched_split * sp = &sched->splits[sid];
         for (int iid = 0; iid < sp->n_inputs; ++iid) {
@@ -4242,6 +4338,8 @@ static bool ggml_pipe_tail_find_partition(
             }
             if (ggml_backend_sched_is_host_weight(inp)) {
                 if (sched->callback_copy == NULL) {
+                    ggml_pipe_tail_log_skip("reason=host_weight_no_cb sid=%d inp=%s type=%s",
+                            sid, inp->name, ggml_type_name(inp->type));
                     return false;
                 }
                 continue;
@@ -4250,14 +4348,17 @@ static bool ggml_pipe_tail_find_partition(
             struct ggml_tensor * inp_cpy = tensor_copy(inp, tail_be_id, c);
             if (inp_be == head_be) {
                 if ((inp->flags & GGML_TENSOR_FLAG_INPUT) || inp_cpy == NULL) {
+                    ggml_pipe_tail_log_skip("reason=peer_input_ineligible sid=%d inp=%s type=%s flags=0x%x cpy=%d",
+                            sid, inp->name, ggml_type_name(inp->type), (unsigned) inp->flags, inp_cpy != NULL ? 1 : 0);
                     return false;
                 }
-            } else if (ggml_backend_sched_can_stage_async(sched, tail_be_id, inp, inp_cpy)) {
-                if (sched->callback_input_copy != NULL &&
-                        (inp->type == GGML_TYPE_F16 || inp->type == GGML_TYPE_F32)) {
-                    return false;
-                }
-            } else {
+            } else if (!ggml_backend_sched_can_stage_async(sched, tail_be_id, inp, inp_cpy)) {
+                ggml_pipe_tail_log_skip("reason=cannot_stage_async sid=%d inp=%s type=%s flags=0x%x inp_be=%s contig=%d same_layout=%d view=%d",
+                        sid, inp->name, ggml_type_name(inp->type), (unsigned) inp->flags,
+                        inp_be ? ggml_backend_name(inp_be) : "null",
+                        ggml_is_contiguous(inp) ? 1 : 0,
+                        (inp_cpy != NULL && ggml_are_same_layout(inp, inp_cpy)) ? 1 : 0,
+                        inp->view_src != NULL ? 1 : 0);
                 return false;
             }
         }
@@ -4272,6 +4373,7 @@ static bool ggml_pipe_tail_snapshot(
         int tail_start,
         int tail_be_id,
         const std::vector<std::pair<struct ggml_tensor *, ggml_pipe_tail_stage_item>> & raw_stage,
+        std::vector<ggml_pipe_tail_cb_item> & raw_cbs,
         bool pp_trace,
         uint64_t pp_call_idx) {
     const int c = sched->cur_copy;
@@ -4279,6 +4381,7 @@ static bool ggml_pipe_tail_snapshot(
     auto & bfs = st->tmp_bfs;
     map.clear();
     bfs.clear();
+    ggml_pipe_tail_clear_cbs(slot.pre_cbs);
     slot.tensors.clear();
     slot.graph_ptrs.clear();
     slot.splits.clear();
@@ -4316,6 +4419,9 @@ static bool ggml_pipe_tail_snapshot(
     }
     for (const auto & s : raw_stage) {
         enqueue(s.first);
+    }
+    for (const auto & cb : raw_cbs) {
+        enqueue(cb.dst);
     }
     for (size_t qi = 0; qi < bfs.size(); ++qi) {
         const struct ggml_tensor * t = bfs[qi];
@@ -4388,6 +4494,12 @@ static bool ggml_pipe_tail_snapshot(
         item.dst = remap(s.first);
         slot.stage_items.push_back(item);
     }
+    slot.pre_cbs.reserve(raw_cbs.size());
+    for (auto & cb : raw_cbs) {
+        cb.dst = remap(cb.dst);
+        slot.pre_cbs.push_back(cb);
+    }
+    raw_cbs.clear();
 
     slot.copy_id                 = c;
     slot.tail_be_id              = tail_be_id;
@@ -4596,6 +4708,21 @@ static bool ggml_backend_sched_copy_input(
             }
         }
         {
+            if (sched->n_copies > 1) {
+                static std::atomic<int> logged_user_sync{0};
+                if (logged_user_sync.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    GGML_LOG_WARN("%s: [PP-PIPE] user_input sync fallback (input=%s type=%s flags=0x%x %s -> %s stage_ready=%d can_stage=%d contig=%d same_layout=%d view=%d bytes=%zu)\n",
+                            __func__, input->name, ggml_type_name(input->type), (unsigned) input->flags,
+                            input_backend ? ggml_backend_name(input_backend) : "null",
+                            ggml_backend_name(split_backend),
+                            stage_ready ? 1 : 0,
+                            ggml_backend_sched_can_stage_async(sched, split_backend_id, input, input_cpy) ? 1 : 0,
+                            ggml_is_contiguous(input) ? 1 : 0,
+                            ggml_are_same_layout(input, input_cpy) ? 1 : 0,
+                            input->view_src != NULL ? 1 : 0,
+                            ggml_nbytes(input));
+                }
+            }
             const ggml_backend_bookkeep_timer sync_timer(perf ? &perf->user_input_sync_host_us : nullptr);
             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -5096,8 +5223,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             return prev_ec;
         }
         auto & slot = st->slots[c];
+        std::vector<ggml_pipe_tail_cb_item> raw_cbs;
+        std::vector<struct ggml_tensor *> tail_stage_inputs;
+        std::vector<struct ggml_tensor *> tail_stage_cpys;
         size_t stage_need = 0;
         bool stage_overflow = false;
+        if (slot.dst_ev_rec && sched->events[tail_be_id][c] != NULL) {
+            ggml_backend_event_wait(head_be, sched->events[tail_be_id][c]);
+        }
         for (int sid = tail_start; sid < sched->n_splits; ++sid) {
             auto * sp = &splits[sid];
             for (int iid = 0; iid < sp->n_inputs; ++iid) {
@@ -5105,14 +5238,29 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (ggml_backend_sched_is_host_weight(inp) || !sched->hv_tensor_requires_copy[hash_id(inp)]) {
                     continue;
                 }
-                if (ggml_backend_sched_get_tensor_backend(sched, inp) != head_be) {
-                    const size_t nbytes = ggml_nbytes(inp);
-                    const size_t aligned = (nbytes + 255u) & ~size_t(255u);
-                    if (aligned < nbytes || aligned > SIZE_MAX - stage_need) {
-                        stage_overflow = true;
-                        break;
+                ggml_backend_t inp_be = ggml_backend_sched_get_tensor_backend(sched, inp);
+                if (inp_be != head_be) {
+                    struct ggml_tensor * inp_cpy = tensor_copy(inp, tail_be_id, c);
+                    bool captured = false;
+                    if (sched->callback_input_copy != NULL &&
+                            inp_be != NULL &&
+                            ggml_backend_dev_type(ggml_backend_get_device(inp_be)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                            inp->buffer != NULL && ggml_backend_buffer_is_host(inp->buffer)) {
+                        t_pipe_tail_capture = &raw_cbs;
+                        captured = sched->callback_input_copy(tail_be, inp, inp_cpy, sched->callback_input_copy_user_data);
+                        t_pipe_tail_capture = NULL;
                     }
-                    stage_need += aligned;
+                    if (!captured) {
+                        const size_t nbytes = ggml_nbytes(inp);
+                        const size_t aligned = (nbytes + 255u) & ~size_t(255u);
+                        if (aligned < nbytes || aligned > SIZE_MAX - stage_need) {
+                            stage_overflow = true;
+                            break;
+                        }
+                        stage_need += aligned;
+                        tail_stage_inputs.push_back(inp);
+                        tail_stage_cpys.push_back(inp_cpy);
+                    }
                 }
             }
         }
@@ -5124,9 +5272,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         size_t n_peer = 0;
         bool peer_ok = tail_stage_ok;
         if (peer_ok) {
-            if (slot.dst_ev_rec && sched->events[tail_be_id][c] != NULL) {
-                ggml_backend_event_wait(head_be, sched->events[tail_be_id][c]);
-            }
             for (int sid = tail_start; sid < sched->n_splits && peer_ok; ++sid) {
                 auto * sp = &splits[sid];
                 for (int iid = 0; iid < sp->n_inputs; ++iid) {
@@ -5134,27 +5279,30 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     if (ggml_backend_sched_is_host_weight(inp) || !sched->hv_tensor_requires_copy[hash_id(inp)]) {
                         continue;
                     }
-                    struct ggml_tensor * inp_cpy = tensor_copy(inp, tail_be_id, c);
-                    ggml_backend_t inp_be = ggml_backend_sched_get_tensor_backend(sched, inp);
-                    if (inp_be == head_be) {
+                    if (ggml_backend_sched_get_tensor_backend(sched, inp) == head_be) {
+                        struct ggml_tensor * inp_cpy = tensor_copy(inp, tail_be_id, c);
                         if (!peer_src_async_fn(head_be, tail_be, inp, inp_cpy, NULL)) {
                             peer_ok = false;
                             break;
                         }
                         n_peer++;
-                    } else {
-                        if (!(inp->flags & GGML_TENSOR_FLAG_INPUT)) {
-                            ggml_backend_synchronize(inp_be);
-                        }
-                        const size_t nbytes = ggml_nbytes(inp);
-                        const size_t aligned = (nbytes + 255u) & ~size_t(255u);
-                        const size_t off = sched->host_stage_off[tail_be_id][c];
-                        uint8_t * dst_stage = sched->host_stage_ptr[tail_be_id][c] + off;
-                        memcpy(dst_stage, inp->data, nbytes);
-                        sched->host_stage_off[tail_be_id][c] = off + aligned;
-                        raw_stage.emplace_back(inp_cpy, ggml_pipe_tail_stage_item{ NULL, dst_stage, nbytes });
                     }
                 }
+            }
+            for (size_t i = 0; i < tail_stage_inputs.size() && peer_ok; ++i) {
+                struct ggml_tensor * inp = tail_stage_inputs[i];
+                struct ggml_tensor * inp_cpy = tail_stage_cpys[i];
+                ggml_backend_t inp_be = ggml_backend_sched_get_tensor_backend(sched, inp);
+                if (!(inp->flags & GGML_TENSOR_FLAG_INPUT)) {
+                    ggml_backend_synchronize(inp_be);
+                }
+                const size_t nbytes = ggml_nbytes(inp);
+                const size_t aligned = (nbytes + 255u) & ~size_t(255u);
+                const size_t off = sched->host_stage_off[tail_be_id][c];
+                uint8_t * dst_stage = sched->host_stage_ptr[tail_be_id][c] + off;
+                memcpy(dst_stage, inp->data, nbytes);
+                sched->host_stage_off[tail_be_id][c] = off + aligned;
+                raw_stage.emplace_back(inp_cpy, ggml_pipe_tail_stage_item{ NULL, dst_stage, nbytes });
             }
         }
         if (peer_ok) {
@@ -5177,13 +5325,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 slot.xfer_ev_rec = false;
             }
         }
-        if (peer_ok && ggml_pipe_tail_snapshot(sched, st, slot, tail_start, tail_be_id, raw_stage, pp_trace, pp_call_idx)) {
+        if (peer_ok && ggml_pipe_tail_snapshot(sched, st, slot, tail_start, tail_be_id, raw_stage, raw_cbs, pp_trace, pp_call_idx)) {
             static std::atomic<bool> logged_tail{false};
             if (!logged_tail.exchange(true, std::memory_order_relaxed)) {
-                GGML_LOG_WARN("%s: [PP-PIPE-TAIL] engaged (%s [s%d..s%d] -> %s [s%d..s%d], peer=%zu, stage=%zu, tensors=%zu; GGML_SCHED_PIPE_STAGE_THREADS=0 disables)\n",
+                GGML_LOG_WARN("%s: [PP-PIPE-TAIL] engaged (%s [s%d..s%d] -> %s [s%d..s%d], peer=%zu, stage=%zu, cbs=%zu, tensors=%zu; GGML_SCHED_PIPE_STAGE_THREADS=0 disables)\n",
                         __func__, ggml_backend_name(head_be), head_start, tail_start - 1,
                         ggml_backend_name(tail_be), tail_start, sched->n_splits - 1,
-                        n_peer, slot.stage_items.size(), slot.tensors.size());
+                        n_peer, slot.stage_items.size(), slot.pre_cbs.size(), slot.tensors.size());
             }
             {
                 std::lock_guard<std::mutex> lk(st->mu);
@@ -5205,6 +5353,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             return GGML_STATUS_SUCCESS;
         }
         // Fallback: drain head & tail worker and run tail inline.
+        ggml_pipe_tail_clear_cbs(raw_cbs);
         ggml_backend_synchronize(head_be);
         ggml_backend_sched_pipe_tail_drain_internal(sched);
         for (int split_id = tail_start; split_id < sched->n_splits; split_id++) {

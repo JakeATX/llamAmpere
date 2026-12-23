@@ -14,6 +14,12 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../ggml/src/ggml-backend-impl.h" // [TSPLITBS] ggml_backend_is_meta, ggml_backend_meta_simple_backend
 extern "C" enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched);
+extern "C" bool ggml_backend_sched_pipe_tail_is_capturing(void);
+extern "C" bool ggml_backend_sched_pipe_tail_defer_input_cb(
+        struct ggml_tensor * dst,
+        void * user_data,
+        bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
+        void (*destroy)(void * user_data));
 
 struct llama_context::b1_warm_job {
     std::vector<ggml_moe_cache_tensor_desc> tensors;
@@ -19846,6 +19852,7 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
 
 bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+    const bool pipe_tail_capturing = ggml_backend_sched_pipe_tail_is_capturing();
 
     // [NANO-GPU-MASK] LLAMA_NANO_GPU_MASK=1 / GGML_CUDA_GPU_MASK=1: generalized F16/F32 causal + SWA
     // GPU mask fill (supports direct tensors and contiguous row-aligned views without host staging).
@@ -19855,6 +19862,36 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
         const char * tag = nullptr;
         bool has_host_ref = false;
         if (llama_gpu_mask_deferred_get(src, gm_rows, &n_kv, &tag, &has_host_ref)) {
+            if (pipe_tail_capturing) {
+                if (!ggml_backend_is_meta(backend) && (!has_host_ref || !ggml_gpu_mask_check_enabled()) &&
+                        ggml_nbytes(dst) == ggml_nbytes(src)) {
+                    using fill_gm_fn = bool (*)(ggml_backend_t, ggml_tensor *, const ggml_gpu_mask_row *, int64_t, int64_t);
+                    auto * dev = ggml_backend_get_device(backend);
+                    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                    fill_gm_fn fill_gm = reg
+                            ? (fill_gm_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gpu_mask_fill_rows")
+                            : nullptr;
+                    if (fill_gm) {
+                        struct gm_tail_job {
+                            fill_gm_fn fn;
+                            std::vector<ggml_gpu_mask_row> rows;
+                            int64_t n_kv;
+                        };
+                        auto * gj = new gm_tail_job{ fill_gm, gm_rows, n_kv };
+                        auto run_fn = [](ggml_backend_t b, ggml_tensor * d, void * p) -> bool {
+                            auto * g = (gm_tail_job *) p;
+                            return g->fn(b, d, g->rows.data(), (int64_t) g->rows.size(), g->n_kv);
+                        };
+                        auto destroy_fn = [](void * p) { delete (gm_tail_job *) p; };
+                        if (ggml_backend_sched_pipe_tail_defer_input_cb(dst, gj, run_fn, destroy_fn)) {
+                            return true;
+                        }
+                        delete gj;
+                    }
+                }
+                llama_gpu_mask_deferred_fill_host(src);
+                return false;
+            }
             bool filled = false;
             if (ggml_backend_is_meta(backend)) {
                 if (src->type == GGML_TYPE_F16 && ggml_nbytes(dst) == ggml_nbytes(src)) {
@@ -19961,6 +19998,40 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
         const char * tag = nullptr;
         bool has_host_ref = false;
         if (llama_kq_mask_deferred_get(src, n_visible, &n_kv, &tag, &has_host_ref)) {
+            if (pipe_tail_capturing) {
+                if (!ggml_backend_is_meta(backend) && (!nk_dev_mask || !has_host_ref || !llama_nk_dev_mask_check_enabled()) &&
+                        ggml_nbytes(dst) == ggml_nbytes(src)) {
+                    using fill_fn = bool (*)(ggml_backend_t, ggml_tensor *, const int32_t *, int64_t, int64_t);
+                    auto * dev  = ggml_backend_get_device(backend);
+                    auto * reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                    fill_fn fill = nullptr;
+                    if (reg && nk_dev_mask) {
+                        fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_fill_prefix_mask");
+                    }
+                    if (!fill && reg) {
+                        fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fill_prefix_mask");
+                    }
+                    if (fill) {
+                        struct kq_tail_job {
+                            fill_fn fn;
+                            std::vector<int32_t> n_visible;
+                            int64_t n_kv;
+                        };
+                        auto * kj = new kq_tail_job{ fill, n_visible, n_kv };
+                        auto run_fn = [](ggml_backend_t b, ggml_tensor * d, void * p) -> bool {
+                            auto * k = (kq_tail_job *) p;
+                            return k->fn(b, d, k->n_visible.data(), (int64_t) k->n_visible.size(), k->n_kv);
+                        };
+                        auto destroy_fn = [](void * p) { delete (kq_tail_job *) p; };
+                        if (ggml_backend_sched_pipe_tail_defer_input_cb(dst, kj, run_fn, destroy_fn)) {
+                            return true;
+                        }
+                        delete kj;
+                    }
+                }
+                llama_kq_mask_deferred_fill_host(src);
+                return false;
+            }
             bool filled = false;
             if (ggml_backend_is_meta(backend)) {
                 if (ggml_nbytes(dst) == ggml_nbytes(src)) {
@@ -20068,7 +20139,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
     }
 
     // fork: Retain each MTP input snapshot until the logical catch-up batch completes.
-    if (((lctx->mtp_prefill_async && lctx->mtp_hidden_source) || lctx->mtp_scratch_active) &&
+    if (!pipe_tail_capturing && ((lctx->mtp_prefill_async && lctx->mtp_hidden_source) || lctx->mtp_scratch_active) &&
             ggml_backend_buffer_is_host(src->buffer) && ggml_is_contiguous(src) &&
             ggml_backend_get_device(backend) == (lctx->mtp_scratch_active ? lctx->model.dev_output() :
                 ggml_backend_get_device(lctx->mtp_hidden_source->mtp_hidden.backend))) {
@@ -20092,7 +20163,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
     }
     // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: stage host->GPU/Meta graph metadata inputs into pinned ring
     // and dispatch true async DMA copies instead of synchronous unpinned driver staging.
-    if (llama_spec_dev_accept_enabled() && !lctx->b1_cur.active && !lctx->mtp_pipe.active && !lctx->mtp_pipe.pending &&
+    if (!pipe_tail_capturing && llama_spec_dev_accept_enabled() && !lctx->b1_cur.active && !lctx->mtp_pipe.active && !lctx->mtp_pipe.pending &&
             lctx->spec_async_upload.stage_and_upload_copy(backend, src, dst)) {
         return true;
     }
