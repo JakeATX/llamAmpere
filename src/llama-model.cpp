@@ -4726,9 +4726,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         : nullptr;
                 auto pinned = std::make_unique<llama_borrowed_host_pin>();
                 void * pinned_ptr = nullptr;
-                if (pin_ro(pin_ptr, pin_size)) {
+                // Windows charges the pinned bytes to the commit limit at the next GPU work: get the page-file room first
+                // (see llama_moe_og::pin_room), or the CUDA context can be lost.
+                const bool room = llama_moe_arena::commit_room(pin_size + ((size_t) 1 << 30), 15000);
+                if (room && pin_ro(pin_ptr, pin_size)) {
                     pinned_ptr = pin_ptr;
-                } else if (pin_rw && pin_rw(pin_ptr, pin_size)) {
+                } else if (room && pin_rw && pin_rw(pin_ptr, pin_size)) {
                     pinned_ptr = pin_ptr;
                 }
                 if (pinned_ptr != nullptr) {
