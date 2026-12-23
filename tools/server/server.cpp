@@ -867,6 +867,62 @@ static int server_run_multi_replica(
     return 0;
 }
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <cerrno>
+#include <cstring>
+#endif
+
+// LLAMA_MLOCK_CODE=1 (opt-in, Linux): after the model is loaded, lock the executable code of the server and of every
+// library it has mapped (the r-x file mappings: ~600 MiB with the CUDA libraries). In a memory group that holds tens
+// of GiB of page-locked experts, the page cache left over is small and the kernel's reclaim evicts this code; a prompt
+// then waits on page faults read back from the disk the binaries live on (seconds on a spinning disk). A failure
+// (RLIMIT_MEMLOCK) is reported and the server goes on.
+static void server_mlock_code() {
+#if defined(__linux__)
+    const char * e = getenv("LLAMA_MLOCK_CODE");
+    if (!e || atoi(e) != 1) {
+        return;
+    }
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        return;
+    }
+    char line[4096];
+    size_t locked = 0, failed = 0;
+    int n_ok = 0, n_fail = 0, err = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo = 0, hi = 0;
+        char perms[8] = {0};
+        int path_at = 0;
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &lo, &hi, perms, &path_at) < 3 || path_at <= 0) {
+            continue;
+        }
+        if (line[path_at] != '/' || strncmp(line + path_at, "/dev/", 5) == 0) {
+            continue; // mapped from a file only (not the vdso, anonymous memory or a device)
+        }
+        if (perms[2] != 'x') {
+            continue; // code only
+        }
+        if (mlock((void *) lo, hi - lo) == 0) {
+            locked += hi - lo;
+            n_ok++;
+        } else {
+            failed += hi - lo;
+            n_fail++;
+            err = errno;
+        }
+    }
+    fclose(f);
+    if (n_fail) {
+        SRV_WRN("LLAMA_MLOCK_CODE: locked %.1f MiB of code in %d mappings, failed for %.1f MiB in %d: %s\n",
+                locked/1048576.0, n_ok, failed/1048576.0, n_fail, strerror(err));
+    } else {
+        SRV_INF("LLAMA_MLOCK_CODE: locked %.1f MiB of code in %d mappings\n", locked/1048576.0, n_ok);
+    }
+#endif
+}
+
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
     // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
     if (opts.resolve_model) {
@@ -965,6 +1021,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
         SRV_ERR("%s", "exiting due to model loading error\n");
         return 1;
     }
+
+    server_mlock_code();
 
     routes.update_meta(ctx_server);
     ctx_http.is_ready.store(true);
