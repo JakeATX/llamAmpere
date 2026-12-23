@@ -25,6 +25,7 @@ off, and `LLAMA_ARCH_DEFAULTS=0` turns the whole table off. The startup report (
 | `LLAMA_B1_TIER_SCAN` | 32 | - | `LLAMA_B1_TIER_ADMIT` | unprotected tier slots sampled per admission (the lowest-scored one is the victim) |
 | `LLAMA_B1_TIER_DECAY` | 0.5 | - | `LLAMA_B1_TIER_ADMIT` | admission scores are multiplied by this at each prompt |
 | `LLAMA_B1_TIER_KEEP_LENT` | 1 | - | `LLAMA_B1_TIER_ADMIT` | experts the lent VRAM cache refills from are never admission victims (`=0`: they may be; measured +2.5 GB of storage reads at resume) |
+| `LLAMA_MOE_RAM_READ_SLOTS` | 0 | - (opt-in) | `LLAMA_B1_HOST_FROM_FILE=1`, a RAM tier | at most N tier `read()` calls read storage at the same time, handed out first come first served (ring order); RAM hits are not capped and decode misses (`ensure`) never take a slot. Helps a drive that delivers less with many concurrent readers (measured: 4 on a DRAM-less PCIe3 x4 drive) |
 | `LLAMA_B1_LAYER_LOG` | 0 | - | `LLAMA_B1=1` | per-layer copy / wait / compute log and RAM-tier counters per call (diagnostic) |
 
 The four variables with a non-zero default (`LLAMA_B1_TIER_SCAN`, `_DECAY`, `_KEEP_LENT`, and the existing

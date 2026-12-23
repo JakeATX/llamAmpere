@@ -516,6 +516,46 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
+    // Test 4b: LLAMA_MOE_RAM_READ_SLOTS=2 -- 8 threads of read() (plain and admitting) share two storage-read slots:
+    // every read stays bit-exact and none is left waiting (first come, first served hand-off)
+    // -------------------------------------------------------------------------
+    {
+        setenv("LLAMA_MOE_RAM_READ_SLOTS", "2", 1);
+        const size_t budget = 8u << 20;
+        llama_moe_ram_tier tier(budget, 4);
+        unsetenv("LLAMA_MOE_RAM_READ_SLOTS");
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.add(host_b, fd, head_b, stride_b, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+
+        std::atomic<int> bad{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 8; ++t) {
+            th.emplace_back([&, t] {
+                std::mt19937_64 r((uint64_t) t * 7919 + 3);
+                for (int i = 0; i < 80; ++i) {
+                    const bool use_a = (r() & 1) == 0;
+                    const char * h = use_a ? host_a : host_b;
+                    const size_t s = use_a ? stride_a : stride_b;
+                    const size_t o = (size_t) (r() % (size_t) n_exp) * s + (r() % s);
+                    const size_t n = std::min<size_t>(1 + (r() % (3 * s)), s * (size_t) n_exp - o);
+                    std::vector<char> out(n);
+                    const bool ok = (t & 1) ? tier.read(h + o, n, out.data(), true, 32) : tier.read(h + o, n, out.data());
+                    if (!ok || memcmp(out.data(), use_a ? file_a(o) : file_b(o), n) != 0) {
+                        bad++;
+                    }
+                }
+            });
+        }
+        for (auto & t : th) {
+            t.join();
+        }
+        CHECK(bad.load() == 0);
+        CHECK(tier.stats().fallbacks == 0);
+        CHECK(tier.stats().resident <= budget);
+    }
+
+    // -------------------------------------------------------------------------
     // Test 6: Zero-eviction prefill stream_batch() + cold-boot per-region warm-seeding
     // -------------------------------------------------------------------------
     {

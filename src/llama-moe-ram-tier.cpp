@@ -699,6 +699,43 @@ struct llama_moe_ram_tier::impl {
     std::atomic<bool>     mirror_disabled{false};
     static constexpr uint32_t k_mirror_err_limit = 8;
 
+    // LLAMA_MOE_RAM_READ_SLOTS=N (default 0 = no limit): at most N read() calls of the tier reading storage at the same
+    // time. Every B1 copy worker reads its piece's misses itself, and a DRAM-less drive delivers less with more readers
+    // at once (12 x 32 MiB 1.48 GB/s, 4 x 32 MiB 1.58 GB/s on a PCIe3 x4 drive); the workers keep serving RAM hits
+    // meanwhile. Only read() takes a slot, one for the whole call: decode misses (ensure / ensure_ids) read uncapped.
+    const int             read_slots = (int) ram_env_long("LLAMA_MOE_RAM_READ_SLOTS", 0, 0, 64);
+    std::mutex            mtx_rslots;
+    std::condition_variable cv_rslots;
+    int                   rslots_used = 0;
+    uint64_t              rslots_next = 0;
+    uint64_t              rslots_head = 0;
+
+    void read_slot_acquire() {
+        if (read_slots <= 0) {
+            return;
+        }
+        // first come, first served: the B1 workers arrive in the order they took their pieces (ring order), and a
+        // plain condition variable would wake them in any order
+        std::unique_lock<std::mutex> lk(mtx_rslots);
+        const uint64_t t = rslots_next++;
+        cv_rslots.wait(lk, [&] { return rslots_used < read_slots && t == rslots_head; });
+        ++rslots_head;
+        ++rslots_used;
+        lk.unlock();
+        cv_rslots.notify_all();
+    }
+
+    void read_slot_release() {
+        if (read_slots <= 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_rslots);
+            --rslots_used;
+        }
+        cv_rslots.notify_all();
+    }
+
     int acquire_drive(bool has_mirror, size_t req_bytes) {
         std::lock_guard<std::mutex> lk(mtx_sched);
         int d = 0;
@@ -812,6 +849,9 @@ struct llama_moe_ram_tier::impl {
     impl(size_t budget_bytes, int n_threads)
         : budget(budget_bytes), reader(std::clamp(n_threads, 1, 64)) {
         st.budget = budget_bytes;
+        if (read_slots > 0) {
+            fprintf(stderr, "llama_moe_ram_tier: [MOE-RAM-TIER] at most %d storage reads at a time (LLAMA_MOE_RAM_READ_SLOTS)\n", read_slots);
+        }
         prefill_bypass = ram_env_long("LLAMA_MOE_RAM_PREFILL_BYPASS", 1, 0, 1) == 1;
     }
 
@@ -2007,6 +2047,18 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
     const size_t o0 = (size_t) ((const char *) host - r->host);
     uint64_t nread = 0, ndirect = 0, nfail = 0;
     const auto t0 = std::chrono::steady_clock::now();
+    // one storage-read slot for the whole call (LLAMA_MOE_RAM_READ_SLOTS), so a piece is read in one go
+    bool any_storage = false;
+    for (const seg & sg : segs) {
+        any_storage = any_storage || sg.ram_ptr == nullptr;
+    }
+    struct call_slot {
+        impl & p; bool on;
+        ~call_slot() { if (on) { p.read_slot_release(); } }
+    } call_rs { P, any_storage };
+    if (any_storage) {
+        P.read_slot_acquire();
+    }
     for (const seg & s : segs) {
         char * out = (char *) dst + (s.o - o0);
         if (s.ram_ptr != nullptr) {
