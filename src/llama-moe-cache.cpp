@@ -8733,3 +8733,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
 size_t llama_model_host_expert_bytes(const struct llama_model * model) {
     return model ? llama_moe_cache_host_expert_bytes(*model) : 0;
 }
+
+static size_t llama_moe_cache_total_expert_bytes(const llama_model & model) {
+    if (model.hparams.n_expert == 0) {
+        return 0;
+    }
+    size_t total = 0;
+    std::vector<std::vector<ggml_tensor *>> seen;
+    for (const auto & layer : model.layers) {
+        for (int b = 0; b < (layer.has_moe_bucket_split() ? 2 : 1); ++b) {
+            auto experts = llama_moe_cache_layer_experts_bucket(layer, b == 1);
+            if (experts.empty() || std::find(seen.begin(), seen.end(), experts) != seen.end()) {
+                continue;
+            }
+            seen.push_back(experts);
+            for (const ggml_tensor * t : experts) {
+                total += t->nb[1] * t->ne[1] * t->ne[2];
+            }
+        }
+    }
+    return total;
+}
+
+size_t llama_model_total_expert_bytes(const struct llama_model * model) {
+    return model ? llama_moe_cache_total_expert_bytes(*model) : 0;
+}

@@ -564,6 +564,8 @@ static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
 
 // total bytes of host-resident routed MoE experts (used by common auto-ub sizing for Qwen4 streaming)
 LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model);
+// total bytes of all routed MoE experts (host + GPU, looped layers counted once)
+LLAMA_API size_t llama_model_total_expert_bytes(const struct llama_model * model);
 LLAMA_API bool   llama_model_is_nano(const struct llama_model * model);
 LLAMA_API bool   llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams);
 LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx);

@@ -51,6 +51,21 @@ bool common_speculative_family_default_skip_small_gpu(
 // true when a model family's auto-MTP default must be skipped for multi-slot offloaded-MoE runs
 // (currently nemochonk with -np > 1 and CPU/offloaded MoE experts; explicit --spec-type still opts in)
 bool common_speculative_family_default_skip_mu_offload(const common_params & params, const std::string & arch);
+
+// Minimum GPU-resident routed-expert share (%) for auto-enabled speculative drafting on offloaded MoE models.
+// Defaults to 40; LLAMA_SPEC_MIN_EXPERT_COV_PCT overrides (0 disables).
+int32_t common_speculative_min_expert_coverage_pct();
+
+// Returns true when an auto-defaulted drafter should be skipped because CPU-offloaded MoE experts are active
+// and the GPU-resident routed-expert share (permanent GPU layers + allocated expert cache) is below the
+// coverage threshold. Explicit user speculative flags always win.
+bool common_speculative_should_skip_low_coverage(
+        const common_params_speculative & spec,
+        size_t host_expert_bytes,
+        size_t total_expert_bytes,
+        size_t cached_expert_bytes,
+        bool cache_status_known,
+        double * out_gpu_pct = nullptr);
 // read general.architecture and <arch>.nextn_predict_layers from the GGUF header of params.model.path (no tensor
 // data) and apply the family default, logging one INFO line when it fires
 // call after the model path is resolved and before the model is loaded, so that -fit and the context sizing see
