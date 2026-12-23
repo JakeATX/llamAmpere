@@ -6,6 +6,7 @@
 #include "llama-kv-tier.h"
 #include "llama-memory.h"
 #include "ggml-gpu-mask.h"
+#include "ggml-pos-mask.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -79,6 +80,11 @@ bool llama_gpu_mask_deferred_get(const ggml_tensor * t, std::vector<ggml_gpu_mas
                                  const char ** tag = nullptr, bool * has_host_ref = nullptr);
 void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t);
 void llama_gpu_mask_deferred_drop(const ggml_tensor * t);
+
+// LLAMA_KQ_POSMASK (default off): deferred position-compare masks (llama-kv-cache.cpp, ggml-pos-mask.h)
+bool llama_pos_mask_deferred_get(const ggml_tensor * t, ggml_pos_mask_params & p, std::vector<int32_t> & desc);
+void llama_pos_mask_deferred_fill_host(const ggml_tensor * t);
+void llama_pos_mask_deferred_drop(const ggml_tensor * t);
 
 // [RADIX-PFX] read end of the single-sequence state reads on this thread: cells at positions >= it are not placed
 // (<= 0 = the whole state, the default). Set only around llama_state_seq_set_data_upto.
@@ -681,6 +687,8 @@ public:
     // fork: the dense KQ mask fill behind set_input_attn_mask (rows: upstream kv_rows, nullptr = all n_kv cells)
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
             const int32_t * rows = nullptr, bool block_uniform = false, bool allow_defer = true) const;
+    // LLAMA_KQ_POSMASK: defer dst as a position-compare descriptor (false: the caller fills it on the host)
+    bool set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;

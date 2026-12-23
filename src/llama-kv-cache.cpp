@@ -6,6 +6,7 @@
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
+#include "llama-pos-mask.h"
 #include "llama-kv-stream-plan.h"
 #include "llama-vmm-pool.h"
 #include "llama-kv-moe-lend.h"
@@ -9594,6 +9595,90 @@ void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t) {
     }
 }
 
+// LLAMA_KQ_POSMASK: deferred position-compare masks, expanded on the card at input copy (llama-pos-mask.h)
+namespace {
+struct pos_mask_deferred {
+    const ggml_tensor *  t    = nullptr;
+    void *               data = nullptr;
+    ggml_pos_mask_params p    = {};
+    std::vector<int32_t> desc;
+};
+std::mutex                     g_pm_deferred_mu;
+std::vector<pos_mask_deferred> g_pm_deferred;
+
+pos_mask_deferred * pos_mask_deferred_find(const ggml_tensor * t) {
+    for (auto & d : g_pm_deferred) {
+        if (d.t == t && d.data == t->data) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
+void llama_pos_mask_deferred_drop(const ggml_tensor * t) {
+    if (!t) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_pm_deferred_mu);
+    for (size_t i = 0; i < g_pm_deferred.size(); ++i) {
+        if (g_pm_deferred[i].t == t || (t->data != nullptr && g_pm_deferred[i].data == t->data)) {
+            g_pm_deferred[i] = std::move(g_pm_deferred.back());
+            g_pm_deferred.pop_back();
+            --i;
+        }
+    }
+}
+
+static bool llama_pos_mask_deferred_set(const ggml_tensor * t, const ggml_pos_mask_params & p, std::vector<int32_t> && desc) {
+    for (const ggml_tensor * b : g_kq_defer_blocked) {
+        if (b != nullptr && b == t) {
+            return false;
+        }
+    }
+    if (!t || !t->data || !ggml_is_contiguous(t) || ggml_nrows(t) != p.n_rows) {
+        return false;
+    }
+    llama_pos_mask_deferred_drop(t);
+    std::lock_guard<std::mutex> lock(g_pm_deferred_mu);
+    if (g_pm_deferred.size() >= 64) {
+        return false;
+    }
+    g_pm_deferred.push_back({ t, t->data, p, std::move(desc) });
+    return true;
+}
+
+bool llama_pos_mask_deferred_get(const ggml_tensor * t, ggml_pos_mask_params & p, std::vector<int32_t> & desc) {
+    if (!t) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_pm_deferred_mu);
+    const auto * d = pos_mask_deferred_find(t);
+    if (!d) {
+        return false;
+    }
+    p    = d->p;
+    desc = d->desc;
+    return true;
+}
+
+void llama_pos_mask_deferred_fill_host(const ggml_tensor * t) {
+    if (!t) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_pm_deferred_mu);
+    auto * d = pos_mask_deferred_find(t->view_src ? t->view_src : t);
+    if (d) {
+        const ggml_tensor * m = d->t;
+        ggml_pos_mask_fill_host(d->p, d->desc.data(), d->data, (int) ggml_type_size(m->type), m->type == GGML_TYPE_I32);
+        const size_t index = (size_t) (d - g_pm_deferred.data());
+        if (index + 1 != g_pm_deferred.size()) {
+            g_pm_deferred[index] = std::move(g_pm_deferred.back());
+        }
+        g_pm_deferred.pop_back();
+    }
+}
+
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position (no M-RoPE)
 static bool kq_mask_mu_fast_enabled() {
     static const bool v = [] {
@@ -9747,6 +9832,53 @@ void llama_kv_cache::set_input_lsa_pos(ggml_tensor * cell_pos, ggml_tensor * q_p
 
 // the dense (column = cell) KQ mask fill with this fork's fast paths; set_input_attn_mask() is the upstream entry point
 // rows != nullptr: upstream kv_rows (column c is cell rows[c]); the fork's fast paths and the [#175] bit mask then stay off
+bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (ggml_pos_mask_mode() <= 0 || !kq_mask_defer_ok || hparams.use_alibi || ubatch == nullptr ||
+            ubatch->n_tokens == 0 || ubatch->is_pos_2d() || ubatch->pos == nullptr || ubatch->seq_id == nullptr ||
+            !dst->buffer || !ggml_backend_buffer_is_host(dst->buffer) || !ggml_is_contiguous(dst) ||
+            ggml_nrows(dst) != (int64_t) ubatch->n_tokens || (swa_type != LLAMA_SWA_TYPE_NONE && n_swa == 0)) {
+        return false;
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+    }
+    if (!causal_attn && swa_type != LLAMA_SWA_TYPE_NONE && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL) {
+        return false; // the window then depends on the sequence's first position in the ubatch
+    }
+    const bool packed = dst->type == GGML_TYPE_I32;
+    const int64_t n_kv = packed ? (int64_t) dst->op_params[0] : dst->ne[0];
+    if (packed ? dst->ne[0] != (n_kv + 31)/32 : (dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_F32)) {
+        return false;
+    }
+
+    const uint32_t n_tokens = ubatch->n_tokens;
+    std::vector<llama_seq_id> q_seq(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        q_seq[i] = ubatch->seq_id[i][0];
+        if (q_seq[i] < 0 || (size_t) q_seq[i] >= seq_to_stream.size()) {
+            return false;
+        }
+    }
+    ggml_pos_mask_params p = {};
+    p.causal     = causal_attn ? 1 : 0;
+    p.n_swa      = (int32_t) n_swa;
+    p.swa_type   = (int32_t) swa_type;
+    p.n_swa_sink = (int32_t) n_swa_sink;
+    std::vector<int32_t> desc;
+    const auto cells_of = [&](llama_seq_id seq) -> const llama_kv_cells & { return v_cells.at(seq_to_stream[seq]); };
+    if (!llama_pos_mask_build(ubatch->pos, q_seq.data(), n_tokens, n_kv, cells_of, p, desc)) {
+        return false;
+    }
+    // mode 1: only where the descriptor is at most half the mask (decode rows keep the existing fills)
+    if (ggml_pos_mask_mode() == 1 && 2*desc.size()*sizeof(int32_t) > ggml_nbytes(dst)) {
+        return false;
+    }
+    return llama_pos_mask_deferred_set(dst, p, std::move(desc));
+}
+
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
         const int32_t * rows, bool block_uniform, bool allow_defer) const {
     const uint32_t n_tokens = ubatch->n_tokens;
@@ -9758,6 +9890,9 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         // always: a TREE1SEQ ubatch (allow_defer == false) fills + patches the host mask, and a record kept
         // from an earlier ubatch of this tensor would otherwise overwrite it on the card
         llama_gpu_mask_deferred_drop(dst);
+    }
+    if (ggml_pos_mask_mode() > 0) {
+        llama_pos_mask_deferred_drop(dst);
     }
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
@@ -9840,6 +9975,10 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                 }
                 return;
             }
+        }
+
+        if (allow_defer && !block_uniform && set_input_kq_mask_pos(dst, ubatch, causal_attn)) {
+            return;
         }
 
         thread_local std::vector<ggml_fp16_t> scratch;
@@ -10119,6 +10258,10 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
             }
             return;
         }
+    }
+
+    if (allow_defer && rows == nullptr && !block_uniform && set_input_kq_mask_pos(dst, ubatch, causal_attn)) {
+        return;
     }
 
     if (dst->type == GGML_TYPE_F16) {

@@ -5517,7 +5517,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
         LLAMA_LOG_ERROR("%s: failed to recreate scheduler\n", __func__);
         return false;
     }
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled()) {
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled() || ggml_pos_mask_mode() > 0) {
         ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
     }
     sync_moe_keep();
@@ -5905,7 +5905,7 @@ void llama_context::sched_setup(bool configure_moe, int moe_cache_mode_i, bool b
     sync_moe_keep();
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this); // upstream: counts/traces graph reallocations
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled()) {
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled() || ggml_pos_mask_mode() > 0) {
         ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
     }
 }
@@ -14432,6 +14432,9 @@ void llama_context::ink_b1_capture(llm_graph_result * res) {
         if (ggml_gpu_mask_enabled() && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32)) {
             llama_gpu_mask_deferred_fill_host(t);
         }
+        if (ggml_pos_mask_mode() > 0) {
+            llama_pos_mask_deferred_fill_host(t);
+        }
         ggml_tensor dst = *t;
         dst.buffer   = in.buf.get();
         dst.data     = ggml_backend_buffer_get_base(in.buf.get());
@@ -19554,6 +19557,29 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
 
 bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+
+    // LLAMA_KQ_POSMASK: a deferred position-compare mask is expanded on the card from its descriptor; a view of one
+    // (row chunks, per-stream nodes) gets the host fill first, as the record is keyed on the whole tensor
+    if (ggml_pos_mask_mode() > 0 && (src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_I32)) {
+        if (src->view_src != nullptr) {
+            llama_pos_mask_deferred_fill_host(src->view_src);
+        }
+        thread_local std::vector<int32_t> pm_desc;
+        ggml_pos_mask_params pm = {};
+        if (llama_pos_mask_deferred_get(src, pm, pm_desc)) {
+            using fill_pm_fn = bool (*)(ggml_backend_t, ggml_tensor *, const ggml_pos_mask_params *, const int32_t *);
+            auto * dev = ggml_backend_get_device(backend);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            fill_pm_fn fill_pm = reg && !ggml_backend_is_meta(backend)
+                    ? (fill_pm_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pos_mask_fill")
+                    : nullptr;
+            if (fill_pm && ggml_nbytes(dst) == ggml_nbytes(src) && fill_pm(backend, dst, &pm, pm_desc.data())) {
+                return true;
+            }
+            llama_pos_mask_deferred_fill_host(src);
+            return false;
+        }
+    }
 
     // [NANO-GPU-MASK] LLAMA_NANO_GPU_MASK=1 / GGML_CUDA_GPU_MASK=1: generalized F16/F32 causal + SWA
     // GPU mask fill (supports direct tensors and contiguous row-aligned views without host staging).

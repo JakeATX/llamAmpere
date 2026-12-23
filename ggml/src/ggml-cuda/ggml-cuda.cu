@@ -108,6 +108,7 @@
 #include "ggml-cuda/gumbel-sample.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
+#include "ggml-cuda/pos-mask.cuh"
 #include "ggml-cuda/mtp-draft-ahead.cuh"
 #include "ggml-cuda/m5-res.cuh"
 #include "ggml-cuda/nano-hc-tail.cuh"
@@ -30376,6 +30377,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_gpu_mask_launch_count") == 0) {
         return (void *) ggml_cuda_gpu_mask_launch_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pos_mask_fill") == 0) {
+        return (void *) ggml_backend_cuda_pos_mask_fill;
     }
     if (strcmp(name, "ggml_backend_cuda_mtp_draft_ahead_prep") == 0) {
         return (void *) ggml_backend_cuda_mtp_draft_ahead_prep;

@@ -1458,6 +1458,13 @@ target_include_directories(test-gpu-mask-cpu PRIVATE ${PROJECT_SOURCE_DIR}/inclu
 target_compile_features(test-gpu-mask-cpu PRIVATE cxx_std_17)
 llama_test(test-gpu-mask-cpu LABEL "main;cpu")
 
+# LLAMA_KQ_POSMASK: position-compare mask descriptor vs the host mask rule, and the kernel's ballot packing (CPU only)
+add_executable(test-pos-mask test-pos-mask.cpp)
+target_link_libraries(test-pos-mask PRIVATE ggml-base)
+target_include_directories(test-pos-mask PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_features(test-pos-mask PRIVATE cxx_std_17)
+llama_test(test-pos-mask LABEL "main;cpu")
+
 # Pure-CPU regression test for per-graph backend sampler input isolation across VGRAPH slots
 if (NOT WIN32)
     add_executable(test-sampler-vgraph-cpu test-sampler-vgraph-cpu.cpp)
