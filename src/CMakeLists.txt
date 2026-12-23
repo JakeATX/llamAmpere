@@ -21,6 +21,9 @@ string(FIND "${LLAMA_DSV41_TAIL}" "\n" LLAMA_DSV41_SPLIT)
 math(EXPR LLAMA_DSV41_SPLIT "8192 + ${LLAMA_DSV41_SPLIT} + 1")
 string(SUBSTRING "${LLAMA_DSV41_TEMPLATE}" 0 ${LLAMA_DSV41_SPLIT} LLAMA_SAFETENSORS_DEEPSEEK41_CHAT_TEMPLATE_0)
 string(SUBSTRING "${LLAMA_DSV41_TEMPLATE}" ${LLAMA_DSV41_SPLIT} -1 LLAMA_SAFETENSORS_DEEPSEEK41_CHAT_TEMPLATE_1)
+# Mistral NemoChonk consolidated checkpoints ship tekken.json without chat_template.jinja.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../models/templates/mistralai-NemoChonk.jinja"
+          LLAMA_SAFETENSORS_NEMOCHONK_CHAT_TEMPLATE)
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/llama-safetensors-templates.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/llama-safetensors-templates.h"
@@ -110,6 +113,7 @@ set(LLAMA_CORE_SOURCES
     llama-safetensors-deepseek4.cpp
     llama-safetensors-glm5next.cpp
     llama-safetensors-inkling2.cpp
+    llama-safetensors-nemochonk.cpp
     llama-model-loader.cpp
     llama-load-parallel.cpp
     llama-model-saver.cpp
