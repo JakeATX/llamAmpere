@@ -3710,15 +3710,60 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
-    // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables): raise logical
-    // n_batch automatically so single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read)
-    // instead of slicing at -b 4096.
+    // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables) and
+    // multi-GPU pipelined PP-DIRECT prefill (LLAMA_MOE_CACHE_PP_PIPE, default ON; =0 disables): raise logical
+    // n_batch automatically so single-slot prompts up to 128K run in a single pass instead of slicing at -b 4096.
     // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1 unless LLAMA_NANO_B1_MU=1), embeddings/perplexity/imatrix, and low-RAM hosts.
     {
         const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
+        const char * pp_dir_env = getenv("LLAMA_MOE_CACHE_PP_DIRECT");
+        const char * pp_pipe_env = getenv("LLAMA_MOE_CACHE_PP_PIPE");
+        const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
+        const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
+        const bool pp_dir_on = (pp_dir_env && pp_dir_env[0]) ? (atoi(pp_dir_env) != 0) : !ggml_defaults_legacy();
+        const bool pp_pipe_on = pp_dir_on && ((pp_pipe_env && pp_pipe_env[0]) ? (atoi(pp_pipe_env) != 0) : !ggml_defaults_legacy());
+        const char * mtp_dev_env = getenv("GGML_MTP_PREFILL_DEVICE");
+        const char * mtp_async_env = getenv("GGML_MTP_PREFILL_ASYNC");
+        const char * mtp_scratch_env = getenv("LLAMA_MTP_PREFILL_SCRATCH");
+        const bool mtp_hidden_env = !(mtp_scratch_env && strcmp(mtp_scratch_env, "1") == 0) &&
+                ((mtp_dev_env && strcmp(mtp_dev_env, "1") == 0) || (mtp_async_env && strcmp(mtp_async_env, "1") == 0));
+        bool spec_uses_layer_inp = false;
+        for (const auto st : params.speculative.types) {
+            if (st == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                st == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                st == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) {
+                spec_uses_layer_inp = true;
+                break;
+            }
+        }
+        size_t min_gpu_total = 0;
+        auto consider_gpu = [&](ggml_backend_dev_t dev) {
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                return;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            if (total_b > 0) {
+                min_gpu_total = min_gpu_total ? std::min(min_gpu_total, total_b) : total_b;
+            }
+        };
+        if (!params.devices.empty()) {
+            for (auto * dev : params.devices) { consider_gpu(dev); }
+        } else {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) { consider_gpu(ggml_backend_dev_get(i)); }
+        }
+        const bool mgpu_full_vram = min_gpu_total >= (size_t(16) << 30);
+        const bool nano_mgpu_pp_pipe = pp_pipe_on && !nano_b1_on && mgpu_full_vram &&
+                !mtp_hidden_env && !spec_uses_layer_inp &&
+                llama_model_is_nano(model) && llama_model_host_expert_bytes(model) > 0 &&
+                !params.embedding && !cparams.embeddings &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
+                cparams.op_offload && !moe_cap_off && cparams.n_seq_max <= 1 &&
+                (qwen4_auto_cache_on || params.moe_cache_size > 0) &&
+                llama_model_n_devices(model) > 1 && params.split_mode == LLAMA_SPLIT_MODE_LAYER;
         const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
         const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
-        if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
+        if ((nano_b1_on || nano_mgpu_pp_pipe) && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
                 params.n_gpu_layers != 0) {
             uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
             const uint32_t ctx_raw = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
@@ -3741,8 +3786,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 const uint32_t old_b = cparams.n_batch;
                 cparams.n_batch = target_b;
                 params.n_batch  = (int32_t) target_b;
-                LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
-                        __func__, old_b, target_b);
+                if (nano_b1_on) {
+                    LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
+                            __func__, old_b, target_b);
+                } else {
+                    LOG_INF("%s: [PP-PIPE] auto n_batch %u -> %u for pipelined multi-GPU prefill (LLAMA_MOE_CACHE_PP_PIPE=0 or explicit -b overrides)\n",
+                            __func__, old_b, target_b);
+                }
             }
         }
     }

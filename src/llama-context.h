@@ -1082,6 +1082,14 @@ private:
     size_t sched_cache_budget_mib = 0;
     bool sched_pipeline_parallel = false;
     bool sched_op_offload = false;
+    // [PP-PIPE] Prefill-only pipeline parallelism (sched->n_copies = 2) on multi-GPU layer split with PP-DIRECT.
+    // Decode always runs at n_copies = 1 (cparams.pipeline_parallel stays false).
+    bool pp_pipe_capable = false;
+    bool pipe_pp_active = false;
+    bool pp_pipe_oom_failed = false;
+    uint32_t pp_pipe_max_ub = 2048u;
+    bool pp_pipe_gpu_vram_ok() const;
+    bool pp_pipe_set_active(bool on, const char * reason);
     bool prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
             enum llama_decode_phase phase = LLAMA_DECODE_PHASE_UNKNOWN);
 

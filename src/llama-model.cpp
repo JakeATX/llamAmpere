@@ -3848,6 +3848,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // [PP-PIPE-BAL] Optional 50/50 transformer-layer split on 2-GPU -sm layer (LLAMA_MOE_CACHE_PP_PIPE_BAL=1, default OFF).
+    // Default auto-split includes the output head slot in act_gpu_layers, yielding e.g. 15/13 (54/46) on 28-layer Nano;
+    // shifting one layer to GPU1 balances pipelined stages at 14/14 (50/50). Confirm GPU1 <= 23,552 MiB before enabling.
+    if (all_zero && n_devices() == 2 && split_mode == LLAMA_SPLIT_MODE_LAYER &&
+            n_layer_loop_slots == 0 && i_gpu_start == 0 && act_gpu_layers == n_layer_all + 1 && n_layer_all >= 2) {
+        const char * bal_env = getenv("LLAMA_MOE_CACHE_PP_PIPE_BAL");
+        if (bal_env && bal_env[0] && atoi(bal_env) != 0) {
+            const int half = n_layer_all / 2;
+            splits[0] = (float(half) - 0.5f) / float(act_gpu_layers);
+            splits[1] = 1.0f;
+            if (!no_alloc()) {
+                LLAMA_LOG_WARN("%s: [PP-PIPE-BAL] balanced 2-GPU layer split: %d/%d transformer layers (output on %s; LLAMA_MOE_CACHE_PP_PIPE_BAL=1)\n",
+                        __func__, half, n_layer_all - half, ggml_backend_dev_name(devices.at(1).dev));
+            }
+        }
+    }
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {

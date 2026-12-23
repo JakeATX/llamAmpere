@@ -1555,6 +1555,8 @@ struct llm_graph_params {
     // [PP-DIRECT] signature of 100%-resident layers reading VRAM cache banks directly on large-batch prefill
     // (0 for decode <= max_batch or when no layer is complete). Ensures graph rebuilds when fill completes or decode evicts.
     uint64_t moe_pp_direct_sig = 0;
+    // [PP-PIPE] Planned end-of-call n_kv so adaptive indexer sub-tiling keeps a static graph topology across chunks.
+    uint32_t pp_plan_n_kv = 0;
     // fork (NANO-EXACT-PF B5/Blocker #5/#6): effective single-sequence verify / replay metadata
     // (0 = ordinary demand; >= 1 = EXACT_VERIFY with op_params[8]=prefix, op_params[9]=skip|(replay<<16)).
     int32_t moe_verify_prefix      = 0;
@@ -1722,7 +1724,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (moe_pp_direct_sig != other.moe_pp_direct_sig) {
+        if (moe_pp_direct_sig != other.moe_pp_direct_sig || pp_plan_n_kv != other.pp_plan_n_kv) {
             return false;
         }
 
@@ -1825,6 +1827,7 @@ public:
     int32_t get_moe_verify_prefix()      const { return params.moe_verify_prefix; }
     int32_t get_moe_verify_skip_prefix() const { return params.moe_verify_skip_prefix; }
     bool    get_moe_verify_is_replay()   const { return params.moe_verify_is_replay; }
+    uint32_t get_pp_plan_n_kv()          const { return params.pp_plan_n_kv; }
 
     void reset();
 

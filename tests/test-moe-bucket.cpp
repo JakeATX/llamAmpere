@@ -1843,15 +1843,84 @@ static int test_pp_direct_helpers() {
     CHECK(lru.verify_invariants(), "pp-direct invariants ok");
 
     constexpr size_t MiB = 1024ull * 1024ull;
-    // Near-full GPU (89 MiB short): trims 105 MiB (incl. 16 MiB pad), stays >= reserve_512.
-    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(22166 * MiB, 2719 * MiB, 19536 * MiB, 1746 * MiB) == 2614 * MiB,
-          "near-full GPU reserve trim matches expected 105 MiB");
+    // Near-full GPU (89 MiB short): trims 345 MiB (incl. 256 MiB pad, <= 384 MiB max top-up), stays >= reserve_512.
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(22166 * MiB, 2719 * MiB, 19536 * MiB, 1746 * MiB) == 2374 * MiB,
+          "near-full GPU reserve trim matches expected 345 MiB");
     // Surplus GPU and partial-fit 2x 12 GB remain untouched.
     CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(19800 * MiB, 2719 * MiB, 16443 * MiB, 1746 * MiB) == 2719 * MiB,
           "surplus GPU untouched");
     CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(10000 * MiB, 2719 * MiB, 18000 * MiB, 1746 * MiB) == 2719 * MiB,
           "partial-fit GPU untouched");
     printf("  test_pp_direct_helpers: OK\n");
+    return 0;
+}
+
+static int test_pp_pipe_predicates() {
+    using llama_moe_reserve::mgpu_pp_pipe_enabled;
+    using llama_moe_reserve::mgpu_pp_pipe_max_ub;
+    using llama_moe_reserve::mgpu_pp_pipe_min_free_bytes;
+    using llama_moe_reserve::mgpu_pp_pipe_should_engage;
+    using llama_moe_reserve::mgpu_pp_pipe_tail_must_drop;
+
+    unsetenv("LLAMA_DEFAULTS");
+    unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+    CHECK(mgpu_pp_pipe_enabled(2), "default ON on 2 GPUs");
+    CHECK(!mgpu_pp_pipe_enabled(1), "default OFF on 1 GPU");
+    CHECK(mgpu_pp_pipe_max_ub() == 2048u, "default max_ub is 2048");
+
+    setenv("LLAMA_MOE_CACHE_PP_PIPE", "0", 1);
+    CHECK(!mgpu_pp_pipe_enabled(2), "LLAMA_MOE_CACHE_PP_PIPE=0 disables");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE");
+
+    setenv("LLAMA_MOE_CACHE_PP_DIRECT", "0", 1);
+    CHECK(!mgpu_pp_pipe_enabled(2), "LLAMA_MOE_CACHE_PP_DIRECT=0 disables PP-PIPE");
+    unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
+
+    setenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB", "1024", 1);
+    CHECK(mgpu_pp_pipe_max_ub() == 1024u, "max_ub override honored");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+
+    // Boundary checks: strictly prefill-only (n_tokens_span > 2 * turn_ubatch), PP-DIRECT ready, no pending fill.
+    CHECK(mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 4097, 2048, 32, true, 1),
+          "4097 tokens at ub=2048 engages");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, true, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+          "pp_pipe_oom_failed latch stays OFF");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 4096, 2048, 32, true, 1),
+          "4096 tokens (== 2*ub) stays serialized");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 8, 2048, 32, true, 8),
+          "decode (8 tokens) never engages");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, true, true, false, 90000, 2048, 32, true, 1),
+          "cold PP-FILL pending serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, false, false, 90000, 2048, 32, true, 1),
+          "incomplete residency serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, false, false, true, false, 90000, 2048, 32, true, 1),
+          "PP-DIRECT ineligible serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, true, false, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+          "full pipeline_parallel keeps legacy path");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 1, true, false, true, false, 90000, 2048, 32, true, 1),
+          "B1 mode disables PP-PIPE");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 32, 32, true, 1),
+          "ub <= max_batch serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 2048, 32, true, 2),
+          "samplers with multiple outputs serialize");
+    CHECK(mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 2048, 32, false, 90000),
+          "no samplers allows multi-output prefill");
+
+    // VRAM headroom floors (24 GiB cap 23,552 MiB + 256 MiB delta; small cards headed -1,024 / headless -500 + 256 MiB).
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(24) << 30, 0) == (size_t(1280) << 20),
+          "24 GiB card requires 1280 MiB free");
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(12) << 30, 1024) == (size_t(1280) << 20),
+          "12 GiB headed requires 1280 MiB free");
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(12) << 30, 500) == (size_t(756) << 20),
+          "12 GiB headless requires 756 MiB free");
+
+    // Tail-chunk drop checks: serialize when remaining tokens or ubatch <= max_batch.
+    CHECK(mgpu_pp_pipe_tail_must_drop(32, 32, 32), "rem == max_batch drops");
+    CHECK(mgpu_pp_pipe_tail_must_drop(100, 32, 32), "ubatch <= max_batch drops");
+    CHECK(!mgpu_pp_pipe_tail_must_drop(33, 2048, 32), "rem > max_batch && ubatch > max_batch stays active");
+    printf("  test_pp_pipe_predicates: OK\n");
     return 0;
 }
 
@@ -1907,6 +1976,7 @@ int main() {
     if (rc == 0) rc = test_multigpu_2bucket_auto_size();
     if (rc == 0) rc = test_lru_prefill_fill_only();
     if (rc == 0) rc = test_pp_direct_helpers();
+    if (rc == 0) rc = test_pp_pipe_predicates();
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);

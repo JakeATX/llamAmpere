@@ -399,6 +399,20 @@ extern "C" {
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
+    // Switch the scheduler's pipeline copy count in place (1..GGML_SCHED_MAX_COPIES) while preserving its MoE cache session.
+    // Synchronizes all backends, drops spare graph plans, and resets the scheduler allocation state on change.
+    GGML_API bool                 ggml_backend_sched_set_n_copies(ggml_backend_sched_t sched, int n_copies);
+    // Wait only for the current copy slot's backend events so other in-flight pipeline copies keep running.
+    // Falls back to ggml_backend_sched_synchronize() when n_copies <= 1 or no graph is allocated.
+    GGML_API void                 ggml_backend_sched_synchronize_cur_copy(ggml_backend_sched_t sched);
+    // Enqueue an owned callback on the scheduler's async pipeline tail worker for `backend` when active,
+    // preserving single-thread ownership and stream order on that backend. Returns false to run inline.
+    GGML_API bool                 ggml_backend_sched_pipe_run_owned(
+            ggml_backend_sched_t sched,
+            ggml_backend_t backend,
+            void * user_data,
+            bool (*fn)(void * user_data),
+            void (*destroy)(void * user_data));
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
