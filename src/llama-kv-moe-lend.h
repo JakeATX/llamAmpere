@@ -51,8 +51,10 @@ static inline bool llama_kv_moe_lend_enabled_from(
     if (defaults_legacy) {
         return false;
     }
-    // Safe default-ON on Linux; opt-in on Windows WDDM (LLAMA_KV_MOE_LEND=1) until Windows VMM smoke passes.
-    return !is_windows;
+    // Default-ON on both Linux and Windows WDDM (Win11 RTX 5070 s04 passed 6/6 incl. live reclaim);
+    // LLAMA_KV_MOE_LEND=0 and LLAMA_DEFAULTS=legacy disable it.
+    (void) is_windows;
+    return true;
 }
 
 static inline bool llama_kv_moe_lend_enabled(bool * explicit_out = nullptr) {
@@ -443,14 +445,16 @@ static inline std::vector<uint32_t> llama_kv_moe_lend_compute_idx_want(
 
 // Cap gate for elastic indexer KV mapping under a fit margin target:
 // returns true when either no explicit fit floor is configured (fit_floor == 0) or
-// dev_free retains at least min_keep bytes AFTER mapping `need` bytes.
+// dev_free retains at least min_keep bytes AFTER mapping `need + cushion` bytes.
 static inline bool llama_kv_moe_lend_idx_fits_cap(
         size_t dev_free,
         size_t fit_floor,
         size_t min_keep,
-        size_t need) {
+        size_t need,
+        size_t cushion = 0) {
     if (fit_floor == 0) {
         return true;
     }
-    return dev_free >= min_keep && (dev_free - min_keep) >= need;
+    const size_t req = (SIZE_MAX - need < cushion) ? SIZE_MAX : (need + cushion);
+    return dev_free >= min_keep && (dev_free - min_keep) >= req;
 }

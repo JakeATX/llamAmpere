@@ -1,9 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
-#ifdef LLAMA_MOE_CACHE_TEST
 #include "llama.h"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+struct llama_layer;
 struct llama_model;
 struct llama_moe_verify_armed;
 struct llama_moe_verify_tx_tracker;
@@ -219,6 +218,18 @@ using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 
 // fork (INKSMALL2): host expert bytes the MoE cache could hold (looped layers once); 0 = nothing to cache
 size_t llama_moe_cache_host_expert_bytes(const llama_model & model);
+
+// Per-device host expert bytes for multi-GPU MoE cache auto-sizing (shared/looped tensors counted once by data pointer).
+// Resolves both monolithic MoE layers and static 2-bucket hot/cold split layers independently per bucket; skips EXL3-NT
+// tensors and honors optional layer selection (selected_layers == nullptr means every layer is selected).
+LLAMA_API void llama_moe_cache_host_expert_bytes_by_dev(
+        const llama_layer * layers,
+        size_t n_layers,
+        const size_t * layer_dev_idx,
+        const uint8_t * selected_layers,
+        size_t n_selected,
+        size_t n_devices,
+        size_t * out_dev_host_bytes);
 
 // Pure cache-layer resolver used by llama_moe_cache::layer_for_experts() (unit-tested directly):
 //   - binding_il < 0 (tensor not cached) -> -1 (no cross-bucket aliasing)

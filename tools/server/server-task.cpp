@@ -2127,11 +2127,74 @@ static int64_t pin_hit_min() {
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max,
-        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev, int32_t required_loop_passes) {
+        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev, int32_t required_loop_passes,
+        const std::function<void(size_t)> * make_room) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
     const auto loop_mismatch = [required_loop_passes](int32_t entry_passes) {
         return required_loop_passes > 0 && entry_passes > 0 && entry_passes != required_loop_passes;
+    };
+    // GH #143: LLAMA_CACHE_SKIP_UNRESUMABLE=0 disables the partial-prefix resumability guard (default on)
+    const bool skip_unresumable = [] {
+        const char * e = getenv("LLAMA_CACHE_SKIP_UNRESUMABLE");
+        return !(e && e[0] == '0');
+    }();
+    const auto can_resume_ram = [&](const server_prompt & p, int lcp_cur) -> bool {
+        if (!skip_unresumable || !require_ckpt_on_cut) {
+            return true;
+        }
+        if (lcp_cur <= 0) {
+            return false;
+        }
+        const size_t n_ent = p.tokens.size();
+        if ((size_t) lcp_cur == n_ent && (size_t) lcp_cur < tokens_new.size()) {
+            return true; // exact continuation from the end of the cached live state
+        }
+        const llama_pos pos_end  = p.tokens.pos_next();
+        const llama_pos pos_next = p.tokens.pos_next(lcp_cur);
+        const llama_pos pos_eval = pos_next - ((size_t) lcp_cur < tokens_new.size() ? 0 : 1);
+        if (live_cut_max > 0 && (pos_end - pos_eval) <= live_cut_max) {
+            return true;
+        }
+        if (n_swa_window > 0 && live_cut_max > 0 && pos_end <= n_swa_window) {
+            return true;
+        }
+        for (const auto & cp : p.checkpoints) {
+            if ((cp.pos_max < pos_eval || (cp.pos_min == 0 && cp.pos_max <= pos_next)) &&
+                    cp.n_tokens <= lcp_cur && !cp.data_tgt.empty() &&
+                    (!ckpt_needs_dft || !cp.data_dft.empty())) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto can_resume_disk = [&](const server_prompt_disk_entry & e, size_t lcp_cur) -> bool {
+        if (!skip_unresumable || !require_ckpt_on_cut) {
+            return true;
+        }
+        if (lcp_cur == 0) {
+            return false;
+        }
+        const size_t n_ent = e.tokens.size();
+        if (lcp_cur == n_ent && lcp_cur < tokens_new.size()) {
+            return true;
+        }
+        if (e.media == nullptr) {
+            const int64_t pos_end  = (int64_t) n_ent;
+            const int64_t pos_eval = (int64_t) lcp_cur - (lcp_cur < tokens_new.size() ? 0 : 1);
+            if (live_cut_max > 0 && (pos_end - pos_eval) <= live_cut_max) {
+                return true;
+            }
+            if (n_swa_window > 0 && live_cut_max > 0 && pos_end <= n_swa_window) {
+                return true;
+            }
+        }
+        for (const int64_t cp_n : e.checkpoint_n_tokens) {
+            if (cp_n > 0 && (size_t) cp_n <= lcp_cur) {
+                return true;
+            }
+        }
+        return false;
     };
 
     // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1): an entry whose state cannot all be restored is skipped
@@ -2194,8 +2257,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // common prefix: the slot then resumes from that checkpoint instead of re-reading the shared part (GH #143, many tabs)
         bool pin_hit = false;
         if (f_keep_cur < 0.25f && pin_hit_min() > 0) {
+            const llama_pos pos_next = it->prompt.tokens.pos_next(lcp_cur);
             for (const auto & cp : it->prompt.checkpoints) {
-                if (cp.pinned && cp.n_tokens >= pin_hit_min() && cp.n_tokens <= lcp_cur && !cp.empty()) {
+                if (cp.pinned && cp.n_tokens >= pin_hit_min() && cp.n_tokens <= lcp_cur &&
+                        cp.pos_max <= pos_next && !cp.data_tgt.empty() &&
+                        (!ckpt_needs_dft || !cp.data_dft.empty())) {
                     pin_hit = true;
                     break;
                 }
@@ -2207,7 +2273,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur && admitted(*it, "RAM")) {
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            if (!can_resume_ram(it->prompt, lcp_cur)) {
+                SRV_INF(" - skipping unresumable RAM prompt cache entry (%zu tokens, lcp %d, f_keep %.3f, %zu checkpoints): no usable checkpoint at or before common prefix\n",
+                        it->prompt.tokens.size(), lcp_cur, f_keep_cur, it->prompt.checkpoints.size());
+                continue;
+            }
+            if (!admitted(*it, "RAM")) {
+                continue;
+            }
             if (pin_hit) {
                 SRV_INF(" - [CKSYS] cached prompt with %zu tokens shares %d tokens up to a pinned checkpoint (f_keep %.3f < 0.25)\n",
                         it->prompt.tokens.size(), lcp_cur, f_keep_cur);
@@ -2230,7 +2304,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
         if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur &&
-                admitted(staging, "staged")) {
+                can_resume_ram(staging.prompt, lcp_cur) && admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp_best    = lcp_cur;
@@ -2300,6 +2374,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) ||
                 (disk_pin_hit && (int) lcp_cur > lcp_best && f_sim_best < f_sim_cur);
             if (beats_best) {
+                if (!can_resume_disk(*it, lcp_cur)) {
+                    SRV_INF(" - skipping unresumable disk prompt cache entry (%zu tokens, lcp %zu, f_keep %.3f, %zu checkpoints): no usable checkpoint at or before common prefix\n",
+                            it->tokens.size(), lcp_cur, f_keep_cur, it->checkpoint_n_tokens.size());
+                    continue;
+                }
                 if (disk_pin_hit) {
                     SRV_INF(" - [CKSYS] disk prompt with %zu tokens shares %zu tokens up to a saved checkpoint (f_keep %.3f < 0.25)\n",
                             it->tokens.size(), lcp_cur, f_keep_cur);
@@ -2434,9 +2513,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         return true;
     }
 
+    // RESTORE-ORDER: the caller frees KV cells for the pick; the pick is held out of `states` meanwhile, so a save the caller
+    // makes (and any eviction it triggers) cannot take it. It comes back at the back (most recently used).
+    const auto room_for_pick = [&]() {
+        if (make_room == nullptr || !*make_room || it_best == states.end()) {
+            return;
+        }
+        std::list<server_prompt_cache_state> held;
+        held.splice(held.begin(), states, it_best);
+        (*make_room)(it_best->prompt.tokens.size());
+        states.splice(states.end(), held, it_best);
+    };
+
     if (it_best != states.end() && best_pin_hit) {
         // [CKSYS] a sibling chat's entry shared only up to its pinned checkpoint: write a copy into the slot and keep the entry
         // (that chat's own cache stays whole), taking only the checkpoints inside the common prefix
+        room_for_pick();
         const int64_t t_start = ggml_time_us();
         if (!restore(*it_best, ctx_tgt, ctx_dft, id_slot, spec, /*keep=*/ true)) {
             states.erase(it_best); // GH #245: see the plain RAM restore below
@@ -2460,6 +2552,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     if (it_best != states.end()) {
+        room_for_pick();
         const int64_t t_start = ggml_time_us();
         const size_t  n_bytes = it_best->size(); // restore() may release the state buffers
 

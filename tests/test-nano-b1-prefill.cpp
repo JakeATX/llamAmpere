@@ -1,5 +1,7 @@
 #include "llama-b1.h"
+#include "llama-moe-reserve.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -177,6 +179,170 @@ int main() {
         for (size_t i = 0; i < 19; ++i) { offs_4[i] = i * slot_4m; }
         CHECK(llama_b1::carry_pin_chunks_cover(chunks_4, offs_4, nb_4),
               "packed 4 MiB slots must all be covered");
+    }
+
+    // 5. MoE cache auto-size reserve v2 (no double-count of large_graph_floor, B1-trimmed floor, small-card headless)
+    {
+        auto near = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+        auto mk_nano = [](double total_mib, double n_ctx, double fit_mib, bool b1_cap, bool v2) {
+            llama_moe_reserve::input in;
+            in.large_graph_floor   = true;
+            in.nano_b1_cap         = b1_cap;
+            in.nano_reserve_v2     = v2;
+            in.n_ctx               = n_ctx;
+            in.ctx_mib_per_k       = b1_cap ? 0.25 : 2.0;
+            in.ub_for_reserve      = 512.0;
+            in.total_mib           = total_mib;
+            in.fit_margin_free_mib = fit_mib;
+            return in;
+        };
+
+        // Kill switch LLAMA_NANO_RESERVE_V2=0 / LLAMA_DEFAULTS=legacy / explicit =1
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("LLAMA_NANO_RESERVE_V2", nullptr);
+        CHECK(llama_moe_reserve::nano_reserve_v2_enabled(), "LLAMA_NANO_RESERVE_V2 must default ON");
+        set_env_var("LLAMA_NANO_RESERVE_V2", "0");
+        CHECK(!llama_moe_reserve::nano_reserve_v2_enabled(), "LLAMA_NANO_RESERVE_V2=0 must disable");
+        set_env_var("LLAMA_NANO_RESERVE_V2", nullptr);
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(!llama_moe_reserve::nano_reserve_v2_enabled(), "LLAMA_DEFAULTS=legacy must disable");
+        set_env_var("LLAMA_NANO_RESERVE_V2", "1");
+        CHECK(llama_moe_reserve::nano_reserve_v2_enabled(), "explicit LLAMA_NANO_RESERVE_V2=1 must override legacy");
+        set_env_var("LLAMA_NANO_RESERVE_V2", nullptr);
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+
+        // 24 GB (24,576 MiB): peak = total - reserve + G, G in [280, 345] MiB -> must stay <= 23,300 MiB (line 23,552)
+        for (double ctx : { 0.0, 106496.0, 131072.0, 262144.0, 524288.0, 1048576.0 }) {
+            for (double fit : { 0.0, 300.0, 500.0, 800.0, 1024.0 }) {
+                const auto r = llama_moe_reserve::compute(mk_nano(24576.0, ctx, fit, true, true));
+                const double peak_hi = 24576.0 - r.reserve + 345.0;
+                CHECK(!r.small_headless, "24 GB must never use small-card headless floor");
+                CHECK(peak_hi <= 23300.0, "24 GB peak (G=345) must stay <= 23,300 MiB");
+                CHECK(peak_hi <= 23552.0, "24 GB peak (G=345) must stay <= 23,552 MiB");
+                CHECK(near(r.reserve, 1624.0 + ctx * 0.25 / 1024.0), "24 GB <=1024 fit must not double-count");
+            }
+        }
+        // Explicit larger --fit-target 2048 must still be honored
+        {
+            const auto r = llama_moe_reserve::compute(mk_nano(24576.0, 131072.0, 2048.0, true, true));
+            CHECK(near(r.reserve, (2048.0 + 128.0 + 384.0) + 32.0), "24 GB fit=2048 must honor requested keep + growth");
+        }
+        // 24 GB SMALLFIT=1 margin=1024 must not double-count
+        {
+            auto in = mk_nano(24576.0, 131072.0, 0.0, true, true);
+            in.sf_on = true; in.sf_margin_mib = 1024.0; in.sf_guard_mib = 128.0;
+            const auto r = llama_moe_reserve::compute(in);
+            CHECK(near(r.reserve, 1624.0 + 32.0), "24 GB SMALLFIT=1 headed must not double-count");
+        }
+        // 24 GB legacy OFF reproduces exact pre-v0.9.2.2 reserve (1906 + 32 + 288 = 2226 at fit=800, 128K)
+        {
+            const auto r_old = llama_moe_reserve::compute(mk_nano(24576.0, 131072.0, 800.0, true, false));
+            CHECK(near(r_old.reserve, 1906.0 + 32.0 + 288.0), "legacy reserve at 24 GB 128K fit=800 must match 2226 MiB");
+        }
+
+        // 12 GB headed (12,288 MiB, 104K = 106,496 ctx, ub=512 with nano_b1_cap=true): peak <= 11,150 (line 11,264)
+        for (double fit : { 0.0, 800.0, 1024.0 }) {
+            const auto r = llama_moe_reserve::compute(mk_nano(12288.0, 106496.0, fit, true, true));
+            const double peak_hi = 12288.0 - r.reserve + 345.0;
+            CHECK(!r.small_headless, "12 GB headed/unset must use headed floor");
+            CHECK(peak_hi <= 11150.0, "12 GB headed peak (G=345) must stay <= 11,150 MiB");
+            CHECK(peak_hi <= 11264.0, "12 GB headed peak (G=345) must stay <= 11,264 MiB");
+            CHECK(near(r.reserve, 1650.0), "12 GB headed at 104K must reserve 1650 MiB");
+        }
+        // 12 GB old vs new savings check: old ub=512 (b1_cap=false, fit=800) = 2402 -> new 1650 (+752 MiB)
+        {
+            const auto r_old = llama_moe_reserve::compute(mk_nano(12288.0, 106496.0, 800.0, false, false));
+            const auto r_new = llama_moe_reserve::compute(mk_nano(12288.0, 106496.0, 800.0, true, true));
+            CHECK(near(r_old.reserve, 2402.0), "old 12 GB headed ub=512 fit=800 must match 2402 MiB");
+            CHECK(near(r_old.reserve - r_new.reserve, 752.0), "12 GB headed fit=800 must reclaim 752 MiB");
+        }
+        // 12 GB headless (fit=300 or 500): peak <= 11,650 (line 11,788)
+        for (double fit : { 300.0, 500.0 }) {
+            const auto r = llama_moe_reserve::compute(mk_nano(12288.0, 106496.0, fit, true, true));
+            const double peak_hi = 12288.0 - r.reserve + 345.0;
+            CHECK(r.small_headless, "12 GB fit=300/500 must select headless floor");
+            CHECK(peak_hi <= 11650.0, "12 GB headless peak (G=345) must stay <= 11,650 MiB");
+            CHECK(peak_hi <= 11788.0, "12 GB headless peak (G=345) must stay <= 11,788 MiB");
+            CHECK(near(r.reserve, 1050.0), "12 GB headless at 104K must reserve 1050 MiB");
+        }
+        // 12 GB SMALLFIT=1 headed (1024) must override headless fit=300
+        {
+            auto in = mk_nano(12288.0, 106496.0, 300.0, true, true);
+            in.sf_on = true; in.sf_margin_mib = 1024.0; in.sf_guard_mib = 128.0;
+            const auto r = llama_moe_reserve::compute(in);
+            CHECK(!r.small_headless && near(r.reserve, 1650.0), "explicit headed SMALLFIT must override headless fit=300");
+        }
+        // 10 GB (10,240 MiB) and 8 GB (8,192 MiB) headed/headless caps
+        {
+            const auto r10h  = llama_moe_reserve::compute(mk_nano(10240.0, 106496.0, 1024.0, true, true));
+            const auto r10hl = llama_moe_reserve::compute(mk_nano(10240.0, 106496.0, 500.0,  true, true));
+            const auto r8h   = llama_moe_reserve::compute(mk_nano(8192.0,  106496.0, 1024.0, true, true));
+            const auto r8hl  = llama_moe_reserve::compute(mk_nano(8192.0,  106496.0, 500.0,  true, true));
+            CHECK(10240.0 - r10h.reserve  + 345.0 <= 9216.0, "10 GB headed must stay <= 9,216 MiB");
+            CHECK(10240.0 - r10hl.reserve + 345.0 <= 9740.0, "10 GB headless must stay <= 9,740 MiB");
+            CHECK(8192.0  - r8h.reserve   + 345.0 <= 7168.0, "8 GB headed must stay <= 7,168 MiB");
+            CHECK(8192.0  - r8hl.reserve  + 345.0 <= 7692.0, "8 GB headless must stay <= 7,692 MiB");
+        }
+        // large_graph_floor with nano_b1_cap=false keeps 1906 MiB floor AND legacy fit_extra / sf_extra (a132f0c67: non-B1 > 1228 MiB)
+        {
+            const auto r_fit = llama_moe_reserve::compute(mk_nano(12288.0, 106496.0, 800.0, false, true));
+            const auto r_fit_old = llama_moe_reserve::compute(mk_nano(12288.0, 106496.0, 800.0, false, false));
+            CHECK(near(r_fit.reserve0, 2114.0) && near(r_fit.fit_extra, 288.0) && near(r_fit.reserve, 2402.0),
+                  "large_graph_floor without B1 must keep legacy fit_extra intact");
+            CHECK(near(r_fit.reserve, r_fit_old.reserve),
+                  "non-B1 reserve v2 must match legacy fit_extra exactly");
+
+            auto sf_in = mk_nano(12288.0, 106496.0, 0.0, false, true);
+            sf_in.sf_on = true; sf_in.sf_margin_mib = 1024.0; sf_in.sf_guard_mib = 128.0; sf_in.sf_boot_slack_mib = 384.0;
+            auto sf_old = sf_in; sf_old.nano_reserve_v2 = false;
+            const auto r_sf = llama_moe_reserve::compute(sf_in);
+            CHECK(near(r_sf.sf_extra, 512.0) && near(r_sf.reserve, llama_moe_reserve::compute(sf_old).reserve),
+                  "non-B1 reserve v2 must match legacy sf_extra exactly");
+        }
+        // Normal-path chunk cap prevents 32..511-tok op_offload (~1.63 GiB copy scratch) while moe_cache is resident
+        {
+            set_env_var("GGML_OP_OFFLOAD_MIN_BATCH", nullptr);
+            for (uint32_t ctx : { 106496u, 131072u, 262144u, 524288u, 1048576u }) {
+                CHECK(llama_moe_reserve::nano_norm_cap(ctx, true, true) == 16u,
+                      "nano_norm_cap with op_offload + reserve v2 must stay <= 16 rows");
+            }
+            CHECK(llama_moe_reserve::nano_norm_cap(106496u, false, true) == 256u,
+                  "nano_norm_cap without op_offload keeps 256 <= 256K");
+            CHECK(llama_moe_reserve::nano_norm_cap(524288u, false, true) == 128u,
+                  "nano_norm_cap without op_offload keeps 128 at 512K");
+            CHECK(llama_moe_reserve::nano_norm_cap(1048576u, false, true) == 64u,
+                  "nano_norm_cap without op_offload keeps 64 at 1M");
+            CHECK(llama_moe_reserve::nano_norm_cap(106496u, true, false) == 256u,
+                  "legacy reserve v2=0 keeps pre-v0.9.2.2 norm_cap 256");
+            CHECK(llama_moe_reserve::nano_norm_cap(524288u, true, false) == 128u,
+                  "legacy reserve v2=0 keeps pre-v0.9.2.2 norm_cap 128 at 512K");
+            set_env_var("GGML_OP_OFFLOAD_MIN_BATCH", "8");
+            CHECK(llama_moe_reserve::nano_norm_cap(106496u, true, true) == 7u,
+                  "nano_norm_cap must stay strictly below lowered GGML_OP_OFFLOAD_MIN_BATCH=8");
+            set_env_var("GGML_OP_OFFLOAD_MIN_BATCH", "1");
+            CHECK(llama_moe_reserve::nano_norm_cap(106496u, true, true) == 1u,
+                  "nano_norm_cap must clamp to 1 when GGML_OP_OFFLOAD_MIN_BATCH=1");
+            set_env_var("GGML_OP_OFFLOAD_MIN_BATCH", "64");
+            CHECK(llama_moe_reserve::nano_norm_cap(106496u, true, true) == 16u,
+                  "nano_norm_cap must stay capped at 16 rows even when GGML_OP_OFFLOAD_MIN_BATCH=64");
+            set_env_var("GGML_OP_OFFLOAD_MIN_BATCH", nullptr);
+        }
+        // Non-Nano (large_graph_floor=false) and nano_floor_off must be bit-for-bit identical to legacy
+        {
+            llama_moe_reserve::input ink_new, ink_old;
+            ink_new.large_graph_floor = false; ink_new.nano_reserve_v2 = true;
+            ink_new.n_ctx = 131072.0; ink_new.ctx_mib_per_k = 2.0; ink_new.ub_for_reserve = 512.0;
+            ink_new.total_mib = 12288.0; ink_new.fit_margin_free_mib = 1024.0;
+            ink_old = ink_new; ink_old.nano_reserve_v2 = false;
+            CHECK(near(llama_moe_reserve::compute(ink_new).reserve, llama_moe_reserve::compute(ink_old).reserve),
+                  "non-Nano reserve must be unchanged");
+
+            auto off_new = mk_nano(12288.0, 106496.0, 800.0, true, true);
+            off_new.nano_floor_off = true;
+            auto off_old = off_new; off_old.nano_reserve_v2 = false;
+            CHECK(near(llama_moe_reserve::compute(off_new).reserve, llama_moe_reserve::compute(off_old).reserve),
+                  "nano_floor_off reserve must be unchanged");
+        }
     }
 
     if (g_failures > 0) {

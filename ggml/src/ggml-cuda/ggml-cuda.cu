@@ -8810,6 +8810,29 @@ static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGra
     CUDA_CHECK(ggml_cuda_graph_instantiate_exec_raw(instance, cuda_graph, use_exact_prio));
 }
 
+static std::atomic<int64_t> g_cuda_graph_oom_cooldown_until_us[64] = {};
+
+static void ggml_cuda_graph_oom_trip(int dev) {
+    if (dev >= 0 && dev < 64) {
+        g_cuda_graph_oom_cooldown_until_us[dev].store(ggml_time_us() + 30'000'000LL, std::memory_order_relaxed);
+    }
+}
+
+static bool ggml_cuda_graph_oom_active(int dev) {
+    if (dev < 0 || dev >= 64) {
+        return false;
+    }
+    const int64_t until = g_cuda_graph_oom_cooldown_until_us[dev].load(std::memory_order_relaxed);
+    if (until == 0) {
+        return false;
+    }
+    if (ggml_time_us() < until) {
+        return true;
+    }
+    g_cuda_graph_oom_cooldown_until_us[dev].store(0, std::memory_order_relaxed);
+    return false;
+}
+
 static bool ggml_cuda_graph_instantiate_impl(
         ggml_cuda_graph * graph,
         ggml_backend_cuda_context * cuda_ctx = nullptr,
@@ -8836,9 +8859,10 @@ static bool ggml_cuda_graph_instantiate_impl(
             (void) cudaGetLastError();
         }
         if (err == cudaErrorMemoryAllocation) {
+            ggml_cuda_graph_oom_trip(cuda_ctx->device);
             static std::atomic<int> oom_logged{-1};
             if (ggml_log_once(oom_logged)) {
-                GGML_LOG_WARN("%s: cudaGraphInstantiate OOM after LRU graph eviction; falling back to eager execution\n", __func__);
+                GGML_LOG_WARN("%s: cudaGraphInstantiate OOM after LRU graph eviction; disabling CUDA graphs for 30s cooldown\n", __func__);
             }
             graph->instance = nullptr;
             return false;
@@ -8912,13 +8936,18 @@ static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
     cudaError_t stat = cudaGraphExecUpdate(graph->instance, graph->graph, &errorNode, &result_info);
 #endif // CUDART_VERSION >= 12000
 
-    if (stat == cudaErrorGraphExecUpdateFailure) {
-        if (ggml_cuda_graph_debug_enabled()) {
+    if (stat == cudaErrorGraphExecUpdateFailure || stat == cudaErrorMemoryAllocation) {
+        if (stat == cudaErrorMemoryAllocation) {
+            static std::atomic<int> upd_oom_logged{-1};
+            if (ggml_log_once(upd_oom_logged)) {
+                GGML_LOG_WARN("%s: cudaGraphExecUpdate OOM; evicting LRU graphs and falling back to instantiate/eager\n", __func__);
+            }
+        } else if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
         }
 
-        // The pre-existing graph exec cannot be updated due to violated constraints
-        // so instead clear error and re-instantiate
+        // The pre-existing graph exec cannot be updated due to violated constraints or OOM
+        // so instead clear error and re-instantiate (with LRU eviction + cooldown fallback on OOM)
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
@@ -25581,6 +25610,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
                 if (!inst_ok || graph->instance == nullptr) {
                     ggml_cuda_graph_invalidate_entry(graph);
+                    ggml_cuda_kv_tier_capture_commit(*cuda_ctx, graph, 0);
+                    cuda_ctx->fusion_stats.cuda_graph_capture_failures++;
                     return ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, 0, preplanned_aux_runs);
                 }
             }
@@ -25923,7 +25954,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
 #ifdef USE_CUDA_GRAPH
     if (!outer_wg_capture && !cuda_ctx->scratch_borrowed && !ggml_cuda_graph_rows_reject(cgraph) &&
-        !ggml_cuda_kv_tier_bypass_graph(cuda_ctx->device, cgraph)) {   // a rejected batch or repacked Stage 2 runs eagerly
+        !ggml_cuda_graph_oom_active(cuda_ctx->device) &&
+        !ggml_cuda_kv_tier_bypass_graph(cuda_ctx->device, cgraph)) {   // a rejected batch, OOM cooldown, or repacked Stage 2 runs eagerly
         graph_key = ggml_cuda_graph_get_key(cgraph);
 
         ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);

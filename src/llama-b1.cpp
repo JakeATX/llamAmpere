@@ -973,7 +973,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         } else if (host_carry_mode > 0) {
             const int64_t ram_now = b1_ram_available();
             const int64_t ram = ram_now + (carry_pin_spare ? (int64_t) ggml_backend_buffer_get_size(carry_pin_spare) : 0) +
-                    (carry_chunk_spare ? (int64_t) carry_chunk_spare->size : 0);
+                    (carry_chunk_spare ? (int64_t) carry_chunk_spare->done.load(std::memory_order_acquire) : 0);
             const size_t max_carry = nano_carry_max_bytes();
             const size_t fit = nano_fit_host_carry_group(ram > 0 ? (uint64_t) ram : 0, host_carry_slot_bytes, max_carry, g_max);
             if (fit == 0) {
@@ -1036,16 +1036,16 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             }
             const int64_t ram_now = b1_ram_available();
             const int64_t ram = adaptive_passes ? ram_now : ram_now + (carry_pin_spare ? (int64_t) ggml_backend_buffer_get_size(carry_pin_spare) : 0) +
-                    (carry_chunk_spare ? (int64_t) carry_chunk_spare->size : 0);
+                    (carry_chunk_spare ? (int64_t) carry_chunk_spare->done.load(std::memory_order_acquire) : 0);
             const int64_t room = adaptive_passes ? int64_t(carry_ram_budget(ram > 0 ? uint64_t(ram) : 0)) :
                     (ram > (5LL << 30) ? (ram - (5LL << 30)) / 5 * 4 : 0);
             size_t fit = g_max;
             if (adaptive_passes) {
-                fit = fit_carry_group(ram > 0 ? uint64_t(ram) : 0, carry_bytes, g_max, max_tok, small_card);
-                host_carry_budget = fit * carry_bytes;
+                fit = fit_carry_group(ram > 0 ? uint64_t(ram) : 0, host_carry_slot_bytes, g_max, max_tok, small_card);
+                host_carry_budget = fit * host_carry_slot_bytes;
                 if (fit > 0 && fit < nub) {
                     g_max = fit;
-                    host_carry_total = g_max * carry_bytes;
+                    host_carry_total = g_max * host_carry_slot_bytes;
                     bounded_host_carry = true;
                 }
             }
@@ -1338,7 +1338,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             ggml_backend_synchronize(backend_carry); // create the stream on this thread
         }
         LLAMA_LOG_WARN("%s: [B1] host carry: %.1f MiB pinned for %zu ubatches in %.0f ms%s, %zu VRAM carry slot(s) of %.1f MiB%s "
-                "(VRAM carries would need %.1f MiB)\n", __func__, host_carry_total/1048576.0, nub,
+                "(total host carry pool %.1f MiB)\n", __func__, host_carry_total/1048576.0, nub,
                 (ggml_time_us() - t_alloc0)/1000.0,
                 reused ? " (reused from the previous plan)" : carry_chunk ? " (chunked pin running on a helper thread)" : "",
                 n_host_slots(), carry_bytes/1048576.0,

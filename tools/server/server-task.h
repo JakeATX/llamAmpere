@@ -852,6 +852,14 @@ struct server_prompt_cache {
     size_t n_ram_ckpt_dropped     = 0; // checkpoints not stored in RAM entries
     size_t bytes_ram_ckpt_dropped = 0;
 
+    // GH #143: partial-prefix resume guard for hybrid/recurrent/SWA models whose live KV cannot be cut arbitrarily.
+    // Configured once at model load; when require_ckpt_on_cut is true, load() skips RAM/staged/disk entries whose
+    // common prefix would discard the entire restored state and fall back to token 0.
+    bool    require_ckpt_on_cut = false;
+    int32_t live_cut_max        = 0;
+    int32_t n_swa_window        = 0;
+    bool    ckpt_needs_dft      = false;
+
     // [#187] state buffers of restored entries, kept for the next save. A fresh multi-GiB buffer costs
     // ~0.4-0.5 s/GiB in first-touch page faults (1.4 s of the 1.7 s save of a 100K tq5_0/turbo4 state);
     // a recycled one only costs the D2H copy. Counted against limit_size, dropped first under pressure.
@@ -897,7 +905,11 @@ struct server_prompt_cache {
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0,
-            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr, int32_t required_loop_passes = 0);
+            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr, int32_t required_loop_passes = 0,
+            const std::function<void(size_t)> * make_room = nullptr);
+    // RESTORE-ORDER: make_room (optional) runs right before a RAM entry is restored, with that entry's token count, so the
+    // caller can free KV cells first; the picked entry is held out of `states` meanwhile (no eviction can take it).
+    // Staged and disk picks do not call it.
 
     void update();
 

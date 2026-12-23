@@ -57,6 +57,7 @@ struct llama_context::b1_warm_job {
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
+#include "llama-moe-reserve.h"
 #include "llama-spec-leaf.h"
 #include "llama-vram-ledger.h"
 #include "llama-ink-headloan.h"
@@ -2848,7 +2849,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // S34d, SJ-KVaRN 4/4, --no-op-offload, ub 512, RTX 3090 capped at 7,168/9,216/11,264 MiB (INKSMALL2).
         // One GPU only; the main context only. Kill switch: LLAMA_MOE_CACHE_AUTO=0 (cache stays off, as before).
         // fork (INKSTREAM): Inkling / Qwen4 with host experts boots at 512 rows whatever -ub is (see the streamer below)
-        nano_b1_cap = llama_b1::nano_prefill_eligible(model, cparams) && cparams.n_ubatch > 512;
+        const bool nano_reserve_v2 = llama_moe_reserve::nano_reserve_v2_enabled();
+        nano_b1_cap = llama_b1::nano_prefill_eligible(model, cparams) &&
+                (nano_reserve_v2 ? cparams.n_ubatch >= 512 : cparams.n_ubatch > 512);
         ink_rows_cap = (((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
                         (model.arch == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -2913,28 +2916,31 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const bool nano_ctx_trim = is_nano_arch && nano_b1_cap && !nano_floor_off &&
                         ((nano_ctx_trim_env && nano_ctx_trim_env[0]) ? (atoi(nano_ctx_trim_env) != 0) : !ggml_defaults_legacy());
                 const double ctx_mib_per_k = nano_ctx_trim ? 0.25 : 2.0;
-                const double reserve0_formula = dsv41_ep2
-                    ? (900.0 + 256.0 + (double) cparams.n_ctx * 1.0 / 1024.0 +
-                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.45 + swa_extra + extra)
-                    : (900.0 + 256.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0 +
-                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9 + swa_extra + extra);
                 // fork (NANOUB): large-graph DSA+HC models (Nano and similar >=24-layer DSA+HC host-MoE models) need
-                // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs. With Nano B1 active, long
-                // prompts suspend the MoE cache and normal-path chunks are bounded so lightning-indexer scratch stays
-                // <= 384 MiB (0.25 MiB/1K ctx instead of the dense 2.0 MiB/1K ctx heuristic).
+                // >= 1,906 MiB + ctx term at ub=512 when B1 is off so CUDA graph instantiation never OOMs. With
+                // LLAMA_NANO_RESERVE_V2 (default ON; =0 or LLAMA_DEFAULTS=legacy off), fit_extra/sf_extra never
+                // double-count large_graph_floor, and nano_b1_cap trims the floor based on measured 280..345 MiB growth.
                 const bool large_graph_floor = is_nano_arch ||
                         (moe_boot_rows_cap && model.hparams.n_layer() >= 24 &&
                          model.hparams.indexer_n_head > 0 && model.hparams.dsv4_hc_mult > 0);
-                const double reserve0 = (large_graph_floor && !nano_floor_off)
-                    ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0 + swa_extra + extra)
-                    : reserve0_formula;
                 // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
                 const llama_smallfit_cfg sf = llama_smallfit_get();
-                const double sf_extra = llama_smallfit_boot_extra_mib(sf, 256.0);
-                const double fit_keep_mib = cparams.fit_margin_free_mib > 0 ? (double) cparams.fit_margin_free_mib + 128.0 : 0.0;
-                const double fit_extra = fit_keep_mib > 0.0 ? std::max(0.0, fit_keep_mib - 256.0 - 384.0) : 0.0;
-                const double reserve = reserve0 + std::max(sf_extra, fit_extra);
-                const double moe_margin_mib = 256.0 + std::max(sf_extra, fit_extra);
+                llama_moe_reserve::input res_in;
+                res_in.dsv41_ep2           = dsv41_ep2;
+                res_in.large_graph_floor   = large_graph_floor;
+                res_in.nano_floor_off      = nano_floor_off;
+                res_in.nano_b1_cap         = nano_b1_cap;
+                res_in.nano_reserve_v2     = nano_reserve_v2;
+                res_in.n_ctx               = (double) cparams.n_ctx;
+                res_in.ctx_mib_per_k       = ctx_mib_per_k;
+                res_in.ub_for_reserve      = (double) ub_for_reserve;
+                res_in.swa_extra           = swa_extra;
+                res_in.extra               = extra;
+                res_in.fit_margin_free_mib = (double) cparams.fit_margin_free_mib;
+                res_in.sf_on               = sf.on;
+                res_in.sf_margin_mib       = sf.margin_mib;
+                res_in.sf_guard_mib        = sf.guard_mib;
+                res_in.sf_boot_slack_mib   = sf.boot_slack_mib;
                 llama_kv_cache * kv_for_moe = llama_sj_kvarn_cache(memory.get());
                 const char * dev_res_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB");
                 std::map<std::string, double> dev_extra_map;
@@ -2958,16 +2964,26 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
                 if (n_gpu == 1) {
                     size_t free = 0, total = 0;
+                    const bool is_tsplit_meta = tsplit_cache && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_META;
+                    if (is_tsplit_meta) {
+                        ggml_backend_meta_device_get_memory_min(gpu, &free, &total);
+                    } else {
+                        ggml_backend_dev_memory(gpu, &free, &total);
+                    }
+                    res_in.total_mib = (double) total / (1024.0 * 1024.0);
+                    const llama_moe_reserve::output res = llama_moe_reserve::compute(res_in);
+                    const double reserve0_formula = res.reserve0_formula;
+                    const double reserve0         = res.reserve0;
+                    const double reserve          = res.reserve;
+                    const double moe_margin_mib   = res.moe_margin_mib;
                     const double kv_tier_extra = (kv_for_moe && kv_for_moe->kv_tier_on())
                             ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib) : 0.0;
                     const double host_cap_mib = (dsv41_ep2 ? 0.5 : 1.0) * (double) host_bytes / (1024.0 * 1024.0) + 64.0;
-                    double free_mib = 0.0;
+                    double free_mib = (double) free / (1024.0 * 1024.0);
                     double eff_reserve = reserve;
                     double want_mib = 0.0;
 
-                    if (tsplit_cache && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_META) {
-                        ggml_backend_meta_device_get_memory_min(gpu, &free, &total);
-                        free_mib = (double) free / (1024.0 * 1024.0);
+                    if (is_tsplit_meta) {
                         // If fit published per-physical-device drafter reserves ("CUDA0=1600,CUDA1=4350"),
                         // evaluate (free_j - base_reserve - extra_j) per physical sub-device so a drafter
                         // living on one card (or split unevenly) does not double-penalize the other card!
@@ -3000,19 +3016,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                             want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
                         }
                     } else {
-                        ggml_backend_dev_memory(gpu, &free, &total);
-                        free_mib = (double) free / (1024.0 * 1024.0);
                         want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
                     }
                     if (sf.on) {
                         const double total_mib = (double) total / (1024.0 * 1024.0);
                         LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
                                        "weights + KV + context %.0f MiB; reserve %.0f = compute est %.0f + base margin 256 + ub %.0f + swa %.0f + "
-                                       "extra %.0f + smallfit %.0f (boot slack %.0f) + nano floor %.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
+                                       "extra %.0f + smallfit %.0f (boot slack %.0f) + nano adj %+.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
                                        total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * ctx_mib_per_k / 1024.0,
                                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9, swa_extra, extra,
-                                       std::max(sf_extra, fit_extra), sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
+                                       res.extra_max, sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
                     }
                     static const bool test_nocache = [] { const char * e = getenv("LLAMA_NANO_TEST_FORCE_NOCACHE"); return e && e[0] && atoi(e) == 1; }(); // test hook for the mmap fallback
@@ -3031,27 +3045,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     LLAMA_LOG_WARN("%s: MoE cache multi-GPU auto-size disabled by LLAMA_MOE_CACHE_AUTO_MULTI=0 (found %d GPUs); "
                                    "pass --moe-cache-mib N or unset LLAMA_MOE_CACHE_AUTO_MULTI\n", __func__, n_gpu);
                 } else {
+                    const llama_moe_reserve::output res_multi = llama_moe_reserve::compute(res_in);
+                    const double reserve = res_multi.reserve;
+                    const double moe_margin_mib = res_multi.moe_margin_mib;
                     // Multi-GPU (-sm layer, issue #123): independently size each GPU's expert cache from its own
                     // free VRAM minus reserve so asymmetric or VRAM-tight cards never throttle roomier GPUs.
                     const size_t nd_m = model.devices.size();
-                    std::vector<size_t> dev_host_bytes(nd_m, 0);
-                    std::set<const void *> seen_host_ptrs;
-                    llama_moe_cache_controls ux_layers;
-                    ux_layers.from_env((int32_t) model.layers.size());
+                    std::vector<size_t> layer_dev_idx(model.layers.size(), nd_m);
                     for (size_t il = 0; il < model.layers.size(); ++il) {
-                        if (!ux_layers.layer_selected((int32_t) il)) { continue; }
-                        const auto & ly = model.layers[il];
-                        std::vector<const ggml_tensor *> exps;
-                        for (const ggml_tensor * w : { ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps }) {
-                            if (w != nullptr) { exps.push_back(w); }
-                        }
-                        if (exps.empty()) { continue; }
-                        const bool all_host = std::all_of(exps.begin(), exps.end(), [](const ggml_tensor * t) {
-                            return t->data && t->buffer &&
-                                ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                                ggml_backend_buffer_is_host(t->buffer);
-                        });
-                        if (!all_host) { continue; }
                         ggml_backend_dev_t ldev = model.dev_layer(il);
                         size_t di = nd_m;
                         for (size_t i = 0; i < nd_m; ++i) {
@@ -3062,12 +3063,19 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
                             continue;
                         }
-                        for (const ggml_tensor * w : exps) {
-                            if (seen_host_ptrs.insert(w->data).second) {
-                                dev_host_bytes[di] += w->nb[1] * w->ne[1] * w->ne[2];
-                            }
-                        }
+                        layer_dev_idx[il] = di;
                     }
+                    llama_moe_cache_controls ux_layers;
+                    ux_layers.from_env((int32_t) model.layers.size());
+                    std::vector<size_t> dev_host_bytes(nd_m, 0);
+                    llama_moe_cache_host_expert_bytes_by_dev(
+                            model.layers.data(),
+                            model.layers.size(),
+                            layer_dev_idx.data(),
+                            ux_layers.layers.empty() ? nullptr : ux_layers.layers.data(),
+                            ux_layers.layers.size(),
+                            nd_m,
+                            dev_host_bytes.data());
                     std::vector<llama_moe_cache_dev_auto_input> auto_in(nd_m);
                     std::vector<double> dev_free_mib(nd_m, 0.0);
                     for (size_t i = 0; i < nd_m; ++i) {
@@ -12823,9 +12831,10 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->nano_b1_cap &&
             compute_peer->moe_cache != nullptr && compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
         // Target's full decode MoE cache owns VRAM while donor compute stays decode-sized under Nano B1;
-        // keep MTP catch-up chunks bounded so lightning-indexer scratch (6 B * rows * n_ctx) stays <= 384 MiB.
-        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
-                67108864ull / std::max<uint32_t>(1u, compute_peer->cparams.n_ctx), 16u, 256u);
+        // keep MTP catch-up chunks bounded below op_offload (<= 16 rows with reserve v2) and <= 384 MiB DSA scratch.
+        const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
+                compute_peer->cparams.n_ctx, compute_peer->cparams.op_offload,
+                llama_moe_reserve::nano_reserve_v2_enabled());
         rows = std::min(rows, norm_cap);
     }
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->ub_loan_active &&
@@ -12838,11 +12847,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
-        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks bounded so lightning-indexer
-        // scratch (6 B * rows * n_ctx) stays <= 384 MiB beside the full decode MoE cache (256 <= 256K, 128 at
-        // 512K, 64 at 1M); eligible >= nano_min_tokens() prompts take B1 below at full -ub.
-        const uint32_t norm_cap = (uint32_t) std::clamp<uint64_t>(
-                67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
+        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 16 rows when op_offload +
+        // reserve v2 are active so 32..511-tok batches never miss moe_cache / trigger the ~1.63 GiB host-expert
+        // GPU offload copy scratch (and always <= 384 MiB lightning-indexer scratch); >= nano_min_tokens() takes B1.
+        const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
+                cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
         rows = std::min(rows, norm_cap);
     }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
@@ -17735,8 +17744,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             }
         }
     }
-    const uint32_t nano_norm_cap = (uint32_t) std::clamp<uint64_t>(
-            67108864ull / std::max<uint32_t>(1u, cparams.n_ctx), 16u, 256u);
+    const uint32_t nano_norm_cap = llama_moe_reserve::nano_norm_cap(
+            cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
     if (!b1) {
         if (nano_b1_want && b1_layer_scratch_active) {
             const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, nano_norm_cap) : std::min(cparams.n_ubatch, 512u);
@@ -18686,7 +18695,10 @@ void llama_context::b1_cache_resume_pending(uint32_t n_tokens_all) {
             }
         }
         const size_t gap = b1_ctx_moe_orig_size - cur_sz;
-        if (free_vram < gap + (size_t(512) << 20)) {
+        const size_t keep = cparams.fit_margin_free_mib > 0
+                ? std::max(size_t(512) << 20, ((size_t) cparams.fit_margin_free_mib + 128u) << 20)
+                : (size_t(512) << 20);
+        if (free_vram < gap + keep) {
             return;
         }
     }
@@ -24388,6 +24400,14 @@ uint64_t llama_kv_tier_planned_host_bytes(const struct llama_context * ctx) {
     }
     const auto * kv = llama_sj_kvarn_cache(ctx->get_memory());
     return (kv && kv->kv_tier_on()) ? uint64_t(kv->kv_tier_planned_host_bytes()) : 0;
+}
+
+void llama_kv_tier_pause_push(void) {
+    llama_kv_tier_runtime::pause_push();
+}
+
+void llama_kv_tier_pause_pop(void) {
+    llama_kv_tier_runtime::pause_pop();
 }
 
 enum ggml_type llama_get_kv_cache_type_k(const struct llama_context * ctx) {

@@ -1318,8 +1318,9 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                 }
             }
         }
-        // R4-M3: Enable 2-hit admission whenever s_target < safe_read_units even if stage_u == 0!
-        out.enable_admit_2hit = (s_target < safe_read_units);
+        // GH #252: Do NOT enable 2-hit admission without an on-card staging buffer (stage_u == 0);
+        // otherwise cold reads fall back to uncoalesced mapped host RAM reads over PCIe (~30 tok/s cliff).
+        out.enable_admit_2hit = (stage_u > 0) && (s_target < safe_read_units);
 
         out.target_hot_units = uint32_t(std::min<int64_t>(INT32_MAX, std::max<int64_t>(effective_min, s_target)));
         out.target_hot_cells = int64_t(out.target_hot_units) * int64_t(unit_cells);
@@ -1531,6 +1532,7 @@ static inline void llama_kv_tier_finalize_peak_admission(
     if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
         // Trim staging buffer so transient cutover peak fits cleanly within headroom!
         dec.stage_units = 0;
+        dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
         reest_no_stage(&plan_est);
     }
     if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
@@ -1895,6 +1897,10 @@ public:
     // Test hook: configure per-entry ceiling/floor and optional host/VRAM overrides (INT64_MIN = live probe).
     void set_test_overrides(int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override = INT64_MIN,
             bool ceiling_explicit = true, int64_t free_vram_override = INT64_MIN);
+
+    static void pause_push();
+    static void pause_pop();
+    static bool is_paused();
 
 private:
     std::vector<entry> entries;

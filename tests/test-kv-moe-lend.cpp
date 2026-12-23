@@ -231,8 +231,10 @@ static void test_kill_switch_and_defaults() {
     CHECK(exp);
     CHECK(llama_kv_moe_lend_enabled_from("0", /*legacy=*/false, /*win=*/true, &exp) == false);
     CHECK(exp);
-    // Windows default OFF until WDDM smoke; explicit LLAMA_KV_MOE_LEND=1 opts in
-    CHECK(llama_kv_moe_lend_enabled_from(nullptr, /*legacy=*/false, /*win=*/true, &exp) == false);
+    // Windows default ON (Win11 RTX 5070 s04 passed 6/6 incl. live reclaim); LLAMA_KV_MOE_LEND=0 disables
+    CHECK(llama_kv_moe_lend_enabled_from(nullptr, /*legacy=*/false, /*win=*/true, &exp) == true);
+    CHECK(!exp);
+    CHECK(llama_kv_moe_lend_enabled_from(nullptr, /*legacy=*/true, /*win=*/true, &exp) == false);
     CHECK(!exp);
     CHECK(llama_kv_moe_lend_enabled_from("1", /*legacy=*/false, /*win=*/true, &exp) == true);
     CHECK(exp);
@@ -956,6 +958,10 @@ static void test_reg_p1_3_fit_margin_cap_gate() {
     CHECK( llama_kv_moe_lend_idx_fits_cap(2048 * MiB, fit_floor, min_keep, need));
     // Unset fit_floor (0) -> never artificially blocks
     CHECK( llama_kv_moe_lend_idx_fits_cap(32 * MiB, 0, 128 * MiB, need));
+    // With 64 MiB cushion matching pre-map reclaim `req = need + 64 MiB`
+    CHECK(!llama_kv_moe_lend_idx_fits_cap(1088 * MiB, fit_floor, min_keep, need, 64 * MiB));
+    CHECK(!llama_kv_moe_lend_idx_fits_cap(1151 * MiB, fit_floor, min_keep, need, 64 * MiB));
+    CHECK( llama_kv_moe_lend_idx_fits_cap(1152 * MiB, fit_floor, min_keep, need, 64 * MiB));
 }
 
 // ---- Regression Test 12 (P1 #4): per-stream shrink evaluation & s > 0 boot floor == 0 ----

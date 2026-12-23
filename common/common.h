@@ -1472,6 +1472,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 struct common_init_result {
     common_init_result(common_params & params, bool model_only = false, bool nano_anon_off = false); // nano_anon_off: retry-local (the mmap fallback), never stored in params
     bool nano_anon_no_cache = false; // fork (NANODEF): the Nano model was loaded anonymously but its context has no ONEGRAPH cache: init stopped right after the context, the caller reloads with mmap
+    bool decensor_applied = false;
+    std::string decensor_id; // resolved decensor map identity and layer range for prompt-cache keys
     ~common_init_result();
 
     llama_model * model();

@@ -11,6 +11,7 @@
 
 #include "common.h"
 #include "ggml-cpp.h"
+#include "ggml-defaults.h"
 #include "llama.h"
 #include "log.h"
 #include "speculative.h"
@@ -70,6 +71,26 @@ static bool common_speculative_family_default_allowed(const common_params_specul
         return false;
     }
     return !spec.has_dft() && !spec.draft.eagle3 && !spec.draft.dflash;
+}
+
+static constexpr size_t k_nemochonk_mtp_small_gpu_mib = 13312; // > 12 GiB (12288 MiB), safely below 16 GiB
+
+bool common_speculative_family_default_skip_small_gpu(
+        const common_params_speculative & spec,
+        const std::string & arch,
+        uint32_t n_nextn,
+        size_t min_gpu_mib) {
+    if (ggml_defaults_legacy() || arch != "nemochonk" || n_nextn == 0) {
+        return false;
+    }
+    if (!common_speculative_family_default_allowed(spec)) {
+        return false;
+    }
+    if (spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX |
+                         COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE)) {
+        return false;
+    }
+    return min_gpu_mib > 0 && min_gpu_mib <= k_nemochonk_mtp_small_gpu_mib;
 }
 
 const common_speculative_family_default * common_speculative_apply_family_default(
@@ -1036,7 +1057,15 @@ bool common_speculative_apply_model_default(common_params & params) {
         return true; // the model load reports an unreadable file
     }
 
-    if (arch == "qwen4exp" && common_speculative_apply_qwen4_dflash2_default(params, n_nextn, common_arch_min_gpu_total_mib(params))) {
+    const size_t min_gpu_mib = common_arch_min_gpu_total_mib(params);
+    if (arch == "qwen4exp" && common_speculative_apply_qwen4_dflash2_default(params, n_nextn, min_gpu_mib)) {
+        return true;
+    }
+
+    if (common_speculative_family_default_skip_small_gpu(spec, arch, n_nextn, min_gpu_mib)) {
+        LOG_INF("speculative: built-in MTP drafter auto-disabled for %s on %zu MiB GPU (<= 12 GB) to preserve MoE expert cache VRAM; "
+                "pass --spec-type draft-mtp-adaptive --spec-draft-n-min-adaptive 2 (or LLAMA_ARG_SPEC_TYPE=draft-mtp-adaptive) to opt back in\n",
+                arch.c_str(), min_gpu_mib);
         return true;
     }
 

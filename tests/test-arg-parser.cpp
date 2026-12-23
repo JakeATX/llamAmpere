@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "arch-defaults.h"
 #include "common.h"
 #include "download.h"
 #include "llama.h"
@@ -302,6 +303,41 @@ static void test(void) {
         check_fit({"binary_name"}, true, true, false);   // unset: base behaviour
         common_set_env("LLAMA_ARG_FIT", saved_fit);
         common_set_env("LLAMA_LAUNCHER_FIT_RAM", saved_launcher);
+    }
+
+    // v0.9.2.2 bug-bash targeted assertions: nemochonk single-slot, LLAMA_DEFAULTS=legacy arch-defaults, --decensor-strength
+    {
+        assert( common_arch_single_slot_default("nemochonk"));
+        assert( common_arch_single_slot_default("qwen4exp"));
+        assert( common_arch_single_slot_default("inkling2"));
+        assert( common_arch_single_slot_default("inkling2_loop"));
+        assert(!common_arch_single_slot_default("llama"));
+        assert(!common_arch_single_slot_default("qwen35"));
+
+        assert( common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/false));
+        assert(!common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/true));
+        assert( common_arch_defaults_enabled_from("",      /*defaults_legacy=*/false));
+        assert(!common_arch_defaults_enabled_from("",      /*defaults_legacy=*/true));
+        assert(!common_arch_defaults_enabled_from("0",     /*defaults_legacy=*/false));
+        assert( common_arch_defaults_enabled_from("1",     /*defaults_legacy=*/true));
+
+        auto parse_ds = [&](const std::string & val, float & out_s) {
+            common_params parsed;
+            std::vector<std::string> args = { "binary_name", "--decensor-strength", val };
+            const bool ok = common_params_parse(args.size(), list_str_to_char(args).data(), parsed, LLAMA_EXAMPLE_SERVER);
+            out_s = parsed.decensor_strength;
+            return ok;
+        };
+        float ds = -1.0f;
+        assert(!parse_ds("nan",    ds));
+        assert(!parse_ds("inf",    ds));
+        assert(!parse_ds("-inf",   ds));
+        assert(!parse_ds("-0.1",   ds));
+        assert(!parse_ds("1.0abc", ds));
+        assert(!parse_ds("",       ds));
+        assert( parse_ds("0",      ds) && ds == 0.0f);
+        assert( parse_ds("0.0",    ds) && ds == 0.0f);
+        assert( parse_ds("1.5",    ds) && std::fabs(ds - 1.5f) < 1e-6f);
     }
 
     {
@@ -2326,6 +2362,50 @@ static void test(void) {
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_model_params, LLAMA_EXAMPLE_SERVER));
         assert(common_speculative_apply_family_default(draft_model_params.speculative, "qwen35", 1) == nullptr);
         assert(draft_model_params.speculative.types == types_none);
+
+        // nemochonk <= 12 GB auto-disables built-in MTP unless explicitly requested; >= 16 GB stays ON
+        unsetenv("LLAMA_DEFAULTS");
+        unsetenv("LLAMA_ARG_SPEC_TYPE");
+        argv = {"binary_name", "-m", "model_file.gguf"};
+        common_params nemo_auto;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nemo_auto, LLAMA_EXAMPLE_SERVER));
+        for (size_t mib : { size_t(8192), size_t(10240), size_t(11900), size_t(12288), size_t(13312) }) {
+            assert(common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, mib));
+        }
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 0));     // CPU-only
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 16384)); // 16 GB
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 24576)); // 24 GB
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 0, 12288)); // no MTP head
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "qwen35",    1, 12288)); // non-nemochonk
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "qwen4exp",  1, 12288)); // non-nemochonk
+
+        // explicit opt-in via --spec-type draft-mtp-adaptive, --spec-type draft-mtp, LLAMA_ARG_SPEC_TYPE, or --spec-draft-n-max
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp-adaptive"};
+        common_params nemo_optin_adapt;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nemo_optin_adapt, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_optin_adapt.speculative, "nemochonk", 1, 12288));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp"};
+        common_params nemo_optin_mtp;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nemo_optin_mtp, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_optin_mtp.speculative, "nemochonk", 1, 12288));
+
+        setenv("LLAMA_ARG_SPEC_TYPE", "draft-mtp-adaptive", 1);
+        argv = {"binary_name", "-m", "model_file.gguf"};
+        common_params nemo_optin_env;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nemo_optin_env, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_optin_env.speculative, "nemochonk", 1, 12288));
+        unsetenv("LLAMA_ARG_SPEC_TYPE");
+
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-n-max", "3"};
+        common_params nemo_optin_nmax;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nemo_optin_nmax, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_optin_nmax.speculative, "nemochonk", 1, 12288));
+
+        // LLAMA_DEFAULTS=legacy restores old behavior on <= 12 GB
+        setenv("LLAMA_DEFAULTS", "legacy", 1);
+        assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 12288));
+        unsetenv("LLAMA_DEFAULTS");
     }
 
     {
