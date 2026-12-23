@@ -4673,7 +4673,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 output_tier[0] != nullptr;
         const bool is_cuda_host = tok_embd->buffer != nullptr &&
                 std::strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(tok_embd->buffer)), "CUDA_Host") != nullptr;
-        if (!has_separate_output) {
+        // Host experts are page-locked later (ONEGRAPH, streaming). The embedding can share a page with them, and an
+        // overlapping registration is refused: Nano then lost ONEGRAPH and 15% of its decode speed.
+        const bool host_experts = std::any_of(tensors_by_name.begin(), tensors_by_name.end(), [](const auto & it) {
+            const ggml_tensor * t = it.second;
+            return it.first.find("_exps") != std::string::npos && t != nullptr && t->buffer != nullptr &&
+                    ggml_backend_buffer_is_host(t->buffer);
+        });
+        if (host_experts) {
+            LLAMA_LOG_INFO("%s: [EMBD_HOST] experts are in host RAM; skipping CUDA host pin for %s\n", __func__, tok_embd->name);
+        } else if (!has_separate_output) {
             LLAMA_LOG_INFO("%s: [EMBD_HOST] tied or missing separate output head; skipping CUDA host pin for %s\n",
                     __func__, tok_embd->name);
         } else if (tok_embd->buffer == nullptr || !ggml_backend_buffer_is_host(tok_embd->buffer)) {
