@@ -8470,7 +8470,7 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
                     { job.desc_full[0], job.desc_full[1] },
                     seal_upload,
                     d,
-                    { sj_kvarn_rec_bytes[0], sj_kvarn_rec_bytes[1] },
+                    { (int32_t) sj_kvarn_rec_bytes[0], (int32_t) sj_kvarn_rec_bytes[1] },
                     { sj_kvarn.body_type, (int32_t) (sj_kvarn_noseal ? sj_kvarn.body_type : sj_kvarn.edge_body_type) },
                     { (int32_t) old, (int32_t) (sj_kvarn_noseal ? end : old) },
                     (int32_t) sj_kvarn_desc_hkv(),
