@@ -3161,8 +3161,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         auto_in[i].reserve_bytes = res_bytes_i;
                         auto_in[i].host_bytes    = dev_host_bytes[i];
                     }
+                    const size_t auto_slack_bytes = nano_mgpu_pp_direct
+                            ? (llama_moe_reserve::k_mgpu_pp_direct_pad_mib << 20)
+                            : (size_t(64) << 20);
                     const std::vector<size_t> budgets = llama_moe_cache_plan_auto_budgets(
-                            auto_in, size_t(256) << 20, size_t(64) << 20);
+                            auto_in, size_t(256) << 20, auto_slack_bytes);
                     size_t total_bytes = 0;
                     int cached_gpus = 0;
                     std::string per_dev_summary;

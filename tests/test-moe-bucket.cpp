@@ -1843,9 +1843,9 @@ static int test_pp_direct_helpers() {
     CHECK(lru.verify_invariants(), "pp-direct invariants ok");
 
     constexpr size_t MiB = 1024ull * 1024ull;
-    // Near-full GPU (89 MiB short): trims 153 MiB (incl. 64 MiB pad), stays >= reserve_512.
-    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(22166 * MiB, 2719 * MiB, 19536 * MiB, 1746 * MiB) == 2566 * MiB,
-          "near-full GPU reserve trim matches expected 153 MiB");
+    // Near-full GPU (89 MiB short): trims 345 MiB (incl. 256 MiB pad, <= 384 MiB max top-up), stays >= reserve_512.
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(22166 * MiB, 2719 * MiB, 19536 * MiB, 1746 * MiB) == 2374 * MiB,
+          "near-full GPU reserve trim matches expected 345 MiB");
     // Surplus GPU and partial-fit 2x 12 GB remain untouched.
     CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(19800 * MiB, 2719 * MiB, 16443 * MiB, 1746 * MiB) == 2719 * MiB,
           "surplus GPU untouched");
