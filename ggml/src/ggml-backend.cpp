@@ -4461,14 +4461,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
-        if (pp_trace && split_id < 12) {
+        if (pp_trace) {
             const int64_t sp_tc = ggml_time_us();
-            char seg[160];
-            snprintf(seg, sizeof(seg), " s%d(%s n=%d inp=%d z=%.2f ci=%.2f stg=%d hr=%d wi=%.2f c=%.2f)",
-                    split_id, ggml_backend_name(split_backend), split->graph.n_nodes, split->n_inputs,
-                    (sp_tz - sp_t0) / 1000.0, (sp_ti - sp_tz) / 1000.0, stage_used ? 1 : 0,
-                    host_read_pending ? 1 : 0, (sp_tw - sp_ti) / 1000.0, (sp_tc - sp_tw) / 1000.0);
-            pp_trace_line += seg;
+            const double c_ms = (sp_tc - sp_tw) / 1000.0;
+            const double wi_ms = (sp_tw - sp_ti) / 1000.0;
+            if (split_id < 12 || pp_call_idx == 20) {
+                char seg[160];
+                snprintf(seg, sizeof(seg), " s%d(%s n=%d inp=%d z=%.2f ci=%.2f stg=%d hr=%d wi=%.2f c=%.2f)",
+                        split_id, ggml_backend_name(split_backend), split->graph.n_nodes, split->n_inputs,
+                        (sp_tz - sp_t0) / 1000.0, (sp_ti - sp_tz) / 1000.0, stage_used ? 1 : 0,
+                        host_read_pending ? 1 : 0, wi_ms, c_ms);
+                if (split_id < 12) {
+                    pp_trace_line += seg;
+                } else {
+                    GGML_LOG_WARN("[PP-PIPE-SPLIT20]%s\n", seg);
+                }
+            }
         }
 
         prev_backend_id = split_backend_id;

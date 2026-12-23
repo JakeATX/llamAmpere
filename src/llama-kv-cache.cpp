@@ -8337,44 +8337,63 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         }
         graphs = std::move(prepared);
     }
-    // fork SEALQ: with one CUDA device the seal graphs run on the model's compute stream, behind the ubatch that is
-    // queued and before the next one, so they need no host wait: the descriptors go through the stream-ordered
-    // upload ring and the graphs are only queued. The two waits per seal step (scheduler, then the blocking compute)
-    // each let the GPU run dry while the host built the next ubatch. Otherwise (other devices, no ring) the batch is
-    // finished first, as before. LLAMA_SJ_KVARN_SEAL_QUEUE=0 restores synchronous waits.
+    // fork SEALQ: on one or more CUDA devices, each device's seal graph reads and writes only that device's KV
+    // buffers and runs on its compute stream, behind the queued ubatch and before the next one, so no host wait is
+    // needed: descriptors go through each device's stream-ordered upload ring and graphs are only queued. Otherwise
+    // (other devices, no ring) the batch is finished first, as before. LLAMA_SJ_KVARN_SEAL_QUEUE=0 restores sync waits.
     using seal_upload_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t);
-    seal_upload_fn_t seal_upload = nullptr;
+    std::vector<seal_upload_fn_t> seal_uploads;
+    bool seal_all_async = false;
     {
         ggml_backend_sched_t sched = lctx->get_sched();
-        ggml_backend_t gpu = nullptr;
-        int n_gpu = 0;
+        std::vector<ggml_backend_t> cuda_backends;
         bool other = false;
         for (int i = 0; seal_queue_env && sched && i < ggml_backend_sched_get_n_backends(sched); ++i) {
             ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
             ggml_backend_dev_t dev = ggml_backend_get_device(b);
             const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
             if (strcmp(reg, "CUDA") == 0) {
-                gpu = b;
-                ++n_gpu;
+                cuda_backends.push_back(b);
             } else if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 other = true;
             }
         }
-        bool same = n_gpu == 1 && !other && !graphs.empty();
-        for (const auto & job : graphs) {
-            same = same && job.backend == gpu;
+        bool all_ok = seal_queue_env && !cuda_backends.empty() && !other && !graphs.empty();
+        if (all_ok) {
+            seal_uploads.assign(graphs.size(), nullptr);
+            for (size_t gi = 0; gi < graphs.size(); ++gi) {
+                ggml_backend_t jb = graphs[gi].backend;
+                if (std::find(cuda_backends.begin(), cuda_backends.end(), jb) == cuda_backends.end()) {
+                    all_ok = false;
+                    break;
+                }
+                seal_uploads[gi] = (seal_upload_fn_t) ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(ggml_backend_get_device(jb)),
+                        "ggml_backend_cuda_upload_host_small");
+                if (!seal_uploads[gi]) {
+                    all_ok = false;
+                    break;
+                }
+            }
         }
-        if (same) {
-            seal_upload = (seal_upload_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu)),
-                    "ggml_backend_cuda_upload_host_small");
-            if (seal_upload && llama_selfcommit_enabled()) {
+        if (all_ok) {
+            seal_all_async = true;
+            if (cuda_backends.size() > 1) {
+                static std::atomic<int> logged_mgpu_seal{-1};
+                if (llama_log_once(logged_mgpu_seal)) {
+                    LLAMA_LOG_WARN("[SEALQ-MGPU] SJ-KVaRN stream-queued seal engaged across %zu CUDA devices (LLAMA_SJ_KVARN_SEAL_QUEUE=0 disables)\n",
+                            graphs.size());
+                }
+            } else if (llama_selfcommit_enabled()) {
                 static std::atomic<int> logged_selfcommit_seal{-1};
                 if (llama_log_once(logged_selfcommit_seal)) {
                     LLAMA_LOG_WARN("[SELFCOMMIT] SJ-KVaRN stream-queued seal active\n");
                 }
             }
+        } else {
+            seal_uploads.clear();
         }
-        if (seal_queue_env && !seal_upload) {
+        if (seal_queue_env && !seal_all_async) {
             // The current batch is already queued for timing, but has not computed yet.
             ggml_backend_sched_synchronize(sched);
         }
@@ -8426,7 +8445,9 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         d[GGML_SJKVARN_DESC_TYPE_K] = layers[0].k->type;
         d[GGML_SJKVARN_DESC_TYPE_V] = layers[0].v->type;
         bool success = true;
-        for (auto & job : graphs) {
+        for (size_t gi = 0; gi < graphs.size(); ++gi) {
+            auto & job = graphs[gi];
+            const seal_upload_fn_t seal_upload = seal_all_async ? seal_uploads[gi] : nullptr;
             for (int tier = 0; tier < 2; ++tier) {
                 d[GGML_SJKVARN_DESC_RECBYTES] = sj_kvarn_rec_bytes[tier];
                 d[GGML_SJKVARN_DESC_BODY_TYPE] = tier == 1 && !sj_kvarn_noseal ? sj_kvarn.edge_body_type : sj_kvarn.body_type;
