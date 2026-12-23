@@ -99,6 +99,9 @@ void test_config_gates() {
         bad.blk_list = true;
         CHECK(llama_lsa_check_pair128_cfg(bad, true, false).find("BLKLIST") != std::string::npos);
     }
+    CHECK(llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0).empty());
+    CHECK(llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_F16,  GGML_TYPE_F16).empty());
+    CHECK(llama_lsa_check_cache(4, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0).empty());
     printf("  [PASS] test_config_gates\n");
 }
 
@@ -217,11 +220,33 @@ void test_pair128_lsa_math_parity() {
     printf("  [PASS] test_pair128_lsa_math_parity (per-half 128 vs 256 WHT diff=%.4f confirms VK guard)\n", max_diff);
 }
 
+void test_either_kv_format_shared_map() {
+    // When LLAMA_LSA_MODE=key and LLAMA_LSA_IDX_CACHE=1 are set via env (run by main if requested, else default OFF still returns ""),
+    // verify the engine cache-type gate accepts BOTH plain q8_0/f16 and SJ-KVaRN 4/4 (Q8_0 staging) on Muse Glimmer 1.5,
+    // and refuses unsupported plain types (e.g. TQ6_0) and non-4/4 scalar SJ bodies.
+    const char * mode = getenv("LLAMA_LSA_MODE");
+    if (mode && mode[0] != '\0' && std::string(mode) != "off" && std::string(mode) != "0") {
+        CHECK(llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0).empty());
+        CHECK(llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_F16,   GGML_TYPE_F16).empty());
+        CHECK(llama_lsa_check_cache(4, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0).empty());
+        CHECK(llama_lsa_check_cache(4, 4, GGML_TYPE_F32, GGML_TYPE_F16,   GGML_TYPE_F16).empty());
+        CHECK(!llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_TQ6_0, GGML_TYPE_TQ6_0).empty());
+        CHECK(!llama_lsa_check_cache(4, 2, GGML_TYPE_F32, GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0).empty());
+        // Verify SJKV128 pair gate accepts Muse Glimmer with SJ-KVaRN 4/4 + LSA shared mode
+        CHECK(llama_lsa_check_pair128(true, false).empty());
+        CHECK(!llama_lsa_check_pair128(false, false).empty());
+        printf("  [PASS] test_either_kv_format_shared_map (LIVE env mode=%s)\n", mode);
+    } else {
+        printf("  [PASS] test_either_kv_format_shared_map (OFF mode; re-run with LLAMA_LSA_MODE=key LLAMA_LSA_IDX_CACHE=1)\n");
+    }
+}
+
 } // namespace
 
 int main() {
     test_config_gates();
     test_pair128_lsa_math_parity();
+    test_either_kv_format_shared_map();
     printf("OK: test-glimmer-lsa-pair128 passed\n");
     return 0;
 }

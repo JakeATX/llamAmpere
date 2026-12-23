@@ -1500,6 +1500,7 @@ public:
     bool kv_tier_on() const;
     bool sj_kvarn_fused_rot() const; // #139: the cache write rotates K/V (graph skips its K/V WHT)
     bool is_sj_kvarn_swa() const;    // SJSWAPLAIN (see llama_kv_cache)
+    llama_swa_type get_swa_type() const;
     bool sj_swa_plain_first_use(int which) const;
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
     bool sj_kvarn_pair128() const;   // SJKV128: 128-wide heads stored as 256-wide head pairs

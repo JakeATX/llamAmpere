@@ -3654,7 +3654,9 @@ llama_kv_cache::llama_kv_cache(
         const bool rot_default_exempt = g_kv_rot_drafter ||
             (model.arch == LLM_ARCH_INKLING2_LOOP && loopcd_mode && strcmp(loopcd_mode, "coda") == 0) ||
             (ink_arch && swa_type != LLAMA_SWA_TYPE_NONE &&
-             ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) || (inkkv_swa_type && *inkkv_swa_type)));
+             ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) || (inkkv_swa_type && *inkkv_swa_type))) ||
+            (model.arch == LLM_ARCH_MUSE_GLIMMER && !sj_kvarn.enabled() && swa_type == LLAMA_SWA_TYPE_NONE &&
+             type_k == GGML_TYPE_Q8_0 && llama_lsa_cfg().mode != llama_lsa_config::OFF);
         if (rot_default_on && rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled() &&
                 (plain_block_quant(type_k) || plain_block_quant(type_v))) {
             LLAMA_LOG_WARN("%s: KVROT: default KV rotation skipped for this %s cache (%s/%s; Inkling SWA fused-kernel or loop "
@@ -13953,6 +13955,10 @@ void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const ll
 
 bool llama_kv_cache_context::is_sj_kvarn_swa() const {
     return kv->is_sj_kvarn_swa();
+}
+
+llama_swa_type llama_kv_cache_context::get_swa_type() const {
+    return kv->get_swa_type();
 }
 
 bool llama_kv_cache_context::sj_swa_plain_first_use(int which) const {
