@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1037,6 +1038,58 @@ static void q4u_dispatch_small_t(
     }
 }
 
+// [Q4U-COMPACT] inverse of k_q4u_pack_tiles: one packed 16-row tile back to 16 Q4_K blocks with sub-block scales 1 and
+// mins m0 (the uniform-G256 form the pack accepted). Values are the ones the s4 kernels read: d' = the stored
+// half(d * s0), dmin unchanged, so the stock Q4_K kernels see the same weights as the packed path.
+static __global__ void k_q4u_unpack_tiles(const uint8_t * src, block_q4_K * dst, int n_units) {
+    const int rt   = blockIdx.y;
+    const int iu   = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int kc   = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int row0 = rt * G15_Q4U_TILE_ROWS;
+
+    const uint8_t * tile = src + ((int64_t) rt * n_units + iu) * G15_Q4U_TILE_BYTES;
+    const uint4 packed = *((const uint4 *) (tile + kc * 512 + lane * 16));
+
+    block_q4_K * b0 = dst + (int64_t) (row0 + g) * n_units + iu;
+    block_q4_K * b1 = dst + (int64_t) (row0 + g + 8) * n_units + iu;
+
+    // stored nibbles are q ^ 8; byte j of a Q4_K qs run = low nibble (element j) | high nibble (element j + 32)
+    const uint32_t lo0 = packed.x ^ 0x88888888u, hi0 = packed.z ^ 0x88888888u;
+    const uint32_t lo1 = packed.y ^ 0x88888888u, hi1 = packed.w ^ 0x88888888u;
+    uint32_t r0[2] = {0u, 0u};
+    uint32_t r1[2] = {0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t v0 = ((lo0 >> (4 * j)) & 0x0Fu) | (((hi0 >> (4 * j)) & 0x0Fu) << 4);
+        const uint32_t v1 = ((lo1 >> (4 * j)) & 0x0Fu) | (((hi1 >> (4 * j)) & 0x0Fu) << 4);
+        r0[j >> 2] |= v0 << (8 * (j & 3));
+        r1[j >> 2] |= v1 << (8 * (j & 3));
+    }
+    *((uint2 *) (b0->qs + 32 * kc + 8 * t)) = make_uint2(r0[0], r0[1]);
+    *((uint2 *) (b1->qs + 32 * kc + 8 * t)) = make_uint2(r1[0], r1[1]);
+
+    if (tid < G15_Q4U_TILE_ROWS) {
+        block_q4_K * br = dst + (int64_t) (row0 + tid) * n_units + iu;
+        const half2   dm = ((const half2 *) (tile + G15_Q4U_DM_OFFSET))[tid];
+        const uint32_t m0 = tile[G15_Q4U_M_OFFSET + tid] & 63u;
+        br->dm = dm;
+        // 6-bit scales: sc[0..7] = 1, m[0..7] = m0 (the inverse of q4u_unpack_scales)
+        const uint8_t s_lo  = 1u;
+        const uint8_t m_lo  = (uint8_t) (m0 | ((m0 >> 4) << 6));
+        const uint8_t s_hi  = (uint8_t) (1u | ((m0 & 0x0Fu) << 4));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            br->scales[j]     = s_lo;
+            br->scales[j + 4] = m_lo;
+            br->scales[j + 8] = s_hi;
+        }
+    }
+}
+
 } // namespace
 
 bool g15_q4u_s4_enabled() {
@@ -1193,6 +1246,195 @@ void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
     CUDA_CHECK(cudaGetLastError());
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// [Q4U-COMPACT] LLAMA_G15_Q4U_S4_COMPACT=1 (with LLAMA_G15_Q4U_S4=1, default off): eligible Q4_K weights get a 133 B/block
+// allocation and are packed while they upload, so the 144 B original is never resident. The lazy path packs in place
+// inside the 144 B allocation, which keeps 11 B/block of dead space (about 1.06 GiB on a 30B dense model) and briefly
+// allocates a second copy of each tensor. Eligibility is decided from the tensor alone (alloc size and upload must agree).
+// A file whose Q4_K scales are not uniform per 256 aborts at load with a message: unset the switch for such files.
+// ---------------------------------------------------------------------------------------------------------------------
+static bool q4u_compact_env() {
+    static const bool on = g15_q4u_s4_enabled() && q4u_env_int("LLAMA_G15_Q4U_S4_COMPACT", 0) != 0;
+    return on;
+}
+
+bool g15_q4u_s4_compact_candidate(int device, const ggml_tensor * t) {
+    if (!q4u_compact_env() || t == nullptr) {
+        return false;
+    }
+    if (t->type != GGML_TYPE_Q4_K || t->op != GGML_OP_NONE || t->view_src != nullptr) {
+        return false;
+    }
+    if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[1] < G15_Q4U_TILE_ROWS || t->ne[0] > INT_MAX || t->ne[1] > INT_MAX ||
+            (t->ne[0] % G15_Q4U_GROUP_K) != 0 || (t->ne[1] % G15_Q4U_TILE_ROWS) != 0) {
+        return false;
+    }
+    const int64_t n_units = t->ne[0] / G15_Q4U_GROUP_K;
+    if (t->nb[0] != sizeof(block_q4_K) || t->nb[1] != (size_t) n_units * sizeof(block_q4_K)) {
+        return false;
+    }
+    static const bool skip_head = q4u_env_int("LLAMA_G15_Q4U_S4_SKIP_HEAD", 0) != 0;
+    const bool blk  = strncmp(t->name, "blk.", 4) == 0;
+    const bool head = strcmp(t->name, "output.weight") == 0;
+    if ((!blk && !head) || (head && skip_head) || strstr(t->name, ".lora") != nullptr) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_HOPPER;
+}
+
+size_t g15_q4u_s4_compact_bytes(const ggml_tensor * t) {
+    return (size_t) t->ne[1] * (size_t) (t->ne[0] / G15_Q4U_GROUP_K) * G15_Q4U_BLK_BYTES;
+}
+
+static constexpr int Q4U_UP_SLAB_ROWS = 512; // rows packed per staging slab (a multiple of the 16-row tile)
+
+static std::mutex                                       g_q4u_up_mu;
+static std::unordered_map<const ggml_tensor *, size_t>  g_q4u_up_got;          // bytes received per tensor in flight
+static void *                                           g_q4u_up_stage[GGML_CUDA_MAX_DEVICES]     = {};
+static size_t                                           g_q4u_up_stage_cap[GGML_CUDA_MAX_DEVICES] = {};
+static int *                                            g_q4u_up_bad[GGML_CUDA_MAX_DEVICES]       = {};
+static std::atomic<uint64_t>                            g_q4u_compact_count{0};
+static std::atomic<uint64_t>                            g_q4u_compact_saved{0};
+
+bool g15_q4u_s4_compact_upload(ggml_backend_buffer_t buffer, int device, ggml_tensor * t, const void * data,
+                               size_t offset, size_t size, cudaStream_t stream) {
+    if (!q4u_compact_env() || buffer == nullptr || ggml_backend_buffer_get_type(buffer) != ggml_backend_cuda_buffer_type(device) ||
+            !g15_q4u_s4_compact_candidate(device, t)) {
+        return false;
+    }
+    const int    n_rows    = (int) t->ne[1];
+    const int    n_cols    = (int) t->ne[0];
+    const int    n_units   = n_cols / G15_Q4U_GROUP_K;
+    const size_t row_bytes = (size_t) n_units * sizeof(block_q4_K);
+    const size_t total     = ggml_nbytes(t);
+    const size_t slab_max  = (size_t) Q4U_UP_SLAB_ROWS * row_bytes;
+
+    std::lock_guard<std::mutex> lk(g_q4u_up_mu);
+    size_t & got = g_q4u_up_got[t];
+    if (offset != got || offset + size > total) {
+        GGML_ABORT("g15-q4u-s4: compact upload of %s must arrive in order (offset %zu size %zu, expected offset %zu of %zu)",
+                t->name, offset, size, got, total);
+    }
+    if (g_q4u_up_stage_cap[device] < slab_max) {
+        if (g_q4u_up_stage[device] != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(g_q4u_up_stage[device]));
+        }
+        CUDA_CHECK(cudaMalloc(&g_q4u_up_stage[device], slab_max));
+        g_q4u_up_stage_cap[device] = slab_max;
+    }
+    if (g_q4u_up_bad[device] == nullptr) {
+        CUDA_CHECK(cudaMalloc(&g_q4u_up_bad[device], sizeof(int)));
+    }
+    char * stage = (char *) g_q4u_up_stage[device];
+    int  * bad   = g_q4u_up_bad[device];
+    if (got == 0) {
+        CUDA_CHECK(cudaMemsetAsync(bad, 0, sizeof(int), stream));
+    }
+
+    const char * src  = (const char *) data;
+    size_t       left = size;
+    while (left > 0) {
+        const size_t slab0    = (got / slab_max) * slab_max;
+        const size_t in_slab  = got - slab0;
+        const size_t slab_len = std::min(slab_max, total - slab0);
+        const size_t n        = std::min(left, slab_len - in_slab);
+        CUDA_CHECK(ggml_cuda_memcpy_h2d_async(stage + in_slab, src, n, stream));
+        src  += n;
+        left -= n;
+        got  += n;
+        if (got - slab0 == slab_len) {
+            const int     rows     = (int) (slab_len / row_bytes);
+            const int64_t n_blocks = (int64_t) rows * n_units;
+            const int64_t tile0    = (int64_t) (slab0 / row_bytes) / G15_Q4U_TILE_ROWS;
+            const int grid_chk = (int) std::min<int64_t>((n_blocks + 255) / 256, 4096);
+            k_q4u_check_uniform<<<grid_chk, 256, 0, stream>>>((const block_q4_K *) stage, n_blocks, bad);
+            k_q4u_pack_tiles<<<dim3(n_units, rows / G15_Q4U_TILE_ROWS), 128, 0, stream>>>(
+                    (const block_q4_K *) stage, (uint8_t *) t->data + tile0 * n_units * G15_Q4U_TILE_BYTES, rows, n_units);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    if (got < total) {
+        return true;
+    }
+    g_q4u_up_got.erase(t);
+    int h_bad = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h_bad, bad, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (h_bad != 0) {
+        GGML_ABORT("g15-q4u-s4: LLAMA_G15_Q4U_S4_COMPACT=1 but %s has Q4_K sub-block scales that differ inside a 256 block; "
+                   "this file cannot use the compact layout (unset LLAMA_G15_Q4U_S4_COMPACT)", t->name);
+    }
+    const size_t cbytes = g15_q4u_s4_compact_bytes(t);
+    {
+        std::lock_guard<std::mutex> lk2(g_q4u_mu);
+        g_q4u_map[t->data] = q4u_entry{t->data, cbytes, buffer, device, n_rows, n_cols, true, false};
+    }
+    g_q4u_any_packed.store(true, std::memory_order_release);
+    const uint64_t cnt   = g_q4u_compact_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t saved = g_q4u_compact_saved.fetch_add(total - cbytes, std::memory_order_relaxed) + (total - cbytes);
+    if (cnt == 1 || cnt % 100 == 0) {
+        GGML_LOG_INFO("g15-q4u-s4: COMPACT (LLAMA_G15_Q4U_S4_COMPACT=1) packed %llu weights at load, resident saving %.1f MiB\n",
+                (unsigned long long) cnt, double(saved) / (1024.0 * 1024.0));
+    }
+    return true;
+}
+
+bool g15_q4u_s4_is_packed(const ggml_tensor * t) {
+    if (!g15_q4u_s4_active() || t == nullptr || t->view_src != nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_q4u_mu);
+    auto it = g_q4u_map.find(t->data);
+    return it != g_q4u_map.end() && it->second.packed;
+}
+
+bool g15_q4u_s4_is_compact(const ggml_tensor * t) {
+    if (!q4u_compact_env() || t == nullptr) {
+        return false;
+    }
+    const ggml_tensor * b = t->view_src ? t->view_src : t;
+    std::lock_guard<std::mutex> lk(g_q4u_mu);
+    auto it = g_q4u_map.find(b->data);
+    return it != g_q4u_map.end() && it->second.packed && it->second.bytes < ggml_nbytes(b);
+}
+
+void g15_q4u_s4_log_compact_summary() {
+    const uint64_t cnt = g_q4u_compact_count.load(std::memory_order_relaxed);
+    if (cnt > 0) {
+        GGML_LOG_INFO("g15-q4u-s4: COMPACT total %llu weights packed at load, resident saving %.1f MiB\n",
+                (unsigned long long) cnt, double(g_q4u_compact_saved.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+    }
+}
+
+void g15_q4u_s4_unpack_q4k(const ggml_tensor * t, void * dst, cudaStream_t stream) {
+    const int n_rows  = (int) t->ne[1];
+    const int n_units = (int) (t->ne[0] / G15_Q4U_GROUP_K);
+    k_q4u_unpack_tiles<<<dim3(n_units, n_rows / G15_Q4U_TILE_ROWS), 128, 0, stream>>>(
+            (const uint8_t *) t->data, (block_q4_K *) dst, n_units);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// [Q4U-PF-STOCK] LLAMA_G15_Q4U_S4_PF_STOCK=1 (default off): products with at least LLAMA_G15_Q4U_S4_PF_STOCK_MIN (512)
+// columns are declined by the s4 kernels; the caller rebuilds the Q4_K bytes of the weight in a pool buffer
+// (g15_q4u_s4_unpack_q4k, about 1% of a 4096-token ubatch) and runs the stock MMQ path, which is faster than the u8.s8
+// prefill GEMM on Ampere. Weights above LLAMA_G15_Q4U_S4_PF_STOCK_MAX_MIB (256) stay on the s4 path (LM head).
+static bool q4u_pf_stock_wants(const ggml_tensor * src0, int t_cols) {
+    static const int    on      = q4u_env_int("LLAMA_G15_Q4U_S4_PF_STOCK", 0);
+    static const int    min_t   = std::max(33, q4u_env_int("LLAMA_G15_Q4U_S4_PF_STOCK_MIN", 512));
+    static const size_t max_b   = (size_t) std::max(1, q4u_env_int("LLAMA_G15_Q4U_S4_PF_STOCK_MAX_MIB", 256)) << 20;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (on == 0 || t_cols < min_t || ggml_nbytes(src0) > max_b) {
+        return false;
+    }
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("g15-q4u-s4: ENGAGED LLAMA_G15_Q4U_S4_PF_STOCK=1 (stock Q4_K kernels for >= %d columns, weights <= %zu MiB)\n",
+                min_t, max_b >> 20);
+    }
+    return true;
+}
+
 bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
                             const ggml_tensor * src1, ggml_tensor * dst) {
     if (!g15_q4u_s4_enabled()) {
@@ -1277,10 +1519,17 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
         g_q4u_any_packed.store(true, std::memory_order_release);
         const uint64_t cnt = g_q4u_packed_count.fetch_add(1, std::memory_order_relaxed) + 1;
         const uint64_t saved = g_q4u_bytes_saved.fetch_add((uint64_t) n_rows * n_units * 11u, std::memory_order_relaxed) + (uint64_t) n_rows * n_units * 11u;
+        if (cnt == 1) {
+            g15_q4u_s4_log_compact_summary();
+        }
         if (cnt == 1 || cnt == 417 || cnt % 100 == 0) {
             GGML_LOG_INFO("g15-q4u-s4: ENGAGED (LLAMA_G15_Q4U_S4=1, planes=%d, pf_s8=%d, pf_v7=%d), packed %llu tensors, logical read reduction %.1f MiB\n",
                     g15_q4u_s4_planes(), q4u_pf_s8_enabled() ? 1 : 0, q4u_pf_v7_enabled() ? 1 : 0, (unsigned long long) cnt, double(saved) / (1024.0 * 1024.0));
         }
+    }
+
+    if (q4u_pf_stock_wants(src0, (int) src1->ne[1])) {
+        return false; // the caller unpacks to Q4_K and runs the stock kernels (g15_q4u_s4_is_packed)
     }
 
     const int planes = g15_q4u_s4_planes();
@@ -1386,5 +1635,12 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context &, const ggml_tensor *, co
 int  g15_q4u_s4_check_and_pack_raw(const void *, void *, int, int, cudaStream_t) { return -1; }
 void g15_q4u_s4_gemm_raw(const void *, const float *, float *, int, int, int, int, int, int, int, void *, size_t, cudaStream_t) {}
 size_t g15_q4u_s4_act_scratch_bytes(int, int, int) { return 0; }
+bool   g15_q4u_s4_compact_candidate(int, const ggml_tensor *) { return false; }
+size_t g15_q4u_s4_compact_bytes(const ggml_tensor *) { return 0; }
+bool   g15_q4u_s4_compact_upload(ggml_backend_buffer_t, int, ggml_tensor *, const void *, size_t, size_t, cudaStream_t) { return false; }
+bool   g15_q4u_s4_is_packed(const ggml_tensor *) { return false; }
+bool   g15_q4u_s4_is_compact(const ggml_tensor *) { return false; }
+void   g15_q4u_s4_log_compact_summary() {}
+void   g15_q4u_s4_unpack_q4k(const ggml_tensor *, void *, cudaStream_t) {}
 
 #endif

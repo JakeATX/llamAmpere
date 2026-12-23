@@ -39,3 +39,14 @@ void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
                          int planes, int mode, void * act_scratch, size_t act_scratch_bytes,
                          cudaStream_t stream);
 size_t g15_q4u_s4_act_scratch_bytes(int n_cols, int t_cols, int planes);
+
+// [Q4U-COMPACT] LLAMA_G15_Q4U_S4_COMPACT=1: pack eligible Q4_K weights while they upload into a 133 B/block allocation.
+bool   g15_q4u_s4_compact_candidate(int device, const ggml_tensor * t);   // alloc size and upload use the same test
+size_t g15_q4u_s4_compact_bytes(const ggml_tensor * t);
+bool   g15_q4u_s4_compact_upload(ggml_backend_buffer_t buffer, int device, ggml_tensor * t, const void * data,
+                                 size_t offset, size_t size, cudaStream_t stream);   // true = handled (in-order chunks)
+bool   g15_q4u_s4_is_packed(const ggml_tensor * t);    // whole (non-view) weight held in the packed layout
+bool   g15_q4u_s4_is_compact(const ggml_tensor * t);   // t or its view base lives in a compact (133 B) allocation
+void   g15_q4u_s4_log_compact_summary();
+// Rebuild the Q4_K bytes of a packed weight into dst (ggml_nbytes(t) bytes), for the stock kernels.
+void   g15_q4u_s4_unpack_q4k(const ggml_tensor * t, void * dst, cudaStream_t stream);

@@ -2205,6 +2205,11 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
     ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
+    // [Q4U-COMPACT] LLAMA_G15_Q4U_S4_COMPACT=1: eligible Q4_K weights are packed into their 133 B/block allocation here
+    if (g15_q4u_s4_compact_upload(buffer, ctx->device, tensor, data, offset, size, cudaStreamPerThread)) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
     // TQ4_1S → q8_0 load-time conversion (default on, GGML_TQ_NATIVE=1 disables). Skipped for views
     // and for bases that already have a view (see ggml_backend_cuda_buffer_tq_view_follow_base).
     if (ggml_tq_convert_q8() && tensor->type == GGML_TYPE_TQ4_1S && offset == 0 && size == ggml_nbytes(tensor) &&
@@ -2240,6 +2245,9 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (g15_q4u_s4_is_compact(tensor)) {
+        GGML_ABORT("%s: %s is held in the compact Q4U layout (LLAMA_G15_Q4U_S4_COMPACT=1) and cannot be read back as Q4_K", __func__, tensor->name);
+    }
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
@@ -2251,6 +2259,9 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (g15_q4u_s4_compact_candidate(ctx->device, tensor) || g15_q4u_s4_is_compact(tensor)) {
+        GGML_ABORT("%s: %s uses the compact Q4U layout (LLAMA_G15_Q4U_S4_COMPACT=1); strided uploads are not supported", __func__, tensor->name);
+    }
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
@@ -2290,6 +2301,10 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_cuda_q8p_ensure_blocks(tensors[i]);
         ggml_cuda_nvfp4_planar_ensure_blocks(tensors[i]);
         if (sizes[i] == 0) {
+            continue;
+        }
+        if (tensors[i]->view_src == nullptr &&
+                g15_q4u_s4_compact_upload(tensors[i]->buffer, ctx->device, tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread)) {
             continue;
         }
         CUDA_CHECK(cudaMemcpyAsync(
@@ -2339,6 +2354,9 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (g15_q4u_s4_is_compact(src) || g15_q4u_s4_is_compact(dst)) {
+        return false; // the compact Q4U layout is not byte-compatible with Q4_K; the caller falls back to a host copy
+    }
     ggml_cuda_q8p_ensure_blocks(src);
     ggml_cuda_q8p_ensure_blocks(dst);
     ggml_cuda_nvfp4_planar_ensure_blocks(src);
@@ -2552,6 +2570,10 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size_for_device(
 static size_t ggml_backend_cuda_buffer_type_get_alloc_size(
         ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     auto * buft_ctx = static_cast<ggml_backend_cuda_buffer_type_context *>(buft->context);
+    // [Q4U-COMPACT] eligible Q4_K weights take their packed 133 B/block size (they are packed during upload)
+    if (g15_q4u_s4_compact_candidate(buft_ctx->device, tensor)) {
+        return g15_q4u_s4_compact_bytes(tensor);
+    }
     return ggml_backend_cuda_buffer_type_get_alloc_size_for_device(buft_ctx->device, tensor);
 }
 
@@ -5586,9 +5608,30 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
     return GGML_CUDA_MM_ROUTE_OTHER;
 }
 
+static thread_local bool g_q4u_stock_bypass = false; // set while a rebuilt Q4_K copy of a packed weight runs the stock path
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
-    if (g15_q4u_s4_enabled() && g15_q4u_s4_try_mul_mat(ctx, src0_, src1_, dst)) {
-        return;
+    if (g15_q4u_s4_enabled() && !g_q4u_stock_bypass) {
+        if (g15_q4u_s4_try_mul_mat(ctx, src0_, src1_, dst)) {
+            return;
+        }
+        // [Q4U-PF-STOCK] / [Q4U-COMPACT] a packed weight the s4 kernels declined (LLAMA_G15_Q4U_S4_PF_STOCK prefill, or a
+        // shape they do not take): rebuild its Q4_K bytes in a pool buffer and run the stock kernels on that copy
+        if (src0_->type == GGML_TYPE_Q4_K && g15_q4u_s4_is_packed(src0_)) {
+            const int64_t ne0 = src0_->ne[0];
+            const size_t  pad = ne0 % MATRIX_ROW_PADDING == 0 ? 0 : ggml_row_size(src0_->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
+            ggml_cuda_pool_alloc<char> w(ctx.pool(), ggml_nbytes(src0_) + pad);
+            g15_q4u_s4_unpack_q4k(src0_, w.get(), ctx.stream());
+            if (pad > 0) {
+                CUDA_CHECK(cudaMemsetAsync(w.get() + ggml_nbytes(src0_), 0, pad, ctx.stream()));
+            }
+            ggml_tensor tmp = *src0_;
+            tmp.data = w.get();
+            g_q4u_stock_bypass = true;
+            ggml_cuda_mul_mat(ctx, &tmp, src1_, dst);
+            g_q4u_stock_bypass = false;
+            return;
+        }
     }
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
@@ -7220,6 +7263,10 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
     ggml_backend_cuda_prepare_write(static_cast<ggml_backend_cuda_buffer_context *>(buf->context), tensor, offset, size);
+    if (tensor->view_src == nullptr &&
+            g15_q4u_s4_compact_upload(buf, cuda_ctx->device, tensor, data, offset, size, cuda_ctx->stream())) {
+        return;
+    }
     CUDA_CHECK(ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cuda_ctx->stream()));
 }
 

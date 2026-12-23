@@ -53558,6 +53558,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // [TOPK-THR] the Glimmer verify shape (202,048 vocab, k 64, 8 rows) with and without ties
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, 8, 1, 1}, 64));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, 8, 1, 1}, 64, true));
     for (int k : {4, 8, 16, 32}) {
         for (int nrows : {1, 8, 16}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, nrows, 1, 1}, k));
@@ -57391,6 +57394,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k_negzero_ties({ 4096,  6, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k_negzero_ties({ 8192,  3, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k_negzero_ties({ 40000, 3, 1, 1 }, 20));
+    // [TOPK-THR] wide rows on the split / threshold paths (k <= 64): NaN must rank below -inf there too, -0 ties +0
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 202048, 3, 1, 1 }, 64, true));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 248320, 6, 1, 1 }, 20, true));
 
     // [NANO-IDX-PREFILL] Packed 1-bit mrange top-k mask (mode 3), batched radix top-2048, and mrange indexer -> radix top-2048
     test_cases.emplace_back(new test_top_k_mask_packed_mrange(4096, 2048, 32, 1, false));
@@ -60155,6 +60161,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 16, 1, 1}));
 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
+    // [TOPK-THR] verify rows of the 202,048- and 248,320-vocab targets at top_k 64 / 20 (GGML_CUDA_TOPK_THR=0 vs 1)
+    for (auto nrows : {1, 4, 8, 16}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, nrows, 1, 1}, 64));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, nrows, 1, 1}, 20));
+    }
     // Flash-Next QSA selection at ub 8192: k = 512 of the pooled blocks at 50K and 100K context
     for (auto cols : {12500, 25000}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 8192, 1, 1}, 512));
