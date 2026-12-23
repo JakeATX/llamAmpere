@@ -19696,6 +19696,10 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
         return false; // the plan made earlier in this prompt still covers this graph
     }
     const int64_t t0 = ggml_time_us();
+    if (pp_pipe_plan && ggml_backend_sched_get_n_copies(sched.get()) > 1) {
+        // prompt_plan() calls ggml_backend_sched_reserve() once per prompt; drain any in-flight tail worker first.
+        ggml_backend_sched_synchronize(sched.get());
+    }
     // the same ubatch, built at the depth the prompt reaches; only its tensor sizes are used
     const uint32_t ob = kb->set_n_kv_plan(tb);
     const uint32_t os = ks ? ks->set_n_kv_plan(ts) : 0;

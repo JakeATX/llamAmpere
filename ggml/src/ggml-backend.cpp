@@ -4236,7 +4236,10 @@ bool ggml_backend_sched_pipe_run_owned(
 }
 
 static bool ggml_pipe_tail_is_persistent_weight(const struct ggml_tensor * t) {
-    return t != NULL && t->buffer != NULL && t->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    // Only treat root weight tensors as persistent headers; view/reshape ops created in ctx0
+    // inherit the weight buffer's usage flag and must still be cloned into the slot snapshot.
+    return t != NULL && t->op == GGML_OP_NONE && t->view_src == NULL &&
+           t->buffer != NULL && t->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
 static bool ggml_backend_sched_can_stage_async(
@@ -4447,6 +4450,26 @@ static bool ggml_pipe_tail_snapshot(
             t.src[k] = remap(t.src[k]);
         }
         t.view_src = remap(t.view_src);
+    }
+    const struct ggml_tensor * slot_beg = slot.tensors.data();
+    const struct ggml_tensor * slot_end = slot_beg + slot.tensors.size();
+    auto check_ptr = [&](const char * role, const struct ggml_tensor * owner, const struct ggml_tensor * p) {
+        if (p == NULL || (p >= slot_beg && p < slot_end) || ggml_pipe_tail_is_persistent_weight(p)) {
+            return;
+        }
+        static std::atomic<int> logged_bad{0};
+        if (logged_bad.fetch_add(1, std::memory_order_relaxed) < 8) {
+            GGML_LOG_ERROR("[PP-PIPE-TAIL] unremapped non-persistent tensor ptr role=%s owner=%s ptr=%p name=%s op=%d view=%d buf=%p usage=%d\n",
+                    role, owner ? owner->name : "?", (const void *) p, p->name, (int) p->op,
+                    p->view_src != NULL ? 1 : 0, (const void *) p->buffer,
+                    p->buffer != NULL ? (int) p->buffer->usage : -1);
+        }
+    };
+    for (const auto & t : slot.tensors) {
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            check_ptr("src", &t, t.src[k]);
+        }
+        check_ptr("view_src", &t, t.view_src);
     }
 
     size_t total_ptrs = 0;
