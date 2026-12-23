@@ -273,11 +273,16 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
 
     npartial = std::min(npartial, (int) cur_p->size);
 
-    static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return llama_logit_sort_key(a.logit) > llama_logit_sort_key(b.logit);
-    };
-
     if (npartial <= 128) {
+        // Runs over the whole vocabulary, so the comparison stays a plain float compare. std::partial_sort makes a heap of
+        // the first npartial entries and lets a later one in only if it is greater than the heap's smallest: a NaN there
+        // never is. Only the first npartial entries need the NaN -> -INFINITY mapping.
+        for (int i = 0; i < npartial; ++i) {
+            cur_p->data[i].logit = llama_logit_sort_key(cur_p->data[i].logit);
+        }
+        static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit;
+        };
         std::partial_sort(cur_p->data, cur_p->data + npartial, cur_p->data + cur_p->size, comp);
 
         cur_p->size = npartial;
