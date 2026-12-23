@@ -8448,6 +8448,62 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         for (size_t gi = 0; gi < graphs.size(); ++gi) {
             auto & job = graphs[gi];
             const seal_upload_fn_t seal_upload = seal_all_async ? seal_uploads[gi] : nullptr;
+            if (seal_upload) {
+                struct seal_tail_job {
+                    ggml_backend_t backend;
+                    ggml_cgraph * graph;
+                    ggml_tensor * desc[2];
+                    ggml_tensor * desc_full[2];
+                    seal_upload_fn_t upload;
+                    std::vector<int32_t> d;
+                    int32_t rec_bytes[2];
+                    int32_t body_type[2];
+                    int32_t b_old[2];
+                    int32_t hkv_desc;
+                    int32_t hkv_full;
+                };
+                auto * sj = new seal_tail_job{
+                    job.backend,
+                    job.graph,
+                    { job.desc[0], job.desc[1] },
+                    { job.desc_full[0], job.desc_full[1] },
+                    seal_upload,
+                    d,
+                    { sj_kvarn_rec_bytes[0], sj_kvarn_rec_bytes[1] },
+                    { sj_kvarn.body_type, (int32_t) (sj_kvarn_noseal ? sj_kvarn.body_type : sj_kvarn.edge_body_type) },
+                    { (int32_t) old, (int32_t) (sj_kvarn_noseal ? end : old) },
+                    (int32_t) sj_kvarn_desc_hkv(),
+                    (int32_t) hparams.n_head_kv(layers[0].il),
+                };
+                auto run_fn = [](void * p) -> bool {
+                    auto * s = (seal_tail_job *) p;
+                    for (int tier = 0; tier < 2; ++tier) {
+                        s->d[GGML_SJKVARN_DESC_RECBYTES]  = s->rec_bytes[tier];
+                        s->d[GGML_SJKVARN_DESC_BODY_TYPE] = s->body_type[tier];
+                        s->d[GGML_SJKVARN_DESC_B_OLD]     = s->b_old[tier];
+                        auto up = [&](ggml_tensor * dst_desc, int32_t hkv) {
+                            if (!dst_desc) {
+                                return;
+                            }
+                            s->d[GGML_SJKVARN_DESC_HKV] = hkv;
+                            if (!s->upload(s->backend, s->d.data(), dst_desc, s->d.size() * sizeof(int32_t))) {
+                                ggml_backend_synchronize(s->backend);
+                                ggml_backend_tensor_set(dst_desc, s->d.data(), 0, s->d.size() * sizeof(int32_t));
+                            }
+                        };
+                        up(s->desc[tier], s->hkv_desc);
+                        if (s->desc_full[tier]) {
+                            up(s->desc_full[tier], s->hkv_full);
+                        }
+                    }
+                    return ggml_backend_graph_compute_async(s->backend, s->graph) == GGML_STATUS_SUCCESS;
+                };
+                auto destroy_fn = [](void * p) { delete (seal_tail_job *) p; };
+                if (ggml_backend_sched_pipe_run_owned(lctx->get_sched(), job.backend, sj, run_fn, destroy_fn)) {
+                    continue;
+                }
+                delete sj;
+            }
             for (int tier = 0; tier < 2; ++tier) {
                 d[GGML_SJKVARN_DESC_RECBYTES] = sj_kvarn_rec_bytes[tier];
                 d[GGML_SJKVARN_DESC_BODY_TYPE] = tier == 1 && !sj_kvarn_noseal ? sj_kvarn.edge_body_type : sj_kvarn.body_type;

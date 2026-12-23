@@ -7172,6 +7172,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(ggml_backend_buffer_is_cuda(buf) &&
         static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->device == cuda_ctx->device &&
         "unsupported buffer type");
+    ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
@@ -7293,6 +7294,57 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     } else {
         // src and dst are on the same backend
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+    }
+    return true;
+}
+
+// Enqueue a CUDA->CUDA peer copy strictly on backend_src's stream without touching backend_dst's stream,
+// optionally recording src_event on backend_src's stream so a worker thread owning backend_dst can wait on it.
+static bool ggml_backend_cuda_cpy_tensor_peer_src_async(
+        ggml_backend_t backend_src,
+        ggml_backend_t backend_dst,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        ggml_backend_event_t src_event) {
+    if (ggml_cuda_q8p_any(src) || ggml_cuda_q8p_any(dst) ||
+            ggml_cuda_nvfp4_planar_any(src) || ggml_cuda_nvfp4_planar_any(dst)) {
+        return false;
+    }
+    ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst) ||
+            !ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst) ||
+            backend_src == backend_dst) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
+    ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+    ggml_backend_cuda_buffer_context * buf_ctx_src = (ggml_backend_cuda_buffer_context *) buf_src->context;
+    ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+    if (cuda_ctx_src->device != buf_ctx_src->device || cuda_ctx_dst->device != buf_ctx_dst->device ||
+            buf_ctx_dst->elastic != nullptr) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(dst);
+    ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(dst, 0, nbytes);
+    ggml_cuda_set_device(cuda_ctx_src->device);
+    const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
+    const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+    if (src_physical == dst_physical) {
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, nbytes, cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+    } else if (ggml_cuda_info().peer_access[cuda_ctx_src->device][cuda_ctx_dst->device] && !g_ggml_cuda_p2p_all_off.load()) {
+        CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, cuda_ctx_dst->device, src->data, cuda_ctx_src->device, nbytes, cuda_ctx_src->stream()));
+    } else if (ggml_cuda_peer_copy_on()) {
+        return false;
+    } else {
+#ifdef GGML_CUDA_NO_PEER_COPY
+        return false;
+#else
+        CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, nbytes, cuda_ctx_src->stream()));
+#endif
+    }
+    if (src_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord((cudaEvent_t) src_event->context, cuda_ctx_src->stream()));
     }
     return true;
 }
@@ -30358,6 +30410,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_upload_host_small_offset") == 0) {
         return (void *) ggml_backend_cuda_upload_host_small_offset;
+    }
+    if (strcmp(name, "ggml_backend_cuda_cpy_tensor_peer_src_async") == 0) {
+        return (void *) ggml_backend_cuda_cpy_tensor_peer_src_async;
     }
     if (strcmp(name, "ggml_backend_cuda_upload_flush") == 0) {
         return (void *) ggml_backend_cuda_upload_flush;
