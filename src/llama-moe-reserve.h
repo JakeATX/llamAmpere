@@ -140,7 +140,7 @@ static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_
 // [PP-DIRECT] Multi-GPU layer-split direct VRAM-cache prefill kill switch (LLAMA_MOE_CACHE_PP_DIRECT).
 // Default ON on multi-GPU (!ggml_defaults_legacy()); =0 disables, =1 forces ON even on 1 GPU.
 static constexpr size_t k_mgpu_pp_direct_max_topup_mib = 256;
-static constexpr size_t k_mgpu_pp_direct_pad_mib       = 16;
+static constexpr size_t k_mgpu_pp_direct_pad_mib       = 64;
 
 static inline int pp_direct_env_override() {
     const char * e = std::getenv("LLAMA_MOE_CACHE_PP_DIRECT");

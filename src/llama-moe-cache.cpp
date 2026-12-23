@@ -538,7 +538,13 @@ struct llama_moe_cache::impl {
             if (canon_layers.empty()) {
                 return false;
             }
-            if ((int64_t) g.n_slots < (int64_t) canon_layers.size() * (int64_t) g.lru.n_expert) {
+            const int64_t need_slots = (int64_t) canon_layers.size() * (int64_t) g.lru.n_expert;
+            if ((int64_t) g.n_slots < need_slots) {
+                static std::atomic<bool> short_logged{false};
+                if (!short_logged.exchange(true, std::memory_order_relaxed)) {
+                    LLAMA_LOG_WARN("llama_moe_cache: [PP-DIRECT-BACKFILL] skipped: group %zu short of full capacity (g_n_slots=%d < needed=%lld, n_canon=%zu, n_expert=%d)\n",
+                            ig, g.n_slots, (long long) need_slots, canon_layers.size(), g.lru.n_expert);
+                }
                 return false;
             }
             for (int32_t ci : canon_layers) {
@@ -2122,11 +2128,34 @@ struct llama_moe_cache::impl {
         }
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
+        // When a device's budget covers the exact sum of max_slots across all of its groups, hand each group its
+        // exact alloc_size(g, max_slots) so proportional double rounding can never leave any group 1 slot short.
+        std::vector<size_t> dev_full_alloc(devices.size(), 0);
+        std::vector<bool>   dev_full_ok(devices.size(), true);
+        for (const group & g : groups) {
+            if (g.id < 0 || (size_t) g.id >= devices.size() || g.ref.empty() || g.ref[0] == nullptr) {
+                if (g.id >= 0 && (size_t) g.id < devices.size()) {
+                    dev_full_ok[(size_t) g.id] = false;
+                }
+                continue;
+            }
+            const int32_t ne = g.ref[0]->ne[2];
+            const int32_t ms = ep2 ? g.n_canon * ((ne + 1) / 2) : g.n_canon * ne;
+            const size_t need = alloc_size(g, ms);
+            if (need > SIZE_MAX - dev_full_alloc[(size_t) g.id]) {
+                dev_full_ok[(size_t) g.id] = false;
+            } else {
+                dev_full_alloc[(size_t) g.id] += need;
+            }
+        }
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = d.host_bytes > 0 ? (size_t) ((double) d.budget * g.host_bytes / d.host_bytes) : 0;
             const int32_t max_slots = ep2 ? g.n_canon * ((n_expert + 1) / 2) : g.n_canon * n_expert;
+            const size_t  full_need = alloc_size(g, max_slots);
+            const size_t  budget    = (dev_full_ok[(size_t) g.id] && d.budget >= dev_full_alloc[(size_t) g.id])
+                    ? full_need
+                    : (d.host_bytes > 0 ? (size_t) ((double) d.budget * g.host_bytes / d.host_bytes) : 0);
             size_t grow_lim = budget; // the byte budget the demand slots grow into (S3: reserved prefetch slots must not eat the minimum)
             if (ux.slots > 0) {
                 g.n_slots = std::min(ux.slots, max_slots); // fork (INKCACHEUX) GS1: slot-count form
@@ -2136,7 +2165,10 @@ struct llama_moe_cache::impl {
                             alloc_size(g, g.n_slots)/1048576.0, budget/1048576.0);
                 }
             } else if (const double mib = ux.dev_budget_mib(g.id); mib >= 0.0) {
-                const size_t b = (size_t) (mib*1024.0*1024.0*g.host_bytes/d.host_bytes); // GS1: MiB per GPU
+                const size_t dev_b = (size_t) (mib * 1024.0 * 1024.0);
+                const size_t b = (dev_full_ok[(size_t) g.id] && dev_b >= dev_full_alloc[(size_t) g.id])
+                        ? full_need
+                        : (size_t) (mib*1024.0*1024.0*g.host_bytes/d.host_bytes); // GS1: MiB per GPU
                 grow_lim = b;
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= b) {
                     g.n_slots++;
