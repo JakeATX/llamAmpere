@@ -895,7 +895,26 @@ static void test_ram_ckpt_keep() {
         CHECK(pos[pos.size() - 1 - i] == 900 * (31 - i) - 1); // the 4 newest
     }
     CHECK(pos.front() < 15000);                        // something near the middle survives for branches
+    CHECK(pos.front() == 899);                         // GH #143: earliest checkpoint survives thinning
     CHECK(server_prompt_keep_checkpoints(e.ckpts, e.tokens.size(), 8).size() > k.size());
+
+    // GH #143: Lancelot's checkpoint layout (8192, 16384, 20480 pinned, 25779, 33017 in 36333 tokens, keep=4)
+    // previously dropped 8192 because 2 * (36333 - 16384) > 36333; earliest must now survive.
+    {
+        entry_data l143 = make_entry(9, 36333, 4096, 5);
+        const int64_t pts[5] = { 8192, 16384, 20480, 25779, 33017 };
+        int idx_c = 0;
+        for (auto & ck : l143.ckpts) {
+            ck.pos_min  = (int32_t) pts[idx_c] - 1024;
+            ck.pos_max  = (int32_t) pts[idx_c] - 1;
+            ck.n_tokens = pts[idx_c];
+            ck.pinned   = (pts[idx_c] == 20480);
+            idx_c++;
+        }
+        const auto kept_143 = server_prompt_keep_checkpoints(l143.ckpts, l143.tokens.size(), 4);
+        CHECK(kept_143.size() == 5);
+        CHECK(!kept_143.empty() && kept_143.front()->n_tokens == 8192);
+    }
 
     server_prompt p;
     p.tokens = server_tokens(e.tokens, false);
@@ -1503,6 +1522,96 @@ static void test_loop_passes_disk(const std::string & root) {
     CHECK(n_p2 == 1 && n_p4 == 1);
 }
 
+// GH #143: on hybrid/recurrent/SWA models (require_ckpt_on_cut), load() must skip partial-prefix RAM entries
+// whose checkpoints are all past the common prefix instead of spending 0.7-0.8 s restoring and erasing them.
+static void test_skip_unresumable_restore() {
+    server_prompt_cache pc(64, 0);
+    pc.require_ckpt_on_cut = true;
+    pc.live_cut_max        = 0;
+    pc.n_swa_window        = 0;
+    pc.ckpt_needs_dft      = false;
+
+    // Cached entry of 100 tokens with a single checkpoint at token 60 (past lcp=40).
+    llama_tokens toks_cached(100);
+    for (int i = 0; i < 100; ++i) {
+        toks_cached[i] = 1000 + i;
+    }
+    server_prompt cached;
+    cached.tokens = server_tokens(toks_cached, false);
+    auto & ck = cached.checkpoints.emplace_back();
+    ck.pos_min  = 50;
+    ck.pos_max  = 59;
+    ck.n_tokens = 60;
+    ck.data_tgt.assign(16, 1);
+
+    auto * ent = pc.alloc(cached, 64, 0);
+    CHECK(ent != nullptr);
+    if (ent) {
+        std::fill(ent->data.main.begin(), ent->data.main.end(), uint8_t(3));
+    }
+    CHECK(pc.states.size() == 1);
+
+    // New prompt shares 40 tokens (f_keep = 0.40 >= 0.25) — no checkpoint <= 40, so load() must skip without
+    // touching ctx_tgt (nullptr) and without erasing the RAM entry!
+    llama_tokens toks_new(100);
+    for (int i = 0; i < 40; ++i) {
+        toks_new[i] = 1000 + i;
+    }
+    for (int i = 40; i < 100; ++i) {
+        toks_new[i] = 9000 + i;
+    }
+    server_tokens query(toks_new, false);
+    server_prompt slot_prompt;
+    CHECK(pc.load(slot_prompt, query, nullptr, nullptr, 0));
+    CHECK(slot_prompt.tokens.empty());
+    CHECK(pc.states.size() == 1); // doomed entry preserved in RAM, not destroyed
+
+    // Verify that with a checkpoint at token 32 (<= 40), load() DOES pick it (admit hook observes selection).
+    if (!pc.states.empty()) {
+        auto & ck2 = pc.states.front().prompt.checkpoints.emplace_front();
+        ck2.pos_min  = 24;
+        ck2.pos_max  = 31;
+        ck2.n_tokens = 32;
+        ck2.data_tgt.assign(16, 2);
+    }
+    bool saw_admit_call = false;
+    pc.admit = [&](const server_prompt &, uint64_t, uint64_t, bool, int32_t, common_speculative *) {
+        saw_admit_call = true;
+        return pc_admit::reason::empty_target_state; // refuse before restore() dereferences null ctx_tgt
+    };
+    CHECK(pc.load(slot_prompt, query, nullptr, nullptr, 0));
+    CHECK(saw_admit_call);
+
+    // Two-entry fallback: Entry A has higher f_keep (0.40) but no checkpoint <= 40; Entry B has lower f_keep (0.30)
+    // with a valid checkpoint at 24. load() must skip A and pick B.
+    server_prompt_cache pc2(64, 0);
+    pc2.require_ckpt_on_cut = true;
+    server_prompt ent_a;
+    ent_a.tokens = server_tokens(toks_cached, false);
+    auto & cka = ent_a.checkpoints.emplace_back();
+    cka.pos_min = 50; cka.pos_max = 59; cka.n_tokens = 60; cka.data_tgt.assign(16, 1);
+    CHECK(pc2.alloc(ent_a, 64, 0) != nullptr);
+
+    llama_tokens toks_b(100);
+    for (int i = 0; i < 30; ++i) toks_b[i] = 1000 + i;
+    for (int i = 30; i < 100; ++i) toks_b[i] = 7000 + i;
+    server_prompt ent_b;
+    ent_b.tokens = server_tokens(toks_b, false);
+    auto & ckb = ent_b.checkpoints.emplace_back();
+    ckb.pos_min = 16; ckb.pos_max = 23; ckb.n_tokens = 24; ckb.data_tgt.assign(16, 2);
+    CHECK(pc2.alloc(ent_b, 64, 0) != nullptr);
+
+    int picked_ckpts = -1;
+    int64_t picked_ckpt_n = -1;
+    pc2.admit = [&](const server_prompt & pr, uint64_t, uint64_t, bool, int32_t, common_speculative *) {
+        picked_ckpts = (int) pr.checkpoints.size();
+        picked_ckpt_n = pr.checkpoints.empty() ? -1 : pr.checkpoints.front().n_tokens;
+        return pc_admit::reason::empty_target_state;
+    };
+    CHECK(pc2.load(slot_prompt, query, nullptr, nullptr, 0));
+    CHECK(picked_ckpts == 1 && picked_ckpt_n == 24);
+}
+
 int main() {
     // Windows ggml_time_us() divides by the timer frequency set here; the server gets it from backend init.
     ggml_time_init();
@@ -1532,6 +1641,7 @@ int main() {
     test_disk_pin_hit_below_25pct(root);
     test_max_age_and_touch(root);
     test_media_entries(root);
+    test_skip_unresumable_restore();
 
     std::error_code ec;
     fs::remove_all(root, ec);
