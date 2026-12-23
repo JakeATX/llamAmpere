@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -49,6 +51,103 @@ static bool q4u_pf_s8_enabled() {
 static bool q4u_pf_v7_enabled() {
     static const bool on = q4u_env_int("LLAMA_G15_Q4U_S4_PF_V7", 1) != 0;
     return on;
+}
+
+static int q4u_act_share_mode() {
+    static const int m = q4u_env_int("LLAMA_G15_Q4U_S4_ACT_SHARE", 0);
+    return m;
+}
+
+struct q4u_act_entry {
+    const ggml_tensor * src1   = nullptr;
+    const void *        data   = nullptr;
+    uint64_t            epoch  = 0;
+    cudaStream_t        stream = nullptr;
+    int                 dev    = -1;
+    int                 n_cols = 0;
+    int                 t_cols = 0;
+    int                 x_ld   = 0;
+    int                 col0   = 0;
+    int                 tc     = 0;
+    int                 planes = 0;
+    bool                pf_s8  = false;
+    uint64_t            lru    = 0;
+    char *              ptr    = nullptr;
+    size_t              cap    = 0;
+};
+
+struct q4u_act_state {
+    q4u_act_entry entries[4];
+    uint64_t      tick = 0;
+    std::vector<std::pair<char *, int>> retired;
+};
+
+static std::mutex                                                  g_q4u_act_mu;
+static std::map<const ggml_backend_cuda_context *, q4u_act_state>  g_q4u_act_cache;
+static std::atomic_flag                                            g_q4u_act_logged = ATOMIC_FLAG_INIT;
+
+static char * q4u_act_share_get(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+        int n_cols, int t_cols, int x_ld, int col0, int tc, int planes, bool pf_s8,
+        size_t need, bool & hit) {
+    hit = false;
+    if (ctx.scratch_borrowed || ctx.curr_stream_no != 0 || src1->data == nullptr) {
+        return nullptr;
+    }
+    cudaStream_t stream = ctx.stream();
+    std::lock_guard<std::mutex> lk(g_q4u_act_mu);
+    q4u_act_state & st = g_q4u_act_cache[&ctx];
+    for (auto & e : st.entries) {
+        if (e.ptr != nullptr && e.epoch == ctx.graph_epoch && e.src1 == src1 && e.data == src1->data &&
+                e.stream == stream && e.dev == ctx.device && e.n_cols == n_cols && e.t_cols == t_cols &&
+                e.x_ld == x_ld && e.col0 == col0 && e.tc == tc && e.planes == planes && e.pf_s8 == pf_s8 &&
+                e.cap >= need) {
+            e.lru = ++st.tick;
+            hit = true;
+            return e.ptr;
+        }
+    }
+    q4u_act_entry * v = &st.entries[0];
+    for (auto & e : st.entries) {
+        if (e.epoch != ctx.graph_epoch) {
+            v = &e;
+            break;
+        }
+        if (e.lru < v->lru) {
+            v = &e;
+        }
+    }
+    if (v->dev != ctx.device || v->cap < need) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        const size_t alloc = (need + 4095) & ~size_t(4095);
+        char * np = nullptr;
+        if (cudaMalloc((void **) &np, alloc) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        if (v->ptr != nullptr) {
+            st.retired.push_back({ v->ptr, v->dev });
+        }
+        v->ptr = np;
+        v->cap = alloc;
+        v->dev = ctx.device;
+    }
+    v->src1   = src1;
+    v->data   = src1->data;
+    v->epoch  = ctx.graph_epoch;
+    v->stream = stream;
+    v->n_cols = n_cols;
+    v->t_cols = t_cols;
+    v->x_ld   = x_ld;
+    v->col0   = col0;
+    v->tc     = tc;
+    v->planes = planes;
+    v->pf_s8  = pf_s8;
+    v->lru    = ++st.tick;
+    return v->ptr;
 }
 
 static __device__ __forceinline__ void q4u_cp_async_4(void * smem_ptr, const void * glob_ptr) {
@@ -1185,12 +1284,92 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
 
     const int planes = g15_q4u_s4_planes();
+    const int n_rows = (int) src0->ne[1];
+    const int n_cols = (int) src0->ne[0];
     const int t_cols = (int) src1->ne[1];
-    const size_t scratch_b = g15_q4u_s4_act_scratch_bytes((int) src0->ne[0], t_cols, planes);
+    const int x_ld   = (int) (src1->nb[1] / sizeof(float));
+    const int y_ld   = (int) (dst->nb[1] / sizeof(float));
+    const int ashare = q4u_act_share_mode();
+    const bool use_pf_s8 = (t_cols > 32 && q4u_pf_s8_enabled());
+
+    if (ashare > 0 && ((t_cols <= 32 && !use_pf_s8) || (ashare >= 2 && use_pf_s8))) {
+        if (!g_q4u_act_logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_INFO("g15-q4u-s4: ENGAGED LLAMA_G15_Q4U_S4_ACT_SHARE=%d\n", ashare);
+        }
+        const int n_units = n_cols / G15_Q4U_GROUP_K;
+        const int n_k32   = n_cols / 32;
+        const int n_rt    = n_rows / G15_Q4U_TILE_ROWS;
+        const int chunk_max = use_pf_s8 ? Q4U_PF_CHUNK : ((t_cols > 32) ? 64 : 16);
+        const float * x_f32 = (const float *) src1->data;
+        float * y_f32 = (float *) dst->data;
+        ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool());
+        size_t pool_cap = 0;
+        for (int col0 = 0; col0 < t_cols; col0 += chunk_max) {
+            const int tc  = std::min(chunk_max, t_cols - col0);
+            const int ncg = (tc + 7) / 8;
+            const size_t need = use_pf_s8 ? q4u_scratch_bytes_pf_s8(n_cols, tc)
+                                          : q4u_scratch_bytes_inner(n_cols, tc, planes);
+            bool hit = false;
+            char * ptr = q4u_act_share_get(ctx, src1, n_cols, t_cols, x_ld, col0, tc, planes, use_pf_s8, need, hit);
+            if (ptr == nullptr) {
+                if (pool_cap < need) {
+                    pool_scratch.alloc(need);
+                    pool_cap = need;
+                }
+                ptr = pool_scratch.get();
+            }
+            if (use_pf_s8) {
+                const size_t b_bytes = ((size_t) n_k32 * ncg * 32 * sizeof(uint2) + 255) & ~size_t(255);
+                const size_t s_bytes = ((size_t) n_k32 * ncg * 8 * sizeof(float) + 255) & ~size_t(255);
+                uint2 * b_q8    = (uint2 *) ptr;
+                float * x_scale = (float *) (ptr + b_bytes);
+                float * x_sum   = (float *) (ptr + b_bytes + s_bytes);
+                if (!hit) {
+                    k_q4u_quant_q8_32<<<dim3((n_k32 + 3) / 4, ncg * 8), 128, 0, stream>>>(
+                        x_f32 + (int64_t) col0 * x_ld, b_q8, x_scale, x_sum, n_k32, ncg, tc, x_ld);
+                }
+                if (tc >= 256 && q4u_pf_v7_enabled()) {
+                    k_q4u_gemm_u8s8_pf_sa<3, 2, 2, 8, 2><<<dim3((n_rt + 5) / 6, (ncg + 15) / 16), dim3(32, 3, 2), 0, stream>>>(
+                        (const uint8_t *) src0->data, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+                } else if (n_rows >= 16384) {
+                    k_q4u_gemm_u8s8_pf_dir<4, 2, 8><<<dim3((n_rt + 3) / 4, (ncg + 15) / 16), dim3(32, 4, 2), 0, stream>>>(
+                        (const uint8_t *) src0->data, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+                } else {
+                    k_q4u_gemm_u8s8_pf_dir<4, 2, 4><<<dim3((n_rt + 3) / 4, (ncg + 7) / 8), dim3(32, 4, 2), 0, stream>>>(
+                        (const uint8_t *) src0->data, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+                }
+            } else {
+                const size_t b_bytes = ((size_t) ncg * n_units * 4 * planes * 32 * sizeof(uint2) + 255) & ~size_t(255);
+                const size_t s_bytes = ((size_t) ncg * n_units * 8 * sizeof(float) + 255) & ~size_t(255);
+                uint2 * b_frag  = (uint2 *) ptr;
+                float * x_scale = (float *) (ptr + b_bytes);
+                float * x_sum   = (float *) (ptr + b_bytes + s_bytes);
+                const dim3 qgrid(n_units, ncg * 8);
+                const dim3 bdim(Q4U_WARP, Q4U_NWARPS);
+                const dim3 gdim(n_rows / G15_Q4U_TILE_ROWS, 1);
+                if (planes == 4) {
+                    if (!hit) {
+                        k_q4u_quant_act<4><<<qgrid, 256, 0, stream>>>(x_f32 + (int64_t) col0 * x_ld, b_frag, x_scale, x_sum, n_units, tc, x_ld);
+                    }
+                    if (ncg <= 2) q4u_dispatch_small_t<4>((const uint8_t *) src0->data, b_frag, x_scale, x_sum, y_f32, n_rows, n_cols, n_units, ncg, t_cols, y_ld, col0, stream);
+                    else          k_q4u_gemm_s4_pf<4><<<gdim, bdim, 0, stream>>>((const uint8_t *) src0->data, b_frag, x_scale, x_sum, y_f32, n_rows, n_units, t_cols, y_ld, col0, ncg);
+                } else {
+                    if (!hit) {
+                        k_q4u_quant_act<3><<<qgrid, 256, 0, stream>>>(x_f32 + (int64_t) col0 * x_ld, b_frag, x_scale, x_sum, n_units, tc, x_ld);
+                    }
+                    if (ncg <= 2) q4u_dispatch_small_t<3>((const uint8_t *) src0->data, b_frag, x_scale, x_sum, y_f32, n_rows, n_cols, n_units, ncg, t_cols, y_ld, col0, stream);
+                    else          k_q4u_gemm_s4_pf<3><<<gdim, bdim, 0, stream>>>((const uint8_t *) src0->data, b_frag, x_scale, x_sum, y_f32, n_rows, n_units, t_cols, y_ld, col0, ncg);
+                }
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    const size_t scratch_b = g15_q4u_s4_act_scratch_bytes(n_cols, t_cols, planes);
     ggml_cuda_pool_alloc<char> scratch(ctx.pool(), scratch_b);
     g15_q4u_s4_gemm_raw(src0->data, (const float *) src1->data, (float *) dst->data,
-                        (int) src0->ne[1], (int) src0->ne[0], t_cols,
-                        (int) (src1->nb[1] / sizeof(float)), (int) (dst->nb[1] / sizeof(float)),
+                        n_rows, n_cols, t_cols, x_ld, y_ld,
                         planes, 0, scratch.get(), scratch_b, stream);
     return true;
 }

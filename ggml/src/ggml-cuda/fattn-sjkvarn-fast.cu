@@ -4,6 +4,7 @@
 // See fattn-sjkvarn-fast.cuh for mode switches (GGML_SJKVARN_FAST=0/1/2/3, GGML_SJKVARN_FAST_NSTAGE=2/4).
 
 #include "fattn-sjkvarn-fast.cuh"
+#include "fattn-sjkvarn-gqa16h.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-sjkvarn-rot.cuh"
@@ -1183,6 +1184,10 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     // SJKV128-HALF (ggml-inksj.h): a decode-split half node; the half kernels read half of every strip, so n_q = 1 takes them
     // too (the stream kernel reads the whole records)
     const int half = rot ? -1 : ggml_flash_attn_ext_sj_half(dst);
+    // Opt-in single-pass GQA-16-per-half / packed basis128 GQA-32 reader (GGML_SJKVARN_GQA16H=1/2/3, default 0).
+    if (!rot && ggml_cuda_fattn_sj_kvarn_gqa16h_try(ctx, dst, half)) {
+        return true;
+    }
     // n_q = 1 stays on the stream kernel by default (INKDEC perf, 3090: fast 200.7 vs stream 189.1 us at ring 4096);
     // GGML_SJKVARN_FAST_MIN_NQ=1 sends it here too
     static const int min_nq = [] {

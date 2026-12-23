@@ -11473,7 +11473,11 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     // SJ-KVaRN on both halves (sliding-window SJ caches): each half gets its own full SJ input set. A base-only SJ
     // cache (INKKV: the Inkling DSpark drafter) keeps the shared iSWA inputs below.
-    if (mctx_cur->get_base()->is_sj_kvarn() && mctx_cur->get_swa()->is_sj_kvarn()) {
+    // Opt-in LLAMA_SJKV_GLIM_HALF=1: route global-only pair128 caches (e.g. Muse Glimmer 1.5 with F16 SWA) through
+    // inp->sj_base / inp->sj_swa so basis128 per-half rotation and SJKV128 split/half kernels engage.
+    static const bool glim_half = getenv("LLAMA_SJKV_GLIM_HALF") != nullptr && atoi(getenv("LLAMA_SJKV_GLIM_HALF")) != 0;
+    if (mctx_cur->get_base()->is_sj_kvarn() &&
+            (mctx_cur->get_swa()->is_sj_kvarn() || (glim_half && mctx_cur->get_base()->sj_kvarn_pair128()))) {
         GGML_ASSERT(mctx_cur->get_swa_mid() == nullptr && "SJ-KVaRN sliding-window caches: no mid sliding tier");
         inp->sj_base = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_base(), is_reserve, true);
         inp->sj_swa  = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_swa(),  is_reserve, true);
