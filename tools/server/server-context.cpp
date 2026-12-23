@@ -12027,7 +12027,7 @@ private:
         const bool chunkstall_restored_writers = chunkstall_writers_waiting && chunkstall.restored &&
                 has_checkpoint_restored_prompt && chunkstall.restored_round_is_writers();
 
-        // LLAMA_NANO_B1_MU=1 (default OFF): isolate a single slot's cold prompt (>= min_tokens) so Nano
+        // LLAMA_NANO_B1_MU (default ON, =0 off): isolate a single slot's cold prompt (>= min_tokens) so Nano
         // layer-major prefill streams experts once per slot instead of once per interleaved ubatch.
         const bool nano_mu_b1_on = params_base.n_parallel > 1 && !use_mixed_batch() &&
                 ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt) &&
@@ -12036,6 +12036,20 @@ private:
         const bool    nano_mu_b1_yield = nano_mu_b1_on && llama_nano_b1_mu_yield_writers();
         const bool    nano_mu_b1_writer_turn = nano_mu_b1_yield && nano_mu_b1_last_was_solo;
         nano_mu_b1_last_was_solo = false;
+        const bool nano_mu_b1_has_writers = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+            return s.state == SLOT_STATE_GENERATING && s.task &&
+                   s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME;
+        });
+        // prompt tokens the slot still has to read
+        auto slot_nano_mu_b1_remaining = [](const server_slot & slot) -> int64_t {
+            const int64_t cur_pos = (slot.state == SLOT_STATE_STARTED)
+                    ? ((slot.task->params.cache_prompt && !slot.task->is_stateless())
+                            ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens)
+                            : 0)
+                    : (int64_t) slot.prompt.n_tokens();
+            return (int64_t) slot.task->n_tokens() - cur_pos;
+        };
+        const int64_t nano_mu_b1_need = nano_mu_b1_has_writers && nano_mu_b1_yield ? llama_nano_b1_mu_writer_min_tokens() : nano_mu_b1_min;
         auto slot_is_nano_mu_b1_cand = [&](const server_slot & slot) -> bool {
             if (!nano_mu_b1_on || !slot.is_processing() || !slot.task) {
                 return false;
@@ -12066,12 +12080,8 @@ private:
             if (cur_pos < 0 || cur_pos >= n_task || slot.task->tokens[cur_pos] == LLAMA_TOKEN_NULL) {
                 return false;
             }
-            return (n_task - cur_pos) >= nano_mu_b1_min;
+            return (n_task - cur_pos) >= nano_mu_b1_need;
         };
-        const bool nano_mu_b1_has_writers = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
-            return s.state == SLOT_STATE_GENERATING && s.task &&
-                   s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME;
-        });
         const bool nano_mu_b1_yield_now = nano_mu_b1_yield && !(nano_mu_b1_writer_turn && nano_mu_b1_has_writers);
         const bool nano_mu_b1_has_cand  = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), slot_is_nano_mu_b1_cand);
         int32_t nano_mu_b1_solo_slot = -1;
@@ -12643,6 +12653,14 @@ private:
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     return;
+                }
+
+                // bound the solo pass while generating slots wait for it
+                if (nano_mu_b1_cand && nano_mu_b1_has_writers && nano_mu_b1_yield && batch.size() == 0) {
+                    const int64_t pass = llama_nano_b1_mu_pass_tokens(slot_nano_mu_b1_remaining(slot));
+                    if (pass > 0 && (mix_prompt_cap < 0 || pass < mix_prompt_cap)) {
+                        mix_prompt_cap = (int32_t) pass;
+                    }
                 }
 
                 // check if this is a child slot

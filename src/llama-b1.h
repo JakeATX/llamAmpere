@@ -99,10 +99,35 @@ public:
         }
         return !ggml_defaults_legacy();
     }
-    // Multi-user serialized single-slot B1 prefill under -np > 1 (LLAMA_NANO_B1_MU=1, default OFF until GPU-verified).
+    // Multi-user serialized single-slot B1 prefill under -np > 1 (default ON; LLAMA_NANO_B1_MU=0 or LLAMA_DEFAULTS=legacy disables).
     static bool nano_mu_enabled() {
         const char * value = std::getenv("LLAMA_NANO_B1_MU");
-        return value && *value && std::atoll(value) != 0;
+        if (value && *value) {
+            return std::atoll(value) != 0;
+        }
+        return !ggml_defaults_legacy();
+    }
+    // While other slots generate, they sit out each solo pass, so a pass is bounded. 0 = unbounded.
+    static int64_t nano_mu_pass_max() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_PASS_TOKENS");
+        const int64_t v = value && *value ? std::atoll(value) : 16384;
+        return v <= 0 ? 0 : std::max<int64_t>(4096, v);
+    }
+    // Rows of the next pass: the rest of the prompt in equal passes of at most nano_mu_pass_max(), so that no short
+    // remainder is left for the slow path. 0 = no cap.
+    static int64_t nano_mu_pass_tokens(int64_t remaining) {
+        const int64_t cap = nano_mu_pass_max();
+        if (cap <= 0 || remaining <= cap) {
+            return 0;
+        }
+        const int64_t passes = (remaining + cap - 1) / cap;
+        return (remaining + passes - 1) / passes;
+    }
+    // Shorter remainders do not pause generating slots: every pass streams all host experts once.
+    static int64_t nano_mu_writer_min_tokens() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_WRITER_MIN_TOKENS");
+        const int64_t v = value && *value ? std::atoll(value) : 4096;
+        return std::max<int64_t>(nano_mu_min_tokens(), v);
     }
     static bool nano_mu_yield_writers() {
         const char * value = std::getenv("LLAMA_NANO_B1_MU_YIELD_WRITERS");

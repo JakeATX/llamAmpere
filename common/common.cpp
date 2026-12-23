@@ -3728,7 +3728,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables) and
     // multi-GPU pipelined PP-DIRECT prefill (LLAMA_MOE_CACHE_PP_PIPE, default ON; =0 disables): raise logical
     // n_batch automatically so single-slot prompts up to 128K run in a single pass instead of slicing at -b 4096.
-    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1 unless LLAMA_NANO_B1_MU=1), embeddings/perplexity/imatrix, and low-RAM hosts.
+    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1 with LLAMA_NANO_B1_MU=0), embeddings/perplexity/imatrix, and low-RAM hosts.
     {
         const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
         const char * pp_dir_env = getenv("LLAMA_MOE_CACHE_PP_DIRECT");

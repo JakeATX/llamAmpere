@@ -18459,7 +18459,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     }
 
     // fork: retained state in another slot conservatively forbids borrowing;
-    // opt-in LLAMA_NANO_B1_MU=1 allows a single-sequence Nano cold prompt to stream through B1 while other slots sit idle.
+    // LLAMA_NANO_B1_MU (default ON) allows a single-sequence Nano cold prompt to stream through B1 while other slots sit idle.
     bool others = false;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max() && !others; ++s) {
         others = s != seq && memory->seq_pos_max(s) >= 0;

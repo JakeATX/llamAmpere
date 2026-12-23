@@ -352,7 +352,21 @@ int main() {
         set_env_var("LLAMA_NANO_B1_MU", nullptr);
         set_env_var("LLAMA_NANO_B1_MU_MIN_TOKENS", nullptr);
         set_env_var("LLAMA_NANO_B1_MU_YIELD_WRITERS", nullptr);
-        CHECK(!llama_b1::nano_mu_enabled(), "LLAMA_NANO_B1_MU must default OFF");
+        CHECK(llama_b1::nano_mu_enabled(), "LLAMA_NANO_B1_MU must default ON");
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(!llama_b1::nano_mu_enabled(), "LLAMA_DEFAULTS=legacy must turn LLAMA_NANO_B1_MU off");
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_WRITER_MIN_TOKENS", nullptr);
+        CHECK(llama_b1::nano_mu_pass_tokens(16384) == 0, "a prompt within one pass is not capped");
+        CHECK(llama_b1::nano_mu_pass_tokens(40000) == 13334, "40000 tokens read in 3 equal passes");
+        CHECK(llama_b1::nano_mu_pass_tokens(16385) == 8193, "no short remainder");
+        CHECK(llama_b1::nano_mu_writer_min_tokens() == 4096, "default writer minimum");
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", "0");
+        CHECK(llama_b1::nano_mu_pass_tokens(1000000) == 0, "=0 is unbounded");
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", "100");
+        CHECK(llama_b1::nano_mu_pass_max() == 4096, "pass floor");
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", nullptr);
         CHECK(llama_b1::nano_mu_yield_writers(), "LLAMA_NANO_B1_MU_YIELD_WRITERS must default ON when MU enabled");
         CHECK(llama_b1::nano_mu_min_tokens() == 512, "default nano_mu_min_tokens must follow nano_min_tokens (512)");
         CHECK(!llama_b1::nano_prefill_eligible_raw(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 4, false),

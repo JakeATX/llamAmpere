@@ -572,6 +572,8 @@ LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx
 LLAMA_API bool   llama_nano_b1_mu_enabled(void);
 LLAMA_API int64_t llama_nano_b1_mu_min_tokens(void);
 LLAMA_API bool   llama_nano_b1_mu_yield_writers(void);
+LLAMA_API int64_t llama_nano_b1_mu_writer_min_tokens(void);
+LLAMA_API int64_t llama_nano_b1_mu_pass_tokens(int64_t remaining); // rows of the next pass, 0 = no cap
 LLAMA_API bool   llama_model_nano_anon_loaded(const struct llama_model * model);   // the Nano auto default loaded the experts into anonymous (pinnable) memory
 LLAMA_API bool   llama_context_og_active(const struct llama_context * ctx);        // a ONEGRAPH expert cache is live in this context // Nano 95B-A7B only (not Flash); see llama-model.h
 
