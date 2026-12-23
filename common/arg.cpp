@@ -4425,6 +4425,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_SCALE_CODE"));
     add_opt(common_arg(
+        {"--moe-cache-prior-layer-scale"}, "SPEC",
+        "per-layer multiplier schedule for decode-only Cache-Prior bonus: comma-separated L floats in [0, 4], lo-hi:scale ranges, or file path (default: unset = uniform 1.0)",
+        [](common_params &, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("expected non-empty float list, lo-hi:scale ranges, or file path");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-margin-tau"}, "FLOAT",
+        "decode-only Cache-Prior token boundary margin gate: apply bonus only when unbiased p_(K) - p_(K+1) < tau (default: 0 = off)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 10]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }

@@ -823,6 +823,8 @@ struct llama_moe_cache::impl {
     float    prior_vram_bonus = 0.0f;
     float    prior_ram_bonus  = 0.0f;
     int32_t  prior_protect_top = 0;
+    float    prior_margin_tau  = 0.0f;
+    std::vector<float> prior_layer_scale; // empty = all 1.0f (bit-identical default)
     llama_code_mode_config  prior_code_cfg;
     std::vector<uint8_t>    prior_code_table;
     mutable llama_code_mode_tracker prior_code_tracker;
@@ -913,8 +915,24 @@ struct llama_moe_cache::impl {
         return 0u;
     }
 
+    float cache_prior_layer_scale_at(int32_t model_il) const {
+        if (prior_layer_scale.empty()) {
+            return 1.0f;
+        }
+        if (model_il < 0 || (size_t) model_il >= prior_layer_scale.size()) {
+            return 0.0f;
+        }
+        return prior_layer_scale[(size_t) model_il];
+    }
+
     bool cache_prior_prepare_layer(int32_t model_il) {
         if (!prior_on || model_il < 0 || (size_t) model_il >= prior_bias.size() || prior_bias[model_il] == nullptr) {
+            return false;
+        }
+        const float ls = cache_prior_layer_scale_at(model_il);
+        if (ls <= 0.0f) {
+            auto & hbuf = prior_host[model_il];
+            std::fill(hbuf.begin(), hbuf.end(), 0.0f);
             return false;
         }
         const int32_t did = prior_dev_id[model_il];
@@ -946,7 +964,7 @@ struct llama_moe_cache::impl {
             }
         }
         auto & hbuf = prior_host[model_il];
-        llama_moe_cache_prior_fill_bonus(prior_tmp_res.data(), prior_n_expert, prior_vram_bonus, prior_ram_bonus, hbuf.data());
+        llama_moe_cache_prior_fill_bonus(prior_tmp_res.data(), prior_n_expert, prior_vram_bonus * ls, prior_ram_bonus * ls, hbuf.data());
         return true;
     }
 
@@ -1131,8 +1149,8 @@ struct llama_moe_cache::impl {
                 const int nz = prior_nz_snap[model_il];
                 if (nz > 0) {
                     prior_engaged_logged = true;
-                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, nonzero_experts=%d/%d)\n",
-                            __func__, model_il, prior_vram_bonus, prior_ram_bonus, nz, prior_n_expert);
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, margin_tau=%.4f, nonzero_experts=%d/%d)\n",
+                            __func__, model_il, prior_vram_bonus, prior_ram_bonus, prior_margin_tau, nz, prior_n_expert);
                 }
             }
             for (size_t i = 0; i < n_sel; ++i) {
@@ -1515,9 +1533,76 @@ struct llama_moe_cache::impl {
             }
             prior_on = false;
         }
+        prior_margin_tau = 0.0f;
+        if (const char * mt = getenv("LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU"); mt && mt[0]) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(mt, &end);
+            if (errno != 0 || end == mt || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] bad LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU '%s' (want finite float in [0, 10]): using 0 (off)\n",
+                            __func__, mt);
+                }
+            } else if (v > 0.0f) {
+                if (!prior_on) {
+                    if (!no_alloc) {
+                        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU=%.4f ignored: cache prior is inactive\n",
+                                __func__, v);
+                    }
+                } else if (n_expert_used <= 0 || n_expert_used >= prior_n_expert) {
+                    if (!no_alloc) {
+                        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU=%.4f ignored: n_expert_used=%d >= n_expert=%d\n",
+                                __func__, v, n_expert_used, prior_n_expert);
+                    }
+                } else {
+                    prior_margin_tau = v;
+                    if (!no_alloc) {
+                        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] margin_tau active: tau=%.4f (token boundary gate: p_k - p_{k+1} < tau)\n",
+                                __func__, prior_margin_tau);
+                    }
+                }
+            }
+        }
+        prior_layer_scale.clear();
+        if (const char * ls_env = getenv("LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE"); ls_env && ls_env[0]) {
+            if (!prior_on) {
+                if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE ignored: cache prior is inactive\n", __func__);
+                }
+            } else {
+                std::string ls_msg;
+                if (!llama_moe_cache_prior_parse_layer_scale(ls_env, (int32_t) n_model_layers, prior_layer_scale, ls_msg)) {
+                    if (!no_alloc) {
+                        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] bad LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE (%s): using uniform 1.0\n",
+                                __func__, ls_msg.c_str());
+                    }
+                    prior_layer_scale.clear();
+                } else {
+                    if (!ls_msg.empty() && !no_alloc) {
+                        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE: %s\n",
+                                __func__, ls_msg.c_str());
+                    }
+                    float min_s = prior_layer_scale[0];
+                    float max_s = prior_layer_scale[0];
+                    int active_n = 0;
+                    for (float s : prior_layer_scale) {
+                        min_s = std::min(min_s, s);
+                        max_s = std::max(max_s, s);
+                        if (s > 0.0f) { ++active_n; }
+                    }
+                    if (!no_alloc) {
+                        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] layer_scale active: min=%.3f max=%.3f active_layers=%d/%zu\n",
+                                __func__, min_s, max_s, active_n, prior_layer_scale.size());
+                    }
+                    if (active_n == 0) {
+                        prior_on = false;
+                    }
+                }
+            }
+        }
         if (prior_on && !no_alloc) {
-            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f protect_top=%d (prompt processing 100%% unbiased)\n",
-                    __func__, prior_vram_bonus, prior_ram_bonus, prior_protect_top);
+            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f protect_top=%d margin_tau=%.4f (prompt processing 100%% unbiased)\n",
+                    __func__, prior_vram_bonus, prior_ram_bonus, prior_protect_top, prior_margin_tau);
         }
         prior_code_cfg = llama_code_mode_config_from_env();
         if (prior_code_cfg.enabled) {
@@ -8149,6 +8234,10 @@ int32_t llama_moe_cache::cache_prior_protect_top_high() const {
     return pimpl->prior_code_cfg.enabled ? pimpl->prior_code_cfg.protect_high : pimpl->prior_protect_top;
 }
 
+float llama_moe_cache::cache_prior_margin_tau() const {
+    return pimpl->prior_on ? pimpl->prior_margin_tau : 0.0f;
+}
+
 void llama_moe_cache::cache_prior_code_reset(int32_t seq_id) const {
     if (!pimpl->prior_code_cfg.enabled) {
         return;
@@ -8159,6 +8248,9 @@ void llama_moe_cache::cache_prior_code_reset(int32_t seq_id) const {
 
 ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
     if (!pimpl->prior_on || pimpl->is_suspended || model_il < 0 || (size_t) model_il >= pimpl->prior_bias.size()) {
+        return nullptr;
+    }
+    if (pimpl->cache_prior_layer_scale_at(model_il) <= 0.0f) {
         return nullptr;
     }
     return pimpl->prior_bias[(size_t) model_il];
@@ -8245,8 +8337,8 @@ float llama_moe_cache::cache_prior_exec_begin_ex(
     }
     if (og_log_il >= 0) {
         m.prior_engaged_logged = true;
-        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, code_dyn=%d, nonzero_experts=%d/%d, onegraph=1)\n",
-                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, m.prior_protect_top, (int) m.prior_code_cfg.enabled, og_log_nz, m.prior_n_expert);
+        LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, margin_tau=%.4f, code_dyn=%d, nonzero_experts=%d/%d, onegraph=1)\n",
+                __func__, og_log_il, m.prior_vram_bonus, m.prior_ram_bonus, m.prior_protect_top, m.prior_margin_tau, (int) m.prior_code_cfg.enabled, og_log_nz, m.prior_n_expert);
     }
     return eff_scale;
 }

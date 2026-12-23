@@ -4295,6 +4295,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             const bool    code_dyn    = moe_cache->cache_prior_code_dyn_enabled() && hparams.n_expert_groups <= 1;
             const int32_t protect_low = moe_cache->cache_prior_protect_top();
             const int32_t protect_hi  = moe_cache->cache_prior_protect_top_high();
+            const float   margin_tau  = moe_cache->cache_prior_margin_tau();
+            const bool    use_margin  = margin_tau > 0.0f && hparams.n_expert_groups <= 1 && n_expert_used < n_expert;
             if (moe_prior_inp == nullptr) {
                 auto inp = std::make_unique<llm_graph_input_cache_prior>(moe_cache);
                 inp->scale = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
@@ -4312,7 +4314,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 res->add_input(std::move(inp));
             }
             moe_prior_inp->layers.push_back(il); // layers that really got the prior (hash-routed layers never do)
-            if (code_dyn && moe_prior_inp->prot_sel != nullptr && moe_prior_inp->prot_inv != nullptr &&
+            if (use_margin) {
+                ggml_tensor * biased = llama_moe_cache_prior_apply_margin_gate(
+                        ctx0, selection_probs, prior_b, moe_prior_inp->scale, n_expert_used, margin_tau);
+                if (code_dyn && moe_prior_inp->prot_sel != nullptr && moe_prior_inp->prot_inv != nullptr &&
+                        protect_low >= 0 && protect_low < protect_hi && protect_hi < n_expert_used) {
+                    selected_experts = llama_moe_cache_prior_select_dyn_from_biased(
+                            ctx0, selection_probs, biased, moe_prior_inp->prot_sel, moe_prior_inp->prot_inv,
+                            n_expert_used, protect_low, protect_hi);
+                    cb(selected_experts, "ffn_moe_topk_protect_dyn_margin", il);
+                } else if (protect_low > 0 && protect_low < n_expert_used && hparams.n_expert_groups <= 1) {
+                    selected_experts = llama_moe_cache_prior_protect_top_from_biased(
+                            ctx0, selection_probs, biased, n_expert_used, protect_low);
+                    cb(selected_experts, "ffn_moe_topk_protect_margin", il);
+                } else {
+                    selection_probs = biased;
+                    cb(selection_probs, "ffn_moe_probs_cache_prior_margin", il);
+                }
+            } else if (code_dyn && moe_prior_inp->prot_sel != nullptr && moe_prior_inp->prot_inv != nullptr &&
                     protect_low >= 0 && protect_low < protect_hi && protect_hi < n_expert_used) {
                 selected_experts = llama_moe_cache_prior_apply_protect_top_dyn(
                         ctx0, selection_probs, prior_b, moe_prior_inp->scale,

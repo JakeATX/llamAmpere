@@ -1557,6 +1557,18 @@ if (GGML_CPU)
         target_compile_options(test-code-stickiness PRIVATE -ffp-contract=off)
     endif()
     llama_test(test-code-stickiness LABEL "main;cpu")
+
+    add_executable(test-cache-prior-gates test-cache-prior-gates.cpp)
+    target_link_libraries(test-cache-prior-gates PRIVATE ggml ggml-base)
+    target_include_directories(test-cache-prior-gates PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include)
+    target_compile_features(test-cache-prior-gates PRIVATE cxx_std_17)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test-cache-prior-gates PRIVATE -ffp-contract=off)
+    endif()
+    llama_test(test-cache-prior-gates LABEL "main;cpu")
 endif()
 
 # [MOESMALL] CPU order checks behind GGML_CUDA_TOPK_REDUX / GGML_CUDA_MOE_REDUCE_PAR (no ggml, no GPU)
