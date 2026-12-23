@@ -1040,6 +1040,56 @@ bool common_speculative_family_default_skip_mu_offload(const common_params & par
     return false;
 }
 
+int32_t common_speculative_min_expert_coverage_pct() {
+    const char * e = std::getenv("LLAMA_SPEC_MIN_EXPERT_COV_PCT");
+    if (e == nullptr || e[0] == '\0') {
+        return 40;
+    }
+    return std::max<int32_t>(0, std::min<int32_t>(100, std::atoi(e)));
+}
+
+bool common_speculative_should_skip_low_coverage(
+        const common_params_speculative & spec,
+        size_t host_expert_bytes,
+        size_t total_expert_bytes,
+        size_t cached_expert_bytes,
+        bool cache_status_known,
+        double * out_gpu_pct) {
+    if (out_gpu_pct != nullptr) {
+        *out_gpu_pct = 100.0;
+    }
+    if (ggml_defaults_legacy()) {
+        return false;
+    }
+    const int32_t min_pct = common_speculative_min_expert_coverage_pct();
+    if (min_pct <= 0) {
+        return false;
+    }
+    // Only auto-enabled defaults may be turned off; explicit user flags always win.
+    if (!(spec.auto_family_default || spec.auto_qwen4_dflash2)) {
+        return false;
+    }
+    if (spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_TYPE |
+                         COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX |
+                         COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE)) {
+        return false;
+    }
+    if (spec.draft.eagle3 || (spec.draft.dflash && !spec.auto_qwen4_dflash2)) {
+        return false;
+    }
+    if (host_expert_bytes == 0 || total_expert_bytes == 0 || !cache_status_known) {
+        return false;
+    }
+    const size_t host_eff   = std::min(host_expert_bytes, total_expert_bytes);
+    const size_t gpu_perm   = total_expert_bytes - host_eff;
+    const size_t cached_eff = std::min(cached_expert_bytes, host_eff);
+    const double gpu_pct    = 100.0 * (double) (gpu_perm + cached_eff) / (double) total_expert_bytes;
+    if (out_gpu_pct != nullptr) {
+        *out_gpu_pct = gpu_pct;
+    }
+    return gpu_pct < (double) min_pct;
+}
+
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
@@ -1160,6 +1210,7 @@ bool common_speculative_apply_model_default(common_params & params) {
         return false;
     }
 
+    spec.auto_family_default = true;
     common_speculative_apply_mtp_sampling_default(params);
 
     const std::string n_min_adaptive = adaptive ? string_format(", n-min-adaptive %d", spec.draft.n_min_adaptive) : "";

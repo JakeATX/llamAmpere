@@ -566,6 +566,9 @@ struct common_params_speculative {
     // -1 = auto, 0 = off, 1 = on.
     int32_t hybrid_ngram = -1;
 
+    // True when a built-in MTP family default was applied automatically (no explicit user spec choice).
+    bool        auto_family_default         = false;
+
     // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
     // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).
     bool        auto_qwen4_dflash2          = false;

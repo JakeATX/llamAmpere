@@ -5236,7 +5236,7 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params_base.speculative.types.end();
         const bool has_draft = params_base.speculative.has_dft();
-        const bool has_spec  = has_draft || spec_mtp;
+        bool has_spec  = has_draft || spec_mtp;
         const server_shared_draft_device_config shared_draft_devices = server_prepare_shared_draft_devices(params_base);
 
         auto make_params_dft = [&]() {
@@ -5266,6 +5266,37 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+        if (has_spec) {
+            const size_t host_expert_bytes  = llama_model_host_expert_bytes(model_tgt);
+            const size_t total_expert_bytes = llama_model_total_expert_bytes(model_tgt);
+            size_t sched_cache_bytes = 0;
+            const int sched_cache_status = ggml_backend_sched_moe_cache_status(ctx_tgt->get_sched(), &sched_cache_bytes);
+            const size_t ctx_alloc_bytes  = ctx_tgt->moe_cache_allocated_bytes();
+            const size_t ctx_legacy_bytes = ctx_tgt->moe_cache_bytes();
+            const size_t cached_bytes     = std::max(ctx_alloc_bytes, ctx_legacy_bytes) + sched_cache_bytes;
+            const bool cache_status_known = ctx_alloc_bytes > 0 || ctx_legacy_bytes > 0 ||
+                    sched_cache_status == 1 || params_base.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF;
+            double gpu_expert_pct = 100.0;
+            if (common_speculative_should_skip_low_coverage(
+                    params_base.speculative, host_expert_bytes, total_expert_bytes,
+                    cached_bytes, cache_status_known, &gpu_expert_pct)) {
+                const int32_t min_pct = common_speculative_min_expert_coverage_pct();
+                SRV_INF("speculative: auto-disabled drafter for offloaded MoE with %.1f%% GPU-resident routed experts "
+                        "(< %d%% threshold; cache %.0f MiB, host %.0f MiB, total %.0f MiB); "
+                        "pass --spec-type explicitly to opt back in (LLAMA_SPEC_MIN_EXPERT_COV_PCT=0 disables guard)\n",
+                        gpu_expert_pct, min_pct,
+                        cached_bytes / 1048576.0, host_expert_bytes / 1048576.0, total_expert_bytes / 1048576.0);
+                params_base.speculative.types               = { COMMON_SPECULATIVE_TYPE_NONE };
+                params_base.speculative.draft.mparams       = {};
+                params_base.speculative.draft.dflash        = false;
+                params_base.speculative.auto_family_default = false;
+                params_base.speculative.auto_qwen4_dflash2  = false;
+                if (!is_resume) {
+                    params_load.speculative = params_base.speculative;
+                }
+                has_spec = false;
+            }
         }
         server_split_overlap_attach(params_base);
 
