@@ -5984,8 +5984,12 @@ bool llama_kv_swa_shared_reuse_enabled() {
 
 // an occupied cell that the sliding window no longer attends for any of its sequences: find_slot() may hand it out, and
 // apply_ubatch() then purges it (and the older positions) from its owners
-bool llama_kv_cache::cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const {
+inline bool llama_kv_cache::cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const {
     const bool swa_shared_reuse = llama_kv_swa_shared_reuse_enabled();
+
+    if (swa_type == LLAMA_SWA_TYPE_NONE) {
+        return false; // no window: checked for every occupied cell a slot search passes
+    }
 
     if (cells.seq_count(idx) == 1) {
         const llama_pos pos_cell = cells.pos_get(idx);
