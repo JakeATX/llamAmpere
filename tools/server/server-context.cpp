@@ -6632,7 +6632,7 @@ private:
         // its parent): take an empty idle slot instead and let the borrow copy the shared prefix from that slot
         if (ret != nullptr && task.id_slot == -1 && server_prefix_borrow_enabled() && server_prefix_borrow_route() &&
                 !ret->is_processing() && borrow_prefix_blocked() == nullptr && task.type == SERVER_TASK_TYPE_COMPLETION &&
-                task.params.cache_prompt && !task.is_child() && !task.tokens.has_mtmd &&
+                task.params.cache_prompt && !task.is_child() && !task.tokens.has_media() &&
                 borrow_route_wanted(*ret, task)) {
             for (server_slot * s : get_free_slots(slots.size(), ret->id)) {
                 if (s->prompt.n_tokens() == 0 && (allowed.empty() || allowed[s->id])) {
@@ -6765,7 +6765,7 @@ private:
 
             // [EVALFLAG] a stored eval prompt that covers more of this prompt than the slot can reuse
             if (eval_cache && !ret->is_processing() && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt &&
-                    task.params.eval_cache_save_at == 0 && !task.tokens.has_mtmd && !task.is_child() &&
+                    task.params.eval_cache_save_at == 0 && !task.tokens.has_media() && !task.is_child() &&
                     resolve_task_loop_passes(task.params) == loop_passes_default) {
                 eval_cache_load(*ret, task);
             }
@@ -6788,7 +6788,7 @@ private:
         if (!enabled || receiver.ctx_shared || n_swa != 0 || params_base.ctx_shift ||
                 spec || ctx_dft || !llama_kv_cow_enabled(ctx_tgt) || task.type != SERVER_TASK_TYPE_COMPLETION ||
                 !task.params.cache_prompt || task.params.eval_cache_save_at != 0 || task.is_child() ||
-                task.is_stateless() || task.tokens.has_mtmd || !receiver.prompt.tokens.empty() ||
+                task.is_stateless() || task.tokens.has_media() || !receiver.prompt.tokens.empty() ||
                 task.tokens.size() >= (size_t) receiver.n_ctx || !task.params.lora.empty() || !params_base.lora_adapters.empty()) {
             return;
         }
@@ -6801,7 +6801,7 @@ private:
             const size_t prefix = candidate.prompt.tokens.size();
             if (candidate.id == receiver.id || candidate.is_processing() ||
                     candidate.loop_passes != req_loop_passes ||
-                    candidate.prompt.tokens.has_mtmd || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
+                    candidate.prompt.tokens.has_media() || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
                     llama_memory_seq_pos_max(memory, candidate.id) != (llama_pos) prefix - 1 ||
                     candidate.prompt.tokens.get_common_prefix(task.tokens) != prefix) {
                 continue;
@@ -6841,7 +6841,7 @@ private:
         const size_t n_slot   = (size_t) donor.prompt.n_tokens();
         const size_t lcp      = donor.prompt.tokens.get_common_prefix(task.tokens);
         const size_t min_gain = server_prefix_borrow_min_gain();
-        if (!server_prefix_borrow_route_away(n_slot, lcp, min_gain) || donor.prompt.tokens.has_mtmd) {
+        if (!server_prefix_borrow_route_away(n_slot, lcp, min_gain) || donor.prompt.tokens.has_media()) {
             return false;
         }
         if (donor.task_prev && lcp >= (size_t) donor.task_prev->n_tokens()) {
@@ -6910,8 +6910,8 @@ private:
     // Any failure leaves `receiver` empty: it reads the full prompt, as without the flag.
     void borrow_prompt_prefix(server_slot & receiver, const server_task & task) {
         if (borrow_prefix_blocked() != nullptr || task.type != SERVER_TASK_TYPE_COMPLETION ||
-                !task.params.cache_prompt || task.is_child() || task.is_stateless() || task.tokens.has_mtmd ||
-                receiver.prompt.tokens.has_mtmd) {
+                !task.params.cache_prompt || task.is_child() || task.is_stateless() || task.tokens.has_media() ||
+                receiver.prompt.tokens.has_media()) {
             return;
         }
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
@@ -6939,7 +6939,7 @@ private:
             // without clearing the prompt (aLoRA), so this case is taken only on a server without adapters.
             const bool started_ok = other.state == SLOT_STATE_STARTED && server_prefix_borrow_started_donor() &&
                     params_base.lora_adapters.empty() && task.params.lora.empty() && other.task && !other.task->is_child();
-            if (&other == &receiver || other.prompt.tokens.has_mtmd || other.prompt.tokens.empty() ||
+            if (&other == &receiver || other.prompt.tokens.has_media() || other.prompt.tokens.empty() ||
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
@@ -7005,7 +7005,8 @@ private:
             for (size_t i = 0; i < best; ++i) {
                 prefix.push_back(donor->prompt.tokens[i]);
             }
-            borrowed.tokens = server_tokens(std::move(prefix), false);
+            // Keep the server projector flag so a later media turn on this slot preserves mtmd invariants.
+            borrowed.tokens = server_tokens(std::move(prefix), receiver.mctx != nullptr);
             for (const auto * c : xfer) { // [XFER] earlier rollback points first, as in the donor's list
                 borrowed.checkpoints.push_back(*c);
             }
@@ -7065,7 +7066,7 @@ private:
         for (auto & other : slots) {
             const bool started_ok = other.state == SLOT_STATE_STARTED && server_prefix_borrow_started_donor() &&
                     params_base.lora_adapters.empty() && task.params.lora.empty() && other.task && !other.task->is_child();
-            if (&other == &receiver || other.prompt.tokens.has_mtmd || other.prompt.tokens.empty() ||
+            if (&other == &receiver || other.prompt.tokens.has_media() || other.prompt.tokens.empty() ||
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
@@ -7129,7 +7130,8 @@ private:
             for (size_t i = 0; i < best; ++i) {
                 prefix.push_back(donor->prompt.tokens[i]);
             }
-            receiver.prompt.tokens = server_tokens(std::move(prefix), false);
+            // Keep the server projector flag so a later media turn on this slot preserves mtmd invariants.
+            receiver.prompt.tokens = server_tokens(std::move(prefix), receiver.mctx != nullptr);
             receiver.note_kv_state();
             receiver.lora = requested_lora;
             counts.engaged += 1;
@@ -7418,7 +7420,11 @@ private:
             SRV_WRN("slot %d: eval cache: restore token buffer exceeds the current RAM fit budget; using fresh prefill\n", slot.id);
             return;
         }
-        const llama_tokens & tokens = task.tokens.get_tokens();
+        if (task.tokens.has_media()) {
+            return;
+        }
+        // get_text_tokens() avoids the !has_mtmd assert when --mmproj is loaded on a text-only request.
+        const llama_tokens tokens = task.tokens.get_text_tokens();
         const size_t n_prompt_tokens = tokens.size() - std::count(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL);
         const int idx = eval_cache->find(tokens, have);
         if (idx < 0) {
