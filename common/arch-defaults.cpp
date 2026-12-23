@@ -412,6 +412,43 @@ R"ARCHJSON(
 )ARCHJSON",
 R"ARCHJSON(
     {
+      "name": "Muse Glimmer 1.5 30B (UD-IQ4_XS, INT4-Q4_K, 5bpw S4G64 mix)",
+      "arch": ["muse-glimmer"],
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row; no Glimmer ub sweep yet)"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
+      "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default; Glimmer SJ-KVaRN 4/4 is opt-in again (24 GB f16 fits 110K with the drafter)"},
+      "spec": null,
+      "spec_note": "no auto drafter: the DFlash 2 drafter is passed with -md; with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The 64K draft vocab shortlist + 8,192 hot slots (draft 4.21 -> 3.09 ms/round) needs its id list beside the model (--spec-draft-vocab-map <file>, LLAMA_DRAFT_VOCAB_COMPACT=1 LLAMA_DRAFT_VOCAB_COMPACT_TYPE=q8_0 LLAMA_ARG_SPEC_DRAFT_VOCAB_HOT=8192); there is no built-in Glimmer list yet",
+      "parallel": 1,
+      "env_on": [
+        {"env": "GGML_CUDA_S4G64_ACT_SHARE", "off": "0", "why": "one D*H64 + A8 writer per shared activation (ffn gate/up), bit-exact (greedy 256/256 tokens identical)"},
+        {"env": "GGML_CUDA_AI8H_ACT_SHARE",  "off": "0", "why": "attn_k + attn_v share one rot-quant, bit-exact (whole-model KLD 0.000000 at N=8)"},
+        {"env": "LLAMA_DRAFT_HOT_RAW",       "off": "0", "why": "adaptive hot slots stay live on a same-type compact draft head (draft only; out-of-list target tokens 5.70% -> 0.77% with the 64K list)"}
+      ],
+      "apply_env": [
+        {"env": "LLAMA_G15_FUSE",           "value": "1",  "why": "sandwich-norm fusions, bit-identical to the unfused path (-0.25 ms/round); =0 off"},
+        {"env": "GGML_CUDA_MMQ_ACT_SHARE",  "value": "1",  "why": "MMQ products under 64 columns share one q8_1 copy of a common activation, exact (-0.23 ms/round on RC6); =0 off"},
+        {"env": "LLAMA_KQ_POSMASK",         "value": "1",  "why": "position-descriptor KQ mask where it is smaller than the dense mask, exact; =0 off"},
+        {"env": "GGML_CUDA_S4G64_VLDG",     "value": "1",  "why": "5bpw S4G64 verify GEMM on the direct-LDG streaming kernel (N=5..16): verify -1.9 ms/round; float sum order only, whole-model self-KLD 0.0009 (int8-activation floor, Jake 12-23 Glimmer bar ~0.0008 rounding-only); =0 off"},
+        {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
+        {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"}
+      ],
+      "watch": [
+        {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales), no KLD run yet: gate before default"},
+        {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open"},
+        {"env": "LLAMA_G15_Q4U_S4_COMPACT",    "why": "Q4U packed at upload: peak VRAM -1,176 MiB, KLD 0.000000 vs lazy; 6-seed ABBA pending"},
+        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
+        {"env": "GGML_CUDA_TOPK_THR",          "why": "threshold top-k, exact set and order, -0.15 ms/round (below seed noise): gate pending"},
+        {"env": "GGML_CUDA_AI65NL_VLDG",       "why": "MEASURED-NEGATIVE: +0.88 ms/round vs the IMMA verify kernel on the 3090 Ti; re-test at N > 8 or SMEM-bound cards"},
+        {"env": "GGML_CUDA_FA_PF_SPLITKV",     "why": "MEASURED-NEGATIVE: -5.3% prefill at ub 4096; re-test at ub <= 512"}
+      ],
+      "best": {"24g": null, "small": null},
+      "best_note": "not frozen: HOME 3090 Ti 350 W 5bpw 95.6K 6-seed ABBA, pass 1+2 vs base: f16 KV 78.72 -> 88.23 tok/s, SJ 4/4 74.38 -> 85.43 (with the 64K shortlist + hot tail)"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
       "name": "Gemma 4 31B",
       "arch": ["gemma4"],
       "shape": {"n_layer": 60, "n_embd": 5376},

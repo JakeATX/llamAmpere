@@ -1147,10 +1147,13 @@ bool common_speculative_apply_model_default(common_params & params) {
                 LOG_INF("speculative: NemoChonk DFlash 2 defaults enabled for explicit draft-dflash (%s): "
                         "sampling %s (use --spec-draft-sampling greedy to override)\n",
                         spec.draft.mparams.path.c_str(), spec.draft.probabilistic ? "probabilistic" : "greedy");
-            } else if (meta_ok && arch_ex == "muse-glimmer" &&
-                    std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr &&
-                    std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0) {
-                // Opt-in for Muse Glimmer 1.5 until 6-seed ABBA gate runs on v0.9.3.
+            } else if (meta_ok && arch_ex == "muse-glimmer" && !spec_env_is_off("LLAMA_GLIMMER_DFLASH2_TUNE") &&
+                    (common_arch_defaults_enabled() ||
+                     (std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr && std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0))) {
+                // Default on for Muse Glimmer 1.5 (draft side only, the p/q acceptance keeps the target distribution;
+                // 6-seed ABBA in the v0.9.3 Glimmer climb). LLAMA_GLIMMER_DFLASH2_TUNE=0 or LLAMA_ARCH_DEFAULTS=0 turns it
+                // off; LLAMA_GLIMMER_DFLASH2_TUNE=1 turns it on under LLAMA_ARCH_DEFAULTS=0. Explicit -n-max / sampling /
+                // tscale flags still win.
                 // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
                 // and deliberately leaves vocab_map unset (no Qwen4 shortlist for Glimmer's 202K vocab).
                 spec.draft.dflash2_tune         = true;
@@ -1169,7 +1172,7 @@ bool common_speculative_apply_model_default(common_params & params) {
                 if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
                     spec.draft.draft_temp_scale = 0.85f;
                 }
-                LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (LLAMA_GLIMMER_DFLASH2_TUNE=1, %s): "
+                LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
                         "n-max %d, sampling %s, tscale %.2f, cost_ema %s\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max,
                         spec.draft.probabilistic ? "probabilistic" : "greedy",

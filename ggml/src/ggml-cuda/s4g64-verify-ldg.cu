@@ -10,10 +10,7 @@
 
 static int s4g64_vldg_env_int(const char * name, int def) {
     const char * v = std::getenv(name);
-    if (!v || !*v) {
-        return def;
-    }
-    return std::atoi(v);
+    return (v && *v) ? std::atoi(v) : def;
 }
 
 bool ggml_cuda_s4g64_vldg_enabled() {
@@ -86,9 +83,10 @@ std::map<const ggml_backend_cuda_context *, s4g64_share_state> g_s4g64_share;
 
 bool ggml_cuda_s4g64_act_share_enabled() {
     static const bool on = [] {
-        const bool v = s4g64_vldg_env_int("GGML_CUDA_S4G64_ACT_SHARE", 0) != 0;
+        // default on (bit-exact: the writer output depends only on src1 and K); GGML_CUDA_S4G64_ACT_SHARE=0 turns it off
+        const bool v = s4g64_vldg_env_int("GGML_CUDA_S4G64_ACT_SHARE", 1) != 0;
         if (v) {
-            GGML_LOG_INFO("s4g64: ACT_SHARE ENGAGED (GGML_CUDA_S4G64_ACT_SHARE=1): one D*H64 + A8 writer per shared src1\n");
+            GGML_LOG_INFO("s4g64: ACT_SHARE ENGAGED (default on, GGML_CUDA_S4G64_ACT_SHARE=0 disables): one D*H64 + A8 writer per shared src1\n");
         }
         return v;
     }();
@@ -160,9 +158,10 @@ char * ggml_cuda_s4g64_act_share(ggml_backend_cuda_context & ctx, const ggml_ten
 // ---- AI8H activation share: attn_k + attn_v (and any other AI8H readers of one src1) quantize it once ----
 bool ggml_cuda_ai8h_act_share_enabled() {
     static const bool on = [] {
-        const bool v = s4g64_vldg_env_int("GGML_CUDA_AI8H_ACT_SHARE", 0) != 0;
+        // default on (bit-exact, whole-model KLD 0 on Glimmer 1.5 5bpw); GGML_CUDA_AI8H_ACT_SHARE=0 turns it off
+        const bool v = s4g64_vldg_env_int("GGML_CUDA_AI8H_ACT_SHARE", 1) != 0;
         if (v) {
-            GGML_LOG_INFO("ai8h: ACT_SHARE ENGAGED (GGML_CUDA_AI8H_ACT_SHARE=1): one rot-quant writer per shared src1\n");
+            GGML_LOG_INFO("ai8h: ACT_SHARE ENGAGED (default on, GGML_CUDA_AI8H_ACT_SHARE=0 disables): one rot-quant writer per shared src1\n");
         }
         return v;
     }();

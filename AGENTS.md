@@ -57,10 +57,12 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_S4G64_EVICT_FIRST` | `1`   | `0` disables `L2::evict_first` streaming hints on single-pass S4G64 weight loads |
 | `GGML_CUDA_S4G64_L2_SWIZZLE` | `1`    | `0` disables 2D L2-aware CTA swizzle on dense S4G64 prefill |
 | `GGML_CUDA_S4G64_PF_DEEP`   | `1`     | `0` falls back from deepened single-barrier XOR-swizzled prefill (BN64 5-stage / BN128 3-stage) to legacy 2-barrier (3-stage / 2-stage) |
-| `GGML_CUDA_S4G64_VLDG`      | `0`     | `1` routes dense S4G64 verify widths N=5..16 to the direct-LDG streaming kernel (no smem ring, warps split K, one smem reduce) instead of IMMA decode + Split-K |
+| `GGML_CUDA_S4G64_VLDG`      | `0` (muse-glimmer row: `1`) | `1` routes dense S4G64 verify widths N=5..16 to the direct-LDG streaming kernel (no smem ring, warps split K, one smem reduce) instead of IMMA decode + Split-K; `0` disables (rounding-level, so only the Glimmer arch row turns it on) |
 | `GGML_CUDA_S4G64_VLDG_CFG`  | auto    | Force the VLDG launch shape as `<warps><row slabs><unroll>`, e.g. `224`, `414`, `422`, `812` |
-| `GGML_CUDA_S4G64_ACT_SHARE` | `0`     | `1` reuses one D*H64 + A8 writer output across S4G64 matmuls that read the same activation (ffn gate/up) at N<=64; bit-exact |
-| `GGML_CUDA_AI8H_SK_WIDE`    | `0`     | `<cap>` (e.g. `16`) lets small-M dense AI8H shapes (attn_k/attn_v 6656->256) use Split-K up to cap instead of 4 |
+| `GGML_CUDA_S4G64_ACT_SHARE` | `1`     | reuses one D*H64 + A8 writer output across S4G64 matmuls that read the same activation (ffn gate/up) at N<=64; bit-exact; `0` disables |
+| `GGML_CUDA_AI8H_SK_WIDE`    | `0` (muse-glimmer row: `26`) | `<cap>` lets small-M dense AI8H shapes (attn_k/attn_v 6656->256) use Split-K up to cap instead of 4; `0` disables |
+| `GGML_CUDA_AI8H_SK_MINU`    | `3` (muse-glimmer row: `2`) | smallest number of 128-K units per split under SK_WIDE |
+| `GGML_CUDA_AI8H_ACT_SHARE`  | `1`     | AI8H readers of one activation (attn_k + attn_v) share one rot-quant output; bit-exact; `0` disables |
 
 ### Test gates (all must pass before touching quant/backend code)
 

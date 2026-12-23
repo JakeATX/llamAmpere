@@ -81,11 +81,13 @@ inline bool llama_is_ai_local_slab_type(ggml_type t) {
     return llama_is_ai_slab_type(t) && ggml_ait_rate(t) == 0;
 }
 
-// LLAMA_DRAFT_HOT_RAW=1: adaptive hot slots stay live on a same-type (raw row copy) compact draft head. Default off.
+// LLAMA_DRAFT_HOT_RAW: adaptive hot slots stay live on a same-type (raw row copy) compact draft head. Default on
+// (draft-only: replaced rows are byte copies of the head rows, the target output is unaffected); =0 keeps the old
+// static map.
 inline bool llama_draft_hot_raw_enabled() {
     static const bool v = [] {
         const char * e = std::getenv("LLAMA_DRAFT_HOT_RAW");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
     }();
     return v;
 }

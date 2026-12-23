@@ -24,7 +24,8 @@ static inline int env_splitk_override() {
     return (s < 1) ? 1 : (s > 8 ? 8 : s);
 }
 
-// GGML_CUDA_AI8H_SK_WIDE=<cap> (default 0 = cap 4): wider split-K for small-M dense shapes
+// GGML_CUDA_AI8H_SK_WIDE=<cap> (default 0 = cap 4 in code; the muse-glimmer row of common/arch-defaults.cpp sets 26,
+// =0 there turns it off): wider split-K for small-M dense shapes
 // (6656 -> 256 attn_k / attn_v run 32 CTAs at cap 4). Large shapes keep split <= 4 by the warp target.
 static inline int env_splitk_wide_cap() {
     static const int v = [] {
@@ -35,7 +36,7 @@ static inline int env_splitk_wide_cap() {
     return v;
 }
 
-// GGML_CUDA_AI8H_SK_MINU=<n> (default 3): smallest number of 128-K units per split under SK_WIDE
+// GGML_CUDA_AI8H_SK_MINU=<n> (default 3; muse-glimmer row: 2): smallest number of 128-K units per split under SK_WIDE
 // (attn_k/attn_v K=6656 = 52 units: minu 3 caps the split at 17, minu 2 at 26, minu 1 at 52)
 static inline int env_splitk_min_units() {
     static const int v = [] {
