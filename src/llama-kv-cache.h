@@ -617,6 +617,9 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // find_slot() may reuse this occupied cell: every sequence holding it masks it
+    bool cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const;
+
     // TREE1SEQ (llama_tree1seq_set / llama_tree1seq_commit): tree verify in one sequence on a plain KV cache.
     // arm: the next ubatch that holds `seq` carries the tree as its last n_cols rows of that seq (parent[c] < c, depth-
     // first pre-order, positions = column 0's + depth); record (after the real apply_ubatch) maps the columns to their

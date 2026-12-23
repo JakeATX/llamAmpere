@@ -5982,9 +5982,50 @@ bool llama_kv_swa_shared_reuse_enabled() {
     return on;
 }
 
-llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
+// an occupied cell that the sliding window no longer attends for any of its sequences: find_slot() may hand it out, and
+// apply_ubatch() then purges it (and the older positions) from its owners
+bool llama_kv_cache::cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const {
     const bool swa_shared_reuse = llama_kv_swa_shared_reuse_enabled();
 
+    if (cells.seq_count(idx) == 1) {
+        const llama_pos pos_cell = cells.pos_get(idx);
+        const llama_seq_id seq_id_cell = cells.seq_get(idx);
+
+        // SWA mask
+        return pos_cell >= (llama_pos) n_swa_sink &&
+            llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1);
+    }
+
+    if (!swa_shared_reuse || n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE) {
+        return false;
+    }
+
+    // upstream #32309: the cell is shared by several sequences (e.g. a common prompt copied with seq_cp in a
+    // unified cache): reuse it once it is SWA-masked for every one of them. Without this the shared cells stay
+    // occupied forever and the SWA cache runs out of slots once the shared prefix grows past the padding.
+    // The attention sinks [0, n_swa_sink) are kept, as for a single owner. Kill switch LLAMA_KV_SWA_SHARED_REUSE=0.
+    const llama_pos pos_cell = cells.pos_get(idx);
+    const auto &    seq_set  = cells.seq_get_all(idx);
+
+    bool can_use = pos_cell >= (llama_pos) n_swa_sink;
+    for (uint32_t seq_id_cell = 0; can_use && seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
+        if (seq_set.test(seq_id_cell) &&
+            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+            can_use = false;
+        }
+    }
+    if (can_use) {
+        static std::atomic<bool> logged { false };
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_INFO("[SWASHARE] ENGAGED: reusing an SWA-masked cell shared by %d sequences (pos %d, upstream #32309)\n",
+                    cells.seq_count(idx), pos_cell);
+        }
+    }
+
+    return can_use;
+}
+
+llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
             const auto seq_id = ubatch.seq_id_unq[s];
@@ -6186,49 +6227,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - (disabled) mask causally, if the sequence is the same as the one we are inserting
                 //    - mask SWA, using current max pos for that sequence in the cache
                 //                always insert in the cell with minimum pos
-                bool can_use = cells.is_empty(idx);
-
-                if (!can_use && cells.seq_count(idx) == 1) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
-
-                    // (disabled) causal mask
-                    // note: it's better to purge any "future" tokens beforehand
-                    //if (cells.seq_has(idx, seq_id)) {
-                    //    can_use = pos_cell >= pos;
-                    //}
-
-                    if (!can_use) {
-                        const llama_seq_id seq_id_cell = cells.seq_get(idx);
-
-                        // SWA mask
-                        if (pos_cell >= (llama_pos) n_swa_sink &&
-                            llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
-                            can_use = true;
-                        }
-                    }
-                } else if (!can_use && swa_shared_reuse && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
-                    // upstream #32309: the cell is shared by several sequences (e.g. a common prompt copied with seq_cp in a
-                    // unified cache): reuse it once it is SWA-masked for every one of them. Without this the shared cells stay
-                    // occupied forever and the SWA cache runs out of slots once the shared prefix grows past the padding.
-                    // The attention sinks [0, n_swa_sink) are kept, as for a single owner. Kill switch LLAMA_KV_SWA_SHARED_REUSE=0.
-                    const llama_pos pos_cell = cells.pos_get(idx);
-                    const auto &    seq_set  = cells.seq_get_all(idx);
-
-                    can_use = pos_cell >= (llama_pos) n_swa_sink;
-                    for (uint32_t seq_id_cell = 0; can_use && seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
-                        if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
-                            can_use = false;
-                        }
-                    }
-                    if (can_use) {
-                        static std::atomic<bool> logged { false };
-                        if (!logged.exchange(true)) {
-                            LLAMA_LOG_INFO("[SWASHARE] ENGAGED: reusing an SWA-masked cell shared by %d sequences (pos %d, upstream #32309)\n",
-                                    cells.seq_count(idx), pos_cell);
-                        }
-                    }
-                }
+                bool can_use = cells.is_empty(idx) || cell_swa_reusable(cells, idx);
 
                 if (!scratch.limits.empty() && idx >= scratch.limits[seq_to_stream[seq_id]]) {
                     can_use = false;
@@ -13123,12 +13122,14 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo.s1 = strm;
             sinfo.strm[0] = strm;
 
-            // seq_rm above freed exactly the cells this sequence held. anything else in the way
-            // is a cache that had already drifted, which this restore must not paper over
+            // seq_rm above freed exactly the cells this sequence held. the other cache's find_slot() may also have taken
+            // cells the sliding window masks, which this cache still holds too: apply_ubatch() below purges them here as
+            // it did there. anything else in the way is a cache that had already drifted, which this restore must not
+            // paper over
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
-                if (idx >= cells.size() || !cells.is_empty(idx)) {
+                if (idx >= cells.size() || (!cells.is_empty(idx) && !cell_swa_reusable(cells, idx))) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
                     return false;
                 }

@@ -1,3 +1,4 @@
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
@@ -178,6 +179,117 @@ static void test_kv_purge_extra_shared_owner() {
     printf("kv-dryrun purge_extra lists the cells of every owner of a reused shared cell\n");
 }
 
+// [Q4RESTORE4U] A second cache that mirrors the first one's restored cells (the hybrid_idx indexer beside its attention
+// cache) in a unified sliding-window cache: the first cache's find_slot() may reuse a window-masked cell that another
+// sequence still occupies, so the mirror has to reuse it too (and purge it the same way) instead of refusing the restore.
+struct kv_test_write : llama_io_write_i {
+    std::vector<uint8_t> data;
+    void write(const void * src, size_t size) override {
+        const auto * p = static_cast<const uint8_t *>(src);
+        data.insert(data.end(), p, p + size);
+    }
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        data.resize(data.size() + size);
+        ggml_backend_tensor_get(tensor, data.data() + data.size() - size, offset, size);
+    }
+    size_t n_bytes() override { return data.size(); }
+};
+
+struct kv_test_read : llama_io_read_i {
+    const std::vector<uint8_t> & data;
+    size_t pos = 0;
+    explicit kv_test_read(const std::vector<uint8_t> & data) : data(data) {}
+    const uint8_t * take(size_t size) {
+        GGML_ASSERT(pos + size <= data.size());
+        pos += size;
+        return data.data() + pos - size;
+    }
+    void read(void * dst, size_t size) override { memcpy(dst, take(size), size); }
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        ggml_backend_tensor_set(tensor, take(size), offset, size);
+    }
+    size_t n_bytes() override { return pos; }
+    size_t n_left() override { return data.size() - pos; }
+};
+
+// cells, positions and cell indices of one sequence
+static std::vector<uint8_t> kv_test_save(llama_kv_cache & kv, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    kv_test_write io;
+    kv.state_write(io, seq_id, flags);
+    return io.data;
+}
+
+static void test_kv_swa_mirrored_restore() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+
+    const uint32_t kv_size = 256; // the cache pads smaller sizes up
+    const uint32_t n_swa   = 32;
+
+    const auto make = [&]() {
+        auto kv = std::make_unique<llama_kv_cache>(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 4, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv->get_size() == kv_size);
+        kv->clear(true);
+        return kv;
+    };
+    auto attn = make();
+    auto idx  = make();
+
+    const auto add = [&](llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        for (llama_pos pos = p0; pos < p1; ++pos) {
+            GGML_ASSERT(kv_add_one(*attn, seq_id, pos));
+            GGML_ASSERT(kv_add_one(*idx,  seq_id, pos));
+        }
+    };
+
+    // sequence 0: save it, then drop it (an idle slot going to the prompt cache)
+    add(0, 0, 40);
+    const auto saved_attn = kv_test_save(*attn, 0, 0);
+    const auto saved_idx  = kv_test_save(*idx,  0, 0);
+    attn->seq_rm(0, -1, -1);
+    idx->seq_rm(0, -1, -1);
+
+    // sequence 1 fills most of the ring and keeps its out-of-window cells
+    add(1, 0, 240);
+
+    const auto restore = [&](llama_kv_cache & a, llama_kv_cache & b) {
+        llama_kv_cache::slot_info_vec_t sinfos;
+        kv_test_read ra(saved_attn);
+        a.state_read_sinfo(ra, 0, 0, &sinfos, nullptr);
+        kv_test_read rb(saved_idx);
+        b.state_read_sinfo(rb, 0, 0, nullptr, &sinfos);
+    };
+    restore(*attn, *idx);
+
+    for (llama_seq_id s = 0; s < 2; ++s) {
+        GGML_ASSERT(attn->seq_pos_min(s) == idx->seq_pos_min(s));
+        GGML_ASSERT(attn->seq_pos_max(s) == idx->seq_pos_max(s));
+        // same cells at the same indices
+        GGML_ASSERT(kv_test_save(*attn, s, LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) ==
+                    kv_test_save(*idx,  s, LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT));
+    }
+    GGML_ASSERT(attn->seq_pos_max(0) == 39 && attn->seq_pos_max(1) == 239);
+    GGML_ASSERT(attn->seq_pos_max(0) - attn->seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+    GGML_ASSERT(attn->seq_pos_min(1) > 0); // the restore did take masked cells of sequence 1
+
+    // a mirror that has really drifted (an in-window cell the first cache does not hold) is still refused
+    auto attn2 = make();
+    auto idx2  = make();
+    for (llama_pos pos = 0; pos < 8; ++pos) {
+        GGML_ASSERT(kv_add_one(*idx2, 1, pos));
+    }
+    bool threw = false;
+    try {
+        restore(*attn2, *idx2);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    GGML_ASSERT(threw);
+    GGML_ASSERT(idx2->seq_pos_min(1) == 0 && idx2->seq_pos_max(1) == 7);
+    printf("kv-cache mirrored SWA restore reuses masked cells and stays in step\n");
+}
+
 int main() {
     llama_backend_init();
 
@@ -265,6 +377,7 @@ int main() {
 
     test_kv_cells_seq_rm_matches_scan();
     test_kv_swa_shared_prefix_reuse();
+    test_kv_swa_mirrored_restore();
     test_kv_purge_extra_shared_owner();
 
     llama_backend_free();
