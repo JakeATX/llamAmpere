@@ -79,6 +79,9 @@ struct common_spec_xtree_calib {
     double  a_obs[ND]       = {};  // decayed sum of the true alpha of the used q
     double  a_est[ND]       = {};  // decayed sum of the drafter-estimated alpha (sum min(p_hat, q))
     double  w_a[ND]         = {};  // decayed weight of the accept model (tree columns and chain rounds)
+    // branch yield per child kind (0 = fixed lattice child, 1 = prompt-match child): decayed hits vs decayed estimated
+    // take chances of the children whose parent the walk reached
+    double  g_obs[2] = {}, g_est[2] = {}, g_w[2] = {};
     double  decay           = 0.998;
     int32_t min_obs         = 64;
     uint64_t n_obs          = 0;
@@ -89,6 +92,8 @@ struct common_spec_xtree_calib {
     void pick(int depth, float & ts, float & trim) const;
     // multiplier on the drafter-estimated acceptance (observed / estimated), 1 until there is data
     float beta(int depth) const;
+    // multiplier on the estimated take chance of fixed (kind 0) / prompt-match (kind 1) children, 1 until there is data
+    float gamma(int kind) const;
 };
 
 // one lattice view: rows 1..n_pos at lattice + i * stride, row = [ cand[k] as float ids, scores[k * k] predecessor-major ]
@@ -191,3 +196,8 @@ void common_spec_xtree_observe(common_spec_xtree_calib & cal, const common_spec_
 // accepted. Updates only the accept model (one accept/reject outcome per verified depth), so the reach estimates
 // keep learning while the trees stay chain-sized.
 void common_spec_xtree_observe_chain(common_spec_xtree_calib & cal, const common_spec_xtree & xt, int32_t n_accepted);
+
+// Feed the branch-yield model from one walk over the tree: every fixed / prompt-match child of a column the walk reached
+// was taken or not; the estimate is its reach over its parent's reach.
+void common_spec_xtree_observe_walk(common_spec_xtree_calib & cal, const common_spec_xtree & xt,
+        const common_spec_xtree_walk_result & w);

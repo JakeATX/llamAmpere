@@ -121,6 +121,13 @@ float common_spec_xtree_calib::beta(int depth) const {
     return (float) std::max(0.3, std::min(1.5, a_obs[b] / a_est[b]));
 }
 
+float common_spec_xtree_calib::gamma(int kind) const {
+    if (g_w[kind] < (double) min_obs || g_est[kind] <= 0.0) {
+        return 1.0f;
+    }
+    return (float) std::max(0.02, std::min(1.5, g_obs[kind] / g_est[kind]));
+}
+
 //
 // proposal
 //
@@ -412,7 +419,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
                 const float rej     = std::max(0.0f, 1.0f - v.alpha_hat);
                 const float rej_raw = std::max(1e-6f, 1.0f - (float) std::min(1.0, a));
                 for (size_t j = 0; j < res.size() && (int32_t) j < cfg.max_fixed; ++j) {
-                    const float wj = std::min(1.0f, rej * res[j].first / rej_raw);
+                    const float wj = std::min(1.0f, rej * res[j].first / rej_raw) * (prm.calib ? prm.calib->gamma(0) : 1.0f);
                     heap.push({ v.reach * wj, seq++, id, XTREE_FIXED, (llama_token) r[res[j].second], res[j].second, wj });
                 }
             }
@@ -439,6 +446,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
                 } else {
                     wt = prior;
                 }
+                wt *= prm.calib ? prm.calib->gamma(1) : 1.0f;
                 if (wt > 0.0f) {
                     heap.push({ v.reach * wt, seq++, id, XTREE_SUFFIX, t, s_t, wt });
                 }
@@ -794,5 +802,29 @@ void common_spec_xtree_observe_chain(common_spec_xtree_calib & cal, const common
         cal.w_a[b]   = cal.w_a[b] * cal.decay + 1.0;
         cal.a_obs[b] = cal.a_obs[b] * cal.decay + (c < n_accepted ? 1.0 : 0.0);
         cal.a_est[b] = cal.a_est[b] * cal.decay + xt.ahat[c];
+    }
+}
+
+void common_spec_xtree_observe_walk(common_spec_xtree_calib & cal, const common_spec_xtree & xt,
+        const common_spec_xtree_walk_result & w) {
+    const int32_t n = (int32_t) xt.size();
+    if (n == 0 || w.tokens.empty()) {
+        return;
+    }
+    // parent column of each emitted token: tokens[0] at column 0, tokens[j + 1] at cols[j]
+    for (size_t i = 0; i < w.tokens.size(); ++i) {
+        const int32_t pc = i == 0 ? 0 : (i - 1 < w.cols.size() ? w.cols[i - 1] : -1);
+        if (pc < 0 || pc >= n || xt.reach[pc] <= 0.0f) {
+            continue;
+        }
+        for (int32_t c = pc + 1; c < n; ++c) {
+            if (xt.tree.parent[c] != pc || xt.drawn[pc] == c || (xt.kind[c] != XTREE_FIXED && xt.kind[c] != XTREE_SUFFIX)) {
+                continue;
+            }
+            const int k = xt.kind[c] == XTREE_FIXED ? 0 : 1;
+            cal.g_w[k]   = cal.g_w[k] * cal.decay + 1.0;
+            cal.g_obs[k] = cal.g_obs[k] * cal.decay + (w.tokens[i] == xt.tree.tok[c] ? 1.0 : 0.0);
+            cal.g_est[k] = cal.g_est[k] * cal.decay + std::min(1.0f, xt.reach[c] / xt.reach[pc]);
+        }
     }
 }

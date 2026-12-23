@@ -16328,6 +16328,9 @@ private:
                                     pre.push_back(y);
                                     return st;
                                 });
+                        if (cal != nullptr) {
+                            common_spec_xtree_observe_walk(*cal, xt, w);
+                        }
                         // the leading chain columns are the chain's accepted drafts; the rest is a branch. k stops at the
                         // chain length: in pre-order the last chain node's first fixed/prompt-match child is column L+1,
                         // which is a branch column, not a draft.
