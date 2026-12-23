@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <thread>
@@ -2318,10 +2319,28 @@ bool llama_ot_skipped_for_kept_mtp(const char * pat, ggml_backend_buffer_type_t 
 bool llama_model_loader::embd_host_enabled() {
     const char * e = getenv("LLAMA_EMBD_HOST");
     if (!e || !*e) {
+        return true;
+    }
+    if (std::isdigit((unsigned char) e[0]) || ((e[0] == '-' || e[0] == '+') && std::isdigit((unsigned char) e[1]))) {
+        return std::atoi(e) != 0;
+    }
+    auto ieq = [](const char * a, const char * b) {
+        while (*a && *b) {
+            if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (ieq(e, "off") || ieq(e, "false") || ieq(e, "no")) {
         return false;
     }
-    return std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 ||
-           std::strcmp(e, "true") == 0 || std::strcmp(e, "yes") == 0;
+    if (ieq(e, "on") || ieq(e, "true") || ieq(e, "yes")) {
+        return true;
+    }
+    return true;
 }
 
 // the kept-on-GPU MTP condition (load_mtp, an MTP block on a GPU layer, no env opt-out): shared with the Nano RAM estimator
@@ -2515,39 +2534,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             ggml_backend_dev_type(buft_list->front().first) != GGML_BACKEND_DEVICE_TYPE_CPU;
         const bool mtp_keep_gpu = llama_mtp_kept_on_gpu(load_mtp, is_mtp_layer, layer_has_gpu);
 
-        // [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host: keep untied token_embd.weight in plain host RAM
-        // (even if a broad -ot override targets CUDA). Never touch tied embeddings (no separate output.weight)
-        // or the TENSOR_DUPLICATED output head tensor.
-        if (embd_host_enabled() && tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED)) {
-            bool has_separate_output = false;
-            if (!files.empty()) {
-                has_separate_output = get_tensor_meta("output.weight") != nullptr;
-            } else if (tensor_source != nullptr) {
-                ggml_type out_type = GGML_TYPE_COUNT;
-                std::array<int64_t, GGML_MAX_DIMS> out_ne = { 1, 1, 1, 1 };
-                has_separate_output = get_tensor_info("output.weight", out_type, out_ne);
-            } else if (metadata != nullptr) {
-                has_separate_output = gguf_find_tensor(metadata, "output.weight") != -1;
-            }
-            if (has_separate_output) {
-                buft = ggml_backend_cpu_buffer_type();
-                static std::atomic<int> logged_host{-1};
-                if (llama_log_once(logged_host)) {
-                    LLAMA_LOG_INFO("%s: [EMBD_HOST] keeping untied %s (%.1f MiB %s) in host RAM (%s)\n",
-                            __func__, tn.str().c_str(), ggml_nbytes(t_meta) / 1048576.0,
-                            ggml_type_name(t_meta->type), ggml_backend_buft_name(buft));
-                }
-            } else {
-                static std::atomic<int> logged_tied{-1};
-                if (llama_log_once(logged_tied)) {
-                    LLAMA_LOG_WARN("%s: [EMBD_HOST] model has tied embeddings (no separate output.weight); "
-                            "declining host override so the LM head stays on GPU\n", __func__);
-                }
-            }
-        }
-
         // check overrides
-        if (!buft && tensor_buft_overrides) {
+        if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 if (mtp_keep_gpu && llama_ot_skipped_for_kept_mtp(overrides->pattern, overrides->buft, tn.bid)) {
@@ -2597,6 +2585,45 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                             ggml_nbytes(t_meta) / 1024 / 1024, ggml_type_name(t_meta->type),
                             buft ? ggml_backend_buft_name(buft) : "none");
                     break;
+                }
+            }
+        }
+
+        // [EMBD_HOST] Default ON (disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
+        // keep untied token_embd.weight in plain host RAM on CUDA when no explicit -ot override matched.
+        // Never touch tied embeddings (no separate output.weight / output_tier_map) or TENSOR_DUPLICATED output heads.
+        if (!buft && layer_has_gpu && embd_host_enabled() &&
+                tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED) &&
+                buft_list->front().first != nullptr &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(buft_list->front().first)), "CUDA") == 0) {
+            auto has_tensor = [&](const char * name) -> bool {
+                if (!files.empty()) {
+                    return get_tensor_meta(name) != nullptr;
+                }
+                if (tensor_source != nullptr) {
+                    ggml_type out_type = GGML_TYPE_COUNT;
+                    std::array<int64_t, GGML_MAX_DIMS> out_ne = { 1, 1, 1, 1 };
+                    return get_tensor_info(name, out_type, out_ne);
+                }
+                if (metadata != nullptr) {
+                    return gguf_find_tensor(metadata, name) != -1;
+                }
+                return false;
+            };
+            const bool has_separate_output = has_tensor("output.weight") || has_tensor("output_tier_map");
+            if (has_separate_output) {
+                buft = ggml_backend_cpu_buffer_type();
+                static std::atomic<int> logged_host{-1};
+                if (llama_log_once(logged_host)) {
+                    LLAMA_LOG_INFO("%s: [EMBD_HOST] keeping untied %s (%.1f MiB %s) in host RAM (%s)\n",
+                            __func__, tn.str().c_str(), ggml_nbytes(t_meta) / 1048576.0,
+                            ggml_type_name(t_meta->type), ggml_backend_buft_name(buft));
+                }
+            } else {
+                static std::atomic<int> logged_tied{-1};
+                if (llama_log_once(logged_tied)) {
+                    LLAMA_LOG_INFO("%s: [EMBD_HOST] model has tied embeddings (no separate output.weight); "
+                            "keeping %s on GPU\n", __func__, tn.str().c_str());
                 }
             }
         }
