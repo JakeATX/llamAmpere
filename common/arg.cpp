@@ -4468,7 +4468,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params &, bool value) { common_set_env("GGML_MOE_CPU_SPLIT", value ? "1" : "0"); }
     ));
     add_opt(common_arg(
-        {"--embd-host"}, {"--no-embd-host", "--embd-gpu"},
+        {"--embd-host"}, {"--embd-gpu", "--no-embd-host"},
         "keep untied token_embd.weight pinned in host RAM and serve small GET_ROWS lookups directly on CUDA "
         "via zero-copy mapped host memory (default: on; safely declines tied embeddings)",
         [](common_params &, bool value) { common_set_env("LLAMA_EMBD_HOST", value ? "1" : "0"); }
