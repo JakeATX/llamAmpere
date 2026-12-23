@@ -23282,7 +23282,6 @@ static bool ggml_cuda_q4p_side_enabled() {
 
 // [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host (default ON; disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
 // zero-copy CUDA GET_ROWS for pinned untied token_embd.weight up to LLAMA_EMBD_HOST_MAX_ROWS (default 32).
-static bool ggml_cuda_env_enabled_default(const char * name, bool default_val);
 static bool ggml_cuda_embd_host_enabled() {
     static const bool on = ggml_cuda_env_enabled_default("LLAMA_EMBD_HOST", true);
     return on;
@@ -23372,7 +23371,7 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
         if (restore_dev && cudaSetDevice(prev_dev) != cudaSuccess) {
             (void) cudaGetLastError();
         }
-        if (derr != cudaSuccess || dev_ptr == nullptr || dev_ptr != src0->data) {
+        if (derr != cudaSuccess || dev_ptr == nullptr) {
             return false;
         }
     }

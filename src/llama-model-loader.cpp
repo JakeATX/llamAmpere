@@ -2590,12 +2590,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // [EMBD_HOST] Default ON (disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
-        // keep untied token_embd.weight in plain host RAM on CUDA when no explicit -ot override matched.
+        // keep untied token_embd.weight in plain host RAM on CUDA when no explicit -ot override matched
+        // (avoids CUDA_Host under --load-mode none so load_tensors can pin it for zero-copy CUDA GET_ROWS).
         // Never touch tied embeddings (no separate output.weight / output_tier_map) or TENSOR_DUPLICATED output heads.
-        if (!buft && layer_has_gpu && embd_host_enabled() &&
-                tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED) &&
-                buft_list->front().first != nullptr &&
-                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(buft_list->front().first)), "CUDA") == 0) {
+        const bool output_has_cuda = buft_list_output != nullptr && buft_list_output != buft_list_cpu &&
+                !buft_list_output->empty() && buft_list_output->front().first != nullptr &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(buft_list_output->front().first)), "CUDA") == 0;
+        if (!buft && output_has_cuda && embd_host_enabled() &&
+                tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED)) {
             auto has_tensor = [&](const char * name) -> bool {
                 if (!files.empty()) {
                     return get_tensor_meta(name) != nullptr;
@@ -2623,7 +2625,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 static std::atomic<int> logged_tied{-1};
                 if (llama_log_once(logged_tied)) {
                     LLAMA_LOG_INFO("%s: [EMBD_HOST] model has tied embeddings (no separate output.weight); "
-                            "keeping %s on GPU\n", __func__, tn.str().c_str());
+                            "leaving %s at default buffer placement\n", __func__, tn.str().c_str());
                 }
             }
         }

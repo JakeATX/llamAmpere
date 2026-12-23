@@ -4659,16 +4659,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // pin untied host-resident token_embd.weight read-only so small CUDA GET_ROWS lookups read zero-copy
     // over PCIe with zero extra VRAM and no CPU graph split.
     // Stored in pimpl->borrowed_host_locks so teardown unpins before ctxs_bufs and mappings are freed.
-    if (llama_model_loader::embd_host_enabled() && tok_embd != nullptr) {
+    const bool output_is_cuda = n_gpu_layers > 0 && pimpl->dev_output.dev != nullptr &&
+            ggml_backend_dev_type(pimpl->dev_output.dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(pimpl->dev_output.dev)), "CUDA") == 0;
+    if (llama_model_loader::embd_host_enabled() && output_is_cuda && tok_embd != nullptr) {
         const bool has_separate_output =
                 (output != nullptr && output != tok_embd && output->data != tok_embd->data &&
                         std::strcmp(output->name, tok_embd->name) != 0) ||
                 output_tier[0] != nullptr;
+        const bool is_cuda_host = tok_embd->buffer != nullptr &&
+                std::strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(tok_embd->buffer)), "CUDA_Host") != nullptr;
         if (!has_separate_output) {
             LLAMA_LOG_INFO("%s: [EMBD_HOST] tied or missing separate output head; skipping CUDA host pin for %s\n",
                     __func__, tok_embd->name);
         } else if (tok_embd->buffer == nullptr || !ggml_backend_buffer_is_host(tok_embd->buffer)) {
             LLAMA_LOG_INFO("%s: [EMBD_HOST] %s is not in a host buffer (explicit override); skipping CUDA host pin\n",
+                    __func__, tok_embd->name);
+        } else if (is_cuda_host) {
+            LLAMA_LOG_INFO("%s: [EMBD_HOST] %s is in CUDA_Host buffer (already pinned); skipping duplicate host registration\n",
                     __func__, tok_embd->name);
         } else if (tok_embd->data != nullptr && tok_embd->ne[2] == 1 && tok_embd->ne[3] == 1 &&
                 tok_embd->nb[0] == ggml_type_size(tok_embd->type) &&
