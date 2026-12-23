@@ -48,6 +48,15 @@
 
 namespace fs = std::filesystem;
 
+// cmd.exe strips the first and last quote of a command line that starts with a quoted path: wrap the whole line once more.
+static int run_cmd(const char * cmd) {
+#if defined(_WIN32)
+    return std::system((std::string("\"") + cmd + "\"").c_str());
+#else
+    return std::system(cmd);
+#endif
+}
+
 static int g_failures = 0;
 
 #define AMP_CHECK(cond, msg) do { \
@@ -1636,11 +1645,7 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     };
 
     auto run_shell = [](const std::string & cmd) -> int {
-#if defined(_WIN32)
-        return std::system(("\"" + cmd + "\"").c_str());
-#else
-        return std::system(cmd.c_str());
-#endif
+        return run_cmd(cmd.c_str());
     };
 
     // Run 1: full encode + keep checkpoint shards
@@ -1804,7 +1809,7 @@ static void test_v10_presets_and_plan_cli(const std::string & self_exe) {
     const fs::path plan_p = tmp_dir / "plan.txt";
     const fs::path plan2_p = tmp_dir / "plan2.txt";
 
-    const int rc1 = std::system((qb + " --preset balanced46 --dump-plan \"" + plan_p.string() + "\" > \"" + (tmp_dir / "l1.txt").string() + "\" 2>&1").c_str());
+    const int rc1 = run_cmd((qb + " --preset balanced46 --dump-plan \"" + plan_p.string() + "\" > \"" + (tmp_dir / "l1.txt").string() + "\" 2>&1").c_str());
     const std::string l1 = read_all(tmp_dir / "l1.txt");
     const std::string p1 = read_all(plan_p);
     AMP_CHECK(rc1 == 0 &&
@@ -1814,19 +1819,19 @@ static void test_v10_presets_and_plan_cli(const std::string & self_exe) {
               p1.find("output.weight ai8h") != std::string::npos,
               "--dump-plan writes token_embd.weight q8_0 and output.weight ai8h at balanced46");
 
-    const int rc2 = std::system((qb + " --preset hq65 > \"" + (tmp_dir / "l2.txt").string() + "\" 2>&1").c_str());
+    const int rc2 = run_cmd((qb + " --preset hq65 > \"" + (tmp_dir / "l2.txt").string() + "\" 2>&1").c_str());
     const std::string l2 = read_all(tmp_dir / "l2.txt");
     AMP_CHECK(rc2 == 0 &&
               l2.find("Preset 'hq65': bpw=6.50 always_on_ai8h=ON quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=q8_0 cal_w=1.5/1.5") != std::string::npos,
               "--preset hq65 selects ai8h + q8_0 embedding + 1.5/1.5 weights");
 
-    const int rc_ag = std::system((qb + " --preset agentic > \"" + (tmp_dir / "lag.txt").string() + "\" 2>&1").c_str());
+    const int rc_ag = run_cmd((qb + " --preset agentic > \"" + (tmp_dir / "lag.txt").string() + "\" 2>&1").c_str());
     const std::string lag = read_all(tmp_dir / "lag.txt");
     AMP_CHECK(rc_ag == 0 &&
               lag.find("Preset 'agentic': bpw=4.60 always_on_ai8h=OFF quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=q8_0 cal_w=4.0/3.0") != std::string::npos,
               "--preset agentic opts into 4.0/3.0 structural/entropy weights");
 
-    const int rc3 = std::system((qb + " --preset dense55 --bpw 4.8 --no-always-on-ai8h --embd-fmt keep > \"" + (tmp_dir / "l3.txt").string() + "\" 2>&1").c_str());
+    const int rc3 = run_cmd((qb + " --preset dense55 --bpw 4.8 --no-always-on-ai8h --embd-fmt keep > \"" + (tmp_dir / "l3.txt").string() + "\" 2>&1").c_str());
     const std::string l3 = read_all(tmp_dir / "l3.txt");
     AMP_CHECK(rc3 == 0 &&
               l3.find("Preset 'dense55': bpw=4.80 always_on_ai8h=OFF quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=keep cal_w=1.5/1.5") != std::string::npos,
@@ -1839,7 +1844,7 @@ static void test_v10_presets_and_plan_cli(const std::string & self_exe) {
         pof << "token_embd.weight q6_k # allow explicit q6_k embed\n";
         pof << "blk.0.ffn_gate.weight q6_k\n";
     }
-    const int rc4 = std::system((qb + " --bpw 4.0 --plan-file \"" + plan_p.string() + "\" --dump-plan \"" + plan2_p.string() + "\" > \"" + (tmp_dir / "l4.txt").string() + "\" 2>&1").c_str());
+    const int rc4 = run_cmd((qb + " --bpw 4.0 --plan-file \"" + plan_p.string() + "\" --dump-plan \"" + plan2_p.string() + "\" > \"" + (tmp_dir / "l4.txt").string() + "\" 2>&1").c_str());
     const std::string p2 = read_all(plan2_p);
     AMP_CHECK(rc4 == 0 &&
               p2.find("token_embd.weight q6_K") != std::string::npos &&
@@ -1854,7 +1859,7 @@ static void test_v10_presets_and_plan_cli(const std::string & self_exe) {
             std::ofstream pof(pp, std::ios::binary | std::ios::trunc);
             pof << content;
         }
-        return std::system((qb + " " + extra_flags + " --plan-file \"" + pp.string() + "\" > \"" +
+        return run_cmd((qb + " " + extra_flags + " --plan-file \"" + pp.string() + "\" > \"" +
                             (tmp_dir / ("lp_" + std::to_string(tag) + ".txt")).string() + "\" 2>&1").c_str());
     };
     AMP_CHECK(run_plan_case("dup", "blk.0.ffn_gate.weight q8_0\nblk.0.ffn_gate.weight q6_k\n", "--bpw 4.0", 1) != 0,
@@ -1878,7 +1883,7 @@ static void test_v10_presets_and_plan_cli(const std::string & self_exe) {
     AMP_CHECK(run_plan_case("fixed_force", "blk.0.hc_attn_up.weight ai65nl\n", "--bpw 4.6 --force-plan", 9) == 0,
               "--force-plan allows fixed structural tensor override");
     {
-        const int rc_alias = std::system((qb + " --bpw 4.0 --dump-plan \"" + src_gguf.string() + "\" > \"" + (tmp_dir / "lalias.txt").string() + "\" 2>&1").c_str());
+        const int rc_alias = run_cmd((qb + " --bpw 4.0 --dump-plan \"" + src_gguf.string() + "\" > \"" + (tmp_dir / "lalias.txt").string() + "\" 2>&1").c_str());
         AMP_CHECK(rc_alias != 0 && fs::file_size(src_gguf) > 1000u,
                   "--dump-plan rejects aliasing -m model path without clobbering");
         // 6M allocatable FFN params: ~2.6 MiB base + 16 MiB header = ~18.6 MiB < 19.5 MiB, while Q8_0 gate+up pushes to ~21.5 MiB!
@@ -2019,7 +2024,7 @@ static void test_mixed_nvfp4_q8_bf16_calibration_and_quant(const std::string & s
         const std::string cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_gguf.string() +
                                 "\" --bpw 3.0 --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0" +
                                 (cpu_only ? " --cpu-only -t 8" : "") + " > \"" + (tmp_dir / "mix.log").string() + "\" 2>&1";
-        const int rc = std::system(cmd.c_str());
+        const int rc = run_cmd(cmd.c_str());
         AMP_CHECK(rc == 0 && fs::exists(out_gguf), "e2e mixed BF16+Q8+NVFP4 quantization succeeded");
         fs::remove_all(tmp_dir, ec);
     }
@@ -4793,21 +4798,21 @@ static void test_yaqa_v2_moe_diag_and_kld_diag_cli(const std::string & self_exe)
                 return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             };
             const std::string qb = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" --no-cal --allow-unweighted --dry-run";
-            const int rc1 = std::system((qb + " --cal-tier moe4m > \"" + (tmp_cli / "o1.txt").string() + "\" 2>&1").c_str());
+            const int rc1 = run_cmd((qb + " --cal-tier moe4m > \"" + (tmp_cli / "o1.txt").string() + "\" 2>&1").c_str());
             const std::string o1 = read_all(tmp_cli / "o1.txt");
             AMP_CHECK(rc1 == 0 && o1.find("Calibration tier 'moe4m': cal_tokens=4194304 yaqa_tokens=1048576 yaqa_draws=2 moe_diag=ON") != std::string::npos,
                       "--cal-tier moe4m resolves 4M cal & 1M yaqa tokens");
 
-            const int rc2 = std::system((qb + " --cal-tokens 2097152 --cal-tier flagship --yaqa-draws 4 --no-yaqa-moe-diag > \"" + (tmp_cli / "o2.txt").string() + "\" 2>&1").c_str());
+            const int rc2 = run_cmd((qb + " --cal-tokens 2097152 --cal-tier flagship --yaqa-draws 4 --no-yaqa-moe-diag > \"" + (tmp_cli / "o2.txt").string() + "\" 2>&1").c_str());
             const std::string o2 = read_all(tmp_cli / "o2.txt");
             AMP_CHECK(rc2 == 0 && o2.find("Calibration tier 'flagship': cal_tokens=2097152 yaqa_tokens=1048576 yaqa_draws=4 moe_diag=OFF") != std::string::npos,
                       "explicit --cal-tokens overrides --cal-tier flagship + yaqa draws/moe_diag");
 
-            const int rc_bad = std::system((qb + " --yaqa-draws 9 > \"" + (tmp_cli / "o3.txt").string() + "\" 2>&1").c_str());
+            const int rc_bad = run_cmd((qb + " --yaqa-draws 9 > \"" + (tmp_cli / "o3.txt").string() + "\" 2>&1").c_str());
             AMP_CHECK(rc_bad != 0, "invalid --yaqa-draws 9 fails loudly");
 
             if (fs::exists(c_exe)) {
-                const int rc_cal = std::system(("\"" + c_exe.string() + "\" --help > \"" + (tmp_cli / "ch.txt").string() + "\" 2>&1").c_str());
+                const int rc_cal = run_cmd(("\"" + c_exe.string() + "\" --help > \"" + (tmp_cli / "ch.txt").string() + "\" 2>&1").c_str());
                 const std::string ch = read_all(tmp_cli / "ch.txt");
                 AMP_CHECK(rc_cal == 0 && ch.find("--cal-tier") != std::string::npos,
                           "llama-amp-cal --help advertises --cal-tier");
@@ -5746,9 +5751,9 @@ static void test_v10_sprint1_alloc_corpus_and_kld_cli(const std::string & self_e
         };
 #if !defined(_WIN32)
         const std::string common_args = " -m \"" + tiny_m.string() + "\" -ngl 0 -c 64 -b 32 -ub 32 -p \"abcdefghij klmnop qrstuv wxyz\"";
-        const int rbw = std::system(("KLD_MODE=write KLD_BASE=\"" + kbase.string() + "\" KLD_FULL_VOCAB=1 KLD_CONTRACT=unit_v10 KLD_STRIDE=2 \"" +
+        const int rbw = run_cmd(("KLD_MODE=write KLD_BASE=\"" + kbase.string() + "\" KLD_FULL_VOCAB=1 KLD_CONTRACT=unit_v10 KLD_STRIDE=2 \"" +
                                      kd_exe.string() + "\"" + common_args + " > \"" + (kdir / "write.log").string() + "\" 2>&1").c_str());
-        const int rbr = std::system(("KLD_MODE=read KLD_BASE=\"" + kbase.string() + "\" KLD_OUT=\"" + kcsv.string() +
+        const int rbr = run_cmd(("KLD_MODE=read KLD_BASE=\"" + kbase.string() + "\" KLD_OUT=\"" + kcsv.string() +
                                      "\" KLD_FULL_VOCAB=1 KLD_CONTRACT=unit_v10 KLD_STRIDE=2 KLD_FLIP_DIAG=1 \"" +
                                      kd_exe.string() + "\"" + common_args + " > \"" + klog.string() + "\" 2>&1").c_str());
         const std::string csv_txt = read_str(kcsv);
@@ -5759,7 +5764,7 @@ static void test_v10_sprint1_alloc_corpus_and_kld_cli(const std::string & self_e
                   "CPU llama-kld-depth emits base_margin CSV column and N/A for flip_p90% when n_p90==0");
 
         if (fs::exists(cal_exe)) {
-            const int rch = std::system(("\"" + cal_exe.string() + "\" --help > \"" + (kdir / "calh.txt").string() + "\" 2>&1").c_str());
+            const int rch = run_cmd(("\"" + cal_exe.string() + "\" --help > \"" + (kdir / "calh.txt").string() + "\" 2>&1").c_str());
             AMP_CHECK(rch == 0 && read_str(kdir / "calh.txt").find("--probe-file") != std::string::npos,
                       "llama-amp-cal --help advertises --probe-file");
         }
@@ -6359,7 +6364,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                     "\" --bpw 6.5 --always-on-ai8h --plan-file \"" + f_plan_moe.string() +
                     "\" --force-plan --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
                     (work / "qstud.log").string() + "\" 2>&1";
-                AMP_CHECK(std::system(qcmd.c_str()) == 0 && fs::exists(f_stud), "quantized student tiny_moe_a ok");
+                AMP_CHECK(run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud), "quantized student tiny_moe_a ok");
 
                 amp::AmpKlPolishOptions ko;
                 ko.teacher_model_path = f_moe_a.string();
@@ -6583,7 +6588,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                 const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_gemma_ple.string() + "\" -o \"" + f_stud_ple.string() +
                     "\" --bpw 6.5 --always-on-ai8h --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
                     (work / "qstud_ple.log").string() + "\" 2>&1";
-                AMP_CHECK(std::system(qcmd.c_str()) == 0 && fs::exists(f_stud_ple), "quantized student_ple ok");
+                AMP_CHECK(run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud_ple), "quantized student_ple ok");
 
                 amp::AmpKlPolishOptions ko;
                 ko.teacher_model_path = f_gemma_ple.string();
@@ -6667,7 +6672,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                     const std::string c_alias = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" -o \"" + f_out4.string() +
                         "\" -f \"" + alias_f.string() + "\" --dump-plan \"" + alias_f.string() + "\" --dry-run > \"" +
                         (work / "alias.log").string() + "\" 2>&1";
-                    const int rc_al = std::system(c_alias.c_str());
+                    const int rc_al = run_cmd(c_alias.c_str());
                     std::ifstream chk(alias_f);
                     const std::string content((std::istreambuf_iterator<char>(chk)), std::istreambuf_iterator<char>());
                     AMP_CHECK(rc_al != 0 && content == "KEEP_ME_SAFE",
@@ -6678,11 +6683,11 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                 {
                     const std::string c_dump = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" --no-cal --allow-unweighted --dry-run --dump-plan \"" +
                         f_plan.string() + "\" > \"" + (work / "dp.log").string() + "\" 2>&1";
-                    AMP_CHECK(std::system(c_dump.c_str()) == 0 && fs::exists(f_plan), "dump-plan on 4D GGUF ok");
+                    AMP_CHECK(run_cmd(c_dump.c_str()) == 0 && fs::exists(f_plan), "dump-plan on 4D GGUF ok");
 
                     const std::string c_rt = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" --no-cal --allow-unweighted --dry-run --no-yaqa --plan-file \"" +
                         f_plan.string() + "\" > \"" + (work / "rt.log").string() + "\" 2>&1";
-                    AMP_CHECK(std::system(c_rt.c_str()) == 0,
+                    AMP_CHECK(run_cmd(c_rt.c_str()) == 0,
                               "P1-16 & P2: unchanged 4D --dump-plan -> --plan-file roundtrip & --no-yaqa succeed");
 
                     // True 4D byte accounting test via allocator directly
@@ -6707,7 +6712,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                         { std::ofstream bof(f_badp, std::ios::binary | std::ios::trunc); bof.write(pbody.data(), (std::streamsize) pbody.size()); }
                         const std::string c_bad = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" --no-cal --allow-unweighted --dry-run --plan-file \"" +
                             f_badp.string() + "\" > \"" + (work / "bad4.log").string() + "\" 2>&1";
-                        AMP_CHECK(std::system(c_bad.c_str()) != 0,
+                        AMP_CHECK(run_cmd(c_bad.c_str()) != 0,
                                   "P1-16: changing 4D tensor dtype in --plan-file is rejected loudly");
                     }
                 }
@@ -6740,7 +6745,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
 #else
         "llama-amp-quantize";
 #endif
-    auto run_shell = [](const std::string & cmd) -> int { return std::system(cmd.c_str()); };
+    auto run_shell = [](const std::string & cmd) -> int { return run_cmd(cmd.c_str()); };
     auto read_all = [](const fs::path & p) -> std::string {
         std::ifstream ifs(p, std::ios::binary);
         return ifs ? std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()) : std::string();
@@ -7213,7 +7218,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
         AMP_CHECK(false, "test_m5_encode_cli needs llama-amp-quantize next to the test binary (build it): a green run must mean the CLI ran");
         return;
     }
-    auto run_shell = [](const std::string & cmd) -> int { return std::system(cmd.c_str()); };
+    auto run_shell = [](const std::string & cmd) -> int { return run_cmd(cmd.c_str()); };
     auto read_all = [](const f::path & p) -> std::string {
         std::ifstream ifs(p, std::ios::binary);
         return ifs ? std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()) : std::string();
@@ -7879,13 +7884,13 @@ static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
 #endif
     if (fs::exists(q_exe)) {
         const std::string base = "\"" + q_exe.string() + "\" -m /nonexistent.gguf --moe-bucket-auto ";
-        AMP_CHECK(std::system((base + "--moe-bucket-split 0.25 --dry-run" + null_red).c_str()) != 0,
+        AMP_CHECK(run_cmd((base + "--moe-bucket-split 0.25 --dry-run" + null_red).c_str()) != 0,
                   "moe-bucket-auto: CLI rejects --moe-bucket-auto + --moe-bucket-split");
-        AMP_CHECK(std::system((base + "--plan-file /tmp/x.plan --dry-run" + null_red).c_str()) != 0,
+        AMP_CHECK(run_cmd((base + "--plan-file /tmp/x.plan --dry-run" + null_red).c_str()) != 0,
                   "moe-bucket-auto: CLI rejects --moe-bucket-auto + --plan-file");
-        AMP_CHECK(std::system((base + "--moe-bucket-hot-type aif35_v3 --dry-run" + null_red).c_str()) != 0,
+        AMP_CHECK(run_cmd((base + "--moe-bucket-hot-type aif35_v3 --dry-run" + null_red).c_str()) != 0,
                   "moe-bucket-auto: CLI rejects --moe-bucket-auto + --moe-bucket-hot-type");
-        AMP_CHECK(std::system((base + "--moe-bucket-cold-type ait3_u2_512 --dry-run" + null_red).c_str()) != 0,
+        AMP_CHECK(run_cmd((base + "--moe-bucket-cold-type ait3_u2_512 --dry-run" + null_red).c_str()) != 0,
                   "moe-bucket-auto: CLI rejects --moe-bucket-auto + --moe-bucket-cold-type");
     }
     printf("  [PASS] test_mckp_joint_moe_bucket_auto (unsplit_kld=%.5f -> auto_kld=%.5f, split_layers=%zu, L2_bpw=%.2f > L4_bpw=%.2f)\n",
@@ -8118,17 +8123,17 @@ static void test_encode_quality_path(const char * self_exe) {
         const std::string qb = "\"" + q_exe.string() + "\"";
         const std::string out = (dir / "out.gguf").string();
         const std::string lg = (dir / "cli.txt").string();
-        AMP_CHECK(std::system((qb + " -m \"" + bf.string() + "\" -o \"" + out + "\" --no-cal --allow-unweighted --quality fast > \"" + lg + "\" 2>&1").c_str()) != 0 &&
+        AMP_CHECK(run_cmd((qb + " -m \"" + bf.string() + "\" -o \"" + out + "\" --no-cal --allow-unweighted --quality fast > \"" + lg + "\" 2>&1").c_str()) != 0 &&
                   !fs::exists(out), "non-draft fast/no-cal encode is refused and writes nothing");
         std::ifstream lf(lg); std::string txt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
         AMP_CHECK(txt.find("not a full-quality production encode") != std::string::npos && txt.find("--draft-encode") != std::string::npos,
                   "refusal names the missing stages and the --draft-encode escape");
         const std::string plan_o = (dir / "plan.txt").string();
-        AMP_CHECK(std::system((qb + " -m \"" + bf.string() + "\" -o \"" + out + "\" --bpw 4 --quality fast --no-cal --allow-unweighted --dump-plan \"" + plan_o + "\" > \"" + lg + "\" 2>&1").c_str()) != 0 &&
+        AMP_CHECK(run_cmd((qb + " -m \"" + bf.string() + "\" -o \"" + out + "\" --bpw 4 --quality fast --no-cal --allow-unweighted --dump-plan \"" + plan_o + "\" > \"" + lg + "\" 2>&1").c_str()) != 0 &&
                   !fs::exists(out) && !fs::exists(plan_o), "--dump-plan with -o does not bypass the production guard");
-        AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_full.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) == 0, "--check-release exits 0 on a full-quality file");
-        AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_fast.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a fast file");
-        AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_draft.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a draft file");
+        AMP_CHECK(run_cmd((qb + " --check-release \"" + (dir / "prov_full.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) == 0, "--check-release exits 0 on a full-quality file");
+        AMP_CHECK(run_cmd((qb + " --check-release \"" + (dir / "prov_fast.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a fast file");
+        AMP_CHECK(run_cmd((qb + " --check-release \"" + (dir / "prov_draft.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a draft file");
     }
 
     fs::remove_all(dir, ec);
@@ -8470,9 +8475,9 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
             "\" --bpw 6.5 --no-cal --allow-unweighted --draft-encode --quality fast --smoke-tokens 0 -t 4 --cpu-only --no-verify > \"" +
             (work / "qstud.log").string() + "\" 2>&1";
 #ifdef _WIN32
-        const bool q_ok = std::system(("\"" + qcmd + "\"").c_str()) == 0 && fs::exists(f_stud); // cmd.exe strips one outer quote pair
+        const bool q_ok = run_cmd(("\"" + qcmd + "\"").c_str()) == 0 && fs::exists(f_stud); // cmd.exe strips one outer quote pair
 #else
-        const bool q_ok = std::system(qcmd.c_str()) == 0 && fs::exists(f_stud);
+        const bool q_ok = run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud);
 #endif
         AMP_CHECK(q_ok, "LONGCAL quantized tiny student ok");
         if (q_ok) {
