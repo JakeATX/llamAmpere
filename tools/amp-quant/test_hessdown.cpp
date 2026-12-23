@@ -36,6 +36,15 @@
 #endif
 
 namespace f = std::filesystem;
+// cmd.exe strips the first and last quote of a command line that starts with a quoted path: wrap the whole line once more.
+static int run_cmd(const char * cmd) {
+#if defined(_WIN32)
+    return std::system((std::string("\"") + cmd + "\"").c_str());
+#else
+    return std::system(cmd);
+#endif
+}
+
 static int g_failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); ++g_failures; } } while (0)
 
@@ -511,7 +520,7 @@ static void test_quantize_e2e(const std::string & self, const f::path & work) {
     const std::string base = "\"" + quant.string() + "\" -m " + q(src) + " --cal " + q(cal) + " --plan-file " + q(plan) + " --force-plan --allow-flat-sens --target-bytes 40000000 --quality fast --draft-encode --smoke-tokens 0 --no-fold --cpu-only -t 2 --keep-work --work-dir " + q(work / "resume");
     auto run = [&](const std::string & extra, const f::path & out, const char * tag) {
         const f::path lg = work / (std::string(tag) + ".log");
-        const int rc = std::system((base + extra + " -o " + q(out) + " > " + q(lg) + " 2>&1").c_str());
+        const int rc = run_cmd((base + extra + " -o " + q(out) + " > " + q(lg) + " 2>&1").c_str());
         if (rc != 0) fprintf(stderr, "---- %s log ----\n%s\n", tag, read_all(lg).c_str());
         return rc;
     };
@@ -557,9 +566,9 @@ static void test_quantize_e2e(const std::string & self, const f::path & work) {
         const f::path deg_out = work / "o_deg.gguf";
         const std::string base_deg = "\"" + quant.string() + "\" -m " + q(src) + " --cal " + q(cal_deg) + " --plan-file " + q(plan) + " --force-plan --allow-flat-sens --target-bytes 40000000 --quality fast --draft-encode --smoke-tokens 0 --no-fold --cpu-only -t 2 --work-dir " + q(work / "wdeg");
         const f::path lg_ref = work / "deg_refuse.log", lg_ok = work / "deg_ok.log";
-        CHECK(std::system((base_deg + " -o " + q(deg_out) + " > " + q(lg_ref) + " 2>&1").c_str()) != 0 &&
+        CHECK(run_cmd((base_deg + " -o " + q(deg_out) + " > " + q(lg_ref) + " 2>&1").c_str()) != 0 &&
               has(read_all(lg_ref), "DEGRADED") && !f::exists(deg_out), "llama-amp-quantize refuses degraded main cal by default");
-        CHECK(std::system((base_deg + " --allow-degraded-cal -o " + q(deg_out) + " > " + q(lg_ok) + " 2>&1").c_str()) == 0 && f::exists(deg_out),
+        CHECK(run_cmd((base_deg + " --allow-degraded-cal -o " + q(deg_out) + " > " + q(lg_ok) + " 2>&1").c_str()) == 0 && f::exists(deg_out),
               "llama-amp-quantize accepts degraded main cal with --allow-degraded-cal");
         gguf_init_params gp = { true, nullptr };
         gguf_context * gd = gguf_init_from_file(deg_out.string().c_str(), gp);
@@ -618,7 +627,7 @@ static void test_quantize_e2e(const std::string & self, const f::path & work) {
     const f::path m5scan = sibling(self, "llama-m5-scan");
     if (f::exists(m5plan)) {
         const f::path lg = work / "m5plan_ovl.log";
-        const int rc = std::system(("\"" + m5plan.string() + "\" --cal " + q(ovl) + " --counts-out " + q(work / "c.txt") + " > " + q(lg) + " 2>&1").c_str());
+        const int rc = run_cmd(("\"" + m5plan.string() + "\" --cal " + q(ovl) + " --counts-out " + q(work / "c.txt") + " > " + q(lg) + " 2>&1").c_str());
         CHECK(rc != 0 && has(read_all(lg), "HESSDOWN overlay"), "llama-m5-plan refuses a HESSDOWN overlay as --cal");
         const f::path cal_deg_m5 = work / "m5_deg.ampcal";
         {
@@ -641,16 +650,16 @@ static void test_quantize_e2e(const std::string & self, const f::path & work) {
             CHECK(wm.open(cal_deg_m5.string(), meta, &err) && wm.write_hess_group(mkg(0, t0.name, LAT), &err) && wm.write_hess_group(mkg(1, t1.name, FF), &err) && wm.finalize(meta, &err), "write degraded m5 cal");
         }
         const f::path lg_deg = work / "m5plan_deg.log", lg_deg_ok = work / "m5plan_deg_ok.log";
-        CHECK(std::system(("\"" + m5plan.string() + "\" --cal " + q(cal_deg_m5) + " --counts-out " + q(work / "cd1.txt") + " > " + q(lg_deg) + " 2>&1").c_str()) != 0 &&
+        CHECK(run_cmd(("\"" + m5plan.string() + "\" --cal " + q(cal_deg_m5) + " --counts-out " + q(work / "cd1.txt") + " > " + q(lg_deg) + " 2>&1").c_str()) != 0 &&
               has(read_all(lg_deg), "DEGRADED"), "llama-m5-plan refuses a degraded cal by default");
-        CHECK(std::system(("\"" + m5plan.string() + "\" --cal " + q(cal_deg_m5) + " --allow-degraded-cal --experts " + std::to_string(NE) + " --counts-out " + q(work / "cd2.txt") + " > " + q(lg_deg_ok) + " 2>&1").c_str()) == 0 &&
+        CHECK(run_cmd(("\"" + m5plan.string() + "\" --cal " + q(cal_deg_m5) + " --allow-degraded-cal --experts " + std::to_string(NE) + " --counts-out " + q(work / "cd2.txt") + " > " + q(lg_deg_ok) + " 2>&1").c_str()) == 0 &&
               has(read_all(lg_deg_ok), "DEGRADED"), "llama-m5-plan accepts a degraded cal with --allow-degraded-cal and prints warning");
     } else {
         CHECK(false, "llama-m5-plan missing next to test-hessdown");
     }
     if (f::exists(m5scan)) {
         const f::path lg = work / "m5scan_ovl.log";
-        const int rc = std::system(("\"" + m5scan.string() + "\" -m " + q(src) + " --cal " + q(ovl) + " --mode proxy --tiers aif25 --out " + q(work / "s.tsv") + " > " + q(lg) + " 2>&1").c_str());
+        const int rc = run_cmd(("\"" + m5scan.string() + "\" -m " + q(src) + " --cal " + q(ovl) + " --mode proxy --tiers aif25 --out " + q(work / "s.tsv") + " > " + q(lg) + " 2>&1").c_str());
         CHECK(rc != 0 && has(read_all(lg), "HESSDOWN overlay"), "llama-m5-scan refuses a HESSDOWN overlay as --cal");
     } else {
         CHECK(false, "llama-m5-scan missing next to test-hessdown");

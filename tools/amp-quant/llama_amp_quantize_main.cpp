@@ -1145,7 +1145,12 @@ static SmokeStatus run_live_smoke_check(
 } // namespace
 
 int main(int argc, char ** argv) {
-    setvbuf(stdout, nullptr, _IOLBF, 0);   // progress lines must reach a redirected log as they happen
+    // progress lines must reach a redirected log as they happen
+#if defined(_WIN32)
+    setvbuf(stdout, nullptr, _IONBF, 0);   // the MSVC runtime has no line buffering and aborts on _IOLBF with size 0
+#else
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+#endif
     const auto t_start = std::chrono::steady_clock::now();
     const auto utc_now_iso = []() -> std::string {
         const std::time_t now_tt = std::time(nullptr);
