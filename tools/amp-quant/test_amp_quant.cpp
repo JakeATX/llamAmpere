@@ -7223,7 +7223,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
         std::ifstream ifs(p, std::ios::binary);
         return ifs ? std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()) : std::string();
     };
-    const int64_t LAT = 256, FF = 256, E = 64, NL = 2;
+    const int64_t LAT = 256, FF = 256, E = 28, NL = 2;
     uint32_t rng = 777u;
     auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
 
@@ -7285,7 +7285,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
             amp::AmpM5LayerPlan lp;
             lp.layer_idx = (int32_t) l; lp.n_expert = E;
             lp.is_hot.assign((size_t) E, 0);
-            for (int64_t e = 0; e < E; ++e) lp.is_hot[(size_t) e] = (l == 0) ? (e < 24) : (e % 4 == 0);
+            for (int64_t e = 0; e < E; ++e) lp.is_hot[(size_t) e] = (l == 0) ? (e < 24) : (e < 20);
             std::string err;
             if (!amp::amp_m5_build_perm(lp.is_hot, lp.perm, &lp.n_hot, &lp.n_cold, &err)) { AMP_CHECK(false, "test plan perm"); return false; }
             plan.layers.push_back(std::move(lp));
@@ -7336,8 +7336,8 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                           "M5 CLI: the down matrix is split with the same perm (hot MXFP4, cold AIF25_V3)");
                 AMP_CHECK(perm && up_h && up_c && up_s, "M5 CLI: hot, cold, perm tensors exist for each layer");
                 if (!(perm && up_h && up_c && up_s)) continue;
-                AMP_CHECK(up_h->type == GGML_TYPE_MXFP4 && up_c->type == GGML_TYPE_AIF25_V3 && up_h->ne[2] == (l == 0 ? 24 : 16),
-                          "M5 CLI: tier types and per-layer hot counts as planned (24 vs 16)");
+                AMP_CHECK(up_h->type == GGML_TYPE_MXFP4 && up_c->type == GGML_TYPE_AIF25_V3 && up_h->ne[2] == (l == 0 ? 24 : 20),
+                          "M5 CLI: tier types and per-layer hot counts as planned (24 vs 20)");
                 const uint16_t * pm = (const uint16_t *) perm->data;
                 const size_t slice = up_s->nb[2];
                 bool same = true;
@@ -7365,10 +7365,11 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     const std::string rep_txt = read_all(rep_a);
     AMP_CHECK(rep_txt.find("\tmx4\t1\t") != std::string::npos, "M5 CLI: report lists native rows as exact");
 
-    // B. NVFP4 hot tier on in-window scales: exact, carries a scale tensor of ones
+    // B. NVFP4 hot tier on in-window scales: exact, carries a scale tensor of ones (also seeds wd_resume for B2)
+    const f::path wd_resume = work / "wd_resume";
     const f::path out_b = work / "b.gguf", rep_b = work / "b.tsv", log_b = work / "b.log";
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rep_b.string() +
-                        "\" -o \"" + out_b.string() + "\" > \"" + log_b.string() + "\" 2>&1") == 0, "M5 CLI: NVFP4 hot tier exits 0 on in-window scales");
+                        "\" --work-dir \"" + wd_resume.string() + "\" --keep-work -o \"" + out_b.string() + "\" > \"" + log_b.string() + "\" 2>&1") == 0, "M5 CLI: NVFP4 hot tier exits 0 on in-window scales");
     AMP_CHECK(read_all(rep_b).find("\tnv4\t1\t0\t") != std::string::npos, "M5 CLI: NVFP4 rows exact with shift 0");
     {
         const std::string rb = read_all(rep_b);
@@ -7386,18 +7387,17 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     std::error_code lec_dummy;
     // B2. resume: a second run in the same work dir reuses the shards (scales are INSIDE the hashed shard), same bytes, same report
     {
-        const f::path wd = work / "wd_resume", out1 = work / "r1.gguf", out2 = work / "r2.gguf", rp1 = work / "r1.tsv", rp2 = work / "r2.tsv", l1 = work / "r1.log", l2 = work / "r2.log";
-        AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rp1.string() + "\" --work-dir \"" + wd.string() +
-                            "\" --keep-work -o \"" + out1.string() + "\" > \"" + l1.string() + "\" 2>&1") == 0, "M5 CLI: first run for the resume test");
+        const f::path wd = wd_resume, out1 = out_b, out2 = work / "r2.gguf", rp1 = rep_b, rp2 = work / "r2.tsv", l2 = work / "r2.log";
         AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rp2.string() + "\" --work-dir \"" + wd.string() +
                             "\" --keep-work -o \"" + out2.string() + "\" > \"" + l2.string() + "\" 2>&1") == 0, "M5 CLI: second run resumes");
         AMP_CHECK(read_all(out1) == read_all(out2) && !read_all(out1).empty(), "M5 CLI: resumed output is byte-identical (weights and scales)");
         AMP_CHECK(read_all(rp1) == read_all(rp2) && read_all(rp2).size() > 200, "M5 CLI: the report survives a resume (rows replayed from the shard)");
-        // corrupt one payload byte of every saved shard (header intact): resume must discard it and re-encode cleanly
+        // corrupt one payload byte of one saved shard (blk.0 up = fewest cold experts, header intact): resume must discard it and re-encode cleanly
         {
             int n_bad = 0;
             for (const auto & ent : f::recursive_directory_iterator(wd, lec_dummy)) {
                 if (ent.path().extension() != ".b2shard") continue;
+                if (ent.path().filename().string().find("blk.0.ffn_up_exps.weight") == std::string::npos) continue;
                 std::fstream fs_(ent.path(), std::ios::in | std::ios::out | std::ios::binary);
                 fs_.seekg(0, std::ios::end);
                 const std::streamoff sz = fs_.tellg();
@@ -7407,7 +7407,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                 fs_.seekp(sz - 1); fs_.write(&c, 1);
                 ++n_bad;
             }
-            AMP_CHECK(n_bad > 0, "M5 CLI: found shards to corrupt");
+            AMP_CHECK(n_bad == 1, "M5 CLI: found blk.0.ffn_up_exps.weight.b2shard to corrupt");
             const f::path out3 = work / "r3.gguf", rp3 = work / "r3.tsv", l3 = work / "r3.log";
             AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rp3.string() + "\" --work-dir \"" + wd.string() +
                                 "\" --keep-work -o \"" + out3.string() + "\" > \"" + l3.string() + "\" 2>&1") == 0, "M5 CLI: a corrupt shard is discarded and the tensor re-encoded");
@@ -7493,7 +7493,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     }
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "badE.m5plan").string() + "\" --dry-run > \"" +
                         (work / "e.log").string() + "\" 2>&1") != 0 && read_all(work / "e.log").find("shape line says") != std::string::npos, "M5 CLI: a layer with another expert count than the shape line is refused");
-    {   // model metadata says 64 experts, plan declares 32 in every layer: refused against the model
+    {   // model metadata says 28 experts, plan declares 32 in every layer: refused against the model
         std::ofstream o(work / "badM.m5plan");
         o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 256 32\nlayer 0 32 1\nH" << std::string(31, 'C') << "\nlayer 1 32 1\nH" << std::string(31, 'C') << "\n";
     }

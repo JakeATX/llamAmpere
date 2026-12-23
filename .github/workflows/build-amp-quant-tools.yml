@@ -99,12 +99,23 @@ jobs:
 
       - name: Configure (CUDA, sm_86)
         run: |
+          CUDA_STUB="/usr/local/cuda/lib64/stubs/libcuda.so"
+          EXE_LINKER_FLAGS=""
+          if [ -f "$CUDA_STUB" ]; then
+            mkdir -p build-tools-cuda/cuda-stubs
+            ln -sf "$CUDA_STUB" build-tools-cuda/cuda-stubs/libcuda.so.1
+            EXE_LINKER_FLAGS="-Wl,-rpath-link,$PWD/build-tools-cuda/cuda-stubs"
+          else
+            echo "::error::Missing CUDA driver stub at $CUDA_STUB"
+            exit 1
+          fi
           cmake -S . -B build-tools-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON \
             -DGGML_BACKEND_DL=OFF \
             -DGGML_CPU=ON \
             -DCMAKE_CUDA_ARCHITECTURES=86-real \
+            -DCMAKE_EXE_LINKER_FLAGS="$EXE_LINKER_FLAGS" \
             -DBUILD_TESTING=OFF \
             -DLLAMA_AMP_TRAIN=ON
 

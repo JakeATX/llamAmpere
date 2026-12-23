@@ -167,6 +167,36 @@ class TestSplice(unittest.TestCase):
         self.splice()
         self.assertEqual(self.dst.read_bytes(), mutated)
 
+    def test_existing_destination_closes_handles_before_replace(self):
+        self.dst.write_bytes(self.src.read_bytes())
+        probe = "\n".join([
+            "import os, sys, unittest.mock as m",
+            "sys.path.insert(0, sys.argv[1])",
+            "import hessdown_splice",
+            "real_replace = os.replace",
+            "dst_abs = os.path.realpath(sys.argv[2])",
+            "calls = []",
+            "def checked_replace(src, dst):",
+            "    calls.append(os.path.realpath(dst))",
+            "    src_abs = os.path.realpath(src)",
+            "    if os.path.isdir('/proc/self/fd'):",
+            "        for e in os.listdir('/proc/self/fd'):",
+            "            try:",
+            "                target = os.path.realpath(os.readlink('/proc/self/fd/' + e))",
+            "            except OSError:",
+            "                continue",
+            "            assert target not in (src_abs, dst_abs), 'handle still open: ' + target",
+            "    return real_replace(src, dst)",
+            "sys.argv = ['hessdown_splice.py', '--src', 'source', '--dst', 'output', '--jobs', 'jobs', '--plan', 'plan']",
+            "m.patch.object(os, 'replace', checked_replace).start()",
+            "hessdown_splice.main()",
+            "assert dst_abs in calls, 'expected os.replace on destination'",
+        ])
+        script_dir = str(Path(__file__).resolve().parent)
+        res = subprocess.run([sys.executable, "-c", probe, script_dir, str(self.dst)], cwd=self.d, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.dst.read_bytes(), self.prefix + b"y" * 1312 + b"x" * 1312)
+
     def test_alias(self):
         self.dst.hardlink_to(self.src)
         self.splice()

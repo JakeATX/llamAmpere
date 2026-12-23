@@ -481,20 +481,23 @@ def main():
             with open(a.dst, "rb") as fd:
                 check_target(fd)
         else:
-            with open(a.dst, "rb") as fd:
-                check_target(fd)
-                fd.seek(0)
-                tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(a.dst)), delete=False)
-                try:
-                    with tmp:
+            tmp_path = None
+            try:
+                with open(a.dst, "rb") as fd:
+                    check_target(fd)
+                    fd.seek(0)
+                    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(a.dst)), delete=False) as tmp:
+                        tmp_path = tmp.name
                         shutil.copyfileobj(fd, tmp, 8 << 20)
                         tmp.flush()
                         dst_sha = check_and_patch(tmp)
-                    os.replace(tmp.name, a.dst)
-                    fsync_dir(a.dst)
-                finally:
+                # Both fd (a.dst) and tmp must be closed before os.replace (Windows denies replacing an open file).
+                os.replace(tmp_path, a.dst)
+                fsync_dir(a.dst)
+            finally:
+                if tmp_path is not None:
                     try:
-                        os.unlink(tmp.name)
+                        os.unlink(tmp_path)
                     except FileNotFoundError:
                         pass
     elif not a.dry_run:

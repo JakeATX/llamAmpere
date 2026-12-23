@@ -291,8 +291,27 @@ static void test_cli(const std::string & self, const f::path & work) {
         CHECK(field(bud_mtp, "moe_layers") == NL && field(bud_plain60, "moe_layers") == NL, "the MTP block is not counted as a planned MoE layer");
         // a COMPLETE M5 encode of the MTP-bearing file: the trunk-only plan has no entry for blk.NL; those experts must be copied verbatim (no split, no abort)
         {
-            const f::path out_mtp = work / "mtp_full.gguf";
-            const std::string enc = Q + " -m " + q(mtp_model) + " --no-cal --allow-unweighted --no-fold --quality fast --draft-encode --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 --m5-plan " + q(plan) +
+            const f::path out_mtp = work / "mtp_full.gguf", mt_plan = work / "mt_one_cold.m5plan";
+            {
+                amp::AmpM5Plan mp;
+                mp.tier_hot = "mx4"; mp.tier_cold = "aif25";
+                amp::AmpM5ExpertShape sh; sh.latent = LAT; sh.ff = FF; sh.n_expert = NE;
+                amp::AmpM5Tier th, tc;
+                CHECK(amp::amp_m5_find_tier(mp.tier_hot, th, &err) && amp::amp_m5_find_tier(mp.tier_cold, tc, &err), "find mt2 tiers");
+                for (int l = 0; l < NL; ++l) {
+                    amp::AmpM5LayerPlan lp;
+                    lp.layer_idx = l; lp.n_expert = NE;
+                    lp.is_hot.assign((size_t) NE, 1);
+                    lp.is_hot[0] = 0; // 1 cold expert per trunk layer keeps full M5 CPU encode coverage fast on CI
+                    CHECK(amp::amp_m5_build_perm(lp.is_hot, lp.perm, &lp.n_hot, &lp.n_cold, &err), "build mt2 perm");
+                    mp.n_hot_total += lp.n_hot; mp.n_cold_total += lp.n_cold;
+                    mp.bytes += (uint64_t) lp.n_hot * amp::amp_m5_tier_expert_bytes(th, sh) + (uint64_t) lp.n_cold * amp::amp_m5_tier_expert_bytes(tc, sh);
+                    mp.layers.push_back(std::move(lp));
+                }
+                mp.budget = mp.bytes;
+                CHECK(amp::amp_m5_write_plan(mt_plan.string(), mp, LAT, FF, &err), "write mt2 plan");
+            }
+            const std::string enc = Q + " -m " + q(mtp_model) + " --no-cal --allow-unweighted --no-fold --quality fast --draft-encode --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 --m5-plan " + q(mt_plan) +
                                     " --allow-unbound-m5-plan --mtp-experts-native -o " + q(out_mtp);
             CHECK(run_shell(enc + redirect(log("mt2.log"))) == 0 && f::exists(out_mtp), "a full M5 encode of the MTP-bearing file succeeds with --mtp-experts-native");
             if (f::exists(out_mtp)) {
