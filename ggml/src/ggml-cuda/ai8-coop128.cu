@@ -23,6 +23,17 @@ static inline int env_splitk_override() {
     return (s < 1) ? 1 : (s > 8 ? 8 : s);
 }
 
+// GGML_CUDA_AI8H_SK_WIDE=<cap> (default 0 = cap 4): wider split-K for small-M dense shapes
+// (6656 -> 256 attn_k / attn_v run 32 CTAs at cap 4). Large shapes keep split <= 4 by the warp target.
+static inline int env_splitk_wide_cap() {
+    static const int v = [] {
+        const char * e = std::getenv("GGML_CUDA_AI8H_SK_WIDE");
+        const int c = (e && *e) ? std::atoi(e) : 0;
+        return c < 0 ? 0 : (c > 32 ? 32 : c);
+    }();
+    return v;
+}
+
 static inline int env_tile_override() {
     const char * v = std::getenv("GGML_CUDA_AI8H_TILE");
     if (!v || !*v) return 0;
@@ -903,7 +914,9 @@ bool ggml_cuda_ai8_coop128_mul_mat(
     } else if (N <= 128 && n_units >= 8 && base_warps < nsm * 12) {
         const int target_warps = nsm * 12;
         split_k = (target_warps + base_warps - 1) / base_warps;
-        split_k = std::min(split_k, std::min(4, std::max(1, n_units / 4)));
+        const int wide = env_splitk_wide_cap();
+        split_k = wide > 4 ? std::min(split_k, std::min(wide, std::max(1, n_units / 3)))
+                           : std::min(split_k, std::min(4, std::max(1, n_units / 4)));
         if (split_k < 1) split_k = 1;
     }
     if (split_k > n_units) {

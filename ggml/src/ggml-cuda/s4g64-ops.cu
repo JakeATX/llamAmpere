@@ -46,6 +46,7 @@ bool ggml_cuda_s4g64_id_needs_sync(int, enum ggml_type) {
 
 #include "s4g64-prefill.cuh"
 #include "s4g64-writer.cuh"
+#include "s4g64-verify-ldg.cuh"
 
 namespace {
 
@@ -330,11 +331,36 @@ void ggml_cuda_op_mul_mat_s4g64(
         return;
     }
 
-    ggml_cuda_pool_alloc<int8_t> xq_buf(ctx.pool(), (size_t) N * K);
-    ggml_cuda_pool_alloc<float>  xs_buf(ctx.pool(), (size_t) nu * xs_stride);
-    s4g64_launch_write_a8(
-        (const float *) src1->data, xq_buf.get(), xs_buf.get(),
-        K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride, s11, s12, s13, 0ULL, 0, stream);
+    int8_t * xq_ptr = nullptr;
+    float  * xs_ptr = nullptr;
+    bool     shared_hit = false;
+    if (N <= 64) {
+        const size_t xs_off = GGML_PAD((size_t) N * K, 256);
+        char * sh = ggml_cuda_s4g64_act_share(ctx, src1, K, N, xs_off + (size_t) nu * xs_stride * sizeof(float), shared_hit);
+        if (sh != nullptr) {
+            xq_ptr = (int8_t *) sh;
+            xs_ptr = (float *) (sh + xs_off);
+        }
+    }
+    ggml_cuda_pool_alloc<int8_t> xq_buf;
+    ggml_cuda_pool_alloc<float>  xs_buf;
+    if (xq_ptr == nullptr) {
+        xq_ptr = xq_buf.alloc(ctx.pool(), (size_t) N * K);
+        xs_ptr = xs_buf.alloc(ctx.pool(), (size_t) nu * xs_stride);
+    }
+    if (!shared_hit) {
+        s4g64_launch_write_a8(
+            (const float *) src1->data, xq_ptr, xs_ptr,
+            K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride, s11, s12, s13, 0ULL, 0, stream);
+    }
+
+    // Speculative verify widths: LDG-streaming warp-split-K kernel (no SMEM ring, no split-K launch).
+    if (N <= 16 && sk_ov <= 0 && ggml_cuda_s4g64_vldg_enabled() &&
+            ggml_cuda_s4g64_vldg_try(src0->data, xq_ptr, xs_ptr, (float *) dst->data,
+                                     M, K, N, xs_stride, nsm, stream)) {
+        g_s4g64_fire[0].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 
     if (N <= 64) {
         const int grid_m  = (n_slabs_m + 3) / 4;
@@ -349,20 +375,20 @@ void ggml_cuda_op_mul_mat_s4g64(
         }
 
         if (N <= 8) {
-            s4g64_launch_w4a8_decode<64, 1, false>(dim3(grid_m, split_k), src0->data, xq_buf.get(), xs_buf.get(), y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
+            s4g64_launch_w4a8_decode<64, 1, false>(dim3(grid_m, split_k), src0->data, xq_ptr, xs_ptr, y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
         } else if (N <= 16) {
-            s4g64_launch_w4a8_decode<64, 2, false>(dim3(grid_m, split_k), src0->data, xq_buf.get(), xs_buf.get(), y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
+            s4g64_launch_w4a8_decode<64, 2, false>(dim3(grid_m, split_k), src0->data, xq_ptr, xs_ptr, y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
         } else if (N <= 24) {
-            s4g64_launch_w4a8_decode<64, 3, false>(dim3(grid_m, split_k), src0->data, xq_buf.get(), xs_buf.get(), y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
+            s4g64_launch_w4a8_decode<64, 3, false>(dim3(grid_m, split_k), src0->data, xq_ptr, xs_ptr, y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
         } else if (N <= 32) {
-            s4g64_launch_w4a8_decode<64, 4, false>(dim3(grid_m, split_k), src0->data, xq_buf.get(), xs_buf.get(), y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
+            s4g64_launch_w4a8_decode<64, 4, false>(dim3(grid_m, split_k), src0->data, xq_ptr, xs_ptr, y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, evict_first_on, stream);
         } else {
             if (evict_first_on) {
                 k_s4g64_w4a8_decode_64x64<false, true><<<dim3(grid_m, split_k), 128, 0, stream>>>(
-                    src0->data, xq_buf.get(), xs_buf.get(), y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, 1.0f);
+                    src0->data, xq_ptr, xs_ptr, y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, 1.0f);
             } else {
                 k_s4g64_w4a8_decode_64x64<false, false><<<dim3(grid_m, split_k), 128, 0, stream>>>(
-                    src0->data, xq_buf.get(), xs_buf.get(), y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, 1.0f);
+                    src0->data, xq_ptr, xs_ptr, y_target, M, K, N, xs_stride, split_k, 0, y_part_stride, dummy_id, 1.0f);
             }
         }
 
@@ -380,11 +406,11 @@ void ggml_cuda_op_mul_mat_s4g64(
         const bool pf_ef = evict_first_on && (grid_n == 1);
         if (pf_deep_on) {
             s4g64_launch_w4a8_prefill<64, 5, false, true>(
-                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                dim3(grid_m, grid_n), src0->data, xq_ptr, xs_ptr, (float *) dst->data,
                 M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
         } else {
             s4g64_launch_w4a8_prefill<64, 3, false, false>(
-                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                dim3(grid_m, grid_n), src0->data, xq_ptr, xs_ptr, (float *) dst->data,
                 M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
         }
     } else {
@@ -396,11 +422,11 @@ void ggml_cuda_op_mul_mat_s4g64(
         const bool pf_ef = evict_first_on && (grid_n == 1);
         if (pf_deep_on) {
             s4g64_launch_w4a8_prefill<128, 3, false, true>(
-                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                dim3(grid_m, grid_n), src0->data, xq_ptr, xs_ptr, (float *) dst->data,
                 M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
         } else {
             s4g64_launch_w4a8_prefill<128, 2, false, false>(
-                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                dim3(grid_m, grid_n), src0->data, xq_ptr, xs_ptr, (float *) dst->data,
                 M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
         }
     }

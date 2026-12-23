@@ -1,0 +1,174 @@
+#include "s4g64-verify-ldg.cuh"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "s4g64-verify-ldg-kern.cuh"
+#endif
+
+static int s4g64_vldg_env_int(const char * name, int def) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) {
+        return def;
+    }
+    return std::atoi(v);
+}
+
+bool ggml_cuda_s4g64_vldg_enabled() {
+    static const bool on = s4g64_vldg_env_int("GGML_CUDA_S4G64_VLDG", 0) != 0;
+    return on;
+}
+
+bool ggml_cuda_s4g64_vldg_try(
+        const void *   w_data,
+        const int8_t * x_q,
+        const float *  xs,
+        float *        y,
+        int            M,
+        int            K,
+        int            N,
+        int            xs_stride,
+        int            nsm,
+        cudaStream_t   stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) w_data; (void) x_q; (void) xs; (void) y; (void) M; (void) K; (void) N; (void) xs_stride; (void) nsm; (void) stream;
+    return false;
+#else
+    static const int  cfg    = s4g64_vldg_env_int("GGML_CUDA_S4G64_VLDG_CFG", 0);
+    static const bool l2_ef  = s4g64_vldg_env_int("GGML_CUDA_S4G64_EVICT_FIRST", 1) != 0;
+    static std::atomic<bool> logged{false};
+    const bool ok = l2_ef
+        ? s4g64_vldg_launch<true >(cfg, nsm, w_data, x_q, xs, y, M, K, N, xs_stride, stream)
+        : s4g64_vldg_launch<false>(cfg, nsm, w_data, x_q, xs, y, M, K, N, xs_stride, stream);
+    if (ok && !logged.exchange(true)) {
+        GGML_LOG_INFO("s4g64: VLDG verify GEMM ENGAGED (GGML_CUDA_S4G64_VLDG=1, cfg=%d, first M=%d K=%d N=%d)\n", cfg, M, K, N);
+    }
+    return ok;
+#endif
+}
+
+// ---- S4G64 activation share (writer output reused by consecutive readers of one src1) ----
+#include <map>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+struct s4g64_share_entry {
+    const ggml_tensor * src1     = nullptr;
+    const void *        data     = nullptr;
+    uint64_t            epoch    = 0;
+    cudaStream_t        stream   = nullptr;
+    int                 K        = 0;
+    int                 N        = 0;
+    uint64_t            last_use = 0;
+    char *              ptr      = nullptr;
+    size_t              cap      = 0;
+    int                 dev      = -1;
+};
+
+struct s4g64_share_state {
+    s4g64_share_entry entries[4];
+    uint64_t          tick = 0;
+    // never freed before teardown: a captured CUDA graph may still replay kernels that point at a replaced buffer
+    std::vector<std::pair<char *, int>> retired;
+};
+
+thread_local const ggml_tensor * g_s4g64_share_allowed = nullptr;
+std::mutex                                                     g_s4g64_share_mu;
+std::map<const ggml_backend_cuda_context *, s4g64_share_state> g_s4g64_share;
+
+} // namespace
+
+bool ggml_cuda_s4g64_act_share_enabled() {
+    static const bool on = [] {
+        const bool v = s4g64_vldg_env_int("GGML_CUDA_S4G64_ACT_SHARE", 0) != 0;
+        if (v) {
+            GGML_LOG_INFO("s4g64: ACT_SHARE ENGAGED (GGML_CUDA_S4G64_ACT_SHARE=1): one D*H64 + A8 writer per shared src1\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
+void ggml_cuda_s4g64_act_share_allow(const ggml_tensor * src1) {
+    g_s4g64_share_allowed = src1;
+}
+
+char * ggml_cuda_s4g64_act_share(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N, size_t need, bool & hit) {
+    hit = false;
+    if (!ggml_cuda_s4g64_act_share_enabled() || src1 == nullptr || src1 != g_s4g64_share_allowed ||
+            ctx.scratch_borrowed || ctx.curr_stream_no != 0 || src1->data == nullptr) {
+        return nullptr;
+    }
+    cudaStream_t stream = ctx.stream();
+    std::lock_guard<std::mutex> lock(g_s4g64_share_mu);
+    s4g64_share_state & st = g_s4g64_share[&ctx];
+    for (auto & e : st.entries) {
+        if (e.ptr != nullptr && e.epoch == ctx.graph_epoch && e.src1 == src1 && e.data == src1->data && e.stream == stream &&
+                e.K == K && e.N == N && e.dev == ctx.device && e.cap >= need) {
+            e.last_use = ++st.tick;
+            hit = true;
+            return e.ptr;
+        }
+    }
+    s4g64_share_entry * v = &st.entries[0];
+    for (auto & e : st.entries) {
+        if (e.epoch != ctx.graph_epoch) {
+            v = &e;
+            break;
+        }
+        if (e.last_use < v->last_use) {
+            v = &e;
+        }
+    }
+    if (v->dev != ctx.device || v->cap < need) {
+        if (v->ptr != nullptr) {
+            st.retired.push_back({ v->ptr, v->dev });
+        }
+        v->ptr = nullptr;
+        v->cap = 0;
+        const size_t alloc = GGML_PAD(need, 4096);
+        if (ggml_cuda_device_malloc((void **) &v->ptr, alloc, ctx.device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            v->ptr   = nullptr;
+            v->epoch = 0;
+            return nullptr;
+        }
+        v->cap = alloc;
+        v->dev = ctx.device;
+    }
+    v->src1     = src1;
+    v->data     = src1->data;
+    v->epoch    = ctx.graph_epoch;
+    v->stream   = stream;
+    v->K        = K;
+    v->N        = N;
+    v->last_use = ++st.tick;
+    return v->ptr;
+}
+
+void ggml_cuda_s4g64_act_share_free(ggml_backend_cuda_context * ctx) {
+    s4g64_share_state st;
+    {
+        std::lock_guard<std::mutex> lock(g_s4g64_share_mu);
+        auto it = g_s4g64_share.find(ctx);
+        if (it == g_s4g64_share.end()) {
+            return;
+        }
+        st = std::move(it->second);
+        g_s4g64_share.erase(it);
+    }
+    for (auto & e : st.entries) {
+        if (e.ptr != nullptr) {
+            ggml_cuda_set_device(e.dev);
+            CUDA_CHECK(cudaFree(e.ptr));
+        }
+    }
+    for (auto & r : st.retired) {
+        ggml_cuda_set_device(r.second);
+        CUDA_CHECK(cudaFree(r.first));
+    }
+}

@@ -29,6 +29,7 @@
 #include "ggml-cuda/ai8a16.cuh"
 #include "ggml-cuda/ai8-verify-fuse.cuh"
 #include "ggml-cuda/s4g64.cuh"
+#include "ggml-cuda/s4g64-verify-ldg.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -1921,6 +1922,7 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
     moe_slabs.clear();
     ggml_cuda_prefill_glue_free(this);
     ggml_cuda_mmq_act_share_free(this);
+    ggml_cuda_s4g64_act_share_free(this);
     ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
 
@@ -1953,6 +1955,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ai4_exp_turbo_free(this);
     ggml_cuda_prefill_glue_free(this);
     ggml_cuda_mmq_act_share_free(this);
+    ggml_cuda_s4g64_act_share_free(this);
     ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
     ggml_cuda_moe_og_exact_free(this);
@@ -5772,7 +5775,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (src0->type == GGML_TYPE_S4G64) {
+        ggml_cuda_s4g64_act_share_allow(src1 == src1_ ? src1 : nullptr);
         ggml_cuda_op_mul_mat_s4g64(ctx, src0, src1, dst);
+        ggml_cuda_s4g64_act_share_allow(nullptr);
         return;
     }
     if (src0->type == GGML_TYPE_AI65NL) {
