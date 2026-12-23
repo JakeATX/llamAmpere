@@ -440,9 +440,41 @@ static const AgenticTurnSpec kTraceCompileAndPathRecovery[] = {
     { "assistant", "Fixed the off-by-one loop bound (`b <= n_blocks` -> `b < n_blocks`) inside `pack_kv_block_table` in `src/llama-kv-cache.cpp:418`. Rebuilt `test-kv-cache` and confirmed all 24 tests pass." },
 };
 
+// Synthetic software-engineering agent traces featuring full JSON tool schemas, XML parameter tags,
+// structured observations, and multi-step edit/test recovery (zero eval text, targets positions 64-256).
+static const AgenticTurnSpec kTraceSchemaAndXmlShell[] = {
+    { "system", R"(You are a software engineering assistant with access to the following tools.
+Tools JSON schema:
+[{"type":"function","function":{"name":"execute_bash","description":"Execute a shell command in the workspace and return stdout, stderr, and exit_code.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Bash command to execute."},"timeout_sec":{"type":"integer","description":"Optional timeout in seconds.","default":60}},"required":["command"]}}},{"type":"function","function":{"name":"str_replace_editor","description":"View, create, or replace exact unique text inside a file.","parameters":{"type":"object","properties":{"command":{"type":"string","enum":["view","create","str_replace","insert"]},"path":{"type":"string","description":"Absolute file path."},"view_range":{"type":"array","items":{"type":"integer"}},"old_str":{"type":"string"},"new_str":{"type":"string"},"file_text":{"type":"string"}},"required":["command","path"]}}},{"type":"function","function":{"name":"finish","description":"Complete the task and present a concise summary.","parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}}]
+When calling a tool, emit XML tags: <function=NAME><parameter=KEY>VALUE</parameter></function>.)" },
+    { "user", "Investigate why parse_duration rejects '15m30s' in /workspace/pkg/timing.py and fix it with a regression test." },
+    { "assistant", "<think>\nLet's view /workspace/pkg/timing.py and check existing tests using str_replace_editor and execute_bash.\n</think>\n<function=str_replace_editor><parameter=command>view</parameter><parameter=path>/workspace/pkg/timing.py</parameter><parameter=view_range>[1, 120]</parameter></function>" },
+    { "user", "<observation>1\timport re\n2\t_UNIT = {'s': 1, 'm': 60, 'h': 3600}\n3\tdef parse_duration(text: str) -> int:\n4\t    m = re.fullmatch(r'(\\d+)([smh])', text.strip())\n5\t    if not m:\n6\t        raise ValueError(f'bad duration: {text}')\n7\t    return int(m.group(1)) * _UNIT[m.group(2)]\n</observation>" },
+    { "assistant", "<think>\n`re.fullmatch(r'(\\d+)([smh])', ...)` accepts only a single unit component, so compound strings like '15m30s' raise ValueError. Replace with a compound parser that validates the entire string is consumed by non-empty (value, unit) pairs in descending unit order or arbitrary sum.\n</think>\n<function=str_replace_editor><parameter=command>str_replace</parameter><parameter=path>/workspace/pkg/timing.py</parameter><parameter=old_str>def parse_duration(text: str) -> int:\n    m = re.fullmatch(r'(\\d+)([smh])', text.strip())\n    if not m:\n        raise ValueError(f'bad duration: {text}')\n    return int(m.group(1)) * _UNIT[m.group(2)]</parameter><parameter=new_str>def parse_duration(text: str) -> int:\n    s = text.strip()\n    if not s or not re.fullmatch(r'(?:\\d+[smh])+', s):\n        raise ValueError(f'bad duration: {text}')\n    return sum(int(n) * _UNIT[u] for n, u in re.findall(r'(\\d+)([smh])', s))</parameter></function>" },
+    { "user", "<observation>The file /workspace/pkg/timing.py has been edited successfully.</observation>" },
+    { "assistant", "<think>\nNow run pytest to verify existing tests and exercise '15m30s' plus invalid inputs.\n</think>\n<function=execute_bash><parameter=command>python3 -m pytest -q tests/test_timing.py && python3 -c \"from pkg.timing import parse_duration; assert parse_duration('15m30s') == 930; print('ok')\"</parameter><parameter=timeout_sec>30</parameter></function>" },
+    { "user", "<observation>6 passed in 0.14s\nok\n[Command finished with exit code 0]</observation>" },
+    { "assistant", "<function=finish><parameter=message>Updated parse_duration in /workspace/pkg/timing.py to accept compound duration strings such as '15m30s' (930 s) while rejecting empty or malformed inputs. All 6 timing tests and assertion checks pass.</parameter></function>" },
+};
+
+static const AgenticTurnSpec kTraceJsonToolsSchemaPatch[] = {
+    { "system", R"(Available functions (strict JSON Schema draft-07):
+{"tools":[{"type":"function","function":{"name":"search_code","description":"Regex search over repository files.","parameters":{"type":"object","properties":{"query":{"type":"string"},"glob":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query"]}}},{"type":"function","function":{"name":"apply_patch","description":"Apply a unified diff patch to repository files.","parameters":{"type":"object","properties":{"patch":{"type":"string"},"dry_run":{"type":"boolean","default":false}},"required":["patch"]}}},{"type":"function","function":{"name":"run_tests","description":"Execute a targeted test suite.","parameters":{"type":"object","properties":{"target":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}}},"required":["target"]}}}]})" },
+    { "user", "Fix the retry backoff overflow in client/http_retry.py when attempt >= 40 and verify run_tests passes." },
+    { "assistant", "<think>\nLet's locate the backoff formula in client/http_retry.py.\n</think>\n<tool_call>{\"name\":\"search_code\",\"arguments\":{\"query\":\"def compute_backoff\",\"glob\":\"client/*.py\",\"max_results\":10}}</tool_call>" },
+    { "user", "<tool_response>{\"results\":[{\"path\":\"client/http_retry.py\",\"line\":28,\"text\":\"def compute_backoff(attempt: int, base: float = 0.25, cap: float = 30.0) -> float:\\n    return min(cap, base * (2 ** attempt))\"}]}</tool_response>" },
+    { "assistant", "<think>\nRaising `2 ** attempt` when `attempt` is huge wastes work or overflows float conversion (`OverflowError: int too large to convert to float` when attempt >= 1024). Cap the exponent before exponentiating.\n</think>\n<tool_call>{\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"--- a/client/http_retry.py\\n+++ b/client/http_retry.py\\n@@ -27,2 +27,4 @@\\n def compute_backoff(attempt: int, base: float = 0.25, cap: float = 30.0) -> float:\\n-    return min(cap, base * (2 ** attempt))\\n+    if attempt <= 0:\\n+        return min(cap, base)\\n+    return min(cap, base * (2 ** min(attempt, 30)))\\n\",\"dry_run\":false}}</tool_call>" },
+    { "user", "<tool_response>{\"applied\":true,\"hunks\":1,\"files\":[\"client/http_retry.py\"]}</tool_response>" },
+    { "assistant", "<think>\nExecute the retry test target and confirm zero failures.\n</think>\n<tool_call>{\"name\":\"run_tests\",\"arguments\":{\"target\":\"tests/test_http_retry.py\",\"env\":{\"PYTHONHASHSEED\":\"0\"}}}</tool_call>" },
+    { "user", "<tool_response>{\"exit_code\":0,\"passed\":12,\"failed\":0,\"duration_ms\":184}</tool_response>" },
+    { "assistant", "Clamped the exponent in `compute_backoff` (`client/http_retry.py:28`) to `min(attempt, 30)` and guarded `attempt <= 0`. `tests/test_http_retry.py` passed (12/12, 0 failed)." },
+};
+
 static const AgenticTraceSpec kAgenticMultiTurnTraces[] = {
     { kTraceToolSchemaRecovery,    sizeof(kTraceToolSchemaRecovery)    / sizeof(kTraceToolSchemaRecovery[0])    },
     { kTraceCompileAndPathRecovery, sizeof(kTraceCompileAndPathRecovery) / sizeof(kTraceCompileAndPathRecovery[0]) },
+    { kTraceSchemaAndXmlShell,     sizeof(kTraceSchemaAndXmlShell)     / sizeof(kTraceSchemaAndXmlShell[0])     },
+    { kTraceJsonToolsSchemaPatch,  sizeof(kTraceJsonToolsSchemaPatch)  / sizeof(kTraceJsonToolsSchemaPatch[0])  },
 };
 
 // =================================================================================================

@@ -3,6 +3,7 @@
 #include "amp_fold.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "ggml-s4g64-impl.h"
 #include "s4g64_gptq_cuda.h"
 #include "s4g64_mix_recipe.h"
 
@@ -24,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,7 +42,7 @@ static void print_usage(const char * prog) {
            "  nvfp4-rtn    : Fair NVFP4 (4.50 bpw + F32 scalar .scale) RTN\n\n"
            "Options:\n"
            "  --cal <file.ampcal>      Precomputed .ampcal calibration file (repeatable or comma-separated for layer shards)\n"
-           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|ait2_u2_512|ait3_u2_512|ait4_u2_512|aif25_v3[_128]|aif35_v3[_128]|nvfp4|q8_0|q6_k|q4_0|f16|bf16|f32|keep>)\n"
+           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|q4u_g256|ai65nl|ai8h|ait2_u2_512|ait3_u2_512|ait4_u2_512|aif25_v3[_128]|aif35_v3[_128]|nvfp4|q8_0|q6_k|q4_0|f16|bf16|f32|keep>)\n"
            "  --sym7                   Use [-7, 7] instead of [-8, 7] for S4G64 (G4 A/B)\n"
            "  --damp <float>           Relative trace damping (default: 0.01)\n"
            "  --damp-floor <float>     Opt-in floor applied to relative trace damping: eff_damp = max(damp, damp_floor) (default: 0)\n"
@@ -185,6 +187,221 @@ static std::string make_scale_tensor_name(const std::string & wname) {
         return wname.substr(0, wname.size() - sl) + ".scale";
     }
     return wname + ".scale";
+}
+
+// Uniform-G256 Q4_K encoder (s[0..7]=1, m[0..7]=1, full FP16 d and dmin, exact 144 B/block).
+// Compatible with fast bit-sliced m16n8k64.s4 in-place repack; supports unrotated full-Hessian GPTQ/LDLQ.
+static bool q4u_g256_encode_matrix(
+        const float * W_f32,
+        int64_t M,
+        int64_t K,
+        const s4g64_hess_plan * plan_opt,
+        const double * H_orig_opt,
+        bool enable_gptq,
+        bool intra_gptq,
+        uint8_t * dst_bytes,
+        size_t dst_nbytes,
+        s4g64_quant_stats * stats_out) {
+    if (!W_f32 || !dst_bytes || M <= 0 || K <= 0 || (K % 256) != 0 || (M % 16) != 0) return false;
+    const int64_t nb256 = K / 256;
+    const int64_t nu64  = K / 64;
+    const size_t expect = (size_t) M * (size_t) nb256 * 144u;
+    if (dst_nbytes != expect) return false;
+
+    const bool do_gptq = enable_gptq && plan_opt != nullptr && plan_opt->is_nvfp4 &&
+                         plan_opt->K == K && plan_opt->U_rot.size() == (size_t) K * (size_t) K;
+    std::vector<float> Y(W_f32, W_f32 + (size_t) M * (size_t) K);
+    std::vector<float> err_blk(do_gptq ? (size_t) M * 64u : 0u, 0.0f);
+
+    // Precompute diagonal curvature weights for clip-grid search & LS scale refit.
+    std::vector<float> h_wt((size_t) K, 1.0f);
+    if (H_orig_opt != nullptr) {
+        double mean_d = 0.0;
+        for (int64_t c = 0; c < K; ++c) mean_d += std::max(0.0, H_orig_opt[(size_t) c * (size_t) K + (size_t) c]);
+        mean_d = std::max(1e-30, mean_d / (double) K);
+        for (int64_t c = 0; c < K; ++c) {
+            const double d = std::max(0.0, H_orig_opt[(size_t) c * (size_t) K + (size_t) c]);
+            h_wt[(size_t) c] = (float) std::max(1e-6, d / mean_d);
+        }
+    } else if (do_gptq && plan_opt->D_sub64.size() == (size_t) K) {
+        double mean_d = 0.0;
+        for (int64_t c = 0; c < K; ++c) mean_d += std::max(0.0f, plan_opt->D_sub64[(size_t) c]);
+        mean_d = std::max(1e-30, mean_d / (double) K);
+        for (int64_t c = 0; c < K; ++c) {
+            h_wt[(size_t) c] = (float) std::max(1e-6, (double) std::max(0.0f, plan_opt->D_sub64[(size_t) c]) / mean_d);
+        }
+    }
+
+    auto pick_dm_q4u = [&](const float * y256, int64_t c0, uint16_t & out_d, uint16_t & out_m) {
+        float wmin = 0.0f, wmax = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            const float v = std::isfinite(y256[i]) ? y256[i] : 0.0f;
+            if (i == 0) { wmin = wmax = v; }
+            else { if (v < wmin) wmin = v; if (v > wmax) wmax = v; }
+        }
+        // Keep m >= 0 (wmin_eff <= 0) for standard Q4_K sign convention.
+        const float lo_base = std::min(0.0f, wmin);
+        const float hi_base = std::max(0.0f, wmax);
+        if (hi_base - lo_base <= 1e-30f) {
+            out_d = 0u;
+            out_m = 0u;
+            return;
+        }
+        static constexpr float CLIPS[6] = { 1.00f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f };
+        double best_err = 1e300;
+        uint16_t best_dh = 0u, best_mh = 0u;
+        for (int ci = 0; ci < 6; ++ci) {
+            const float lo = lo_base * CLIPS[ci];
+            const float hi = hi_base * CLIPS[ci];
+            float d = (hi - lo) / 15.0f;
+            float m = -lo;
+            if (!(d > 0.0f)) continue;
+            // 2-step weighted least-squares refit of (d, m) minimizing sum wt * (d*q - m - y)^2.
+            for (int it = 0; it < 2; ++it) {
+                const float inv_d = 1.0f / d;
+                double sw = 0.0, sq = 0.0, sqq = 0.0, sy = 0.0, sqy = 0.0;
+                for (int i = 0; i < 256; ++i) {
+                    const double wt = (double) h_wt[(size_t) (c0 + i)];
+                    const double y  = std::isfinite(y256[i]) ? (double) y256[i] : 0.0;
+                    const double q  = (double) std::clamp((int) std::llrint((y + m) * inv_d), 0, 15);
+                    sw  += wt;
+                    sq  += wt * q;
+                    sqq += wt * q * q;
+                    sy  += wt * y;
+                    sqy += wt * q * y;
+                }
+                const double det = sqq * sw - sq * sq;
+                if (det > 1e-24) {
+                    const double d_new = (sw * sqy - sq * sy) / det;
+                    const double m_new = (sq * sqy - sqq * sy) / det; // note: w = d*q - m -> normal eq
+                    if (std::isfinite(d_new) && d_new > 0.0 && std::isfinite(m_new) && m_new >= 0.0) {
+                        d = (float) d_new;
+                        m = (float) m_new;
+                    }
+                }
+            }
+            const uint16_t dh = s4g64_fp32_to_fp16(d);
+            const uint16_t mh = s4g64_fp32_to_fp16(std::max(0.0f, m));
+            const float d16 = s4g64_fp16_to_fp32(dh);
+            const float m16 = s4g64_fp16_to_fp32(mh);
+            if (!(d16 > 0.0f) || !std::isfinite(d16) || !std::isfinite(m16)) continue;
+            const float inv16 = 1.0f / d16;
+            double err = 0.0;
+            for (int i = 0; i < 256; ++i) {
+                const double wt = (double) h_wt[(size_t) (c0 + i)];
+                const double y  = std::isfinite(y256[i]) ? (double) y256[i] : 0.0;
+                const double q  = (double) std::clamp((int) std::llrint((y + m16) * inv16), 0, 15);
+                const double df = (d16 * q - m16) - y;
+                err += wt * df * df;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_dh = dh;
+                best_mh = mh;
+            }
+        }
+        out_d = best_dh;
+        out_m = best_mh;
+    };
+
+    const size_t row_bytes = (size_t) nb256 * 144u;
+    std::vector<uint16_t> dh_blk((size_t) M, 0u), mh_blk((size_t) M, 0u);
+
+    for (int64_t bk = 0; bk < nu64; ++bk) {
+        const int64_t col0 = bk * 64;
+        const int64_t gb   = bk / 4;
+        const int64_t sub  = bk & 3; // 0..3 inside the 256-col Q4_K block
+        const float * U_sub = (do_gptq && intra_gptq && plan_opt->U_sub64.size() == (size_t) nu64 * 4096u)
+            ? (plan_opt->U_sub64.data() + (size_t) bk * 4096u) : nullptr;
+
+        if (sub == 0) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t r = 0; r < M; ++r) {
+                pick_dm_q4u(Y.data() + (size_t) r * (size_t) K + (size_t) (gb * 256), gb * 256, dh_blk[(size_t) r], mh_blk[(size_t) r]);
+                uint8_t * blk = dst_bytes + (size_t) r * row_bytes + (size_t) gb * 144u;
+                std::memcpy(blk + 0, &dh_blk[(size_t) r], 2);
+                std::memcpy(blk + 2, &mh_blk[(size_t) r], 2);
+                // Uniform G256 scales: s[0..7] = 1, m[0..7] = 1 (accepted by fast S4 packer).
+                for (int j = 0; j < 8; ++j) blk[4 + j] = 1u;
+                for (int j = 0; j < 4; ++j) blk[12 + j] = 0x11u;
+                std::memset(blk + 16, 0, 128);
+            }
+        }
+
+        #pragma omp parallel for schedule(static)
+        for (int64_t r = 0; r < M; ++r) {
+            const float d16 = (dh_blk[(size_t) r] & 0x7FFFu) ? s4g64_fp16_to_fp32(dh_blk[(size_t) r]) : 0.0f;
+            const float m16 = s4g64_fp16_to_fp32(mh_blk[(size_t) r]);
+            const float inv16 = (d16 > 0.0f) ? (1.0f / d16) : 0.0f;
+            const float * y0 = Y.data() + (size_t) r * (size_t) K + (size_t) col0;
+            const float * w0 = W_f32 + (size_t) r * (size_t) K + (size_t) col0;
+            uint8_t * qs = dst_bytes + (size_t) r * row_bytes + (size_t) gb * 144u + 16u + (size_t) sub * 32u;
+
+            float y_cur[64];
+            for (int c = 0; c < 64; ++c) y_cur[c] = std::isfinite(y0[c]) ? y0[c] : 0.0f;
+            float * ed = do_gptq ? (err_blk.data() + (size_t) r * 64u) : nullptr;
+            for (int c = 0; c < 64; ++c) {
+                const int q = (d16 > 0.0f) ? std::clamp((int) std::llrint((y_cur[c] + m16) * inv16), 0, 15) : 0;
+                const float wh = (float) q * d16 - m16;
+                if (c < 32) qs[c] = (uint8_t) (qs[c] & 0xF0u) | (uint8_t) q;
+                else        qs[c - 32] = (uint8_t) (qs[c - 32] & 0x0Fu) | (uint8_t) (q << 4);
+                const float y_orig = std::isfinite(y0[c]) ? y0[c] : 0.0f;
+                const float w_orig = std::isfinite(w0[c]) ? w0[c] : 0.0f;
+                if (ed) ed[c] = w_orig - wh;
+                if (U_sub && c + 1 < 64) {
+                    const float e_i = y_orig - wh;
+                    const float * urow = U_sub + c * 64;
+                    for (int c2 = c + 1; c2 < 64; ++c2) y_cur[c2] += e_i * urow[c2];
+                }
+            }
+        }
+
+        if (do_gptq && col0 + 64 < K) {
+            const int64_t col_next = col0 + 64;
+            const int64_t rem = K - col_next;
+            #pragma omp parallel for schedule(static)
+            for (int64_t r = 0; r < M; ++r) {
+                const float * ed = err_blk.data() + (size_t) r * 64u;
+                float * yrem = Y.data() + (size_t) r * (size_t) K + (size_t) col_next;
+                for (int b = 0; b < 64; ++b) {
+                    const float e = ed[b];
+                    if (e == 0.0f) continue;
+                    const float * ub = plan_opt->U_rot.data() + (size_t) (col0 + b) * (size_t) K + (size_t) col_next;
+                    for (int64_t c = 0; c < rem; ++c) yrem[c] += e * ub[c];
+                }
+            }
+        }
+    }
+
+    // Roundtrip verification using exact ggml dequantize_row_q4_K.
+    const auto * tr = ggml_get_type_traits(GGML_TYPE_Q4_K);
+    if (!tr || !tr->to_float) return false;
+    double dot = 0.0, nw = 0.0, nq = 0.0, sse = 0.0;
+    int64_t nans = 0;
+    std::vector<float> dq((size_t) K);
+    for (int64_t r = 0; r < M; ++r) {
+        tr->to_float(dst_bytes + (size_t) r * row_bytes, dq.data(), K);
+        const float * wr = W_f32 + (size_t) r * (size_t) K;
+        for (int64_t c = 0; c < K; ++c) {
+            const float wv = wr[c], qv = dq[(size_t) c];
+            if (!std::isfinite(qv)) ++nans;
+            dot += (double) wv * (double) qv;
+            nw  += (double) wv * (double) wv;
+            nq  += (double) qv * (double) qv;
+            const double d = (double) wv - (double) qv;
+            sse += d * d;
+        }
+    }
+    if (stats_out) {
+        stats_out->ok = (nans == 0);
+        stats_out->nan_count = nans;
+        stats_out->damp_used = do_gptq ? plan_opt->damp_used : 0.0;
+        stats_out->h_diag_max_over_med = do_gptq ? plan_opt->h_diag_max_over_med : 1.0;
+        stats_out->cos_sim = (nw > 0.0 && nq > 0.0) ? (dot / std::sqrt(nw * nq)) : 1.0;
+        stats_out->rel_w_rmse = (nw > 0.0) ? std::sqrt(sse / nw) : 0.0;
+        stats_out->weighted_rel_err = stats_out->rel_w_rmse;
+    }
+    return nans == 0;
 }
 
 } // namespace
@@ -409,6 +626,10 @@ int main(int argc, char ** argv) {
                 gguf_free(gf_in); ggml_free(ggml_in);
                 return 2;
             }
+            std::unordered_set<uint32_t> shard_gids;
+            for (const auto & te : reader->meta().hess_toc) {
+                shard_gids.insert(te.group_id);
+            }
             for (const auto & r : reader->meta().topology.tensors) {
                 auto it = cal_topo.find(r.name);
                 if (it == cal_topo.end() ||
@@ -416,7 +637,7 @@ int main(int argc, char ** argv) {
                     cal_topo[r.name] = r;
                 }
                 const uint32_t gid = reader->find_group_for_tensor(r.name);
-                if (gid != UINT32_MAX) {
+                if (gid != UINT32_MAX && shard_gids.count(gid)) {
                     auto oit = tensor_cal_owner.find(r.name);
                     if (oit != tensor_cal_owner.end() && oit->second.first != (uint32_t) si) {
                         fprintf(stderr, "ERROR: duplicate Hessian group for tensor '%s' across --cal shards '%s' and '%s'\n",
@@ -441,6 +662,7 @@ int main(int argc, char ** argv) {
 
     const ggml_type trunk_type = use_nvfp4 ? GGML_TYPE_NVFP4 : GGML_TYPE_S4G64;
     std::unordered_map<std::string, ggml_type> target_types;
+    std::unordered_set<std::string> q4u_targets;
     std::vector<std::string> in_names((size_t) n_in);
     std::unordered_map<ggml_type, uint32_t> type_counts;
 
@@ -467,6 +689,7 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             dt = s4q_mix::fmt_to_ggml_type(rule_fmt, t->type);
+            if (rule_fmt == s4q_mix::MixFmt::Q4U_G256) q4u_targets.insert(cname);
         } else if (t->ne[3] != 1 || t->ne[1] <= 1) {
             dt = t->type;
         } else if (role & amp::AMP_ROLE_EMBED) {
@@ -781,10 +1004,11 @@ int main(int argc, char ** argv) {
             has_group_h = (cached_hess.K == K);
         }
 
+        const bool is_q4u_target = (q4u_targets.count(name) > 0);
         const bool is_s4_target = (dt == GGML_TYPE_S4G64 || dt == GGML_TYPE_NVFP4);
         const bool is_ai_target = ai4_v3_is_v3_type(dt);
-        const bool is_trunk_target = is_s4_target || is_ai_target;
-        if (use_gptq && is_trunk_target && have_cal && !has_group_h && !allow_unwt) {
+        const bool is_trunk_target = is_s4_target || is_ai_target || is_q4u_target;
+        if (use_gptq && (is_s4_target || is_ai_target) && have_cal && !has_group_h && !allow_unwt) {
             return fail_write("missing Hessian in .ampcal for '" + name + "'");
         }
 
@@ -811,12 +1035,13 @@ int main(int argc, char ** argv) {
             const s4g64_hess_plan * cached_plan_ptr = nullptr;
             const ai4_v3_hess_plan * cached_ai_plan_ptr = nullptr;
             const bool dt_is_nvfp4 = (dt == GGML_TYPE_NVFP4);
+            const bool dt_unrot_hess = (dt == GGML_TYPE_NVFP4 || is_q4u_target);
             const int ai_rb = is_ai_target ? ai4_v3_rot_size(dt, K) : 0;
-            if (is_s4_target && use_gptq && has_group_h) {
+            if ((is_s4_target || is_q4u_target) && use_gptq && has_group_h) {
                 for (size_t ci = 0; ci < plan_cache.size(); ++ci) {
                     const auto & ce = plan_cache[ci];
                     if (ce.shard_idx == shard_idx && ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
-                        ce.is_nvfp4 == dt_is_nvfp4 && ce.K == K && ce.pcol == cur_pcol) {
+                        ce.is_nvfp4 == dt_unrot_hess && ce.K == K && ce.pcol == cur_pcol) {
                         cached_plan_ptr = &ce.plan;
                         break;
                     }
@@ -943,12 +1168,37 @@ int main(int argc, char ** argv) {
             const s4g64_hess_plan * plan_ptr = cached_plan_ptr;
             if (use_gptq && !plan_cache_hit && !H_full.empty()) {
                 s4g64_hess_plan new_plan;
-                if (!s4g64_build_hess_plan(H_full.data(), K, dt_is_nvfp4, eff_damp, cpu_only, new_plan)) {
+                if (!s4g64_build_hess_plan(H_full.data(), K, dt_unrot_hess, eff_damp, cpu_only, new_plan)) {
                     return fail_write("Cholesky/Hessian factorization failed on '" + name + "'");
                 }
                 if (plan_cache.size() >= 4u) plan_cache.erase(plan_cache.begin());
-                plan_cache.push_back({ shard_idx, gid, (E > 1 ? e : -1), dt_is_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
+                plan_cache.push_back({ shard_idx, gid, (E > 1 ? e : -1), dt_unrot_hess, K, std::move(cur_pcol), std::move(new_plan) });
                 plan_ptr = &plan_cache.back().plan;
+            }
+
+            if (is_q4u_target) {
+                s4g64_quant_stats qst;
+                if (!q4u_g256_encode_matrix(
+                        W_slice.data(), M, K, plan_ptr, H_full.empty() ? nullptr : H_full.data(),
+                        use_gptq && (plan_ptr != nullptr), intra_gptq,
+                        dst_slice, slice_out_bytes, &qst) || !qst.ok) {
+                    return fail_write("q4u_g256 quantize failed on '" + name + "' (cos=" + std::to_string(qst.cos_sim) +
+                                      ", nans=" + std::to_string(qst.nan_count) + ")");
+                }
+                min_cos_all = std::min(min_cos_all, qst.cos_sim);
+                sum_cos += qst.cos_sim;
+                ++n_trunk;
+                tot_nans += qst.nan_count;
+                if (e == 0 && plan_ptr) {
+                    h_ratios.push_back({ qst.h_diag_max_over_med, name });
+                }
+                if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
+                    printf("  [%3lld/%3lld] %-36s [%5lld x %5lld] -> q4u256 | cos=%.4f rmse=%.4f damp=%.3f%s\n",
+                           (long long) (tid + 1), (long long) n_in, name.c_str(), (long long) K, (long long) M,
+                           qst.cos_sim, qst.rel_w_rmse, qst.damp_used, (plan_ptr ? "" : " (rtn)"));
+                    fflush(stdout);
+                }
+                continue;
             }
 
             s4g64_quant_opts qopts;

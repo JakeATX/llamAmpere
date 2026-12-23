@@ -1,0 +1,25 @@
+# Muse Glimmer 1.5-30B High-Speed ampInt INT4 (Q4U_S4 + ACT_SHARE fast path!)
+# Bulk linear layers use UNIFORM-G256 Q4_K (q4u_g256: s[0..7]=1, m[0..7]=1, exact FP16 d/dmin, 144->133 B/blk)
+# so g15-q4u-s4 engages bit-sliced m16n8k64.s4 Tensor Core matmul (~95-110 tok/s class!).
+# Target on-GPU (excl. RAM BF16 token_embd 2.505 GiB): ~14.6-15.6 GiB (fits 24 GB + 1M ctx + DFlash-2!).
+
+_norm\.weight$                                                               f32
+^token_embd\.weight$                                                         bf16
+# Check output.weight Q4U_G256 (0.705 GiB, fast!) vs Q6_K (1.027 GiB, higher quality!)
+^output\.weight$                                                             q4u_g256
+
+# All 52 K/V projections at AI8H (0.170 GiB total, tiny param share)
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             ai8h
+
+# Early layers (0-7) attn_output & attn_gate protected at AI8H
+^blk\.[0-7]\.attn_(output|gate)\.weight$                                     ai8h
+
+# Full-attention layers (3,7,...,51) attn_output & attn_q protected at AI65NL
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output)\.weight$       ai65nl
+
+# Outlier layers L2 & L4 ffn_down promoted to AI65NL (+~65 MiB vs Q4U)
+^blk\.(2|4)\.ffn_down\.weight$                                               ai65nl
+
+# Bulk linear layers: uniform-G256 Q4_K with full-Hessian GPTQ (rides g15-q4u-s4 fast path!)
+^blk\.[0-9]+\.attn_(q|output|gate)\.weight$                                  q4u_g256
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                    q4u_g256

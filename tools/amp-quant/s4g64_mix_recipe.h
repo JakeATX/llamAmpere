@@ -35,6 +35,7 @@ enum class MixFmt {
     Q8_0,
     Q6_K,
     Q4_0,
+    Q4U_G256,
     F16,
     BF16,
     F32,
@@ -73,6 +74,7 @@ inline MixFmt parse_fmt_name(const std::string & raw) {
     if (s == "q8_0")                               return MixFmt::Q8_0;
     if (s == "q6_k")                               return MixFmt::Q6_K;
     if (s == "q4_0")                               return MixFmt::Q4_0;
+    if (s == "q4u_g256" || s == "q4_k_u256")       return MixFmt::Q4U_G256;
     if (s == "f16")                                return MixFmt::F16;
     if (s == "bf16")                               return MixFmt::BF16;
     if (s == "f32")                                return MixFmt::F32;
@@ -96,6 +98,7 @@ inline const char * fmt_name(MixFmt f) {
         case MixFmt::Q8_0:         return "q8_0";
         case MixFmt::Q6_K:         return "q6_k";
         case MixFmt::Q4_0:         return "q4_0";
+        case MixFmt::Q4U_G256:     return "q4u_g256";
         case MixFmt::F16:          return "f16";
         case MixFmt::BF16:         return "bf16";
         case MixFmt::F32:          return "f32";
@@ -121,6 +124,7 @@ inline ggml_type fmt_to_ggml_type(MixFmt f, ggml_type src_type) {
         case MixFmt::Q8_0:         return GGML_TYPE_Q8_0;
         case MixFmt::Q6_K:         return GGML_TYPE_Q6_K;
         case MixFmt::Q4_0:         return GGML_TYPE_Q4_0;
+        case MixFmt::Q4U_G256:     return GGML_TYPE_Q4_K;
         case MixFmt::F16:          return GGML_TYPE_F16;
         case MixFmt::BF16:         return GGML_TYPE_BF16;
         case MixFmt::F32:          return GGML_TYPE_F32;
@@ -145,6 +149,7 @@ inline MixFmt ggml_type_to_fmt(ggml_type t) {
         case GGML_TYPE_Q8_0:         return MixFmt::Q8_0;
         case GGML_TYPE_Q6_K:         return MixFmt::Q6_K;
         case GGML_TYPE_Q4_0:         return MixFmt::Q4_0;
+        case GGML_TYPE_Q4_K:         return MixFmt::Q4U_G256;
         case GGML_TYPE_F16:          return MixFmt::F16;
         case GGML_TYPE_BF16:         return MixFmt::BF16;
         case GGML_TYPE_F32:          return MixFmt::F32;
@@ -199,6 +204,9 @@ inline size_t exact_tensor_nbytes(MixFmt fmt, int64_t K, int64_t M, int64_t E) {
         case MixFmt::Q4_0:
             if ((K % 32) != 0) return 0;
             return (size_t) E * (size_t) M * (size_t) (K / 32) * 18u;
+        case MixFmt::Q4U_G256:
+            if ((K % 256) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) M * (size_t) (K / 256) * 144u;
         case MixFmt::F16:
         case MixFmt::BF16:
             return (size_t) E * (size_t) M * (size_t) K * 2u;
@@ -234,6 +242,7 @@ inline bool validate_shape(MixFmt fmt, int64_t K, int64_t M, int64_t E, std::str
             case MixFmt::Q8_0:
             case MixFmt::Q4_0:         oss << " (requires K % 32 == 0)"; break;
             case MixFmt::Q6_K:         oss << " (requires K % 256 == 0)"; break;
+            case MixFmt::Q4U_G256:     oss << " (requires K % 256 == 0 and M % 16 == 0)"; break;
             default: break;
         }
         *err_out = oss.str();

@@ -108,6 +108,13 @@ if (GGML_CUDA)
     endif()
 endif()
 
+add_executable(llama-kl-polish llama_kl_polish_main.cpp)
+target_link_libraries(llama-kl-polish PRIVATE amp-quant-core)
+target_compile_features(llama-kl-polish PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-kl-polish RUNTIME)
+endif()
+
 add_executable(test-amp-quant test_amp_quant.cpp)
 target_link_libraries(test-amp-quant PRIVATE amp-quant-core)
 target_compile_features(test-amp-quant PRIVATE cxx_std_17)

@@ -1,0 +1,33 @@
+# Muse Glimmer 1.5-30B 10 GB Headed v2 (DRAFT — finalize after inspecting fresh .ampcal sensitivity!)
+# Target: 9,216 MiB headed cap (>= 1.0 GiB headroom) w/ 256K LSA (51.2K resident) + DFlash-2 2.0b (745 MiB) + Q4 idx (114 MiB).
+# Upgrades vs v1:
+#   - ALL 52 attn_k/attn_v protected at AI8H (+33 MiB for SWA V, +~20 MiB for SWA K? Check exact budget!)
+#   - L2 and L4 ffn_down promoted to AIF35_V3 (+~48 MiB) or AIF25_V3 (+~16 MiB)
+#   - Early attn_output/attn_gate (L0-7) checked via --dry-run-budget
+
+_norm\.weight$                                                               f32
+^token_embd\.weight$                                                         q8_0
+^output\.weight$                                                             aif25_v3
+
+# All 52 K/V projections at AI8H (tiny 0.170 GiB total vs 0.108 GiB mixed: only +64 MiB for ALL K+V!)
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             ai8h
+
+# Full-attention Q/O (13 layers): 3.5625 bpw; gate: 2.5625 bpw
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output)\.weight$       aif35_v3
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_gate\.weight$             aif25_v3
+
+# Early SWA attn_output (L0-7): boost to AIF35_V3 (+~16 MiB)
+^blk\.[0-7]\.attn_output\.weight$                                            aif35_v3
+
+# Early SWA attn_gate (L0-7): boost to AIF25_V3 (+~12 MiB)
+^blk\.[0-7]\.attn_gate\.weight$                                              aif25_v3
+
+# Remaining SWA Q/O: 2.5625 bpw; gate: 2.03125 bpw
+^blk\.[0-9]+\.attn_(q|output)\.weight$                                       aif25_v3
+^blk\.[0-9]+\.attn_gate\.weight$                                             ait2_u2_512
+
+# Outlier ffn_down layers (L2, L4) + top layers: boost to AIF25_V3 (check exact headroom!)
+^blk\.(2|4)\.ffn_down\.weight$                                               aif25_v3
+
+# Dense FFN bulk (82.4% of trunk): 2.03125 bpw AIT2_U2_512
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                    ait2_u2_512

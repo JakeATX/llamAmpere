@@ -9,6 +9,7 @@
 #include "ai4_v3_encode.h"
 #include "common.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-s4g64-impl.h"
 #include "ggml-backend.h"
 #include "ggml-tree1seq.h"
 #include "ggml.h"
@@ -755,9 +756,10 @@ static bool dequantize_weight_rows_f32(
     out_f32.resize((size_t) n_rows * (size_t) K);
     const int nt = std::max(1, n_threads);
 
-    // Handle AmpInt+ v3 slab16 types (AIT2/2P/3/4/5, AIF25_V3, AI65NL, AI8H) via unified ggml_ai4_dequantize_slab!
-    if (ai4_v3_is_slab16_decode_type(w->type)) {
-        const size_t slab_b = ggml_ai4_slab_nbytes(w->type, K);
+    // Handle AmpInt+ v3 slab16 types (AIT2/2P/3/4/5, AIF25_V3, AI65NL, AI8H) and S4G64 via slab16 dequantizers!
+    if (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64) {
+        const bool is_s4g64 = (w->type == GGML_TYPE_S4G64);
+        const size_t slab_b = is_s4g64 ? s4g64_slab_nbytes(K) : ggml_ai4_slab_nbytes(w->type, K);
         if (slab_b == 0 || (M % 16) != 0) return false;
         const size_t slice_b = (size_t) (M / 16) * slab_b;
         const size_t exp_stride = (E > 1 && w->nb[2] >= slice_b) ? w->nb[2] : slice_b;
@@ -774,7 +776,10 @@ static bool dequantize_weight_rows_f32(
         if (use_t == 1) {
             std::vector<float> slab_f32((size_t) 16 * (size_t) K);
             for (int64_t g = g0; g < g1; ++g) {
-                if (!ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data())) return false;
+                const bool ok_dq = is_s4g64
+                    ? s4g64_dequantize_slab_f32(raw.data() + (size_t) (g - g0) * slab_b, K, slab_f32.data())
+                    : ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data());
+                if (!ok_dq) return false;
                 for (int r = 0; r < 16; ++r) {
                     const int64_t gr = g * 16 + r;
                     if (gr < row_start || gr >= row_start + n_rows) continue;
@@ -794,7 +799,10 @@ static bool dequantize_weight_rows_f32(
             workers.emplace_back([&, tid, s0, s1]() {
                 std::vector<float> slab_f32((size_t) 16 * (size_t) K);
                 for (int64_t g = s0; g < s1; ++g) {
-                    if (!ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data())) {
+                    const bool ok_dq = is_s4g64
+                        ? s4g64_dequantize_slab_f32(raw.data() + (size_t) (g - g0) * slab_b, K, slab_f32.data())
+                        : ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data());
+                    if (!ok_dq) {
                         ok_flags[(size_t) tid] = 0u;
                         return;
                     }
@@ -2708,7 +2716,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     (int) w->type, w->data, g_out.data(), T, M, K, G_in_tmp.data());
                                 if (mm_done) ++imp.gpu_direct_hits;
                             }
-                            if (!mm_done && imp.row_mul_fn && ai4_v3_is_slab16_decode_type(w->type)) {
+                            if (!mm_done && imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64)) {
                                 const float * rmul = imp.row_mul_fn(wn, M);
                                 if (amp_yaqa_cuda_wcache_has(w)) {
                                     mm_done = amp_yaqa_cuda_wcache_mul_mat_bwd(
@@ -2730,7 +2738,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 bool gpu_ok = false;
 #ifdef GGML_USE_CUDA
                                 if (imp.use_cuda && (int64_t) T * M * K >= 65536LL) {
-                                    if (imp.row_mul_fn && ai4_v3_is_slab16_decode_type(w->type) && imp.seq_call_count == 1) {
+                                    if (imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64) && imp.seq_call_count == 1) {
                                         (void) amp_yaqa_cuda_wcache_put_f32_as_fp16(w, W_tmp.data(), M, K);
                                     }
                                     gpu_ok = amp_yaqa_cuda_gemm_nn(g_out.data(), T, M, W_tmp.data(), K, G_in_tmp.data(), false);

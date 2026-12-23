@@ -12,6 +12,7 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-s4g64-impl.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -49,6 +50,14 @@ static inline uint16_t scale_fp16_u16(uint16_t h_raw, float mul) {
     return out;
 }
 
+static inline bool polish_is_row_scale_type(ggml_type type) {
+    return ai4_v3_is_slab16_decode_type(type) || type == GGML_TYPE_S4G64;
+}
+
+static inline size_t polish_slab_nbytes(ggml_type type, int64_t K) {
+    return (type == GGML_TYPE_S4G64) ? s4g64_slab_nbytes(K) : ggml_ai4_slab_nbytes(type, K);
+}
+
 bool amp_scale_v3_tensor_rows_inplace(
         ggml_type type,
         int64_t M,
@@ -57,10 +66,10 @@ bool amp_scale_v3_tensor_rows_inplace(
         size_t nbytes,
         const float * row_mul,
         int64_t E) {
-    if (!ai4_v3_is_slab16_decode_type(type) || !raw_bytes || !row_mul || M <= 0 || K <= 0 || E <= 0 || (M % 16) != 0) {
+    if (!polish_is_row_scale_type(type) || !raw_bytes || !row_mul || M <= 0 || K <= 0 || E <= 0 || (M % 16) != 0) {
         return false;
     }
-    const size_t slab_b = ggml_ai4_slab_nbytes(type, K);
+    const size_t slab_b = polish_slab_nbytes(type, K);
     if (slab_b == 0) return false;
     const size_t slice_b = (size_t) (M / 16) * slab_b;
     if (slice_b == 0 || (size_t) E > SIZE_MAX / slice_b) return false;
@@ -68,6 +77,22 @@ bool amp_scale_v3_tensor_rows_inplace(
     if (nbytes != expect) return false;
 
     const int64_t n_slabs = E * (M / 16);
+
+    if (type == GGML_TYPE_S4G64) {
+        if ((K % S4G64_SPAN) != 0) return false;
+        const int64_t n_sp = K / S4G64_SPAN;
+        if ((size_t) n_sp * (size_t) S4G64_UNIT_BYTES != slab_b) return false;
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            uint8_t * slab = raw_bytes + (size_t) g * slab_b;
+            for (int64_t sp = 0; sp < n_sp; ++sp) {
+                uint16_t * dh = reinterpret_cast<uint16_t *>(slab + (size_t) sp * (size_t) S4G64_UNIT_BYTES);
+                for (int r = 0; r < 16; ++r) {
+                    dh[r] = scale_fp16_u16(dh[r], row_mul[(size_t) (g * 16 + r)]);
+                }
+            }
+        }
+        return true;
+    }
 
     if (ai4_v3_is_aitk_decode_type(type)) {
         const int kbits = ggml_ai4_rate(type);
@@ -989,12 +1014,20 @@ struct V3ScaleLayout {
 
 static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t K, int64_t E = 1) {
     V3ScaleLayout lay;
-    if (!ai4_v3_is_slab16_decode_type(type) || M <= 0 || K <= 0 || E <= 0 || (M % 16) != 0) return lay;
-    lay.slab_b  = ggml_ai4_slab_nbytes(type, K);
+    if (!polish_is_row_scale_type(type) || M <= 0 || K <= 0 || E <= 0 || (M % 16) != 0) return lay;
+    lay.slab_b  = polish_slab_nbytes(type, K);
     if (lay.slab_b == 0) return lay;
     if (M / 16 > INT64_MAX / E) return lay;
     lay.n_slabs = E * (M / 16);
     if ((size_t) lay.n_slabs > SIZE_MAX / lay.slab_b) return lay;
+    if (type == GGML_TYPE_S4G64) {
+        if ((K % S4G64_SPAN) != 0) return lay;
+        lay.n_sp  = K / S4G64_SPAN;
+        lay.blk_b = (size_t) S4G64_UNIT_BYTES;
+        if ((size_t) lay.n_sp * lay.blk_b != lay.slab_b) return lay;
+        lay.valid = true;
+        return lay;
+    }
     if (ai4_v3_is_aitk_decode_type(type)) {
         const int kbits = ggml_ai4_rate(type);
         const int units = (ggml_ai4v2_chunks(type) > 0) ? ggml_ai4v2_chunks(type) : 1;
@@ -1791,7 +1824,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         }
                     }
                 }
-                if (opts.polish_row_scales && ai4_v3_is_slab16_decode_type(wt->type) && wt->ne[3] <= 1 && (wt->ne[1] % 16) == 0) {
+                if (opts.polish_row_scales && polish_is_row_scale_type(wt->type) && wt->ne[3] <= 1 && (wt->ne[1] % 16) == 0) {
                     if (seen_scale_req.insert(wn).second) ++static_scales_eligible;
                 }
             }
@@ -1852,7 +1885,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     tape.set_parallel_logit_grad(true);
     tape.set_profile_first_seq(true);
     tape.set_need_linear_y_fn([&](const std::string & wn, const ggml_tensor * wt) -> bool {
-        if (!opts.polish_row_scales || !wt || !ai4_v3_is_slab16_decode_type(wt->type) ||
+        if (!opts.polish_row_scales || !wt || !polish_is_row_scale_type(wt->type) ||
             wt->ne[3] > 1 || wt->ne[0] <= 0 || wt->ne[1] <= 0 || (wt->ne[1] % 16) != 0) {
             return false;
         }
@@ -2390,7 +2423,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             auto get_or_init_scale_param = [&](const std::string & wn, const ggml_tensor * wt,
                                                int64_t M, int64_t K) -> RowScaleParamState * {
                 if (is_param_skipped(wn)) return nullptr;
-                if (!wt || !ai4_v3_is_slab16_decode_type(wt->type) || wt->ne[3] > 1 || M <= 0 || K <= 0 || (M % 16) != 0) {
+                if (!wt || !polish_is_row_scale_type(wt->type) || wt->ne[3] > 1 || M <= 0 || K <= 0 || (M % 16) != 0) {
                     return nullptr;
                 }
                 const int64_t E = std::max<int64_t>(1, wt->ne[2]);
