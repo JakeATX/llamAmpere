@@ -1387,6 +1387,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
+    info.n_head_kv     = get_u32("attention.head_count_kv", 0);
+    if (info.n_head_kv == 0) {
+        const int64_t hk_id = gguf_find_key(gguf_ctx.get(), (arch + ".attention.head_count_kv").c_str());
+        if (hk_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), hk_id) == GGUF_TYPE_ARRAY && gguf_get_arr_n(gguf_ctx.get(), hk_id) > 0) {
+            const gguf_type at = gguf_get_arr_type(gguf_ctx.get(), hk_id);
+            const void * data = gguf_get_arr_data(gguf_ctx.get(), hk_id);
+            if (data != nullptr) {
+                if (at == GGUF_TYPE_UINT32) {
+                    info.n_head_kv = static_cast<const uint32_t *>(data)[0];
+                } else if (at == GGUF_TYPE_INT32) {
+                    info.n_head_kv = (uint32_t) std::max<int32_t>(0, static_cast<const int32_t *>(data)[0]);
+                }
+            }
+        }
+    }
     info.indexer_top_k = get_u32("attention.indexer.top_k", get_u32("attention.indexer_top_k", 0));
     info.indexer_n_head = get_u32("attention.indexer.head_count", 0);
     info.hc_streams    = get_u32("hyper_connection.count", 0);

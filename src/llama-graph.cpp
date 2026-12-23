@@ -6913,6 +6913,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             inp->lsa_streams.push_back(std::move(x));
         }
     } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
+            !mctx_cur->is_sj_kvarn_swa() &&
             (lsa_multi ? lsa_multi_ok : (cparams.kv_unified || ubatch.n_seqs_unq == 1))) {
         // LLAMA_LSA_MULTI: LSA inputs only when every chunk is one in-range sequence (never stream 0's caches for another)
         inp->lsa_stream = lsa_multi_ok ? lsa_chunk_seq(0) : 0;
@@ -10314,8 +10315,10 @@ ggml_tensor * llm_graph_context::build_attn(
         sj_pair_Hkv = k_cur->ne[1];
         GGML_ASSERT(!cparams.training && q_cur->ne[0] == 128 && k_cur->ne[0] == 128 && v_cur->ne[0] == 128 &&
                 v_cur->ne[1] == sj_pair_Hkv && k_cur->ne[3] == 1 && v_cur->ne[3] == 1);
-        GGML_ASSERT(mctx_cur->get_sj_wush(il) == nullptr && inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() &&
-                "SJ-KVaRN head pairs: no WUSH transforms or LSA (refused at context creation)");
+        GGML_ASSERT(mctx_cur->get_sj_wush(il) == nullptr &&
+                ((inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty()) ||
+                 (model.arch == LLM_ARCH_MUSE_GLIMMER && !llama_lsa_cfg().per_head && !llama_lsa_cfg().vk && !llama_lsa_cfg().blk_list)) &&
+                "SJ-KVaRN head pairs: no WUSH transforms, and LSA only on Muse Glimmer shared masked mode (refused at context creation)");
         if (!ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
         q_cur = llm_graph_sj_pair_pack_q(ctx0, q_cur, sj_pair_Hkv);
         cb(q_cur, "q_sj_pair", il);
@@ -10371,7 +10374,7 @@ ggml_tensor * llm_graph_context::build_attn(
     // LLAMA_LSA_VK: this ubatch's K/V rows in the cache basis (plain 256-pt rotation) for the rotated block means
     ggml_tensor * k_lsa_rot = nullptr;
     ggml_tensor * v_lsa_rot = nullptr;
-    if (is_sj_kvarn && sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
+    if (is_sj_kvarn && !sj_pair && sj_wush == nullptr && mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
             llama_lsa_cfg().vk && llama_lsa_cfg().blk_list) {
         k_lsa_rot = k_cur;
         v_lsa_rot = v_cur;
