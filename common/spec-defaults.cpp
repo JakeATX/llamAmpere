@@ -1043,7 +1043,7 @@ bool common_speculative_family_default_skip_mu_offload(const common_params & par
 int32_t common_speculative_min_expert_coverage_pct() {
     const char * e = std::getenv("LLAMA_SPEC_MIN_EXPERT_COV_PCT");
     if (e == nullptr || e[0] == '\0') {
-        return 40;
+        return 0; // off: the expert cache is still at its boot size here and grows after the first prompt
     }
     return std::max<int32_t>(0, std::min<int32_t>(100, std::atoi(e)));
 }
