@@ -4,6 +4,7 @@
 
 #include "spec-tree.h"
 #include "spec-tree-ctx.h"
+#include "test-portable-env.h"
 
 #include <cmath>
 #include <cstdio>

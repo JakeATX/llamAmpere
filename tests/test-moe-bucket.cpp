@@ -1,5 +1,6 @@
 #include "common.h"
 #include "fit.h"
+#include "test-portable-env.h"
 #include "ggml.h"
 #include "ggml-ai4-decode.h"
 #include "ggml-backend.h"

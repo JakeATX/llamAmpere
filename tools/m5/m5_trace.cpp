@@ -352,7 +352,7 @@ int main(int argc, char ** argv) {
             if (cnt_all[oi].nonfinite || cnt_all[oi].out_of_range) { fprintf(stderr, "ERROR: layer %d: %llu non-finite gate weights, %llu out-of-range expert ids\n", sorted_ids[oi], (unsigned long long) cnt_all[oi].nonfinite, (unsigned long long) cnt_all[oi].out_of_range); ++n_bad; }
             if (!(cnt_all[oi].total_sum() > 0.0)) { fprintf(stderr, "ERROR: layer %d: zero gate mass\n", sorted_ids[oi]); ++n_bad; }
         }
-        if (n_bad) { fprintf(stderr, "trace REFUSED (%d problems); nothing was published, %s.seq%s left for inspection\n", n_bad, prefix.c_str()); return 3; }
+        if (n_bad) { fprintf(stderr, "trace REFUSED (%d problems); nothing was published, %s.seq%s left for inspection\n", n_bad, prefix.c_str(), tsfx.c_str()); return 3; }
     }
 
     uint64_t seq_fnv = 0;
