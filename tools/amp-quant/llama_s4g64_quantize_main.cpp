@@ -1,8 +1,10 @@
+#include "ai4_v3_encode.h"
 #include "amp_cal_format.h"
 #include "amp_fold.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
 #include "s4g64_gptq_cuda.h"
+#include "s4g64_mix_recipe.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -37,12 +39,24 @@ static void print_usage(const char * prog) {
            "  nvfp4-rtn    : Fair NVFP4 (4.50 bpw + F32 scalar .scale) RTN\n\n"
            "Options:\n"
            "  --cal <file.ampcal>      Precomputed .ampcal calibration file (full Hessian + topology)\n"
+           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|nvfp4|q8_0|q6_k|f16|bf16|f32|keep>)\n"
            "  --sym7                   Use [-7, 7] instead of [-8, 7] for S4G64 (G4 A/B)\n"
            "  --damp <float>           Relative trace damping (default: 0.01)\n"
+           "  --damp-floor <float>     Opt-in floor applied to relative trace damping: eff_damp = max(damp, damp_floor) (default: 0)\n"
            "  --no-intra               Disable intra-64 column Cholesky error compensation\n"
            "  --fold / --no-fold       Toggle on-the-fly PIS/SwiGLU/head-norm folding (default: ON for nvfp4 with --cal, OFF for s4g64)\n"
            "  --embd-fmt <q8_0|q6_k|keep>   Token embedding format (default: q8_0)\n"
            "  --output-fmt <q6_k|q8_0|keep> Output lm_head format (default: q6_k)\n"
+           "  --dry-run-budget         Print exact per-type bytes, trunk bpw, GiB, and 1M-ctx KV headroom without loading weights\n"
+           "  --tensor-list <file>     Text list '<name> <K> <M> [E] [src_fmt]' for --dry-run-budget without a GGUF file\n"
+           "  --kv-ctx <N>             Context length for --dry-run-budget KV projection (default: 1048576)\n"
+           "  --kv-full-layers <N>     Override full-attention layer count for --dry-run-budget\n"
+           "  --kv-swa-layers <N>      Override SWA layer count for --dry-run-budget\n"
+           "  --kv-swa-win <N>         Override SWA window for --dry-run-budget\n"
+           "  --kv-hkv <N>             Override KV head count for --dry-run-budget\n"
+           "  --kv-head-dim <N>        Override KV head dim for --dry-run-budget\n"
+           "  --drafter-gib <float>    Drafter VRAM footprint for --dry-run-budget (default: 1.755)\n"
+           "  --vram-gib <float>       Usable GPU VRAM budget for --dry-run-budget (default: 23.0)\n"
            "  --allow-unweighted       Allow *-gptq without --cal (falls back to RTN)\n"
            "  --cpu-only               Run pure CPU path without CUDA\n"
            "  -v, --verbose            Verbose per-tensor stats\n"
@@ -179,16 +193,21 @@ int main(int argc, char ** argv) {
     std::string out_path;
     std::string cal_path;
     std::string mode_str;
+    std::string mix_recipe_path;
+    std::string tensor_list_path;
     std::string embd_fmt = "q8_0";
     std::string out_fmt  = "q6_k";
-    bool allow_neg8 = true;
-    bool intra_gptq = true;
-    bool fold_opt   = true;
-    bool fold_set   = false;
-    bool allow_unwt = false;
-    bool cpu_only   = false;
-    bool verbose    = false;
-    double damp     = 0.01;
+    bool allow_neg8     = true;
+    bool intra_gptq     = true;
+    bool fold_opt       = true;
+    bool fold_set       = false;
+    bool allow_unwt     = false;
+    bool cpu_only       = false;
+    bool verbose        = false;
+    bool dry_run_budget = false;
+    double damp         = 0.01;
+    double damp_floor   = 0.0;
+    s4q_mix::BudgetParams bparams;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -197,8 +216,20 @@ int main(int argc, char ** argv) {
         else if ((a == "-o" || a == "--out")   && i + 1 < argc) out_path   = argv[++i];
         else if (a == "--cal"  && i + 1 < argc) cal_path = argv[++i];
         else if (a == "--mode" && i + 1 < argc) mode_str = argv[++i];
+        else if (a == "--mix-recipe" && i + 1 < argc) mix_recipe_path = argv[++i];
+        else if (a == "--tensor-list" && i + 1 < argc) tensor_list_path = argv[++i];
+        else if (a == "--dry-run-budget")       dry_run_budget = true;
         else if (a == "--sym7")                 allow_neg8 = false;
         else if (a == "--damp" && i + 1 < argc) damp = std::atof(argv[++i]);
+        else if (a == "--damp-floor" && i + 1 < argc) damp_floor = std::atof(argv[++i]);
+        else if (a == "--kv-ctx" && i + 1 < argc)         bparams.kv_ctx = std::atoll(argv[++i]);
+        else if (a == "--kv-full-layers" && i + 1 < argc) bparams.full_layers = std::atoll(argv[++i]);
+        else if (a == "--kv-swa-layers" && i + 1 < argc)  bparams.swa_layers = std::atoll(argv[++i]);
+        else if (a == "--kv-swa-win" && i + 1 < argc)     bparams.swa_window = std::atoll(argv[++i]);
+        else if (a == "--kv-hkv" && i + 1 < argc)         bparams.n_head_kv = std::atoll(argv[++i]);
+        else if (a == "--kv-head-dim" && i + 1 < argc)    bparams.head_dim = std::atoll(argv[++i]);
+        else if (a == "--drafter-gib" && i + 1 < argc)    bparams.drafter_gib = std::atof(argv[++i]);
+        else if (a == "--vram-gib" && i + 1 < argc)       bparams.vram_gib = std::atof(argv[++i]);
         else if (a == "--no-intra")             intra_gptq = false;
         else if (a == "--fold")                 { fold_opt = true;  fold_set = true; }
         else if (a == "--no-fold")              { fold_opt = false; fold_set = true; }
@@ -214,7 +245,26 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (model_path.empty() || out_path.empty() || mode_str.empty()) {
+    if (damp_floor < 0.0 || !std::isfinite(damp_floor) || !std::isfinite(damp) || damp < 0.0) {
+        fprintf(stderr, "ERROR: --damp and --damp-floor must be finite and >= 0\n");
+        return 2;
+    }
+    const double eff_damp = std::max(damp, damp_floor);
+
+    s4q_mix::MixRecipe mix_recipe;
+    bool have_mix_recipe = false;
+    if (!mix_recipe_path.empty()) {
+        std::string rerr;
+        if (!mix_recipe.load_file(mix_recipe_path, &rerr)) {
+            fprintf(stderr, "ERROR: %s\n", rerr.c_str());
+            return 2;
+        }
+        have_mix_recipe = true;
+    }
+
+    if (dry_run_budget) {
+        if (mode_str.empty()) mode_str = "s4g64-rtn";
+    } else if (model_path.empty() || out_path.empty() || mode_str.empty()) {
         fprintf(stderr, "ERROR: -m, -o, and --mode are required\n");
         print_usage(argv[0]);
         return 1;
@@ -231,7 +281,56 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
-    if (use_gptq && cal_path.empty() && !allow_unwt) {
+    // Metadata-only --dry-run-budget using a plain text tensor list (zero GGUF/GPU needed).
+    if (dry_run_budget && !tensor_list_path.empty()) {
+        std::vector<s4q_mix::TensorDesc> tds;
+        std::string terr;
+        if (!s4q_mix::load_tensor_list_file(tensor_list_path, tds, &terr)) {
+            fprintf(stderr, "ERROR: %s\n", terr.c_str());
+            return 2;
+        }
+        const s4q_mix::MixFmt trunk_mfmt = use_nvfp4 ? s4q_mix::MixFmt::NVFP4 : s4q_mix::MixFmt::S4G64;
+        for (auto & td : tds) {
+            const uint32_t role = amp::amp_classify_tensor_role(td.name, td.K, td.M, td.E);
+            const bool is_1d = (td.M <= 1);
+            td.is_trunk = !is_1d && !(role & (amp::AMP_ROLE_EMBED | amp::AMP_ROLE_OUTPUT)) &&
+                          td.name != "token_embd.weight" && td.name != "output.weight";
+            s4q_mix::MixFmt mf = td.src_fmt;
+            if (have_mix_recipe && mix_recipe.match(td.name, mf)) {
+                if (mf == s4q_mix::MixFmt::KEEP) mf = td.src_fmt;
+                std::string verr;
+                if (!s4q_mix::validate_shape(mf, td.K, td.M, td.E, &verr)) {
+                    fprintf(stderr, "ERROR: mix recipe rule for '%s': %s\n", td.name.c_str(), verr.c_str());
+                    return 2;
+                }
+            } else if (is_1d) {
+                mf = td.src_fmt;
+            } else if (role & amp::AMP_ROLE_EMBED) {
+                mf = (embd_fmt == "q6_k") ? s4q_mix::MixFmt::Q6_K : (embd_fmt == "keep" ? td.src_fmt : s4q_mix::MixFmt::Q8_0);
+            } else if (role & amp::AMP_ROLE_OUTPUT) {
+                mf = (out_fmt == "q8_0") ? s4q_mix::MixFmt::Q8_0 : (out_fmt == "keep" ? td.src_fmt : s4q_mix::MixFmt::Q6_K);
+            } else if (is_sensitive_excluded_name(td.name) ||
+                       (role & (amp::AMP_ROLE_STRUCTURAL | amp::AMP_ROLE_MOE_ROUTER | amp::AMP_ROLE_MTP))) {
+                mf = td.src_fmt;
+            } else if ((td.K % 64) == 0 && (td.M % 16) == 0) {
+                mf = trunk_mfmt;
+            } else {
+                mf = s4q_mix::MixFmt::Q8_0;
+            }
+            td.dst_fmt = mf;
+            td.raw_bytes = s4q_mix::exact_tensor_nbytes(mf, td.K, td.M, td.E);
+        }
+        const auto sum = s4q_mix::compute_budget_summary(tds, bparams);
+        s4q_mix::print_budget_report(sum, bparams, "tensor-list=" + tensor_list_path + (have_mix_recipe ? " recipe=" + mix_recipe_path : ""));
+        return 0;
+    }
+
+    if (dry_run_budget && model_path.empty()) {
+        fprintf(stderr, "ERROR: --dry-run-budget requires either -m <model.gguf> or --tensor-list <file>\n");
+        return 1;
+    }
+
+    if (!dry_run_budget && use_gptq && cal_path.empty() && !allow_unwt) {
         fprintf(stderr, "ERROR: mode '%s' requires --cal <.ampcal> (or pass --allow-unweighted)\n", mode_str.c_str());
         return 2;
     }
@@ -239,7 +338,7 @@ int main(int argc, char ** argv) {
 
     std::array<uint8_t, 32> model_sha{};
     uint64_t model_file_size = 0;
-    if (!amp::fingerprint_gguf_header(model_path, model_sha, model_file_size)) {
+    if (!dry_run_budget && !amp::fingerprint_gguf_header(model_path, model_sha, model_file_size)) {
         fprintf(stderr, "ERROR: cannot fingerprint '%s'\n", model_path.c_str());
         return 2;
     }
@@ -275,7 +374,7 @@ int main(int argc, char ** argv) {
 
     amp::AmpCalReader cal_reader;
     bool have_cal = false;
-    if (!cal_path.empty()) {
+    if (!dry_run_budget && !cal_path.empty()) {
         std::string err;
         if (!cal_reader.open(cal_path, &err)) {
             fprintf(stderr, "ERROR: failed opening --cal '%s': %s\n", cal_path.c_str(), err.c_str());
@@ -313,7 +412,17 @@ int main(int argc, char ** argv) {
         const bool is_mtp_layer = (n_main_layers > 0 && layer_idx >= n_main_layers);
 
         ggml_type dt = t->type;
-        if (t->ne[3] != 1 || t->ne[1] <= 1) {
+        s4q_mix::MixFmt rule_fmt = s4q_mix::MixFmt::INVALID;
+        if (have_mix_recipe && mix_recipe.match(cname, rule_fmt)) {
+            if (!s4q_mix::validate_shape(rule_fmt, t->ne[0], std::max<int64_t>(1, t->ne[1]), std::max<int64_t>(1, t->ne[2]))) {
+                std::string verr;
+                s4q_mix::validate_shape(rule_fmt, t->ne[0], std::max<int64_t>(1, t->ne[1]), std::max<int64_t>(1, t->ne[2]), &verr);
+                fprintf(stderr, "ERROR: mix recipe rule for '%s': %s\n", cname, verr.c_str());
+                gguf_free(gf_in); ggml_free(ggml_in);
+                return 2;
+            }
+            dt = s4q_mix::fmt_to_ggml_type(rule_fmt, t->type);
+        } else if (t->ne[3] != 1 || t->ne[1] <= 1) {
             dt = t->type;
         } else if (role & amp::AMP_ROLE_EMBED) {
             dt = parse_aux_fmt(embd_fmt, t->type);
@@ -339,9 +448,93 @@ int main(int argc, char ** argv) {
         type_counts[dt]++;
     }
 
-    printf("[llama-s4g64-quantize] mode=%s arch=%s tensors=%lld sym=%s gptq=%d intra=%d damp=%.4f fold=%d\n",
+    if (dry_run_budget) {
+        bparams.alignment = gguf_get_alignment(gf_in);
+        if (bparams.n_head_kv <= 0 && !arch.empty() && arch != "unknown") {
+            auto read_i64_kv = [&](const std::string & key, int64_t & dst_v) {
+                const int64_t kid = gguf_find_key(gf_in, key.c_str());
+                if (kid < 0) return;
+                const auto kt = gguf_get_kv_type(gf_in, kid);
+                if (kt == GGUF_TYPE_UINT32) dst_v = (int64_t) gguf_get_val_u32(gf_in, kid);
+                else if (kt == GGUF_TYPE_INT32) dst_v = (int64_t) gguf_get_val_i32(gf_in, kid);
+                else if (kt == GGUF_TYPE_UINT64) dst_v = (int64_t) gguf_get_val_u64(gf_in, kid);
+                else if (kt == GGUF_TYPE_INT64) dst_v = gguf_get_val_i64(gf_in, kid);
+            };
+            read_i64_kv(arch + ".attention.head_count_kv", bparams.n_head_kv);
+            if (bparams.n_head_kv <= 0) {
+                const int64_t hkid = gguf_find_key(gf_in, (arch + ".attention.head_count_kv").c_str());
+                if (hkid >= 0 && gguf_get_kv_type(gf_in, hkid) == GGUF_TYPE_ARRAY && gguf_get_arr_n(gf_in, hkid) > 0) {
+                    const auto at = gguf_get_arr_type(gf_in, hkid);
+                    if (at == GGUF_TYPE_UINT32) bparams.n_head_kv = (int64_t) static_cast<const uint32_t *>(gguf_get_arr_data(gf_in, hkid))[0];
+                    else if (at == GGUF_TYPE_INT32) bparams.n_head_kv = (int64_t) static_cast<const int32_t *>(gguf_get_arr_data(gf_in, hkid))[0];
+                }
+            }
+            read_i64_kv(arch + ".attention.key_length", bparams.head_dim);
+            read_i64_kv(arch + ".attention.sliding_window", bparams.swa_window);
+            const int64_t n_blk = (n_main_layers > 0) ? n_main_layers : std::max<int64_t>(0, n_layers);
+            if (bparams.full_layers == 0 && bparams.swa_layers == 0 && n_blk > 0) {
+                if (bparams.swa_window <= 0) {
+                    bparams.full_layers = n_blk;
+                } else {
+                    const int64_t pkid = gguf_find_key(gf_in, (arch + ".attention.sliding_window_pattern").c_str());
+                    if (pkid >= 0 && gguf_get_kv_type(gf_in, pkid) == GGUF_TYPE_ARRAY) {
+                        const size_t n_arr = gguf_get_arr_n(gf_in, pkid);
+                        const auto at = gguf_get_arr_type(gf_in, pkid);
+                        for (int64_t L = 0; L < n_blk && (size_t) L < n_arr; ++L) {
+                            bool is_swa = false;
+                            if (at == GGUF_TYPE_BOOL) is_swa = static_cast<const int8_t *>(gguf_get_arr_data(gf_in, pkid))[L] != 0;
+                            else if (at == GGUF_TYPE_UINT32) is_swa = static_cast<const uint32_t *>(gguf_get_arr_data(gf_in, pkid))[L] != 0;
+                            else if (at == GGUF_TYPE_INT32) is_swa = static_cast<const int32_t *>(gguf_get_arr_data(gf_in, pkid))[L] != 0;
+                            if (is_swa) ++bparams.swa_layers;
+                            else        ++bparams.full_layers;
+                        }
+                    } else {
+                        int64_t pat = (arch == "muse-glimmer" || arch == "afmoe" || arch == "llama4" ||
+                                       arch == "cohere2" || arch == "olmo2" || arch == "exaone4") ? 4 : 1;
+                        read_i64_kv(arch + ".attention.sliding_window_pattern", pat);
+                        if (pat <= 1) {
+                            bparams.full_layers = n_blk;
+                        } else {
+                            for (int64_t L = 0; L < n_blk; ++L) {
+                                if (((L + 1) % pat) == 0) ++bparams.full_layers;
+                                else                       ++bparams.swa_layers;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<s4q_mix::TensorDesc> tds;
+        tds.reserve((size_t) n_in);
+        for (int64_t tid = 0; tid < n_in; ++tid) {
+            const std::string & name = in_names[(size_t) tid];
+            const ggml_tensor * t = ggml_get_tensor(ggml_in, name.c_str());
+            const ggml_type dt = target_types.at(name);
+            const uint32_t role = amp::amp_classify_tensor_role(name, t->ne[0], t->ne[1], t->ne[2]);
+            s4q_mix::TensorDesc td;
+            td.name = name;
+            td.K = t->ne[0];
+            td.M = std::max<int64_t>(1, t->ne[1]);
+            td.E = std::max<int64_t>(1, t->ne[2]);
+            td.src_fmt = s4q_mix::ggml_type_to_fmt(t->type);
+            td.dst_fmt = s4q_mix::ggml_type_to_fmt(dt);
+            td.raw_bytes = amp::amp_exact_tensor_nbytes(dt, td.K, td.M, td.E);
+            td.is_trunk = (t->ne[1] > 1) && !(role & (amp::AMP_ROLE_EMBED | amp::AMP_ROLE_OUTPUT)) &&
+                          name != "token_embd.weight" && name != "output.weight";
+            tds.push_back(std::move(td));
+        }
+        const auto sum = s4q_mix::compute_budget_summary(tds, bparams);
+        s4q_mix::print_budget_report(sum, bparams, "model=" + model_path + " arch=" + arch + (have_mix_recipe ? " recipe=" + mix_recipe_path : ""));
+        gguf_free(gf_in);
+        ggml_free(ggml_in);
+        return 0;
+    }
+
+    printf("[llama-s4g64-quantize] mode=%s arch=%s tensors=%lld sym=%s gptq=%d intra=%d damp=%.4f damp_floor=%.4f fold=%d recipe=%s\n",
            mode_str.c_str(), arch.c_str(), (long long) n_in,
-           allow_neg8 ? "[-8,7]" : "[-7,7]", use_gptq ? 1 : 0, intra_gptq ? 1 : 0, damp, (fold_opt && have_cal) ? 1 : 0);
+           allow_neg8 ? "[-8,7]" : "[-7,7]", use_gptq ? 1 : 0, intra_gptq ? 1 : 0,
+           damp, damp_floor, (fold_opt && have_cal) ? 1 : 0,
+           have_mix_recipe ? mix_recipe_path.c_str() : "none");
     printf("[llama-s4g64-quantize] Tensor type plan:");
     for (const auto & kv : type_counts) {
         printf(" %s=%u", ggml_type_name(kv.first), kv.second);
@@ -452,6 +645,17 @@ int main(int argc, char ** argv) {
     };
     std::vector<PlanCacheEntry> plan_cache;
 
+    struct AiPlanCacheEntry {
+        uint32_t  gid = UINT32_MAX;
+        int64_t   exp = -1;
+        ggml_type dt  = GGML_TYPE_COUNT;
+        int       rb  = 256;
+        int64_t   K   = 0;
+        std::vector<float> pcol;
+        ai4_v3_hess_plan plan;
+    };
+    std::vector<AiPlanCacheEntry> ai_plan_cache;
+
     double min_cos_all = 1.0;
     double sum_cos = 0.0;
     int64_t n_trunk = 0;
@@ -519,13 +723,18 @@ int main(int argc, char ** argv) {
             has_group_h = (cached_hess.K == K);
         }
 
-        const bool is_trunk_target = (dt == GGML_TYPE_S4G64 || dt == GGML_TYPE_NVFP4);
+        const bool is_s4_target = (dt == GGML_TYPE_S4G64 || dt == GGML_TYPE_NVFP4);
+        const bool is_ai_target = (dt == GGML_TYPE_AI65NL || dt == GGML_TYPE_AI8H);
+        const bool is_trunk_target = is_s4_target || is_ai_target;
         if (use_gptq && is_trunk_target && have_cal && !has_group_h && !allow_unwt) {
             return fail_write("missing Hessian in .ampcal for '" + name + "'");
         }
 
         const size_t slice_in_bytes  = (size_t) M * ggml_row_size(t->type, K);
         const size_t out_total_bytes = amp::amp_exact_tensor_nbytes(dt, K, M, E);
+        if (out_total_bytes == 0 || (out_total_bytes % (size_t) E) != 0) {
+            return fail_write("incompatible output byte size for '" + name + "' -> " + ggml_type_name(dt));
+        }
         const size_t slice_out_bytes = out_total_bytes / (size_t) E;
         enc_all.resize(out_total_bytes);
 
@@ -542,17 +751,29 @@ int main(int argc, char ** argv) {
                 if (off + (size_t) K <= pv.size()) cur_pcol.assign(pv.data() + off, pv.data() + off + K);
             }
             const s4g64_hess_plan * cached_plan_ptr = nullptr;
-            if (is_trunk_target && use_gptq && has_group_h) {
+            const ai4_v3_hess_plan * cached_ai_plan_ptr = nullptr;
+            const bool dt_is_nvfp4 = (dt == GGML_TYPE_NVFP4);
+            const int ai_rb = is_ai_target ? ai4_v3_rot_size(dt, K) : 0;
+            if (is_s4_target && use_gptq && has_group_h) {
                 for (size_t ci = 0; ci < plan_cache.size(); ++ci) {
                     const auto & ce = plan_cache[ci];
                     if (ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
-                        ce.is_nvfp4 == use_nvfp4 && ce.K == K && ce.pcol == cur_pcol) {
+                        ce.is_nvfp4 == dt_is_nvfp4 && ce.K == K && ce.pcol == cur_pcol) {
                         cached_plan_ptr = &ce.plan;
                         break;
                     }
                 }
+            } else if (is_ai_target && use_gptq && has_group_h) {
+                for (size_t ci = 0; ci < ai_plan_cache.size(); ++ci) {
+                    const auto & ce = ai_plan_cache[ci];
+                    if (ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
+                        ce.dt == dt && ce.rb == ai_rb && ce.K == K && ce.pcol == cur_pcol) {
+                        cached_ai_plan_ptr = &ce.plan;
+                        break;
+                    }
+                }
             }
-            const bool plan_cache_hit = (cached_plan_ptr != nullptr);
+            const bool plan_cache_hit = (cached_plan_ptr != nullptr) || (cached_ai_plan_ptr != nullptr);
 
             std::vector<double> H_full, h_diag;
             if (has_group_h && (!plan_cache_hit && (use_gptq || has_col_div || dt == GGML_TYPE_Q6_K))) {
@@ -590,14 +811,83 @@ int main(int argc, char ** argv) {
                 continue;
             }
 
+            if (is_ai_target) {
+                const ai4_v3_hess_plan * ai_plan_ptr = cached_ai_plan_ptr;
+                if (use_gptq && !plan_cache_hit && (!H_full.empty() || !h_diag.empty())) {
+                    ai4_v3_hess_plan new_ai_plan;
+                    bool ok_p = false;
+                    if (!H_full.empty()) {
+#ifdef GGML_USE_CUDA
+                        if (!cpu_only) {
+                            ok_p = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K, ai_rb, dt, eff_damp, nullptr, new_ai_plan);
+                        } else
+#endif
+                        {
+                            ok_p = ai4_v3_build_hess_plan_fp64(H_full.data(), K, ai_rb, dt, eff_damp, nullptr, new_ai_plan);
+                        }
+                    } else if (!h_diag.empty()) {
+                        ok_p = ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, ai_rb, dt, eff_damp, nullptr, new_ai_plan);
+                    }
+                    if (!ok_p) {
+                        return fail_write("ai4_v3 Hessian factorization failed on '" + name + "' -> " + ggml_type_name(dt));
+                    }
+                    if (ai_plan_cache.size() >= 4u) ai_plan_cache.erase(ai_plan_cache.begin());
+                    ai_plan_cache.push_back({ gid, (E > 1 ? e : -1), dt, ai_rb, K, std::move(cur_pcol), std::move(new_ai_plan) });
+                    ai_plan_ptr = &ai_plan_cache.back().plan;
+                }
+
+                ai4_v3_encode_opts aopts;
+                aopts.use_ldlq   = use_gptq && (ai_plan_ptr != nullptr);
+                aopts.ldlq_damp  = eff_damp;
+                aopts.auto_damp  = true;
+                aopts.verify_cpu = false;
+                aopts.min_cos    = 0.90;
+
+                bool enc_ok = false;
+#ifdef GGML_USE_CUDA
+                if (!cpu_only) {
+                    float gpu_ms = 0.0f;
+                    enc_ok = (ai4_v3_cuda_encode_tensor_ex(dt, W_slice.data(), M, K, ai_plan_ptr, nullptr, aopts,
+                                                           dst_slice, slice_out_bytes, &gpu_ms) == 0);
+                } else
+#endif
+                {
+                    enc_ok = ai4_v3_cpu_encode_tensor_ex(dt, W_slice.data(), M, K, ai_plan_ptr, nullptr, aopts,
+                                                         dst_slice, slice_out_bytes);
+                }
+                if (!enc_ok) {
+                    return fail_write("ai4_v3 encode failed on '" + name + "' -> " + ggml_type_name(dt));
+                }
+                const ai4_v3_verify_stats vst = ai4_v3_verify_dequant_cpu(
+                    dt, W_slice.data(), dst_slice, slice_out_bytes, M, K, 0.90, /*check_all_slabs=*/false);
+                if (!vst.ok || vst.nan_count > 0) {
+                    return fail_write("ai4_v3 verify failed on '" + name + "' (cos=" + std::to_string(vst.min_cos) +
+                                      ", nans=" + std::to_string(vst.nan_count) + ")");
+                }
+                min_cos_all = std::min(min_cos_all, vst.min_cos);
+                sum_cos += vst.min_cos;
+                ++n_trunk;
+                tot_nans += vst.nan_count;
+                if (e == 0 && ai_plan_ptr) {
+                    h_ratios.push_back({ ai_plan_ptr->h_diag_max_over_med, name });
+                }
+                if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
+                    printf("  [%3lld/%3lld] %-36s [%5lld x %5lld] -> %-6s | cos=%.4f rmse=%.4f damp=%.3f\n",
+                           (long long) (tid + 1), (long long) n_in, name.c_str(), (long long) K, (long long) M,
+                           ggml_type_name(dt), vst.min_cos, vst.rel_rmse, ai_plan_ptr ? ai_plan_ptr->damp_used : 0.0);
+                    fflush(stdout);
+                }
+                continue;
+            }
+
             const s4g64_hess_plan * plan_ptr = cached_plan_ptr;
             if (use_gptq && !plan_cache_hit && !H_full.empty()) {
                 s4g64_hess_plan new_plan;
-                if (!s4g64_build_hess_plan(H_full.data(), K, use_nvfp4, damp, cpu_only, new_plan)) {
+                if (!s4g64_build_hess_plan(H_full.data(), K, dt_is_nvfp4, eff_damp, cpu_only, new_plan)) {
                     return fail_write("Cholesky/Hessian factorization failed on '" + name + "'");
                 }
                 if (plan_cache.size() >= 4u) plan_cache.erase(plan_cache.begin());
-                plan_cache.push_back({ gid, (E > 1 ? e : -1), use_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
+                plan_cache.push_back({ gid, (E > 1 ? e : -1), dt_is_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
                 plan_ptr = &plan_cache.back().plan;
             }
 
@@ -605,9 +895,9 @@ int main(int argc, char ** argv) {
             qopts.allow_neg8  = allow_neg8;
             qopts.enable_gptq = use_gptq && (plan_ptr != nullptr);
             qopts.intra_gptq  = intra_gptq;
-            qopts.use_nvfp4   = use_nvfp4;
+            qopts.use_nvfp4   = dt_is_nvfp4;
             qopts.cpu_only    = cpu_only;
-            qopts.damp        = damp;
+            qopts.damp        = eff_damp;
 
             s4g64_quant_stats qst;
             if (!s4g64_encode_matrix(W_slice.data(), M, K, plan_ptr, H_full.empty() ? nullptr : H_full.data(),
@@ -693,6 +983,9 @@ int main(int argc, char ** argv) {
     }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     s4g64_release_cuda_cache();
+#ifdef GGML_USE_CUDA
+    ai4_v3_cuda_release_thread_cache();
+#endif
     printf("[llama-s4g64-quantize] DONE in %.1f s | trunk=%lld min_cos=%.4f mean_cos=%.4f subnormals=%lld nans=%lld neg8=%lld -> %s (%.2f GiB)\n",
            elapsed, (long long) n_trunk, min_cos_all, n_trunk > 0 ? sum_cos / (double) n_trunk : 1.0,
            (long long) tot_subnormals, (long long) tot_nans, (long long) tot_neg8,
