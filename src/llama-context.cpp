@@ -11722,6 +11722,11 @@ build_graph:
             if (pp_plan_gen != pp_gen_planned) {
                 // the real graph re-planned: its topology differs from the sizing graph (an n_kv-dependent path)
                 pp_plan_at = UINT64_MAX;
+                if (pipe_pp_active) {
+                    LLAMA_LOG_WARN("%s: [PP-PIPE] sized plan missed (nodes=%d, splits=%d, pp_plan_base=%u, pp_plan_n_kv=%u, n_tokens=%u)\n",
+                            __func__, ggml_graph_n_nodes(gf), ggml_backend_sched_get_n_splits(sched.get()),
+                            pp_plan_base, gparams.pp_plan_n_kv, ubatch.n_tokens);
+                }
                 if (++pp_plan_fails >= 2) {
                     pp_plan_off = true;
                     LLAMA_LOG_WARN("%s: [PPLAN] the sized plan did not fit the prompt graph twice; per-ubatch planning from here\n", __func__);
@@ -19498,6 +19503,16 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.moe_pp_direct_sig = (moe_cache != nullptr && (int64_t) ubatch.n_tokens > moe_cache->get_max_batch())
             ? moe_cache->pp_direct_sig((int64_t) ubatch.n_tokens, (int64_t) model.hparams.n_expert_used_max())
             : 0;
+    p.pp_plan_n_kv = 0;
+    if (pipe_pp_active && !pp_plan_off && !compute_is_shared() && moe_cache != nullptr &&
+            ubatch.n_tokens > (uint32_t) moe_cache->get_max_batch()) {
+        if (const auto * hx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx)) {
+            const uint32_t cb = hx->get_attn() ? hx->get_attn()->get_n_kv() : 0;
+            if (cb > 0 && (model.hparams.indexer_top_k == 0 || cb > model.hparams.indexer_top_k)) {
+                p.pp_plan_n_kv = std::max(cb, hx->get_attn()->n_kv_ahead(0u));
+            }
+        }
+    }
     p.moe_verify_prefix = llama_moe_og_effective_verify_prefix(
             moe_cache != nullptr && moe_cache->og_exact_verify_enabled(),
             ubatch.verify_guaranteed,
@@ -19627,6 +19642,9 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     // only the per-context engage stats pointer is dropped, so this build neither logs nor counts as an engaged build
     llm_graph_params gparams_plan = gparams;
     gparams_plan.gdn_state_dst = nullptr;
+    if (pp_pipe_plan) {
+        gparams_plan.pp_plan_n_kv = tb;
+    }
     ggml_cgraph * gs = model.build_graph(gparams_plan);
     if (gs && (mtp_hidden_source || mtp_feedback.active)) {
         mtp_prefill_place(*res); // the same backend placement as the real graph, so the split matches

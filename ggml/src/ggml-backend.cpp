@@ -3949,6 +3949,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
     if (!copied_async) {
+        if (sched->n_copies > 1) {
+            static std::atomic<bool> logged_sync_cpy{false};
+            if (!logged_sync_cpy.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: [PP-PIPE] sync fallback copy_input (n_copies=%d, input=%s, %s -> %s, bytes=%zu)\n",
+                        __func__, sched->n_copies, input->name,
+                        input_backend ? ggml_backend_name(input_backend) : "null",
+                        ggml_backend_name(split_backend), ggml_nbytes(input));
+            }
+        }
         ggml_backend_synchronize(input_backend);
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -4112,6 +4121,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+            if (sched->n_copies > 1) {
+                static std::atomic<bool> logged_zero_inp{false};
+                if (!logged_zero_inp.exchange(true, std::memory_order_relaxed)) {
+                    GGML_LOG_WARN("%s: [PP-PIPE] split->n_inputs==0 sync (n_copies=%d, split=%d, %s -> %s)\n",
+                            __func__, sched->n_copies, split_id,
+                            ggml_backend_name(sched->backends[prev_backend_id]),
+                            ggml_backend_name(split_backend));
+                }
+            }
             const ggml_backend_bookkeep_timer timer(perf ? &perf->transition_host_us : nullptr);
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
