@@ -3559,6 +3559,8 @@ public:
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
+    llama_token tok_think_open  = LLAMA_TOKEN_NULL;
+    llama_token tok_think_close = LLAMA_TOKEN_NULL;
 
     // Hooks for --mmproj-vram-swap. The projector is kept on the host, where it
     // costs only RAM; for the duration of one encode we hand the LLM's
@@ -5268,6 +5270,20 @@ private:
         server_split_overlap_attach(params_base);
 
         vocab = llama_model_get_vocab(model_tgt);
+        tok_think_open  = LLAMA_TOKEN_NULL;
+        tok_think_close = LLAMA_TOKEN_NULL;
+        if (vocab != nullptr) {
+            const auto t_open  = common_tokenize(vocab, "[THINK]",  false, true);
+            const auto t_close = common_tokenize(vocab, "[/THINK]", false, true);
+            if (t_open.size() == 1 && t_close.size() == 1 && t_open[0] != t_close[0]) {
+                const char * s_open  = llama_vocab_get_text(vocab, t_open[0]);
+                const char * s_close = llama_vocab_get_text(vocab, t_close[0]);
+                if (s_open && s_close && strcmp(s_open, "[THINK]") == 0 && strcmp(s_close, "[/THINK]") == 0) {
+                    tok_think_open  = t_open[0];
+                    tok_think_close = t_close[0];
+                }
+            }
+        }
         grammar_draft_vocab.reset();
 
         try {
@@ -9899,6 +9915,16 @@ private:
         return on;
     }
 
+    // Split a checkpoint right before trailing empty [THINK][/THINK] tags so multi-turn resumes
+    // match the prefix before those tags instead of re-prefilling the prompt (LLAMA_CKPT_EMPTY_THINK=0 disables).
+    static bool ckpt_empty_think_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_EMPTY_THINK");
+            return e == nullptr || *e == '\0' || atoi(e) != 0;
+        }();
+        return on;
+    }
+
     static bool ckpt_plan_on() {
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_PLAN");
@@ -13313,6 +13339,15 @@ private:
                             eval_cache_end = 0;
                         }
                     }
+                    int64_t empty_think_split_pos = -1;
+                    if (do_checkpoint && eval_cache_end == 0 && ckpt_empty_think_on() &&
+                            !has_mtmd && !slot.task->tokens.has_media() &&
+                            tok_think_open != LLAMA_TOKEN_NULL && tok_think_close != LLAMA_TOKEN_NULL &&
+                            n_task >= 3 && slot.task->tokens.size() == (size_t) n_task &&
+                            slot.task->tokens[n_task - 2] == tok_think_open &&
+                            slot.task->tokens[n_task - 1] == tok_think_close) {
+                        empty_think_split_pos = n_task - 2;
+                    }
 
                     const int64_t ckpt_step = server_rtb_ckptgap()
                             ? server_rtb_ckptgap_step(slot.task->n_tokens(), params_base.n_ctx_checkpoints, params_base.checkpoint_min_step)
@@ -13719,6 +13754,11 @@ private:
                             break;
                         }
 
+                        if (empty_think_split_pos > 0 && slot.prompt.n_tokens() == empty_think_split_pos &&
+                                !ckpt_msg_has_existing(empty_think_split_pos)) {
+                            break;
+                        }
+
                         if (do_checkpoint && ckpt_plan) {
                             // [CKPLAN] end the batch only at a ubatch boundary with a target in the ubatch that starts
                             // there, or at the near-end spots (4 + n_ubatch and 4 tokens before the end). Under
@@ -13875,6 +13915,8 @@ private:
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
                     // entire prompt has been processed
+                    const bool want_empty_think_ckpt = do_checkpoint && empty_think_split_pos > 0 &&
+                            n_tokens_start == empty_think_split_pos;
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
                         slot.sj_kvarn_keep_from = slot.prompt.tokens.pos_next();
@@ -13988,6 +14030,15 @@ private:
                                 slot.prompt.checkpoints.empty() ||
                                 is_last_user_message || near_prompt_end || is_branch(n_tokens_start) ||
                                 n_tokens_start > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
+                    }
+                    if (want_empty_think_ckpt && pos_min >= 0 && !has_mtmd && !ckpt_msg_has_existing(n_tokens_start)) {
+                        if (!do_checkpoint) {
+                            ckpt_msg_reason = "empty-think";
+                        }
+                        do_checkpoint       = true;
+                        ckpt_exact          = true;
+                        ckpt_force_sj_exact = sj_align;
+                        ckpt_msg_branch     = true;
                     }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
