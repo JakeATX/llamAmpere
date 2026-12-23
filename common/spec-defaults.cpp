@@ -1043,7 +1043,7 @@ bool common_speculative_family_default_skip_mu_offload(const common_params & par
 int32_t common_speculative_min_expert_coverage_pct() {
     const char * e = std::getenv("LLAMA_SPEC_MIN_EXPERT_COV_PCT");
     if (e == nullptr || e[0] == '\0') {
-        return 0; // off: the expert cache is still at its boot size here and grows after the first prompt
+        return 28; // Nano, RTX 3090 Ti, drafter off vs on: 20% 67 vs 44 tok/s, 29% 77 vs 79, 37% 84 vs 105, 45% 90 vs 118
     }
     return std::max<int32_t>(0, std::min<int32_t>(100, std::atoi(e)));
 }
@@ -1067,6 +1067,12 @@ bool common_speculative_should_skip_low_coverage(
     }
     // Only auto-enabled defaults may be turned off; explicit user flags always win.
     if (!(spec.auto_family_default || spec.auto_qwen4_dflash2)) {
+        return false;
+    }
+    // Only families whose expert cache keeps its boot size. Qwen4 grows it after the first prompt, so the
+    // boot share says nothing about decode. LLAMA_SPEC_MIN_EXPERT_COV_PCT applies the rule to every family.
+    const char * env_pct = std::getenv("LLAMA_SPEC_MIN_EXPERT_COV_PCT");
+    if (!spec.auto_coverage_rule && (env_pct == nullptr || env_pct[0] == '\0')) {
         return false;
     }
     if (spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_TYPE |
@@ -1211,6 +1217,7 @@ bool common_speculative_apply_model_default(common_params & params) {
     }
 
     spec.auto_family_default = true;
+    spec.auto_coverage_rule  = arch == "nemochonk";
     common_speculative_apply_mtp_sampling_default(params);
 
     const std::string n_min_adaptive = adaptive ? string_format(", n-min-adaptive %d", spec.draft.n_min_adaptive) : "";

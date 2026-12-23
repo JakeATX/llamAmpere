@@ -53,7 +53,7 @@ bool common_speculative_family_default_skip_small_gpu(
 bool common_speculative_family_default_skip_mu_offload(const common_params & params, const std::string & arch);
 
 // Minimum GPU-resident routed-expert share (%) for auto-enabled speculative drafting on offloaded MoE models.
-// Defaults to 0 (rule off); LLAMA_SPEC_MIN_EXPERT_COV_PCT=N turns it on.
+// Defaults to 28, for nemochonk only; LLAMA_SPEC_MIN_EXPERT_COV_PCT=N sets it for every family (0 disables).
 int32_t common_speculative_min_expert_coverage_pct();
 
 // Returns true when an auto-defaulted drafter should be skipped because CPU-offloaded MoE experts are active

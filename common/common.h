@@ -568,6 +568,7 @@ struct common_params_speculative {
 
     // True when a built-in MTP family default was applied automatically (no explicit user spec choice).
     bool        auto_family_default         = false;
+    bool        auto_coverage_rule          = false; // the family drops its default drafter when few experts are on the card
 
     // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
     // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).
