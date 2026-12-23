@@ -9832,7 +9832,51 @@ void llama_kv_cache::set_input_lsa_pos(ggml_tensor * cell_pos, ggml_tensor * q_p
 
 // the dense (column = cell) KQ mask fill with this fork's fast paths; set_input_attn_mask() is the upstream entry point
 // rows != nullptr: upstream kv_rows (column c is cell rows[c]); the fork's fast paths and the [#175] bit mask then stay off
-bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+// LLAMA_KQ_POSMASK_TREE: the drops of tree1seq_patch_mask (row of column ci hides the cell of every column cj >= 1
+// that is not its ancestor) as keep bits over one 64-cell window; false if the columns' cells span more than 64
+bool llama_kv_cache::tree1seq_pos_mask_keep(const llama_ubatch * ubatch, int64_t n_kv, ggml_pos_mask_params & p,
+        std::vector<int32_t> & desc) const {
+    int64_t c_min = INT64_MAX;
+    int64_t c_max = -1;
+    for (const auto & [seq, t] : tree1) {
+        const size_t n = t.parent.size();
+        if (!t.live) {
+            continue;
+        }
+        if (t.anc.size() != n || t.col_ub.size() != n || t.col_ubpos.size() != n || t.col_cell.size() != n) {
+            return false;
+        }
+        if (std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ubatch->pos) != t.col_ubpos.end()) {
+            llama_pos_mask_tree_span(t.col_cell.data(), (int32_t) n, n_kv, c_min, c_max);
+        }
+    }
+    if (c_max < 0) {
+        return true; // no column of a live tree in this ubatch: nothing to hide
+    }
+    if (c_max - c_min >= 64) {
+        return false;
+    }
+    p.tail_c0 = (int32_t) c_min;
+    auto * rows = (ggml_pos_mask_qrow *) (desc.data() + (size_t) p.n_groups*p.n_kv);
+    std::vector<uint8_t> here;
+    for (const auto & [seq, t] : tree1) {
+        if (!t.live) {
+            continue;
+        }
+        const size_t n = t.parent.size();
+        here.resize(n);
+        for (size_t ci = 0; ci < n; ++ci) {
+            here[ci] = t.col_ubpos[ci] == ubatch->pos; // else a column of another ubatch (declined split)
+        }
+        if (!llama_pos_mask_tree_fold(t.anc.data(), t.col_ub.data(), t.col_cell.data(), here.data(),
+                    (int32_t) n, n_kv, c_min, rows, p.n_rows)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool tree) const {
     if (ggml_pos_mask_mode() <= 0 || !kq_mask_defer_ok || hparams.use_alibi || ubatch == nullptr ||
             ubatch->n_tokens == 0 || ubatch->is_pos_2d() || ubatch->pos == nullptr || ubatch->seq_id == nullptr ||
             !dst->buffer || !ggml_backend_buffer_is_host(dst->buffer) || !ggml_is_contiguous(dst) ||
@@ -9870,6 +9914,9 @@ bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch
     std::vector<int32_t> desc;
     const auto cells_of = [&](llama_seq_id seq) -> const llama_kv_cells & { return v_cells.at(seq_to_stream[seq]); };
     if (!llama_pos_mask_build(ubatch->pos, q_seq.data(), n_tokens, n_kv, cells_of, p, desc)) {
+        return false;
+    }
+    if (tree && !tree1seq_pos_mask_keep(ubatch, n_kv, p, desc)) {
         return false;
     }
     // mode 1: only where the descriptor is at most half the mask (decode rows keep the existing fills)
@@ -10316,6 +10363,15 @@ static bool llama_tree1seq_gpu_mask_row(
     return true;
 }
 
+// LLAMA_KQ_POSMASK_TREE=1 (default off, needs LLAMA_KQ_POSMASK): TREE1SEQ masks as position-compare descriptors
+static bool llama_pos_mask_tree_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_KQ_POSMASK_TREE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on && ggml_pos_mask_mode() > 0;
+}
+
 static bool nano_gpu_mask_tree_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_NANO_GPU_MASK_TREE");
@@ -10599,6 +10655,17 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
                 if (check) {
                     return; // host mask already filled and patched above
                 }
+            }
+        }
+        if (tree && rows == nullptr && !attn_mask.block_uniform && llama_pos_mask_tree_enabled()) {
+            if (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+                kq_mask_deferred_drop(dst);
+            }
+            if (ggml_gpu_mask_enabled()) {
+                llama_gpu_mask_deferred_drop(dst);
+            }
+            if (set_input_kq_mask_pos(dst, ubatch, causal_attn, /*tree=*/ true)) {
+                return;
             }
         }
         set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform, /*allow_defer=*/ !tree);

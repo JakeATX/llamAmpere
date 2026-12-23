@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "ggml-pos-mask.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -58,6 +59,45 @@ static bool llama_pos_mask_build(const llama_pos * q_pos, const llama_seq_id * q
     ggml_pos_mask_qrow * rows = (ggml_pos_mask_qrow *) (desc.data() + (size_t) n_groups*n_kv);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         rows[i] = { q_pos[i], row_group[i], ~0u, ~0u };
+    }
+    return true;
+}
+
+// TREE1SEQ (LLAMA_KQ_POSMASK_TREE): the row of column ci hides the cell of every column cj >= 1 that is not its
+// ancestor (tree1seq_patch_mask). Span: the cells of columns 1..n-1 below n_kv, accumulated over the live trees.
+static void llama_pos_mask_tree_span(const uint32_t * col_cell, int32_t n, int64_t n_kv, int64_t & c_min, int64_t & c_max) {
+    for (int32_t cj = 1; cj < n; ++cj) {
+        if ((int64_t) col_cell[cj] < n_kv) {
+            c_min = std::min<int64_t>(c_min, col_cell[cj]);
+            c_max = std::max<int64_t>(c_max, col_cell[cj]);
+        }
+    }
+}
+
+// clear the keep bits (window from c0, see llama_pos_mask_tree_span) of the columns' rows in this ubatch (col_here)
+static bool llama_pos_mask_tree_fold(const uint64_t * anc, const int32_t * col_ub, const uint32_t * col_cell, const uint8_t * col_here,
+        int32_t n, int64_t n_kv, int64_t c0, ggml_pos_mask_qrow * rows, int32_t n_rows) {
+    for (int32_t ci = 0; ci < n; ++ci) {
+        if (!col_here[ci]) {
+            continue;
+        }
+        const int32_t r = col_ub[ci];
+        if (r < 0 || r >= n_rows) {
+            return false;
+        }
+        uint64_t keep = ((uint64_t) rows[r].keep_hi << 32) | rows[r].keep_lo;
+        for (int32_t cj = 1; cj < n; ++cj) {
+            const int64_t cell = (int64_t) col_cell[cj];
+            if ((anc[ci] >> cj & 1) || cell >= n_kv) {
+                continue;
+            }
+            if (cell < c0 || cell - c0 >= 64) {
+                return false;
+            }
+            keep &= ~(1ull << (cell - c0));
+        }
+        rows[r].keep_lo = (uint32_t) keep;
+        rows[r].keep_hi = (uint32_t) (keep >> 32);
     }
     return true;
 }

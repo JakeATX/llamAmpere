@@ -150,6 +150,103 @@ static void run_case(std::mt19937 & rng, int n_seq, uint32_t n_cells, uint32_t n
     g_n_visible += n_vis;
 }
 
+// TREE1SEQ: folding the ancestor drops into the keep window equals patching the host mask (tree1seq_patch_mask)
+static void run_tree_case(std::mt19937 & rng, int32_t n_cols, uint32_t n_pre, bool packed) {
+    const uint32_t n_cells = n_pre + (uint32_t) n_cols + 3;
+    llama_kv_cells cells;
+    cells.resize(n_cells);
+    for (uint32_t i = 0; i < n_pre; ++i) {
+        cells.pos_set(i, (llama_pos) i);
+        cells.seq_add(i, 0);
+    }
+    // the tree: column 0 is the root, each column's parent is an earlier column, positions are root + depth
+    std::vector<int32_t> parent(n_cols, -1), depth(n_cols, 0);
+    std::vector<uint64_t> anc(n_cols, 1);
+    for (int32_t c = 1; c < n_cols; ++c) {
+        parent[c] = (int32_t) (rng() % c);
+        depth[c]  = depth[parent[c]] + 1;
+        anc[c]    = anc[parent[c]] | (1ull << c);
+    }
+    // columns sit in consecutive cells, in shuffled order inside the window
+    std::vector<uint32_t> col_cell(n_cols);
+    for (int32_t c = 0; c < n_cols; ++c) {
+        col_cell[c] = n_pre + (uint32_t) c;
+    }
+    std::shuffle(col_cell.begin() + 1, col_cell.end(), rng);
+    for (int32_t c = 0; c < n_cols; ++c) {
+        cells.pos_set(col_cell[c], (llama_pos) (n_pre + depth[c]));
+        cells.seq_add(col_cell[c], 0);
+    }
+    // the ubatch: a few non-tree rows, then the columns in a random row order; some columns live in another ubatch
+    const uint32_t n_extra = 2;
+    const uint32_t n_tokens = n_extra + (uint32_t) n_cols;
+    std::vector<int32_t> col_ub(n_cols);
+    std::vector<int32_t> perm(n_cols);
+    for (int32_t c = 0; c < n_cols; ++c) {
+        perm[c] = (int32_t) n_extra + c;
+    }
+    std::shuffle(perm.begin(), perm.end(), rng);
+    std::vector<llama_pos> q_pos(n_tokens);
+    std::vector<llama_seq_id> q_seq(n_tokens, 0);
+    std::vector<uint8_t> here(n_cols);
+    for (uint32_t i = 0; i < n_extra; ++i) {
+        q_pos[i] = (llama_pos) (rng() % (n_pre + 1));
+    }
+    for (int32_t c = 0; c < n_cols; ++c) {
+        col_ub[c] = perm[c];
+        q_pos[perm[c]] = (llama_pos) (n_pre + depth[c]);
+        here[c] = (rng() % 8) != 0;
+    }
+    const int64_t n_kv = n_cells - (rng() % 2)*(n_cols > 2 ? 2 : 0); // sometimes the last columns are past n_kv
+
+    ggml_pos_mask_params p = {};
+    p.causal = 1;
+    std::vector<int32_t> desc;
+    const auto cells_of = [&](llama_seq_id) -> const llama_kv_cells & { return cells; };
+    CHECK(llama_pos_mask_build(q_pos.data(), q_seq.data(), n_tokens, n_kv, cells_of, p, desc), "tree build");
+
+    // reference: the plain mask, then the host patch
+    const int64_t n_w = (n_kv + 31)/32;
+    std::vector<uint16_t> ref((size_t) (n_kv*n_tokens));
+    std::vector<uint32_t> refp((size_t) (n_w*n_tokens));
+    ggml_pos_mask_fill_host(p, desc.data(), ref.data(), 2, false);
+    ggml_pos_mask_fill_host(p, desc.data(), refp.data(), 4, true);
+    for (int32_t ci = 0; ci < n_cols; ++ci) {
+        if (!here[ci]) {
+            continue;
+        }
+        for (int32_t cj = 1; cj < n_cols; ++cj) {
+            const int64_t cell = col_cell[cj];
+            if ((anc[ci] >> cj & 1) || cell >= n_kv) {
+                continue;
+            }
+            ref[(size_t) (col_ub[ci]*n_kv + cell)] = 0xFC00;
+            refp[(size_t) (col_ub[ci]*n_w + cell/32)] &= ~(1u << (cell%32));
+        }
+    }
+
+    int64_t c_min = INT64_MAX, c_max = -1;
+    llama_pos_mask_tree_span(col_cell.data(), n_cols, n_kv, c_min, c_max);
+    if (c_max >= 0) {
+        CHECK(c_max - c_min < 64, "span");
+        p.tail_c0 = (int32_t) c_min;
+        auto * rows = (ggml_pos_mask_qrow *) (desc.data() + (size_t) p.n_groups*n_kv);
+        CHECK(llama_pos_mask_tree_fold(anc.data(), col_ub.data(), col_cell.data(), here.data(), n_cols, n_kv, c_min, rows, p.n_rows), "fold");
+    }
+    if (packed) {
+        std::vector<uint32_t> got((size_t) (n_w*n_tokens));
+        ggml_pos_mask_fill_host(p, desc.data(), got.data(), 4, true);
+        CHECK(got == refp, "tree packed mask differs (n_cols=%d n_pre=%u)", n_cols, n_pre);
+        std::vector<uint32_t> mb;
+        emulate_ballot_packed(p, desc, mb);
+        CHECK(mb == refp, "tree ballot packing differs (n_cols=%d n_pre=%u)", n_cols, n_pre);
+    } else {
+        std::vector<uint16_t> got((size_t) (n_kv*n_tokens));
+        ggml_pos_mask_fill_host(p, desc.data(), got.data(), 2, false);
+        CHECK(got == ref, "tree mask differs (n_cols=%d n_pre=%u)", n_cols, n_pre);
+    }
+}
+
 int main() {
     std::mt19937 rng(1234);
     const llama_swa_type swa_types[] = { LLAMA_SWA_TYPE_NONE, LLAMA_SWA_TYPE_STANDARD, LLAMA_SWA_TYPE_CHUNKED, LLAMA_SWA_TYPE_SYMMETRIC };
@@ -167,6 +264,15 @@ int main() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    for (int32_t n_cols : { 1, 2, 7, 16, 33, 64 }) {
+        for (uint32_t n_pre : { 0u, 5u, 100u, 1000u }) {
+            for (int rep = 0; rep < 4; ++rep) {
+                run_tree_case(rng, n_cols, n_pre, rep & 1);
+                ++n_cases;
             }
         }
     }
