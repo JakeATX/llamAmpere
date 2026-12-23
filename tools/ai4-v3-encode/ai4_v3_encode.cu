@@ -4156,7 +4156,13 @@ static int gpu_encode_impl(
         const int span  = units * 128;
         const int G     = 1 << (16 - kbits);
         const int tw    = 4 * kbits;
-        const int cta_cap = (kbits == 5) ? 328 : ((kbits == 4) ? 256 : (kbits == 3 ? 164 : 96));
+        int cta_cap = (kbits == 5) ? 328 : ((kbits == 4) ? 256 : (kbits == 3 ? 164 : 96));
+        if (kbits == 2) {
+            if (const char * ec = std::getenv("AI4_V3_AIT2_CTA_CAP")) {
+                const int v = std::atoi(ec);
+                if (v >= 1 && v <= 256) cta_cap = v;
+            }
+        }
         aitk_max_ctas = (int) std::min<int64_t>(cta_cap, M_chunk);
         V3_CU_CHECK(gpu_scope.alloc(WS_ARG, &d_arg, (size_t) aitk_max_ctas * 128u * (size_t) G));
         if (kbits == 2) {

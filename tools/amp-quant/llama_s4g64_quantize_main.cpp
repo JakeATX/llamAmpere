@@ -63,6 +63,10 @@ static void print_usage(const char * prog) {
            "  --drafter-gib <float>    Drafter VRAM footprint for --dry-run-budget (default: 1.755)\n"
            "  --vram-gib <float>       Usable GPU VRAM budget for --dry-run-budget (default: 23.0)\n"
            "  --allow-unweighted       Allow *-gptq without --cal (falls back to RTN)\n"
+           "  --ai4-refine-passes <N>  Scale+Viterbi refine passes for AITk/AIF25 (1 or 2, default: 2)\n"
+           "  --ai4-mm-iters <N>       MM-Viterbi proximal iterations for AITk/AIF25 (0..4, default: 2)\n"
+           "  --ai4-no-psp             Disable per-survivor intra-8 prefix carry in AITk/AIF25\n"
+           "  --only-tensor <substr>   Smoke-encode matching trunk tensor(s) only, print timing + FNV-64 hash, discard output\n"
            "  --cpu-only               Run pure CPU path without CUDA\n"
            "  -v, --verbose            Verbose per-tensor stats\n"
            "  -h, --help               Show help\n",
@@ -425,6 +429,10 @@ int main(int argc, char ** argv) {
     bool cpu_only       = false;
     bool verbose        = false;
     bool dry_run_budget = false;
+    int  ai4_refine_passes = 2;
+    int  ai4_mm_iters      = 2;
+    bool ai4_use_psp       = true;
+    std::string only_tensor;
     double damp         = 0.01;
     double damp_floor   = 0.0;
     s4q_mix::BudgetParams bparams;
@@ -464,6 +472,10 @@ int main(int argc, char ** argv) {
         else if (a == "--embd-fmt" && i + 1 < argc)   embd_fmt = argv[++i];
         else if (a == "--output-fmt" && i + 1 < argc) out_fmt  = argv[++i];
         else if (a == "--allow-unweighted")     allow_unwt = true;
+        else if (a == "--ai4-refine-passes" && i + 1 < argc) ai4_refine_passes = std::atoi(argv[++i]);
+        else if (a == "--ai4-mm-iters" && i + 1 < argc)      ai4_mm_iters      = std::atoi(argv[++i]);
+        else if (a == "--ai4-no-psp")           ai4_use_psp = false;
+        else if (a == "--only-tensor" && i + 1 < argc)       only_tensor       = argv[++i];
         else if (a == "--cpu-only")             cpu_only = true;
         else if (a == "-v" || a == "--verbose") verbose = true;
         else {
@@ -475,6 +487,10 @@ int main(int argc, char ** argv) {
 
     if (damp_floor < 0.0 || !std::isfinite(damp_floor) || !std::isfinite(damp) || damp < 0.0) {
         fprintf(stderr, "ERROR: --damp and --damp-floor must be finite and >= 0\n");
+        return 2;
+    }
+    if (ai4_refine_passes < 1 || ai4_refine_passes > 2 || ai4_mm_iters < 0 || ai4_mm_iters > 4) {
+        fprintf(stderr, "ERROR: --ai4-refine-passes must be 1..2 and --ai4-mm-iters must be 0..4\n");
         return 2;
     }
     const double eff_damp = std::max(damp, damp_floor);
@@ -948,8 +964,12 @@ int main(int argc, char ** argv) {
         const bool has_norm_ov = (fold_plan.norm_overrides_f32.count(name) > 0);
         const bool has_col_div = (fold_plan.col_div_by_tensor.count(name) > 0);
         const bool has_row_mul = (fold_plan.row_mul_by_tensor.count(name) > 0);
+        if (!only_tensor.empty() && name.find(only_tensor) == std::string::npos) {
+            continue;
+        }
 
         if (dt == t->type && !has_norm_ov && !has_col_div && !has_row_mul) {
+            if (!only_tensor.empty()) continue;
             raw_in.resize(raw_bytes);
             fin.seekg((std::streamoff) in_off, std::ios::beg);
             fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
@@ -1122,12 +1142,16 @@ int main(int argc, char ** argv) {
                 const double min_cos_req = (ai4_v3_is_aitk_type(dt) && ai4_v3_aitk_k(dt) <= 2) ? 0.80 :
                                            (dt == GGML_TYPE_AIF25_V3 || dt == GGML_TYPE_AIF25_V3_128) ? 0.85 : 0.90;
                 ai4_v3_encode_opts aopts;
-                aopts.use_ldlq   = use_gptq && (ai_plan_ptr != nullptr);
-                aopts.ldlq_damp  = eff_damp;
-                aopts.auto_damp  = true;
-                aopts.verify_cpu = false;
-                aopts.min_cos    = min_cos_req;
+                aopts.use_ldlq      = use_gptq && (ai_plan_ptr != nullptr);
+                aopts.ldlq_damp     = eff_damp;
+                aopts.auto_damp     = true;
+                aopts.refine_passes = ai4_refine_passes;
+                aopts.mm_iters      = ai4_mm_iters;
+                aopts.use_psp       = ai4_use_psp;
+                aopts.verify_cpu    = false;
+                aopts.min_cos       = min_cos_req;
 
+                const auto t_ai0 = std::chrono::steady_clock::now();
                 bool enc_ok = false;
 #ifdef GGML_USE_CUDA
                 if (!cpu_only) {
@@ -1140,6 +1164,7 @@ int main(int argc, char ** argv) {
                     enc_ok = ai4_v3_cpu_encode_tensor_ex(dt, W_slice.data(), M, K, ai_plan_ptr, nullptr, aopts,
                                                          dst_slice, slice_out_bytes);
                 }
+                const double ai_elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ai0).count();
                 if (!enc_ok) {
                     return fail_write("ai4_v3 encode failed on '" + name + "' -> " + ggml_type_name(dt));
                 }
@@ -1156,7 +1181,16 @@ int main(int argc, char ** argv) {
                 if (e == 0 && ai_plan_ptr) {
                     h_ratios.push_back({ ai_plan_ptr->h_diag_max_over_med, name });
                 }
-                if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
+                if (!only_tensor.empty()) {
+                    uint64_t h = 14695981039346656037ULL;
+                    for (size_t bi = 0; bi < slice_out_bytes; ++bi) { h ^= dst_slice[bi]; h *= 1099511628211ULL; }
+                    printf("ONLY_TENSOR_DONE name=%s dt=%s K=%lld M=%lld bytes=%zu elapsed_s=%.3f refine=%d mm=%d psp=%d cos=%.6f rmse=%.6f damp=%.4f fnv64=%016llx\n",
+                           name.c_str(), ggml_type_name(dt), (long long) K, (long long) M, slice_out_bytes,
+                           ai_elapsed_s, ai4_refine_passes, ai4_mm_iters, ai4_use_psp ? 1 : 0,
+                           vst.min_cos, vst.rel_rmse, ai_plan_ptr ? ai_plan_ptr->damp_used : 0.0,
+                           (unsigned long long) h);
+                    fflush(stdout);
+                } else if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
                     printf("  [%3lld/%3lld] %-36s [%5lld x %5lld] -> %-6s | cos=%.4f rmse=%.4f damp=%.3f\n",
                            (long long) (tid + 1), (long long) n_in, name.c_str(), (long long) K, (long long) M,
                            ggml_type_name(dt), vst.min_cos, vst.rel_rmse, ai_plan_ptr ? ai_plan_ptr->damp_used : 0.0);
@@ -1237,12 +1271,29 @@ int main(int argc, char ** argv) {
             }
         }
 
+        if (!only_tensor.empty()) continue;
         const int64_t out_tid = gguf_find_tensor(gf_out, name.c_str());
         if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) return fail_write("offset mismatch on " + name);
         const size_t pad = GGML_PAD(enc_all.size(), align_out) - enc_all.size();
         fout.write(reinterpret_cast<const char *>(enc_all.data()), (std::streamsize) enc_all.size());
         if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + name);
         out_cursor += enc_all.size() + pad;
+    }
+
+    if (!only_tensor.empty()) {
+        fout.close();
+        std::error_code ec;
+        fs::remove(tmp_out_p, ec);
+        gguf_free(gf_out);
+        ggml_free(ggml_scale_ctx);
+        gguf_free(gf_in);
+        ggml_free(ggml_in);
+        s4g64_release_cuda_cache();
+#ifdef GGML_USE_CUDA
+        ai4_v3_cuda_release_thread_cache();
+#endif
+        printf("[llama-s4g64-quantize] ONLY_TENSOR smoke complete: matched=%lld\n", (long long) n_trunk);
+        return n_trunk > 0 ? 0 : 2;
     }
 
     // Write appended NVFP4 .scale tensors in exact GGUF declaration order
