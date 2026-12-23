@@ -3096,6 +3096,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     const double moe_margin_mib = res_multi.moe_margin_mib;
                     llama_moe_reserve::input res_in_512 = res_in;
                     res_in_512.ub_for_reserve = 512.0;
+                    if (nano_mgpu_pp_direct) {
+                        // Allow bounded trim (<= k_mgpu_pp_direct_max_topup_mib) down toward the ub=512 formula reserve
+                        // (e.g. 1,746 vs 2,719 MiB) instead of blocking on k_large_graph_floor_mib (2,496 MiB), which
+                        // otherwise rejects a 359 MiB shortfall on CUDA0 (22,699 MiB peak verified with 19,800 MiB cache).
+                        res_in_512.nano_floor_off = true;
+                    }
                     const double reserve_512 = nano_mgpu_pp_direct ? llama_moe_reserve::compute(res_in_512).reserve : reserve;
                     // Multi-GPU (-sm layer, issue #123): independently size each GPU's expert cache from its own
                     // free VRAM minus reserve so asymmetric or VRAM-tight cards never throttle roomier GPUs.
@@ -3146,15 +3152,30 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         if (nano_mgpu_pp_direct) {
                             const double res_512_mib_i = std::max(0.0, reserve_512 + (dev_res_i - reserve) + kv_tier_extra_i);
                             const size_t res_512_bytes_i = (size_t) (res_512_mib_i * 1024.0 * 1024.0);
+                            const size_t pad_b = llama_moe_reserve::k_mgpu_pp_direct_pad_mib << 20;
+                            const size_t max_topup_b = llama_moe_reserve::k_mgpu_pp_direct_max_topup_mib << 20;
+                            const size_t need_all_b = (dev_host_bytes[i] > SIZE_MAX - pad_b || (dev_host_bytes[i] + pad_b) > SIZE_MAX - res_bytes_i)
+                                    ? SIZE_MAX : (dev_host_bytes[i] + pad_b + res_bytes_i);
+                            const size_t shortfall_b = need_all_b > f ? (need_all_b - f) : 0;
+                            const size_t max_trim_b = res_bytes_i > res_512_bytes_i
+                                    ? std::min(max_topup_b, res_bytes_i - res_512_bytes_i) : 0;
                             const size_t adj_bytes = llama_moe_reserve::mgpu_pp_direct_reserve_bytes(
                                     f, res_bytes_i, dev_host_bytes[i], res_512_bytes_i);
                             if (adj_bytes < res_bytes_i) {
-                                LLAMA_LOG_WARN("%s: [PP-DIRECT] %s reserve trimmed %.0f -> %.0f MiB (%.0f MiB top-up) to reach 100%% expert residency (free %.0f, host %.0f MiB)\n",
+                                LLAMA_LOG_WARN("%s: [PP-DIRECT] %s reserve trimmed %.0f -> %.0f MiB (shortfall %.0f, max_trim %.0f, reserve_512 %.0f, pad %zu, free %.0f, host %.0f MiB)\n",
                                         __func__, ggml_backend_dev_name(model.devices[i].dev),
                                         res_bytes_i / 1048576.0, adj_bytes / 1048576.0,
-                                        (res_bytes_i - adj_bytes) / 1048576.0,
+                                        shortfall_b / 1048576.0, max_trim_b / 1048576.0, res_512_bytes_i / 1048576.0,
+                                        llama_moe_reserve::k_mgpu_pp_direct_pad_mib,
                                         dev_free_mib[i], dev_host_bytes[i] / 1048576.0);
                                 res_bytes_i = adj_bytes;
+                            } else if (shortfall_b > 0) {
+                                LLAMA_LOG_WARN("%s: [PP-DIRECT] %s reserve trim skipped (shortfall %.0f > max_trim %.0f, reserve %.0f, reserve_512 %.0f, pad %zu, free %.0f, host %.0f MiB)\n",
+                                        __func__, ggml_backend_dev_name(model.devices[i].dev),
+                                        shortfall_b / 1048576.0, max_trim_b / 1048576.0,
+                                        res_bytes_i / 1048576.0, res_512_bytes_i / 1048576.0,
+                                        llama_moe_reserve::k_mgpu_pp_direct_pad_mib,
+                                        dev_free_mib[i], dev_host_bytes[i] / 1048576.0);
                             }
                         }
                         auto_in[i].free_bytes    = f;
@@ -11589,7 +11610,7 @@ build_graph:
 
     // a peer context that grew the shared compute buffer (ggml_gallocr donor) invalidates this context's allocated graph
     bool graph_reused = false;
-    if (!graph_reuse_disable && !b1_cur.active && gf_res_prev_active == res &&
+    if (!pipe_pp_active && !graph_reuse_disable && !b1_cur.active && gf_res_prev_active == res &&
             gf_res_prev_epoch == ggml_backend_sched_get_alloc_epoch(sched.get()) &&
             res->mtp_device_input == (mtp_hidden_source != nullptr || mtp_feedback.active) &&
             res->mtp_ahead_input == mtp_ahead.active && res->can_reuse(gparams)) {
@@ -19546,16 +19567,26 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     // Only for contexts whose caller sends llama_set_next_prompt_rows() (the server), prompt-sized ubatches, and cards
     // without the expert cache / streamer (their prompt scratch is sized by the lend).
     static const bool on = [] { const char * e = getenv("LLAMA_PROMPT_PLAN"); return e && e[0] && atoi(e) != 0; }();
-    if (!on || pp_plan_off || !pp_hinted || mctx == nullptr || ubatch.n_tokens < 256 || mtp_ingraph.active ||
-            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.pipeline_parallel || b1_cur.active || moe_cache ||
+    const bool pp_pipe_plan = pipe_pp_active && !compute_is_shared() &&
+            ggml_backend_sched_get_n_copies(sched.get()) > 1 &&
+            moe_cache != nullptr && ubatch.n_tokens > (uint32_t) moe_cache->get_max_batch();
+    if (pp_plan_off || mctx == nullptr || ubatch.n_tokens < 256 || mtp_ingraph.active ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.pipeline_parallel || b1_cur.active ||
             (ink_stream && ink_stream->armed()) || kv_stream_phase_arena.configured || cparams.kv_stream_arena_mib != 0) {
+        return false;
+    }
+    if (!pp_pipe_plan && (!on || !pp_hinted || moe_cache != nullptr)) {
         return false;
     }
     // the attention KV contexts of this ubatch
     llama_kv_cache_context * kb = nullptr;
     llama_kv_cache_context * ks = nullptr;
+    llama_kv_cache_context * ki = nullptr;
     const llama_kv_cache_iswa_context * iswa = nullptr;
-    if (const auto * hi = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx)) {
+    if (const auto * hx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx)) {
+        kb = const_cast<llama_kv_cache_context *>(hx->get_attn());
+        ki = const_cast<llama_kv_cache_context *>(hx->get_idx());
+    } else if (const auto * hi = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx)) {
         iswa = hi->get_attn();
     } else if (const auto * hy = dynamic_cast<const llama_memory_hybrid_context *>(mctx)) {
         kb = const_cast<llama_kv_cache_context *>(hy->get_attn());
@@ -19571,12 +19602,17 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     if (!kb) {
         return false;
     }
-    const uint32_t extra = call_prompt_rows > 0 ? (uint32_t) call_prompt_rows : 0u;
+    const uint32_t extra = pp_pipe_plan ? 0u : (call_prompt_rows > 0 ? (uint32_t) call_prompt_rows : 0u);
     const uint32_t cb = kb->get_n_kv();
     const uint32_t cs = ks ? ks->get_n_kv() : 0;
+    const uint32_t ci = ki ? ki->get_n_kv() : 0;
+    if (pp_pipe_plan && model.hparams.indexer_top_k > 0 && cb <= model.hparams.indexer_top_k) {
+        return false; // chunk 0 runs plain attention without the indexer; reserve once the indexer topology engages
+    }
     const uint32_t tb = std::max(cb, kb->n_kv_ahead(extra));
     const uint32_t ts = ks ? std::max(cs, ks->n_kv_ahead(extra)) : 0;
-    if (tb == cb && ts == cs) {
+    const uint32_t ti = ki ? std::max(ci, ki->n_kv_ahead(extra)) : 0;
+    if (tb == cb && ts == cs && ti == ci) {
         return false; // the deepest graph of this prompt: the usual plan is exact
     }
     if (pp_plan_at == pp_plan_gen && cb <= pp_plan_base && cs <= pp_plan_swa && ubatch.n_tokens <= pp_plan_rows) {
@@ -19586,6 +19622,7 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     // the same ubatch, built at the depth the prompt reaches; only its tensor sizes are used
     const uint32_t ob = kb->set_n_kv_plan(tb);
     const uint32_t os = ks ? ks->set_n_kv_plan(ts) : 0;
+    const uint32_t oi = ki ? ki->set_n_kv_plan(ti) : 0;
     // sizing-only graph, never executed: built from the same params as before LLAMA_GDN_STATE_DST (is_reserve untouched);
     // only the per-context engage stats pointer is dropped, so this build neither logs nor counts as an engaged build
     llm_graph_params gparams_plan = gparams;
@@ -19599,21 +19636,28 @@ bool llama_context::prompt_plan(const llama_ubatch & ubatch, const llama_memory_
     if (ks) {
         ks->set_n_kv_plan(os);
     }
+    if (ki) {
+        ki->set_n_kv_plan(oi);
+    }
     res->reset();
     ggml_backend_sched_reset(sched.get());
     pp_plan_gen++;
     if (!ok) {
         pp_plan_off = true;
         pp_plan_at  = UINT64_MAX;
-        LLAMA_LOG_WARN("%s: [PPLAN] sizing the prompt buffers for n_kv %u (swa %u) failed; per-ubatch planning from here\n",
-                __func__, tb, ts);
+        LLAMA_LOG_WARN("%s: %s sizing the prompt buffers for n_kv %u (swa %u, idx %u) failed; per-ubatch planning from here\n",
+                __func__, pp_pipe_plan ? "[PP-PIPE]" : "[PPLAN]", tb, ts, ti);
         return false;
     }
     pp_plan_at   = pp_plan_gen;
     pp_plan_base = tb;
     pp_plan_swa  = ts;
     pp_plan_rows = ubatch.n_tokens;
-    if (++pp_plan_count <= 4) {
+    if (pp_pipe_plan) {
+        LLAMA_LOG_WARN("%s: [PP-PIPE] prompt buffers planned for n_kv %u (idx %u, now %u) at %u rows in %.1f ms (n_copies=%d)\n",
+                __func__, tb, ti, cb, ubatch.n_tokens, (ggml_time_us() - t0)/1000.0,
+                ggml_backend_sched_get_n_copies(sched.get()));
+    } else if (++pp_plan_count <= 4) {
         LLAMA_LOG_INFO("%s: [PPLAN] prompt buffers planned for n_kv %u (swa %u, now %u / %u) at %u rows in %.1f ms\n",
                 __func__, tb, ts, cb, cs, ubatch.n_tokens, (ggml_time_us() - t0)/1000.0);
     }
