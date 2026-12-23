@@ -900,6 +900,17 @@ static void ggml_cuda_p2p_probe(ggml_cuda_device_info & info) {
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
+    // Cards newer than the architectures in this build compile its PTX at first use. The driver keeps the result, but its
+    // default limit (1 GiB) is smaller than what a run needs, so the largest module was compiled again at every start
+    // (10+ minutes on an RTX 5070). Raise the limit before the driver loads; a value set by the user stays.
+    if (getenv("CUDA_CACHE_MAXSIZE") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("CUDA_CACHE_MAXSIZE", "4294967296");
+#else
+        setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
+#endif
+    }
+
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
     if (err != cudaSuccess) {
         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
@@ -942,6 +953,10 @@ static ggml_cuda_device_info ggml_cuda_init() {
         cudaDeviceProp prop;
         CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
         total_vram += prop.totalGlobalMem;
+        if (prop.major > 9) { // RTX 50 series and later
+            GGML_LOG_WARN("%s: %s: if this build has no native code for this card, the driver compiles it at the first start after an "
+                    "update. This can take 10 to 20 minutes and looks like a hang; later starts are fast\n", __func__, prop.name);
+        }
     }
     GGML_LOG_INFO("%s: found %d " GGML_CUDA_NAME " devices (Total VRAM: %zu MiB):\n",
                   __func__, info.physical_device_count, (size_t)(total_vram / (1024 * 1024)));
