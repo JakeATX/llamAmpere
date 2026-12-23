@@ -11,7 +11,8 @@
 //   XT_TARGET=tokens, XT_ROUNDS=n, XT_SEED=s, XT_NEG=0|1)
 // prints per round: max/mean KLD, argmax agreement and max |dlogit| for chain columns, branch columns, the negative
 // control and the post-commit token; exits non-zero when a branch column is further from its reference than the chain
-// columns' noise allows (KLD > max(0.001, 20 * chain max)) or an argmax disagrees beyond the near-tie rule.
+// columns' noise allows (KLD > max(0.001, 2 * chain max)) or a branch argmax flips with a top-2 gap above twice the chain
+// columns' max |dlogit|.
 
 #include "arg.h"
 #include "common.h"
@@ -35,7 +36,7 @@ static int env_i(const char * n, int d) {
 struct cmp_t {
     double kld = 0.0, dmax = 0.0;
     bool   argmax_same = true;
-    bool   near_tie    = false; // the reference's top-2 gap is below 0.02 logits: an argmax flip is rounding
+    double gap         = 0.0;   // the reference's top-2 logit gap (a flip inside the measured noise is rounding)
 };
 
 static cmp_t compare(const float * ref, const float * got, int n_vocab) {
@@ -51,7 +52,7 @@ static cmp_t compare(const float * ref, const float * got, int n_vocab) {
     for (int i = 0; i < n_vocab; ++i) {
         if (i != ar) second = std::max(second, (double) ref[i]);
     }
-    r.near_tie = mr - second < 0.02;
+    r.gap = mr - second;
     double zr = 0.0, zg = 0.0;
     for (int i = 0; i < n_vocab; ++i) {
         zr += std::exp(ref[i] - mr);
@@ -227,7 +228,8 @@ int main(int argc, char ** argv) {
         }
         // references: chain decode of each column's root path
         double kc_max = 0.0, kb_max = 0.0, kc_sum = 0.0, kb_sum = 0.0, dmax = 0.0;
-        int nbad = 0, nb_cols = 0;
+        int nbad = 0, nbad_chain = 0, nb_cols = 0;
+        double dmax_chain = 0.0;
         for (int c = 0; c < n; ++c) {
             llama_memory_seq_rm(mem, 0, pos0, -1);
             const auto p = root_path(t, c);
@@ -240,7 +242,14 @@ int main(int argc, char ** argv) {
             (chain ? kc_sum : kb_sum) += m.kld;
             nb_cols += chain ? 0 : 1;
             dmax = std::max(dmax, m.dmax);
-            if (!m.argmax_same && !m.near_tie) nbad++;
+            // chain columns (c <= L) come first and see only chain ancestors, so they measure the batch-width noise of
+            // this model; a branch flip counts only when its gap is above twice that noise
+            if (chain) {
+                dmax_chain = std::max(dmax_chain, m.dmax);
+                if (!m.argmax_same && m.gap >= 0.02) nbad_chain++;
+            } else if (!m.argmax_same && m.gap >= std::max(0.02, 2.0 * dmax_chain)) {
+                nbad++;
+            }
         }
         // post-commit reference: path + next token as a chain
         double kcommit = -1.0;
@@ -289,16 +298,17 @@ int main(int argc, char ** argv) {
         if (kcommit >= 0) worst_commit = std::max(worst_commit, kcommit);
         if (kneg >= 0) min_neg = std::min(min_neg, kneg);
         printf("round %d: cols %d chain %d depth<=7 declined=%s | KLD chain max %.7f mean %.7f | branch max %.7f mean %.7f | "
-               "max|dlogit| %.4f | argmax bad %d | commit(%zu) %s KLD %.7f | neg-control mean KLD %.5f\n",
-               r, n, L, dec ? dec : "no", kc_max, kc_sum / (L + 1), kb_max, nb_cols ? kb_sum / nb_cols : 0.0, dmax, nbad,
+               "max|dlogit| %.4f (chain %.4f) | argmax flips chain %d branch-bad %d | commit(%zu) %s KLD %.7f | neg-control mean KLD %.5f\n",
+               r, n, L, dec ? dec : "no", kc_max, kc_sum / (L + 1), kb_max, nb_cols ? kb_sum / nb_cols : 0.0, dmax, dmax_chain, nbad_chain, nbad,
                cpath.size(), committed ? "ok" : "FAILED", kcommit, kneg);
         fflush(stdout);
         if (!committed && !dec) fail++;
     }
-    const double floor = std::max(0.001, 20.0 * worst_chain);
+    // bounds scale with this model's own noise: the chain columns of the same tree batch against their chain re-decode
+    const double floor = std::max(0.001, 2.0 * worst_chain);
     const bool ok_branch = worst_branch <= floor;
     const bool ok_commit = worst_commit <= floor;
-    const bool ok_neg    = !neg || min_neg > 10.0 * floor;
+    const bool ok_neg    = !neg || min_neg > 10.0 * std::max(0.001, worst_branch);
     printf("SUMMARY: chain KLD max %.7f, branch KLD max %.7f (bound %.5f) %s, commit KLD max %.7f %s, argmax bad %d, "
            "declined %d/%d, neg-control min %.5f %s\n",
            worst_chain, worst_branch, floor, ok_branch ? "OK" : "FAIL", worst_commit, ok_commit ? "OK" : "FAIL", argmax_bad,
