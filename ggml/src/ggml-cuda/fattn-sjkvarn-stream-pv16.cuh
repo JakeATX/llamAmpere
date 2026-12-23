@@ -146,14 +146,17 @@ static __global__ void flash_attn_ext_sj_kvarn_stream_pv16(
     const int nt     = fixed_nt ? warp : warp % NT;
     const int kw     = fixed_nt ? 0 : warp / NT;
 
-    const int z_KV   = blockIdx.z;
-    const int gqa    = ne02 / ne12;
-    const int head0  = z_KV * gqa;
-    const int hcol   = lane >> 2;
-    const int npair  = 6 * n_q;
+    const int gqa     = ne02 / ne12;
+    const int n_ggrp  = (gqa + NCOLS2 - 1) / NCOLS2;
+    const int z_KV    = blockIdx.z / n_ggrp;
+    const int gqa_grp = blockIdx.z - z_KV*n_ggrp;
+    const int head0   = z_KV * gqa + gqa_grp * NCOLS2;
+    const int gqa_rem = gqa - gqa_grp * NCOLS2;
+    const int hcol    = lane >> 2;
+    const int npair   = 6 * n_q;
     auto col_query = [&](const int col) -> int  { return compact ? (8*nt + col < npair ? (8*nt + col)/6 : 0) : nt; };
     auto col_head  = [&](const int col) -> int  { return compact ? (8*nt + col) % 6 : col; };
-    auto col_valid = [&](const int col) -> bool { return compact ? 8*nt + col < npair : col < gqa; };
+    auto col_valid = [&](const int col) -> bool { return compact ? 8*nt + col < npair : col < gqa_rem; };
     const bool hvalid = col_valid(hcol);
 
     // Lightweight body-only parameters (exact ctx constructed lazily after body loop to spare registers).

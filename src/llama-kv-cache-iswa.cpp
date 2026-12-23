@@ -403,8 +403,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // SJ-KVaRN on both halves: models other than Inkling and the Inkling DSpark drafter (INKKV above) seal the
     // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads; 128-channel
     // heads as head pairs, see llama_kv_cache).
+    static const bool glim_global_only = getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY") != nullptr && atoi(getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY")) != 0;
     const bool sj_both = sj_kvarn.enabled() && model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
-            model.arch != LLM_ARCH_DFLASH;
+            model.arch != LLM_ARCH_DFLASH && !(glim_global_only && model.arch == LLM_ARCH_MUSE_GLIMMER);
     if (sj_both && (has_swa_mid || base_ring)) {
         throw std::runtime_error("SJ-KVaRN on both iSWA halves: no mid sliding tier or windowed full-attention cache");
     }

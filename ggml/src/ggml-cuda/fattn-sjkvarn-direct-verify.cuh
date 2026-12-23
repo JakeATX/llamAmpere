@@ -176,14 +176,17 @@ static __global__ void flash_attn_ext_sj_kvarn_direct_verify(
     const int nt = compact_or_fixed ? warp : warp % NT;
     const int kw = compact_or_fixed ? 0 : warp / NT;
 
-    const int z_KV   = blockIdx.z;
-    const int gqa    = ne02 / ne12;
-    const int head0  = z_KV * gqa;
-    const int hcol   = lane >> 2;
-    const int npair  = 6 * nq_tile;
+    const int gqa     = ne02 / ne12;
+    const int n_ggrp  = (gqa + NCOLS2 - 1) / NCOLS2;
+    const int z_KV    = blockIdx.z / n_ggrp;
+    const int gqa_grp = blockIdx.z - z_KV*n_ggrp;
+    const int head0   = z_KV * gqa + gqa_grp * NCOLS2;
+    const int gqa_rem = gqa - gqa_grp * NCOLS2;
+    const int hcol    = lane >> 2;
+    const int npair   = 6 * nq_tile;
     auto col_query = [&](const int col) -> int  { return compact ? (8*nt + col < npair ? (8*nt + col)/6 : 0) : (nt < nq_tile ? nt : 0); };
     auto col_head  = [&](const int col) -> int  { return compact ? (8*nt + col) % 6 : col; };
-    auto col_valid = [&](const int col) -> bool { return compact ? (8*nt + col < npair) : (nt < nq_tile && col < gqa); };
+    auto col_valid = [&](const int col) -> bool { return compact ? (8*nt + col < npair) : (nt < nq_tile && col < gqa_rem); };
     const bool hvalid = col_valid(hcol);
 
     const int kv_G          = sj_kvarn_desc[GGML_SJKVARN_DESC_G];
