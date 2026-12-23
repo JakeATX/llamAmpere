@@ -4179,26 +4179,6 @@ static void ggml_backend_sched_pipe_tail_stop(ggml_backend_sched_t sched) {
     sched->pipe_tail = NULL;
 }
 
-extern "C" {
-    GGML_API enum ggml_status ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched);
-    GGML_API bool ggml_backend_sched_pipe_tail_is_capturing(void);
-    GGML_API bool ggml_backend_sched_pipe_tail_defer_input_cb(
-            struct ggml_tensor * dst,
-            void * user_data,
-            bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
-            void (*destroy)(void * user_data));
-    GGML_API bool ggml_backend_sched_pipe_tail_get_async(
-            ggml_backend_sched_t sched,
-            ggml_backend_t backend,
-            const struct ggml_tensor * src,
-            void * dst,
-            size_t offset,
-            size_t size);
-    GGML_API void ggml_backend_sched_pipe_tail_drain_if_backend(
-            ggml_backend_sched_t sched,
-            ggml_backend_t backend);
-}
-
 bool ggml_backend_sched_pipe_tail_get_async(
         ggml_backend_sched_t sched,
         ggml_backend_t backend,

@@ -413,6 +413,28 @@ extern "C" {
             void * user_data,
             bool (*fn)(void * user_data),
             void (*destroy)(void * user_data));
+    // Take and clear any sticky error recorded by the async pipeline tail worker.
+    GGML_API enum ggml_status     ggml_backend_sched_pipe_tail_take_error(ggml_backend_sched_t sched);
+    // Return true while the scheduler is capturing deferred CPU->GPU input callbacks for the pipeline tail.
+    GGML_API bool                 ggml_backend_sched_pipe_tail_is_capturing(void);
+    // Defer a backend input callback onto the current pipeline tail capture list. Returns false when not capturing.
+    GGML_API bool                 ggml_backend_sched_pipe_tail_defer_input_cb(
+            struct ggml_tensor * dst,
+            void * user_data,
+            bool (*fn)(ggml_backend_t backend, struct ggml_tensor * dst, void * user_data),
+            void (*destroy)(void * user_data));
+    // Queue an async D2H copy on the pipeline tail worker behind its last queued chunk. Returns false to run inline.
+    GGML_API bool                 ggml_backend_sched_pipe_tail_get_async(
+            ggml_backend_sched_t sched,
+            ggml_backend_t backend,
+            const struct ggml_tensor * src,
+            void * dst,
+            size_t offset,
+            size_t size);
+    // Drain the async pipeline tail worker if it targets `backend` (or unconditionally when `backend` is NULL).
+    GGML_API void                 ggml_backend_sched_pipe_tail_drain_if_backend(
+            ggml_backend_sched_t sched,
+            ggml_backend_t backend);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
