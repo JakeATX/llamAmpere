@@ -1133,6 +1133,17 @@ static bool dispatch_shape(ggml_backend_cuda_context & ctx, ggml_tensor * dst, c
         dispatch_mode<4, rot, false>(ctx, dst, n_q, KW, mode, nstage, half);
         return true;
     }
+    static const bool fast_nq8_on = getenv("GGML_SJKVARN_FAST_NQ8") != nullptr && atoi(getenv("GGML_SJKVARN_FAST_NQ8")) != 0;
+    if (fast_nq8_on && n_q >= 5 && n_q <= 8) {
+        static const bool gqa_split_on = getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT")) != 0;
+        if (!gqa_split_on && gqa > NCOLS2) {
+            return false;
+        }
+        if (shared_bytes(n_q, 1, nstage) <= ggml_cuda_info().devices[ctx.device].smpbo) {
+            dispatch_mode<8, rot, false>(ctx, dst, n_q, 1, mode, nstage, half);
+            return true;
+        }
+    }
     return false;
 }
 

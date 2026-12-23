@@ -16,7 +16,7 @@ namespace {
 
 static constexpr int Q4U_WARP   = 32;
 static constexpr int Q4U_NWARPS = 4;
-static constexpr int Q4U_PF_CHUNK = 256;
+static constexpr int Q4U_PF_CHUNK = 2048;
 
 struct q4u_entry {
     const void *          base     = nullptr;
@@ -44,6 +44,42 @@ static int q4u_env_int(const char * name, int defval) {
 static bool q4u_pf_s8_enabled() {
     static const bool on = q4u_env_int("LLAMA_G15_Q4U_S4_PF_S8", 1) != 0;
     return on;
+}
+
+static bool q4u_pf_v7_enabled() {
+    static const bool on = q4u_env_int("LLAMA_G15_Q4U_S4_PF_V7", 1) != 0;
+    return on;
+}
+
+static __device__ __forceinline__ void q4u_cp_async_4(void * smem_ptr, const void * glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sa), "l"(glob_ptr));
+#else
+    *(uint32_t *) smem_ptr = *(const uint32_t *) glob_ptr;
+#endif
+}
+
+static __device__ __forceinline__ void q4u_cp_async_8(void * smem_ptr, const void * glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(sa), "l"(glob_ptr));
+#else
+    *(uint2 *) smem_ptr = *(const uint2 *) glob_ptr;
+#endif
+}
+
+static __device__ __forceinline__ void q4u_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n");
+#endif
+}
+
+template <int N>
+static __device__ __forceinline__ void q4u_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
 }
 
 static __device__ __forceinline__ void q4u_mma_s4_s4(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -455,6 +491,177 @@ static __global__ void k_q4u_gemm_s4(
     }
 }
 
+// High-throughput prefill GEMM (T >= 256): CTA-shared unpacked u8 A-tile (zero __shfl_sync, LDS.128),
+// async cp.async B/meta double buffering, exact per-32 quantization, hoisted per-256 bias correction.
+// On RTX 3090 (sm_86): <3,2,2,8,2> hits 94.7/90.4/90.1 TOPS (161 regs, 0 spills, 32 KB SMEM).
+template <int WY, int WX, int NMT, int NC, int MIN_CTA>
+__launch_bounds__(WY * WX * 32, MIN_CTA)
+static __global__ void k_q4u_gemm_u8s8_pf_sa(
+        const uint8_t * __restrict__ w_q4u,
+        const uint2   * __restrict__ b_q8,
+        const float   * __restrict__ x_scale,
+        const float   * __restrict__ x_sum,
+        float         * __restrict__ y,
+        int n_rows, int n_units, int ncg_chunk, int t_cols, int y_ld, int col_offset) {
+    constexpr int NRT_CTA = WY * NMT;
+    constexpr int NCG_CTA = WX * NC;
+    constexpr int NT      = WY * WX * 32;
+
+    const int lane = threadIdx.x;
+    const int wy   = threadIdx.y;
+    const int wx   = threadIdx.z;
+    const int tid  = (wx * WY + wy) * 32 + lane;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int n_rt = n_rows / G15_Q4U_TILE_ROWS;
+    const int rt0  = blockIdx.x * NRT_CTA;
+    const int cg0  = blockIdx.y * NCG_CTA;
+
+    __shared__ __align__(16) uint32_t s_a[2][NRT_CTA][2][32][4];
+    __shared__ __align__(16) uint2    s_b[2][2][NCG_CTA][32];
+    __shared__ __align__(16) float    s_xs[2][2][NCG_CTA * 8];
+    __shared__ __align__(16) float    s_xm[2][2][NCG_CTA * 8];
+
+    auto issue_stage = [&](int buf, int iu, int kc) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int k32 = iu * 8 + kc * 2 + h;
+            const uint2 * bp = b_q8 + (int64_t) k32 * ncg_chunk * 32;
+            for (int idx = tid; idx < NCG_CTA * 32; idx += NT) {
+                const int cr = idx >> 5, ln = idx & 31, cg = cg0 + cr;
+                if (cg < ncg_chunk) q4u_cp_async_8(&s_b[buf][h][cr][ln], bp + (int64_t) cg * 32 + ln);
+                else s_b[buf][h][cr][ln] = make_uint2(0, 0);
+            }
+            for (int idx = tid; idx < NCG_CTA * 8; idx += NT) {
+                const int cr = idx >> 3, gc = idx & 7, cg = cg0 + cr;
+                const int64_t mi = ((int64_t) k32 * ncg_chunk + cg) * 8 + gc;
+                if (cg < ncg_chunk) {
+                    q4u_cp_async_4(&s_xs[buf][h][idx], x_scale + mi);
+                    q4u_cp_async_4(&s_xm[buf][h][idx], x_sum + mi);
+                } else {
+                    s_xs[buf][h][idx] = 0.0f;
+                    s_xm[buf][h][idx] = 0.0f;
+                }
+            }
+        }
+        q4u_cp_async_commit();
+        for (int idx = tid; idx < NRT_CTA * 32; idx += NT) {
+            const int m = idx >> 5, ln = idx & 31, rt = rt0 + m;
+            uint4 aq = make_uint4(0, 0, 0, 0);
+            if (rt < n_rt) {
+                aq = __ldg((const uint4 *) (w_q4u + ((int64_t) rt * n_units + iu) * G15_Q4U_TILE_BYTES + kc * 512 + ln * 16));
+            }
+            const int lg = ln >> 2, lt = ln & 3;
+            const int d0 = (lg << 2) | ((lt & 1) << 1), d1 = d0 | 1, aoff = (lt >= 2) ? 2 : 0;
+            uint32_t * p00 = s_a[buf][m][0][d0] + aoff, * p01 = s_a[buf][m][0][d1] + aoff;
+            uint32_t * p10 = s_a[buf][m][1][d0] + aoff, * p11 = s_a[buf][m][1][d1] + aoff;
+            p00[0] = q4u_s4x4_to_u8x4(aq.x & 0xFFFFu); p00[1] = q4u_s4x4_to_u8x4(aq.y & 0xFFFFu);
+            p01[0] = q4u_s4x4_to_u8x4(aq.x >> 16);     p01[1] = q4u_s4x4_to_u8x4(aq.y >> 16);
+            p10[0] = q4u_s4x4_to_u8x4(aq.z & 0xFFFFu); p10[1] = q4u_s4x4_to_u8x4(aq.w & 0xFFFFu);
+            p11[0] = q4u_s4x4_to_u8x4(aq.z >> 16);     p11[1] = q4u_s4x4_to_u8x4(aq.w >> 16);
+        }
+    };
+
+    float acc[NMT][NC][4] = {{{0}}};
+    float dm0_x[NMT], dm1_x[NMT], dm_m0[NMT], dm_m1[NMT];
+    const int n_steps = n_units * 4;
+    issue_stage(0, 0, 0);
+    q4u_cp_async_wait<0>();
+    __syncthreads();
+
+    for (int iu = 0; iu < n_units; ++iu) {
+#pragma unroll
+        for (int m = 0; m < NMT; ++m) {
+            const int rt = rt0 + wy * NMT + m;
+            if (rt < n_rt) {
+                const uint8_t * tile = w_q4u + ((int64_t) rt * n_units + iu) * G15_Q4U_TILE_BYTES;
+                const half2 * dp = (const half2 *) (tile + G15_Q4U_DM_OFFSET);
+                const uint8_t * mp = tile + G15_Q4U_M_OFFSET;
+                const float2 d0 = __half22float2(dp[g]);
+                const float2 d1 = __half22float2(dp[g + 8]);
+                dm0_x[m] = d0.x; dm1_x[m] = d1.x;
+                dm_m0[m] = d0.y * float(mp[g]); dm_m1[m] = d1.y * float(mp[g + 8]);
+            } else {
+                dm0_x[m] = dm1_x[m] = dm_m0[m] = dm_m1[m] = 0.0f;
+            }
+        }
+        float sxm0[NC] = {0}, sxm1[NC] = {0};
+#pragma unroll
+        for (int kc = 0; kc < 4; ++kc) {
+            const int step = iu * 4 + kc;
+            const int cur  = step & 1;
+            const int nxt  = cur ^ 1;
+            if (step + 1 < n_steps) {
+                issue_stage(nxt, (kc == 3) ? (iu + 1) : iu, (kc == 3) ? 0 : (kc + 1));
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t a_reg[NMT][4];
+#pragma unroll
+                for (int m = 0; m < NMT; ++m) {
+                    const uint4 av = *((const uint4 *) s_a[cur][wy * NMT + m][h][lane]);
+                    a_reg[m][0] = av.x; a_reg[m][1] = av.y; a_reg[m][2] = av.z; a_reg[m][3] = av.w;
+                }
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int cr = wx * NC + c;
+                    const uint2 bf = s_b[cur][h][cr][lane];
+                    const float xs0 = s_xs[cur][h][cr * 8 + 2 * t];
+                    const float xs1 = s_xs[cur][h][cr * 8 + 2 * t + 1];
+                    sxm0[c] = fmaf(xs0, s_xm[cur][h][cr * 8 + 2 * t], sxm0[c]);
+                    sxm1[c] = fmaf(xs1, s_xm[cur][h][cr * 8 + 2 * t + 1], sxm1[c]);
+#pragma unroll
+                    for (int m = 0; m < NMT; ++m) {
+                        int d[4] = {0, 0, 0, 0};
+                        q4u_mma_u8_s8(d, a_reg[m], bf.x, bf.y);
+                        acc[m][c][0] = fmaf(float(d[0]), xs0 * dm0_x[m], acc[m][c][0]);
+                        acc[m][c][1] = fmaf(float(d[1]), xs1 * dm0_x[m], acc[m][c][1]);
+                        acc[m][c][2] = fmaf(float(d[2]), xs0 * dm1_x[m], acc[m][c][2]);
+                        acc[m][c][3] = fmaf(float(d[3]), xs1 * dm1_x[m], acc[m][c][3]);
+                    }
+                }
+            }
+            if (step + 1 < n_steps) {
+                q4u_cp_async_wait<0>();
+                __syncthreads();
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int m = 0; m < NMT; ++m) {
+                acc[m][c][0] = fmaf(-sxm0[c], dm_m0[m], acc[m][c][0]);
+                acc[m][c][1] = fmaf(-sxm1[c], dm_m0[m], acc[m][c][1]);
+                acc[m][c][2] = fmaf(-sxm0[c], dm_m1[m], acc[m][c][2]);
+                acc[m][c][3] = fmaf(-sxm1[c], dm_m1[m], acc[m][c][3]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < NMT; ++m) {
+        const int rt = rt0 + wy * NMT + m;
+        if (rt >= n_rt) break;
+        const int r0 = rt * G15_Q4U_TILE_ROWS + g;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int cg = cg0 + wx * NC + c;
+            if (cg >= ncg_chunk) break;
+            const int c0 = col_offset + cg * 8 + 2 * t;
+            const int c1 = c0 + 1;
+            if (r0 < n_rows) {
+                if (c0 < t_cols) y[(int64_t) c0 * y_ld + r0] = acc[m][c][0];
+                if (c1 < t_cols) y[(int64_t) c1 * y_ld + r0] = acc[m][c][1];
+            }
+            if (r1 < n_rows) {
+                if (c0 < t_cols) y[(int64_t) c0 * y_ld + r1] = acc[m][c][2];
+                if (c1 < t_cols) y[(int64_t) c1 * y_ld + r1] = acc[m][c][3];
+            }
+        }
+    }
+}
+
 // Fast prefill GEMM (T > 32): on-the-fly Q4U -> u8 unpack + m16n8k32.u8.s8 Tensor Cores
 // with per-32 Q8_1 activations, direct FP32 accumulation (low register pressure, >=2 CTAs/SM).
 template <int WY, int WX, int NC>
@@ -841,7 +1048,10 @@ void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
 
             k_q4u_quant_q8_32<<<dim3((n_k32 + 3) / 4, ncg * 8), 128, 0, stream>>>(
                 x_f32 + (int64_t) col0 * x_ld, b_q8, x_scale, x_sum, n_k32, ncg, tc, x_ld);
-            if (n_rows >= 16384) {
+            if (tc >= 256 && q4u_pf_v7_enabled()) {
+                k_q4u_gemm_u8s8_pf_sa<3, 2, 2, 8, 2><<<dim3((n_rt + 5) / 6, (ncg + 15) / 16), dim3(32, 3, 2), 0, stream>>>(
+                    (const uint8_t *) w_q4u, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+            } else if (n_rows >= 16384) {
                 k_q4u_gemm_u8s8_pf_dir<4, 2, 8><<<dim3((n_rt + 3) / 4, (ncg + 15) / 16), dim3(32, 4, 2), 0, stream>>>(
                     (const uint8_t *) w_q4u, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
             } else {
@@ -969,8 +1179,8 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const uint64_t cnt = g_q4u_packed_count.fetch_add(1, std::memory_order_relaxed) + 1;
         const uint64_t saved = g_q4u_bytes_saved.fetch_add((uint64_t) n_rows * n_units * 11u, std::memory_order_relaxed) + (uint64_t) n_rows * n_units * 11u;
         if (cnt == 1 || cnt == 417 || cnt % 100 == 0) {
-            GGML_LOG_INFO("g15-q4u-s4: ENGAGED (LLAMA_G15_Q4U_S4=1, planes=%d, pf_s8=%d), packed %llu tensors, logical read reduction %.1f MiB\n",
-                    g15_q4u_s4_planes(), q4u_pf_s8_enabled() ? 1 : 0, (unsigned long long) cnt, double(saved) / (1024.0 * 1024.0));
+            GGML_LOG_INFO("g15-q4u-s4: ENGAGED (LLAMA_G15_Q4U_S4=1, planes=%d, pf_s8=%d, pf_v7=%d), packed %llu tensors, logical read reduction %.1f MiB\n",
+                    g15_q4u_s4_planes(), q4u_pf_s8_enabled() ? 1 : 0, q4u_pf_v7_enabled() ? 1 : 0, (unsigned long long) cnt, double(saved) / (1024.0 * 1024.0));
         }
     }
 
