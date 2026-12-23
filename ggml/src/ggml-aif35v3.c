@@ -326,7 +326,8 @@ static bool aif35_v3_quantize_slab_with_ws(
     uint8_t * dst_u8     = (uint8_t *) dst_slab;
     memset(dst_u8, 0, need);
 
-    const float smul = 1.03f;
+    static const float smul_cands[] = { 1.03f, 1.08f, 1.13f };
+    static const int   n_smul_cands = (int) (sizeof(smul_cands) / sizeof(smul_cands[0]));
     float rot_span[256];
     float qspan[256];
     float tgt[128];
@@ -357,15 +358,14 @@ static bool aif35_v3_quantize_slab_with_ws(
                 continue;
             }
 
-            float cur_scale = rrms * smul;
             double best_mse = INFINITY;
             uint32_t best_w14[2][14];
             memset(best_w14, 0, sizeof(best_w14));
             uint16_t best_dh = 0u;
             bool have_best = false;
 
-            for (int pass = 0; pass < 2; ++pass) {
-                const float inv = 1.0f / fmaxf(cur_scale, 1e-12f);
+            for (int ci = 0; ci < n_smul_cands; ++ci) {
+                const float inv = 1.0f / fmaxf(rrms * smul_cands[ci], 1e-12f);
                 uint32_t cur_w14[2][14];
                 for (int ch = 0; ch < sc_n; ++ch) {
                     const float * rch = rot_span + (size_t) ch * 128u;
@@ -410,9 +410,6 @@ static bool aif35_v3_quantize_slab_with_ws(
                     for (int ch = 0; ch < sc_n; ++ch) {
                         memcpy(best_w14[ch], cur_w14[ch], sizeof(cur_w14[ch]));
                     }
-                }
-                if (fabsf(d_q) > 1e-12f) {
-                    cur_scale = fabsf(d_q) * ws->rms_q;
                 }
             }
             if (!have_best) {

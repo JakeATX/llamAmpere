@@ -36,11 +36,19 @@ if (GGML_CUDA)
     target_link_libraries(amp_train PRIVATE ggml-base CUDA::cudart CUDA::cublas Threads::Threads)
     target_compile_features(amp_train PUBLIC cxx_std_17)
     target_compile_definitions(amp_train PRIVATE AMP_TRAIN_BUILD_DLL AMP_TRAIN_HAS_CUDA)
+    if (CMAKE_CUDA_ARCHITECTURES)
+        set(AMP_TRAIN_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
+    elseif (TARGET ggml-cuda)
+        get_target_property(AMP_TRAIN_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
+    endif()
+    if (NOT AMP_TRAIN_CUDA_ARCHS)
+        set(AMP_TRAIN_CUDA_ARCHS "80-real;86-real")
+    endif()
     set_target_properties(amp_train PROPERTIES
         OUTPUT_NAME "amp_train"
         POSITION_INDEPENDENT_CODE ON
         BUILD_RPATH "$ORIGIN"
-        CUDA_ARCHITECTURES "80-real;86-real"
+        CUDA_ARCHITECTURES "${AMP_TRAIN_CUDA_ARCHS}"
         CUDA_SEPARABLE_COMPILATION OFF
         CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON

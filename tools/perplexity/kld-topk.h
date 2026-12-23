@@ -12,8 +12,10 @@
 //
 // Header-only and free of llama.cpp types so that tests/test-kld-topk.cpp can check it against hand-made distributions.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <vector>
 
 namespace kld_topk {
 
@@ -248,6 +250,296 @@ inline double sampler_ear(const sampler_dist & p, const sampler_dist & q) {
         }
     }
     return acc;
+}
+
+// Tail-lumped mass-clipped KL divergence (non-renormalized).
+// Given a reference support S (e.g., base top-K or nucleus covering >= tau mass),
+// collapses the complement V \ S into one tail bucket so probability mass leaking
+// outside S is explicitly penalized:
+//   KL_lumped(p || q; S) = sum_{i in S} p_i * (lp_i - lq_i) + p_tail * log(p_tail / q_tail).
+// By the data-processing inequality, for nested supports S1 subset S2 subset V:
+//   0 <= KL_lumped(S1) <= KL_lumped(S2) <= KL_full.
+constexpr double LUMPED_KL_MIN_PROB = 1e-300;
+constexpr double LUMPED_KL_MIN_LOGQ = -690.7755278982137; // std::log(LUMPED_KL_MIN_PROB)
+
+inline double lumped_kl_over(
+        const double * lp_base,
+        const double * lp_q,
+        int n,
+        bool has_explicit_tail = false,
+        double p_tail_in = 0.0,
+        double q_tail_in = 0.0) {
+    if (n <= 0 || !lp_base || !lp_q) {
+        return 0.0;
+    }
+    double kl = 0.0;
+    double sum_p = 0.0;
+    double sum_q = 0.0;
+    for (int k = 0; k < n; ++k) {
+        const double lb = lp_base[k];
+        const double lq = lp_q[k];
+        if (std::isnan(lb) || std::isnan(lq) || lb == INFINITY || lq == INFINITY) {
+            return NAN;
+        }
+        const double p = (lb == -INFINITY) ? 0.0 : std::exp(lb);
+        if (!has_explicit_tail) {
+            sum_p += p;
+            sum_q += (lq == -INFINITY) ? 0.0 : std::exp(lq);
+        }
+        if (p > 0.0 && lb != lq) {
+            if (lq == -INFINITY) {
+                if (lb > LUMPED_KL_MIN_LOGQ) {
+                    kl += p * (lb - LUMPED_KL_MIN_LOGQ);
+                }
+            } else {
+                kl += p * (lb - lq);
+            }
+        }
+    }
+    if (has_explicit_tail && (!std::isfinite(p_tail_in) || !std::isfinite(q_tail_in) || p_tail_in < 0.0 || q_tail_in < 0.0)) {
+        return NAN;
+    }
+    const double p_tail = has_explicit_tail ? p_tail_in : (sum_p < 1.0 ? 1.0 - sum_p : 0.0);
+    const double q_tail = has_explicit_tail ? q_tail_in : (sum_q < 1.0 ? 1.0 - sum_q : 0.0);
+    if (p_tail > 0.0 && p_tail != q_tail) {
+        if (q_tail > 0.0) {
+            kl += p_tail * (std::log(p_tail) - std::log(q_tail));
+        } else if (p_tail > LUMPED_KL_MIN_PROB) {
+            kl += p_tail * (std::log(p_tail) - LUMPED_KL_MIN_LOGQ);
+        }
+    }
+    if (kl < 0.0 && kl > -1e-12) {
+        kl = 0.0;
+    }
+    return kl;
+}
+
+struct mass_kl_result {
+    double kl_top20  = 0.0;
+    double kl_top100 = 0.0;
+    double kl_p95    = 0.0;
+    double kl_p99    = 0.0;
+};
+
+namespace detail {
+
+inline bool has_nonfinite_logp(const double * lp_base, const double * lp_q, int n_vocab) {
+    for (int i = 0; i < n_vocab; ++i) {
+        const double lb = lp_base[i];
+        const double lq = lp_q[i];
+        if (std::isnan(lb) || std::isnan(lq) || lb == INFINITY || lq == INFINITY) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline int nucleus_keep_count(const double * sorted_p, int n, double target_mass) {
+    double cum = 0.0;
+    for (int j = 0; j < n; ++j) {
+        cum += sorted_p[j];
+        if (cum >= target_mass) {
+            return j + 1;
+        }
+    }
+    return n;
+}
+
+inline void sort_vocab_by_base_desc(const double * lp_base, int n_vocab, std::vector<int> & order) {
+    order.resize(n_vocab);
+    for (int i = 0; i < n_vocab; ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [lp_base](int a, int b) {
+        if (lp_base[a] != lp_base[b]) {
+            return lp_base[a] > lp_base[b];
+        }
+        return a < b;
+    });
+}
+
+} // namespace detail
+
+// Compute kl_top20, kl_top100, kl_p95, kl_p99 in one pass over normalized full-vocabulary natural log-probs.
+// Fast path handles peaked distributions (top-100 mass >= 0.99) with zero heap allocation.
+inline mass_kl_result compute_mass_kl(const double * lp_base, const double * lp_q, int n_vocab) {
+    mass_kl_result out;
+    if (n_vocab <= 0 || !lp_base || !lp_q) {
+        return out;
+    }
+    constexpr int CAP = 100;
+    int    top_id[CAP];
+    double top_lb[CAP];
+    int    n_top = 0;
+
+    for (int i = 0; i < n_vocab; ++i) {
+        const double lb = lp_base[i];
+        const double lq = lp_q[i];
+        if (std::isnan(lb) || std::isnan(lq) || lb == INFINITY || lq == INFINITY) {
+            return {NAN, NAN, NAN, NAN};
+        }
+        if (n_top == CAP && !(lb > top_lb[CAP - 1])) {
+            continue;
+        }
+        int j = n_top < CAP ? n_top++ : CAP - 1;
+        while (j > 0 && lb > top_lb[j - 1]) {
+            top_id[j] = top_id[j - 1];
+            top_lb[j] = top_lb[j - 1];
+            --j;
+        }
+        top_id[j] = i;
+        top_lb[j] = lb;
+    }
+
+    double top_p[CAP];
+    double top_q[CAP];
+    double top_lq[CAP];
+    double cum_p = 0.0;
+    for (int j = 0; j < n_top; ++j) {
+        const double lb = top_lb[j];
+        const double lq = lp_q[top_id[j]];
+        top_lq[j] = lq;
+        top_p[j]  = (lb == -INFINITY) ? 0.0 : std::exp(lb);
+        top_q[j]  = (lq == -INFINITY) ? 0.0 : std::exp(lq);
+        cum_p    += top_p[j];
+    }
+
+    if (cum_p >= 0.99 || n_top == n_vocab) {
+        int sorted_ids[CAP];
+        for (int j = 0; j < n_top; ++j) {
+            sorted_ids[j] = top_id[j];
+        }
+        std::sort(sorted_ids, sorted_ids + n_top);
+        double p_tail_top = 0.0;
+        double q_tail_top = 0.0;
+        int ptr = 0;
+        for (int i = 0; i < n_vocab; ++i) {
+            if (ptr < n_top && sorted_ids[ptr] == i) {
+                ++ptr;
+                continue;
+            }
+            const double lb = lp_base[i];
+            const double lq = lp_q[i];
+            p_tail_top += (lb == -INFINITY) ? 0.0 : std::exp(lb);
+            q_tail_top += (lq == -INFINITY) ? 0.0 : std::exp(lq);
+        }
+        double tail_p[CAP + 1];
+        double tail_q[CAP + 1];
+        tail_p[n_top] = p_tail_top;
+        tail_q[n_top] = q_tail_top;
+        for (int j = n_top - 1; j >= 0; --j) {
+            tail_p[j] = tail_p[j + 1] + top_p[j];
+            tail_q[j] = tail_q[j + 1] + top_q[j];
+        }
+        const int n20  = n_top < 20 ? n_top : 20;
+        const int n100 = n_top;
+        const int n95  = detail::nucleus_keep_count(top_p, n_top, 0.95);
+        const int n99  = detail::nucleus_keep_count(top_p, n_top, 0.99);
+        out.kl_top20  = lumped_kl_over(top_lb, top_lq, n20,  true, tail_p[n20],  tail_q[n20]);
+        out.kl_top100 = lumped_kl_over(top_lb, top_lq, n100, true, tail_p[n100], tail_q[n100]);
+        out.kl_p95    = lumped_kl_over(top_lb, top_lq, n95,  true, tail_p[n95],  tail_q[n95]);
+        out.kl_p99    = lumped_kl_over(top_lb, top_lq, n99,  true, tail_p[n99],  tail_q[n99]);
+        return out;
+    }
+
+    // Slow path for flat distributions where top-100 mass < 0.99.
+    std::vector<int> order;
+    detail::sort_vocab_by_base_desc(lp_base, n_vocab, order);
+    std::vector<double> ord_lb(n_vocab), ord_lq(n_vocab), ord_p(n_vocab), tail_p(n_vocab + 1), tail_q(n_vocab + 1);
+    tail_p[n_vocab] = 0.0;
+    tail_q[n_vocab] = 0.0;
+    for (int j = 0; j < n_vocab; ++j) {
+        const int id = order[j];
+        ord_lb[j] = lp_base[id];
+        ord_lq[j] = lp_q[id];
+        ord_p[j]  = (ord_lb[j] == -INFINITY) ? 0.0 : std::exp(ord_lb[j]);
+    }
+    for (int j = n_vocab - 1; j >= 0; --j) {
+        const double lq = ord_lq[j];
+        tail_p[j] = tail_p[j + 1] + ord_p[j];
+        tail_q[j] = tail_q[j + 1] + ((lq == -INFINITY) ? 0.0 : std::exp(lq));
+    }
+    const int n20  = n_vocab < 20  ? n_vocab : 20;
+    const int n100 = n_vocab < 100 ? n_vocab : 100;
+    const int n95  = detail::nucleus_keep_count(ord_p.data(), n_vocab, 0.95);
+    const int n99  = detail::nucleus_keep_count(ord_p.data(), n_vocab, 0.99);
+    out.kl_top20  = lumped_kl_over(ord_lb.data(), ord_lq.data(), n20,  true, tail_p[n20],  tail_q[n20]);
+    out.kl_top100 = lumped_kl_over(ord_lb.data(), ord_lq.data(), n100, true, tail_p[n100], tail_q[n100]);
+    out.kl_p95    = lumped_kl_over(ord_lb.data(), ord_lq.data(), n95,  true, tail_p[n95],  tail_q[n95]);
+    out.kl_p99    = lumped_kl_over(ord_lb.data(), ord_lq.data(), n99,  true, tail_p[n99],  tail_q[n99]);
+    return out;
+}
+
+inline double kl_topk_lumped(const double * lp_base, const double * lp_q, int n_vocab, int k) {
+    if (n_vocab <= 0 || k <= 0 || !lp_base || !lp_q) {
+        return 0.0;
+    }
+    if (detail::has_nonfinite_logp(lp_base, lp_q, n_vocab)) {
+        return NAN;
+    }
+    std::vector<int> order;
+    detail::sort_vocab_by_base_desc(lp_base, n_vocab, order);
+    const int keep = k < n_vocab ? k : n_vocab;
+    std::vector<double> head_lb(keep), head_lq(keep);
+    for (int j = 0; j < keep; ++j) {
+        const int id = order[j];
+        head_lb[j] = lp_base[id];
+        head_lq[j] = lp_q[id];
+    }
+    double p_tail = 0.0, q_tail = 0.0;
+    for (int j = keep; j < n_vocab; ++j) {
+        const int id = order[j];
+        const double lb = lp_base[id];
+        const double lq = lp_q[id];
+        p_tail += (lb == -INFINITY) ? 0.0 : std::exp(lb);
+        q_tail += (lq == -INFINITY) ? 0.0 : std::exp(lq);
+    }
+    return lumped_kl_over(head_lb.data(), head_lq.data(), keep, true, p_tail, q_tail);
+}
+
+inline double kl_nucleus_lumped(const double * lp_base, const double * lp_q, int n_vocab, double target_mass) {
+    if (n_vocab <= 0 || !lp_base || !lp_q) {
+        return 0.0;
+    }
+    if (!std::isfinite(target_mass) || target_mass <= 0.0 || target_mass > 1.0) {
+        return NAN;
+    }
+    if (detail::has_nonfinite_logp(lp_base, lp_q, n_vocab)) {
+        return NAN;
+    }
+    std::vector<int> order;
+    detail::sort_vocab_by_base_desc(lp_base, n_vocab, order);
+    std::vector<double> ord_lb(n_vocab), ord_lq(n_vocab), ord_p(n_vocab);
+    for (int j = 0; j < n_vocab; ++j) {
+        const int id = order[j];
+        ord_lb[j] = lp_base[id];
+        ord_lq[j] = lp_q[id];
+        ord_p[j]  = (ord_lb[j] == -INFINITY) ? 0.0 : std::exp(ord_lb[j]);
+    }
+    const int keep = detail::nucleus_keep_count(ord_p.data(), n_vocab, target_mass);
+    double p_tail = 0.0, q_tail = 0.0;
+    for (int j = keep; j < n_vocab; ++j) {
+        const double lq = ord_lq[j];
+        p_tail += ord_p[j];
+        q_tail += (lq == -INFINITY) ? 0.0 : std::exp(lq);
+    }
+    return lumped_kl_over(ord_lb.data(), ord_lq.data(), keep, true, p_tail, q_tail);
+}
+
+inline double kl_top20(const double * lp_base, const double * lp_q, int n_vocab) {
+    return (n_vocab <= 0 || !lp_base || !lp_q) ? 0.0 : compute_mass_kl(lp_base, lp_q, n_vocab).kl_top20;
+}
+
+inline double kl_top100(const double * lp_base, const double * lp_q, int n_vocab) {
+    return (n_vocab <= 0 || !lp_base || !lp_q) ? 0.0 : compute_mass_kl(lp_base, lp_q, n_vocab).kl_top100;
+}
+
+inline double kl_p95(const double * lp_base, const double * lp_q, int n_vocab) {
+    return (n_vocab <= 0 || !lp_base || !lp_q) ? 0.0 : compute_mass_kl(lp_base, lp_q, n_vocab).kl_p95;
+}
+
+inline double kl_p99(const double * lp_base, const double * lp_q, int n_vocab) {
+    return (n_vocab <= 0 || !lp_base || !lp_q) ? 0.0 : compute_mass_kl(lp_base, lp_q, n_vocab).kl_p99;
 }
 
 } // namespace kld_topk

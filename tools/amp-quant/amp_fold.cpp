@@ -186,7 +186,10 @@ static bool load_cal_diag_for_tensor(
 
     if (s_fold_hess_cache.reader != cal_reader || s_fold_hess_cache.gid != gid) {
         AmpHessGroupData loaded;
-        if (!cal_reader->load_hess_group(gid, loaded)) {
+        std::string herr;
+        if (!cal_reader->load_hess_group(gid, loaded, &herr)) {
+            fprintf(stderr, "[amp-fold] WARNING: failed to load Hessian group %u for '%s': %s\n",
+                    gid, tensor_name.c_str(), herr.c_str());
             fold_hess_cache_reset();
             return false;
         }
@@ -248,7 +251,7 @@ std::vector<float> amp_compute_balanced_pis(
     const double log_hi = std::log(c_hi);
 
     // Exact monotonic log-space bisection: finds gamma per Hadamard block such that
-    //   sum_{c in blk} clamp(x[c] - gamma, log_lo, log_hi) == 0,
+    // sum_{c in blk} clamp(x[c] - gamma, log_lo, log_hi) == 0,
     // guaranteeing BOTH geometric-mean == 1.0 AND strict membership inside [clip_min, clip_max].
     for (int64_t b0 = 0; b0 < dim; b0 += rb) {
         double x_min = x64[(size_t) b0], x_max = x64[(size_t) b0];

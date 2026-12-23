@@ -117,6 +117,12 @@ struct AmpBackwardHooks {
     // Called on every 1D norm weight MUL (y = rms_x * norm_w, norm_w: [K], grad_w: [K]).
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * grad_w, int64_t K)> on_norm_weight;
+
+    // Optional hook called on 1D F32/F16/BF16 model weight ADD (y = x + bias, bias: [K], grad_b: [K]).
+    // Strictly null-guarded so flag-OFF runs have zero overhead and remain bit-identical.
+    // Only differentiable GGML_OP_ADD paths fire this hook (never faked through hard top-k/argsort).
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * grad_b, int64_t K)> on_bias;
 };
 
 // Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
@@ -288,6 +294,7 @@ struct AmpYaqaOptions {
     double        vram_budget_gib = 0.0;
     int32_t       n_threads       = 0;
     bool          cpu_only        = false;
+    bool          allow_cross_precision_cal = false; // --allow-cross-precision-cal: accept a lower-precision .ampcal of the same model
     bool          keep_cal_b      = true;  // Keep .ampcal B fixed -> exact 1-pass closed-form A* (A-only .ampyaqa)
     bool          enable_gdn_grad = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape     = true;  // Fail cleanly on dropped non-zero grads or missing active-layer coverage
@@ -347,7 +354,7 @@ void amp_yaqa_finalize_moe_diag_rows(
 
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts);
 
-// [M5-ENC] Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
+// Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
 // AMP_YAQA_MAX_MASK_ELEMS; empty when the M5 policy is off. Part of the YAQA cache key.
 std::string amp_yaqa_mask_policy_tag();
 

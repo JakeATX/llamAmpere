@@ -1,6 +1,6 @@
 // CUDA verification suite for tools/amp-train (built when GGML_CUDA=ON).
 // Covers:
-//   1. All 23 AI+ and 13 standard CUDA decoders vs CPU reference.
+//   1. All 23 AI+ and 14 standard CUDA decoders vs CPU reference.
 //   2. Forward and backward CUDA tiled GEMMs across F32/F16/BF16 tiles, M >= N & M < N,
 //      tiny workspace stress, and FP16-tile small-gradient non-underflow verification.
 //   3. CUDA double-buffered streamer with poison_on_evict=1 and exact 1-copy-per-unit assertion.
@@ -13,6 +13,7 @@
 #include "ggml-aif175.h"
 #include "ggml-aif25.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-ait.h"
 
 #include <cuda_runtime.h>
@@ -110,6 +111,18 @@ std::vector<uint8_t> make_ai_buf(ggml_type t, int64_t K, int64_t M, uint32_t see
                 }
             }
         }
+    } else if (t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128) {
+        const int span = (t == GGML_TYPE_AIF35_V3) ? 256 : 128;
+        const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            for (int64_t sp = 0; sp < K / span; ++sp) {
+                uint8_t * blk = buf.data() + (size_t) g * sb + (size_t) sp * blk_b;
+                for (int r = 0; r < 16; ++r) {
+                    const uint16_t d = make_fp16(rng, true);
+                    std::memcpy(blk + 2 * r, &d, 2);
+                }
+            }
+        }
     } else if (t == GGML_TYPE_AIF175_U2) {
         for (int64_t g = 0; g < n_slabs; ++g) {
             for (int64_t b = 0; b < K / 512; ++b) {
@@ -197,11 +210,12 @@ void test_cuda_all_36_decoders() {
         { GGML_TYPE_AIF175_U2, 512, 32 },   { GGML_TYPE_AI65NL, 256, 32 },
         { GGML_TYPE_AI8H, 256, 32 },        { GGML_TYPE_AIF25_V3, 256, 32 },
         { GGML_TYPE_AIF25_V3_128, 256, 32 },
+        { GGML_TYPE_AIF35_V3, 256, 32 },    { GGML_TYPE_AIF35_V3_128, 256, 32 },
         { GGML_TYPE_F32, 256, 16 },  { GGML_TYPE_F16, 256, 16 },  { GGML_TYPE_BF16, 256, 16 },
         { GGML_TYPE_Q4_0, 256, 16 }, { GGML_TYPE_Q4_1, 256, 16 }, { GGML_TYPE_Q5_0, 256, 16 },
         { GGML_TYPE_Q5_1, 256, 16 }, { GGML_TYPE_Q8_0, 256, 16 }, { GGML_TYPE_Q2_K, 256, 16 },
         { GGML_TYPE_Q3_K, 256, 16 }, { GGML_TYPE_Q4_K, 256, 16 }, { GGML_TYPE_Q5_K, 256, 16 },
-        { GGML_TYPE_Q6_K, 256, 16 },
+        { GGML_TYPE_Q6_K, 256, 16 }, { GGML_TYPE_MXFP4, 256, 16 },
     };
 
     uint32_t seed = 7000;
@@ -240,7 +254,7 @@ void test_cuda_all_36_decoders() {
                   ggml_type_name(tc.t), i, cpu_out[i], gpu_out[i]);
         }
     }
-    std::printf("[PASS] test_cuda_all_36_decoders (23 AI+ + 13 standard formats)\n");
+    std::printf("[PASS] test_cuda_all_36_decoders (25 AI+ + 14 standard formats)\n");
 }
 
 void test_cuda_gemm_small_grad_and_tiny_ws() {
@@ -263,6 +277,10 @@ void test_cuda_gemm_small_grad_and_tiny_ws() {
         { GGML_TYPE_AIT4_U, 256, 32, 600, AMP_DTYPE_BF16, AMP_DTYPE_BF16, 2u * 1024u * 1024u, 1.0f,  false }, // N=600 > 512 multi-N_chunk + BF16 I/O (need_dx_f32!)
         { GGML_TYPE_AI65NL, 256, 64, 16,  AMP_DTYPE_BF16, AMP_DTYPE_F16,  40u * 1024u,        1.0f,  true  }, // BF16 I/O + F16 tile (40 KiB -> 2 fwd tiles, 4 bwd tiles!)
         { GGML_TYPE_AI65NL, 256, 32, 16,  AMP_DTYPE_F16,  AMP_DTYPE_F16,  2u * 1024u * 1024u, 1.0f,  false }, // FP16 I/O + FP16 tile
+        { GGML_TYPE_MXFP4,  256, 32, 12,  AMP_DTYPE_BF16, AMP_DTYPE_BF16, 256u * 1024u,       1.0f,  false }, // MXFP4 default BF16 tile
+        { GGML_TYPE_MXFP4,  256, 32, 8,   AMP_DTYPE_F32,  AMP_DTYPE_F32,  256u * 1024u,       1.0f,  false }, // MXFP4 F32 exact fwd/bwd
+        { GGML_TYPE_AIF35_V3, 256, 32, 8, AMP_DTYPE_BF16, AMP_DTYPE_BF16, 256u * 1024u,       1.0f,  false }, // AIF35_V3 default BF16 tile
+        { GGML_TYPE_AIF35_V3_128, 256, 32, 8, AMP_DTYPE_F32, AMP_DTYPE_F32, 256u * 1024u,     1.0f,  false }, // AIF35_V3_128 H128@K256 F32 exact fwd/bwd
     };
     std::mt19937 rng(8008);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -301,7 +319,9 @@ void test_cuda_gemm_small_grad_and_tiny_ws() {
             const size_t x_bytes = amp_train::align_up_256((size_t) tc.N * (size_t) tc.K * amp_train::dtype_nbytes(tc.tile));
             CHECK(tc.ws_b < full_w_bytes + x_bytes + 768u, "multi-tile test workspace must be smaller than single tile");
         }
-        const auto wbuf = make_ai_buf(tc.t, tc.K, tc.M, (uint32_t) (tc.t + tc.N + (int) tc.io_dt));
+        const auto wbuf = amp_type_is_ai_plus((int32_t) tc.t)
+            ? make_ai_buf(tc.t, tc.K, tc.M, (uint32_t) (tc.t + tc.N + (int) tc.io_dt))
+            : make_std_buf(tc.t, tc.K, tc.M, (uint32_t) (tc.t + tc.N + (int) tc.io_dt));
         std::vector<float> X((size_t) tc.N * (size_t) tc.K), dY((size_t) tc.N * (size_t) tc.M);
         for (float & v : X)  v = dist(rng);
         for (float & v : dY) v = dist(rng) * tc.dy_scale;

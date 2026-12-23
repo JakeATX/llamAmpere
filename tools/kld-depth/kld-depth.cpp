@@ -30,6 +30,9 @@
 //                         Sampler defaults: KLD_SAMPLER_TOPK=20, KLD_SAMPLER_TEMP=1.0, KLD_SAMPLER_TOPP=0.95, KLD_SAMPLER_MINP=0.0.
 //                         Unset = output is unchanged.
 //   KLD_FLIP_DIAG=1       read: append CSV columns base_p_top,flip_p90,base_margin,base_margin_is_lb (trimmed 1%% KLD & flip_p90%% always print in bin table).
+//   KLD_MASS_METRICS=1    full mode, read: append tail-lumped mass-clipped KL columns kl_top20,kl_top100,kl_p95,kl_p99
+//                         (non-renormalized: penalizes mass leaking outside reference top-K / nucleus support) + summary table.
+//                         Unset = output is unchanged.
 //   KLD_CONTRACT=<text>   required in full mode; caller model/config identity (exclude cache type)
 //   KLD_MAX_TOKENS=<n>    use at most n tokens of the file (default: the context size)
 //   KLD_INPUT_IDS=<path>  read the sequence as raw int32 token IDs instead of tokenizing -f (exact replay of a
@@ -100,6 +103,10 @@ struct pos_result {
     double  ear50 = NAN;       // KLD_EAR_METRICS=1 only
     double  ear_sampler = NAN; // KLD_EAR_METRICS=1 only
     double  agree20 = NAN;     // KLD_EAR_METRICS=1 only
+    double  kl_top20 = NAN;    // KLD_MASS_METRICS=1 only
+    double  kl_top100 = NAN;   // KLD_MASS_METRICS=1 only
+    double  kl_p95 = NAN;      // KLD_MASS_METRICS=1 only
+    double  kl_p99 = NAN;      // KLD_MASS_METRICS=1 only
 };
 
 static bool kld_top10_agree() {
@@ -121,6 +128,14 @@ static bool kld_ear_metrics() {
 static bool kld_flip_diag() {
     static const bool on = [] {
         const char * e = getenv("KLD_FLIP_DIAG");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+static bool kld_mass_metrics() {
+    static const bool on = [] {
+        const char * e = getenv("KLD_MASS_METRICS");
         return e != nullptr && strcmp(e, "1") == 0;
     }();
     return on;
@@ -241,6 +256,7 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
     }
     double ear = NAN, kl10 = NAN, ear10 = NAN, agree10 = NAN;
     double kl50 = NAN, ear50 = NAN, ear_sampler = NAN, agree20 = NAN;
+    double kl_top20 = NAN, kl_top100 = NAN, kl_p95 = NAN, kl_p99 = NAN;
     float base_margin = NAN;
     int   base_margin_is_lb = 0;
     if (full) {
@@ -248,13 +264,21 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         kld_topk::top_k top, qtop;
         const bool want_agree = kld_top10_agree();
         const bool want_ear   = kld_ear_metrics();
+        const bool want_mass  = kld_mass_metrics();
         kld_topk::top_k_n<50> top50;
         kld_topk::top_k_n<20> ptop20, qtop20;
+        std::vector<double> lq_full;
+        if (want_mass) {
+            lq_full.resize(n_vocab);
+        }
         double top1_lp = -INFINITY, top2_lp = -INFINITY;
         ear = 0.0;
         for (int i = 0; i < n_vocab; ++i) {
             const double lp = rec.full_logp[i];
             const double lq = (double) logits[i] - shift_full;
+            if (want_mass) {
+                lq_full[i] = lq;
+            }
             kld += exp(lp) * (lp - lq);
             ear += exp(lp < lq ? lp : lq);
             if (i == rec.top) {
@@ -295,6 +319,13 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
                 : kld_topk::apply_sampler(logits, n_vocab, sp);
             ear_sampler = kld_topk::sampler_ear(dp, dq);
         }
+        if (want_mass) {
+            const kld_topk::mass_kl_result mk = kld_topk::compute_mass_kl(rec.full_logp.data(), lq_full.data(), n_vocab);
+            kl_top20  = mk.kl_top20;
+            kl_top100 = mk.kl_top100;
+            kl_p95    = mk.kl_p95;
+            kl_p99    = mk.kl_p99;
+        }
         if (std::isfinite(top1_lp) && std::isfinite(top2_lp)) {
             base_margin = (float) std::max(0.0, top1_lp - top2_lp);
         }
@@ -320,6 +351,7 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
     pos_result r;
     r.kl10 = kl10; r.ear10 = ear10; r.ear = ear; r.agree10 = agree10;
     r.kl50 = kl50; r.ear50 = ear50; r.ear_sampler = ear_sampler; r.agree20 = agree20;
+    r.kl_top20 = kl_top20; r.kl_top100 = kl_top100; r.kl_p95 = kl_p95; r.kl_p99 = kl_p99;
     r.pos               = rec.pos;
     r.tok               = rec.tok;
     r.kld               = (float) kld;
@@ -721,10 +753,12 @@ int main(int argc, char ** argv) {
             const bool agree = kld_top10_agree();
             const bool want_ear = kld_ear_metrics();
             const bool want_flip = kld_flip_diag();
+            const bool want_mass = kld_mass_metrics();
             csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear"
                 << (agree ? ",agree10" : "")
                 << (want_ear ? ",kl50,ear50,ear_sampler,agree20" : "")
                 << (want_flip ? ",base_p_top,flip_p90,base_margin,base_margin_is_lb" : "")
+                << (want_mass ? ",kl_top20,kl_top100,kl_p95,kl_p99" : "")
                 << "\n";
             for (const auto & r : results) {
                 csv << r.pos << "," << r.tok << "," << r.kld << "," << r.p_diff << "," << r.nll << "," << r.nll_base << "," << r.same_top << "," << r.kl10 << "," << r.ear10 << "," << r.ear;
@@ -736,6 +770,9 @@ int main(int argc, char ** argv) {
                 }
                 if (want_flip) {
                     csv << "," << r.base_p_top << "," << r.flip_p90 << "," << r.base_margin << "," << r.base_margin_is_lb;
+                }
+                if (want_mass) {
+                    csv << "," << r.kl_top20 << "," << r.kl_top100 << "," << r.kl_p95 << "," << r.kl_p99;
                 }
                 csv << "\n";
             }
@@ -823,6 +860,28 @@ int main(int argc, char ** argv) {
                     else                        snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
                     printf("%-16s %8zu %10.3f %10.3f %12.6f %10.3f %10.3f\n",
                            name, n, 100.0 * se50 / n, 100.0 * ses / n, sk50 / n, 100.0 * sa20 / n, 100.0 * sf / n);
+                }
+            }
+        }
+        if (kld_mass_metrics()) {
+            if (!full) {
+                LOG_WRN("KLD_MASS_METRICS=1 needs KLD_FULL_VOCAB=1: no mass-clipped KL table\n");
+            } else {
+                printf("\n== tail-lumped mass-clipped KL by position bin (non-renormalized, penalizes tail leakage) ==\n");
+                printf("%-16s %8s %12s %12s %12s %12s %12s\n",
+                       "bin", "n", "kl_top20", "kl_top100", "kl_p95", "kl_p99", "kl_full");
+                for (size_t b = 0; b < ranges.size(); ++b) {
+                    double s20 = 0, s100 = 0, sp95 = 0, sp99 = 0, sf = 0; size_t n = 0;
+                    for (const auto & r : results) {
+                        if (r.pos < ranges[b].first || r.pos >= ranges[b].second) continue;
+                        s20 += r.kl_top20; s100 += r.kl_top100; sp95 += r.kl_p95; sp99 += r.kl_p99; sf += r.kld; n++;
+                    }
+                    if (n == 0) continue;
+                    char name[32];
+                    if (b + 1 == ranges.size()) snprintf(name, sizeof(name), "ALL");
+                    else                        snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
+                    printf("%-16s %8zu %12.6f %12.6f %12.6f %12.6f %12.6f\n",
+                           name, n, s20 / n, s100 / n, sp95 / n, sp99 / n, sf / n);
                 }
             }
         }

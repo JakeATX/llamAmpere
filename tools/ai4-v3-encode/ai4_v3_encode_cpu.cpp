@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <thread>
 #if defined(_WIN32)
 #define strcasecmp _stricmp
@@ -226,7 +227,7 @@ static bool cholesky_solve_spd_f64(const std::vector<double> & S, int64_t n, std
                 sum -= L[(size_t) i * (size_t) n + (size_t) k] * L[(size_t) j * (size_t) n + (size_t) k];
             }
             if (i == j) {
-                if (!(sum > 0.0)) return false;
+                if (!(sum > 0.0) || !std::isfinite(sum)) return false;
                 L[(size_t) i * (size_t) n + (size_t) j] = std::sqrt(sum);
             } else {
                 L[(size_t) i * (size_t) n + (size_t) j] = sum / L[(size_t) j * (size_t) n + (size_t) j];
@@ -257,29 +258,70 @@ static bool cholesky_solve_spd_f64(const std::vector<double> & S, int64_t n, std
 }
 
 static double max_eig_spd_128(const double * S) {
-    double v[128], w[128];
-    const double init = 1.0 / std::sqrt(128.0);
-    for (int i = 0; i < 128; ++i) v[i] = init;
-    double lam = 1e-12;
-    for (int it = 0; it < 25; ++it) {
-        double nrm = 0.0;
-        for (int i = 0; i < 128; ++i) {
-            double s = 0.0;
-            const double * Si = S + (size_t) i * 128u;
-            for (int j = 0; j < 128; ++j) s += Si[j] * v[j];
-            w[i] = s;
-            nrm += s * s;
+    // Deterministic two-start power iteration + Gershgorin upper bound.
+    // Avoids constant-vector initialization, which is an exact eigenvector (s_0) of Walsh-diagonalizable S.
+    double gersh = 0.0;
+    int max_diag_idx = 0;
+    double max_diag = S[0];
+    for (int i = 0; i < 128; ++i) {
+        const double * Si = S + (size_t) i * 128u;
+        const double di = Si[i];
+        if (di > max_diag) { max_diag = di; max_diag_idx = i; }
+        double row_sum = std::fabs(di);
+        for (int j = 0; j < 128; ++j) {
+            if (j != i) row_sum += std::fabs(Si[j]);
         }
-        lam = std::sqrt(nrm);
-        if (lam < 1e-30) break;
-        const double inv = 1.0 / lam;
-        for (int i = 0; i < 128; ++i) v[i] = w[i] * inv;
+        if (row_sum > gersh) gersh = row_sum;
     }
-    return std::max(lam, 1e-12);
+
+    auto run_start = [&](const double * v0) -> double {
+        double v[128], w[128];
+        double n0 = 0.0;
+        for (int i = 0; i < 128; ++i) n0 += v0[i] * v0[i];
+        if (!(n0 > 0.0) || !std::isfinite(n0)) return 0.0;
+        const double inv0 = 1.0 / std::sqrt(n0);
+        for (int i = 0; i < 128; ++i) v[i] = v0[i] * inv0;
+        double rq = 0.0;
+        for (int it = 0; it < 60; ++it) {
+            double nrm2 = 0.0;
+            double vSv = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                double s = 0.0;
+                const double * Si = S + (size_t) i * 128u;
+                for (int j = 0; j < 128; ++j) s += Si[j] * v[j];
+                w[i] = s;
+                vSv += v[i] * s;
+                nrm2 += s * s;
+            }
+            if (std::isfinite(vSv) && vSv > rq) rq = vSv;
+            const double lam = std::sqrt(nrm2);
+            if (!(lam > 1e-30) || !std::isfinite(lam)) break;
+            const double inv = 1.0 / lam;
+            for (int i = 0; i < 128; ++i) v[i] = w[i] * inv;
+        }
+        return rq;
+    };
+
+    double v_nonconst[128], v_diag[128] = {};
+    for (int i = 0; i < 128; ++i) {
+        // Golden-angle phase vector has energy spread across non-constant Walsh modes.
+        v_nonconst[i] = std::sin(1.0 + (double) i * 2.399963229728653) + 0.35 * std::cos(0.5 + (double) (i * 7));
+    }
+    v_diag[max_diag_idx] = 1.0;
+
+    const double rq = std::max(run_start(v_nonconst), run_start(v_diag));
+    double est = (gersh > 0.0 && std::isfinite(gersh)) ? std::min(gersh, rq * (1.0 + 1e-6)) : rq;
+    est = std::max(est, rq);
+    return std::max(est, 1e-12);
+}
+
+double ai4_v3_max_eig_spd_128_cpu(const double * S) {
+    if (!S) return 1e-12;
+    return max_eig_spd_128(S);
 }
 
 // Exact 1x1 reverse Cholesky factor on an n_dim x n_dim symmetric submatrix of Sk (stride = sk_ld):
-//   Sk_sub = G * diag(D) * G^T, where G is upper unit-triangular.
+// Sk_sub = G * diag(D) * G^T, where G is upper unit-triangular.
 static void reverse_scalar_cholesky_sub(
         const double * Sk, int sk_ld, int n_dim, double lam_fallback, float * G_out, float * D_out) {
     std::vector<double> A((size_t) n_dim * (size_t) n_dim);
@@ -353,19 +395,20 @@ static void normalize_psp_chunk128(float * d128) {
 }
 
 // Exact 1x1 scalar reverse Cholesky on 128x128 SPD Sk_f64 for AI8H intra-128 scalar LDLQ:
-//   Sk = G_scalar1 * diag(D_scalar1) * G_scalar1^T, where G_scalar1 is upper unit-triangular.
+// Sk = G_scalar1 * diag(D_scalar1) * G_scalar1^T, where G_scalar1 is upper unit-triangular.
 static void build_intra128_scalar1_g(
         const double * Sk_f64, double lam_fallback, float * G_out, float * D_out) {
     reverse_scalar_cholesky_sub(Sk_f64, 128, 128, lam_fallback, G_out, D_out);
 }
 
 // Compute exact intra-128 block reverse Cholesky G_sub (for bw = 8, 16 or 32) on 128x128 SPD Schur complement S_ch,
-// permuted into Viterbi step order if perm != nullptr. Returns theoretical intra-128 gain in dB: 10*log10(tr(S)/sum tr(S_b)).
-// When bw == 8 and U_tile8_blk8_out/D_tile8_blk8_out are non-null, also factors each conditioned 8x8 Schur block S_bk^{cond}.
-static double build_intra128_subblock_g(
+// permuted into Viterbi step order if perm != nullptr. Returns false if any block Cholesky fails even after lam_fallback retry.
+static bool build_intra128_subblock_g(
         const double * S_ch, const int * perm, int bw, double lam_fallback, float * G_out,
+        double * gain_db_out = nullptr,
         float * U_tile8_blk8_out = nullptr, float * D_tile8_blk8_out = nullptr,
         bool norm_per_tile = true) {
+    if (gain_db_out) *gain_db_out = 0.0;
     std::vector<double> A(128u * 128u);
     double tr_orig = 0.0;
     for (int i = 0; i < 128; ++i) {
@@ -383,11 +426,11 @@ static double build_intra128_subblock_g(
     for (int i = 0; i < 128; ++i) G[(size_t) i * 128u + (size_t) i] = 1.0;
 
     std::vector<double> Sk((size_t) bw * (size_t) bw);
+    std::vector<double> empty_rhs;
     double tr_schur = 0.0;
     for (int bk = B - 1; bk >= 0; --bk) {
         const int k0 = bk * bw;
         for (int r = 0; r < bw; ++r) {
-            tr_schur += std::max(1e-18, A[(size_t) (k0 + r) * 128u + (size_t) (k0 + r)]);
             for (int c = 0; c < bw; ++c) {
                 Sk[(size_t) r * (size_t) bw + (size_t) c] =
                     0.5 * (A[(size_t) (k0 + r) * 128u + (size_t) (k0 + c)] +
@@ -395,6 +438,11 @@ static double build_intra128_subblock_g(
             }
         }
         if (k0 == 0) {
+            if (!cholesky_solve_spd_f64(Sk, bw, empty_rhs, 0)) {
+                for (int r = 0; r < bw; ++r) Sk[(size_t) r * (size_t) bw + (size_t) r] += lam_fallback;
+                if (!cholesky_solve_spd_f64(Sk, bw, empty_rhs, 0)) return false;
+            }
+            for (int r = 0; r < bw; ++r) tr_schur += std::max(1e-18, Sk[(size_t) r * (size_t) bw + (size_t) r]);
             if (bw == 8 && U_tile8_blk8_out && D_tile8_blk8_out) {
                 normalize_psp_tile8(Sk.data(), 8, lam_fallback, U_tile8_blk8_out, D_tile8_blk8_out, norm_per_tile);
             } else if (bw == 16 && U_tile8_blk8_out && D_tile8_blk8_out) {
@@ -412,10 +460,9 @@ static double build_intra128_subblock_g(
         }
         if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) {
             for (int r = 0; r < bw; ++r) Sk[(size_t) r * (size_t) bw + (size_t) r] += lam_fallback;
-            if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) {
-                std::fill(RHS.begin(), RHS.end(), 0.0);
-            }
+            if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) return false;
         }
+        for (int r = 0; r < bw; ++r) tr_schur += std::max(1e-18, Sk[(size_t) r * (size_t) bw + (size_t) r]);
         if (bw == 8 && U_tile8_blk8_out && D_tile8_blk8_out) {
             normalize_psp_tile8(Sk.data(), 8, lam_fallback,
                                 U_tile8_blk8_out + (size_t) bk * 64u,
@@ -448,12 +495,15 @@ static double build_intra128_subblock_g(
         }
     }
     for (size_t idx = 0; idx < 128u * 128u; ++idx) G_out[idx] = (float) G[idx];
-    return (tr_schur > 1e-30 && tr_orig > 0.0) ? (10.0 * std::log10(tr_orig / tr_schur)) : 0.0;
+    if (gain_db_out) {
+        *gain_db_out = (tr_schur > 1e-30 && tr_orig > 0.0) ? (10.0 * std::log10(tr_orig / tr_schur)) : 0.0;
+    }
+    return true;
 }
 
 // Exact 2x2 block reverse Cholesky on 128x128 SPD Sk_f64 for AI65NL intra-128 pairwise LDLQ:
-//   Sk = G_pair2 * S_2x2 * G_pair2^T, where G_pair2 is upper-block-triangular with 2x2 identity on diag.
-//   Forward pass (p = 0..63): after quantizing pair p = (2p, 2p+1), propagate error to c >= 2p+2 via G_pair2!
+// Sk = G_pair2 * S_2x2 * G_pair2^T, where G_pair2 is upper-block-triangular with 2x2 identity on diag.
+// Forward pass (p = 0..63): after quantizing pair p = (2p, 2p+1), propagate error to c >= 2p+2 via G_pair2!
 static void build_intra128_pair2_g(
         const double * Sk_f64, double lam_fallback, float * G_out, float * D_out) {
     std::vector<double> A(128u * 128u);
@@ -558,9 +608,10 @@ bool ai4_v3_plan_prefers_aitk_blk8(const ai4_v3_hess_plan * plan, const ai4_v3_e
 }
 
 // Helper: populate per-chunk S_ch, S_lam_max, intra_gain_db, G_sub8/16/32 (+ G_pair2/D_pair2 for AI65NL) from S_ch_f64.
-void ai4_v3_finalize_chunk_schur_cpu(
+bool ai4_v3_finalize_chunk_schur_checked_cpu(
         int64_t bk, const double * Sk_f64, double lam_fallback,
-        ai4_v3_hess_plan & plan) {
+        ai4_v3_hess_plan & plan,
+        double lam_max_override) {
     int perm128[128];
     const int * use_perm = nullptr;
     if (plan.for_aif25) {
@@ -573,17 +624,37 @@ void ai4_v3_finalize_chunk_schur_cpu(
     }
     float * s_dst = plan.S_ch.data() + (size_t) bk * 128u * 128u;
     for (size_t i = 0; i < 128u * 128u; ++i) s_dst[i] = (float) Sk_f64[i];
-    plan.S_lam_max[(size_t) bk] = (float) max_eig_spd_128(Sk_f64);
+    const double lam_max_val = (lam_max_override > 0.0 && std::isfinite(lam_max_override))
+        ? std::max(lam_max_override, 1e-12)
+        : max_eig_spd_128(Sk_f64);
+    plan.S_lam_max[(size_t) bk] = (float) lam_max_val;
     float * u8_b16 = (plan.for_aif25 && !plan.U_tile8_blk8.empty()) ? (plan.U_tile8_blk8.data() + (size_t) bk * 16u * 64u) : nullptr;
     float * d8_b16 = (plan.for_aif25 && !plan.D_tile8_blk8.empty()) ? (plan.D_tile8_blk8.data() + (size_t) bk * 16u * 8u) : nullptr;
-    const double g16 = build_intra128_subblock_g(
-        Sk_f64, use_perm, 16, lam_fallback, plan.G_sub16.data() + (size_t) bk * 128u * 128u, u8_b16, d8_b16,
-        /*norm_per_tile=*/!plan.for_aif25);
+    double g16 = 0.0;
+    if (!build_intra128_subblock_g(
+            Sk_f64, use_perm, 16, lam_fallback, plan.G_sub16.data() + (size_t) bk * 128u * 128u, &g16, u8_b16, d8_b16,
+            /*norm_per_tile=*/!plan.for_aif25)) {
+        return false;
+    }
     if (plan.for_aif25 && d8_b16) {
         normalize_psp_chunk128(d8_b16);
     }
-    (void) build_intra128_subblock_g(
-        Sk_f64, use_perm, 32, lam_fallback, plan.G_sub32.data() + (size_t) bk * 128u * 128u);
+    if (plan.for_aif25 && !plan.G_sub8.empty()) {
+        float * u8_s8 = !plan.U_tile8_sub8.empty() ? (plan.U_tile8_sub8.data() + (size_t) bk * 16u * 64u) : nullptr;
+        float * d8_s8 = !plan.D_tile8_sub8.empty() ? (plan.D_tile8_sub8.data() + (size_t) bk * 16u * 8u) : nullptr;
+        if (!build_intra128_subblock_g(
+                Sk_f64, use_perm, 8, lam_fallback, plan.G_sub8.data() + (size_t) bk * 128u * 128u, nullptr, u8_s8, d8_s8,
+                /*norm_per_tile=*/false)) {
+            return false;
+        }
+        if (d8_s8) {
+            normalize_psp_chunk128(d8_s8);
+        }
+    }
+    if (!build_intra128_subblock_g(
+            Sk_f64, use_perm, 32, lam_fallback, plan.G_sub32.data() + (size_t) bk * 128u * 128u)) {
+        return false;
+    }
     plan.intra_gain_db[(size_t) bk] = (float) g16;
     if (plan.for_aif25 && !plan.U_tile8.empty() && !plan.D_tile8.empty()) {
         std::vector<double> Sk_perm(128u * 128u);
@@ -602,8 +673,11 @@ void ai4_v3_finalize_chunk_schur_cpu(
     if (plan.for_aitk && !plan.G_sub8.empty()) {
         float * u8_b8 = !plan.U_tile8_blk8.empty() ? (plan.U_tile8_blk8.data() + (size_t) bk * 16u * 64u) : nullptr;
         float * d8_b8 = !plan.D_tile8_blk8.empty() ? (plan.D_tile8_blk8.data() + (size_t) bk * 16u * 8u) : nullptr;
-        const double g8 = build_intra128_subblock_g(
-            Sk_f64, nullptr, 8, lam_fallback, plan.G_sub8.data() + (size_t) bk * 128u * 128u, u8_b8, d8_b8);
+        double g8 = 0.0;
+        if (!build_intra128_subblock_g(
+                Sk_f64, nullptr, 8, lam_fallback, plan.G_sub8.data() + (size_t) bk * 128u * 128u, &g8, u8_b8, d8_b8)) {
+            return false;
+        }
         if ((size_t) bk < plan.intra_gain_blk8_db.size()) {
             plan.intra_gain_blk8_db[(size_t) bk] = (float) g8;
         }
@@ -626,11 +700,20 @@ void ai4_v3_finalize_chunk_schur_cpu(
             plan.G_scalar1.data() + (size_t) bk * 128u * 128u,
             plan.D_scalar1.data() + (size_t) bk * 128u);
     }
+    return true;
+}
+
+void ai4_v3_finalize_chunk_schur_cpu(
+        int64_t bk, const double * Sk_f64, double lam_fallback,
+        ai4_v3_hess_plan & plan) {
+    (void) ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk_f64, lam_fallback, plan);
 }
 
 bool ai4_v3_build_hess_plan_diag_fp64(
         const double * h_I_diag, int64_t K, int rb, ggml_type type, double damp,
-        const float * pis, ai4_v3_hess_plan & plan_out) {
+        const float * pis, ai4_v3_hess_plan & plan_out,
+        const uint8_t * dead_col_mask,
+        bool live_only_ridge) {
     if (!h_I_diag || K <= 0 || (rb != 128 && rb != 256) || (K % rb) != 0 || (K % 128) != 0) {
         return false;
     }
@@ -660,15 +743,19 @@ bool ai4_v3_build_hess_plan_diag_fp64(
     plan_out.intra_gain_db.resize((size_t) nch);
     plan_out.G_sub16.resize((size_t) nch * 128u * 128u);
     plan_out.G_sub32.resize((size_t) nch * 128u * 128u);
-    if (plan_out.for_aitk) {
-        plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
-        plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
-    }
     if (plan_out.for_aitk || plan_out.for_aif25) {
+        plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
+        if (plan_out.for_aitk) {
+            plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
+        }
         plan_out.U_tile8.resize((size_t) nch * 16u * 64u);
         plan_out.D_tile8.resize((size_t) nch * 16u * 8u);
         plan_out.U_tile8_blk8.resize((size_t) nch * 16u * 64u);
         plan_out.D_tile8_blk8.resize((size_t) nch * 16u * 8u);
+        if (plan_out.for_aif25) {
+            plan_out.U_tile8_sub8.resize((size_t) nch * 16u * 64u);
+            plan_out.D_tile8_sub8.resize((size_t) nch * 16u * 8u);
+        }
     }
     if (plan_out.for_ai65nl) {
         plan_out.G_pair2.resize((size_t) nch * 128u * 128u);
@@ -678,7 +765,6 @@ bool ai4_v3_build_hess_plan_diag_fp64(
         plan_out.G_scalar1.resize((size_t) nch * 128u * 128u);
         plan_out.D_scalar1.resize((size_t) nch * 128u);
     }
-    plan_out.H_rot_blk.resize((size_t) nblk * (size_t) rb * (size_t) rb);
     if (rb == 256) {
         plan_out.G01_diag.resize((size_t) nblk * 128u * 128u);
     }
@@ -693,65 +779,152 @@ bool ai4_v3_build_hess_plan_diag_fp64(
     }
     global_mean /= (double) K;
 
-    std::vector<double> fh((size_t) rb);
-    std::vector<double> A((size_t) rb * (size_t) rb);
+    std::vector<double> fh;
+    std::vector<double> h_eff((size_t) rb);
+    std::vector<double> A;
+    if (rb == 128) {
+        fh.resize(128u);
+        A.resize(128u * 128u);
+    }
     for (int64_t b = 0; b < nblk; ++b) {
-        for (int j = 0; j < rb; ++j) fh[(size_t) j] = h_sc[(size_t) b * (size_t) rb + (size_t) j];
-        fwht_f64_inplace(fh.data(), rb);
-        const double inv_rb = 1.0 / (double) rb;
-        for (int j = 0; j < rb; ++j) fh[(size_t) j] *= inv_rb;
-
-        float * hdst = plan_out.H_rot_blk.data() + (size_t) b * (size_t) rb * (size_t) rb;
-        for (int i = 0; i < rb; ++i) {
+        double block_sum = 0.0;
+        bool has_live_col = false;
+        for (int j = 0; j < rb; ++j) {
+            const int64_t c = b * (int64_t) rb + (int64_t) j;
+            const double hv = h_sc[(size_t) c];
+            block_sum += hv;
+            if (!dead_col_mask || dead_col_mask[(size_t) c] == 0u) has_live_col = true;
+        }
+        const double block_mean = block_sum / (double) rb;
+        const double ref_mean = std::max(block_mean, 0.01 * global_mean);
+        const double lam = std::max(1e-12, damp * ref_mean);
+        const bool use_live_ridge = live_only_ridge && (dead_col_mask != nullptr) && has_live_col;
+        if (use_live_ridge) {
+            // Tiny numerical floor on dead columns keeps S0 strictly SPD in FP64 without defeating live-only ridge.
+            const double eps_dead = std::max(1e-18, 1e-8 * ref_mean);
             for (int j = 0; j < rb; ++j) {
-                const double v = fh[(size_t) (i ^ j)];
-                A[(size_t) i * (size_t) rb + (size_t) j] = v;
-                hdst[(size_t) i * (size_t) rb + (size_t) j] = (float) v;
+                const int64_t c = b * (int64_t) rb + (int64_t) j;
+                const bool is_dead = (dead_col_mask[(size_t) c] != 0u);
+                h_eff[(size_t) j] = is_dead ? std::max(h_sc[(size_t) c], eps_dead) : (h_sc[(size_t) c] + lam);
+            }
+        } else {
+            for (int j = 0; j < rb; ++j) {
+                const int64_t c = b * (int64_t) rb + (int64_t) j;
+                h_eff[(size_t) j] = h_sc[(size_t) c] + lam;
             }
         }
-        const double block_mean = fh[0];
-        const double lam = std::max(1e-12, damp * std::max(block_mean, 0.01 * global_mean));
-        for (int i = 0; i < rb; ++i) A[(size_t) i * (size_t) rb + (size_t) i] += lam;
 
         if (rb == 128) {
-            ai4_v3_finalize_chunk_schur_cpu(b, A.data(), lam, plan_out);
+            if (use_live_ridge) {
+                for (int j = 0; j < 128; ++j) fh[(size_t) j] = h_eff[(size_t) j];
+                fwht_f64_inplace(fh.data(), 128);
+                const double inv_rb = 1.0 / 128.0;
+                for (int j = 0; j < 128; ++j) fh[(size_t) j] *= inv_rb;
+                for (int i = 0; i < 128; ++i) {
+                    for (int j = 0; j < 128; ++j) {
+                        A[(size_t) i * 128u + (size_t) j] = fh[(size_t) (i ^ j)];
+                    }
+                }
+            } else {
+                for (int j = 0; j < 128; ++j) fh[(size_t) j] = h_sc[(size_t) (b * 128 + j)];
+                fwht_f64_inplace(fh.data(), 128);
+                const double inv_rb = 1.0 / 128.0;
+                for (int j = 0; j < 128; ++j) fh[(size_t) j] *= inv_rb;
+                for (int i = 0; i < 128; ++i) {
+                    for (int j = 0; j < 128; ++j) {
+                        A[(size_t) i * 128u + (size_t) j] = fh[(size_t) (i ^ j)];
+                    }
+                }
+                for (int i = 0; i < 128; ++i) A[(size_t) i * 128u + (size_t) i] += lam;
+            }
+            double lam_retry = 0.0;
+            std::vector<double> empty_rhs;
+            if (!cholesky_solve_spd_f64(A, 128, empty_rhs, 0)) {
+                lam_retry = lam;
+                for (int r = 0; r < 128; ++r) A[(size_t) r * 128u + (size_t) r] += lam;
+                if (!cholesky_solve_spd_f64(A, 128, empty_rhs, 0)) return false;
+            }
+            double lam_max_exact = 0.0;
+            for (int j = 0; j < 128; ++j) lam_max_exact = std::max(lam_max_exact, h_eff[(size_t) j] + lam_retry);
+            if (!ai4_v3_finalize_chunk_schur_checked_cpu(b, A.data(), lam, plan_out, lam_max_exact)) return false;
         } else {
-            // Exact 2-block (128 + 128) reverse Cholesky inside this 256-block
-            std::vector<double> S1(128u * 128u), RHS(128u * 128u);
-            for (int r = 0; r < 128; ++r) {
-                for (int c = 0; c < 128; ++c) {
-                    S1[(size_t) r * 128u + (size_t) c]  = A[(size_t) (128 + r) * 256u + (size_t) (128 + c)];
-                    RHS[(size_t) r * 128u + (size_t) c] = A[(size_t) (128 + r) * 256u + (size_t) c];
+            // Closed-form Walsh 2-block (128 + 128) reverse Cholesky inside this 256-block:
+            //   With a_j = h_eff[j], b_j = h_eff[128+j], Q = H_128 / sqrt(128):
+            //     m_j = (a_j + b_j) / 2,  v_j = (a_j - b_j) / 2
+            //     S1  = Q diag(m_j + lam_retry_s1) Q
+            //     G01 = Q diag(v_j / s1_j) Q
+            //     S0  = Q diag((a_j * b_j + m_j * lam_retry_s1) / s1_j + lam_retry_s0) Q
+            //   Exact in FP64 (zero 128^3 Cholesky/matmul and no FP32 truncation of G01 before S0).
+            double m_vec[128], v_vec[128], s1_eig[128], r_eig[128], s0_eig[128];
+            bool s1_ok = true;
+            for (int j = 0; j < 128; ++j) {
+                const double aj = h_eff[(size_t) j];
+                const double bj = h_eff[(size_t) (128 + j)];
+                const double mj = 0.5 * (aj + bj);
+                const double vj = 0.5 * (aj - bj);
+                m_vec[j] = mj;
+                v_vec[j] = vj;
+                s1_eig[j] = mj;
+                if (!(mj > 0.0) || !std::isfinite(mj)) s1_ok = false;
+            }
+            double lam_retry_s1 = 0.0;
+            if (!s1_ok) {
+                lam_retry_s1 = lam;
+                for (int j = 0; j < 128; ++j) {
+                    s1_eig[j] = m_vec[j] + lam_retry_s1;
+                    if (!(s1_eig[j] > 0.0) || !std::isfinite(s1_eig[j])) return false;
                 }
             }
-            if (!cholesky_solve_spd_f64(S1, 128, RHS, 128)) {
-                for (int r = 0; r < 128; ++r) S1[(size_t) r * 128u + (size_t) r] += lam;
-                if (!cholesky_solve_spd_f64(S1, 128, RHS, 128)) return false;
+            bool s0_ok = true;
+            for (int j = 0; j < 128; ++j) {
+                const double aj = h_eff[(size_t) j];
+                const double bj = h_eff[(size_t) (128 + j)];
+                const double s1j = s1_eig[j];
+                r_eig[j] = v_vec[j] / s1j;
+                const double s0j = (lam_retry_s1 == 0.0)
+                    ? ((aj * bj) / m_vec[j])
+                    : ((aj * bj + m_vec[j] * lam_retry_s1) / s1j);
+                s0_eig[j] = s0j;
+                if (!(s0j > 0.0) || !std::isfinite(s0j)) s0_ok = false;
+            }
+            double lam_retry_s0 = 0.0;
+            if (!s0_ok) {
+                lam_retry_s0 = lam;
+                for (int j = 0; j < 128; ++j) {
+                    s0_eig[j] += lam_retry_s0;
+                    if (!(s0_eig[j] > 0.0) || !std::isfinite(s0_eig[j])) return false;
+                }
+            }
+            double lam_max_0 = 0.0, lam_max_1 = 0.0;
+            for (int j = 0; j < 128; ++j) {
+                lam_max_1 = std::max(lam_max_1, s1_eig[j]);
+                lam_max_0 = std::max(lam_max_0, s0_eig[j]);
+            }
+
+            fwht_f64_inplace(r_eig, 128);
+            fwht_f64_inplace(s0_eig, 128);
+            fwht_f64_inplace(s1_eig, 128);
+            const double inv128 = 1.0 / 128.0;
+            for (int j = 0; j < 128; ++j) {
+                r_eig[j]  *= inv128;
+                s0_eig[j] *= inv128;
+                s1_eig[j] *= inv128;
             }
             float * g01 = plan_out.G01_diag.data() + (size_t) b * 128u * 128u;
+            std::vector<double> S0(128u * 128u), S1(128u * 128u);
             for (int i = 0; i < 128; ++i) {
+                float * g_row = g01 + (size_t) i * 128u;
+                double * s0_row = S0.data() + (size_t) i * 128u;
+                double * s1_row = S1.data() + (size_t) i * 128u;
                 for (int j = 0; j < 128; ++j) {
-                    g01[(size_t) i * 128u + (size_t) j] = (float) RHS[(size_t) j * 128u + (size_t) i];
+                    const int x = i ^ j;
+                    g_row[j]  = (float) r_eig[x];
+                    s0_row[j] = s0_eig[x];
+                    s1_row[j] = s1_eig[x];
                 }
             }
-            std::vector<double> S0(128u * 128u);
-            for (int i = 0; i < 128; ++i) {
-                for (int j = 0; j < 128; ++j) {
-                    double s = A[(size_t) i * 256u + (size_t) j];
-                    for (int k = 0; k < 128; ++k) {
-                        s -= (double) g01[(size_t) i * 128u + (size_t) k] * A[(size_t) (128 + k) * 256u + (size_t) j];
-                    }
-                    S0[(size_t) i * 128u + (size_t) j] = s;
-                }
-            }
-            for (int i = 0; i < 128; ++i) {
-                for (int j = i + 1; j < 128; ++j) {
-                    const double m = 0.5 * (S0[(size_t) i * 128u + (size_t) j] + S0[(size_t) j * 128u + (size_t) i]);
-                    S0[(size_t) i * 128u + (size_t) j] = S0[(size_t) j * 128u + (size_t) i] = m;
-                }
-            }
-            ai4_v3_finalize_chunk_schur_cpu(b * 2 + 0, S0.data(), lam, plan_out);
-            ai4_v3_finalize_chunk_schur_cpu(b * 2 + 1, S1.data(), lam, plan_out);
+            if (!ai4_v3_finalize_chunk_schur_checked_cpu(b * 2 + 0, S0.data(), lam, plan_out, lam_max_0)) return false;
+            if (!ai4_v3_finalize_chunk_schur_checked_cpu(b * 2 + 1, S1.data(), lam, plan_out, lam_max_1)) return false;
         }
     }
     return true;
@@ -817,18 +990,6 @@ bool ai4_v3_build_hess_plan_fp64(
     plan_out.h_diag_max_over_med = h_diag_ratio;
 
     const int64_t nch = K / 128;
-    const int64_t nblk = K / rb;
-    plan_out.H_rot_full.resize((size_t) K * (size_t) K);
-    for (size_t i = 0; i < (size_t) K * (size_t) K; ++i) plan_out.H_rot_full[i] = (float) A[i];
-    plan_out.H_rot_blk.resize((size_t) nblk * (size_t) rb * (size_t) rb);
-    for (int64_t b = 0; b < nblk; ++b) {
-        float * hdst = plan_out.H_rot_blk.data() + (size_t) b * (size_t) rb * (size_t) rb;
-        for (int r = 0; r < rb; ++r) {
-            for (int c = 0; c < rb; ++c) {
-                hdst[(size_t) r * (size_t) rb + (size_t) c] = (float) A[(size_t) (b * rb + r) * (size_t) K + (size_t) (b * rb + c)];
-            }
-        }
-    }
 
     // Step 4: Relative-trace + eigenvalue-floor damping in FP64
     double mean_diag = 0.0;
@@ -848,15 +1009,19 @@ bool ai4_v3_build_hess_plan_fp64(
     plan_out.intra_gain_db.resize((size_t) nch);
     plan_out.G_sub16.resize((size_t) nch * 128u * 128u);
     plan_out.G_sub32.resize((size_t) nch * 128u * 128u);
-    if (plan_out.for_aitk) {
-        plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
-        plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
-    }
     if (plan_out.for_aitk || plan_out.for_aif25) {
+        plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
+        if (plan_out.for_aitk) {
+            plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
+        }
         plan_out.U_tile8.resize((size_t) nch * 16u * 64u);
         plan_out.D_tile8.resize((size_t) nch * 16u * 8u);
         plan_out.U_tile8_blk8.resize((size_t) nch * 16u * 64u);
         plan_out.D_tile8_blk8.resize((size_t) nch * 16u * 8u);
+        if (plan_out.for_aif25) {
+            plan_out.U_tile8_sub8.resize((size_t) nch * 16u * 64u);
+            plan_out.D_tile8_sub8.resize((size_t) nch * 16u * 8u);
+        }
     }
     if (plan_out.for_ai65nl) {
         plan_out.G_pair2.resize((size_t) nch * 128u * 128u);
@@ -868,6 +1033,7 @@ bool ai4_v3_build_hess_plan_fp64(
     }
 
     std::vector<double> Sk(128u * 128u);
+    std::vector<double> empty_rhs;
     for (int64_t bk = nch - 1; bk >= 0; --bk) {
         const int64_t k0 = bk * 128;
         for (int r = 0; r < 128; ++r) {
@@ -877,8 +1043,14 @@ bool ai4_v3_build_hess_plan_fp64(
                            A[(size_t) (k0 + c) * (size_t) K + (size_t) (k0 + r)]);
             }
         }
-        ai4_v3_finalize_chunk_schur_cpu(bk, Sk.data(), lambda, plan_out);
-        if (k0 == 0) break;
+        if (k0 == 0) {
+            if (!cholesky_solve_spd_f64(Sk, 128, empty_rhs, 0)) {
+                for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
+                if (!cholesky_solve_spd_f64(Sk, 128, empty_rhs, 0)) return false;
+            }
+            if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) return false;
+            break;
+        }
 
         std::vector<double> RHS(128u * (size_t) k0);
         for (int r = 0; r < 128; ++r) {
@@ -886,10 +1058,12 @@ bool ai4_v3_build_hess_plan_fp64(
                    A.data() + (size_t) (k0 + r) * (size_t) K,
                    (size_t) k0 * sizeof(double));
         }
+        // Complete any Cholesky regularization retry BEFORE deriving dependent intra-block factors or cross-block feedback.
         if (!cholesky_solve_spd_f64(Sk, 128, RHS, k0)) {
             for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
             if (!cholesky_solve_spd_f64(Sk, 128, RHS, k0)) return false;
         }
+        if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) return false;
         std::vector<double> G_panel((size_t) k0 * 128u);
         for (int64_t i = 0; i < k0; ++i) {
             for (int r = 0; r < 128; ++r) {
@@ -1397,24 +1571,30 @@ static void cpu_aif25_encode_chunk128(
 
     int use_subblk = 0;
     if (plan) {
-        if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) use_subblk = 16;
+        if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 && !plan->G_sub8.empty()) use_subblk = 8;
+        else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) use_subblk = 16;
         else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) use_subblk = 32;
-        else if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) && plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
+        else if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) &&
+                 plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
     }
 
     const bool use_diag_w = opts.use_ldlq && plan != nullptr;
     const bool can_psp    = opts.use_psp && use_diag_w;
     const float * U_t8 = (can_psp && use_subblk == 0 && !plan->U_tile8.empty()) ? (plan->U_tile8.data() + (size_t) ch * 16u * 64u)
-                       : (can_psp && use_subblk == 16 && !plan->U_tile8_blk8.empty()) ? (plan->U_tile8_blk8.data() + (size_t) ch * 16u * 64u) : nullptr;
+                       : (can_psp && use_subblk == 16 && !plan->U_tile8_blk8.empty()) ? (plan->U_tile8_blk8.data() + (size_t) ch * 16u * 64u)
+                       : (can_psp && use_subblk == 8 && !plan->U_tile8_sub8.empty()) ? (plan->U_tile8_sub8.data() + (size_t) ch * 16u * 64u) : nullptr;
     const float * D_t8 = (use_diag_w && use_subblk == 0 && !plan->D_tile8.empty()) ? (plan->D_tile8.data() + (size_t) ch * 16u * 8u)
-                       : (use_diag_w && use_subblk == 16 && !plan->D_tile8_blk8.empty()) ? (plan->D_tile8_blk8.data() + (size_t) ch * 16u * 8u) : nullptr;
+                       : (use_diag_w && use_subblk == 16 && !plan->D_tile8_blk8.empty()) ? (plan->D_tile8_blk8.data() + (size_t) ch * 16u * 8u)
+                       : (use_diag_w && use_subblk == 8 && !plan->D_tile8_sub8.empty()) ? (plan->D_tile8_sub8.data() + (size_t) ch * 16u * 8u) : nullptr;
 
     uint16_t st_roll[64];
     cpu_aif25_viterbi_window(ws, yp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, U_t8, D_t8, st_roll);
     const int ring = (int) (st_roll[63 - AIF25_V3_ROLL] >> 5);
 
     if (use_subblk > 0 && plan) {
-        const float * G_sub = (use_subblk == 16)
+        const float * G_sub = (use_subblk == 8)
+            ? (plan->G_sub8.data() + (size_t) ch * 128u * 128u)
+            : (use_subblk == 16)
             ? (plan->G_sub16.data() + (size_t) ch * 128u * 128u)
             : (plan->G_sub32.data() + (size_t) ch * 128u * 128u);
         float y_work[128];
@@ -1424,10 +1604,11 @@ static void cpu_aif25_encode_chunk128(
         int cur_in = ring;
         uint16_t win[64];
         float q_p[128];
+        const int lookahead = std::max(1, std::min(64, opts.sub16_lookahead));
         for (int sb = 0; sb < nsb; ++sb) {
             const int p_lo  = sb * spb;
             const int p_hi  = p_lo + spb;
-            const int p_end = std::min(64, p_hi + 16);
+            const int p_end = std::min(64, p_hi + lookahead);
             const int s_out = (p_end == 64) ? ring : -1;
             cpu_aif25_viterbi_window(ws, y_work, d_scale, p_lo, p_end, cur_in, s_out, U_t8, D_t8, win);
             for (int s = 0; s < spb; ++s) {
@@ -1452,20 +1633,25 @@ static void cpu_aif25_encode_chunk128(
             q_rot128_out[2 * cp + 0] = q_p[2 * p + 0];
             q_rot128_out[2 * cp + 1] = q_p[2 * p + 1];
         }
-        return;
-    }
-
-    // Unbroken circular ring pass
-    cpu_aif25_viterbi_window(ws, yp, d_scale, 0, 64, ring, ring, U_t8, D_t8, st_out);
-    for (int p = 0; p < 64; ++p) {
-        const int cp = aif25_pair_to_colpair_cpu(p);
-        q_rot128_out[2 * cp + 0] = ws.lev_q[ws.idx0[st_out[p]]];
-        q_rot128_out[2 * cp + 1] = ws.lev_q[ws.idx1[st_out[p]]];
+    } else {
+        // Unbroken circular ring pass
+        cpu_aif25_viterbi_window(ws, yp, d_scale, 0, 64, ring, ring, U_t8, D_t8, st_out);
+        for (int p = 0; p < 64; ++p) {
+            const int cp = aif25_pair_to_colpair_cpu(p);
+            q_rot128_out[2 * cp + 0] = ws.lev_q[ws.idx0[st_out[p]]];
+            q_rot128_out[2 * cp + 1] = ws.lev_q[ws.idx1[st_out[p]]];
+        }
     }
 
     // Optional MM-Viterbi proximal polish on exact S_ch (ZERO broken boundaries, strictly monotonic!)
-    if (plan && opts.mm_iters > 0 &&
-        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
+    // Opt-in opts.mm_on_subblk allows running this polish on sub8/sub16/sub32 chunks too.
+    const bool allow_mm_mode =
+        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO ||
+         opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) ||
+        (opts.mm_on_subblk && (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 ||
+                               opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 ||
+                               opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32));
+    if (plan && opts.mm_iters > 0 && allow_mm_mode && (use_subblk == 0 || opts.mm_on_subblk)) {
         const float * S128 = plan->S_ch.data() + (size_t) ch * 128u * 128u;
         const double lam_max = (double) plan->S_lam_max[(size_t) ch];
         float e[128], g[128], z[128], zp[128], qc[128], ec[128];
@@ -1498,8 +1684,11 @@ static void cpu_aif25_encode_chunk128(
                 zp[2 * p + 1] = z[2 * cp + 1];
             }
             uint16_t st_r2[64], st_c[64];
-            cpu_aif25_viterbi_window(ws, zp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, nullptr, nullptr, st_r2);
-            const int r2 = (int) (st_r2[63 - AIF25_V3_ROLL] >> 5);
+            int r2 = ring;
+            if (!opts.mm_reuse_seam) {
+                cpu_aif25_viterbi_window(ws, zp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, nullptr, nullptr, st_r2);
+                r2 = (int) (st_r2[63 - AIF25_V3_ROLL] >> 5);
+            }
             cpu_aif25_viterbi_window(ws, zp, d_scale, 0, 64, r2, r2, nullptr, nullptr, st_c);
             for (int p = 0; p < 64; ++p) {
                 const int cp = aif25_pair_to_colpair_cpu(p);
@@ -1658,9 +1847,11 @@ static void cpu_aif35_encode_chunk128(
 
     int use_subblk = 0;
     if (plan) {
-        if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) use_subblk = 16;
+        if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 && !plan->G_sub8.empty()) use_subblk = 8;
+        else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) use_subblk = 16;
         else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) use_subblk = 32;
-        else if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) && plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
+        else if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) &&
+                 plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
     }
 
     uint16_t st_roll[64];
@@ -1668,7 +1859,9 @@ static void cpu_aif35_encode_chunk128(
     const int ring = (int) (st_roll[63 - AIF35_V3_ROLL] >> 7);
 
     if (use_subblk > 0 && plan) {
-        const float * G_sub = (use_subblk == 16)
+        const float * G_sub = (use_subblk == 8)
+            ? (plan->G_sub8.data() + (size_t) ch * 128u * 128u)
+            : (use_subblk == 16)
             ? (plan->G_sub16.data() + (size_t) ch * 128u * 128u)
             : (plan->G_sub32.data() + (size_t) ch * 128u * 128u);
         float y_work[128];
@@ -1678,10 +1871,11 @@ static void cpu_aif35_encode_chunk128(
         int cur_in = ring;
         uint16_t win[64];
         float q_p[128];
+        const int lookahead = std::max(1, std::min(64, opts.sub16_lookahead));
         for (int sb = 0; sb < nsb; ++sb) {
             const int p_lo  = sb * spb;
             const int p_hi  = p_lo + spb;
-            const int p_end = std::min(64, p_hi + 16);
+            const int p_end = std::min(64, p_hi + lookahead);
             const int s_out = (p_end == 64) ? ring : -1;
             cpu_aif35_viterbi_window(ws, y_work, d_scale, p_lo, p_end, cur_in, s_out, win);
             for (int s = 0; s < spb; ++s) {
@@ -1706,18 +1900,22 @@ static void cpu_aif35_encode_chunk128(
             q_rot128_out[2 * cp + 0] = q_p[2 * p + 0];
             q_rot128_out[2 * cp + 1] = q_p[2 * p + 1];
         }
-        return;
+    } else {
+        cpu_aif35_viterbi_window(ws, yp, d_scale, 0, 64, ring, ring, st_out);
+        for (int p = 0; p < 64; ++p) {
+            const int cp = ggml_aif35_v3_pair_to_colpair(p);
+            q_rot128_out[2 * cp + 0] = ws.lev_q[ws.idx0[st_out[p]]];
+            q_rot128_out[2 * cp + 1] = ws.lev_q[ws.idx1[st_out[p]]];
+        }
     }
 
-    cpu_aif35_viterbi_window(ws, yp, d_scale, 0, 64, ring, ring, st_out);
-    for (int p = 0; p < 64; ++p) {
-        const int cp = ggml_aif35_v3_pair_to_colpair(p);
-        q_rot128_out[2 * cp + 0] = ws.lev_q[ws.idx0[st_out[p]]];
-        q_rot128_out[2 * cp + 1] = ws.lev_q[ws.idx1[st_out[p]]];
-    }
-
-    if (plan && opts.mm_iters > 0 &&
-        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
+    const bool allow_mm_mode =
+        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO ||
+         opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) ||
+        (opts.mm_on_subblk && (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 ||
+                               opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 ||
+                               opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32));
+    if (plan && opts.mm_iters > 0 && allow_mm_mode && (use_subblk == 0 || opts.mm_on_subblk)) {
         const float * S128 = plan->S_ch.data() + (size_t) ch * 128u * 128u;
         const double lam_max = (double) plan->S_lam_max[(size_t) ch];
         float e[128], g[128], z[128], zp[128], qc[128], ec[128];
@@ -3040,9 +3238,9 @@ static bool cpu_encode_rotated_ex(
                         : nullptr;
                     encode_chunk_slabs(Y.data(), K, ch * 128, d_row, G_sub8_ch, U_t8_ch, D_t8_ch, q_best, wd_best);
 
-                    // Optional intra-128 MM-Viterbi proximal polish on exact S_ch (only when blk8 is NOT active)
-                    if (!use_blk8 && plan && !plan->S_ch.empty() && opts.mm_iters > 0 &&
-                        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
+                    // Optional intra-128 MM-Viterbi proximal polish on exact S_ch (runs on blk8 only with opt-in mm_on_subblk)
+                    if ((!use_blk8 || opts.mm_on_subblk) && plan && !plan->S_ch.empty() && opts.mm_iters > 0 &&
+                        (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || (opts.mm_on_subblk && opts.ldlq_mode == AI4_V3_LDLQ_BLK8))) {
                         const float * S128 = plan->S_ch.data() + (size_t) ch * 128u * 128u;
                         const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
                         std::vector<float> E_best((size_t) M * 128u), G_best((size_t) M * 128u), Z((size_t) M * 128u);
@@ -3278,25 +3476,41 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (!plan && !ai4_v3_is_aitk_type(type)) {
         const size_t sb = ggml_ai4_slab_nbytes(type, K);
         const int64_t n_slabs = M / 16;
-        std::vector<float> slab_buf((size_t) 16 * (size_t) K);
-        for (int64_t g = 0; g < n_slabs; ++g) {
-            const float * wslab = W + (size_t) g * 16u * (size_t) K;
-            const float * use_w = wslab;
-            if (pis) {
-                for (int r = 0; r < 16; ++r)
-                    for (int64_t c = 0; c < K; ++c)
-                        slab_buf[(size_t) r * (size_t) K + (size_t) c] = wslab[(size_t) r * (size_t) K + (size_t) c] * pis_inv[(size_t) c];
-                use_w = slab_buf.data();
+        // Slabs are independent (the per-slab encoders keep no shared state), so they run on a
+        // thread pool: before this the plain path ignored opts.n_threads and a 512-row expert
+        // slice of AIF25_V3 took ~6 s single-threaded (plain encode path previously looked stalled).
+        const int hw_t = std::max(1, (int) std::thread::hardware_concurrency());
+        const int nt = (int) std::max<int64_t>(1, std::min<int64_t>(n_slabs, (opts.n_threads > 0) ? std::min(opts.n_threads, hw_t) : std::min(8, hw_t)));
+        std::atomic<int64_t> next_slab{0};
+        std::atomic<bool> all_ok{true};
+        auto worker = [&]() {
+            std::vector<float> slab_buf;
+            if (pis) slab_buf.resize((size_t) 16 * (size_t) K);
+            for (;;) {
+                const int64_t g = next_slab.fetch_add(1);
+                if (g >= n_slabs || !all_ok.load()) return;
+                const float * wslab = W + (size_t) g * 16u * (size_t) K;
+                const float * use_w = wslab;
+                if (pis) {
+                    for (int r = 0; r < 16; ++r)
+                        for (int64_t c = 0; c < K; ++c)
+                            slab_buf[(size_t) r * (size_t) K + (size_t) c] = wslab[(size_t) r * (size_t) K + (size_t) c] * pis_inv[(size_t) c];
+                    use_w = slab_buf.data();
+                }
+                uint8_t * dslab = dst + (size_t) g * sb;
+                bool ok = false;
+                if (ggml_is_aif25_v3(type))            ok = ggml_aif25_v3_quantize_slab(type, use_w, K, dslab, sb);
+                else if (ggml_is_aif35_v3(type))       ok = ggml_aif35_v3_quantize_slab(type, use_w, K, dslab, sb);
+                else if (type == GGML_TYPE_AI65NL)     ok = ggml_ai65nl_quantize_slab(use_w, K, dslab, sb);
+                else if (type == GGML_TYPE_AI8H)       ok = ggml_ai8h_quantize_slab(use_w, K, dslab, sb);
+                if (!ok) { all_ok.store(false); return; }
             }
-            uint8_t * dslab = dst + (size_t) g * sb;
-            bool ok = false;
-            if (ggml_is_aif25_v3(type))            ok = ggml_aif25_v3_quantize_slab(type, use_w, K, dslab, sb);
-            else if (ggml_is_aif35_v3(type))       ok = ggml_aif35_v3_quantize_slab(type, use_w, K, dslab, sb);
-            else if (type == GGML_TYPE_AI65NL)     ok = ggml_ai65nl_quantize_slab(use_w, K, dslab, sb);
-            else if (type == GGML_TYPE_AI8H)       ok = ggml_ai8h_quantize_slab(use_w, K, dslab, sb);
-            if (!ok) return false;
-        }
-        return true;
+        };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < nt; ++t) pool.emplace_back(worker);
+        worker();
+        for (auto & th : pool) th.join();
+        return all_ok.load();
     }
 
     std::vector<float> W_rot((size_t) M * (size_t) K);
@@ -3584,15 +3798,40 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
         const uint8_t * encoded, size_t encoded_nbytes,
         int64_t M, int64_t K,
         double min_cos_thresh,
-        bool check_all_slabs) {
+        bool check_all_slabs,
+        const double * h_diag,
+        double tiny_row_norm_eps,
+        double unwt_cos_floor) {
     ai4_v3_verify_stats st;
     st.nbytes = encoded_nbytes;
     const size_t expected = ai4_v3_tensor_nbytes(type, M, K);
     if (!W_ref || !encoded || expected == 0 || encoded_nbytes != expected) return st;
 
-    const double max_rel_rmse = std::min(
+    std::vector<double> hw;
+    bool use_weighted = false;
+    if (h_diag) {
+        hw.resize((size_t) K, 0.0);
+        double h_sum = 0.0;
+        for (int64_t c = 0; c < K; ++c) {
+            const double hv = (std::isfinite(h_diag[c]) && h_diag[c] > 0.0) ? h_diag[c] : 0.0;
+            hw[(size_t) c] = hv;
+            h_sum += hv;
+        }
+        use_weighted = (h_sum > 0.0);
+    }
+    st.used_weighted_verify = use_weighted;
+
+    const double eff_unwt_floor = use_weighted ? std::min(min_cos_thresh, std::max(0.0, unwt_cos_floor)) : min_cos_thresh;
+    const double max_rel_rmse_unwt = use_weighted ? 0.90 : std::min(
         0.90,
         std::max(0.55, 1.6 * std::sqrt(std::max(0.0, 1.0 - std::max(0.0, min_cos_thresh) * std::max(0.0, min_cos_thresh)))));
+    const double max_rel_rmse_wt = std::min(
+        0.90,
+        std::max(0.55, 1.6 * std::sqrt(std::max(0.0, 1.0 - std::max(0.0, min_cos_thresh) * std::max(0.0, min_cos_thresh)))));
+    const double tiny_e2 = (tiny_row_norm_eps > 0.0 && std::isfinite(tiny_row_norm_eps))
+        ? (tiny_row_norm_eps * tiny_row_norm_eps) : 0.0;
+    // Upper bound on permissible decoded row energy when a tiny (< tiny_row_norm_eps) reference row does not underflow to zero.
+    const double tiny_deq_blowup_e2 = std::max(1e-10, 100.0 * tiny_e2);
 
     if (ai4_v3_is_v3_type(type)) {
         if (ggml_is_aif25_v3(type)) {
@@ -3615,40 +3854,129 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
 
         std::vector<float> deq((size_t) 16 * (size_t) K);
         double total_sig = 0.0, total_err = 0.0;
+        double total_wsig = 0.0, total_werr = 0.0;
         double worst_cos = 1.0;
+        double worst_wcos = 1.0;
+        // Per-row cosine floor catches dead/corrupted single rows without rejecting normal per-row
+        // quantization variance below the 16-row slab threshold.
+        const double row_cos_floor = std::min(eff_unwt_floor, std::max(0.0, eff_unwt_floor - 0.08));
+        const double w_row_cos_floor = std::min(min_cos_thresh, std::max(0.0, min_cos_thresh - 0.08));
         bool has_asym_zero = false;
+        bool has_bad_row = false;
+        bool has_bad_wrow = false;
 
         for (int64_t g : slabs) {
             if (!ggml_ai4_dequantize_slab(type, encoded, K, g, deq.data())) return st;
             const float * ref = W_ref + (size_t) g * 16u * (size_t) K;
             double s_sig = 0.0, s_err = 0.0, s_dot = 0.0, s_deq = 0.0;
-            for (size_t i = 0; i < (size_t) 16 * (size_t) K; ++i) {
-                if (!std::isfinite(ref[i]) || !std::isfinite(deq[i])) { ++st.nan_count; continue; }
-                const double r = (double) ref[i];
-                const double d = (double) deq[i];
-                const double e = r - d;
-                s_sig += r * r; s_deq += d * d; s_dot += r * d; s_err += e * e;
+            double s_wsig = 0.0, s_werr = 0.0, s_wdot = 0.0, s_wdeq = 0.0;
+            bool slab_has_nontiny_ref = false;
+            for (int r_idx = 0; r_idx < 16; ++r_idx) {
+                const float * ref_r = ref + (size_t) r_idx * (size_t) K;
+                const float * deq_r = deq.data() + (size_t) r_idx * (size_t) K;
+                double r_sig = 0.0, r_deq = 0.0, r_dot = 0.0;
+                double r_wsig = 0.0, r_wdeq = 0.0, r_wdot = 0.0;
+                for (int64_t c = 0; c < K; ++c) {
+                    if (!std::isfinite(ref_r[c]) || !std::isfinite(deq_r[c])) { ++st.nan_count; continue; }
+                    const double rv = (double) ref_r[c];
+                    const double dv = (double) deq_r[c];
+                    const double ev = rv - dv;
+                    const double rv2 = rv * rv, dv2 = dv * dv, rd = rv * dv, ev2 = ev * ev;
+                    r_sig += rv2; r_deq += dv2; r_dot += rd;
+                    s_err += ev2;
+                    if (use_weighted) {
+                        const double wc = hw[(size_t) c];
+                        r_wsig += wc * rv2; r_wdeq += wc * dv2; r_wdot += wc * rd;
+                        s_werr += wc * ev2;
+                    }
+                }
+                s_sig += r_sig; s_deq += r_deq; s_dot += r_dot;
+                s_wsig += r_wsig; s_wdeq += r_wdeq; s_wdot += r_wdot;
+                const bool is_tiny_ref = (r_sig > 0.0 && r_sig < tiny_e2);
+                if (r_sig >= tiny_e2 && r_sig > 0.0) slab_has_nontiny_ref = true;
+                if (r_sig == 0.0 && r_deq > 0.0) {
+                    has_asym_zero = true;
+                    worst_cos = 0.0;
+                } else if (is_tiny_ref) {
+                    if (r_deq > tiny_deq_blowup_e2) {
+                        has_bad_row = true;
+                        worst_cos = 0.0;
+                    }
+                } else if (r_sig > 0.0 && r_deq == 0.0) {
+                    has_asym_zero = true;
+                    worst_cos = 0.0;
+                } else if (r_sig > 0.0 && r_deq > 0.0) {
+                    const double r_cos = r_dot / std::sqrt(r_sig * r_deq);
+                    if (!std::isfinite(r_cos)) { ++st.nan_count; worst_cos = 0.0; }
+                    else if (r_cos < row_cos_floor) {
+                        has_bad_row = true;
+                        if (r_cos < worst_cos) worst_cos = r_cos;
+                    }
+                    if (use_weighted && r_wsig > 0.0) {
+                        if (r_wdeq == 0.0) {
+                            if (r_wsig >= tiny_e2) { has_bad_wrow = true; worst_wcos = 0.0; }
+                        } else {
+                            const double rw_cos = r_wdot / std::sqrt(r_wsig * r_wdeq);
+                            if (!std::isfinite(rw_cos)) { ++st.nan_count; worst_wcos = 0.0; }
+                            else if (rw_cos < w_row_cos_floor) {
+                                has_bad_wrow = true;
+                                if (rw_cos < worst_wcos) worst_wcos = rw_cos;
+                            }
+                        }
+                    }
+                }
             }
             total_sig += s_sig;
             total_err += s_err;
+            total_wsig += s_wsig;
+            total_werr += s_werr;
             double cos_s = 0.0;
             if (s_sig == 0.0 && s_deq == 0.0) {
                 cos_s = 1.0;
             } else if (s_sig > 0.0 && s_deq > 0.0) {
                 cos_s = s_dot / std::sqrt(s_sig * s_deq);
+            } else if (s_sig > 0.0 && s_deq == 0.0 && !slab_has_nontiny_ref) {
+                cos_s = 1.0;
             } else {
                 cos_s = 0.0;
                 has_asym_zero = true;
             }
             if (!std::isfinite(cos_s)) { ++st.nan_count; cos_s = 0.0; }
             if (cos_s < worst_cos) worst_cos = cos_s;
+
+            if (use_weighted) {
+                double wcos_s = 1.0;
+                if (s_wsig == 0.0 && s_wdeq == 0.0) {
+                    wcos_s = 1.0;
+                } else if (s_wsig > 0.0 && s_wdeq > 0.0) {
+                    wcos_s = s_wdot / std::sqrt(s_wsig * s_wdeq);
+                } else if (s_wsig > 0.0 && s_wdeq == 0.0) {
+                    wcos_s = slab_has_nontiny_ref ? 0.0 : 1.0;
+                } else {
+                    wcos_s = 1.0;
+                }
+                if (!std::isfinite(wcos_s)) { ++st.nan_count; wcos_s = 0.0; }
+                if (wcos_s < worst_wcos) worst_wcos = wcos_s;
+            }
         }
         st.min_cos  = worst_cos;
         st.rel_rmse = (total_sig > 0.0) ? std::sqrt(total_err / total_sig) : ((total_err > 0.0) ? INFINITY : 0.0);
         st.sqnr_db  = (total_err > 1e-30 && total_sig > 0.0) ? 10.0 * std::log10(total_sig / total_err) : ((total_err == 0.0) ? 99.0 : -99.0);
-        st.ok       = (st.nan_count == 0) && !has_asym_zero &&
-                      std::isfinite(st.min_cos) && std::isfinite(st.rel_rmse) &&
-                      (st.min_cos >= min_cos_thresh) && (st.rel_rmse <= max_rel_rmse);
+        if (use_weighted) {
+            st.w_min_cos  = worst_wcos;
+            st.w_rel_rmse = (total_wsig > 0.0) ? std::sqrt(total_werr / total_wsig) : ((total_werr > 0.0) ? INFINITY : 0.0);
+            st.w_sqnr_db  = (total_werr > 1e-30 && total_wsig > 0.0) ? 10.0 * std::log10(total_wsig / total_werr) : ((total_werr == 0.0) ? 99.0 : -99.0);
+        } else {
+            st.w_min_cos  = st.min_cos;
+            st.w_rel_rmse = st.rel_rmse;
+            st.w_sqnr_db  = st.sqnr_db;
+        }
+        const bool unwt_ok = !has_bad_row && (st.min_cos >= eff_unwt_floor) && (st.rel_rmse <= max_rel_rmse_unwt);
+        const bool wt_ok   = !use_weighted || (!has_bad_wrow && std::isfinite(st.w_min_cos) && std::isfinite(st.w_rel_rmse) &&
+                                               (st.w_min_cos >= min_cos_thresh) && (st.w_rel_rmse <= max_rel_rmse_wt));
+        st.ok = (st.nan_count == 0) && !has_asym_zero &&
+                std::isfinite(st.min_cos) && std::isfinite(st.rel_rmse) &&
+                unwt_ok && wt_ok;
         return st;
     }
 
@@ -3677,8 +4005,11 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
     }
     st.rel_rmse = (total_sig > 0.0) ? std::sqrt(total_err / total_sig) : ((total_err > 0.0) ? INFINITY : 0.0);
     st.sqnr_db  = (total_err > 1e-30 && total_sig > 0.0) ? 10.0 * std::log10(total_sig / total_err) : ((total_err == 0.0) ? 99.0 : -99.0);
+    st.w_min_cos  = st.min_cos;
+    st.w_rel_rmse = st.rel_rmse;
+    st.w_sqnr_db  = st.sqnr_db;
     st.ok       = (st.nan_count == 0) && !has_asym_zero &&
                   std::isfinite(st.min_cos) && std::isfinite(st.rel_rmse) &&
-                  (st.min_cos >= min_cos_thresh) && (st.rel_rmse <= max_rel_rmse);
+                  (st.min_cos >= eff_unwt_floor) && (st.rel_rmse <= max_rel_rmse_unwt);
     return st;
 }

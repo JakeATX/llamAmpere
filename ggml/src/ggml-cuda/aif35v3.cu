@@ -10,6 +10,8 @@
 
 #include "aif35v3.cuh"
 #include "../ggml-nano-mmid2.h"
+#include "q4fast-v10-moe.cuh"
+#include "pf-wave1-cache.cuh"
 #include "common.cuh"
 #include "ampere-opt.cuh"
 #include "ggml-aif35v3.h"
@@ -536,6 +538,136 @@ k_aif35v3_moe_bucket_smem(
         const int32_t pos = atomicAdd(&s_cur[bucket], 1);
         sorted_xrow[pos] = (s % ne11) + t * ne11;
         sorted_yoff[pos] = (int64_t) s * y_nb1 + (int64_t) t * y_nb2;
+    }
+#else
+    (void) ids; (void) ids_nb0; (void) ids_nb1; (void) n_ids; (void) n_tok; (void) n_exp;
+    (void) ne11; (void) tile_max; (void) y_nb1; (void) y_nb2;
+    (void) d_tiles; (void) d_ntiles; (void) sorted_xrow; (void) sorted_yoff;
+#endif
+}
+
+// Warp-coalesced skipped-route SMEM bucketizer for B2 prefill (cuts 32x atomic collisions on s_cnt[n_exp]/s_cur[n_exp]).
+__global__ void __launch_bounds__(256, 2)
+k_aif35v3_moe_bucket_smem_b2(
+        const char * __restrict__ ids, int64_t ids_nb0, int64_t ids_nb1,
+        int n_ids, int n_tok, int n_exp, int ne11, int tile_max,
+        int64_t y_nb1, int64_t y_nb2,
+        MoeTile * __restrict__ d_tiles,
+        int32_t * __restrict__ d_ntiles,
+        int32_t * __restrict__ sorted_xrow,
+        int64_t * __restrict__ sorted_yoff) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ int32_t s_cnt[MOE_SMEM_MAX_EXP + 1];
+    __shared__ int32_t s_off[MOE_SMEM_MAX_EXP + 1];
+    __shared__ int32_t s_cur[MOE_SMEM_MAX_EXP + 1];
+    __shared__ int32_t s_toff[MOE_SMEM_MAX_EXP + 1];
+
+    const int tid       = threadIdx.x;
+    const int lane      = tid & 31;
+    const int n_buckets = n_exp + 1;
+    const int n_routes  = n_ids * n_tok;
+
+    for (int b = tid; b < n_buckets; b += 256) {
+        s_cnt[b] = 0;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_routes; base += 256) {
+        const int r = base + tid;
+        int bucket = -1;
+        if (r < n_routes) {
+            const int s = r % n_ids;
+            const int t = r / n_ids;
+            const int32_t eid = *(const int32_t *) (ids + (int64_t) s * ids_nb0 + (int64_t) t * ids_nb1);
+            bucket = (eid >= 0 && eid < n_exp) ? eid : n_exp;
+        }
+        const bool is_skip = (bucket == n_exp);
+        const uint32_t skip_mask = __ballot_sync(0xffffffffu, is_skip);
+        if (is_skip) {
+            if (lane == (__ffs(skip_mask) - 1)) {
+                atomicAdd(&s_cnt[n_exp], __popc(skip_mask));
+            }
+        } else if (bucket >= 0) {
+            atomicAdd(&s_cnt[bucket], 1);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        int32_t run_off = 0;
+        int32_t run_t   = 0;
+        for (int base = 0; base < n_buckets; base += 32) {
+            const int idx = base + tid;
+            const int32_t c  = (idx < n_buckets) ? s_cnt[idx] : 0;
+            const int32_t tc = (c > 0) ? ((c + tile_max - 1) / tile_max) : 0;
+            int32_t inc_c = c;
+            int32_t inc_t = tc;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int32_t pc = __shfl_up_sync(0xffffffffu, inc_c, o);
+                const int32_t pt = __shfl_up_sync(0xffffffffu, inc_t, o);
+                if (tid >= o) {
+                    inc_c += pc;
+                    inc_t += pt;
+                }
+            }
+            if (idx < n_buckets) {
+                const int32_t exc_c = run_off + inc_c - c;
+                const int32_t exc_t = run_t   + inc_t - tc;
+                s_off[idx]  = exc_c;
+                s_cur[idx]  = exc_c;
+                s_toff[idx] = exc_t;
+            }
+            run_off += __shfl_sync(0xffffffffu, inc_c, 31);
+            run_t   += __shfl_sync(0xffffffffu, inc_t, 31);
+        }
+        if (tid == 0) {
+            *d_ntiles = run_t;
+        }
+    }
+    __syncthreads();
+
+    for (int b = tid; b < n_buckets; b += 256) {
+        const int32_t c = s_cnt[b];
+        if (c > 0) {
+            const int32_t eid      = (b < n_exp) ? b : -1;
+            const int32_t base_off = s_off[b];
+            int32_t tpos           = s_toff[b];
+            for (int32_t off = 0; off < c; off += tile_max) {
+                const int32_t rem  = c - off;
+                const int32_t take = (rem > tile_max) ? tile_max : rem;
+                d_tiles[tpos++] = { eid, base_off + off, take };
+            }
+        }
+    }
+
+    for (int base = 0; base < n_routes; base += 256) {
+        const int r = base + tid;
+        int bucket = -1;
+        int s = 0, t = 0;
+        if (r < n_routes) {
+            s = r % n_ids;
+            t = r / n_ids;
+            const int32_t eid = *(const int32_t *) (ids + (int64_t) s * ids_nb0 + (int64_t) t * ids_nb1);
+            bucket = (eid >= 0 && eid < n_exp) ? eid : n_exp;
+        }
+        const bool is_skip = (bucket == n_exp);
+        const uint32_t skip_mask = __ballot_sync(0xffffffffu, is_skip);
+        int32_t skip_base = 0;
+        if (skip_mask != 0u) {
+            const int leader = __ffs(skip_mask) - 1;
+            if (lane == leader) {
+                skip_base = atomicAdd(&s_cur[n_exp], __popc(skip_mask));
+            }
+            skip_base = __shfl_sync(0xffffffffu, skip_base, leader);
+        }
+        if (r < n_routes) {
+            const int32_t pos = is_skip
+                ? (skip_base + __popc(skip_mask & ((1u << lane) - 1u)))
+                : atomicAdd(&s_cur[bucket], 1);
+            sorted_xrow[pos] = (s % ne11) + t * ne11;
+            sorted_yoff[pos] = (int64_t) s * y_nb1 + (int64_t) t * y_nb2;
+        }
     }
 #else
     (void) ids; (void) ids_nb0; (void) ids_nb1; (void) n_ids; (void) n_tok; (void) n_exp;
@@ -1605,9 +1737,15 @@ static void launch_moe_bucket(
         int32_t * d_sorted_xrow, int64_t * d_sorted_yoff,
         cudaStream_t stream) {
     if (n_exp <= MOE_SMEM_MAX_EXP) {
-        k_aif35v3_moe_bucket_smem<<<1, 256, 0, stream>>>(
-            ids_data, ids_nb0, ids_nb1, n_ids, n_tok, n_exp, ne11, tile_max,
-            y_nb1, y_nb2, d_tiles, d_ntiles, d_sorted_xrow, d_sorted_yoff);
+        if (ggml_cuda_q4_v10_b2_fuse_enabled()) {
+            k_aif35v3_moe_bucket_smem_b2<<<1, 256, 0, stream>>>(
+                ids_data, ids_nb0, ids_nb1, n_ids, n_tok, n_exp, ne11, tile_max,
+                y_nb1, y_nb2, d_tiles, d_ntiles, d_sorted_xrow, d_sorted_yoff);
+        } else {
+            k_aif35v3_moe_bucket_smem<<<1, 256, 0, stream>>>(
+                ids_data, ids_nb0, ids_nb1, n_ids, n_tok, n_exp, ne11, tile_max,
+                y_nb1, y_nb2, d_tiles, d_ntiles, d_sorted_xrow, d_sorted_yoff);
+        }
         return;
     }
     const int n_routes     = n_ids * n_tok;
@@ -1703,6 +1841,29 @@ static void prep_q8_1_cached(
             K, ne11, ne12, N_rows, s11, s12, s13, ctx.stream());
         ctx.fusion_stats.ai_prep_runs++;
         return;
+    }
+
+    if (ggml_cuda_q4_v10_b2_fuse_enabled() && src1 != nullptr && ggml_is_contiguous(src1) &&
+            s11 == K && N_rows > AIF35_PREP_CACHE_MAX_ROWS &&
+            ctx.curr_stream_no == 0 && !ctx.scratch_borrowed) {
+        char * pf_ptr = nullptr;
+        const int pf_rc = ggml_cuda_pf_act_acquire(
+            ctx, GGML_CUDA_PF_ACT_AIF_V3, SPAN,
+            src1->data, (size_t) N_rows * (size_t) K * sizeof(float),
+            N_rows, K, K, bytes, ds_b, pf_ptr);
+        if (pf_rc >= 0) {
+            ds_out = reinterpret_cast<float2 *>(pf_ptr);
+            q_out  = reinterpret_cast<int8_t *>(pf_ptr + ds_b);
+            if (pf_rc == 0) {
+                launch_prep_q8_1<SPAN>(
+                    (const float *) src1->data, q_out, ds_out,
+                    K, ne11, ne12, N_rows, s11, s12, s13, ctx.stream());
+                ctx.fusion_stats.ai_prep_runs++;
+            } else {
+                ctx.fusion_stats.ai_prep_hits++;
+            }
+            return;
+        }
     }
 
     qa.alloc((size_t) N_rows * (size_t) K);
@@ -1887,6 +2048,13 @@ static void dispatch_moe(
     const int  amp_ef_mode = ggml_cuda_amp_evict_first_mode();
     const bool amp_ef      = (amp_ef_mode != 0);
     const bool amp_ef256   = (amp_ef_mode == 1);
+
+    if constexpr (SPAN == 256) {
+        if (ggml_cuda_q4_v10_aif_dgroup_try(ctx, src0, x_q8_ptr, x_ds_ptr, ids, dst, M, K, n_exp, n_ids, n_tok, ne11)) {
+            g_aif35v3_fire[8].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
 
     if (n_tok == 1) {
         const int ng = M >> 4;

@@ -1,15 +1,14 @@
 // llama-m5-scan: per-expert measurements on the NATIVE (MXFP4) NemoChonk GGUF, before any encode.
 //
-//   --mode nvfp4 : for every expert matrix, can its MXFP4 block scales be held exactly by NVFP4 (one UE4M3
-//                  scale per 16, optional per-expert power-of-two shift)? Writes the per-expert verdict.
-//   --mode proxy : a cheap Hessian-weighted error estimate per expert for the lower tiers (uniform group-of-32
-//                  round-to-nearest at the tier's data bits, weighted by the calibration diagonal when --cal
-//                  is given). It RANKS experts; it does not predict the real encoder's error, and says so.
+// --mode nvfp4 : for every expert matrix, can its MXFP4 block scales be held exactly by NVFP4 (one UE4M3
+// scale per 16, optional per-expert power-of-two shift)? Writes the per-expert verdict.
+// --mode proxy : a cheap Hessian-weighted error estimate per expert for the lower tiers (uniform group-of-32
+// round-to-nearest at the tier's data bits, weighted by the calibration diagonal when --cal
+// is given). It RANKS experts; it does not predict the real encoder's error, and says so.
 //
 // Output (TSV, one row per expert matrix; llama-m5-plan reads columns 1-4, rows of one expert are averaged):
-//   layer  expert  tier  rel_mse  matrix  exact  scale_spread  shift_pow2  flushed  saturated
+// layer  expert  tier  rel_mse  matrix  exact  scale_spread  shift_pow2  flushed  saturated
 //
-// UNCOMPILED beyond `g++ -fsyntax-only` until the coordinator arranges a build. Reads the model slice by slice
 // (one expert matrix at a time, ~1.7 MB), never the whole tensor, so RAM stays under ~200 MB per thread.
 
 #include "amp_cal_format.h"
@@ -19,7 +18,11 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,11 +45,13 @@ struct Args {
     int layer_lo = 0, layer_hi = 1 << 20;
     int threads  = 4;
     bool subnormal = true;
+    bool allow_unweighted = false; // explicit: proxy rows may be unweighted when --cal cannot supply a diagonal
 };
 
 void usage() {
     printf("llama-m5-scan -m native.gguf --out scan.tsv [--mode nvfp4|proxy] [--shift none|pow2] [--no-subnormal]\n"
-           "              [--tiers aif25,ait2] [--cal model.ampcal] [--layers a-b] [-t threads]\n");
+           "              [--tiers aif25,ait2] [--cal model.ampcal] [--layers a-b] [-t threads]\n"
+           "              [--allow-unweighted-proxy]  (EXPLICIT: with --cal, experts whose Hessian diagonal is missing are scanned unweighted and marked weighted=0)\n");
 }
 
 bool parse(int argc, char ** argv, Args & a) {
@@ -58,8 +64,26 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--shift")         { const char * v = nx(); if (!v) return false; a.shift = v; }
         else if (k == "--cal")           { const char * v = nx(); if (!v) return false; a.cal = v; }
         else if (k == "--no-subnormal")  a.subnormal = false;
-        else if (k == "-t")              { const char * v = nx(); if (!v) return false; a.threads = std::max(1, std::atoi(v)); }
-        else if (k == "--layers")        { const char * v = nx(); if (!v || std::sscanf(v, "%d-%d", &a.layer_lo, &a.layer_hi) != 2) return false; }
+        else if (k == "--allow-unweighted-proxy") a.allow_unweighted = true;
+        else if (k == "-t") {
+            const char * v = nx();
+            if (!v || !v[0] || std::isspace((unsigned char) v[0])) return false;
+            errno = 0; char * endp = nullptr;
+            const long tv = std::strtol(v, &endp, 10);
+            if (!endp || endp == v || *endp != '\0' || errno == ERANGE || tv < 1 || tv > INT32_MAX) return false;
+            a.threads = (int) tv;
+        } else if (k == "--layers") {
+            const char * v = nx();
+            if (!v || !v[0] || std::isspace((unsigned char) v[0])) return false;
+            const char * dash = std::strchr(v, '-');
+            if (!dash || dash == v || !dash[1]) return false;
+            errno = 0; char * e0 = nullptr; char * e1 = nullptr;
+            const long lo = std::strtol(v, &e0, 10);
+            const long hi = std::strtol(dash + 1, &e1, 10);
+            if (errno == ERANGE || e0 != dash || !e1 || *e1 != '\0' || lo < 0 || hi < lo || hi > INT32_MAX) return false;
+            a.layer_lo = (int) lo;
+            a.layer_hi = (int) hi;
+        }
         else if (k == "--tiers") {
             const char * v = nx(); if (!v) return false;
             std::string s = v, cur;
@@ -123,7 +147,21 @@ int main(int argc, char ** argv) {
     if (have_cal) {
         std::string err;
         if (!cal.open(a.cal, &err)) { fprintf(stderr, "ERROR: --cal: %s\n", err.c_str()); return 2; }
+        if (cal.has_subset_groups()) {
+            fprintf(stderr, "ERROR: --cal '%s' is a HESSDOWN overlay (MOE_SUBSET_FULL); pass the full main calibration instead\n", a.cal.c_str());
+            return 2;
+        }
+        std::array<uint8_t, 32> mfp{}; uint64_t msz = 0;
+        if (!amp::fingerprint_gguf_header(a.model, mfp, msz) || mfp != cal.meta().model_sha256) {
+            fprintf(stderr, "ERROR: --cal '%s' was taken from a different model than '%s' (fingerprint mismatch): a Hessian from another model would weight the wrong columns\n", a.cal.c_str(), a.model.c_str());
+            return 2;
+        }
+        if (a.mode != "proxy") { fprintf(stderr, "ERROR: --cal only applies to --mode proxy\n"); return 2; }
     }
+    std::array<uint8_t, 32> model_fp{}; uint64_t model_fp_sz = 0;
+    if (!amp::fingerprint_gguf_header(a.model, model_fp, model_fp_sz)) { fprintf(stderr, "ERROR: cannot fingerprint '%s'\n", a.model.c_str()); return 2; }
+    if (a.allow_unweighted && have_cal) printf("[llama-m5-scan] WARNING: --allow-unweighted-proxy: experts without a usable Hessian diagonal are scanned UNWEIGHTED (weighted=0 in the TSV)\n");
+    if (a.mode == "proxy" && !have_cal) printf("[llama-m5-scan] NOTE: no --cal: every proxy row is UNWEIGHTED (weighted=0 in the TSV)\n");
     std::vector<amp::AmpM5Tier> tiers;
     if (a.mode == "proxy") {
         if (a.tiers.empty()) { fprintf(stderr, "ERROR: --mode proxy needs --tiers (e.g. aif25,ait2)\n"); return 2; }
@@ -137,12 +175,33 @@ int main(int argc, char ** argv) {
     const fs::path out_tmp = amp::make_unique_tmp_path(fs::path(a.out));
     std::ofstream out(out_tmp, std::ios::trunc);
     if (!out) { fprintf(stderr, "ERROR: cannot write '%s'\n", out_tmp.string().c_str()); return 2; }
-    out << "# layer\texpert\ttier\trel_mse\tmatrix\texact\tscale_spread\tshift_pow2\tflushed\tsaturated\n";
+    out << "# model_fingerprint " << amp::Sha256::to_hex(model_fp) << "\n";
+    out << "# mode " << a.mode << (a.mode == "proxy" ? (have_cal ? (a.allow_unweighted ? " cal-weighted-or-explicitly-unweighted" : " cal-weighted") : " unweighted") : "") << "\n";
+    out << "# layer\texpert\ttier\trel_mse\tmatrix\texact\tscale_spread\tshift_pow2\tflushed\tsaturated\tweighted\n";
 
     const ggml_type_traits * mx = ggml_get_type_traits(GGML_TYPE_MXFP4);
     std::ifstream fin(a.model, std::ios::binary);
     if (!fin) { fprintf(stderr, "ERROR: cannot open '%s'\n", a.model.c_str()); return 2; }
 
+    // trunk inventory shared with llama-m5-plan: trailing NextN/MTP blocks are never scanned (no calibration group, no plan entry; the encoder keeps them native)
+    uint32_t scan_n_blocks = 0, scan_n_nextn = 0;
+    {
+        const int64_t ka = gguf_find_key(gf, "general.architecture");
+        if (ka >= 0 && gguf_get_kv_type(gf, ka) == GGUF_TYPE_STRING) {
+            const std::string arch = gguf_get_val_str(gf, ka);
+            auto u32 = [&](const std::string & key) -> uint32_t {
+                const int64_t k = gguf_find_key(gf, key.c_str());
+                if (k < 0) return 0;
+                switch (gguf_get_kv_type(gf, k)) {
+                    case GGUF_TYPE_UINT32: return gguf_get_val_u32(gf, k);
+                    case GGUF_TYPE_INT32:  return gguf_get_val_i32(gf, k) > 0 ? (uint32_t) gguf_get_val_i32(gf, k) : 0u;
+                    default: return 0;
+                }
+            };
+            scan_n_blocks = u32(arch + ".block_count"); scan_n_nextn = u32(arch + ".nextn_predict_layers");
+        }
+    }
+    std::set<int> scan_mtp_skipped;
     std::mutex out_mu;
     uint64_t n_rows = 0, n_inexact = 0, n_matrices = 0;
     const int64_t n_tensors = gguf_get_n_tensors(gf);
@@ -154,6 +213,7 @@ int main(int argc, char ** argv) {
         if (!is_up && !is_dn) continue;
         const int layer = amp::amp_parse_layer_idx(name);
         if (layer < a.layer_lo || layer > a.layer_hi) continue;
+        if (layer >= 0 && scan_n_nextn > 0 && scan_n_blocks > scan_n_nextn && (uint32_t) layer >= scan_n_blocks - scan_n_nextn) { scan_mtp_skipped.insert(layer); continue; }
         const ggml_tensor * t = ggml_get_tensor(meta_ctx, cname);
         if (!t || t->type != GGML_TYPE_MXFP4 || t->ne[2] < 2) {
             fprintf(stderr, "ERROR: '%s' is not a 3D MXFP4 expert tensor (type %s); run this on the NATIVE file\n", cname, t ? ggml_type_name(t->type) : "?");
@@ -188,7 +248,7 @@ int main(int argc, char ** argv) {
                     if (!amp::amp_m5_mxfp4_analyze(buf.data(), K, M, a.shift == "pow2" ? amp::AMP_M5_SHIFT_POW2 : amp::AMP_M5_SHIFT_NONE, a.subnormal, rep, &err)) {
                         std::lock_guard<std::mutex> lk(io_mu); fprintf(stderr, "ERROR: %s expert %lld: %s\n", cname, (long long) e, err.c_str()); std::exit(3);
                     }
-                    std::snprintf(line, sizeof(line), "%d\t%lld\tnv4\t%.6g\t%s\t%d\t%d\t%d\t%llu\t%llu\n", layer, (long long) e, rep.energy_lost_rel,
+                    std::snprintf(line, sizeof(line), "%d\t%lld\tnv4\t%.6g\t%s\t%d\t%d\t%d\t%llu\t%llu\t-\n", layer, (long long) e, rep.energy_lost_rel,
                                   is_up ? "up" : "down", rep.exact ? 1 : 0, rep.spread, rep.shift_pow2,
                                   (unsigned long long) rep.n_flushed, (unsigned long long) rep.n_saturated);
                     std::lock_guard<std::mutex> lk(out_mu);
@@ -199,10 +259,17 @@ int main(int argc, char ** argv) {
                     mx->to_float(buf.data(), W.data(), M * K);
                     std::vector<double> hd;
                     if (have_h && amp::AmpCalReader::reconstruct_slice_diag(hg, e, hd) && (int64_t) hd.size() == K) { /* weighted */ } else hd.clear();
+                    if (have_cal && hd.empty() && !a.allow_unweighted) {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        fprintf(stderr, "ERROR: %s expert %lld: --cal was given but its Hessian diagonal is %s; refusing to write an unweighted row. Fix the calibration, or pass --allow-unweighted-proxy (explicit, marked weighted=0)\n",
+                                cname, (long long) e, have_h ? "not reconstructable for this expert" : "missing, failed its checksum or has another shape (group K / expert count)");
+                        std::exit(3);
+                    }
+                    const char * wflag = hd.empty() ? "0" : "1";
                     for (const auto & tr : tiers) {
                         const double bits = std::max(1.25, tr.nominal_bits - 0.5); // data bits without block overhead
                         const double r = proxy_rel_mse(W, K, M, bits, hd.empty() ? nullptr : &hd);
-                        std::snprintf(line, sizeof(line), "%d\t%lld\t%s\t%.6g\t%s\t-\t-\t-\t-\t-\n", layer, (long long) e, tr.name.c_str(), r, is_up ? "up" : "down");
+                        std::snprintf(line, sizeof(line), "%d\t%lld\t%s\t%.6g\t%s\t-\t-\t-\t-\t-\t%s\n", layer, (long long) e, tr.name.c_str(), r, is_up ? "up" : "down", wflag);
                         std::lock_guard<std::mutex> lk(out_mu);
                         out << line;
                         ++n_rows;
@@ -219,6 +286,12 @@ int main(int argc, char ** argv) {
         fflush(stdout);
     }
     out.close();
+    if (!scan_mtp_skipped.empty()) printf("[llama-m5-scan] %zu trailing NextN/MTP routed layer(s) skipped (not part of the trunk inventory)\n", scan_mtp_skipped.size());
+    if (n_matrices == 0) {
+        std::error_code rec; fs::remove(out_tmp, rec);
+        fprintf(stderr, "ERROR: no routed expert matrices were scanned (check --layers and that this is the native NemoChonk file); nothing written\n");
+        return 3;
+    }
     if (!out || !amp::atomic_replace_file(out_tmp, fs::path(a.out))) { fprintf(stderr, "ERROR: could not finish writing '%s'\n", a.out.c_str()); return 3; }
     printf("[llama-m5-scan] mode=%s matrices=%llu rows=%llu", a.mode.c_str(), (unsigned long long) n_matrices, (unsigned long long) n_rows);
     if (a.mode == "nvfp4") printf(" inexact=%llu (%.2f%%)", (unsigned long long) n_inexact, n_matrices ? 100.0 * (double) n_inexact / (double) n_matrices : 0.0);

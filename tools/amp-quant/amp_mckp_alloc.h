@@ -5,6 +5,7 @@
 #include "gguf.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -45,6 +46,14 @@ struct AmpKvCacheProfile {
     uint64_t kv_cache_bytes   = 0; // Exact SJ-KVaRN 4/4 KV + recurrent state bytes at target_ctx
 };
 
+enum AmpLatentFormat : uint8_t {
+    AMP_LATENT_FMT_AUTO   = 0, // Default: safe floor >= 6.5 bpw (AI65NL/AI8H ladder), reserved before expert budgeting
+    AMP_LATENT_FMT_AI65NL = 1, // Pin shared MoE bottlenecks to AI65NL (6.625 bpw)
+    AMP_LATENT_FMT_AI8H   = 2, // Pin shared MoE bottlenecks to AI8H   (8.250 bpw)
+    AMP_LATENT_FMT_BF16   = 3, // Pin shared MoE bottlenecks to source precision (BF16/F16/F32)
+    AMP_LATENT_FMT_OFF    = 4, // Disable shared MoE bottleneck protection (legacy A/B control)
+};
+
 struct AmpAllocOptions {
     double      target_bpw         = 4.0;  // Used when target_total_bytes == 0
     uint64_t    target_total_bytes = 0;    // Exact GGUF payload budget (set directly or via --target-vram)
@@ -67,7 +76,7 @@ struct AmpAllocOptions {
     double      expert_kld_weight  = 1000.0; // with always_on_ai8h (and !experts_ai8h): routed-expert sensitivity multiplier so always-on tensors trim AI8H->AI65NL before calibrated experts drop below AI65NL
     bool        always_on_ai8h     = false; // Fixed AI8H (8.25 bpw) for structural/MTP non-FFN linears; calibrated non-FFN linears (attn, ssm_out, output, latent/routed proj) choose AI65NL vs AI8H; bulk FFN (MoE _exps and dense ffn_{gate,up,down}) stays on main ladder.
     bool        experts_ai8h       = false; // Allow AI8H (8.25 bpw) as a top rung on the MoE expert MCKP ladder (uses true sensitivity weight 1.0)
-    bool        quant_unobserved   = false; // Quantize unobserved non-lookup 2D/3D weights (e.g. MTP layer) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16
+    bool        quant_unobserved   = true;  // Default ON: quantize unobserved non-lookup 2D/3D weights (e.g. MTP layer) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of wasting BF16 bytes
     bool        protect_agentic    = false; // Umbrella compounding-drift protection: implies keep_routers_f32, keep_indexers_bf16, keep_hc_shexp_q8, and protects recurrent/GDN projections >= 6.5 bpw (at >= 4.0 bpw)
     bool        keep_routers_f32   = false; // Keep MoE routers (ffn_gate_inp) in unquantized source precision (F32/BF16) instead of Q8_0
     bool        keep_indexers_bf16 = false; // Keep sparse/Lightning indexers (index_*/indexer.*) in unquantized source precision (BF16/F16/F32)
@@ -81,14 +90,43 @@ struct AmpAllocOptions {
     uint32_t    n_head_kv          = 0;
     uint32_t    head_dim           = 128;
     uint64_t    kv_cache_bytes_exact = 0;  // >0: exact per-layer hybrid/SWA/MLA KV cache bytes from GGUF metadata
+    bool        moe_bucket_auto      = false; // Joint per-layer 2-bucket search inside MCKP (evaluates unsplit + 2-bucket choices)
+    std::unordered_map<int32_t, std::vector<double>> moe_layer_expert_scores; // Optional per-layer expert energy/routing scores
+    uint64_t    header_reserve_bytes   = 16ULL * 1024ULL * 1024ULL; // GGUF header + tensor directory reserve; the encoder raises it to the real input metadata size + the new descriptors
+    bool        allow_positional_split = false; // an importance-ordered split with no usable per-expert scores falls back to expert-ID order ONLY when true (loud)
+    AmpLatentFormat latent_fmt         = AMP_LATENT_FMT_AUTO; // Shared MoE bottleneck target format (--latent-fmt)
+    std::string arch;                  // Model general.architecture (used by format policy table, e.g. Inkling override)
+    bool        allow_exp_formats      = false; // Allow experimental formats (--allow-exp-formats)
+    bool        expert_cache_target    = false; // True when target uses runtime MoE expert cache (guards AIF35 off routed experts)
+    bool        allow_aif35_experts    = false; // Override: allow AIF35_V3/_128 on routed experts even with expert caching
+    bool        require_measured_probes = false; // Fail closed when observed allocatable tensors have missing probe records
+    bool        allow_flat_sens        = false; // Explicit opt-in (--allow-flat-sens) to bypass require_measured_probes
+};
+
+// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
+struct AmpMoeBucketPlan {
+    int32_t               layer_idx   = -1;
+    int64_t               n_expert    = 0;
+    int64_t               n_hot       = 0;
+    int64_t               n_cold      = 0;
+    ggml_type             t_hot       = GGML_TYPE_COUNT;
+    ggml_type             t_cold      = GGML_TYPE_COUNT;
+    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
+    // Optional per-tensor resolved (t_hot, t_cold) for layers with mismatched K_gate vs K_down divisibility
+    std::unordered_map<std::string, std::pair<ggml_type, ggml_type>> per_tensor_types;
+    std::string           order_source;   // what ordered the buckets: "routed-count scores", "pick file" or "POSITIONAL (expert-ID order)"
 };
 
 struct AmpAllocResult {
     bool                                        ok = false;
     std::unordered_map<std::string, ggml_type>  target_types;
+    std::unordered_map<int32_t, AmpMoeBucketPlan> auto_bucket_plans; // Populated for layers split by --moe-bucket-auto
     uint64_t                                    fixed_bytes     = 0;
     uint64_t                                    alloc_bytes     = 0;
     uint64_t                                    total_bytes     = 0;
+    uint64_t                                    external_fixed_bytes = 0; // [M5] expert bytes the caller pinned (part of fixed_bytes)
+    uint64_t                                    min_alloc_bytes = 0; // allocatable tensors at their protection floors
+    uint64_t                                    max_alloc_bytes = 0; // allocatable tensors at the top rung
     uint64_t                                    budget_bytes    = 0;
     double                                      effective_bpw     = 0.0;
     double                                      est_total_kld     = 0.0;
@@ -109,8 +147,29 @@ double amp_mckp_role_gamma(const AmpAllocTensorInfo & ti);
 // Effective bits-per-weight for format ranking and MCKP power-law evaluation.
 double amp_format_eff_bpw(ggml_type type);
 
+// Centralized format policy table (single source of truth across all encoder gates and post-redirect checks).
+enum AmpFmtPolicy : uint8_t {
+    AMP_FMT_QUALIFIED    = 0, // Qualified production format on sm_86 for this (arch, K)
+    AMP_FMT_EXPERIMENTAL = 1, // Experimental / restricted format (opt-in via --allow-exp-formats)
+    AMP_FMT_DEAD         = 2, // Retired / dead format (113..121 on non-Inkling, or unaligned U2_512)
+};
+
+AmpFmtPolicy amp_fmt_policy(ggml_type type, const std::string & arch = "", int64_t K = 0);
+
+// Returns true iff `type` is permitted for `(arch, K)` under `allow_exp_formats`.
+// When false, populates `reason_out` with an actionable diagnostic.
+bool amp_fmt_is_allowed(ggml_type type, const std::string & arch, int64_t K, bool allow_exp_formats,
+                        std::string * reason_out = nullptr);
+
+// Compatibility helper: true iff amp_fmt_policy(type, "", 0) != AMP_FMT_QUALIFIED.
+bool amp_is_experimental_format(ggml_type type);
+
 // Resolve requested format to the fastest hardware-compatible sm_86 type for dims (K, M, E).
-ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64_t E, ggml_type src_type);
+// Applies amp_fmt_is_allowed AFTER every redirect. Returns GGML_TYPE_COUNT if the requested format
+// (or its redirect) is disallowed by policy or incompatible for a <=4.5 bpw format (never silently
+// upsizes blocked 4-bit requests to 6.625/Q6_K/Q8_0).
+ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64_t E, ggml_type src_type,
+                                      bool allow_exp_formats, const std::string & arch = "");
 
 // Shared hardware/shape compatibility predicate for 2D/3D target formats (used by MCKP, --plan-file, and emission).
 // Permits AIT{2,3,4}_U2_512 on 3D MoE (E > 1) when K % 512 == 0; prohibits 640-K AIT{2,3,4}_U2 on 3D.
@@ -134,19 +193,16 @@ AmpAllocResult amp_allocate_mixed_precision(
         const AmpAllocOptions & opts,
         const AmpYaqaReader * yaqa_opt = nullptr);
 
-// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
-struct AmpMoeBucketPlan {
-    int32_t               layer_idx   = -1;
-    int64_t               n_expert    = 0;
-    int64_t               n_hot       = 0;
-    int64_t               n_cold      = 0;
-    ggml_type             t_hot       = GGML_TYPE_COUNT;
-    ggml_type             t_cold      = GGML_TYPE_COUNT;
-    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
-};
-
 // Partition E experts into static fixed-stride hot (top hot_frac by score) and cold buckets,
 // returning a verified bijective u16 perm[E] preserving ascending expert order within each bucket.
+// The ordering must come from somewhere explicit: one score per expert (not flat / not non-finite), or an explicit pick (the listed experts are the
+// HOT set, or the COLD set when pick_is_hot is false; the pick fixes the bucket sizes), or allow_positional (expert-ID order, recorded as POSITIONAL).
+// Anything else is an error: expert-ID order is never a silent fallback (DeepSeek v10 shipped a cold bucket of experts 307..383 that way).
+struct AmpMoeSplitOrder {
+    const std::vector<int64_t> * pick = nullptr;
+    bool                         pick_is_hot      = true;
+    bool                         allow_positional = false;
+};
 bool amp_plan_moe_2bucket_split(
         int32_t                     layer_idx,
         int64_t                     n_expert,
@@ -155,7 +211,15 @@ bool amp_plan_moe_2bucket_split(
         ggml_type                   t_hot,
         ggml_type                   t_cold,
         AmpMoeBucketPlan          & out_plan,
-        std::string               * err_out = nullptr);
+        std::string               * err_out = nullptr,
+        const AmpMoeSplitOrder    * order = nullptr);
+
+// --moe-pick file: {"hot": {"<layer>": [expert ids], ...}} or {"cold": {...}}. Dependency-free parser for exactly that shape.
+struct AmpMoePick {
+    bool                                    is_hot = true;
+    std::map<int32_t, std::vector<int64_t>> layers;
+};
+bool amp_parse_moe_pick(const std::string & text, AmpMoePick & out, std::string * err_out = nullptr);
 
 // Derive B2 GGUF tensor names for a 3D MoE tensor (e.g. "blk.0.ffn_down_exps.weight" ->
 // "blk.0.ffn_down_exps_hot.weight", "blk.0.ffn_down_exps_cold.weight", "blk.0.ffn_exps_perm.weight").

@@ -6,6 +6,7 @@
 #include "ggml-aif175.h"
 #include "ggml-aif25.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-ait.h"
 
 #include <algorithm>
@@ -174,6 +175,11 @@ bool dequant_ai_slab_f32(ggml_type type, const uint8_t * slice_base, int64_t K, 
         return unrotate
             ? ggml_aif25_v3_dequantize_slab(type, slice_base, K, g, dst)
             : ggml_aif25_v3_dequantize_slab_rotated(type, slice_base, K, g, dst);
+    }
+    if (type == GGML_TYPE_AIF35_V3 || type == GGML_TYPE_AIF35_V3_128) {
+        return unrotate
+            ? ggml_aif35_v3_dequantize_slab(type, slice_base, K, g, dst)
+            : ggml_aif35_v3_dequantize_slab_rotated(type, slice_base, K, g, dst);
     }
     if (type == GGML_TYPE_AI65NL) {
         return unrotate

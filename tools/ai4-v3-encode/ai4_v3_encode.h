@@ -7,16 +7,16 @@
 #include <string>
 #include <vector>
 
-// Unified Hardened Fast Encoder (v3 + Full/Intra-Block Hessian-LDLQ) for the locked zero-SMEM sm_86/sm_80 ladder:
-//   - GGML_TYPE_AIT2_U2/512/U(2.025–2.125 bpw, H256/H128, L=16 1MAD C=0xC3CCD12D, ROLL=64)
-//   - GGML_TYPE_AIF25_V3     (2.5625 bpw, type 155, SPAN=256, H256, 46-lvl IH3, ROLL=31)
-//   - GGML_TYPE_AIF25_V3_128 (2.6250 bpw, type 156, SPAN=128, H128, 46-lvl IH3, ROLL=31)
-//   - GGML_TYPE_AIF35_V3     (3.5625 bpw, type 157, SPAN=256, H256, 61-lvl IH4, ROLL=31)
-//   - GGML_TYPE_AIF35_V3_128 (3.6250 bpw, type 158, SPAN=128, H128, 61-lvl IH4, ROLL=31)
-//   - GGML_TYPE_AIT3_U2/512/U(3.025–3.125 bpw, H256/H128, L=16 1MAD C=0x87D8D12D, ROLL=64)
-//   - GGML_TYPE_AIT4_U2/512/U(4.025–4.125 bpw, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
-//   - GGML_TYPE_AIT5_U       (5.1250 bpw, type 114, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
-//   - GGML_TYPE_AI65NL       (6.6250 bpw, type 131, H256/H128, Base-45 NL mirrored 1696 B, intra-128 pairwise LDLQ)
+// Unified Fast Encoder (v3 + Full/Intra-Block Hessian-LDLQ) for the sm_86/sm_80 format ladder:
+// - GGML_TYPE_AIT2_U2/512/U(2.025–2.125 bpw, H256/H128, L=16 1MAD C=0xC3CCD12D, ROLL=64)
+// - GGML_TYPE_AIF25_V3     (2.5625 bpw, type 155, SPAN=256, H256, 46-lvl IH3, ROLL=31)
+// - GGML_TYPE_AIF25_V3_128 (2.6250 bpw, type 156, SPAN=128, H128, 46-lvl IH3, ROLL=31)
+// - GGML_TYPE_AIF35_V3     (3.5625 bpw, type 157, SPAN=256, H256, 61-lvl IH4, ROLL=31)
+// - GGML_TYPE_AIF35_V3_128 (3.6250 bpw, type 158, SPAN=128, H128, 61-lvl IH4, ROLL=31)
+// - GGML_TYPE_AIT3_U2/512/U(3.025–3.125 bpw, H256/H128, L=16 1MAD C=0x87D8D12D, ROLL=64)
+// - GGML_TYPE_AIT4_U2/512/U(4.025–4.125 bpw, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
+// - GGML_TYPE_AIT5_U       (5.1250 bpw, type 114, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
+// - GGML_TYPE_AI65NL       (6.6250 bpw, type 131, H256/H128, Base-45 NL mirrored 1696 B, intra-128 pairwise LDLQ)
 
 enum ai4_v3_ldlq_mode {
     AI4_V3_LDLQ_BLK128     = 0, // Exact inter-128 Block-LDLQ only (0 broken trellis boundaries)
@@ -26,33 +26,52 @@ enum ai4_v3_ldlq_mode {
     AI4_V3_LDLQ_AUTO       = 4, // Default struct mode: AIF25 SUBBLK16/MM; AITk blk128 + MM-Viterbi (CLI balanced/hq defaults select AUTO_BLK8)
     AI4_V3_LDLQ_BLK8       = 5, // Explicit: inter-128 Block-LDLQ + intra-128 8-col tile-to-tile LDLQ for AITk
     AI4_V3_LDLQ_AUTO_BLK8  = 6, // Standard CLI auto: AITk switches to BLK8 on outlier Hessians (max/med>500 or gain>1.5 dB), else MM
+    AI4_V3_LDLQ_SUBBLK8    = 7, // Inter-128 Block-LDLQ + intra-128 8-col (4-pair) windowed Viterbi-LDLQ for AIF25/AIF35 (cross-tile8 coupling)
 };
 
+// Unified driver-policy contract (ai4_v3_encode_opts):
+// - Damping policy: caller builds the Hessian plan with initial damp = max(damp_floor, base_init_damp),
+//   where base_init_damp is 0.025 (H_diag max/med <= 500) or 0.05 (otherwise), raised for rare MoE experts
+//   when evidence counts are available; damp_floor defaults to 0.025 (opt-in --damp-floor for A/B gating).
+//   The encode entry points do NOT read ldlq_damp / auto_damp / cos_guard / use_pis / verify_cpu / verify_all_slabs / min_cos.
+// - Verify policy: verify_cpu=true and verify_all_slabs=true by default (audit every slab; callers with
+//   diagonal Hessian pass h_diag into ai4_v3_verify_dequant_cpu with tiny_row_norm_eps=1e-7 and unwt_cos_floor=0.90).
+// - Approximate speed knobs (mm_reuse_seam, sub16_lookahead) default to exact/lossless values (false, 16).
 struct ai4_v3_encode_opts {
     bool              use_ldlq        = true;
     ai4_v3_ldlq_mode  ldlq_mode       = AI4_V3_LDLQ_AUTO;
-    double            ldlq_damp       = 0.05;   // Relative trace damping (safer default against nullspace spikes)
-    bool              auto_damp       = true;   // Step up damping cleanly if unweighted min_cos < cos_guard
-    double            cos_guard       = 0.945;  // Unweighted slab min_cos guard for adaptive damping
+    double            ldlq_damp       = 0.05;   // driver policy: initial relative trace damping for the caller's plan build
+    bool              auto_damp       = true;   // driver policy: step up damping if min_cos < cos_guard
+    double            cos_guard       = 0.945;  // driver policy: slab min_cos guard for adaptive damping
     int               mm_iters        = 2;      // Intra-128 MM-Viterbi proximal iterations (strictly monotonic)
+    bool              mm_on_subblk    = false;  // Opt-in: run exact-S_ch MM-Viterbi polish on sub8/sub16/sub32 chunks too (strict accept-if-better)
+    bool              mm_reuse_seam   = false;  // Opt-in: reuse initial seam state in MM-Viterbi (guarded by strict accept-if-better)
+    int               sub16_lookahead = 16;     // Opt-in: lookahead pair count for sub8/sub16/sub32 windowed Viterbi-LDLQ (default 16 = exact)
     bool              hess_scale      = true;   // Exact Hessian-weighted optimal scale & full-row polish
     int               refine_passes   = 2;      // Scale + Viterbi refinement passes per span (1 or 2)
     bool              use_psp         = true;   // Full-tile Per-Survivor Processing (per-survivor intra-8 causal prefix carry in AITk Viterbi)
-    bool              use_pis         = false;
-    bool              verify_cpu      = true;
-    double            min_cos         = 0.93;
+    bool              use_pis         = false;  // driver policy (see above)
+    bool              verify_cpu      = true;   // driver policy (see above)
+    bool              verify_all_slabs = true;  // driver policy: audit all slabs by default (unified across tools)
+    double            min_cos         = 0.93;   // driver policy (see above)
+    bool              live_only_ridge = false;  // plan-build policy: apply damping ridge on live columns only (requires dead_col_mask)
+    const uint8_t *   dead_col_mask   = nullptr;// optional [K] mask (1 = verified exact-zero reference column)
     int               n_threads       = 0;
     const float *     row_w           = nullptr; // Optional [M] per-row output importance weights (diag(H_out) for MoE / 2D diag-A)
     int64_t           row_w_len       = 0;       // Safety length check (must equal M when row_w != nullptr)
 };
 
 struct ai4_v3_verify_stats {
-    bool    ok        = false;
-    double  sqnr_db   = 0.0;
-    double  rel_rmse  = 0.0;
-    double  min_cos   = 0.0;
-    int64_t nan_count = 0;
-    size_t  nbytes    = 0;
+    bool    ok                   = false;
+    double  sqnr_db              = 0.0;
+    double  rel_rmse             = 0.0;
+    double  min_cos              = 0.0;
+    int64_t nan_count            = 0;
+    size_t  nbytes               = 0;
+    double  w_sqnr_db            = 0.0;
+    double  w_rel_rmse           = 0.0;
+    double  w_min_cos            = 1.0;
+    bool    used_weighted_verify = false;
 };
 
 // Precomputed FP64 Hessian-LDLQ plan (supports BOTH full H = X^T X and zero-storage diagonal imatrix h_I).
@@ -84,32 +103,28 @@ struct ai4_v3_hess_plan {
     std::vector<float> G_sub32;
 
     // Precomputed per-tile (8-col) exact reverse Cholesky for full-tile Per-Survivor Processing (PSP) on AITk & AIF25_V3:
-    //   - U_tile8 / D_tile8: factored from unconditioned Sk[ct*8..+8] for independent-tile modes (blk128 / AUTO).
-    //   - U_tile8_blk8 / D_tile8_blk8: factored from Schur-conditioned S_ct^{cond} inside G_sub8 (AITk blk8) or G_sub16 (AIF25 subblk16).
+    // - U_tile8 / D_tile8: factored from unconditioned Sk[ct*8..+8] for independent-tile modes (blk128 / AUTO).
+    // - U_tile8_blk8 / D_tile8_blk8: factored from Schur-conditioned S_ct^{cond} inside G_sub8 (AITk blk8) or G_sub16 (AIF25 subblk16).
     std::vector<float> U_tile8;      // [(K/128) * 16 * 8 * 8] FP32
     std::vector<float> D_tile8;      // [(K/128) * 16 * 8] FP32
     std::vector<float> U_tile8_blk8; // [(K/128) * 16 * 8 * 8] FP32
     std::vector<float> D_tile8_blk8; // [(K/128) * 16 * 8] FP32
+    std::vector<float> U_tile8_sub8; // [(K/128) * 16 * 8 * 8] FP32 (AIF25 SUBBLK8 conditioned PSP, coexists with U_tile8_blk8)
+    std::vector<float> D_tile8_sub8; // [(K/128) * 16 * 8] FP32
 
     // Precomputed intra-128 exact 2x2 pairwise reverse Cholesky for AI65NL (Sk = G_pair2 * S_2x2 * G_pair2^T):
-    //   - G_pair2 [(K/128) * 128 * 128] FP32 (upper-block-triangular with 2x2 identity on diag)
-    //   - D_pair2 [(K/128) * 128] FP32 (diagonal weights of the 64 2x2 Schur blocks)
+    // - G_pair2 [(K/128) * 128 * 128] FP32 (upper-block-triangular with 2x2 identity on diag)
+    // - D_pair2 [(K/128) * 128] FP32 (diagonal weights of the 64 2x2 Schur blocks)
     bool               for_ai65nl = false;
     std::vector<float> G_pair2;
     std::vector<float> D_pair2;
 
     // Precomputed intra-128 exact 1x1 scalar reverse Cholesky for AI8H (Sk = G_scalar1 * diag(D_scalar1) * G_scalar1^T):
-    //   - G_scalar1 [(K/128) * 128 * 128] FP32 (upper unit triangular)
-    //   - D_scalar1 [(K/128) * 128] FP32 (Schur diagonal weights for weighted sub-scale search)
+    // - G_scalar1 [(K/128) * 128 * 128] FP32 (upper unit triangular)
+    // - D_scalar1 [(K/128) * 128] FP32 (Schur diagonal weights for weighted sub-scale search)
     bool               for_ai8h = false;
     std::vector<float> G_scalar1;
     std::vector<float> D_scalar1;
-
-    // Rotated Hessian blocks for exact Hessian-weighted scale polish:
-    // - H_rot_blk [(K/rb) * rb * rb] FP32 (always populated)
-    // - H_rot_full [K * K] FP32 (populated when !is_diag_only, for full-row simultaneous scale polish)
-    std::vector<float> H_rot_blk;
-    std::vector<float> H_rot_full;
 };
 
 #ifdef AI4_V3_TEST
@@ -162,9 +177,15 @@ bool ai4_v3_build_hess_plan_fp64(
         const float * pis, ai4_v3_hess_plan & plan_out);
 
 // Build complete FP64 Hessian-LDLQ plan from DIAGONAL imatrix h_I [K] (ZERO KxK allocation, O(K*rb) fast!).
+// When live_only_ridge is true and dead_col_mask [K] is provided, damping ridge lambda is added to live columns only.
 bool ai4_v3_build_hess_plan_diag_fp64(
         const double * h_I_diag, int64_t K, int rb, ggml_type type, double damp,
-        const float * pis, ai4_v3_hess_plan & plan_out);
+        const float * pis, ai4_v3_hess_plan & plan_out,
+        const uint8_t * dead_col_mask = nullptr,
+        bool live_only_ridge = false);
+
+// General deterministic SPD 128x128 max-eigenvalue estimator (safe for Walsh-diagonalizable and full-H matrices).
+double ai4_v3_max_eig_spd_128_cpu(const double * S);
 
 // Build FP64 Block Reverse Cholesky row plan from output Fisher H_O [M, M] (for Two-Sided Wavefront LDLQ).
 bool ai4_v3_build_row_hess_plan_fp64(
@@ -180,6 +201,12 @@ double ai4_v3_eval_twosided_werr_cpu(
 void ai4_v3_finalize_chunk_schur_cpu(
         int64_t bk, const double * Sk_f64, double lam_fallback,
         ai4_v3_hess_plan & plan);
+
+// Checked variant: returns false if any intra-128 sub-block Cholesky fails even after retry with lam_fallback.
+bool ai4_v3_finalize_chunk_schur_checked_cpu(
+        int64_t bk, const double * Sk_f64, double lam_fallback,
+        ai4_v3_hess_plan & plan,
+        double lam_max_override = -1.0);
 
 // Compute exact conditional FP16 span scale minimizing J(d) = d^2 <Q_eff,Q_eff>_S - 2*d <Q_eff,Y_eff>_S
 // over exact d* and +-2 FP16 ULPs (with Q_eff = Q(I+N), Y_eff = Y0 + WN). Returns optimal FP16 code.
@@ -225,13 +252,19 @@ bool ai4_v3_cpu_encode_tensor_twosided(
         uint8_t * dst, size_t dst_nbytes);
 
 // CPU-only roundtrip dequantization & integrity verification through unified libggml.
+// When h_diag [K] is supplied, checks h-weighted cosine against min_cos_thresh alongside unweighted unwt_cos_floor.
+// tiny_row_norm_eps aligns asymmetric-zero tolerance with encode_v3_driver.py (default 1e-7) so legitimately underflowing
+// tiny reference rows do not false-trip while dropped live rows and nonzero-on-exact-zero rows still fail.
 ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
         ggml_type type,
         const float * W_ref,
         const uint8_t * encoded, size_t encoded_nbytes,
         int64_t M, int64_t K,
         double min_cos_thresh = 0.93,
-        bool check_all_slabs = false);
+        bool check_all_slabs = false,
+        const double * h_diag = nullptr,
+        double tiny_row_norm_eps = 1e-7,
+        double unwt_cos_floor = 0.90);
 
 #ifdef GGML_USE_CUDA
 // GPU-accelerated FP64 Block Reverse Cholesky (uses cublasDgemm for 100x faster K=5120/17408 factorization).

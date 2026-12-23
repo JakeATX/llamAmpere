@@ -1,19 +1,18 @@
 #pragma once
 
-// [M5-ENC] Expert tiers for the NemoChonk (Mistral 5 Nano / Flash) encoder.
+// Expert tiers for the NemoChonk (Mistral 5 Nano / Flash) encoder.
 //
 // A tier is the storage format of ONE routed expert (both matrices share the tier): the up matrix
 // (ggml ne = {latent, ff}) and the down matrix (ggml ne = {ff, latent}). NemoChonk experts are
 // squared-ReLU, so there is no gate matrix. Nano: latent 768, ff 4096. Flash: latent 1536, ff 7168.
 //
 // Two jobs live here, both CPU-only and free of any model file:
-//   1. Shape validation that REFUSES with a plain message (no silent re-typing, unlike
-//      amp_resolve_compatible_type, which is still what the old B2 path uses).
-//   2. MXFP4 -> NVFP4 bit repack with a per-expert exactness report. The repack never re-encodes:
-//      every E2M1 nibble is copied; only block scales move, and a block whose scale cannot be
-//      represented is reported (and, only if the policy allows, flushed to zero).
+// 1. Shape validation that REFUSES with a plain message (no silent re-typing, unlike
+// amp_resolve_compatible_type, which is still what the old B2 path uses).
+// 2. MXFP4 -> NVFP4 bit repack with a per-expert exactness report. The repack never re-encodes:
+// every E2M1 nibble is copied; only block scales move, and a block whose scale cannot be
+// represented is reported (and, only if the policy allows, flushed to zero).
 //
-// UNCOMPILED beyond `g++ -fsyntax-only` until the coordinator arranges a build.
 
 #include "ggml.h"
 
@@ -48,6 +47,10 @@ std::string amp_m5_tier_names();
 // instead, e.g. "tier 'ait2': AIT2_U2_512 needs K % 512 == 0 but ffn_up_exps has K=768 ...".
 bool amp_m5_validate_tier(const AmpM5Tier & tier, const AmpM5ExpertShape & shape, std::string * err);
 
+// Checks centralized format policy (dead/experimental + AIF35 expert-cache guard) for both matrices of an M5 tier.
+bool amp_m5_check_tier_policy(const AmpM5Tier & tier, const AmpM5ExpertShape & shape, const std::string & arch,
+                              bool allow_exp_formats, bool allow_aif35_experts, std::string * err = nullptr);
+
 // Exact bytes of one expert (up + down) in this tier; 0 if the tier does not fit the shape.
 uint64_t amp_m5_tier_expert_bytes(const AmpM5Tier & tier, const AmpM5ExpertShape & shape);
 
@@ -55,9 +58,9 @@ uint64_t amp_m5_tier_expert_bytes(const AmpM5Tier & tier, const AmpM5ExpertShape
 // MXFP4 -> NVFP4 repack
 // ---------------------------------------------------------------------------------------------
 // ggml MXFP4: block of 32 = { u8 E8M0 scale code x, 16 bytes of nibbles }, scale = 2^(x-128) applied to
-//   the doubled E2M1 table; nibble j (low) is element j, nibble j (high) is element j+16.
+// the doubled E2M1 table; nibble j (low) is element j, nibble j (high) is element j+16.
 // ggml NVFP4: block of 64 = { 4 x u8 UE4M3 scale, 32 bytes }, one scale per 16 elements, scale = the
-//   ggml_ue4m3_to_fp32 value; sub-block s byte j low nibble = element j, high nibble = element j+8.
+// ggml_ue4m3_to_fp32 value; sub-block s byte j low nibble = element j, high nibble = element j+8.
 // A UE4M3 code can hold 2^p exactly for p in [-10, 7] (subnormal codes give 2^-10, 2^-9, 2^-8;
 // normal codes give 2^-7 .. 2^7). 18 binades. With allow_subnormal=false the window is [-7, 7].
 

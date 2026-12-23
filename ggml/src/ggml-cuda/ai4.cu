@@ -16,6 +16,7 @@
 #include "ai4-exp-turbo.cuh"
 #include "ai4-decode-fast.cuh"
 #include "ai4-qwen4-fast.cuh"
+#include "q4fast-v10-moe.cuh"
 #include "ai4-turbo-ids.cuh"
 #include "ai4-swiglu-epi.cuh"
 #include "ait5a16.cuh"
@@ -3121,8 +3122,9 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int8_t * const xq = pre ? pre_q : q_buf.get();
     const float  * const xs = pre ? pre_s : s_buf.get();
 
-    // [B1] Ampere SM 8.0+ fast 4-warp 3D MoE decode for AIT{2,3,4}_U2_512 (N = 1..8, n_pairs <= 64, K % 512 == 0).
-    if (!fd_first && !fused && sms && u2_512 && n_tok <= 8 &&
+    // [B1] Ampere SM 8.0+ fast 4-warp 3D MoE decode for AIT{2,3,4}_U2_512 (N = 1..8, or 1..32 with Q4_V10_U2_DGROUP).
+    if (!fd_first && !fused && sms && u2_512 &&
+            (n_tok <= 8 || (ggml_cuda_q4_v10_u2_dgroup_enabled() && n_tok <= 32)) &&
             ggml_cuda_ai4_u2_512_decode_id_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11, n_expert, y_into != nullptr)) {
         CUDA_CHECK(cudaGetLastError());
         GGML_CUDA_PATH_FAM("ai4-u2-512-moe", "mul_mat_id", src0, n_tok);

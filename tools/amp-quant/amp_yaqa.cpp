@@ -1281,7 +1281,7 @@ struct AmpReverseTape::Impl {
     static constexpr uint8_t CAP_NEED_VAL = 1u;
     static constexpr uint8_t CAP_NEED_AUX = 2u;
 
-    // [M5-ENC] Attention masks larger than this many elements are NOT captured, and the FLASH_ATTN_EXT backward then runs
+    // Attention masks larger than this many elements are NOT captured, and the FLASH_ATTN_EXT backward then runs
     // without a mask. For a sparse-attention model (NemoChonk: top-2048 of the context, selected per query) that means a dense
     // gradient. T queries x kv_len must stay under this, or raise it with AMP_YAQA_MAX_MASK_ELEMS (4 bytes per element host RAM
     // per sparse layer node). Default unchanged.
@@ -1290,11 +1290,11 @@ struct AmpReverseTape::Impl {
         const long long v = e ? std::atoll(e) : 0;
         return v > 0 ? (int64_t) v : (int64_t) 8388608;
     }();
-    // [M5-ENC] AMP_YAQA_REQUIRE_MASK=1 (set by llama-amp-quantize for NemoChonk): a supplied attention mask that was NOT captured
+    // AMP_YAQA_REQUIRE_MASK=1 (set by llama-amp-quantize for NemoChonk): a supplied attention mask that was NOT captured
     // (too many elements) is an error in strict mode instead of a silent dense-attention gradient. Off by default because for plain
     // causal attention the null-mask path is exact (causality comes from pos_offset).
     bool                            require_mask        = [] { const char * e = std::getenv("AMP_YAQA_REQUIRE_MASK"); return e && e[0] == '1'; }();
-    // [M5-ENC] AMP_YAQA_M5_OPS=1: LayerNorm backward and left-pad PAD backward. Off = the exact previous behaviour (LayerNorm unhandled, PAD slices from 0).
+    // AMP_YAQA_M5_OPS=1: LayerNorm backward and left-pad PAD backward. Off = the exact previous behaviour (LayerNorm unhandled, PAD slices from 0).
     bool                            m5_ops              = [] { const char * e = std::getenv("AMP_YAQA_M5_OPS"); return e && e[0] == '1'; }();
     double                          cb_d2h_ms           = 0.0;
     int32_t                         cap_nodes_taken     = 0;
@@ -1308,6 +1308,8 @@ struct AmpReverseTape::Impl {
     std::unordered_set<std::string> target_weights;
     std::vector<TapeNode>           nodes;
     std::unordered_map<const ggml_tensor *, size_t> ptr_to_idx;
+    std::unordered_map<std::string, size_t>         name_to_idx; // bridges ggml_backend_sched "<backend>#<orig>#<copy>" split copies
+    int                                             sched_copies_bridged = 0;
     std::unordered_map<const ggml_tensor *, std::vector<float>> small_weight_cache;
     std::mutex                      mu;
 
@@ -1442,9 +1444,38 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
                 nd.ne[d] = t->ne[d];
                 nd.nb[d] = t->nb[d];
             }
-            for (int s = 0; s < 10; ++s) nd.src[s] = t->src[s];
-            nd.view_src  = t->view_src;
+            auto resolve_copy = [&](const ggml_tensor * sp) -> const ggml_tensor * {
+                if (!sp || imp.ptr_to_idx.find(sp) != imp.ptr_to_idx.end() || imp.is_model_weight(sp) || !sp->name[0]) {
+                    return sp;
+                }
+                // ggml_backend_sched names cross-backend activation copies "<backend>#<orig_name>#<copy_idx>".
+                const std::string sn(sp->name);
+                const size_t p1 = sn.find('#');
+                const size_t p2 = sn.rfind('#');
+                if (p1 == std::string::npos || p2 == std::string::npos || p2 <= p1 + 1 || p2 + 1 >= sn.size()) {
+                    return sp;
+                }
+                for (size_t q = p2 + 1; q < sn.size(); ++q) {
+                    if (sn[q] < '0' || sn[q] > '9') return sp;
+                }
+                const std::string orig_nm = sn.substr(p1 + 1, p2 - p1 - 1);
+                auto nit = imp.name_to_idx.find(orig_nm);
+                if (nit == imp.name_to_idx.end()) return sp;
+                const auto & ond = imp.nodes[nit->second];
+                if (ond.type == sp->type &&
+                    ond.ne[0] == sp->ne[0] && ond.ne[1] == sp->ne[1] &&
+                    ond.ne[2] == sp->ne[2] && ond.ne[3] == sp->ne[3]) {
+                    ++imp.sched_copies_bridged;
+                    return ond.ptr;
+                }
+                return sp;
+            };
+            for (int s = 0; s < 10; ++s) nd.src[s] = resolve_copy(t->src[s]);
+            nd.view_src  = resolve_copy(t->view_src);
             nd.view_offs = t->view_offs;
+            if (!nd.name.empty()) {
+                imp.name_to_idx[nd.name] = idx;
+            }
             imp.nodes.push_back(std::move(nd));
             imp.ptr_to_idx[t] = idx;
         }
@@ -1581,6 +1612,8 @@ double AmpReverseTape::run_sequence_backward_draws(
     const auto seq_t0 = std::chrono::steady_clock::now();
     imp.nodes.clear();
     imp.ptr_to_idx.clear();
+    imp.name_to_idx.clear();
+    imp.sched_copies_bridged = 0;
     imp.small_weight_cache.clear();
     imp.pos_offset = 0;
     imp.cb_d2h_ms  = 0.0;
@@ -1823,9 +1856,9 @@ double AmpReverseTape::run_sequence_backward_draws(
     const double ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
     ms_elem = std::max(0.0, ms_total - ms_fwd - ms_logit_lm - imp.ms_mulmat_deq - imp.ms_mulmat_gemm - imp.ms_hooks - imp.ms_flash);
     if (imp.profile_first_seq && (imp.seq_call_count <= 4 || imp.seq_call_count == 9)) {
-        printf("[amp-tape-profile] seq=%d (T=%d, pre=%d, draws=%d, cap=%d/%zu): total=%.0fms | fwd=%.0fms (cb_d2h=%.0fms) | logit+lm=%.0fms (gpu=%d) | "
+        printf("[amp-tape-profile] seq=%d (T=%d, pre=%d, draws=%d, cap=%d/%zu, bridged=%d): total=%.0fms | fwd=%.0fms (cb_d2h=%.0fms) | logit+lm=%.0fms (gpu=%d) | "
                "mm_deq=%.0fms mm_gemm=%.0fms (wcache=%d direct=%d) | hooks=%.0fms | flash=%.0fms (gpu=%d) | elem=%.0fms\n",
-               imp.seq_call_count, n_tok, n_prefix, eff_draws, imp.cap_nodes_taken, imp.nodes.size(), ms_total, ms_fwd, imp.cb_d2h_ms,
+               imp.seq_call_count, n_tok, n_prefix, eff_draws, imp.cap_nodes_taken, imp.nodes.size(), imp.sched_copies_bridged, ms_total, ms_fwd, imp.cb_d2h_ms,
                ms_logit_lm, gpu_logit_used, imp.ms_mulmat_deq, imp.ms_mulmat_gemm,
                imp.gpu_wcache_hits, imp.gpu_direct_hits, imp.ms_hooks, imp.ms_flash, imp.gpu_flash_hits, ms_elem);
         fflush(stdout);
@@ -1850,6 +1883,8 @@ bool AmpReverseTape::eval_cgraph_backward(
     auto & imp = *impl_;
     imp.nodes.clear();
     imp.ptr_to_idx.clear();
+    imp.name_to_idx.clear();
+    imp.sched_copies_bridged = 0;
     imp.small_weight_cache.clear();
     imp.pos_offset = 0;
     imp.cb_d2h_ms = 0.0;
@@ -2039,8 +2074,32 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         bool op_handled = false;
         switch (nd.op) {
             case GGML_OP_ADD: {
-                if (nd.src[0]) accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
-                if (nd.src[1]) accum_broadcast(grads, nd.src[1], nd.src[1]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                if (hooks.on_bias) {
+                    auto emit_add_src = [&](const ggml_tensor * src) {
+                        if (!src) return;
+                        const ggml_tensor * w = unwrap_weight_tensor(src);
+                        const bool is_1d_bias = w && imp.is_model_weight(w) &&
+                            w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                            src->ne[0] == w->ne[0] && src->ne[1] == 1 && src->ne[2] == 1 && src->ne[3] == 1 &&
+                            (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16);
+                        if (is_1d_bias) {
+                            std::unordered_map<const ggml_tensor *, std::vector<float>> tmp_g;
+                            accum_broadcast(tmp_g, w, w->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                            const auto it_g = tmp_g.find(w);
+                            if (it_g != tmp_g.end() && (int64_t) it_g->second.size() == w->ne[0]) {
+                                const std::string wn = GraphInspector::canonical_tensor_name(w->name);
+                                hooks.on_bias(wn, w, it_g->second.data(), w->ne[0]);
+                            }
+                            return;
+                        }
+                        accum_broadcast(grads, src, src->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                    };
+                    emit_add_src(nd.src[0]);
+                    emit_add_src(nd.src[1]);
+                } else {
+                    if (nd.src[0]) accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                    if (nd.src[1]) accum_broadcast(grads, nd.src[1], nd.src[1]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                }
                 op_handled = (nd.src[0] != nullptr);
                 break;
             }
@@ -2314,7 +2373,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     }
                     break;
                 }
-                // [M5-ENC] LayerNorm (mean + variance, no weight: weight and bias are separate MUL / ADD nodes). Needed by the
+                // LayerNorm (mean + variance, no weight: weight and bias are separate MUL / ADD nodes). Needed by the
                 // NemoChonk sparse-attention indexer (indexer_q_norm / indexer_k_norm are LLM_NORM with bias).
                 // y = (x - mu) * inv_std,  inv_std = 1 / sqrt(var + eps);  dx = inv_std * (g - mean(g) - y * mean(g * y)).
                 int64_t xn[4] = {};
@@ -3392,7 +3451,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 if (nd.src[0]) {
                     const int64_t * sne = nd.src[0]->ne;
                     const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
-                    // [M5-ENC] left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
+                    // left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
                     // along the update axis). Circular padding is not a plain slice: leave it unhandled so strict mode says so.
                     // Without AMP_YAQA_M5_OPS this is exactly the previous code: right padding only, left pads read as zero.
                     const int64_t lp[4] = { imp.m5_ops ? nd.op_params[0] : 0, imp.m5_ops ? nd.op_params[2] : 0,
@@ -4827,7 +4886,7 @@ std::string amp_compute_yaqa_cache_hex(
     ysha.update_pod(y_kcb);
     ysha.update_pod(y_moe);
     ysha.update_pod(y_strict);
-    {   // [M5-ENC] results collected under another sparse-mask policy are a different measurement; empty tag (switch off) keeps old keys
+    {   // results collected under another sparse-mask policy are a different measurement; empty tag (switch off) keeps old keys
         const std::string tag = amp_yaqa_mask_policy_tag();
         if (!tag.empty()) ysha.update_str(tag);
     }
@@ -4867,10 +4926,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         return sum;
     }
     if (model_sha != cal.meta().model_sha256 || model_sz != cal.meta().model_file_size) {
-        sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model";
-        return sum;
+        std::string xnote, xerr;
+        if (!opts.allow_cross_precision_cal) {
+            sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (cross-precision reuse needs explicit --allow-cross-precision-cal)";
+            return sum;
+        }
+        if (!amp_cal_accepts_cross_precision(cal.meta(), opts.model_path, opts.ple_path, &xnote, &xerr)) {
+            sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (" + xerr + ")";
+            return sum;
+        }
+        std::fprintf(stderr, "[yaqa] .ampcal accepted across precisions: %s\n", xnote.c_str());
     }
-    if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION) &&
+    if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION_V3) &&
         (ple_sha != cal.meta().ple_sha256 || ple_sz != cal.meta().ple_file_size)) {
         sum.error_msg = "YAQA .ampcal external PLE fingerprint mismatch (recalibrate with current --ple)";
         return sum;
@@ -5343,7 +5410,21 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
             const uint32_t gid = cal.find_group_for_tensor(tr.name);
             AmpHessGroupData hg;
-            const bool hg_ok = (gid != UINT32_MAX && cal.load_hess_group(gid, hg) && hg.K == ts.K);
+            std::string herr;
+            bool hg_ok = false;
+            if (gid != UINT32_MAX) {
+                if (!cal.load_hess_group(gid, hg, &herr)) {
+                    fprintf(stderr, "[amp-yaqa] ERROR: failed loading Hessian group %u for '%s': %s\n",
+                            gid, tr.name.c_str(), herr.c_str());
+                    ofs.close();
+                    std::error_code ec; fs::remove(tmp_p, ec);
+                    llama_free(lctx);
+                    llama_model_free(model);
+                    sum.error_msg = "failed loading Hessian group for '" + tr.name + "': " + herr;
+                    return sum;
+                }
+                hg_ok = (hg.K == ts.K);
+            }
             ts.b_raw_mean = hg_ok ? compute_cal_raw_b_mean(hg) : 1.0;
             ts.single_pass_only = fixed_cal_b_fast || ts.unaligned_moe_b ||
                                   (opts.keep_cal_b && opts.level == AMP_YAQA_TOKEN && ts.is_moe && hg_ok);

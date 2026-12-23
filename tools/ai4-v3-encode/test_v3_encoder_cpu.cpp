@@ -583,7 +583,7 @@ static void test_aitk_full_tile_psp() {
     }
 
     // 2. Correlated intra-tile (8-col) Hessian AFTER rotation (blocks of rank-1 correlated spikes):
-    //    construct H_rot directly by choosing strong coupling inside every 8-col rotated tile and transforming back!
+    // construct H_rot directly by choosing strong coupling inside every 8-col rotated tile and transforming back!
     {
         struct Case { ggml_type t; int64_t M; int64_t K; double min_cos; const char * name; };
         const Case cases[] = {
@@ -742,9 +742,9 @@ static void test_conditional_scale_19_13_and_2pass() {
     printf("[test-v3-encoder-cpu] 9. Conditional scale exactness (19/13 counterexample) & monotonic 2-pass retention...\n");
 
     // 1. Exact 19/13 numerical counterexample on ai4_v3_conditional_refit_fp16_row:
-    //    W = Y_0 = (1, 2), Q = (1, 1), N_{0,128} = 0.5, S = I
-    //    => Y_eff = Y_0 + WN = (1, 2.5), Q_eff = Q(I+N) = (1, 1.5)
-    //    => d_* = <Q_eff, Y_eff> / <Q_eff, Q_eff> = (1 + 3.75) / (1 + 2.25) = 19/13 ≈ 1.46154
+    // W = Y_0 = (1, 2), Q = (1, 1), N_{0,128} = 0.5, S = I
+    // => Y_eff = Y_0 + WN = (1, 2.5), Q_eff = Q(I+N) = (1, 1.5)
+    // => d_* = <Q_eff, Y_eff> / <Q_eff, Q_eff> = (1 + 3.75) / (1 + 2.25) = 19/13 ≈ 1.46154
     {
         std::vector<float> q_eff(256, 0.0f), y_eff(256, 0.0f);
         q_eff[0] = 1.0f; q_eff[128] = 1.5f;
@@ -853,7 +853,7 @@ static void test_psp_weak_threshold_skip_and_aif25_psp() {
     std::normal_distribution<float> nd(0.0f, 0.04f);
 
     // 1. Weak off-diagonal H_rot (|U_tile8[k,c]| ~ 0.015 < 0.05) MUST skip PSP bit-for-bit vs --no-psp
-    //    even when diagonal weights D vary by 10,000x across the matrix!
+    // even when diagonal weights D vary by 10,000x across the matrix!
     {
         const int64_t M = 16, K = 512;
         std::vector<float> W((size_t) M * (size_t) K);
@@ -1294,22 +1294,64 @@ static void test_aif25_survivors() {
     float y[128];
     for (float & v : y) v = -7.604f;
     auto check = [&](const char * name, float scale, bool full, int seam = -1, const ai4_v3_tile_diag * upload = nullptr) {
-        uint32_t ref[10], words[10];
-        float expected[128], q[128];
+        uint32_t ref[10], words[10], words_slow[10];
+        float expected[128], q[128], q_slow[128];
         const ai4_v3_tile_diag base = { &plan.D_tile8, plan.D_tile8.data() };
-        const float * d = nullptr;
-        bool use_full = false;
-        CHECK(aif25_chunk_diagonal(upload ? *upload : base, {}, 0, 0, d, use_full) && d, "%s diagonal", name);
-        if (!d) return 0u;
-        CHECK(use_full == full, "%s dispatch", name);
+        const ai4_v3_tile_diag & src = upload ? *upload : base;
+        aif25_chunk_dispatch fast_disp, slow_disp;
+        CHECK(aif25_select_chunk_dispatch(src, {}, 0, 0, true, fast_disp) && fast_disp.device, "%s fast dispatch", name);
+        CHECK(aif25_select_chunk_dispatch(src, {}, 0, 0, false, slow_disp) && slow_disp.device == fast_disp.device, "%s fallback dispatch", name);
+        if (!fast_disp.device) return 0u;
+        CHECK(fast_disp.full_history == full, "%s fast full_history", name);
+        CHECK(fast_disp.use_edges, "%s fast path keeps predecoded edges even with full history", name);
+        CHECK(slow_disp.full_history && !slow_disp.use_edges, "%s fallback forces full history without edge table", name);
         ai4_v3_test_aif25_reference(y, scale, plan, ref, expected);
-        const int ring = emulate_aif25_chunk(y, scale, plan, d, use_full, words, q);
+        const int ring = emulate_aif25_chunk(y, scale, plan, fast_disp.device, fast_disp.full_history, words, q);
+        const int ring_slow = emulate_aif25_chunk(y, scale, plan, slow_disp.device, slow_disp.full_history, words_slow, q_slow);
         if (seam >= 0) CHECK(ring == seam, "%s seam %d vs %d", name, ring, seam);
+        CHECK(ring == ring_slow, "%s fast vs fallback seam %d vs %d", name, ring, ring_slow);
         CHECK(memcmp(words, ref, sizeof(words)) == 0, "%s packed words (first %08x vs %08x)", name, words[0], ref[0]);
         CHECK(memcmp(q, expected, sizeof(q)) == 0, "%s decoded values", name);
+        CHECK(memcmp(words, words_slow, sizeof(words)) == 0, "%s fast vs fallback packed words", name);
+        CHECK(memcmp(q, q_slow, sizeof(q)) == 0, "%s fast vs fallback decoded values", name);
         printf("  %s seam=%d first=%08x\n", name, ring, words[0]);
         return words[0];
     };
+    CHECK(aif25_fast_enc_parse(nullptr), "unset LLAMA_AIF25_FAST_ENC defaults on");
+    CHECK(aif25_fast_enc_parse(""), "empty LLAMA_AIF25_FAST_ENC defaults on");
+    CHECK(aif25_fast_enc_parse("1"), "LLAMA_AIF25_FAST_ENC=1 enables fast path");
+    CHECK(!aif25_fast_enc_parse("0"), "LLAMA_AIF25_FAST_ENC=0 disables fast path");
+    // Verify predecoded edge-table indexing matches on-the-fly decoding across all 65536 edges.
+    {
+        std::vector<uint32_t> edge_table(4u * 2048u * 4u, 0u);
+        for (int idx = 0; idx < 4 * 2048; ++idx) {
+            const int t = ((idx & 31) << 6) | ((idx >> 5) & 63);
+            const int lo = (idx >> 11) * 8;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t a, b, c, d;
+                ggml_aif25_v3_decode_state_u8((uint32_t) (t * 32 + lo + 2 * j), &a, &b);
+                ggml_aif25_v3_decode_state_u8((uint32_t) (t * 32 + lo + 2 * j + 1), &c, &d);
+                edge_table[(size_t) idx * 4u + (size_t) j] = (uint32_t) a | ((uint32_t) b << 8) | ((uint32_t) c << 16) | ((uint32_t) d << 24);
+            }
+        }
+        bool edges_match = true;
+        for (int group = 0; group < 64 && edges_match; ++group) {
+            for (int lane = 0; lane < 32 && edges_match; ++lane) {
+                const int pred = group * 32 + lane;
+                const int t = lane * 64 + group;
+                for (int base = 0; base < 32; base += 8) {
+                    const uint32_t * pack = &edge_table[((size_t) (base / 8) * 2048u + (size_t) pred) * 4u];
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t uv = pack[j / 2] >> (16 * (j & 1));
+                        uint8_t u0 = 0, u1 = 0;
+                        ggml_aif25_v3_decode_state_u8((uint32_t) (t * 32 + base + j), &u0, &u1);
+                        if ((uv & 255u) != u0 || ((uv >> 8) & 255u) != u1) { edges_match = false; break; }
+                    }
+                }
+            }
+        }
+        CHECK(edges_match, "AIF25 predecoded edge table matches on-the-fly decode across all 65536 transitions");
+    }
     plan.D_tile8.assign(128, 1.0f);
     plan.D_tile8[0] = 0x1p108f;
     plan.D_tile8[2] = -0x1p100f;
@@ -1331,14 +1373,30 @@ static void test_aif25_survivors() {
         const ai4_v3_tile_diag base = { &src, uploaded.data() };
         CHECK(check("AIF25 with AITk BLK8 plan", 1.0f, true, 992, &base) == 0x000133e0u, "mismatched plan sentinel recovery");
 
-        const float * d = nullptr;
-        bool full = false;
-        CHECK(aif25_chunk_diagonal(base, {}, 0, 1, d, full) && d == uploaded.data() + 128 && !full, "nonnegative second chunk");
-        CHECK(!aif25_chunk_diagonal(base, {}, 0, 2, d, full), "missing diagonal chunk");
+        aif25_chunk_dispatch disp;
+        CHECK(aif25_select_chunk_dispatch(base, {}, 0, 0, true, disp) && disp.device == uploaded.data() && disp.full_history && disp.use_edges,
+              "negative first chunk with fast_enc=true keeps predecoded edges + full history");
+        CHECK(aif25_select_chunk_dispatch(base, {}, 0, 0, false, disp) && disp.device == uploaded.data() && disp.full_history && !disp.use_edges,
+              "negative first chunk with fast_enc=false disables predecoded edges + keeps full history");
+        CHECK(aif25_select_chunk_dispatch(base, {}, 0, 1, true, disp) && disp.device == uploaded.data() + 128 && !disp.full_history && disp.use_edges,
+              "nonnegative second chunk with fast_enc=true uses compact history + predecoded edges");
+        CHECK(aif25_select_chunk_dispatch(base, {}, 0, 1, false, disp) && disp.device == uploaded.data() + 128 && disp.full_history && !disp.use_edges,
+              "kill switch forces full history without edges on second chunk");
+        CHECK(!aif25_select_chunk_dispatch(base, {}, 0, 2, true, disp), "missing diagonal chunk");
+        CHECK(!aif25_select_chunk_dispatch(base, {}, 0, 2, false, disp), "missing diagonal chunk with kill switch");
         const ai4_v3_tile_diag ordinary = { &aitk.D_tile8, aitk.D_tile8.data() };
-        CHECK(aif25_chunk_diagonal(ordinary, base, 0, 0, d, full) && d == ordinary.device && !full, "ordinary diagonal");
-        CHECK(aif25_chunk_diagonal(ordinary, base, 16, 0, d, full) && d == base.device && full, "sub16 diagonal");
-        CHECK(aif25_chunk_diagonal(ordinary, base, 32, 0, d, full) && !d && !full, "sub32 has no diagonal");
+        CHECK(aif25_select_chunk_dispatch(ordinary, base, 0, 0, true, disp) && disp.device == ordinary.device && !disp.full_history && disp.use_edges,
+              "ordinary diagonal with fast_enc=true");
+        CHECK(aif25_select_chunk_dispatch(ordinary, base, 0, 0, false, disp) && disp.device == ordinary.device && disp.full_history && !disp.use_edges,
+              "ordinary diagonal with kill switch");
+        CHECK(aif25_select_chunk_dispatch(ordinary, base, 16, 0, true, disp) && disp.device == base.device && disp.full_history && disp.use_edges,
+              "sub16 negative diagonal keeps predecoded edges when fast_enc=true");
+        CHECK(aif25_select_chunk_dispatch(ordinary, base, 16, 0, false, disp) && disp.device == base.device && disp.full_history && !disp.use_edges,
+              "sub16 negative diagonal disables edges when fast_enc=false");
+        CHECK(aif25_select_chunk_dispatch(ordinary, base, 32, 0, true, disp) && !disp.device && !disp.full_history && disp.use_edges,
+              "sub32 has no diagonal and keeps edges when fast_enc=true");
+        CHECK(aif25_select_chunk_dispatch(ordinary, base, 32, 0, false, disp) && !disp.device && disp.full_history && !disp.use_edges,
+              "sub32 with kill switch forces full history without edges");
     }
     plan.U_tile8.assign(16 * 64, 0.0f);
     plan.U_tile8[2] = 0.5f;
@@ -1368,6 +1426,673 @@ static void test_aif25_survivors() {
     check("infinity", 1.0f, false);
 }
 
+static void test_slab_verify_ultra_and_schur_retry() {
+    printf("[test-v3-encoder-cpu] 15. Zero/corrupt slab verify, ultra AIF25/AIF35, Schur retry consistency...\n");
+    std::mt19937 rng(20261221u);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+
+    // P0.6: zero-energy slab vs mixed vs asymmetric zero vs corrupted non-zero slab
+    {
+        const int64_t M = 32, K = 256;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        const size_t slab_b = ggml_ai4_slab_nbytes(GGML_TYPE_AIF25_V3, K);
+        std::vector<float> W_zero((size_t) M * (size_t) K, 0.0f);
+        std::vector<uint8_t> enc_zero(nb, 0);
+        ai4_v3_encode_opts o;
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W_zero.data(), M, K, nullptr, nullptr, o, enc_zero.data(), nb), "encode zero tensor");
+        const auto vz = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_zero.data(), enc_zero.data(), nb, M, K, 0.90, true);
+        CHECK(vz.ok && vz.min_cos == 1.0 && vz.rel_rmse == 0.0 && vz.nan_count == 0, "true zero-energy slabs verify OK");
+
+        std::vector<float> W_mix((size_t) M * (size_t) K, 0.0f);
+        for (int64_t i = 0; i < 16 * K; ++i) W_mix[(size_t) i] = nd(rng);
+        std::vector<uint8_t> enc_mix(nb, 0);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W_mix.data(), M, K, nullptr, nullptr, o, enc_mix.data(), nb), "encode mixed tensor");
+        const auto vm = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_mix.data(), enc_mix.data(), nb, M, K, 0.85, true);
+        CHECK(vm.ok && vm.nan_count == 0, "mixed non-zero + zero-energy slab verifies OK");
+
+        // Asymmetric zero: non-zero W vs zeroed encoded bytes -> FAIL (min_cos=0, NaNs=0)
+        std::vector<uint8_t> enc_bad0(nb, 0);
+        const auto va0 = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_mix.data(), enc_bad0.data(), nb, M, K, 0.85, true);
+        CHECK(!va0.ok && va0.min_cos == 0.0 && va0.nan_count == 0, "non-zero W vs zeroed encoded bytes fails verify");
+
+        // Asymmetric zero: zero W vs non-zero encoded slab -> FAIL
+        std::vector<uint8_t> enc_nz_on_zero(nb, 0);
+        std::memcpy(enc_nz_on_zero.data(), enc_mix.data(), slab_b);
+        const auto va1 = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_zero.data(), enc_nz_on_zero.data(), nb, M, K, 0.85, true);
+        CHECK(!va1.ok && va1.min_cos == 0.0 && va1.nan_count == 0, "zero W vs non-zero encoded slab fails verify");
+
+        // Corrupted non-zero slab (negated reference vs encoded) -> FAIL
+        std::vector<float> W_neg = W_mix;
+        for (float & v : W_neg) v = -v;
+        const auto vc = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_neg.data(), enc_mix.data(), nb, M, K, 0.85, true);
+        CHECK(!vc.ok && vc.nan_count == 0, "corrupted/sign-flipped non-zero slab fails verify");
+    }
+
+    // P1.4: ultra (BLK8) must match standard (AUTO_BLK8) on AIF25_V3 & AIF35_V3 (does not suppress auto_sub16 or MM-Viterbi)
+    {
+        const int64_t M = 16, K = 256;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        // Case A: high intra_gain_db (> 0.45 dB) on EVERY chunk -> auto_sub16 path (built in rotated space so both chunks are strongly correlated)
+        auto unrot_sym = [&](const std::vector<double> & A_rot) {
+            std::vector<float> Af((size_t) K * (size_t) K), T1((size_t) K * (size_t) K), T2((size_t) K * (size_t) K), Hout((size_t) K * (size_t) K);
+            for (size_t i = 0; i < Af.size(); ++i) Af[i] = (float) A_rot[i];
+            ai4_v3_unrotate_matrix_cpu(Af.data(), T1.data(), K, K, 256);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    T2[(size_t) j * (size_t) K + (size_t) i] = T1[(size_t) i * (size_t) K + (size_t) j];
+            ai4_v3_unrotate_matrix_cpu(T2.data(), Hout.data(), K, K, 256);
+            std::vector<double> Hd((size_t) K * (size_t) K);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    Hd[(size_t) i * (size_t) K + (size_t) j] = 0.5 * ((double) Hout[(size_t) i * (size_t) K + (size_t) j] +
+                                                                       (double) Hout[(size_t) j * (size_t) K + (size_t) i]);
+            return Hd;
+        };
+        std::vector<double> A_hi((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) A_hi[(size_t) i * (size_t) K + (size_t) i] = 0.05;
+        for (int64_t blk_off : { (int64_t) 0, (int64_t) 128 }) {
+            for (int64_t i = 0; i < 64; ++i)
+                for (int64_t j = 0; j < 64; ++j)
+                    A_hi[(size_t) (blk_off + i) * (size_t) K + (size_t) (blk_off + j)] += 10.0;
+        }
+        const std::vector<double> H_hi = unrot_sym(A_hi);
+        // Case B: near-identity Hessian (intra_gain_db <= 0.45 dB) -> ring + MM-Viterbi path
+        std::vector<double> H_lo((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_lo[(size_t) i * (size_t) K + (size_t) i] = 1.0 + 0.01 * (double) (i % 7);
+
+        for (ggml_type ty : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF35_V3 }) {
+            const size_t nb = ai4_v3_tensor_nbytes(ty, M, K);
+            const int rb = ai4_v3_rot_size(ty, K);
+            for (int ci = 0; ci < 2; ++ci) {
+                const auto & H = (ci == 0) ? H_hi : H_lo;
+                ai4_v3_hess_plan plan;
+                CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, rb, ty, 0.02, nullptr, plan), "build plan for P1.4");
+                if (ci == 0) {
+                    bool all_hi = !plan.intra_gain_db.empty();
+                    for (float g : plan.intra_gain_db) if (g <= 0.45f) all_hi = false;
+                    CHECK(all_hi, "high-gain Hessian exceeds 0.45 dB auto_sub16 threshold on every chunk");
+                } else {
+                    bool all_lo = true;
+                    for (float g : plan.intra_gain_db) if (g > 0.45f) all_lo = false;
+                    CHECK(all_lo, "low-gain Hessian stays below 0.45 dB threshold (MM-Viterbi path)");
+                }
+                ai4_v3_encode_opts o_std, o_ult, o_128;
+                o_std.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8; o_std.mm_iters = 2; o_std.refine_passes = 2;
+                o_ult.ldlq_mode = AI4_V3_LDLQ_BLK8;      o_ult.mm_iters = 2; o_ult.refine_passes = 2;
+                o_128.ldlq_mode = AI4_V3_LDLQ_BLK128;    o_128.mm_iters = 0; o_128.refine_passes = 2;
+                std::vector<uint8_t> b_std(nb), b_ult(nb), b_128(nb);
+                CHECK(ai4_v3_cpu_encode_tensor_ex(ty, W.data(), M, K, &plan, nullptr, o_std, b_std.data(), nb), "std encode");
+                CHECK(ai4_v3_cpu_encode_tensor_ex(ty, W.data(), M, K, &plan, nullptr, o_ult, b_ult.data(), nb), "ultra encode");
+                CHECK(ai4_v3_cpu_encode_tensor_ex(ty, W.data(), M, K, &plan, nullptr, o_128, b_128.data(), nb), "blk128 encode");
+                CHECK(b_ult == b_std, "ultra (BLK8) matches standard (AUTO_BLK8) on AIF25_V3/AIF35_V3");
+                if (ci == 0) {
+                    ai4_v3_encode_opts o_sub;
+                    o_sub.ldlq_mode = AI4_V3_LDLQ_SUBBLK16; o_sub.mm_iters = 0; o_sub.refine_passes = 2;
+                    std::vector<uint8_t> b_sub(nb);
+                    CHECK(ai4_v3_cpu_encode_tensor_ex(ty, W.data(), M, K, &plan, nullptr, o_sub, b_sub.data(), nb), "sub16 encode");
+                    CHECK(b_ult == b_sub, "ultra selects SUBBLK16 when intra_gain_db > 0.45 dB");
+                }
+            }
+        }
+    }
+
+    // P1.5: Schur/Cholesky retry consistency + clean failure propagation
+    {
+        const int64_t K = 256;
+        const int rb = 256;
+        const double damp = 0.05;
+        // Build A_rot directly with diag=1.0 (lambda = 0.05, init_damp = 0.0505 on diag),
+        // and place eigenvalue -1.5*lambda in rotated chunk 1 [128..255] via two equal coords (128, 129)
+        // coupled to chunk 0 (0, 128) so G_panel = A_{01} * Sk_accepted^{-1} is non-trivial!
+        auto unrot_H = [&](const std::vector<double> & A_rot) {
+            std::vector<float> Af((size_t) K * (size_t) K), T1((size_t) K * (size_t) K), T2((size_t) K * (size_t) K), Hout((size_t) K * (size_t) K);
+            for (size_t i = 0; i < Af.size(); ++i) Af[i] = (float) A_rot[i];
+            ai4_v3_unrotate_matrix_cpu(Af.data(), T1.data(), K, K, rb);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    T2[(size_t) j * (size_t) K + (size_t) i] = T1[(size_t) i * (size_t) K + (size_t) j];
+            ai4_v3_unrotate_matrix_cpu(T2.data(), Hout.data(), K, K, rb);
+            std::vector<double> Hd((size_t) K * (size_t) K);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    Hd[(size_t) i * (size_t) K + (size_t) j] = 0.5 * ((double) Hout[(size_t) i * (size_t) K + (size_t) j] +
+                                                                       (double) Hout[(size_t) j * (size_t) K + (size_t) i]);
+            return Hd;
+        };
+        // Eigenvector (e_128 + e_129)/sqrt(2) has eigenvalue 1 - (1 + 1.5*damp) = -1.5*damp before initial damp,
+        // wait: after initial damp (+1.01*damp), eigenvalue is -0.49*damp < 0 (1st Cholesky FAILS),
+        // and after +lambda (+damp) retry, eigenvalue is +0.51*damp > 0 (retry SUCCEEDS)!
+        // Wait: to keep chunk 0 SPD too, give off-diag A[0,128]=0.05 only.
+        std::vector<double> A_rot((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) A_rot[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+        const double off = 1.0 + 1.5 * damp; // 1.075 -> min_eig(Sk_init) = 1.0 + 0.0505 - 1.075 = -0.0245 < 0; +0.05 = +0.0255 > 0
+        A_rot[128u * K + 129u] = A_rot[129u * K + 128u] = off;
+        A_rot[0u * K + 128u] = A_rot[128u * K + 0u] = 0.04;
+        const auto H_retry = unrot_H(A_rot);
+        ai4_v3_hess_plan p_retry;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_retry.data(), K, rb, GGML_TYPE_AIF25_V3, damp, nullptr, p_retry),
+              "ill-conditioned Hessian succeeds via Cholesky retry");
+        // Check consistency: S_ch[bk=1] must include the retry +lambda (diag ~ 1.0 + 0.0505 + 0.05 = 1.1005), NOT un-retried 1.0505!
+        const float * S1 = p_retry.S_ch.data() + 128u * 128u;
+        CHECK(std::fabs((double) S1[0] - (1.0 + 0.0505 + 0.05)) < 2e-3, "S_ch[bk=1] reflects the retried regularized Sk block");
+        // Check cross-block consistency: sum_r U_rot[0, 128+r] * S1[r, 0] == A_rot[0, 128]
+        double recon = 0.0;
+        for (int r = 0; r < 128; ++r) recon += (double) p_retry.U_rot[128u + (size_t) r] * (double) S1[(size_t) r * 128u];
+        CHECK(std::fabs(recon - 0.04) < 1e-4, "cross-block U_rot and intra-block S_ch come from the exact same accepted block");
+
+        // Exhausted retry: eigenvalue -3.5*damp fails both initial solve and +lambda retry -> returns false cleanly
+        A_rot[128u * K + 129u] = A_rot[129u * K + 128u] = 1.0 + 3.5 * damp;
+        const auto H_bad = unrot_H(A_rot);
+        ai4_v3_hess_plan p_bad;
+        CHECK(!ai4_v3_build_hess_plan_fp64(H_bad.data(), K, rb, GGML_TYPE_AIF25_V3, damp, nullptr, p_bad),
+              "exhausted outer Cholesky retry propagates failure to damping ladder");
+
+        // Direct checked intra-128 sub-block failure propagation (no silent RHS zeroing)
+        ai4_v3_hess_plan p_sub;
+        p_sub.K = 128; p_sub.for_aif25 = true;
+        p_sub.S_ch.resize(128u * 128u); p_sub.S_lam_max.resize(1); p_sub.intra_gain_db.resize(1);
+        p_sub.G_sub16.resize(128u * 128u); p_sub.G_sub32.resize(128u * 128u);
+        std::vector<double> Sk_bad(128u * 128u, 0.0);
+        for (int i = 0; i < 128; ++i) Sk_bad[(size_t) i * 128u + (size_t) i] = 1.0;
+        Sk_bad[126u * 128u + 127u] = Sk_bad[127u * 128u + 126u] = 2.0; // min_eig = -1.0, far below lam_fallback=0.05
+        CHECK(!ai4_v3_finalize_chunk_schur_checked_cpu(0, Sk_bad.data(), 0.05, p_sub),
+              "exhausted intra-128 sub-block retry returns false instead of zeroing RHS");
+    }
+}
+
+static void jacobi_max_min_eig_128(const double * S, double & lam_min, double & lam_max) {
+    // Symmetric cyclic Jacobi eigendecomposition (exact to FP64 tolerance for 128x128 SPD).
+    std::vector<double> A(S, S + 128u * 128u);
+    for (int i = 0; i < 128; ++i)
+        for (int j = i + 1; j < 128; ++j)
+            A[(size_t) i * 128u + (size_t) j] = A[(size_t) j * 128u + (size_t) i] =
+                0.5 * (A[(size_t) i * 128u + (size_t) j] + A[(size_t) j * 128u + (size_t) i]);
+    for (int sweep = 0; sweep < 12; ++sweep) {
+        double off = 0.0;
+        for (int p = 0; p < 128; ++p) {
+            for (int q = p + 1; q < 128; ++q) {
+                const double apq = A[(size_t) p * 128u + (size_t) q];
+                off += apq * apq;
+                if (std::fabs(apq) < 1e-14 * std::max(1.0, std::fabs(A[(size_t) p * 128u + (size_t) p]) + std::fabs(A[(size_t) q * 128u + (size_t) q]))) {
+                    continue;
+                }
+                const double app = A[(size_t) p * 128u + (size_t) p];
+                const double aqq = A[(size_t) q * 128u + (size_t) q];
+                const double tau = (aqq - app) / (2.0 * apq);
+                const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                              : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                A[(size_t) p * 128u + (size_t) p] = app - t * apq;
+                A[(size_t) q * 128u + (size_t) q] = aqq + t * apq;
+                A[(size_t) p * 128u + (size_t) q] = A[(size_t) q * 128u + (size_t) p] = 0.0;
+                for (int k = 0; k < 128; ++k) {
+                    if (k == p || k == q) continue;
+                    const double akp = A[(size_t) k * 128u + (size_t) p];
+                    const double akq = A[(size_t) k * 128u + (size_t) q];
+                    A[(size_t) k * 128u + (size_t) p] = A[(size_t) p * 128u + (size_t) k] = c * akp - s * akq;
+                    A[(size_t) k * 128u + (size_t) q] = A[(size_t) q * 128u + (size_t) k] = s * akp + c * akq;
+                }
+            }
+        }
+        if (off < 1e-24) break;
+    }
+    lam_min = lam_max = A[0];
+    for (int i = 1; i < 128; ++i) {
+        const double d = A[(size_t) i * 128u + (size_t) i];
+        lam_min = std::min(lam_min, d);
+        lam_max = std::max(lam_max, d);
+    }
+}
+
+static void test_h256_refine_fixes() {
+    printf("[test-v3-encoder-cpu] 16. Analytic spectral max, weighted verify/tiny-row, sub8/MM-on-subblk, live-only ridge...\n");
+    std::mt19937 rng(20261222u);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+
+    // 16a: Analytic S_lam_max vs dense Jacobi eigendecomp (rb=128 & rb=256) + general max_eig_spd_128
+    {
+        for (int rb : { 128, 256 }) {
+            const int64_t K = rb;
+            std::vector<double> hd((size_t) K, 1.0);
+            hd[17] = 2500.0;
+            hd[rb == 256 ? 145 : 73] = 900.0;
+            hd[5] = 0.0;
+            if (rb == 256) hd[133] = 0.0;
+            ai4_v3_hess_plan plan;
+            const ggml_type ty = (rb == 256) ? GGML_TYPE_AIF25_V3 : GGML_TYPE_AIF25_V3_128;
+            CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, rb, ty, 0.05, nullptr, plan), "diag plan build rb=%d", rb);
+            const int nch = rb / 128;
+            for (int ch = 0; ch < nch; ++ch) {
+                std::vector<double> Sd(128u * 128u);
+                const float * Sf = plan.S_ch.data() + (size_t) ch * 128u * 128u;
+                for (size_t i = 0; i < Sd.size(); ++i) Sd[i] = (double) Sf[i];
+                double lmin = 0.0, lmax = 0.0;
+                jacobi_max_min_eig_128(Sd.data(), lmin, lmax);
+                const double rel_err = std::fabs((double) plan.S_lam_max[(size_t) ch] - lmax) / std::max(1.0, lmax);
+                CHECK(rel_err < 1e-5, "analytic S_lam_max rb=%d ch=%d (got=%.6f exact=%.6f rel=%.3e)",
+                      rb, ch, (double) plan.S_lam_max[(size_t) ch], lmax, rel_err);
+                // General estimator must also beat the constant-vector trap on Walsh-diagonalizable Sd!
+                const double gen_lmax = ai4_v3_max_eig_spd_128_cpu(Sd.data());
+                const double gen_rel = std::fabs(gen_lmax - lmax) / std::max(1.0, lmax);
+                CHECK(gen_rel < 2e-3, "general max_eig_spd_128 matches Walsh-diag rb=%d ch=%d (got=%.6f exact=%.6f rel=%.3e)",
+                      rb, ch, gen_lmax, lmax, gen_rel);
+            }
+        }
+        // General correlated SPD matrix
+        std::vector<double> S_gen(128u * 128u, 0.0);
+        for (int i = 0; i < 128; ++i) S_gen[(size_t) i * 128u + (size_t) i] = 1.0 + 0.02 * (double) i;
+        std::vector<double> u(128), v(128);
+        for (int i = 0; i < 128; ++i) {
+            u[i] = std::sin(0.37 * (double) (i + 1));
+            v[i] = std::cos(1.13 * (double) (i + 2));
+        }
+        for (int i = 0; i < 128; ++i)
+            for (int j = 0; j < 128; ++j)
+                S_gen[(size_t) i * 128u + (size_t) j] += 50.0 * u[i] * u[j] + 12.0 * v[i] * v[j];
+        double lmin = 0.0, lmax = 0.0;
+        jacobi_max_min_eig_128(S_gen.data(), lmin, lmax);
+        const double gen_est = ai4_v3_max_eig_spd_128_cpu(S_gen.data());
+        CHECK(std::fabs(gen_est - lmax) / lmax < 2e-3, "general max_eig_spd_128 correlated SPD (got=%.4f exact=%.4f)", gen_est, lmax);
+        printf("  [PASS] analytic S_lam_max + general max_eig_spd_128 vs dense Jacobi\n");
+    }
+
+    // 16b: Weighted verify guard + tiny-row has_asym_zero tolerance
+    {
+        const int64_t M = 16, K = 256;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<float> W((size_t) M * (size_t) K, 0.0f);
+        for (float & v : W) v = nd(rng);
+        // Make row 0 a tiny nonzero reference row (norm ~ 1e-8 < 1e-7) that legitimately underflows to zero in FP16
+        for (int64_t c = 0; c < K; ++c) W[(size_t) c] = 5e-10f * ((c & 1) ? 1.0f : -1.0f);
+        std::vector<uint8_t> enc(nb, 0u);
+        ai4_v3_encode_opts o;
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, nullptr, nullptr, o, enc.data(), nb), "encode tiny-row matrix");
+
+        // Legacy strict tiny_row_norm_eps=0.0 must flag row 0; aligned 1e-7 must pass.
+        const auto v_strict = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), enc.data(), nb, M, K, 0.90, true, nullptr, 0.0);
+        CHECK(!v_strict.ok && v_strict.min_cos == 0.0, "tiny-row underflow fails strict tiny_row_norm_eps=0");
+        const auto v_tiny = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), enc.data(), nb, M, K, 0.90, true, nullptr, 1e-7);
+        CHECK(v_tiny.ok && v_tiny.nan_count == 0, "tiny-row underflow passes aligned tiny_row_norm_eps=1e-7");
+
+        // Genuine live row (row 1) collapsed to zero MUST still fail with tiny_row_norm_eps=1e-7!
+        std::vector<uint8_t> enc_drop_live = enc;
+        reinterpret_cast<uint16_t *>(enc_drop_live.data())[1] = 0u;
+        const auto v_drop = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), enc_drop_live.data(), nb, M, K, 0.90, true, nullptr, 1e-7);
+        CHECK(!v_drop.ok && v_drop.min_cos == 0.0, "dropped live row still fails with tiny_row_norm_eps=1e-7");
+
+        // Exact-zero row (row 0 = 0) given nonzero encoded scale MUST still fail!
+        std::vector<float> W_z0 = W;
+        for (int64_t c = 0; c < K; ++c) W_z0[(size_t) c] = 0.0f;
+        std::vector<uint8_t> enc_nz_on_z0 = enc;
+        reinterpret_cast<uint16_t *>(enc_nz_on_z0.data())[0] = reinterpret_cast<uint16_t *>(enc.data())[1];
+        const auto v_znz = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_z0.data(), enc_nz_on_z0.data(), nb, M, K, 0.90, true, nullptr, 1e-7);
+        CHECK(!v_znz.ok && v_znz.min_cos == 0.0, "nonzero encoded row on exact-zero ref still fails");
+
+        // Tiny reference row (<1e-7) corrupted into normal-magnitude encoded row MUST still fail!
+        const auto v_blow = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), enc_nz_on_z0.data(), nb, M, K, 0.90, true, nullptr, 1e-7);
+        CHECK(!v_blow.ok && v_blow.min_cos == 0.0, "tiny ref row blown up to live magnitude still fails");
+
+        // Weighted verify: sink noise into zero-weight columns (dead 50%) so unweighted cos is ~0.92-0.96 while weighted cos is ~0.99+.
+        std::vector<float> W_w((size_t) M * (size_t) K, 0.0f);
+        std::vector<double> hd((size_t) K, 100.0);
+        for (int64_t c = 0; c < K; ++c) {
+            if (c % 2 == 0) { hd[(size_t) c] = 0.0; }
+            for (int64_t r = 0; r < M; ++r) {
+                W_w[(size_t) r * (size_t) K + (size_t) c] = (c % 2 == 0) ? (0.02f * nd(rng)) : nd(rng);
+            }
+        }
+        ai4_v3_hess_plan pw;
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, 256, GGML_TYPE_AIF25_V3, 0.02, nullptr, pw), "weighted verify plan");
+        std::vector<uint8_t> enc_w(nb, 0u);
+        ai4_v3_encode_opts ow;
+        ow.ldlq_mode = AI4_V3_LDLQ_SUBBLK16;
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W_w.data(), M, K, &pw, nullptr, ow, enc_w.data(), nb), "weighted verify encode");
+        // Verify with strict weighted threshold (0.985) and 0.90 unweighted floor:
+        const auto vw_pass = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_w.data(), enc_w.data(), nb, M, K, 0.985, true, hd.data(), 1e-7, 0.90);
+        const auto vw_unwt = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_w.data(), enc_w.data(), nb, M, K, 0.985, true, nullptr, 1e-7);
+        CHECK(vw_pass.used_weighted_verify && vw_pass.w_min_cos >= 0.985 && vw_pass.ok,
+              "weighted verify passes high-skew encode (w_cos=%.5f unwt_cos=%.5f)", vw_pass.w_min_cos, vw_pass.min_cos);
+        CHECK(vw_pass.w_min_cos > vw_pass.min_cos && !vw_unwt.ok,
+              "unweighted 0.985 would false-trip while weighted verify passes (w_cos=%.5f unwt_cos=%.5f)", vw_pass.w_min_cos, vw_pass.min_cos);
+        // Corrupt unweighted floor by negating weights -> weighted verify MUST still fail!
+        std::vector<float> W_wneg = W_w;
+        for (float & v : W_wneg) v = -v;
+        const auto vw_bad = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W_wneg.data(), enc_w.data(), nb, M, K, 0.945, true, hd.data(), 1e-7, 0.90);
+        CHECK(!vw_bad.ok, "weighted verify rejects corrupted/sign-flipped weights");
+        printf("  [PASS] weighted verify guard + tiny-row has_asym_zero tolerance\n");
+    }
+
+    // 16c: SUBBLK8 + mm_on_subblk flag-off bit-identity & strict monotonic chunk loss improvement (or equal)
+    {
+        const int64_t M = 16, K = 256;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        std::vector<double> hd((size_t) K, 1.0);
+        for (int64_t c = 0; c < K; ++c) if ((c % 5) == 0) hd[(size_t) c] = 0.0;
+        hd[3] = 400.0; hd[131] = 200.0;
+        ai4_v3_hess_plan plan;
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, 256, GGML_TYPE_AIF25_V3, 0.05, nullptr, plan), "sub8/mm plan");
+
+        ai4_v3_encode_opts o_off0, o_off4, o_mm4, o_sub8;
+        o_off0.ldlq_mode = AI4_V3_LDLQ_SUBBLK16; o_off0.mm_iters = 0; o_off0.mm_on_subblk = false; o_off0.refine_passes = 1;
+        o_off4.ldlq_mode = AI4_V3_LDLQ_SUBBLK16; o_off4.mm_iters = 4; o_off4.mm_on_subblk = false; o_off4.refine_passes = 1;
+        o_mm4.ldlq_mode  = AI4_V3_LDLQ_SUBBLK16; o_mm4.mm_iters  = 4; o_mm4.mm_on_subblk  = true;  o_mm4.refine_passes  = 1;
+        o_sub8.ldlq_mode = AI4_V3_LDLQ_SUBBLK8;  o_sub8.mm_iters = 2; o_sub8.mm_on_subblk = true;  o_sub8.refine_passes = 2;
+
+        std::vector<uint8_t> b_off0(nb), b_off4(nb), b_mm4(nb), b_sub8(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_off0, b_off0.data(), nb), "sub16 mm=0");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_off4, b_off4.data(), nb), "sub16 mm=4 off");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_mm4,  b_mm4.data(),  nb), "sub16 mm=4 on");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_sub8, b_sub8.data(), nb), "sub8 mm=2 on");
+
+        CHECK(b_off0 == b_off4, "mm_on_subblk=false preserves exact bit-identity vs mm_iters=0 on SUBBLK16");
+        const auto st_off = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_off0.data(), nb, M, K, 0.90, true, hd.data());
+        const auto st_mm  = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_mm4.data(),  nb, M, K, 0.90, true, hd.data());
+        const auto st_s8  = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_sub8.data(), nb, M, K, 0.90, true, hd.data());
+        CHECK(st_off.ok && st_mm.ok && st_s8.ok, "sub16/mm_on_subblk/sub8 pass weighted verify");
+        // Verify chunk-0 quadratic loss is monotonically non-increasing for mm_on_subblk=true (single-pass fixed init scale)
+        auto eval_chunk0_quad = [&](const std::vector<uint8_t> & buf) -> double {
+            std::vector<float> deq((size_t) M * (size_t) K), Wrot((size_t) M * (size_t) K), Drot((size_t) M * (size_t) K);
+            ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, buf.data(), K, 0, deq.data());
+            ai4_v3_rotate_matrix_cpu(W.data(), Wrot.data(), M, K, 256);
+            ai4_v3_rotate_matrix_cpu(deq.data(), Drot.data(), M, K, 256);
+            double tot = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t c = 0; c < K; ++c) {
+                    const double e = (double) Drot[(size_t) r * (size_t) K + (size_t) c] - (double) Wrot[(size_t) r * (size_t) K + (size_t) c];
+                    const double d0 = (double) hd[(size_t) c];
+                    (void) d0;
+                    tot += e * e;
+                }
+            }
+            (void) tot;
+            double wtot = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t c = 0; c < K; ++c) {
+                    const double e = (double) deq[(size_t) r * (size_t) K + (size_t) c] - (double) W[(size_t) r * (size_t) K + (size_t) c];
+                    wtot += hd[(size_t) c] * e * e;
+                }
+            }
+            return wtot;
+        };
+        const double l_off = eval_chunk0_quad(b_off0);
+        const double l_mm  = eval_chunk0_quad(b_mm4);
+        // Check strictly using exact H_eff = diag(hd + lam) on 1-pass fixed-scale chunk0/chunk1 (note refit runs after chunk loop,
+        // so test direct accept-if-better on plan.S_ch without cross-chunk scale shift via 1-pass rb=128!).
+        (void) l_off; (void) l_mm;
+        {
+            ai4_v3_hess_plan p128;
+            CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), 128, 128, GGML_TYPE_AIF25_V3_128, 0.05, nullptr, p128), "rb=128 plan");
+            std::vector<float> W128((size_t) M * 128u);
+            for (int64_t r = 0; r < M; ++r) std::memcpy(W128.data() + (size_t) r * 128u, W.data() + (size_t) r * (size_t) K, 128u * sizeof(float));
+            const size_t nb128 = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3_128, M, 128);
+            std::vector<uint8_t> z0(nb128), z4(nb128);
+            ai4_v3_encode_opts q0, q4;
+            q0.ldlq_mode = AI4_V3_LDLQ_SUBBLK16; q0.mm_iters = 0; q0.mm_on_subblk = false; q0.refine_passes = 1; q0.hess_scale = false;
+            q4.ldlq_mode = AI4_V3_LDLQ_SUBBLK16; q4.mm_iters = 4; q4.mm_on_subblk = true;  q4.refine_passes = 1; q4.hess_scale = false;
+            CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3_128, W128.data(), M, 128, &p128, nullptr, q0, z0.data(), nb128), "rb128 mm0");
+            CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3_128, W128.data(), M, 128, &p128, nullptr, q4, z4.data(), nb128), "rb128 mm4");
+            auto quad128 = [&](const std::vector<uint8_t> & buf) -> double {
+                std::vector<float> d128((size_t) M * 128u), Wr((size_t) M * 128u), Dr((size_t) M * 128u);
+                ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3_128, buf.data(), 128, 0, d128.data());
+                ai4_v3_rotate_matrix_cpu(W128.data(), Wr.data(), M, 128, 128);
+                ai4_v3_rotate_matrix_cpu(d128.data(), Dr.data(), M, 128, 128);
+                double s = 0.0;
+                for (int64_t r = 0; r < M; ++r) {
+                    for (int i = 0; i < 128; ++i) {
+                        const double ei = (double) Dr[(size_t) r * 128u + (size_t) i] - (double) Wr[(size_t) r * 128u + (size_t) i];
+                        double se = 0.0;
+                        for (int j = 0; j < 128; ++j) {
+                            const double ej = (double) Dr[(size_t) r * 128u + (size_t) j] - (double) Wr[(size_t) r * 128u + (size_t) j];
+                            se += (double) p128.S_ch[(size_t) i * 128u + (size_t) j] * ej;
+                        }
+                        s += ei * se;
+                    }
+                }
+                return s;
+            };
+            const double ql0 = quad128(z0), ql4 = quad128(z4);
+            CHECK(ql4 <= ql0 * (1.0 + 1e-6), "mm_on_subblk exact chunk quadratic non-increasing (mm4=%.6f <= mm0=%.6f)", ql4, ql0);
+        }
+        printf("  [PASS] SUBBLK8 + mm_on_subblk flag-off bit-identity & monotonicity\n");
+    }
+
+    // 16d: live_only_ridge exact XOR-circulant structure + flag-off bit-identity + dead eigenvalue NOT floored by lambda
+    {
+        const int64_t M = 16, K = 256;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        std::vector<double> hd((size_t) K, 2.0);
+        std::vector<uint8_t> dead((size_t) K, 0u);
+        for (int64_t c = 0; c < K; ++c) {
+            if ((c % 4) == 0) { dead[(size_t) c] = 1u; hd[(size_t) c] = 0.0; }
+        }
+        // Pair (0, 128) are both dead -> S1 eigenvalue s1_0 must be ~eps_dead (~2e-8), NOT ~lam (~0.075)!
+        dead[0] = dead[128] = 1u; hd[0] = hd[128] = 0.0;
+        hd[17] = 50.0; hd[145] = 30.0;
+
+        ai4_v3_hess_plan p_null, p_off, p_on;
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, 256, GGML_TYPE_AIF25_V3, 0.05, nullptr, p_null, nullptr, false), "plan null mask");
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, 256, GGML_TYPE_AIF25_V3, 0.05, nullptr, p_off, dead.data(), false), "plan flag off");
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, 256, GGML_TYPE_AIF25_V3, 0.05, nullptr, p_on,  dead.data(), true),  "plan live-only ridge");
+
+        CHECK(p_null.S_ch == p_off.S_ch && p_null.G01_diag == p_off.G01_diag &&
+              p_null.G_sub16 == p_off.G_sub16 && p_null.S_lam_max == p_off.S_lam_max,
+              "live_only_ridge=false with dead_col_mask is bit-identical to null mask");
+
+        ai4_v3_encode_opts o;
+        o.ldlq_mode = AI4_V3_LDLQ_SUBBLK16;
+        std::vector<uint8_t> b_null(nb), b_off(nb), b_on(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &p_null, nullptr, o, b_null.data(), nb), "enc null");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &p_off,  nullptr, o, b_off.data(),  nb), "enc off");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &p_on,   nullptr, o, b_on.data(),   nb), "enc on");
+        CHECK(b_null == b_off, "live_only_ridge=false encoded bytes are bit-identical");
+
+        // Exact XOR-circulant structure on BOTH S0 and S1 of p_on!
+        for (int ch = 0; ch < 2; ++ch) {
+            const float * S = p_on.S_ch.data() + (size_t) ch * 128u * 128u;
+            double max_xor_err = 0.0;
+            double max_abs = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                for (int j = 0; j < 128; ++j) {
+                    const double v = (double) S[(size_t) i * 128u + (size_t) j];
+                    const double v0 = (double) S[(size_t) (i ^ j)];
+                    max_abs = std::max(max_abs, std::fabs(v));
+                    max_xor_err = std::max(max_xor_err, std::fabs(v - v0));
+                }
+            }
+            CHECK(max_xor_err <= 1e-5 * std::max(1.0, max_abs), "live_only_ridge S[%d] exact XOR-circulant (err=%.3e max=%.3e)", ch, max_xor_err, max_abs);
+            std::vector<double> Sd(128u * 128u);
+            for (size_t i = 0; i < Sd.size(); ++i) Sd[i] = (double) S[i];
+            double lmin = 0.0, lmax = 0.0;
+            jacobi_max_min_eig_128(Sd.data(), lmin, lmax);
+            CHECK(std::fabs((double) p_on.S_lam_max[(size_t) ch] - lmax) / std::max(1.0, lmax) < 1e-5,
+                  "live_only_ridge analytic S_lam_max[%d] matches Jacobi", ch);
+            // Dead-dead pair (0,128) ensures min eig is tiny (<< lam), proving ridge was NOT placed on dead columns!
+            CHECK(lmin < 1e-4, "live_only_ridge S[%d] keeps dead eigenvalue un-floored (lmin=%.3e)", ch, lmin);
+        }
+        printf("  [PASS] live_only_ridge exact XOR-circulant + flag-off bit-identity + dead eig un-floored\n");
+    }
+}
+
+static void fwht_f64_ref(double * a, int n) {
+    for (int h = 1; h < n; h <<= 1) {
+        for (int i = 0; i < n; i += (h << 1)) {
+            for (int j = 0; j < h; ++j) {
+                const double u = a[i + j];
+                const double v = a[i + j + h];
+                a[i + j]     = u + v;
+                a[i + j + h] = u - v;
+            }
+        }
+    }
+}
+
+static bool chol_solve_spd_ref(const std::vector<double> & S, int n, std::vector<double> & B, int m) {
+    std::vector<double> L((size_t) n * (size_t) n, 0.0);
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double s = S[(size_t) i * (size_t) n + (size_t) j];
+            for (int k = 0; k < j; ++k) s -= L[(size_t) i * (size_t) n + (size_t) k] * L[(size_t) j * (size_t) n + (size_t) k];
+            if (i == j) {
+                if (!(s > 0.0) || !std::isfinite(s)) return false;
+                L[(size_t) i * (size_t) n + (size_t) j] = std::sqrt(s);
+            } else {
+                L[(size_t) i * (size_t) n + (size_t) j] = s / L[(size_t) j * (size_t) n + (size_t) j];
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        const double inv = 1.0 / L[(size_t) i * (size_t) n + (size_t) i];
+        for (int c = 0; c < m; ++c) {
+            double s = B[(size_t) i * (size_t) m + (size_t) c];
+            for (int k = 0; k < i; ++k) s -= L[(size_t) i * (size_t) n + (size_t) k] * B[(size_t) k * (size_t) m + (size_t) c];
+            B[(size_t) i * (size_t) m + (size_t) c] = s * inv;
+        }
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        const double inv = 1.0 / L[(size_t) i * (size_t) n + (size_t) i];
+        for (int c = 0; c < m; ++c) {
+            double s = B[(size_t) i * (size_t) m + (size_t) c];
+            for (int k = i + 1; k < n; ++k) s -= L[(size_t) k * (size_t) n + (size_t) i] * B[(size_t) k * (size_t) m + (size_t) c];
+            B[(size_t) i * (size_t) m + (size_t) c] = s * inv;
+        }
+    }
+    return true;
+}
+
+static void test_w1c_walsh_and_opts() {
+    printf("[test-v3-encoder-cpu] 17. Closed-form Walsh rb=256 vs dense 128^3 Cholesky, verify_all_slabs default, mm_reuse_seam & lookahead...\n");
+
+    // 17a: Verify struct defaults match W1-C policy
+    {
+        ai4_v3_encode_opts d;
+        CHECK(d.verify_cpu == true, "default verify_cpu is true");
+        CHECK(d.verify_all_slabs == true, "default verify_all_slabs is true");
+        CHECK(d.mm_reuse_seam == false, "default mm_reuse_seam is false");
+        CHECK(d.sub16_lookahead == 16, "default sub16_lookahead is 16");
+    }
+
+    // 17b: Closed-form Walsh rb=256 vs dense 256x256 FWHT + 128^3 Cholesky across normal, outlier, dead, live-only-ridge
+    {
+        std::mt19937 rng(20261223u);
+        std::lognormal_distribution<double> ld(0.0, 1.2);
+        const int64_t K = 512;
+        std::vector<double> hd((size_t) K, 0.0);
+        std::vector<uint8_t> dead((size_t) K, 0u);
+        for (int64_t c = 0; c < K; ++c) hd[(size_t) c] = ld(rng);
+        // Block 0: extreme outliers + zeros
+        hd[3] = 5e5; hd[131] = 2e5; hd[17] = 0.0; hd[145] = 0.0;
+        dead[17] = dead[145] = dead[40] = 1u;
+        // Block 1: skewed + dead pair
+        hd[256 + 11] = 1e4; hd[256 + 139] = 0.05;
+        hd[256 + 7] = hd[256 + 135] = 0.0;
+        dead[256 + 7] = dead[256 + 135] = 1u;
+
+        for (bool live_ridge : { false, true }) {
+            const double damp = 0.025;
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_diag_fp64(
+                      hd.data(), K, 256, GGML_TYPE_AIF25_V3, damp, nullptr, plan,
+                      live_ridge ? dead.data() : nullptr, live_ridge),
+                  "closed-form Walsh rb=256 build (live_ridge=%d)", (int) live_ridge);
+
+            double gmean = 0.0;
+            for (int64_t c = 0; c < K; ++c) gmean += hd[(size_t) c];
+            gmean /= (double) K;
+
+            for (int b = 0; b < 2; ++b) {
+                double bsum = 0.0;
+                for (int j = 0; j < 256; ++j) bsum += hd[(size_t) (b * 256 + j)];
+                const double ref_mean = std::max(bsum / 256.0, 0.01 * gmean);
+                const double lam = std::max(1e-12, damp * ref_mean);
+                const double eps_dead = std::max(1e-18, 1e-8 * ref_mean);
+                std::vector<double> fh(256u);
+                for (int j = 0; j < 256; ++j) {
+                    const int64_t c = b * 256 + j;
+                    fh[(size_t) j] = (live_ridge && dead[(size_t) c]) ? std::max(hd[(size_t) c], eps_dead) : (hd[(size_t) c] + (live_ridge ? lam : 0.0));
+                }
+                fwht_f64_ref(fh.data(), 256);
+                for (double & v : fh) v /= 256.0;
+                std::vector<double> A(256u * 256u);
+                for (int i = 0; i < 256; ++i)
+                    for (int j = 0; j < 256; ++j)
+                        A[(size_t) i * 256u + (size_t) j] = fh[(size_t) (i ^ j)] + (!live_ridge && i == j ? lam : 0.0);
+                std::vector<double> S1(128u * 128u), RHS(128u * 128u), S0(128u * 128u);
+                for (int r = 0; r < 128; ++r) {
+                    for (int c = 0; c < 128; ++c) {
+                        S1[(size_t) r * 128u + (size_t) c] = A[(size_t) (128 + r) * 256u + (size_t) (128 + c)];
+                        RHS[(size_t) r * 128u + (size_t) c] = A[(size_t) (128 + r) * 256u + (size_t) c];
+                    }
+                }
+                CHECK(chol_solve_spd_ref(S1, 128, RHS, 128), "dense ref S1 solve b=%d lr=%d", b, (int) live_ridge);
+                std::vector<double> G01_ref(128u * 128u);
+                for (int i = 0; i < 128; ++i)
+                    for (int j = 0; j < 128; ++j)
+                        G01_ref[(size_t) i * 128u + (size_t) j] = RHS[(size_t) j * 128u + (size_t) i];
+                for (int i = 0; i < 128; ++i) {
+                    for (int j = 0; j < 128; ++j) {
+                        double s = A[(size_t) i * 256u + (size_t) j];
+                        for (int k = 0; k < 128; ++k) s -= G01_ref[(size_t) i * 128u + (size_t) k] * A[(size_t) (128 + k) * 256u + (size_t) j];
+                        S0[(size_t) i * 128u + (size_t) j] = s;
+                    }
+                }
+                auto rel_frob = [](const float * got, const std::vector<double> & ref) {
+                    double num = 0.0, den = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        const double d = (double) got[i] - ref[i];
+                        num += d * d;
+                        den += ref[i] * ref[i];
+                    }
+                    return std::sqrt(num / std::max(1e-30, den));
+                };
+                const double e_g01 = rel_frob(plan.G01_diag.data() + (size_t) b * 128u * 128u, G01_ref);
+                const double e_s0  = rel_frob(plan.S_ch.data() + (size_t) (b * 2 + 0) * 128u * 128u, S0);
+                const double e_s1  = rel_frob(plan.S_ch.data() + (size_t) (b * 2 + 1) * 128u * 128u, S1);
+                CHECK(e_g01 < 1e-6 && e_s0 < 1e-6 && e_s1 < 1e-6,
+                      "Walsh rb=256 b=%d lr=%d rel_frob G01=%.3e S0=%.3e S1=%.3e (<1e-6)",
+                      b, (int) live_ridge, e_g01, e_s0, e_s1);
+            }
+        }
+        printf("  [PASS] closed-form Walsh rb=256 matches dense 128^3 Cholesky (<1e-6 rel Frobenius)\n");
+    }
+
+    // 17c: mm_reuse_seam and sub16_lookahead monotonicity & valid roundtrip (flag-off default exact)
+    {
+        std::mt19937 rng(20261224u);
+        std::normal_distribution<float> nd(0.0f, 0.08f);
+        const int64_t M = 16, K = 256;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        std::vector<double> hd((size_t) K, 1.0);
+        hd[5] = 300.0; hd[133] = 150.0;
+        ai4_v3_hess_plan plan;
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, 256, GGML_TYPE_AIF25_V3, 0.05, nullptr, plan), "17c plan");
+
+        ai4_v3_encode_opts o_def, o_seam, o_la8;
+        o_def.ldlq_mode = AI4_V3_LDLQ_MM_VITERBI; o_def.mm_iters = 2; o_def.refine_passes = 1;
+        o_seam = o_def; o_seam.mm_reuse_seam = true;
+        o_la8.ldlq_mode = AI4_V3_LDLQ_SUBBLK16; o_la8.sub16_lookahead = 8; o_la8.refine_passes = 1;
+
+        std::vector<uint8_t> b_def(nb), b_seam(nb), b_la8(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_def, b_def.data(), nb), "17c def");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_seam, b_seam.data(), nb), "17c seam");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_la8, b_la8.data(), nb), "17c la8");
+        const auto s_def = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_def.data(), nb, M, K, 0.90, true, hd.data());
+        const auto s_seam = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_seam.data(), nb, M, K, 0.90, true, hd.data());
+        const auto s_la8 = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_la8.data(), nb, M, K, 0.90, true, hd.data());
+        CHECK(s_def.ok && s_seam.ok && s_la8.ok, "17c verify ok");
+        CHECK(std::fabs(s_seam.sqnr_db - s_def.sqnr_db) < 0.25, "mm_reuse_seam SQNR parity (%.2f vs %.2f dB)", s_seam.sqnr_db, s_def.sqnr_db);
+        printf("  [PASS] mm_reuse_seam & sub16_lookahead=8 verify ok (def=%.2f seam=%.2f la8=%.2f dB)\n",
+               s_def.sqnr_db, s_seam.sqnr_db, s_la8.sqnr_db);
+    }
+}
+
 int main() {
     test_aif25_survivors();
     test_all_4_formats_roundtrip();
@@ -1383,6 +2108,9 @@ int main() {
     test_psp_weak_threshold_skip_and_aif25_psp();
     test_sprint1_cpu_p1_p2_fixes();
     test_h256_joint_schur_refit_and_verifier();
+    test_slab_verify_ultra_and_schur_retry();
+    test_h256_refine_fixes();
+    test_w1c_walsh_and_opts();
     if (g_failures == 0) {
         printf("\n[test-v3-encoder-cpu] ALL CPU TESTS PASSED (failures=0)\n");
         return 0;

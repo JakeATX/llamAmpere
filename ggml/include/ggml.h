@@ -3487,6 +3487,10 @@ extern "C" {
 
     // Fused QSA k-pool update: mean over kpool raw rows -> RMSNorm -> RoPE -> scatter into pooled cache.
     // Writes pooled rows in-place through the returned view tensor; skips entries with dst_rows[p] < 0.
+    // true when the fused op can read a raw key history of type `raw` and write a pool of type `pooled` (F16 or Q8_0 each);
+    // any other cache type (e.g. the exact F32 cache of the encoder's KL polish) must take the unfused pooling graph
+    GGML_API bool ggml_qsa_pool_update_types_ok(enum ggml_type raw, enum ggml_type pooled);
+
     GGML_API struct ggml_tensor * ggml_qsa_pool_update(
             struct ggml_context * ctx,
             struct ggml_tensor  * pooled,
