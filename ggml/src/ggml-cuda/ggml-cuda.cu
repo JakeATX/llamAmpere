@@ -30462,7 +30462,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             }
             if (err != cudaSuccess) {
                 (void) cudaGetLastError();
-                GGML_LOG_WARN("%s: failed to page-lock %.1f MiB read only: %s\n", __func__, size / 1048576.0, cudaGetErrorString(err));
+                if (err == cudaErrorNotSupported) {
+                    GGML_LOG_INFO("%s: read-only page-lock of %.1f MiB not supported by driver (%s)\n",
+                            __func__, size / 1048576.0, cudaGetErrorString(err));
+                } else {
+                    GGML_LOG_WARN("%s: failed to page-lock %.1f MiB read only: %s\n",
+                            __func__, size / 1048576.0, cudaGetErrorString(err));
+                }
                 return false;
             }
             return true;

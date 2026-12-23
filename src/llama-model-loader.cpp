@@ -2593,11 +2593,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // keep untied token_embd.weight in plain host RAM on CUDA when no explicit -ot override matched
         // (avoids CUDA_Host under --load-mode none so load_tensors can pin it for zero-copy CUDA GET_ROWS).
         // Never touch tied embeddings (no separate output.weight / output_tier_map) or TENSOR_DUPLICATED output heads.
-        const bool output_has_cuda = buft_list_output != nullptr && buft_list_output != buft_list_cpu &&
+        if (!buft && embd_host_enabled() &&
+                tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED) &&
+                buft_list_output != nullptr && buft_list_output != buft_list_cpu &&
                 !buft_list_output->empty() && buft_list_output->front().first != nullptr &&
-                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(buft_list_output->front().first)), "CUDA") == 0;
-        if (!buft && output_has_cuda && embd_host_enabled() &&
-                tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED)) {
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(buft_list_output->front().first)), "CUDA") == 0) {
             auto has_tensor = [&](const char * name) -> bool {
                 if (!files.empty()) {
                     return get_tensor_meta(name) != nullptr;
@@ -3078,12 +3078,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, bool private_dense, bool fit_ram,
-        llama_progress_callback progress, void * progress_data) {
+        llama_progress_callback progress, void * progress_data, bool private_embd) {
 #ifndef _POSIX_MAPPED_FILES
     if (private_dense) {
         LLAMA_LOG_INFO("%s: private dense remapping unavailable on this platform; using normal model mappings\n", __func__);
         private_dense = false;
     }
+    private_embd = false;
 #endif
     // Populate the same file/offset records used by GGUF, after tensor placement
     // and the no_alloc fit pass. A source can supply raw regions or prepare
@@ -3197,7 +3198,24 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                     if (found != weights_map.end() && found->second.idx == idx) {
                         const auto & weight = found->second;
                         mapping->remap_private_writable(file.get(), weight.offs, weight.offs + ggml_nbytes(weight.tensor));
+                        if (std::strcmp(name, "token_embd.weight") == 0) {
+                            token_embd_remapped_private = true;
+                        }
                         LLAMA_LOG_INFO("%s: private dense mapping %s for borrowed CUDA host residency; file unchanged\n", __func__, name);
+                    }
+                }
+            } else if (private_embd) {
+                auto found = weights_map.find("token_embd.weight");
+                if (found != weights_map.end() && found->second.idx == idx) {
+                    const auto & weight = found->second;
+                    try {
+                        mapping->remap_private_writable(file.get(), weight.offs, weight.offs + ggml_nbytes(weight.tensor));
+                        token_embd_remapped_private = true;
+                        LLAMA_LOG_INFO("%s: [EMBD_HOST] private writable mapping for token_embd.weight (%.1f MiB); file unchanged\n",
+                                __func__, ggml_nbytes(weight.tensor) / 1048576.0);
+                    } catch (const std::exception & e) {
+                        LLAMA_LOG_WARN("%s: [EMBD_HOST] private remap failed for token_embd.weight (%s); keeping shared read-only mapping\n",
+                                __func__, e.what());
                     }
                 }
             }

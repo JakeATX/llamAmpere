@@ -4428,12 +4428,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const char * pin_borrowed = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
     const bool private_dense = pin_borrowed && std::strcmp(pin_borrowed, "1") == 0 && !devices.empty() &&
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
+    const bool private_embd = !private_dense && llama_model_loader::embd_host_enabled() &&
+        ml.use_mmap && n_gpu_layers > 0 && !devices.empty() &&
+        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0 &&
+        (ml.get_weight("output.weight") != nullptr || ml.get_weight("output_tier_map") != nullptr);
 
     // Decide direct host expert placement before the loader maps or prefetches the file.
     auto ink_load = prepare_ink_host_load(*this, ml, n_gpu_layers, use_mlock);
     pimpl->ink_host = std::move(ink_load.state);
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram,
-            params.progress_callback, params.progress_callback_user_data);
+            params.progress_callback, params.progress_callback_user_data, private_embd);
     prefetch_remaining.store(ml.prefetch_remaining, std::memory_order_relaxed);
     pimpl->mappings.reserve(ml.mappings.size());
     pimpl->moe_arena = ml.load_moe_arena(params.progress_callback, params.progress_callback_user_data, params.fit_ram,
@@ -4716,15 +4720,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     }
                 }
 #endif
-                auto pin_rw = !ml.use_mmap
+                const bool can_pin_rw = !ml.use_mmap || ml.token_embd_remapped_private;
+                auto pin_rw = can_pin_rw
                         ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin")
                         : nullptr;
                 auto pinned = std::make_unique<llama_borrowed_host_pin>();
                 void * pinned_ptr = nullptr;
                 if (pin_ro(pin_ptr, pin_size)) {
                     pinned_ptr = pin_ptr;
-                } else if (pin_rw && pin_rw(tok_embd->data, bytes)) {
-                    pinned_ptr = tok_embd->data;
+                } else if (pin_rw && pin_rw(pin_ptr, pin_size)) {
+                    pinned_ptr = pin_ptr;
                 }
                 if (pinned_ptr != nullptr) {
                     pinned->data  = pinned_ptr;

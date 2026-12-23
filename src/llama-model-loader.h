@@ -323,7 +323,7 @@ struct llama_model_loader {
     static ggml_backend_dev_t mmap_buffer_device(ggml_backend_buffer_type_t buft);
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr, bool private_dense = false, bool fit_ram = false,
-                       llama_progress_callback progress = nullptr, void * progress_data = nullptr);
+                       llama_progress_callback progress = nullptr, void * progress_data = nullptr, bool private_embd = false);
 
     // byte range within a mapped file
     struct mapping_range {
@@ -342,6 +342,7 @@ struct llama_model_loader {
     // [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host (default on; disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
     // pin untied token_embd.weight in host RAM for zero-copy mapped CUDA GET_ROWS without moving tied LM heads off the GPU.
     static bool embd_host_enabled();
+    bool token_embd_remapped_private = false;
 
     // read a byte range of a weight's data
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
