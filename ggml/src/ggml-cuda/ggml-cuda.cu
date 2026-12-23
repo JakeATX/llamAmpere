@@ -4996,6 +4996,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(
         }
     }
 
+    if (g15_q4u_s4_enabled() && (src0->type == GGML_TYPE_Q4_K || (gate_mm != nullptr && gate_mm->src[0]->type == GGML_TYPE_Q4_K))) {
+        return false;
+    }
+
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
@@ -5206,6 +5210,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
                 ggml_cuda_q8p_touches(up->src[1]) || ggml_cuda_q8p_touches(glu)) {
             return false;
         }
+    }
+
+    if (g15_q4u_s4_enabled() && (up->src[0]->type == GGML_TYPE_Q4_K || gate->src[0]->type == GGML_TYPE_Q4_K)) {
+        return false;
     }
 
     // The batch size checks are done here, not in ggml_cuda_mul_mat_q_fusion_matches.
@@ -13785,6 +13793,9 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
     if (ggml_cuda_bf16_det_takes(cgraph->nodes[i_act + 1]->src[0])) {
         return nullptr;   // BF16_DET quantizes privately and does not consume the shared q8 cache (Astra r7)
     }
+    if (g15_q4u_s4_enabled() && cgraph->nodes[i_act + 1]->src[0]->type == GGML_TYPE_Q4_K) {
+        return nullptr;   // Q4U-S4 reads F32 activations directly; skip unused q8_1 emit
+    }
     const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i_act,
                                                                   look_skip_begin, look_skip_end);
     if (consumer == GGML_TYPE_COUNT) {
@@ -14056,6 +14067,9 @@ static bool ggml_cuda_try_mmq_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
     }
     // [UBKLD2] products the batch-invariant small-M kernel takes (opt-in, GGML_CUDA_BF16_DET=3: GDN alpha / beta) stay out of the pair fusion
     if (!with_ids && (ggml_cuda_bf16_det_takes(a->src[0]) || ggml_cuda_bf16_det_takes(b->src[0]))) {
+        return false;
+    }
+    if (!with_ids && g15_q4u_s4_enabled() && (a->src[0]->type == GGML_TYPE_Q4_K || b->src[0]->type == GGML_TYPE_Q4_K)) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;

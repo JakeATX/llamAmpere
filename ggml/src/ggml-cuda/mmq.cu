@@ -6,6 +6,7 @@
 #include "mmq-sklast.cuh"
 #include "mxfp4-k128.cuh"
 #include "q8p.cuh"
+#include "g15-q4u-s4.cuh"
 #include "quantize.cuh"
 #include "dense-tc.cuh"
 #include "mmid.cuh"
@@ -808,12 +809,18 @@ static void ggml_cuda_mul_mat_q_impl(
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(src0) || (fusion && fusion->gate && g15_q4u_s4_touches(fusion->gate)))) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq (%s)", __func__, src0->name);
+    }
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, false, nullptr, fusion);
 }
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, bool convrot) {
+    if (g15_q4u_s4_active() && g15_q4u_s4_touches(src0)) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq (%s)", __func__, src0->name);
+    }
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, convrot, nullptr, nullptr);
 }
 
@@ -865,6 +872,9 @@ bool ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * fir
     }
     const ggml_tensor * a = first->src[0];
     const ggml_tensor * b = second->src[0];
+    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(a) || g15_q4u_s4_touches(b))) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq_pair (%s / %s)", __func__, a->name, b->name);
+    }
     const ggml_tensor * input = first->src[1];
     const ggml_tensor * ids = first->op == GGML_OP_MUL_MAT_ID ? first->src[2] : nullptr;
     const int64_t tokens = ids ? input->ne[2] : input->ne[1];

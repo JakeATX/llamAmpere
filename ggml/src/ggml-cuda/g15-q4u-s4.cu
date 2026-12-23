@@ -455,51 +455,54 @@ static __global__ void k_q4u_gemm_s4(
     }
 }
 
-// Fast prefill GEMM (T > 16): on-the-fly Q4U -> u8 unpack + m16n8k32.u8.s8 Tensor Cores
-// with per-32 Q8_1 activations, BM=64 (4 warps in M), BN=128 (2 warps in N), double-buffered SMEM for B.
-static __global__ void k_q4u_gemm_u8s8_pf(
+// Fast prefill GEMM (T > 32): on-the-fly Q4U -> u8 unpack + m16n8k32.u8.s8 Tensor Cores
+// with per-32 Q8_1 activations, direct FP32 accumulation (low register pressure, >=2 CTAs/SM).
+template <int WY, int WX, int NC>
+static __global__ void k_q4u_gemm_u8s8_pf_dir(
         const uint8_t * __restrict__ w_q4u,
         const uint2   * __restrict__ b_q8,
         const float   * __restrict__ x_scale,
         const float   * __restrict__ x_sum,
         float         * __restrict__ y,
         int n_rows, int n_units, int ncg_chunk, int t_cols, int y_ld, int col_offset) {
+    constexpr int NCG_CTA = WX * NC;
+    constexpr int NT      = WY * WX * 32;
     const int lane = threadIdx.x;
-    const int wy   = threadIdx.y; // 0..3 -> 16-row tile
-    const int wx   = threadIdx.z; // 0..1 -> 8 col-groups (64 tokens)
-    const int tid  = (wx * 4 + wy) * 32 + lane;
+    const int wy   = threadIdx.y;
+    const int wx   = threadIdx.z;
+    const int tid  = (wx * WY + wy) * 32 + lane;
     const int g    = lane >> 2;
     const int t    = lane & 3;
 
     const int n_rt = n_rows / G15_Q4U_TILE_ROWS;
-    const int rt   = blockIdx.x * 4 + wy;
-    const int cg0  = blockIdx.y * 16;
+    const int rt   = blockIdx.x * WY + wy;
+    const int cg0  = blockIdx.y * NCG_CTA;
     const bool valid_rt = (rt < n_rt);
 
     const int src_lo = (g << 2) | (t >> 1);
     const int src_hi = (g << 2) | (2 + (t >> 1));
     const int sh16   = (t & 1) ? 16 : 0;
 
-    __shared__ uint2 s_b[2][16][32];
-    __shared__ float s_xs[2][128];
-    __shared__ float s_xm[2][128];
+    __shared__ uint2 s_b[2][NCG_CTA][32];
+    __shared__ float s_xs[2][NCG_CTA * 8];
+    __shared__ float s_xm[2][NCG_CTA * 8];
 
     auto load_b = [&](int buf, int k32) {
         const uint2 * bp = b_q8 + (int64_t) k32 * ncg_chunk * 32;
 #pragma unroll
-        for (int idx = tid; idx < 16 * 32; idx += 256) {
+        for (int idx = tid; idx < NCG_CTA * 32; idx += NT) {
             const int c_rel = idx >> 5;
             const int ln    = idx & 31;
             const int cg    = cg0 + c_rel;
             s_b[buf][c_rel][ln] = (cg < ncg_chunk) ? __ldg(bp + (int64_t) cg * 32 + ln) : make_uint2(0, 0);
         }
-        if (tid < 128) {
-            const int c_rel = tid >> 3;
-            const int g_col = tid & 7;
+        for (int idx = tid; idx < NCG_CTA * 8; idx += NT) {
+            const int c_rel = idx >> 3;
+            const int g_col = idx & 7;
             const int cg    = cg0 + c_rel;
             const int64_t mi = ((int64_t) k32 * ncg_chunk + cg) * 8 + g_col;
-            s_xs[buf][tid] = (cg < ncg_chunk) ? __ldg(x_scale + mi) : 0.0f;
-            s_xm[buf][tid] = (cg < ncg_chunk) ? __ldg(x_sum   + mi) : 0.0f;
+            s_xs[buf][idx] = (cg < ncg_chunk) ? __ldg(x_scale + mi) : 0.0f;
+            s_xm[buf][idx] = (cg < ncg_chunk) ? __ldg(x_sum   + mi) : 0.0f;
         }
     };
 
@@ -507,7 +510,7 @@ static __global__ void k_q4u_gemm_u8s8_pf(
     load_b(0, 0);
     __syncthreads();
 
-    float acc[8][4] = {{0}};
+    float acc[NC][4] = {{0}};
 
     for (int iu = 0; iu < n_units; ++iu) {
         const uint8_t * tile = w_q4u + ((int64_t) rt * n_units + iu) * G15_Q4U_TILE_BYTES;
@@ -522,13 +525,9 @@ static __global__ void k_q4u_gemm_u8s8_pf(
             dm_m1 = dm1.y * float(m_ptr[g + 8]);
         }
 
-        float dot_f[8][4] = {{0}};
-        float sum_xm[8][2] = {{0}};
-
 #pragma unroll
         for (int kc = 0; kc < 4; ++kc) {
             const uint4 aq = valid_rt ? __ldg((const uint4 *) (tile + kc * 512 + lane * 16)) : make_uint4(0, 0, 0, 0);
-#pragma unroll
             for (int half32 = 0; half32 < 2; ++half32) {
                 const int k32 = iu * 8 + kc * 2 + half32;
                 const int cur = k32 & 1;
@@ -546,30 +545,22 @@ static __global__ void k_q4u_gemm_u8s8_pf(
                 };
 
 #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    const int c_rel = wx * 8 + c;
+                for (int c = 0; c < NC; ++c) {
+                    const int c_rel = wx * NC + c;
                     const uint2 bf = s_b[cur][c_rel][lane];
                     int d[4] = {0, 0, 0, 0};
                     q4u_mma_u8_s8(d, a, bf.x, bf.y);
                     const float xs0 = s_xs[cur][c_rel * 8 + 2 * t];
                     const float xs1 = s_xs[cur][c_rel * 8 + 2 * t + 1];
-                    dot_f[c][0] += xs0 * float(d[0]);
-                    dot_f[c][1] += xs1 * float(d[1]);
-                    dot_f[c][2] += xs0 * float(d[2]);
-                    dot_f[c][3] += xs1 * float(d[3]);
-                    sum_xm[c][0] += xs0 * s_xm[cur][c_rel * 8 + 2 * t];
-                    sum_xm[c][1] += xs1 * s_xm[cur][c_rel * 8 + 2 * t + 1];
+                    const float xm0 = s_xm[cur][c_rel * 8 + 2 * t];
+                    const float xm1 = s_xm[cur][c_rel * 8 + 2 * t + 1];
+                    acc[c][0] += xs0 * (float(d[0]) * dm0.x - xm0 * dm_m0);
+                    acc[c][1] += xs1 * (float(d[1]) * dm0.x - xm1 * dm_m0);
+                    acc[c][2] += xs0 * (float(d[2]) * dm1.x - xm0 * dm_m1);
+                    acc[c][3] += xs1 * (float(d[3]) * dm1.x - xm1 * dm_m1);
                 }
                 __syncthreads();
             }
-        }
-
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            acc[c][0] += dot_f[c][0] * dm0.x - sum_xm[c][0] * dm_m0;
-            acc[c][1] += dot_f[c][1] * dm0.x - sum_xm[c][1] * dm_m0;
-            acc[c][2] += dot_f[c][2] * dm1.x - sum_xm[c][0] * dm_m1;
-            acc[c][3] += dot_f[c][3] * dm1.x - sum_xm[c][1] * dm_m1;
         }
     }
 
@@ -577,8 +568,8 @@ static __global__ void k_q4u_gemm_u8s8_pf(
     const int r0 = rt * G15_Q4U_TILE_ROWS + g;
     const int r1 = r0 + 8;
 #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-        const int cg = cg0 + wx * 8 + c;
+    for (int c = 0; c < NC; ++c) {
+        const int cg = cg0 + wx * NC + c;
         if (cg >= ncg_chunk) break;
         const int c0 = col_offset + cg * 8 + 2 * t;
         const int c1 = c0 + 1;
@@ -793,7 +784,7 @@ void g15_q4u_s4_on_buffer_free(ggml_backend_buffer_t buffer) {
 }
 
 size_t g15_q4u_s4_act_scratch_bytes(int n_cols, int t_cols, int planes) {
-    if (t_cols > 16 && q4u_pf_s8_enabled()) {
+    if (t_cols > 32 && q4u_pf_s8_enabled()) {
         return q4u_scratch_bytes_pf_s8(n_cols, std::min(t_cols, Q4U_PF_CHUNK));
     }
     return q4u_scratch_bytes_inner(n_cols, std::min(t_cols, 64), planes);
@@ -832,7 +823,7 @@ void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
                          cudaStream_t stream) {
     GGML_UNUSED(mode);
     const int n_units = n_cols / G15_Q4U_GROUP_K;
-    if (t_cols > 16 && q4u_pf_s8_enabled()) {
+    if (t_cols > 32 && q4u_pf_s8_enabled()) {
         const int n_k32 = n_cols / 32;
         const int n_rt  = n_rows / G15_Q4U_TILE_ROWS;
         for (int col0 = 0; col0 < t_cols; col0 += Q4U_PF_CHUNK) {
@@ -850,14 +841,19 @@ void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
 
             k_q4u_quant_q8_32<<<dim3((n_k32 + 3) / 4, ncg * 8), 128, 0, stream>>>(
                 x_f32 + (int64_t) col0 * x_ld, b_q8, x_scale, x_sum, n_k32, ncg, tc, x_ld);
-            k_q4u_gemm_u8s8_pf<<<dim3((n_rt + 3) / 4, (ncg + 15) / 16), dim3(32, 4, 2), 0, stream>>>(
-                (const uint8_t *) w_q4u, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+            if (n_rows >= 16384) {
+                k_q4u_gemm_u8s8_pf_dir<4, 2, 8><<<dim3((n_rt + 3) / 4, (ncg + 15) / 16), dim3(32, 4, 2), 0, stream>>>(
+                    (const uint8_t *) w_q4u, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+            } else {
+                k_q4u_gemm_u8s8_pf_dir<4, 2, 4><<<dim3((n_rt + 3) / 4, (ncg + 7) / 8), dim3(32, 4, 2), 0, stream>>>(
+                    (const uint8_t *) w_q4u, b_q8, x_scale, x_sum, y_f32, n_rows, n_units, ncg, t_cols, y_ld, col0);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
 
-    const int chunk_max = (t_cols > 16) ? 64 : 16;
+    const int chunk_max = (t_cols > 32) ? 64 : 16;
     for (int col0 = 0; col0 < t_cols; col0 += chunk_max) {
         const int tc = std::min(chunk_max, t_cols - col0);
         const int ncg = (tc + 7) / 8;
