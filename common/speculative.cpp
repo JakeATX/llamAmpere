@@ -451,6 +451,8 @@ struct common_speculative_impl {
 
     // Optional online verify/draft latency observation for adaptive cost models (no-op unless enabled).
     virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
+    // (optional) XTREE: tokens committed by the round that just ended and its wall time (draft + verify + sampling)
+    virtual void observe_round_tokens(llama_seq_id /*seq_id*/, int32_t /*n_tokens*/, float /*round_ms*/) {}
 
     // [MUPLAN] verify latency of a uniform multi-sequence pass (no-op unless the impl plans multi-sequence widths)
     virtual void observe_round_mu(int32_t /*n_seq*/, int32_t /*rows_per_seq*/, float /*verify_ms*/, float /*draft_ms*/) {}
@@ -1301,10 +1303,27 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // stay placeholders); mismatch = it fired on a batch that is not the armed draft; dropped = it never fired
     mutable uint64_t n_prestage_armed = 0, n_prestage_patched = 0, n_prestage_partial = 0, n_prestage_mismatch = 0, n_prestage_dropped = 0;
 
-    void observe_round_ms(llama_seq_id /*seq_id*/, int32_t verify_rows, float verify_ms, float draft_ms) override {
+    void observe_round_tokens(llama_seq_id seq_id, int32_t n_tokens, float round_ms) override {
+        if (!xtree_on || seq_id < 0 || seq_id >= (llama_seq_id) xtree_sel.size() || n_tokens <= 0 || !(round_ms > 0.0f)) {
+            return;
+        }
+        auto & s = xtree_sel[seq_id];
+        if (s.last < 0) {
+            return;
+        }
+        const int m = s.last;
+        const double v = (double) n_tokens / (double) round_ms;
+        s.tpm[m] = s.n[m] == 0 ? v : s.tpm[m] + 0.05 * (v - s.tpm[m]);
+        s.n[m]  += 1;
+    }
+
+    void observe_round_ms(llama_seq_id seq_id, int32_t verify_rows, float verify_ms, float draft_ms) override {
         if (xtree_on) {
             xtree_cost.observe(verify_rows, verify_ms, draft_ms);
-            return; // XTREE rounds report tree rows: the chain planner's curve keeps chain widths only
+            // a tree round reports tree rows: the chain planner's curve keeps plain chain rounds only
+            if (seq_id < 0 || seq_id >= (llama_seq_id) xtree_sel.size() || xtree_sel[seq_id].last != 0) {
+                return;
+            }
         }
         if (lattice_plan && lattice_cost_ema) {
             lattice_cost.observe(verify_rows, verify_ms, draft_ms);
@@ -1423,6 +1442,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<common_spec_xtree_suffix> xtree_sfx;
     common_lattice_cost                   xtree_cost;
     uint64_t xtree_n_built = 0, xtree_rows_sum = 0;
+    // tree-or-chain selector (LLAMA_SPEC_XTREE_SELECT, default on): tokens per ms of tree rounds vs plain chain rounds
+    // (EMA over earlier rounds only, so the choice never sees this round's draws); alternate until both have 16 rounds,
+    // then the better mode, with the other one every 32nd round to keep its estimate fresh
+    struct xtree_sel_t {
+        double   tpm[2]    = { 0.0, 0.0 };
+        uint32_t n[2]      = { 0, 0 };
+        uint64_t rounds    = 0;
+        int8_t   last      = -1;
+        uint64_t n_mode[2] = { 0, 0 };
+    };
+    std::vector<xtree_sel_t> xtree_sel;
+    bool xtree_select = true;
 
     // [DSPINE-V07] verify-length planner over the lattice (LLAMA_SPEC_LATTICE_PLAN=1, default off): cost model
     // (LLAMA_SPEC_VERIFY_COST="rows:ms,...", LLAMA_SPEC_DRAFT_MS), per-seq acceptance calibration, the drafted
@@ -1677,6 +1708,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             xtree_valid.assign(n_seq, 0);
             xtree_cal.assign(n_seq, common_spec_xtree_calib{});
             xtree_sfx.assign(n_seq, common_spec_xtree_suffix{});
+            xtree_sel.assign(n_seq, xtree_sel_t{});
+            {
+                const char * e = getenv("LLAMA_SPEC_XTREE_SELECT");
+                xtree_select = !(e != nullptr && atoi(e) == 0);
+            }
             // cost prior: the lattice planner's curve when it is on (else a flat-ish default), extended to 32 rows with
             // the slope of its last segment (never flat: a flat tail would make every extra row look free), then
             // learned online at the tree's own row counts
@@ -3324,7 +3360,26 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (xtree_on && seq_id < (llama_seq_id) xtrees.size()) {
                     xtree_valid[seq_id] = 0;
                 }
-                if (xtree_on && sample && n_res0 == 0 && !wp.viterbi && seq_id < (llama_seq_id) xtrees.size()) {
+                bool xtree_round = xtree_on && sample && n_res0 == 0 && !wp.viterbi && seq_id < (llama_seq_id) xtrees.size();
+                if (xtree_round) {
+                    auto & s = xtree_sel[seq_id];
+                    int mode = 1;
+                    if (xtree_select) {
+                        s.rounds += 1;
+                        if (s.n[0] < 16 || s.n[1] < 16) {
+                            mode = (int) (s.rounds & 1);
+                        } else {
+                            mode = s.tpm[1] >= s.tpm[0] ? 1 : 0;
+                            if (s.rounds % 32 == 0) {
+                                mode ^= 1;
+                            }
+                        }
+                    }
+                    s.last = (int8_t) mode;
+                    s.n_mode[mode] += 1;
+                    xtree_round = mode == 1;
+                }
+                if (xtree_round) {
                     // XTREE: the drawn chain of the exact tree is this round's draft (its q rows are the chain's
                     // proposals); the server verifies the whole tree when it can and the chain otherwise
                     const auto & xc = common_spec_xtree_get_cfg();
@@ -3377,6 +3432,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         continue;
                     }
                     // no tree (no lattice rows): the plain walk below
+                    xtree_sel[seq_id].last = 0;
                 }
                 if (wp.viterbi && ++g15_select_n == 1) {
                     LOG_INF("%s: GLIM15-F best-path walk ENGAGED (first greedy round, n_pos %d)\n", __func__, n_pos);
@@ -3866,6 +3922,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return nullptr;
         }
         return &tree_margs[seq_id];
+    }
+
+    void print_extra_stats() const override {
+        for (size_t s = 0; xtree_on && xtree_select && s < xtree_sel.size(); ++s) {
+            const auto & x = xtree_sel[s];
+            if (x.n_mode[0] + x.n_mode[1] > 0) {
+                LOG_INF("[XTREE] select seq %zu: %llu tree / %llu chain rounds, tokens/ms tree %.4f chain %.4f\n", s,
+                        (unsigned long long) x.n_mode[1], (unsigned long long) x.n_mode[0], x.tpm[1], x.tpm[0]);
+            }
+        }
     }
 
     const common_spec_xtree * xtree(llama_seq_id seq_id) const override {
@@ -8999,6 +9065,12 @@ void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_se
     }
 }
 
+void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_tokens, float round_ms) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
+        return;
+    }
+    spec->impl_last[seq_id]->observe_round_tokens(seq_id, n_tokens, round_ms);
+}
 // copy-first controller: the round that just ended was verified with n_accepted accepted of n_drafted
 static void common_speculative_rtb_accept(common_speculative * spec, llama_seq_id seq_id, int32_t n_accepted, int32_t n_drafted) {
     if (seq_id < 0 || seq_id >= (llama_seq_id) spec->rtb_seq.size()) {

@@ -16799,6 +16799,10 @@ private:
                                 ? (int32_t) slot.spec_tree1.size() : (int32_t) w + 1;
                         common_speculative_observe_round_ms(spec.get(), slot.id, obs_rows,
                                 (float) t_decode_pass * 1e-3f, obs_draft_ms);
+                        if (spec_xtree) {
+                            common_speculative_observe_round_tokens(spec.get(), slot.id, (int32_t) ids.size(),
+                                    (float) (t_now - slot.t_spec_round_last) * 1e-3f);
+                        }
                     } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&
                             decode_pass_mu_rows == (int32_t) w + 1) {
                         decode_pass_mu_fed = true; // one observation per pass, from its first accepted slot
