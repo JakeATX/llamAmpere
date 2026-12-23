@@ -11317,6 +11317,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         }
     }
     const llama_ubatch & ubatch = use_ubatch_copy ? ubatch_leaf : ubatch_in;
+    static const int pp_trace_mode = [] {
+        const char * e = getenv("LLAMA_PP_PIPE_TRACE");
+        return e == nullptr ? -1 : atoi(e);
+    }();
+    static std::atomic<uint64_t> pp_trace_seq{0};
+    static std::atomic<int64_t>  pp_trace_last_exit_us{0};
+    const uint64_t pp_tr_idx = (pipe_pp_active && pp_trace_mode != 0)
+            ? pp_trace_seq.fetch_add(1, std::memory_order_relaxed) : 0;
+    const bool pp_tr = pipe_pp_active &&
+            (pp_trace_mode > 0 || (pp_trace_mode < 0 && (pp_tr_idx < 6 || (pp_tr_idx >= 20 && pp_tr_idx < 24))));
+    const int64_t pp_tr_t0 = pp_tr ? ggml_time_us() : 0;
+    const int64_t pp_tr_prev_exit = pp_tr ? pp_trace_last_exit_us.load(std::memory_order_relaxed) : 0;
+    int64_t pp_tr_t_apply = pp_tr_t0, pp_tr_t_maint = pp_tr_t0, pp_tr_t_build = pp_tr_t0;
+    int64_t pp_tr_t_synccc = pp_tr_t0, pp_tr_t_inp = pp_tr_t0, pp_tr_t_sub = pp_tr_t0;
+    bool pp_tr_built = false, pp_tr_planned = false;
     // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 / GGML_CUDA_MU_GROUPS_DRAFT=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
     // holds (their rows are contiguous per sequence), so a 9..32-row op is cut into one row group per sequence
     {
@@ -11338,6 +11353,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    if (pp_tr) { pp_tr_t_apply = ggml_time_us(); }
 
     // [B1] a layer slice seals its own layers for its ubatch (the bookkeeping was advanced when it was applied)
     const bool pp_phase = b1_cur.active && pp_phase_on();
@@ -11362,6 +11378,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         LLAMA_LOG_INFO("INKPF3 maintain_sj_kvarn: %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
     }
     pp_mark(0);
+    if (pp_tr) { pp_tr_t_maint = ggml_time_us(); }
 
     // single-card drafter over a Meta-split target (GGML_TS_DRAFT_ONE_CARD): sync any dirty shared KV rows
     if (cparams.ctx_other != nullptr && memory != nullptr) {
@@ -11664,6 +11681,7 @@ build_graph:
 
         // fork PPLAN: size the buffers once for the depth this prompt reaches (no-op unless the caller hints)
         const bool pp_planned = prompt_plan(ubatch, mctx, res, gparams);
+        if (pp_tr) { pp_tr_built = true; pp_tr_planned = pp_planned; }
         const uint64_t pp_gen_planned = pp_plan_gen;
 
         gf = model.build_graph(gparams);
@@ -11863,6 +11881,7 @@ build_graph:
         need_sync_before_set_inputs = true;
     }
     if (need_sync_before_set_inputs) {
+        if (pp_tr) { pp_tr_t_build = ggml_time_us(); }
         if (sched_sync_pending && !mtp_pipe.pending && !(mtp_pipe.active && mtp_feedback.use_previous)) {
             if (pipe_pp_active && !compute_is_shared() &&
                     ggml_backend_sched_get_n_copies(sched.get()) > 1) {
@@ -11885,10 +11904,14 @@ build_graph:
             compute_peer_synced = true;
         }
     } else if (compute_is_shared() && compute_peer->sched && compute_peer->sched_sync_pending) {
+        if (pp_tr) { pp_tr_t_build = ggml_time_us(); }
         // Order against any shared-buffer peer before async H2D writes device inputs on our stream.
         sync_compute_peer();
         compute_peer_synced = true;
+    } else if (pp_tr) {
+        pp_tr_t_build = ggml_time_us();
     }
+    if (pp_tr) { pp_tr_t_synccc = ggml_time_us(); }
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -11946,6 +11969,7 @@ build_graph:
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    if (pp_tr) { pp_tr_t_inp = ggml_time_us(); }
 
     if (verify_prestage_cb != nullptr) {
         // VERIFY-PRESTAGE (armed by the drafter's caller under LLAMA_SPEC_VERIFY_PRESTAGE=1; never set otherwise)
@@ -12029,6 +12053,26 @@ build_graph:
         moe_cache->verify_tracker().pending_submit = { true, -1, 0, 0, 1, (int32_t) ubatch.n_tokens, true };
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
+    if (pp_tr) {
+        pp_tr_t_sub = ggml_time_us();
+        pp_trace_last_exit_us.store(pp_tr_t_sub, std::memory_order_relaxed);
+        uint32_t tr_n_kv = 0;
+        if (const auto * hx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx)) {
+            tr_n_kv = hx->get_attn() ? hx->get_attn()->get_n_kv() : 0;
+        }
+        LLAMA_LOG_WARN("[PP-PIPE-UB] chunk=%llu n_tok=%u n_kv=%u built=%d planned=%d sync_inp=%d "
+                "dt_prev=%.2fms apply=%.2fms maint=%.2fms build=%.2fms sync_cc=%.2fms set_inp=%.2fms submit=%.2fms tot=%.2fms\n",
+                (unsigned long long) pp_tr_idx, ubatch.n_tokens, tr_n_kv, pp_tr_built ? 1 : 0, pp_tr_planned ? 1 : 0,
+                need_sync_before_set_inputs ? 1 : 0,
+                pp_tr_prev_exit > 0 ? (pp_tr_t0 - pp_tr_prev_exit) / 1000.0 : 0.0,
+                (pp_tr_t_apply - pp_tr_t0) / 1000.0,
+                (pp_tr_t_maint - pp_tr_t_apply) / 1000.0,
+                (pp_tr_t_build - pp_tr_t_maint) / 1000.0,
+                (pp_tr_t_synccc - pp_tr_t_build) / 1000.0,
+                (pp_tr_t_inp - pp_tr_t_synccc) / 1000.0,
+                (pp_tr_t_sub - pp_tr_t_inp) / 1000.0,
+                (pp_tr_t_sub - pp_tr_t0) / 1000.0);
+    }
     if (verify_pending_this_ubatch.active || ubatch.verify_collect_ids) {
         moe_cache->verify_tracker().pending_submit = {};
     }
