@@ -4352,6 +4352,8 @@ static bool ggml_pipe_tail_find_partition(
                             sid, inp->name, ggml_type_name(inp->type), (unsigned) inp->flags, inp_cpy != NULL ? 1 : 0);
                     return false;
                 }
+            } else if (inp_cpy != NULL && ggml_nbytes(inp) == 0 && ggml_nbytes(inp_cpy) == 0) {
+                continue;
             } else if (!ggml_backend_sched_can_stage_async(sched, tail_be_id, inp, inp_cpy)) {
                 ggml_pipe_tail_log_skip("reason=cannot_stage_async sid=%d inp=%s type=%s flags=0x%x inp_be=%s contig=%d same_layout=%d view=%d",
                         sid, inp->name, ggml_type_name(inp->type), (unsigned) inp->flags,
@@ -4706,6 +4708,9 @@ static bool ggml_backend_sched_copy_input(
                 }
                 return false;
             }
+        }
+        if (input_cpy != NULL && ggml_nbytes(input) == 0 && ggml_nbytes(input_cpy) == 0) {
+            return false;
         }
         {
             if (sched->n_copies > 1) {
@@ -5241,6 +5246,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_t inp_be = ggml_backend_sched_get_tensor_backend(sched, inp);
                 if (inp_be != head_be) {
                     struct ggml_tensor * inp_cpy = tensor_copy(inp, tail_be_id, c);
+                    if (inp_cpy != NULL && ggml_nbytes(inp) == 0 && ggml_nbytes(inp_cpy) == 0) {
+                        continue;
+                    }
                     bool captured = false;
                     if (sched->callback_input_copy != NULL &&
                             inp_be != NULL &&
