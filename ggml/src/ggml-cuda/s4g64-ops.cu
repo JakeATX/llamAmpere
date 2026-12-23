@@ -165,7 +165,7 @@ static inline void s4g64_launch_w4a8_decode(
     }
 }
 
-template <int BN, int STAGES, bool USE_ID>
+template <int BN, int STAGES, bool USE_ID, bool DEEP = false>
 static inline void s4g64_launch_w4a8_prefill(
         dim3           grid,
         const void *   w_data,
@@ -182,10 +182,10 @@ static inline void s4g64_launch_w4a8_prefill(
         bool           l2_ef,
         cudaStream_t   stream) {
     if (l2_ef) {
-        k_s4g64_w4a8_prefill<BN, STAGES, USE_ID, true><<<grid, 256, 0, stream>>>(
+        k_s4g64_w4a8_prefill<BN, STAGES, USE_ID, true, DEEP><<<grid, 256, 0, stream>>>(
             w_data, x_q, xs, y_out, M, K, N, xs_stride, exp_w_stride_bytes, idmap, 1.0f, swizzle_group_m);
     } else {
-        k_s4g64_w4a8_prefill<BN, STAGES, USE_ID, false><<<grid, 256, 0, stream>>>(
+        k_s4g64_w4a8_prefill<BN, STAGES, USE_ID, false, DEEP><<<grid, 256, 0, stream>>>(
             w_data, x_q, xs, y_out, M, K, N, xs_stride, exp_w_stride_bytes, idmap, 1.0f, swizzle_group_m);
     }
 }
@@ -264,6 +264,7 @@ void ggml_cuda_op_mul_mat_s4g64(
     const bool evict_first_on = s4g64_env_on("GGML_CUDA_S4G64_EVICT_FIRST", true);
     const bool gemv_dp4a_on   = s4g64_env_on("GGML_CUDA_S4G64_GEMV_DP4A", true);
     const int  inline_t1_mode = s4g64_env_int("GGML_CUDA_S4G64_INLINE_T1", 1);
+    const bool pf_deep_on     = s4g64_env_on("GGML_CUDA_S4G64_PF_DEEP", true);
     const bool l2_swizzle_on  = s4g64_env_on("GGML_CUDA_S4G64_L2_SWIZZLE", true);
     const int  sk_ov          = s4g64_env_int("GGML_CUDA_S4G64_SPLITK", -1);
 
@@ -377,9 +378,15 @@ void ggml_cuda_op_mul_mat_s4g64(
             ? s4g64_l2_swizzle_group_m(grid_m, grid_n, 8LL * nu * S4G64_UNIT_BYTES, 64LL * K + 64LL * nu * 4LL, nsm)
             : 0;
         const bool pf_ef = evict_first_on && (grid_n == 1);
-        s4g64_launch_w4a8_prefill<64, 3, false>(
-            dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
-            M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
+        if (pf_deep_on) {
+            s4g64_launch_w4a8_prefill<64, 5, false, true>(
+                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
+        } else {
+            s4g64_launch_w4a8_prefill<64, 3, false, false>(
+                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
+        }
     } else {
         const int grid_m = (n_slabs_m + 7) / 8;
         const int grid_n = (N + 127) / 128;
@@ -387,9 +394,15 @@ void ggml_cuda_op_mul_mat_s4g64(
             ? s4g64_l2_swizzle_group_m(grid_m, grid_n, 8LL * nu * S4G64_UNIT_BYTES, 128LL * K + 128LL * nu * 4LL, nsm)
             : 0;
         const bool pf_ef = evict_first_on && (grid_n == 1);
-        s4g64_launch_w4a8_prefill<128, 2, false>(
-            dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
-            M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
+        if (pf_deep_on) {
+            s4g64_launch_w4a8_prefill<128, 3, false, true>(
+                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
+        } else {
+            s4g64_launch_w4a8_prefill<128, 2, false, false>(
+                dim3(grid_m, grid_n), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, N, xs_stride, 0, dummy_id, swizzle_gm, pf_ef, stream);
+        }
     }
 
     g_s4g64_fire[0].fetch_add(1, std::memory_order_relaxed);
@@ -429,6 +442,7 @@ void ggml_cuda_op_mul_mat_id_s4g64(
     const bool evict_first_on = s4g64_env_on("GGML_CUDA_S4G64_EVICT_FIRST", true);
     const bool gemv_dp4a_on   = s4g64_env_on("GGML_CUDA_S4G64_GEMV_DP4A", true);
     const int  inline_t1_mode = s4g64_env_int("GGML_CUDA_S4G64_INLINE_T1", 1);
+    const bool pf_deep_on     = s4g64_env_on("GGML_CUDA_S4G64_PF_DEEP", true);
 
     // T=1 MoE fast path: skip k_s4g64_ids_helper completely (direct ids[blockIdx.y]),
     // direct dp4a GEMV with 4/8-warp in-CTA K-split, and single-launch inline D*H64 for small/mid slabs*nu.
@@ -522,14 +536,26 @@ void ggml_cuda_op_mul_mat_id_s4g64(
             M, K, act_cols, xs_stride, 1, (int64_t) src0->nb[2], 0, idmap, evict_first_on, stream);
     } else if (bn == 64) {
         const bool pf_ef = evict_first_on && (avg_per_exp <= 64);
-        s4g64_launch_w4a8_prefill<64, 3, true>(
-            dim3((n_slabs_m + 7) / 8, max_tiles), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
-            M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 0, pf_ef, stream);
+        if (pf_deep_on) {
+            s4g64_launch_w4a8_prefill<64, 5, true, true>(
+                dim3((n_slabs_m + 7) / 8, max_tiles), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 0, pf_ef, stream);
+        } else {
+            s4g64_launch_w4a8_prefill<64, 3, true, false>(
+                dim3((n_slabs_m + 7) / 8, max_tiles), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 0, pf_ef, stream);
+        }
     } else {
         const bool pf_ef = evict_first_on && (avg_per_exp <= 128);
-        s4g64_launch_w4a8_prefill<128, 2, true>(
-            dim3((n_slabs_m + 7) / 8, max_tiles), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
-            M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 0, pf_ef, stream);
+        if (pf_deep_on) {
+            s4g64_launch_w4a8_prefill<128, 3, true, true>(
+                dim3((n_slabs_m + 7) / 8, max_tiles), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 0, pf_ef, stream);
+        } else {
+            s4g64_launch_w4a8_prefill<128, 2, true, false>(
+                dim3((n_slabs_m + 7) / 8, max_tiles), src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+                M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 0, pf_ef, stream);
+        }
     }
 
     g_s4g64_fire[1].fetch_add(1, std::memory_order_relaxed);

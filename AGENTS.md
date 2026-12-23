@@ -50,6 +50,13 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_Q8CACHE`         | unset    | `0` disables the per-graph shared-quantize cache in mmvq (gate and up projections reuse one q8_1 copy of the activation) |
 | `LLAMA_ATTN_ROT_K/V_OVERRIDE` | unset | `1`/`0` turn upstream attention rotation on/off per side (TurboQuant and SJ-KVaRN manage their own rotation) |
 | `LLAMA_ATTN_ROT_DEFAULT`    | unset    | `0` stops rotating plain block-quantized K/V by default (on as upstream; code default `kAttnRotDefaultOn`, true) |
+| `GGML_CUDA_S4G64_A16`       | `0`     | `1` selects the W4A16 (HMMA.16816) path instead of default W4A8 for `GGML_TYPE_S4G64` |
+| `GGML_CUDA_S4G64_SPLITK`    | auto    | Override Split-K factor for small-M S4G64 IMMA decode (`0` disables auto Split-K) |
+| `GGML_CUDA_S4G64_GEMV_DP4A` | `1`     | `0` disables direct dp4a GEMV for T=1..4 and zero-helper T=1 MoE dispatch |
+| `GGML_CUDA_S4G64_INLINE_T1` | `1`     | Single-launch inline D*H64 + A8 for T=1 (`1`=auto `K<=8192` & `slabs*nu<=8192`, `2`=force `K<=8192`, `0`=off) |
+| `GGML_CUDA_S4G64_EVICT_FIRST` | `1`   | `0` disables `L2::evict_first` streaming hints on single-pass S4G64 weight loads |
+| `GGML_CUDA_S4G64_L2_SWIZZLE` | `1`    | `0` disables 2D L2-aware CTA swizzle on dense S4G64 prefill |
+| `GGML_CUDA_S4G64_PF_DEEP`   | `1`     | `0` falls back from deepened single-barrier XOR-swizzled prefill (BN64 5-stage / BN128 3-stage) to legacy 2-barrier (3-stage / 2-stage) |
 
 ### Test gates (all must pass before touching quant/backend code)
 

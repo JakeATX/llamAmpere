@@ -376,12 +376,39 @@ static __device__ __forceinline__ void s4g64_cp_async16_l2_addr(uint32_t dst_sme
 #endif
 }
 
+// Bank-conflict-free XOR swizzle for 64-byte token rows in S4G64 prefill SMEM (X_STRIDE=64).
+// Maps logical 16-byte chunk c16 in {0..3} to physical chunk c16 ^ ((tok >> 1) & 3).
+// Every aligned 8-token group accesses all 32 SMEM banks exactly once per ldmatrix.x4 phase.
+static __host__ __device__ __forceinline__ int s4g64_pf_xq_c16_swiz(int tok, int c16) {
+    return c16 ^ ((tok >> 1) & 3);
+}
+
 static __device__ __forceinline__ void s4g64_cp_async16_addr(uint32_t dst_smem_addr, const void * src_gmem) {
 #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                  :: "r"(dst_smem_addr), "l"(src_gmem) : "memory");
 #else
     *(uint4 *) (uintptr_t) dst_smem_addr = *(const uint4 *) src_gmem;
+#endif
+}
+
+// Predicated-size async 16 B copy (src_bytes must be 0 or 16; 0 zero-fills SMEM without dereferencing src_gmem).
+static __device__ __forceinline__ void s4g64_cp_async16_src_addr(uint32_t dst_smem_addr, const void * src_gmem, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst_smem_addr), "l"(src_gmem), "r"(src_bytes) : "memory");
+#else
+    *(uint4 *) (uintptr_t) dst_smem_addr = src_bytes ? *(const uint4 *) src_gmem : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+// Predicated-size async 4 B copy (src_bytes must be 0 or 4; 0 zero-fills SMEM without dereferencing src_gmem).
+static __device__ __forceinline__ void s4g64_cp_async4_ca_addr(uint32_t dst_smem_addr, const void * src_gmem, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                 :: "r"(dst_smem_addr), "l"(src_gmem), "r"(src_bytes) : "memory");
+#else
+    *(uint32_t *) (uintptr_t) dst_smem_addr = src_bytes ? *(const uint32_t *) src_gmem : 0u;
 #endif
 }
 

@@ -20,12 +20,14 @@
 #include "s4g64-prefill.cuh"
 #include "s4g64-writer.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                                     \
@@ -762,6 +764,43 @@ static bool run_cpu_tests() {
             }
         }
         printf("  [PASS] P0-1 inline SMEM sizing & 16-byte alignment verified for all K in 64..8192 (NW=4,8)\n");
+
+        // (f) DEEP prefill XOR swizzle: bijection, 0-bank-conflict across 8-token ldmatrix phases, and ^32u commutation
+        for (int base = 0; base < 128; base += 8) {
+            for (int c16 = 0; c16 < 4; ++c16) {
+                uint32_t bank_mask = 0u;
+                for (int r = 0; r < 8; ++r) {
+                    const int tok = base + r;
+                    const int p = s4g64_pf_xq_c16_swiz(tok, c16);
+                    G2_CHECK(p >= 0 && p < 4, "swiz out of range tok=%d c16=%d -> %d", tok, c16, p);
+                    const int byte_off = tok * 64 + p * 16;
+                    const int bank4 = (byte_off / 16) % 8; // 8 x 4-bank groups cover all 32 banks
+                    G2_CHECK(((bank_mask >> bank4) & 1u) == 0u,
+                             "SMEM bank conflict base=%d c16=%d r=%d bank4=%d", base, c16, r, bank4);
+                    bank_mask |= (1u << bank4);
+                    if (c16 < 2) {
+                        for (int np = 0; np < 4; ++np) {
+                            const int off0 = byte_off + np * 16 * 64;
+                            const int off1_xor = off0 ^ 32;
+                            const int tok_np = tok + np * 16;
+                            const int off1_ref = tok_np * 64 + s4g64_pf_xq_c16_swiz(tok_np, c16 + 2) * 16;
+                            G2_CHECK(off1_xor == off1_ref,
+                                     "XOR-32 commutation mismatch tok=%d np=%d c16=%d: %d vs %d",
+                                     tok, np, c16, off1_xor, off1_ref);
+                        }
+                    }
+                }
+                G2_CHECK(bank_mask == 0xFFu, "Did not cover all 32 banks: mask=0x%x", bank_mask);
+            }
+        }
+        // Verify StageSmem sizes remain 128 B aligned and <= 48 KiB static SMEM for DEEP BN=64 S=5 and BN=128 S=3
+        G2_CHECK((sizeof(S4g64PfStageSmem<64, true>) % 128u) == 0u &&
+                 sizeof(S4g64PfStageSmem<64, true>) * 5u + 64u * sizeof(int) + 128u <= 49152u,
+                 "DEEP BN=64 S=5 StageSmem size=%zu invalid", sizeof(S4g64PfStageSmem<64, true>));
+        G2_CHECK((sizeof(S4g64PfStageSmem<128, true>) % 128u) == 0u &&
+                 sizeof(S4g64PfStageSmem<128, true>) * 3u + 128u * sizeof(int) + 128u <= 49152u,
+                 "DEEP BN=128 S=3 StageSmem size=%zu invalid", sizeof(S4g64PfStageSmem<128, true>));
+        printf("  [PASS] DEEP prefill XOR swizzle: 0 bank conflicts, ^32u exact, static SMEM <= 48 KiB\n");
     }
     return true;
 }
@@ -1359,7 +1398,7 @@ static bool run_gpu_moe_mul_mat_id() {
         CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_idbuf, s4g64_idmap_ints(max_tiles, n_routes) * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_y, (size_t) n_routes * M * sizeof(float)));
-        CUDA_CHECK(cudaMemset(d_y, 0x7F, (size_t) n_routes * M * sizeof(float))); // NaN sentinel before kernel!
+        CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) n_routes * M * sizeof(float))); // quiet -NaN sentinel before kernel
         CUDA_CHECK(cudaMemcpy(d_src, h_X.data(), h_X.size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
@@ -1425,7 +1464,7 @@ static bool run_gpu_moe_mul_mat_id() {
                                                nullptr, ref64, nullptr, 1.0f);
                     for (int r = 0; r < 16; ++r) {
                         const float gv = h_y[y_off + g * 16 + r];
-                        G2_CHECK(fabs((double) gv - ref64[r]) <= 1e-4 * fmax(1.0, fabs(ref64[r])),
+                        G2_CHECK(isfinite(h_y[y_off + g * 16 + r]) && fabs((double) gv - ref64[r]) <= 1e-4 * fmax(1.0, fabs(ref64[r])),
                                  "MoE K3 mismatch n_tok=%d t=%d ii=%d e=%d row=%d: %f vs %f",
                                  n_tok, t, ii, e, g * 16 + r, gv, ref64[r]);
                     }
@@ -1452,10 +1491,10 @@ static bool run_gpu_p0_kernels() {
         const Case cases[] = {
             {   64,   64,    1,  1,  1, 1, 4, 1.0f }, // dense nu=1 < NW=4
             {  192,  320,    1,  1,  1, 1, 8, 0.5f }, // dense odd nu=5 < NW=8, tscale!=1
-            {  768, 4096, 3073, 10, 10, 1, 8, 1.0f }, // Nano down T=1 with 3073 ONEGRAPH slots!
-            {  256,  768, 3073, 10,  1, 1, 4, 1.0f }, // Nano up-like T=1 with 3073 ONEGRAPH slots!
-            {  192,  512, 3073, 10,  1, 4, 4, 1.0f }, // Nano T=4 bn=4 with k_s4g64_ids_helper_small!
-            {  192,  512, 3073, 10, 10, 3, 8, 1.0f }, // Nano T=3 bn=4 ne11=10 NW=8!
+            {  768, 4096, 3073, 10, 10, 1, 8, 1.0f }, // Nano down T=1 (active bank 16, invalid sentinel n_exp=3073)
+            {  256,  768, 3073, 10,  1, 1, 4, 1.0f }, // Nano up-like T=1 (active bank 16, invalid sentinel n_exp=3073)
+            {  192,  512, 3073, 10,  1, 4, 4, 1.0f }, // Nano T=4 bn=4 with k_s4g64_ids_helper_small (active bank 16, invalid sentinel n_exp=3073)
+            {  192,  512, 3073, 10, 10, 3, 8, 1.0f }, // Nano T=3 bn=4 ne11=10 NW=8 (active bank 16, invalid sentinel n_exp=3073)
         };
         for (const Case & c : cases) {
             const int nu = c.K >> 6;
@@ -1784,19 +1823,81 @@ static bool run_gpu_p0_kernels() {
             CUDA_CHECK(cudaDeviceSynchronize());
             int hdr[2] = {};
             CUDA_CHECK(cudaMemcpy(hdr, idmap.hdr, 2 * sizeof(int), cudaMemcpyDeviceToHost));
-            // Verify exact tile & active expert counts on CPU
-            std::vector<int> cnt(n_exp + 1, 0);
+            // Verify header counts, tile arrays, and pair arrays against serial CPU reference.
+            std::vector<int> cnt(n_exp + 1, 0), off(n_exp + 1, 0);
             for (int r = 0; r < n_routes; ++r) cnt[(h_ids[r] >= 0 && h_ids[r] < n_exp) ? h_ids[r] : n_exp]++;
-            int exp_tiles = 0, exp_active = 0;
+            std::vector<int> exp_texp, exp_toff, exp_tcnt;
+            int run_off = 0, exp_active = 0;
             for (int e = 0; e <= n_exp; ++e) {
-                if (cnt[e] > 0) {
+                off[e] = run_off;
+                const int ce = cnt[e];
+                run_off += ce;
+                if (ce > 0) {
                     if (e < n_exp) ++exp_active;
-                    exp_tiles += (cnt[e] + bn - 1) / bn;
+                    const int tag = (e < n_exp) ? e : -1;
+                    for (int bo = 0; bo < ce; bo += bn) {
+                        exp_texp.push_back(tag);
+                        exp_toff.push_back(off[e] + bo);
+                        exp_tcnt.push_back(std::min(bn, ce - bo));
+                    }
                 }
+                cnt[e] = off[e];
             }
+            const int exp_tiles = (int) exp_texp.size();
             G2_CHECK(hdr[0] == exp_tiles && hdr[1] == exp_active,
                      "GPU ids_helper hdr mismatch n_exp=%d n_routes=%d: got=(%d,%d) exp=(%d,%d)",
                      n_exp, n_routes, hdr[0], hdr[1], exp_tiles, exp_active);
+
+            std::vector<int>     exp_pact(n_routes);
+            std::vector<int64_t> exp_py(n_routes);
+            const int64_t y_nb1 = 768, y_nb2 = (int64_t) n_ids * 768;
+            for (int r = 0; r < n_routes; ++r) {
+                const int ii = r % n_ids;
+                const int it = r / n_ids;
+                const int e  = h_ids[r];
+                const int b  = (e >= 0 && e < n_exp) ? e : n_exp;
+                const int pos = cnt[b]++;
+                exp_pact[pos] = (e >= 0 && e < n_exp) ? (it * ne11 + (ii % ne11)) : -1;
+                exp_py[pos]   = (int64_t) ii * y_nb1 + (int64_t) it * y_nb2;
+            }
+
+            std::vector<int>     got_texp(exp_tiles), got_toff(exp_tiles), got_tcnt(exp_tiles), got_pact(n_routes);
+            std::vector<int64_t> got_py(n_routes);
+            CUDA_CHECK(cudaMemcpy(got_texp.data(), idmap.tile_exp, (size_t) exp_tiles * sizeof(int), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_toff.data(), idmap.tile_off, (size_t) exp_tiles * sizeof(int), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_tcnt.data(), idmap.tile_cnt, (size_t) exp_tiles * sizeof(int), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_pact.data(), idmap.pair_act, (size_t) n_routes * sizeof(int), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_py.data(),   idmap.pair_y,   (size_t) n_routes * sizeof(int64_t), cudaMemcpyDeviceToHost));
+            G2_CHECK(got_texp == exp_texp && got_toff == exp_toff && got_tcnt == exp_tcnt,
+                     "GPU ids_helper tile array mismatch n_exp=%d n_routes=%d", n_exp, n_routes);
+
+            if (n_routes <= 256) {
+                // Bitonic small helper guarantees deterministic ascending route order.
+                G2_CHECK(got_pact == exp_pact && got_py == exp_py,
+                         "GPU ids_helper_small pair array mismatch n_exp=%d n_routes=%d", n_exp, n_routes);
+            } else {
+                // Large helper uses atomicAdd within each bucket; verify exact per-bucket multiset.
+                for (int ti = 0; ti < exp_tiles; ) {
+                    const int tag = exp_texp[ti];
+                    const int b_start = exp_toff[ti];
+                    int b_end = b_start;
+                    while (ti < exp_tiles && exp_texp[ti] == tag) {
+                        b_end = exp_toff[ti] + exp_tcnt[ti];
+                        ++ti;
+                    }
+                    std::vector<std::pair<int, int64_t>> gv, ev;
+                    gv.reserve(b_end - b_start);
+                    ev.reserve(b_end - b_start);
+                    for (int p_i = b_start; p_i < b_end; ++p_i) {
+                        gv.emplace_back(got_pact[p_i], got_py[p_i]);
+                        ev.emplace_back(exp_pact[p_i], exp_py[p_i]);
+                    }
+                    std::sort(gv.begin(), gv.end());
+                    std::sort(ev.begin(), ev.end());
+                    G2_CHECK(gv == ev,
+                             "GPU ids_helper bucket pair multiset mismatch n_exp=%d n_routes=%d tag=%d", n_exp, n_routes, tag);
+                }
+            }
             CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_idbuf));
         }
     }
@@ -1917,7 +2018,183 @@ static bool run_gpu_p0_kernels() {
         CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_y));
     }
 
-    printf("  [PASS] G2.7 P0-1 & P0-2 GPU kernels (inline T=1, dp4a MODE 0/1/2, small/warp32 ids_helper 3073/4096, S6 Split-K, swizzled prefill) PASSED\n");
+    // 3b. DEEP=true single-barrier XOR-swizzled prefill (BN=64 STAGES=5 & BN=128 STAGES=3),
+    // covering every prologue/steady-state/tail boundary (nu = 1, 3, 4, 5, 8, 9, 12), dense swizzle,
+    // and grouped-MoE USE_ID=true with invalid routes and quiet -NaN poison.
+    for (int nu : { 1, 3, 4, 5, 8, 9, 12 }) {
+        const int K = nu * 64, M = 320;
+        const int n_slabs = M / 16;
+        const size_t slab_b = s4g64_slab_nbytes(K);
+        std::vector<uint8_t> h_w(n_slabs * slab_b);
+        for (int g = 0; g < n_slabs; ++g) {
+            for (int u = 0; u < nu; ++u) {
+                uint16_t dh[16]; int8_t ql[16][64];
+                for (int r = 0; r < 16; ++r) {
+                    dh[r] = s4g64_fp32_to_fp16(0.015f * (1 + ((g + u + r) & 7)));
+                    for (int k = 0; k < 64; ++k) ql[r][k] = (int8_t) ((rng() % 16) - 8);
+                }
+                s4g64_pack_unit(dh, ql, h_w.data() + g * slab_b + u * S4G64_UNIT_BYTES);
+            }
+        }
+        void * d_w = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+        for (int T : { 95, 257 }) {
+            const int xs_stride = (T + 3) & ~3;
+            std::vector<int8_t> h_xq((size_t) T * K);
+            std::vector<float>  h_xs((size_t) nu * xs_stride, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                for (int u = 0; u < nu; ++u) {
+                    h_xs[(size_t) u * xs_stride + t] = 0.02f * (1 + ((t + u) & 3));
+                    for (int k = 0; k < 64; ++k) h_xq[(size_t) t * K + u * 64 + k] = (int8_t) ((rng() % 255) - 127);
+                }
+            }
+            int8_t * d_xq = nullptr; float * d_xs = nullptr, * d_y = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_xq, h_xq.size()));
+            CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_y, (size_t) T * M * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) T * M * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            S4g64IdMap dummy = {};
+            const int grid_m = (n_slabs + 7) / 8;
+            if (T < 128) {
+                const int grid_n = (T + 63) / 64;
+                k_s4g64_w4a8_prefill<64, 5, false, false, true><<<dim3(grid_m, grid_n), 256>>>(
+                    d_w, d_xq, d_xs, d_y, M, K, T, xs_stride, 0, dummy, 1.0f, 2);
+            } else {
+                const int grid_n = (T + 127) / 128;
+                k_s4g64_w4a8_prefill<128, 3, false, false, true><<<dim3(grid_m, grid_n), 256>>>(
+                    d_w, d_xq, d_xs, d_y, M, K, T, xs_stride, 0, dummy, 1.0f, 2);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_y((size_t) T * M);
+            CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; t += 19) {
+                std::vector<float> xs_t(nu);
+                for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride + t];
+                for (int g = 0; g < n_slabs; g += 4) {
+                    double ref64[16];
+                    s4g64_vec_dot_slab_i32_ref(K, h_w.data() + g * slab_b, &h_xq[(size_t) t * K], xs_t.data(), nullptr, ref64, nullptr, 1.0f);
+                    for (int r = 0; r < 16; ++r) {
+                        const float gv = h_y[(size_t) t * M + g * 16 + r];
+                        const double diff = fabs((double) gv - ref64[r]);
+                        G2_CHECK(isfinite(gv) && diff <= 2e-4 * fmax(1.0, fabs(ref64[r])),
+                                 "DEEP dense prefill mismatch nu=%d T=%d t=%d row=%d: %f vs %f", nu, T, t, g * 16 + r, gv, ref64[r]);
+                    }
+                }
+            }
+            CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_y));
+        }
+        CUDA_CHECK(cudaFree(d_w));
+    }
+    // Grouped-MoE USE_ID=true DEEP=true (BN=64 STAGES=5 & BN=128 STAGES=3, nu=5 and nu=9)
+    for (int nu : { 5, 9 }) {
+        const int K = nu * 64, M = 256, n_exp = 8, n_ids = 4, ne11 = 2;
+        const int n_slabs = M / 16;
+        const size_t slab_b = s4g64_slab_nbytes(K);
+        const size_t exp_b  = (size_t) n_slabs * slab_b;
+        std::vector<uint8_t> h_w((size_t) n_exp * exp_b);
+        for (int e = 0; e < n_exp; ++e) {
+            for (int g = 0; g < n_slabs; ++g) {
+                for (int u = 0; u < nu; ++u) {
+                    uint16_t dh[16]; int8_t ql[16][64];
+                    for (int r = 0; r < 16; ++r) {
+                        dh[r] = s4g64_fp32_to_fp16(0.02f * (1 + ((e + g + u + r) & 7)));
+                        for (int k = 0; k < 64; ++k) ql[r][k] = (int8_t) ((rng() % 16) - 8);
+                    }
+                    s4g64_pack_unit(dh, ql, h_w.data() + (size_t) e * exp_b + g * slab_b + u * S4G64_UNIT_BYTES);
+                }
+            }
+        }
+        void * d_w = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+        for (int bn : { 64, 128 }) {
+            const int n_tok = (bn == 64) ? 128 : 256;
+            const int n_routes = n_ids * n_tok;
+            const int act_cols = ne11 * n_tok;
+            const int xs_stride = (act_cols + 3) & ~3;
+            const int max_tiles = std::min(n_routes, n_exp + 2 + n_routes / bn);
+            std::vector<int32_t> h_ids(n_routes);
+            for (int t = 0; t < n_tok; ++t) {
+                for (int ii = 0; ii < n_ids; ++ii) {
+                    h_ids[(size_t) t * n_ids + ii] = (ii == 0 && (t & 1)) ? ((t & 2) ? n_exp : -1) : ((t * 3 + ii) % n_exp);
+                }
+            }
+            std::vector<int8_t> h_xq((size_t) act_cols * K);
+            std::vector<float>  h_xs((size_t) nu * xs_stride, 0.0f);
+            for (int a = 0; a < act_cols; ++a) {
+                for (int u = 0; u < nu; ++u) {
+                    h_xs[(size_t) u * xs_stride + a] = 0.025f * (1 + ((a + u) & 3));
+                    for (int k = 0; k < 64; ++k) h_xq[(size_t) a * K + u * 64 + k] = (int8_t) ((rng() % 255) - 127);
+                }
+            }
+            int8_t * d_xq = nullptr; float * d_xs = nullptr, * d_y = nullptr; int32_t * d_ids = nullptr; int * d_idbuf = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_xq, h_xq.size()));
+            CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_idbuf, s4g64_idmap_ints(max_tiles, n_routes) * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_y, (size_t) n_routes * M * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) n_routes * M * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            S4g64IdMap idmap;
+            int * p = d_idbuf;
+            idmap.hdr = p; p += 2;
+            idmap.tile_exp = p; p += max_tiles;
+            idmap.tile_off = p; p += max_tiles;
+            idmap.tile_cnt = p; p += max_tiles;
+            idmap.pair_act = p; p += n_routes;
+            uintptr_t pa = (uintptr_t) p; pa = (pa + 7u) & ~((uintptr_t) 7u);
+            idmap.pair_y = (int64_t *) pa;
+            k_s4g64_ids_helper<<<1, 256, (size_t) (2 * n_exp + 2) * sizeof(int)>>>(
+                (const char *) d_ids, sizeof(int32_t), (int64_t) n_ids * sizeof(int32_t),
+                n_ids, n_tok, ne11, n_exp, bn, (int64_t) M, (int64_t) n_ids * M, idmap);
+            const int grid_m = (n_slabs + 7) / 8;
+            if (bn == 64) {
+                k_s4g64_w4a8_prefill<64, 5, true, true, true><<<dim3(grid_m, max_tiles), 256>>>(
+                    d_w, d_xq, d_xs, d_y, M, K, act_cols, xs_stride, (int64_t) exp_b, idmap, 1.0f);
+            } else {
+                k_s4g64_w4a8_prefill<128, 3, true, true, true><<<dim3(grid_m, max_tiles), 256>>>(
+                    d_w, d_xq, d_xs, d_y, M, K, act_cols, xs_stride, (int64_t) exp_b, idmap, 1.0f);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_y((size_t) n_routes * M);
+            CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < n_tok; t += 17) {
+                for (int ii = 0; ii < n_ids; ++ii) {
+                    const int e = h_ids[(size_t) t * n_ids + ii];
+                    const size_t y_off = ((size_t) t * n_ids + ii) * M;
+                    if (e < 0 || e >= n_exp) {
+                        for (int m = 0; m < M; ++m) G2_CHECK(h_y[y_off + m] == 0.0f, "DEEP MoE invalid route not zeroed");
+                        continue;
+                    }
+                    const int a_col = t * ne11 + (ii % ne11);
+                    std::vector<float> xs_t(nu);
+                    for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride + a_col];
+                    for (int g = 0; g < n_slabs; g += 4) {
+                        double ref64[16];
+                        s4g64_vec_dot_slab_i32_ref(K, h_w.data() + (size_t) e * exp_b + g * slab_b,
+                                                   &h_xq[(size_t) a_col * K], xs_t.data(), nullptr, ref64, nullptr, 1.0f);
+                        for (int r = 0; r < 16; ++r) {
+                            const float gv = h_y[y_off + g * 16 + r];
+                            G2_CHECK(isfinite(gv) && fabs((double) gv - ref64[r]) <= 2e-4 * fmax(1.0, fabs(ref64[r])),
+                                     "DEEP MoE prefill mismatch nu=%d bn=%d t=%d ii=%d row=%d: %f vs %f", nu, bn, t, ii, g * 16 + r, gv, ref64[r]);
+                        }
+                    }
+                }
+            }
+            CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_ids));
+            CUDA_CHECK(cudaFree(d_idbuf)); CUDA_CHECK(cudaFree(d_y));
+        }
+        CUDA_CHECK(cudaFree(d_w));
+    }
+
+    printf("  [PASS] G2.7 P0-1 & P0-2 GPU kernels (inline T=1, dp4a MODE 0/1/2, small/warp32 ids_helper 3073/4096, S6 Split-K, legacy+DEEP swizzled prefill) PASSED\n");
     return true;
 }
 

@@ -17662,7 +17662,16 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     // layer plus 32 per layer and stream, so multi-stream contexts on the default 8 x tensors budget do not run out
     if (memory && llama_memory_has_sj_pair128(memory.get())) {
         const uint32_t n_streams = cparams.kv_unified ? 1u : std::max<uint32_t>(1u, cparams.n_seq_max);
-        res += model.hparams.n_layer() * (32u + 32u*n_streams);
+        uint32_t pair_chunks = 1u;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (model.hparams.has_kv(il) && !model.hparams.is_recr(il) && model.hparams.n_head_kv(il) > 0) {
+                const uint32_t g = model.hparams.n_head(il) / model.hparams.n_head_kv(il);
+                if (g > 8u) {
+                    pair_chunks = std::max(pair_chunks, (g + 7u) / 8u);
+                }
+            }
+        }
+        res += model.hparams.n_layer() * (32u + 32u * pair_chunks * n_streams);
     }
 
     if (cvec) {
