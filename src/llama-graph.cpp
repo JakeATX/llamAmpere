@@ -14222,6 +14222,15 @@ static bool llm_graph_head_topk_enabled() {
     return on;
 }
 
+// LLAMA_TOPK_K128=1: top-k chains up to K = 128 still keep the logits on the card (see common_sampler_topk_kmax)
+static int64_t llm_graph_topk_kmax() {
+    static const bool k128 = [] {
+        const char * e = getenv("LLAMA_TOPK_K128");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return k128 ? 128 : 64;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
@@ -14459,7 +14468,7 @@ void llm_graph_context::build_sampling() const {
             if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
             if (data.sampled == nullptr && !ids_map && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
-                all_topk = all_topk && data.candidates->ne[0] <= 64;
+                all_topk = all_topk && data.candidates->ne[0] <= llm_graph_topk_kmax();
                 any_topk = true;
                 // truncation-only chain: export the kept ids and logits of every row, the host finishes the sampling
                 ggml_format_name(data.candidates, "topk_ids_rows_%d", seq_id);
@@ -14547,7 +14556,7 @@ void llm_graph_context::build_sampling() const {
 
         // [HEADTOPK] a single-row truncation chain: K ids + K logits, no sampled id, no probs, read from t_logits itself
         if (data.sampled != nullptr || data.probs != nullptr || data.candidates == nullptr || data.logits == nullptr ||
-                data.candidates->ne[0] > 64 || logits_t != res->t_logits) {
+                data.candidates->ne[0] > llm_graph_topk_kmax() || logits_t != res->t_logits) {
             all_topk = false;
         } else {
             any_topk = true;

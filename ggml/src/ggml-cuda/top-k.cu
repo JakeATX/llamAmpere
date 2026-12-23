@@ -9,6 +9,7 @@
 #include "q4-qsa-topk-split.cuh"
 #include "qsa-prefill-tc.cuh"
 #include "topk-hist-direct.cuh"
+#include "topk-bisect.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1315,6 +1316,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    if (ggml_cuda_topk_bisect_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
 
     // fork: opt-in radix select for wide rows with a large k, where the fallback sorts whole rows. It keeps the set the
     // stable sort fallback keeps, so 1 uses it only for rows the default path sends to that fallback: the tiled path

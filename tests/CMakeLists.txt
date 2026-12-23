@@ -1466,6 +1466,10 @@ target_include_directories(test-pos-mask PRIVATE ${PROJECT_SOURCE_DIR}/include $
 target_compile_features(test-pos-mask PRIVATE cxx_std_17)
 llama_test(test-pos-mask LABEL "main;cpu")
 
+add_executable(test-topk-bisect test-topk-bisect.cpp)
+target_compile_features(test-topk-bisect PRIVATE cxx_std_17)
+llama_test(test-topk-bisect LABEL "main;cpu")
+
 # Pure-CPU regression test for per-graph backend sampler input isolation across VGRAPH slots
 if (NOT WIN32)
     add_executable(test-sampler-vgraph-cpu test-sampler-vgraph-cpu.cpp)
