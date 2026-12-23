@@ -9926,7 +9926,24 @@ private:
         return on;
     }
 
-    static const std::vector<int64_t> & ckpt_tail_offsets() {
+    // the configured rungs, plus Nano's default tail rung on the layer-major path (llama_nano_b1_tail_tokens)
+    const std::vector<int64_t> & ckpt_tail_offsets() const {
+        const auto & env = ckpt_tail_env_offsets();
+        const int64_t nano = ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt) ? llama_nano_b1_tail_tokens() : 0;
+        if (nano <= 0) {
+            return env;
+        }
+        static const std::vector<int64_t> with_nano = [&] {
+            std::vector<int64_t> r = env;
+            r.push_back(nano);
+            std::sort(r.begin(), r.end());
+            r.erase(std::unique(r.begin(), r.end()), r.end());
+            return r;
+        }();
+        return with_nano;
+    }
+
+    static const std::vector<int64_t> & ckpt_tail_env_offsets() {
         static const std::vector<int64_t> v = [] {
             std::vector<int64_t> r;
             const char * t = getenv("LLAMA_CKPT_TAIL");

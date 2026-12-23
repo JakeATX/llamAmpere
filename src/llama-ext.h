@@ -572,6 +572,7 @@ LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx
 LLAMA_API bool   llama_nano_b1_mu_enabled(void);
 LLAMA_API int64_t llama_nano_b1_mu_min_tokens(void);
 LLAMA_API bool   llama_nano_b1_mu_yield_writers(void);
+LLAMA_API int64_t llama_nano_b1_tail_tokens(void); // default tail checkpoint rung of the layer-major path, 0 = off
 LLAMA_API int64_t llama_nano_b1_mu_writer_min_tokens(void);
 LLAMA_API int64_t llama_nano_b1_mu_pass_tokens(int64_t remaining); // rows of the next pass, 0 = no cap
 LLAMA_API bool   llama_model_nano_anon_loaded(const struct llama_model * model);   // the Nano auto default loaded the experts into anonymous (pinnable) memory

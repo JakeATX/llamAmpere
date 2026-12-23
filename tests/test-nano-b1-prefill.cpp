@@ -394,6 +394,15 @@ int main() {
         set_env_var("LLAMA_NANO_B1_MU_MIN_TOKENS", nullptr);
         set_env_var("LLAMA_NANO_B1_MU_YIELD_WRITERS", nullptr);
 
+        set_env_var("LLAMA_CKPT_TAIL", nullptr);
+        CHECK(llama_b1::nano_tail_tokens() == 64, "Nano tail checkpoint defaults to 64 tokens before the end");
+        set_env_var("LLAMA_CKPT_TAIL", "0");
+        CHECK(llama_b1::nano_tail_tokens() == 0, "LLAMA_CKPT_TAIL=0 disables the Nano tail checkpoint");
+        set_env_var("LLAMA_CKPT_TAIL", nullptr);
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(llama_b1::nano_tail_tokens() == 0, "legacy has no Nano tail checkpoint");
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+
         // Isolation decision matrix
         CHECK(!llama_b1::nano_mu_should_isolate(false, true, false, true, 90500, 512), "MU off must never isolate");
         CHECK(!llama_b1::nano_mu_should_isolate(true, false, false, true, 90500, 512), "ineligible ctx must never isolate");

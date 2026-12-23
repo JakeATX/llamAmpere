@@ -81,6 +81,10 @@ int64_t llama_nano_b1_mu_pass_tokens(int64_t remaining) {
     return llama_b1::nano_mu_pass_tokens(remaining);
 }
 
+int64_t llama_nano_b1_tail_tokens() {
+    return llama_b1::nano_tail_tokens();
+}
+
 bool llama_nano_b1_mu_yield_writers() {
     return llama_b1::nano_mu_yield_writers();
 }

@@ -187,6 +187,14 @@ public:
         }
         return nano_min_tokens();
     }
+    // Prompt checkpoints of the layer-major path sit on the n_ubatch grid, so an exact resend re-read up to one ubatch.
+    // Nano takes one more, exact, checkpoint this many tokens before the prompt end. 0 = off: LLAMA_CKPT_TAIL is set
+    // (=0 off, =1 uses the LLAMA_CKPT_TAIL_TOKENS rungs) or LLAMA_DEFAULTS=legacy.
+    static int64_t nano_tail_tokens() {
+        const char * value = std::getenv("LLAMA_CKPT_TAIL");
+        if (value && *value) { return 0; }
+        return ggml_defaults_legacy() ? 0 : 64;
+    }
     static int64_t nano_group_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_GROUP");
         const int64_t v = value && *value ? std::atoll(value) : 0;
