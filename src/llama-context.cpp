@@ -16915,7 +16915,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (res->t_greedy_rows) {
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_greedy_rows);
-            pipe_tail_drain_be(backend);
+            if (n_outputs > 0 && !res->greedy_rows.empty()) {
+                pipe_tail_drain_be(backend);
+            }
             // Coalesce adjacent rows, including all rows of a single-sequence MTP verification.
             for (size_t i = 0; i < res->greedy_rows.size();) {
                 const uint32_t first = res->greedy_rows[i];
@@ -16934,7 +16936,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         for (const auto & [seq_id, t_sampled_rows] : res->t_sampled_rows) {
             const auto & rows = res->sampled_rows.at(seq_id);
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t_sampled_rows);
-            pipe_tail_drain_be(backend);
+            if (n_outputs > 0 && !rows.empty()) {
+                pipe_tail_drain_be(backend);
+            }
             GGML_ASSERT(sampling.sampled.has_data());
             for (size_t i = 0; i < rows.size();) {
                 const uint32_t first = rows[i];
@@ -16960,9 +16964,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ggml_backend_t be_probs  = ggml_backend_sched_get_tensor_backend(sched.get(), dist.probs);
             ggml_backend_t be_logits = dist.logits     ? ggml_backend_sched_get_tensor_backend(sched.get(), dist.logits)     : nullptr;
             ggml_backend_t be_cands  = dist.candidates ? ggml_backend_sched_get_tensor_backend(sched.get(), dist.candidates) : nullptr;
-            pipe_tail_drain_be(be_probs);
-            if (be_logits != be_probs) { pipe_tail_drain_be(be_logits); }
-            if (be_cands != be_probs && be_cands != be_logits) { pipe_tail_drain_be(be_cands); }
+            if (n_outputs > 0 && !rows.empty()) {
+                pipe_tail_drain_be(be_probs);
+                if (be_logits != be_probs) { pipe_tail_drain_be(be_logits); }
+                if (be_cands != be_probs && be_cands != be_logits) { pipe_tail_drain_be(be_cands); }
+            }
             for (size_t i = 0; i < rows.size();) {
                 const uint32_t first = rows[i];
                 const size_t   i0    = i;
@@ -17000,7 +17006,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         for (const auto & [seq_id, tk] : res->t_topk_rows) {
             const auto & rows = res->sampled_rows.at(seq_id);
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), tk.first);
-            pipe_tail_drain_be(backend);
+            if (n_outputs > 0 && !rows.empty()) {
+                pipe_tail_drain_be(backend);
+            }
             GGML_ASSERT(sampling.logits.has_data() && sampling.candidates.has_data());
             const size_t K = tk.first->ne[0];
             for (size_t i = 0; i < rows.size();) {
@@ -17026,7 +17034,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // Copy backend sampling output if this ubatch produced any sampling tensors.
         if (has_samplers &&
             (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
-            pipe_tail_drain_be(nullptr);
+            if (n_outputs > 0) {
+                pipe_tail_drain_be(nullptr);
+            }
             const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
             const auto stride            = n_vocab;
 
