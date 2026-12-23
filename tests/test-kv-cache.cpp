@@ -290,6 +290,75 @@ static void test_kv_swa_mirrored_restore() {
     printf("kv-cache mirrored SWA restore reuses masked cells and stays in step\n");
 }
 
+// [Q4RESTORE4U] A context checkpoint (PARTIAL_ONLY | KEEP_LAYOUT) restored after the prompt-cache restores, in a ring
+// shared by four sequences: one sequence alone had filled the ring, so its checkpoint carries far more cells than the
+// window. They no longer fit beside the other sequences, and both mirrored caches must leave out the same masked ones.
+static void test_kv_swa_mirrored_checkpoint() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+
+    const uint32_t kv_size = 256;
+    const uint32_t n_swa   = 48;
+
+    const auto make = [&]() {
+        auto kv = std::make_unique<llama_kv_cache>(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 4, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+        kv->clear(true);
+        return kv;
+    };
+    auto attn = make();
+    auto idx  = make();
+
+    const auto add = [&](llama_seq_id seq_id, llama_pos n) {
+        for (llama_pos pos = 0; pos < n; ++pos) {
+            GGML_ASSERT(kv_add_one(*attn, seq_id, pos));
+            GGML_ASSERT(kv_add_one(*idx,  seq_id, pos));
+        }
+    };
+    const auto restore = [&](const std::vector<uint8_t> & data_attn, const std::vector<uint8_t> & data_idx,
+            llama_seq_id seq_id, llama_state_seq_flags flags) {
+        llama_kv_cache::slot_info_vec_t sinfos;
+        kv_test_read ra(data_attn);
+        attn->state_read_sinfo(ra, seq_id, flags, &sinfos, nullptr);
+        kv_test_read rb(data_idx);
+        idx->state_read_sinfo(rb, seq_id, flags, nullptr, &sinfos);
+        GGML_ASSERT(ra.n_left() == 0 && rb.n_left() == 0);
+    };
+
+    const llama_state_seq_flags ckpt_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT;
+
+    std::vector<std::vector<uint8_t>> plain_attn, plain_idx;
+    std::vector<uint8_t> ckpt_attn, ckpt_idx;
+    for (llama_seq_id s = 0; s < 4; ++s) {
+        add(s, 200);
+        if (s == 0) {
+            ckpt_attn = kv_test_save(*attn, s, ckpt_flags);
+            ckpt_idx  = kv_test_save(*idx,  s, ckpt_flags);
+        }
+        plain_attn.push_back(kv_test_save(*attn, s, 0));
+        plain_idx.push_back (kv_test_save(*idx,  s, 0));
+        attn->seq_rm(s, -1, -1);
+        idx->seq_rm(s, -1, -1);
+    }
+
+    // the prompt-cache restores (the window of every sequence), then the checkpoint restore of sequence 0
+    for (llama_seq_id s = 0; s < 4; ++s) {
+        restore(plain_attn[s], plain_idx[s], s, 0);
+    }
+    restore(ckpt_attn, ckpt_idx, 0, ckpt_flags);
+
+    for (llama_seq_id s = 0; s < 4; ++s) {
+        GGML_ASSERT(attn->seq_pos_max(s) == 199 && idx->seq_pos_max(s) == 199);
+        GGML_ASSERT(attn->seq_pos_min(s) == idx->seq_pos_min(s));
+        // the whole window is there, and both caches hold the same cells at the same indices
+        GGML_ASSERT(attn->seq_pos_max(s) - attn->seq_pos_min(s) + 1 >= (llama_pos) n_swa);
+        GGML_ASSERT(kv_test_save(*attn, s, LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) ==
+                    kv_test_save(*idx,  s, LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT));
+        GGML_ASSERT(kv_test_save(*attn, s, 0) == plain_attn[s]);
+    }
+    printf("kv-cache mirrored SWA checkpoint restore drops the same masked cells in both caches\n");
+}
+
 int main() {
     llama_backend_init();
 
@@ -378,6 +447,7 @@ int main() {
     test_kv_cells_seq_rm_matches_scan();
     test_kv_swa_shared_prefix_reuse();
     test_kv_swa_mirrored_restore();
+    test_kv_swa_mirrored_checkpoint();
     test_kv_purge_extra_shared_owner();
 
     llama_backend_free();

@@ -12120,14 +12120,14 @@ const slot_info_vec_t *   sinfos_in) {
             }
         }
 
-        // [KVRESTORE] masked cells of a KEEP_LAYOUT save that cannot go back to their saved indices are dropped,
-        // except when another cache mirrors this layout cell for cell
+        // [KVRESTORE] masked cells of a KEEP_LAYOUT save that cannot go back to their saved indices are dropped (a cache
+        // that mirrors this layout cell for cell drops the same ones)
         std::vector<bool> dropped;
 
         bool res = true;
         try {
             res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[strm] : nullptr,
-                    layout.empty() ? nullptr : &layout, layout_head, sinfos_out ? nullptr : &dropped);
+                    layout.empty() ? nullptr : &layout, layout_head, &dropped, sinfos_out != nullptr);
             mirror_used = true;
 
             if (idx_ring_rows == 0) {
@@ -13011,7 +13011,7 @@ llama_kv_state_read_pos_end_scope::~llama_kv_state_read_pos_end_scope() {
 }
 
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in,
-        const std::vector<uint32_t> * layout, uint32_t layout_head, std::vector<bool> * dropped) {
+        const std::vector<uint32_t> * layout, uint32_t layout_head, std::vector<bool> * dropped, bool mirrored) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -13019,7 +13019,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         // single sequence
         const llama_pos pos_end = llama_kv_state_read_pos_end();
         const bool may_trim = pos_end > 0 && swa_type == LLAMA_SWA_TYPE_NONE &&
-                sinfo_in == nullptr && layout == nullptr && dropped != nullptr;
+                sinfo_in == nullptr && layout == nullptr && dropped != nullptr && !mirrored;
         const size_t meta_min = sizeof(llama_pos) + sizeof(uint32_t) +
                 (has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0) + sizeof(llama_seq_id);
         if (cell_count > cells.size() && (!may_trim || io.n_left() / meta_min < cell_count)) {
@@ -13105,12 +13105,43 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             }
         };
 
+        // [KVRESTORE] leave out the cells the sliding window masks (the rule state_write applies to a save without
+        // KEEP_LAYOUT)
+        const auto drop_masked = [&]() {
+            if (dropped == nullptr || swa_type == LLAMA_SWA_TYPE_NONE) {
+                return;
+            }
+            llama_pos pos_max = -1;
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                pos_max = std::max(pos_max, ubatch.pos[i]);
+            }
+            dropped->assign(cell_count, false);
+            uint32_t n_keep = 0;
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                (*dropped)[i] = ubatch.pos[i] >= (llama_pos) n_swa_sink &&
+                    llama_hparams::is_masked_swa(n_swa, swa_type, ubatch.pos[i], pos_max);
+                n_keep += (*dropped)[i] ? 0 : 1;
+            }
+            if (n_keep == cell_count) {
+                dropped->clear();
+            } else {
+                compact_dropped(n_keep);
+                LLAMA_LOG_INFO("%s: %u of %u saved cells are outside the attention window and are not restored\n",
+                        __func__, cell_count - n_keep, cell_count);
+            }
+        };
+
         if (sinfo_in) {
+            // the other cache left the masked cells out (its saved layout did not fit): leave out the same ones here
+            if (layout != nullptr && sinfo_in->n_stream() == 1 && sinfo_in->idxs[0].size() < cell_count) {
+                drop_masked();
+            }
+
             // this cache mirrors another one, so it takes that cache's restored layout rather
             // than searching for cells of its own
-            if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count) {
+            if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != ubatch.n_tokens) {
                 LLAMA_LOG_ERROR("%s: mirrored slot layout holds %d cells, this cache restores %d\n", __func__,
-                        sinfo_in->empty() ? 0 : (int) sinfo_in->idxs[0].size(), cell_count);
+                        sinfo_in->empty() ? 0 : (int) sinfo_in->idxs[0].size(), ubatch.n_tokens);
                 return false;
             }
 
@@ -13126,7 +13157,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             // cells the sliding window masks, which this cache still holds too: apply_ubatch() below purges them here as
             // it did there. anything else in the way is a cache that had already drifted, which this restore must not
             // paper over
-            for (uint32_t i = 0; i < cell_count; ++i) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
                 if (idx >= cells.size() || (!cells.is_empty(idx) && !cell_swa_reusable(cells, idx))) {
@@ -13158,27 +13189,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     // by several sequences (MTP draft window, --kv-unified) lets one sequence fill the whole ring
                     // while the others are idle, and after another sequence wrote its window the restore of such
                     // a checkpoint needs more cells than are free. Drop them (state_read_data skips their rows).
-                    if (dropped != nullptr && swa_type != LLAMA_SWA_TYPE_NONE) {
-                        llama_pos pos_max = -1;
-                        for (uint32_t i = 0; i < cell_count; ++i) {
-                            pos_max = std::max(pos_max, ubatch.pos[i]);
-                        }
-                        dropped->assign(cell_count, false);
-                        uint32_t n_keep = 0;
-                        for (uint32_t i = 0; i < cell_count; ++i) {
-                            // the rule state_write applies to a save without KEEP_LAYOUT
-                            (*dropped)[i] = ubatch.pos[i] >= (llama_pos) n_swa_sink &&
-                                llama_hparams::is_masked_swa(n_swa, swa_type, ubatch.pos[i], pos_max);
-                            n_keep += (*dropped)[i] ? 0 : 1;
-                        }
-                        if (n_keep == cell_count) {
-                            dropped->clear();
-                        } else {
-                            compact_dropped(n_keep);
-                            LLAMA_LOG_INFO("%s: %u of %u saved cells are outside the attention window and are not restored\n",
-                                    __func__, cell_count - n_keep, cell_count);
-                        }
-                    }
+                    drop_masked();
                 }
                 // [RADIX-PFX] llama_state_seq_set_data_upto: cells at or past the read end are not placed (their rows
                 // are read and discarded). Only for a plain non-SWA single-sequence read that no other cache mirrors.
@@ -13200,7 +13211,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 // fork (WIN0LOAN): the draft window may have moved since the save. Refit it with this sequence back,
                 // then drop the saved cells it masks (the KVRESTORE rule above): they hold nothing the drafter attends
                 // again, and with a smaller window than at the save they need not fit the cells
-                if (dwin_on() && dropped != nullptr && dropped->empty() && ubatch.n_tokens > 0) {
+                if (dwin_on() && !mirrored && dropped != nullptr && dropped->empty() && ubatch.n_tokens > 0) {
                     llama_pos pos_max = -1;
                     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                         pos_max = std::max(pos_max, ubatch.pos[i]);
