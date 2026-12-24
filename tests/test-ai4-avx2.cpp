@@ -44,7 +44,8 @@ static void fill_weights(ggml_tensor * w) {
             for (int64_t u = 0; u < K/(w->type == GGML_TYPE_S4G64 ? 64 : 128); ++u) {
                 uint8_t * unit = p + slab*w->nb[1]*16 + (size_t) u*ub;
                 for (int r = 0; r < 16; ++r) {
-                    const uint16_t h = ggml_fp32_to_fp16(r == 3 && u == 1 ? 0.0f : sd(rng));   // one zero-scale row
+                    // row 3 of a slab has one zero-scale unit, row 5 is all zero, row 9 is 1000x smaller
+                    const uint16_t h = ggml_fp32_to_fp16((r == 3 && u == 1) || r == 5 ? 0.0f : sd(rng)*(r == 9 ? 0.001f : 1.0f));
                     if (w->type == GGML_TYPE_AI8H) {
                         memcpy(unit + 4*r, &h, 2);
                     } else {
@@ -64,7 +65,7 @@ static void fill_weights(ggml_tensor * w) {
     std::uniform_real_distribution<float> sd(0.005f, 0.05f);
     for (size_t off = 0; off + block <= nb; off += block) {
         uint16_t * dh = (uint16_t *) (p + off);
-        for (int r = 0; r < AI4_TR; ++r) { dh[r] = ggml_fp32_to_fp16(sd(rng)); }
+        for (int r = 0; r < AI4_TR; ++r) { dh[r] = ggml_fp32_to_fp16(sd(rng)*(r % 7 == 2 ? 0.001f : 1.0f)); }
     }
 }
 
@@ -200,6 +201,104 @@ static bool test_pair_levels() {
 #endif
 }
 
+static const char * family_env(ggml_type type) {
+    return ggml_ai4v2_chunks(type) == 4 ? "GGML_CPU_U2_512_AVX2" : type == GGML_TYPE_AI65NL ? "GGML_CPU_AI65NL_AVX2" :
+           type == GGML_TYPE_AI8H ? "GGML_CPU_AI8H_AVX2" : type == GGML_TYPE_S4G64 ? "GGML_CPU_S4G64_AVX2" : nullptr;
+}
+
+static void put_env(const char * name, const char * v) {
+#ifdef _WIN32
+    _putenv_s(name, v);
+#else
+    setenv(name, v, 1);
+#endif
+}
+
+// per weight row: max error over 32 tokens against that row's own rms reference output (a zero row must stay zero),
+// and the family's own off switch gives the reference bytes
+static bool test_rows(ggml_type type, int n_threads) {
+    const int64_t K = 2560, M = 640, n = 32;
+    ggml_init_params ip = { (size_t) 256 << 20, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, K, M);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n);
+    fill_weights(w); fill_f32(x);
+    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+    const auto ref = run(ctx, y, false, n_threads);
+    const auto got = run(ctx, y, true, n_threads);
+    double worst = 0.0;
+    bool ok = true;
+    for (int64_t r = 0; r < M; ++r) {
+        double sq = 0.0, err = 0.0;
+        for (int64_t t = 0; t < n; ++t) {
+            sq += (double) ref[t*M + r]*ref[t*M + r];
+            err = std::max(err, (double) std::fabs(got[t*M + r] - ref[t*M + r]));
+        }
+        const double rms = std::sqrt(sq/n);
+        ok = ok && std::isfinite(err) && err <= 2e-5*rms;
+        if (rms > 0.0) { worst = std::max(worst, err/rms); }
+    }
+    printf("per row      %-14s worst max_err/row_rms=%.3g %s\n", ggml_type_name(type), worst, ok ? "OK" : "FAIL");
+    if (const char * name = family_env(type)) {
+        put_env(name, "0");
+        const auto off = run(ctx, y, true, n_threads);
+        put_env(name, "1");
+        ok = compare("family off", type, ref, off, true) && ok;
+    }
+    ggml_free(ctx);
+    return ok;
+}
+
+// MUL_MAT_ID over several hundred MB of experts (far past L3), 8 new random experts per step, ABBA rounds
+static void bench_cold(ggml_type type, int reps, int n_threads, int n_tok) {
+    const int64_t K = 2560, M = 640;
+    const int n_used = 8;
+    const int n_exp = (int) ((size_t) 400 << 20)/(int) (ggml_row_size(type, K)*M) + 1;
+    ggml_init_params ip = { (size_t) 1024 << 20, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, K, M, n_exp);
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+    fill_weights(w); fill_f32(x);
+    ggml_tensor * y = ggml_mul_mat_id(ctx, w, x, ids);
+    std::vector<int> order(n_exp);
+    for (int i = 0; i < n_exp; ++i) { order[i] = i; }
+    std::shuffle(order.begin(), order.end(), rng);
+    size_t at = 0;
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+    ggml_threadpool * tp = ggml_threadpool_new(&tpp);
+    ggml_cplan plan = ggml_graph_plan(gf, n_threads, tp);
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+    auto step = [&](bool on) {
+        for (int s = 0; s < n_used; ++s) {
+            const int e = order[at++ % n_exp];
+            for (int t = 0; t < n_tok; ++t) { ((int32_t *) ids->data)[t*n_used + s] = e; }
+        }
+        set_flag(on);
+        if (ggml_graph_compute(gf, &plan) != GGML_STATUS_SUCCESS) { exit(1); }
+    };
+    std::vector<double> us[2];
+    for (int pass = 0; pass < 12; ++pass) {
+        const bool on = pass % 4 == 1 || pass % 4 == 2;
+        const int n = on ? reps : std::max(1, reps/20);   // the reference path is tens of times slower
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < n; ++r) { step(on); }
+        us[on].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()/n);
+    }
+    set_flag(true);
+    for (auto & v : us) { std::sort(v.begin(), v.end()); }
+    const double o = us[0][us[0].size()/2], f = us[1][us[1].size()/2];
+    const double bytes = (double) ggml_row_size(type, K)*M*n_used;
+    printf("COLD %-12s tokens=%d threads=%d experts=%d (%.0f MB): per expert %.4f -> %.4f ms, weights %.2f -> %.2f GB/s\n",
+           ggml_type_name(type), n_tok, n_threads, n_exp, (double) ggml_nbytes(w)/1e6, o/1e3/n_used, f/1e3/n_used,
+           bytes/o/1e3, bytes/f/1e3);
+    ggml_threadpool_free(tp);
+    ggml_free(ctx);
+}
+
 static void bench(ggml_type type, int reps, int n_threads, int64_t K = 2560, int64_t M = 640, std::vector<int> toks = {1, 4}) {
     const int n_exp = 8, n_used = 8;
     for (int n_tok : toks) {
@@ -238,11 +337,15 @@ int main(int argc, char ** argv) {
         GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512,
         GGML_TYPE_AI65NL, GGML_TYPE_AI8H, GGML_TYPE_S4G64,
     };
-    for (ggml_type t : covered) { ok &= test_type(t, true, n_threads); }
+    for (ggml_type t : covered) { ok &= test_type(t, true, n_threads); ok &= test_rows(t, n_threads); }
     if (argc > 1) {
         const int reps = std::max(1, atoi(argv[1]));
         const int bench_threads = argc > 2 ? std::max(1, atoi(argv[2])) : 8;
-        if (argc > 3 && strcmp(argv[3], "new") == 0) {
+        if (argc > 3 && strcmp(argv[3], "cold") == 0) {
+            for (ggml_type t : {GGML_TYPE_AIT3_U2_512, GGML_TYPE_AI65NL, GGML_TYPE_AI8H, GGML_TYPE_S4G64}) {
+                for (int n : {1, 2, 4, 8}) { bench_cold(t, reps, bench_threads, n); }
+            }
+        } else if (argc > 3 && strcmp(argv[3], "new") == 0) {
             for (ggml_type t : {GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AI65NL, GGML_TYPE_AI8H, GGML_TYPE_S4G64}) {
                 bench(t, reps, bench_threads, 2560, 640, {1, 2, 4, 8});
             }
