@@ -323,6 +323,14 @@ int main() {
         CHECK(common_fit_moe_partial_cache(40, 40, false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
         CHECK(common_fit_moe_partial_cache(1, 1, true) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF); // --n-cpu-moe auto
     }
+    // experts split into hot and cold tensors count as experts; slow ones keep a defaulted context behind the cache
+    {
+        CHECK(common_fit_moe_partial_probe_mode(false, false, true, true)  == COMMON_FIT_MOE_PROBE_PREFIX);
+        CHECK(common_fit_moe_partial_probe_mode(false, true,  false, true) == COMMON_FIT_MOE_PROBE_PREFIX);
+        CHECK(common_fit_moe_partial_probe_mode(true,  true,  true, true)  == COMMON_FIT_MOE_PROBE_PREFIX);
+        CHECK(common_fit_moe_partial_probe_mode(false, true,  true, true)  == COMMON_FIT_MOE_PROBE_ALL_HOST);
+        CHECK(common_fit_moe_partial_probe_mode(false, true,  true, false) == COMMON_FIT_MOE_PROBE_NONE);
+    }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
     }

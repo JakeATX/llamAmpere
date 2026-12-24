@@ -1924,7 +1924,10 @@ static void common_params_fit_impl(
             LOG_INF("%s: MoE placement: all experts, weights and KV at ctx %" PRIu32 " fit on the GPU (%" PRId64
                 " MiB left): stock GPU placement, expert arena and MoE cache off%s\n",
                 __func__, cparams->n_ctx, free_min/MiB, explicit_auto ? "" : " (LLAMA_MOEPLACE=0 restores them)");
-        } else if (try_partial && (explicit_auto || !slow_cpu_experts || !moe_cache || moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF)) {
+        } else if (try_partial && common_fit_moe_partial_probe_mode(explicit_auto, slow_cpu_experts,
+                    moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF, n_ctx_auto) != COMMON_FIT_MOE_PROBE_NONE) {
+            const bool all_host = common_fit_moe_partial_probe_mode(explicit_auto, slow_cpu_experts,
+                    moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF, n_ctx_auto) == COMMON_FIT_MOE_PROBE_ALL_HOST;
             const auto cparams_stock = *cparams;
             const auto dmds_extra_stock = dmds_extra;
             const auto dmds_extra_unmapped_stock = dmds_extra_unmapped;
@@ -1968,6 +1971,9 @@ static void common_params_fit_impl(
             // Each prefix probe re-measures the MTP draft model (~0.3 s/probe measured). Expect 5-6 probes for 40 layers (~1.5-1.8 s per fit) and ~5-12 s extra boot with DRAFTCAP's old-window and current-window refits and any KVGPU refits.
             // In the same cell, peak VRAM above 23,552 MiB, median decode below 45 tok/s/user or median prefill below 1080/2160 tok/s at -ub 512/2048 falsifies the corresponding estimate.
 
+            if (all_host) {
+                lo = hi; // slow CPU experts behind the cache: no layer is worth leaving on the CPU path, only try all of them
+            }
             // VRAM use is monotone across prefixes, and only an added expert layer changes placement.
             while (lo <= hi) {
                 const size_t mid = lo + (hi - lo) / 2;
@@ -3474,6 +3480,14 @@ void common_fit_set_elastic_keep_mib(const std::string & value) {
     if (g_elastic_fit_env_inited) {
         g_elastic_keep_mib_written = value;
     }
+}
+
+common_fit_moe_probe common_fit_moe_partial_probe_mode(bool explicit_auto, bool slow_cpu_experts, bool cache_available, bool ctx_auto) {
+    if (explicit_auto || !slow_cpu_experts || !cache_available) {
+        return COMMON_FIT_MOE_PROBE_PREFIX;
+    }
+    // an explicit -c is never reduced, so the arena placement behind the cache stays as it was
+    return ctx_auto ? COMMON_FIT_MOE_PROBE_ALL_HOST : COMMON_FIT_MOE_PROBE_NONE;
 }
 
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto) {
