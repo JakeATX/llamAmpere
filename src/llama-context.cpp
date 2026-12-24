@@ -81,6 +81,7 @@ struct llama_context::b1_warm_job {
 
 #include <cinttypes>
 #include <cmath>
+#include <set>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -11232,7 +11233,7 @@ int llama_context::b1_status() const {
     if (!b1_tried) { return -1; }
     if (!b1) { return 0; }
     const bool nano_b1 = b1->is_nano_prefill();
-    if (!nano_b1 && moe_cache_allocated_bytes() > 0) { return 0; }
+    if (!nano_b1 && !b1->chained() && moe_cache_allocated_bytes() > 0) { return 0; }
     if (nano_b1 && (cparams.training || !cparams.causal_attn || cparams.pipeline_parallel || mtp_ingraph.active ||
             !loras->empty() || !model.exl3_sides.empty() || !model.hadamard_inverses.empty())) {
         return 0;
@@ -18364,12 +18365,38 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                     gpu = be.get();
                 }
             }
+            // [B1SPLIT] one (backend, first layer) per GPU, when the layers of each GPU are one run
+            std::vector<std::pair<ggml_backend_t, int>> runs;
+            if (n_gpu > 1 && llama_b1::split_enabled() && model.arch == LLM_ARCH_QWEN4EXP &&
+                    model.split_mode() == LLAMA_SPLIT_MODE_LAYER && !cparams.pipeline_parallel) {
+                std::set<ggml_backend_dev_t> seen;
+                ggml_backend_dev_t last = nullptr;
+                for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+                    const ggml_backend_dev_t d = model.dev_layer(il);
+                    if (d == last) {
+                        continue;
+                    }
+                    ggml_backend_t found = nullptr;
+                    for (auto & be : backends) {
+                        if (be.get() != backend_tsplit_sampler && ggml_backend_get_device(be.get()) == d) {
+                            found = be.get();
+                        }
+                    }
+                    if (!found || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU || !seen.insert(d).second) {
+                        runs.clear();
+                        break;
+                    }
+                    runs.push_back({ found, il });
+                    last = d;
+                }
+            }
             if (model.arch != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
                 why = "only qwen4exp (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
             } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 why = "this is a draft (MTP) context; only the main context reads prompts layer-major";
-            } else if (n_gpu != 1) {
-                why = "it needs exactly one GPU";
+            } else if (n_gpu != 1 && runs.size() < 2) {
+                why = "it needs exactly one GPU (LLAMA_B1_SPLIT=1: several GPUs, qwen4exp, layer split, every layer on a GPU, "
+                    "no pipeline parallelism)";
             } else if (cparams.embeddings) {
                 why = "the context computes embeddings";
             } else if (!cparams.op_offload) {
@@ -18380,11 +18407,31 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             if (why) {
                 LLAMA_LOG_WARN("%s: [B1] layer-major prefill is off: %s\n", __func__, why);
             } else {
-                b1 = std::make_unique<llama_b1>(model, gpu);
-                b1->set_small_card(small_prompt_card);
-                b1->set_nano_prefill(nano_b1_want);
-                if (!b1->ok()) {
-                    b1.reset();
+                if (runs.size() > 1) {
+                    for (size_t i = 0; i < runs.size(); ++i) {
+                        const int hi = i + 1 < runs.size() ? runs[i + 1].second : (int) model.hparams.n_layer();
+                        auto p = std::make_unique<llama_b1>(model, runs[i].first, runs[i].second, hi);
+                        p->set_small_card(small_prompt_card);
+                        if (!p->ok()) {
+                            b1.reset();
+                            break;
+                        }
+                        if (i == 0) {
+                            b1 = std::move(p);
+                        } else {
+                            b1->attach(std::move(p));
+                        }
+                    }
+                    if (b1) {
+                        LLAMA_LOG_WARN("%s: [B1SPLIT] engaged: layer-major prompt over %zu GPUs\n", __func__, runs.size());
+                    }
+                } else {
+                    b1 = std::make_unique<llama_b1>(model, gpu);
+                    b1->set_small_card(small_prompt_card);
+                    b1->set_nano_prefill(nano_b1_want);
+                    if (!b1->ok()) {
+                        b1.reset();
+                    }
                 }
             }
         }
@@ -18429,12 +18476,14 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
 
     // per call: the conditions another component may have changed since construction
     const bool cache_allocated = moe_cache_allocated_bytes() > 0;
-    if ((!nano_b1 && cache_allocated) || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+    // [B1SPLIT] several GPUs: the context expert cache is lent too (suspended below, uploaded from RAM again after)
+    const bool lend_cache = b1->chained() && moe_cache != nullptr;
+    if ((!nano_b1 && cache_allocated && !lend_cache) || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
                 [](bool b) { return b; })) {
         if (!b1_off_logged) {
             b1_off_logged = true;
             LLAMA_LOG_WARN("%s: [B1] prompts take the normal path: %s\n", __func__,
-                (!nano_b1 && cache_allocated) ? "the context MoE cache has GPU banks (--moe-cache-mib 0 frees them)" :
+                (!nano_b1 && cache_allocated && !lend_cache) ? "the context MoE cache has GPU banks (--moe-cache-mib 0 frees them)" :
                 "layer inputs are being extracted");
         }
         return normal();
@@ -18537,7 +18586,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
     size_t borrow = 0;
     const bool rotating = !nano_b1 && rotate && rotate[0] == '1';
-    const bool packed_ffn = rotating && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
+    const bool packed_ffn = rotating && !b1->chained() && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
         model.exl3_sides.empty() && model.hadamard_inverses.empty() && n_tokens_all <= (1u << 20) &&
         model.hparams.n_embd <= 65536 && model.hparams.n_expert <= 4096 && model.hparams.n_expert_used() <= 128;
     b1->set_ffn_enabled(packed_ffn);
@@ -18593,7 +18642,20 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
         b1->set_extra_keep(est_dsa_bytes);
     }
-    bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
+    if (lend_cache && !moe_cache->suspended()) {
+        // the sched keeps its compute buffers (they are sized for the whole model, a layer range fits in them); only
+        // the graphs that hold bank addresses go, then the banks
+        if (!b1_cache_graph_reset()) {
+            return normal();
+        }
+        ggml_backend_sched_reset(sched.get());
+        b1_trim_gpu_pools();
+        b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
+        const size_t freed = moe_cache->suspend();
+        b1_ctx_moe_suspended = true;
+        LLAMA_LOG_INFO("%s: [B1SPLIT] lent the context MoE cache to the prompt (%.1f MiB)\n", __func__, freed / 1048576.0);
+    }
+    bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating && !b1->chained() ? &borrow : nullptr, lean_legacy);
     if (nano_b1) {
         b1->set_extra_keep(0);
     }
@@ -19442,6 +19504,8 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         const bool pp_usage = pp_layers && getrusage(RUSAGE_SELF, &pp_before) == 0;
 #endif
         const int32_t l1 = b1->range_end(l0);
+        b1->hand_over(l0, ub0, ub1); // [B1SPLIT] l0 is the first layer of the next GPU
+        llama_b1 & part = b1->part(l0);
         if (!b1->layer_begin(l0) || !b1_kv_scratch_bind(l0, l1)) {
             return false;
         }
@@ -19452,7 +19516,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
                 return false;
             }
             n_outputs = 0;
-            b1_cur = { true, l0, l1, b1->carry(u), b1->ffn(u), b1->ffn_enabled() ? 1 : 0 };
+            b1_cur = { true, l0, l1, part.own_carry(u), b1->ffn(u), b1->ffn_enabled() ? 1 : 0 };
             // a short ubatch: the normal path computes the RAM experts of this layer on the CPU, so B1 does too
             // (Nano keeps streamed experts on the GPU slot to match decode MoE cache execution)
             const bool home = model.arch != LLM_ARCH_NEMOCHONK && b1->layer_streamed(l0) &&
@@ -19575,6 +19639,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         l0 = l1;
     }
 
+    b1->hand_over(l_final, ub0, ub1);
     // The final output range can reuse the card space used by the packed expert inputs and accumulator.
     b1->ffn_release();
     if (!mctx->b1_seek(ub0) || !b1->layer_begin(l_final) || !b1_kv_scratch_bind(l_final, model.hparams.n_layer())) {

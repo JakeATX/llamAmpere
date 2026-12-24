@@ -48,7 +48,8 @@ struct llama_b1_stats {
 
 class llama_b1 {
 public:
-    llama_b1(const llama_model & model, ggml_backend_t backend_gpu);
+    // the layers [lo, hi) are this object's (one object per GPU); hi < 0 = all from lo up
+    llama_b1(const llama_model & model, ggml_backend_t backend_gpu, int lo = 0, int hi = -1);
     ~llama_b1();
 
     // Only effective host-staging settings override the automatic RAM cap.
@@ -89,7 +90,41 @@ public:
     }
 
     bool ok() const { return init_ok; }
-    bool has_plan() const { return !steps.empty() || fresh_buf != nullptr || carry_host_buf != nullptr; }
+    bool has_plan() const { return has_own_plan() || (next && next->has_plan()); }
+
+    // [B1SPLIT] LLAMA_B1_SPLIT=1 (default off): layer-major prompt on several GPUs in layer split. The object of the
+    // lowest layers is the head; the others hang off it, one per GPU, in layer order. Every GPU has its own slots,
+    // carries, copy stream and lent layers. Layer calls on the head go to the object that owns the layer, carry() is
+    // the last GPU's carry, and the hidden state of a group moves to the next GPU once, between the two layer ranges.
+    // The GPUs run one after the other.
+    static bool split_enabled() {
+        const char * value = std::getenv("LLAMA_B1_SPLIT");
+        return value && std::atoll(value) > 0;
+    }
+    void attach(std::unique_ptr<llama_b1> upper);
+    bool chained() const { return next != nullptr; }
+    llama_b1 & part(int il) { return next && il >= hi_ ? next->part(il) : *this; }
+    ggml_tensor * own_carry(size_t ub);
+    // move the carries of ubatches [ub0, ub1) to the GPU whose first layer is l; no-op for any other l
+    void hand_over(int32_t l, size_t ub0, size_t ub1);
+    // the largest group every GPU can plan: fit(part, g) returns the group part planned for at most g (0 = none)
+    template <typename F>
+    static size_t agree_group(size_t n_parts, size_t want, F && fit) {
+        size_t g = want;
+        for (size_t i = 0; g > 0 && i < n_parts; ) {
+            const size_t got = fit(i, g);
+            if (got == 0 || got > g) {
+                return 0;
+            }
+            if (got < g) {
+                g = got;
+                i = i == 0 ? 1 : 0; // the earlier parts planned a larger group: plan them again
+            } else {
+                ++i;
+            }
+        }
+        return g;
+    }
 
     // Layer-major prefill for Nano (default ON; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables).
     static bool nano_prefill_enabled() {
@@ -424,7 +459,7 @@ public:
 
     // copy the lent layers back; a no-op when nothing is dirty. Returns false on an I/O error.
     bool refill();
-    bool dirty() const { return !dirty_tensors.empty(); }
+    bool dirty() const { return !dirty_tensors.empty() || (next && next->dirty()); }
 
     const llama_b1_stats & stats() const { return st; }
 
@@ -433,6 +468,17 @@ public:
     std::vector<ggml_backend_buffer_ptr> spare_views(size_t min_bytes, size_t max_views) const;
 
 private:
+    int lo_ = 0;
+    int hi_ = 0;
+    std::unique_ptr<llama_b1> next; // [B1SPLIT] the GPU of the layers from hi_ on
+    bool chain_part = false;        // planned as one GPU of several
+    bool has_own_plan() const { return !steps.empty() || !carries.empty() || fresh_buf != nullptr || carry_host_buf != nullptr; }
+    bool begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming);
+    void abort_plan(size_t n_dirty_before);
+    bool own_streamed(int il) const;
+    void end_one(bool failed);
+    bool refill_one();
+
     struct exps_tensor {
         ggml_tensor *         t       = nullptr;
         int                   role    = -1;   // index into roles

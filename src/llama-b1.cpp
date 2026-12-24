@@ -176,7 +176,7 @@ static bool b1_file_backed(const void * p) {
     return res;
 }
 
-llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : model(model), backend_gpu(backend_gpu) {
+llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu, int lo, int hi) : model(model), backend_gpu(backend_gpu) {
     dev = ggml_backend_get_device(backend_gpu);
     if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         LLAMA_LOG_WARN("%s: [B1] the compute backend is not a GPU, B1 is off\n", __func__);
@@ -189,6 +189,8 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
     n_embd  = hp.n_embd;
     n_hc    = hp.dsv4_hc_mult > 0 ? hp.dsv4_hc_mult : 1;
     layers.resize(n_layer);
+    lo_ = lo;
+    hi_ = hi < 0 ? n_layer : hi;
 
     for (const auto & [name, t] : model.tensors_by_name) {
         int il = -1;
@@ -196,7 +198,7 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
         if (sscanf(name.c_str(), "blk.%d.%n", &il, &n) != 1 || n <= 0) {
             continue;
         }
-        if (name.find("_exps") == std::string::npos || il < 0 || il >= n_layer) {
+        if (name.find("_exps") == std::string::npos || il < lo_ || il >= hi_) {
             continue; // not an expert tensor, or a layer the prefill does not run (MTP)
         }
         if (model.arch == LLM_ARCH_NEMOCHONK &&
@@ -382,13 +384,14 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
 }
 
 llama_b1::~llama_b1() {
+    next.reset();
     stop_threads();
     if (backend_copy) {
         ggml_backend_synchronize(backend_copy);
     }
     if (init_ok && !dirty_tensors.empty()) {
         // give the model its weights back, another context may use it after this one
-        refill();
+        refill_one();
     }
     release_plan();
     drop_carry_spare();
@@ -697,7 +700,72 @@ size_t llama_b1::scratch_bytes(const std::vector<uint32_t> & ub_tokens, uint32_t
     return bytes;
 }
 
+void llama_b1::attach(std::unique_ptr<llama_b1> upper) {
+    if (next) {
+        next->attach(std::move(upper));
+        return;
+    }
+    next = std::move(upper);
+}
+
+// drop a plan that never streamed: nothing was written, so the layers it meant to lend are still clean
+void llama_b1::abort_plan(size_t n_dirty_before) {
+    GGML_ASSERT(workers.empty() && !coord.joinable());
+    for (size_t i = n_dirty_before; i < dirty_tensors.size(); ++i) {
+        dirty_flag[dirty_tensors[i]] = false;
+    }
+    dirty_tensors.resize(n_dirty_before);
+    release_plan();
+}
+
 bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_req, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming) {
+    if (!next) {
+        return begin_one(ub_tokens, group_ub_req, lend_cap, final_home, borrow_bytes, defer_streaming);
+    }
+    if (borrow_bytes) {
+        *borrow_bytes = 0;
+    }
+    std::vector<llama_b1 *> parts;
+    for (llama_b1 * p = this; p; p = p->next.get()) {
+        parts.push_back(p);
+    }
+    std::vector<size_t> n_dirty(parts.size());
+    std::vector<bool>   planned(parts.size(), false);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        parts[i]->chain_part = true;
+        parts[i]->stop_threads();
+        parts[i]->release_plan();
+        n_dirty[i] = parts[i]->dirty_tensors.size();
+    }
+    const size_t want = group_ub_req ? std::min<size_t>(group_ub_req, ub_tokens.size()) : ub_tokens.size();
+    const size_t g = agree_group(parts.size(), want, [&](size_t i, size_t cap) -> size_t {
+        if (planned[i]) {
+            parts[i]->abort_plan(n_dirty[i]);
+        }
+        planned[i] = parts[i]->begin_one(ub_tokens, (uint32_t) cap, lend_cap, final_home, nullptr, true);
+        return planned[i] ? parts[i]->g_ub : 0;
+    });
+    bool streams = false;
+    for (const llama_b1 * p : parts) {
+        streams = streams || !p->steps.empty();
+    }
+    if (g == 0 || !streams) {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            parts[i]->abort_plan(n_dirty[i]);
+        }
+        LLAMA_LOG_WARN("%s: [B1SPLIT] %s; using the normal prefill\n", __func__,
+                g == 0 ? "the GPUs have no common group that fits" : "no expert layer needs streaming");
+        return false;
+    }
+    LLAMA_LOG_WARN("%s: [B1SPLIT] layer-major prompt on %zu GPUs, one after the other, group of %zu ubatches\n",
+            __func__, parts.size(), g);
+    if (!defer_streaming) {
+        start_streaming();
+    }
+    return true;
+}
+
+bool llama_b1::begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_req, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming) {
     GGML_ASSERT(init_ok);
     if (borrow_bytes) {
         *borrow_bytes = 0;
@@ -923,7 +991,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     // [PP12] host carry: keep one pass over the experts when only the carries keep the whole group out of VRAM.
     // RAM rule: adaptive carries use half the RAM above 5 GiB; the control keeps its 80% budget.
     const char * hc_env = getenv("LLAMA_B1_HOST_CARRY");
-    const int64_t host_carry_mode = ffn_requested ? 0 :
+    const int64_t host_carry_mode = ffn_requested || chain_part ? 0 :
             (hc_env && *hc_env ? atoll(hc_env) : (nano_prefill ? 1 : 0));
     const size_t host_align = std::max<size_t>(align, (size_t) 65536);
     const size_t host_carry_slot_bytes = b1_align_up(carry_bytes, host_align);
@@ -1416,13 +1484,13 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     for (size_t g = 0; g < n_grp; ++g) {
         grp_first.push_back(g*g_sel);
         for (int il = 0; il < n_layer; ++il) {
-            if (layer_streamed(il)) {
+            if (own_streamed(il)) {
                 steps.push_back({ il, one_slot ? 0 : (int) (steps.size() % 2) });
             }
         }
     }
 
-    if (steps.empty() || final_l0() == 0) {
+    if (!chain_part && (steps.empty() || final_l0() == 0)) {
         LLAMA_LOG_WARN("%s: [B1] no expert layer needs streaming; using the normal prefill\n", __func__);
         release_plan();
         return false;
@@ -1434,7 +1502,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             nub, max_tok, g_fit, g_max, n_grp, g_sel, steps.size(), lent_sel.size(), st.bytes_lent/1048576.0,
             lend_cap == SIZE_MAX ? -1.0 : lend_cap/1048576.0, fresh_sel/1048576.0, st.bytes_carry/1048576.0,
             free_mem/1048576.0, ram_avail < 0 ? -1.0 : ram_avail/1048576.0, ram_cap < 0 ? -1.0 : ram_cap/1048576.0,
-            layer_streamed(n_layer - 1) ? "streamed" : "not streamed");
+            own_streamed(hi_ - 1) ? "streamed" : "not streamed");
 
     if (b1_env_int("LLAMA_B1_CHECK_COPY", 0)) {
         // The untimed checker must cover the whole plan, not just one positive read.
@@ -1461,6 +1529,12 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
 }
 
 void llama_b1::start_streaming() {
+    if (next) {
+        next->start_streaming();
+    }
+    if (chain_part && steps.empty()) {
+        return; // every layer of this GPU stays resident
+    }
     GGML_ASSERT(reserve_layer < 0 && cur_step < 0 && workers.empty() && !coord.joinable());
     GGML_ASSERT(!steps.empty());
     stop = false;
@@ -1503,6 +1577,10 @@ void llama_b1::reserve_layer_restore() {
 }
 
 bool llama_b1::layer_streamed(int il) const {
+    return next && il >= hi_ ? next->layer_streamed(il) : own_streamed(il);
+}
+
+bool llama_b1::own_streamed(int il) const {
     if (il < 0 || il >= n_layer || layers[il].tensors.empty()) {
         return false;
     }
@@ -1534,6 +1612,10 @@ bool llama_b1::host_rows_on_gpu(int64_t rows) const {
 }
 
 void llama_b1::ubatch_home(int il, bool home) {
+    if (next && il >= hi_) {
+        next->ubatch_home(il, home);
+        return;
+    }
     if (cur_step < 0 || steps[cur_step].il != il) {
         return;
     }
@@ -1561,18 +1643,24 @@ void llama_b1::ubatch_home(int il, bool home) {
 }
 
 int32_t llama_b1::final_l0() const {
+    if (next) {
+        return next->final_l0();
+    }
     int32_t l0 = n_layer - 1;
-    while (l0 > 0 && !layer_streamed(l0) && !layer_streamed(l0 - 1)) {
+    while (l0 > lo_ && !layer_streamed(l0) && !layer_streamed(l0 - 1)) {
         --l0;
     }
     return l0;
 }
 
 int32_t llama_b1::range_end(int32_t l0) const {
+    if (next && l0 >= hi_) {
+        return next->range_end(l0);
+    }
     if (ffn_enabled() || layer_streamed(l0)) {
         return l0 + 1;
     }
-    const int32_t lf = final_l0();
+    const int32_t lf = next ? hi_ : final_l0();
     int32_t l1 = l0 + 1;
     while (l1 < lf && !layer_streamed(l1)) {
         ++l1;
@@ -1581,6 +1669,26 @@ int32_t llama_b1::range_end(int32_t l0) const {
 }
 
 ggml_tensor * llama_b1::carry(size_t ub) {
+    return next ? next->carry(ub) : own_carry(ub);
+}
+
+void llama_b1::hand_over(int32_t l, size_t ub0, size_t ub1) {
+    if (!next) {
+        return;
+    }
+    if (l != hi_) {
+        next->hand_over(l, ub0, ub1);
+        return;
+    }
+    // this GPU's layers wrote the carries: wait for them, copy, and wait again before the next GPU reads them
+    ggml_backend_synchronize(backend_gpu);
+    for (size_t u = ub0; u < ub1; ++u) {
+        ggml_backend_tensor_copy(own_carry(u), next->own_carry(u));
+    }
+    ggml_backend_synchronize(next->backend_gpu);
+}
+
+ggml_tensor * llama_b1::own_carry(size_t ub) {
     GGML_ASSERT(ub < carries.size());
     return carries[ub];
 }
@@ -1941,6 +2049,9 @@ void llama_b1::stop_threads() {
 }
 
 bool llama_b1::layer_begin(int il) {
+    if (next && il >= hi_) {
+        return next->layer_begin(il);
+    }
     if (step_next_begin >= steps.size() || steps[step_next_begin].il != il) {
         return true; // resident and not lent: nothing to stream
     }
@@ -2033,6 +2144,10 @@ void llama_b1::restore_step(int k) {
 }
 
 void llama_b1::layer_end(int il) {
+    if (next && il >= hi_) {
+        next->layer_end(il);
+        return;
+    }
     if (cur_step < 0 || steps[cur_step].il != il) {
         return;
     }
@@ -2050,14 +2165,23 @@ void llama_b1::layer_end(int il) {
 }
 
 void llama_b1::pass_begin(size_t ub) {
+    if (next) {
+        next->pass_begin(ub);
+    }
     pass_start_us[ub / g_ub] = ggml_time_us();
 }
 
 void llama_b1::pass_compute(size_t ub, int64_t host_us) {
+    if (next) {
+        next->pass_compute(ub, host_us);
+    }
     pass_compute_us[ub / g_ub] += host_us;
 }
 
 void llama_b1::pass_end(size_t ub) {
+    if (next) {
+        next->pass_end(ub);
+    }
     ggml_backend_synchronize(backend_gpu);
     // fork: the next pass may reuse the same host carry rows and async carry slots.
     if (carry_host && g_ub < ub_n.size() && backend_carry && (adaptive_passes_enabled(small_card) || nano_prefill)) {
@@ -2070,6 +2194,16 @@ void llama_b1::pass_end(size_t ub) {
 }
 
 void llama_b1::end(bool failed) {
+    if (next) {
+        next->end(failed);
+    }
+    end_one(failed);
+}
+
+void llama_b1::end_one(bool failed) {
+    if (chain_part && !has_own_plan()) {
+        return;
+    }
     if (cur_step >= 0) {
         restore_step(cur_step);
         cur_step = -1;
@@ -2109,6 +2243,11 @@ void llama_b1::end(bool failed) {
 }
 
 bool llama_b1::refill() {
+    const bool upper = !next || next->refill();
+    return refill_one() && upper;
+}
+
+bool llama_b1::refill_one() {
     if (dirty_tensors.empty()) {
         return true;
     }
