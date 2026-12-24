@@ -1,6 +1,7 @@
 #include "llama-moe-og-cpu-split.h"
 
 #include "llama-impl.h"
+#include "llama-moe-og-cpu-aif25.h"
 #include "ggml-aif25v3.h"
 
 #include <algorithm>
@@ -672,9 +673,14 @@ static void aif25_vec_dot_slab_q8_scalar_inline(
 static void aif25_slab_dot_batch(
         ggml_type type, const uint8_t * slab, int64_t K, int nt,
         const int8_t * const * xq, const float * const * xd, const float * const * xs,
-        float * const * os, bool skip_zero) {
+        float * const * os, bool skip_zero,
+        llama_moe_og_cs_isa isa = LLAMA_MOE_OG_CS_ISA_REF) {
 #if CS_HAS_AVX2_FMA
     const int span = ggml_aif25_v3_span(type);
+    if (isa != LLAMA_MOE_OG_CS_ISA_REF && nt >= 1 && nt <= 4) {
+        llama_moe_og_cs_aif25_dot(isa, span, slab, K, nt, xq, xd, xs, os, skip_zero);
+        return;
+    }
     auto dispatch = [&](auto nt_tag) {
         constexpr int NT = decltype(nt_tag)::value;
         const int8_t * xqp[NT];
@@ -696,6 +702,7 @@ static void aif25_slab_dot_batch(
     }
 #endif
     (void) skip_zero;
+    (void) isa;
     for (int t = 0; t < nt; ++t) {
         aif25_vec_dot_slab_q8_scalar_inline(type, slab, K, xq[t], xd[t], xs[t], os[t]);
     }
@@ -827,6 +834,7 @@ struct llama_moe_og_cpu_pool::impl {
     bool admit2_on   = true;
     bool expjob_on   = false;
     bool skip_zero   = true;
+    llama_moe_og_cs_isa aif25_isa = LLAMA_MOE_OG_CS_ISA_REF;
     float overlap_us = 150.0f;
     float floor_us   = 150.0f;
     float gbps       = 20.0f;
@@ -981,7 +989,7 @@ struct llama_moe_og_cpu_pool::impl {
                 for (int64_t r = r0; r < r1; r += AIF25_V3_SLAB_ROWS) {
                     float * op[4];
                     for (int t = 0; t < nt; ++t) { op[t] = hbuf[t] + (r - r0); }
-                    aif25_slab_dot_batch(L.type, w_exp + (size_t) (r / AIF25_V3_SLAB_ROWS) * slab_b, L.K1, nt, xqp, xdp, xsp, op, false);
+                    aif25_slab_dot_batch(L.type, w_exp + (size_t) (r / AIF25_V3_SLAB_ROWS) * slab_b, L.K1, nt, xqp, xdp, xsp, op, false, aif25_isa);
                 }
                 for (int t = 0; t < nt; ++t) {
                     for (int j = 0; j < tile_rows; ++j) {
@@ -1044,7 +1052,7 @@ struct llama_moe_og_cpu_pool::impl {
                     xsp[t] = hs_aif25.data() + (size_t) route * f_ch;
                     op[t]  = out_base + (size_t) route * (size_t) L.K1 + r0;
                 }
-                aif25_slab_dot_batch(L.type, w_exp + (size_t) bi * slab_b, L.F, nt, xqp, xdp, xsp, op, skip_zero);
+                aif25_slab_dot_batch(L.type, w_exp + (size_t) bi * slab_b, L.F, nt, xqp, xdp, xsp, op, skip_zero, aif25_isa);
             }
         }
     }
@@ -1434,6 +1442,7 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     pimpl->admit2_win   = (uint32_t) env_int("GGML_MOE_CPU_SPLIT_ADMIT2_WIN", 32, 1, 100000);
     pimpl->expjob_on    = env_int("GGML_MOE_CPU_SPLIT_EXPJOB", 0, 0, 1) != 0;
     pimpl->skip_zero    = env_int("GGML_MOE_CPU_SPLIT_SKIP_ZERO", 1, 0, 1) != 0;
+    pimpl->aif25_isa      = llama_moe_og_cs_aif25_pick();
     const bool two_bucket_nano = n_mxfp4 > 0 && n_aif25 > 0;
     pimpl->buckets_mode = two_bucket_nano ? 1 : 0; // 2-bucket Nano defaults to cold (AIF25_V3) bucket to avoid DDR4/PCIe contention
     if (const char * bm = std::getenv("GGML_MOE_CPU_SPLIT_BUCKETS"); bm && *bm) {
@@ -1501,6 +1510,10 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
             pimpl->threads, cpu_str.c_str(), n_mxfp4, n_aif25, bnames[pimpl->buckets_mode],
             pimpl->min_misses_v, pimpl->max_exp, pimpl->max_r_per_e, pimpl->floor_us, pimpl->overlap_us, pimpl->gbps,
             (int) pimpl->first_on, (int) pimpl->adapt_on, (int) pimpl->admit2_on, pimpl->admit2_win, (int) pimpl->expjob_on);
+    if (n_aif25 > 0) {
+        LLAMA_LOG_WARN("llama_moe_og_cpu_split: aif25 kernel: %s (GGML_MOE_CPU_SPLIT_AIF25_ISA=ref|avx2|avx512)\n",
+                llama_moe_og_cs_aif25_isa_name(pimpl->aif25_isa));
+    }
     LLAMA_LOG_WARN("llama_moe_og_cpu_split: probe: mxfp4 1-tok=%.1f us 2-tok=%.1f us (%.1f GB/s) | aif25 1-tok=%.1f us 2-tok=%.1f us (%.1f GB/s)\n",
             mxfp4_1, mxfp4_2, (first_mxfp4 >= 0 && mxfp4_1 > 0.0) ? (double) pimpl->layers[first_mxfp4].exp_bytes / (mxfp4_1 * 1e3) : 0.0,
             aif25_1, aif25_2, (first_aif25 >= 0 && aif25_1 > 0.0) ? (double) pimpl->layers[first_aif25].exp_bytes / (aif25_1 * 1e3) : 0.0);

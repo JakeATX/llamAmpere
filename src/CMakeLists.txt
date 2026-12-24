@@ -74,6 +74,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-onegraph.cpp
     llama-moe-og-exact.cpp
     llama-moe-og-cpu-split.cpp
+    llama-moe-og-cpu-aif25.cpp
     llama-ink-stream.cpp
     llama-ink-headloan.cpp
     llama-ink-host.cpp

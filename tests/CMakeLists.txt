@@ -1644,3 +1644,12 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_include_directories(test-nano-sparse-attn-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-nano-sparse-attn-gpu PRIVATE cxx_std_17)
 endif()
+
+# host expert pool AIF25_V3 kernels vs the scalar path (includes the pool source; ELF only)
+if (NOT WIN32)
+    llama_build_and_test(test-moe-cpu-aif25.cpp)
+    target_include_directories(test-moe-cpu-aif25 PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(test-moe-cpu-aif25 PRIVATE -mavx2 -mfma)
+    endif()
+endif()
