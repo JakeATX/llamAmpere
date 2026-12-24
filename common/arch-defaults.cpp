@@ -436,7 +436,7 @@ R"ARCHJSON(
       ],
       "watch": [
         {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales), no KLD run yet: gate before default"},
-        {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open"},
+        {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4 on a Q4_K target: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open. Already on by default for the Q4_K DFlash 2 drafter when the target has no Q4_K (spec-defaults.cpp, draft only)"},
         {"env": "LLAMA_G15_Q4U_S4_COMPACT",    "why": "Q4U packed at upload: peak VRAM -1,176 MiB, KLD 0.000000 vs lazy; 6-seed ABBA pending"},
         {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
         {"env": "GGML_CUDA_TOPK_THR",          "why": "threshold top-k, exact set and order, -0.15 ms/round (below seed noise): gate pending"},

@@ -1096,6 +1096,38 @@ bool common_speculative_should_skip_low_coverage(
     return gpu_pct < (double) min_pct;
 }
 
+// Q4_K tensors in a single-file GGUF; -1 when unknown (unreadable, split, or no tensor table).
+static int64_t spec_gguf_q4k_tensor_count(const std::string & path) {
+    gguf_context_ptr ctx(llama_model_load_metadata(path.c_str()));
+    if (!ctx) {
+        return -1;
+    }
+    const int64_t kid = gguf_find_key(ctx.get(), "split.count");
+    if (kid >= 0 && (gguf_get_kv_type(ctx.get(), kid) != GGUF_TYPE_UINT16 || gguf_get_val_u16(ctx.get(), kid) > 1)) {
+        return -1; // split files: the other shards are not read here
+    }
+    const int64_t n = gguf_get_n_tensors(ctx.get());
+    if (n <= 0) {
+        return -1;
+    }
+    int64_t q4k = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        q4k += gguf_get_tensor_type(ctx.get(), i) == GGML_TYPE_Q4_K ? 1 : 0;
+    }
+    return q4k;
+}
+
+static void spec_setenv_if_unset(const char * name, const char * value) {
+    if (std::getenv(name) != nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+}
+
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
@@ -1179,6 +1211,19 @@ bool common_speculative_apply_model_default(common_params & params) {
                         spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0 && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_VOCAB")) {
                     spec.draft.vocab_map = "auto:glim64h";
                 }
+                // Drafter-only Q4U: the Q4_K DFlash 2 drafter runs on the Q4U m16n8k64.s4 path (+ shared activations) when the
+                // target has no Q4_K tensor at all (5bpw S4G64 files), so only draft weights take it and p/q verification keeps
+                // the target distribution exact (draft 5.20 -> 4.19 ms/round, HOME 3090 Ti 95.6K). A Q4_K target (Meta INT4,
+                // INT4-fast) keeps it off: there it is a target change with its own KLD gate. LLAMA_GLIMMER_DRAFT_Q4U=0 or an
+                // explicit LLAMA_G15_Q4U_S4 wins.
+                const char * draft_q4u = "off";
+                if (std::getenv("LLAMA_G15_Q4U_S4") == nullptr && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_Q4U") &&
+                        spec_gguf_q4k_tensor_count(params.model.path) == 0 && spec_gguf_q4k_tensor_count(spec.draft.mparams.path) > 0) {
+                    spec_setenv_if_unset("LLAMA_G15_Q4U_S4", "1");
+                    spec_setenv_if_unset("LLAMA_G15_Q4U_S4_ACT_SHARE", "1");
+                    draft_q4u = "on (drafter only: the target has no Q4_K)";
+                }
+                LOG_INF("speculative: Muse Glimmer DFlash 2 drafter Q4U: %s (LLAMA_GLIMMER_DRAFT_Q4U=0 disables)\n", draft_q4u);
                 LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
                         "n-max %d, sampling %s, tscale %.2f, cost_ema %s, vocab map %s\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max,
