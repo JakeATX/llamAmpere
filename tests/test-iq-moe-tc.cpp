@@ -154,8 +154,16 @@ struct graph {
     }
 };
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 static void set_path(const bool tc) {
-    setenv("GGML_CUDA_IQ_MOE_TC", tc ? "1" : "0", 1);
+    set_env("GGML_CUDA_IQ_MOE_TC", tc ? "1" : "0");
 }
 
 static std::vector<float> run(ggml_backend_t backend, graph & g, const bool tc) {
@@ -271,7 +279,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "no CUDA device\n");
         return 1;
     }
-    setenv("GGML_CUDA_IQ_MOE_TC_MIN", "1", 1);
+    set_env("GGML_CUDA_IQ_MOE_TC_MIN", "1");
     const int rc = argc > 1 && strcmp(argv[1], "bench") == 0 ? bench(backend) : correctness(backend);
     ggml_backend_free(backend);
     ggml_quantize_free();
