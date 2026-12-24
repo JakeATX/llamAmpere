@@ -1386,6 +1386,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.head_k        = get_u32("attention.key_length", 0);
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
+    info.n_expert      = get_u32("expert_count", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.n_head_kv     = get_u32("attention.head_count_kv", 0);
     if (info.n_head_kv == 0) {
@@ -2476,11 +2477,16 @@ static void common_apply_qwen4_mtp_draft_cap(
 }
 
 bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked) {
-    return o.success && n_ctx_asked > 0 && o.n_ctx >= n_ctx_asked && o.n_gpu_layers == ngl_asked &&
-        o.n_tbo <= n_tbo_asked && o.n_cpu_moe == 0;
+    if (!o.success || o.n_gpu_layers != ngl_asked) {
+        return false;
+    }
+    if (o.moe) {
+        return true;
+    }
+    return !(n_ctx_asked > 0 && o.n_ctx < n_ctx_asked) && o.n_tbo <= n_tbo_asked && o.n_cpu_moe == 0;
 }
 
-bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b) {
+bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked) {
     if (!a.success) {
         return false;
     }
@@ -2488,7 +2494,13 @@ bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_ou
         return true;
     }
     const auto ngl = [](int32_t n) { return n < 0 ? INT32_MAX : n; };
-    return a.n_ctx > b.n_ctx || ngl(a.n_gpu_layers) > ngl(b.n_gpu_layers) || a.n_tbo < b.n_tbo || a.n_cpu_moe < b.n_cpu_moe;
+    if (ngl(a.n_gpu_layers) > ngl(b.n_gpu_layers)) {
+        return true;
+    }
+    if (a.moe || b.moe) {
+        return false;
+    }
+    return (n_ctx_asked > 0 && std::min(a.n_ctx, n_ctx_asked) > b.n_ctx) || a.n_tbo < b.n_tbo || a.n_cpu_moe < b.n_cpu_moe;
 }
 
 std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512) {
@@ -2509,8 +2521,8 @@ common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & f
     for (const auto rung : rungs) {
         const common_fit_outcome o = fit(rung);
         if (rung == COMMON_FIT_RUNG_DROP) {
-            // without -c, or when the model does not fit either way, the drafter goes only if that keeps more on the card
-            return common_fit_outcome_better(o, first) ? COMMON_FIT_DRAFTER_DROPPED : COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
+            // when the model does not fit either way, the drafter goes only if that keeps more on the card
+            return common_fit_outcome_better(o, first, n_ctx_asked) ? COMMON_FIT_DRAFTER_DROPPED : COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
         }
         if (common_fit_outcome_clean(o, n_ctx_asked, ngl_asked, n_tbo_asked)) {
             return COMMON_FIT_DRAFTER_KEPT_UBATCH;
@@ -2946,6 +2958,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             outcome_out->n_ctx        = cparams.n_ctx;
             outcome_out->n_gpu_layers = mparams.n_gpu_layers;
             outcome_out->n_cpu_moe    = moe_placement.n_cpu_moe;
+            outcome_out->moe          = kvgpu_info.n_expert > 0 || moe_placement.has_moe_experts || moe_placement.n_cpu_moe > 0;
             for (const auto & t : params.tensor_buft_overrides) {
                 if (t.pattern == nullptr) {
                     break;

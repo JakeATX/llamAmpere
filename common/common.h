@@ -1467,6 +1467,7 @@ struct common_gguf_info {
     uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
     uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
     uint32_t             n_layer_nextn       = 0;                            // <arch>.nextn_predict_layers, 0 if unknown/absent
+    uint32_t             n_expert            = 0;                            // <arch>.expert_count, 0 for a dense model
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
     uint32_t             n_head_kv           = 0;                            // <arch>.attention.head_count_kv (scalar or first entry), 0 if unknown
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent
@@ -1538,12 +1539,14 @@ struct common_fit_outcome {
     int32_t  n_gpu_layers    = -1;    // -1 = all
     size_t   n_tbo           = 0;     // buffer type overrides (tensors kept off the card)
     uint32_t n_cpu_moe       = 0;     // expert layers kept in host memory by the fit's placement
+    bool     moe             = false; // routed experts: only the GPU layer count may cost the drafter (host experts are normal)
 };
 
-// true: nothing was given up against what was asked for (context given and kept, layers and overrides untouched)
+// true: nothing left the card against what was asked for. Context counts only when it was asked for (n_ctx_asked > 0); for
+// a model with experts only the GPU layers count.
 bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked);
-// true: `a` keeps more on the card than `b` in any of context, GPU layers, overrides or host expert layers (or b failed)
-bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b);
+// true: `a` keeps more on the card than `b` under the same rules (or b failed and a did not)
+bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked);
 
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {
