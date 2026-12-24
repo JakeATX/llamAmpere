@@ -237,6 +237,11 @@ static double max_rel(const std::vector<float> & a, const std::vector<float> & b
 static double nmse_limit(const ggml_type type) { return type == GGML_TYPE_IQ1_S ? 2e-6 : 1e-10; }
 static double elem_limit(const ggml_type type) { return type == GGML_TYPE_IQ1_S ? 1e-2 : 1e-4; }
 
+// against the host int8 reference an activation code next to a .5 tie can differ from the device quantizer by one, so
+// these limits are looser than the new-vs-old ones (the sharp test where the existing path does the same arithmetic)
+static double ref8_nmse_limit(const ggml_type type) { return type == GGML_TYPE_IQ1_S ? 2e-6 : 1e-8; }
+static double ref8_elem_limit(const ggml_type type) { return type == GGML_TYPE_IQ1_S ? 1e-2 : 3e-3; }
+
 static std::vector<float> run_counted(ggml_backend_t backend, graph & g, const bool tc, int64_t & launches) {
     const int64_t before = ggml_backend_cuda_iq_moe_tc_launches();
     std::vector<float> out = run(backend, g, tc);
@@ -261,7 +266,7 @@ static void check_kernel(ggml_backend_t backend, const ggml_type type, const sha
             zero_ok = zero_ok && b[r * s.m + i] == 0.0f;
         }
     }
-    bool ok = n_old == 0 && n_new == 1 && zero_ok && e_new < 2e-4 && e8 <= nmse_limit(type) && m8 <= elem_limit(type);
+    bool ok = n_old == 0 && n_new == 1 && zero_ok && e_new < 2e-4 && e8 <= ref8_nmse_limit(type) && m8 <= ref8_elem_limit(type);
     if (type != GGML_TYPE_IQ1_M) { // IQ1_M: the existing path is FP32 for experts with many rows
         ok = ok && diff <= nmse_limit(type) && max_rel(b, a, s.m) <= elem_limit(type);
     }
