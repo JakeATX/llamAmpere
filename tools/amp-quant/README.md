@@ -2,6 +2,8 @@
 
 Native C++/CUDA calibration, bit-allocation planning, and AmpInt+ quantization tools for models supported by llamAmpere (`sm_86` Ampere GPUs and CPU fallback). Zero Python or PyTorch runtime dependencies.
 
+For a plain-English overview of how the encoder works, a quick start and the format table, see [docs/amperinteger-encoder.md](../../docs/amperinteger-encoder.md).
+
 ## Workflow Overview
 
 1. **Calibrate (`llama-amp-cal`)**: collects input Hessians (`H = X^T X`), routing counts / gate mass (for MoE models), graph topology, and per-tensor sensitivity probes into an `.ampcal` file.
@@ -115,7 +117,7 @@ cmake -S . -B build-tools -DCMAKE_BUILD_TYPE=Release \
 
 cmake --build build-tools -j 8 --target \
   llama-amp-cal llama-amp-quantize llama-m5-plan llama-m5-scan llama-hessdown-rank llama-amp-dkl llama-amp-tmask \
-  llama-kld-depth ai4-v3-encode amp_train_cpu test-amp-train \
+  llama-kld-depth llama-kl-polish ai4-v3-encode amp_train_cpu test-amp-train \
   test-amp-quant test-enc-v2 test-encfix-a test-encfix-b test-encfix-c test-v3-encoder-cpu test-cal-ckpt \
   test-dkl-alloc test-hessdown test-kld-topk
 
