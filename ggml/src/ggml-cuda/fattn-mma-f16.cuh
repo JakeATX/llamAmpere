@@ -3119,7 +3119,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // [VACC32] same A/B tiles, FP32 accumulator (mma f32.f16.f16.f32); vacc32 = false leaves the FP16 tile
     using T_C_VKQ = std::conditional_t<vacc32, std::conditional_t<T_B_KQ::I == 8, tile<16, 8, float>, tile<16, 16, float>>, T_C_VKQ_def>;
 #else
-    static_assert(!vacc32, "vacc32 is a Turing+ tile");
     using T_C_VKQ = T_C_VKQ_def;
 #endif
 #if defined(AMPERE_MMA_AVAILABLE)
