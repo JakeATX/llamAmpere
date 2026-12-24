@@ -26,7 +26,6 @@
 #if IQ1_MT
 namespace {
 
-constexpr int PF_BYTES = 512;   // software prefetch distance along a weight row
 
 inline float hsum(__m256 x) {
     __m128 r = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
@@ -46,10 +45,6 @@ inline int hsum32(__m256i v) {
     s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 1));
     return _mm_cvtsi128_si32(s);
-}
-
-inline void prefetch(const void * p) {
-    _mm_prefetch((const char *) p + PF_BYTES, _MM_HINT_T0);
 }
 
 // IQ1_S: rows r0..r0+R of weights against T tokens. A pair of weights adds at most 2*15*128 per slice and a block has
@@ -72,7 +67,6 @@ void tile_s(const char * w, size_t row_bytes, int nb, const block_q8_K * const *
         for (int r = 0; r < R; ++r) {
             for (int t = 0; t < T; ++t) { sum16[r][t] = _mm256_setzero_si256(); }
             const block_iq1_s & x = ((const block_iq1_s *) (w + (size_t) r*row_bytes))[i];
-            prefetch(&x);
             const __m128i qh = _mm_loadu_si128((const __m128i *) x.qh);
             const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), _mm_set1_epi16(14)), _mm_set1_epi16(1));
             const __m128i sls = _mm_sign_epi16(ls, _mm_or_si128(qh, _mm_set1_epi16(1)));   // bit 15 = negative
@@ -168,7 +162,6 @@ void tile_m(const char * w, size_t row_bytes, int nb, const block_q8_K * const *
         for (int r = 0; r < R; ++r) {
             for (int t = 0; t < T; ++t) { sum16[r][t] = sum2[r][t] = _mm256_setzero_si256(); }
             const block_iq1_m & x = ((const block_iq1_m *) (w + (size_t) r*row_bytes))[i];
-            prefetch(&x);
             uint64_t raw;
             memcpy(&raw, x.scales, 8);
             const __m256i v = _mm256_srlv_epi64(_mm256_set1_epi64x((long long) raw), scale_shift);

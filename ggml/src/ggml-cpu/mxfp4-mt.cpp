@@ -22,7 +22,6 @@
 #if MXFP4_MT
 namespace {
 
-constexpr int PF_BYTES = 512;     // software prefetch distance along a weight row
 constexpr int MAX_BLOCKS = 512;   // 16384 activations; longer rows take the one-row kernel
 
 inline float hsum(__m256 x) {   // same order as the one-row kernel's
@@ -51,7 +50,6 @@ void tile(const char * w, size_t row_bytes, int nb, const block_q8_0 * const * y
             for (int t = 0; t < T; ++t) { act[t] = _mm256_loadu_si256((const __m256i *) y[t][ib + h].qs); }
             for (int r = 0; r < R; ++r) {
                 const block_mxfp4 & x = ((const block_mxfp4 *) (w + (size_t) r*row_bytes))[ib + h];
-                if (h == 0) { _mm_prefetch((const char *) &x + PF_BYTES, _MM_HINT_T0); }
                 const __m128i bits = _mm_loadu_si128((const __m128i *) x.qs);
                 const __m256i q = _mm256_set_m128i(_mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), low)),
                                                    _mm_shuffle_epi8(values, _mm_and_si128(bits, low)));
