@@ -1,4 +1,5 @@
 #include "llama-moe-arena.h"
+#include "ggml-defaults.h"
 #include "llama-ext.h"
 #include "llama-moe-nvme-stripe.h"
 #include "llama-impl.h"
@@ -806,6 +807,10 @@ void llama_qwen4exp_apply_runtime_defaults() {
     static bool done = false;
     if (done) { return; }
     done = true;
+    if (ggml_defaults_legacy()) {
+        LLAMA_LOG_INFO("%s: LLAMA_DEFAULTS=legacy: Qwen4Exp runtime defaults not applied\n", __func__);
+        return;
+    }
     static const qwen4_default table[] = {
         // exact prompt and decode kernels
         { "GGML_CUDA_CONCAT_TILE",                "1" },
@@ -849,6 +854,10 @@ void llama_moe_arena_apply_flashnext_defaults() {
     static bool done = false;
     if (done) { return; }
     done = true;
+    if (ggml_defaults_legacy()) {
+        LLAMA_LOG_INFO("%s: LLAMA_DEFAULTS=legacy: Flash-Next runtime defaults not applied\n", __func__);
+        return;
+    }
     struct flashnext_default { const char * name; const char * value; };
     static const flashnext_default table[] = {
         // expert cache on the card, filled from measured usage, missed experts copied once per layer
