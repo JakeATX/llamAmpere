@@ -7,5 +7,6 @@ struct q8a16_args;
 
 bool ggml_cuda_amp_q8s_on(); // the switch and the card
 
-// T columns (1 to 8), nb blocks of 32 values per row, all rows of the group in rows; true = launched
+// T columns (1 to 8), nb blocks of 32 values per row, all rows of the group in rows; true = launched (at most 160 rows of 2048 or more values:
+// above that the rows alone fill the card)
 bool ggml_cuda_amp_q8s_launch(int T, q8a16_args & a, int nb, int64_t rows, cudaStream_t stream);

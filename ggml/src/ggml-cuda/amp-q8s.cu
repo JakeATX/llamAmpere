@@ -22,7 +22,7 @@ static void amp_q8s_run(const q8a16_args & a, const int nb, const uint32_t block
 }
 
 bool ggml_cuda_amp_q8s_launch(const int T, q8a16_args & a, const int nb, const int64_t rows, cudaStream_t stream) {
-    if (rows > 320 || nb < 32 || nb % 8 != 0 || a.ids != nullptr || T < 1 || T > 8 || !ggml_cuda_amp_q8s_on()) {
+    if (rows > 160 || nb < 64 || nb % 8 != 0 || a.ids != nullptr || T < 1 || T > 8 || !ggml_cuda_amp_q8s_on()) {
         return false;
     }
     uint32_t blocks = 0;
