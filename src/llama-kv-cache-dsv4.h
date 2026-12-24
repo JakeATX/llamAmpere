@@ -165,6 +165,9 @@ public:
     // copy the sources into their mirrors after a state read
     void refill_comp_mirrors();
 
+    // true when some layer reads a per-device mirror of its kv source's compressed rows (layer split)
+    bool has_comp_mirrors() const;
+
 private:
     llama_hparams hparams_raw;
     llama_hparams hparams_csa;
@@ -247,10 +250,21 @@ public:
 
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    // [B1] layer-major prefill: every ubatch is applied before any is computed. The window cache is a ring whose later
+    // ubatches reuse the cells of earlier ones, so the cell metadata after each apply is kept (with n_kv) and swapped
+    // back in before that ubatch's graphs: its masks and its token history (Engram) are then those of the normal order
+    bool b1_supported() const;
+    void b1_save();
+    bool b1_seek(size_t i);
+
 private:
     size_t i_next = 0;
 
     llama_kv_cache * kv_swa = nullptr;
+
+    std::vector<uint32_t>           b1_n_kv;
+    std::vector<llama_kv_cells_vec> b1_cells;          // the entry of the ubatch whose cells the cache holds is vacant
+    size_t                          b1_cells_live = 0;
 
     slot_info_vec_t sinfos_write;
     slot_info_vec_t sinfos_read;
@@ -279,6 +293,9 @@ public:
             std::vector<llama_ubatch> ubatches);
 
     bool next();
+
+    // [B1] the slot infos of every ubatch are precomputed: seeking only selects them
+    bool b1_seek(size_t i);
 
     uint32_t get_n_kv() const;
 
@@ -382,6 +399,16 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+
+    // [B1] layer-major prefill (LLAMA_B1). The compressor plans and the compressed-cache slot infos of every ubatch
+    // are built with the context, so a ubatch's view is its index plus the raw window's saved cells. The compressor
+    // state, the snapshot planes and the compressed rows are written by the graphs, which run each layer's ubatches in
+    // the normal order. Not supported: compressed-KV mirrors (a kv source on another device), a reserve or update
+    // context, and a window cache whose per-ubatch cell copies would be too large (--swa-full at a long context)
+    bool b1_supported() const override;
+    void b1_save() override;
+    bool b1_seek(size_t i) override;
+    std::vector<uint32_t> b1_ubatch_sizes() const override;
 
     //
     // llama_kv_cache_dsv4_context specific API

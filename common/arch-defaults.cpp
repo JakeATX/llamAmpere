@@ -251,6 +251,30 @@ R"ARCHJSON(
 )ARCHJSON",
 R"ARCHJSON(
     {
+      "name": "DeepSeek V4.1 Flash (layer-major prompt)",
+      "arch": ["deepseek41"],
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row); the measured layer-major runs used -ub 128 -b 16384"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "auto = the engine's free-MiB rule (same as with no row)"},
+      "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default (report only: no KV pick for this model)"},
+      "spec": null,
+      "spec_note": "no drafter measured for this model",
+      "parallel": 0,
+      "env_on": [],
+      "apply_env": [
+        {"env": "LLAMA_B1_CTX_CACHE_LEND", "value": "1", "why": "only with LLAMA_B1=1: lend the context MoE cache to the layer-major prompt instead of sending it down the normal path; in every measured B1 run (RTX 3090, 3 x 12K prompts + 600-token answer, md5 of all answers identical across runs); =0 off"},
+        {"env": "LLAMA_B1_HOST_FROM_FILE", "value": "1", "why": "only with LLAMA_B1=1: host experts read through the RAM tier (pinned hits, O_DIRECT misses) instead of faulting the mmap; in every measured B1 run, needed by LLAMA_B1_TIER_ADMIT; =0 off"},
+        {"env": "LLAMA_B1_FFN",            "value": "1", "why": "only with LLAMA_B1=1: packed whole-group expert FFN (grouped GEMMs per routing bucket), needed by LLAMA_B1_ROUTED_ONLY; in every measured run (answers md5-identical); =0 off"},
+        {"env": "LLAMA_B1_ROUTED_ONLY",    "value": "1", "why": "only with LLAMA_B1=1 and LLAMA_B1_FFN=1: read only the routed experts of each layer; same-day A/B, 3 x 12K prompts: TTFT 132.4/119.0/165.5 -> 66.7/71.6/57.2 s, storage reads 107.6/88.0/87.1 -> 64.4/47.7/46.4 GiB, answers md5-identical; =0 off"},
+        {"env": "LLAMA_B1_TIER_ADMIT",     "value": "1", "why": "only with LLAMA_B1=1, LLAMA_B1_HOST_FROM_FILE=1 and a RAM tier (--moe-ram-mib): frequency admission of storage-read experts into the tier; same-day A/B at a 44 GiB tier: TTFT 56.5/50.3/49.0 -> 55.7/41.6/37.7 s, 600-token gen 6.0 -> 6.2 tok/s, answers md5-identical; =0 off"}
+      ],
+      "watch": [],
+      "best": {"24g": null, "small": null},
+      "best_note": "values measured on the v0.9.1 code, not yet repeated on v0.9.2; the layer-major prompt itself stays opt-in (LLAMA_B1=1, see docs/b1-deepseek41.md); with it the rows above are the measured path. LLAMA_B1_EARLY_READS stays opt-in (mixed: -1.2 / -6.9 / +5.7 s per prompt)"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
       "name": "Qwen3.8 Flash-Next",
       "arch": ["qwen35moe"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,

@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -85,6 +86,9 @@ struct llama_moe_ram_stats {
     uint64_t direct_reads = 0; // bytes streamed directly from file via read() without polluting the pool
     uint64_t fallbacks    = 0; // storage reads that failed and fell back to the mapping
     uint64_t prefilled    = 0; // experts warm-seeded from STRP profile at startup
+    uint64_t admitted       = 0; // [B1] storage-read experts copied into the pool by read(..., admit) (frequency admission)
+    uint64_t admitted_bytes = 0; // [B1] bytes of those
+    uint64_t admit_rejected = 0; // [B1] storage-read experts not admitted: every sampled victim scored at least as high
     uint64_t direct_files         = 0; // registered tensors reading via O_DIRECT / FILE_FLAG_NO_BUFFERING
     uint64_t mirror_files         = 0; // registered tensors with an active second-drive mirror handle
     size_t   open_primary_handles = 0; // deduplicated open primary OS file handles (O(shards), not O(tensors))
@@ -149,6 +153,14 @@ public:
 
     // Ensure every single-expert range in `ranges` is loaded into the bounded RAM pool (in parallel).
     void ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges);
+    // [PIPE] the same, and ready(i) runs on the calling thread for each range i of one expert as soon as that expert is
+    // in the pool: the resident ones right after the drive reads start, each read one as it lands while the others still
+    // read. The caller may upload from the pool in ready() (lookup_resident() finds the expert) but must not call
+    // anything else of the tier that loads or reads (ensure, ensure_many, read, stream_batch: the reader pool is held).
+    // Ranges not reported (several experts, not registered, bypassed, loaded by another thread) are the caller's after
+    // the return, as with ensure_many(ranges). Which experts load, into which slots, with which bytes, is the same.
+    void ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges,
+                     const std::function<void(size_t)> & ready);
 
     // Stream a batch of single-expert ranges for bulk prefill WITHOUT evicting hot decode slots:
     // - Resident experts return their pinned RAM-pool pointer (0 SSD read, 0 eviction).
@@ -174,6 +186,28 @@ public:
     // protection; cold experts read directly from storage via O_DIRECT without evicting hot slots
     // or polluting OS page cache. Returns false if `host` is not in a registered tensor.
     bool read(const void * host, size_t len, void * dst);
+
+    // [B1] read() that also offers each whole expert it read from storage to the pool (LLAMA_B1_TIER_ADMIT): a
+    // missing expert takes the slot of the lowest-scored of up to `scan` unprotected sampled slots (a never-used slot
+    // first) when its own score is higher, so the pool keeps the experts prompts route most tokens to instead of the
+    // ones the last decode touched. The bytes come from what was read into dst (no second read); dst is unchanged.
+    bool read(const void * host, size_t len, void * dst, bool admit, size_t scan = 32);
+
+    // Frequency scores for admission, one per (tensor, expert): add_scores adds w[e] to every registered tensor of
+    // `layer` (B1: tokens routed to expert e in this ubatch), ensure() adds 1 per touch (decode), scale_scores
+    // multiplies all (aging, once per prompt). score() reads one (tests).
+    void  add_scores(int32_t layer, const float * w, int64_t n_expert);
+    void  scale_scores(float f);
+    float score(const void * host, int64_t e) const;
+    // admission victims must belong to a layer below `layer` (B1: the layers this prompt has passed, so an expert a
+    // later layer of the same prompt will hit is not evicted first); INT32_MAX = any layer
+    void  set_admit_layer_floor(int32_t layer);
+    // admission: a newcomer of `layer` competes with score + estimate[e] (B1: this prompt's routed tokens extrapolated
+    // from the ubatches seen so far; its true count is added to the score once the layer's routing is final)
+    void  set_admit_estimate(int32_t layer, const float * est, int64_t n_expert);
+    // admission never evicts a kept entry (B1: experts the lent VRAM cache refills from the tier after the prompt)
+    void  set_keep(const void * host, int64_t e);
+    void  clear_admit_state(); // drops estimates and keeps
 
     llama_moe_ram_stats stats() const;
     void print_stats(const char * tag) const;

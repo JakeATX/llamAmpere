@@ -359,6 +359,27 @@ struct ram_reader_pool {
         cv_done.wait(lk, [&] { return n_done == js.size() && n_busy == 0; });
         jobs = nullptr;
     }
+    // [PIPE] run(js) without the calling thread: start() hands the jobs to the workers and returns at once, finish()
+    // waits until all of them are done. js must outlive finish(). false (nothing started): no workers, use run().
+    bool start(const std::vector<std::function<void()>> & js) {
+        if (threads.empty() || js.empty()) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            jobs = &js;
+            next.store(0);
+            n_done = 0;
+            ++gen;
+        }
+        cv.notify_all();
+        return true;
+    }
+    void finish(const std::vector<std::function<void()>> & js) {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_done.wait(lk, [&] { return n_done == js.size() && n_busy == 0; });
+        jobs = nullptr;
+    }
 };
 
 // Per-thread unpinned 4 KiB-aligned bounce buffer (NEVER cudaHostRegister'd: 100% HMM-safe for O_DIRECT / NO_BUFFERING).
@@ -672,6 +693,10 @@ struct llama_moe_ram_tier::impl {
     std::map<uintptr_t, size_t> by_host; // host begin -> region index
     std::unordered_map<int32_t, std::vector<size_t>> by_layer; // layer -> region indices
     std::vector<ram_entry> entries;
+    int32_t admit_floor = INT32_MAX; // set_admit_layer_floor(): victims only from layers below it
+    std::vector<uint8_t> keep; // per entry: set_keep(), never an admission victim
+    std::unordered_map<int32_t, std::vector<float>> admit_est; // set_admit_estimate(): layer -> per-expert estimate
+    std::vector<float> score; // per entry: frequency score for read(..., admit) (add_scores / ensure touches)
     std::vector<ram_pool> pools;
 
     // Deduplicated per-shard OS file handles (O(shards) instead of O(tensors); avoids ulimit -n EMFILE on 552B B2 models).
@@ -992,25 +1017,118 @@ struct llama_moe_ram_tier::impl {
         return -1;
     }
 
+    // [B1] admission victim: a never-used slot, else the lowest-scored of up to `scan` unprotected slots from the
+    // CLOCK hand (loading / pinned / current-epoch slots are skipped, ref bits untouched) when it scores below
+    // `s_new`; -1 = rejected. Caller holds mtx.
+    int32_t find_admit_victim_locked(ram_pool & p, float s_new, size_t scan) {
+        if (p.n_slots == 0 || p.base == nullptr) {
+            return -1;
+        }
+        if (p.next_free < p.n_slots) {
+            const int32_t s = (int32_t) p.next_free++;
+            p.used_slots++;
+            st.used_slots++;
+            st.resident += p.slot_bytes;
+            return s;
+        }
+        int64_t best = -1;
+        float best_score = 0.0f;
+        size_t seen = 0;
+        size_t s = p.clock_hand;
+        for (size_t step = 0; step < p.n_slots && seen < std::max<size_t>(scan, 1); ++step, s = (s + 1 < p.n_slots) ? s + 1 : 0) {
+            ram_slot & sl = p.slots[s];
+            if (sl.loading || sl.pins > 0 || sl.epoch >= cur_epoch) {
+                continue;
+            }
+            if (sl.entry_id < 0) {
+                best = (int64_t) s; // freed by remove()
+                best_score = -1.0f;
+                break;
+            }
+            const ram_region & vr = regions[entries[(size_t) sl.entry_id].region];
+            if (vr.layer >= admit_floor || keep[(size_t) sl.entry_id]) {
+                continue;
+            }
+            seen++;
+            const float sc = score[(size_t) sl.entry_id];
+            if (best < 0 || sc < best_score) {
+                best = (int64_t) s;
+                best_score = sc;
+            }
+        }
+        p.clock_hand = s;
+        if (best < 0 || !(best_score < s_new)) {
+            return -1;
+        }
+        ram_slot & sl = p.slots[(size_t) best];
+        if (sl.entry_id < 0) {
+            p.used_slots++;
+            st.used_slots++;
+            st.resident += p.slot_bytes;
+            return (int32_t) best;
+        }
+        const int64_t vic_id = sl.entry_id;
+        const uint32_t vic_r = entries[(size_t) vic_id].region;
+        if (vic_r < regions.size() && regions[vic_r].used_slots > 0) {
+            regions[vic_r].used_slots--;
+        }
+        entries[(size_t) vic_id].slot = -1;
+        sl.entry_id = -1;
+        st.evictions++;
+        return (int32_t) best;
+    }
+
     struct load_job {
         int64_t entry_id;
         size_t  pool_idx;
         int32_t slot;
     };
 
-    void execute_loads(const std::vector<load_job> & load, bool count_prefill) {
+    // [PIPE] ready != nullptr: the calling thread does not read; it hands every load to the reader threads, and as each
+    // one lands that entry stops loading at once and ready(entry id) runs on the calling thread (mtx_pool held, mtx
+    // not), while the other loads still read. The loads, their slots and their bytes are the same as without it.
+    void execute_loads(const std::vector<load_job> & load, bool count_prefill,
+                       const std::function<void(int64_t)> * ready = nullptr,
+                       const std::vector<int64_t> * hits = nullptr) {
         if (load.empty()) {
+            if (ready != nullptr && hits != nullptr) {
+                for (int64_t id : *hits) {
+                    (*ready)(id);
+                }
+            }
             return;
         }
         std::lock_guard<std::mutex> lp(mtx_pool);
+        std::vector<size_t> done_q; // [PIPE] load indexes in the order they landed (under mtx)
+        done_q.reserve(ready ? load.size() : 0);
         std::atomic<uint64_t> nread{0}, nfail{0};
         std::vector<std::function<void()>> jobs;
         jobs.reserve(load.size());
-        for (const load_job & lj : load) {
+        for (size_t li = 0; li < load.size(); ++li) {
+            const load_job & lj = load[li];
             const ram_region * r = &regions[entries[(size_t) lj.entry_id].region];
             const int64_t e = lj.entry_id - r->first;
             char * dst = pools[lj.pool_idx].slot_ptr(lj.slot);
-            jobs.emplace_back([this, r, e, dst, &nread, &nfail] {
+            jobs.emplace_back([this, r, e, dst, &nread, &nfail, ready, li, &load, &done_q] {
+                // [PIPE] the entry is usable once its bytes are in the slot
+                struct landed {
+                    impl * t; const std::function<void(int64_t)> * ready; size_t li; const std::vector<load_job> & load;
+                    std::vector<size_t> & q;
+                    ~landed() {
+                        if (ready == nullptr) {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(t->mtx);
+                            const load_job & lj = load[li];
+                            t->entries[(size_t) lj.entry_id].loading = false;
+                            t->pools[lj.pool_idx].slots[(size_t) lj.slot].loading = false;
+                            t->st.residency_gen++;
+                            q.push_back(li);
+                        }
+                        t->cv_loaded.notify_all();
+                    }
+                } done_guard { this, ready, li, load, done_q };
                 uint64_t nr = 0;
                 if (!read_region_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
                     memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
@@ -1020,11 +1138,48 @@ struct llama_moe_ram_tier::impl {
             });
         }
         const auto t0 = std::chrono::steady_clock::now();
-        reader.run(jobs);
+        if (ready != nullptr && reader.start(jobs)) {
+            // [PIPE] the resident entries first (their uploads overlap the reads), then each landed entry while the rest
+            // still read
+            if (hits != nullptr) {
+                for (int64_t id : *hits) {
+                    (*ready)(id);
+                }
+            }
+            size_t seen = 0;
+            std::vector<size_t> got;
+            while (seen < load.size()) {
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv_loaded.wait(lk, [&] { return done_q.size() > seen; });
+                    got.assign(done_q.begin() + (std::ptrdiff_t) seen, done_q.end());
+                    seen = done_q.size();
+                }
+                for (size_t li : got) {
+                    (*ready)(load[li].entry_id);
+                }
+            }
+            reader.finish(jobs);
+        } else {
+            if (ready != nullptr && hits != nullptr) {
+                for (int64_t id : *hits) {
+                    (*ready)(id);
+                }
+            }
+            reader.run(jobs);
+            if (ready != nullptr) {
+                for (const load_job & lj : load) {
+                    (*ready)(lj.entry_id); // landed already (the guard cleared loading), in load order
+                }
+            }
+        }
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         {
             std::lock_guard<std::mutex> lk(mtx);
             for (const load_job & lj : load) {
+                if (ready != nullptr) {
+                    continue; // [PIPE] cleared when it landed
+                }
                 entries[(size_t) lj.entry_id].loading = false;
                 pools[lj.pool_idx].slots[(size_t) lj.slot].loading = false;
                 st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
@@ -1041,9 +1196,12 @@ struct llama_moe_ram_tier::impl {
 
     // Ensure every entry id in `want` is resident (unless its pool is saturated by protected slots).
     // Returns number of bypasses incurred in this call.
-    size_t ensure_ids(const std::vector<int64_t> & want) {
+    // [PIPE] ready != nullptr: see execute_loads(); the entries already resident are reported too (right after the reads
+    // start). Entries another thread is loading and bypasses are not reported.
+    size_t ensure_ids(const std::vector<int64_t> & want, const std::function<void(int64_t)> * ready = nullptr) {
         std::vector<load_job> load;
         std::vector<int64_t> wait;
+        std::vector<int64_t> hit_ids;
         size_t bypassed = 0;
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -1060,6 +1218,7 @@ struct llama_moe_ram_tier::impl {
                     continue;
                 }
                 ram_pool & p = pools[r.pool_idx];
+                score[(size_t) id] += 1.0f; // a decode touch (admission scores)
                 if (en.slot >= 0 && !en.loading) {
                     ram_slot & sl = p.slots[(size_t) en.slot];
                     sl.epoch = cur_epoch;
@@ -1067,6 +1226,9 @@ struct llama_moe_ram_tier::impl {
                         sl.ref_bits++;
                     }
                     st.hits++;
+                    if (ready != nullptr) {
+                        hit_ids.push_back(id);
+                    }
                 } else if (en.loading) {
                     if (en.slot >= 0) {
                         p.slots[(size_t) en.slot].epoch = cur_epoch;
@@ -1093,7 +1255,7 @@ struct llama_moe_ram_tier::impl {
                 }
             }
         }
-        execute_loads(load, false);
+        execute_loads(load, false, ready, ready ? &hit_ids : nullptr);
         if (!wait.empty()) {
             std::unique_lock<std::mutex> lk(mtx);
             for (int64_t id : wait) {
@@ -1236,6 +1398,8 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
 
     const size_t ridx = P.regions.size();
     P.entries.resize(P.entries.size() + (size_t) n_expert);
+    P.score.resize(P.entries.size(), 0.0f);
+    P.keep.resize(P.entries.size(), 0);
     for (int64_t e = 0; e < n_expert; ++e) {
         P.entries[(size_t) (r.first + e)].region = (uint32_t) ridx;
     }
@@ -1612,6 +1776,43 @@ void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, s
     pimpl->ensure_ids(ids);
 }
 
+void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges,
+                                     const std::function<void(size_t)> & ready) {
+    // ranges of one expert map to one entry; the others are left to the caller (not reported)
+    std::vector<int64_t> ids;
+    std::vector<std::pair<int64_t, size_t>> by_id; // (entry id, range index), sorted
+    {
+        std::lock_guard<std::mutex> lk(pimpl->mtx);
+        if (!pimpl->is_finalized) {
+            return;
+        }
+        ids.reserve(ranges.size());
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto & [p, len] = ranges[i];
+            if (const ram_region * r = pimpl->find_locked(p, std::max<size_t>(len, 1))) {
+                const size_t n0 = ids.size();
+                impl::ids_of(*r, p, len, ids);
+                if (ids.size() == n0 + 1) {
+                    by_id.emplace_back(ids.back(), i);
+                }
+            }
+        }
+    }
+    if (ids.empty()) {
+        return;
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::sort(by_id.begin(), by_id.end());
+    const std::function<void(int64_t)> on_id = [&](int64_t id) {
+        auto it = std::lower_bound(by_id.begin(), by_id.end(), std::make_pair(id, (size_t) 0));
+        for (; it != by_id.end() && it->first == id; ++it) {
+            ready(it->second);
+        }
+    };
+    pimpl->ensure_ids(ids, &on_id);
+}
+
 std::vector<const void *> llama_moe_ram_tier::stream_batch(
         const std::vector<std::pair<const void *, size_t>> & ranges,
         const std::vector<uint8_t> * admit_hints,
@@ -1887,6 +2088,10 @@ const void * llama_moe_ram_tier::ensure(const void * host, size_t len) {
 }
 
 bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst) {
+    return read(host, len, dst, false, 0);
+}
+
+bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool admit, size_t scan) {
     auto & P = *pimpl;
     struct seg {
         size_t       o;
@@ -1953,6 +2158,59 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst) {
     }
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
+    if (admit && P.is_finalized) {
+        // [B1] frequency admission: each whole expert of a storage segment, from the bytes now in dst
+        std::vector<std::pair<int64_t, int32_t>> adm; // (expert index in region, slot)
+        {
+            std::lock_guard<std::mutex> lk(P.mtx);
+            ram_pool & pool = P.pools[r->pool_idx];
+            const auto est_it = P.admit_est.find(r->layer);
+            const std::vector<float> * est = est_it != P.admit_est.end() ? &est_it->second : nullptr;
+            for (const seg & s : segs) {
+                if (s.ram_ptr != nullptr) {
+                    continue;
+                }
+                for (int64_t e = (int64_t) ((s.o + r->stride - 1) / r->stride); (size_t) (e + 1) * r->stride <= s.o + s.n; ++e) {
+                    const int64_t id = r->first + e;
+                    ram_entry & en = P.entries[(size_t) id];
+                    if (en.slot >= 0 || en.loading) {
+                        continue;
+                    }
+                    const float s_new = P.score[(size_t) id] + (est && (size_t) e < est->size() ? (*est)[(size_t) e] : 0.0f);
+                    const int32_t sidx = P.find_admit_victim_locked(pool, s_new, scan);
+                    if (sidx < 0) {
+                        P.st.admit_rejected++;
+                        continue;
+                    }
+                    ram_slot & sl = pool.slots[(size_t) sidx];
+                    sl.entry_id = id;
+                    sl.epoch    = 0;
+                    sl.ref_bits = 1;
+                    sl.loading  = true;
+                    en.slot     = sidx;
+                    en.loading  = true;
+                    P.regions[en.region].used_slots++;
+                    adm.emplace_back(e, sidx);
+                }
+            }
+        }
+        for (const auto & [e, sidx] : adm) {
+            memcpy(P.pools[r->pool_idx].slot_ptr(sidx), (const char *) dst + ((size_t) e * r->stride - o0), r->stride);
+        }
+        if (!adm.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(P.mtx);
+                for (const auto & [e, sidx] : adm) {
+                    P.entries[(size_t) (r->first + e)].loading = false;
+                    P.pools[r->pool_idx].slots[(size_t) sidx].loading = false;
+                }
+                P.st.admitted += adm.size();
+                P.st.admitted_bytes += adm.size() * r->stride;
+            }
+            P.cv_loaded.notify_all();
+        }
+    }
+
     std::lock_guard<std::mutex> lk(P.mtx);
     for (const auto & [pi, s] : pinned) {
         P.pools[pi].slots[(size_t) s].pins--;
@@ -1962,6 +2220,66 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst) {
     P.st.fallbacks    += nfail;
     P.st.read_s       += dt;
     return true;
+}
+
+void llama_moe_ram_tier::add_scores(int32_t layer, const float * w, int64_t n_expert) {
+    auto & P = *pimpl;
+    std::lock_guard<std::mutex> lk(P.mtx);
+    const auto it = P.by_layer.find(layer);
+    if (it == P.by_layer.end() || w == nullptr) {
+        return;
+    }
+    for (size_t ri : it->second) {
+        const ram_region & r = P.regions[ri];
+        if (!r.live) {
+            continue;
+        }
+        for (int64_t e = 0; e < std::min(n_expert, r.n_expert); ++e) {
+            P.score[(size_t) (r.first + e)] += w[e];
+        }
+    }
+}
+
+void llama_moe_ram_tier::scale_scores(float f) {
+    auto & P = *pimpl;
+    std::lock_guard<std::mutex> lk(P.mtx);
+    for (float & x : P.score) {
+        x *= f;
+    }
+}
+
+void llama_moe_ram_tier::set_admit_estimate(int32_t layer, const float * est, int64_t n_expert) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    pimpl->admit_est[layer].assign(est, est + std::max<int64_t>(n_expert, 0));
+}
+
+void llama_moe_ram_tier::set_keep(const void * host, int64_t e) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    const ram_region * r = pimpl->find_locked(host, 1);
+    if (r != nullptr && e >= 0 && e < r->n_expert) {
+        pimpl->keep[(size_t) (r->first + e)] = 1;
+    }
+}
+
+void llama_moe_ram_tier::clear_admit_state() {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    pimpl->admit_est.clear();
+    std::fill(pimpl->keep.begin(), pimpl->keep.end(), 0);
+}
+
+void llama_moe_ram_tier::set_admit_layer_floor(int32_t layer) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    pimpl->admit_floor = layer;
+}
+
+float llama_moe_ram_tier::score(const void * host, int64_t e) const {
+    auto & P = *pimpl;
+    std::lock_guard<std::mutex> lk(P.mtx);
+    const ram_region * r = P.find_locked(host, 1);
+    if (r == nullptr || e < 0 || e >= r->n_expert) {
+        return 0.0f;
+    }
+    return P.score[(size_t) (r->first + e)];
 }
 
 llama_moe_ram_stats llama_moe_ram_tier::stats() const {
@@ -2052,12 +2370,21 @@ size_t llama_moe_ram_tier::region_count() const { return 0; }
 std::vector<std::pair<void *, size_t>> llama_moe_ram_tier::pin_ranges() const { return {}; }
 void llama_moe_ram_tier::epoch() {}
 void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, size_t>> &) {}
+void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, size_t>> &, const std::function<void(size_t)> &) {}
 std::vector<const void *> llama_moe_ram_tier::stream_batch(const std::vector<std::pair<const void *, size_t>> & r, const std::vector<uint8_t> *, size_t) {
     return std::vector<const void *>(r.size(), nullptr);
 }
 const void * llama_moe_ram_tier::ensure(const void *, size_t) { return nullptr; }
 const void * llama_moe_ram_tier::lookup_resident(const void *, size_t) const { return nullptr; }
 bool llama_moe_ram_tier::read(const void *, size_t, void *) { return false; }
+bool llama_moe_ram_tier::read(const void *, size_t, void *, bool, size_t) { return false; }
+void llama_moe_ram_tier::add_scores(int32_t, const float *, int64_t) {}
+void llama_moe_ram_tier::scale_scores(float) {}
+float llama_moe_ram_tier::score(const void *, int64_t) const { return 0.0f; }
+void llama_moe_ram_tier::set_admit_layer_floor(int32_t) {}
+void llama_moe_ram_tier::set_admit_estimate(int32_t, const float *, int64_t) {}
+void llama_moe_ram_tier::set_keep(const void *, int64_t) {}
+void llama_moe_ram_tier::clear_admit_state() {}
 llama_moe_ram_stats llama_moe_ram_tier::stats() const { return {}; }
 void llama_moe_ram_tier::print_stats(const char *) const {}
 bool llama_moe_ram_tier::resident(const void *, int64_t) const { return false; }

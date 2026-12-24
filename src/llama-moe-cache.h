@@ -106,6 +106,9 @@ public:
     using uploader = std::function<bool(const std::vector<copy_op> &)>;
     bool   resume(const uploader & up = nullptr);
     bool   suspended() const;
+    // [B1R] whether the slot map puts expert e of host experts w in the cache; read only, also while suspended (the
+    // slot maps stay): what a lent cache held when the prompt took its banks
+    bool   holds(const ggml_tensor * w, int64_t e) const;
     bool   elastic_capable() const; // true if elastic VMM banks are active or configured for resume()
     // fork (PLOAN, LLAMA_INK_PLOAN=1): like suspend(), but the first slots of each bank (about keep_bytes in all) stay
     // mapped with their experts (VMM banks, one device; else a full suspend). Returns the bytes freed. resume() then

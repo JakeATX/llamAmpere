@@ -1164,6 +1164,8 @@ struct llama_moe_cache::impl {
     //   - REFILLPIPE uploader on resume (async); peer experts and the prompt streamer are refused by their owners
     bool tsplit = false;
     bool tsplit_resize_logged = false;
+    // [PIPE] LLAMA_MOE_RAM_PIPE: which wanted ranges went up early
+    std::vector<uint8_t> pipe_done;
     // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
     // intact un-sliced banks on both cards with disjoint even (GPU 0) / odd (GPU 1) LRUs and concurrent dual-GPU H2D.
     bool ep2 = false;
@@ -5903,14 +5905,51 @@ struct llama_moe_cache::impl {
                     want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], expert_size);
                 }
             }
-            ram_tier->ensure_many(want);
-            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                const ggml_tensor * w    = l.experts[ip];
-                ggml_tensor       * bank = g.banks[ip];
-                const size_t expert_size = bank->nb[2];
-                for (const auto & f : fills) {
-                    ram_tier_upload_expert(backend, bank, w, f.expert, f.slot, true);
-                    bytes += expert_size;
+            // [PIPE] LLAMA_MOE_RAM_PIPE=1: each expert goes up as soon as it is in the RAM tier (the resident ones while the
+            // drive misses are read, each miss when it lands) instead of all after the last read. Same bytes, same slots.
+            static const bool pipe = [] {
+                const char * e = getenv("LLAMA_MOE_RAM_PIPE");
+                const bool on = e != nullptr && atoi(e) != 0;
+                if (on) {
+                    LLAMA_LOG_INFO("%s: [PIPE] decode experts upload as they reach the RAM tier (LLAMA_MOE_RAM_PIPE=1)\n", __func__);
+                }
+                return on;
+            }();
+            if (pipe && !tsplit) {
+                const size_t nf = fills.size();
+                pipe_done.assign(want.size(), 0);
+                ram_tier->ensure_many(want, [&](size_t i) {
+                    const size_t ip = i / nf;
+                    const auto & f  = fills[i % nf];
+                    ggml_tensor * bank = g.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+                    const void * src = ram_tier->lookup_resident(want[i].first, expert_size);
+                    if (src != nullptr) {
+                        ggml_backend_tensor_set_async(backend, bank, src, (size_t) f.slot * expert_size, expert_size);
+                        pipe_done[i] = 1;
+                    }
+                });
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+                    for (size_t k = 0; k < nf; ++k) {
+                        if (!pipe_done[ip * nf + k]) {
+                            ram_tier_upload_expert(backend, bank, w, fills[k].expert, fills[k].slot, true);
+                        }
+                        bytes += expert_size;
+                    }
+                }
+            } else {
+                ram_tier->ensure_many(want);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+                    for (const auto & f : fills) {
+                        ram_tier_upload_expert(backend, bank, w, f.expert, f.slot, true);
+                        bytes += expert_size;
+                    }
                 }
             }
         } else {
@@ -6605,6 +6644,23 @@ struct llama_moe_cache::impl {
         is_suspended = true;
         is_partial   = true;
         return before - el_mapped(one->buf.get());
+    }
+
+    bool holds(const ggml_tensor * w, int64_t e) const {
+        const auto it = bindings.find(w);
+        if (it == bindings.end() || it->second.il < 0 || it->second.il >= (int32_t) layers.size()) {
+            return false;
+        }
+        const int32_t il = it->second.il;
+        const int32_t ig = layers[il].ig;
+        if (ig < 0 || ig >= (int32_t) groups.size()) {
+            return false;
+        }
+        const moe_cache_lru & lru = groups[ig].lru;
+        if (il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr || e < 0 || e >= lru.n_expert) {
+            return false;
+        }
+        return lru.slot_map[il][e] < lru.n_slots;
     }
 
     size_t kept_bytes() const {
@@ -8250,6 +8306,10 @@ size_t llama_moe_cache::kvtail_mapped_bytes() const {
         return pimpl->el_mapped(one->buf.get());
     }
     return pimpl->is_suspended ? 0 : pimpl->bank_bytes();
+}
+
+bool llama_moe_cache::holds(const ggml_tensor * w, int64_t e) const {
+    return pimpl->holds(w, e);
 }
 
 bool llama_moe_cache::suspended() const {

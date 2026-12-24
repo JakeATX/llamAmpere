@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "llama-model.h"
+#include "llama-moe-ram-tier.h"
 
 struct llama_cparams;
 struct llm_b1_ffn;
@@ -354,7 +356,57 @@ public:
     llm_b1_ffn * ffn(size_t ub);
     llm_b1_ffn * ffn_group() { return ffn_all.get(); }
     bool ffn_gather();
+    // the expert rows and weights (and grouped buckets) of the routing ids / weights of all tokens; false when invalid
+    static bool ffn_route(llm_b1_ffn & all, const std::vector<int32_t> & ids, const std::vector<float> & weights,
+            uint32_t tokens, uint32_t used, uint32_t experts, bool hot_bank);
     void ffn_release();
+    // [B1R] LLAMA_B1_ROUTED_ONLY=1 (opt-in, needs the packed FFN): a streamed layer's experts are read only after the
+    // routing of all the call's tokens for that layer is known, and only the experts some token is routed to (runs of
+    // adjacent experts in one read). The other experts' slot bytes are stale; the packed expert GEMMs never read them.
+    bool routed_only_on() const { return routed_only; }
+    // the routing of layer il (ffn_gather of this layer) is in the group FFN: hand its expert set to the copy thread.
+    // Call it before layer_begin(il) for every layer below final_l0() when routed_only_on(); a no-op otherwise.
+    void route_layer(int il);
+    // [B1E] LLAMA_B1_EARLY_READS=1 (opt-in, with LLAMA_B1_ROUTED_ONLY): the routing ids of each ubatch of a routed layer
+    // go to pinned host memory as soon as its phase-1 graph ran (an async copy and an event on the compute stream), and
+    // the copy thread reads the experts each ubatch adds to the layer's union while the later ubatches still route,
+    // instead of waiting for all of them. Same experts in the slot by the time the expert GEMMs run (the union is a
+    // superset of the final routing: a hot-bank expert routed with weight 0 is read too).
+    bool early_reads_on() const { return early_reads; }
+    // the phase-1 graph of ubatch u of layer il was submitted: queue the copy of its routing ids. Call it for the
+    // ubatches of the group in order; a no-op unless early_reads_on() and il is a routed layer about to begin
+    void route_ubatch(int il, size_t u);
+    // the experts of ids (n entries, out-of-range ids skipped) that are not set in mask yet; sets them in mask
+    static std::vector<uint32_t> union_add(std::vector<uint8_t> & mask, const int32_t * ids, size_t n) {
+        std::vector<uint32_t> fresh;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t x = ids[i];
+            if (x >= 0 && (size_t) x < mask.size() && !mask[x]) {
+                mask[x] = 1;
+                fresh.push_back((uint32_t) x);
+            }
+        }
+        return fresh;
+    }
+    // [B1R] while the context MoE cache is lent to the prompt: probe(w, e) says whether the lent cache held expert e of
+    // host experts w. With routed-only reads, end() splits the routed expert bytes by where they could come from (RAM
+    // tier, the lent VRAM cache only, storage). An empty probe clears it.
+    void set_lent_cache_probe(std::function<bool(const ggml_tensor *, int64_t)> probe) { lent_probe = std::move(probe); }
+    // runs [first, first + count) of the experts set in mask
+    static std::vector<std::pair<uint32_t, uint32_t>> expert_runs(const std::vector<uint8_t> & mask) {
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        for (uint32_t e = 0; e < (uint32_t) mask.size(); ++e) {
+            if (!mask[e]) {
+                continue;
+            }
+            if (!runs.empty() && runs.back().first + runs.back().second == e) {
+                runs.back().second++;
+            } else {
+                runs.push_back({ e, 1 });
+            }
+        }
+        return runs;
+    }
     const std::vector<uint32_t> & ubatch_sizes() const { return ub_n; }
     size_t scratch_bytes(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub) const;
     void pass_begin(size_t ub);
@@ -386,8 +438,14 @@ public:
     bool   is_group_last (size_t ub) const { return ub % g_ub == g_ub - 1 || ub + 1 == ub_n.size(); }
     size_t group_end(size_t ub) const { return std::min(ub_n.size(), (ub / g_ub + 1) * g_ub); }
 
-    // the carry tensor of ubatch ub (F32 [n_embd, hc, n_tokens of ub])
+    // the carry tensor of ubatch ub: F32 [n_embd, hc, n_tokens of ub], or, for a model that hands more than the
+    // hidden state from one layer range to the next (llama_model::b1_carry_side() floats per token), F32
+    // [n_embd*hc + side, n_tokens of ub]: the hidden state of all tokens first, then the side rows of all tokens
     ggml_tensor * carry(size_t ub);
+    static ggml_tensor * new_carry(ggml_context * ctx, int64_t n_embd, int64_t n_hc, int64_t side, int64_t n_tokens) {
+        return side == 0 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens) :
+                           ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*n_hc + side, n_tokens);
+    }
 
     // [PP12] LLAMA_B1_HOST_CARRY=1 (opt-in): when the carries of one whole-prompt group do not fit in VRAM, keep them
     // in pinned host RAM and stage each ubatch's carry through one VRAM slot, so the prompt still crosses the experts
@@ -483,6 +541,8 @@ private:
     int n_layer = 0;
     int64_t n_embd = 0;
     int64_t n_hc   = 0;
+    int64_t carry_side = 0; // floats per token the model carries next to the hidden state (llama_model::b1_carry_side)
+    int64_t carry_row  = 0; // floats per token of a carry: n_embd*n_hc + carry_side
 
     std::vector<std::string> roles;
     std::vector<size_t>      role_max; // max alloc size per role
@@ -538,6 +598,29 @@ private:
     ggml_context * ctx_meta = nullptr;
     std::vector<ggml_tensor *> carries; // per ubatch of the call
     bool ffn_requested = false;
+    // [B1R] routed-only reads (see routed_only_on()); step_mask[k] is written by route_layer before n_routed passes k
+    bool routed_only = false;
+    int32_t routed_l1 = 0;                       // steps of layers below this one are routed (final_l0() of the plan)
+    std::vector<std::vector<uint8_t>> step_mask; // per step: the experts to read (empty = all)
+    std::vector<uint32_t> step_used;             // per routed step: experts read
+    size_t n_routed = 0;                         // steps whose expert set is published
+    uint64_t routed_skip_bytes = 0;              // expert bytes not read because no token is routed to them
+    bool routed_step(size_t k) const { return routed_only && k < steps.size() && steps[k].il < routed_l1; }
+    // [B1R] routed expert bytes by source, counted when each layer's routing is published (route_layer)
+    std::function<bool(const ggml_tensor *, int64_t)> lent_probe;
+    uint64_t src_tier_bytes = 0, src_lent_bytes = 0, src_storage_bytes = 0;
+    // [B1E] early reads (see early_reads_on())
+    bool early_reads = false;
+    ggml_backend_buffer_t early_buf = nullptr;     // pinned: the routing ids of all tokens of the current layer
+    int32_t * early_ids = nullptr;
+    std::vector<ggml_backend_event_t> early_ev;    // per ubatch: its ids reached early_ids
+    std::vector<uint32_t> ub_row0;                 // per ubatch: first token row in the group
+    std::vector<size_t>   early_n;                 // per step: ubatches whose ids copy is queued (in order)
+    uint64_t early_bytes = 0;                      // expert bytes queued before the layer's routing was complete
+    uint64_t early_union_bytes = 0;                // expert bytes read for the union (>= the final routing's)
+    uint64_t early_final_bytes = 0;                // expert bytes of the final routing of the routed steps
+    void early_free();
+    int  early_step(size_t k);                     // 1 done, 0 stopped, -1 read error
     std::vector<ggml_backend_buffer_t> ffn_buffers;
     std::unique_ptr<llm_b1_ffn> ffn_all;
     std::vector<std::unique_ptr<llm_b1_ffn>> ffn_views;
@@ -604,13 +687,25 @@ private:
     std::vector<int64_t> pass_start_us, pass_wall_us, pass_compute_us;
     std::vector<double> pass_copy_ms, pass_wait_ms;
     std::vector<uint64_t> pass_bytes;
+    // [B1] LLAMA_B1_LAYER_LOG=1: per streamed step, printed by end()
+    struct step_stats {
+        uint64_t bytes = 0;
+        double   copy_ms = 0.0;
+        double   wait_ms = 0.0;
+        int64_t  t_wait0_us = 0;
+        int64_t  begin_us = 0;
+        int64_t  end_us = 0;
+    };
+    std::vector<step_stats> step_log;
+    llama_moe_ram_stats ram_at_begin; // RAM tier counters when the plan's streaming started
 
     void coordinator();
     void worker(int w);
     void release_plan();
     void stop_threads();
     bool tensor_streamed(int il, const exps_tensor & e) const;
-    void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file) const;
+    void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
+            size_t off_begin = 0, size_t off_end = SIZE_MAX) const;
     bool run_pieces(std::vector<piece> && ps);
     void restore_step(int k);
 };

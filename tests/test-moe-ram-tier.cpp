@@ -7,6 +7,7 @@
 //   5. Epoch protection and saturation bypass (never overflows budget even when one window > pool capacity).
 //   6. Ranked (layer, expert) STRP warm-seeding without evictions.
 //   7. Multi-thread safety under concurrent ensure / ensure_many / read / epoch stress.
+//   8. [PIPE] ensure_many(ranges, ready): the same loads, slots and bytes as ensure_many(ranges), reported as they land.
 #include "llama-moe-ram-tier.h"
 
 #include <atomic>
@@ -237,6 +238,106 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
+    // Test 1p: [PIPE] ensure_many(ranges, ready) loads exactly what ensure_many(ranges) loads: same residency, same slot of
+    // every expert, same counters, byte-exact pool bytes; ready(i) once per range of one resident expert, with the expert
+    // already in the pool; ranges of several experts and bypasses are not reported. With and without reader threads,
+    // with a pool that saturates (bypasses) and one that does not.
+    // -------------------------------------------------------------------------
+    for (int threads : { 1, 2, 4 }) {
+        for (int small : { 0, 1 }) {
+            const size_t budget = small ? align_up_4k(3 * align_up_64(stride_a)) + align_up_4k(3 * align_up_64(stride_b))
+                                        : (size_t) (10u << 20);
+            llama_moe_ram_tier ta(budget, threads), tb(budget, threads);
+            for (llama_moe_ram_tier * t : { &ta, &tb }) {
+                CHECK(t->add(host_a, fd, head_a, stride_a, n_exp, 0, t));
+                CHECK(t->add(host_b, fd, head_b, stride_b, n_exp, 0, t));
+                CHECK(t->finalize(false));
+            }
+            const auto base_a = ta.pin_ranges(), base_b = tb.pin_ranges();
+            CHECK(base_a.size() == base_b.size());
+            auto slot_off = [](const std::vector<std::pair<void *, size_t>> & bases, const void * p) -> long long {
+                for (size_t k = 0; k < bases.size(); ++k) {
+                    const char * b = (const char *) bases[k].first;
+                    if ((const char *) p >= b && (const char *) p < b + bases[k].second) {
+                        return (long long) (k << 40) + ((const char *) p - b);
+                    }
+                }
+                return -1;
+            };
+            std::mt19937 r2(1234 + threads * 10 + small);
+            std::uniform_int_distribution<int> pick(0, (int) n_exp - 1);
+            size_t n_reported = 0, n_unreported = 0;
+            for (int round = 0; round < 150; ++round) {
+                ta.epoch();
+                tb.epoch();
+                std::vector<std::pair<const void *, size_t>> want;
+                const int k = 1 + (round % 5);
+                for (int i = 0; i < k; ++i) {
+                    const int e = pick(r2);
+                    want.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+                    want.emplace_back(host_b + (size_t) e * stride_b, stride_b);
+                }
+                if (round % 7 == 3) {
+                    const int e = pick(r2) % ((int) n_exp - 1);
+                    want.emplace_back(host_a + (size_t) e * stride_a, 2 * stride_a); // two experts: never reported
+                }
+                ta.ensure_many(want);
+                std::vector<int> seen(want.size(), 0);
+                tb.ensure_many(want, [&](size_t i) {
+                    CHECK(i < want.size());
+                    seen[i]++;
+                    const char * pp = (const char *) tb.lookup_resident(want[i].first, want[i].second);
+                    CHECK(pp != nullptr);
+                    if (pp != nullptr) {
+                        const bool is_a = (const char *) want[i].first < host_b;
+                        const size_t o = (size_t) ((const char *) want[i].first - (is_a ? host_a : host_b));
+                        CHECK(memcmp(pp, is_a ? file_a(o) : file_b(o), want[i].second) == 0);
+                    }
+                });
+                for (size_t i = 0; i < want.size(); ++i) {
+                    CHECK(seen[i] <= 1);
+                    const bool one = want[i].second == stride_a || want[i].second == stride_b;
+                    const void * pa = ta.lookup_resident(want[i].first, want[i].second);
+                    const void * pb = tb.lookup_resident(want[i].first, want[i].second);
+                    CHECK((pa == nullptr) == (pb == nullptr));
+                    if (pa != nullptr && pb != nullptr) {
+                        CHECK(slot_off(base_a, pa) == slot_off(base_b, pb));
+                    }
+                    if (seen[i]) {
+                        CHECK(one);
+                        n_reported++;
+                    } else {
+                        CHECK(!one || pb == nullptr); // a resident one-expert range is reported
+                        n_unreported++;
+                    }
+                }
+                for (int e = 0; e < (int) n_exp; ++e) {
+                    CHECK(ta.resident(host_a, e) == tb.resident(host_a, e));
+                    CHECK(ta.resident(host_b, e) == tb.resident(host_b, e));
+                    const void * qa = ta.lookup_resident(host_a + (size_t) e * stride_a, stride_a);
+                    const void * qb = tb.lookup_resident(host_a + (size_t) e * stride_a, stride_a);
+                    if (qa && qb) {
+                        CHECK(slot_off(base_a, qa) == slot_off(base_b, qb));
+                        CHECK(memcmp(qb, file_a((size_t) e * stride_a), stride_a) == 0);
+                    }
+                }
+                const llama_moe_ram_stats sa = ta.stats(), sb2 = tb.stats();
+                CHECK(sa.hits == sb2.hits && sa.misses == sb2.misses && sa.evictions == sb2.evictions);
+                CHECK(sa.bypasses == sb2.bypasses && sa.bytes_read == sb2.bytes_read && sa.resident == sb2.resident);
+            }
+            const llama_moe_ram_stats sb2 = tb.stats();
+            CHECK(sb2.fallbacks == 0);
+            CHECK(n_reported > 0);
+            CHECK(!small || sb2.bypasses > 0);
+            printf("PIPE threads %d %s: %zu ranges reported early, %zu left to the caller, %llu bypasses, %llu evictions\n",
+                   threads, small ? "saturated pool" : "roomy pool", n_reported, n_unreported,
+                   (unsigned long long) sb2.bypasses, (unsigned long long) sb2.evictions);
+            ta.remove(&ta);
+            tb.remove(&tb);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Test 2: 2-bit CLOCK hot retention + saturation bypass (never overflows budget)
     // -------------------------------------------------------------------------
     {
@@ -294,6 +395,134 @@ int main() {
         const void * p20 = tier.ensure(host_a + 20 * stride_a, stride_a);
         CHECK(p20 != nullptr && memcmp(p20, file_a(20 * stride_a), stride_a) == 0);
         CHECK(tier.stats().resident <= budget);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 2c: frequency admission (B1 LLAMA_B1_TIER_ADMIT): read(..., admit) puts whole storage-read experts into the
+    // pool from the bytes it read (bit-exact), takes free slots first, then replaces the lowest-scored sampled slot only
+    // when the newcomer scores higher; partial experts are not admitted; scores age with scale_scores; ensure() touches
+    // add 1
+    // -------------------------------------------------------------------------
+    {
+        const size_t sb = align_up_64(stride_a);
+        const size_t budget = align_up_4k(6 * sb); // 6 slots
+        llama_moe_ram_tier tier(budget, 2);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        std::vector<float> w(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            w[e] = (float) e;
+        }
+        tier.add_scores(0, w.data(), n_exp);
+        tier.add_scores(1, w.data(), n_exp); // another layer: no tensor, no effect
+        CHECK(tier.score(host_a, 7) == 7.0f);
+        tier.epoch();
+        // experts 1..4 with unaligned ends: 2 and 3 are whole -> admitted; 1 and 4 partial -> not
+        {
+            const size_t o = 1 * stride_a + 123, n = 3 * stride_a + 4000;
+            std::vector<char> out(n);
+            CHECK(tier.read(host_a + o, n, out.data(), true, 32));
+            CHECK(memcmp(out.data(), file_a(o), n) == 0);
+            CHECK(!tier.resident(host_a, 1) && tier.resident(host_a, 2) && tier.resident(host_a, 3) && !tier.resident(host_a, 4));
+            CHECK(tier.stats().admitted == 2);
+            CHECK(tier.read(host_a + o, n, out.data(), true, 32)); // pool hits for 2, 3: still exact
+            CHECK(memcmp(out.data(), file_a(o), n) == 0);
+        }
+        // 4 free slots: 10..13 admitted whatever their score
+        {
+            std::vector<char> out(4 * stride_a);
+            CHECK(tier.read(host_a + 10 * stride_a, 4 * stride_a, out.data(), true, 32));
+            CHECK(memcmp(out.data(), file_a(10 * stride_a), 4 * stride_a) == 0);
+            for (int e = 10; e <= 13; ++e) {
+                CHECK(tier.resident(host_a, e));
+            }
+        }
+        // full: expert 5 (score 5) replaces the lowest (2, score 2); expert 1 (score 1) is rejected
+        std::vector<char> one(stride_a);
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 5) && !tier.resident(host_a, 2));
+        const uint64_t rej0 = tier.stats().admit_rejected;
+        CHECK(tier.read(host_a + 1 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(memcmp(one.data(), file_a(1 * stride_a), stride_a) == 0);
+        CHECK(!tier.resident(host_a, 1));
+        CHECK(tier.stats().admit_rejected == rej0 + 1);
+        // plain read() never admits
+        CHECK(tier.read(host_a + 20 * stride_a, stride_a, one.data()));
+        CHECK(!tier.resident(host_a, 20));
+        // aged to 0, expert 20 routed 100 tokens: admitted over the lowest
+        tier.scale_scores(0.0f);
+        CHECK(tier.score(host_a, 13) == 0.0f);
+        std::fill(w.begin(), w.end(), 0.0f);
+        w[20] = 100.0f;
+        tier.add_scores(0, w.data(), n_exp);
+        CHECK(tier.read(host_a + 20 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 20));
+        // the admitted bytes are the file's (pool pointer via ensure); a touch adds 1
+        tier.epoch();
+        for (int e : { 3, 5, 10, 20 }) {
+            const char * pp = (const char *) tier.ensure(host_a + (size_t) e * stride_a, stride_a);
+            CHECK(pp != nullptr && memcmp(pp, file_a((size_t) e * stride_a), stride_a) == 0);
+        }
+        CHECK(tier.score(host_a, 20) == 101.0f);
+        CHECK(tier.stats().resident <= budget);
+    }
+
+    // Test 2e: set_admit_layer_floor(): admission victims only from layers below the floor
+    {
+        const size_t sb = align_up_64(stride_a);
+        llama_moe_ram_tier tier(align_up_4k(2 * sb), 2);
+        const int64_t half = n_exp / 2;
+        CHECK(tier.add(host_a, fd, head_a, stride_a, half, 0, &tier));
+        CHECK(tier.add(host_a + (size_t) half * stride_a, fd, head_a + (size_t) half * stride_a, stride_a, half, 1, &tier));
+        CHECK(tier.finalize(false));
+        tier.epoch();
+        std::vector<char> one(stride_a);
+        for (int64_t e = half; e < half + 2; ++e) { // layer 1, free slots
+            CHECK(tier.read(host_a + (size_t) e * stride_a, stride_a, one.data(), true, 32));
+        }
+        CHECK(tier.resident(host_a + (size_t) half * stride_a, 0) && tier.resident(host_a + (size_t) half * stride_a, 1));
+        std::vector<float> w(half, 0.0f);
+        w[0] = 50.0f;
+        tier.add_scores(0, w.data(), half);
+        tier.set_admit_layer_floor(1); // layer 0 is being read: layer-1 residents are protected
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(!tier.resident(host_a, 0));
+        tier.set_admit_layer_floor(2); // layer 1 passed
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 0));
+        CHECK(memcmp(one.data(), file_a(0), stride_a) == 0);
+    }
+
+    // Test 2f: set_admit_estimate() lifts a newcomer of its layer; set_keep() entries are never admission victims;
+    // clear_admit_state() drops both
+    {
+        const size_t sb = align_up_64(stride_a);
+        llama_moe_ram_tier tier(align_up_4k(2 * sb), 2);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        std::vector<float> w(n_exp, 0.0f);
+        w[0] = 10.0f; w[1] = 20.0f; w[5] = 5.0f;
+        tier.add_scores(0, w.data(), n_exp);
+        tier.epoch();
+        std::vector<char> one(stride_a);
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(tier.read(host_a + stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32)); // 5 < 10: rejected
+        CHECK(!tier.resident(host_a, 5));
+        std::vector<float> est(n_exp, 0.0f);
+        est[5] = 30.0f; // 5 + 30 > 20 > 10
+        tier.set_admit_estimate(0, est.data(), n_exp);
+        tier.set_keep(host_a, 0);                         // expert 0 (score 10) kept: the victim must be expert 1
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 5) && tier.resident(host_a, 0) && !tier.resident(host_a, 1));
+        CHECK(memcmp(one.data(), file_a(5 * stride_a), stride_a) == 0);
+        tier.clear_admit_state();
+        w.assign(n_exp, 0.0f);
+        w[5] = 30.0f; // the layer's true count arrives (route_layer): 35
+        w[7] = 12.0f; // 12 > 10 (expert 0, no longer kept) but < 35
+        tier.add_scores(0, w.data(), n_exp);
+        CHECK(tier.read(host_a + 7 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 7) && !tier.resident(host_a, 0) && tier.resident(host_a, 5));
     }
 
     // -------------------------------------------------------------------------

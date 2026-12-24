@@ -122,6 +122,7 @@ struct llama_context {
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;
     ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
+    int64_t b1_prompt_min_tokens() const;
     LLAMA_API int b1_status() const;
     bool prompt_small_card() const { return small_prompt_card; }
 
@@ -308,6 +309,10 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    // [B1] reference of the layer-major prompt order (LLAMA_B1) without llama_b1: no expert streaming, the carries in
+    // host memory, any backend. See llama_b1_reference_decode (llama-ext.h)
+    int b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends, std::vector<float> & logits,
+            bool packed_ffn = false, int64_t * routed_skipped = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
