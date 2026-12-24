@@ -4,8 +4,9 @@
 
 #include "common.cuh"
 
-// true when the switch is on and this MUL_MAT_ID (weights src0, activations src1) takes the tensor-core path
-bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * src0, const ggml_tensor * src1);
+// true when the switch is on and the MUL_MAT_ID node dst takes the tensor-core path. Every refusal test is here, so
+// that the stream-sync prediction and the dispatch cannot disagree.
+bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * dst);
 
 // runs dst = MUL_MAT_ID on the tensor-core path; false = not taken, nothing was launched
 bool ggml_cuda_iq_moe_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

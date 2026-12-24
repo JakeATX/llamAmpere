@@ -410,12 +410,18 @@ static int iqtc_env_int(const char * name, const int def) {
 
 } // namespace
 
-bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * src0, const ggml_tensor * src1) {
-    int k_block = 0;
+// tile width: the narrow tile unless experts get many tokens on average
+static int iqtc_tile_width(const int64_t ne_get_rows, const int64_t n_experts) {
+    return ne_get_rows / n_experts > 32 ? 64 : 32;
+}
+
+bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
     switch (src0->type) {
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_Q1_0:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
-            k_block = ggml_blck_size(src0->type);
             break;
         default:
             return false;
@@ -427,49 +433,53 @@ bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * src0, const ggml_tensor * src
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
         return false;
     }
-    const int64_t n_tokens = src1->ne[2];
-    if (n_tokens < iqtc_env_int("GGML_CUDA_IQ_MOE_TC_MIN", 32) || n_tokens > INT_MAX / 1024) {
+    // src[3] is the per-route skip value of a hot/cold bank split: left to the existing paths
+    if (dst->src[3] != nullptr || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
         return false;
     }
-    // whole activation blocks of 128, whole weight blocks, plain F32 activations
-    return src0->ne[0] % 128 == 0 && src0->ne[0] % k_block == 0 && src0->ne[1] > 0 && src0->ne[1] <= INT_MAX - IQTC_BM &&
-        src0->ne[2] < 32768 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 && src1->ne[3] == 1 &&
-        src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 && src1->nb[2] % sizeof(float) == 0;
+    const int64_t n_experts = src0->ne[2];
+    const int64_t n_used    = ids->ne[0];
+    const int64_t n_tokens  = src1->ne[2];
+    const int64_t m         = src0->ne[1];
+    if (n_tokens < iqtc_env_int("GGML_CUDA_IQ_MOE_TC_MIN", 32) || n_tokens > INT_MAX / 1024 || n_used <= 0) {
+        return false;
+    }
+    // whole activation blocks of 128, whole weight blocks, plain F32 activations in evenly strided rows
+    if (src0->ne[0] % 128 != 0 || src0->ne[0] % ggml_blck_size(src0->type) != 0 || m <= 0 || m > INT_MAX - IQTC_BM ||
+            n_experts <= 0 || n_experts >= 32768 || src0->ne[3] != 1 || src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 ||
+            src1->nb[0] != sizeof(float) || src1->nb[1] == 0 || src1->nb[1] % sizeof(float) != 0 ||
+            src1->nb[2] % src1->nb[1] != 0 || (src1->ne[1] != 1 && src1->ne[1] != n_used)) {
+        return false;
+    }
+    const int64_t ne_get_rows = n_tokens * n_used;
+    if (ne_get_rows > INT_MAX / 16 || dst->nb[0] != sizeof(float) || dst->nb[2] != n_used * dst->nb[1]) {
+        return false;
+    }
+    const int     bn  = iqtc_tile_width(ne_get_rows, n_experts);
+    const int64_t ntj = (ne_get_rows + bn - 1) / bn + n_experts;
+    return (m + IQTC_BM - 1) / IQTC_BM * ntj <= INT_MAX;
 }
 
 bool ggml_cuda_iq_moe_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!ggml_cuda_iq_moe_tc_wants(dst)) {
+        return false;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
-    // src[3] is the per-route skip value of a hot/cold bank split: left to the existing paths
-    if (dst->src[3] != nullptr || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
-            !ggml_cuda_iq_moe_tc_wants(src0, src1)) {
-        return false;
-    }
     const int64_t n_experts   = src0->ne[2];
     const int64_t n_used      = ids->ne[0];
     const int64_t n_tokens    = src1->ne[2];
     const int64_t ne_get_rows = n_tokens * n_used;
     const int64_t m           = src0->ne[1];
-    if (ne_get_rows > INT_MAX / 16 || dst->nb[0] != sizeof(float) || dst->nb[2] != n_used * dst->nb[1]) {
-        return false;
-    }
 
     cudaStream_t stream = ctx.stream();
 
-    // tile width: the narrow tile unless experts get many tokens on average
-    const int bn = ne_get_rows / n_experts > 32 ? 64 : 32;
+    const int bn  = iqtc_tile_width(ne_get_rows, n_experts);
     const int ntj = (int) ((ne_get_rows + bn - 1) / bn + n_experts);
-    const int nti = (int) ((m + IQTC_BM - 1) / IQTC_BM);
-    if ((int64_t) nti * ntj > INT_MAX) {
-        return false;
-    }
 
     // gate / up: one activation row per token, quantized once and scattered to its expert slots
     const bool dedup = src1->ne[1] == 1 && n_used > 1;
-    if (!dedup && src1->ne[1] != n_used) {
-        return false;
-    }
 
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + bn - 1);
@@ -528,7 +538,7 @@ bool ggml_cuda_iq_moe_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 #else
 
-bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor *, const ggml_tensor *) {
+bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor *) {
     return false;
 }
 

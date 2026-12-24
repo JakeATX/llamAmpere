@@ -5262,11 +5262,6 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
-    // GGML_CUDA_IQ_MOE_TC: the tensor-core experts have no fused GLU epilogue, so gate and up stay separate matmuls
-    if (up->op == GGML_OP_MUL_MAT_ID &&
-            (ggml_cuda_iq_moe_tc_wants(up->src[0], up->src[1]) || ggml_cuda_iq_moe_tc_wants(gate->src[0], gate->src[1]))) {
-        return false;
-    }
     // For MUL_MAT_ID: same kernel choice as ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
@@ -6184,7 +6179,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
 
-    if (dst->src[3] == nullptr && ggml_cuda_iq_moe_tc_wants(src0, src1)) {
+    if (ggml_cuda_iq_moe_tc_wants(dst)) {
         return false;
     }
 
