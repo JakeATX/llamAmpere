@@ -61,6 +61,8 @@ add_library(${TARGET}
     arg.h
     arch-defaults.cpp
     arch-defaults.h
+    g15-q4u-scan.cpp
+    g15-q4u-scan.h
     decensor.cpp
     decensor.h
     feature-status.cpp

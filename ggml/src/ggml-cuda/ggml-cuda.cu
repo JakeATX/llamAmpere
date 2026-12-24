@@ -68,6 +68,7 @@
 #include "ggml-cuda/g15-verify-mma.cuh"
 #include "ggml-cuda/g15-draft-mma.cuh"
 #include "ggml-cuda/g15-q4u-s4.cuh"
+#include "ggml-cuda/g15-u4v.cuh"
 #include "ggml-cuda/dense-tc.cuh"
 #include "ggml-cuda/mmq-prefill.cuh"
 #include "ggml-cuda/mmv-cr.cuh"
@@ -21693,6 +21694,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const int n_sglu = ggml_cuda_try_s4g64_glu(*cuda_ctx, cgraph, i);   // [W3-S4GLU] 0 at once while off
             if (n_sglu > 0) {
                 return n_sglu;
+            }
+        }
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K) {
+            const int n_uglu = g15_u4v_try_glu(*cuda_ctx, cgraph, i);   // [G15-U4V] packed Q4_K gate + up + SwiGLU
+            if (n_uglu > 0) {
+                return n_uglu;
             }
         }
         if (node->src[0] && (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q5_K)) {

@@ -8,6 +8,7 @@
 #include "ggml-defaults.h"
 #include "log.h"
 #include "gguf.h"
+#include "g15-q4u-scan.h"
 #include "spec-pipestop.h"
 #include "speculative.h"
 
@@ -20,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 
 using json = nlohmann::ordered_json;
 
@@ -443,6 +445,11 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"},
         {"env": "GGML_CUDA_AI8H_KV_FUSE",   "value": "1",  "why": "attn_k + attn_v (and attn_q + attn_gate on the 13 AI8H-Q layers) in one segmented AI8H launch + one split-K reduce: verify 26.86 -> 26.57 ms/round; HOME 3090 Ti 350 W 95.6K f16 6-seed ABBA 92.69 -> 93.61 tok/s, +0.99% CI [+0.98, +1.00] 6/6, identical tokens, whole-model KLD 0.000000; =2 (in-kernel reduce) is slower (26.68); =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4",                "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "Q4_K files whose blocks are uniform per 256 (Meta INT4; a CPU scan decides before load, UD files stay stock): 133 B Q4U layout + m16n8k64.s4 verify GEMM (g15-u4v, 1..32 columns, fused gate + up + SwiGLU); GATE PENDING; =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4_COMPACT",        "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "Q4U packed while it uploads into a 133 B/block allocation (no 144 B copy resident): peak VRAM -1.1 GiB; =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",       "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "products over 32 columns rebuild Q4_K and run stock MMQ, so prefill matches the stock path; =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK_MIN",   "value": "33", "sm80_only": true, "q4k_uniform": true, "why": "with PF_STOCK: every product over 32 columns takes the stock path (no u8.s8 prefill GEMM)"},
+        {"env": "LLAMA_G15_Q4U_S4_SKIP_HEAD",      "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "output.weight stays Q4_K: the draft vocab shortlist copies its rows raw (live hot slots)"},
         {"env": "LLAMA_SJKV_GLIM_GLOBAL_ONLY",    "value": "1", "kv_sj44": true, "why": "SJ-KVaRN 4/4 on the 13 global layers only, F16 SWA cache (the single-pass reader below needs it)"},
         {"env": "LLAMA_SJKV_GLIM_HALF",           "value": "1", "kv_sj44": true, "why": "routes the global-only pair128 cache through the half-strip reader instead of the 4x body re-read path"},
         {"env": "LLAMA_SJKV_PAIR_SPLIT",          "value": "0", "kv_sj44": true, "why": "one GQA node per layer for the single-pass reader"},
@@ -451,9 +458,6 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_INK_SJ_D128_GQA",      "value": "1", "kv_sj44": true, "why": "G15PF: the 13 global layers' SJ 4/4 D128 prefill attention on the GQA-8 tile (cp.async K/V preload) instead of ncols2 1: HOME 3090 Ti 350 W 95.6K plain prefill 1,273 -> 1,506 tok/s (+18%, ub 2048); KLD vs =0 at ub 2048: mean 0.000000, max 0.000058, same top 99.984%, identical to a =0 vs =0 run-to-run control; =0 off"}
       ],
       "watch": [
-        {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4 on a Q4_K target: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open. Already on by default for the Q4_K DFlash 2 drafter when the target has no Q4_K (spec-defaults.cpp, draft only)"},
-        {"env": "LLAMA_G15_Q4U_S4_COMPACT",    "why": "Q4U packed at upload: peak VRAM -1,176 MiB, KLD 0.000000 vs lazy; 6-seed ABBA pending"},
-        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
         {"env": "GGML_CUDA_TOPK_THR",          "why": "threshold top-k, exact set and order, -0.15 ms/round (below seed noise): gate pending"},
         {"env": "GGML_CUDA_AI65NL_VLDG",       "why": "MEASURED-NEGATIVE: +0.88 ms/round vs the IMMA verify kernel on the 3090 Ti; re-test at N > 8 or SMEM-bound cards"},
         {"env": "GGML_CUDA_FA_PF_SPLITKV",     "why": "MEASURED-NEGATIVE: -5.3% prefill at ub 4096; re-test at ub <= 512"},
@@ -1003,6 +1007,25 @@ static bool mtp_draft_ahead_pair_killed() {
            env_explicitly_zero("LLAMA_MTP_GPU_VERIFY");
 }
 
+// Rows flagged "q4k_uniform" need every Q4_K weight of the model (and of the drafter, if it has any) to hold one (scale, min)
+// pair per 256 block: the compact 133 B Q4U layout is sized before the weights load, so this is decided by a CPU scan first.
+static bool q4k_uniform_files(const common_params & params) {
+    static int verdict = -1;
+    if (verdict < 0) {
+        const int nt = (int) std::max(1u, std::min(4u, std::thread::hardware_concurrency() / 2));
+        std::string why_t, why_d = "no drafter";
+        const int t = common_g15_q4k_uniform_scan(params.model.path, nt, &why_t);
+        int d = 2;
+        if (t == 1 && !params.speculative.draft.mparams.path.empty()) {
+            d = common_g15_q4k_uniform_scan(params.speculative.draft.mparams.path, nt, &why_d);
+        }
+        verdict = (t == 1 && (d == 1 || d == 2)) ? 1 : 0;
+        LOG_INF("arch-defaults: Q4_K uniform-per-256 scan: %s (model: %s; drafter: %s)\n",
+                verdict ? "yes, compact Q4U eligible" : "no", why_t.c_str(), why_d.c_str());
+    }
+    return verdict == 1;
+}
+
 static bool apply_env_entry_skipped(
         const json & e, const common_params & params, const common_runtime_caps & caps,
         uint32_t effective_ctx, std::string * reason_out = nullptr) {
@@ -1035,6 +1058,9 @@ static bool apply_env_entry_skipped(
     }
     if (e.value("kv_sj44", false) && !(params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4)) {
         return skip("SJ-KVaRN 4/4 KV only");
+    }
+    if (e.value("q4k_uniform", false) && !q4k_uniform_files(params)) {
+        return skip("Q4_K weights not uniform per 256 block (or no Q4_K)");
     }
     const uint32_t max_ctx = e.value("max_ctx", (uint32_t) 0);
     // LLAMA_NANO_DA_ANYCTX=1 (default off): the reserved-context bound does not apply to the paired draft-ahead trio on nemochonk

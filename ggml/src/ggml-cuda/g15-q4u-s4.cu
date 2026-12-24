@@ -1,5 +1,6 @@
 #include "g15-q4u-s4.cuh"
 #include "g15-q4u-igemm.cuh"
+#include "g15-u4v.cuh"
 #include "cp-async.cuh"
 
 #include <algorithm>
@@ -258,7 +259,9 @@ static __global__ void k_q4u_check_uniform(const block_q4_K * blocks, int64_t n_
         uint8_t s0, m0;
         int ok;
         q4u_unpack_scales(blocks[i].scales, s0, m0, ok);
-        if (!ok) {
+        // the tile keeps half(d * s0): only exact products keep the weights bit for bit
+        const float dsc = __low2float(blocks[i].dm) * float(s0);
+        if (!ok || __half2float(__float2half_rn(dsc)) != dsc) {
             local_bad = 1;
             break;
         }
@@ -1470,6 +1473,11 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (skip_head && src0->name[0] != '\0' && strcmp(src0->name, "output.weight") == 0) {
         return false;
     }
+    // Only model weights are packed (same names as the compact upload). Other Q4_K tensors in weight buffers, such as the
+    // draft vocabulary compact head, get rows rewritten raw in Q4_K at run time and must keep the Q4_K layout.
+    if (strncmp(src0->name, "blk.", 4) != 0 && strcmp(src0->name, "output.weight") != 0) {
+        return false;
+    }
 
     q4u_entry entry;
     bool known = false;
@@ -1536,6 +1544,9 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     if (q4u_pf_stock_wants(src0, (int) src1->ne[1])) {
         return false; // the caller unpacks to Q4_K and runs the stock kernels (g15_q4u_s4_is_packed)
+    }
+    if (src1->ne[1] <= 32 && g15_u4v_mul_mat(ctx, src0->data, (int) src0->ne[1], (int) src0->ne[0], src1, dst)) {
+        return true;
     }
 
     const int planes = g15_q4u_s4_planes();
