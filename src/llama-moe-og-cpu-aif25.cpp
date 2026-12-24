@@ -62,9 +62,11 @@ bool llama_moe_og_cs_aif25_has(llama_moe_og_cs_isa isa) {
 }
 
 llama_moe_og_cs_isa llama_moe_og_cs_aif25_pick() {
-    int cap = LLAMA_MOE_OG_CS_ISA_AVX512;
+    // Off unless asked for: the kernels are bit-identical, but a cheaper probe makes the pool take more
+    // experts, and the effect of that on the real model is not settled.
+    int cap = LLAMA_MOE_OG_CS_ISA_REF;
     if (const char * v = std::getenv("GGML_MOE_CPU_SPLIT_AIF25_ISA"); v && *v) {
-        if (std::strcmp(v, "ref") == 0)       { cap = LLAMA_MOE_OG_CS_ISA_REF; }
+        if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "avx512") == 0) { cap = LLAMA_MOE_OG_CS_ISA_AVX512; }
         else if (std::strcmp(v, "avx2") == 0) { cap = LLAMA_MOE_OG_CS_ISA_AVX2; }
     }
     while (cap > LLAMA_MOE_OG_CS_ISA_REF && !llama_moe_og_cs_aif25_has((llama_moe_og_cs_isa) cap)) {

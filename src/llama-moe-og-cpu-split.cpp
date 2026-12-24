@@ -1519,7 +1519,7 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
             pimpl->min_misses_v, pimpl->max_exp, pimpl->max_r_per_e, pimpl->floor_us, pimpl->overlap_us, pimpl->gbps,
             (int) pimpl->first_on, (int) pimpl->adapt_on, (int) pimpl->admit2_on, pimpl->admit2_win, (int) pimpl->expjob_on);
     if (n_aif25 > 0) {
-        LLAMA_LOG_WARN("llama_moe_og_cpu_split: aif25 kernel: %s (GGML_MOE_CPU_SPLIT_AIF25_ISA=ref|avx2|avx512)\n",
+        LLAMA_LOG_WARN("llama_moe_og_cpu_split: aif25 kernel: %s (GGML_MOE_CPU_SPLIT_AIF25_ISA=ref|auto|avx2|avx512, default ref)\n",
                 llama_moe_og_cs_aif25_isa_name(pimpl->aif25_isa));
     }
     LLAMA_LOG_WARN("llama_moe_og_cpu_split: probe: mxfp4 1-tok=%.1f us 2-tok=%.1f us (%.1f GB/s) | aif25 1-tok=%.1f us 2-tok=%.1f us (%.1f GB/s)\n",

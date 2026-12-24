@@ -13,7 +13,7 @@ enum llama_moe_og_cs_isa {
 };
 
 bool llama_moe_og_cs_aif25_has(llama_moe_og_cs_isa isa); // usable on this CPU
-llama_moe_og_cs_isa llama_moe_og_cs_aif25_pick();        // best usable; GGML_MOE_CPU_SPLIT_AIF25_ISA=ref|avx2|avx512 overrides
+llama_moe_og_cs_isa llama_moe_og_cs_aif25_pick();        // REF unless GGML_MOE_CPU_SPLIT_AIF25_ISA=auto|avx2|avx512
 const char * llama_moe_og_cs_aif25_isa_name(llama_moe_og_cs_isa isa);
 
 // span: 256 or 128. xq: 128 bytes per chunk in the pool's packed order; xd, xs: one float per chunk.
