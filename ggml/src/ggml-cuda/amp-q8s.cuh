@@ -1,0 +1,9 @@
+#pragma once
+// Q8_0 mat-vecs with few rows (gates, small projections) in the planar layout on Ampere: 8 warps share one row, so the launch no longer
+// waits for one warp to walk the whole row. GGML_CUDA_AMP_Q8S=0 or LLAMA_DEFAULTS=legacy: one warp per row (k_q8p_mmv).
+#include "common.cuh"
+
+struct q8a16_args;
+
+// T columns (1 to 8), nb blocks of 32 values per row, all rows of the group in rows; true = launched
+bool ggml_cuda_amp_q8s_launch(int T, q8a16_args & a, int nb, int64_t rows, cudaStream_t stream);

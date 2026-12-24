@@ -2,6 +2,7 @@
 // dequant), centralized eligibility with G1 compatibility, and pointer-range per-device registry (GGML_CUDA_Q8P=1).
 
 #include "q8p.cuh"
+#include "amp-q8s.cuh"
 #include "q8a16.cuh"
 #include "gdn-gates-q4p.cuh"
 #include "gdn-gates-fast.cuh"
@@ -342,6 +343,9 @@ static void q8p_launch_cfg(q8a16_args & a, const int nb, const int64_t total_row
     // - Small M (<= 768: 64x2048, 260x8192, 512x2048): RW=1, NW=1, HOIST=8 rolling prefetch -> max active SMs & >= 6 KB/SM in flight.
     // - Medium M (769..3072: 2048x512, 2048x2048, 2048x4096): NW=1 (1.00 wave, zero tail), HOIST=2, RW=2 (T=1..2) / RW=3 (T=3..8).
     // - Large M (> 3072: 8192x2048): NW=2 (unlocks 20-32 warps/SM past 16-block/SM cap), RW=2 H=2 (T=1..2) / RW=3 H=1 (T=3..8).
+    if (ggml_cuda_amp_q8s_launch(T, a, nb, total_rows, stream)) {
+        return;
+    }
     const bool nospill = ggml_cuda_q4f_q8p_nospill_enabled();
     if (total_rows <= 768) {
         if constexpr (T >= 6) {
