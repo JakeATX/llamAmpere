@@ -24,6 +24,24 @@ bool ggml_cuda_s4g64_vldg_try(
         int            nsm,
         cudaStream_t   stream);
 
+// GGML_CUDA_S4G64_GLU=1|0 (default 1): dense S4G64 MUL_MAT(gate) + MUL_MAT(up) + GLU(SWIGLU, split) with 5..16 columns as one
+// VLDG launch (needs GGML_CUDA_S4G64_VLDG=1). Same NW as the unfused products and ggml's swiglu epilogue: bit-identical.
+bool ggml_cuda_s4g64_glu_enabled();
+bool ggml_cuda_s4g64_vldg_glu_covered(int M, int K, int N, int nsm);
+bool ggml_cuda_s4g64_vldg_glu_try(
+        const void *   w_gate,
+        const void *   w_up,
+        const int8_t * x_q,
+        const float *  xs,
+        float *        y,
+        int64_t        y_stride,
+        int            M,
+        int            K,
+        int            N,
+        int            xs_stride,
+        int            nsm,
+        cudaStream_t   stream);
+
 // GGML_CUDA_S4G64_ACT_SHARE=1|0 (default 1, =0 disables): dense S4G64 products with <= 64 columns that read the same src1 in the
 // same graph eval (ffn_gate/ffn_up, attn_gate after another S4G64 reader) run the D*H64 + A8 writer once. The writer
 // output depends only on src1 and K (fixed default D*H64 signs), so the second reader is bit-identical.

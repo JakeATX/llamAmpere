@@ -42,6 +42,10 @@ bool ggml_cuda_s4g64_id_needs_sync(int, enum ggml_type) {
     return false;
 }
 
+bool ggml_cuda_s4g64_glu(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
 #else // NVIDIA CUDA
 
 #include "s4g64-prefill.cuh"
@@ -432,6 +436,66 @@ void ggml_cuda_op_mul_mat_s4g64(
     }
 
     g_s4g64_fire[0].fetch_add(1, std::memory_order_relaxed);
+}
+
+// [W3-S4GLU] gate = MUL_MAT(w_gate, x), up = MUL_MAT(w_up, x), glu = silu(gate) * up, all dense S4G64 on the VLDG path.
+// Same A8 writer / ACT_SHARE handling as ggml_cuda_op_mul_mat_s4g64, then one fused launch writes glu (gate/up never land).
+bool ggml_cuda_s4g64_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu) {
+    const ggml_tensor * wg   = gate->src[0];
+    const ggml_tensor * wu   = up->src[0];
+    const ggml_tensor * src1 = gate->src[1];
+    if (wg->type != GGML_TYPE_S4G64 || wu->type != GGML_TYPE_S4G64 || up->src[1] != src1 || src1->type != GGML_TYPE_F32 ||
+            glu->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+            wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] || wg->ne[2] != 1 || wg->ne[3] != 1 || wu->ne[2] != 1 || wu->ne[3] != 1 ||
+            !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(glu) || src1->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int M = (int) wg->ne[1];
+    const int K = (int) wg->ne[0];
+    const int N = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
+    // only the widths the unfused products would also run on VLDG (N <= 4 takes the dp4a GEMV)
+    if (N < 5 || N > 16 || glu->ne[0] != M || ggml_nrows(glu) != N || (M & 15) != 0 || (K & 63) != 0 ||
+            s4g64_env_int("GGML_CUDA_S4G64_SPLITK", -1) > 0 || s4g64_env_on("GGML_CUDA_S4G64_A16", false) ||
+            !ggml_cuda_s4g64_vldg_enabled() || !ggml_cuda_s4g64_vldg_glu_covered(M, K, N, ggml_cuda_info().devices[ctx.device].nsm)) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    const int nu        = K >> 6;
+    const int xs_stride = (N + 3) & ~3;
+    const int64_t s11 = src1->nb[1] / (int64_t) sizeof(float);
+    const int64_t s12 = src1->nb[2] / (int64_t) sizeof(float);
+    const int64_t s13 = src1->nb[3] / (int64_t) sizeof(float);
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+
+    int8_t * xq_ptr = nullptr;
+    float  * xs_ptr = nullptr;
+    bool shared_hit = false;
+    const size_t xs_off = GGML_PAD((size_t) N * K, 256);
+    ggml_cuda_s4g64_act_share_allow(src1);
+    char * sh = ggml_cuda_s4g64_act_share(ctx, src1, K, N, xs_off + (size_t) nu * xs_stride * sizeof(float), shared_hit);
+    ggml_cuda_s4g64_act_share_allow(nullptr);
+    if (sh != nullptr) {
+        xq_ptr = (int8_t *) sh;
+        xs_ptr = (float *) (sh + xs_off);
+    }
+    ggml_cuda_pool_alloc<int8_t> xq_buf;
+    ggml_cuda_pool_alloc<float>  xs_buf;
+    if (xq_ptr == nullptr) {
+        xq_ptr = xq_buf.alloc(ctx.pool(), (size_t) N * K);
+        xs_ptr = xs_buf.alloc(ctx.pool(), (size_t) nu * xs_stride);
+    }
+    if (!shared_hit) {
+        s4g64_launch_write_a8(
+            (const float *) src1->data, xq_ptr, xs_ptr,
+            K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride, s11, s12, s13, 0ULL, 0, stream);
+    }
+    const int64_t y_stride = glu->nb[1] / (int64_t) sizeof(float);
+    if (!ggml_cuda_s4g64_vldg_glu_try(wg->data, wu->data, xq_ptr, xs_ptr, (float *) glu->data, y_stride,
+                                      M, K, N, xs_stride, nsm, stream)) {
+        GGML_ABORT("s4g64 GLU: launch shape not covered after ggml_cuda_s4g64_vldg_glu_covered");
+    }
+    g_s4g64_fire[0].fetch_add(2, std::memory_order_relaxed);
+    return true;
 }
 
 void ggml_cuda_op_mul_mat_id_s4g64(

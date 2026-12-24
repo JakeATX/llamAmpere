@@ -15708,6 +15708,58 @@ static int ggml_cuda_try_ai_dense_glu(ggml_backend_cuda_context & ctx, ggml_cgra
     return ggml_cuda_mul_mat_ai4_dense_glu(ctx, gate, up, glu, down_next) ? 2 : 0;
 }
 
+// [W3-S4GLU] reason log for the matcher below; returns 0 (no fusion)
+static int ggml_cuda_s4g64_glu_reject(const ggml_cgraph * cgraph, int i, int why) {
+    // GGML_CUDA_S4G64_GLU_DEBUG=1: first 16 rejected S4G64 MUL_MAT nodes with the reason code
+    static const bool dbg = [] { const char * e = getenv("GGML_CUDA_S4G64_GLU_DEBUG"); return e && atoi(e) != 0; }();
+    static std::atomic<int> n{0};
+    if (dbg && n.fetch_add(1) < 16) {
+        const ggml_tensor * a = cgraph->nodes[i];
+        const ggml_tensor * b = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+        const ggml_tensor * c = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+        GGML_LOG_INFO("[W3-S4GLU] reject why=%d node %d/%d: %s(%s) -> %s(%s) -> %s(%s) N=%lld\n", why, i, cgraph->n_nodes,
+                      ggml_op_desc(a), a->name, b ? ggml_op_desc(b) : "-", b ? b->name : "-", c ? ggml_op_desc(c) : "-", c ? c->name : "-",
+                      (long long) (a->src[1] ? a->src[1]->ne[1] : 0));
+    }
+    return 0;
+}
+
+// [W3-S4GLU] GGML_CUDA_S4G64_GLU: dense S4G64 MUL_MAT(gate), MUL_MAT(up), GLU(SWIGLU split) as one VLDG launch; returns nodes to skip
+static int ggml_cuda_try_s4g64_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_s4g64_glu_enabled()) {
+        return 0;
+    }
+    if (i + 2 >= cgraph->n_nodes || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 1);
+    }
+    // ggml_cuda_should_fuse_mul_mat keeps S4G64 off the generic fused GLU kernels: check the subgraph here instead
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 2);
+    }
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 3);
+    }
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    if (!((gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]))) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 4);
+    }
+    if (gate->src[0] == nullptr || up->src[0] == nullptr || gate->src[1] == nullptr || gate->src[1] != up->src[1] ||
+            gate->src[0]->type != GGML_TYPE_S4G64 || up->src[0]->type != GGML_TYPE_S4G64) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 5);
+    }
+    for (const ggml_tensor * w : { gate->src[0], up->src[0] }) {
+        if (!w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device)) {
+            return ggml_cuda_s4g64_glu_reject(cgraph, i, 6);   // split / host / foreign weights keep their own path
+        }
+    }
+    // glu may reuse src1's memory (the allocator frees src1 after its last reader): safe here, since the fused kernel reads
+    // only the weights and the A8 copy of src1, which the writer finishes (same stream) before the launch that writes glu.
+    // gate/up are elided, so no range check against them either.
+    return ggml_cuda_s4g64_glu(ctx, gate, up, glu) ? 2 : ggml_cuda_s4g64_glu_reject(cgraph, i, 7);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // INKGLUE matchers (kernels in inkglue.cu). Each finds a run that starts at node i: the run's compute nodes are exactly
 // the nodes of the pattern (any order), plus view/no-op nodes, inside [i, last]; the pattern's internal nodes are read
@@ -21559,6 +21611,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_dglu = ggml_cuda_try_ai_dense_glu(*cuda_ctx, cgraph, i);   // [OPT9] 0 at once while off
         if (n_dglu > 0) {
             return n_dglu;
+        }
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_S4G64) {
+            const int n_sglu = ggml_cuda_try_s4g64_glu(*cuda_ctx, cgraph, i);   // [W3-S4GLU] 0 at once while off
+            if (n_sglu > 0) {
+                return n_sglu;
+            }
         }
         if (node->src[0] && (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q5_K)) {
             const int n_q8g = ggml_cuda_try_q4f_q8p_glu(*cuda_ctx, cgraph, i);
