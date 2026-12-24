@@ -166,7 +166,8 @@ R"ARCHJSON(
         {"env": "LLAMA_Q4S_PIPESTOP_SURV",    "value": "0.15", "single_slot": true, "single_card": true, "small_skip": true, "why": "cumulative survival floor for PIPESTOP (1-card 24 GB -np 1 only)"},
         {"env": "LLAMA_Q4S_PIPESTOP_NMIN",    "value": "4",    "single_slot": true, "single_card": true, "small_skip": true, "why": "minimum kept draft tokens before early stop (1-card 24 GB -np 1 only)"},
         {"env": "LLAMA_Q4S_PIPESTOP_NMAX",    "value": "7",    "single_slot": true, "single_card": true, "small_skip": true, "why": "allow PIPESTOP MTP draft depth up to 7 on 1-card 24 GB 1u (-np 1 only; =4 kill switch)"},
-        {"env": "GGML_CUDA_Q8P_GDNG_KEEP",    "value": "1",    "single_slot": true, "single_card": true, "small_skip": true, "why": "27B GDN gate matrices stay plain for the gate kernel: decode +1.74% at 100K, replies identical 9/9, KLD 0 at 8 rows (1-card 24 GB -np 1; over 8 rows it rounds differently, KLD 0.00044)"}
+        {"env": "GGML_CUDA_Q8P_GDNG_KEEP",    "value": "1",    "single_slot": true, "single_card": true, "small_skip": true, "why": "27B GDN gate matrices stay plain for the gate kernel: decode +1.74% at 100K, replies identical 9/9, KLD 0 at 8 rows (1-card 24 GB -np 1; over 8 rows it rounds differently, KLD 0.00044)"},
+        {"env": "GGML_CUDA_FA_I8QK_PV16",     "value": "0",    "why": "FP32 value sums in the int8 prompt path: 27B KLD at 100K 0.00132 -> 0.00088 on its own replies, prompt speed -0.1 to -0.8% (=1: FP16 sums)"}
       ],
       "watch": [
         {"env": "GGML_SJKVARN_TILE_SKIP", "why": "SJ-KVaRN tile skip: off in code; the small-card LSA presets set =1 (common/preset.cpp)"},
