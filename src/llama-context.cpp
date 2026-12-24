@@ -21699,6 +21699,55 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
+    // [EXL3OFF] An EXL3_MIX expert weight is one packed blob (header + per-expert offset table + trellis streams of
+    // different widths), not ne[2] equal planes: copy the header and the byte ranges of the routed experts only.
+    // Ported from spiritbuun/buun-llama-cpp (MIT License), ggml_backend_sched_compute_splits expert copy.
+    if (ggml_type_is_exl3_mixed(src->type)) {
+        const size_t total = ggml_nbytes(src);
+        GGML_ASSERT(src->data != nullptr && total >= sizeof(ggml_exl3_mix_header));
+        const auto * hdr = (const ggml_exl3_mix_header *) src->data;
+        GGML_ASSERT(hdr->magic == GGML_EXL3_MIX_MAGIC && hdr->n_expert > 0);
+        const int64_t n_mix     = hdr->n_expert;
+        const size_t  hdr_bytes = ggml_exl3_mix_header_bytes(hdr->n_expert);
+        GGML_ASSERT(total >= hdr_bytes);
+        const auto * entries = (const uint64_t *) ((const uint8_t *) src->data + sizeof(ggml_exl3_mix_header));
+
+        std::vector<int32_t> id_data(ggml_nbytes(ids) / sizeof(int32_t));
+        ggml_backend_tensor_get_async(backend, ids, id_data.data(), 0, ggml_nbytes(ids));
+        ggml_backend_synchronize(backend);
+        std::vector<uint8_t> used((size_t) n_mix, 0);
+        for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+            for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                const int32_t id = id_data[(i1 * ids->nb[1] + i0 * ids->nb[0]) / sizeof(int32_t)];
+                if (id >= 0 && id < n_mix) {
+                    used[(size_t) id] = 1;
+                }
+            }
+        }
+        // the kernels read the header and the offset table at byte 0 of the weight
+        upload(src->data, 0, hdr_bytes);
+        // consecutive routed experts are contiguous in the blob: one copy per run
+        for (int64_t e = 0; e < n_mix; ) {
+            if (!used[(size_t) e]) {
+                ++e;
+                continue;
+            }
+            int64_t last = e;
+            while (last + 1 < n_mix && used[(size_t) last + 1]) {
+                ++last;
+            }
+            const size_t beg = (size_t) (entries[e] >> 8);
+            const size_t end = last + 1 < n_mix ? (size_t) (entries[last + 1] >> 8) : total;
+            GGML_ASSERT(beg >= hdr_bytes && end >= beg && end <= total);
+            if (end > beg) {
+                upload((const uint8_t *) src->data + beg, beg, end - beg);
+                g_pp_upload_bytes.fetch_add(end - beg, std::memory_order_relaxed);
+            }
+            e = last + 1;
+        }
+        return true;
+    }
+
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
