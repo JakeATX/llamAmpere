@@ -1,0 +1,64 @@
+// See amp-mm.cuh. amp-mm-kernel.cuh is instantiated here only.
+#include "amp-mm.cuh"
+#include "amp-mm-kernel.cuh"
+#include "ggml-defaults.h"
+
+#include <atomic>
+#include <climits>
+#include <cstdlib>
+
+static int amp_mm_min_cols() {
+    static const int value = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MM");
+        if (e && e[0]) {
+            const int v = atoi(e);
+            return v == 1 ? 64 : v; // 0: off, larger: the fewest columns that take this path
+        }
+        return ggml_defaults_legacy() ? 0 : 64;
+    }();
+    return value;
+}
+
+template <typename T>
+static void amp_mm_launch(const amp_mm_args & a, cudaStream_t stream) {
+    const size_t smem = sizeof(amp_mm_shared<T>) + amp_mm_shared<T>::extra;
+    static const cudaError_t set = cudaFuncSetAttribute(amp_mm_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    CUDA_CHECK(set);
+    const int64_t blocks = (int64_t) ((a.m + AMP_MM_ROWS - 1)/AMP_MM_ROWS)*((a.n + AMP_MM_COLS - 1)/AMP_MM_COLS);
+    amp_mm_kernel<T><<<dim3((uint32_t) blocks, 1, 1), dim3(AMP_MM_THREADS, 1, 1), smem, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mm & p, cudaStream_t stream) {
+    const int min_cols = amp_mm_min_cols();
+    const int cc       = ggml_cuda_info().devices[ctx.device].cc;
+    if (min_cols == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 900 || (p.type != GGML_TYPE_Q4_K && p.type != GGML_TYPE_Q5_K)) {
+        return false;
+    }
+    if (p.n < min_cols || p.n > INT_MAX/2 || p.m < AMP_MM_ROWS || p.m > INT_MAX/2 || p.K > INT_MAX/2 || p.K % 256 != 0 ||
+            ((uintptr_t) p.x | (uintptr_t) p.y) % 16 != 0) {
+        return false;
+    }
+    static_assert(sizeof(block_q4_K) == amp_mm_q4_k::block && sizeof(block_q5_K) == amp_mm_q5_k::block, "weight blocks");
+    amp_mm_args a{};
+    a.x     = p.x;
+    a.nbx   = p.nbx;
+    a.y     = p.y;
+    a.dst   = p.dst;
+    a.ld    = p.ld;
+    a.m     = (int) p.m;
+    a.n     = (int) p.n;
+    a.K     = (int) p.K;
+    a.panel = 8;
+    if (p.type == GGML_TYPE_Q4_K) {
+        amp_mm_launch<amp_mm_q4_k>(a, stream);
+    } else {
+        amp_mm_launch<amp_mm_q5_k>(a, stream);
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MM] tensor-core prompt mat-mul (first: %s, %d rows, %d columns, K %d); GGML_CUDA_AMP_MM=0 turns it off\n",
+                ggml_type_name(p.type), a.m, a.n, a.K);
+    }
+    return true;
+}
