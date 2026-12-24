@@ -70,17 +70,36 @@ static inline void ggml_flash_attn_ext_set_sj_kunrot(struct ggml_tensor * a) {
 // Slot: op_params[15] = GGML_INKSJ_HALF_MAGIC + side (free on these nodes: they never carry the pair-packed INKSJ marker
 // nor INKREL). Backends that do not read the marker compute the full 256-wide attention, which agrees on the real half.
 #define GGML_INKSJ_HALF_MAGIC 0x494b30 // + side (0 or 1)
+// GLIMLSA-RES: + 2 + side = the same half node, not the first sub-node of its decode split. All sub-nodes of one split
+// read the same records with the same mask, so a backend that resolves the walked records into resident slots
+// (LLAMA_LSA_RESIDENT strip slots) does it once, on the first sub-node, and the followers read the slot table as left.
+#define GGML_INKSJ_HALF_FOLLOW 2
 
 static inline int ggml_flash_attn_ext_sj_half(const struct ggml_tensor * a) {
     if (a->op != GGML_OP_FLASH_ATTN_EXT || a->src[6] == NULL) {
         return -1;
     }
-    const int32_t v = a->op_params[GGML_INKSJ_PARAM];
-    return v == GGML_INKSJ_HALF_MAGIC ? 0 : v == GGML_INKSJ_HALF_MAGIC + 1 ? 1 : -1;
+    const int32_t v = a->op_params[GGML_INKSJ_PARAM] - GGML_INKSJ_HALF_MAGIC;
+    return v >= 0 && v <= GGML_INKSJ_HALF_FOLLOW + 1 ? (v & 1) : -1;
+}
+
+// true on a decode-split half node after the first one of its split (same mask, same records)
+static inline bool ggml_flash_attn_ext_sj_half_follower(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT || a->src[6] == NULL) {
+        return false;
+    }
+    const int32_t v = a->op_params[GGML_INKSJ_PARAM] - GGML_INKSJ_HALF_MAGIC;
+    return v == GGML_INKSJ_HALF_FOLLOW || v == GGML_INKSJ_HALF_FOLLOW + 1;
 }
 
 static inline void ggml_flash_attn_ext_set_sj_half(struct ggml_tensor * a, int side) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && a->op_params[GGML_INKSJ_PARAM] == 0);
     GGML_ASSERT((side == 0 || side == 1) && a->src[0]->ne[0] == 256 && a->src[1]->ne[0] == 256 && a->src[2]->ne[0] == 256);
     a->op_params[GGML_INKSJ_PARAM] = GGML_INKSJ_HALF_MAGIC + side;
+}
+
+// mark a half node (ggml_flash_attn_ext_set_sj_half first) as a follower of the first sub-node of its split
+static inline void ggml_flash_attn_ext_set_sj_half_follower(struct ggml_tensor * a) {
+    GGML_ASSERT(ggml_flash_attn_ext_sj_half(a) >= 0 && !ggml_flash_attn_ext_sj_half_follower(a));
+    a->op_params[GGML_INKSJ_PARAM] += GGML_INKSJ_HALF_FOLLOW;
 }

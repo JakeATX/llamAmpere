@@ -6505,12 +6505,16 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             const bool inksj = sj_kvarn_pending.inksj;
             const bool kunrot = sj_kvarn_pending.kunrot;
             const int half_side = sj_kvarn_pending.half_side;
+            const bool half_follow = sj_kvarn_pending.half_follow;
             sj_kvarn_pending = {};
             if (inksj) {
                 ggml_flash_attn_ext_set_inksj(cur); // INKKV: pair-packed Inkling heads (ggml-inksj.h)
             }
             if (half_side >= 0) {
                 ggml_flash_attn_ext_set_sj_half(cur, half_side); // SJKV128-HALF: decode-split half node (ggml-inksj.h)
+                if (half_follow) {
+                    ggml_flash_attn_ext_set_sj_half_follower(cur); // GLIMLSA-RES: resident slots resolved by the first sub-node
+                }
             }
             if (!kv_rows && q->ne[1] == (int64_t) ubatch.n_tokens && q->ne[3] == 1) {
                 // [POSTREV4] GGML_SJKVARN_MU_SPLIT (0 = no hint unless the flag is on)
@@ -10254,6 +10258,16 @@ static int64_t llm_graph_sj_pair_split_chunks(const ggml_tensor * q, int64_t g, 
     return 0;
 }
 
+// GLIMLSA-RES (default on; LLAMA_LSA_PAIR_SPLIT=0 = off): LSA layers of pair-packed models take the SJKV128 decode split
+// when the pick lives only in the shared mask (see build_attn)
+static bool llm_graph_lsa_pair_split_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_LSA_PAIR_SPLIT");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    return on;
+}
+
 // SJKV128-HALF (default on; LLAMA_SJKV_HALF=0 = off): mark each decode-split node with its half (ggml-inksj.h), so a backend
 // may read and multiply only that half's 128 channels of the pair records (the two split nodes otherwise both read every record
 // whole). Lossless: same PPL, 6-seed ABBA pass; the SJ attention kernel drops 241 -> 157 regs (more CTAs per SM), -34% per call.
@@ -10658,8 +10672,16 @@ ggml_tensor * llm_graph_context::build_attn(
             const int64_t sj_split_chunks = sj_pair
                     ? llm_graph_sj_pair_split_chunks(q, sj_pair_H/sj_pair_Hkv, inp->sj_kvarn_n_kv_streams.size())
                     : 0;
+            // GLIMLSA-RES: an LSA layer may split too when its pick lives only in the shared F16 mask (no block list,
+            // virtual keys, spec-recall pick or LSE output: those attach to one FA node). Before, every LSA layer of a
+            // pair-packed model ran as one GQA-2g node (GQA-32 on Muse Glimmer 1.5), past the decode kernels' head
+            // limit, so it took the general tile kernel: -30% decode on 4/4 and, with LLAMA_LSA_RESIDENT strip slots,
+            // no slot resolve at all (resolves=0; every record read from the pinned host master, -53%).
+            // LLAMA_LSA_PAIR_SPLIT=0 = old route (one node per LSA layer).
+            const bool lsa_split_ok = !lsa_applied || (llm_graph_lsa_pair_split_enabled() && lsa_fa_sel == nullptr &&
+                    lsa_spec_sel == nullptr && !lsa_fa_vk && lsa_masks_h.empty());
             if (sj_split_chunks > 0 && kq_b == nullptr &&
-                    sinks == nullptr && kv_rows == nullptr && v_mla == nullptr && !lsa_applied && lsa_n_units == 1 && !lsa_lse_req) {
+                    sinks == nullptr && kv_rows == nullptr && v_mla == nullptr && lsa_split_ok && lsa_n_units == 1 && !lsa_lse_req) {
                 // SJKV128 decode split: the packed node has GQA 2g over the pair heads (12 on Nanbeige, 16 on Mellum,
                 // 32 on Muse Glimmer 1.5), past the decode kernels' head-column limit (8). Split each half into
                 // sj_split_chunks sub-nodes of g_sub <= 8 heads so every sub-node hits the fast decode kernels while
@@ -10679,6 +10701,7 @@ ggml_tensor * llm_graph_context::build_attn(
                         sj_kvarn_pending = pending; // build_attn_mha consumes it: all sub-nodes read the same records
                         sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
                         sj_kvarn_pending.half_side = llm_graph_sj_half_enabled() ? side : -1; // SJKV128-HALF (default on, LLAMA_SJKV_HALF=0 = off)
+                        sj_kvarn_pending.half_follow = side > 0 || ch > 0; // GLIMLSA-RES: one slot resolve per split
                         ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
                         ggml_tensor * o4 = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g_sub, P, T);
                         cat = cat ? ggml_concat(ctx0, cat, o4, 1) : o4;
