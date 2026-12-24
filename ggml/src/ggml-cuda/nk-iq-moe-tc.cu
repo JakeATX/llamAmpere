@@ -259,6 +259,30 @@ static __device__ __forceinline__ void iqtc_mma16(float (&acc)[4], const uint32_
 #endif
 }
 
+// IQ1_M, second row factor = first / 8: 8 * C1 + C2 stays an exact integer well inside the biased-float range
+static __device__ __forceinline__ void iqtc_mma_chain8(float (&acc)[4], const uint32_t (&a1)[4], const uint32_t (&a2)[4],
+        const int b0, const int b1, const float f_lo, const float f_hi, const float d0, const float d1) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    int c[4];
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+        : "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(b0), "r"(b1), "r"(0));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        c[i] = c[i] * 8 + IQTC_MAGIC;
+    }
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a2[0]), "r"(a2[1]), "r"(a2[2]), "r"(a2[3]), "r"(b0), "r"(b1));
+    acc[0] += (__int_as_float(c[0]) - IQTC_MAGICF) * (0.125f * f_lo * d0);
+    acc[1] += (__int_as_float(c[1]) - IQTC_MAGICF) * (0.125f * f_lo * d1);
+    acc[2] += (__int_as_float(c[2]) - IQTC_MAGICF) * (0.125f * f_hi * d0);
+    acc[3] += (__int_as_float(c[3]) - IQTC_MAGICF) * (0.125f * f_hi * d1);
+#else
+    GGML_UNUSED_VARS(acc, a1, a2, b0, b1, f_lo, f_hi, d0, d1);
+#endif
+}
+
 template <ggml_type type, int BN>
 __launch_bounds__(IQTC_THREADS)
 static __global__ void k_iq_moe_tc(
@@ -372,6 +396,8 @@ static __global__ void k_iq_moe_tc(
                             // one MMA per 16-element half, each with its own scale
                             iqtc_mma16(acc[j], A[q][0][0], A[q][0][1], b[2 * q], f0[q][0], f1[q][0], d0, d1);
                             iqtc_mma16(acc[j], A[q][1][2], A[q][1][3], b[2 * q + 1], f0[q][1], f1[q][1], d0, d1);
+                        } else if constexpr (type == GGML_TYPE_IQ1_M) {
+                            iqtc_mma_chain8(acc[j], A[q][0], A[q][1], b[2 * q], b[2 * q + 1], f0[q][0], f1[q][0], d0, d1);
                         } else {
 #pragma unroll
                             for (int n = 0; n < NMMA; ++n) {
