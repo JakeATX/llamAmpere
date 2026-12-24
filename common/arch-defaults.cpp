@@ -432,7 +432,13 @@ R"ARCHJSON(
         {"env": "LLAMA_KQ_POSMASK",         "value": "1",  "why": "position-descriptor KQ mask where it is smaller than the dense mask, exact; =0 off"},
         {"env": "GGML_CUDA_S4G64_VLDG",     "value": "1",  "why": "5bpw S4G64 verify GEMM on the direct-LDG streaming kernel (N=5..16): verify -1.9 ms/round; float sum order only, whole-model self-KLD 0.0009 (int8-activation floor, Jake 12-23 Glimmer bar ~0.0008 rounding-only); =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
-        {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"}
+        {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"},
+        {"env": "GGML_CUDA_AI8H_KV_FUSE",   "value": "1",  "why": "attn_k + attn_v (and attn_q + attn_gate on the 13 AI8H-Q layers) in one segmented AI8H launch + one split-K reduce: verify 26.86 -> 26.57 ms/round; HOME 3090 Ti 350 W 95.6K f16 6-seed ABBA 92.69 -> 93.61 tok/s, +0.99% CI [+0.98, +1.00] 6/6, identical tokens, whole-model KLD 0.000000; =2 (in-kernel reduce) is slower (26.68); =0 off"},
+        {"env": "LLAMA_SJKV_GLIM_GLOBAL_ONLY",    "value": "1", "kv_sj44": true, "why": "SJ-KVaRN 4/4 on the 13 global layers only, F16 SWA cache (the single-pass reader below needs it)"},
+        {"env": "LLAMA_SJKV_GLIM_HALF",           "value": "1", "kv_sj44": true, "why": "routes the global-only pair128 cache through the half-strip reader instead of the 4x body re-read path"},
+        {"env": "LLAMA_SJKV_PAIR_SPLIT",          "value": "0", "kv_sj44": true, "why": "one GQA node per layer for the single-pass reader"},
+        {"env": "GGML_SJKVARN_DIRECT_GQA_SPLIT",  "value": "1", "kv_sj44": true, "why": "direct GQA split for the single-pass reader"},
+        {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"}
       ],
       "watch": [
         {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales); KLD vs off (N=8, ub 8 verify widths) UD-IQ4_XS 0.001937, Meta INT4 0.001552: about 2x the ~0.0008 rounding bar, a speed-vs-KLD trade for Jake, not a default"},
@@ -441,10 +447,18 @@ R"ARCHJSON(
         {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
         {"env": "GGML_CUDA_TOPK_THR",          "why": "threshold top-k, exact set and order, -0.15 ms/round (below seed noise): gate pending"},
         {"env": "GGML_CUDA_AI65NL_VLDG",       "why": "MEASURED-NEGATIVE: +0.88 ms/round vs the IMMA verify kernel on the 3090 Ti; re-test at N > 8 or SMEM-bound cards"},
-        {"env": "GGML_CUDA_FA_PF_SPLITKV",     "why": "MEASURED-NEGATIVE: -5.3% prefill at ub 4096; re-test at ub <= 512"}
+        {"env": "GGML_CUDA_FA_PF_SPLITKV",     "why": "MEASURED-NEGATIVE: -5.3% prefill at ub 4096; re-test at ub <= 512"},
+        {"env": "LLAMA_DRAFT_HEAD_Q4",         "why": "Q4_0 compact draft head with live hot slots (instead of q8_0): draft 2.99 -> 2.77 ms/round, peak VRAM -208 MiB, mode-biased accept so tokens differ (not exact). 3090 Ti 350 W 95.6K ABBA vs KV_FUSE head: f16 12 seeds +1.74% CI [-0.48, +3.96] 9/12; sjkvarn4 6 seeds -0.63% CI [-7.03, +5.78] 3/6; expected from draft ms alone ~+0.7%. Not proven: stays opt-in"},
+        {"env": "LLAMA_NK_KV_PAD",             "why": "4096 + LLAMA_NK_KV_PAD_MIN=0: engages on the global cache, verify -0.03 ms/round (noise) and not token-identical: neutral on Glimmer 5bpw, not a default"},
+        {"env": "GGML_CUDA_AIT_V8",            "why": "no AIT/AIT5 tensors in the Glimmer files (no engage line): add with GGML_CUDA_AIT_FUSE_ACT=2 only for a future AIT trellis Glimmer file, after an engage check"},
+        {"env": "GGML_CUDA_Q8P",               "why": "planar Q8_0: 0 matrices on the 5bpw file (output.weight is claimed by the draft head path): no-op"},
+        {"env": "GGML_CUDA_Q4P_EW",            "why": "GDN/QSA elementwise ops only: no such ops in Glimmer, no-op"},
+        {"env": "GGML_CUDA_SMALLGEMV",         "why": "K=2048 shapes only: none in Glimmer (K 4096/6656/...), no-op"},
+        {"env": "GGML_CUDA_VGEMV_EXP",         "why": "MoE routed experts only: Glimmer is dense, no-op"},
+        {"env": "LLAMA_SAMPLER_RESERVE_KEEP",  "why": "changes sched_reserve calls at startup/request start only (6 vs 5), no decode effect on Glimmer"}
       ],
       "best": {"24g": null, "small": null},
-      "best_note": "not frozen: HOME 3090 Ti 350 W 5bpw 95.6K 6-seed ABBA, pass 1+2 vs base: f16 KV 78.72 -> 88.23 tok/s, SJ 4/4 74.38 -> 85.43 (with the 64K shortlist + hot tail)"
+      "best_note": "not frozen: HOME 3090 Ti 350 W 5bpw 95.6K 6-seed ABBA, pass 1+2 vs base: f16 KV 78.72 -> 88.23 tok/s, SJ 4/4 74.38 -> 85.43 (with the 64K shortlist + hot tail); wave 2 vs 05e8a036c same protocol: f16 92.69 -> 93.61 (AI8H KV_FUSE, identical tokens), sjkvarn4 67.22 -> 91.66 (SJ global-only/half/GQA stack now auto on 4/4, KLD vs F16 0.001412 -> 0.000883)"
     },
 )ARCHJSON",
 R"ARCHJSON(
@@ -1006,6 +1020,9 @@ static bool apply_env_entry_skipped(
     }
     if (e.value("sm86_only", false) && !caps.all_sm86) {
         return skip("sm_86 CUDA only");
+    }
+    if (e.value("kv_sj44", false) && !(params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4)) {
+        return skip("SJ-KVaRN 4/4 KV only");
     }
     const uint32_t max_ctx = e.value("max_ctx", (uint32_t) 0);
     // LLAMA_NANO_DA_ANYCTX=1 (default off): the reserved-context bound does not apply to the paired draft-ahead trio on nemochonk
