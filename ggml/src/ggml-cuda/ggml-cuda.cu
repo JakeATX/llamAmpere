@@ -21468,11 +21468,13 @@ static constexpr int GGML_CUDA_AMP_GROUP_LOOKAHEAD = 80;
 // parts of the path, each with its own switch (all on with GGML_CUDA_AMP_MV):
 //   GGML_CUDA_AMP_NORM=0   rms_norm does not write the activation (own quantize launch)
 //   GGML_CUDA_AMP_GROUP=0  every MUL_MAT is its own launch, node order untouched
+//   GGML_CUDA_AMP_ROPE=0   the grouped launch stops before the rotation (and so before the cache writes behind it)
+//   GGML_CUDA_AMP_KVW=0    the grouped launch stops before the F16 cache writes
 static bool ggml_cuda_amp_part_on(const int part) {
-    static const std::array<bool, 2> on = [] {
-        std::array<bool, 2> r;
-        const char * names[2] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP" };
-        for (int i = 0; i < 2; ++i) {
+    static const std::array<bool, 4> on = [] {
+        std::array<bool, 4> r;
+        const char * names[4] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP", "GGML_CUDA_AMP_ROPE", "GGML_CUDA_AMP_KVW" };
+        for (int i = 0; i < 4; ++i) {
             const char * e = getenv(names[i]);
             r[i] = !(e && *e) || atoi(e) != 0;
         }
@@ -21480,7 +21482,7 @@ static bool ggml_cuda_amp_part_on(const int part) {
     }();
     return on[part];
 }
-enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP };
+enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP, GGML_CUDA_AMP_PART_ROPE, GGML_CUDA_AMP_PART_KVW };
 
 // the weight bytes are the GGUF ones (not repacked in place by q8p or the Q4_K compact layout)
 static bool ggml_cuda_amp_plain_weight(const ggml_tensor * w) {
@@ -21589,6 +21591,95 @@ static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, g
     }
 }
 
+// What follows the group in node order may be done by its launch as well: reshapes, the rotation of Q and K, and the F16 cache
+// writes of K and V. Walks from node `end` while every node is one of these; fills it[].dst/idx/rope and the angle
+// parameters, returns the end of the region.
+static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const ggml_cuda_amp_group_item * g, ggml_cuda_amp_qkv_item * it, const int n,
+                                    ggml_cuda_amp_rope & rope) {
+    const ggml_tensor * cur[GGML_CUDA_AMP_MV_MAX];   // the member's value so far
+    int                 cur_i[GGML_CUDA_AMP_MV_MAX]; // its node index
+    bool                closed[GGML_CUDA_AMP_MV_MAX] = {};
+    for (int k = 0; k < n; ++k) {
+        cur[k]   = g[k].out;
+        cur_i[k] = -1;
+        for (int j = end - 1; j >= 0 && cur_i[k] < 0; --j) {
+            if (cgraph->nodes[j] == cur[k]) {
+                cur_i[k] = j;
+            }
+        }
+    }
+    rope = {};
+    const ggml_tensor * rope_node = nullptr;
+    int last = end;
+    for (int j = end; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        int k = 0;
+        while (k < n && (closed[k] || node->src[0] != cur[k])) {
+            ++k;
+        }
+        if (ggml_cuda_is_view_or_noop(node)) {
+            if (k < n) {
+                if (ggml_node_has_n_uses(cgraph, cur_i[k], 1) && node->data == cur[k]->data && ggml_is_contiguous(node) &&
+                        ggml_nelements(node) == ggml_nelements(cur[k])) {
+                    cur[k]   = node;
+                    cur_i[k] = j;
+                } else {
+                    closed[k] = true;
+                }
+            }
+            continue;
+        }
+        if (k == n || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_node_has_n_uses(cgraph, cur_i[k], 1)) {
+            break;
+        }
+        if (node->op == GGML_OP_ROPE && it[k].rope == 0 && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_ROPE)) {
+            const int32_t * op = (const int32_t *) node->op_params;
+            const int mode = op[2];
+            const ggml_tensor * ff = node->src[2];
+            if ((mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) || op[1] != node->ne[0] || op[15] != 0 || node->ne[0] % 2 != 0 ||
+                    node->ne[2] != 1 || node->ne[3] != 1 || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+                    node->src[1]->type != GGML_TYPE_I32 || ggml_nelements(node->src[1]) != 1 || (ff && ff->type != GGML_TYPE_F32) ||
+                    (rope_node && (memcmp(rope_node->op_params, node->op_params, sizeof(node->op_params)) != 0 ||
+                                   rope_node->src[1] != node->src[1] || rope_node->src[2] != ff))) {
+                break;
+            }
+            if (!rope_node) {
+                rope_node         = node;
+                rope.n_dims       = op[1];
+                rope.pos          = (const int32_t *) node->src[1]->data;
+                rope.freq_factors = ff ? (const float *) ff->data : nullptr;
+                memcpy(&rope.freq_base,   op + 5, sizeof(float));
+                memcpy(&rope.freq_scale,  op + 6, sizeof(float));
+                memcpy(&rope.ext_factor,  op + 7, sizeof(float));
+                memcpy(&rope.attn_factor, op + 8, sizeof(float));
+                float beta_fast, beta_slow, corr[2];
+                memcpy(&beta_fast, op + 9,  sizeof(float));
+                memcpy(&beta_slow, op + 10, sizeof(float));
+                ggml_rope_yarn_corr_dims(op[1], op[4], rope.freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(node), corr);
+                rope.corr_low  = corr[0];
+                rope.corr_high = corr[1];
+            }
+            it[k].rope = mode == GGML_ROPE_TYPE_NEOX ? 2 : 1;
+            it[k].dst  = node;
+            cur[k]     = node;
+            cur_i[k]   = j;
+            last       = j + 1;
+            continue;
+        }
+        if (node->op == GGML_OP_SET_ROWS && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_KVW) && node->type == GGML_TYPE_F16 && node->src[1]->type == GGML_TYPE_I64 && ggml_nelements(node->src[1]) == 1 &&
+                node->nb[0] == sizeof(ggml_fp16_t) && node->ne[0] == ggml_nelements(cur[k]) && ggml_nrows(cur[k]) == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
+                !ggml_cuda_set_rows_is_sj_kvarn_rot(node)) {
+            it[k].dst = node;
+            it[k].idx = node->src[1];
+            closed[k] = true;
+            last      = j + 1;
+            continue;
+        }
+        break;
+    }
+    return last;
+}
+
 struct ggml_cuda_amp_group_match {
     ggml_cuda_amp_group_item g[GGML_CUDA_AMP_MV_MAX];
     ggml_cuda_amp_qkv_item   it[GGML_CUDA_AMP_MV_MAX];
@@ -21615,6 +21706,7 @@ static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const 
     for (int k = 0; k < m.n; ++k) {
         m.it[k] = { m.g[k].mm->src[0], m.g[k].bias, m.g[k].out, nullptr, 0 };
     }
+    m.end = ggml_cuda_amp_group_tail(cgraph, m.end, m.g, m.it, m.n, m.rope);
     // the launch reads weights, biases and its own copy of x, and writes the last value of every member
     for (int k = 0; k < m.n; ++k) {
         m.tail |= m.it[k].dst != m.g[k].out;
@@ -21646,7 +21738,11 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
             !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_group_at(ctx, cgraph, i, 2, m)) {
         return 0;
     }
-    ggml_cuda_amp_mv_group(ctx, cgraph->nodes[i]->src[1], m.it, m.n);
+    if (m.tail) {
+        ggml_cuda_amp_qkv(ctx, cgraph->nodes[i]->src[1], m.it, m.n, m.rope);
+    } else {
+        ggml_cuda_amp_mv_group(ctx, cgraph->nodes[i]->src[1], m.it, m.n);
+    }
     ggml_cuda_amp_group_log(m);
     return m.end - i - 1;
 }
