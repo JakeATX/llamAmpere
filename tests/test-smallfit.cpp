@@ -233,6 +233,7 @@ int main() {
         CHECK(probes <= 14);
     }
 
+<<<<<<< HEAD
     // V1 FIT: a defaulted drafter never costs GPU layers, context or experts on the card
     {
         const auto o = [](bool ok, uint32_t ctx, int32_t ngl, size_t tbo = 0, uint32_t moe = 0) {
@@ -314,12 +315,13 @@ int main() {
         CHECK(common_fit_swa_ubatch(512, 39, [](uint32_t) { return int64_t(60); }) == 512);
     }
 
-    // partial expert placement only when an expert layer stays on the card; otherwise the expert cache
+    // partial expert placement: resident layers keep the cache off; with none (one physical expert block) the context is
+    // kept and the cache is on
     {
-        CHECK(common_fit_moe_partial_keeps_experts(3, 40, false));
-        CHECK(!common_fit_moe_partial_keeps_experts(1, 1, false));
-        CHECK(!common_fit_moe_partial_keeps_experts(40, 40, false));
-        CHECK(common_fit_moe_partial_keeps_experts(1, 1, true)); // --n-cpu-moe auto
+        CHECK(common_fit_moe_partial_cache(3, 40, false) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF);
+        CHECK(common_fit_moe_partial_cache(1, 1, false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
+        CHECK(common_fit_moe_partial_cache(40, 40, false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
+        CHECK(common_fit_moe_partial_cache(1, 1, true) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF); // --n-cpu-moe auto
     }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");

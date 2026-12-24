@@ -2014,20 +2014,24 @@ static void common_params_fit_impl(
                 hi = mid - 1;
             }
 
-            const bool keeps_experts = common_fit_moe_partial_keeps_experts(best.n_host, best.n_layers, explicit_auto);
-            if (lo > hi && best.n_cpu_moe > 0 && !keeps_experts) {
-                LOG_INF("%s: MoE placement: no expert layer would stay on the GPU (%zu MiB would be left empty): "
-                        "expert cache instead\n", __func__, best.free_bytes >> 20);
-            }
             // An incomplete probe leaves the minimum unverified.
-            if (lo > hi && best.n_cpu_moe > 0 && keeps_experts) {
+            if (lo > hi && best.n_cpu_moe > 0) {
                 overrides.clear();
                 llm_add_n_cpu_ffn_overrides(best.n_cpu_moe, LLM_FFN_EXPS_REGEX, overrides);
                 std::copy(overrides.begin(), overrides.end(), tensor_buft_overrides);
                 tensor_buft_overrides[best.n_cpu_moe] = {nullptr, nullptr};
                 mparams->tensor_buft_overrides = tensor_buft_overrides;
                 apply_inkling_op_offload(*mparams, *cparams);
-                disable_moe_cache();
+                if (common_fit_moe_partial_cache(best.n_host, best.n_layers, explicit_auto) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF ||
+                        (moe_cache && moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF)) {
+                    disable_moe_cache();
+                } else {
+                    *cparams = cparams_stock;                 // the probes above had the cache off
+                    apply_inkling_op_offload(*mparams, *cparams);
+                    common_set_env("LLAMA_MOE_ARENA", "");    // as before the fit (the --cpu-moe path)
+                    LOG_INF("%s: MoE placement: no expert layer would stay on the GPU: context kept, expert cache on for "
+                            "the %zu MiB left\n", __func__, best.free_bytes >> 20);
+                }
                 moe_placement = best;
                 dmds_extra = std::move(dmds_extra_best);
                 dmds_extra_unmapped = std::move(dmds_extra_unmapped_best);
@@ -3472,8 +3476,8 @@ void common_fit_set_elastic_keep_mib(const std::string & value) {
     }
 }
 
-bool common_fit_moe_partial_keeps_experts(uint32_t n_host, uint32_t n_layers, bool explicit_auto) {
-    return explicit_auto || n_host < n_layers;
+common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto) {
+    return explicit_auto || n_host < n_layers ? COMMON_FIT_MOE_PARTIAL_CACHE_OFF : COMMON_FIT_MOE_PARTIAL_CACHE_ON;
 }
 
 void common_fit_moe_placement::log() const {
