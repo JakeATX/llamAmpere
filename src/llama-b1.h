@@ -415,6 +415,14 @@ public:
     void reserve_layer_bind(int il);
     void reserve_layer_restore();
     void start_streaming();
+    // this call ends the prompt (it asks for logits): only then may its lent layers be restored early. A call without
+    // outputs is followed by more prompt, which would lend them again
+    void set_prompt_end(bool value) {
+        prompt_end = value;
+        if (next) {
+            next->set_prompt_end(value);
+        }
+    }
     // drop a plan made with defer_streaming: nothing was written, so it leaves no layer dirty
     void abort();
 
@@ -493,6 +501,7 @@ private:
     std::unique_ptr<llama_b1> next; // [B1SPLIT] the GPU of the layers from hi_ on
     bool chain_part = false;        // planned as one GPU of several
     size_t n_dirty_before = 0;      // dirty tensors when the current plan began
+    bool prompt_end = false;
     std::thread restore_thread;     // [B1SPLIT] early restore of this GPU's lent layers
     void start_restore();
     bool has_own_plan() const {

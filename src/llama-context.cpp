@@ -18601,6 +18601,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         model.exl3_sides.empty() && model.hadamard_inverses.empty() && n_tokens_all <= (1u << 20) &&
         model.hparams.n_embd <= 65536 && model.hparams.n_expert <= 4096 && model.hparams.n_expert_used() <= 128;
     b1->set_ffn_enabled(packed_ffn);
+    b1->set_prompt_end(n_outputs_all > 0);
     const bool lean_legacy = (b1_layer_scratch_active || nano_b1) && !packed_ffn;
     const bool adaptive_passes = !packed_ffn && llama_b1::adaptive_passes_enabled(small_prompt_card);
     const bool allow_multi_pass = adaptive_passes || nano_b1;

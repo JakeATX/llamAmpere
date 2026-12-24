@@ -1716,7 +1716,8 @@ void llama_b1::hand_over(int32_t l, size_t ub0, size_t ub1) {
         ggml_backend_tensor_copy(own_carry(u), next->own_carry(u));
     }
     ggml_backend_synchronize(next->backend_gpu);
-    if (ub1 == ub_n.size()) {
+    if (ub1 == ub_n.size() && prompt_end) {
+        pass_wall_us.back() = ggml_time_us() - pass_start_us.back(); // this GPU's part of the last pass ends here
         end_one(false); // this GPU has no prompt work left
         start_restore();
     }
@@ -2232,7 +2233,7 @@ void llama_b1::end(bool failed) {
         next->end(failed);
     }
     end_one(failed);
-    if (!failed && split_enabled()) {
+    if (!failed && prompt_end && split_enabled()) {
         start_restore(); // no-op when nothing is dirty or it already runs
     }
 }
