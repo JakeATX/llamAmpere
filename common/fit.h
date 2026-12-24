@@ -211,6 +211,10 @@ struct common_fit_moe_placement {
 // is the GPU layer count of a fit at ub (negative = failed). Returns ub_max when 512 rows gain no layer.
 uint32_t common_fit_swa_ubatch(uint32_t ub_max, int64_t layers_max, const std::function<int64_t(uint32_t)> & layers_at);
 
+// Partial expert placement (whole expert layers moved to host RAM, expert cache off) is only worth taking when some
+// expert layer stays on the card. With none left (one physical expert block, e.g. a looped model) the card would sit
+// mostly empty: the expert cache is used instead. --n-cpu-moe auto keeps its own meaning.
+bool common_fit_moe_partial_keeps_experts(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

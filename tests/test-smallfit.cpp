@@ -314,6 +314,13 @@ int main() {
         CHECK(common_fit_swa_ubatch(512, 39, [](uint32_t) { return int64_t(60); }) == 512);
     }
 
+    // partial expert placement only when an expert layer stays on the card; otherwise the expert cache
+    {
+        CHECK(common_fit_moe_partial_keeps_experts(3, 40, false));
+        CHECK(!common_fit_moe_partial_keeps_experts(1, 1, false));
+        CHECK(!common_fit_moe_partial_keeps_experts(40, 40, false));
+        CHECK(common_fit_moe_partial_keeps_experts(1, 1, true)); // --n-cpu-moe auto
+    }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
     }

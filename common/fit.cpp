@@ -2014,8 +2014,13 @@ static void common_params_fit_impl(
                 hi = mid - 1;
             }
 
+            const bool keeps_experts = common_fit_moe_partial_keeps_experts(best.n_host, best.n_layers, explicit_auto);
+            if (lo > hi && best.n_cpu_moe > 0 && !keeps_experts) {
+                LOG_INF("%s: MoE placement: no expert layer would stay on the GPU (%zu MiB would be left empty): "
+                        "expert cache instead\n", __func__, best.free_bytes >> 20);
+            }
             // An incomplete probe leaves the minimum unverified.
-            if (lo > hi && best.n_cpu_moe > 0) {
+            if (lo > hi && best.n_cpu_moe > 0 && keeps_experts) {
                 overrides.clear();
                 llm_add_n_cpu_ffn_overrides(best.n_cpu_moe, LLM_FFN_EXPS_REGEX, overrides);
                 std::copy(overrides.begin(), overrides.end(), tensor_buft_overrides);
@@ -3465,6 +3470,10 @@ void common_fit_set_elastic_keep_mib(const std::string & value) {
     if (g_elastic_fit_env_inited) {
         g_elastic_keep_mib_written = value;
     }
+}
+
+bool common_fit_moe_partial_keeps_experts(uint32_t n_host, uint32_t n_layers, bool explicit_auto) {
+    return explicit_auto || n_host < n_layers;
 }
 
 void common_fit_moe_placement::log() const {
