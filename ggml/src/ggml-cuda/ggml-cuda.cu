@@ -21459,13 +21459,20 @@ static bool ggml_cuda_nano_is_local(const ggml_backend_cuda_context & c, const g
     return t->buffer->buft->device == dev;
 }
 
+// [AMP_MV] (amp-mv.cuh) MUL_MATs of plain weights on one one-column activation, each with or without a bias ADD, run as one
+// launch per weight type: Q, K and V of a decode step are three launches without it. ggml_cuda_amp_group_reorder moves
+// them next to each other before allocation, ggml_cuda_try_fuse_amp_group launches them. The idea of grouping MUL_MATs
+// that share src1 is upstream llama.cpp #34307 (praneshgo).
+static constexpr int GGML_CUDA_AMP_GROUP_LOOKAHEAD = 80;
+
 // parts of the path, each with its own switch (all on with GGML_CUDA_AMP_MV):
 //   GGML_CUDA_AMP_NORM=0   rms_norm does not write the activation (own quantize launch)
+//   GGML_CUDA_AMP_GROUP=0  every MUL_MAT is its own launch, node order untouched
 static bool ggml_cuda_amp_part_on(const int part) {
-    static const std::array<bool, 1> on = [] {
-        std::array<bool, 1> r;
-        const char * names[1] = { "GGML_CUDA_AMP_NORM" };
-        for (int i = 0; i < 1; ++i) {
+    static const std::array<bool, 2> on = [] {
+        std::array<bool, 2> r;
+        const char * names[2] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP" };
+        for (int i = 0; i < 2; ++i) {
             const char * e = getenv(names[i]);
             r[i] = !(e && *e) || atoi(e) != 0;
         }
@@ -21473,7 +21480,7 @@ static bool ggml_cuda_amp_part_on(const int part) {
     }();
     return on[part];
 }
-enum { GGML_CUDA_AMP_PART_NORM };
+enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP };
 
 // the weight bytes are the GGUF ones (not repacked in place by q8p or the Q4_K compact layout)
 static bool ggml_cuda_amp_plain_weight(const ggml_tensor * w) {
@@ -21483,6 +21490,165 @@ static bool ggml_cuda_amp_plain_weight(const ggml_tensor * w) {
 // Q8_0 products without a bias or a gate run on 16-bit activations (q8a16.cu, more accurate): they stay there
 static bool ggml_cuda_amp_keeps_q8a16(const ggml_tensor * w) {
     return w->type == GGML_TYPE_Q8_0 && ggml_cuda_q8a16_enabled();
+}
+
+struct ggml_cuda_amp_group_item {
+    ggml_tensor * mm;
+    ggml_tensor * add;  // bias ADD right after mm, or nullptr
+    ggml_tensor * bias;
+    ggml_tensor * out;
+    int           n;    // nodes: 1 or 2
+};
+
+// MUL_MAT at node i that may join a group; x: required activation or nullptr
+static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor * x,
+                                        ggml_cuda_amp_group_item & it) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[2] != nullptr || (x && mm->src[1] != x) || mm->ne[1] != 1 ||
+            mm->ne[2] != 1 || mm->ne[3] != 1 || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+    const ggml_tensor * w    = mm->src[0];
+    const ggml_tensor * base = w->view_src ? w->view_src : w;
+    if (base->buffer == nullptr || ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !ggml_backend_buffer_is_cuda(base->buffer) || !ggml_cuda_amp_plain_weight(w) || !ggml_cuda_amp_mv_can(ctx, w, mm->src[1])) {
+        return false;
+    }
+    it = { mm, nullptr, nullptr, mm, 1 };
+    for (int k = i + 1; k < std::min(i + 3, cgraph->n_nodes); ++k) {
+        ggml_tensor * next = cgraph->nodes[k];
+        const bool reads = next->src[0] == mm || next->src[1] == mm;
+        if (reads && next->op == GGML_OP_GLU) {
+            return false; // gate/up pair: the GLU fusion owns it
+        }
+        if (k == i + 1 && reads && next->op == GGML_OP_ADD && ggml_node_has_n_uses(cgraph, i, 1)) {
+            ggml_tensor * b = next->src[0] == mm ? next->src[1] : next->src[0];
+            if (b == nullptr || b == mm || b->type != GGML_TYPE_F32 || next->type != GGML_TYPE_F32 || !ggml_are_same_shape(b, mm) || !ggml_is_contiguous(b)) {
+                return false;
+            }
+            it.add  = next;
+            it.bias = b;
+            it.out  = next;
+            it.n    = 2;
+        } else if (reads && next->op == GGML_OP_ADD) {
+            return false;
+        }
+    }
+    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w);
+}
+
+// node j may run before nodes [first, j): it reads none of them and none of them may write memory it reads.
+// skip: a node of the range that moves along with j (its MUL_MAT)
+static bool ggml_cuda_amp_can_move(const ggml_cgraph * cgraph, const int first, const int j, const ggml_tensor * skip) {
+    const ggml_tensor * node = cgraph->nodes[j];
+    for (int k = first; k < j; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t == skip) {
+            continue;
+        }
+        if (t->op == GGML_OP_CUSTOM || t->op == GGML_OP_OPT_STEP_ADAMW) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = node->src[s];
+            if (src && (t == src || (!ggml_op_is_empty(t->op) && t->view_src && t->view_src == (src->view_src ? src->view_src : src)))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_amp_group_item it;
+        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !ggml_cuda_amp_group_item_at(ctx, cgraph, i, nullptr, it)) {
+            continue;
+        }
+        const ggml_tensor * x = cgraph->nodes[i]->src[1];
+        int end = i + it.n; // nodes [i, end) are the group
+        int n   = 1;
+        for (int j = end; j < std::min(i + GGML_CUDA_AMP_GROUP_LOOKAHEAD, cgraph->n_nodes) && n < GGML_CUDA_AMP_MV_MAX; ++j) {
+            const ggml_tensor * cand = cgraph->nodes[j];
+            if (cand->op == GGML_OP_SOFT_MAX || cand->op == GGML_OP_MUL_MAT_ID) {
+                break; // outputs moved up would stay allocated across large intermediates
+            }
+            ggml_cuda_amp_group_item c;
+            if (cand->op != GGML_OP_MUL_MAT || cand->src[1] != x || !ggml_cuda_amp_group_item_at(ctx, cgraph, j, x, c) ||
+                    !ggml_cuda_amp_can_move(cgraph, end, j, nullptr) || (c.n == 2 && !ggml_cuda_amp_can_move(cgraph, end, j + 1, c.mm))) {
+                continue;
+            }
+            if (j != end) {
+                std::rotate(cgraph->nodes + end, cgraph->nodes + j, cgraph->nodes + j + c.n);
+            }
+            end += c.n;
+            j    = std::max(j, end - 1);
+            ++n;
+        }
+        i = end - 1;
+    }
+}
+
+struct ggml_cuda_amp_group_match {
+    ggml_cuda_amp_group_item g[GGML_CUDA_AMP_MV_MAX];
+    ggml_cuda_amp_qkv_item   it[GGML_CUDA_AMP_MV_MAX];
+    ggml_cuda_amp_rope       rope;
+    int  n;     // members
+    int  end;   // first node behind the region
+    bool tail;  // the region holds more than the MUL_MATs and their biases
+};
+
+// at least min_n MUL_MATs on one activation from node i on, with what follows them
+static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int min_n, ggml_cuda_amp_group_match & m) {
+    const ggml_tensor * x = cgraph->nodes[i]->src[1];
+    m.n    = 0;
+    m.end  = i;
+    m.tail = false;
+    while (m.n < GGML_CUDA_AMP_MV_MAX && m.end < cgraph->n_nodes && ggml_cuda_amp_group_item_at(ctx, cgraph, m.end, x, m.g[m.n]) &&
+            (m.g[m.n].mm->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && ggml_is_contiguous(m.g[m.n].mm)) {
+        m.end += m.g[m.n].n;
+        ++m.n;
+    }
+    if (m.n < min_n) {
+        return false;
+    }
+    for (int k = 0; k < m.n; ++k) {
+        m.it[k] = { m.g[k].mm->src[0], m.g[k].bias, m.g[k].out, nullptr, 0 };
+    }
+    // the launch reads weights, biases and its own copy of x, and writes the last value of every member
+    for (int k = 0; k < m.n; ++k) {
+        m.tail |= m.it[k].dst != m.g[k].out;
+        for (int l = 0; l < m.n; ++l) {
+            if (l != k && ((m.it[k].idx == nullptr && m.it[l].idx == nullptr && ink_overlap(m.it[k].dst, m.it[l].dst)) ||
+                           (m.it[k].idx == nullptr && m.it[l].bias && ink_overlap(m.it[k].dst, m.it[l].bias)))) {
+                return false;
+            }
+        }
+        if (m.it[k].idx == nullptr && m.rope.n_dims > 0 && m.rope.pos == m.it[k].dst->data) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_cuda_amp_group_log(const ggml_cuda_amp_group_match & m) {
+    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!logged[m.tail].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MV] %d mat-vecs on one activation in one launch%s (first: %s)%s\n", m.n, m.tail ? ", with rotation and cache write" : "",
+                m.g[0].mm->name, m.tail ? "; GGML_CUDA_AMP_ROPE=0 / GGML_CUDA_AMP_KVW=0 keep those apart" : "; GGML_CUDA_AMP_GROUP=0 keeps them apart");
+    }
+}
+
+// returns the nodes to skip after i
+static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_amp_group_match m;
+    if (!ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_GROUP) || ctx.curr_stream_no != 0 ||
+            !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_group_at(ctx, cgraph, i, 2, m)) {
+        return 0;
+    }
+    ggml_cuda_amp_mv_group(ctx, cgraph->nodes[i]->src[1], m.it, m.n);
+    ggml_cuda_amp_group_log(m);
+    return m.end - i - 1;
 }
 
 // RMS_NORM + MUL of one row whose next reader is an amp-mv weight: one launch norms, scales and writes the activation
@@ -22570,6 +22736,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_op_fused_mul(*cuda_ctx, &fused_node, n_fuse);
             }
             return n_fuse - 1;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int n_amp = ggml_cuda_try_fuse_amp_group(*cuda_ctx, cgraph, i);
+        if (n_amp > 0) {
+            return n_amp;
         }
     }
 
@@ -26989,6 +27162,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     if (!disable_fusion && (ggml_cuda_ai_mmv_group_on() || ggml_cuda_ai8h_group_enabled())) {
         ggml_cuda_ai_mmv_group_optimize(cgraph);
+    }
+    if (!disable_fusion && ggml_cuda_amp_mv_on(cuda_ctx->device) && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_GROUP) &&
+            !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
+        ggml_cuda_amp_group_reorder(*cuda_ctx, cgraph);
     }
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
