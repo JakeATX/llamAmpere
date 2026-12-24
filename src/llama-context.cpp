@@ -19428,13 +19428,16 @@ void llama_context::b1_cache_resume_pending(uint32_t n_tokens_all) {
     }
     // For a stepped-down live cache, only attempt regrow when free VRAM actually covers the gap + 512 MiB headroom.
     if (!fully_suspended) {
-        size_t free_vram = 0, total_vram = 0;
+        // banks may be spread over several GPUs: sum what each has free. GGML_CUDA_DEVICES can name one card twice,
+        // then it counts twice here and the resume steps down again
+        size_t free_vram = 0;
         for (ggml_backend_t backend : backend_ptrs) {
             if (backend == backend_tsplit_sampler) { continue; }
             auto * d = ggml_backend_get_device(backend);
             if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                ggml_backend_dev_memory(d, &free_vram, &total_vram);
-                break;
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(d, &f, &t);
+                free_vram += f;
             }
         }
         const size_t gap = b1_ctx_moe_orig_size - cur_sz;
@@ -19558,6 +19561,13 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         const bool pp_usage = pp_layers && getrusage(RUSAGE_SELF, &pp_before) == 0;
 #endif
         const int32_t l1 = b1->range_end(l0);
+        // debug: LLAMA_B1_DEBUG_FAIL_CALL=1 fails the first layer-major group of the process after its first range
+        static bool b1_fail_injected = false;
+        if (const char * fail = getenv("LLAMA_B1_DEBUG_FAIL_CALL"); fail && atoi(fail) != 0 && l0 > 0 && !b1_fail_injected) {
+            b1_fail_injected = true;
+            LLAMA_LOG_ERROR("%s: [B1] injected failure at layer %d\n", __func__, l0);
+            return false;
+        }
         b1->hand_over(l0, ub0, ub1); // [B1SPLIT] l0 is the first layer of the next GPU
         llama_b1 & part = b1->part(l0);
         if (!b1->layer_begin(l0) || !b1_kv_scratch_bind(l0, l1)) {

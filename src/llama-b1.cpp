@@ -2248,6 +2248,7 @@ void llama_b1::start_restore() {
             refill_one();
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: [B1SPLIT] background restore failed: %s\n", __func__, e.what());
+            stop_threads(); // its copy workers must be gone before the next release_plan()
         }
     });
 }
@@ -2310,6 +2311,12 @@ bool llama_b1::refill() {
 bool llama_b1::refill_one() {
     if (dirty_tensors.empty()) {
         return true;
+    }
+    // debug: LLAMA_B1_DEBUG_FAIL_RESTORE=1 makes the first restore of the process fail like a read error
+    static std::atomic<int> injected{0};
+    if (b1_env_int("LLAMA_B1_DEBUG_FAIL_RESTORE", 0) != 0 && injected++ == 0) {
+        LLAMA_LOG_ERROR("%s: [B1] injected restore failure, %zu tensors stay dirty\n", __func__, dirty_tensors.size());
+        return false;
     }
     const int64_t t0 = ggml_time_us();
 
