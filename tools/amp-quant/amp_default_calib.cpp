@@ -660,10 +660,20 @@ static void populate_domain_segment(
             if (pick_mt) {
                 const auto & tr = kAgenticMultiTurnTraces[(section_id + (size_t) (xorshift64(rng) % n_mt)) % n_mt];
                 seg_out.text += "\n### " + topic_hdr + "\n\n";
+                bool hdr_done = false;
                 for (size_t ti = 0; ti < tr.n_turns; ++ti) {
                     std::string body = tr.turns[ti].content;
-                    if (ti == 0 && std::string(tr.turns[ti].role) == "user") {
+                    if (std::string(tr.turns[ti].role) == "system") {
+                        // A trace's own system turn (its tool schema) joins the segment's leading system prompt:
+                        // a system message in the middle of the conversation breaks user/assistant alternation
+                        // and is rejected by many chat templates.
+                        seg_out.chat_turns.front().content += "\n\n" + body;
+                        seg_out.text += body + "\n";
+                        continue;
+                    }
+                    if (!hdr_done && std::string(tr.turns[ti].role) == "user") {
                         body = "[" + topic_hdr + "]\n" + body;
+                        hdr_done = true;
                     }
                     // Strictly alternate user / assistant turns
                     if (!seg_out.chat_turns.empty() && seg_out.chat_turns.back().role == tr.turns[ti].role) {
