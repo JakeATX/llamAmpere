@@ -21747,6 +21747,46 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     return m.end - i - 1;
 }
 
+// gate + up + SWIGLU of one row whose weights are two different K-quant types: the generic GLU fusion wants one type.
+// Returns the nodes to skip after i.
+static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 2]->op != GGML_OP_GLU ||
+            !ggml_cuda_amp_mv_on(ctx.device) || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a = cgraph->nodes[i];
+    const ggml_tensor * b = cgraph->nodes[i + 1];
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a)) || a->src[1] != b->src[1] || gate->src[0]->type == up->src[0]->type ||
+            !ggml_cuda_amp_glu_types(up->src[0]->type, gate->src[0]->type, ggml_get_glu_op(glu)) ||
+            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
+        return 0;
+    }
+    for (const ggml_tensor * mm : { gate, up }) {
+        const ggml_tensor * w = mm->src[0];
+        if (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_cuda_amp_plain_weight(w) ||
+                !ggml_cuda_amp_mv_can(ctx, w, mm->src[1])) {
+            return 0;
+        }
+    }
+    // glu may lie on the bytes of the activation: the launch reads the quantized copy, made before it
+    if (glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu)) {
+        return 0;
+    }
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.gate      = gate->src[0];
+    fusion.glu_op    = ggml_get_glu_op(glu);
+    fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
+    if (!ggml_cuda_amp_mv_try(ctx, up->src[0], up->src[1], glu, &fusion)) {
+        return 0;
+    }
+    ctx.fusion_stats.mul_mat_glu++;
+    return 2;
+}
+
 // RMS_NORM + MUL of one row whose next reader is an amp-mv weight: one launch norms, scales and writes the activation
 static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                    const int look_skip_begin, const int look_skip_end) {
@@ -22836,6 +22876,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT) {
+        const int n_glu = ggml_cuda_try_fuse_amp_glu(*cuda_ctx, cgraph, i);
+        if (n_glu > 0) {
+            return n_glu;
+        }
         const int n_amp = ggml_cuda_try_fuse_amp_group(*cuda_ctx, cgraph, i);
         if (n_amp > 0) {
             return n_amp;
