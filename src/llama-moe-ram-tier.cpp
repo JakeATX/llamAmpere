@@ -1,4 +1,5 @@
 #include "llama-moe-ram-tier.h"
+#include "llama-moe-vtier.h"
 
 #include "ggml-backend.h"
 
@@ -567,7 +568,7 @@ static ram_file_handle ram_open_mirror(ram_file_handle primary, const char * mir
 }
 
 static bool pread_handle_into(ram_file_handle h, bool direct, size_t f, size_t len,
-                              void * dst, size_t & done_out) {
+                              void * dst, size_t & done_out, const std::function<void()> * before_copy = nullptr) {
     done_out = 0;
     const size_t fa   = f & ~(ram_tier_align - 1);
     const size_t fe   = align_up(f + len, ram_tier_align);
@@ -614,6 +615,9 @@ static bool pread_handle_into(ram_file_handle h, bool direct, size_t f, size_t l
 #endif
     if (fa + done < f + len) {
         return false;
+    }
+    if (before_copy) {
+        (*before_copy)(); // [VTIER] dst may be written only now (its old bytes are being demoted)
     }
     memcpy(dst, bounce + (f - fa), len);
     return true;
@@ -677,6 +681,202 @@ struct llama_moe_ram_tier::impl {
     std::unordered_map<int32_t, std::vector<float>> admit_est; // set_admit_estimate(): layer -> per-expert estimate
     std::vector<float> score; // per entry: frequency score for read(..., admit) (add_scores / ensure touches)
     std::vector<ram_pool> pools;
+    // [VTIER] LLAMA_MOE_VTIER: victims go to a store on a second card and are read back from it before the drive
+    std::unique_ptr<llama_moe_vtier> vt;
+    int64_t last_evicted = -1; // entry the last find_*victim_locked() call evicted (-1: none). Caller holds mtx.
+
+    // [VTIER] the evicted entry's bytes, still in src (its old slot), go to the store. Called before the slot is written.
+    std::vector<uint8_t> evict_n; // [VTIER] evictions per entry (LLAMA_MOE_VTIER_DEMOTE_EVICTS), written under mtx
+
+    // [VTIER] LLAMA_MOE_VTIER_TRACE=<file>: the events a store sees (evictions, the reads that could be served from it,
+    // RAM hits, admissions), as 32-byte records, so store policies can be replayed offline
+    // (scripts/moe-vtier-replay.py). Works with or without a store. Kinds: M region map (entry = first id, len = stride,
+    // off = n_expert, dur_us = layer, site = pool), E eviction, L read that asks the store (flags bit0 take, bit1 served
+    // by the store, bit2 failed; dur_us = its time), H RAM hit, A admitted by B1 (the pool holds it again), T epoch.
+    // Sites: 1 decode miss, 2 prefill, 3 stream into pool, 4 stream scratch, 6 B1 piece, 7 B1 admission.
+    struct trace_rec {
+        uint64_t t_ns;
+        uint32_t entry, len, off, dur_us;
+        float    score;
+        uint8_t  kind, site, evn, flags;
+    };
+    static_assert(sizeof(trace_rec) == 32, "trace record layout");
+    struct tracer {
+        FILE * f = nullptr;
+        std::mutex m;
+        std::vector<trace_rec> buf;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), t_flush = t0;
+        uint64_t n = 0;
+        ~tracer() { flush(); if (f) { fclose(f); } }
+        void flush() {
+            if (f && !buf.empty()) {
+                fwrite(buf.data(), sizeof(trace_rec), buf.size(), f);
+                fflush(f);
+            }
+            buf.clear();
+            t_flush = std::chrono::steady_clock::now();
+        }
+        void add(char kind, uint8_t site, uint32_t entry, uint32_t off, uint32_t len, uint32_t dur_us, float score,
+                 uint8_t evn, uint8_t flags) {
+            std::lock_guard<std::mutex> lk(m);
+            trace_rec r;
+            r.t_ns   = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            r.entry  = entry;
+            r.len    = len;
+            r.off    = off;
+            r.dur_us = dur_us;
+            r.score  = score;
+            r.kind   = (uint8_t) kind;
+            r.site   = site;
+            r.evn    = evn;
+            r.flags  = flags;
+            buf.push_back(r);
+            n++;
+            if (buf.size() >= 8192) {
+                flush();
+            }
+        }
+        void maybe_flush() {
+            std::lock_guard<std::mutex> lk(m);
+            if (std::chrono::steady_clock::now() - t_flush > std::chrono::milliseconds(500)) {
+                flush();
+            }
+        }
+    };
+    std::unique_ptr<tracer> tr;
+    uint8_t tr_site = 0; // site of the caller holding mtx, for the evictions it causes
+    // caller holds mtx (reads score / evict_n)
+    void trace_locked(char kind, uint8_t site, int64_t id, size_t off, size_t len, uint32_t dur_us = 0, uint8_t flags = 0) {
+        if (tr && id >= 0) {
+            tr->add(kind, site, (uint32_t) id, (uint32_t) off, (uint32_t) len, dur_us,
+                    (size_t) id < score.size() ? score[(size_t) id] : 0.0f,
+                    (size_t) id < evict_n.size() ? evict_n[(size_t) id] : 0, flags);
+        }
+    }
+    // without mtx: no score / eviction count
+    void trace_free(char kind, uint8_t site, int64_t id, size_t off, size_t len, uint32_t dur_us, uint8_t flags) {
+        if (tr && id >= 0) {
+            tr->add(kind, site, (uint32_t) id, (uint32_t) off, (uint32_t) len, dur_us, -1.0f, 0, flags);
+        }
+    }
+    static uint32_t us_since(std::chrono::steady_clock::time_point t) {
+        return (uint32_t) std::min<int64_t>(UINT32_MAX, std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t).count());
+    }
+
+    // [VTIER] policy knobs (read once)
+    struct vt_policy {
+        long     min_ev   = ram_env_long("LLAMA_MOE_VTIER_DEMOTE_EVICTS", 1, 1, 255);
+        float    min_sc   = [] { const char * e = getenv("LLAMA_MOE_VTIER_DEMOTE_SCORE"); return e && *e ? (float) atof(e) : 0.0f; }();
+        bool     fill     = ram_env_long("LLAMA_MOE_VTIER_FILL", 0, 0, 1) == 1;        // no filter while the store has room
+        bool     freq     = ram_env_long("LLAMA_MOE_VTIER_ADMIT_FREQ", 0, 0, 1) == 1;  // newcomer must beat the store's LRU
+        bool     keep     = ram_env_long("LLAMA_MOE_VTIER_KEEP", 0, 0, 1) == 1;        // inclusive: hits stay in the store
+        uint32_t sites    = (uint32_t) ram_env_long("LLAMA_MOE_VTIER_DEMOTE_SITES", 0xff, 0, 0xff); // bit s: site s demotes
+    };
+    static const vt_policy & vtp() { static const vt_policy p; return p; }
+
+    // [VTIER] reads per entry that had to ask the store (RAM-tier misses), halved every 8 x entries counts (aging)
+    std::unique_ptr<std::atomic<uint16_t>[]> missc;
+    std::atomic<uint64_t> miss_total{0};
+    void note_miss(int64_t id) {
+        if (!missc || id < 0 || (size_t) id >= entries.size()) {
+            return;
+        }
+        std::atomic<uint16_t> & c = missc[(size_t) id];
+        const uint16_t v = c.load(std::memory_order_relaxed);
+        if (v < UINT16_MAX) {
+            c.store((uint16_t) (v + 1), std::memory_order_relaxed);
+        }
+        if (miss_total.fetch_add(1, std::memory_order_relaxed) + 1 >= 8 * (uint64_t) entries.size()) {
+            miss_total.store(0, std::memory_order_relaxed);
+            for (size_t i = 0; i < entries.size(); ++i) {
+                missc[i].store((uint16_t) (missc[i].load(std::memory_order_relaxed) / 2), std::memory_order_relaxed);
+            }
+        }
+    }
+    uint16_t misses_of(uint64_t id) const {
+        return missc && id < entries.size() ? missc[(size_t) id].load(std::memory_order_relaxed) : 0;
+    }
+
+    void vt_demote(int64_t vic, const char * src, uint8_t site = 0) {
+        if (vt && vic >= 0 && (size_t) vic < entries.size()) {
+            const vt_policy & P = vtp();
+            const ram_region & r = regions[entries[(size_t) vic].region];
+            if (site < 8 && !(P.sites & (1u << site))) {
+                vt->note_filtered();
+                return;
+            }
+            uint64_t lru = UINT64_MAX;
+            const bool full = (P.fill || P.freq) && vt->victim((uint32_t) r.pool_idx, lru);
+            if (P.fill && !full) {
+                vt->put((uint32_t) r.pool_idx, (uint64_t) vic, src, r.stride); // room left: every victim is welcome
+                return;
+            }
+            // which victims are worth the card: from their Nth eviction on (they come back), or a high enough score
+            if ((P.min_ev > 1 && (size_t) vic < evict_n.size() && evict_n[(size_t) vic] < P.min_ev) ||
+                    (P.min_sc > 0.0f && (size_t) vic < score.size() && score[(size_t) vic] < P.min_sc) ||
+                    (P.freq && full && lru != UINT64_MAX && misses_of((uint64_t) vic) <= misses_of(lru))) {
+                vt->note_filtered();
+                return;
+            }
+            vt->put((uint32_t) r.pool_idx, (uint64_t) vic, src, r.stride);
+        }
+    }
+    // [VTIER] one whole expert into dst: from the store when it has it (take: the entry leaves it, dst is a pool slot),
+    // else from the drive. false = the drive read failed.
+    bool load_expert(const ram_region & r, int64_t e, char * dst, uint64_t & nr, bool take, uint8_t site = 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        note_miss(r.first + e);
+        take = take && !vtp().keep; // [VTIER] LLAMA_MOE_VTIER_KEEP=1: the store keeps its copy
+        if (vt && vt->get((uint64_t) (r.first + e), 0, r.stride, dst, take)) {
+            trace_free('L', site, r.first + e, 0, r.stride, us_since(t0), (uint8_t) ((take ? 1 : 0) | 2));
+            return true;
+        }
+        const bool ok = read_region_into(r, (size_t) e * r.stride, r.stride, dst, nr);
+        trace_free('L', site, r.first + e, 0, r.stride, us_since(t0), (uint8_t) ((take ? 1 : 0) | (ok ? 0 : 4)));
+        return ok;
+    }
+    // [VTIER] [o, o + n) of region r into out: the experts the store holds from it (they stay there), the runs between
+    // them from the drive
+    bool read_run(const ram_region & r, size_t o, size_t n, char * out, uint64_t & nr, uint64_t & from_vt) {
+        if (missc) {
+            for (int64_t e = (int64_t) (o / r.stride); (size_t) e * r.stride < o + n; ++e) {
+                note_miss(r.first + e);
+            }
+        }
+        if (tr && !vt) {
+            // [VTIER] trace: one record per expert of the run; the drive part is read as one run, so its time is not split
+            for (size_t a = o; a < o + n;) {
+                const int64_t e = (int64_t) (a / r.stride);
+                const size_t b = std::min(o + n, (size_t) (e + 1) * r.stride);
+                trace_free('L', 6, r.first + e, a - (size_t) e * r.stride, b - a, 0, 0);
+                a = b;
+            }
+        }
+        if (!vt) {
+            return read_region_into(r, o, n, out, nr);
+        }
+        size_t miss_o = o, miss_n = 0;
+        for (size_t a = o; a < o + n;) {
+            const int64_t e = (int64_t) (a / r.stride);
+            const size_t b = std::min(o + n, (size_t) (e + 1) * r.stride);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (vt->get((uint64_t) (r.first + e), a - (size_t) e * r.stride, b - a, out + (a - o), false)) {
+                trace_free('L', 6, r.first + e, a - (size_t) e * r.stride, b - a, us_since(t0), 2);
+                from_vt += b - a;
+                if (miss_n > 0 && !read_region_into(r, miss_o, miss_n, out + (miss_o - o), nr)) {
+                    return false;
+                }
+                miss_n = 0;
+                miss_o = b;
+            } else {
+                trace_free('L', 6, r.first + e, a - (size_t) e * r.stride, b - a, 0, 0);
+                miss_n += b - a;
+            }
+            a = b;
+        }
+        return miss_n == 0 || read_region_into(r, miss_o, miss_n, out + (miss_o - o), nr);
+    }
 
     // Deduplicated per-shard OS file handles (O(shards) instead of O(tensors); avoids ulimit -n EMFILE on 552B B2 models).
     struct shared_handle {
@@ -766,7 +966,8 @@ struct llama_moe_ram_tier::impl {
         }
     }
 
-    bool read_region_into(const ram_region & r, size_t offset_in_region, size_t len, void * dst, uint64_t & bytes_read_out) {
+    bool read_region_into(const ram_region & r, size_t offset_in_region, size_t len, void * dst, uint64_t & bytes_read_out,
+                          const std::function<void()> * before_copy = nullptr) {
         const size_t f    = r.file_offset + offset_in_region;
         const size_t fa   = f & ~(ram_tier_align - 1);
         const size_t fe   = align_up(f + len, ram_tier_align);
@@ -776,7 +977,7 @@ struct llama_moe_ram_tier::impl {
         size_t done = 0;
         bool ok = pread_handle_into(d0 == 1 ? r.mirror_handle : r.handle,
                                     d0 == 1 ? r.mirror_direct : r.direct,
-                                    f, len, dst, done);
+                                    f, len, dst, done, before_copy);
         release_drive(d0, span, done, ok);
         if (d0 == 1) {
             note_mirror_result(ok);
@@ -788,7 +989,7 @@ struct llama_moe_ram_tier::impl {
             size_t done2 = 0;
             ok = pread_handle_into(d1 == 1 ? r.mirror_handle : r.handle,
                                    d1 == 1 ? r.mirror_direct : r.direct,
-                                   f, len, dst, done2);
+                                   f, len, dst, done2, before_copy);
             release_drive(d1, span, done2, ok);
             if (d1 == 1) {
                 note_mirror_result(ok);
@@ -816,6 +1017,7 @@ struct llama_moe_ram_tier::impl {
     }
 
     ~impl() {
+        vt.reset();
         release_pools();
         for (auto & r : regions) {
             release_region_locked(r);
@@ -949,9 +1151,22 @@ struct llama_moe_ram_tier::impl {
         return &r;
     }
 
+    // [VTIER] an entry left its slot: count it (LLAMA_MOE_VTIER_DEMOTE_EVICTS) and trace it. A CLOCK victim (held
+    // layers, decode fallback) counts 2, an admission victim 1: that is how LLAMA_MOE_VTIER_DEMOTE_EVICTS=2 was measured
+    // and deployed; LLAMA_MOE_VTIER_EVICTS_COMPAT=0 counts every eviction once. Caller holds mtx.
+    void note_evict_locked(int64_t vic_id, uint8_t admit_fn) {
+        static const bool compat = ram_env_long("LLAMA_MOE_VTIER_EVICTS_COMPAT", 1, 0, 1) == 1;
+        if ((size_t) vic_id < evict_n.size()) {
+            const int add = (compat && !admit_fn) ? 2 : 1;
+            evict_n[(size_t) vic_id] = (uint8_t) std::min(255, evict_n[(size_t) vic_id] + add);
+        }
+        trace_locked('E', tr_site, vic_id, 0, regions[entries[(size_t) vic_id].region].stride, 0, admit_fn);
+    }
+
     // 2-bit CLOCK victim selection within pool `p`. Never evicts loading, pinned, or current-epoch slots.
     // Returns slot index >= 0, or -1 if every slot in `p` is currently protected. Caller holds mtx.
     int32_t find_victim_locked(ram_pool & p) {
+        last_evicted = -1;
         if (p.n_slots == 0 || p.base == nullptr) {
             return -1;
         }
@@ -991,6 +1206,8 @@ struct llama_moe_ram_tier::impl {
             sl.entry_id = -1;
             st.evictions++;
             st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
+            last_evicted = vic_id;
+            note_evict_locked(vic_id, 0);
             return (int32_t) s;
         }
         return -1;
@@ -1000,6 +1217,7 @@ struct llama_moe_ram_tier::impl {
     // CLOCK hand (loading / pinned / current-epoch slots are skipped, ref bits untouched) when it scores below
     // `s_new`; -1 = rejected. Caller holds mtx.
     int32_t find_admit_victim_locked(ram_pool & p, float s_new, size_t scan) {
+        last_evicted = -1;
         if (p.n_slots == 0 || p.base == nullptr) {
             return -1;
         }
@@ -1054,6 +1272,8 @@ struct llama_moe_ram_tier::impl {
         entries[(size_t) vic_id].slot = -1;
         sl.entry_id = -1;
         st.evictions++;
+        last_evicted = vic_id;
+        note_evict_locked(vic_id, 1);
         return (int32_t) best;
     }
 
@@ -1061,6 +1281,7 @@ struct llama_moe_ram_tier::impl {
         int64_t entry_id;
         size_t  pool_idx;
         int32_t slot;
+        int64_t victim = -1; // [VTIER] entry evicted from the slot: demoted before the slot is loaded
     };
 
     void execute_loads(const std::vector<load_job> & load, bool count_prefill) {
@@ -1068,16 +1289,71 @@ struct llama_moe_ram_tier::impl {
             return;
         }
         std::lock_guard<std::mutex> lp(mtx_pool);
+        const uint8_t site = count_prefill ? 2 : 1; // [VTIER] trace
         std::atomic<uint64_t> nread{0}, nfail{0};
         std::vector<std::function<void()>> jobs;
-        jobs.reserve(load.size());
-        for (const load_job & lj : load) {
+        jobs.reserve(load.size() * 2);
+        // [VTIER] LLAMA_MOE_VTIER_DEMOTE_OVERLAP=1: the demotions run as jobs of their own, queued before the loads, and a
+        // load from the drive writes its slot only once that slot's demotion is done, so the copy out overlaps the read
+        static const bool overlap = ram_env_long("LLAMA_MOE_VTIER_DEMOTE_OVERLAP", 0, 0, 1) == 1;
+        std::unique_ptr<std::atomic<bool>[]> demoted;
+        std::mutex mtx_dem;
+        std::condition_variable cv_dem;
+        if (vt && overlap) {
+            demoted.reset(new std::atomic<bool>[load.size()]);
+            for (size_t i = 0; i < load.size(); ++i) {
+                demoted[i] = load[i].victim < 0;
+                if (load[i].victim >= 0) {
+                    const ram_region * r = &regions[entries[(size_t) load[i].entry_id].region];
+                    char * dst = pools[load[i].pool_idx].slot_ptr(load[i].slot);
+                    (void) r;
+                    const int64_t vic = load[i].victim;
+                    std::atomic<bool> * flag = &demoted[i];
+                    jobs.emplace_back([this, vic, dst, flag, site, &mtx_dem, &cv_dem] {
+                        vt_demote(vic, dst, site);
+                        std::lock_guard<std::mutex> lk(mtx_dem);
+                        flag->store(true);
+                        cv_dem.notify_all();
+                    });
+                }
+            }
+        }
+        for (size_t li = 0; li < load.size(); ++li) {
+            const load_job & lj = load[li];
             const ram_region * r = &regions[entries[(size_t) lj.entry_id].region];
             const int64_t e = lj.entry_id - r->first;
             char * dst = pools[lj.pool_idx].slot_ptr(lj.slot);
-            jobs.emplace_back([this, r, e, dst, &nread, &nfail] {
+            const int64_t vic = lj.victim;
+            std::atomic<bool> * flag = demoted ? &demoted[li] : nullptr;
+            jobs.emplace_back([this, r, e, dst, vic, flag, site, &mtx_dem, &cv_dem, &nread, &nfail] {
                 uint64_t nr = 0;
-                if (!read_region_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
+                if (flag) {
+                    const std::function<void()> wait = [&] {
+                        std::unique_lock<std::mutex> lk(mtx_dem);
+                        cv_dem.wait(lk, [&] { return flag->load(); });
+                    };
+                    bool ok = false;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    note_miss(r->first + e);
+                    if (vt->contains((uint64_t) (r->first + e))) {
+                        wait();
+                        ok = vt->get((uint64_t) (r->first + e), 0, r->stride, dst, !vtp().keep);
+                    }
+                    if (ok) {
+                        trace_free('L', site, r->first + e, 0, r->stride, us_since(t0), 3);
+                    } else if (!read_region_into(*r, (size_t) e * r->stride, r->stride, dst, nr, &wait)) {
+                        wait();
+                        memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
+                        nfail++;
+                        trace_free('L', site, r->first + e, 0, r->stride, us_since(t0), 5);
+                    } else {
+                        trace_free('L', site, r->first + e, 0, r->stride, us_since(t0), 1);
+                    }
+                    nread += nr;
+                    return;
+                }
+                vt_demote(vic, dst, site);
+                if (!load_expert(*r, e, dst, nr, true, site)) {
                     memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
                     nfail++;
                 }
@@ -1115,6 +1391,7 @@ struct llama_moe_ram_tier::impl {
             if (!is_finalized) {
                 return want.size();
             }
+            tr_site = 1;
             for (int64_t id : want) {
                 if (id < 0 || (size_t) id >= entries.size()) {
                     continue;
@@ -1133,6 +1410,7 @@ struct llama_moe_ram_tier::impl {
                         sl.ref_bits++;
                     }
                     st.hits++;
+                    trace_locked('H', 1, id, 0, r.stride);
                 } else if (en.loading) {
                     if (en.slot >= 0) {
                         p.slots[(size_t) en.slot].epoch = cur_epoch;
@@ -1155,7 +1433,7 @@ struct llama_moe_ram_tier::impl {
                     regions[en.region].used_slots++;
                     st.misses++;
                     st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
-                    load.push_back({ id, r.pool_idx, s });
+                    load.push_back({ id, r.pool_idx, s, last_evicted });
                 }
             }
         }
@@ -1486,6 +1764,48 @@ bool llama_moe_ram_tier::finalize(bool try_pin) {
     P.st.n_pools     = P.pools.size();
     P.st.pinned      = all_pinned;
     P.is_finalized   = true;
+    if (!P.vt && getenv("LLAMA_MOE_VTIER") != nullptr) {
+        // [VTIER] one store class per pool, sized in proportion to the pool
+        std::vector<size_t> slot_bytes, weight;
+        for (const auto & pool : P.pools) {
+            slot_bytes.push_back(pool.slot_bytes);
+            weight.push_back(pool.alloc_bytes);
+        }
+        P.vt = llama_moe_vtier::from_env(slot_bytes, weight);
+        if (P.vt) {
+            P.evict_n.assign(P.entries.size(), 0);
+            if (impl::vtp().freq) {
+                P.missc.reset(new std::atomic<uint16_t>[P.entries.size()]);
+                for (size_t i = 0; i < P.entries.size(); ++i) {
+                    P.missc[i].store(0, std::memory_order_relaxed);
+                }
+            }
+            const impl::vt_policy & vp = impl::vtp();
+            fprintf(stderr, "%s: [VTIER] policy: demote from eviction %ld%s%s%s%s, sites 0x%02x\n", __func__, vp.min_ev,
+                    vp.min_sc > 0.0f ? ", score filter" : "", vp.fill ? ", every victim while the store has room" : "",
+                    vp.freq ? ", only victims missed more often than the store's LRU" : "",
+                    vp.keep ? ", inclusive (hits stay)" : "", (unsigned) vp.sites);
+        }
+    }
+    if (!P.tr) {
+        if (const char * path = getenv("LLAMA_MOE_VTIER_TRACE"); path && *path) {
+            auto t = std::make_unique<impl::tracer>();
+            t->f = fopen(path, "wb");
+            if (t->f) {
+                P.tr = std::move(t);
+                P.evict_n.assign(P.entries.size(), 0);
+                for (const auto & r : P.regions) {
+                    if (r.live) {
+                        P.tr->add('M', (uint8_t) r.pool_idx, (uint32_t) r.first, (uint32_t) r.n_expert, (uint32_t) r.stride,
+                                  (uint32_t) r.layer, 0.0f, 0, 0);
+                    }
+                }
+                fprintf(stderr, "%s: [VTIER] tracing the tier's events to %s\n", __func__, path);
+            } else {
+                fprintf(stderr, "%s: [VTIER] LLAMA_MOE_VTIER_TRACE: cannot open %s\n", __func__, path);
+            }
+        }
+    }
     return true;
 }
 
@@ -1587,6 +1907,9 @@ void llama_moe_ram_tier::remove(const void * owner) {
         P.by_host.erase((uintptr_t) r.host);
         P.release_region_locked(r);
     }
+    if (P.vt) {
+        P.vt->clear(); // its keys are entry ids of the regions just removed
+    }
     if (P.by_host.empty()) {
         P.by_layer.clear();
         P.release_pools();
@@ -1656,6 +1979,10 @@ std::vector<std::pair<void *, size_t>> llama_moe_ram_tier::pin_ranges() const {
 void llama_moe_ram_tier::epoch() {
     std::lock_guard<std::mutex> lk(pimpl->mtx);
     pimpl->cur_epoch++;
+    if (pimpl->tr) {
+        pimpl->tr->add('T', 0, 0, 0, 0, 0, 0.0f, 0, 0);
+        pimpl->tr->maybe_flush();
+    }
 }
 
 void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges) {
@@ -1753,6 +2080,7 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
                 p.slots[(size_t) en.slot].epoch = P.cur_epoch;
                 out[i] = p.slot_ptr(en.slot) + inner_off;
                 P.st.hits++;
+                P.trace_locked('H', 3, id, inner_off, len);
                 continue;
             }
             if (en.loading) {
@@ -1833,7 +2161,7 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
             char * dst = P.pools[lj.pool_idx].slot_ptr(lj.slot);
             jobs.emplace_back([&P, r, e, dst, &nread, &nfail] {
                 uint64_t nr = 0;
-                if (!P.read_region_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
+                if (!P.load_expert(*r, e, dst, nr, true, 3)) {
                     memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
                     nfail++;
                 }
@@ -1843,7 +2171,7 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
         for (const auto & sj : stream_loads) {
             jobs.emplace_back([&P, sj, &nread, &nfail] {
                 uint64_t nr = 0;
-                if (!P.read_region_into(*sj.r, (size_t) sj.e * sj.r->stride, sj.r->stride, sj.dst, nr)) {
+                if (!P.load_expert(*sj.r, sj.e, sj.dst, nr, false, 4)) {
                     memcpy(sj.dst, sj.r->host + (size_t) sj.e * sj.r->stride, sj.r->stride);
                     nfail++;
                 }
@@ -1993,6 +2321,7 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
                 pinned.emplace_back(r->pool_idx, en.slot);
                 ram_ptr = pool.slot_ptr(en.slot) + (o % r->stride);
                 P.st.hits++;
+                P.trace_locked('H', 6, r->first + e, o % r->stride, end - o);
             }
             if (ram_ptr == nullptr && !segs.empty() && segs.back().ram_ptr == nullptr &&
                     segs.back().o + segs.back().n == o) {
@@ -2013,10 +2342,10 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
             memcpy(out, s.ram_ptr, s.n);
             continue;
         }
-        uint64_t nr = 0;
-        if (P.read_region_into(*r, s.o, s.n, out, nr)) {
+        uint64_t nr = 0, from_vt = 0;
+        if (P.read_run(*r, s.o, s.n, out, nr, from_vt)) {
             nread   += nr;
-            ndirect += s.n;
+            ndirect += s.n - from_vt; // [VTIER] bytes the store served are not streamed from the drive
         } else {
             memcpy(out, r->host + s.o, s.n);
             nread += nr;
@@ -2028,6 +2357,7 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
     if (admit && P.is_finalized) {
         // [B1] frequency admission: each whole expert of a storage segment, from the bytes now in dst
         std::vector<std::pair<int64_t, int32_t>> adm; // (expert index in region, slot)
+        std::vector<int64_t> adm_vic;                 // [VTIER] the entry each admission evicted (-1: none)
         {
             std::lock_guard<std::mutex> lk(P.mtx);
             ram_pool & pool = P.pools[r->pool_idx];
@@ -2044,6 +2374,7 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
                         continue;
                     }
                     const float s_new = P.score[(size_t) id] + (est && (size_t) e < est->size() ? (*est)[(size_t) e] : 0.0f);
+                    P.tr_site = 7;
                     const int32_t sidx = P.find_admit_victim_locked(pool, s_new, scan);
                     if (sidx < 0) {
                         P.st.admit_rejected++;
@@ -2058,11 +2389,18 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
                     en.loading  = true;
                     P.regions[en.region].used_slots++;
                     adm.emplace_back(e, sidx);
+                    adm_vic.push_back(P.last_evicted);
+                    P.trace_locked('A', 7, id, 0, r->stride);
                 }
             }
         }
-        for (const auto & [e, sidx] : adm) {
+        for (size_t ai = 0; ai < adm.size(); ++ai) {
+            const auto & [e, sidx] = adm[ai];
+            P.vt_demote(adm_vic[ai], P.pools[r->pool_idx].slot_ptr(sidx), 7);
             memcpy(P.pools[r->pool_idx].slot_ptr(sidx), (const char *) dst + ((size_t) e * r->stride - o0), r->stride);
+            if (P.vt && !impl::vtp().keep) {
+                P.vt->erase((uint64_t) (r->first + e)); // the pool holds it now
+            }
         }
         if (!adm.empty()) {
             {
@@ -2192,6 +2530,9 @@ void llama_moe_ram_tier::print_stats(const char * tag) const {
                 tag,
                 (unsigned long long) s.primary_reads, pri_pct, s.primary_bytes / gib, s.primary_ema_bw / gib,
                 (unsigned long long) s.mirror_reads,  mir_pct, s.mirror_bytes  / gib, s.mirror_ema_bw  / gib);
+    }
+    if (pimpl->vt) {
+        pimpl->vt->print_stats(tag);
     }
 }
 

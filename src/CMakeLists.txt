@@ -80,6 +80,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-arena.cpp
     llama-moe-ram-tier.cpp
     llama-moe-ram-tier-setup.cpp
+    llama-moe-vtier.cpp
     llama-moe-nvme.cpp
     llama-moe-nvme-stripe.cpp
     llama-moe-nvme-setup.cpp
