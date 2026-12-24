@@ -2231,7 +2231,7 @@ void llama_b1::start_restore() {
     if (restore_thread.joinable() || dirty_tensors.empty()) {
         return;
     }
-    LLAMA_LOG_INFO("%s: [B1SPLIT] restoring %zu lent tensors in the background\n", __func__, dirty_tensors.size());
+    LLAMA_LOG_WARN("%s: [B1SPLIT] restoring %zu lent tensors in the background\n", __func__, dirty_tensors.size());
     restore_thread = std::thread([this] {
         try {
             refill_one();
