@@ -1,15 +1,15 @@
 // The Ampere paths of plain weights must not be less accurate than the generic kernels: one-row mat-vecs (ggml-cuda/amp-mv.cuh), 2 to 8 rows
-// (amp-mt.cuh), prompt mat-muls (amp-mm.cuh) and decode attention (amp-attn.cuh).
+// (amp-mt.cuh), prompt mat-muls (amp-mm.cuh), decode and prompt attention (amp-attn.cuh, amp-fa.cuh).
 //
 // Every case runs a small graph on the GPU backend twice, in forked children (the switches are read once per process): with
-// GGML_CUDA_AMP_MV, _MT, _MM and _ATTN = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
+// GGML_CUDA_AMP_MV, _MT, _MM, _ATTN and _FA = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
 // it has no activation quantization. Reported per output: NMSE of the old path, of the new path and of the CPU backend with the
 // quantized weights. One product (mv, glu) fails if the new NMSE is more than 1% above the old one: both quantize the same activation.
 // The outputs of a layer sit behind several quantizations whose roundings differ, so one case scatters by +-25%: they fail together,
 // if the geometric mean of new/old is above 1.03, or alone above 1.5.
 //   mv    y = W x + b                        glu   y = GLU(Wg x, Wu x)      x: `cols` rows
 //   layer o = Wo a + r, norm, GLU FFN + o, norm, Q / K / V with bias, rotation, F16 cache writes: every launch of the path
-//   attn  one query token against F16 K / V: head size K, rows cells, masks with holes; fails above 1.25 x the generic kernel
+//   attn  `cols` query tokens against F16 K / V: head size K, rows cells, masks with holes; fails above 1.25 x the generic kernel
 // Needs a CUDA device, skips without one.
 
 #include "ggml.h"
@@ -47,7 +47,7 @@ struct test_def {
     int         hkv = 0; // attn: KV heads, query heads per KV head, mask pattern
     int         r   = 0;
     int         mask = 0;
-    int64_t     cols = 1; // mv, glu: rows of x
+    int64_t     cols = 1; // mv, glu: rows of x, attn: query tokens
 };
 
 static std::vector<test_def> cases() {
@@ -87,6 +87,15 @@ static std::vector<test_def> cases() {
         for (int64_t cells : { 256, 1024, 7424, 20480 }) {
             for (const auto & h : heads) {
                 out.push_back({ "attn", GGML_TYPE_F16, D, cells, 0, false, GGML_TYPE_COUNT, h[0], h[1], m++ % 4 });
+            }
+        }
+    }
+    for (int64_t D : { 64, 128, 256 }) {
+        for (int64_t cells : { 256, 1280, 8192 }) {
+            for (int64_t n : { 96, 128, 333, 1024 }) {
+                const auto & h = heads[m % 8];
+                out.push_back({ "attn", GGML_TYPE_F16, D, cells, 0, false, GGML_TYPE_COUNT, h[0], h[1] > 1 ? h[1] : 2, m % 4, n });
+                ++m;
             }
         }
     }
@@ -188,18 +197,21 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             }
             p[i] = ggml_permute(cg, t, 0, 2, 1, 3);
         }
-        const auto & qv = gen(l, "q", D*H, ++seed, 1.5f);
-        ggml_tensor * q = ggml_new_tensor_3d(cw, GGML_TYPE_F32, D, 1, H);
-        inits.push_back({ q, std::vector<char>((const char *) qv.data(), (const char *) (qv.data() + D*H)) });
-        std::vector<float> mv(n);
-        for (int64_t i = 0; i < n; ++i) {
-            const bool hidden = c.mask == 0 ? i >= n - n/40 : c.mask == 1 ? i < n/2 || i % 7 == 3 : c.mask == 2 ? i != n/3 : false;
-            mv[i] = hidden ? -INFINITY : 0.0f;
+        const int64_t T = c.cols;
+        const auto & qv = gen(l, "q", D*H*T, ++seed, 1.5f);
+        ggml_tensor * q = ggml_new_tensor_3d(cw, GGML_TYPE_F32, D, T, H);
+        inits.push_back({ q, std::vector<char>((const char *) qv.data(), (const char *) (qv.data() + D*H*T)) });
+        std::vector<float> mv(n*T);
+        for (int64_t t = 0; t < T; ++t) { // 0: causal, 1: half of the cells and holes, 2: one cell, 3: all
+            for (int64_t i = 0; i < n; ++i) {
+                const bool hidden = c.mask == 0 ? i >= n - n/40 - (T - 1 - t) && i > 0 : c.mask == 1 ? i < n/2 || i % 7 == 3 : c.mask == 2 ? i != (n/3 + t) % n : false;
+                mv[t*n + i] = hidden ? -INFINITY : 0.0f;
+            }
         }
-        std::vector<ggml_fp16_t> mh(n);
-        ggml_fp32_to_fp16_row(mv.data(), mh.data(), n);
-        ggml_tensor * m = ggml_new_tensor_2d(cw, GGML_TYPE_F16, n, 1);
-        inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n)) });
+        std::vector<ggml_fp16_t> mh(n*T);
+        ggml_fp32_to_fp16_row(mv.data(), mh.data(), n*T);
+        ggml_tensor * m = ggml_new_tensor_2d(cw, GGML_TYPE_F16, n, T);
+        inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n*T)) });
         ggml_tensor * y = ggml_flash_attn_ext(cg, q, p[0], p[1], m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         ggml_prec_set_acc(y, GGML_PREC_F32);
         ggml_build_forward_expand(gf, y);
@@ -280,7 +292,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 
 static int g_engaged = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]")) {
         ++g_engaged;
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
@@ -308,6 +320,7 @@ static bool child(const char * amp, const char * path, int & engaged) {
             setenv("GGML_CUDA_AMP_MT", amp, 1);
             setenv("GGML_CUDA_AMP_MM", amp, 1);
             setenv("GGML_CUDA_AMP_ATTN", amp, 1);
+            setenv("GGML_CUDA_AMP_FA", amp, 1);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
@@ -385,7 +398,7 @@ int main() {
             }
             bad += !ok;
             ++n;
-            const std::string h = c.kind == "attn" ? std::to_string(c.hkv) + "x" + std::to_string(c.r) + (c.mask == 3 ? "" : "m" + std::to_string(c.mask)) : c.cols > 1 ? names[i] + ("x" + std::to_string(c.cols)) : names[i];
+            const std::string h = c.kind == "attn" ? std::to_string(c.hkv) + "x" + std::to_string(c.r) + (c.mask == 3 ? "" : "m" + std::to_string(c.mask)) + (c.cols > 1 ? "t" + std::to_string(c.cols) : "") : c.cols > 1 ? names[i] + ("x" + std::to_string(c.cols)) : names[i];
             printf("%-6s %-6s %-6s %6lld %6lld %-6s | %34.3e %10.3e %9.4f | %10.3e %s\n", c.kind.c_str(), ggml_type_name(c.type),
                     c.gate == GGML_TYPE_COUNT ? "" : ggml_type_name(c.gate), (long long) c.K, (long long) c.rows,
                     h.c_str(), eo/nr, en/nr, eo > 0 ? en/eo : 0.0, ec/nr, ok ? "" : "FAIL");
