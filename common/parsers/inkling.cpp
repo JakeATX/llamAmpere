@@ -152,7 +152,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
             auto tool_choice = p.choice();
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
                 std::string  quoted   = json(name).dump();
@@ -168,6 +168,20 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
 
         auto name  = p.until(tool_json);
         auto body  = tool_body(p.string_content('"'));
+        if (!inputs.tool_choice.allowed.empty()) {
+            // allowed_tools in auto mode (LLAMA_CHAT_UPSTREAM=1 from the server): the call may only name an allowed tool,
+            // spelled as in the required branch above; the default auto choice has no list and keeps the generic name
+            auto names      = p.choice();
+            auto json_names = p.choice();
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t, const json & tool) {
+                const std::string fname  = tool.at("function").at("name");
+                const std::string quoted = json(fname).dump();
+                names      |= p.literal(fname);
+                json_names |= p.literal(quoted.substr(1, quoted.size() - 2));
+            });
+            name = p.optional(names);
+            body = tool_body(json_names);
+        }
         auto next  = p.rule("tool-call", header + p.tool(name + tool_json + body));
         auto more  = inputs.parallel_tool_calls ? p.zero_or_more(next) : p.eps();
         auto calls = header + name + p.trigger_rule("tool-calls", tool_json, body + more);

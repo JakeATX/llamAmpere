@@ -527,6 +527,21 @@ void common_qwen4_dflash2_runtime_defaults(common_params & params) {
     if (!want_tune) {
         return;
     }
+    if (params.speculative.draft.dflash2_glimmer_tune) {
+        if (spec_env_is_off("LLAMA_GLIMMER_DFLASH2_TUNE")) {
+            params.speculative.draft.dflash2_glimmer_tune = false;
+            LOG_INF("speculative: Muse Glimmer DFlash 2 tuning defaults disabled (LLAMA_GLIMMER_DFLASH2_TUNE=0)\n");
+            return;
+        }
+        params.speculative.draft.dflash2_tune = true;
+        LOG_INF("speculative: Muse Glimmer DFlash 2 tuning defaults active (tscale=%.2f, cost_ema=%s, nucleus=%s, pipe=%s, lattice=%s)\n",
+                (double) params.speculative.draft.draft_temp_scale,
+                params.speculative.draft.cost_ema ? "on" : "off",
+                std::getenv("LLAMA_DSPINE_NUCLEUS") ? std::getenv("LLAMA_DSPINE_NUCLEUS") : "1",
+                std::getenv("LLAMA_DSPINE_PIPE") ? std::getenv("LLAMA_DSPINE_PIPE") : "1",
+                std::getenv("LLAMA_SPEC_LATTICE_PLAN") ? std::getenv("LLAMA_SPEC_LATTICE_PLAN") : "1");
+        return;
+    }
     if (spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
         LOG_INF("speculative: Qwen4 DFlash 2 tuning defaults disabled (LLAMA_QWEN4_DFLASH2_TUNE=0)\n");
         return;
@@ -1004,6 +1019,83 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params) {
     return true;
 }
 
+bool common_speculative_family_default_skip_mu_offload(const common_params & params, const std::string & arch) {
+    if (arch != "nemochonk" || params.n_parallel <= 1) {
+        return false;
+    }
+    if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
+            params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON ||
+            params.moe_cache.mode == COMMON_MOE_CACHE_MODE_SOFT) {
+        return true;
+    }
+    for (const auto & tbo : params.tensor_buft_overrides) {
+        if (tbo.pattern == nullptr) {
+            break;
+        }
+        if (tbo.buft != nullptr && ggml_backend_buft_is_host(tbo.buft) &&
+                (std::strstr(tbo.pattern, "exps") != nullptr || std::strstr(tbo.pattern, "ffn_") != nullptr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t common_speculative_min_expert_coverage_pct() {
+    const char * e = std::getenv("LLAMA_SPEC_MIN_EXPERT_COV_PCT");
+    if (e == nullptr || e[0] == '\0') {
+        return 28; // Nano, RTX 3090 Ti, drafter off vs on: 20% 67 vs 44 tok/s, 29% 77 vs 79, 37% 84 vs 105, 45% 90 vs 118
+    }
+    return std::max<int32_t>(0, std::min<int32_t>(100, std::atoi(e)));
+}
+
+bool common_speculative_should_skip_low_coverage(
+        const common_params_speculative & spec,
+        size_t host_expert_bytes,
+        size_t total_expert_bytes,
+        size_t cached_expert_bytes,
+        bool cache_status_known,
+        double * out_gpu_pct) {
+    if (out_gpu_pct != nullptr) {
+        *out_gpu_pct = 100.0;
+    }
+    if (ggml_defaults_legacy()) {
+        return false;
+    }
+    const int32_t min_pct = common_speculative_min_expert_coverage_pct();
+    if (min_pct <= 0) {
+        return false;
+    }
+    // Only auto-enabled defaults may be turned off; explicit user flags always win.
+    if (!(spec.auto_family_default || spec.auto_qwen4_dflash2)) {
+        return false;
+    }
+    // Only families whose expert cache keeps its boot size. Qwen4 grows it after the first prompt, so the
+    // boot share says nothing about decode. LLAMA_SPEC_MIN_EXPERT_COV_PCT applies the rule to every family.
+    const char * env_pct = std::getenv("LLAMA_SPEC_MIN_EXPERT_COV_PCT");
+    if (!spec.auto_coverage_rule && (env_pct == nullptr || env_pct[0] == '\0')) {
+        return false;
+    }
+    if (spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_TYPE |
+                         COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX |
+                         COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE)) {
+        return false;
+    }
+    if (spec.draft.eagle3 || (spec.draft.dflash && !spec.auto_qwen4_dflash2)) {
+        return false;
+    }
+    if (host_expert_bytes == 0 || total_expert_bytes == 0 || !cache_status_known) {
+        return false;
+    }
+    const size_t host_eff   = std::min(host_expert_bytes, total_expert_bytes);
+    const size_t gpu_perm   = total_expert_bytes - host_eff;
+    const size_t cached_eff = std::min(cached_expert_bytes, host_eff);
+    const double gpu_pct    = 100.0 * (double) (gpu_perm + cached_eff) / (double) total_expert_bytes;
+    if (out_gpu_pct != nullptr) {
+        *out_gpu_pct = gpu_pct;
+    }
+    return gpu_pct < (double) min_pct;
+}
+
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
@@ -1013,17 +1105,19 @@ bool common_speculative_apply_model_default(common_params & params) {
     }
 
     // Even when the user explicitly passed --spec-type draft-dflash[,ngram-mod] -md <DFlash2 GGUF>,
-    // keep Qwen4 DFlash 2 tuning defaults (q4df49k shortlist, probabilistic, pipe, nucleus, lattice,
-    // copy-first/copy-json) active unless overridden or LLAMA_QWEN4_DFLASH2_TUNE=0.
+    // keep architecture-specific DFlash 2 defaults active unless overridden:
+    //   - qwen4exp: full DFlash 2 tuning (q4df49k shortlist, probabilistic, pipe, nucleus, lattice, copy-first/json)
+    //   - nemochonk: probabilistic draft sampling (matching target sampling distribution; nucleus q enabled in draft ctor)
     if (!common_speculative_family_default_allowed(spec)) {
         const bool has_dflash = spec.has_dft() && (spec.draft.dflash ||
                 std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != spec.types.end());
-        if (has_dflash && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE") && !spec.draft.mparams.path.empty()) {
+        if (has_dflash && !spec.draft.mparams.path.empty()) {
             std::string arch_ex;
             uint32_t n_nextn_ex = 0;
             int32_t block_size = 8;
-            if (common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
-                    arch_ex == "qwen4exp" && spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size)) {
+            const bool meta_ok = common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
+                    spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size);
+            if (meta_ok && arch_ex == "qwen4exp" && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
                 spec.draft.dflash2_tune = true;
                 if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
                     spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
@@ -1046,6 +1140,44 @@ bool common_speculative_apply_model_default(common_params & params) {
                         "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
                         spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
+            } else if (meta_ok && arch_ex == "nemochonk") {
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                    spec.draft.probabilistic = true;
+                }
+                LOG_INF("speculative: NemoChonk DFlash 2 defaults enabled for explicit draft-dflash (%s): "
+                        "sampling %s (use --spec-draft-sampling greedy to override)\n",
+                        spec.draft.mparams.path.c_str(), spec.draft.probabilistic ? "probabilistic" : "greedy");
+            } else if (meta_ok && arch_ex == "muse-glimmer" && !spec_env_is_off("LLAMA_GLIMMER_DFLASH2_TUNE") &&
+                    (common_arch_defaults_enabled() ||
+                     (std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr && std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0))) {
+                // Default on for Muse Glimmer 1.5 (draft side only, the p/q acceptance keeps the target distribution;
+                // 6-seed ABBA in the v0.9.3 Glimmer climb). LLAMA_GLIMMER_DFLASH2_TUNE=0 or LLAMA_ARCH_DEFAULTS=0 turns it
+                // off; LLAMA_GLIMMER_DFLASH2_TUNE=1 turns it on under LLAMA_ARCH_DEFAULTS=0. Explicit -n-max / sampling /
+                // tscale flags still win.
+                // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
+                // and deliberately leaves vocab_map unset (no Qwen4 shortlist for Glimmer's 202K vocab).
+                spec.draft.dflash2_tune         = true;
+                spec.draft.dflash2_glimmer_tune = true;
+                spec.draft.dflash2_cost_prior   = "1:24.6,2:32.0,8:36.3,12:38.0,16:40.0";
+                spec.draft.dflash2_draft_ms_prior = 4.9f;
+                if (!spec_env_is_off("LLAMA_SPEC_COST_EMA")) {
+                    spec.draft.cost_ema = true;
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+                    spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                    spec.draft.probabilistic = true;
+                }
+                if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
+                    spec.draft.draft_temp_scale = 0.85f;
+                }
+                LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
+                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s\n",
+                        spec.draft.mparams.path.c_str(), spec.draft.n_max,
+                        spec.draft.probabilistic ? "probabilistic" : "greedy",
+                        (double) spec.draft.draft_temp_scale,
+                        spec.draft.cost_ema ? "on" : "off");
             }
         }
         return true;
@@ -1069,6 +1201,12 @@ bool common_speculative_apply_model_default(common_params & params) {
         return true;
     }
 
+    if (common_speculative_family_default_skip_mu_offload(params, arch)) {
+        LOG_INF("speculative: built-in MTP auto-default skipped for %s (-np %d > 1 with offloaded MoE experts; "
+                "pass --spec-type draft-mtp-adaptive to opt in)\n", arch.c_str(), params.n_parallel);
+        return true;
+    }
+
     const common_speculative_family_default * row = common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {
         common_speculative_apply_file_default(params, arch);
@@ -1081,6 +1219,8 @@ bool common_speculative_apply_model_default(common_params & params) {
         return false;
     }
 
+    spec.auto_family_default = true;
+    spec.auto_coverage_rule  = arch == "nemochonk";
     common_speculative_apply_mtp_sampling_default(params);
 
     const std::string n_min_adaptive = adaptive ? string_format(", n-min-adaptive %d", spec.draft.n_min_adaptive) : "";

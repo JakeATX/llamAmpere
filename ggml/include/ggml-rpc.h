@@ -22,8 +22,9 @@ extern "C" {
 // 121 (M5-RES): + GGML_OP_M5_RES (after GDP_NET, SPARSE_MQA).
 // 122 (M5-MOE): + GGML_OP_M5_MOE, last.
 // 119 (UPSYNC09): upstream catch-up to a48159cd9: RPC supports_op cache (protocol-visible op layout unchanged).
+// 123 (SAMPLER-SPLIT-GUMBEL): + GGML_OP_GUMBEL_SAMPLE, last.
 // M5 ops appended before COUNT, in order: GDP_NET, SPARSE_MQA, M5_RES, M5_MOE: count 122.
-static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

@@ -1950,6 +1950,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
             case GGML_OP_M5_RES:
+            case GGML_OP_GUMBEL_SAMPLE:
             case GGML_OP_LSA_BLOCK_SELECT:
             case GGML_OP_LSA_UNIT_LSE: {
                 // depth mix / loop gate read the replicated stream; LSA_UNIT_LSE and LSA_BLOCK_SELECT read the
@@ -2773,6 +2774,7 @@ static size_t ggml_backend_meta_slab_rows(const ggml_tensor * tensor) {
     } else if (ggml_ai4_rate(tensor->type) != 0 || tensor->type == GGML_TYPE_AIF25_U || tensor->type == GGML_TYPE_AIF25_U2 ||
             tensor->type == GGML_TYPE_AIF175_U2 || tensor->type == GGML_TYPE_AIF25_U2_512 ||
             tensor->type == GGML_TYPE_AI65NL || tensor->type == GGML_TYPE_AI8H ||
+            tensor->type == GGML_TYPE_S4G64 ||
             tensor->type == GGML_TYPE_AIF25_V3 || tensor->type == GGML_TYPE_AIF25_V3_128 ||
             tensor->type == GGML_TYPE_AIF35_V3 || tensor->type == GGML_TYPE_AIF35_V3_128) {
         slab = 16;

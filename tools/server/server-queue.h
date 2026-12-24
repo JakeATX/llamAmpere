@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <functional>
 #include <deque>
@@ -115,6 +116,15 @@ public:
     //
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
+
+    // CB-ONECARD-96U: is task `id` still queued (main, deferred or set-aside)? false once it was cancelled or taken
+    bool has_task(int id) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        const auto in = [id](const std::deque<server_task> & q) {
+            return std::any_of(q.begin(), q.end(), [id](const server_task & t) { return t.id == id; });
+        };
+        return in(queue_tasks) || in(queue_tasks_deferred) || in(queue_tasks_unhandled);
+    }
 
     // for metrics
     size_t queue_tasks_deferred_size() {

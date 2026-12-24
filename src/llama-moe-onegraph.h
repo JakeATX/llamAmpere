@@ -55,6 +55,8 @@ struct llama_moe_og {
     static int  mode(bool default_on = false);
     static bool is_explicit();
 
+    // false (with a warning): Windows has no commit room to page-lock these ranges
+    static bool pin_room(const std::vector<std::pair<void *, size_t>> & pins);
     // nullptr-safe factory: returns nullptr (and logs why) if the device cannot run it
     // pins: the host expert ranges the GPU copies from (page-locked read-only and mapped here unless pre_pinned=true)
     // pf_k > 0 enables non-blocking async layer-ahead expert prefetch into bank tail slots

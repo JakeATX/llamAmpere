@@ -882,6 +882,9 @@ int main(int argc, char ** argv) {
               llama_is_ai_slab_type(GGML_TYPE_AIF25_V3) &&
               llama_is_ai_slab_type(GGML_TYPE_AI65NL) &&
               llama_is_ai_slab_type(GGML_TYPE_AI8H) &&
+              !llama_is_ai_v1_slab_type(GGML_TYPE_S4G64) &&
+              llama_is_ai_slab_type(GGML_TYPE_S4G64) &&
+              llama_ai_slab_nbytes(GGML_TYPE_S4G64, 192) == 3 * 544 &&
               !llama_is_ai_slab_type(GGML_TYPE_Q8_0) &&
               llama_ai_slab_nbytes(GGML_TYPE_AI8H, 2560) > 0,
               "AmpInt+ v1 vs v2 slab type guards preserve Inkling 2 Mini and support Qwen4 AI8H/AIF25_V3");

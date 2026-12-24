@@ -4,15 +4,21 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 struct llama_layer;
 struct llama_model;
+struct llama_ubatch;
 struct llama_moe_verify_armed;
 struct llama_moe_verify_tx_tracker;
 struct llama_moe_og_stats;
@@ -44,6 +50,22 @@ public:
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const;
+    int64_t       get_max_batch() const;
+    bool          pp_direct_enabled() const;
+    bool          pp_direct_eligible() const;
+    bool          pp_fill_pending() const;
+    size_t        pp_fill_pending_count() const;
+    // True iff every cached MoE layer is 100% resident and PP-DIRECT bounds hold for n_tokens (> max_batch)
+    // with zero pending cold PP-FILL reservations (safe for prefill-only pipeline overlap).
+    bool          pp_direct_all_ready(int64_t n_tokens, int64_t n_expert_used) const;
+    // Diagnostic helper: returns empty string when pp_direct_all_ready() would succeed, else the first blocker reason.
+    std::string   pp_direct_not_ready_reason(int64_t n_tokens, int64_t n_expert_used) const;
+    // On 100%-capacity eligible caches (PP-DIRECT + PP-FILL), directly uploads any missing experts from host
+    // memory into empty slots (fill-only, zero eviction, ONEGRAPH-safe) so all layers reach 100% residency.
+    bool          pp_direct_backfill_missing(int64_t n_tokens, int64_t n_expert_used);
+    // Signature of per-layer [PP-DIRECT] readiness for large batches (> max_batch); returns 0 when n_tokens <= max_batch
+    // or no layer is eligible/complete so decode graph reuse is unaffected and cold->warm->evict transitions always rebuild.
+    uint64_t      pp_direct_sig(int64_t n_tokens, int64_t n_expert_used) const;
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
@@ -60,6 +82,10 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+    // for large batches on multi-GPU layer split: after uploading [first, last] of w into dst on backend's stream,
+    // opportunistically copy them D2D into empty MoE cache slots (fill-only, never evicts). Commits an expert into
+    // slot_map only once all projections of that layer have been copied into its reserved slot.
+    void    fill_experts_from_dst(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last);
     // fork (GS12 cached-gap row): the count copy_experts would return, read only (no copy, no stats)
     int64_t peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last);
 
@@ -186,10 +212,18 @@ public:
     bool   ssd_skip_enabled() const;
     void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
 
+    // fork (EXPTRACE-REPLAY): LLAMA_MOE_CACHE_TRACE_SCORES is recording: the graph keeps the router's selection scores (the
+    // argsort input) as an output so the lookup callback can write them; false (and nothing changes) when unset
+    bool          trace_scores_enabled() const;
+
     // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
     int32_t       cache_prior_protect_top() const;
+    bool          cache_prior_code_dyn_enabled() const;
+    int32_t       cache_prior_protect_top_high() const;
+    float         cache_prior_margin_tau() const;
+    void          cache_prior_code_reset(int32_t seq_id = -1) const;
     ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
     // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
     // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
@@ -197,6 +231,10 @@ public:
     // Called by the graph input before each compute: returns the scale (1/0) the router prior is multiplied by and
     // snapshots the residency the router will consume (accounting + ENGAGED use the snapshot, not later refreshes).
     float         cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & attached_layers) const;
+    // Extended entry point carrying token/sequence metadata for dynamic coding-mode stickiness (eff_scale in [0, 1],
+    // plus optional binary prot_sel / prot_inv = 1 - prot_sel switching between protect_low and protect_high).
+    float         cache_prior_exec_begin_ex(const llama_ubatch * ubatch, const std::vector<int32_t> & attached_layers,
+                                            float * out_prot_sel, float * out_prot_inv) const;
     // true iff every cache bucket of model layer model_il admits this batch shape (else its refresh callback never runs)
     bool          cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const;
 
@@ -319,6 +357,26 @@ static inline ggml_tensor * llama_moe_cache_prior_apply(
     return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
 }
 
+// Helper building top-K selection with the top `protect_top` picks taken from `unbiased` and the
+// remaining `n_expert_used - protect_top` tail slots taken from `biased` strictly excluding the
+// protected top-R indices. When `protect_top == 0`, returns top-K strictly from `biased`.
+static inline ggml_tensor * llama_moe_cache_prior_protect_top_from_biased(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * biased,
+        int32_t n_expert_used, int32_t protect_top) {
+    if (protect_top <= 0) {
+        return ggml_cont(ctx, ggml_argsort_top_k(ctx, biased, n_expert_used));
+    }
+    const int64_t E = unbiased->ne[0];
+    const int64_t T = unbiased->ne[1];
+    ggml_tensor * top_r_c   = ggml_cont(ctx, ggml_argsort_top_k(ctx, unbiased, protect_top));
+    ggml_tensor * biased_3d = ggml_reshape_3d(ctx, biased, 1, E, T);
+    ggml_tensor * neg_inf   = ggml_fill(ctx, ggml_reshape_3d(ctx, ggml_cast(ctx, top_r_c, GGML_TYPE_F32), 1, protect_top, T), -INFINITY);
+    ggml_tensor * masked_3d = ggml_set_rows(ctx, biased_3d, neg_inf, top_r_c);
+    ggml_tensor * masked_2d = ggml_reshape_2d(ctx, masked_3d, E, T);
+    ggml_tensor * tail_c    = ggml_cont(ctx, ggml_argsort_top_k(ctx, masked_2d, n_expert_used - protect_top));
+    return ggml_concat(ctx, top_r_c, tail_c, 0);
+}
+
 // Top-rank-protected decode-only Cache-Prior selection:
 // keeps the top `protect_top` experts from the UNBIASED router scores unchanged, fills the remaining
 // `n_expert_used - protect_top` tail slots in order from `unbiased + scale * prior_b` strictly
@@ -328,16 +386,64 @@ static inline ggml_tensor * llama_moe_cache_prior_apply(
 static inline ggml_tensor * llama_moe_cache_prior_apply_protect_top(
         ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b, ggml_tensor * scale,
         int32_t n_expert_used, int32_t protect_top) {
-    const int64_t E = unbiased->ne[0];
-    const int64_t T = unbiased->ne[1];
-    ggml_tensor * biased    = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
-    ggml_tensor * top_r_c   = ggml_cont(ctx, ggml_argsort_top_k(ctx, unbiased, protect_top));
-    ggml_tensor * biased_3d = ggml_reshape_3d(ctx, biased, 1, E, T);
-    ggml_tensor * neg_inf   = ggml_fill(ctx, ggml_reshape_3d(ctx, ggml_cast(ctx, top_r_c, GGML_TYPE_F32), 1, protect_top, T), -INFINITY);
-    ggml_tensor * masked_3d = ggml_set_rows(ctx, biased_3d, neg_inf, top_r_c);
-    ggml_tensor * masked_2d = ggml_reshape_2d(ctx, masked_3d, E, T);
-    ggml_tensor * tail_c    = ggml_cont(ctx, ggml_argsort_top_k(ctx, masked_2d, n_expert_used - protect_top));
-    return ggml_concat(ctx, top_r_c, tail_c, 0);
+    ggml_tensor * biased = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
+    return llama_moe_cache_prior_protect_top_from_biased(ctx, unbiased, biased, n_expert_used, protect_top);
+}
+
+// Shared dynamic selector blend from a precomputed `biased` [E, T] tensor.
+static inline ggml_tensor * llama_moe_cache_prior_select_dyn_from_biased(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * biased,
+        ggml_tensor * prot_sel, ggml_tensor * prot_inv,
+        int32_t n_expert_used, int32_t protect_low, int32_t protect_high) {
+    ggml_tensor * sel_low  = llama_moe_cache_prior_protect_top_from_biased(ctx, unbiased, biased, n_expert_used, protect_low);
+    ggml_tensor * sel_high = llama_moe_cache_prior_protect_top_from_biased(ctx, unbiased, biased, n_expert_used, protect_high);
+    ggml_tensor * low_f    = ggml_mul(ctx, ggml_cast(ctx, sel_low,  GGML_TYPE_F32), prot_inv);
+    ggml_tensor * high_f   = ggml_mul(ctx, ggml_cast(ctx, sel_high, GGML_TYPE_F32), prot_sel);
+    return ggml_cast(ctx, ggml_add(ctx, low_f, high_f), GGML_TYPE_I32);
+}
+
+// Dynamic coding-mode Cache-Prior selection (fixed graph topology for CUDA graph reuse):
+// selects between `protect_low` (prot_sel=0, prot_inv=1) and `protect_high` (prot_sel=1, prot_inv=0)
+// sharing one `biased = unbiased + scale * prior_b`. Integer IDs (< 2^24) round-trip bit-exactly
+// through F32 on CPU/unfused backends, and the CUDA router epilogue fuses the entire subgraph into
+// one single-block kernel launch that reads `prot_sel` directly.
+// Caller must ensure 0 <= protect_low < protect_high < n_expert_used <= unbiased->ne[0].
+static inline ggml_tensor * llama_moe_cache_prior_apply_protect_top_dyn(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b,
+        ggml_tensor * scale, ggml_tensor * prot_sel, ggml_tensor * prot_inv,
+        int32_t n_expert_used, int32_t protect_low, int32_t protect_high) {
+    ggml_tensor * biased = llama_moe_cache_prior_apply(ctx, unbiased, prior_b, scale);
+    return llama_moe_cache_prior_select_dyn_from_biased(
+            ctx, unbiased, biased, prot_sel, prot_inv, n_expert_used, protect_low, protect_high);
+}
+
+// Per-token boundary-margin-gated Cache-Prior bias (default OFF, zero host syncs, CUDA-graph safe):
+// computes each token's unbiased top-K boundary margin gap = p_(K) - p_(K+1) >= 0 and enables the
+// additive bonus strictly when gap < margin_tau (using ggml_step(tau - gap), where step(x) = x > 0).
+// Tokens whose K-th vs (K+1)-th router gap is >= margin_tau stay 100% unbiased (exact top-K set and
+// order, even under a large bonus); crowded/uncertain tokens receive the full scaled bonus.
+// Works orthogonally with protect_top, code_dyn, and per-layer scale.
+// Caller must ensure margin_tau > 0 and 1 <= n_expert_used < unbiased->ne[0].
+static inline ggml_tensor * llama_moe_cache_prior_apply_margin_gate(
+        ggml_context * ctx, ggml_tensor * unbiased, ggml_tensor * prior_b, ggml_tensor * scale,
+        int32_t n_expert_used, float margin_tau) {
+    ggml_tensor * u          = ggml_is_contiguous(unbiased) ? unbiased : ggml_cont(ctx, unbiased);
+    const int64_t E          = u->ne[0];
+    const int64_t T          = u->ne[1];
+    ggml_tensor * top_k1     = ggml_argsort_top_k(ctx, u, n_expert_used + 1);
+    ggml_tensor * idx_pair   = ggml_cont(ctx, ggml_view_2d(
+            ctx, top_k1, 2, T, top_k1->nb[1], (size_t) (n_expert_used - 1) * top_k1->nb[0]));
+    ggml_tensor * u_3d       = ggml_reshape_3d(ctx, u, 1, E, T);
+    ggml_tensor * pk_pair_3d = ggml_get_rows(ctx, u_3d, idx_pair);
+    ggml_tensor * pk_pair    = ggml_reshape_2d(ctx, pk_pair_3d, 2, T);
+    ggml_tensor * p_k        = ggml_cont(ctx, ggml_view_2d(ctx, pk_pair, 1, T, pk_pair->nb[1], 0));
+    ggml_tensor * p_k1       = ggml_cont(ctx, ggml_view_2d(ctx, pk_pair, 1, T, pk_pair->nb[1], pk_pair->nb[0]));
+    ggml_tensor * gap        = ggml_sub(ctx, p_k, p_k1);
+    ggml_tensor * gate       = ggml_step(ctx, ggml_scale_bias(ctx, gap, -1.0f, margin_tau));
+    ggml_tensor * scaled_b   = ggml_mul(ctx, prior_b, scale);
+    ggml_tensor * b_rep      = ggml_repeat(ctx, scaled_b, u);
+    ggml_tensor * b_gated    = ggml_mul(ctx, b_rep, gate);
+    return ggml_add(ctx, u, b_gated);
 }
 
 // Pure decode-only Cache-Prior bonus builder (unit-tested directly):
@@ -353,4 +459,210 @@ static inline void llama_moe_cache_prior_fill_bonus(
         const uint8_t r = residency[e];
         out_bonus[e] = (r >= 2u) ? vb : (r == 1u ? rb : 0.0f);
     }
+}
+
+// Pure parser for LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE (unit-tested directly):
+// Accepts either:
+//   - a comma-separated list of exactly `n_layers` finite floats (e.g. "0.25,0.25,1.0,..."),
+//   - `lo-hi:scale` / `idx:scale` ranges (unspecified layers default to 1.0; last range wins), or
+//   - a file path containing either format (blank lines and '#' comments ignored).
+// Finite values outside [0.0, 4.0] are clamped with a warning placed in `out_msg` (returns true).
+// Malformed specs, NaN/Inf, out-of-range layer indices, mixed formats, or wrong float counts return false
+// with an error description in `out_msg` and leave `out_scales` empty.
+static inline bool llama_moe_cache_prior_parse_layer_scale(
+        const char * spec, int32_t n_layers, std::vector<float> & out_scales, std::string & out_msg) {
+    out_scales.clear();
+    out_msg.clear();
+    if (spec == nullptr || n_layers <= 0) {
+        out_msg = "empty spec or invalid layer count";
+        return false;
+    }
+    auto trim = [](const std::string & s) -> std::string {
+        size_t a = 0;
+        while (a < s.size() && std::isspace((unsigned char) s[a])) { ++a; }
+        size_t b = s.size();
+        while (b > a && std::isspace((unsigned char) s[b - 1])) { --b; }
+        return s.substr(a, b - a);
+    };
+    auto parse_float_tok = [](const std::string & s, float & val, bool & clamped) -> bool {
+        if (s.empty()) {
+            return false;
+        }
+        char * end = nullptr;
+        errno = 0;
+        const float v = std::strtof(s.c_str(), &end);
+        if (errno == ERANGE && !std::isfinite(v)) {
+            return false;
+        }
+        if (end == s.c_str() || *end != '\0' || !std::isfinite(v)) {
+            return false;
+        }
+        clamped = (v < 0.0f || v > 4.0f);
+        val = std::clamp(v, 0.0f, 4.0f);
+        return true;
+    };
+    auto parse_idx = [](const char * p, const char ** next_p, long & val) -> bool {
+        if (*p == '\0' || !std::isdigit((unsigned char) *p)) {
+            return false;
+        }
+        char * end = nullptr;
+        errno = 0;
+        const long v = std::strtol(p, &end, 10);
+        if (errno != 0 || end == p || v < 0) {
+            return false;
+        }
+        *next_p = end;
+        val = v;
+        return true;
+    };
+
+    std::string text = trim(spec);
+    if (text.empty()) {
+        out_msg = "empty layer_scale spec";
+        return false;
+    }
+
+    // If the spec has no ',' or ':' and is not a bare float, treat it as a file path when it opens.
+    const bool has_sep = (text.find(',') != std::string::npos || text.find(':') != std::string::npos);
+    bool from_file = false;
+    if (!has_sep) {
+        float tmp_v = 0.0f;
+        bool tmp_c = false;
+        if (!parse_float_tok(text, tmp_v, tmp_c)) {
+            std::ifstream f(text);
+            if (!f.is_open()) {
+                out_msg = "invalid value or unreadable file '" + text + "'";
+                return false;
+            }
+            std::string body, line;
+            while (std::getline(f, line)) {
+                const size_t hash = line.find('#');
+                if (hash != std::string::npos) {
+                    line.resize(hash);
+                }
+                if (!body.empty()) {
+                    body.push_back(' ');
+                }
+                body += line;
+            }
+            text = trim(body);
+            from_file = true;
+            if (text.empty()) {
+                out_msg = "layer_scale file contained no entries";
+                return false;
+            }
+        }
+    }
+
+    // Split on commas, semicolons, and (for files) ASCII whitespace.
+    std::vector<std::string> tokens;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && (std::isspace((unsigned char) text[i]) || (from_file && text[i] == ';'))) {
+            ++i;
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        size_t j = i;
+        while (j < text.size() && text[j] != ',' && !(from_file && (text[j] == ';' || std::isspace((unsigned char) text[j])))) {
+            ++j;
+        }
+        std::string tok = trim(text.substr(i, j - i));
+        if (tok.empty()) {
+            out_msg = "empty entry in layer_scale spec";
+            return false;
+        }
+        tokens.push_back(std::move(tok));
+        if (j < text.size() && text[j] == ',') {
+            i = j + 1;
+            if (i == text.size()) {
+                out_msg = "trailing comma in layer_scale spec";
+                return false;
+            }
+        } else {
+            i = j;
+        }
+    }
+    if (tokens.empty()) {
+        out_msg = "empty layer_scale spec";
+        return false;
+    }
+
+    size_t n_range = 0;
+    for (const auto & tok : tokens) {
+        if (tok.find(':') != std::string::npos) {
+            ++n_range;
+        }
+    }
+    if (n_range > 0 && n_range != tokens.size()) {
+        out_msg = "cannot mix range entries (lo-hi:scale) with bare float list";
+        return false;
+    }
+
+    bool any_clamped = false;
+    if (n_range > 0) {
+        std::vector<float> res((size_t) n_layers, 1.0f);
+        for (const auto & tok : tokens) {
+            const size_t colon = tok.find(':');
+            if (colon == 0 || colon + 1 >= tok.size() || tok.find(':', colon + 1) != std::string::npos) {
+                out_msg = "bad range entry '" + tok + "' (expected idx:scale or lo-hi:scale)";
+                return false;
+            }
+            const std::string lhs = trim(tok.substr(0, colon));
+            const std::string rhs = trim(tok.substr(colon + 1));
+            const char * p = lhs.c_str();
+            long lo = 0, hi = 0;
+            if (!parse_idx(p, &p, lo)) {
+                out_msg = "bad layer index in '" + tok + "'";
+                return false;
+            }
+            hi = lo;
+            if (*p == '-') {
+                ++p;
+                if (!parse_idx(p, &p, hi)) {
+                    out_msg = "bad layer range end in '" + tok + "'";
+                    return false;
+                }
+            }
+            if (*p != '\0' || hi < lo || hi >= n_layers) {
+                out_msg = "layer range out of bounds (0.." + std::to_string(n_layers - 1) + ") in '" + tok + "'";
+                return false;
+            }
+            float val = 0.0f;
+            bool clamped = false;
+            if (!parse_float_tok(rhs, val, clamped)) {
+                out_msg = "bad scale float in '" + tok + "'";
+                return false;
+            }
+            any_clamped = any_clamped || clamped;
+            for (long l = lo; l <= hi; ++l) {
+                res[(size_t) l] = val;
+            }
+        }
+        out_scales = std::move(res);
+    } else {
+        if ((int64_t) tokens.size() != (int64_t) n_layers) {
+            out_msg = "expected " + std::to_string(n_layers) + " float values, got " + std::to_string(tokens.size());
+            return false;
+        }
+        std::vector<float> res;
+        res.reserve((size_t) n_layers);
+        for (const auto & tok : tokens) {
+            float val = 0.0f;
+            bool clamped = false;
+            if (!parse_float_tok(tok, val, clamped)) {
+                out_msg = "bad scale float '" + tok + "'";
+                return false;
+            }
+            any_clamped = any_clamped || clamped;
+            res.push_back(val);
+        }
+        out_scales = std::move(res);
+    }
+
+    if (any_clamped) {
+        out_msg = "clamped one or more layer_scale values to [0.0, 4.0]";
+    }
+    return true;
 }

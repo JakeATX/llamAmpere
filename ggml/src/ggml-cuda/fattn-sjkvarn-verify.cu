@@ -79,7 +79,8 @@ static bool sj_verify_common_ok(const ggml_tensor * dst) {
         return false;
     }
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
-    if (gqa < 1 || gqa > fattn_sj_kvarn_stream::NCOLS2) {
+    static const bool gqa_split_on = getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT")) != 0;
+    if (gqa < 1 || (!gqa_split_on && gqa > fattn_sj_kvarn_stream::NCOLS2)) {
         return false;
     }
     float max_bias = 0.0f;

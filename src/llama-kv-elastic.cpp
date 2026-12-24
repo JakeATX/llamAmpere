@@ -1784,15 +1784,24 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     // Helper: build desired indexer KV cell counts per stream for this batch, reusing
     // elastic_idx_compute_want() so pending deferred seq_cp() source streams and nk_kv_pad_step()
     // rounding are always preserved identically to elastic_idx_sync().
-    auto compute_idx_want = [&](bool & full_reset_out) -> std::vector<uint32_t> {
+    auto compute_idx_want = [&](bool & full_reset_out, std::vector<uint8_t> * in_batch_out = nullptr) -> std::vector<uint32_t> {
         full_reset_out = true;
+        if (in_batch_out != nullptr) {
+            in_batch_out->clear();
+        }
         if (!idx_on) {
             return {};
         }
         const uint32_t ns = idx_kv->get_n_stream();
         std::vector<uint32_t> extra_raw(ns, 0);
+        if (in_batch_out != nullptr) {
+            in_batch_out->assign(ns, 0);
+        }
         if (ns == 1) {
             extra_raw[0] = idx_kv->elastic_idx_used_max_p1(0) + (uint32_t) batch.tokens.size();
+            if (in_batch_out != nullptr && ns > 0) {
+                (*in_batch_out)[0] = 1;
+            }
         } else {
             for (uint32_t s = 0; s < ns; ++s) {
                 extra_raw[s] = idx_kv->elastic_idx_used_max_p1(s);
@@ -1805,6 +1814,9 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                         if (strm < ns && strm != seen_strm) {
                             extra_raw[strm] += 1u;
                             seen_strm = strm;
+                            if (in_batch_out != nullptr) {
+                                (*in_batch_out)[strm] = 1;
+                            }
                         }
                     }
                 }
@@ -1819,7 +1831,8 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             return true;
         }
         bool idx_reset = false;
-        const std::vector<uint32_t> idx_want = compute_idx_want(idx_reset);
+        std::vector<uint8_t> in_batch;
+        const std::vector<uint32_t> idx_want = compute_idx_want(idx_reset, allow_shrink ? &in_batch : nullptr);
         const size_t need = idx_kv->elastic_idx_need_bytes(idx_want);
         if (need > 0) {
             ggml_backend_dev_t idev = idx_kv->elastic_idx_device();
@@ -1851,10 +1864,12 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             return true;
         }
         if (allow_shrink) {
+            std::vector<uint32_t> shrink_want = idx_want;
+            llama_kv_moe_lend_align_shared_batch_want(shrink_want, in_batch, idx_reset || body_reset);
             const auto & cur = idx_kv->elastic_idx_mapped_vec();
             std::vector<uint32_t> shrink_target;
             if (llama_kv_moe_lend_plan_stream_shrink(
-                    kv_moe_lender, cur, idx_want,
+                    kv_moe_lender, cur, shrink_want,
                     idx_kv->elastic_idx_step_cells(),
                     idx_kv->elastic_idx_boot_cells_count(),
                     idx_reset || body_reset,
@@ -2030,7 +2045,9 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                 kv_moe_lend_try_return(dev, is_reset, "mu-shrink");
             }
         }
-        if (!sync_idx_kv(/*allow_shrink=*/true, /*body_reset=*/want <= kv->elastic_boot_groups_count())) {
+        // Paged multi-user pools keep an 80% boot floor, so want <= elastic_boot_groups_count()
+        // is normal steady-state decode rather than a full context clear; let idx_reset govern resets.
+        if (!sync_idx_kv(/*allow_shrink=*/true, /*body_reset=*/false)) {
             return false;
         }
         kv_moe_lend_try_return(dev, want <= kv->elastic_boot_groups_count(), "mu-post");

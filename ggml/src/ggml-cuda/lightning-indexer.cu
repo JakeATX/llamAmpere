@@ -2050,6 +2050,10 @@ static void lightning_indexer_launch_rows(
         lightning_indexer_kernel_rows<NE, NH, GGML_TYPE_Q8_0><<<rgrid, rblock, 0, ctx.stream()>>>(
             q_d, kp, w_d, m_d, out, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3,
             kstride, kstream, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, krows);
+    } else if (tk == GGML_TYPE_Q4_0) {
+        lightning_indexer_kernel_rows<NE, NH, GGML_TYPE_Q4_0><<<rgrid, rblock, 0, ctx.stream()>>>(
+            q_d, kp, w_d, m_d, out, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3,
+            kstride, kstream, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, krows);
     } else {
         lightning_indexer_kernel_rows<NE, NH, GGML_TYPE_BF16><<<rgrid, rblock, 0, ctx.stream()>>>(
             q_d, kp, w_d, m_d, out, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3,
@@ -2333,9 +2337,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const char * value = getenv("GGML_CUDA_LID_SPLIT16");
             return value != nullptr ? atoi(value) : 1;
         }();
-        // Ampere INT8 Tensor-Core scorer for Q8_0 block-32 pooled keys (d=128, nh=4, n_batch>=8).
-        // Checked before exact_mode==1 (F32-only, auto-set in llama-moe-arena) so Q8_0 TC scoring is not bypassed.
-        if (k->type == GGML_TYPE_Q8_0 && exact_mode != 2 && ggml_cuda_qsa_prefill_q8_tc_try(ctx, dst)) {
+        // Ampere INT8 Tensor-Core scorer for Q8_0/Q4_0 block-32 keys (d=128, nh=4, n_batch>=8).
+        // Checked before exact_mode==1 (F32-only, auto-set in llama-moe-arena) so Q8_0/Q4_0 TC scoring is not bypassed.
+        if ((k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && exact_mode != 2 && ggml_cuda_qsa_prefill_q8_tc_try(ctx, dst)) {
             return;
         }
         if (q_rot_req && !q_rot) {
@@ -2494,7 +2498,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }();
         const bool use_rows = lid_rows > 0 && n_batch <= LID_ROWS_MAXT && n_stream >= 1 &&
             (eff_k_type == GGML_TYPE_F32 || eff_k_type == GGML_TYPE_F16 ||
-             eff_k_type == GGML_TYPE_BF16 || eff_k_type == GGML_TYPE_Q8_0);
+             eff_k_type == GGML_TYPE_BF16 || eff_k_type == GGML_TYPE_Q8_0 ||
+             (GGML_CUDA_CC_IS_NVIDIA(cc) && eff_k_type == GGML_TYPE_Q4_0));
         ggml_cuda_pool_alloc<char> lid_ref(ctx.pool());
         if ((multi && lid_multi == 2) || (use_rows && lid_rows == 2)) {
             if (q_rot_req && !q_rot) {
@@ -2519,8 +2524,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     GGML_ASSERT(!gather_e->used && n_stream == 1);
                     gather_e->used = true;
                 }
-                if (eff_k_type == GGML_TYPE_Q8_0 && n_embd == 128 && n_head == 4 && lid_ref.get() == nullptr &&
-                        ggml_cuda_qsa_decode_q8_dp4a_try(ctx, dst, kp, ks, kz, kr, rows_skip_dead)) {
+                if ((eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) && n_embd == 128 && n_head == 4 && lid_ref.get() == nullptr &&
+                        ggml_cuda_qsa_decode_q8_dp4a_try(ctx, dst, eff_k_type, kp, ks, kz, kr, rows_skip_dead)) {
                     continue;
                 }
                 if (q_rot_req && !q_rot) { q_d = lightning_indexer_rot_q(ctx, q, q_rot_buf); q_rot = true; }

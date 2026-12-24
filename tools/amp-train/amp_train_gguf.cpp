@@ -3,6 +3,7 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-ai8h.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-aif25.h"
 #include "ggml-aif175.h"
 #include "ggml-ait.h"
@@ -206,10 +207,10 @@ int32_t amp_type_rot_block(int32_t ggml_type_i, int64_t K) {
     if (!amp_train::is_ai_plus_type(t)) {
         return 0;
     }
-    if (t == GGML_TYPE_AIF25_V3_128) {
+    if (t == GGML_TYPE_AIF25_V3_128 || t == GGML_TYPE_AIF35_V3_128) {
         return 128; // Always H128 even when K % 256 == 0.
     }
-    if (t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF175_U2 || ggml_ait_rate(t) != 0) {
+    if (t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF175_U2 || ggml_ait_rate(t) != 0) {
         return 256;
     }
     return (K % 256 == 0) ? 256 : 128;
@@ -275,6 +276,8 @@ amp_dtype_t amp_type_default_tile_dtype(int32_t ggml_type_i) {
         case GGML_TYPE_AI65NL:
         case GGML_TYPE_AI8H:
             return AMP_DTYPE_F16; // 11-bit mantissa preserves FP16 scales + 6.5/8-bit levels cleanly
+        case GGML_TYPE_MXFP4:
+            return AMP_DTYPE_BF16; // E8M0 spans 2^-128..2^126; BF16 avoids FP16 overflow/underflow
         default:
             return AMP_DTYPE_BF16;
     }

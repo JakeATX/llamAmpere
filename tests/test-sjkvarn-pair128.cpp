@@ -493,7 +493,7 @@ int main(int argc, char ** argv) {
     fails += run_codec(8, 2, 1);
     fails += run_codec(4, 2, 2);
     printf("SJKV128 attention over head pairs (CPU SJ-KVaRN node vs dequantized 128-wide reference):\n");
-    struct c { int nh, hkv; } shapes[] = { { 48, 8 }, { 32, 4 }, { 24, 8 }, { 16, 2 } }; // GQA 6 (Nanbeige), 8 (Mellum), 3, 8
+    struct c { int nh, hkv; } shapes[] = { { 48, 8 }, { 32, 4 }, { 32, 2 }, { 24, 8 }, { 16, 2 } }; // GQA 6 (Nanbeige), 8 (Mellum), 16 (Muse Glimmer 1.5), 3, 8
     for (const auto & s : shapes) {
         for (int n_q : { 1, 7, 64 }) {
             fails += run_attn(s.nh, s.hkv, n_q, 2, 256, GGML_TYPE_F16, 100 + n_q);

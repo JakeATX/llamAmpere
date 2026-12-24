@@ -427,16 +427,19 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     const int nt     = fixed_nt ? warp : warp % NT;    // this warp's query row (compact: its column tile)
     const int kw     = fixed_nt ? 0 : warp / NT;    // this warp's KV split
 
-    const int z_KV  = blockIdx.z;    // KV head (ne03 == 1)
-    const int gqa   = ne02 / ne12;
-    const int head0 = z_KV*gqa;
-    const int hcol  = lane >> 2;     // the lane's head column (B/C fragment row)
+    const int gqa     = ne02 / ne12;
+    const int n_ggrp  = (gqa + NCOLS2 - 1) / NCOLS2;
+    const int z_KV    = blockIdx.z / n_ggrp;    // KV head (ne03 == 1)
+    const int gqa_grp = blockIdx.z - z_KV*n_ggrp;
+    const int head0   = z_KV*gqa + gqa_grp*NCOLS2;
+    const int gqa_rem = gqa - gqa_grp*NCOLS2;
+    const int hcol    = lane >> 2;     // the lane's head column (B/C fragment row)
     // column col of this warp -> query row, head in the group, and whether it is a real pair (compact: pair 8*nt + col
     // of the n_q x 6 grid, pad pairs read query row 0's mask and a zero Q and are never stored)
     const int npair = 6*n_q;
     auto col_query = [&](const int col) -> int { return compact ? (8*nt + col < npair ? (8*nt + col)/6 : 0) : nt; };
     auto col_head  = [&](const int col) -> int { return compact ? (8*nt + col) % 6 : col; };
-    auto col_valid = [&](const int col) -> bool { return compact ? 8*nt + col < npair : col < gqa; };
+    auto col_valid = [&](const int col) -> bool { return compact ? 8*nt + col < npair : col < gqa_rem; };
     const bool hvalid = col_valid(hcol);
 
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(sj_kvarn_body, sj_kvarn_desc, z_KV, D, 4, 4, nb12, nb22);

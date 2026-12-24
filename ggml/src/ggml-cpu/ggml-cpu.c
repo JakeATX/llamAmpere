@@ -21,6 +21,7 @@
 #include "ggml-ai4-decode.h"
 #include "ai4-avx2.h"
 #include "ggml-ai8h.h"
+#include "ggml-s4g64.h"
 #include "aif25v3-avx2.h"
 #include "ggml-aif25v3.h"
 #include "aif35v3-avx2.h"
@@ -31,6 +32,7 @@
 #include "gdp-net.h"
 #include "m5-res.h"
 #include "m5-moe.h"
+#include "gumbel-sample.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -490,6 +492,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
     },
     [GGML_TYPE_AI8H] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-operation unit reference path
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_S4G64] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // whole-operation unit reference path
         .vec_dot_type             = GGML_TYPE_F32,
@@ -1730,6 +1738,9 @@ static inline void ggml_slab_dequantize_f32(enum ggml_type type, const void * da
     if (type == GGML_TYPE_AI8H) {
         const bool ok = ggml_ai8h_dequantize_slab(data, K, g, wbuf);
         GGML_ASSERT(ok);
+    } else if (type == GGML_TYPE_S4G64) {
+        const bool ok = ggml_s4g64_dequantize_slab(data, K, g, wbuf);
+        GGML_ASSERT(ok);
     } else {
         ggml_ai4_dequantize_slab(type, data, K, g, wbuf);
     }
@@ -1754,7 +1765,7 @@ static void ggml_compute_forward_mul_mat_ai4(
     GGML_ASSERT(ne02 == 1 && ne03 == 1);
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(nb10 == sizeof(float) && nb0 == sizeof(float));
-    GGML_ASSERT(ne00 % AI4U_UK == 0 && ne01 % AI4_TR == 0 && ne00 == ne10 && ne01 == ne0);
+    GGML_ASSERT(ne00 % ((src0->type == GGML_TYPE_S4G64) ? 64 : AI4U_UK) == 0 && ne01 % AI4_TR == 0 && ne00 == ne10 && ne01 == ne0);
 
     const int64_t K  = ne00;
     const int64_t ng = ne01 / AI4_TR;
@@ -1800,7 +1811,7 @@ static void ggml_compute_forward_mul_mat_id_ai4(
     const uint32_t aimul = ggml_ai4_trellis_mul(src0->type);
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
     GGML_ASSERT(nb10 == sizeof(float) && nb0 == sizeof(float) && ne03 == 1);
-    GGML_ASSERT(ne00 % AI4U_UK == 0 && ne01 % AI4_TR == 0 && ne00 == ne10 && ne01 == ne0);
+    GGML_ASSERT(ne00 % ((src0->type == GGML_TYPE_S4G64) ? 64 : AI4U_UK) == 0 && ne01 % AI4_TR == 0 && ne00 == ne10 && ne01 == ne0);
 
     const int64_t K     = ne00;
     const int64_t ng    = ne01 / AI4_TR;
@@ -1858,7 +1869,7 @@ static void ggml_compute_forward_mul_mat_id_ai4(
             const int64_t g1 = MIN(g0 + slabs_per_task, ng);
             const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
             for (int64_t g = g0; g < g1; ++g) {
-                ggml_ai4_dequantize_slab(src0->type, w, K, g, wbuf);
+                ggml_slab_dequantize_f32(src0->type, w, K, g, wbuf);
                 for (int64_t t = 0; t < n_tok; ++t) {
                     for (int64_t s = 0; s < n_ids; ++s) {
                         if (*(const int32_t *) ((const char *) ids->data + s*ids->nb[0] + t*ids->nb[1]) != e) {
@@ -1996,7 +2007,7 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif35v3_mul_mat(params, dst);
         return;
     }
-    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
+    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_S4G64 || src0->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
     }
@@ -2803,7 +2814,7 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_cpu_aif35v3_mul_mat_id(params, dst);
         return;
     }
-    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_AI65NL) {
+    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_S4G64 || dst->src[0]->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
     }
@@ -3286,6 +3297,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_cpu_m5_moe_compute(params, tensor);
             } break;
+        case GGML_OP_GUMBEL_SAMPLE:
+            {
+                ggml_cpu_gumbel_sample_compute(params, tensor);
+            } break;
         case GGML_OP_LSA_PREFETCH:
             {
                 // slot-map hint for a GPU record-page body: nothing to do on the CPU
@@ -3497,6 +3512,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DFLASH2_CONV:
         case GGML_OP_M5_RES:
         case GGML_OP_M5_MOE:
+        case GGML_OP_GUMBEL_SAMPLE:
             {
                 n_tasks = n_threads;
             } break;
@@ -4109,7 +4125,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4152,7 +4168,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4401,6 +4417,7 @@ static bool ggml_moe_cache_can_fuse(
             (ggml_ai4_rate(cgraph->nodes[node_n]->src[0]->type) != 0 ||
              ggml_is_aif25_v3(cgraph->nodes[node_n]->src[0]->type) ||
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI8H ||
+             cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_S4G64 ||
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL)) {
         return false;
     }

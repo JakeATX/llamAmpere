@@ -2,22 +2,53 @@
 #include "ggml-ai4-decode.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
+
+static bool cli_parse_i64(const char * s, int64_t & out) {
+    if (!s || !s[0] || std::isspace((unsigned char) s[0])) return false;
+    errno = 0; char * endp = nullptr;
+    const long long v = std::strtoll(s, &endp, 10);
+    if (!endp || endp == s || *endp != '\0' || errno == ERANGE) return false;
+    out = (int64_t) v;
+    return true;
+}
+
+static bool cli_parse_int(const char * s, int & out) {
+    int64_t v = 0;
+    if (!cli_parse_i64(s, v) || v < INT_MIN || v > INT_MAX) return false;
+    out = (int) v;
+    return true;
+}
+
+static bool cli_parse_f64(const char * s, double & out) {
+    if (!s || !s[0] || std::isspace((unsigned char) s[0])) return false;
+    errno = 0; char * endp = nullptr;
+    const double v = std::strtod(s, &endp);
+    if (!endp || endp == s || *endp != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
 
 static void print_usage(const char * prog) {
     printf("Usage:\n"
            "  %s --in <f32_or_bf16.bin> --out <encoded.bin> --M <rows> --K <cols> --fmt <fmt>\n"
            "       [--in-dtype f32|bf16] [--hess <f64_KxK.bin>] [--hess-triu <f32_triu.bin>]\n"
            "       [--imatrix-diag <f32_or_f64_K.bin>] [--pis <f32_K.bin>]\n"
-           "       [--ldlq-mode auto|blk128|blk8|auto_blk8|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
-           "       [--psp | --no-psp] [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
-           "       [--gdn-name <gguf_tensor_name>] [--cpu-only] [--no-verify] [--min-cos <float>]\n"
+           "       [--ldlq-mode auto|blk128|blk8|auto_blk8|mm|sub8|sub16|sub32] [--mm-iters <n>] [--mm-on-subblk] [--mm-reuse-seam] [--lookahead <n>] [--refine-passes <1|2>]\n"
+           "       [--dead-mask <u8_K.bin>] [--live-only-ridge]\n"
+           "       [--psp | --no-psp] [--no-hess-scale] [--damp <float>] [--damp-floor <float>] [--no-auto-damp] [--cos-guard <float>]\n"
+           "       [--gdn-name <gguf_tensor_name>] [--cpu-only] [--no-verify] [--verify-all-slabs] [--min-cos <float>]\n"
            "  %s --bench [--M <rows>] [--K <cols>] [--iters <n>]\n"
            "  %s --parity-check [--M <rows>] [--K <cols>]\n"
            "\n"
@@ -50,10 +81,30 @@ static bool read_file_exact(const std::string & path, void * dst, size_t nbytes)
 }
 
 static bool write_file_exact(const std::string & path, const void * src, size_t nbytes) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) { fprintf(stderr, "ERROR: cannot open %s for writing\n", path.c_str()); return false; }
-    f.write(reinterpret_cast<const char *>(src), (std::streamsize) nbytes);
-    if (!f.good()) { fprintf(stderr, "ERROR: write failed on %s\n", path.c_str()); return false; }
+    namespace fs = std::filesystem;
+    const fs::path dst(path);
+    const fs::path tmp = dst.string() + ".tmp." + std::to_string((unsigned long long) std::hash<std::string>{}(path)) + ".part";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { fprintf(stderr, "ERROR: cannot open %s for writing\n", tmp.string().c_str()); return false; }
+        f.write(reinterpret_cast<const char *>(src), (std::streamsize) nbytes);
+        f.flush();
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            fprintf(stderr, "ERROR: write failed on %s\n", tmp.string().c_str());
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code ec_rm;
+        fs::remove(tmp, ec_rm);
+        fprintf(stderr, "ERROR: atomic rename %s -> %s failed: %s\n", tmp.string().c_str(), path.c_str(), ec.message().c_str());
+        return false;
+    }
     return true;
 }
 
@@ -63,6 +114,7 @@ static bool parse_ldlq_mode(const std::string & s, ai4_v3_ldlq_mode & out) {
     if (s == "blk8")      { out = AI4_V3_LDLQ_BLK8;       return true; }
     if (s == "auto_blk8") { out = AI4_V3_LDLQ_AUTO_BLK8;  return true; }
     if (s == "mm")        { out = AI4_V3_LDLQ_MM_VITERBI; return true; }
+    if (s == "sub8")      { out = AI4_V3_LDLQ_SUBBLK8;    return true; }
     if (s == "sub16")     { out = AI4_V3_LDLQ_SUBBLK16;   return true; }
     if (s == "sub32")     { out = AI4_V3_LDLQ_SUBBLK32;   return true; }
     return false;
@@ -98,13 +150,16 @@ static double eval_hess_sqnr_db(
 }
 
 int main(int argc, char ** argv) {
-    std::string in_path, out_path, fmt_str, hess_path, hess_triu_path, imat_diag_path, pis_path, gdn_name;
+    std::string in_path, out_path, fmt_str, hess_path, hess_triu_path, imat_diag_path, pis_path, gdn_name, dead_mask_path;
     std::string in_dtype = "f32";
     std::string mode_str = "auto";
     int64_t M = 0, K = 0;
     int iters = 5;
     ai4_v3_encode_opts opts;
+    double damp_floor = 0.025;
+    bool damp_floor_explicit = false;
     bool cpu_only = false;
+    bool allow_unweighted = false;
     bool bench_mode = false;
     bool parity_mode = false;
 
@@ -121,20 +176,28 @@ int main(int argc, char ** argv) {
         else if (a == "--pis" && i + 1 < argc)           pis_path = argv[++i];
         else if (a == "--gdn-name" && i + 1 < argc)      gdn_name = argv[++i];
         else if (a == "--ldlq-mode" && i + 1 < argc)     mode_str = argv[++i];
-        else if (a == "--mm-iters" && i + 1 < argc)      opts.mm_iters = atoi(argv[++i]);
-        else if (a == "--refine-passes" && i + 1 < argc) opts.refine_passes = atoi(argv[++i]);
+        else if (a == "--mm-iters" && i + 1 < argc)      { if (!cli_parse_int(argv[++i], opts.mm_iters) || opts.mm_iters < 0) { fprintf(stderr, "ERROR: bad --mm-iters '%s'\n", argv[i]); return 1; } }
+        else if (a == "--mm-on-subblk")                  opts.mm_on_subblk = true;
+        else if (a == "--mm-reuse-seam")                 opts.mm_reuse_seam = true;
+        else if (a == "--lookahead" && i + 1 < argc)     { if (!cli_parse_int(argv[++i], opts.sub16_lookahead) || opts.sub16_lookahead < 1 || opts.sub16_lookahead > 64) { fprintf(stderr, "ERROR: bad --lookahead '%s' (expected 1..64)\n", argv[i]); return 1; } }
+        else if (a == "--dead-mask" && i + 1 < argc)     dead_mask_path = argv[++i];
+        else if (a == "--live-only-ridge")               opts.live_only_ridge = true;
+        else if (a == "--refine-passes" && i + 1 < argc) { if (!cli_parse_int(argv[++i], opts.refine_passes) || opts.refine_passes < 0) { fprintf(stderr, "ERROR: bad --refine-passes '%s'\n", argv[i]); return 1; } }
         else if (a == "--psp")                           opts.use_psp = true;
         else if (a == "--no-psp")                        opts.use_psp = false;
         else if (a == "--no-hess-scale")                 opts.hess_scale = false;
-        else if (a == "--M" && i + 1 < argc)             M = atoll(argv[++i]);
-        else if (a == "--K" && i + 1 < argc)             K = atoll(argv[++i]);
-        else if (a == "--iters" && i + 1 < argc)         iters = atoi(argv[++i]);
-        else if (a == "--damp" && i + 1 < argc)          opts.ldlq_damp = atof(argv[++i]);
+        else if (a == "--M" && i + 1 < argc)             { if (!cli_parse_i64(argv[++i], M) || M <= 0) { fprintf(stderr, "ERROR: bad --M '%s'\n", argv[i]); return 1; } }
+        else if (a == "--K" && i + 1 < argc)             { if (!cli_parse_i64(argv[++i], K) || K <= 0) { fprintf(stderr, "ERROR: bad --K '%s'\n", argv[i]); return 1; } }
+        else if (a == "--iters" && i + 1 < argc)         { if (!cli_parse_int(argv[++i], iters) || iters <= 0) { fprintf(stderr, "ERROR: bad --iters '%s'\n", argv[i]); return 1; } }
+        else if (a == "--damp" && i + 1 < argc)          { if (!cli_parse_f64(argv[++i], opts.ldlq_damp) || opts.ldlq_damp < 0.0) { fprintf(stderr, "ERROR: bad --damp '%s'\n", argv[i]); return 1; } }
+        else if (a == "--damp-floor" && i + 1 < argc)    { if (!cli_parse_f64(argv[++i], damp_floor) || damp_floor < 0.0) { fprintf(stderr, "ERROR: bad --damp-floor '%s'\n", argv[i]); return 1; } damp_floor_explicit = true; }
         else if (a == "--no-auto-damp")                  opts.auto_damp = false;
-        else if (a == "--cos-guard" && i + 1 < argc)     opts.cos_guard = atof(argv[++i]);
-        else if (a == "--min-cos" && i + 1 < argc)       opts.min_cos = atof(argv[++i]);
+        else if (a == "--allow-unweighted")              allow_unweighted = true;
+        else if (a == "--cos-guard" && i + 1 < argc)     { if (!cli_parse_f64(argv[++i], opts.cos_guard) || opts.cos_guard < 0.0 || opts.cos_guard > 1.0) { fprintf(stderr, "ERROR: bad --cos-guard '%s'\n", argv[i]); return 1; } }
+        else if (a == "--min-cos" && i + 1 < argc)       { if (!cli_parse_f64(argv[++i], opts.min_cos) || opts.min_cos < 0.0 || opts.min_cos > 1.0) { fprintf(stderr, "ERROR: bad --min-cos '%s'\n", argv[i]); return 1; } }
         else if (a == "--cpu-only")                      cpu_only = true;
         else if (a == "--no-verify")                     opts.verify_cpu = false;
+        else if (a == "--verify-all-slabs")              opts.verify_all_slabs = true;
         else if (a == "--bench")                         bench_mode = true;
         else if (a == "--parity-check")                  parity_mode = true;
         else {
@@ -147,7 +210,7 @@ int main(int argc, char ** argv) {
     (void) iters; (void) cpu_only; // CUDA-only options
 #endif
     if (!parse_ldlq_mode(mode_str, opts.ldlq_mode)) {
-        fprintf(stderr, "ERROR: unknown --ldlq-mode '%s' (expected auto|blk128|blk8|auto_blk8|mm|sub16|sub32)\n",
+        fprintf(stderr, "ERROR: unknown --ldlq-mode '%s' (expected auto|blk128|blk8|auto_blk8|mm|sub8|sub16|sub32)\n",
                 mode_str.c_str());
         return 1;
     }
@@ -345,9 +408,17 @@ int main(int argc, char ** argv) {
             ai4_v3_hess_plan plan;
             const double pdamp = 0.05;
             ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, ai4_v3_rot_size(t, K), t, pdamp, nullptr, plan);
-            for (ai4_v3_ldlq_mode m : { AI4_V3_LDLQ_MM_VITERBI, AI4_V3_LDLQ_SUBBLK16 }) {
+            struct diag_cfg { const char * tag; ai4_v3_ldlq_mode m; bool mm_sub; bool reuse_seam; int la; };
+            const diag_cfg dcfgs[] = {
+                { "mm",       AI4_V3_LDLQ_MM_VITERBI, false, false, 16 },
+                { "sub16",    AI4_V3_LDLQ_SUBBLK16,   false, false, 16 },
+                { "sub8+mm",  AI4_V3_LDLQ_SUBBLK8,    true,  false, 16 },
+                { "mm+seam",  AI4_V3_LDLQ_MM_VITERBI, false, true,  16 },
+            };
+            for (const auto & dc : dcfgs) {
                 ai4_v3_encode_opts o;
-                o.ldlq_mode = m; o.mm_iters = 2; o.refine_passes = 2; o.hess_scale = true;
+                o.ldlq_mode = dc.m; o.mm_iters = 2; o.refine_passes = 2; o.hess_scale = true;
+                o.mm_on_subblk = dc.mm_sub; o.mm_reuse_seam = dc.reuse_seam; o.sub16_lookahead = dc.la;
                 std::vector<uint8_t> c_buf(nb), g_buf(nb);
                 float ms = 0.0f;
                 if (!ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o, c_buf.data(), nb) ||
@@ -357,8 +428,8 @@ int main(int argc, char ** argv) {
                 const auto st_c = ai4_v3_verify_dequant_cpu(t, W.data(), c_buf.data(), nb, M, K, 0.93, true);
                 const auto st_g = ai4_v3_verify_dequant_cpu(t, W.data(), g_buf.data(), nb, M, K, 0.93, true);
                 const bool ok = st_c.ok && st_g.ok && std::abs(st_c.sqnr_db - st_g.sqnr_db) < 0.35;
-                printf("PARITY %-12s (H-m%d) | CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | %s\n",
-                       ggml_type_name(t), (int) m, st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms, ok ? "PASS" : "FAIL");
+                printf("PARITY %-12s (H-%-7s) | CPU=%.2f dB (cos=%.5f) | GPU=%.2f dB (cos=%.5f, %.2f ms) | %s\n",
+                       ggml_type_name(t), dc.tag, st_c.sqnr_db, st_c.min_cos, st_g.sqnr_db, st_g.min_cos, ms, ok ? "PASS" : "FAIL");
                 if (!ok) ++failures;
             }
         }
@@ -413,6 +484,17 @@ int main(int argc, char ** argv) {
         if (!read_file_exact(pis_path, pis.data(), (size_t) K * sizeof(float))) return 2;
     }
 
+    std::vector<uint8_t> dead_mask;
+    if (!dead_mask_path.empty()) {
+        dead_mask.resize((size_t) K);
+        if (!read_file_exact(dead_mask_path, dead_mask.data(), (size_t) K)) return 2;
+        opts.dead_col_mask = dead_mask.data();
+    }
+    if (opts.live_only_ridge && dead_mask.empty()) {
+        fprintf(stderr, "ERROR: --live-only-ridge requires --dead-mask <u8_K.bin>\n");
+        return 2;
+    }
+
     // Load optional full Hessian (f64 or compact triu f32) OR diagonal imatrix (f32 or f64)
     std::vector<double> H_full;
     std::vector<double> h_diag;
@@ -451,6 +533,17 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // Optional h-weighted diagonal vector in W_ref coordinates (scaled by pis^2 when PIS is active).
+    std::vector<double> h_diag_ver;
+    if (has_full_h || has_diag_h) {
+        h_diag_ver.resize((size_t) K, 0.0);
+        for (int64_t c = 0; c < K; ++c) {
+            const double hv = has_full_h ? H_full[(size_t) c * (size_t) K + (size_t) c] : h_diag[(size_t) c];
+            const double p = pis.empty() ? 1.0 : (double) pis[(size_t) c];
+            h_diag_ver[(size_t) c] = (std::isfinite(hv) && hv > 0.0) ? (hv * p * p) : 0.0;
+        }
+    }
+
     const size_t out_bytes = ai4_v3_tensor_nbytes(type, M, K);
     if (out_bytes == 0) {
         fprintf(stderr, "ERROR: invalid shape (%lldx%lld) for format %s\n", (long long) M, (long long) K, ggml_type_name(type));
@@ -468,7 +561,10 @@ int main(int argc, char ** argv) {
         ref_ptr = W_ref.data();
     }
 
-    // Build adaptive damping ladder (e.g. [damp, 0.10, 0.20, 0.40, 0.80, -1 (unweighted fallback)])
+    // Build adaptive damping ladder (e.g. [damp, 0.10, 0.20, 0.40, 0.80]; unweighted fallback only with --allow-unweighted)
+    if (damp_floor_explicit) {
+        opts.ldlq_damp = std::max(opts.ldlq_damp, damp_floor);
+    }
     std::vector<double> damp_ladder;
     if (has_full_h || has_diag_h) {
         damp_ladder.push_back(opts.ldlq_damp);
@@ -476,7 +572,9 @@ int main(int argc, char ** argv) {
             for (double d_step : { 0.10, 0.20, 0.40, 0.80 }) {
                 if (d_step > opts.ldlq_damp + 1e-6) damp_ladder.push_back(d_step);
             }
-            damp_ladder.push_back(-1.0); // Safe unweighted fallback if extreme nullspace persists
+            if (allow_unweighted) {
+                damp_ladder.push_back(-1.0);
+            }
         }
     } else {
         damp_ladder.push_back(-1.0);
@@ -506,7 +604,9 @@ int main(int argc, char ** argv) {
                     pok = ai4_v3_build_hess_plan_fp64(H_full.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan);
                 }
             } else if (has_diag_h) {
-                pok = ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan);
+                pok = ai4_v3_build_hess_plan_diag_fp64(
+                    h_diag.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan,
+                    opts.dead_col_mask, opts.live_only_ridge);
             }
             if (!pok) {
                 fprintf(stderr, "[ai4-v3-encode] WARN: Hessian plan build failed at damp=%.3f, stepping up...\n", cur_damp);
@@ -567,12 +667,19 @@ int main(int argc, char ** argv) {
         const double guard = (cur_damp >= 0.0 && opts.auto_damp && attempt + 1 < damp_ladder.size())
                              ? std::max(opts.min_cos, opts.cos_guard)
                              : opts.min_cos;
-        st = ai4_v3_verify_dequant_cpu(type, ref_ptr, encoded.data(), out_bytes, M, K, guard, false);
+        const double * h_ver = (cur_damp >= 0.0 && !h_diag_ver.empty()) ? h_diag_ver.data() : nullptr;
+        const double unwt_floor = h_ver ? std::min(guard, 0.90) : guard;
+        st = ai4_v3_verify_dequant_cpu(type, ref_ptr, encoded.data(), out_bytes, M, K, guard, opts.verify_all_slabs, h_ver, 1e-7, unwt_floor);
         if (st.ok) break;
 
         if (attempt + 1 < damp_ladder.size()) {
-            fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave min_cos=%.5f < guard=%.3f -> retrying next damp...\n",
-                    cur_damp, st.min_cos, guard);
+            if (st.used_weighted_verify) {
+                fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave w_min_cos=%.5f min_cos=%.5f < guard=%.3f (unwt>=%.3f) -> retrying next damp...\n",
+                        cur_damp, st.w_min_cos, st.min_cos, guard, unwt_floor);
+            } else {
+                fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave min_cos=%.5f < guard=%.3f -> retrying next damp...\n",
+                        cur_damp, st.min_cos, guard);
+            }
         }
     }
 
@@ -583,12 +690,18 @@ int main(int argc, char ** argv) {
 
     if (opts.verify_cpu) {
         const char * htag = (used_damp < 0.0) ? "unwt" : (has_full_h ? "fullH" : "diagH");
-        printf("[ai4-v3-encode] %s %lldx%lld (%s d=%.3f m=%s) -> %zu B (%.2f ms) | SQNR=%.2f dB | rel_rmse=%.4f | min_cos=%.5f | NaNs=%lld | %s\n",
-               ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), resolved_mode.c_str(),
-               out_bytes, gpu_ms, st.sqnr_db, st.rel_rmse, st.min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
+        if (st.used_weighted_verify) {
+            printf("[ai4-v3-encode] %s %lldx%lld (%s d=%.3f m=%s) -> %zu B (%.2f ms) | SQNR=%.2f dB | w_SQNR=%.2f dB | rel_rmse=%.4f | min_cos=%.5f | w_min_cos=%.5f | NaNs=%lld | %s\n",
+                   ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), resolved_mode.c_str(),
+                   out_bytes, gpu_ms, st.sqnr_db, st.w_sqnr_db, st.rel_rmse, st.min_cos, st.w_min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
+        } else {
+            printf("[ai4-v3-encode] %s %lldx%lld (%s d=%.3f m=%s) -> %zu B (%.2f ms) | SQNR=%.2f dB | rel_rmse=%.4f | min_cos=%.5f | NaNs=%lld | %s\n",
+                   ggml_type_name(type), (long long) M, (long long) K, htag, std::max(0.0, used_damp), resolved_mode.c_str(),
+                   out_bytes, gpu_ms, st.sqnr_db, st.rel_rmse, st.min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
+        }
         if (!st.ok) {
-            fprintf(stderr, "ERROR: CPU roundtrip verification FAILED (min_cos=%.5f < %.3f or NaNs=%lld)\n",
-                    st.min_cos, opts.min_cos, (long long) st.nan_count);
+            fprintf(stderr, "ERROR: CPU roundtrip verification FAILED (min_cos=%.5f w_min_cos=%.5f thresh=%.3f or NaNs=%lld)\n",
+                    st.min_cos, st.w_min_cos, opts.min_cos, (long long) st.nan_count);
             return 4;
         }
     }

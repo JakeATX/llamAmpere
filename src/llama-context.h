@@ -76,6 +76,14 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
+    void sched_setup(bool configure_moe, int moe_cache_mode, bool borrow_experts, const char * caller); // PPRETRY-PARITY
+    bool pp_retry_forced = false; // PPRETRY-PARITY: LLAMA_PPRETRY_FORCE already used on this context
+    // fork (MOEOOM): the first reserve of the constructor; with an automatic MoE cache that leaves no room for the
+    // prompt compute buffer it shrinks the cache to what the measured buffer allows and reserves again
+    void sched_reserve_boot();
+    // fork (MOEOOM): the pp reserve failed with a MoE cache: measure the buffer; throws llama_moe_boot_oom while armed
+    // (an automatic cache the boot retry can shrink), else logs why an explicit cache cannot fit
+    void moe_boot_reserve_failed(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool preserve_cache);
     void detach_compute_borrower(bool stream_only = false);
 
     // release the backend scheduler and hand its compute buffers back to the
@@ -114,14 +122,7 @@ struct llama_context {
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;
     ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
-    int b1_status() const {
-        if (!b1_tried) { return -1; }
-        if (!b1 || moe_cache_allocated_bytes() > 0) { return 0; }
-        for (bool extract : cparams.embeddings_layer_inp) {
-            if (extract) { return 0; }
-        }
-        return 1;
-    }
+    LLAMA_API int b1_status() const;
     bool prompt_small_card() const { return small_prompt_card; }
 
     uint32_t n_ctx()     const;
@@ -1063,6 +1064,17 @@ private:
     bool sched_reserve_ubfit = false;
     // true while prompt_buffers_resize can retry a failed reserve with fewer rows
     bool sched_reserve_retry = false;
+    // fork (MOEOOM, LLAMA_MOE_CACHE_BOOT_RETRY=0 = off): the single-GPU automatic cache size, kept for the boot retry
+    struct {
+        bool                auto_sized = false;   // cparams.moe_cache_size came from the automatic sizing
+        bool                ploan      = false;   // the cache was built for the prompt streamer's loan
+        bool                scope      = false;   // inside sched_reserve_boot(): the constructor's first reserve
+        bool                enabled    = true;    // LLAMA_MOE_CACHE_BOOT_RETRY != 0
+        double              margin_mib = 0.0;     // free VRAM the first sizing kept beside the buffer: fit target (+128 guard) / SMALLFIT margin
+        bool                armed      = false;   // inside sched_reserve_boot(): a failed pp reserve may measure and throw
+        ggml_backend_dev_t  dev        = nullptr; // the cache's GPU
+        double              later_mib  = 0.0;     // drafter + vision projector + KV-tier reserve (allocated after this context)
+    } moe_boot;
     // The scheduler owns expert residency independently of its compute allocator.
     // Reuse it for graph-shape changes while its fixed capacity/configuration fits.
     size_t sched_node_capacity = 0;
@@ -1070,6 +1082,14 @@ private:
     size_t sched_cache_budget_mib = 0;
     bool sched_pipeline_parallel = false;
     bool sched_op_offload = false;
+    // [PP-PIPE] Prefill-only pipeline parallelism (sched->n_copies = 2) on multi-GPU layer split with PP-DIRECT.
+    // Decode always runs at n_copies = 1 (cparams.pipeline_parallel stays false).
+    bool pp_pipe_capable = false;
+    bool pipe_pp_active = false;
+    bool pp_pipe_oom_failed = false;
+    uint32_t pp_pipe_max_ub = 2048u;
+    bool pp_pipe_gpu_vram_ok() const;
+    bool pp_pipe_set_active(bool on, const char * reason);
     bool prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
             enum llama_decode_phase phase = LLAMA_DECODE_PHASE_UNKNOWN);
 
@@ -1233,6 +1253,7 @@ private:
     llama_kv_cache * ub_bound_cache = nullptr, * ub_bound_next_cache = nullptr;
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
+    uint64_t ub_memo_pp_direct_sig = 0; // [PP-DIRECT] cold<->warm signature invalidating stale 60s ub memo
     int64_t ub_memo_us = 0;
     std::vector<ggml_backend_dev_t> ub_kv_tier_protect_full_devs; // physical GPUs where current promoted ub protects full Stage 1 KV
     bool kv_tier_has_active() const;

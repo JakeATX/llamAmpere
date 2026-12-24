@@ -220,10 +220,12 @@ static void server_setup_report(const common_params & params, llama_context * ct
 #endif
     }
     const int b1 = ctx->b1_status();
+    const bool nano_b1_mu = b1 > 0 && llama_context_nano_b1_eligible(ctx) && llama_n_seq_max(ctx) > 1 && llama_nano_b1_mu_enabled();
+    const char * b1_str = b1 < 0 ? "pending" : b1 ? (nano_b1_mu ? "mu" : "on") : "off";
     SRV_INF("[FNGUARD] effective setup: guarded=%d cache=%s cache_MiB=%.2f cache_status=%d B1=%s passes_min=%u passes_basis=slot-context B1_groups=runtime threads=%d/%d draft_threads=%d/%d physical_cores=%d batch=%u ubatch=%u context=%u draft=%s KV=%s draft_KV=%s warnings=%d experts=%s\n",
             guarded, cache_status < 0 && legacy_cache_bytes == 0 ? "unknown" : cache_on ? "on" : "off",
             effective_cache_bytes / 1048576.0, legacy_cache_bytes > 0 && cache_status <= 0 ? 1 : cache_status,
-            b1 < 0 ? "pending" : b1 ? "on" : "off", passes, llama_n_threads(ctx), llama_n_threads_batch(ctx), draft ? llama_n_threads(draft) : 0, draft ? llama_n_threads_batch(draft) : 0, cores,
+            b1_str, passes, llama_n_threads(ctx), llama_n_threads_batch(ctx), draft ? llama_n_threads(draft) : 0, draft ? llama_n_threads_batch(draft) : 0, cores,
             batch, ubatch, context, draft_device, server_setup_kv(ctx).c_str(), server_setup_kv(draft).c_str(), warnings,
             llama_model_moe_arena_size(&model) ? "pinned" : model.moe_unpinned_bytes ? "file-pages" : "n/a");
 }

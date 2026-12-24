@@ -269,7 +269,8 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
-// [CACHE-PRIOR] scalar F32 [1] multiplied into the router prior: 1 for a GENERATION-tagged decode, else 0
+// [CACHE-PRIOR] scalar F32 [1] multiplied into the router prior: 1 (or smoothly scaled in code-dyn mode) for a
+// GENERATION-tagged decode, else 0; prot_sel/prot_inv are allocated only when dynamic coding-mode stickiness is enabled.
 class llm_graph_input_cache_prior : public llm_graph_input_i {
 public:
     explicit llm_graph_input_cache_prior(const llama_moe_cache * moe_cache) : moe_cache(moe_cache) {}
@@ -284,8 +285,10 @@ public:
     // the value is rewritten on every compute, so the graph is always reusable
     bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
 
-    ggml_tensor * scale = nullptr; // F32 [1]
-    std::vector<int32_t> layers;   // model layers whose router got the prior in this graph
+    ggml_tensor * scale    = nullptr; // F32 [1]
+    ggml_tensor * prot_sel = nullptr; // F32 [1] (optional: 1.0 = protect_high, 0.0 = protect_low)
+    ggml_tensor * prot_inv = nullptr; // F32 [1] (optional: 1.0 - prot_sel)
+    std::vector<int32_t> layers;      // model layers whose router got the prior in this graph
     const llama_moe_cache * moe_cache;
 };
 
@@ -855,6 +858,8 @@ public:
     // SJ-KVaRN on both halves: per-half inputs (shared: model graphs copy this input, e.g. Gemma 4)
     std::shared_ptr<llm_graph_input_attn_kv> sj_base;
     std::shared_ptr<llm_graph_input_attn_kv> sj_swa;
+    // Plain (non-SJ) KV cache with LSA on full-attention layers only (Muse Glimmer 1.5; SWA half stays dense)
+    std::shared_ptr<llm_graph_input_attn_kv> plain_base_lsa;
     // SJMTP: a shared-cell drafter over an SJ-KVaRN main cache: the main cache's descriptor per half [base, swa] and tier
     ggml_tensor * sj_src_desc[2][2] = {};
 
@@ -1549,6 +1554,11 @@ struct llm_graph_params {
     // fork AIPFIX ONEPATH: ggml_moe_bank_onepath_live() when the params were taken; a graph built either way is only
     // reused while it holds (the one path drops the bank graph)
     bool moe_onepath_live = false;
+    // [PP-DIRECT] signature of 100%-resident layers reading VRAM cache banks directly on large-batch prefill
+    // (0 for decode <= max_batch or when no layer is complete). Ensures graph rebuilds when fill completes or decode evicts.
+    uint64_t moe_pp_direct_sig = 0;
+    // [PP-PIPE] Planned end-of-call n_kv so adaptive indexer sub-tiling keeps a static graph topology across chunks.
+    uint32_t pp_plan_n_kv = 0;
     // fork (NANO-EXACT-PF B5/Blocker #5/#6): effective single-sequence verify / replay metadata
     // (0 = ordinary demand; >= 1 = EXACT_VERIFY with op_params[8]=prefix, op_params[9]=skip|(replay<<16)).
     int32_t moe_verify_prefix      = 0;
@@ -1716,6 +1726,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (moe_pp_direct_sig != other.moe_pp_direct_sig || pp_plan_n_kv != other.pp_plan_n_kv) {
+            return false;
+        }
+
         if (ubatch.verify_collect_ids != other.ubatch.verify_collect_ids ||
                 moe_verify_prefix != other.moe_verify_prefix ||
                 moe_verify_skip_prefix != other.moe_verify_skip_prefix ||
@@ -1815,6 +1829,7 @@ public:
     int32_t get_moe_verify_prefix()      const { return params.moe_verify_prefix; }
     int32_t get_moe_verify_skip_prefix() const { return params.moe_verify_skip_prefix; }
     bool    get_moe_verify_is_replay()   const { return params.moe_verify_is_replay; }
+    uint32_t get_pp_plan_n_kv()          const { return params.pp_plan_n_kv; }
 
     void reset();
 

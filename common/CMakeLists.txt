@@ -126,6 +126,8 @@ add_library(${TARGET}
     spec-defaults.cpp
     spec-defaults.h
     spec-pipestop.h
+    spec-tree-ctx.cpp
+    spec-tree-ctx.h
     spec-tree.cpp
     spec-tree.h
     spec-tree1seq.cpp

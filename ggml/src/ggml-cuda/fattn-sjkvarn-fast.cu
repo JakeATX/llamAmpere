@@ -4,6 +4,7 @@
 // See fattn-sjkvarn-fast.cuh for mode switches (GGML_SJKVARN_FAST=0/1/2/3, GGML_SJKVARN_FAST_NSTAGE=2/4).
 
 #include "fattn-sjkvarn-fast.cuh"
+#include "fattn-sjkvarn-gqa16h.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-sjkvarn-rot.cuh"
@@ -193,14 +194,17 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
     const int nt     = fixed_nt ? warp : warp % NT;
     const int kw     = fixed_nt ? 0 : warp / NT;
 
-    const int z_KV  = blockIdx.z;
-    const int gqa   = ne02 / ne12;
-    const int head0 = z_KV*gqa;
-    const int hcol  = lane >> 2;
-    const int npair = 6*n_q;
+    const int gqa     = ne02 / ne12;
+    const int n_ggrp  = (gqa + NCOLS2 - 1) / NCOLS2;
+    const int z_KV    = blockIdx.z / n_ggrp;
+    const int gqa_grp = blockIdx.z - z_KV*n_ggrp;
+    const int head0   = z_KV*gqa + gqa_grp*NCOLS2;
+    const int gqa_rem = gqa - gqa_grp*NCOLS2;
+    const int hcol    = lane >> 2;
+    const int npair   = 6*n_q;
     auto col_query = [&](const int col) -> int  { return compact ? (8*nt + col < npair ? (8*nt + col)/6 : 0) : nt; };
     auto col_head  = [&](const int col) -> int  { return compact ? (8*nt + col) % 6 : col; };
-    auto col_valid = [&](const int col) -> bool { return compact ? 8*nt + col < npair : col < gqa; };
+    auto col_valid = [&](const int col) -> bool { return compact ? 8*nt + col < npair : col < gqa_rem; };
     const bool hvalid = col_valid(hcol);
 
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(sj_kvarn_body, sj_kvarn_desc, z_KV, D, 4, 4, nb12, nb22);
@@ -1122,9 +1126,24 @@ static bool dispatch_shape(ggml_backend_cuda_context & ctx, ggml_tensor * dst, c
         }
     }
     if (n_q >= 1 && n_q <= 4) {
+        static const bool gqa_split_on = getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT")) != 0;
+        if (!gqa_split_on && gqa > NCOLS2) {
+            return false;
+        }
         const int KW = 4 / n_q;
         dispatch_mode<4, rot, false>(ctx, dst, n_q, KW, mode, nstage, half);
         return true;
+    }
+    static const bool fast_nq8_on = getenv("GGML_SJKVARN_FAST_NQ8") != nullptr && atoi(getenv("GGML_SJKVARN_FAST_NQ8")) != 0;
+    if (fast_nq8_on && n_q >= 5 && n_q <= 8) {
+        static const bool gqa_split_on = getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_GQA_SPLIT")) != 0;
+        if (!gqa_split_on && gqa > NCOLS2) {
+            return false;
+        }
+        if (shared_bytes(n_q, 1, nstage) <= ggml_cuda_info().devices[ctx.device].smpbo) {
+            dispatch_mode<8, rot, false>(ctx, dst, n_q, 1, mode, nstage, half);
+            return true;
+        }
     }
     return false;
 }
@@ -1165,6 +1184,10 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     // SJKV128-HALF (ggml-inksj.h): a decode-split half node; the half kernels read half of every strip, so n_q = 1 takes them
     // too (the stream kernel reads the whole records)
     const int half = rot ? -1 : ggml_flash_attn_ext_sj_half(dst);
+    // Opt-in single-pass GQA-16-per-half / packed basis128 GQA-32 reader (GGML_SJKVARN_GQA16H=1/2/3, default 0).
+    if (!rot && ggml_cuda_fattn_sj_kvarn_gqa16h_try(ctx, dst, half)) {
+        return true;
+    }
     // n_q = 1 stays on the stream kernel by default (INKDEC perf, 3090: fast 200.7 vs stream 189.1 us at ring 4096);
     // GGML_SJKVARN_FAST_MIN_NQ=1 sends it here too
     static const int min_nq = [] {

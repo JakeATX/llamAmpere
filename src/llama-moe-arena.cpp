@@ -530,6 +530,27 @@ int64_t llama_moe_arena::commit_headroom_mib() {
 #endif
 }
 
+bool llama_moe_arena::commit_room(size_t bytes, int timeout_ms) {
+#ifdef _WIN32
+    // an allocation above the commit limit is what makes Windows grow the page file; it may fail until that is done
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        if (void * p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+            VirtualFree(p, 0, MEM_RELEASE); // never touched: no RAM was used
+            return true;
+        }
+        if (std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(timeout_ms)) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#else
+    (void) bytes;
+    (void) timeout_ms;
+    return true;
+#endif
+}
+
 bool llama_host_ram_cgroup(uint64_t * limit, uint64_t * room) {
 #ifdef __linux__
     const llama_moe_arena::ram_view view = llama_moe_arena::read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());

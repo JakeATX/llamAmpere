@@ -15,8 +15,14 @@ enum AmpPolishLoss : uint32_t {
     AMP_POLISH_EAR50      = 2, // Smooth bounded Charbonnier EAR against teacher top-50
     AMP_POLISH_SAMPLER_KL = 3, // KLD against runtime-sampler-transformed teacher (top-k/temp/top-p/min-p)
     AMP_POLISH_SOFT_EAR20 = 4, // Soft top-k student EAR + cutoff-boundary margin (ranks 15-30) + anti-collapse KL anchor
-    AMP_POLISH_KL_P999    = 5, // Tail-lumped KL over teacher top tokens covering 99.9% probability mass
-    AMP_POLISH_KL_EAR100  = 6, // Hybrid tail-lumped KL-p999 + w * smooth Charbonnier EAR@100 (spike-safe acceptance)
+    AMP_POLISH_KL_P999      = 5, // Tail-lumped KL over teacher top tokens covering 99.9% probability mass
+    AMP_POLISH_KL_EAR100    = 6, // Hybrid tail-lumped KL-p999 + w * smooth Charbonnier EAR@100 (spike-safe acceptance)
+    AMP_POLISH_KL_TOPK_MASS = 7, // Tail-lumped non-renormalized KL clipped at min(kl_topk, nucleus(kl_mass))
+};
+
+enum AmpPolishNormMode : uint32_t {
+    AMP_POLISH_NORM_ADD  = 0, // Legacy additive AdamW update (default for strict flag-OFF compatibility)
+    AMP_POLISH_NORM_MULT = 1, // Sign-preserving bounded multiplicative AdamW: w = w0 * exp(delta)
 };
 
 struct AmpKlPolishOptions {
@@ -38,6 +44,7 @@ struct AmpKlPolishOptions {
     int32_t       val_every          = 8;      // Evaluate validation every N steps (default: 8)
     int32_t       seq_len            = 512;    // Tokens per supervised backward window
     double        deep_frac          = 0.0;    // Opt-in fraction [0..0.75] of polish seqs run as prefilled long-context windows (default OFF)
+    AmpDepthSchedule depth_sched;            // EXTREV-LONGCAL (default off): deep polish windows sit at positions [min_pos, max_pos) of long docs
     int32_t       deep_ctx           = 4608;   // Max total context length (prefix + seq_len) for long-context polish windows
     int64_t       train_tokens       = 196608; // Training token pool for polishing (96 * 4 * 512)
     int64_t       val_tokens         = 4096;   // Disjoint held-out validation tokens for strict early-stop/revert guard
@@ -46,12 +53,19 @@ struct AmpKlPolishOptions {
     double        l2_anchor          = 5e-4;   // Gentle L2 anchor toward pre-polish values (prevents overfitting)
     double        max_scale_delta    = 0.25;  // Max abs log-scale change for per-row FP16 slab scales (default +/-0.25)
     double        hybrid_ear_w       = 1.0;   // Weight on smooth EAR@100 inside AMP_POLISH_KL_EAR100
+    int32_t       kl_topk            = 100;   // Top-K cap for AMP_POLISH_KL_TOPK_MASS & val_kl_mass telemetry
+    double        kl_mass            = 0.99;  // Cumulative mass target in (0, 1] for AMP_POLISH_KL_TOPK_MASS & val_kl_mass
+    double        margin_w           = 0.0;   // Opt-in top-1 margin hinge-squared weight (default 0.0 = OFF)
+    AmpPolishNormMode norm_mode      = AMP_POLISH_NORM_ADD; // Norm AdamW mode: add (default) or mult (sign-preserving)
     bool          polish_norms       = true;  // Polish 1D RMSNorm / LayerNorm weights
     bool          polish_row_scales  = true;  // Polish per-row FP16 slab scales inside AITk/AIF25/AI65NL tensors
+    bool          polish_biases      = false; // Opt-in: polish 1D F32/F16/BF16 bias tensors (flag-OFF, 0 extra bytes)
+    std::string   polish_bias_pattern;        // Optional comma-separated substring filter for --polish-biases
     bool          skip_ssm_layers    = false; // Opt-in: freeze recurrent SSM params (ssm_*, attn_qkv, attn_gate, SSM attn_norm)
     bool          ffn_only           = false; // Opt-in: polish ONLY token-local exact-gradient FFN blocks (ffn_* + post_attention_norm)
     bool          freeze_output_norm = false; // Opt-in: freeze final output_norm.weight (prevents global logit-temp sharpening)
-    bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL in addition to target loss
+    bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL * (1 + guard_val_kl_tol)
+    double        guard_val_kl_tol   = 0.0;   // Allowed relative full-vocab val KL tolerance (e.g. 0.02 = +2%) when guarded
     bool          enable_gdn_grad    = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape        = true;  // Fail cleanly on dropped non-zero grads or missing requested hooks
     int32_t       n_gpu_layers     = -1;
@@ -60,6 +74,8 @@ struct AmpKlPolishOptions {
     bool          cpu_only         = false;
     bool          verbose          = false;
     AmpProgressCb progress_cb;
+    bool          tmask            = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); train loss
+                                            // and validation metrics use model-written positions only
 };
 
 struct AmpKlPolishSummary {
@@ -69,6 +85,10 @@ struct AmpKlPolishSummary {
     double      val_loss_after        = 0.0;
     double      val_kl_before         = 0.0;
     double      val_kl_after          = 0.0;
+    double      val_kl_mass_before    = 0.0;
+    double      val_kl_mass_after     = 0.0;
+    double      val_top1_agree_before = 0.0;
+    double      val_top1_agree_after  = 0.0;
     double      val_trim1_kl_before   = 0.0;
     double      val_trim1_kl_after    = 0.0;
     double      val_flip_p90_before   = 0.0;
@@ -82,6 +102,9 @@ struct AmpKlPolishSummary {
     uint32_t    n_norms_requested     = 0;
     uint32_t    n_norms_captured      = 0;
     uint32_t    n_norms_patched       = 0;
+    uint32_t    n_biases_requested    = 0;
+    uint32_t    n_biases_captured     = 0;
+    uint32_t    n_biases_patched      = 0;
     uint32_t    n_scales_requested    = 0;
     uint32_t    n_scales_captured     = 0;
     uint32_t    n_tensors_scaled      = 0;
@@ -108,6 +131,45 @@ double amp_compute_polish_loss_and_grad(
         const AmpTeacherPosCache & teacher,
         const AmpKlPolishOptions & opts,
         float * grad_z_out);
+
+// Validation full-vocab KL guardrail check (returns true when unguarded or within relative tolerance).
+bool amp_polish_val_kl_ok(
+        double val_kl,
+        double val_kl_before,
+        bool guard_val_kl,
+        double guard_val_kl_tol);
+
+// Applies one AdamW step to a 1D parameter vector (add or sign-preserving bounded mult mode).
+void amp_apply_norm_adam_step(
+        const std::vector<float> & w0,
+        std::vector<float> & w,
+        std::vector<float> & delta,
+        const std::vector<float> & grad,
+        std::vector<float> & m,
+        std::vector<float> & v,
+        float inv_toks,
+        float l2_anchor,
+        float lr,
+        float beta1,
+        float beta2,
+        float bc1,
+        float bc2,
+        float eps_adam,
+        float max_delta_clamp,
+        bool mult_mode);
+
+// Returns true iff `wt` is a 1D F32/F16/BF16 non-norm bias tensor matching `pattern` (comma-separated substrings;
+// empty pattern matches standard bias names including ffn_exp_probs_b).
+bool amp_polish_is_bias_tensor(
+        const std::string & canonical_name,
+        const ggml_tensor * wt,
+        const std::string & pattern);
+
+// Atomically seek-patches exact-byte-size 1D F32/F16/BF16 tensors in a GGUF (zero extra output bytes).
+bool amp_polish_patch_gguf_1d_atomic(
+        const std::string & gguf_path,
+        const std::unordered_map<std::string, std::vector<uint8_t>> & patches,
+        std::string * err = nullptr);
 
 // In-place zero-extra-byte FP16 row-scale multiplier for all AmpInt+ v3 slab16 formats
 // (AIT2/3/4/5_U/U2/U2_512, AIF25_V3/128, AI65NL, AI8H), supporting both 2D (E=1) and 3D MoE (E>1) tensors.

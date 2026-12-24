@@ -8,7 +8,10 @@
 #include "ggml-aif175.h"
 #include "ggml-aif25.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-ait.h"
+#include "ggml-common.h"
+#include "ggml-quants.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -110,6 +113,20 @@ std::vector<uint8_t> make_valid_ai_payload(ggml_type t, int64_t K, int64_t M, in
         } else if (t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128) {
             const int span = (t == GGML_TYPE_AIF25_V3) ? 256 : 128;
             const size_t blk_b = (span == 256) ? (size_t) AIF25_V3_SPAN256_BYTES : (size_t) AIF25_V3_SPAN128_BYTES;
+            const int64_t nsp = K / span;
+            for (int64_t g = 0; g < n_slabs; ++g) {
+                uint8_t * slab = sbase + (size_t) g * sb;
+                for (int64_t sp = 0; sp < nsp; ++sp) {
+                    uint8_t * blk = slab + (size_t) sp * blk_b;
+                    for (int r = 0; r < 16; ++r) {
+                        const uint16_t d = make_valid_fp16(rng, true);
+                        std::memcpy(blk + 2 * r, &d, 2);
+                    }
+                }
+            }
+        } else if (t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128) {
+            const int span = (t == GGML_TYPE_AIF35_V3) ? 256 : 128;
+            const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
             const int64_t nsp = K / span;
             for (int64_t g = 0; g < n_slabs; ++g) {
                 uint8_t * slab = sbase + (size_t) g * sb;
@@ -240,6 +257,8 @@ void test_dequant_parity_all_ai_types() {
         { GGML_TYPE_AI8H,         384,  32   }, // H128
         { GGML_TYPE_AIF25_V3,     256,  32   },
         { GGML_TYPE_AIF25_V3_128, 256,  32   }, // CRITICAL: K%256==0 but V3_128 MUST use H128!
+        { GGML_TYPE_AIF35_V3,     256,  32   },
+        { GGML_TYPE_AIF35_V3_128, 256,  32   }, // CRITICAL: K%256==0 but V3_128 MUST use H128!
     };
 
     uint32_t seed = 1001;
@@ -282,8 +301,8 @@ void test_dequant_parity_all_ai_types() {
               ggml_type_name(tc.type), amp_last_error());
 
         const int32_t rb = amp_type_rot_block((int32_t) tc.type, tc.K);
-        if (tc.type == GGML_TYPE_AIF25_V3_128) {
-            CHECK(rb == 128, "AIF25_V3_128 at K=256 MUST have rb=128 (got %d)", rb);
+        if (tc.type == GGML_TYPE_AIF25_V3_128 || tc.type == GGML_TYPE_AIF35_V3_128) {
+            CHECK(rb == 128, "%s at K=256 MUST have rb=128 (got %d)", ggml_type_name(tc.type), rb);
         }
         std::vector<float> unrot((size_t) row_count * (size_t) tc.K, 0.0f);
         st = amp_fwht_rows_cpu(got_rot.data(), unrot.data(), row_count, tc.K, rb, 1);
@@ -296,7 +315,7 @@ void test_dequant_parity_all_ai_types() {
                   ggml_type_name(tc.type), i, ref[i], unrot[i]);
         }
     }
-    std::printf("[PASS] test_dequant_parity_all_ai_types (all 23 AI+ types + H128/H256 + V3_128@K256)\n");
+    std::printf("[PASS] test_dequant_parity_all_ai_types (all 25 AI+ types + H128/H256 + V3_128@K256)\n");
 }
 
 void test_dequant_parity_standard_types() {
@@ -304,6 +323,7 @@ void test_dequant_parity_standard_types() {
         GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
         GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
         GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+        GGML_TYPE_MXFP4,
     };
     const int64_t K = 256, M = 16;
     uint32_t seed = 2001;
@@ -332,7 +352,141 @@ void test_dequant_parity_standard_types() {
     CHECK(!amp_type_is_supported((int32_t) GGML_TYPE_TURBO2_0), "TURBO2_0 must be rejected");
     CHECK(!amp_type_is_supported((int32_t) GGML_TYPE_Q8_CR),    "Q8_CR must be rejected");
     CHECK(!amp_type_is_supported(53),                          "external trellis type 53 must be rejected");
-    std::printf("[PASS] test_dequant_parity_standard_types (13 standard types + allowlist rejection)\n");
+    std::printf("[PASS] test_dequant_parity_standard_types (14 standard types + allowlist rejection)\n");
+}
+
+void test_mxfp4_dequant_and_backward_parity() {
+    // 1. Metadata & alignment contract checks.
+    CHECK(amp_type_is_supported((int32_t) GGML_TYPE_MXFP4) == 1, "MXFP4 must be supported");
+    CHECK(amp_type_is_ai_plus((int32_t) GGML_TYPE_MXFP4) == 0, "MXFP4 is non-rotated standard");
+    CHECK(amp_type_rot_block((int32_t) GGML_TYPE_MXFP4, 256) == 0, "MXFP4 rot_block must be 0");
+    CHECK(amp_type_slab_rows((int32_t) GGML_TYPE_MXFP4) == 1, "MXFP4 slab_rows must be 1");
+    CHECK(amp_type_default_tile_dtype((int32_t) GGML_TYPE_MXFP4) == AMP_DTYPE_BF16, "MXFP4 default tile dtype must be BF16");
+    CHECK(amp_type_slice_nbytes((int32_t) GGML_TYPE_MXFP4, 64, 3) == 3ull * 2ull * sizeof(block_mxfp4), "MXFP4 slice_nbytes mismatch");
+    CHECK(amp_type_slice_nbytes((int32_t) GGML_TYPE_MXFP4, 48, 3) == 0ull, "MXFP4 K%%32!=0 must return 0");
+
+    // 2. Exhaustive nibble (0..15) and boundary E8M0 exponent parity vs dequantize_row_mxfp4.
+    const uint8_t exps[] = { 0, 1, 2, 120, 126, 127, 128, 130, 200, 254 };
+    const int64_t n_rows = (int64_t) (sizeof(exps) / sizeof(exps[0]));
+    const int64_t K_edge = 32;
+    std::vector<block_mxfp4> blocks((size_t) n_rows);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        blocks[(size_t) r].e = exps[r];
+        for (int j = 0; j < 16; ++j) {
+            // Pack all 16 E2M1 codes into low nibbles and reversed into high nibbles.
+            const uint8_t lo = (exps[r] == 254) ? 1u : (uint8_t) j;
+            const uint8_t hi = (exps[r] == 254) ? 7u : (uint8_t) (15 - j);
+            blocks[(size_t) r].qs[j] = (uint8_t) (lo | (hi << 4));
+        }
+    }
+    const size_t nbytes_edge = blocks.size() * sizeof(block_mxfp4);
+    std::vector<float> ref_edge((size_t) n_rows * (size_t) K_edge);
+    std::vector<float> got_edge((size_t) n_rows * (size_t) K_edge);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        dequantize_row_mxfp4(&blocks[(size_t) r], ref_edge.data() + (size_t) r * (size_t) K_edge, K_edge);
+    }
+    CHECK(amp_dequant_rows_cpu((int32_t) GGML_TYPE_MXFP4, blocks.data(), nbytes_edge,
+            K_edge, n_rows, 0, 0, n_rows, 1, AMP_DTYPE_F32, got_edge.data()) == AMP_OK,
+          "MXFP4 edge dequant failed: %s", amp_last_error());
+    float max_abs_err = 0.0f;
+    for (size_t i = 0; i < ref_edge.size(); ++i) {
+        if (std::isinf(ref_edge[i])) {
+            CHECK(std::isinf(got_edge[i]) && (std::signbit(ref_edge[i]) == std::signbit(got_edge[i])),
+                  "MXFP4 inf parity mismatch at %zu", i);
+        } else {
+            const float err = std::fabs(got_edge[i] - ref_edge[i]);
+            max_abs_err = std::max(max_abs_err, err);
+            CHECK(err <= 1e-6f, "MXFP4 dequant err=%g > 1e-6 at %zu (ref=%g got=%g)", err, i, ref_edge[i], got_edge[i]);
+        }
+    }
+    CHECK(std::memcmp(ref_edge.data(), got_edge.data(), ref_edge.size() * sizeof(float)) == 0,
+          "MXFP4 edge dequant should be bit-exact vs dequantize_row_mxfp4");
+
+    // Non-multiple-of-32 K must fail with AMP_ERR_FORMAT.
+    CHECK(amp_dequant_rows_cpu((int32_t) GGML_TYPE_MXFP4, blocks.data(), nbytes_edge,
+            48, 1, 0, 0, 1, 1, AMP_DTYPE_F32, got_edge.data()) == AMP_ERR_FORMAT,
+          "MXFP4 K%%32!=0 must return AMP_ERR_FORMAT");
+
+    // 3. 3D MoE expert stack + forward/backward dX = dY @ W parity (M>=N and M<N, multi-tile).
+    const int64_t K = 256, M = 19, E = 3;
+    const size_t slice_b = (size_t) amp_type_slice_nbytes((int32_t) GGML_TYPE_MXFP4, K, M);
+    std::vector<uint8_t> moe_buf(slice_b * (size_t) E);
+    for (int64_t e = 0; e < E; ++e) {
+        const auto s = make_valid_std_payload(GGML_TYPE_MXFP4, K, M, (uint32_t) (5000 + e));
+        std::memcpy(moe_buf.data() + (size_t) e * slice_b, s.data(), slice_b);
+    }
+    const int64_t slice_idx = 2;
+    const uint8_t * sptr = moe_buf.data() + (size_t) slice_idx * slice_b;
+    std::vector<float> W_ref((size_t) M * (size_t) K);
+    for (int64_t m = 0; m < M; ++m) {
+        dequantize_row_mxfp4((const block_mxfp4 *) (sptr + (size_t) m * ggml_row_size(GGML_TYPE_MXFP4, K)),
+                              W_ref.data() + (size_t) m * (size_t) K, K);
+    }
+    std::vector<float> W_got((size_t) M * (size_t) K);
+    CHECK(amp_dequant_rows_cpu((int32_t) GGML_TYPE_MXFP4, moe_buf.data(), moe_buf.size(),
+            K, M, slice_idx, 0, M, 1, AMP_DTYPE_F32, W_got.data()) == AMP_OK,
+          "MXFP4 3D slice dequant failed: %s", amp_last_error());
+    for (size_t i = 0; i < W_ref.size(); ++i) {
+        CHECK(std::fabs(W_got[i] - W_ref[i]) <= 1e-6f, "MXFP4 3D slice err > 1e-6 at %zu", i);
+    }
+
+    std::mt19937 rng(5123);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (int64_t N : { (int64_t) 7, (int64_t) 25 }) { // M >= N and M < N
+        std::vector<float> X((size_t) N * (size_t) K), dY((size_t) N * (size_t) M);
+        for (float & v : X)  v = dist(rng);
+        for (float & v : dY) v = dist(rng);
+        std::vector<float> Y_got(dY.size()), dX_got(X.size());
+        CHECK(amp_linear_forward_cpu((int32_t) GGML_TYPE_MXFP4, moe_buf.data(), moe_buf.size(),
+                K, M, slice_idx, X.data(), AMP_DTYPE_F32, N, Y_got.data(), AMP_DTYPE_F32, 3) == AMP_OK,
+              "MXFP4 fwd failed: %s", amp_last_error());
+        CHECK(amp_linear_backward_dx_cpu((int32_t) GGML_TYPE_MXFP4, moe_buf.data(), moe_buf.size(),
+                K, M, slice_idx, dY.data(), AMP_DTYPE_F32, N, dX_got.data(), AMP_DTYPE_F32, 3) == AMP_OK,
+              "MXFP4 bwd failed: %s", amp_last_error());
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t m = 0; m < M; ++m) {
+                double acc = 0.0;
+                for (int64_t k = 0; k < K; ++k) acc += (double) X[n * K + k] * (double) W_ref[m * K + k];
+                CHECK(std::fabs((double) Y_got[n * M + m] - acc) <= 1e-5,
+                      "MXFP4 fwd mismatch N=%lld n=%lld m=%lld", (long long) N, (long long) n, (long long) m);
+            }
+            for (int64_t k = 0; k < K; ++k) {
+                double acc = 0.0;
+                for (int64_t m = 0; m < M; ++m) acc += (double) dY[n * M + m] * (double) W_ref[m * K + k];
+                CHECK(std::fabs((double) dX_got[n * K + k] - acc) <= 1e-5,
+                      "MXFP4 bwd dX mismatch N=%lld n=%lld k=%lld", (long long) N, (long long) n, (long long) k);
+            }
+        }
+    }
+
+    // 4. Read-only GGUF open roundtrip with 3D MXFP4 expert tensor.
+    const std::string path_mx = "/tmp/test_amp_train_mxfp4.gguf";
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "mistral3");
+        ggml_init_params p = { 2 * ggml_tensor_overhead() + 4096, nullptr, true };
+        ggml_context * mc = ggml_init(p);
+        ggml_tensor * te = ggml_new_tensor_3d(mc, GGML_TYPE_MXFP4, K, M, E);
+        ggml_set_name(te, "blk.0.ffn_gate_exps.weight");
+        te->data = moe_buf.data();
+        gguf_add_tensor(g, te);
+        CHECK(gguf_write_to_file(g, path_mx.c_str(), false), "failed writing MXFP4 GGUF");
+        ggml_free(mc);
+        gguf_free(g);
+    }
+    amp_gguf_handle * hm = nullptr;
+    CHECK(amp_gguf_open(path_mx.c_str(), &hm) == AMP_OK, "amp_gguf_open MXFP4 failed: %s", amp_last_error());
+    const int64_t tid = amp_gguf_find_tensor(hm, "blk.0.ffn_gate_exps.weight");
+    CHECK(tid >= 0, "MXFP4 tensor missing");
+    amp_tensor_info_t info{};
+    CHECK(amp_gguf_tensor_info(hm, tid, &info) == AMP_OK, "MXFP4 tensor_info failed");
+    CHECK(info.ggml_type == (int32_t) GGML_TYPE_MXFP4 && info.default_tile_dtype == AMP_DTYPE_BF16 &&
+          info.is_ai_plus == 0 && info.rot_block == 0 && info.slab_rows == 1, "MXFP4 tensor_info metadata mismatch");
+    amp_gguf_close(hm);
+    std::remove(path_mx.c_str());
+
+    std::printf("[PASS] test_mxfp4_dequant_and_backward_parity (max_abs_err=%g, 16 nibbles, E8M0 bounds, 3D MoE, GGUF, fwd/bwd dX)\n",
+                max_abs_err);
 }
 
 void test_rotated_forward_and_backward_equivalence() {
@@ -344,6 +498,8 @@ void test_rotated_forward_and_backward_equivalence() {
         { GGML_TYPE_AIT4_U,       256, 48, 6  }, // multi-tile (tile_rows=16)
         { GGML_TYPE_AIT4_U2_512,  512, 32, 4  },
         { GGML_TYPE_AIF25_V3_128, 256, 32, 5  }, // H128 at K=256
+        { GGML_TYPE_AIF35_V3,     256, 32, 5  },
+        { GGML_TYPE_AIF35_V3_128, 256, 32, 5  }, // H128 at K=256
         { GGML_TYPE_Q4_K,         256, 32, 5  }, // non-rotated standard
     };
     std::mt19937 rng(3003);
@@ -717,11 +873,102 @@ void test_lora_export_gguf_contract() {
     std::printf("[PASS] test_lora_export_gguf_contract (2D + 3D MoE + token_embd + aLoRA + tied guard)\n");
 }
 
+void test_aif35_v3_roundtrip_and_parity() {
+    // Exact Nano expert pair byte checks: 768x4096 => 1,400,832 B/mat (2,801,664 B/pair)
+    CHECK(amp_type_is_supported((int32_t) GGML_TYPE_AIF35_V3) == 1, "AIF35_V3 must be supported");
+    CHECK(amp_type_is_supported((int32_t) GGML_TYPE_AIF35_V3_128) == 1, "AIF35_V3_128 must be supported");
+    CHECK(amp_type_is_ai_plus((int32_t) GGML_TYPE_AIF35_V3) == 1, "AIF35_V3 is AI+");
+    CHECK(amp_type_rot_block((int32_t) GGML_TYPE_AIF35_V3, 768) == 256, "AIF35_V3 rot_block must be 256");
+    CHECK(amp_type_rot_block((int32_t) GGML_TYPE_AIF35_V3_128, 256) == 128, "AIF35_V3_128 rot_block must be 128 even at K=256");
+    CHECK(amp_type_slab_rows((int32_t) GGML_TYPE_AIF35_V3) == 16, "AIF35_V3 slab_rows must be 16");
+    CHECK(amp_type_slice_nbytes((int32_t) GGML_TYPE_AIF35_V3, 768, 4096) == 1400832ull, "AIF35_V3 768x4096 slice bytes mismatch");
+    CHECK(amp_type_slice_nbytes((int32_t) GGML_TYPE_AIF35_V3, 4096, 768) == 1400832ull, "AIF35_V3 4096x768 slice bytes mismatch");
+    CHECK(amp_type_slice_nbytes((int32_t) GGML_TYPE_AIF35_V3, 384, 32) == 0ull, "AIF35_V3 K%%256!=0 must return 0");
+    CHECK(amp_type_slice_nbytes((int32_t) GGML_TYPE_AIF35_V3_128, 384, 32) == 2ull * 3ull * AIF35_V3_SPAN128_BYTES,
+          "AIF35_V3_128 384x32 slice bytes mismatch");
+
+    // Quantize real FP32 matrices with ggml-aif35v3.c and verify bit-exact dequant + <=1e-5 fwd/bwd parity.
+    struct Case { ggml_type t; int64_t K; int64_t M; int64_t E; };
+    const Case cases[] = {
+        { GGML_TYPE_AIF35_V3,     256, 32, 2 },
+        { GGML_TYPE_AIF35_V3_128, 256, 32, 1 },
+        { GGML_TYPE_AIF35_V3_128, 384, 32, 2 },
+    };
+    float global_max_abs = 0.0f;
+    std::mt19937 rng(6157);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    for (const auto & tc : cases) {
+        const size_t slice_b = (size_t) amp_type_slice_nbytes((int32_t) tc.t, tc.K, tc.M);
+        std::vector<uint8_t> enc(slice_b * (size_t) tc.E);
+        for (int64_t e = 0; e < tc.E; ++e) {
+            std::vector<float> src((size_t) tc.M * (size_t) tc.K);
+            for (float & v : src) v = dist(rng);
+            const size_t nb = (tc.t == GGML_TYPE_AIF35_V3)
+                ? quantize_aif35_v3(src.data(), enc.data() + (size_t) e * slice_b, tc.M, tc.K, nullptr)
+                : quantize_aif35_v3_128(src.data(), enc.data() + (size_t) e * slice_b, tc.M, tc.K, nullptr);
+            CHECK(nb == slice_b, "quantize_aif35_v3* returned %zu != %zu", nb, slice_b);
+        }
+        const int64_t sidx = tc.E - 1;
+        const uint8_t * sptr = enc.data() + (size_t) sidx * slice_b;
+        std::vector<float> ref((size_t) tc.M * (size_t) tc.K);
+        std::vector<float> got((size_t) tc.M * (size_t) tc.K);
+        std::vector<float> rot((size_t) tc.M * (size_t) tc.K);
+        std::vector<float> unrot((size_t) tc.M * (size_t) tc.K);
+        for (int64_t g = 0; g < tc.M / 16; ++g) {
+            CHECK(ggml_aif35_v3_dequantize_slab(tc.t, sptr, tc.K, g, ref.data() + (size_t) g * 16u * (size_t) tc.K),
+                  "ggml_aif35_v3_dequantize_slab failed");
+        }
+        CHECK(amp_dequant_rows_cpu((int32_t) tc.t, enc.data(), enc.size(), tc.K, tc.M, sidx, 0, tc.M, 1, AMP_DTYPE_F32, got.data()) == AMP_OK,
+              "amp_dequant_rows_cpu(AIF35_V3, unrotate=1) failed: %s", amp_last_error());
+        CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0,
+              "AIF35_V3 dequant MUST be bit-exact vs ggml_aif35_v3_dequantize_slab");
+        CHECK(amp_dequant_rows_cpu((int32_t) tc.t, enc.data(), enc.size(), tc.K, tc.M, sidx, 0, tc.M, 0, AMP_DTYPE_F32, rot.data()) == AMP_OK,
+              "amp_dequant_rows_cpu(AIF35_V3, unrotate=0) failed");
+        const int32_t rb = amp_type_rot_block((int32_t) tc.t, tc.K);
+        CHECK(amp_fwht_rows_cpu(rot.data(), unrot.data(), tc.M, tc.K, rb, 1) == AMP_OK, "amp_fwht_rows_cpu failed");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float err = std::fabs(ref[i] - unrot[i]);
+            global_max_abs = std::max(global_max_abs, err);
+            CHECK(err <= 1e-5f, "AIF35_V3 rot+fwht err=%g > 1e-5 at %zu", err, i);
+        }
+
+        // 3D GGUF open roundtrip
+        const std::string path_v3 = "/tmp/test_amp_train_aif35v3.gguf";
+        if (tc.t == GGML_TYPE_AIF35_V3) {
+            gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "nemochonk");
+            ggml_init_params p = { 2 * ggml_tensor_overhead() + 4096, nullptr, true };
+            ggml_context * mc = ggml_init(p);
+            ggml_tensor * te = ggml_new_tensor_3d(mc, tc.t, tc.K, tc.M, tc.E);
+            ggml_set_name(te, "blk.0.ffn_up_exps.weight");
+            te->data = enc.data();
+            gguf_add_tensor(g, te);
+            CHECK(gguf_write_to_file(g, path_v3.c_str(), false), "failed writing AIF35_V3 GGUF");
+            ggml_free(mc);
+            gguf_free(g);
+            amp_gguf_handle * hv = nullptr;
+            CHECK(amp_gguf_open(path_v3.c_str(), &hv) == AMP_OK, "amp_gguf_open AIF35_V3 failed: %s", amp_last_error());
+            const int64_t tid = amp_gguf_find_tensor(hv, "blk.0.ffn_up_exps.weight");
+            CHECK(tid >= 0, "AIF35_V3 tensor missing");
+            amp_tensor_info_t info{};
+            CHECK(amp_gguf_tensor_info(hv, tid, &info) == AMP_OK, "AIF35_V3 tensor_info failed");
+            CHECK(info.ggml_type == (int32_t) GGML_TYPE_AIF35_V3 && info.is_ai_plus == 1 && info.rot_block == 256 && info.slab_rows == 16,
+                  "AIF35_V3 tensor_info metadata mismatch");
+            amp_gguf_close(hv);
+            std::remove(path_v3.c_str());
+        }
+    }
+    std::printf("[PASS] test_aif35_v3_roundtrip_and_parity (bit-exact vs ggml-aif35v3.c, max_rot_fwht_abs_err=%g, 3D MoE GGUF)\n",
+                global_max_abs);
+}
+
 } // namespace
 
 int main() {
     test_dequant_parity_all_ai_types();
     test_dequant_parity_standard_types();
+    test_mxfp4_dequant_and_backward_parity();
+    test_aif35_v3_roundtrip_and_parity();
     test_rotated_forward_and_backward_equivalence();
     test_gguf_roundtrip_and_guards();
     test_offload_planner_and_poison_streamer();

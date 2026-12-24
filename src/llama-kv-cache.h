@@ -6,6 +6,7 @@
 #include "llama-kv-tier.h"
 #include "llama-memory.h"
 #include "ggml-gpu-mask.h"
+#include "ggml-pos-mask.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -80,6 +81,11 @@ bool llama_gpu_mask_deferred_get(const ggml_tensor * t, std::vector<ggml_gpu_mas
 void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t);
 void llama_gpu_mask_deferred_drop(const ggml_tensor * t);
 
+// LLAMA_KQ_POSMASK (default off): deferred position-compare masks (llama-kv-cache.cpp, ggml-pos-mask.h)
+bool llama_pos_mask_deferred_get(const ggml_tensor * t, ggml_pos_mask_params & p, std::vector<int32_t> & desc);
+void llama_pos_mask_deferred_fill_host(const ggml_tensor * t);
+void llama_pos_mask_deferred_drop(const ggml_tensor * t);
+
 // [RADIX-PFX] read end of the single-sequence state reads on this thread: cells at positions >= it are not placed
 // (<= 0 = the whole state, the default). Set only around llama_state_seq_set_data_upto.
 llama_pos llama_kv_state_read_pos_end();
@@ -102,6 +108,10 @@ struct llama_kv_rot_drafter_scope {
     llama_kv_rot_drafter_scope & operator=(const llama_kv_rot_drafter_scope &) = delete;
     bool prev;
 };
+
+// upstream #32309: a cell shared by several sequences may be reused once it is SWA-masked for all of them
+// (default on; LLAMA_KV_SWA_SHARED_REUSE=0 restores the old single-owner rule)
+bool llama_kv_swa_shared_reuse_enabled();
 
 class llama_kv_cache : public llama_memory_i {
 public:
@@ -359,6 +369,8 @@ public:
             idx_ring_cell[strm][cell % idx_ring_rows] = UINT32_MAX;
         }
     }
+    // [ERPROB] LLAMA_CKPT_KEEP_LAYOUT=1: partial saves of an SWA ring keep the cell layout
+    llama_state_seq_flags ckpt_keep_layout(llama_state_seq_flags flags, llama_seq_id seq_id) const;
     void     state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
                     std::vector<std::vector<uint32_t>> & saved_cells_out) const;
     ggml_tensor * get_k_storage(int32_t il) const;
@@ -605,6 +617,9 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // find_slot() may reuse this occupied cell: every sequence holding it masks it
+    bool cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const;
+
     // TREE1SEQ (llama_tree1seq_set / llama_tree1seq_commit): tree verify in one sequence on a plain KV cache.
     // arm: the next ubatch that holds `seq` carries the tree as its last n_cols rows of that seq (parent[c] < c, depth-
     // first pre-order, positions = column 0's + depth); record (after the real apply_ubatch) maps the columns to their
@@ -641,6 +656,7 @@ public:
     bool tree1seq_live(const llama_ubatch * ubatch) const;
     bool tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const;
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    bool tree1seq_pos_mask_keep(const llama_ubatch * ubatch, int64_t n_kv, ggml_pos_mask_params & p, std::vector<int32_t> & desc) const;
     bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
 
     // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1):
@@ -675,6 +691,9 @@ public:
     // fork: the dense KQ mask fill behind set_input_attn_mask (rows: upstream kv_rows, nullptr = all n_kv cells)
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
             const int32_t * rows = nullptr, bool block_uniform = false, bool allow_defer = true) const;
+    // LLAMA_KQ_POSMASK: defer dst as a position-compare descriptor (false: the caller fills it on the host);
+    // tree: also fold the TREE1SEQ ancestor drops (tree1seq_patch_mask) into the per-row keep window
+    bool set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool tree = false) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -1347,7 +1366,8 @@ private:
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     // dropped, when set: a KEEP_LAYOUT save whose layout does not fit leaves out its masked SWA cells (marked here)
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr,
-            const std::vector<uint32_t> * layout = nullptr, uint32_t layout_head = 0, std::vector<bool> * dropped = nullptr);
+            const std::vector<uint32_t> * layout = nullptr, uint32_t layout_head = 0, std::vector<bool> * dropped = nullptr,
+            bool mirrored = false); // mirrored: another cache takes this layout; drop masked cells only
     // dropped (empty = none): the saved cells state_read_meta did not place; their rows are read and discarded
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo,
             const std::vector<bool> & dropped = {});
@@ -1494,6 +1514,7 @@ public:
     bool kv_tier_on() const;
     bool sj_kvarn_fused_rot() const; // #139: the cache write rotates K/V (graph skips its K/V WHT)
     bool is_sj_kvarn_swa() const;    // SJSWAPLAIN (see llama_kv_cache)
+    llama_swa_type get_swa_type() const;
     bool sj_swa_plain_first_use(int which) const;
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
     bool sj_kvarn_pair128() const;   // SJKV128: 128-wide heads stored as 256-wide head pairs

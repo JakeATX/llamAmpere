@@ -404,6 +404,28 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
 
+// Served-distribution calibration gate (PIT, see common/pit.h). Fills (ids, weights) with the distribution the request's
+// sampler chain draws from at one full-vocabulary logits row: the chain run up to its final dist sampler, then the
+// softmax of the surviving candidates (weights are unnormalised, any order). Returns false, with a reason in *why,
+// when the chain is not stateless (penalties, DRY, XTC, mirostat, grammar, greedy tail). Does not touch the sampler.
+bool common_sampler_pit_chain_supported(const struct llama_sampler * chain, std::string * why = nullptr);
+bool common_sampler_pit_chain_dist(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why = nullptr,
+        std::vector<llama_token_data> * scratch = nullptr);
+bool common_sampler_pit_chain_dist_cands(struct llama_sampler * chain, int32_t start, const llama_token * cand_ids,
+        const float * cand_logits, int32_t n, std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why = nullptr,
+        std::vector<llama_token_data> * scratch = nullptr);
+bool common_sampler_pit_supported(struct common_sampler * gsmpl, std::string * why = nullptr);
+bool common_sampler_pit_dist(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why = nullptr,
+        std::vector<llama_token_data> * scratch = nullptr);
+// the same on a GPU top-K candidate row (ids + logits as the card returned them); ids/weights are in candidate order
+bool common_sampler_pit_dist_topk(struct common_sampler * gsmpl, const llama_token * cand_ids, const float * cand_logits, int32_t n,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why = nullptr,
+        std::vector<llama_token_data> * scratch = nullptr);
+// true when a reasoning budget is active in this (production) sampler, e.g. after a forced think-block close
+bool common_sampler_has_rbudget(const struct common_sampler * gsmpl);
+
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }
 };

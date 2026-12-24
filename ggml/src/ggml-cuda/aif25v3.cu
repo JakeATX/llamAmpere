@@ -10,6 +10,9 @@
 // =================================================================================================
 
 #include "aif25v3.cuh"
+#include "../ggml-nano-mmid2.h"
+#include "q4fast-v10-moe.cuh"
+#include "pf-wave1-cache.cuh"
 #include "common.cuh"
 #include "ampere-opt.cuh"
 #include "ggml-aif25v3.h"
@@ -2670,6 +2673,29 @@ static void prep_q8_1_cached(
         return;
     }
 
+    if (ggml_cuda_q4_v10_b2_fuse_enabled() && src1 != nullptr && ggml_is_contiguous(src1) &&
+            s11 == K && N_rows > AIF25_PREP_CACHE_MAX_ROWS &&
+            ctx.curr_stream_no == 0 && !ctx.scratch_borrowed) {
+        char * pf_ptr = nullptr;
+        const int pf_rc = ggml_cuda_pf_act_acquire(
+            ctx, GGML_CUDA_PF_ACT_AIF_V3, SPAN,
+            src1->data, (size_t) N_rows * (size_t) K * sizeof(float),
+            N_rows, K, K, bytes, ds_b, pf_ptr);
+        if (pf_rc >= 0) {
+            ds_out = reinterpret_cast<float2 *>(pf_ptr);
+            q_out  = reinterpret_cast<int8_t *>(pf_ptr + ds_b);
+            if (pf_rc == 0) {
+                launch_prep_q8_1<SPAN>(
+                    (const float *) src1->data, q_out, ds_out,
+                    K, ne11, ne12, N_rows, s11, s12, s13, ctx.stream());
+                ctx.fusion_stats.ai_prep_runs++;
+            } else {
+                ctx.fusion_stats.ai_prep_hits++;
+            }
+            return;
+        }
+    }
+
     qa.alloc((size_t) N_rows * (size_t) K);
     dsa.alloc((size_t) N_rows * (size_t) nch);
     q_out  = qa.get();
@@ -2716,6 +2742,13 @@ static void dispatch_moe(
     const bool amp_ef      = (amp_ef_mode != 0);
     const bool amp_ef256   = (amp_ef_mode == 1);
 
+    if constexpr (SPAN == 256) {
+        if (ggml_cuda_q4_v10_aif_dgroup_try(ctx, src0, x_q8_ptr, x_ds_ptr, ids, dst, M, K, n_exp, n_ids, n_tok, ne11)) {
+            g_aif25v3_fire[8].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+
     // Path 1: T = 1 direct MoE decode (zero bucketizer, direct ids read, 3-warp dp4a)
     if (n_tok == 1) {
         const int ng = M >> 4;
@@ -2751,7 +2784,8 @@ static void dispatch_moe(
         return;
     }
 
-    const float avg_tok = (float) n_routes / (float) std::max(1, n_exp);
+    const int   n_exp_heur = ggml_mmid_heur_n_exp(dst, n_exp);
+    const float avg_tok    = (float) n_routes / (float) std::max(1, n_exp_heur);
 
     ggml_cuda_pool_alloc<int32_t> d_sorted_xrow(ctx.pool(), (size_t) n_routes);
     ggml_cuda_pool_alloc<int64_t> d_sorted_yoff(ctx.pool(), (size_t) n_routes);

@@ -889,7 +889,9 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
                 ? inp_idx->mrange
                 : (mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
         const bool    b1_slice = !(b1_il0 == 0 && (b1_il1 < 0 || b1_il1 == (int) n_layer));
-        const int64_t idx_tile = nc_idx_prefill_tile(n_kv_i, n_stream, b1_slice);
+        const uint32_t plan_n_kv = res->get_pp_plan_n_kv();
+        const int64_t  tile_n_kv = plan_n_kv > 0 ? std::max<int64_t>(n_kv_i, (int64_t) plan_n_kv) : n_kv_i;
+        const int64_t  idx_tile  = nc_idx_prefill_tile(tile_n_kv, n_stream, b1_slice);
         const bool    sub_tile = idx_pf_on && n_tok_s > idx_tile &&
                 ((uint64_t) n_tok_s * (uint64_t) n_top_k * sizeof(int32_t) < (uint64_t) (1u << 30));
 
@@ -1493,6 +1495,10 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 }
             }
         }
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            // Keep cur's "attn_norm-<il>" name intact for CUDA Q/K/V concurrency fusion (cur is already expanded above).
+            res->t_layer_inp[il] = cur;
+        }
         auto attention = [&] {
             if (hparams.is_recr(il)) {
                 cur = build_gdp(inp->get_recr(), cur, il);
@@ -1555,6 +1561,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         return;
     }
     x = read(model.hc_head_read, model.output_norm, -1);
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        res->t_layer_inp[n_layer] = x;
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+    }
 
     // the MTP head reads the normed output of every token
     if (crop_before_nextn(ids)) {

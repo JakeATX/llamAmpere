@@ -106,6 +106,7 @@ set(LLAMA_CORE_SOURCES
     llama-safetensors-glm5next.cpp
     llama-safetensors-inkling2.cpp
     llama-model-loader.cpp
+    llama-load-parallel.cpp
     llama-model-saver.cpp
     llama-model.cpp
     llama-mtp-vocab-builtin.cpp

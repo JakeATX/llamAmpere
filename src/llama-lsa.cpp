@@ -1028,6 +1028,29 @@ std::string llama_lsa_check_cache(uint32_t bits_k, uint32_t bits_v, ggml_type bo
     return {};
 }
 
+std::string llama_lsa_check_pair128_cfg(const llama_lsa_config & cfg, bool is_muse_glimmer, bool is_mtp_ctx) {
+    if (cfg.mode == llama_lsa_config::OFF || is_mtp_ctx) {
+        return {};
+    }
+    if (!is_muse_glimmer) {
+        return "LSA";
+    }
+    if (cfg.per_head) {
+        return "LLAMA_LSA_PER_HEAD=1 on SJKV128 head pairs (uses packed pair width instead of per-head slices)";
+    }
+    if (cfg.vk) {
+        return "LLAMA_LSA_VK=1 on SJKV128 head pairs (256-pt WHT basis mismatch with per-half 128-pt rotation)";
+    }
+    if (cfg.blk_list) {
+        return "LLAMA_LSA_BLKLIST=1 on SJKV128 head pairs (direct stream kernel requires GQA <= 8; packed GQA is 32)";
+    }
+    return {};
+}
+
+std::string llama_lsa_check_pair128(bool is_muse_glimmer, bool is_mtp_ctx) {
+    return llama_lsa_check_pair128_cfg(llama_lsa_cfg(), is_muse_glimmer, is_mtp_ctx);
+}
+
 std::string llama_lsa_describe() {
     return llama_lsa_describe_cfg(llama_lsa_cfg());
 }

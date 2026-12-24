@@ -1,5 +1,6 @@
 #include "unary.cuh"
 #include "convert.cuh"
+#include "unary-vec.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -129,7 +130,11 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
 
 template <float (*op)(float), typename T>
 static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
-    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    if (unary_vec_fits(x, dst, k)) {
+        unary_cuda_vec<op>(x, dst, k, stream);
+        return;
+    }
+    const unsigned num_blocks = ((unsigned) k + (CUDA_NEG_BLOCK_SIZE - 1)) / CUDA_NEG_BLOCK_SIZE; // unsigned: k near INT_MAX must not overflow
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k);
 }
@@ -157,7 +162,7 @@ static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k
 
 template <float (*op)(float), typename T>
 static void unary_cuda_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03, cudaStream_t stream) {
-    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const unsigned num_blocks = ((unsigned) k + (CUDA_NEG_BLOCK_SIZE - 1)) / CUDA_NEG_BLOCK_SIZE; // unsigned: k near INT_MAX must not overflow
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params, x, dst, k, ne00,ne01,ne02,nb00,nb01,nb02,nb03);
 }
@@ -172,6 +177,8 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
+
+    GGML_ASSERT(ggml_nelements(src0) <= INT_MAX); // the kernels count elements in int
 
     if (ggml_is_contiguous(src0)) {
         if (src0->type == GGML_TYPE_F16) {
@@ -322,6 +329,10 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
 
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+    if (unary_gated_vec_fits(x, g, dst, k, n, o0, o1)) {
+        unary_gated_cuda_vec<op>(x, g, dst, k, n, o0, o1, stream);
+        return;
+    }
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
@@ -722,6 +733,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
     GGML_ASSERT(unary_src->type == other_src->type);
     GGML_ASSERT(unary_src->type == mul_node->type);
+    GGML_ASSERT(ggml_is_contiguous(mul_node));
 
     cudaStream_t stream = ctx.stream();
 
@@ -771,10 +783,15 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
     GGML_ASSERT(src->type == sqr_node->type);
 
+    GGML_ASSERT(ggml_nelements(src) <= INT_MAX); // the kernels count elements in int
     const int k = ggml_nelements(src);
     if (src->type == GGML_TYPE_F16) {
         unary_cuda<op_relu_sqr>((const half *)src->data, (half *)sqr_node->data, k, stream);
     } else {
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
+}
+
+int64_t ggml_cuda_unary_vec_launches(bool gated) {
+    return gated ? g_unary_gated_vec_count.load() : g_unary_vec_count.load();
 }

@@ -345,6 +345,75 @@ int main() {
         }
     }
 
+    // 6. Multi-user B1 opt-in gating (LLAMA_NANO_B1_MU default OFF, explicit ON, isolation policy)
+    {
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("LLAMA_NANO_B1_PREFILL", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_MIN_TOKENS", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_YIELD_WRITERS", nullptr);
+        CHECK(llama_b1::nano_mu_enabled(), "LLAMA_NANO_B1_MU must default ON");
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(!llama_b1::nano_mu_enabled(), "LLAMA_DEFAULTS=legacy must turn LLAMA_NANO_B1_MU off");
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_WRITER_MIN_TOKENS", nullptr);
+        CHECK(llama_b1::nano_mu_pass_tokens(16384) == 0, "a prompt within one pass is not capped");
+        CHECK(llama_b1::nano_mu_pass_tokens(40000) == 13334, "40000 tokens read in 3 equal passes");
+        CHECK(llama_b1::nano_mu_pass_tokens(16385) == 8193, "no short remainder");
+        CHECK(llama_b1::nano_mu_writer_min_tokens() == 4096, "default writer minimum");
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", "0");
+        CHECK(llama_b1::nano_mu_pass_tokens(1000000) == 0, "=0 is unbounded");
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", "100");
+        CHECK(llama_b1::nano_mu_pass_max() == 4096, "pass floor");
+        set_env_var("LLAMA_NANO_B1_MU_PASS_TOKENS", nullptr);
+        CHECK(llama_b1::nano_mu_yield_writers(), "LLAMA_NANO_B1_MU_YIELD_WRITERS must default ON when MU enabled");
+        CHECK(llama_b1::nano_mu_min_tokens() == 512, "default nano_mu_min_tokens must follow nano_min_tokens (512)");
+        CHECK(!llama_b1::nano_prefill_eligible_raw(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 4, false),
+              "allow_mu=false must reject n_seq_max=4");
+        CHECK(llama_b1::nano_prefill_eligible_raw(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 4, true),
+              "allow_mu=true must accept 1-GPU host-offloaded causal Nano at n_seq_max=4");
+        CHECK(!llama_b1::nano_prefill_eligible_raw(true, false, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 4, true),
+              "allow_mu=true must still reject multi-GPU / tensor-split");
+        CHECK(!llama_b1::nano_prefill_eligible_raw(false, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 4, true),
+              "allow_mu=true must still reject non-Nano models");
+        CHECK(!llama_b1::nano_prefill_eligible_raw(true, true, true, true, LLAMA_CONTEXT_TYPE_MTP, true, false, false, 4, true),
+              "allow_mu=true must still reject MTP draft contexts");
+
+        set_env_var("LLAMA_NANO_B1_MU", "1");
+        CHECK(llama_b1::nano_mu_enabled(), "LLAMA_NANO_B1_MU=1 must enable MU B1");
+        set_env_var("LLAMA_NANO_B1_MU", "0");
+        CHECK(!llama_b1::nano_mu_enabled(), "LLAMA_NANO_B1_MU=0 must disable MU B1");
+        set_env_var("LLAMA_NANO_B1_MU_MIN_TOKENS", "100");
+        CHECK(llama_b1::nano_mu_min_tokens() == 256, "nano_mu_min_tokens must clamp at 256");
+        set_env_var("LLAMA_NANO_B1_MU_MIN_TOKENS", "4096");
+        CHECK(llama_b1::nano_mu_min_tokens() == 4096, "nano_mu_min_tokens must parse override");
+        set_env_var("LLAMA_NANO_B1_MU_YIELD_WRITERS", "0");
+        CHECK(!llama_b1::nano_mu_yield_writers(), "LLAMA_NANO_B1_MU_YIELD_WRITERS=0 must disable writer pause");
+        set_env_var("LLAMA_NANO_B1_MU", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_MIN_TOKENS", nullptr);
+        set_env_var("LLAMA_NANO_B1_MU_YIELD_WRITERS", nullptr);
+
+        set_env_var("LLAMA_CKPT_TAIL", nullptr);
+        CHECK(llama_b1::nano_tail_tokens() == 64, "Nano tail checkpoint defaults to 64 tokens before the end");
+        set_env_var("LLAMA_CKPT_TAIL", "0");
+        CHECK(llama_b1::nano_tail_tokens() == 0, "LLAMA_CKPT_TAIL=0 disables the Nano tail checkpoint");
+        set_env_var("LLAMA_CKPT_TAIL", nullptr);
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(llama_b1::nano_tail_tokens() == 0, "legacy has no Nano tail checkpoint");
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+
+        // Isolation decision matrix
+        CHECK(!llama_b1::nano_mu_should_isolate(false, true, false, true, 90500, 512), "MU off must never isolate");
+        CHECK(!llama_b1::nano_mu_should_isolate(true, false, false, true, 90500, 512), "ineligible ctx must never isolate");
+        CHECK(!llama_b1::nano_mu_should_isolate(true, true, false, true, 511, 512), "short prompt < min_tokens must not isolate");
+        CHECK(llama_b1::nano_mu_should_isolate(true, true, false, false, 512, 512), "idle writers + >= min_tokens must isolate");
+        CHECK(llama_b1::nano_mu_should_isolate(true, true, true, true, 90500, 512), "active writers + yield=1 must isolate");
+        CHECK(!llama_b1::nano_mu_should_isolate(true, true, true, true, 90500, 512, true), "writer_turn after solo round must let writers run");
+        CHECK(llama_b1::nano_mu_should_isolate(true, true, false, true, 90500, 512, true), "writer_turn with no writers must still isolate");
+        CHECK(!llama_b1::nano_mu_should_isolate(true, true, true, false, 90500, 512), "active writers + yield=0 must not isolate");
+    }
+
     if (g_failures > 0) {
         fprintf(stderr, "test-nano-b1-prefill: %d failures\n", g_failures);
         return 1;

@@ -14,6 +14,62 @@
 // llama_memory_hybrid plus a third cache with one indexer key per token, for block-sparse attention (qwen4exp QSA)
 // the indexer is a side buffer over the attention cells: same size, padding, streams and slots, so cell j is one token in both
 
+// Resolve NemoChonk indexer K cache storage type from env (LLAMA_NANO_IDX_KV_TYPE takes precedence over legacy
+// LLAMA_NC_IDX_TYPE). Valid values (case-insensitive): "f16", "q8_0", "q4_0". Default when unset/empty is unchanged:
+// Q8_0 when indexer_head_size is divisible by QK8_0 (32), else F16.
+inline ggml_type llama_nano_idx_kv_type_parse(
+        const char * env_nano,
+        const char * env_nc,
+        uint32_t     indexer_head_size,
+        bool       * invalid_env = nullptr,
+        bool       * unaligned_fallback = nullptr) {
+    if (invalid_env)        { *invalid_env        = false; }
+    if (unaligned_fallback) { *unaligned_fallback = false; }
+
+    const bool q8_ok = indexer_head_size > 0 && (indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0);
+    const bool q4_ok = indexer_head_size > 0 && (indexer_head_size % ggml_blck_size(GGML_TYPE_Q4_0) == 0);
+    const ggml_type def_type = q8_ok ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+
+    const char * raw = (env_nano != nullptr && env_nano[0] != '\0') ? env_nano
+                     : (env_nc   != nullptr && env_nc[0]   != '\0') ? env_nc : nullptr;
+    if (raw == nullptr) {
+        return def_type;
+    }
+
+    auto eq_ci = [](const char * a, const char * b) -> bool {
+        while (*a != '\0' && *b != '\0') {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? (char) (*a - 'A' + 'a') : *a;
+            if (ca != *b) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+
+    if (eq_ci(raw, "f16")) {
+        return GGML_TYPE_F16;
+    }
+    if (eq_ci(raw, "q8_0")) {
+        if (!q8_ok) {
+            if (unaligned_fallback) { *unaligned_fallback = true; }
+            return GGML_TYPE_F16;
+        }
+        return GGML_TYPE_Q8_0;
+    }
+    if (eq_ci(raw, "q4_0")) {
+        if (!q4_ok) {
+            if (unaligned_fallback) { *unaligned_fallback = true; }
+            return def_type;
+        }
+        return GGML_TYPE_Q4_0;
+    }
+
+    if (invalid_env) { *invalid_env = true; }
+    return def_type;
+}
+
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
     llama_memory_hybrid_idx(

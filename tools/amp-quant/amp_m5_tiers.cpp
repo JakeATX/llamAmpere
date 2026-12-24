@@ -93,6 +93,30 @@ bool amp_m5_validate_tier(const AmpM5Tier & tier, const AmpM5ExpertShape & shape
     return true;
 }
 
+bool amp_m5_check_tier_policy(const AmpM5Tier & tier, const AmpM5ExpertShape & shape, const std::string & arch,
+                              bool allow_exp_formats, bool allow_aif35_experts, std::string * err) {
+    struct Mat { const char * what; ggml_type t; int64_t K; };
+    const Mat mats[2] = {
+        { "ffn_up_exps",   tier.t_up,   shape.latent },
+        { "ffn_down_exps", tier.t_down, shape.ff     },
+    };
+    for (const Mat & m : mats) {
+        std::string why;
+        if (!amp_fmt_is_allowed(m.t, arch, m.K, allow_exp_formats, &why)) {
+            if (err) *err = std::string("tier '") + tier.name + "' (" + m.what + "): " + why;
+            return false;
+        }
+        if (!allow_aif35_experts && (m.t == GGML_TYPE_AIF35_V3 || m.t == GGML_TYPE_AIF35_V3_128)) {
+            if (err) {
+                *err = std::string("tier '") + tier.name + "' (" + m.what + ") uses " + ggml_type_name(m.t) +
+                       ", which is not yet supported by the runtime MoE expert cache; use aif25/mx4/nv4 or pass --allow-aif35-experts to override";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 uint64_t amp_m5_tier_expert_bytes(const AmpM5Tier & tier, const AmpM5ExpertShape & shape) {
     if (!amp_m5_validate_tier(tier, shape, nullptr)) return 0;
     return (uint64_t) amp_exact_tensor_nbytes(tier.t_up,   shape.latent, shape.ff,     1) +

@@ -2333,6 +2333,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 id_to_token.resize(n_tokens);
             }
 
+            uint32_t mask_id = 0;
+            if (ml.get_key(LLM_KV_TOKENIZER_MASK_ID, mask_id, false) && mask_id < id_to_token.size()) {
+                special_mask_id = (llama_token) mask_id;
+            }
+
             return;
         }
 

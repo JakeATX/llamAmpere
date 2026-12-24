@@ -1007,6 +1007,23 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_sliding_window(sliding_window)
             self.gguf_writer.add_sliding_window_pattern(is_swa)
 
+        if (tap_mode := dflash_config.get("tap_mode", self.hparams.get("tap_mode"))):
+            self.gguf_writer.add_string(f"{self.gguf_writer.arch}.tap_mode", str(tap_mode))
+
+        # TextModel.set_gguf_parameters() already handles top-level no_rope_layers;
+        # also support checkpoints that nest no_rope_layers inside dflash_config.
+        if not self.hparams.get("no_rope_layers") and (no_rope_layers := dflash_config.get("no_rope_layers")):
+            if len(no_rope_layers) == self.block_count and all(x in (0, 1, False, True) for x in no_rope_layers):
+                rope_pattern = [bool(x) for x in no_rope_layers]
+            else:
+                rope_pattern = [True] * self.block_count
+                for idx in no_rope_layers:
+                    idx_i = int(idx)
+                    if not 0 <= idx_i < self.block_count:
+                        raise ValueError(f"DFlash2: no_rope_layers index {idx_i} out of range [0, {self.block_count})")
+                    rope_pattern[idx_i] = False
+            self.gguf_writer.add_rope_pattern(rope_pattern)
+
         causal = self.hparams.get("is_causal")
         if causal is None:
             causal = dflash_config.get("causal")

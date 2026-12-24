@@ -352,7 +352,7 @@ def cmd_alloc(a):
                     if dp[s] + k < nd[t]:
                         nd[t] = dp[s] + k; nb[t] = (s, i)
             dp = nd; back.append(nb)
-        best = min(range(cap + off, hi + 1), key=lambda x: dp[x])
+        best = cap  # savings are clamped at cap, so dp[cap] covers every choice that saves at least cap
         if dp[best] == INF:
             print(f'budget {bud} GB: infeasible with these options'); continue
         s = best; sel = []

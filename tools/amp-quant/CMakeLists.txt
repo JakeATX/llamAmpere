@@ -9,13 +9,18 @@ set(AMP_QUANT_CORE_SRCS
     amp_cal_format.cpp
     amp_graph_inspect.cpp
     amp_default_calib.cpp
+    amp_depth_sched.cpp
     amp_cal_engine.cpp
+    amp_cal_ckpt.cpp
+    amp_hessdown.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp
     amp_m5_tiers.cpp
     amp_m5_alloc.cpp
+    amp_dkl_alloc.cpp
     amp_yaqa.cpp
     amp_kl_polish.cpp
+    amp_tmask.cpp
     amp_tui.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
 )
@@ -26,8 +31,17 @@ if (GGML_CUDA)
     list(APPEND AMP_QUANT_CORE_SRCS
         amp_cal_cuda.cu
         amp_yaqa_cuda.cu
+        s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
     )
+    if (GGML_OPENMP)
+        find_package(OpenMP)
+        if (OpenMP_CXX_FOUND)
+            set_source_files_properties(s4g64_gptq_cuda.cu PROPERTIES
+                COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>"
+            )
+        endif()
+    endif()
 endif()
 
 add_library(amp-quant-core STATIC ${AMP_QUANT_CORE_SRCS})
@@ -45,10 +59,18 @@ target_compile_features(amp-quant-core PUBLIC cxx_std_17)
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)
     target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
+    if (GGML_CUDA AND OpenMP_CXX_FLAGS)
+        target_compile_options(amp-quant-core PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>
+        )
+    endif()
 endif()
 
 if (GGML_CUDA)
     target_link_libraries(amp-quant-core PUBLIC CUDA::cudart CUDA::cublas)
+    if (GGML_OPENMP AND OpenMP_CXX_FOUND)
+        target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
+    endif()
     target_compile_definitions(amp-quant-core PUBLIC GGML_USE_CUDA)
     if (TARGET ggml-cuda)
         get_target_property(AMP_QUANT_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
@@ -77,14 +99,50 @@ if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-quantize RUNTIME)
 endif()
 
+if (GGML_CUDA)
+    add_executable(llama-s4g64-quantize llama_s4g64_quantize_main.cpp)
+    target_link_libraries(llama-s4g64-quantize PRIVATE amp-quant-core)
+    target_compile_features(llama-s4g64-quantize PRIVATE cxx_std_17)
+    if (LLAMA_TOOLS_INSTALL)
+        install(TARGETS llama-s4g64-quantize RUNTIME)
+    endif()
+endif()
+
 add_executable(test-amp-quant test_amp_quant.cpp)
 target_link_libraries(test-amp-quant PRIVATE amp-quant-core)
 target_compile_features(test-amp-quant PRIVATE cxx_std_17)
 if (BUILD_TESTING)
     add_test(NAME test-amp-quant-cpu COMMAND test-amp-quant --cpu-only)
+    set_tests_properties(test-amp-quant-cpu PROPERTIES TIMEOUT 5400)
 endif()
 
-# [M5-ENC] NemoChonk per-expert plan + native-file scan (UNCOMPILED until the coordinator arranges a build)
+# Evidence-guard self-tests (CPU; invokes llama-m5-plan, llama-m5-scan, llama-amp-quantize)
+add_executable(test-encfix-b test_encfix_b.cpp)
+target_link_libraries(test-encfix-b PRIVATE amp-quant-core)
+target_compile_features(test-encfix-b PRIVATE cxx_std_17)
+add_dependencies(test-encfix-b llama-amp-quantize llama-m5-plan llama-m5-scan)
+if (BUILD_TESTING)
+    add_test(NAME test-encfix-b COMMAND test-encfix-b)
+    set_tests_properties(test-encfix-b PROPERTIES TIMEOUT 1800)
+endif()
+
+# Calibration coverage, gate mass, and ranking-evidence guards (CPU)
+add_executable(test-encfix-a test_encfix_a.cpp)
+target_link_libraries(test-encfix-a PRIVATE amp-quant-core)
+target_compile_features(test-encfix-a PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-encfix-a COMMAND test-encfix-a)
+endif()
+
+# Masked agent-session corpus inspector / kld-depth agent-mask exporter (vocab-only, no weights)
+add_executable(llama-amp-tmask llama_amp_tmask_main.cpp)
+target_link_libraries(llama-amp-tmask PRIVATE amp-quant-core)
+target_compile_features(llama-amp-tmask PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-amp-tmask RUNTIME)
+endif()
+
+# NemoChonk per-expert plan + native-file scan tools
 add_executable(llama-m5-plan llama_m5_plan_main.cpp)
 target_link_libraries(llama-m5-plan PRIVATE amp-quant-core)
 target_compile_features(llama-m5-plan PRIVATE cxx_std_17)
@@ -95,5 +153,61 @@ if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-m5-plan llama-m5-scan RUNTIME)
 endif()
 
-# the end-to-end M5 tests run these three executables next to test-amp-quant: build them with it
+# End-to-end M5 tests invoke these executables next to test-amp-quant
 add_dependencies(test-amp-quant llama-amp-quantize llama-m5-plan llama-m5-scan)
+
+# Model-free encoder guard tests (header-only helpers in amp_encfix_c.h)
+add_executable(test-encfix-c test_encfix_c.cpp)
+target_link_libraries(test-encfix-c PRIVATE amp-quant-core)
+target_compile_features(test-encfix-c PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-encfix-c COMMAND test-encfix-c)
+endif()
+add_dependencies(test-encfix-a llama-m5-plan llama-amp-quantize)
+
+# Encoder allocation, graph bottleneck, ranking, PCIe cost & format policy tests
+add_executable(test-enc-v2 test_enc_v2.cpp)
+target_link_libraries(test-enc-v2 PRIVATE amp-quant-core)
+target_compile_features(test-enc-v2 PRIVATE cxx_std_17)
+add_dependencies(test-enc-v2 llama-amp-quantize llama-m5-plan)
+if (BUILD_TESTING)
+    add_test(NAME test-enc-v2 COMMAND test-enc-v2)
+endif()
+
+# Calibration checkpoint / resume self-tests (CPU only)
+add_executable(test-cal-ckpt test_cal_ckpt.cpp)
+target_link_libraries(test-cal-ckpt PRIVATE amp-quant-core)
+target_compile_features(test-cal-ckpt PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-cal-ckpt COMMAND test-cal-ckpt)
+endif()
+
+# [HESSDOWN] full per-expert Hessians for the top cold ffn_down_exps experts: ranking tool + CPU tests
+add_executable(llama-hessdown-rank llama_hessdown_rank_main.cpp)
+target_link_libraries(llama-hessdown-rank PRIVATE amp-quant-core)
+target_compile_features(llama-hessdown-rank PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-hessdown-rank RUNTIME)
+endif()
+
+# Degrade-One Delta-KL (dKL / dBytes) bit-allocator CLI + CPU unit tests
+add_executable(llama-amp-dkl llama_amp_dkl_main.cpp)
+target_link_libraries(llama-amp-dkl PRIVATE amp-quant-core)
+target_compile_features(llama-amp-dkl PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-amp-dkl RUNTIME)
+endif()
+add_executable(test-dkl-alloc test_dkl_alloc.cpp)
+target_link_libraries(test-dkl-alloc PRIVATE amp-quant-core)
+target_compile_features(test-dkl-alloc PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-dkl-alloc COMMAND test-dkl-alloc)
+endif()
+
+add_executable(test-hessdown test_hessdown.cpp)
+add_dependencies(test-hessdown llama-amp-quantize llama-m5-plan llama-m5-scan)
+target_link_libraries(test-hessdown PRIVATE amp-quant-core)
+target_compile_features(test-hessdown PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-hessdown COMMAND test-hessdown)
+endif()

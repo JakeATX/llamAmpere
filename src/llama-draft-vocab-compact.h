@@ -19,6 +19,7 @@
 #include "ggml.h"
 #include "ggml-ai4-decode.h"
 #include "ggml-ai8h.h"
+#include "ggml-s4g64.h"
 
 #include <algorithm>
 #include <atomic>
@@ -61,6 +62,7 @@ inline bool llama_is_ai_slab_type(ggml_type t) {
     return llama_is_ai_v1_slab_type(t) || ggml_ai4v2_rate(t) != 0 ||
            llama_draft_vocab_aif_head(t) ||
            t == GGML_TYPE_AI8H ||
+           t == GGML_TYPE_S4G64 ||
            t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128 ||
            t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128;
 }
@@ -79,6 +81,17 @@ inline bool llama_is_ai_local_slab_type(ggml_type t) {
     return llama_is_ai_slab_type(t) && ggml_ait_rate(t) == 0;
 }
 
+// LLAMA_DRAFT_HOT_RAW: adaptive hot slots stay live on a same-type (raw row copy) compact draft head. Default on
+// (draft-only: replaced rows are byte copies of the head rows, the target output is unaffected); =0 keeps the old
+// static map.
+inline bool llama_draft_hot_raw_enabled() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_DRAFT_HOT_RAW");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 // Opt-in LLAMA_DRAFT_HOT_AI=1 (default off): keep trailing adaptive hot slots live on local-slab AI+ heads
 // (e.g. AI6.5NL / AI8H) when using a compact Q4_0 draft head, refreshing only the replaced 16-row slabs.
 inline bool llama_draft_hot_ai_enabled() {
@@ -87,6 +100,7 @@ inline bool llama_draft_hot_ai_enabled() {
 }
 
 inline size_t llama_ai_slab_nbytes(ggml_type t, int64_t K) {
+    if (t == GGML_TYPE_S4G64) return ggml_s4g64_slab_nbytes(K);
     return t == GGML_TYPE_AI8H ? ggml_ai8h_slab_nbytes(K) : ggml_ai4_slab_nbytes(t, K);
 }
 
@@ -214,9 +228,11 @@ inline bool llama_draft_compact_build(
                 if (s0 == s1) {
                     continue;
                 }
-                const bool deq_ok = src.type == GGML_TYPE_AI8H
-                    ? ggml_ai8h_dequantize_slab(src.data, K, b, slab.data())
-                    : ggml_ai4_dequantize_slab(src.type, src.data, K, b, slab.data());
+                const bool deq_ok = src.type == GGML_TYPE_S4G64
+                    ? ggml_s4g64_dequantize_slab(src.data, K, b, slab.data())
+                    : (src.type == GGML_TYPE_AI8H
+                        ? ggml_ai8h_dequantize_slab(src.data, K, b, slab.data())
+                        : ggml_ai4_dequantize_slab(src.type, src.data, K, b, slab.data()));
                 if (!deq_ok) {
                     ok = false;
                     return;
@@ -344,9 +360,11 @@ inline bool llama_draft_compact_ai_slab_emit(
         n_rows <= 0 || f32_slab_scratch == nullptr) {
         return false;
     }
-    const bool deq_ok = src_type == GGML_TYPE_AI8H
-        ? ggml_ai8h_dequantize_slab(slab_bytes, K, 0, f32_slab_scratch)
-        : ggml_ai4_dequantize_slab(src_type, slab_bytes, K, 0, f32_slab_scratch);
+    const bool deq_ok = src_type == GGML_TYPE_S4G64
+        ? ggml_s4g64_dequantize_slab(slab_bytes, K, 0, f32_slab_scratch)
+        : (src_type == GGML_TYPE_AI8H
+            ? ggml_ai8h_dequantize_slab(slab_bytes, K, 0, f32_slab_scratch)
+            : ggml_ai4_dequantize_slab(src_type, slab_bytes, K, 0, f32_slab_scratch));
     if (!deq_ok) {
         return false;
     }

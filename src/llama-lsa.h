@@ -465,6 +465,10 @@ void llama_lsa_warn_missing_map_once();
 // bits_k == 0 means a plain cache (type_k / type_v); body = resolved SJ-KVaRN body codec (F32 scalar, I16 trellis).
 // Returns an empty string when the combination is supported, else the reason.
 std::string llama_lsa_check_cache(uint32_t bits_k, uint32_t bits_v, ggml_type body, ggml_type type_k, ggml_type type_v);
+// Startup check for SJ-KVaRN 128-channel head-pair caches (SJKV128): only Muse Glimmer 1.5 is unlocked for LSA,
+// restricted to shared masked KEY/POS mode (no per_head, no vk 256-pt WHT rotation, no blk_list direct GQA<=8 kernel).
+std::string llama_lsa_check_pair128_cfg(const llama_lsa_config & cfg, bool is_muse_glimmer, bool is_mtp_ctx);
+std::string llama_lsa_check_pair128(bool is_muse_glimmer, bool is_mtp_ctx);
 
 // One-shot LSA log lines ("... active", "... stays off"): the first graphs are built inside the server's memory-fit
 // dry run, whose logger drops WARN, so a plain static flag spent its line there and server.log never showed it (the

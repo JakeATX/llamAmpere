@@ -20,6 +20,21 @@ static inline bool llama_moe_cache_arc_enabled() {
     return e != nullptr && e[0] != '\0' && atoi(e) != 0;
 }
 
+// Bounds check for direct in-place VRAM-cache prefill reads ([PP-DIRECT]):
+// keeps bank expert dimension within ai4k::IDS_MAX_EXPERT (32768) and upper-bounds routing tiles <= 65534
+// even at the narrowest BN=32 tile width (overflow-safe; reserves +1 for aif25v3 max_tiles boundary).
+static inline bool llama_moe_cache_pp_direct_bounds_ok(
+        int64_t bank_ne2, int64_t n_tokens, int64_t n_expert_used, int64_t max_batch) {
+    if (bank_ne2 <= 0 || bank_ne2 > 32768 || n_tokens <= max_batch || n_expert_used <= 0) {
+        return false;
+    }
+    if (n_tokens > INT64_MAX / n_expert_used) {
+        return false;
+    }
+    const int64_t n_pairs = n_tokens * n_expert_used;
+    return n_pairs / 32 <= 65534 - bank_ne2;
+}
+
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
@@ -195,6 +210,24 @@ struct moe_cache_lru {
         }
         const int32_t s = slot_map[il][e];
         return s >= 0 && s < n_slots && key_of[s] == make_key(il, e);
+    }
+
+    // [PP-DIRECT] read-only: true iff every logical expert [0, n_expert) of canonical layer il is resident
+    // in [0, n_slots) with no retired (kvtail) slots, so large-batch prefill can read the VRAM banks directly
+    // with zero copy_experts() D2D copies, zero eviction, and zero LRU mutation.
+    bool layer_all_resident(int32_t il) const {
+        if (n_slots <= 0 || n_expert <= 0 || n_dead != 0 ||
+                il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr) {
+            return false;
+        }
+        const int32_t * slots = slot_map[il];
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t s = slots[e];
+            if (s < 0 || s >= n_slots) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool is_prior_ranked(int32_t key) const {
@@ -399,6 +432,70 @@ struct moe_cache_lru {
         }
         tail[c] = s;
         list_of[s] = (int8_t) c;
+    }
+
+    static constexpr int8_t list_pending = -2; // reserved by multi-GPU prefill fill-only before all projections finish
+
+    // Pop one live empty slot from list 0 (FREE in both ClassLRU and ARC) without evicting any resident expert.
+    // Returns -1 when no live empty slot remains; retired kvtail slots (list_of == -1) are never touched.
+    int32_t pop_empty_slot() {
+        const int32_t s = head[0];
+        if (s < 0 || s >= n_slots || key_of[s] >= 0 || list_of[s] != 0) {
+            return -1;
+        }
+        head[0] = next[s];
+        if (next[s] >= 0) {
+            prev[next[s]] = -1;
+        } else {
+            tail[0] = -1;
+        }
+        prev[s]    = -1;
+        next[s]    = -1;
+        list_of[s] = list_pending;
+        return s;
+    }
+
+    // Return a detached pending empty slot back to list 0 (FREE).
+    void push_empty_slot(int32_t s) {
+        GGML_ASSERT(s >= 0 && s < n_slots);
+        GGML_ASSERT(list_of[s] == list_pending && key_of[s] < 0);
+        prev[s]    = -1;
+        next[s]    = head[0];
+        if (head[0] >= 0) {
+            prev[head[0]] = s;
+        } else {
+            tail[0] = s;
+        }
+        head[0]    = s;
+        list_of[s] = 0;
+    }
+
+    // Commit a pending empty slot once all expert projections are copied into the device banks.
+    // Inserts at the victim (cold) end so decode heat promotes real working-set experts naturally.
+    void commit_empty_slot(int32_t s, int32_t il, int32_t e) {
+        GGML_ASSERT(s >= 0 && s < n_slots);
+        GGML_ASSERT(list_of[s] == list_pending && key_of[s] < 0);
+        GGML_ASSERT(il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr);
+        GGML_ASSERT(e >= 0 && e < n_expert && slot_map[il][e] == empty);
+        const int32_t key = make_key(il, e);
+        push_empty_slot(s);
+        key_of[s]       = key;
+        slot_map[il][e] = s;
+        n_filled++;
+        if (crf[key] < 1.0f) {
+            crf[key] = 1.0f;
+        }
+        if (last_use[key] < 0) {
+            last_use[key] = clock[il];
+        }
+        const int dst_cls = class_of(key);
+        // Keep live empty slots grouped at head[0] in ClassLRU (list 0 is shared with class-0 residents);
+        // in ARC, ARC_LIST_FREE (0) is disjoint from T1/T2 so prefill fills always enter at the victim end.
+        const bool cold = arc_enabled || (n_filled >= n_slots - n_dead);
+        move(s, dst_cls, cold);
+        if (arc_enabled && (size_t) s < arc_is_scan_slot.size()) {
+            arc_is_scan_slot[s] = 1;
+        }
     }
 
     // key = index of an expert of a layer in crf and last_use

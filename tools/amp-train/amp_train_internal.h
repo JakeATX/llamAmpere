@@ -142,6 +142,8 @@ inline bool is_ai_plus_type(ggml_type t) {
         case GGML_TYPE_AI8H:
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128:
+        case GGML_TYPE_AIF35_V3:
+        case GGML_TYPE_AIF35_V3_128:
             return true;
         default:
             return false;
@@ -164,6 +166,7 @@ inline bool is_standard_allowed_type(ggml_type t) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_MXFP4:
             return true;
         default:
             return false;

@@ -20,11 +20,6 @@
 #include <random>
 #include <vector>
 
-// Declared in ai4_v3_encode_cpu.cpp
-extern void ai4_v3_finalize_chunk_schur_cpu(
-        int64_t bk, const double * Sk_f64, double lam_fallback,
-        ai4_v3_hess_plan & plan);
-
 #define V3_CU_CHECK(x) do { \
     cudaError_t e_ = (x); \
     if (e_ != cudaSuccess) { \
@@ -41,6 +36,43 @@ extern void ai4_v3_finalize_chunk_schur_cpu(
     } \
 } while (0)
 
+enum V3WsSlot {
+    WS_W = 0, WS_Y, WS_W_ORIG, WS_PIS_INV, WS_ROW_W,
+    WS_U, WS_G01, WS_S_ALL, WS_GSUB8, WS_GSUB16, WS_GSUB32,
+    WS_UTILE8, WS_UTILE8_BLK16, WS_UTILE8_SUB8,
+    WS_DTILE8, WS_DTILE8_BLK16, WS_DTILE8_SUB8,
+    WS_GPAIR2, WS_DPAIR2, WS_GSCALAR1, WS_DSCALAR1,
+    WS_ERR, WS_QF, WS_DROW,
+    WS_YSPAN_SAVE, WS_YEFF_SPAN, WS_QEFF_SPAN, WS_BEST_QF,
+    WS_QBEST, WS_QCAND, WS_EBEST, WS_GBEST, WS_ECAND, WS_GCAND, WS_SG, WS_Z,
+    WS_SQ_SPAN, WS_SY_SPAN,
+    WS_REUSE, WS_PASS2_SKIP, WS_NEXT_ROW, WS_SEAM_BUF, WS_SB_META, WS_INV_LAM_ARR, WS_MM_ACTIVE_SP,
+    WS_AITK_MSCR, WS_AITK_ADJ, WS_AITK_QPACK,
+    WS_CUR_DU, WS_INIT_DU, WS_BEST_DU, WS_CUR_J, WS_BEST_J,
+    WS_W10BEST, WS_W10CAND, WS_BEST_W10,
+    WS_WDBEST, WS_WDCAND, WS_BEST_WD,
+    WS_DST, WS_ARG, WS_TIMERS_CNT,
+    WS_TS_P, WS_TS_UO, WS_TS_E, WS_TS_D,
+    WS_COUNT
+};
+
+struct V3BufSlot {
+    void * ptr = nullptr;
+    size_t cap = 0;
+};
+
+struct alignas(16) aif25_edges {
+    uint32_t pairs[4];
+};
+
+struct V3SpanMeta {
+    const float * G_sub;
+    const float * U_tile8;
+    const float * D_tile8;
+    int           sbw;
+    int           pad0;
+};
+
 struct V3ThreadDeviceCache {
     int            dev = -1;
     cublasHandle_t cublas = nullptr;
@@ -48,15 +80,51 @@ struct V3ThreadDeviceCache {
     size_t         d_A_cap = 0;
     double *       d_G = nullptr;
     size_t         d_G_cap = 0;
+    cudaEvent_t    ev0 = nullptr;
+    cudaEvent_t    ev1 = nullptr;
+    cudaEvent_t    tev0 = nullptr;
+    cudaEvent_t    tev1 = nullptr;
+    aif25_edges *  d_edges = nullptr;
+    aif25_edges *  d_aif35_edges = nullptr;
+    V3BufSlot      slots[WS_COUNT] = {};
+
+    void release_unpinned(const bool * pinned) {
+        int prev_dev = -1;
+        const cudaError_t err = cudaGetDevice(&prev_dev);
+        if (err == cudaErrorCudartUnloading) return;
+        const bool have_prev = (err == cudaSuccess);
+        if (dev != -1 && (!have_prev || prev_dev != dev)) {
+            (void) cudaSetDevice(dev);
+        }
+        (void) cudaStreamSynchronize(0);
+        for (int i = 0; i < WS_COUNT; ++i) {
+            if ((!pinned || !pinned[i]) && slots[i].ptr) {
+                cudaFree(slots[i].ptr);
+                slots[i].ptr = nullptr;
+                slots[i].cap = 0;
+            }
+        }
+        if (have_prev && dev != -1 && prev_dev != dev) {
+            (void) cudaSetDevice(prev_dev);
+        }
+    }
 
     void release() {
-        if (dev == -1 && !cublas && !d_A && !d_G) return;
+        bool any_slot = false;
+        for (int i = 0; i < WS_COUNT; ++i) {
+            if (slots[i].ptr) { any_slot = true; break; }
+        }
+        if (dev == -1 && !cublas && !d_A && !d_G && !ev0 && !ev1 && !tev0 && !tev1 && !d_edges && !d_aif35_edges && !any_slot) return;
         int prev_dev = -1;
         const cudaError_t err = cudaGetDevice(&prev_dev);
         if (err == cudaErrorCudartUnloading) {
             cublas = nullptr;
             d_A = nullptr; d_A_cap = 0;
             d_G = nullptr; d_G_cap = 0;
+            ev0 = ev1 = tev0 = tev1 = nullptr;
+            d_edges = nullptr;
+            d_aif35_edges = nullptr;
+            for (int i = 0; i < WS_COUNT; ++i) { slots[i].ptr = nullptr; slots[i].cap = 0; }
             dev = -1;
             return;
         }
@@ -64,9 +132,22 @@ struct V3ThreadDeviceCache {
         if (dev != -1 && (!have_prev || prev_dev != dev)) {
             (void) cudaSetDevice(dev);
         }
+        if (ev0) { cudaEventDestroy(ev0); ev0 = nullptr; }
+        if (ev1) { cudaEventDestroy(ev1); ev1 = nullptr; }
+        if (tev0) { cudaEventDestroy(tev0); tev0 = nullptr; }
+        if (tev1) { cudaEventDestroy(tev1); tev1 = nullptr; }
+        if (d_edges) { cudaFree(d_edges); d_edges = nullptr; }
+        if (d_aif35_edges) { cudaFree(d_aif35_edges); d_aif35_edges = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (d_A) { cudaFree(d_A); d_A = nullptr; d_A_cap = 0; }
-        if (d_G) { cudaFree(d_G); d_G = nullptr; d_G_cap = 0; }
+        if (d_G) { cudaFree(d_G); d_G_cap = 0; }
+        for (int i = 0; i < WS_COUNT; ++i) {
+            if (slots[i].ptr) {
+                cudaFree(slots[i].ptr);
+                slots[i].ptr = nullptr;
+                slots[i].cap = 0;
+            }
+        }
         if (have_prev && dev != -1 && prev_dev != dev) {
             (void) cudaSetDevice(prev_dev);
         }
@@ -113,41 +194,117 @@ void ai4_v3_cuda_set_test_fail_next_ldlq(int fail_after_n) {
     g_v3_test_fail_ldlq_after.store(std::max(0, fail_after_n), std::memory_order_release);
 }
 
+static inline bool ai4_v3_timers_enabled() {
+    const char * e = std::getenv("AI4_V3_TIMERS");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+static inline bool ai4_v3_span_batch_enabled() {
+    const char * e = std::getenv("AI4_V3_SPAN_BATCH");
+    return !(e && std::strcmp(e, "0") == 0);
+}
+
+static inline bool ai4_v3_aif35_edges_enabled() {
+    const char * e = std::getenv("AI4_V3_AIF35_EDGES");
+    return !(e && std::strcmp(e, "0") == 0);
+}
+
 struct V3GpuScope {
-    std::vector<void *>      allocs;
-    std::vector<cudaEvent_t> events;
+    V3ThreadDeviceCache & cache;
+    bool                  pinned[WS_COUNT] = {};
+    bool                  need_sync_on_exit = false;
+
+    explicit V3GpuScope(V3ThreadDeviceCache & c, const bool * parent_pinned = nullptr) : cache(c) {
+        if (parent_pinned) {
+            for (int i = 0; i < WS_COUNT; ++i) pinned[i] = parent_pinned[i];
+        }
+    }
 
     template <typename T>
-    cudaError_t alloc(T ** ptr_out, size_t bytes) {
+    cudaError_t alloc(V3WsSlot slot, T ** ptr_out, size_t bytes) {
         *ptr_out = nullptr;
+        if (bytes == 0) bytes = 1;
+        V3BufSlot & s = cache.slots[slot];
+        if (s.ptr && s.cap >= bytes) {
+            pinned[slot] = true;
+            *ptr_out = static_cast<T *>(s.ptr);
+            return cudaSuccess;
+        }
+        // Stream safety: ensure prior default-stream work finishes before reallocating a cached slot.
+        (void) cudaStreamSynchronize(0);
+        if (s.ptr) {
+            cudaFree(s.ptr);
+            s.ptr = nullptr;
+            s.cap = 0;
+        }
         void * p = nullptr;
-        const cudaError_t err = cudaMalloc(&p, bytes);
+        cudaError_t err = cudaMalloc(&p, bytes);
+        if (err == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            cache.release_unpinned(pinned);
+            err = cudaMalloc(&p, bytes);
+        }
         if (err == cudaSuccess) {
+            s.ptr = p;
+            s.cap = bytes;
+            pinned[slot] = true;
             *ptr_out = static_cast<T *>(p);
-            allocs.push_back(p);
         }
         return err;
     }
 
-    cudaError_t create_event(cudaEvent_t * ev_out) {
-        *ev_out = nullptr;
-        const cudaError_t err = cudaEventCreate(ev_out);
-        if (err == cudaSuccess) {
-            events.push_back(*ev_out);
+    cudaError_t ensure_events(cudaEvent_t * ev0_out, cudaEvent_t * ev1_out, bool with_timers, cudaEvent_t * tev0_out, cudaEvent_t * tev1_out) {
+        if (!cache.ev0) {
+            const cudaError_t e = cudaEventCreate(&cache.ev0);
+            if (e != cudaSuccess) return e;
         }
-        return err;
+        if (!cache.ev1) {
+            const cudaError_t e = cudaEventCreate(&cache.ev1);
+            if (e != cudaSuccess) return e;
+        }
+        *ev0_out = cache.ev0;
+        *ev1_out = cache.ev1;
+        if (with_timers) {
+            if (!cache.tev0) {
+                const cudaError_t e = cudaEventCreate(&cache.tev0);
+                if (e != cudaSuccess) return e;
+            }
+            if (!cache.tev1) {
+                const cudaError_t e = cudaEventCreate(&cache.tev1);
+                if (e != cudaSuccess) return e;
+            }
+            if (tev0_out) *tev0_out = cache.tev0;
+            if (tev1_out) *tev1_out = cache.tev1;
+        }
+        return cudaSuccess;
     }
 
     ~V3GpuScope() {
+        if (!need_sync_on_exit) return;
         int cur_dev = -1;
         if (cudaGetDevice(&cur_dev) == cudaErrorCudartUnloading) return;
-        for (size_t i = events.size(); i > 0; --i) {
-            if (events[i - 1]) cudaEventDestroy(events[i - 1]);
-        }
-        for (size_t i = allocs.size(); i > 0; --i) {
-            if (allocs[i - 1]) cudaFree(allocs[i - 1]);
-        }
+        (void) cudaStreamSynchronize(0);
     }
+};
+
+struct V3UploadedPlan {
+    float *          d_pis_inv = nullptr;
+    float *          d_U = nullptr;
+    float *          d_G01 = nullptr;
+    float *          d_S_all = nullptr;
+    float *          d_Gsub8 = nullptr;
+    float *          d_Gsub16 = nullptr;
+    float *          d_Gsub32 = nullptr;
+    float *          d_Utile8 = nullptr;
+    float *          d_Utile8_blk16 = nullptr;
+    float *          d_Utile8_sub8 = nullptr;
+    ai4_v3_tile_diag diag8;
+    ai4_v3_tile_diag diag8_blk16;
+    ai4_v3_tile_diag diag8_sub8;
+    float *          d_Gpair2 = nullptr;
+    float *          d_Dpair2 = nullptr;
+    float *          d_Gscalar1 = nullptr;
+    float *          d_Dscalar1 = nullptr;
 };
 
 // Constant memory tables (0 SMEM cost, broadcast L1 constant cache)
@@ -212,7 +369,7 @@ static bool cholesky_solve_128_f64_host(const double * S, double * B, int64_t m)
             double sum = S[i * 128 + j];
             for (int k = 0; k < j; ++k) sum -= L[i * 128 + k] * L[j * 128 + k];
             if (i == j) {
-                if (!(sum > 0.0)) return false;
+                if (!(sum > 0.0) || !std::isfinite(sum)) return false;
                 L[i * 128 + j] = std::sqrt(sum);
             } else {
                 L[i * 128 + j] = sum / L[j * 128 + j];
@@ -323,19 +480,6 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
     plan_out.h_diag_max_over_med = h_diag_ratio;
 
     const int64_t nch = K / 128;
-    const int64_t nblk = K / rb;
-    plan_out.H_rot_full.resize((size_t) K * (size_t) K);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (int64_t i = 0; i < (int64_t) ((size_t) K * (size_t) K); ++i) plan_out.H_rot_full[(size_t) i] = (float) A[(size_t) i];
-    plan_out.H_rot_blk.resize((size_t) nblk * (size_t) rb * (size_t) rb);
-    for (int64_t b = 0; b < nblk; ++b) {
-        float * hdst = plan_out.H_rot_blk.data() + (size_t) b * (size_t) rb * (size_t) rb;
-        for (int r = 0; r < rb; ++r)
-            for (int c = 0; c < rb; ++c)
-                hdst[(size_t) r * (size_t) rb + (size_t) c] = (float) A[(size_t) (b * rb + r) * (size_t) K + (size_t) (b * rb + c)];
-    }
 
     // Damping
     double mean_diag = 0.0;
@@ -354,15 +498,19 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
     plan_out.intra_gain_db.resize((size_t) nch);
     plan_out.G_sub16.resize((size_t) nch * 128u * 128u);
     plan_out.G_sub32.resize((size_t) nch * 128u * 128u);
-    if (plan_out.for_aitk) {
-        plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
-        plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
-    }
     if (plan_out.for_aitk || plan_out.for_aif25) {
+        plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
+        if (plan_out.for_aitk) {
+            plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
+        }
         plan_out.U_tile8.resize((size_t) nch * 16u * 64u);
         plan_out.D_tile8.resize((size_t) nch * 16u * 8u);
         plan_out.U_tile8_blk8.resize((size_t) nch * 16u * 64u);
         plan_out.D_tile8_blk8.resize((size_t) nch * 16u * 8u);
+        if (plan_out.for_aif25) {
+            plan_out.U_tile8_sub8.resize((size_t) nch * 16u * 64u);
+            plan_out.D_tile8_sub8.resize((size_t) nch * 16u * 8u);
+        }
     }
     if (plan_out.for_ai65nl) {
         plan_out.G_pair2.resize((size_t) nch * 128u * 128u);
@@ -423,18 +571,26 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
                            strip[(size_t) c * (size_t) (k0 + 128) + (size_t) (k0 + r)]);
             }
         }
-        ai4_v3_finalize_chunk_schur_cpu(bk, Sk.data(), lambda, plan_out);
-        if (k0 == 0) break;
+        if (k0 == 0) {
+            if (!cholesky_solve_128_f64_host(Sk.data(), nullptr, 0)) {
+                for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
+                if (!cholesky_solve_128_f64_host(Sk.data(), nullptr, 0)) { ok = false; break; }
+            }
+            if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) { ok = false; break; }
+            break;
+        }
 
         for (int r = 0; r < 128; ++r) {
             memcpy(RHS.data() + (size_t) r * (size_t) k0,
                    strip.data() + (size_t) r * (size_t) (k0 + 128),
                    (size_t) k0 * sizeof(double));
         }
+        // Complete any Cholesky regularization retry BEFORE deriving dependent intra-block factors or cross-block feedback.
         if (!cholesky_solve_128_f64_host(Sk.data(), RHS.data(), k0)) {
             for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
             if (!cholesky_solve_128_f64_host(Sk.data(), RHS.data(), k0)) { ok = false; break; }
         }
+        if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) { ok = false; break; }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -710,6 +866,7 @@ struct v3_aif25_smem {
     float    span_xw;
     float    span_ww;
     int      start_state;
+    int      stolen_row;
     bool     tile_has_psp;
 };
 
@@ -731,10 +888,6 @@ static __device__ __forceinline__ void aif25_decode_u8(uint32_t s, uint32_t & u0
 }
 
 // Each row and search step uses the same 65536 edges. Pack eight pairs per load, contiguous across a warp.
-struct alignas(16) aif25_edges {
-    uint32_t pairs[4];
-};
-
 static __global__ void k_v3_aif25_edges(aif25_edges * edges) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = ((idx & 31) << 6) | ((idx >> 5) & 63);
@@ -821,19 +974,27 @@ static __device__ __forceinline__ void aif25_adjust(
     }
 }
 
-template <bool PSP>
+template <bool PSP, bool USE_EDGES = true>
 static __device__ __forceinline__ void aif25_score(
-        const v3_aif25_smem & S, const aif25_edges * edges, float score,
+        const v3_aif25_smem & S, const aif25_edges * edges, int pred, int t, float score,
         float a0, float a1, float wc0, float wc1, float & best_c, int & best_lo) {
 #pragma unroll 2
     for (int base = 0; base < 32; base += 8) {
-        const aif25_edges pack = edges[(base / 8) * 2048];
+        aif25_edges pack = {};
+        if constexpr (USE_EDGES) {
+            pack = edges[(base / 8) * 2048 + pred];
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int lo = base + j;
-            const uint32_t uv = pack.pairs[j / 2] >> (16 * (j & 1));
-            const uint32_t u0 = uv & 255u;
-            const uint32_t u1 = (uv >> 8) & 255u;
+            uint32_t u0, u1;
+            if constexpr (USE_EDGES) {
+                const uint32_t uv = pack.pairs[j / 2] >> (16 * (j & 1));
+                u0 = uv & 255u;
+                u1 = (uv >> 8) & 255u;
+            } else {
+                aif25_decode_u8((uint32_t) (t * 32 + lo), u0, u1);
+            }
             const float prev = __shfl_sync(0xffffffffu, score, lo);
             float c;
             if (PSP) {
@@ -848,7 +1009,7 @@ static __device__ __forceinline__ void aif25_score(
     }
 }
 
-template <bool FULL = false>
+template <bool FULL = false, bool USE_EDGES = true>
 static __device__ __forceinline__ void aif25_viterbi_window_device(
         v3_aif25_smem & S, uint8_t * arg_cta, const aif25_edges * edges, float d_scale,
         int p_lo, int p_end, int st_in, int st_out, bool write_to_win,
@@ -911,7 +1072,7 @@ static __device__ __forceinline__ void aif25_viterbi_window_device(
                 } else {
                     aif25_adjust<FULL>(S, p, !FULL && score == INF ? 0 : pred, prev, history, a0, a1);
                 }
-                aif25_score<true>(S, edges + pred, score, a0, a1, S.d8_cur[2 * m], S.d8_cur[2 * m + 1], best_c, best_lo);
+                aif25_score<true, USE_EDGES>(S, edges, pred, t, score, a0, a1, S.d8_cur[2 * m], S.d8_cur[2 * m + 1], best_c, best_lo);
                 if (!last && m < 3) {
                     if (FULL) {
                         aif25_save_full_history(next, prev, m, t, best_lo, best_c < INF);
@@ -921,7 +1082,7 @@ static __device__ __forceinline__ void aif25_viterbi_window_device(
                     }
                 }
             } else {
-                aif25_score<false>(S, edges + pred, score, 0, 0, 1, 1, best_c, best_lo);
+                aif25_score<false, USE_EDGES>(S, edges, pred, t, score, 0, 0, 1, 1, best_c, best_lo);
             }
             if (!last) {
                 S.mscr[nxt][aif25_pad(t)] = best_c;
@@ -966,8 +1127,8 @@ static __device__ __forceinline__ void aif25_viterbi_window_device(
 }
 
 // Unweighted persistent kernel
-template <int SPAN>
-static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_span_fast(
+template <int SPAN, bool FULL = false, bool USE_EDGES = !FULL>
+static __global__ void __launch_bounds__(256, FULL ? 1 : 3) k_v3_aif25_encode_span_fast(
         const float * __restrict__ Y,
         uint8_t * __restrict__ dst_slabs,
         uint8_t * __restrict__ arg_ws, const aif25_edges * __restrict__ edges,
@@ -1022,9 +1183,9 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_span_fast(
             }
             __syncthreads();
 
-            aif25_viterbi_window_device(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
+            aif25_viterbi_window_device<FULL, USE_EDGES>(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
                                         nullptr, nullptr);
-            aif25_viterbi_window_device(S, arg_cta, edges, d_cur, 0, 64, S.start_state, S.start_state, false,
+            aif25_viterbi_window_device<FULL, USE_EDGES>(S, arg_cta, edges, d_cur, 0, 64, S.start_state, S.start_state, false,
                                         nullptr, nullptr);
 
             if (tid < 10) {
@@ -1081,9 +1242,9 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_span_fast(
 }
 
 // Per-128-chunk persistent Hessian-LDLQ kernel (supports unbroken circular ring, sub-block 16/32 LDLQ, and intra-tile PSP!)
-template <bool WEIGHTED, bool FULL = false>
+template <bool WEIGHTED, bool FULL = false, bool USE_EDGES = true>
 static __global__ void __launch_bounds__(256, FULL ? 1 : WEIGHTED ? 3 : 4) k_v3_aif25_encode_chunk128(
-        const float * __restrict__ Y_src,     // [M, stride_y]
+        const float * __restrict__ Y_src,     // [M, stride_y] (or [m_per_sp, K] when span_cols > 0)
         int64_t stride_y, int64_t col_off_y,
         const float * __restrict__ d_row,     // [M] fixed FP32 scale for this span
         const float * __restrict__ G_sub,     // optional [128x128] sub-block LDLQ matrix in pair order
@@ -1092,28 +1253,73 @@ static __global__ void __launch_bounds__(256, FULL ? 1 : WEIGHTED ? 3 : 4) k_v3_
         float * __restrict__ q_out,           // [M, 128] decoded q (u - 22.5) in rotated col order
         uint32_t * __restrict__ w10_out,      // [M, 10] packed circular stream words
         uint8_t * __restrict__ arg_ws, const aif25_edges * __restrict__ edges,
-        int64_t M, int sub_blk_w, const uint8_t * reuse = nullptr) {
+        int64_t M, int sub_blk_w, const uint8_t * reuse = nullptr,
+        int * next_row = nullptr, int lookahead = 16,
+        const int * seam_in = nullptr, int * seam_out = nullptr,
+        const V3SpanMeta * span_meta = nullptr, int64_t m_per_sp = 0,
+        int64_t sp0 = 0, int64_t span_cols = 0, int c_in = 0) {
     __shared__ v3_aif25_smem S;
     __shared__ uint16_t history[FULL ? 6 * 2112 : WEIGHTED ? 2 * 2112 : 1];
-    if (!WEIGHTED) {
-        G_sub = nullptr;
-        U_tile8 = nullptr;
-        D_tile8 = nullptr;
-    }
     const int tid = threadIdx.x;
     uint8_t * arg_cta = arg_ws + (size_t) blockIdx.x * 64u * 2048u;
+    int strided_row = (int) blockIdx.x;
 
-    for (int row = (int) blockIdx.x; row < (int) M; row += (int) gridDim.x) {
-        if (reuse && reuse[row]) continue;
+    while (true) {
+        int row;
+        if (next_row) {
+            if (tid == 0) {
+                int r = -1;
+                while (true) {
+                    const int cand = atomicAdd(next_row, 1);
+                    if (cand >= (int) M) { r = -1; break; }
+                    if (!reuse || !reuse[cand]) { r = cand; break; }
+                }
+                S.stolen_row = r;
+            }
+            __syncthreads();
+            row = S.stolen_row;
+            if (row < 0) break;
+        } else {
+            if (strided_row >= (int) M) break;
+            row = strided_row;
+            strided_row += (int) gridDim.x;
+            if (reuse && reuse[row]) continue;
+        }
+
+        const float * row_G_sub = WEIGHTED ? G_sub : nullptr;
+        const float * row_U_tile8 = WEIGHTED ? U_tile8 : nullptr;
+        const float * row_D_tile8 = WEIGHTED ? D_tile8 : nullptr;
+        int row_sbw = sub_blk_w;
+        int64_t y_row = row;
+        int64_t y_col = col_off_y;
+        if (span_meta && m_per_sp > 0) {
+            const int sp_local = row / (int) m_per_sp;
+            const int r_in = row - sp_local * (int) m_per_sp;
+            const V3SpanMeta sm = span_meta[sp_local];
+            if (WEIGHTED) {
+                row_G_sub = sm.G_sub;
+                row_U_tile8 = sm.U_tile8;
+                row_D_tile8 = sm.D_tile8;
+                row_sbw = sm.sbw;
+            } else {
+                row_sbw = 0;
+            }
+            if (span_cols > 0) {
+                y_row = r_in;
+                y_col = (sp0 + (int64_t) sp_local) * span_cols + (int64_t) c_in * 128;
+            }
+        }
+
         const float d_cur = d_row[row];
         if (d_cur <= 0.0f) {
             if (tid < 128) q_out[(size_t) row * 128u + tid] = 0.0f;
             if (tid < 10)  w10_out[(size_t) row * 10u + tid] = 0u;
+            if (seam_out && tid == 0) seam_out[row] = 0;
             __syncthreads();
             continue;
         }
 
-        const float * ych = Y_src + (size_t) row * (size_t) stride_y + (size_t) col_off_y;
+        const float * ych = Y_src + (size_t) y_row * (size_t) stride_y + (size_t) y_col;
         if (tid < 64) {
             const int cp = aif25_pair_to_colpair(tid);
             const float v0 = ych[2 * cp + 0];
@@ -1125,23 +1331,29 @@ static __global__ void __launch_bounds__(256, FULL ? 1 : WEIGHTED ? 3 : 4) k_v3_
         }
         __syncthreads();
 
-        // Pass 1: find ring seam
-        aif25_viterbi_window_device<FULL>(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
-                                    U_tile8, D_tile8, WEIGHTED ? history : nullptr);
-        const int ring = S.start_state;
+        // Pass 1: find ring seam (or reuse saved seam during opt-in MM-Viterbi)
+        int ring;
+        if (seam_in) {
+            ring = seam_in[row];
+        } else {
+            aif25_viterbi_window_device<FULL, USE_EDGES>(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
+                                        row_U_tile8, row_D_tile8, WEIGHTED ? history : nullptr);
+            ring = S.start_state;
+            if (seam_out && tid == 0) seam_out[row] = ring;
+        }
 
-        if (G_sub && (sub_blk_w == 16 || sub_blk_w == 32)) {
-            const int spb = sub_blk_w / 2;
-            const int nsb = 128 / sub_blk_w;
+        if (row_G_sub && (row_sbw == 8 || row_sbw == 16 || row_sbw == 32)) {
+            const int spb = row_sbw / 2;
+            const int nsb = 128 / row_sbw;
             int cur_in = ring;
 #pragma unroll 1
             for (int sb = 0; sb < nsb; ++sb) {
                 const int p_lo  = sb * spb;
                 const int p_hi  = p_lo + spb;
-                const int p_end = min(64, p_hi + 16);
+                const int p_end = min(64, p_hi + lookahead);
                 const int s_out = (p_end == 64) ? ring : -1;
-                aif25_viterbi_window_device<FULL>(S, arg_cta, edges, d_cur, p_lo, p_end, cur_in, s_out, true,
-                                            U_tile8, D_tile8, WEIGHTED ? history : nullptr);
+                aif25_viterbi_window_device<FULL, USE_EDGES>(S, arg_cta, edges, d_cur, p_lo, p_end, cur_in, s_out, true,
+                                            row_U_tile8, row_D_tile8, WEIGHTED ? history : nullptr);
                 if (tid < spb) {
                     const uint16_t stv = S.win_st[tid];
                     S.st[p_lo + tid] = stv;
@@ -1152,20 +1364,20 @@ static __global__ void __launch_bounds__(256, FULL ? 1 : WEIGHTED ? 3 : 4) k_v3_
                 }
                 __syncthreads();
                 cur_in = (int) (S.win_st[spb - 1] >> 5);
-                const int c_lo = sb * sub_blk_w;
-                const int c_hi = c_lo + sub_blk_w;
+                const int c_lo = sb * row_sbw;
+                const int c_hi = c_lo + row_sbw;
                 if (c_hi < 128 && tid >= c_hi && tid < 128) {
                     float acc = S.tgt[tid];
                     for (int b = c_lo; b < c_hi; ++b) {
-                        acc = fmaf(S.w_orig_p[b] - d_cur * S.q_p[b], G_sub[b * 128 + tid], acc);
+                        acc = fmaf(S.w_orig_p[b] - d_cur * S.q_p[b], row_G_sub[b * 128 + tid], acc);
                     }
                     S.tgt[tid] = acc;
                 }
                 __syncthreads();
             }
         } else {
-            aif25_viterbi_window_device<FULL>(S, arg_cta, edges, d_cur, 0, 64, ring, ring, false,
-                                        U_tile8, D_tile8, WEIGHTED ? history : nullptr);
+            aif25_viterbi_window_device<FULL, USE_EDGES>(S, arg_cta, edges, d_cur, 0, 64, ring, ring, false,
+                                        row_U_tile8, row_D_tile8, WEIGHTED ? history : nullptr);
         }
 
         if (tid < 10) {
@@ -1194,12 +1406,15 @@ static __global__ void __launch_bounds__(256, FULL ? 1 : WEIGHTED ? 3 : 4) k_v3_
 // Helper kernels for GPU Hessian-LDLQ + MM-Viterbi + Conditional Scale Polish (0-spill!)
 static __global__ void __launch_bounds__(128) k_v3_init_span_scale(
         const float * __restrict__ Y, float * __restrict__ d_row, uint16_t * __restrict__ d_du,
-        int64_t M, int64_t K, int64_t sp, int span) {
+        int64_t M_eff, int64_t K, int64_t sp, int span,
+        uint16_t * __restrict__ d_init_du = nullptr, int64_t m_per_sp = 0) {
     __shared__ float s_red[4];
     const int tid = threadIdx.x;
-    const int64_t row = blockIdx.x;
-    if (row >= M) return;
-    const float * ys = Y + row * K + sp * span;
+    const int64_t b_row = blockIdx.x;
+    if (b_row >= M_eff) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    const int64_t row_in = (m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const float * ys = Y + row_in * K + (sp + sp_local) * span;
     float e2 = 0.0f;
     for (int i = tid; i < span; i += 128) { const float v = ys[i]; e2 += v * v; }
 #pragma unroll
@@ -1211,9 +1426,64 @@ static __global__ void __launch_bounds__(128) k_v3_init_span_scale(
         const float rrms = sqrtf(tot * (1.0f / (float) span));
         const uint16_t du = (rrms > 1e-18f && isfinite(rrms))
             ? dev_f32_to_f16_safe((rrms * 1.05f) / V3_IH3_RMS_Q) : 0u;
-        d_row[row] = __half2float(__ushort_as_half(du));
-        if (d_du) d_du[row] = du;
+        d_row[b_row] = __half2float(__ushort_as_half(du));
+        if (d_du) d_du[b_row] = du;
+        if (d_init_du) d_init_du[b_row] = du;
     }
+}
+
+static __global__ void __launch_bounds__(256) k_v3_build_pass2_skip(
+        const uint16_t * __restrict__ init_du,
+        const uint16_t * __restrict__ cur_du,
+        uint8_t * __restrict__ pass2_skip,
+        int64_t M_eff,
+        unsigned long long * timers_cnt) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int sk = 0u;
+    const bool valid = (idx < M_eff);
+    if (valid) {
+        const uint8_t s = (cur_du[idx] == init_du[idx]) ? 1u : 0u;
+        pass2_skip[idx] = s;
+        sk = (unsigned int) s;
+    }
+    if (timers_cnt) {
+        unsigned int vc = valid ? 1u : 0u;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sk += __shfl_xor_sync(0xffffffffu, sk, off);
+            vc += __shfl_xor_sync(0xffffffffu, vc, off);
+        }
+        if ((threadIdx.x & 31) == 0 && vc > 0u) {
+            atomicAdd(timers_cnt + 0, (unsigned long long) vc);
+            atomicAdd(timers_cnt + 1, (unsigned long long) sk);
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(128) k_v3_pack_spans(
+        const float * __restrict__ src_K,
+        float * __restrict__ dst_span,
+        int64_t M_eff, int64_t m_per_sp, int64_t K, int64_t sp0, int span) {
+    const int64_t b_row = blockIdx.x;
+    if (b_row >= M_eff) return;
+    const int64_t sp_local = b_row / m_per_sp;
+    const int64_t row_in = b_row - sp_local * m_per_sp;
+    const float * s = src_K + row_in * K + (sp0 + sp_local) * (int64_t) span;
+    float * d = dst_span + b_row * (int64_t) span;
+    for (int i = threadIdx.x; i < span; i += 128) d[i] = s[i];
+}
+
+static __global__ void __launch_bounds__(128) k_v3_unpack_spans(
+        const float * __restrict__ src_span,
+        float * __restrict__ dst_K,
+        int64_t M_eff, int64_t m_per_sp, int64_t K, int64_t sp0, int span) {
+    const int64_t b_row = blockIdx.x;
+    if (b_row >= M_eff) return;
+    const int64_t sp_local = b_row / m_per_sp;
+    const int64_t row_in = b_row - sp_local * m_per_sp;
+    const float * s = src_span + b_row * (int64_t) span;
+    float * d = dst_K + row_in * K + (sp0 + sp_local) * (int64_t) span;
+    for (int i = threadIdx.x; i < span; i += 128) d[i] = s[i];
 }
 
 static __global__ void __launch_bounds__(128) k_v3_compute_chunk_err(
@@ -1221,14 +1491,23 @@ static __global__ void __launch_bounds__(128) k_v3_compute_chunk_err(
         const float * __restrict__ q_ch,
         const float * __restrict__ d_row,
         float * __restrict__ E_out,
-        int64_t M, float sign_q) {
-    // E_out = sign_q * d_row * q_ch - A_src  (if sign_q == 1: d*q - Y; if sign_q == -1: Y - d*q -> wait: store -E!)
-    const int64_t row = blockIdx.x;
+        int64_t M_eff, float sign_q,
+        const uint8_t * __restrict__ pass_skip = nullptr,
+        int64_t m_per_sp = 0, int64_t sp0 = 0, int64_t span_cols = 0, int c_in = 0,
+        const uint8_t * __restrict__ mm_active_sp = nullptr) {
+    const int64_t b_row = blockIdx.x;
     const int tid = threadIdx.x;
-    if (row >= M) return;
-    const float a = A_src[row * stride_a + col_off_a + tid];
-    const float dq = d_row[row] * q_ch[row * 128 + tid];
-    E_out[row * 128 + tid] = (sign_q > 0.0f) ? (dq - a) : (a - dq);
+    if (b_row >= M_eff) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    if ((pass_skip && pass_skip[b_row]) || (mm_active_sp && !mm_active_sp[sp_local])) {
+        E_out[b_row * 128 + tid] = 0.0f;
+        return;
+    }
+    const int64_t a_row = (span_cols > 0 && m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const int64_t a_col = (span_cols > 0 && m_per_sp > 0) ? ((sp0 + sp_local) * span_cols + (int64_t) c_in * 128) : col_off_a;
+    const float a = A_src[a_row * stride_a + a_col + tid];
+    const float dq = d_row[b_row] * q_ch[b_row * 128 + tid];
+    E_out[b_row * 128 + tid] = (sign_q > 0.0f) ? (dq - a) : (a - dq);
 }
 
 static __global__ void __launch_bounds__(128) k_v3_compute_chunk_err_strided(
@@ -1251,11 +1530,25 @@ static __global__ void __launch_bounds__(128) k_v3_mm_make_target(
         const float * __restrict__ G_mat,   // E @ S_ch [M, 128]
         const float * __restrict__ SG_mat,  // G @ S_ch [M, 128]
         float * __restrict__ Z_out,         // [M, 128]
-        float inv_lam, float inv_lam_cap, int64_t M, uint8_t * reuse = nullptr) {
+        float inv_lam, float inv_lam_cap, int64_t M, uint8_t * reuse = nullptr,
+        const uint8_t * __restrict__ pass_skip = nullptr,
+        const float * __restrict__ inv_lam_arr = nullptr,
+        const uint8_t * __restrict__ mm_active_sp = nullptr,
+        int64_t m_per_sp = 0, float cap_mult = 0.0f, int reuse_mode = 2) {
+    // reuse_mode: 1 = initialize reuse (0 active / 1 skipped), 2 = compare z vs Z_out for active / 1 skipped
     __shared__ float s_red[8];
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
     if (row >= M) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (row / m_per_sp) : 0;
+    if ((pass_skip && pass_skip[row]) || (mm_active_sp && !mm_active_sp[sp_local])) {
+        if (reuse && tid == 0) reuse[row] = 1u;
+        return;
+    }
+    if (inv_lam_arr && m_per_sp > 0) {
+        inv_lam = inv_lam_arr[sp_local];
+        inv_lam_cap = (cap_mult > 0.0f) ? (inv_lam * cap_mult) : 0.0f;
+    }
     const float gv  = G_mat[row * 128 + tid];
     const float sgv = SG_mat[row * 128 + tid];
     float gg = gv * gv, gsg = gv * sgv;
@@ -1272,9 +1565,13 @@ static __global__ void __launch_bounds__(128) k_v3_mm_make_target(
     if (inv_lam_cap > 0.0f && alpha > inv_lam_cap) alpha = inv_lam_cap;
     const float z = d_row[row] * q_best[row * 128 + tid] - alpha * gv;
     if (reuse) {
-        // A rejected update can leave the target unchanged, but the step cap can also change between iterations.
-        const int same = __syncthreads_and(__float_as_uint(z) == __float_as_uint(Z_out[row * 128 + tid]));
-        if (tid == 0) reuse[row] = (uint8_t) same;
+        if (reuse_mode == 1) {
+            if (tid == 0) reuse[row] = 0u;
+        } else {
+            // A rejected update can leave the target unchanged, but the step cap can also change between iterations.
+            const int same = __syncthreads_and(__float_as_uint(z) == __float_as_uint(Z_out[row * 128 + tid]));
+            if (tid == 0) reuse[row] = (uint8_t) same;
+        }
     }
     Z_out[row * 128 + tid] = z;
 }
@@ -1284,11 +1581,17 @@ static __global__ void __launch_bounds__(128) k_v3_mm_accept_if_better(
         const float * __restrict__ E_cand, const float * __restrict__ G_cand,
         const float * __restrict__ q_cand, const uint32_t * __restrict__ w10_cand,
         float * __restrict__ q_best, uint32_t * __restrict__ w10_best,
-        int64_t M) {
+        int64_t M,
+        const uint8_t * __restrict__ pass_skip = nullptr,
+        const uint8_t * __restrict__ mm_active_sp = nullptr,
+        int64_t m_per_sp = 0,
+        unsigned long long * timers_cnt = nullptr) {
     __shared__ float s_red[8];
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
     if (row >= M) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (row / m_per_sp) : 0;
+    if ((pass_skip && pass_skip[row]) || (mm_active_sp && !mm_active_sp[sp_local])) return;
     float lb = E_best[row * 128 + tid] * G_best[row * 128 + tid];
     float lc = E_cand[row * 128 + tid] * G_cand[row * 128 + tid];
 #pragma unroll
@@ -1300,6 +1603,10 @@ static __global__ void __launch_bounds__(128) k_v3_mm_accept_if_better(
     __syncthreads();
     const float tlb = s_red[0] + s_red[1] + s_red[2] + s_red[3];
     const float tlc = s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    if (timers_cnt && tid == 0) {
+        atomicAdd(timers_cnt + 2, 1ULL);
+        if (tlc < tlb) atomicAdd(timers_cnt + 3, 1ULL);
+    }
     if (tlc < tlb) {
         q_best[row * 128 + tid] = q_cand[row * 128 + tid];
         if (tid < 10) w10_best[row * 10 + tid] = w10_cand[row * 10 + tid];
@@ -1311,18 +1618,23 @@ static __global__ void __launch_bounds__(128) k_v3_aif25_store_chunk_w10_q(
         const uint32_t * __restrict__ w10_ch,
         float * __restrict__ q_all,
         uint8_t * __restrict__ dst_slabs,
-        int64_t M, int64_t K, int64_t sp, int c_in, int span) {
-    const int64_t row = blockIdx.x;
+        int64_t M_eff, int64_t K, int64_t sp, int c_in, int span,
+        const uint8_t * __restrict__ pass_skip = nullptr, int64_t m_per_sp = 0) {
+    const int64_t b_row = blockIdx.x;
     const int tid = threadIdx.x;
-    if (row >= M) return;
-    const int64_t ch = sp * (span / 128) + c_in;
-    q_all[row * K + ch * 128 + tid] = q_ch[row * 128 + tid];
+    if (b_row >= M_eff) return;
+    if (pass_skip && pass_skip[b_row]) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    const int64_t row_in = (m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const int64_t sp_use = sp + sp_local;
+    const int64_t ch = sp_use * (span / 128) + c_in;
+    q_all[row_in * K + ch * 128 + tid] = q_ch[b_row * 128 + tid];
     if (tid < 10) {
         const size_t blk_b = (span == 256) ? 1312u : 672u;
         const size_t slab_b = (size_t) (K / span) * blk_b;
-        uint8_t * blk = dst_slabs + (size_t) (row >> 4) * slab_b + (size_t) sp * blk_b;
-        reinterpret_cast<uint32_t *>(blk + 32u + (size_t) c_in * 640u + (size_t) (row & 15) * 40u)[tid] =
-            w10_ch[row * 10 + tid];
+        uint8_t * blk = dst_slabs + (size_t) (row_in >> 4) * slab_b + (size_t) sp_use * blk_b;
+        reinterpret_cast<uint32_t *>(blk + 32u + (size_t) c_in * 640u + (size_t) (row_in & 15) * 40u)[tid] =
+            w10_ch[b_row * 10 + tid];
     }
 }
 
@@ -1408,68 +1720,74 @@ static __global__ void __launch_bounds__(128) k_v3_aif25_pass_select(
         double * __restrict__ best_j,
         float * __restrict__ best_qf,
         uint32_t * __restrict__ best_w10,
-        int64_t M, int64_t K, int64_t sp, int span, int mode) {
+        int64_t M_eff, int64_t K, int64_t sp, int span, int mode,
+        const uint8_t * __restrict__ pass_skip = nullptr, int64_t m_per_sp = 0) {
     // mode: 0 = single-pass (just store dh), 1 = save pass 0 to best_*, 2 = final select min(cur_j, best_j)
     __shared__ uint8_t s_cur_wins;
-    const int64_t row = blockIdx.x;
+    const int64_t b_row = blockIdx.x;
     const int tid = threadIdx.x;
-    if (row >= M) return;
+    if (b_row >= M_eff) return;
+    if (mode == 2 && pass_skip && pass_skip[b_row]) return;
+
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    const int64_t row_in = (m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const int64_t sp_use = sp + sp_local;
 
     const int sc_n = span / 128;
     const size_t blk_b = (span == 256) ? 1312u : 672u;
     const size_t slab_b = (size_t) (K / span) * blk_b;
-    uint8_t * blk = dst_slabs + (size_t) (row >> 4) * slab_b + (size_t) sp * blk_b;
-    const int rr = (int) (row & 15);
+    uint8_t * blk = dst_slabs + (size_t) (row_in >> 4) * slab_b + (size_t) sp_use * blk_b;
+    const int rr = (int) (row_in & 15);
 
     if (mode == 0) {
-        if (tid == 0) reinterpret_cast<uint16_t *>(blk)[rr] = cur_du[row];
+        if (tid == 0) reinterpret_cast<uint16_t *>(blk)[rr] = cur_du[b_row];
         return;
     }
     if (mode == 1) {
         if (tid == 0) {
-            const uint16_t du = cur_du[row];
-            best_du[row] = du;
-            best_j[row] = cur_j[row];
+            const uint16_t du = cur_du[b_row];
+            best_du[b_row] = du;
+            best_j[b_row] = cur_j[b_row];
             reinterpret_cast<uint16_t *>(blk)[rr] = du;
         }
         for (int i = tid; i < span; i += 128) {
-            best_qf[row * (int64_t) span + i] = qf_all[row * K + sp * (int64_t) span + i];
+            best_qf[b_row * (int64_t) span + i] = qf_all[row_in * K + sp_use * (int64_t) span + i];
         }
         if (tid < sc_n * 10) {
             const int u = tid / 10;
             const int wi = tid % 10;
-            best_w10[row * (int64_t) (sc_n * 10) + tid] =
+            best_w10[b_row * (int64_t) (sc_n * 10) + tid] =
                 reinterpret_cast<const uint32_t *>(blk + 32u + (size_t) u * 640u + (size_t) rr * 40u)[wi];
         }
         return;
     }
 
     if (tid == 0) {
-        s_cur_wins = (cur_j[row] < best_j[row]) ? 1u : 0u;
+        s_cur_wins = (cur_j[b_row] < best_j[b_row]) ? 1u : 0u;
     }
     __syncthreads();
     if (s_cur_wins != 0u) {
         if (tid == 0) {
-            const uint16_t du = cur_du[row];
-            best_du[row] = du;
-            best_j[row] = cur_j[row];
+            const uint16_t du = cur_du[b_row];
+            best_du[b_row] = du;
+            best_j[b_row] = cur_j[b_row];
             reinterpret_cast<uint16_t *>(blk)[rr] = du;
-            d_row[row] = __half2float(__ushort_as_half(du));
+            d_row[b_row] = __half2float(__ushort_as_half(du));
         }
     } else {
         if (tid == 0) {
-            const uint16_t du = best_du[row];
+            const uint16_t du = best_du[b_row];
             reinterpret_cast<uint16_t *>(blk)[rr] = du;
-            d_row[row] = __half2float(__ushort_as_half(du));
+            d_row[b_row] = __half2float(__ushort_as_half(du));
         }
         for (int i = tid; i < span; i += 128) {
-            qf_all[row * K + sp * (int64_t) span + i] = best_qf[row * (int64_t) span + i];
+            qf_all[row_in * K + sp_use * (int64_t) span + i] = best_qf[b_row * (int64_t) span + i];
         }
         if (tid < sc_n * 10) {
             const int u = tid / 10;
             const int wi = tid % 10;
             reinterpret_cast<uint32_t *>(blk + 32u + (size_t) u * 640u + (size_t) rr * 40u)[wi] =
-                best_w10[row * (int64_t) (sc_n * 10) + tid];
+                best_w10[b_row * (int64_t) (sc_n * 10) + tid];
         }
     }
 }
@@ -1494,6 +1812,7 @@ struct v3_aif35_smem {
     float    span_xw;
     float    span_ww;
     int      start_state;
+    int      stolen_row;
 };
 
 static __device__ __forceinline__ int aif35_pad(int idx) { return idx + (idx >> 5); }
@@ -1503,6 +1822,28 @@ static __device__ __forceinline__ void aif35_decode_u8(uint32_t s, uint32_t & u0
     const uint32_t p1 = s * AIF35_V3_IH4_MUL_B;
     u0 = ((p0 >> 28) & 15u) + ((p0 >> 24) & 15u) + ((p0 >> 20) & 15u) + ((p0 >> 16) & 15u);
     u1 = ((p1 >> 28) & 15u) + ((p1 >> 24) & 15u) + ((p1 >> 20) & 15u) + ((p1 >> 16) & 15u);
+}
+
+// 128 KiB LDG.128 predecoded edge table for AIF35_V3 (65,536 transitions x 2 B = 8,192 x 16 B).
+// Layout: edges[(lo_pack * 16 + blk) * 32 + lane], coalesced 512 B per warp read.
+static __global__ void k_v3_aif35_edges(aif25_edges * edges) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane    = idx & 31;
+    const int blk     = (idx >> 5) & 15;
+    const int lo_pack = idx >> 9; // 0..15
+    const int group   = blk & 3;
+    const int hi_tile = blk >> 2;
+    const int t       = ((hi_tile * 32 + lane) << 2) | group;
+    const int lo0     = lo_pack * 8;
+    aif25_edges pack;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t a, b, c, d;
+        aif35_decode_u8(((uint32_t) t << 7) | (uint32_t) (lo0 + 2 * j),     a, b);
+        aif35_decode_u8(((uint32_t) t << 7) | (uint32_t) (lo0 + 2 * j + 1), c, d);
+        pack.pairs[j] = a | (b << 8) | (c << 16) | (d << 24);
+    }
+    edges[idx] = pack;
 }
 
 static __device__ __forceinline__ void aif35_load_em61_scaled(v3_aif35_smem & S, int tid, int p, float d_scale) {
@@ -1516,8 +1857,12 @@ static __device__ __forceinline__ void aif35_load_em61_scaled(v3_aif35_smem & S,
     __syncthreads();
 }
 
+// Warp-shuffle butterfly Viterbi for AIF35_V3: eliminates 4-way divergent SMEM mscr reads,
+// prunes unreachable tiles on fixed-start entry, skips dead rolled backpointers, and templates
+// an optional 128 KiB LDG.128 edge table (USE_EDGES) for RTX 3090 A/B benchmarking.
+template <bool USE_EDGES = false>
 static __device__ void aif35_viterbi_window_device(
-        v3_aif35_smem & S, uint8_t * arg_cta, float d_scale,
+        v3_aif35_smem & S, uint8_t * arg_cta, const aif25_edges * edges, float d_scale,
         int p_lo, int p_end, int st_in, int st_out, bool write_to_win) {
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -1533,54 +1878,73 @@ static __device__ void aif35_viterbi_window_device(
     }
     __syncthreads();
 
-    for (int step = 1; step < L; ++step) {
-        const int p_prev = (p_lo + step - 1) & 63;
-        aif35_load_em61_scaled(S, tid, p_prev, d_scale);
-
-        const int nxt = cur ^ 1;
-        uint8_t * arg_step = arg_cta + (size_t) step * 512u;
-
-#pragma unroll 1
-        for (int it = 0; it < 2; ++it) {
-            const int t = tid + 256 * it;
-            float best_c = INF;
-            uint32_t best_lo = 0u;
-            const uint32_t base_s = (uint32_t) t << 7;
-            const int m_base = (t & 3) << 7;
-#pragma unroll 1
-            for (uint32_t lo = 0u; lo < 128u; ++lo) {
-                const uint32_t s = base_s | lo;
-                uint32_t u0, u1;
-                aif35_decode_u8(s, u0, u1);
-                const float c = S.mscr[cur][aif35_pad(m_base + (int) lo)] + S.em0[u0] + S.em1[u1];
-                if (c < best_c) { best_c = c; best_lo = lo; }
-            }
-            S.mscr[nxt][aif35_pad(t)] = best_c;
-            arg_step[t]               = (uint8_t) best_lo;
-        }
-        cur = nxt;
-        __syncthreads();
-    }
-
-    const int p_last = (p_lo + L - 1) & 63;
-    aif35_load_em61_scaled(S, tid, p_last, d_scale);
-
+    const int first = (st_in < 0) ? (63 - AIF35_V3_ROLL) : 0;
     float bv = INF;
     int   bs = 0;
 #pragma unroll 1
-    for (int it = 0; it < 2; ++it) {
-        const int t = tid + 256 * it;
-        if (st_out >= 0 && t != st_out) continue;
-        const uint32_t base_s = (uint32_t) t << 7;
-        const int m_base = (t & 3) << 7;
+    for (int s = 0; s < L; ++s) {
+        const int p = (p_lo + s) & 63;
+        const int nxt = cur ^ 1;
+        const bool last = (s + 1 == L);
+        aif35_load_em61_scaled(S, tid, p, d_scale);
+        uint8_t * arg_step = arg_cta + (size_t) (s + 1) * 512u;
+
 #pragma unroll 1
-        for (uint32_t lo = 0u; lo < 128u; ++lo) {
-            const uint32_t s = base_s | lo;
-            uint32_t u0, u1;
-            aif35_decode_u8(s, u0, u1);
-            const float c = S.mscr[cur][aif35_pad(m_base + (int) lo)] + S.em0[u0] + S.em1[u1];
-            if (c < bv) { bv = c; bs = (int) s; }
+        for (int blk = warp; blk < 16; blk += 8) {
+            const int group   = blk & 3;
+            const int hi_tile = blk >> 2;
+            const int hi      = hi_tile * 32 + lane;
+            const int t       = (hi << 2) | group;
+            if (last && st_out >= 0 && (group != (st_out & 3) || hi_tile != (st_out >> 7))) continue;
+
+            if (st_in >= 0 && s == 0 && group != (st_in >> 7)) {
+                if (!last) {
+                    S.mscr[nxt][aif35_pad(t)] = INF;
+                    if (s >= first) arg_step[t] = 0u;
+                }
+                continue;
+            }
+
+            float best_c = INF;
+            uint32_t best_lo = 0u;
+#pragma unroll 1
+            for (int lo_tile = 0; lo_tile < 4; ++lo_tile) {
+                const float score = S.mscr[cur][aif35_pad(group * 128 + lo_tile * 32 + lane)];
+                if (__all_sync(0xffffffffu, score == INF)) continue;
+#pragma unroll 2
+                for (int base = 0; base < 32; base += 8) {
+                    aif25_edges pack = {};
+                    if constexpr (USE_EDGES) {
+                        const int lo_pack = lo_tile * 4 + (base >> 3);
+                        pack = edges[(lo_pack * 16 + blk) * 32 + lane];
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int lo = lo_tile * 32 + base + j;
+                        uint32_t u0, u1;
+                        if constexpr (USE_EDGES) {
+                            const uint32_t uv = pack.pairs[j / 2] >> (16 * (j & 1));
+                            u0 = uv & 255u;
+                            u1 = (uv >> 8) & 255u;
+                        } else {
+                            aif35_decode_u8(((uint32_t) t << 7) | (uint32_t) lo, u0, u1);
+                        }
+                        const float prev = __shfl_sync(0xffffffffu, score, base + j);
+                        const float c = prev + S.em0[u0] + S.em1[u1];
+                        if (c < best_c) { best_c = c; best_lo = (uint32_t) lo; }
+                    }
+                }
+            }
+            if (!last) {
+                S.mscr[nxt][aif35_pad(t)] = best_c;
+                if (s >= first) arg_step[t] = (uint8_t) best_lo;
+            } else if ((st_out < 0 || t == st_out) && best_c < bv) {
+                bv = best_c;
+                bs = (t << 7) | (int) best_lo;
+            }
         }
+        cur = nxt;
+        __syncthreads();
     }
 
 #pragma unroll
@@ -1600,25 +1964,26 @@ static __device__ void aif35_viterbi_window_device(
         }
         int best = gs;
         uint16_t * dst_st = write_to_win ? S.win_st : S.st;
-        for (int step = L - 1; step >= 0; --step) {
+        for (int step = L - 1; step >= first; --step) {
             dst_st[step] = (uint16_t) best;
-            if (step > 0) {
+            if (step > first) {
                 const int t = best & 511;
                 best = (t << 7) | (int) arg_cta[(size_t) step * 512u + (size_t) t];
             }
         }
         if (!write_to_win && st_in < 0) {
-            S.start_state = (int) (S.st[63 - AIF35_V3_ROLL] >> 7);
+            S.start_state = (int) (S.st[first] >> 7);
         }
     }
     __syncthreads();
 }
 
-template <int SPAN>
+template <int SPAN, bool USE_EDGES = false>
 static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_span_fast(
         const float * __restrict__ Y,
         uint8_t * __restrict__ dst_slabs,
         uint8_t * __restrict__ arg_ws,
+        const aif25_edges * __restrict__ edges,
         int64_t M, int64_t K) {
     __shared__ v3_aif35_smem S;
     constexpr int SC_N = SPAN / 128;
@@ -1670,8 +2035,8 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_span_fast(
             }
             __syncthreads();
 
-            aif35_viterbi_window_device(S, arg_cta, d_cur, AIF35_V3_ROLL, AIF35_V3_ROLL + 64, -1, -1, false);
-            aif35_viterbi_window_device(S, arg_cta, d_cur, 0, 64, S.start_state, S.start_state, false);
+            aif35_viterbi_window_device<USE_EDGES>(S, arg_cta, edges, d_cur, AIF35_V3_ROLL, AIF35_V3_ROLL + 64, -1, -1, false);
+            aif35_viterbi_window_device<USE_EDGES>(S, arg_cta, edges, d_cur, 0, 64, S.start_state, S.start_state, false);
 
             if (tid < 14) {
                 uint32_t w = 0u;
@@ -1726,6 +2091,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_span_fast(
     }
 }
 
+template <bool USE_EDGES = false>
 static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_chunk128(
         const float * __restrict__ Y_src,
         int64_t stride_y, int64_t col_off_y,
@@ -1734,21 +2100,66 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_chunk128(
         float * __restrict__ q_out,
         uint32_t * __restrict__ w14_out,
         uint8_t * __restrict__ arg_ws,
-        int64_t M, int sub_blk_w) {
+        const aif25_edges * __restrict__ edges,
+        int64_t M, int sub_blk_w,
+        const uint8_t * reuse = nullptr,
+        int * next_row = nullptr, int lookahead = 16,
+        const int * seam_in = nullptr, int * seam_out = nullptr,
+        const V3SpanMeta * span_meta = nullptr, int64_t m_per_sp = 0,
+        int64_t sp0 = 0, int64_t span_cols = 0, int c_in = 0) {
     __shared__ v3_aif35_smem S;
     const int tid = threadIdx.x;
     uint8_t * arg_cta = arg_ws + (size_t) blockIdx.x * 64u * 512u;
+    int strided_row = (int) blockIdx.x;
 
-    for (int row = (int) blockIdx.x; row < (int) M; row += (int) gridDim.x) {
+    while (true) {
+        int row;
+        if (next_row) {
+            if (tid == 0) {
+                int r = -1;
+                while (true) {
+                    const int cand = atomicAdd(next_row, 1);
+                    if (cand >= (int) M) { r = -1; break; }
+                    if (!reuse || !reuse[cand]) { r = cand; break; }
+                }
+                S.stolen_row = r;
+            }
+            __syncthreads();
+            row = S.stolen_row;
+            if (row < 0) break;
+        } else {
+            if (strided_row >= (int) M) break;
+            row = strided_row;
+            strided_row += (int) gridDim.x;
+            if (reuse && reuse[row]) continue;
+        }
+
+        const float * row_G_sub = G_sub;
+        int row_sbw = sub_blk_w;
+        int64_t y_row = row;
+        int64_t y_col = col_off_y;
+        if (span_meta && m_per_sp > 0) {
+            const int sp_local = row / (int) m_per_sp;
+            const int r_in = row - sp_local * (int) m_per_sp;
+            const V3SpanMeta sm = span_meta[sp_local];
+            row_G_sub = sm.G_sub;
+            row_sbw = sm.sbw;
+            if (span_cols > 0) {
+                y_row = r_in;
+                y_col = (sp0 + (int64_t) sp_local) * span_cols + (int64_t) c_in * 128;
+            }
+        }
+
         const float d_cur = d_row[row];
         if (d_cur <= 0.0f) {
             if (tid < 128) q_out[(size_t) row * 128u + tid] = 0.0f;
             if (tid < 14)  w14_out[(size_t) row * 14u + tid] = 0u;
+            if (seam_out && tid == 0) seam_out[row] = 0;
             __syncthreads();
             continue;
         }
 
-        const float * ych = Y_src + (size_t) row * (size_t) stride_y + (size_t) col_off_y;
+        const float * ych = Y_src + (size_t) y_row * (size_t) stride_y + (size_t) y_col;
         if (tid < 64) {
             const int cp = aif25_pair_to_colpair(tid);
             const float v0 = ych[2 * cp + 0];
@@ -1760,20 +2171,26 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_chunk128(
         }
         __syncthreads();
 
-        aif35_viterbi_window_device(S, arg_cta, d_cur, AIF35_V3_ROLL, AIF35_V3_ROLL + 64, -1, -1, false);
-        const int ring = S.start_state;
+        int ring;
+        if (seam_in) {
+            ring = seam_in[row];
+        } else {
+            aif35_viterbi_window_device<USE_EDGES>(S, arg_cta, edges, d_cur, AIF35_V3_ROLL, AIF35_V3_ROLL + 64, -1, -1, false);
+            ring = S.start_state;
+            if (seam_out && tid == 0) seam_out[row] = ring;
+        }
 
-        if (G_sub && (sub_blk_w == 16 || sub_blk_w == 32)) {
-            const int spb = sub_blk_w / 2;
-            const int nsb = 128 / sub_blk_w;
+        if (row_G_sub && (row_sbw == 8 || row_sbw == 16 || row_sbw == 32)) {
+            const int spb = row_sbw / 2;
+            const int nsb = 128 / row_sbw;
             int cur_in = ring;
 #pragma unroll 1
             for (int sb = 0; sb < nsb; ++sb) {
                 const int p_lo  = sb * spb;
                 const int p_hi  = p_lo + spb;
-                const int p_end = min(64, p_hi + 16);
+                const int p_end = min(64, p_hi + lookahead);
                 const int s_out = (p_end == 64) ? ring : -1;
-                aif35_viterbi_window_device(S, arg_cta, d_cur, p_lo, p_end, cur_in, s_out, true);
+                aif35_viterbi_window_device<USE_EDGES>(S, arg_cta, edges, d_cur, p_lo, p_end, cur_in, s_out, true);
                 if (tid < spb) {
                     const uint16_t stv = S.win_st[tid];
                     S.st[p_lo + tid] = stv;
@@ -1784,19 +2201,19 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_chunk128(
                 }
                 __syncthreads();
                 cur_in = (int) (S.win_st[spb - 1] >> 7);
-                const int c_lo = sb * sub_blk_w;
-                const int c_hi = c_lo + sub_blk_w;
+                const int c_lo = sb * row_sbw;
+                const int c_hi = c_lo + row_sbw;
                 if (c_hi < 128 && tid >= c_hi && tid < 128) {
                     float acc = S.tgt[tid];
                     for (int b = c_lo; b < c_hi; ++b) {
-                        acc = fmaf(S.w_orig_p[b] - d_cur * S.q_p[b], G_sub[b * 128 + tid], acc);
+                        acc = fmaf(S.w_orig_p[b] - d_cur * S.q_p[b], row_G_sub[b * 128 + tid], acc);
                     }
                     S.tgt[tid] = acc;
                 }
                 __syncthreads();
             }
         } else {
-            aif35_viterbi_window_device(S, arg_cta, d_cur, 0, 64, ring, ring, false);
+            aif35_viterbi_window_device<USE_EDGES>(S, arg_cta, edges, d_cur, 0, 64, ring, ring, false);
         }
 
         if (tid < 14) {
@@ -1824,12 +2241,15 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif35_encode_chunk128(
 
 static __global__ void __launch_bounds__(128) k_v3_aif35_init_span_scale(
         const float * __restrict__ Y, float * __restrict__ d_row, uint16_t * __restrict__ d_du,
-        int64_t M, int64_t K, int64_t sp, int span) {
+        int64_t M_eff, int64_t K, int64_t sp, int span,
+        uint16_t * __restrict__ d_init_du = nullptr, int64_t m_per_sp = 0) {
     __shared__ float s_red[4];
     const int tid = threadIdx.x;
-    const int64_t row = blockIdx.x;
-    if (row >= M) return;
-    const float * ys = Y + row * K + sp * span;
+    const int64_t b_row = blockIdx.x;
+    if (b_row >= M_eff) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    const int64_t row_in = (m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const float * ys = Y + row_in * K + (sp + sp_local) * span;
     float e2 = 0.0f;
     for (int i = tid; i < span; i += 128) { const float v = ys[i]; e2 += v * v; }
 #pragma unroll
@@ -1842,8 +2262,9 @@ static __global__ void __launch_bounds__(128) k_v3_aif35_init_span_scale(
         const float d0 = (rrms > 1e-18f && isfinite(rrms)) ? ((rrms * 1.05f) / V3_IH4_RMS_Q) : 0.0f;
         uint16_t du = (d0 > 0.0f) ? __half_as_ushort(__float2half_rn(d0)) : 0u;
         if ((du & 0x7FFFu) >= 0x7C00u) du = 0x7BFFu;
-        if (d_du) d_du[row] = du;
-        d_row[row] = __half2float(__ushort_as_half(du));
+        if (d_du) d_du[b_row] = du;
+        if (d_init_du) d_init_du[b_row] = du;
+        d_row[b_row] = __half2float(__ushort_as_half(du));
     }
 }
 
@@ -1852,11 +2273,17 @@ static __global__ void __launch_bounds__(128) k_v3_aif35_mm_accept_if_better(
         const float * __restrict__ E_cand, const float * __restrict__ G_cand,
         const float * __restrict__ q_cand, const uint32_t * __restrict__ w14_cand,
         float * __restrict__ q_best, uint32_t * __restrict__ w14_best,
-        int64_t M) {
+        int64_t M,
+        const uint8_t * __restrict__ pass_skip = nullptr,
+        const uint8_t * __restrict__ mm_active_sp = nullptr,
+        int64_t m_per_sp = 0,
+        unsigned long long * timers_cnt = nullptr) {
     __shared__ float s_red[8];
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
     if (row >= M) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (row / m_per_sp) : 0;
+    if ((pass_skip && pass_skip[row]) || (mm_active_sp && !mm_active_sp[sp_local])) return;
     float lb = E_best[row * 128 + tid] * G_best[row * 128 + tid];
     float lc = E_cand[row * 128 + tid] * G_cand[row * 128 + tid];
 #pragma unroll
@@ -1868,6 +2295,10 @@ static __global__ void __launch_bounds__(128) k_v3_aif35_mm_accept_if_better(
     __syncthreads();
     const float tlb = s_red[0] + s_red[1] + s_red[2] + s_red[3];
     const float tlc = s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    if (timers_cnt && tid == 0) {
+        atomicAdd(timers_cnt + 2, 1ULL);
+        if (tlc < tlb) atomicAdd(timers_cnt + 3, 1ULL);
+    }
     if (tlc < tlb) {
         q_best[row * 128 + tid] = q_cand[row * 128 + tid];
         if (tid < 14) w14_best[row * 14 + tid] = w14_cand[row * 14 + tid];
@@ -1879,18 +2310,23 @@ static __global__ void __launch_bounds__(128) k_v3_aif35_store_chunk_w14_q(
         const uint32_t * __restrict__ w14_ch,
         float * __restrict__ q_all,
         uint8_t * __restrict__ dst_slabs,
-        int64_t M, int64_t K, int64_t sp, int c_in, int span) {
-    const int64_t row = blockIdx.x;
+        int64_t M_eff, int64_t K, int64_t sp, int c_in, int span,
+        const uint8_t * __restrict__ pass_skip = nullptr, int64_t m_per_sp = 0) {
+    const int64_t b_row = blockIdx.x;
     const int tid = threadIdx.x;
-    if (row >= M) return;
-    const int64_t ch = sp * (span / 128) + c_in;
-    q_all[row * K + ch * 128 + tid] = q_ch[row * 128 + tid];
+    if (b_row >= M_eff) return;
+    if (pass_skip && pass_skip[b_row]) return;
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    const int64_t row_in = (m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const int64_t sp_use = sp + sp_local;
+    const int64_t ch = sp_use * (span / 128) + c_in;
+    q_all[row_in * K + ch * 128 + tid] = q_ch[b_row * 128 + tid];
     if (tid < 14) {
         const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
         const size_t slab_b = (size_t) (K / span) * blk_b;
-        uint8_t * blk = dst_slabs + (size_t) (row >> 4) * slab_b + (size_t) sp * blk_b;
-        reinterpret_cast<uint32_t *>(blk + 32u + (size_t) c_in * 896u + (size_t) (row & 15) * 56u)[tid] =
-            w14_ch[row * 14 + tid];
+        uint8_t * blk = dst_slabs + (size_t) (row_in >> 4) * slab_b + (size_t) sp_use * blk_b;
+        reinterpret_cast<uint32_t *>(blk + 32u + (size_t) c_in * 896u + (size_t) (row_in & 15) * 56u)[tid] =
+            w14_ch[b_row * 14 + tid];
     }
 }
 
@@ -1904,68 +2340,74 @@ static __global__ void __launch_bounds__(128) k_v3_aif35_pass_select(
         double * __restrict__ best_j,
         float * __restrict__ best_qf,
         uint32_t * __restrict__ best_w14,
-        int64_t M, int64_t K, int64_t sp, int span, int mode) {
+        int64_t M_eff, int64_t K, int64_t sp, int span, int mode,
+        const uint8_t * __restrict__ pass_skip = nullptr, int64_t m_per_sp = 0) {
     // mode: 0 = single-pass (just store dh), 1 = save pass 0 to best_*, 2 = final select min(cur_j, best_j)
     __shared__ uint8_t s_cur_wins;
-    const int64_t row = blockIdx.x;
+    const int64_t b_row = blockIdx.x;
     const int tid = threadIdx.x;
-    if (row >= M) return;
+    if (b_row >= M_eff) return;
+    if (mode == 2 && pass_skip && pass_skip[b_row]) return;
+
+    const int64_t sp_local = (m_per_sp > 0) ? (b_row / m_per_sp) : 0;
+    const int64_t row_in = (m_per_sp > 0) ? (b_row - sp_local * m_per_sp) : b_row;
+    const int64_t sp_use = sp + sp_local;
 
     const int sc_n = span / 128;
     const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
     const size_t slab_b = (size_t) (K / span) * blk_b;
-    uint8_t * blk = dst_slabs + (size_t) (row >> 4) * slab_b + (size_t) sp * blk_b;
-    const int rr = (int) (row & 15);
+    uint8_t * blk = dst_slabs + (size_t) (row_in >> 4) * slab_b + (size_t) sp_use * blk_b;
+    const int rr = (int) (row_in & 15);
 
     if (mode == 0) {
-        if (tid == 0) reinterpret_cast<uint16_t *>(blk)[rr] = cur_du[row];
+        if (tid == 0) reinterpret_cast<uint16_t *>(blk)[rr] = cur_du[b_row];
         return;
     }
     if (mode == 1) {
         if (tid == 0) {
-            const uint16_t du = cur_du[row];
-            best_du[row] = du;
-            best_j[row] = cur_j[row];
+            const uint16_t du = cur_du[b_row];
+            best_du[b_row] = du;
+            best_j[b_row] = cur_j[b_row];
             reinterpret_cast<uint16_t *>(blk)[rr] = du;
         }
         for (int i = tid; i < span; i += 128) {
-            best_qf[row * (int64_t) span + i] = qf_all[row * K + sp * (int64_t) span + i];
+            best_qf[b_row * (int64_t) span + i] = qf_all[row_in * K + sp_use * (int64_t) span + i];
         }
         if (tid < sc_n * 14) {
             const int u = tid / 14;
             const int wi = tid % 14;
-            best_w14[row * (int64_t) (sc_n * 14) + tid] =
+            best_w14[b_row * (int64_t) (sc_n * 14) + tid] =
                 reinterpret_cast<const uint32_t *>(blk + 32u + (size_t) u * 896u + (size_t) rr * 56u)[wi];
         }
         return;
     }
 
     if (tid == 0) {
-        s_cur_wins = (cur_j[row] < best_j[row]) ? 1u : 0u;
+        s_cur_wins = (cur_j[b_row] < best_j[b_row]) ? 1u : 0u;
     }
     __syncthreads();
     if (s_cur_wins != 0u) {
         if (tid == 0) {
-            const uint16_t du = cur_du[row];
-            best_du[row] = du;
-            best_j[row] = cur_j[row];
+            const uint16_t du = cur_du[b_row];
+            best_du[b_row] = du;
+            best_j[b_row] = cur_j[b_row];
             reinterpret_cast<uint16_t *>(blk)[rr] = du;
-            d_row[row] = __half2float(__ushort_as_half(du));
+            d_row[b_row] = __half2float(__ushort_as_half(du));
         }
     } else {
         if (tid == 0) {
-            const uint16_t du = best_du[row];
+            const uint16_t du = best_du[b_row];
             reinterpret_cast<uint16_t *>(blk)[rr] = du;
-            d_row[row] = __half2float(__ushort_as_half(du));
+            d_row[b_row] = __half2float(__ushort_as_half(du));
         }
         for (int i = tid; i < span; i += 128) {
-            qf_all[row * K + sp * (int64_t) span + i] = best_qf[row * (int64_t) span + i];
+            qf_all[row_in * K + sp_use * (int64_t) span + i] = best_qf[b_row * (int64_t) span + i];
         }
         if (tid < sc_n * 14) {
             const int u = tid / 14;
             const int wi = tid % 14;
             reinterpret_cast<uint32_t *>(blk + 32u + (size_t) u * 896u + (size_t) rr * 56u)[wi] =
-                best_w14[row * (int64_t) (sc_n * 14) + tid];
+                best_w14[b_row * (int64_t) (sc_n * 14) + tid];
         }
     }
 }
@@ -3287,6 +3729,136 @@ static __global__ void __launch_bounds__(256, 2) k_v3_aitk_pass_select(
 // =================================================================================================
 // 5. Upgraded Host Driver (GPU Full/Diag Hessian-LDLQ + Intra-128 Sub-Block/MM-Viterbi + Scale Polish)
 // =================================================================================================
+static cudaError_t v3_ensure_aif25_edges(V3ThreadDeviceCache & tcache) {
+    if (tcache.d_edges) return cudaSuccess;
+    aif25_edges * p = nullptr;
+    const cudaError_t err = cudaMalloc(&p, 4u * 2048u * sizeof(aif25_edges));
+    if (err != cudaSuccess) return err;
+    k_v3_aif25_edges<<<32, 256>>>(p);
+    const cudaError_t lerr = cudaGetLastError();
+    if (lerr != cudaSuccess) {
+        cudaFree(p);
+        return lerr;
+    }
+    tcache.d_edges = p;
+    return cudaSuccess;
+}
+
+static cudaError_t v3_ensure_aif35_edges(V3ThreadDeviceCache & tcache) {
+    if (tcache.d_aif35_edges) return cudaSuccess;
+    aif25_edges * p = nullptr;
+    const cudaError_t err = cudaMalloc(&p, 16u * 16u * 32u * sizeof(aif25_edges));
+    if (err != cudaSuccess) return err;
+    k_v3_aif35_edges<<<32, 256>>>(p);
+    const cudaError_t lerr = cudaGetLastError();
+    if (lerr != cudaSuccess) {
+        cudaFree(p);
+        return lerr;
+    }
+    tcache.d_aif35_edges = p;
+    return cudaSuccess;
+}
+
+static int v3_upload_plan(
+        V3GpuScope & scope,
+        const ai4_v3_hess_plan * plan,
+        const float * U_rot_legacy,
+        const float * pis_host,
+        int64_t K,
+        const ai4_v3_encode_opts & opts,
+        bool upload_pis,
+        V3UploadedPlan & up) {
+    up = V3UploadedPlan{};
+    if (upload_pis && pis_host) {
+        std::vector<float> pis_inv((size_t) K);
+        for (int64_t c = 0; c < K; ++c) pis_inv[(size_t) c] = (pis_host[c] != 0.0f) ? (1.0f / pis_host[c]) : 1.0f;
+        V3_CU_CHECK(scope.alloc(WS_PIS_INV, &up.d_pis_inv, (size_t) K * sizeof(float)));
+        V3_CU_CHECK(cudaMemcpy(up.d_pis_inv, pis_inv.data(), (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    if (plan) {
+        if (!plan->is_diag_only && !plan->U_rot.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_U, &up.d_U, (size_t) K * (size_t) K * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_U, plan->U_rot.data(), (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
+        } else if (plan->is_diag_only && plan->rb == 256 && !plan->G01_diag.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_G01, &up.d_G01, plan->G01_diag.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_G01, plan->G01_diag.data(), plan->G01_diag.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if (!plan->S_ch.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_S_ALL, &up.d_S_all, plan->S_ch.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_S_all, plan->S_ch.data(), plan->S_ch.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if ((plan->for_aitk || (plan->for_aif25 && opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8)) && !plan->G_sub8.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_GSUB8, &up.d_Gsub8, plan->G_sub8.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Gsub8, plan->G_sub8.data(), plan->G_sub8.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        auto upload_diag = [&](V3WsSlot slot, ai4_v3_tile_diag & diag, const std::vector<float> & src) -> cudaError_t {
+            if (src.empty()) return cudaSuccess;
+            const size_t bytes = src.size() * sizeof(float);
+            const cudaError_t err = scope.alloc(slot, &diag.device, bytes);
+            if (err != cudaSuccess) return err;
+            diag.host = &src;
+            return cudaMemcpy(diag.device, src.data(), bytes, cudaMemcpyHostToDevice);
+        };
+        const bool use_blk8_upload = ai4_v3_plan_prefers_aitk_blk8(plan, opts) && !plan->G_sub8.empty();
+        if (plan->for_aitk && opts.use_ldlq) {
+            const auto & d8_src = ai4_v3_aitk_diagonal(*plan, use_blk8_upload);
+            V3_CU_CHECK(upload_diag(WS_DTILE8, up.diag8, d8_src));
+            if (opts.use_psp) {
+                const auto & u8_src = (use_blk8_upload && !plan->U_tile8_blk8.empty()) ? plan->U_tile8_blk8 : plan->U_tile8;
+                if (!u8_src.empty() && !d8_src.empty()) {
+                    V3_CU_CHECK(scope.alloc(WS_UTILE8, &up.d_Utile8, u8_src.size() * sizeof(float)));
+                    V3_CU_CHECK(cudaMemcpy(up.d_Utile8, u8_src.data(), u8_src.size() * sizeof(float), cudaMemcpyHostToDevice));
+                }
+            }
+        }
+        if (plan->for_aif25 && opts.use_ldlq) {
+            V3_CU_CHECK(upload_diag(WS_DTILE8, up.diag8, plan->D_tile8));
+            V3_CU_CHECK(upload_diag(WS_DTILE8_BLK16, up.diag8_blk16, plan->D_tile8_blk8));
+            if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8) {
+                V3_CU_CHECK(upload_diag(WS_DTILE8_SUB8, up.diag8_sub8, plan->D_tile8_sub8));
+            }
+            if (opts.use_psp) {
+                if (!plan->U_tile8.empty() && !plan->D_tile8.empty()) {
+                    V3_CU_CHECK(scope.alloc(WS_UTILE8, &up.d_Utile8, plan->U_tile8.size() * sizeof(float)));
+                    V3_CU_CHECK(cudaMemcpy(up.d_Utile8, plan->U_tile8.data(), plan->U_tile8.size() * sizeof(float), cudaMemcpyHostToDevice));
+                }
+                if (!plan->U_tile8_blk8.empty() && !plan->D_tile8_blk8.empty()) {
+                    V3_CU_CHECK(scope.alloc(WS_UTILE8_BLK16, &up.d_Utile8_blk16, plan->U_tile8_blk8.size() * sizeof(float)));
+                    V3_CU_CHECK(cudaMemcpy(up.d_Utile8_blk16, plan->U_tile8_blk8.data(), plan->U_tile8_blk8.size() * sizeof(float), cudaMemcpyHostToDevice));
+                }
+                if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 && !plan->U_tile8_sub8.empty() && !plan->D_tile8_sub8.empty()) {
+                    V3_CU_CHECK(scope.alloc(WS_UTILE8_SUB8, &up.d_Utile8_sub8, plan->U_tile8_sub8.size() * sizeof(float)));
+                    V3_CU_CHECK(cudaMemcpy(up.d_Utile8_sub8, plan->U_tile8_sub8.data(), plan->U_tile8_sub8.size() * sizeof(float), cudaMemcpyHostToDevice));
+                }
+            }
+        }
+        if (!plan->G_sub16.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_GSUB16, &up.d_Gsub16, plan->G_sub16.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Gsub16, plan->G_sub16.data(), plan->G_sub16.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if (!plan->G_sub32.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_GSUB32, &up.d_Gsub32, plan->G_sub32.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Gsub32, plan->G_sub32.data(), plan->G_sub32.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if (plan->for_ai65nl && !plan->G_pair2.empty() && !plan->D_pair2.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_GPAIR2, &up.d_Gpair2, plan->G_pair2.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Gpair2, plan->G_pair2.data(), plan->G_pair2.size() * sizeof(float), cudaMemcpyHostToDevice));
+            V3_CU_CHECK(scope.alloc(WS_DPAIR2, &up.d_Dpair2, plan->D_pair2.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Dpair2, plan->D_pair2.data(), plan->D_pair2.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if (plan->for_ai8h && !plan->G_scalar1.empty() && !plan->D_scalar1.empty()) {
+            V3_CU_CHECK(scope.alloc(WS_GSCALAR1, &up.d_Gscalar1, plan->G_scalar1.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Gscalar1, plan->G_scalar1.data(), plan->G_scalar1.size() * sizeof(float), cudaMemcpyHostToDevice));
+            V3_CU_CHECK(scope.alloc(WS_DSCALAR1, &up.d_Dscalar1, plan->D_scalar1.size() * sizeof(float)));
+            V3_CU_CHECK(cudaMemcpy(up.d_Dscalar1, plan->D_scalar1.data(), plan->D_scalar1.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    } else if (U_rot_legacy) {
+        V3_CU_CHECK(scope.alloc(WS_U, &up.d_U, (size_t) K * (size_t) K * sizeof(float)));
+        V3_CU_CHECK(cudaMemcpy(up.d_U, U_rot_legacy, (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    return 0;
+}
+
 static int gpu_encode_impl(
         ggml_type type,
         const float * W_host, int64_t M, int64_t K,
@@ -3297,7 +3869,9 @@ static int gpu_encode_impl(
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms,
         const float * d_P_bias = nullptr,
-        float * d_E_out = nullptr) {
+        float * d_E_out = nullptr,
+        const V3UploadedPlan * preuploaded = nullptr,
+        const bool * parent_pinned = nullptr) {
     if (!ai4_v3_is_v3_type(type) || !W_host || !dst_host || M <= 0 || K <= 0) return 1;
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);
     if (need == 0 || dst_nbytes != need) return 2;
@@ -3314,18 +3888,69 @@ static int gpu_encode_impl(
     const size_t chunk_elems  = (size_t) M_chunk * (size_t) K;
     const size_t chunk_nbytes = (size_t) (M_chunk / 16) * slab_b;
     const int64_t nch = K / 128;
+    const int n_passes_span = std::max(1, std::min(2, opts.refine_passes));
+    const int lookahead = std::max(1, std::min(64, opts.sub16_lookahead));
+    const bool timers_on = ai4_v3_timers_enabled();
+    const bool aif25_fast_enc = ggml_is_aif25_v3(type) ? aif25_fast_enc_enabled() : true;
+    const bool aif35_use_edges = ggml_is_aif35_v3(type) ? ai4_v3_aif35_edges_enabled() : false;
 
-    V3GpuScope gpu_scope;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    V3_CU_CHECK(gpu_scope.create_event(&ev0));
-    V3_CU_CHECK(gpu_scope.create_event(&ev1));
+    // Diagonal H256/H128 span-batching eligibility (independent spans, zero cross-span LDLQ, no d_E_out).
+    bool sb_eligible = false;
+    int64_t M_buf = M_chunk;
+#if !defined(AI4_V3_BENCH_BF16)
+    if ((ggml_is_aif25_v3(type) || ggml_is_aif35_v3(type)) && ai4_v3_span_batch_enabled() &&
+        use_ldlq && plan && plan->is_diag_only && d_E_out == nullptr) {
+        const int span = ggml_is_aif25_v3(type) ? ggml_aif25_v3_span(type) : ggml_aif35_v3_span(type);
+        const int sc_n = span / 128;
+        const int64_t n_sp = K / span;
+        const int w_words = ggml_is_aif25_v3(type) ? 10 : 14;
+        if ((plan->rb == 128 || span == 256) && n_sp > 1) {
+            const int64_t n_span_bufs = (n_passes_span > 1) ? 4 : 3;
+            const int64_t n_s_bufs = (opts.hess_scale && !plan->S_ch.empty()) ? 2 : 0;
+            const int64_t bytes_per_row =
+                (n_span_bufs + n_s_bufs) * (int64_t) span * 4LL +
+                9LL * 128LL * 4LL +
+                (int64_t) (w_words * 2 + (n_passes_span > 1 ? sc_n * w_words : 0)) * 4LL +
+                32LL;
+            const int64_t sb_mem_cap_bytes = 68LL * 1024LL * 1024LL; // <70 MiB total workspace
+            const int64_t max_m_eff = std::min<int64_t>(16384, sb_mem_cap_bytes / bytes_per_row);
+            if (max_m_eff >= 2 * M_chunk) {
+                const int64_t sp_cap = std::min<int64_t>(n_sp, max_m_eff / M_chunk);
+                if (sp_cap >= 2) {
+                    sb_eligible = true;
+                    M_buf = M_chunk * sp_cap;
+                }
+            }
+        }
+    }
+#endif
 
-    float * d_W = nullptr, * d_Y = nullptr, * d_W_orig = nullptr, * d_pis_inv = nullptr;
-    float * d_U = nullptr, * d_G01 = nullptr, * d_S_all = nullptr, * d_Gsub8 = nullptr, * d_Gsub16 = nullptr, * d_Gsub32 = nullptr;
-    float * d_Utile8 = nullptr, * d_Utile8_blk16 = nullptr;
-    ai4_v3_tile_diag diag8, diag8_blk16;
-    float * d_Gpair2 = nullptr, * d_Dpair2 = nullptr;
-    float * d_Gscalar1 = nullptr, * d_Dscalar1 = nullptr;
+    V3ThreadDeviceCache & tcache = v3_get_thread_device_cache();
+    V3GpuScope gpu_scope(tcache, parent_pinned);
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr, tev0 = nullptr, tev1 = nullptr;
+    V3_CU_CHECK(gpu_scope.ensure_events(&ev0, &ev1, timers_on, &tev0, &tev1));
+
+    float t_rot_ms = 0.0f, t_p0_ms = 0.0f, t_p1_ms = 0.0f, t_mm_ms = 0.0f, t_refit_ms = 0.0f, t_replay_ms = 0.0f;
+    unsigned int h_chunks_sub = 0u, h_chunks_ring = 0u;
+    int64_t max_sp_batch_used = 1;
+    unsigned long long * d_timers_cnt = nullptr;
+    if (timers_on) {
+        V3_CU_CHECK(gpu_scope.alloc(WS_TIMERS_CNT, &d_timers_cnt, 8u * sizeof(unsigned long long)));
+        V3_CU_CHECK(cudaMemset(d_timers_cnt, 0, 8u * sizeof(unsigned long long)));
+    }
+    auto tmark_start = [&]() {
+        if (timers_on) (void) cudaEventRecord(tev0);
+    };
+    auto tmark_stop = [&](float & acc) {
+        if (timers_on) {
+            (void) cudaEventRecord(tev1);
+            (void) cudaEventSynchronize(tev1);
+            float dt = 0.0f;
+            if (cudaEventElapsedTime(&dt, tev0, tev1) == cudaSuccess) acc += dt;
+        }
+    };
+
+    float * d_W = nullptr, * d_Y = nullptr, * d_W_orig = nullptr;
     float * d_err = nullptr, * d_qf = nullptr;
     float * d_drow = nullptr, * d_row_w = nullptr, * d_Yspan_save = nullptr;
     float * d_Yeff_span = nullptr, * d_Qeff_span = nullptr, * d_best_qf = nullptr;
@@ -3333,197 +3958,197 @@ static int gpu_encode_impl(
     float * d_Ecand = nullptr, * d_Gcand = nullptr, * d_SG = nullptr, * d_Z = nullptr;
     float * d_SQ_span = nullptr, * d_SY_span = nullptr;
     aif25_edges * d_edges = nullptr;
-    uint8_t * d_reuse = nullptr;
-    int aif25_weighted_ctas = 0, aif25_mm_ctas = 0;
+    aif25_edges * d_aif35_edges = nullptr;
+    uint8_t * d_reuse = nullptr, * d_pass2_skip = nullptr, * d_mm_active_sp = nullptr;
+    int * d_next_row = nullptr, * d_seam_buf = nullptr;
+    V3SpanMeta * d_sb_meta = nullptr;
+    float * d_inv_lam_arr = nullptr;
+    int aif25_weighted_ctas = 0, aif25_mm_ctas = 0, aif35_ctas = 0;
     float * d_aitk_mscr = nullptr, * d_aitk_adj = nullptr;
     uint64_t * d_aitk_qpack = nullptr;
-    uint16_t * d_cur_du = nullptr, * d_best_du = nullptr;
+    uint16_t * d_cur_du = nullptr, * d_init_du = nullptr, * d_best_du = nullptr;
     double * d_cur_j = nullptr, * d_best_j = nullptr;
     uint32_t * d_w10best = nullptr, * d_w10cand = nullptr, * d_best_w10 = nullptr;
     uint32_t * d_wdbest = nullptr, * d_wdcand = nullptr, * d_best_wd = nullptr;
     uint8_t * d_dst = nullptr, * d_arg = nullptr;
     cublasHandle_t cublas = nullptr;
 
-    V3_CU_CHECK(gpu_scope.alloc(&d_W, chunk_elems * sizeof(float)));
-    V3_CU_CHECK(gpu_scope.alloc(&d_Y, chunk_elems * sizeof(float)));
-    V3_CU_CHECK(gpu_scope.alloc(&d_dst, chunk_nbytes));
+    V3UploadedPlan local_up;
+    const V3UploadedPlan * up = preuploaded;
 
-    if (pis_host) {
-        std::vector<float> pis_inv((size_t) K);
-        for (int64_t c = 0; c < K; ++c) pis_inv[(size_t) c] = (pis_host[c] != 0.0f) ? (1.0f / pis_host[c]) : 1.0f;
-        V3_CU_CHECK(gpu_scope.alloc(&d_pis_inv, (size_t) K * sizeof(float)));
-        V3_CU_CHECK(cudaMemcpy(d_pis_inv, pis_inv.data(), (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
-    }
+    V3_CU_CHECK(gpu_scope.alloc(WS_W, &d_W, chunk_elems * sizeof(float)));
+    V3_CU_CHECK(gpu_scope.alloc(WS_Y, &d_Y, chunk_elems * sizeof(float)));
+    V3_CU_CHECK(gpu_scope.alloc(WS_DST, &d_dst, chunk_nbytes));
 
     const bool use_row_w = (opts.row_w != nullptr && opts.row_w_len >= M);
     if (use_row_w && ai4_v3_is_aitk_type(type)) {
-        V3_CU_CHECK(gpu_scope.alloc(&d_row_w, (size_t) M_chunk * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_ROW_W, &d_row_w, (size_t) M_chunk * sizeof(float)));
+    }
+    if (!up) {
+        const bool need_plan_upload = (use_ldlq || d_E_out != nullptr);
+        const int urc = v3_upload_plan(
+            gpu_scope,
+            need_plan_upload ? plan : nullptr,
+            need_plan_upload ? U_rot_legacy : nullptr,
+            pis_host, K, opts, /*upload_pis=*/true, local_up);
+        if (urc != 0) return urc;
+        up = &local_up;
     }
     if (use_ldlq || d_E_out != nullptr) {
-        V3_CU_CHECK(gpu_scope.alloc(&d_W_orig, chunk_elems * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_err, (size_t) M_chunk * 128u * sizeof(float)));
-        cublas = v3_get_thread_device_cache().cublas;
+        V3_CU_CHECK(gpu_scope.alloc(WS_W_ORIG, &d_W_orig, chunk_elems * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_ERR, &d_err, (size_t) M_buf * 128u * sizeof(float)));
+        cublas = tcache.cublas;
         if (!cublas) return -2;
-        if (plan) {
-            if (!plan->is_diag_only && !plan->U_rot.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_U, (size_t) K * (size_t) K * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_U, plan->U_rot.data(), (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
-            } else if (plan->is_diag_only && plan->rb == 256 && !plan->G01_diag.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_G01, plan->G01_diag.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_G01, plan->G01_diag.data(), plan->G01_diag.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-            if (!plan->S_ch.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_S_all, plan->S_ch.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_S_all, plan->S_ch.data(), plan->S_ch.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-            if (plan->for_aitk && !plan->G_sub8.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_Gsub8, plan->G_sub8.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Gsub8, plan->G_sub8.data(), plan->G_sub8.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-            auto upload_diag = [&](ai4_v3_tile_diag & diag, const std::vector<float> & src) -> cudaError_t {
-                if (src.empty()) return cudaSuccess;
-                const size_t bytes = src.size() * sizeof(float);
-                const cudaError_t err = gpu_scope.alloc(&diag.device, bytes);
-                if (err != cudaSuccess) return err;
-                diag.host = &src;
-                return cudaMemcpy(diag.device, src.data(), bytes, cudaMemcpyHostToDevice);
-            };
-            const bool use_blk8_upload = ai4_v3_plan_prefers_aitk_blk8(plan, opts) && !plan->G_sub8.empty();
-            if (plan->for_aitk && opts.use_ldlq) {
-                const auto & d8_src = ai4_v3_aitk_diagonal(*plan, use_blk8_upload);
-                V3_CU_CHECK(upload_diag(diag8, d8_src));
-                if (opts.use_psp) {
-                    const auto & u8_src = (use_blk8_upload && !plan->U_tile8_blk8.empty()) ? plan->U_tile8_blk8 : plan->U_tile8;
-                    if (!u8_src.empty() && !d8_src.empty()) {
-                        V3_CU_CHECK(gpu_scope.alloc(&d_Utile8, u8_src.size() * sizeof(float)));
-                        V3_CU_CHECK(cudaMemcpy(d_Utile8, u8_src.data(), u8_src.size() * sizeof(float), cudaMemcpyHostToDevice));
-                    }
-                }
-            }
-            if (plan->for_aif25 && opts.use_ldlq) {
-                V3_CU_CHECK(upload_diag(diag8, plan->D_tile8));
-                V3_CU_CHECK(upload_diag(diag8_blk16, plan->D_tile8_blk8));
-                if (opts.use_psp) {
-                    if (!plan->U_tile8.empty() && !plan->D_tile8.empty()) {
-                        V3_CU_CHECK(gpu_scope.alloc(&d_Utile8, plan->U_tile8.size() * sizeof(float)));
-                        V3_CU_CHECK(cudaMemcpy(d_Utile8, plan->U_tile8.data(), plan->U_tile8.size() * sizeof(float), cudaMemcpyHostToDevice));
-                    }
-                    if (!plan->U_tile8_blk8.empty() && !plan->D_tile8_blk8.empty()) {
-                        V3_CU_CHECK(gpu_scope.alloc(&d_Utile8_blk16, plan->U_tile8_blk8.size() * sizeof(float)));
-                        V3_CU_CHECK(cudaMemcpy(d_Utile8_blk16, plan->U_tile8_blk8.data(), plan->U_tile8_blk8.size() * sizeof(float), cudaMemcpyHostToDevice));
-                    }
-                }
-            }
-            if (!plan->G_sub16.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_Gsub16, plan->G_sub16.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Gsub16, plan->G_sub16.data(), plan->G_sub16.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-            if (!plan->G_sub32.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_Gsub32, plan->G_sub32.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Gsub32, plan->G_sub32.data(), plan->G_sub32.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-            if (plan->for_ai65nl && !plan->G_pair2.empty() && !plan->D_pair2.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_Gpair2, plan->G_pair2.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Gpair2, plan->G_pair2.data(), plan->G_pair2.size() * sizeof(float), cudaMemcpyHostToDevice));
-                V3_CU_CHECK(gpu_scope.alloc(&d_Dpair2, plan->D_pair2.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Dpair2, plan->D_pair2.data(), plan->D_pair2.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-            if (plan->for_ai8h && !plan->G_scalar1.empty() && !plan->D_scalar1.empty()) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_Gscalar1, plan->G_scalar1.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Gscalar1, plan->G_scalar1.data(), plan->G_scalar1.size() * sizeof(float), cudaMemcpyHostToDevice));
-                V3_CU_CHECK(gpu_scope.alloc(&d_Dscalar1, plan->D_scalar1.size() * sizeof(float)));
-                V3_CU_CHECK(cudaMemcpy(d_Dscalar1, plan->D_scalar1.data(), plan->D_scalar1.size() * sizeof(float), cudaMemcpyHostToDevice));
-            }
-        } else if (U_rot_legacy) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_U, (size_t) K * (size_t) K * sizeof(float)));
-            V3_CU_CHECK(cudaMemcpy(d_U, U_rot_legacy, (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
-        }
     }
+    float * d_pis_inv = up->d_pis_inv;
+    float * d_U = up->d_U;
+    float * d_G01 = up->d_G01;
+    float * d_S_all = up->d_S_all;
+    float * d_Gsub8 = up->d_Gsub8;
+    float * d_Gsub16 = up->d_Gsub16;
+    float * d_Gsub32 = up->d_Gsub32;
+    float * d_Utile8 = up->d_Utile8;
+    float * d_Utile8_blk16 = up->d_Utile8_blk16;
+    float * d_Utile8_sub8 = up->d_Utile8_sub8;
+    const ai4_v3_tile_diag & diag8 = up->diag8;
+    const ai4_v3_tile_diag & diag8_blk16 = up->diag8_blk16;
+    const ai4_v3_tile_diag & diag8_sub8 = up->diag8_sub8;
+    float * d_Gpair2 = up->d_Gpair2;
+    float * d_Dpair2 = up->d_Dpair2;
+    float * d_Gscalar1 = up->d_Gscalar1;
+    float * d_Dscalar1 = up->d_Dscalar1;
 
     int aitk_max_ctas = 0;
-    const int n_passes_span = std::max(1, std::min(2, opts.refine_passes));
     if (ggml_is_aif25_v3(type)) {
         const int span = ggml_aif25_v3_span(type);
         const int sc_n = span / 128;
         const int64_t n_sp = K / span;
-        const int max_ctas_alloc = (int) std::min<int64_t>(384, M_chunk * (use_ldlq ? 1 : n_sp));
-        V3_CU_CHECK(gpu_scope.alloc(&d_arg, (size_t) max_ctas_alloc * 64u * 2048u));
-        V3_CU_CHECK(gpu_scope.alloc(&d_edges, 4u * 2048u * sizeof(aif25_edges)));
-        k_v3_aif25_edges<<<32, 256>>>(d_edges);
-        V3_CU_CHECK(cudaGetLastError());
+        const int max_ctas_alloc = (int) std::min<int64_t>(384, std::max<int64_t>(M_buf, M_chunk * (use_ldlq ? 1 : n_sp)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_ARG, &d_arg, (size_t) max_ctas_alloc * 64u * 2048u));
+        if (aif25_fast_enc) {
+            V3_CU_CHECK(v3_ensure_aif25_edges(tcache));
+            d_edges = tcache.d_edges;
+        }
         if (use_ldlq) {
-            // Persistent blocks own a traceback buffer for their entire row loop. Avoid a partial second wave running that loop again.
-            int device, sms, weighted, mm;
-            V3_CU_CHECK(cudaGetDevice(&device));
-            V3_CU_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-            V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&weighted, k_v3_aif25_encode_chunk128<true>, 256, 0));
-            V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mm, k_v3_aif25_encode_chunk128<false>, 256, 0));
-            aif25_weighted_ctas = std::min(max_ctas_alloc, sms * weighted);
-            aif25_mm_ctas = std::min(max_ctas_alloc, sms * mm);
-            if (opts.mm_iters > 1) V3_CU_CHECK(gpu_scope.alloc(&d_reuse, (size_t) M_chunk));
-            V3_CU_CHECK(gpu_scope.alloc(&d_qf, chunk_elems * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_drow, (size_t) M_chunk * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Yeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Qeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_cur_du,  (size_t) M_chunk * sizeof(uint16_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_best_du, (size_t) M_chunk * sizeof(uint16_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_cur_j,   (size_t) M_chunk * sizeof(double)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_best_j,  (size_t) M_chunk * sizeof(double)));
+            if (aif25_fast_enc) {
+                int device, sms, weighted, mm;
+                V3_CU_CHECK(cudaGetDevice(&device));
+                V3_CU_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+                V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&weighted, k_v3_aif25_encode_chunk128<true, false, true>, 256, 0));
+                V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mm, k_v3_aif25_encode_chunk128<false, false, true>, 256, 0));
+                aif25_weighted_ctas = std::min(max_ctas_alloc, sms * weighted);
+                aif25_mm_ctas = std::min(max_ctas_alloc, sms * mm);
+            }
+            if (opts.mm_iters > 1 || n_passes_span > 1 || (sb_eligible && opts.mm_iters > 0)) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_REUSE, &d_reuse, (size_t) M_buf));
+            }
             if (n_passes_span > 1) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_best_qf,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-                V3_CU_CHECK(gpu_scope.alloc(&d_best_w10, (size_t) M_chunk * (size_t) (sc_n * 10) * sizeof(uint32_t)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_PASS2_SKIP, &d_pass2_skip, (size_t) M_buf));
+                V3_CU_CHECK(gpu_scope.alloc(WS_INIT_DU, &d_init_du, (size_t) M_buf * sizeof(uint16_t)));
             }
-            V3_CU_CHECK(gpu_scope.alloc(&d_qbest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_qcand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Ebest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Gbest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Ecand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Gcand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_SG,    (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Z,     (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_NEXT_ROW, &d_next_row, sizeof(int)));
+            if (opts.mm_reuse_seam && opts.mm_iters > 0) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_SEAM_BUF, &d_seam_buf, (size_t) M_buf * sizeof(int)));
+            }
+            if (sb_eligible) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_SB_META, &d_sb_meta, (size_t) n_sp * sizeof(V3SpanMeta)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_INV_LAM_ARR, &d_inv_lam_arr, (size_t) n_sp * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_MM_ACTIVE_SP, &d_mm_active_sp, (size_t) n_sp));
+            }
+            V3_CU_CHECK(gpu_scope.alloc(WS_QF, &d_qf, chunk_elems * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_DROW, &d_drow, (size_t) M_buf * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_YSPAN_SAVE, &d_Yspan_save, (size_t) M_buf * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_YEFF_SPAN, &d_Yeff_span,  (size_t) M_buf * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_QEFF_SPAN, &d_Qeff_span,  (size_t) M_buf * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_CUR_DU, &d_cur_du,  (size_t) M_buf * sizeof(uint16_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_BEST_DU, &d_best_du, (size_t) M_buf * sizeof(uint16_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_CUR_J, &d_cur_j,   (size_t) M_buf * sizeof(double)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_BEST_J, &d_best_j,  (size_t) M_buf * sizeof(double)));
+            if (n_passes_span > 1) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_BEST_QF, &d_best_qf,  (size_t) M_buf * (size_t) span * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_BEST_W10, &d_best_w10, (size_t) M_buf * (size_t) (sc_n * 10) * sizeof(uint32_t)));
+            }
+            V3_CU_CHECK(gpu_scope.alloc(WS_QBEST, &d_qbest, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_QCAND, &d_qcand, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_EBEST, &d_Ebest, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_GBEST, &d_Gbest, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_ECAND, &d_Ecand, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_GCAND, &d_Gcand, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_SG, &d_SG,    (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_Z, &d_Z,     (size_t) M_buf * 128u * sizeof(float)));
             if (plan && d_S_all && opts.hess_scale) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_SQ_span, (size_t) sc_n * (size_t) M_chunk * 128u * sizeof(float)));
-                V3_CU_CHECK(gpu_scope.alloc(&d_SY_span, (size_t) sc_n * (size_t) M_chunk * 128u * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_SQ_SPAN, &d_SQ_span, (size_t) sc_n * (size_t) M_buf * 128u * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_SY_SPAN, &d_SY_span, (size_t) sc_n * (size_t) M_buf * 128u * sizeof(float)));
             }
-            V3_CU_CHECK(gpu_scope.alloc(&d_w10best, (size_t) M_chunk * 10u * sizeof(uint32_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_w10cand, (size_t) M_chunk * 10u * sizeof(uint32_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_W10BEST, &d_w10best, (size_t) M_buf * 10u * sizeof(uint32_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_W10CAND, &d_w10cand, (size_t) M_buf * 10u * sizeof(uint32_t)));
         }
     } else if (ggml_is_aif35_v3(type)) {
         const int span = ggml_aif35_v3_span(type);
         const int sc_n = span / 128;
         const int64_t n_sp = K / span;
         const bool need_span_loop = use_ldlq || (d_E_out != nullptr);
-        const int max_ctas_alloc = (int) std::min<int64_t>(384, M_chunk * (need_span_loop ? 1 : n_sp));
-        V3_CU_CHECK(gpu_scope.alloc(&d_arg, (size_t) max_ctas_alloc * 64u * 512u));
+        const int max_ctas_alloc = (int) std::min<int64_t>(384, std::max<int64_t>(M_buf, M_chunk * (need_span_loop ? 1 : n_sp)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_ARG, &d_arg, (size_t) max_ctas_alloc * 64u * 512u));
+        if (aif35_use_edges) {
+            V3_CU_CHECK(v3_ensure_aif35_edges(tcache));
+            d_aif35_edges = tcache.d_aif35_edges;
+        }
+        {
+            int device, sms, occ;
+            V3_CU_CHECK(cudaGetDevice(&device));
+            V3_CU_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+            if (aif35_use_edges) {
+                V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_v3_aif35_encode_chunk128<true>, 256, 0));
+            } else {
+                V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_v3_aif35_encode_chunk128<false>, 256, 0));
+            }
+            aif35_ctas = std::min(max_ctas_alloc, sms * occ);
+        }
         if (need_span_loop) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_qf, chunk_elems * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_drow, (size_t) M_chunk * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Yeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Qeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_cur_du,  (size_t) M_chunk * sizeof(uint16_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_best_du, (size_t) M_chunk * sizeof(uint16_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_cur_j,   (size_t) M_chunk * sizeof(double)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_best_j,  (size_t) M_chunk * sizeof(double)));
+            if (opts.mm_iters > 1 || n_passes_span > 1 || (sb_eligible && opts.mm_iters > 0)) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_REUSE, &d_reuse, (size_t) M_buf));
+            }
             if (n_passes_span > 1) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_best_qf,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-                V3_CU_CHECK(gpu_scope.alloc(&d_best_w10, (size_t) M_chunk * (size_t) (sc_n * 14) * sizeof(uint32_t)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_PASS2_SKIP, &d_pass2_skip, (size_t) M_buf));
+                V3_CU_CHECK(gpu_scope.alloc(WS_INIT_DU, &d_init_du, (size_t) M_buf * sizeof(uint16_t)));
             }
-            V3_CU_CHECK(gpu_scope.alloc(&d_qbest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_qcand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Ebest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Gbest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Ecand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Gcand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_SG,    (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Z,     (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_NEXT_ROW, &d_next_row, sizeof(int)));
+            if (opts.mm_reuse_seam && opts.mm_iters > 0) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_SEAM_BUF, &d_seam_buf, (size_t) M_buf * sizeof(int)));
+            }
+            if (sb_eligible) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_SB_META, &d_sb_meta, (size_t) n_sp * sizeof(V3SpanMeta)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_INV_LAM_ARR, &d_inv_lam_arr, (size_t) n_sp * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_MM_ACTIVE_SP, &d_mm_active_sp, (size_t) n_sp));
+            }
+            V3_CU_CHECK(gpu_scope.alloc(WS_QF, &d_qf, chunk_elems * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_DROW, &d_drow, (size_t) M_buf * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_YSPAN_SAVE, &d_Yspan_save, (size_t) M_buf * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_YEFF_SPAN, &d_Yeff_span,  (size_t) M_buf * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_QEFF_SPAN, &d_Qeff_span,  (size_t) M_buf * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_CUR_DU, &d_cur_du,  (size_t) M_buf * sizeof(uint16_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_BEST_DU, &d_best_du, (size_t) M_buf * sizeof(uint16_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_CUR_J, &d_cur_j,   (size_t) M_buf * sizeof(double)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_BEST_J, &d_best_j,  (size_t) M_buf * sizeof(double)));
+            if (n_passes_span > 1) {
+                V3_CU_CHECK(gpu_scope.alloc(WS_BEST_QF, &d_best_qf,  (size_t) M_buf * (size_t) span * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_BEST_W10, &d_best_w10, (size_t) M_buf * (size_t) (sc_n * 14) * sizeof(uint32_t)));
+            }
+            V3_CU_CHECK(gpu_scope.alloc(WS_QBEST, &d_qbest, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_QCAND, &d_qcand, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_EBEST, &d_Ebest, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_GBEST, &d_Gbest, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_ECAND, &d_Ecand, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_GCAND, &d_Gcand, (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_SG, &d_SG,    (size_t) M_buf * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_Z, &d_Z,     (size_t) M_buf * 128u * sizeof(float)));
             if (plan && d_S_all && opts.hess_scale) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_SQ_span, (size_t) sc_n * (size_t) M_chunk * 128u * sizeof(float)));
-                V3_CU_CHECK(gpu_scope.alloc(&d_SY_span, (size_t) sc_n * (size_t) M_chunk * 128u * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_SQ_SPAN, &d_SQ_span, (size_t) sc_n * (size_t) M_buf * 128u * sizeof(float)));
+                V3_CU_CHECK(gpu_scope.alloc(WS_SY_SPAN, &d_SY_span, (size_t) sc_n * (size_t) M_buf * 128u * sizeof(float)));
             }
-            V3_CU_CHECK(gpu_scope.alloc(&d_wdbest, (size_t) M_chunk * 14u * sizeof(uint32_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_wdcand, (size_t) M_chunk * 14u * sizeof(uint32_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_WDBEST, &d_wdbest, (size_t) M_buf * 14u * sizeof(uint32_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_WDCAND, &d_wdcand, (size_t) M_buf * 14u * sizeof(uint32_t)));
         }
     } else if (ai4_v3_is_aitk_type(type)) {
         const int kbits = ai4_v3_aitk_k(type);
@@ -3533,42 +4158,42 @@ static int gpu_encode_impl(
         const int tw    = 4 * kbits;
         const int cta_cap = (kbits == 5) ? 328 : ((kbits == 4) ? 256 : (kbits == 3 ? 164 : 96));
         aitk_max_ctas = (int) std::min<int64_t>(cta_cap, M_chunk);
-        V3_CU_CHECK(gpu_scope.alloc(&d_arg, (size_t) aitk_max_ctas * 128u * (size_t) G));
+        V3_CU_CHECK(gpu_scope.alloc(WS_ARG, &d_arg, (size_t) aitk_max_ctas * 128u * (size_t) G));
         if (kbits == 2) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_aitk_mscr, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_AITK_MSCR, &d_aitk_mscr, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(float)));
         }
         if (d_Utile8 != nullptr && diag8.device != nullptr) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_aitk_qpack, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(uint64_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_aitk_adj, (size_t) aitk_max_ctas * (size_t) G * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_AITK_QPACK, &d_aitk_qpack, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(uint64_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_AITK_ADJ, &d_aitk_adj, (size_t) aitk_max_ctas * (size_t) G * sizeof(float)));
         }
-        V3_CU_CHECK(gpu_scope.alloc(&d_qf, chunk_elems * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_drow, (size_t) M_chunk * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_Yeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_Qeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_cur_du,  (size_t) M_chunk * sizeof(uint16_t)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_best_du, (size_t) M_chunk * sizeof(uint16_t)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_cur_j,   (size_t) M_chunk * sizeof(double)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_best_j,  (size_t) M_chunk * sizeof(double)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_QF, &d_qf, chunk_elems * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_DROW, &d_drow, (size_t) M_chunk * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_YSPAN_SAVE, &d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_YEFF_SPAN, &d_Yeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_QEFF_SPAN, &d_Qeff_span,  (size_t) M_chunk * (size_t) span * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_CUR_DU, &d_cur_du,  (size_t) M_chunk * sizeof(uint16_t)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_BEST_DU, &d_best_du, (size_t) M_chunk * sizeof(uint16_t)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_CUR_J, &d_cur_j,   (size_t) M_chunk * sizeof(double)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_BEST_J, &d_best_j,  (size_t) M_chunk * sizeof(double)));
         if (n_passes_span > 1) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_best_qf, (size_t) M_chunk * (size_t) span * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_best_wd, (size_t) (M_chunk / 16) * (size_t) units * 16u * (size_t) tw * sizeof(uint32_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_BEST_QF, &d_best_qf, (size_t) M_chunk * (size_t) span * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_BEST_WD, &d_best_wd, (size_t) (M_chunk / 16) * (size_t) units * 16u * (size_t) tw * sizeof(uint32_t)));
         }
-        V3_CU_CHECK(gpu_scope.alloc(&d_qbest, (size_t) M_chunk * 128u * sizeof(float)));
-        V3_CU_CHECK(gpu_scope.alloc(&d_wdbest, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_QBEST, &d_qbest, (size_t) M_chunk * 128u * sizeof(float)));
+        V3_CU_CHECK(gpu_scope.alloc(WS_WDBEST, &d_wdbest, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
         if (use_ldlq && plan && d_S_all && opts.hess_scale) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_SQ_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_SY_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_SQ_SPAN, &d_SQ_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_SY_SPAN, &d_SY_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
         }
         if (use_ldlq) {
-            V3_CU_CHECK(gpu_scope.alloc(&d_qcand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_wdcand, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Ebest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Gbest, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Ecand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Gcand, (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_SG,    (size_t) M_chunk * 128u * sizeof(float)));
-            V3_CU_CHECK(gpu_scope.alloc(&d_Z,     (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_QCAND, &d_qcand, (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_WDCAND, &d_wdcand, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_EBEST, &d_Ebest, (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_GBEST, &d_Gbest, (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_ECAND, &d_Ecand, (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_GCAND, &d_Gcand, (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_SG, &d_SG,    (size_t) M_chunk * 128u * sizeof(float)));
+            V3_CU_CHECK(gpu_scope.alloc(WS_Z, &d_Z,     (size_t) M_chunk * 128u * sizeof(float)));
         }
     }
 
@@ -3580,12 +4205,14 @@ static int gpu_encode_impl(
         const size_t cur_elems  = (size_t) M_cur * (size_t) K;
         const size_t cur_nbytes = (size_t) (M_cur / 16) * slab_b;
 
+        gpu_scope.need_sync_on_exit = true;
         V3_CU_CHECK(cudaMemset(d_dst, 0, cur_nbytes));
         V3_CU_CHECK(cudaMemcpy(d_W, W_host + (size_t) row0 * (size_t) K, cur_elems * sizeof(float), cudaMemcpyHostToDevice));
         if (d_row_w) {
             V3_CU_CHECK(cudaMemcpy(d_row_w, opts.row_w + (size_t) row0, (size_t) M_cur * sizeof(float), cudaMemcpyHostToDevice));
         }
         V3_CU_CHECK(cudaEventRecord(ev0));
+        tmark_start();
 
         // Step 1: Coalesced Hadamard rotation on GPU
         const dim3 rot_grid((unsigned) M_cur, (unsigned) (K / rb));
@@ -3599,6 +4226,7 @@ static int gpu_encode_impl(
             k_v3_add_inplace<<<nb_add, 256>>>(d_Y, d_P_bias + (size_t) row0 * (size_t) K, cur_elems);
             V3_CU_CHECK(cudaGetLastError());
         }
+        tmark_stop(t_rot_ms);
 
         // Inter-128 Block-LDLQ update helper via cublasSgemm onto [dst_col0 .. dst_col_limit):
         auto run_ldlq_128_range = [&](int64_t ch, int64_t dst_col0, int64_t dst_col_limit) -> int {
@@ -3651,9 +4279,11 @@ static int gpu_encode_impl(
 
         auto select_sub_blk = [&](int64_t ch) -> int {
             if (!plan) return 0;
+            if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 && d_Gsub8) return 8;
             if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16) return 16;
             if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) return 32;
-            if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) && plan->intra_gain_db[(size_t) ch] > 0.45f) return 16;
+            if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) &&
+                plan->intra_gain_db[(size_t) ch] > 0.45f) return 16;
             return 0;
         };
 
@@ -3739,63 +4369,208 @@ static int gpu_encode_impl(
             const int max_ctas = (int) std::min<int64_t>(384, M_cur * (use_ldlq ? 1 : n_sp));
 
             if (!use_ldlq) {
-                if (span == 256) k_v3_aif25_encode_span_fast<256><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, d_edges, M_cur, K);
-                else             k_v3_aif25_encode_span_fast<128><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, d_edges, M_cur, K);
+                tmark_start();
+                if (aif25_fast_enc) {
+                    if (span == 256) k_v3_aif25_encode_span_fast<256, false, true><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, d_edges, M_cur, K);
+                    else             k_v3_aif25_encode_span_fast<128, false, true><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, d_edges, M_cur, K);
+                } else {
+                    if (span == 256) k_v3_aif25_encode_span_fast<256, true, false><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, nullptr, M_cur, K);
+                    else             k_v3_aif25_encode_span_fast<128, true, false><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, nullptr, M_cur, K);
+                }
                 V3_CU_CHECK(cudaGetLastError());
+                tmark_stop(t_p0_ms);
             } else {
                 const int n_passes = n_passes_span;
                 const float one = 1.0f, zero = 0.0f;
+                const bool need_cross_span = !(plan && plan->is_diag_only && (plan->rb == 128 || span == 256));
+                const bool allow_aif25_mm =
+                    (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO ||
+                     opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) ||
+                    (opts.mm_on_subblk && (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 ||
+                                           opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 ||
+                                           opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32));
+                const bool psp_ok = opts.use_psp && opts.use_ldlq;
 
-                for (int64_t sp = 0; sp < n_sp && rc == 0; ++sp) {
-                    const int64_t sp_col0 = sp * (int64_t) span;
+                for (int64_t sp0 = 0; sp0 < n_sp && rc == 0; ) {
+                    int64_t sp_batch = 1;
+                    if (sb_eligible && (n_sp - sp0) > 1 && M_buf >= 2 * M_cur) {
+                        const int64_t rem = n_sp - sp0;
+                        const int64_t max_sp = std::min<int64_t>(rem, M_buf / M_cur);
+                        const int64_t n_b = (rem + max_sp - 1) / max_sp;
+                        sp_batch = (rem + n_b - 1) / n_b;
+                        // Keep negative-diagonal full-history chunks on sp_batch=1 so batched waves stay at 3 CTAs/SM.
+                        for (int64_t s = 0; s < sp_batch; ++s) {
+                            bool need_full = false;
+                            for (int c_in = 0; c_in < sc_n; ++c_in) {
+                                const int64_t ch = (sp0 + s) * sc_n + c_in;
+                                const int sbw = select_sub_blk(ch);
+                                aif25_chunk_dispatch dtmp;
+                                if (!aif25_select_chunk_dispatch(diag8, diag8_blk16, sbw, (size_t) ch, aif25_fast_enc, dtmp, &diag8_sub8)) return 2;
+                                if (dtmp.full_history) { need_full = true; break; }
+                            }
+                            if (need_full) {
+                                sp_batch = (s == 0) ? 1 : s;
+                                break;
+                            }
+                        }
+                    }
+                    max_sp_batch_used = std::max(max_sp_batch_used, sp_batch);
+                    const int64_t M_eff = sp_batch * M_cur;
+                    const int64_t m_per_sp_arg = (sp_batch > 1) ? M_cur : 0;
+                    const int64_t sp_col0 = sp0 * (int64_t) span;
                     const int64_t sp_col_end = sp_col0 + (int64_t) span;
-                    V3_CU_CHECK(cudaMemcpy2D(
-                        d_Yspan_save, (size_t) span * sizeof(float),
-                        d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
-                        (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
-                    V3_CU_CHECK(cudaMemcpy(d_Yeff_span, d_Yspan_save, (size_t) M_cur * (size_t) span * sizeof(float), cudaMemcpyDeviceToDevice));
-                    rc = run_span_feedback(d_W_orig, sp, sc_n, d_Yeff_span);
+                    const int w_ctas = (int) std::min<int64_t>(aif25_weighted_ctas, M_eff);
+                    const int m_ctas = (int) std::min<int64_t>(aif25_mm_ctas, M_eff);
+                    const int fb_ctas = (int) std::min<int64_t>(384, M_eff);
+
+                    if (sp_batch == 1) {
+                        V3_CU_CHECK(cudaMemcpy2D(
+                            d_Yspan_save, (size_t) span * sizeof(float),
+                            d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
+                            (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                        V3_CU_CHECK(cudaMemcpy(d_Yeff_span, d_Yspan_save, (size_t) M_cur * (size_t) span * sizeof(float), cudaMemcpyDeviceToDevice));
+                        rc = run_span_feedback(d_W_orig, sp0, sc_n, d_Yeff_span);
+                    } else {
+                        k_v3_pack_spans<<<(unsigned) M_eff, 128>>>(d_Y, d_Yspan_save, M_eff, M_cur, K, sp0, span);
+                        V3_CU_CHECK(cudaGetLastError());
+                        V3_CU_CHECK(cudaMemcpy(d_Yeff_span, d_Yspan_save, (size_t) M_eff * (size_t) span * sizeof(float), cudaMemcpyDeviceToDevice));
+                        if (sc_n > 1 && plan && plan->is_diag_only && plan->rb == 256 && d_G01) {
+                            V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                128, (int) M_cur, 128,
+                                &one,
+                                d_G01 + (size_t) sp0 * 128u * 128u, 128, (long long) (128u * 128u),
+                                d_W_orig + (size_t) sp_col0, (int) K, (long long) span,
+                                &one,
+                                d_Yeff_span + 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                (int) sp_batch));
+                        }
+                    }
                     if (rc != 0) break;
 
-                    k_v3_init_span_scale<<<(unsigned) M_cur, 128>>>(d_Y, d_drow, d_cur_du, M_cur, K, sp, span);
+                    k_v3_init_span_scale<<<(unsigned) M_eff, 128>>>(
+                        d_Y, d_drow, d_cur_du, M_eff, K, sp0, span, d_init_du, m_per_sp_arg);
                     V3_CU_CHECK(cudaGetLastError());
 
                     for (int pass = 0; pass < n_passes && rc == 0; ++pass) {
+                        const uint8_t * pass_skip = nullptr;
                         if (pass > 0) {
-                            V3_CU_CHECK(cudaMemcpy2D(
-                                d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
-                                d_Yspan_save, (size_t) span * sizeof(float),
-                                (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                            if (sp_batch == 1) {
+                                V3_CU_CHECK(cudaMemcpy2D(
+                                    d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
+                                    d_Yspan_save, (size_t) span * sizeof(float),
+                                    (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                            } else {
+                                k_v3_unpack_spans<<<(unsigned) M_eff, 128>>>(d_Yspan_save, d_Y, M_eff, M_cur, K, sp0, span);
+                                V3_CU_CHECK(cudaGetLastError());
+                            }
+                            const unsigned nb_sk = (unsigned) ((M_eff + 255) / 256);
+                            k_v3_build_pass2_skip<<<nb_sk, 256>>>(d_init_du, d_cur_du, d_pass2_skip, M_eff, d_timers_cnt);
+                            V3_CU_CHECK(cudaGetLastError());
+                            pass_skip = d_pass2_skip;
                         }
 
                         for (int c_in = 0; c_in < sc_n && rc == 0; ++c_in) {
-                            const int64_t ch = sp * sc_n + c_in;
-                            const int sbw = select_sub_blk(ch);
-                            const float * d_Gsub = (sbw == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch * 128u * 128u)
-                                                 : (sbw == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch * 128u * 128u) : nullptr;
-                            const bool psp_ok = opts.use_psp && opts.use_ldlq;
-                            const float * d_Ut_ch = !psp_ok ? nullptr
-                                : ((sbw == 0 && d_Utile8) ? (d_Utile8 + (size_t) ch * 16u * 64u)
-                                : ((sbw == 16 && d_Utile8_blk16) ? (d_Utile8_blk16 + (size_t) ch * 16u * 64u) : nullptr));
-                            const float * d_Dt_ch = nullptr;
-                            bool full_history = false;
-                            if (!aif25_chunk_diagonal(diag8, diag8_blk16, sbw, (size_t) ch, d_Dt_ch, full_history)) return 2;
-                            if (full_history) {
-                                k_v3_aif25_encode_chunk128<true, true><<<aif25_weighted_ctas, 256>>>(
-                                    d_Y, K, ch * 128, d_drow, d_Gsub, d_Ut_ch, d_Dt_ch, d_qbest, d_w10best,
-                                    d_arg, d_edges, M_cur, sbw);
+                            int64_t ch = sp0 * sc_n + c_in;
+                            const V3SpanMeta * meta_ptr = nullptr;
+                            const float * inv_lam_arr = nullptr;
+                            const uint8_t * mm_active_sp = nullptr;
+                            bool any_mm_in_batch = false;
+                            int sbw_single = 0;
+                            const float * d_Gsub_single = nullptr;
+                            const float * d_Ut_single = nullptr;
+                            aif25_chunk_dispatch disp_single;
+
+                            if (sp_batch == 1) {
+                                sbw_single = select_sub_blk(ch);
+                                if (pass == 0) { if (sbw_single > 0) ++h_chunks_sub; else ++h_chunks_ring; }
+                                d_Gsub_single = (sbw_single == 8 && d_Gsub8) ? (d_Gsub8 + (size_t) ch * 128u * 128u)
+                                              : (sbw_single == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch * 128u * 128u)
+                                              : (sbw_single == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch * 128u * 128u) : nullptr;
+                                d_Ut_single = !psp_ok ? nullptr
+                                    : ((sbw_single == 0 && d_Utile8) ? (d_Utile8 + (size_t) ch * 16u * 64u)
+                                    : ((sbw_single == 16 && d_Utile8_blk16) ? (d_Utile8_blk16 + (size_t) ch * 16u * 64u)
+                                    : ((sbw_single == 8 && d_Utile8_sub8) ? (d_Utile8_sub8 + (size_t) ch * 16u * 64u) : nullptr)));
+                                if (!aif25_select_chunk_dispatch(diag8, diag8_blk16, sbw_single, (size_t) ch, aif25_fast_enc, disp_single, &diag8_sub8)) return 2;
+                                any_mm_in_batch = (sbw_single == 0 || opts.mm_on_subblk) && plan && d_S_all && opts.mm_iters > 0 && allow_aif25_mm;
                             } else {
-                                k_v3_aif25_encode_chunk128<true><<<aif25_weighted_ctas, 256>>>(
-                                    d_Y, K, ch * 128, d_drow, d_Gsub, d_Ut_ch, d_Dt_ch, d_qbest, d_w10best,
-                                    d_arg, d_edges, M_cur, sbw);
+                                std::vector<V3SpanMeta> h_meta((size_t) sp_batch);
+                                std::vector<float> h_inv((size_t) sp_batch, 1.0f);
+                                std::vector<uint8_t> h_mm((size_t) sp_batch, 0u);
+                                for (int64_t s = 0; s < sp_batch; ++s) {
+                                    const int64_t ch_s = (sp0 + s) * sc_n + c_in;
+                                    const int sbw_s = select_sub_blk(ch_s);
+                                    if (pass == 0) { if (sbw_s > 0) ++h_chunks_sub; else ++h_chunks_ring; }
+                                    const float * gs = (sbw_s == 8 && d_Gsub8) ? (d_Gsub8 + (size_t) ch_s * 128u * 128u)
+                                                     : (sbw_s == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch_s * 128u * 128u)
+                                                     : (sbw_s == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch_s * 128u * 128u) : nullptr;
+                                    const float * ut = !psp_ok ? nullptr
+                                        : ((sbw_s == 0 && d_Utile8) ? (d_Utile8 + (size_t) ch_s * 16u * 64u)
+                                        : ((sbw_s == 16 && d_Utile8_blk16) ? (d_Utile8_blk16 + (size_t) ch_s * 16u * 64u)
+                                        : ((sbw_s == 8 && d_Utile8_sub8) ? (d_Utile8_sub8 + (size_t) ch_s * 16u * 64u) : nullptr)));
+                                    aif25_chunk_dispatch ds;
+                                    if (!aif25_select_chunk_dispatch(diag8, diag8_blk16, sbw_s, (size_t) ch_s, aif25_fast_enc, ds, &diag8_sub8)) return 2;
+                                    h_meta[(size_t) s] = { gs, ut, ds.device, sbw_s, 0 };
+                                    if (plan && d_S_all && opts.mm_iters > 0 && allow_aif25_mm && (sbw_s == 0 || opts.mm_on_subblk)) {
+                                        h_inv[(size_t) s] = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch_s]);
+                                        h_mm[(size_t) s] = 1u;
+                                        any_mm_in_batch = true;
+                                    }
+                                }
+                                V3_CU_CHECK(cudaMemcpy(d_sb_meta, h_meta.data(), h_meta.size() * sizeof(V3SpanMeta), cudaMemcpyHostToDevice));
+                                meta_ptr = d_sb_meta;
+                                if (any_mm_in_batch) {
+                                    V3_CU_CHECK(cudaMemcpy(d_inv_lam_arr, h_inv.data(), h_inv.size() * sizeof(float), cudaMemcpyHostToDevice));
+                                    V3_CU_CHECK(cudaMemcpy(d_mm_active_sp, h_mm.data(), h_mm.size(), cudaMemcpyHostToDevice));
+                                    inv_lam_arr = d_inv_lam_arr;
+                                    mm_active_sp = d_mm_active_sp;
+                                }
+                            }
+
+                            int * next_ptr = nullptr;
+                            if (pass_skip) {
+                                V3_CU_CHECK(cudaMemsetAsync(d_next_row, 0, sizeof(int)));
+                                next_ptr = d_next_row;
+                            }
+                            int * seam_out = (opts.mm_reuse_seam && opts.mm_iters > 0 && any_mm_in_batch) ? d_seam_buf : nullptr;
+
+                            tmark_start();
+                            const int64_t span_cols_arg = (sp_batch > 1) ? (int64_t) span : 0;
+                            if (sp_batch == 1 && !disp_single.use_edges) {
+                                k_v3_aif25_encode_chunk128<true, true, false><<<fb_ctas, 256>>>(
+                                    d_Y, K, ch * 128, d_drow, d_Gsub_single, d_Ut_single, disp_single.device, d_qbest, d_w10best,
+                                    d_arg, nullptr, M_eff, sbw_single, pass_skip, next_ptr, lookahead, nullptr, seam_out);
+                            } else if (sp_batch == 1 && disp_single.full_history) {
+                                k_v3_aif25_encode_chunk128<true, true, true><<<w_ctas, 256>>>(
+                                    d_Y, K, ch * 128, d_drow, d_Gsub_single, d_Ut_single, disp_single.device, d_qbest, d_w10best,
+                                    d_arg, d_edges, M_eff, sbw_single, pass_skip, next_ptr, lookahead, nullptr, seam_out);
+                            } else if (!aif25_fast_enc) {
+                                k_v3_aif25_encode_chunk128<true, true, false><<<fb_ctas, 256>>>(
+                                    d_Y, K, 0, d_drow, nullptr, nullptr, nullptr, d_qbest, d_w10best,
+                                    d_arg, nullptr, M_eff, 0, pass_skip, next_ptr, lookahead, nullptr, seam_out,
+                                    meta_ptr, m_per_sp_arg, sp0, span_cols_arg, c_in);
+                            } else {
+                                k_v3_aif25_encode_chunk128<true, false, true><<<w_ctas, 256>>>(
+                                    d_Y, K, ch * 128, d_drow, d_Gsub_single, d_Ut_single, disp_single.device, d_qbest, d_w10best,
+                                    d_arg, d_edges, M_eff, sbw_single, pass_skip, next_ptr, lookahead, nullptr, seam_out,
+                                    meta_ptr, m_per_sp_arg, sp0, span_cols_arg, c_in);
                             }
                             V3_CU_CHECK(cudaGetLastError());
+                            tmark_stop(pass == 0 ? t_p0_ms : t_p1_ms);
 
-                            if (sbw == 0 && plan && d_S_all && opts.mm_iters > 0 &&
-                                (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
+                            if (any_mm_in_batch) {
+                                tmark_start();
                                 const float * d_Sch = d_S_all + (size_t) ch * 128u * 128u;
-                                const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
+                                const float inv_lam = (sp_batch == 1) ? (1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch])) : 1.0f;
                                 auto apply_s = [&](const float * x, float * y) {
+                                    if (sp_batch > 1) {
+                                        return cublasSgemmStridedBatched(
+                                            cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                            &one, d_Sch, 128, (long long) ((size_t) sc_n * 128u * 128u),
+                                            x, 128, (long long) ((size_t) M_cur * 128u),
+                                            &zero, y, 128, (long long) ((size_t) M_cur * 128u),
+                                            (int) sp_batch);
+                                    }
 #if defined(AI4_V3_BENCH_BF16) && CUDART_VERSION >= 11000
                                     // Slice benchmark only. Reduced-precision targets can change the winning path.
                                     return cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
@@ -3807,63 +4582,155 @@ static int gpu_encode_impl(
 #endif
                                 };
                                 for (int it = 0; it < opts.mm_iters && rc == 0; ++it) {
-                                    k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qbest, d_drow, d_Ebest, M_cur, 1.0f);
+                                    k_v3_compute_chunk_err<<<(unsigned) M_eff, 128>>>(
+                                        d_Y, K, ch * 128, d_qbest, d_drow, d_Ebest, M_eff, 1.0f,
+                                        pass_skip, m_per_sp_arg, sp0, span_cols_arg, c_in, mm_active_sp);
                                     V3_CUBLAS_CHECK(apply_s(d_Ebest, d_Gbest));
                                     V3_CUBLAS_CHECK(apply_s(d_Gbest, d_SG));
-                                    const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
-                                    uint8_t * reuse = it > 0 ? d_reuse : nullptr;
-                                    k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur, reuse);
-                                    k_v3_aif25_encode_chunk128<false><<<aif25_mm_ctas, 256>>>(
-                                        d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
-                                        d_arg, d_edges, M_cur, 0, reuse);
-                                    k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
+                                    const float cap_mult = (it == 0) ? (1.0f / 0.85f) : 0.0f;
+                                    const float cap = (it == 0) ? (inv_lam * cap_mult) : 0.0f;
+                                    const bool use_mm_reuse = aif25_fast_enc && (it > 0 || sp_batch > 1);
+                                    uint8_t * reuse_arg = use_mm_reuse ? d_reuse : nullptr;
+                                    const int reuse_mode = (it == 0) ? 1 : 2;
+                                    k_v3_mm_make_target<<<(unsigned) M_eff, 128>>>(
+                                        d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_eff, reuse_arg,
+                                        pass_skip, inv_lam_arr, mm_active_sp, m_per_sp_arg, cap_mult, reuse_mode);
+                                    const uint8_t * vit_reuse = reuse_arg ? reuse_arg : pass_skip;
+                                    int * mm_next_ptr = nullptr;
+                                    if (vit_reuse) {
+                                        V3_CU_CHECK(cudaMemsetAsync(d_next_row, 0, sizeof(int)));
+                                        mm_next_ptr = d_next_row;
+                                    }
+                                    const int * seam_in = opts.mm_reuse_seam ? d_seam_buf : nullptr;
+                                    if (aif25_fast_enc) {
+                                        k_v3_aif25_encode_chunk128<false, false, true><<<m_ctas, 256>>>(
+                                            d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
+                                            d_arg, d_edges, M_eff, 0, vit_reuse, mm_next_ptr, lookahead, seam_in, nullptr);
+                                    } else {
+                                        k_v3_aif25_encode_chunk128<true, true, false><<<fb_ctas, 256>>>(
+                                            d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
+                                            d_arg, nullptr, M_eff, 0, pass_skip, pass_skip ? mm_next_ptr : nullptr, lookahead, seam_in, nullptr);
+                                    }
+                                    k_v3_compute_chunk_err<<<(unsigned) M_eff, 128>>>(
+                                        d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_eff, 1.0f,
+                                        pass_skip, m_per_sp_arg, sp0, span_cols_arg, c_in, mm_active_sp);
                                     V3_CUBLAS_CHECK(apply_s(d_Ecand, d_Gcand));
-                                    k_v3_mm_accept_if_better<<<(unsigned) M_cur, 128>>>(
-                                        d_Ebest, d_Gbest, d_Ecand, d_Gcand, d_qcand, d_w10cand, d_qbest, d_w10best, M_cur);
+                                    k_v3_mm_accept_if_better<<<(unsigned) M_eff, 128>>>(
+                                        d_Ebest, d_Gbest, d_Ecand, d_Gcand, d_qcand, d_w10cand, d_qbest, d_w10best, M_eff,
+                                        pass_skip, mm_active_sp, m_per_sp_arg, d_timers_cnt);
                                     V3_CU_CHECK(cudaGetLastError());
                                 }
+                                tmark_stop(t_mm_ms);
                             }
                             if (rc != 0) break;
 
-                            k_v3_aif25_store_chunk_w10_q<<<(unsigned) M_cur, 128>>>(
-                                d_qbest, d_w10best, d_qf, d_dst, M_cur, K, sp, c_in, span);
+                            k_v3_aif25_store_chunk_w10_q<<<(unsigned) M_eff, 128>>>(
+                                d_qbest, d_w10best, d_qf, d_dst, M_eff, K, sp0, c_in, span, pass_skip, m_per_sp_arg);
                             V3_CU_CHECK(cudaGetLastError());
 
                             if (c_in < sc_n - 1) {
                                 // Propagate strictly WITHIN the current span [(ch+1)*128 .. sp_col_end) during passes!
-                                k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_W_orig, K, ch * 128, d_qbest, d_drow, d_err, M_cur, -1.0f);
-                                rc = run_ldlq_128_range(ch, (ch + 1) * 128, sp_col_end);
+                                k_v3_compute_chunk_err<<<(unsigned) M_eff, 128>>>(
+                                    d_W_orig, K, ch * 128, d_qbest, d_drow, d_err, M_eff, -1.0f,
+                                    pass_skip, m_per_sp_arg, sp0, span_cols_arg, c_in, nullptr);
+                                if (sp_batch == 1) {
+                                    rc = run_ldlq_128_range(ch, (ch + 1) * 128, sp_col_end);
+                                } else if (plan && plan->is_diag_only && plan->rb == 256 && d_G01) {
+                                    V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                        cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                        128, (int) M_cur, 128,
+                                        &one,
+                                        d_G01 + (size_t) sp0 * 128u * 128u, 128, (long long) (128u * 128u),
+                                        d_err, 128, (long long) ((size_t) M_cur * 128u),
+                                        &one,
+                                        d_Y + (size_t) (sp_col0 + 128), (int) K, (long long) span,
+                                        (int) sp_batch));
+                                }
                                 if (rc != 0) break;
                             }
                         }
                         if (rc != 0) break;
 
-                        rc = run_span_cond_refit(sp, sc_n, pass == 0);
+                        tmark_start();
+                        if (sp_batch == 1) {
+                            rc = run_span_cond_refit(sp0, sc_n, pass == 0);
+                        } else {
+                            k_v3_pack_spans<<<(unsigned) M_eff, 128>>>(d_qf, d_Qeff_span, M_eff, M_cur, K, sp0, span);
+                            V3_CU_CHECK(cudaGetLastError());
+                            if (use_ldlq && sc_n > 1 && plan && plan->is_diag_only && plan->rb == 256 && d_G01) {
+                                V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                    cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    128, (int) M_cur, 128,
+                                    &one,
+                                    d_G01 + (size_t) sp0 * 128u * 128u, 128, (long long) (128u * 128u),
+                                    d_qf + (size_t) sp_col0, (int) K, (long long) span,
+                                    &one,
+                                    d_Qeff_span + 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                    (int) sp_batch));
+                            }
+                            const bool use_S = (use_ldlq && plan && d_S_all && opts.hess_scale && d_SQ_span && d_SY_span);
+                            if (use_S) {
+                                for (int u = 0; u < sc_n; ++u) {
+                                    const float * d_Sch_u = d_S_all + (size_t) (sp0 * sc_n + u) * 128u * 128u;
+                                    float * sq_u = d_SQ_span + (size_t) u * (size_t) M_eff * 128u;
+                                    V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                        cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                        &one, d_Sch_u, 128, (long long) ((size_t) sc_n * 128u * 128u),
+                                        d_Qeff_span + (size_t) u * 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                        &zero, sq_u, 128, (long long) ((size_t) M_cur * 128u),
+                                        (int) sp_batch));
+                                    if (pass == 0) {
+                                        float * sy_u = d_SY_span + (size_t) u * (size_t) M_eff * 128u;
+                                        V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                            cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                            &one, d_Sch_u, 128, (long long) ((size_t) sc_n * 128u * 128u),
+                                            d_Yeff_span + (size_t) u * 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                            &zero, sy_u, 128, (long long) ((size_t) M_cur * 128u),
+                                            (int) sp_batch));
+                                    }
+                                }
+                            }
+                            k_v3_cond_refit_span_scale<<<(unsigned) M_eff, 128>>>(
+                                d_Qeff_span, d_Yeff_span,
+                                use_S ? d_SQ_span : nullptr,
+                                use_S ? d_SY_span : nullptr,
+                                d_drow, d_cur_du, d_cur_j, M_eff, span, sc_n);
+                            V3_CU_CHECK(cudaGetLastError());
+                        }
                         if (rc != 0) break;
                         const int sel_mode = (n_passes == 1) ? 0 : ((pass == 0) ? 1 : 2);
-                        k_v3_aif25_pass_select<<<(unsigned) M_cur, 128>>>(
+                        k_v3_aif25_pass_select<<<(unsigned) M_eff, 128>>>(
                             d_dst, d_qf, d_drow, d_cur_du, d_cur_j, d_best_du, d_best_j, d_best_qf, d_best_w10,
-                            M_cur, K, sp, span, sel_mode);
+                            M_eff, K, sp0, span, sel_mode, pass_skip, m_per_sp_arg);
                         V3_CU_CHECK(cudaGetLastError());
+                        tmark_stop(t_refit_ms);
                     }
                     if (rc != 0) break;
 
-                    // Replay ALL `sc_n` chunks of this span using the FINAL refitted scale d_row to [sp_col_end .. K)!
-                    for (int u = 0; u < sc_n && rc == 0; ++u) {
-                        const int64_t ch_u = sp * sc_n + u;
-                        k_v3_compute_chunk_err_strided<<<(unsigned) M_cur, 128>>>(
-                            d_W_orig, K, ch_u * 128, d_qf, K, ch_u * 128, d_drow, d_err, M_cur);
-                        V3_CU_CHECK(cudaGetLastError());
-                        if (d_E_out) {
-                            k_v3_scatter_err128<<<(unsigned) M_cur, 128>>>(d_err, d_E_out + (size_t) row0 * (size_t) K, M_cur, K, ch_u * 128);
-                            V3_CU_CHECK(cudaGetLastError());
+                    // Skip dead diagonal post-span error-propagation replay when !d_E_out (saves sc_n * n_sp launches/slice).
+                    if ((need_cross_span && sp_col_end < K) || d_E_out != nullptr) {
+                        tmark_start();
+                        for (int64_t s = 0; s < sp_batch && rc == 0; ++s) {
+                            const int64_t sp = sp0 + s;
+                            const int64_t se = (sp + 1) * (int64_t) span;
+                            for (int u = 0; u < sc_n && rc == 0; ++u) {
+                                const int64_t ch_u = sp * sc_n + u;
+                                k_v3_compute_chunk_err_strided<<<(unsigned) M_cur, 128>>>(
+                                    d_W_orig, K, ch_u * 128, d_qf, K, ch_u * 128, d_drow + s * M_cur, d_err, M_cur);
+                                V3_CU_CHECK(cudaGetLastError());
+                                if (d_E_out) {
+                                    k_v3_scatter_err128<<<(unsigned) M_cur, 128>>>(d_err, d_E_out + (size_t) row0 * (size_t) K, M_cur, K, ch_u * 128);
+                                    V3_CU_CHECK(cudaGetLastError());
+                                }
+                                if (need_cross_span && se < K) {
+                                    rc = run_ldlq_128_range(ch_u, se, K);
+                                    if (rc != 0) break;
+                                }
+                            }
                         }
-                        if (sp_col_end < K) {
-                            rc = run_ldlq_128_range(ch_u, sp_col_end, K);
-                            if (rc != 0) break;
-                        }
+                        tmark_stop(t_replay_ms);
                     }
-                    if (rc != 0) break;
+                    sp0 += sp_batch;
                 }
             }
         } else if (ggml_is_aif35_v3(type)) {
@@ -3874,108 +4741,321 @@ static int gpu_encode_impl(
             const int max_ctas = (int) std::min<int64_t>(384, M_cur * (need_span_loop ? 1 : n_sp));
 
             if (!need_span_loop) {
-                if (span == 256) k_v3_aif35_encode_span_fast<256><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, M_cur, K);
-                else             k_v3_aif35_encode_span_fast<128><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, M_cur, K);
+                tmark_start();
+                if (aif35_use_edges) {
+                    if (span == 256) k_v3_aif35_encode_span_fast<256, true><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, d_aif35_edges, M_cur, K);
+                    else             k_v3_aif35_encode_span_fast<128, true><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, d_aif35_edges, M_cur, K);
+                } else {
+                    if (span == 256) k_v3_aif35_encode_span_fast<256, false><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, nullptr, M_cur, K);
+                    else             k_v3_aif35_encode_span_fast<128, false><<<max_ctas, 256>>>(d_Y, d_dst, d_arg, nullptr, M_cur, K);
+                }
                 V3_CU_CHECK(cudaGetLastError());
+                tmark_stop(t_p0_ms);
             } else {
                 const int n_passes = n_passes_span;
                 const float one = 1.0f, zero = 0.0f;
+                const bool need_cross_span = use_ldlq && !(plan && plan->is_diag_only && (plan->rb == 128 || span == 256));
+                const bool allow_aif35_mm =
+                    (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO ||
+                     opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || opts.ldlq_mode == AI4_V3_LDLQ_BLK8) ||
+                    (opts.mm_on_subblk && (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK8 ||
+                                           opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 ||
+                                           opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32));
 
-                for (int64_t sp = 0; sp < n_sp && rc == 0; ++sp) {
-                    const int64_t sp_col0 = sp * (int64_t) span;
+                for (int64_t sp0 = 0; sp0 < n_sp && rc == 0; ) {
+                    int64_t sp_batch = 1;
+                    if (sb_eligible && (n_sp - sp0) > 1 && M_buf >= 2 * M_cur) {
+                        const int64_t rem = n_sp - sp0;
+                        const int64_t max_sp = std::min<int64_t>(rem, M_buf / M_cur);
+                        const int64_t n_b = (rem + max_sp - 1) / max_sp;
+                        sp_batch = (rem + n_b - 1) / n_b;
+                    }
+                    max_sp_batch_used = std::max(max_sp_batch_used, sp_batch);
+                    const int64_t M_eff = sp_batch * M_cur;
+                    const int64_t m_per_sp_arg = (sp_batch > 1) ? M_cur : 0;
+                    const int64_t sp_col0 = sp0 * (int64_t) span;
                     const int64_t sp_col_end = sp_col0 + (int64_t) span;
-                    V3_CU_CHECK(cudaMemcpy2D(
-                        d_Yspan_save, (size_t) span * sizeof(float),
-                        d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
-                        (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
-                    V3_CU_CHECK(cudaMemcpy(d_Yeff_span, d_Yspan_save, (size_t) M_cur * (size_t) span * sizeof(float), cudaMemcpyDeviceToDevice));
-                    if (use_ldlq) {
-                        rc = run_span_feedback(d_W_orig, sp, sc_n, d_Yeff_span);
-                        if (rc != 0) break;
+                    const int ctas_eff = (int) std::min<int64_t>(aif35_ctas, M_eff);
+
+                    if (sp_batch == 1) {
+                        V3_CU_CHECK(cudaMemcpy2D(
+                            d_Yspan_save, (size_t) span * sizeof(float),
+                            d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
+                            (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                        V3_CU_CHECK(cudaMemcpy(d_Yeff_span, d_Yspan_save, (size_t) M_cur * (size_t) span * sizeof(float), cudaMemcpyDeviceToDevice));
+                        if (use_ldlq) {
+                            rc = run_span_feedback(d_W_orig, sp0, sc_n, d_Yeff_span);
+                            if (rc != 0) break;
+                        }
+                    } else {
+                        k_v3_pack_spans<<<(unsigned) M_eff, 128>>>(d_Y, d_Yspan_save, M_eff, M_cur, K, sp0, span);
+                        V3_CU_CHECK(cudaGetLastError());
+                        V3_CU_CHECK(cudaMemcpy(d_Yeff_span, d_Yspan_save, (size_t) M_eff * (size_t) span * sizeof(float), cudaMemcpyDeviceToDevice));
+                        if (use_ldlq && sc_n > 1 && plan && plan->is_diag_only && plan->rb == 256 && d_G01) {
+                            V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                128, (int) M_cur, 128,
+                                &one,
+                                d_G01 + (size_t) sp0 * 128u * 128u, 128, (long long) (128u * 128u),
+                                d_W_orig + (size_t) sp_col0, (int) K, (long long) span,
+                                &one,
+                                d_Yeff_span + 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                (int) sp_batch));
+                        }
                     }
 
-                    k_v3_aif35_init_span_scale<<<(unsigned) M_cur, 128>>>(d_Y, d_drow, d_cur_du, M_cur, K, sp, span);
+                    k_v3_aif35_init_span_scale<<<(unsigned) M_eff, 128>>>(
+                        d_Y, d_drow, d_cur_du, M_eff, K, sp0, span, d_init_du, m_per_sp_arg);
                     V3_CU_CHECK(cudaGetLastError());
 
                     for (int pass = 0; pass < n_passes && rc == 0; ++pass) {
+                        const uint8_t * pass_skip = nullptr;
                         if (pass > 0) {
-                            V3_CU_CHECK(cudaMemcpy2D(
-                                d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
-                                d_Yspan_save, (size_t) span * sizeof(float),
-                                (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                            if (sp_batch == 1) {
+                                V3_CU_CHECK(cudaMemcpy2D(
+                                    d_Y + (size_t) sp_col0, (size_t) K * sizeof(float),
+                                    d_Yspan_save, (size_t) span * sizeof(float),
+                                    (size_t) span * sizeof(float), (size_t) M_cur, cudaMemcpyDeviceToDevice));
+                            } else {
+                                k_v3_unpack_spans<<<(unsigned) M_eff, 128>>>(d_Yspan_save, d_Y, M_eff, M_cur, K, sp0, span);
+                                V3_CU_CHECK(cudaGetLastError());
+                            }
+                            const unsigned nb_sk = (unsigned) ((M_eff + 255) / 256);
+                            k_v3_build_pass2_skip<<<nb_sk, 256>>>(d_init_du, d_cur_du, d_pass2_skip, M_eff, d_timers_cnt);
+                            V3_CU_CHECK(cudaGetLastError());
+                            pass_skip = d_pass2_skip;
                         }
 
                         for (int c_in = 0; c_in < sc_n && rc == 0; ++c_in) {
-                            const int64_t ch = sp * sc_n + c_in;
-                            const int sbw = use_ldlq ? select_sub_blk(ch) : 0;
-                            const float * d_Gsub = (sbw == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch * 128u * 128u)
-                                                 : (sbw == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch * 128u * 128u) : nullptr;
+                            const int64_t ch = sp0 * sc_n + c_in;
+                            const V3SpanMeta * meta_ptr = nullptr;
+                            const float * inv_lam_arr = nullptr;
+                            const uint8_t * mm_active_sp = nullptr;
+                            bool any_mm_in_batch = false;
+                            int sbw_single = 0;
+                            const float * d_Gsub_single = nullptr;
 
-                            k_v3_aif35_encode_chunk128<<<max_ctas, 256>>>(
-                                d_Y, K, ch * 128, d_drow, d_Gsub, d_qbest, d_wdbest, d_arg, M_cur, sbw);
+                            if (sp_batch == 1) {
+                                sbw_single = use_ldlq ? select_sub_blk(ch) : 0;
+                                if (pass == 0) { if (sbw_single > 0) ++h_chunks_sub; else ++h_chunks_ring; }
+                                d_Gsub_single = (sbw_single == 8 && d_Gsub8) ? (d_Gsub8 + (size_t) ch * 128u * 128u)
+                                              : (sbw_single == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch * 128u * 128u)
+                                              : (sbw_single == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch * 128u * 128u) : nullptr;
+                                any_mm_in_batch = use_ldlq && (sbw_single == 0 || opts.mm_on_subblk) && plan && d_S_all && opts.mm_iters > 0 && allow_aif35_mm;
+                            } else {
+                                std::vector<V3SpanMeta> h_meta((size_t) sp_batch);
+                                std::vector<float> h_inv((size_t) sp_batch, 1.0f);
+                                std::vector<uint8_t> h_mm((size_t) sp_batch, 0u);
+                                for (int64_t s = 0; s < sp_batch; ++s) {
+                                    const int64_t ch_s = (sp0 + s) * sc_n + c_in;
+                                    const int sbw_s = use_ldlq ? select_sub_blk(ch_s) : 0;
+                                    if (pass == 0) { if (sbw_s > 0) ++h_chunks_sub; else ++h_chunks_ring; }
+                                    const float * gs = (sbw_s == 8 && d_Gsub8) ? (d_Gsub8 + (size_t) ch_s * 128u * 128u)
+                                                     : (sbw_s == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch_s * 128u * 128u)
+                                                     : (sbw_s == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch_s * 128u * 128u) : nullptr;
+                                    h_meta[(size_t) s] = { gs, nullptr, nullptr, sbw_s, 0 };
+                                    if (use_ldlq && plan && d_S_all && opts.mm_iters > 0 && allow_aif35_mm && (sbw_s == 0 || opts.mm_on_subblk)) {
+                                        h_inv[(size_t) s] = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch_s]);
+                                        h_mm[(size_t) s] = 1u;
+                                        any_mm_in_batch = true;
+                                    }
+                                }
+                                V3_CU_CHECK(cudaMemcpy(d_sb_meta, h_meta.data(), h_meta.size() * sizeof(V3SpanMeta), cudaMemcpyHostToDevice));
+                                meta_ptr = d_sb_meta;
+                                if (any_mm_in_batch) {
+                                    V3_CU_CHECK(cudaMemcpy(d_inv_lam_arr, h_inv.data(), h_inv.size() * sizeof(float), cudaMemcpyHostToDevice));
+                                    V3_CU_CHECK(cudaMemcpy(d_mm_active_sp, h_mm.data(), h_mm.size(), cudaMemcpyHostToDevice));
+                                    inv_lam_arr = d_inv_lam_arr;
+                                    mm_active_sp = d_mm_active_sp;
+                                }
+                            }
+
+                            int * next_ptr = nullptr;
+                            if (pass_skip) {
+                                V3_CU_CHECK(cudaMemsetAsync(d_next_row, 0, sizeof(int)));
+                                next_ptr = d_next_row;
+                            }
+                            int * seam_out = (opts.mm_reuse_seam && opts.mm_iters > 0 && any_mm_in_batch) ? d_seam_buf : nullptr;
+                            const int64_t span_cols_arg = (sp_batch > 1) ? (int64_t) span : 0;
+
+                            tmark_start();
+                            if (aif35_use_edges) {
+                                k_v3_aif35_encode_chunk128<true><<<ctas_eff, 256>>>(
+                                    d_Y, K, ch * 128, d_drow, d_Gsub_single, d_qbest, d_wdbest, d_arg, d_aif35_edges,
+                                    M_eff, sbw_single, pass_skip, next_ptr, lookahead, nullptr, seam_out,
+                                    meta_ptr, m_per_sp_arg, sp0, span_cols_arg, c_in);
+                            } else {
+                                k_v3_aif35_encode_chunk128<false><<<ctas_eff, 256>>>(
+                                    d_Y, K, ch * 128, d_drow, d_Gsub_single, d_qbest, d_wdbest, d_arg, nullptr,
+                                    M_eff, sbw_single, pass_skip, next_ptr, lookahead, nullptr, seam_out,
+                                    meta_ptr, m_per_sp_arg, sp0, span_cols_arg, c_in);
+                            }
                             V3_CU_CHECK(cudaGetLastError());
+                            tmark_stop(pass == 0 ? t_p0_ms : t_p1_ms);
 
-                            if (use_ldlq && sbw == 0 && plan && d_S_all && opts.mm_iters > 0 &&
-                                (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
+                            if (any_mm_in_batch) {
+                                tmark_start();
                                 const float * d_Sch = d_S_all + (size_t) ch * 128u * 128u;
-                                const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
+                                const float inv_lam = (sp_batch == 1) ? (1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch])) : 1.0f;
+                                auto apply_s = [&](const float * x, float * y) {
+                                    if (sp_batch > 1) {
+                                        return cublasSgemmStridedBatched(
+                                            cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                            &one, d_Sch, 128, (long long) ((size_t) sc_n * 128u * 128u),
+                                            x, 128, (long long) ((size_t) M_cur * 128u),
+                                            &zero, y, 128, (long long) ((size_t) M_cur * 128u),
+                                            (int) sp_batch);
+                                    }
+                                    return cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                                       &one, d_Sch, 128, x, 128, &zero, y, 128);
+                                };
                                 for (int it = 0; it < opts.mm_iters && rc == 0; ++it) {
-                                    k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qbest, d_drow, d_Ebest, M_cur, 1.0f);
-                                    V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
-                                                                &one, d_Sch, 128, d_Ebest, 128, &zero, d_Gbest, 128));
-                                    V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
-                                                                &one, d_Sch, 128, d_Gbest, 128, &zero, d_SG, 128));
-                                    const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
-                                    k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur);
-                                    k_v3_aif35_encode_chunk128<<<max_ctas, 256>>>(
-                                        d_Z, 128, 0, d_drow, nullptr, d_qcand, d_wdcand, d_arg, M_cur, 0);
-                                    k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
-                                    V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
-                                                                &one, d_Sch, 128, d_Ecand, 128, &zero, d_Gcand, 128));
-                                    k_v3_aif35_mm_accept_if_better<<<(unsigned) M_cur, 128>>>(
-                                        d_Ebest, d_Gbest, d_Ecand, d_Gcand, d_qcand, d_wdcand, d_qbest, d_wdbest, M_cur);
+                                    k_v3_compute_chunk_err<<<(unsigned) M_eff, 128>>>(
+                                        d_Y, K, ch * 128, d_qbest, d_drow, d_Ebest, M_eff, 1.0f,
+                                        pass_skip, m_per_sp_arg, sp0, span_cols_arg, c_in, mm_active_sp);
+                                    V3_CUBLAS_CHECK(apply_s(d_Ebest, d_Gbest));
+                                    V3_CUBLAS_CHECK(apply_s(d_Gbest, d_SG));
+                                    const float cap_mult = (it == 0) ? (1.0f / 0.85f) : 0.0f;
+                                    const float cap = (it == 0) ? (inv_lam * cap_mult) : 0.0f;
+                                    uint8_t * reuse_arg = (it > 0 || sp_batch > 1) ? d_reuse : nullptr;
+                                    const int reuse_mode = (it == 0) ? 1 : 2;
+                                    k_v3_mm_make_target<<<(unsigned) M_eff, 128>>>(
+                                        d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_eff, reuse_arg,
+                                        pass_skip, inv_lam_arr, mm_active_sp, m_per_sp_arg, cap_mult, reuse_mode);
+                                    const uint8_t * vit_reuse = reuse_arg ? reuse_arg : pass_skip;
+                                    int * mm_next_ptr = nullptr;
+                                    if (vit_reuse) {
+                                        V3_CU_CHECK(cudaMemsetAsync(d_next_row, 0, sizeof(int)));
+                                        mm_next_ptr = d_next_row;
+                                    }
+                                    const int * seam_in = opts.mm_reuse_seam ? d_seam_buf : nullptr;
+                                    if (aif35_use_edges) {
+                                        k_v3_aif35_encode_chunk128<true><<<ctas_eff, 256>>>(
+                                            d_Z, 128, 0, d_drow, nullptr, d_qcand, d_wdcand, d_arg, d_aif35_edges,
+                                            M_eff, 0, vit_reuse, mm_next_ptr, lookahead, seam_in, nullptr);
+                                    } else {
+                                        k_v3_aif35_encode_chunk128<false><<<ctas_eff, 256>>>(
+                                            d_Z, 128, 0, d_drow, nullptr, d_qcand, d_wdcand, d_arg, nullptr,
+                                            M_eff, 0, vit_reuse, mm_next_ptr, lookahead, seam_in, nullptr);
+                                    }
+                                    k_v3_compute_chunk_err<<<(unsigned) M_eff, 128>>>(
+                                        d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_eff, 1.0f,
+                                        pass_skip, m_per_sp_arg, sp0, span_cols_arg, c_in, mm_active_sp);
+                                    V3_CUBLAS_CHECK(apply_s(d_Ecand, d_Gcand));
+                                    k_v3_aif35_mm_accept_if_better<<<(unsigned) M_eff, 128>>>(
+                                        d_Ebest, d_Gbest, d_Ecand, d_Gcand, d_qcand, d_wdcand, d_qbest, d_wdbest, M_eff,
+                                        pass_skip, mm_active_sp, m_per_sp_arg, d_timers_cnt);
                                     V3_CU_CHECK(cudaGetLastError());
                                 }
+                                tmark_stop(t_mm_ms);
                             }
                             if (rc != 0) break;
 
-                            k_v3_aif35_store_chunk_w14_q<<<(unsigned) M_cur, 128>>>(
-                                d_qbest, d_wdbest, d_qf, d_dst, M_cur, K, sp, c_in, span);
+                            k_v3_aif35_store_chunk_w14_q<<<(unsigned) M_eff, 128>>>(
+                                d_qbest, d_wdbest, d_qf, d_dst, M_eff, K, sp0, c_in, span, pass_skip, m_per_sp_arg);
                             V3_CU_CHECK(cudaGetLastError());
 
                             if (use_ldlq && c_in < sc_n - 1) {
-                                k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_W_orig, K, ch * 128, d_qbest, d_drow, d_err, M_cur, -1.0f);
-                                rc = run_ldlq_128_range(ch, (ch + 1) * 128, sp_col_end);
+                                k_v3_compute_chunk_err<<<(unsigned) M_eff, 128>>>(
+                                    d_W_orig, K, ch * 128, d_qbest, d_drow, d_err, M_eff, -1.0f,
+                                    pass_skip, m_per_sp_arg, sp0, span_cols_arg, c_in, nullptr);
+                                if (sp_batch == 1) {
+                                    rc = run_ldlq_128_range(ch, (ch + 1) * 128, sp_col_end);
+                                } else if (plan && plan->is_diag_only && plan->rb == 256 && d_G01) {
+                                    V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                        cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                        128, (int) M_cur, 128,
+                                        &one,
+                                        d_G01 + (size_t) sp0 * 128u * 128u, 128, (long long) (128u * 128u),
+                                        d_err, 128, (long long) ((size_t) M_cur * 128u),
+                                        &one,
+                                        d_Y + (size_t) (sp_col0 + 128), (int) K, (long long) span,
+                                        (int) sp_batch));
+                                }
                                 if (rc != 0) break;
                             }
                         }
                         if (rc != 0) break;
 
-                        rc = run_span_cond_refit(sp, sc_n, pass == 0);
+                        tmark_start();
+                        if (sp_batch == 1) {
+                            rc = run_span_cond_refit(sp0, sc_n, pass == 0);
+                        } else {
+                            k_v3_pack_spans<<<(unsigned) M_eff, 128>>>(d_qf, d_Qeff_span, M_eff, M_cur, K, sp0, span);
+                            V3_CU_CHECK(cudaGetLastError());
+                            if (use_ldlq && sc_n > 1 && plan && plan->is_diag_only && plan->rb == 256 && d_G01) {
+                                V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                    cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    128, (int) M_cur, 128,
+                                    &one,
+                                    d_G01 + (size_t) sp0 * 128u * 128u, 128, (long long) (128u * 128u),
+                                    d_qf + (size_t) sp_col0, (int) K, (long long) span,
+                                    &one,
+                                    d_Qeff_span + 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                    (int) sp_batch));
+                            }
+                            const bool use_S = (use_ldlq && plan && d_S_all && opts.hess_scale && d_SQ_span && d_SY_span);
+                            if (use_S) {
+                                for (int u = 0; u < sc_n; ++u) {
+                                    const float * d_Sch_u = d_S_all + (size_t) (sp0 * sc_n + u) * 128u * 128u;
+                                    float * sq_u = d_SQ_span + (size_t) u * (size_t) M_eff * 128u;
+                                    V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                        cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                        &one, d_Sch_u, 128, (long long) ((size_t) sc_n * 128u * 128u),
+                                        d_Qeff_span + (size_t) u * 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                        &zero, sq_u, 128, (long long) ((size_t) M_cur * 128u),
+                                        (int) sp_batch));
+                                    if (pass == 0) {
+                                        float * sy_u = d_SY_span + (size_t) u * (size_t) M_eff * 128u;
+                                        V3_CUBLAS_CHECK(cublasSgemmStridedBatched(
+                                            cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                            &one, d_Sch_u, 128, (long long) ((size_t) sc_n * 128u * 128u),
+                                            d_Yeff_span + (size_t) u * 128u, span, (long long) ((size_t) M_cur * (size_t) span),
+                                            &zero, sy_u, 128, (long long) ((size_t) M_cur * 128u),
+                                            (int) sp_batch));
+                                    }
+                                }
+                            }
+                            k_v3_cond_refit_span_scale<<<(unsigned) M_eff, 128>>>(
+                                d_Qeff_span, d_Yeff_span,
+                                use_S ? d_SQ_span : nullptr,
+                                use_S ? d_SY_span : nullptr,
+                                d_drow, d_cur_du, d_cur_j, M_eff, span, sc_n);
+                            V3_CU_CHECK(cudaGetLastError());
+                        }
                         if (rc != 0) break;
                         const int sel_mode = (n_passes == 1) ? 0 : ((pass == 0) ? 1 : 2);
-                        k_v3_aif35_pass_select<<<(unsigned) M_cur, 128>>>(
+                        k_v3_aif35_pass_select<<<(unsigned) M_eff, 128>>>(
                             d_dst, d_qf, d_drow, d_cur_du, d_cur_j, d_best_du, d_best_j, d_best_qf, d_best_w10,
-                            M_cur, K, sp, span, sel_mode);
+                            M_eff, K, sp0, span, sel_mode, pass_skip, m_per_sp_arg);
                         V3_CU_CHECK(cudaGetLastError());
+                        tmark_stop(t_refit_ms);
                     }
                     if (rc != 0) break;
 
-                    for (int u = 0; u < sc_n && rc == 0; ++u) {
-                        const int64_t ch_u = sp * sc_n + u;
-                        k_v3_compute_chunk_err_strided<<<(unsigned) M_cur, 128>>>(
-                            d_W_orig, K, ch_u * 128, d_qf, K, ch_u * 128, d_drow, d_err, M_cur);
-                        V3_CU_CHECK(cudaGetLastError());
-                        if (d_E_out) {
-                            k_v3_scatter_err128<<<(unsigned) M_cur, 128>>>(d_err, d_E_out + (size_t) row0 * (size_t) K, M_cur, K, ch_u * 128);
-                            V3_CU_CHECK(cudaGetLastError());
+                    if ((need_cross_span && sp_col_end < K) || d_E_out != nullptr) {
+                        tmark_start();
+                        for (int64_t s = 0; s < sp_batch && rc == 0; ++s) {
+                            const int64_t sp = sp0 + s;
+                            const int64_t se = (sp + 1) * (int64_t) span;
+                            for (int u = 0; u < sc_n && rc == 0; ++u) {
+                                const int64_t ch_u = sp * sc_n + u;
+                                k_v3_compute_chunk_err_strided<<<(unsigned) M_cur, 128>>>(
+                                    d_W_orig, K, ch_u * 128, d_qf, K, ch_u * 128, d_drow + s * M_cur, d_err, M_cur);
+                                V3_CU_CHECK(cudaGetLastError());
+                                if (d_E_out) {
+                                    k_v3_scatter_err128<<<(unsigned) M_cur, 128>>>(d_err, d_E_out + (size_t) row0 * (size_t) K, M_cur, K, ch_u * 128);
+                                    V3_CU_CHECK(cudaGetLastError());
+                                }
+                                if (need_cross_span && se < K) {
+                                    rc = run_ldlq_128_range(ch_u, se, K);
+                                    if (rc != 0) break;
+                                }
+                            }
                         }
-                        if (use_ldlq && sp_col_end < K) {
-                            rc = run_ldlq_128_range(ch_u, sp_col_end, K);
-                            if (rc != 0) break;
-                        }
+                        tmark_stop(t_replay_ms);
                     }
-                    if (rc != 0) break;
+                    sp0 += sp_batch;
                 }
             }
         } else if (ai4_v3_is_aitk_type(type)) {
@@ -4090,8 +5170,8 @@ static int gpu_encode_impl(
                         rc = launch_aitk_viterbi(d_Y, K, ch * 128, d_Gsub8_ch, d_Ut8_ch, d_Dt8_ch, d_qbest, d_wdbest);
                         if (rc != 0) break;
 
-                        if (!use_blk8 && use_ldlq && plan && d_S_all && opts.mm_iters > 0 &&
-                            (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
+                        if ((!use_blk8 || opts.mm_on_subblk) && use_ldlq && plan && d_S_all && opts.mm_iters > 0 &&
+                            (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8 || (opts.mm_on_subblk && opts.ldlq_mode == AI4_V3_LDLQ_BLK8))) {
                             const float * d_Sch = d_S_all + (size_t) ch * 128u * 128u;
                             const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
                             for (int it = 0; it < opts.mm_iters && rc == 0; ++it) {
@@ -4210,11 +5290,30 @@ static int gpu_encode_impl(
         if (rc != 0) break;
         V3_CU_CHECK(cudaEventRecord(ev1));
         V3_CU_CHECK(cudaEventSynchronize(ev1));
+        gpu_scope.need_sync_on_exit = false;
         float chunk_ms = 0.0f;
         V3_CU_CHECK(cudaEventElapsedTime(&chunk_ms, ev0, ev1));
         total_ms += chunk_ms;
 
         V3_CU_CHECK(cudaMemcpy(dst_host + (size_t) (row0 / 16) * slab_b, d_dst, cur_nbytes, cudaMemcpyDeviceToHost));
+    }
+
+    if (rc == 0 && timers_on && d_timers_cnt) {
+        unsigned long long h_cnt[8] = {};
+        if (cudaMemcpy(h_cnt, d_timers_cnt, sizeof(h_cnt), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            const double p2_tot = (double) h_cnt[0];
+            const double p2_chg = (p2_tot > 0.0) ? (100.0 * (p2_tot - (double) h_cnt[1]) / p2_tot) : 0.0;
+            const double mm_tot = (double) h_cnt[2];
+            const double mm_acc = (mm_tot > 0.0) ? (100.0 * (double) h_cnt[3] / mm_tot) : 0.0;
+            fprintf(stderr,
+                    "[ai4-v3-timers] fmt=%s M=%lld K=%lld sp_batch=%lld aif35_edges=%d | rot=%.2f p0=%.2f p1=%.2f mm=%.2f refit=%.2f replay=%.2f ms | "
+                    "pass2_chg=%.1f%% (%llu/%llu) | mm_acc=%.1f%% (%llu/%llu) | sub=%u ring=%u\n",
+                    ggml_type_name(type), (long long) M, (long long) K, (long long) max_sp_batch_used, aif35_use_edges ? 1 : 0,
+                    t_rot_ms, t_p0_ms, t_p1_ms, t_mm_ms, t_refit_ms, t_replay_ms,
+                    p2_chg, (unsigned long long) (h_cnt[0] - h_cnt[1]), h_cnt[0],
+                    mm_acc, h_cnt[3], h_cnt[2],
+                    h_chunks_sub, h_chunks_ring);
+        }
     }
 
     if (rc == 0 && elapsed_ms) *elapsed_ms = total_ms;
@@ -4261,9 +5360,12 @@ int ai4_v3_cuda_encode_tensor_twosided(
     const size_t slab_b = ai4_v3_tensor_nbytes(type, 16, K);
     const int64_t br = std::max<int64_t>(16, (row_plan->br / 16) * 16);
 
-    float * d_P = nullptr, * d_Uo = nullptr, * d_Ui = nullptr, * d_G01 = nullptr;
-    float * d_E = nullptr, * d_D = nullptr;
-    cublasHandle_t cublas = nullptr;
+    V3ThreadDeviceCache & tcache = v3_get_thread_device_cache();
+    cublasHandle_t cublas = tcache.cublas;
+    if (!cublas) return 11;
+    V3GpuScope ts_scope(tcache);
+
+    float * d_P = nullptr, * d_Uo = nullptr, * d_E = nullptr, * d_D = nullptr;
     int rc = 0;
     float total_ms = 0.0f;
     const float one = 1.0f, zero = 0.0f;
@@ -4271,22 +5373,18 @@ int ai4_v3_cuda_encode_tensor_twosided(
 #define TS_CU_GOTO(expr) do { cudaError_t _e = (expr); if (_e != cudaSuccess) { fprintf(stderr, "[ai4-v3-2s] CUDA error %s: %s\n", #expr, cudaGetErrorString(_e)); rc = 10; goto cleanup; } } while (0)
 #define TS_CB_GOTO(expr) do { cublasStatus_t _s = (expr); if (_s != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "[ai4-v3-2s] cuBLAS error %s: %d\n", #expr, (int) _s); rc = 11; goto cleanup; } } while (0)
 
-    TS_CU_GOTO(cudaMalloc(&d_P, (size_t) M * (size_t) K * sizeof(float)));
+    V3UploadedPlan up;
+    TS_CU_GOTO(ts_scope.alloc(WS_TS_P,  &d_P,  (size_t) M * (size_t) K * sizeof(float)));
     TS_CU_GOTO(cudaMemset(d_P, 0, (size_t) M * (size_t) K * sizeof(float)));
-    TS_CU_GOTO(cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)));
+    TS_CU_GOTO(ts_scope.alloc(WS_TS_UO, &d_Uo, (size_t) M * (size_t) M * sizeof(float)));
     TS_CU_GOTO(cudaMemcpy(d_Uo, row_plan->U_O.data(), (size_t) M * (size_t) M * sizeof(float), cudaMemcpyHostToDevice));
-    TS_CU_GOTO(cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)));
-    TS_CU_GOTO(cudaMalloc(&d_D, (size_t) br * (size_t) K * sizeof(float)));
-    TS_CB_GOTO(cublasCreate(&cublas));
+    TS_CU_GOTO(ts_scope.alloc(WS_TS_E,  &d_E,  (size_t) br * (size_t) K * sizeof(float)));
+    TS_CU_GOTO(ts_scope.alloc(WS_TS_D,  &d_D,  (size_t) br * (size_t) K * sizeof(float)));
 
-    if (col_plan && !col_plan->is_diag_only && !col_plan->U_rot.empty()) {
-        TS_CU_GOTO(cudaMalloc(&d_Ui, (size_t) K * (size_t) K * sizeof(float)));
-        TS_CU_GOTO(cudaMemcpy(d_Ui, col_plan->U_rot.data(), (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice));
-    } else if (col_plan && col_plan->is_diag_only && col_plan->rb == 256 && !col_plan->G01_diag.empty()) {
-        TS_CU_GOTO(cudaMalloc(&d_G01, col_plan->G01_diag.size() * sizeof(float)));
-        TS_CU_GOTO(cudaMemcpy(d_G01, col_plan->G01_diag.data(), col_plan->G01_diag.size() * sizeof(float), cudaMemcpyHostToDevice));
-    }
+    rc = v3_upload_plan(ts_scope, col_plan, nullptr, pis_host, K, opts, /*upload_pis=*/true, up);
+    if (rc != 0) goto cleanup;
 
+    ts_scope.need_sync_on_exit = true;
     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += br) {
         const int64_t nr = std::min<int64_t>(br, M - r0);
         const size_t blk_bytes = (size_t) (nr / 16) * slab_b;
@@ -4309,24 +5407,26 @@ int ai4_v3_cuda_encode_tensor_twosided(
             dst_host + (size_t) (r0 / 16) * slab_b, blk_bytes,
             &blk_ms,
             d_P + (size_t) r0 * (size_t) K,
-            (r_next < M) ? d_E : nullptr);
+            (r_next < M) ? d_E : nullptr,
+            &up,
+            ts_scope.pinned);
         total_ms += blk_ms;
         if (rc != 0 || r_next >= M) break;
 
-        // Compute column-compensated residual D = E @ U_I (row-major [nr, K]):
-        if (d_Ui) {
+        // Compute column-compensated residual D = E @ U_I (row-major [nr, K]), reusing up.d_U / up.d_G01:
+        if (up.d_U) {
             TS_CB_GOTO(cublasSgemm(
                 cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                 (int) K, (int) nr, (int) K,
-                &one, d_Ui, (int) K, d_E, (int) K, &zero, d_D, (int) K));
-        } else if (d_G01) {
+                &one, up.d_U, (int) K, d_E, (int) K, &zero, d_D, (int) K));
+        } else if (up.d_G01) {
             TS_CU_GOTO(cudaMemcpy(d_D, d_E, (size_t) nr * (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice));
             for (int64_t b = 0; b < K / 256; ++b) {
                 const int64_t c0 = b * 256;
                 TS_CB_GOTO(cublasSgemm(
                     cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                     128, (int) nr, 128,
-                    &one, d_G01 + (size_t) b * 128u * 128u, 128,
+                    &one, up.d_G01 + (size_t) b * 128u * 128u, 128,
                     d_E + (size_t) c0, (int) K,
                     &one, d_D + (size_t) (c0 + 128), (int) K));
             }
@@ -4350,13 +5450,6 @@ int ai4_v3_cuda_encode_tensor_twosided(
 #undef TS_CB_GOTO
 cleanup:
     if (elapsed_ms) *elapsed_ms = total_ms;
-    if (cublas) cublasDestroy(cublas);
-    if (d_P)   cudaFree(d_P);
-    if (d_Uo)  cudaFree(d_Uo);
-    if (d_Ui)  cudaFree(d_Ui);
-    if (d_G01) cudaFree(d_G01);
-    if (d_E)   cudaFree(d_E);
-    if (d_D)   cudaFree(d_D);
     return rc;
 }
 

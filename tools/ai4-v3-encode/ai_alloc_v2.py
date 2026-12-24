@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Hardened Smooth EB-FRCO v2 Bit-Allocation Planner (ai_alloc_v2.py).
+"""Empirical-Bayes Bit-Allocation Planner (ai_alloc_v2.py).
 
-Directly incorporates all 3 real-hardware RTX 3090 E21 findings from ENC_ALLOC_27B12G_REPORT.md:
-  1. Hessian / Block-LDLQ / imatrix-rescued quantization error ONLY (never unweighted RTN ΔW^2!).
+Design principles:
+  1. Hessian / Block-LDLQ / imatrix-weighted quantization error ONLY (never unweighted RTN dW^2).
   2. Long-context (seq_len >= 2048) multi-domain calibration hygiene firewall (special_token_frac <= 0.01,
-     e21_12gram_overlap == 0) + optional long-context readout floors (ssm_out / attn_output).
+     zero eval n-gram overlap) + optional long-context readout floors (ssm_out / attn_output).
   3. Depth-band stratified Empirical-Bayes shrinkage by (role, depth_band) with 4 depth quartiles
-     (eliminating the 1.30x -> 2.05x monotonic Probe/Fisher depth bias) + multi-domain dispersion penalty.
+     (eliminating monotonic Probe/Fisher depth bias) + multi-domain dispersion penalty.
 
 Outputs a verified recipe JSON directly consumable by tools/ai4-v3-encode/encode_v3_driver.py.
 """
@@ -152,7 +152,7 @@ class TensorItem:
 
 
 def validate_calibration_hygiene(meta: dict, allow_short_ctx: bool = False) -> None:
-    """Enforce ENC_ALLOC_27B12G_REPORT.md calibration firewall."""
+    """Enforce calibration corpus hygiene firewall."""
     seq_len = int(meta.get("seq_len", 0))
     special_frac = float(meta.get("special_token_frac", 1.0))
     e21_overlap = int(meta.get("e21_12gram_overlap", -1))
@@ -229,7 +229,7 @@ def fit_depth_band_eb_multipliers(
 
 
 def robust_domain_score(fisher_domains: Dict[str, float], lambda_disp: float = 0.25, tensor_name: str = "") -> float:
-    """Mean + lambda_disp * std across normalized domains (EB-FRCO dispersion penalty). Rejects NaN/Inf loudly."""
+    """Mean + lambda_disp * std across normalized domains (dispersion penalty). Rejects NaN/Inf loudly."""
     vals: List[float] = []
     for dom, raw_v in fisher_domains.items():
         v = float(raw_v)
@@ -344,8 +344,8 @@ def solve_mckp_budget(
 
 
 def run_self_test() -> int:
-    """Pure-CPU verification of all 3 ENC_ALLOC_27B12G_REPORT.md fixes."""
-    print("[ai_alloc_v2] Running self-test verifying all 3 ENC_ALLOC_27B12G_REPORT.md fixes...")
+    """Pure-CPU verification of calibration firewall, EB shrinkage, and allocation invariants."""
+    print("[ai_alloc_v2] Running self-test verifying calibration firewall and allocation invariants...")
 
     # 1. Hygiene firewall MUST reject unweighted RTN, short seq=512, high special_token_frac, and E21 overlap
     bad_cases = [
@@ -539,7 +539,7 @@ def resolve_candidate_for_k(name: str, raw_fmt: str, raw_nbytes: int, n_params: 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Hardened Smooth EB-FRCO v2 Bit-Allocation Planner")
+    ap = argparse.ArgumentParser(description="Empirical-Bayes Bit-Allocation Planner")
     ap.add_argument("--self-test", action="store_true", help="Run built-in CPU self-test")
     ap.add_argument("--stats-json", help="Input calibrated tensor stats JSON (must contain rescued errors + hygiene meta)")
     ap.add_argument("--max-bytes", type=int, help="Hard maximum payload bytes across allocatable tensors")

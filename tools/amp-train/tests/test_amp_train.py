@@ -46,6 +46,7 @@ GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q4_K = 12
 GGML_TYPE_Q6_K = 14
 GGML_TYPE_BF16 = 30
+GGML_TYPE_MXFP4 = 39
 GGML_TYPE_AIT5_U = 114
 GGML_TYPE_AIT4_U = 117
 GGML_TYPE_AIT4_U2_512 = 130
@@ -53,6 +54,8 @@ GGML_TYPE_AI65NL = 131
 GGML_TYPE_AI8H = 151
 GGML_TYPE_AIF25_V3 = 155
 GGML_TYPE_AIF25_V3_128 = 156
+GGML_TYPE_AIF35_V3 = 157
+GGML_TYPE_AIF35_V3_128 = 158
 
 AIT_MUL_4 = 0xAA73876B
 
@@ -153,6 +156,14 @@ def _make_valid_quant_bytes(lib, gtype: int, K: int, M: int, E: int = 1, seed: i
         for i in range(nb):
             struct.pack_into("<H", buf, i * 210 + 208, d_bits)
         return bytes(buf)
+    if gtype == GGML_TYPE_MXFP4:
+        # 17 bytes per 32-weight block: uint8 E8M0 exponent + qs[16] packed E2M1 nibbles
+        nb = (E * M * K) // 32
+        buf = bytearray(torch.randint(0, 255, (nb * 17,), generator=g, dtype=torch.uint8).numpy().tobytes())
+        exps = torch.randint(118, 126, (nb,), generator=g, dtype=torch.uint8).numpy()
+        for i in range(nb):
+            buf[i * 17] = int(exps[i])
+        return bytes(buf)
 
     # AI+ slab16 types: random bitstream + finite small FP16 scales in headers!
     raw = bytearray(torch.randint(0, 255, (slice_b * E,), generator=g, dtype=torch.uint8).numpy().tobytes())
@@ -180,6 +191,12 @@ def _make_valid_quant_bytes(lib, gtype: int, K: int, M: int, E: int = 1, seed: i
             elif gtype in (GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128):
                 span = 256 if gtype == GGML_TYPE_AIF25_V3 else 128
                 blkb = 1312 if span == 256 else 672
+                for sp in range(K // span):
+                    for r in range(16):
+                        struct.pack_into("<H", raw, slab_off + sp * blkb + 2 * r, d_bits)
+            elif gtype in (GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128):
+                span = 256 if gtype == GGML_TYPE_AIF35_V3 else 128
+                blkb = 1824 if span == 256 else 928
                 for sp in range(K // span):
                     for r in range(16):
                         struct.pack_into("<H", raw, slab_off + sp * blkb + 2 * r, d_bits)
@@ -230,10 +247,13 @@ def test_gradcheck_all_formats() -> None:
         (GGML_TYPE_AIT4_U2_512, 512, 16, 4),
         (GGML_TYPE_AIF25_V3, 256, 16, 4),
         (GGML_TYPE_AIF25_V3_128, 256, 16, 4),  # H128 at K=256 edge case!
+        (GGML_TYPE_AIF35_V3, 256, 16, 4),
+        (GGML_TYPE_AIF35_V3_128, 256, 16, 4),  # H128 at K=256 edge case!
         (GGML_TYPE_Q4_K, 256, 16, 4),
         (GGML_TYPE_Q6_K, 256, 16, 4),
         (GGML_TYPE_Q8_0, 128, 16, 4),
         (GGML_TYPE_BF16, 128, 16, 4),
+        (GGML_TYPE_MXFP4, 256, 16, 4),
     ]
 
     for idx, (gtype, K, M, R) in enumerate(cases):
@@ -301,7 +321,7 @@ def test_gradcheck_all_formats() -> None:
             y_ac = AmpGGUFLoRAFunction.apply(x32.detach(), a32.detach(), b32.detach(), None, h, 0, lin.lora_scale, AmpDType.F32, lib)
         assert float((y_ac.detach() - y_ref.detach()).abs().max()) / scale_y < 1e-5
 
-    print("[PASS] test_gradcheck_all_formats (11 AI+ & std types, FP64 gradcheck + FP32 parity + autocast + frozen input)")
+    print("[PASS] test_gradcheck_all_formats (14 AI+ & std types, FP64 gradcheck + FP32 parity + autocast + frozen input)")
 
 
 def test_moe_linear_and_embedding() -> None:
@@ -957,8 +977,64 @@ def test_cuda_bridge_if_available() -> None:
     print("[PASS] test_cuda_bridge_if_available (standalone 64MiB ws + 4-unit poison-slot CUDA offload parity + binder)")
 
 
+def test_aif35_v3_geometry_and_roundtrip_parity() -> None:
+    """Verify AIF35_V3 / AIF35_V3_128 Nano byte math, H128@K256 rule, and bit-exact ggml-aif35v3.c roundtrip."""
+    import ctypes
+
+    lib = load_amp_train_lib(prefer_cuda=False)
+    assert int(lib.amp_type_is_supported(GGML_TYPE_AIF35_V3)) == 1
+    assert int(lib.amp_type_is_supported(GGML_TYPE_AIF35_V3_128)) == 1
+    assert int(lib.amp_type_is_ai_plus(GGML_TYPE_AIF35_V3)) == 1
+    assert int(lib.amp_type_rot_block(GGML_TYPE_AIF35_V3, 768)) == 256
+    assert int(lib.amp_type_rot_block(GGML_TYPE_AIF35_V3_128, 256)) == 128
+    assert int(lib.amp_type_slab_rows(GGML_TYPE_AIF35_V3)) == 16
+    assert int(lib.amp_type_slice_nbytes(GGML_TYPE_AIF35_V3, 768, 4096)) == 1_400_832
+    assert int(lib.amp_type_slice_nbytes(GGML_TYPE_AIF35_V3, 4096, 768)) == 1_400_832
+    assert int(lib.amp_type_slice_nbytes(GGML_TYPE_AIF35_V3, 384, 32)) == 0
+
+    # When libggml-base.so is co-located next to libamp_train_cpu.so, test live C quantize + dequant parity!
+    lib_dir = Path(os.environ.get("AMP_TRAIN_CPU_LIB", os.environ.get("AMP_TRAIN_LIB", ""))).parent if (
+        os.environ.get("AMP_TRAIN_CPU_LIB") or os.environ.get("AMP_TRAIN_LIB")
+    ) else None
+    ggml_cands = [lib_dir / "libggml-base.so"] if lib_dir else []
+    ggml_cands.extend([ROOT / "build" / "bin" / "libggml-base.so", ROOT.parents[1] / "build" / "bin" / "libggml-base.so"])
+    ggml_so = next((p for p in ggml_cands if p.is_file()), None)
+    max_err = 0.0
+    if ggml_so is not None:
+        gb = ctypes.CDLL(str(ggml_so))
+        gb.ggml_quantize_chunk.argtypes = [
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+        ]
+        gb.ggml_quantize_chunk.restype = ctypes.c_size_t
+        gb.ggml_aif35_v3_dequantize_slab.argtypes = [
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+        ]
+        gb.ggml_aif35_v3_dequantize_slab.restype = ctypes.c_bool
+        g = torch.Generator().manual_seed(3503)
+        for gtype, K, M in ((GGML_TYPE_AIF35_V3, 256, 32), (GGML_TYPE_AIF35_V3_128, 384, 32)):
+            w = (torch.randn((M, K), generator=g, dtype=torch.float32) * 0.25).contiguous()
+            nb = int(lib.amp_type_slice_nbytes(gtype, K, M))
+            enc = torch.empty(nb, dtype=torch.uint8)
+            got_nb = int(gb.ggml_quantize_chunk(gtype, w.data_ptr(), enc.data_ptr(), 0, M, K, None))
+            assert got_nb == nb, f"{got_nb} != {nb}"
+            ref = torch.empty((M, K), dtype=torch.float32)
+            for sl in range(M // 16):
+                assert gb.ggml_aif35_v3_dequantize_slab(gtype, enc.data_ptr(), K, sl, ref[sl * 16].data_ptr())
+            out = torch.empty((M, K), dtype=torch.float32)
+            check_status(
+                lib,
+                lib.amp_dequant_rows_cpu(gtype, enc.data_ptr(), nb, K, M, 0, 0, M, 1, int(AmpDType.F32), out.data_ptr()),
+            )
+            err = float((out - ref).abs().max().item())
+            max_err = max(max_err, err)
+            assert err <= 1e-5, f"AIF35_V3 parity err={err} > 1e-5"
+    print(f"[PASS] test_aif35_v3_geometry_and_roundtrip_parity (ggml_so={'yes' if ggml_so else 'no'}, max_abs_err={max_err:.3e})")
+
+
 if __name__ == "__main__":
     test_gradcheck_all_formats()
+    test_aif35_v3_geometry_and_roundtrip_parity()
     test_moe_linear_and_embedding()
     test_poison_slot_hybrid_offload_modes()
     test_chunked_head_loss_exactness()

@@ -5,12 +5,14 @@
 //   mode 2: mixed-precision OUTCOLD (2.125 bpw) compressed cold tail + exact lazy-exit
 
 #include "common.cuh"
+#include "outcold-ai8h.cuh"
 
 #include <cstdint>
 
 extern bool g_ggml_cuda_hotcold_head_on;
+// [OUTCOLD] shares the split-head guards: planners that skip a hotcold head also skip an OUTCOLD head
 static inline bool ggml_cuda_hotcold_head_active() {
-    return g_ggml_cuda_hotcold_head_on;
+    return g_ggml_cuda_hotcold_head_on || g_ggml_cuda_outcold_on;
 }
 
 struct ggml_cuda_hotcold_stats {

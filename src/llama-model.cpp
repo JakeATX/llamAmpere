@@ -9,6 +9,9 @@
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-mtp-vocab-builtin.h"
+#include "llama-mtp-vocab.h"
+
+#include <fstream>
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -40,6 +43,9 @@
 
 #include <algorithm>
 #include <cassert>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <cctype>
 #include <cfloat>
 #include <cinttypes>
@@ -1691,6 +1697,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             return t->ne[0] % 256 != 0 ? t->ne[0] : 256;
         }
+        if (type == GGML_TYPE_S4G64) {
+            return axis == 1 ? 16 : (axis == 0 ? 64 : 1);
+        }
         if (type == GGML_TYPE_Q8_CR || type == GGML_TYPE_Q5_CR || type == GGML_TYPE_Q6_CR) {
             return axis == 0 ? 256 : 1;
         }
@@ -2896,6 +2905,7 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 
 static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
+static void llama_outcold_release(const llama_model * model, const ggml_tensor * output);
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_shared<impl>()) {
     if (params.tensor_borrow_from) {
@@ -3101,6 +3111,7 @@ llama_model::~llama_model() {
     ple_warm.reset();
     llama_head2_release(output);        // release two-stage head CUDA/host state before tearing down model buffers
     llama_hotcold_head_release(output); // release split hot/cold CUDA state before tearing down model buffers
+    llama_outcold_release(this, output); // [OUTCOLD] counters + cold copy (the last model using the head)
     // Unpin host experts before moe_bank unregister and before pimpl destroys backing buffers/mappings.
     // When a tensor borrower shares pimpl, ~impl() preserves the exact reverse teardown order.
     if (pimpl && pimpl.use_count() == 1) {
@@ -3429,8 +3440,12 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
 
 static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
 static bool llama_hotcold_head_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd);
+static bool llama_outcold_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd);
+static void llama_outcold_add_user(const llama_model * model, const ggml_tensor * output);
+static bool llama_outcold_is_prepared(const ggml_tensor * output);
 static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
+static void llama_outcold_release(const llama_model * model, const ggml_tensor * output);
 static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs);
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
@@ -3836,6 +3851,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // [PP-PIPE-BAL] Optional 50/50 transformer-layer split on 2-GPU -sm layer (LLAMA_MOE_CACHE_PP_PIPE_BAL=1, default OFF).
+    // Default auto-split includes the output head slot in act_gpu_layers, yielding e.g. 15/13 (54/46) on 28-layer Nano;
+    // shifting one layer to GPU1 balances pipelined stages at 14/14 (50/50). Confirm GPU1 <= 23,552 MiB before enabling.
+    if (all_zero && n_devices() == 2 && split_mode == LLAMA_SPLIT_MODE_LAYER &&
+            n_layer_loop_slots == 0 && i_gpu_start == 0 && act_gpu_layers == n_layer_all + 1 && n_layer_all >= 2) {
+        const char * bal_env = getenv("LLAMA_MOE_CACHE_PP_PIPE_BAL");
+        if (bal_env && bal_env[0] && atoi(bal_env) != 0) {
+            const int half = n_layer_all / 2;
+            splits[0] = (float(half) - 0.5f) / float(act_gpu_layers);
+            splits[1] = 1.0f;
+            if (!no_alloc()) {
+                LLAMA_LOG_WARN("%s: [PP-PIPE-BAL] balanced 2-GPU layer split: %d/%d transformer layers (output on %s; LLAMA_MOE_CACHE_PP_PIPE_BAL=1)\n",
+                        __func__, half, n_layer_all - half, ggml_backend_dev_name(devices.at(1).dev));
+            }
+        }
+    }
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -4397,12 +4428,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const char * pin_borrowed = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
     const bool private_dense = pin_borrowed && std::strcmp(pin_borrowed, "1") == 0 && !devices.empty() &&
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
+    const bool private_embd = !private_dense && llama_model_loader::embd_host_enabled() &&
+        ml.use_mmap && n_gpu_layers > 0 && !devices.empty() &&
+        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0 &&
+        (ml.get_weight("output.weight") != nullptr || ml.get_weight("output_tier_map") != nullptr);
 
     // Decide direct host expert placement before the loader maps or prefetches the file.
     auto ink_load = prepare_ink_host_load(*this, ml, n_gpu_layers, use_mlock);
     pimpl->ink_host = std::move(ink_load.state);
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram,
-            params.progress_callback, params.progress_callback_user_data);
+            params.progress_callback, params.progress_callback_user_data, private_embd);
     prefetch_remaining.store(ml.prefetch_remaining, std::memory_order_relaxed);
     pimpl->mappings.reserve(ml.mappings.size());
     pimpl->moe_arena = ml.load_moe_arena(params.progress_callback, params.progress_callback_user_data, params.fit_ram,
@@ -4624,6 +4659,106 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ml.mappings.clear();
     }
 
+    // [EMBD_HOST] Default ON (disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
+    // pin untied host-resident token_embd.weight read-only so small CUDA GET_ROWS lookups read zero-copy
+    // over PCIe with zero extra VRAM and no CPU graph split.
+    // Stored in pimpl->borrowed_host_locks so teardown unpins before ctxs_bufs and mappings are freed.
+    const bool output_is_cuda = n_gpu_layers > 0 && pimpl->dev_output.dev != nullptr &&
+            ggml_backend_dev_type(pimpl->dev_output.dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(pimpl->dev_output.dev)), "CUDA") == 0;
+    if (llama_model_loader::embd_host_enabled() && output_is_cuda && tok_embd != nullptr) {
+        const bool has_separate_output =
+                (output != nullptr && output != tok_embd && output->data != tok_embd->data &&
+                        std::strcmp(output->name, tok_embd->name) != 0) ||
+                output_tier[0] != nullptr;
+        const bool is_cuda_host = tok_embd->buffer != nullptr &&
+                std::strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(tok_embd->buffer)), "CUDA_Host") != nullptr;
+        // Host experts are page-locked later (ONEGRAPH, streaming). The embedding can share a page with them, and an
+        // overlapping registration is refused: Nano then lost ONEGRAPH and 15% of its decode speed.
+        const bool host_experts = std::any_of(tensors_by_name.begin(), tensors_by_name.end(), [](const auto & it) {
+            const ggml_tensor * t = it.second;
+            return it.first.find("_exps") != std::string::npos && t != nullptr && t->buffer != nullptr &&
+                    ggml_backend_buffer_is_host(t->buffer);
+        });
+        if (host_experts) {
+            LLAMA_LOG_INFO("%s: [EMBD_HOST] experts are in host RAM; skipping CUDA host pin for %s\n", __func__, tok_embd->name);
+        } else if (!has_separate_output) {
+            LLAMA_LOG_INFO("%s: [EMBD_HOST] tied or missing separate output head; skipping CUDA host pin for %s\n",
+                    __func__, tok_embd->name);
+        } else if (tok_embd->buffer == nullptr || !ggml_backend_buffer_is_host(tok_embd->buffer)) {
+            LLAMA_LOG_INFO("%s: [EMBD_HOST] %s is not in a host buffer (explicit override); skipping CUDA host pin\n",
+                    __func__, tok_embd->name);
+        } else if (is_cuda_host) {
+            LLAMA_LOG_INFO("%s: [EMBD_HOST] %s is in CUDA_Host buffer (already pinned); skipping duplicate host registration\n",
+                    __func__, tok_embd->name);
+        } else if (tok_embd->data != nullptr && tok_embd->ne[2] == 1 && tok_embd->ne[3] == 1 &&
+                tok_embd->nb[0] == ggml_type_size(tok_embd->type) &&
+                std::strcmp(tok_embd->name, "token_embd.weight") == 0 && !devices.empty() &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0) {
+            auto reg      = ggml_backend_dev_backend_reg(devices.front().dev);
+            auto contains = (bool (*)(const void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_contains");
+            auto pin_ro   = (bool (*)(void *, size_t))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_ro");
+            auto unpin    = (void (*)(void *))                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+            const size_t bytes = ggml_nbytes(tok_embd);
+            if (contains && contains(tok_embd->data, bytes)) {
+                LLAMA_LOG_INFO("%s: [EMBD_HOST] %s (%.1f MiB) already pinned for CUDA zero-copy GET_ROWS\n",
+                        __func__, tok_embd->name, bytes / 1048576.0);
+            } else if (pin_ro && unpin) {
+                void * pin_ptr  = tok_embd->data;
+                size_t pin_size = bytes;
+#if defined(__linux__)
+                // Align outward to OS page bounds only when fully covered by an owned mmap region.
+                const long pg_raw = sysconf(_SC_PAGESIZE);
+                if (pg_raw > 0 && bytes > 0) {
+                    const uintptr_t page  = (uintptr_t) pg_raw;
+                    const uintptr_t begin = (uintptr_t) tok_embd->data;
+                    if (bytes <= UINTPTR_MAX - begin && begin + bytes <= UINTPTR_MAX - (page - 1)) {
+                        const uintptr_t p_beg = begin & ~(page - 1);
+                        const uintptr_t p_end = (begin + bytes + page - 1) & ~(page - 1);
+                        for (const auto & mp : pimpl->mappings) {
+                            const uintptr_t m_beg = (uintptr_t) mp->addr();
+                            if (mp->size() <= UINTPTR_MAX - m_beg) {
+                                const uintptr_t m_end = m_beg + mp->size();
+                                if (p_beg >= m_beg && p_end <= m_end) {
+                                    pin_ptr  = (void *) p_beg;
+                                    pin_size = (size_t) (p_end - p_beg);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                const bool can_pin_rw = !ml.use_mmap || ml.token_embd_remapped_private;
+                auto pin_rw = can_pin_rw
+                        ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin")
+                        : nullptr;
+                auto pinned = std::make_unique<llama_borrowed_host_pin>();
+                void * pinned_ptr = nullptr;
+                // Windows charges the pinned bytes to the commit limit at the next GPU work: get the page-file room first
+                // (see llama_moe_og::pin_room), or the CUDA context can be lost.
+                const bool room = llama_moe_arena::commit_room(pin_size + ((size_t) 1 << 30), 15000);
+                if (room && pin_ro(pin_ptr, pin_size)) {
+                    pinned_ptr = pin_ptr;
+                } else if (room && pin_rw && pin_rw(pin_ptr, pin_size)) {
+                    pinned_ptr = pin_ptr;
+                }
+                if (pinned_ptr != nullptr) {
+                    pinned->data  = pinned_ptr;
+                    pinned->unpin = unpin;
+                    std::lock_guard<std::mutex> lock(pimpl->borrowed_host_mutex);
+                    pimpl->borrowed_host_locks.emplace(tok_embd, std::move(pinned));
+                    LLAMA_LOG_INFO("%s: [EMBD_HOST] pinned untied %s (%.1f MiB %s) for zero-copy CUDA GET_ROWS\n",
+                            __func__, tok_embd->name, bytes / 1048576.0, ggml_type_name(tok_embd->type));
+                } else {
+                    LLAMA_LOG_WARN("%s: [EMBD_HOST] failed to pin %s (%.1f MiB); falling back to CPU GET_ROWS%s\n",
+                            __func__, tok_embd->name, bytes / 1048576.0,
+                            ml.use_mmap ? " (try --load-mode none if driver rejects file-backed mmap)" : "");
+                }
+            }
+        }
+    }
+
     // fork [PLERAM] (Jake 12-04: the n-gram table belongs in host RAM, not VRAM and not read lazily from disk). The
     // lazily mapped qwen4exp per_layer_token_embd (14-22 GB) stays a CPU tensor at the same address; its pages are
     // replaced in place by anonymous RAM holding the same bytes, so every gather path is unchanged and no request ever
@@ -4728,7 +4863,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool head2_on   = llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
     const bool hotcold_on = !head2_on && llama_hotcold_head_prepare(this, output, tok_embd);
-    load_head_hotword((head2_on || hotcold_on) ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
+    const bool outcold_on = !head2_on && !hotcold_on &&
+                            (llama_outcold_prepare(this, output, tok_embd) || llama_outcold_is_prepared(output));
+    load_head_hotword((head2_on || hotcold_on || outcold_on) ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
 
     if (const char * q8p_env = getenv("GGML_CUDA_Q8P"); q8p_env != nullptr && atoi(q8p_env) != 0) {
         std::vector<ggml_context *> q8p_ctxs;
@@ -4915,6 +5052,148 @@ static void llama_hotcold_head_release(const ggml_tensor * output) {
     using release_fn = void (*)(const ggml_tensor *);
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     release_fn fn = reg ? (release_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_hotcold_head_release") : nullptr;
+    if (fn != nullptr) {
+        fn(output);
+    }
+}
+
+// prepared heads and the models that use them (the preparing model + models that borrow the head via tensor_borrow_from);
+// the last user to go releases the cold copy, so a lender freed before its borrower keeps the head consistent
+static std::mutex                                                      g_outcold_users_mu;
+static std::map<const ggml_tensor *, std::set<const llama_model *>>   g_outcold_users;
+
+static bool llama_outcold_is_prepared(const ggml_tensor * output) {
+    std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+    return output != nullptr && g_outcold_users.count(output) > 0;
+}
+
+static void llama_outcold_add_user(const llama_model * model, const ggml_tensor * output) {
+    std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+    auto it = g_outcold_users.find(output);
+    if (it != g_outcold_users.end()) {
+        it->second.insert(model);
+    }
+}
+
+// [OUTCOLD] GGML_CUDA_OUTCOLD=1 (default off): usage-ranked hot/cold AI8H output head, runtime only (no file change).
+// Hot rows (control/EOG, then the usage ranking: GGML_CUDA_OUTCOLD_RANK=<llama-mtp-vocab-v1 file> or the built-in calibrated
+// list for the tokenizer) keep their AI8H rows; cold rows get a 4-bit (or 2-bit) copy and are rescored exactly from the
+// original rows whenever they could matter (sampler top-k, or p >= e^-L). Knobs: GGML_CUDA_OUTCOLD_NHOT (65536),
+// _BITS (4|2), _Z (6), _L (12), _TOPK (20, counters only), _CMAX (4096), _VERIFY (0).
+static bool llama_outcold_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd) {
+    const char * env = getenv("GGML_CUDA_OUTCOLD");
+    if (env == nullptr || atoi(env) == 0 || model == nullptr || model->no_alloc()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+        if (g_outcold_users.count(output)) {
+            return false; // borrowed head, already prepared by the lender (user added at borrow time)
+        }
+    }
+    const char * why = nullptr;
+    if (output == nullptr || output == tok_embd) {
+        why = "no separate output head";
+    } else if (output->type != GGML_TYPE_AI8H) {
+        why = "only AI8H heads are supported (AI65NL heads: GGML_CUDA_Q4_HOTCOLD_HEAD)";
+    } else if (model->output_s != nullptr) {
+        why = "head has an external row scale tensor";
+    } else if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        why = "tensor split heads are not supported";
+    } else if (model->hadamard_rotations.count(output) || model->hadamard_inverses.count(output)) {
+        why = "the output head has an external Hadamard rotation";
+    } else if (getenv("LLAMA_D1_HEAD") && *getenv("LLAMA_D1_HEAD")) {
+        why = "LLAMA_D1_HEAD reads the head";
+    }
+    using prepare_fn = bool (*)(ggml_tensor *, const int32_t *, int64_t, int64_t, int, float, float, int, int, int);
+    prepare_fn fn = nullptr;
+    if (why == nullptr) {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        fn = reg ? (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_outcold_prepare") : nullptr;
+        if (fn == nullptr) {
+            why = "no CUDA backend";
+        }
+    }
+    if (why != nullptr) {
+        LLAMA_LOG_WARN("%s: GGML_CUDA_OUTCOLD=%s ignored: %s\n", __func__, env, why);
+        return false;
+    }
+    const auto env_f = [](const char * name, double def) {
+        const char * v = getenv(name);
+        return v && *v ? atof(v) : def;
+    };
+    const int64_t M       = output->ne[1];
+    const int64_t n_tok   = (int64_t) model->vocab.n_tokens();
+    const int64_t n_hot   = (int64_t) env_f("GGML_CUDA_OUTCOLD_NHOT", 65536.0);
+
+    std::vector<int32_t> hot_ids;
+    for (int64_t id = 0; id < std::min(M, n_tok); ++id) {
+        if (model->vocab.is_control((llama_token) id) || model->vocab.is_eog((llama_token) id)) {
+            hot_ids.push_back((int32_t) id);
+        }
+    }
+    std::string rank_src;
+    if (const char * rank = getenv("GGML_CUDA_OUTCOLD_RANK"); rank && *rank) {
+        try {
+            std::ifstream in(rank);
+            if (!in) {
+                throw std::runtime_error("cannot open the file");
+            }
+            const llama_mtp_vocab_map map = llama_mtp_vocab_read(in, n_tok);
+            if (map.n_vocab != n_tok) {
+                throw std::runtime_error("vocabulary size does not match the model");
+            }
+            hot_ids.insert(hot_ids.end(), map.ids.begin(), map.ids.end());
+            rank_src = rank;
+        } catch (const std::exception & ex) {
+            LLAMA_LOG_WARN("%s: GGML_CUDA_OUTCOLD ignored: GGML_CUDA_OUTCOLD_RANK=%s: %s\n", __func__, rank, ex.what());
+            return false;
+        }
+    } else {
+        const uint64_t fp = llama_model_tokenizer_fingerprint(model);
+        int32_t tag_hot = 0;
+        const llama_mtp_vocab_builtin * b = llama_mtp_vocab_builtin_find_tagged(fp, n_tok, llm_arch_name(model->arch), "nano64h", tag_hot);
+        if (b == nullptr) {
+            b = llama_mtp_vocab_builtin_find(fp, n_tok, llm_arch_name(model->arch), 0);
+        }
+        if (b != nullptr) {
+            const std::vector<int32_t> ids = llama_mtp_vocab_builtin_ids(*b);
+            hot_ids.insert(hot_ids.end(), ids.begin(), ids.end());
+            rank_src = b->name;
+        } else {
+            rank_src = "ascending token ids (no usage ranking for this tokenizer)";
+        }
+    }
+    if (!fn(output, hot_ids.data(), (int64_t) hot_ids.size(), n_hot, (int) env_f("GGML_CUDA_OUTCOLD_BITS", 4.0),
+            (float) env_f("GGML_CUDA_OUTCOLD_Z", 6.0), (float) env_f("GGML_CUDA_OUTCOLD_L", 12.0),
+            (int) env_f("GGML_CUDA_OUTCOLD_TOPK", 20.0), (int) env_f("GGML_CUDA_OUTCOLD_CMAX", 4096.0),
+            (int) env_f("GGML_CUDA_OUTCOLD_VERIFY", 0.0))) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+        g_outcold_users[output].insert(model);
+    }
+    LLAMA_LOG_INFO("%s: [OUTCOLD] on for %s (%" PRId64 " hot rows requested), hot ranking: %s\n", __func__, output->name, n_hot,
+                   rank_src.c_str());
+    return true;
+}
+
+static void llama_outcold_release(const llama_model * model, const ggml_tensor * output) {
+    if (output == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_outcold_users_mu);
+        auto it = g_outcold_users.find(output);
+        if (it == g_outcold_users.end() || it->second.erase(model) == 0 || !it->second.empty()) {
+            return;
+        }
+        g_outcold_users.erase(it);
+    }
+    using release_fn = void (*)(const ggml_tensor *);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    release_fn fn = reg ? (release_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_outcold_release") : nullptr;
     if (fn != nullptr) {
         fn(output);
     }
@@ -5609,6 +5888,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
             if (tn.tensor == LLM_TENSOR_OUTPUT) {
                 params.tensor_borrow_from->output_borrowed = true; // [HEADLOAN] a borrowed head is never lent
+                llama_outcold_add_user(this, donor);                 // [OUTCOLD] no-op unless the lender prepared it
             }
             tensors_by_name.emplace_back(donor->name, donor);
             return donor;
@@ -7267,6 +7547,10 @@ int32_t llama_model_placement_digest(const llama_model * model, char * buf, size
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
+}
+
+bool llama_model_dflash_has_selector(const llama_model * model) {
+    return model->dflash_selector_hidden != nullptr;
 }
 
 int32_t llama_model_n_head(const llama_model * model) {

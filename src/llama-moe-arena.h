@@ -79,6 +79,9 @@ struct llama_moe_arena {
     // Windows only: physical RAM minus the current commit charge, in MiB (-1 when unavailable). The budget for
     // private committed memory (VirtualLock, cudaHostAlloc, arenas); read-only file mappings do not consume it.
     static int64_t commit_headroom_mib();
+    // Windows only: makes sure `bytes` more can be committed, so that a system-managed page file grows now and not
+    // during the next driver call. Waits up to timeout_ms; false = no room. Other systems: always true.
+    static bool commit_room(size_t bytes, int timeout_ms);
     struct ram_view {
         uint64_t meminfo   = 0;          // MemAvailable
         uint64_t cgroup    = UINT64_MAX; // tightest group headroom; UINT64_MAX = no limit found

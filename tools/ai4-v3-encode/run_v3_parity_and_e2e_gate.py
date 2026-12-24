@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""M10 Verification Gate: CPU/GPU Parity, Multi-Chunk >32K Stress, Inkling 3D Experts, Hessians, PIS & Stale-Resume Guards.
+"""Verification Gate: CPU/GPU Parity, Multi-Chunk >32K Stress, Inkling 3D Experts, Hessians, PIS & Stale-Resume Guards.
 
 Modes:
   - Default (pure CPU, 0 GPU touch):
-      M10-1: gguf-py constants & GGML_QUANT_SIZES verification for types 131, 144, 152, 155, 156.
-      M10-2: ai_alloc_v2 --self-test, collect_hess_v3 --test-chunked-equiv, & Hessian NaN rejection.
-      M10-3: Qwen 3.5 2-layer E2E with real .triu.f32 Hessians (incl. ssm_alpha/beta/ssm_beta_alpha/attn_qkv_gate -> attn_in),
+      Step 1: gguf-py constants & GGML_QUANT_SIZES verification for types 131, 144, 152, 155, 156.
+      Step 2: ai_alloc_v2 --self-test, collect_hess_v3 --test-chunked-equiv, & Hessian NaN rejection.
+      Step 3: Qwen 3.5 2-layer E2E with real .triu.f32 Hessians (incl. ssm_alpha/beta/ssm_beta_alpha/attn_qkv_gate -> attn_in),
              all negative preflight guards (exact error substring assertions), AIT metadata & GGUFReader checks,
              Hessian-not-dropped check, bit-exact resume, stale-resume negative tests (modified source & enc-bin),
              mid-tensor 1-slab corruption catch, and Qwen 3.5 positive --enable-pis (post_attention_norm + attn_norm).
-      M10-4: Inkling 2 Mini 3D expert E2E with collector_stem()-named Hessians (ffn_gate_up_exps, ffn_down_exps),
+      Step 4: Inkling 2 Mini 3D expert E2E with collector_stem()-named Hessians (ffn_gate_up_exps, ffn_down_exps),
              U2-on-3D-expert negative preflight, and Inkling positive --enable-pis.
-      M10-5: CLI zero-weight & oversized-Hessian guards, >32,768-row driver chunking test (33,024x128 AI65NL,
+      Step 5: CLI zero-weight & oversized-Hessian guards, >32,768-row driver chunking test (33,024x128 AI65NL,
              100% 2,064-slab verify), and M=512 K=5120 realistic-shape encode+dequant check.
   - --gpu (for dedicated GPU gate job ONLY — never run on occupied local cards):
       Also runs ai4-v3-encode --parity-check on GPU vs CPU at M=512 K=5120 and M=33024 K=5120.
@@ -119,7 +119,7 @@ def assert_fails_with(cmd: List[str], expected_substrings: List[str], tag: str) 
 
 
 def check_gguf_py_constants() -> None:
-    print("[M10-1] Checking gguf-py constants & GGML_QUANT_SIZES...", flush=True)
+    print("[GATE-1] Checking gguf-py constants & GGML_QUANT_SIZES...", flush=True)
     expected_types = {
         "AI65NL":       (131, (128, 106)),
         "AI8H":         (144, (128, 130)),
@@ -145,7 +145,7 @@ def check_gguf_py_constants() -> None:
 
 
 def check_alloc_and_collector(run_dir: Path) -> None:
-    print("[M10-2] Running ai_alloc_v2 --self-test, collect_hess_v3 --test-chunked-equiv & NaN guard...", flush=True)
+    print("[GATE-2] Running ai_alloc_v2 --self-test, collect_hess_v3 --test-chunked-equiv & NaN guard...", flush=True)
     for script, flag in [
         (TOOLS_DIR / "ai_alloc_v2.py", "--self-test"),
         (TOOLS_DIR / "collect_hess_v3.py", "--test-chunked-equiv"),
@@ -167,7 +167,7 @@ def check_alloc_and_collector(run_dir: Path) -> None:
 
 
 def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only: bool) -> None:
-    print("[M10-3] Running Qwen3.5 2-layer E2E (Hessians, stale-resume, corruption catch, Qwen3.5 PIS)...", flush=True)
+    print("[GATE-3] Running Qwen3.5 2-layer E2E (Hessians, stale-resume, corruption catch, Qwen3.5 PIS)...", flush=True)
     rng = np.random.default_rng(20261128)
     sub = run_dir / "qwen35"
     sub.mkdir(parents=True, exist_ok=True)
@@ -182,7 +182,7 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
     tensors = [
         ("token_embd.weight",            w(256, 640), 30),
         ("output.weight",                w(256, 640), 30),
-        # Layer 0: GDN-style with ssm_alpha, ssm_beta, ssm_beta_alpha, attn_qkv_gate (Major #2!)
+        # Layer 0: GDN-style with ssm_alpha, ssm_beta, ssm_beta_alpha, attn_qkv_gate
         ("blk.0.attn_norm.weight",       nrm(640),    0),
         ("blk.0.attn_qkv.weight",        w(64, 640),  30),
         ("blk.0.attn_qkv_gate.weight",   w(32, 640),  30),
@@ -343,7 +343,7 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
     kv_keys = [k for k, _ in hdr["kv_entries"]]
     assert len(kv_keys) == len(set(kv_keys)), "Duplicate KV keys!"
 
-    # Verify EVERY shard recorded actual_htag == "fullH" (Hessian NOT dropped — Major #1!)
+    # Verify EVERY shard recorded actual_htag == "fullH" (Hessian NOT dropped)
     owned_dirs = list(spool_parent.glob(".ai4_v3_enc_run_*"))
     assert len(owned_dirs) == 1
     shards_dir = owned_dirs[0] / "shards"
@@ -513,7 +513,7 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
             fcntl.flock(fl_wd.fileno(), fcntl.LOCK_UN)
     print("  [PASS] Dual lock contention guards (OUTPUT PATH LOCKED + WORK DIRECTORY LOCKED) verified.", flush=True)
 
-    # --- Negative Mid-Tensor 1-Slab Corruption Test (MAJOR #3): Corrupt slab #4 of blk.1.ffn_gate (8 slabs total) ---
+    # --- Negative Mid-Tensor 1-Slab Corruption Test: Corrupt slab #4 of blk.1.ffn_gate (8 slabs total) ---
     corrupt_gguf = sub / "corrupt_mid_slab.gguf"
     shutil.copy2(out_gguf, corrupt_gguf)
     chdr = drv.read_gguf_header(str(corrupt_gguf))
@@ -549,7 +549,7 @@ def check_qwen35_2layer_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only
 
 
 def check_inkling_3d_experts_e2e(enc_bin: str, lib_ggml: str, run_dir: Path, cpu_only: bool) -> None:
-    print("[M10-4] Running Inkling 2 Mini 2-layer E2E (shared-norm blk.0 + split-norm blk.5, attn_in/k/v, 3D experts, PIS)...", flush=True)
+    print("[GATE-4] Running Inkling 2 Mini 2-layer E2E (shared-norm blk.0 + split-norm blk.5, attn_in/k/v, 3D experts, PIS)...", flush=True)
     rng = np.random.default_rng(20261129)
     sub = run_dir / "inkling2"
     sub.mkdir(parents=True, exist_ok=True)
@@ -779,7 +779,7 @@ def check_cli_guards_chunk32k_and_parity(
     run_dir: Path,
     gpu_mode: bool,
 ) -> None:
-    print("[M10-5] Running CLI guards, >32,768-row driver chunking test, and realistic shape checks...", flush=True)
+    print("[GATE-5] Running CLI guards, >32,768-row driver chunking test, and realistic shape checks...", flush=True)
     sub = run_dir / "parity"
     sub.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -868,14 +868,14 @@ def check_cli_guards_chunk32k_and_parity(
 
 def main() -> int:
     if not __debug__:
-        raise RuntimeError("REFUSING to run M10 gate under python -O (assert statements are stripped!)")
-    ap = argparse.ArgumentParser(description="M10 Format Finalization Parity & E2E Gate")
+        raise RuntimeError("REFUSING to run parity/E2E gate under python -O (assert statements are stripped!)")
+    ap = argparse.ArgumentParser(description="Format Parity & E2E Gate")
     ap.add_argument("--enc-bin", required=True, help="Path to ai4-v3-encode binary")
     ap.add_argument("--lib-ggml", required=True, help="Path to libggml-base.so")
     ap.add_argument("--work-dir", required=True, help="Existing parent directory (owned temp subdir created inside; parent NEVER deleted)")
     ap.add_argument("--gpu", action="store_true", help="Enable GPU parity-check (run ONLY on dedicated GPU job!)")
     args = ap.parse_args()
-    print(f"[M10_GATE_CMD] {' '.join(sys.argv)}", flush=True)
+    print(f"[GATE_CMD] {' '.join(sys.argv)}", flush=True)
 
     work_parent = Path(args.work_dir).resolve()
     work_parent.mkdir(parents=True, exist_ok=True)
@@ -896,8 +896,8 @@ def main() -> int:
         if passed and marker.is_file():
             shutil.rmtree(run_dir)
         elif not passed:
-            print(f"[M10_GATE_FAIL] Preserving failed gate evidence directory: {run_dir}", file=sys.stderr, flush=True)
-    print(f"[M10_GATE_PASS] All checks passed cleanly in {time.time() - t0:.1f}s!", flush=True)
+            print(f"[GATE_FAIL] Preserving failed gate evidence directory: {run_dir}", file=sys.stderr, flush=True)
+    print(f"[GATE_PASS] All checks passed cleanly in {time.time() - t0:.1f}s!", flush=True)
     return 0
 
 

@@ -2,10 +2,30 @@
 
 #include "ai4_v3_encode.h"
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 struct ai4_v3_tile_diag {
     const std::vector<float> * host = nullptr;
     float * device = nullptr;
 };
+
+static inline bool aif25_fast_enc_parse(const char * env) {
+    return !(env && std::strcmp(env, "0") == 0);
+}
+
+inline bool aif25_fast_enc_enabled() {
+    const bool enabled = aif25_fast_enc_parse(std::getenv("LLAMA_AIF25_FAST_ENC"));
+    if (!enabled) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr, "[ai4-v3-encode] LLAMA_AIF25_FAST_ENC=0: AIF25 fast encoder path disabled; using full-history fallback\n");
+        }
+    }
+    return enabled;
+}
 
 static inline const std::vector<float> & ai4_v3_aitk_diagonal(const ai4_v3_hess_plan & plan, bool use_blk8) {
     return use_blk8 && !plan.D_tile8_blk8.empty() ? plan.D_tile8_blk8 : plan.D_tile8;
@@ -23,15 +43,36 @@ static inline bool aif25_needs_full_history(const float * diag) {
 // A caller-supplied AITk plan can put the BLK8 diagonal in the ordinary slot even when sbw is zero.
 static inline bool aif25_chunk_diagonal(
         const ai4_v3_tile_diag & base, const ai4_v3_tile_diag & sub16, int sbw, size_t ch,
-        const float * & device, bool & full_history) {
-    const auto * diag = sbw == 0 ? &base : sbw == 16 ? &sub16 : nullptr;
+        const float * & device, bool & full_history, bool fast_enc = true,
+        const ai4_v3_tile_diag * sub8 = nullptr) {
+    const auto * diag = sbw == 0 ? &base : (sbw == 16 ? &sub16 : (sbw == 8 ? sub8 : nullptr));
     device = nullptr;
-    full_history = false;
+    full_history = !fast_enc;
     if (diag && diag->device) {
         if (!diag->host || diag->host->size() / 128 <= ch) return false;
         device = diag->device + ch * 128;
-        full_history = aif25_needs_full_history(diag->host->data() + ch * 128);
+        if (fast_enc) full_history = aif25_needs_full_history(diag->host->data() + ch * 128);
     }
+    return true;
+}
+
+struct aif25_chunk_dispatch {
+    const float * device = nullptr;
+    bool full_history = false;
+    bool use_edges = true;
+};
+
+// Keep predecoded edge-table lookup decoupled from full_history so negative-diagonal chunks retain
+// predecoded edges when fast_enc is enabled and decode on the fly only when disabled.
+static inline bool aif25_select_chunk_dispatch(
+        const ai4_v3_tile_diag & base, const ai4_v3_tile_diag & sub16, int sbw, size_t ch,
+        bool fast_enc, aif25_chunk_dispatch & out,
+        const ai4_v3_tile_diag * sub8 = nullptr) {
+    out = aif25_chunk_dispatch{};
+    if (!aif25_chunk_diagonal(base, sub16, sbw, ch, out.device, out.full_history, fast_enc, sub8)) {
+        return false;
+    }
+    out.use_edges = fast_enc;
     return true;
 }
 

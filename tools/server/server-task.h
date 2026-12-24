@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "pit.h"
 #include "llama.h"
 #include "prompt-cache-admission.h"
 
@@ -126,6 +127,7 @@ struct task_params {
 
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
+    bool pit                 = false; // served-distribution calibration gate: per-token PIT values in the final response (needs LLAMA_SERVER_PIT=1)
 
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
@@ -149,6 +151,16 @@ struct task_params {
 
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
+
+    // [FUREUSE] the chat request ends with a user message (a new turn, not a tool result); set only with LLAMA_CKPT_FUREUSE=1
+    bool fureuse_turn_start = false;
+
+    // [KEEPTHINK] the chat parse put earlier reasoning back (LLAMA_SERVER_KEEP_THINKING=1); 0 = not engaged
+    int32_t keepthink_n_reinserted = 0;
+    int32_t keepthink_n_added      = 0; // prompt tokens added by the re-inserted reasoning
+    int32_t keepthink_n_without    = 0; // prompt tokens the client's own messages render to
+    int32_t keepthink_n_diverge    = 0; // common prefix of the two prompts (where the stripped prompt leaves the cache)
+    int32_t keepthink_id_slot      = -1;
 
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
@@ -419,6 +431,7 @@ struct completion_token_output {
         float prob;
     };
     std::vector<prob_info> probs;
+    common_pit_value pit; // served-distribution calibration gate (only set while task_params::pit is active)
 
     json to_json(bool post_sampling_probs) const;
 
@@ -450,6 +463,16 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
+
+    // served-distribution calibration gate (task_params::pit): one entry per generated token, in order
+    bool pit_on = false;
+    bool pit_active = false; // computed for this request (false: asked for, but not computed; see pit_note)
+    std::string pit_note; // what distribution the values refer to, or why the request's sampler chain could not be replayed
+    std::vector<common_pit_value> pit_log;
+    uint64_t pit_rows_full = 0, pit_rows_topk = 0; // which verify rows the values came from
+    bool     pit_mb_on = false;                    // mode-biased acceptance requested for this slot
+    uint64_t pit_pq_pos = 0, pit_pq_mb_kept = 0, pit_pq_extra = 0; // the sampler's direct p/q counters
+    json pit_to_json() const;
     std::vector<std::string>  response_fields;
 
     task_params generation_params;
@@ -478,11 +501,14 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        keepthink_attach(); // [KEEPTHINK]
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
     }
+
+    void keepthink_attach() const; // [KEEPTHINK] hand the parsed reply to the reasoning store
 
     json to_json_non_oaicompat();
 

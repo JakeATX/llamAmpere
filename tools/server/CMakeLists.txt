@@ -15,6 +15,9 @@ add_library(${TARGET} STATIC
     server-prefix-borrow.h
     server-prefix-radix.cpp
     server-prefix-radix.h
+    server-park.cpp
+    server-park.h
+    server-park-arena.h
     server-numerics-probe.cpp
     server-numerics-probe.h
     server-eval-cache.cpp
@@ -39,6 +42,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-heat-gate.cpp
     server-heat-gate.h
+    server-keepthink.cpp
+    server-keepthink.h
 )
 
 if (BUILD_SHARED_LIBS)

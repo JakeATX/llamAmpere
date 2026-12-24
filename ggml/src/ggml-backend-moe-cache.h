@@ -282,6 +282,9 @@ static const enum ggml_type ggml_moe_cache_types[] = {
     // AIF25_V3 / AIF25_V3_128 (CUDA SM >= 8.0 slot-table IMMA GEMV via ggml_cuda_moe_aif25_v3_table_mmv)
     GGML_TYPE_AIF25_V3,
     GGML_TYPE_AIF25_V3_128,
+    // AIF35_V3 / AIF35_V3_128 (CUDA SM >= 8.0 slot-table IMMA GEMV via ggml_cuda_moe_aif35_v3_table_mmv)
+    GGML_TYPE_AIF35_V3,
+    GGML_TYPE_AIF35_V3_128,
 };
 
 static inline int ggml_moe_cache_wtype_count(void) {
@@ -299,7 +302,7 @@ static inline int ggml_moe_cache_wtype_supported(int wtype) {
     return 0;
 }
 
-// AI+ and AIF25_V3 experts (~180-400 KiB per expert) have fast CUDA slot-table
+// AI+, AIF25_V3, and AIF35_V3 experts (~180-550 KiB per expert) have fast CUDA slot-table
 // GEMV kernels and remain cacheable below the generic 512 KiB admission floor
 // unless a minimum expert size was explicitly configured.
 static inline int ggml_moe_cache_wtype_waives_min_expert_bytes(int wtype) {
@@ -316,6 +319,8 @@ static inline int ggml_moe_cache_wtype_waives_min_expert_bytes(int wtype) {
         case GGML_TYPE_AIT4_U2_512:
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128:
+        case GGML_TYPE_AIF35_V3:
+        case GGML_TYPE_AIF35_V3_128:
             return 1;
         default:
             return 0;

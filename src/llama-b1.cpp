@@ -42,7 +42,8 @@ bool llama_b1::nano_prefill_eligible(const llama_model & model, const llama_cpar
         cparams.causal_attn,
         cparams.embeddings,
         cparams.training,
-        cparams.n_seq_max);
+        cparams.n_seq_max,
+        nano_mu_enabled());
 }
 
 bool llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams) {
@@ -60,7 +61,32 @@ bool llama_model_nano_b1_eligible(const struct llama_model * model, const struct
         cparams->attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL,
         cparams->embeddings,
         /*training=*/false,
-        cparams->n_seq_max);
+        cparams->n_seq_max,
+        llama_b1::nano_mu_enabled());
+}
+
+bool llama_nano_b1_mu_enabled() {
+    return llama_b1::nano_mu_enabled();
+}
+
+int64_t llama_nano_b1_mu_min_tokens() {
+    return llama_b1::nano_mu_min_tokens();
+}
+
+int64_t llama_nano_b1_mu_writer_min_tokens() {
+    return llama_b1::nano_mu_writer_min_tokens();
+}
+
+int64_t llama_nano_b1_mu_pass_tokens(int64_t remaining) {
+    return llama_b1::nano_mu_pass_tokens(remaining);
+}
+
+int64_t llama_nano_b1_tail_tokens() {
+    return llama_b1::nano_tail_tokens();
+}
+
+bool llama_nano_b1_mu_yield_writers() {
+    return llama_b1::nano_mu_yield_writers();
 }
 
 // Saturate the final loan, not free-minus-keep: a full expert cache may

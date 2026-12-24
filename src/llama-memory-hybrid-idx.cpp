@@ -321,19 +321,27 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                                 type_k == GGML_TYPE_TQ5_0    || type_k == GGML_TYPE_TQ6_0;
         ggml_type type_k_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_k;
         ggml_type type_v_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_v; // no V rows are cached
-        // NemoChonk: the model's indexer keys are FP8 (dsa.fp8_indexer), Jake 12-17: 8-bit indexer keys on every target.
-        // Q8_0 / Q4_0 have GET_ROWS / SET_ROWS kernels and lightning-indexer scorers on CUDA and CPU, and are not
-        // rotating types, so they sit cleanly beside an SJ-KVaRN attention cache. LLAMA_NC_IDX_TYPE=f16|q4_0 overrides
-        // the default Q8_0.
+        // NemoChonk: indexer keys are 8-bit in the reference model (dsa.fp8_indexer; Jake 12-17: Q8_0 default on every target).
+        // Q8_0 and Q4_0 both have GET_ROWS / SET_ROWS kernels and Ampere INT8 TC / DP4A lightning-indexer scorers on CUDA
+        // (plus CPU reference support), and are non-rotating so they sit cleanly beside an SJ-KVaRN 4/4 attention cache.
+        // Opt-in override: LLAMA_NANO_IDX_KV_TYPE=f16|q8_0|q4_0 (legacy LLAMA_NC_IDX_TYPE also honored when unset).
         if (model.arch == LLM_ARCH_NEMOCHONK) {
-            const char * e = std::getenv("LLAMA_NC_IDX_TYPE");
-            const bool want_f16 = e != nullptr && std::strcmp(e, "f16") == 0;
-            const bool want_q4  = e != nullptr && std::strcmp(e, "q4_0") == 0;
-            const bool q8_ok    = model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0;
-            const bool q4_ok    = model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q4_0) == 0;
-            type_k_idx = type_v_idx = want_f16 ? GGML_TYPE_F16
-                                    : (want_q4 && q4_ok) ? GGML_TYPE_Q4_0
-                                    : q8_ok ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            const char * env_nano = std::getenv("LLAMA_NANO_IDX_KV_TYPE");
+            const char * env_nc   = std::getenv("LLAMA_NC_IDX_TYPE");
+            bool invalid_env = false;
+            bool unaligned   = false;
+            const ggml_type nc_type = llama_nano_idx_kv_type_parse(
+                    env_nano, env_nc, model.hparams.indexer_head_size, &invalid_env, &unaligned);
+            const char * active_env_name = (env_nano && env_nano[0]) ? "LLAMA_NANO_IDX_KV_TYPE" : "LLAMA_NC_IDX_TYPE";
+            const char * active_env_val  = (env_nano && env_nano[0]) ? env_nano : (env_nc ? env_nc : "");
+            if (invalid_env) {
+                LLAMA_LOG_WARN("%s: ignoring invalid %s='%s' (valid: f16|q8_0|q4_0); using %s\n",
+                        __func__, active_env_name, active_env_val, ggml_type_name(nc_type));
+            } else if (unaligned) {
+                LLAMA_LOG_WARN("%s: %s='%s' requires indexer_head_size (%u) divisible by block size; falling back to %s\n",
+                        __func__, active_env_name, active_env_val, model.hparams.indexer_head_size, ggml_type_name(nc_type));
+            }
+            type_k_idx = type_v_idx = nc_type;
         }
         const bool      unified_idx = unified && !sj_kvarn.enabled();
 

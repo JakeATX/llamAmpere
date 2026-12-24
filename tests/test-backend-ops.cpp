@@ -27,6 +27,7 @@
 #include "ggml-inksjd128.h"
 #include "ggml-ai4-decode.h"
 #include "ggml-ai8h.h"
+#include "ggml-s4g64.h"
 #include "ggml-nano-q8mv.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
@@ -1828,7 +1829,8 @@ struct test_case {
                 }
             }
 
-            if ((t1->op == GGML_OP_FLASH_ATTN_EXT || t1->op == GGML_OP_CONCAT || t1->op == GGML_OP_MUL_MAT_ID || ud->tc->dump_hash()) &&
+            if ((t1->op == GGML_OP_FLASH_ATTN_EXT || t1->op == GGML_OP_CONCAT || t1->op == GGML_OP_MUL_MAT_ID || ud->tc->dump_hash() ||
+                    (getenv("GGML_TEST_DUMP_HASH_ALL") && atoi(getenv("GGML_TEST_DUMP_HASH_ALL")) != 0)) && // _ALL: every op (flag-on vs flag-off bit-identity runs, e.g. GGML_CUDA_UNARY_VEC)
                     getenv("GGML_TEST_DUMP_HASH")) { // CONCAT: multi-stream SJ-KVaRN cases
                 // raw backend1 output bytes (FNV-1a 64) for bit-identity checks between two builds
                 std::vector<uint8_t> raw(ggml_nbytes(t1));
@@ -2854,6 +2856,12 @@ struct test_dspine_draft_mmq_few : public test_case {
         if (mode == 4) {
             return draft_tag > 0 && n >= 5;
         }
+        if (mode == 0) { // LLAMA_G15_VERIFY_MMA=1: untagged Q4_K / IQ4_XS, 4..16 columns (type minimum: Q4_K 4, IQ4_XS 6)
+            const char * g = getenv("LLAMA_G15_VERIFY_MMA");
+            const char * x = getenv("GGML_CUDA_MMQ_EXACT");
+            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n <= 16 &&
+                ((type_a == GGML_TYPE_Q4_K && n >= 4) || (type_a == GGML_TYPE_IQ4_XS && n >= 6));
+        }
         return mode == 3 && draft_tag > 0;
     }
 
@@ -3097,6 +3105,24 @@ struct test_glu : public test_case {
             bool swapped = false)
         : op(op), type(type), ne_a(ne_a), v(v), swapped(swapped) {}
 
+    // [UNARY-VEC] GGML_TEST_UNARY_REQUIRE=1: with GGML_CUDA_UNARY_VEC=1 the GLU kernel takes the vector path for any
+    // whole-vector row width and stride (including the offset-0 padded view v=1, whose stride is 3*ne_a[0]), except for
+    // odd widths, out-of-range row/vector counts, and SWIGLU_OAI / SWIGLU_CLAMP (which have their own kernels); otherwise it must not
+    bool vec_engages() const {
+        const int V = type == GGML_TYPE_F32 ? 4 : 8;
+        const int64_t nc = ne_a[0] / 2;
+        const int64_t o = (v & 1) ? 3 * ne_a[0] : ne_a[0];
+        const int64_t nrows = ne_a[1] * ne_a[2] * ne_a[3];
+        return op != GGML_GLU_OP_SWIGLU_OAI && op != GGML_GLU_OP_SWIGLU_CLAMP && ne_a[0] % 2 == 0 && nc % V == 0 && o % V == 0 && nc / V <= INT_MAX && nrows <= 65535;
+    }
+    static bool env_on(const char * name) { const char * e = getenv(name); return e != nullptr && atoi(e) != 0; }
+    const char * required_fusion() override {
+        return env_on("GGML_TEST_UNARY_REQUIRE") && env_on("GGML_CUDA_UNARY_VEC") && vec_engages() ? "unary_gated_vec" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return env_on("GGML_TEST_UNARY_REQUIRE") && !(env_on("GGML_CUDA_UNARY_VEC") && vec_engages()) ? "unary_gated_vec" : nullptr;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
         if (v & 1) {
@@ -3122,6 +3148,63 @@ struct test_glu : public test_case {
             // test extended range of values to check for NaNs in GELU
             init_tensor_uniform(t, -150.f, 150.f);
         }
+    }
+};
+
+// [UNARY-VEC] fused unary + MUL whose MUL output is an in-place view with a padded row stride (the fused kernels write rows
+// packed, so this fusion must decline): every row of y is checked against the CPU, padding included in the base tensor.
+struct test_unary_mul_inplace_padded : public test_case {
+    const ggml_type type;
+    const int64_t n, rows;
+    ggml_tensor * base_t = nullptr;
+    test_unary_mul_inplace_padded(ggml_type type, int64_t n, int64_t rows) : type(type), n(n), rows(rows) {}
+    std::string op_desc(ggml_tensor *) override { return "SILU_MUL_INPLACE_PADDED"; }
+    std::string vars() override { return VARS_TO_STR3(type, n, rows); }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * base = ggml_new_tensor_2d(ctx, type, 2*n, rows);
+        base_t             = base;
+        ggml_tensor * b    = ggml_view_2d(ctx, base, n, rows, base->nb[1], 0);
+        ggml_tensor * a    = ggml_new_tensor_2d(ctx, type, n, rows);
+        ggml_tensor * y    = ggml_mul_inplace(ctx, b, ggml_silu(ctx, a));
+        ggml_set_name(y, "out");
+        return y;
+    }
+    // the padding columns [n, 2n) of every row of the base tensor hold a sentinel that must survive
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<uint8_t> raw(ggml_nbytes(base_t));
+        ggml_backend_tensor_get(base_t, raw.data(), 0, raw.size());
+        for (int64_t r = 0; r < rows; ++r) {
+            memset(raw.data() + r*base_t->nb[1] + n*ggml_type_size(type), 0xA5, n*ggml_type_size(type));
+        }
+        ggml_backend_tensor_set(base_t, raw.data(), 0, raw.size());
+    }
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        std::vector<uint8_t> raw(ggml_nbytes(base_t));
+        ggml_backend_tensor_get(base_t, raw.data(), 0, raw.size());
+        for (int64_t r = 0; r < rows; ++r) {
+            const uint8_t * pad = raw.data() + r*base_t->nb[1] + n*ggml_type_size(type);
+            for (size_t i = 0; i < n*ggml_type_size(type); ++i) {
+                if (pad[i] != 0xA5) {
+                    fprintf(stderr, "padding of row %lld overwritten (byte %zu = 0x%02x)\n", (long long) r, i, pad[i]);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // GGML_TEST_UNARY_REQUIRE=1: the fused unary+MUL must decline (no gated vector launch); the lone SILU runs the vector kernel
+    // with GGML_CUDA_UNARY_VEC=1 when the element count is a whole number of vectors
+    const char * required_fusion() override {
+        const char * rq = getenv("GGML_TEST_UNARY_REQUIRE"); const char * on = getenv("GGML_CUDA_UNARY_VEC");
+        const int V = type == GGML_TYPE_F32 ? 4 : 8;
+        return rq && atoi(rq) != 0 && on && atoi(on) != 0 && (n*rows) % V == 0 ? "unary_vec" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        const char * rq = getenv("GGML_TEST_UNARY_REQUIRE");
+        return rq && atoi(rq) != 0 ? "unary_gated_vec" : nullptr;
     }
 };
 
@@ -19402,6 +19485,39 @@ struct test_mul_mat_frows : public test_mul_mat {
     }
 };
 
+// [MMVF-SKINNY] narrow F16/BF16 weights at 9..16 columns (GGML_TEST_SKINNY=1 adds the cases). GGML_TEST_SKINNY_REQUIRE=1 fails a
+// case when GGML_CUDA_MMVF_SKINNY=1 is set but the skinny route did not run (it declines multiples of 32 rows: mul_mat_f takes those).
+struct test_mul_mat_skinny : public test_mul_mat {
+    test_mul_mat_skinny(ggml_type type, int64_t m, int64_t n, int64_t k, int64_t k_v = 0)
+        : test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, k_v) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",skinny=1";
+    }
+
+    // arch-independent shapes only (mul_mat_f availability depends on the GPU): required where rows % 32 != 0 (mul_mat_f always
+    // declines), forbidden where the route's own limits refuse (flag off, rows > 64, columns outside 9..16, k % 8 != 0)
+    bool must_engage() const {
+        return m <= 64 && n >= 9 && n <= 16 && m % 32 != 0 && k % 8 == 0;
+    }
+    bool must_decline() const {
+        return m > 64 || n < 9 || n > 16 || k % 8 != 0;
+    }
+
+    const char * required_fusion() override {
+        const char * on      = getenv("GGML_CUDA_MMVF_SKINNY");
+        const char * require = getenv("GGML_TEST_SKINNY_REQUIRE");
+        return on != nullptr && atoi(on) != 0 && require != nullptr && atoi(require) != 0 && must_engage() ? "skinny" : nullptr;
+    }
+
+    const char * forbidden_fusion() override {
+        const char * on = getenv("GGML_CUDA_MMVF_SKINNY");
+        const char * require = getenv("GGML_TEST_SKINNY_REQUIRE");
+        const bool flag = on != nullptr && atoi(on) != 0;
+        return require != nullptr && atoi(require) != 0 && (!flag || must_decline()) ? "skinny" : nullptr;
+    }
+};
+
 // Compare the same exactly representable weights through both GPU storage types.
 // CPU agreement alone cannot establish identical GPU reduction order.
 struct test_frows_bf16_f32_order : public test_case {
@@ -19470,6 +19586,34 @@ struct test_frows_bf16_f32_order : public test_case {
 };
 
 static void add_frows_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (getenv("GGML_TEST_SKINNY") != nullptr && atoi(getenv("GGML_TEST_SKINNY")) != 0) {
+        // Inkling sink projection 24 x 2304, a 33-row and 1-row weight, 63 rows (partial block), K 264 (idle threads in the last step), K 8
+        const std::vector<std::pair<int64_t, int64_t>> shapes = perf ?
+            std::vector<std::pair<int64_t, int64_t>>{ {24, 2304}, {32, 2304} } :
+            std::vector<std::pair<int64_t, int64_t>>{ {24, 2304}, {32, 2304}, {33, 2304}, {1, 2304}, {63, 264}, {7, 8}, {24, 2560}, {64, 2304}, {65, 2304}, {32, 264} };
+        for (ggml_type type : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
+            for (const auto & mk : shapes) {
+                for (int64_t n = perf ? 12 : 9; n <= (perf ? 12 : 16); ++n) {
+                    cases.emplace_back(new test_mul_mat_skinny(type, mk.first, n, mk.second));
+                }
+                if (!perf) {
+                    cases.emplace_back(new test_mul_mat_skinny(type, mk.first, 8, mk.second));  // below the route: mmvf
+                    cases.emplace_back(new test_mul_mat_skinny(type, mk.first, 17, mk.second)); // above it
+                }
+            }
+            if (!perf) {
+                cases.emplace_back(new test_mul_mat_skinny(type, 24, 12, 2304, 2560)); // strided weight rows (k_v > k)
+                for (int64_t n : {9, 12, 16}) {
+                    for (int64_t k : {2303, 2305, 2308}) { // k % 8 != 0: the route must decline
+                        cases.emplace_back(new test_mul_mat_skinny(type, 24, n, k));
+                    }
+                }
+                for (int64_t n = 9; n <= 16; ++n) {
+                    cases.emplace_back(new test_mul_mat_skinny(type, 48, n, 2304));
+                }
+            }
+        }
+    }
     if (!perf && getenv("GGML_TEST_FROWS_BF16_F32_ORDER") != nullptr) {
         for (const auto & mk : { std::pair<int64_t, int64_t>{512, 2560}, {513, 2560}, {100, 264}, {7, 8} }) {
             for (int64_t n = 2; n <= 8; ++n) {
@@ -19845,6 +19989,41 @@ static bool is_aif25_v3_family(ggml_type t) {
            t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128;
 }
 
+static bool is_s4g64(ggml_type t) {
+    return t == GGML_TYPE_S4G64;
+}
+
+static void init_tensor_s4g64_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
+    GGML_ASSERT(is_s4g64(t->type) && ggml_is_contiguous(t) && t->ne[0] % 64 == 0 && t->ne[1] % 16 == 0);
+    std::random_device rd;
+    const char * seed_env = getenv("GGML_TEST_SEED");
+    std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
+    const int64_t K = t->ne[0];
+    const int64_t M = t->ne[1];
+    const int64_t n_exp = t->ne[2] * t->ne[3];
+    const int64_t n_slabs = M / 16;
+    const size_t sb = ggml_s4g64_slab_nbytes(K);
+    GGML_ASSERT(sb > 0);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> slab_f32((size_t) 16 * (size_t) K);
+    for (int64_t e = 0; e < n_exp; ++e) {
+        uint8_t * eptr = buf.data() + (size_t) e * (size_t) n_slabs * sb;
+        if (used && !(*used)[(size_t) e]) {
+            memset(eptr, 0xFF, (size_t) n_slabs * sb);
+            continue;
+        }
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            for (float & v : slab_f32) {
+                v = nd(rng);
+            }
+            const bool ok = ggml_s4g64_quantize_slab(slab_f32.data(), K, eptr + (size_t) g * sb, sb);
+            GGML_ASSERT(ok);
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
     GGML_ASSERT(is_aif25_v3_family(t->type) && ggml_is_contiguous(t));
     const bool is35 = (t->type == GGML_TYPE_AIF35_V3 || t->type == GGML_TYPE_AIF35_V3_128);
@@ -19985,7 +20164,9 @@ struct test_mul_mat_ai4 : public test_mul_mat {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_aif25_v3_family(t->type)) {
+            if (is_s4g64(t->type)) {
+                init_tensor_s4g64_random(t);
+            } else if (is_aif25_v3_family(t->type)) {
                 init_tensor_aif25_v3_random(t);
             } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t);
@@ -21852,7 +22033,9 @@ struct test_mul_mat_id_ai4 : public test_mul_mat_id {
         }
         if (initialize_all) { std::fill(used.begin(), used.end(), true); }
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_aif25_v3_family(t->type)) {
+            if (is_s4g64(t->type)) {
+                init_tensor_s4g64_random(t, &used);
+            } else if (is_aif25_v3_family(t->type)) {
                 init_tensor_aif25_v3_random(t, &used);
             } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t, &used);
@@ -22728,7 +22911,9 @@ struct test_mul_mat_id_moegroup : public test_mul_mat_id_ai4 {
         std::vector<bool> used((size_t) n_mats, false);
         fill_moegroup_ids(ctx, &used);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_ai4_family(t->type)) {
+            if (is_s4g64(t->type)) {
+                init_tensor_s4g64_random(t, &used);
+            } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t, &used);
             } else if (t->type != GGML_TYPE_I32) {
                 init_tensor_uniform(t);
@@ -34862,6 +35047,17 @@ struct test_lightning_indexer_maskw : public test_lightning_indexer {
                         row[off + sizeof(d) + i] = 2;
                     }
                 }
+            } else if (t->type == GGML_TYPE_Q4_0) {
+                // Negative scale -65504 and nibble 10 (10 - 8 = +2): tests negative Q4_0 scale and f16 overflow magnitude.
+                const size_t blk = sizeof(ggml_fp16_t) + 16;
+                GGML_ASSERT(row.size() % blk == 0);
+                const ggml_fp16_t d = ggml_fp32_to_fp16(-65504.0f);
+                for (size_t off = 0; off < row.size(); off += blk) {
+                    std::memcpy(row.data() + off, &d, sizeof(d));
+                    for (size_t i = 0; i < 16; ++i) {
+                        row[off + sizeof(d) + i] = 0xAAu;
+                    }
+                }
             } else {
                 GGML_ABORT("lightning indexer maskw: unsupported type");
             }
@@ -45945,6 +46141,53 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+static void add_s4g64_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    const ggml_type t = GGML_TYPE_S4G64;
+    // Dense decode, verify (1..64), and prefill (65..512), including odd K % 128 != 0 (64, 192, 320) and real 27B/35B-A3B/Inkling shapes.
+    for (int64_t n : {1, 2, 4, 5, 8, 9, 16, 17, 24, 32, 33, 64, 65, 129}) {
+        cases.emplace_back(new test_mul_mat_ai4(16,  n, 64,   t));
+        cases.emplace_back(new test_mul_mat_ai4(48,  n, 192,  t));
+        cases.emplace_back(new test_mul_mat_ai4(400, n, 320,  t));
+        cases.emplace_back(new test_mul_mat_ai4(640, n, 2048, t));
+    }
+    for (int64_t n : {1, 8, 24, 64, 128, 512}) {
+        cases.emplace_back(new test_mul_mat_ai4(144,  n, 1152, t));
+        cases.emplace_back(new test_mul_mat_ai4(2048, n, 5120, t));
+    }
+    cases.emplace_back(new test_mul_mat_ai4(128, 1, 5120, t));
+    // K > 8192 dense non-inline dp4a GEMV path (incl. n=3).
+    for (int64_t n : {1, 3}) {
+        cases.emplace_back(new test_mul_mat_ai4(128, n, 12288, t));
+    }
+
+    // MoE routed experts (Inkling 128 top-8, 35B-A3B 256 top-8, small-expert dup/skip, and odd K/64).
+    for (int n : {1, 5, 8, 9, 16, 33, 65, 129}) {
+        for (bool dup : {false, true}) {
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, true,  256, n, 2304, dup));
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, false, 256, n, 1152, dup));
+        }
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 48, n, 192, true, true, 1));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 8, true,  64, n, 320, false, false, 1));
+    }
+    // End-to-end MoE bn=4 dispatch (n=2..4) and K > 8192 T=1 MODE 1 dispatch.
+    for (int n : {2, 3, 4}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 48, n, 512, true,  true,  1));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 8, true,  64, n, 320, false, false, 1));
+    }
+    cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 64, 1, 12288, false, false, 1));
+    for (int n : {1, 8, 33, 129}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 256, 8, true,  512,  n, 2048));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 256, 8, false, 2048, n, 512, false, false, 1));
+    }
+    for (int n : {1, 8, 64}) {
+        cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 32, 8, 128, n, 192, 1));
+        cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 64, 8, 256, n, 2048, 0));
+    }
+    // Intermediate ne11 and contig/strided ids coverage.
+    cases.emplace_back(new test_mul_mat_id_moegroup(t, 12, 6, false, 48, 6, 320, 2, true, 1, 1));
+    cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false, 48, 5, 512, 4, false, 1, 1));
+}
+
 // AI+ rates 2 and 3 parity matrix (correctness cases only) on the unit types AIT2_U / AIT3_U; with
 // GGML_CUDA_AI23_FAST=1 these run the IMMA kernels, unset the rate-k reference path: mmv (n 1-8), GEMM BN64 / BN128,
 // H256 and H128 tails, partial 128-row CTAs, mmv-ID / GEMM-ID with 512 experts top 10, small expert counts, repeated ids.
@@ -49779,6 +50022,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     add_ai23_cases(test_cases);
+    add_s4g64_cases(test_cases);
     add_ink200_cases(test_cases);
     add_tokfirst_cases(test_cases);
     add_moegroup_cases(test_cases);
@@ -50659,10 +50903,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
                 for (bool swapped : {false, true}) {
                     test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v, swapped));
+                    // [UNARY-VEC] widths at the vector (4 / 8 elements) and block (256 vectors) boundaries, odd row counts
+                    for (int64_t w : {7, 8, 9, 2047, 2048, 2049}) {
+                        test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { w * 2, 3, 1, 1 }, v, swapped));
+                    }
                     test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v, swapped));
                 }
 
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v));
+                if (op == 0 && !v) { // once per type: the padded in-place MUL regression
+                    test_cases.emplace_back(new test_unary_mul_inplace_padded(type, 128, 3));
+                    test_cases.emplace_back(new test_unary_mul_inplace_padded(type, 100, 5));
+                }
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v));
             }
         }
@@ -53274,6 +53526,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {61*4096 + 1, 3, 1, 1}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 4, 1, 1}, k, true));
     }
+    // GGML_CUDA_TOPK_BISECT=1 (wide rows, k 65-128): several rows, a short last tile, ties, the largest row it takes
+    for (int k : {65, 100, 128}) {
+        for (int nrows : {1, 5, 32}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, nrows, 1, 1}, k));
+        }
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {61*4096 + 1, 3, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 4, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {64*4096, 2, 1, 1}, k, true));
+    }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
     // [QSA tie] the shapes GGML_CUDA_TOPK_TIE_KEY=1 sends to the key paths (default off: these take the default paths):
@@ -53297,6 +53558,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // [TOPK-THR] the Glimmer verify shape (202,048 vocab, k 64, 8 rows) with and without ties
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, 8, 1, 1}, 64));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, 8, 1, 1}, 64, true));
     for (int k : {4, 8, 16, 32}) {
         for (int nrows : {1, 8, 16}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, nrows, 1, 1}, k));
@@ -56730,6 +56994,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q8_0, true));
+    // Q4_0 block-32 indexer (Ampere INT8 TC prefill + streaming DP4A decode) across odd kv, masks, streams, WHT-128
+    for (int nb : { 1, 3, 4, 7, 8, 16, 65, 300 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, nb, 1, 1, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, nb, 1, 1, GGML_TYPE_Q4_0));
+    }
+    for (int kv : { 1, 63, 64, 65, 129 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 17, 2, 1, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, kv, 17, 2, 2, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, kv, 5, 2, 2, GGML_TYPE_Q4_0));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_lightning_indexer_maskw(GGML_TYPE_Q4_0, 4, 65, 9, 2, 2, -0.001f, -131008.0f, 1.0f, 2));
+    test_cases.emplace_back(new test_lightning_indexer_maskw(GGML_TYPE_Q4_0, 4, 65, 3, 1, 1, -0.001f, -131008.0f, 0.0f, 0));
     // rotated (WHT-128) pool keys that reach the indexer as a plain F32/F16 gather (graph evaluator could not
     // fuse the gather, e.g. multi-sequence decode next to a GDN state read): the query must be rotated too
     for (int ns : { 1, 2 }) {
@@ -57116,6 +57394,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k_negzero_ties({ 4096,  6, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k_negzero_ties({ 8192,  3, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k_negzero_ties({ 40000, 3, 1, 1 }, 20));
+    // [TOPK-THR] wide rows on the split / threshold paths (k <= 64): NaN must rank below -inf there too, -0 ties +0
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 202048, 3, 1, 1 }, 64, true));
+    test_cases.emplace_back(new test_top_k_negzero_ties({ 248320, 6, 1, 1 }, 20, true));
 
     // [NANO-IDX-PREFILL] Packed 1-bit mrange top-k mask (mode 3), batched radix top-2048, and mrange indexer -> radix top-2048
     test_cases.emplace_back(new test_top_k_mask_packed_mrange(4096, 2048, 32, 1, false));
@@ -59880,6 +60161,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 16, 1, 1}));
 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
+    // [TOPK-THR] verify rows of the 202,048- and 248,320-vocab targets at top_k 64 / 20 (GGML_CUDA_TOPK_THR=0 vs 1)
+    for (auto nrows : {1, 4, 8, 16}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, nrows, 1, 1}, 64));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, nrows, 1, 1}, 20));
+    }
     // Flash-Next QSA selection at ub 8192: k = 512 of the pooled blocks at 50K and 100K context
     for (auto cols : {12500, 25000}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 8192, 1, 1}, 512));

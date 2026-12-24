@@ -137,4 +137,133 @@ static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_
     return base_cap;
 }
 
+// [PP-DIRECT] Multi-GPU layer-split direct VRAM-cache prefill kill switch (LLAMA_MOE_CACHE_PP_DIRECT).
+// Default ON on multi-GPU (!ggml_defaults_legacy()); =0 disables, =1 forces ON even on 1 GPU.
+static constexpr size_t k_mgpu_pp_direct_max_topup_mib = 384;
+static constexpr size_t k_mgpu_pp_direct_pad_mib       = 256;
+
+static inline int pp_direct_env_override() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_PP_DIRECT");
+    if (e && e[0]) {
+        return std::atoi(e) != 0 ? 1 : 0;
+    }
+    return -1;
+}
+
+static inline bool mgpu_pp_direct_enabled(size_t n_devices) {
+    const int env = pp_direct_env_override();
+    if (env >= 0) {
+        return env != 0;
+    }
+    return !ggml_defaults_legacy() && n_devices > 1;
+}
+
+// Small bounded reserve trim (<= max_topup_bytes, never below reserve_512_bytes) ONLY when a GPU is already
+// nearly able to cache 100% of its host experts so one small shortfall (e.g. 89 MiB on CUDA0) does not force
+// a layer to keep an input_cpy staging buffer and copy_experts() fallback on every prefill ubatch.
+// Partial-fit cards (e.g. 2x 12 GB) are left completely untouched.
+static inline size_t mgpu_pp_direct_reserve_bytes(
+        size_t free_bytes,
+        size_t reserve_bytes,
+        size_t host_bytes,
+        size_t reserve_512_bytes,
+        size_t max_topup_bytes = k_mgpu_pp_direct_max_topup_mib << 20,
+        size_t guard_pad_bytes = k_mgpu_pp_direct_pad_mib << 20) {
+    if (host_bytes == 0 || reserve_bytes <= reserve_512_bytes || max_topup_bytes == 0) {
+        return reserve_bytes;
+    }
+    const size_t need_host = host_bytes > SIZE_MAX - guard_pad_bytes ? SIZE_MAX : host_bytes + guard_pad_bytes;
+    const size_t need_all  = need_host > SIZE_MAX - reserve_bytes ? SIZE_MAX : need_host + reserve_bytes;
+    if (free_bytes >= need_all) {
+        return reserve_bytes; // already fits 100% with margin
+    }
+    const size_t shortfall = need_all - free_bytes;
+    const size_t max_trim  = std::min(max_topup_bytes, reserve_bytes - reserve_512_bytes);
+    if (shortfall > max_trim) {
+        return reserve_bytes; // partial-fit or large shortfall: leave reserve untouched
+    }
+    return reserve_bytes - shortfall;
+}
+
+// [PP-PIPE] Prefill-only pipeline parallelism (sched->n_copies = 2) on multi-GPU layer split with PP-DIRECT.
+// Keeps decode at n_copies = 1 so VGRAPH, CUDA Graph verify reuse, GDNSTATEDST, and output-row trimming stay intact.
+// Kill switch: LLAMA_MOE_CACHE_PP_PIPE=0 (or LLAMA_DEFAULTS=legacy / LLAMA_MOE_CACHE_PP_DIRECT=0).
+static constexpr uint32_t k_mgpu_pp_pipe_default_max_ub = 2048u;
+static constexpr size_t   k_mgpu_pp_pipe_delta_mib      = 256u;
+
+static inline size_t mgpu_pp_pipe_min_free_bytes(size_t total_bytes, int32_t fit_margin_free_mib) {
+    constexpr size_t k_card_cap = (size_t) 23552 << 20;
+    size_t base_keep = 0;
+    if (total_bytes > k_card_cap) {
+        base_keep = total_bytes - k_card_cap;
+    } else {
+        const bool small_headless = fit_margin_free_mib > 0 && fit_margin_free_mib <= 500;
+        base_keep = (size_t) (small_headless ? 500u : 1024u) << 20;
+    }
+    return base_keep + (k_mgpu_pp_pipe_delta_mib << 20);
+}
+
+static inline bool mgpu_pp_pipe_tail_must_drop(int64_t rem_tokens, uint32_t ubatch_tokens, int64_t max_batch) {
+    return rem_tokens <= max_batch || (int64_t) ubatch_tokens <= max_batch;
+}
+
+static inline int pp_pipe_env_override() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_PP_PIPE");
+    if (e && e[0]) {
+        return std::atoi(e) != 0 ? 1 : 0;
+    }
+    return -1;
+}
+
+static inline bool mgpu_pp_pipe_enabled(size_t n_devices) {
+    if (!mgpu_pp_direct_enabled(n_devices)) {
+        return false;
+    }
+    const int env = pp_pipe_env_override();
+    if (env >= 0) {
+        return env != 0;
+    }
+    return !ggml_defaults_legacy() && n_devices > 1;
+}
+
+static inline uint32_t mgpu_pp_pipe_max_ub() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+    if (e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 512 && v <= 4096) {
+            return (uint32_t) v;
+        }
+    }
+    return k_mgpu_pp_pipe_default_max_ub;
+}
+
+static inline bool mgpu_pp_pipe_should_engage(
+        bool pp_pipe_capable,
+        bool full_pipeline_parallel,
+        bool pp_pipe_oom_failed,
+        int b1_mode,
+        bool pp_direct_eligible,
+        bool pp_fill_pending,
+        bool pp_direct_all_ready,
+        bool incompatible_feature,
+        uint32_t n_tokens_span,
+        uint32_t turn_ubatch,
+        int64_t max_batch,
+        bool has_samplers,
+        uint32_t n_outputs_all) {
+    if (!pp_pipe_capable || full_pipeline_parallel || pp_pipe_oom_failed || b1_mode != 0 || incompatible_feature) {
+        return false;
+    }
+    if (!pp_direct_eligible || pp_fill_pending || !pp_direct_all_ready) {
+        return false;
+    }
+    if (turn_ubatch == 0 || (int64_t) turn_ubatch <= max_batch) {
+        return false;
+    }
+    if (has_samplers && n_outputs_all > 1) {
+        return false;
+    }
+    return (uint64_t) n_tokens_span > 2ull * (uint64_t) turn_ubatch;
+}
+
 } // namespace llama_moe_reserve

@@ -99,6 +99,52 @@ public:
         }
         return !ggml_defaults_legacy();
     }
+    // Multi-user serialized single-slot B1 prefill under -np > 1 (default ON; LLAMA_NANO_B1_MU=0 or LLAMA_DEFAULTS=legacy disables).
+    static bool nano_mu_enabled() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU");
+        if (value && *value) {
+            return std::atoll(value) != 0;
+        }
+        return !ggml_defaults_legacy();
+    }
+    // While other slots generate, they sit out each solo pass, so a pass is bounded. 0 = unbounded.
+    static int64_t nano_mu_pass_max() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_PASS_TOKENS");
+        const int64_t v = value && *value ? std::atoll(value) : 16384;
+        return v <= 0 ? 0 : std::max<int64_t>(4096, v);
+    }
+    // Rows of the next pass: the rest of the prompt in equal passes of at most nano_mu_pass_max(), so that no short
+    // remainder is left for the slow path. 0 = no cap.
+    static int64_t nano_mu_pass_tokens(int64_t remaining) {
+        const int64_t cap = nano_mu_pass_max();
+        if (cap <= 0 || remaining <= cap) {
+            return 0;
+        }
+        const int64_t passes = (remaining + cap - 1) / cap;
+        return (remaining + passes - 1) / passes;
+    }
+    // Shorter remainders do not pause generating slots: every pass streams all host experts once.
+    static int64_t nano_mu_writer_min_tokens() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_WRITER_MIN_TOKENS");
+        const int64_t v = value && *value ? std::atoll(value) : 4096;
+        return std::max<int64_t>(nano_mu_min_tokens(), v);
+    }
+    static bool nano_mu_yield_writers() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_YIELD_WRITERS");
+        if (value && *value) {
+            return std::atoll(value) != 0;
+        }
+        return true;
+    }
+    static bool nano_mu_should_isolate(
+            bool mu_enabled, bool is_eligible, bool has_writers,
+            bool yield_writers, int64_t remaining_tokens, int64_t min_tokens,
+            bool writer_turn = false) {
+        if (!mu_enabled || !is_eligible || min_tokens <= 0 || remaining_tokens < min_tokens) {
+            return false;
+        }
+        return !has_writers || (yield_writers && !writer_turn);
+    }
     static bool nano_model_single_gpu(const llama_model & model) {
         if (model.n_gpu_layers() == 0 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 model.n_layer_loop_slots > 0) {
@@ -115,7 +161,8 @@ public:
     static bool nano_prefill_eligible_raw(
             bool is_nano, bool single_gpu, bool has_host_experts,
             bool op_offload, llama_context_type ctx_type, bool causal_attn,
-            bool embeddings, bool training, uint32_t n_seq_max) {
+            bool embeddings, bool training, uint32_t n_seq_max,
+            bool allow_mu = false) {
         return nano_prefill_enabled() &&
                is_nano &&
                single_gpu &&
@@ -125,13 +172,28 @@ public:
                causal_attn &&
                !embeddings &&
                !training &&
-               n_seq_max <= 1;
+               (n_seq_max <= 1 || allow_mu);
     }
     static bool nano_prefill_eligible(const llama_model & model, const llama_cparams & cparams);
     static int64_t nano_min_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_MIN_TOKENS");
         const int64_t v = value && *value ? std::atoll(value) : 512;
         return std::max<int64_t>(256, v);
+    }
+    static int64_t nano_mu_min_tokens() {
+        const char * value = std::getenv("LLAMA_NANO_B1_MU_MIN_TOKENS");
+        if (value && *value) {
+            return std::max<int64_t>(256, std::atoll(value));
+        }
+        return nano_min_tokens();
+    }
+    // Prompt checkpoints of the layer-major path sit on the n_ubatch grid, so an exact resend re-read up to one ubatch.
+    // Nano takes one more, exact, checkpoint this many tokens before the prompt end. 0 = off: LLAMA_CKPT_TAIL is set
+    // (=0 off, =1 uses the LLAMA_CKPT_TAIL_TOKENS rungs) or LLAMA_DEFAULTS=legacy.
+    static int64_t nano_tail_tokens() {
+        const char * value = std::getenv("LLAMA_CKPT_TAIL");
+        if (value && *value) { return 0; }
+        return ggml_defaults_legacy() ? 0 : 64;
     }
     static int64_t nano_group_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_GROUP");

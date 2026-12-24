@@ -1021,6 +1021,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // 16-row units, not row-addressable
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_S4G64] = {
+        .type_name                = "s4g64",
+        .blck_size                = 64,
+        .type_size                = 34,   // 544 B per 16x64 unit (32 B d[16] + 512 B int4 q) -> 34 B/row-block (4.250 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row units, not row-addressable
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AI65NL] = {
         .type_name                = "ai65nl",
         .blck_size                = 128,
@@ -1796,9 +1804,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "M5_RES",
 
     "M5_MOE",
+
+    "GUMBEL_SAMPLE",
 };
 
-static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT != 122");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1938,9 +1948,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "m5_res(streams, update, mix, wscale, rd0, gamma0)",
 
     "m5_moe(x, ids, up, down)",
+
+    "gumbel_sample(logits, keys)",
 };
 
-static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT != 122");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2311,6 +2323,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
         case GGML_FTYPE_MOSTLY_AI8H:          wtype = GGML_TYPE_AI8H;    break;
+        case GGML_FTYPE_MOSTLY_S4G64:         wtype = GGML_TYPE_S4G64;   break;
         case GGML_FTYPE_MOSTLY_AIF25_V3:      wtype = GGML_TYPE_AIF25_V3; break;
         case GGML_FTYPE_MOSTLY_AIF35_V3:      wtype = GGML_TYPE_AIF35_V3; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
@@ -9051,6 +9064,10 @@ struct ggml_tensor * ggml_top_k_rows_packed_counts(
     return ggml_view_3d(ctx, packed, n_grp1, top_k->ne[2], top_k->ne[3], s1, s2, off);
 }
 
+bool ggml_qsa_pool_update_types_ok(enum ggml_type raw, enum ggml_type pooled) {
+    return (raw == GGML_TYPE_F16 || raw == GGML_TYPE_Q8_0) && (pooled == GGML_TYPE_F16 || pooled == GGML_TYPE_Q8_0);
+}
+
 struct ggml_tensor * ggml_qsa_pool_update(
         struct ggml_context * ctx,
         struct ggml_tensor  * pooled,
@@ -9191,6 +9208,23 @@ struct ggml_tensor * ggml_qwen4_mtp_comb(
     int32_t params[2] = { 0, hc };
     memcpy(params + 0, &eps, sizeof(float));
     ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+struct ggml_tensor * ggml_gumbel_sample(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * keys) {
+    GGML_ASSERT(logits && keys);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && keys->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(logits) && ggml_is_contiguous(keys));
+    GGML_ASSERT(logits->ne[2] == 1 && logits->ne[3] == 1 && logits->ne[0] > 0 && logits->ne[1] > 0);
+    GGML_ASSERT(keys->ne[0] == 2 && keys->ne[1] == logits->ne[1] && keys->ne[2] == 1 && keys->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, logits->ne[1]);
+    result->op     = GGML_OP_GUMBEL_SAMPLE;
+    result->src[0] = logits;
+    result->src[1] = keys;
     return result;
 }
 
@@ -11416,6 +11450,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q8_0:    result = quantize_q8_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q8_CR:   result = quantize_q8_cr  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI8H:    result = quantize_ai8h   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_S4G64:   result = quantize_s4g64  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_CR:   result = quantize_q5_cr  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q6_CR:   result = quantize_q6_cr  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

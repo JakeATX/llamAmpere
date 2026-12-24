@@ -329,6 +329,7 @@ class AmpGGUFLinear(nn.Module):
         self.out_features = weight_handle.M
         self.lora_rank = int(lora_rank)
         self.lora_alpha = float(lora_alpha) if lora_rank > 0 else 0.0
+        self._explicit_tile_dtype = tile_dtype
         self.tile_dtype = tile_dtype if tile_dtype is not None else weight_handle.default_tile_dtype
         prefer_cuda = (
             (weight_handle.storage is not None and weight_handle.storage.device.type == "cuda")
@@ -362,6 +363,7 @@ class AmpGGUFLinear(nn.Module):
         return (self.lora_alpha / float(self.lora_rank)) if self.lora_alpha != 0.0 else 1.0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        eff_tile = self._explicit_tile_dtype if self._explicit_tile_dtype is not None else self.weight_handle.default_tile_dtype
         return AmpGGUFLoRAFunction.apply(
             x,
             self.lora_a,
@@ -370,7 +372,7 @@ class AmpGGUFLinear(nn.Module):
             self.weight_handle,
             0,
             self.lora_scale,
-            self.tile_dtype,
+            eff_tile,
             self._lib,
         )
 
@@ -400,6 +402,7 @@ class AmpGGUFMoELinear(nn.Module):
         self.num_experts = weight_handle.n_slices
         self.lora_rank = int(lora_rank)
         self.lora_alpha = float(lora_alpha) if lora_rank > 0 else 0.0
+        self._explicit_tile_dtype = tile_dtype
         self.tile_dtype = tile_dtype if tile_dtype is not None else weight_handle.default_tile_dtype
         prefer_cuda = (
             (weight_handle.storage is not None and weight_handle.storage.device.type == "cuda")
@@ -458,6 +461,7 @@ class AmpGGUFMoELinear(nn.Module):
         lb_slices = self.lora_b.unbind(0) if self.lora_b is not None else None
         idx_parts: List[torch.Tensor] = []
         y_parts: List[torch.Tensor] = []
+        eff_tile = self._explicit_tile_dtype if self._explicit_tile_dtype is not None else self.weight_handle.default_tile_dtype
         for eid in unique_experts:
             eid_i = int(eid)
             if eid_i < 0 or eid_i >= self.num_experts:
@@ -474,7 +478,7 @@ class AmpGGUFMoELinear(nn.Module):
                 self.weight_handle,
                 eid_i,
                 self.lora_scale,
-                self.tile_dtype,
+                eff_tile,
                 self._lib,
             )
             idx_parts.append(idx)

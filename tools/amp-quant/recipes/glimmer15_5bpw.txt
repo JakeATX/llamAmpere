@@ -1,0 +1,38 @@
+# Muse Glimmer 1.5-30B ~5.0 bpw mixed-format recipe for llama-s4g64-quantize
+#
+# First matching regex wins (ECMAScript regex). Comments start with '#'.
+# Architecture: 52 dense layers = 39 SWA-2048 + 13 full-attention (blk.3,7,11,...,51).
+#   hidden=6656, ffn=19968, q=4096 (32 heads x 128), kv=256 (2 KV heads x 128), vocab=202048.
+#
+# Budget target (1x RTX 3090, 23.0 GiB usable cap, 1M ctx SJ-KVaRN 4/4 KV):
+#   - Model (R2 default below): trunk 14.204 GiB (4.85 bpw), total 16.567 GiB (5.11 bpw)
+#   - DFlash-2 drafter (HF Q4_K_M): 1.755 GiB
+#   - 1M ctx SJ-KVaRN 4/4 KV (13 full + 39 SWA-2048, Q8_0 ring): 3.581 GiB
+#   - Projected: 21.902 GiB -> +1.098 GiB headroom inside 23.0 GiB for compute/graph buffers.
+#
+# To push trunk up to 14.498 GiB (4.95 bpw, +0.804 GiB pre-compute headroom), change the
+# SWA attn_gate rule below from 's4g64' to 'ai65nl'.
+# To keep token_embd at Q8_0 (+0.303 GiB), change '^token_embd\.weight$' to 'q8_0'.
+
+# 1D norms & biases: keep exact F32
+_norm\.weight$                                                           f32
+
+# Token embedding & LM head
+^token_embd\.weight$                                                     q6_k
+^output\.weight$                                                         q8_0
+
+# All K/V projections (tiny under GQA-16: 0.170 GiB total at AI8H): protect long-ctx recall
+^blk\.[0-9]+\.attn_[kv]\.weight$                                         ai8h
+
+# Full-attention layers (every 4th layer: 3,7,11,15,19,23,27,31,35,39,43,47,51): AI8H on Q/O/gate
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output|gate)\.weight$  ai8h
+
+# Sliding-window layers: AI6.5NL on Q/O, S4G64 on sigmoid attention gate (optional: ai65nl)
+^blk\.[0-9]+\.attn_(q|output)\.weight$                                   ai65nl
+^blk\.[0-9]+\.attn_gate\.weight$                                         s4g64
+
+# FFN down projections on full-attention layers and edge layers (0,1,50,51): AI6.5NL
+^blk\.(0|1|3|7|11|15|19|23|27|31|35|39|43|47|50|51)\.ffn_down\.weight$   ai65nl
+
+# Remaining bulk FFN matrices: fast native INT4 tensor-core floor (4.25 bpw)
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                s4g64
