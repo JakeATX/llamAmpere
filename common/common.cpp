@@ -3544,7 +3544,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             }
             return o;
         };
-        const std::string drafter_name = common_speculative_type_to_str(params.speculative.types.front());
+        std::string drafter_name = "drafter";
+        for (const auto type : params.speculative.types) {
+            if (type != COMMON_SPECULATIVE_TYPE_NONE) {
+                drafter_name = common_speculative_type_to_str(type); // the list may start with "none"
+                break;
+            }
+        }
         const auto choice = common_fit_drafter_ladder(fd_first, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked,
                 common_fit_drafter_rungs(main_over || draft_over),
                 [&](common_fit_drafter_rung rung) { return fd_fit(rung); });
