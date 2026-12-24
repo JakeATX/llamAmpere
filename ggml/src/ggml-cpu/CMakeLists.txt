@@ -44,6 +44,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/gumbel-sample.cpp
         ggml-cpu/gumbel-sample.h
         ggml-cpu/ai4-avx2.cpp
+        ggml-cpu/mxfp4-mt.cpp
         ggml-cpu/ai4-avx2.h
         ggml-cpu/aif25v3-avx2.cpp
         ggml-cpu/aif25v3-avx2.h

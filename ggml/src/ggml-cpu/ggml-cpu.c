@@ -2292,6 +2292,29 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
 stock:;
 
+    // fork: opt-in (GGML_CPU_MXFP4_MT=1) multi-token rows, one weight decode per up to 8 rows of this expert
+    if (type == GGML_TYPE_MXFP4 && ggml_cpu_mxfp4_mt_on()) {
+        int64_t first = ir1_start;
+        for (; first < ir1_end; first += 8) {
+            const int nr = MIN(8, ir1_end - first);
+            const void * inputs[8];
+            float * outputs[8];
+            for (int t = 0; t < nr; ++t) {
+                const struct mmid_row_mapping row = MMID_MATRIX_ROW(cur_a, first + t);
+                const int64_t i11 = row.i1 % ne11;
+                inputs[t] = (const char *) wdata + (src1_cont || src1->type != vec_dot_type
+                    ? (i11 + row.i2*ne11)*row_size : i11*nb11 + row.i2*nb12);
+                outputs[t] = (float *) ((char *) dst->data + row.i1*nb1 + row.i2*nb2) + ir0_start;
+            }
+            if (!ggml_cpu_mxfp4_rows(src0_cur + ir0_start*nb01, nb01, ir0_end - ir0_start, ne00, nr, inputs, outputs)) {
+                break;   // shape not taken (row too long): every group gets the same answer, so this is the first one
+            }
+        }
+        if (first >= ir1_end) {
+            return;
+        }
+    }
+
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 

@@ -294,6 +294,7 @@ struct role_math {
     ggml_from_float_t quant = nullptr;
     size_t vec_bytes = 0;       // bytes of one quantized input row
     moe_cs_rows_fn rows[9] = {};   // IQ up/gate kernels for 1..8 tokens
+    bool mx = false;            // MXFP4 multi-token rows (GGML_CPU_MXFP4_MT=1, ggml-cpu/mxfp4-mt.cpp)
 };
 
 struct layer_math {
@@ -699,6 +700,41 @@ void run_item(pool_state & s, int phase, int item, uint8_t * xq_mine = nullptr) 
             if (!wu || !wg) { s.st_null.fetch_add(1, std::memory_order_relaxed); }
             return;
         }
+        if (up.mx && gate.mx) {
+            // MXFP4: 16-row tiles, up to 8 tokens per weight decode; the SiLU below is the per-row path's
+            const char * wu = role_row(s, up, e, 0);
+            const char * wg = role_row(s, gate, e, 0);
+            for (int q0 = s.first[i]; q0 < s.first[i + 1] && wu && wg; q0 += 8) {
+                const int nt = std::min(8, s.first[i + 1] - q0);
+                const void * yu[8];
+                const void * yg[8];
+                for (int t = 0; t < nt; ++t) {
+                    const int q = s.input_of[q0 + t];
+                    yu[t] = xq + (size_t) q * s.xq_stride;
+                    yg[t] = xq + (xg + q) * s.xq_stride;
+                }
+                for (int64_t a = r0; a < r1; a += 16) {
+                    const int64_t n = std::min<int64_t>(16, r1 - a);
+                    float ub[8][16], gb[8][16];
+                    float * uo[8], * go[8];
+                    for (int t = 0; t < nt; ++t) { uo[t] = ub[t]; go[t] = gb[t]; }
+                    ggml_cpu_mxfp4_rows(wu + (size_t) a * up.r.row_bytes, up.r.row_bytes, n, (int) up.r.n_in, nt, yu, uo);
+                    ggml_cpu_mxfp4_rows(wg + (size_t) a * gate.r.row_bytes, gate.r.row_bytes, n, (int) gate.r.n_in, nt, yg, go);
+                    for (int t = 0; t < nt; ++t) {
+                        float * h = s.hidden.data() + (size_t) (q0 + t) * s.max_ff + a;
+                        for (int k = 0; k < n; ++k) { h[k] = gb[t][k] / (1.0f + expf(-gb[t][k])) * ub[t][k]; }
+                    }
+                }
+            }
+            if (!wu || !wg) {
+                for (int q = s.first[i]; q < s.first[i + 1]; ++q) {
+                    float * h = s.hidden.data() + (size_t) q * s.max_ff;
+                    for (int64_t row = r0; row < r1; ++row) { h[row] = 0.0f; }
+                }
+                s.st_null.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
         for (int64_t row = r0; row < r1; ++row) {
             const char * wu = role_row(s, up, e, row);
             const char * wg = role_row(s, gate, e, row);
@@ -818,6 +854,22 @@ void run_item(pool_state & s, int phase, int item, uint8_t * xq_mine = nullptr) 
                 if (!w) { s.st_null.fetch_add(1, std::memory_order_relaxed); }
             }
         }
+        return;
+    }
+    if (down.mx) {
+        const char * w = role_row(s, down, e, 0);
+        for (int q0 = s.first[i]; q0 < s.first[i + 1]; q0 += 8) {
+            const int nt = std::min(8, s.first[i + 1] - q0);
+            const void * y[8];
+            float * o[8];
+            for (int t = 0; t < nt; ++t) {
+                y[t] = s.hq.data() + (size_t) (q0 + t) * s.hq_stride;
+                o[t] = s.out + (size_t) (q0 + t) * s.out_stride + r0;
+            }
+            if (w) { ggml_cpu_mxfp4_rows(w + (size_t) r0 * down.r.row_bytes, down.r.row_bytes, r1 - r0, (int) down.r.n_in, nt, y, o); }
+            else { for (int t = 0; t < nt; ++t) { for (int64_t row = r0; row < r1; ++row) { o[t][row - r0] = 0.0f; } } }
+        }
+        if (!w) { s.st_null.fetch_add(1, std::memory_order_relaxed); }
         return;
     }
     for (int64_t row = r0; row < r1; ++row) {
@@ -1676,6 +1728,7 @@ bool moe_cs_register_layer(int layer, const moe_cs_role roles[3]) {
         if (s.avx512 && t == GGML_TYPE_IQ3_XXS) { m.dot = dot_iq3_xxs_q8_K_512; }
 #endif
         m.vec_type = tr->vec_dot_type;
+        m.mx = t == GGML_TYPE_MXFP4 && m.vec_type == GGML_TYPE_Q8_0 && m.r.n_in <= 16384 && ggml_cpu_mxfp4_mt_on();
         for (int nt = 1; nt <= s.group_tokens; ++nt) {
             if (s.iq_rows && m.vec_type == GGML_TYPE_Q8_K) {
                 m.rows[nt] = moe_cs_get_kernels().iq_get(m.r.type, nt, s.iq_variant, s.avx512);

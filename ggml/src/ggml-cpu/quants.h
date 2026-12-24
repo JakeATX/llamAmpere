@@ -12,6 +12,12 @@
 extern "C" {
 #endif
 
+// MXFP4 rows against nt <= 8 Q8_0 activation rows (mxfp4-mt.cpp): o[t][0..n_rows). on() = GGML_CPU_MXFP4_MT=1 on an
+// AVX2 build; rows() returns false (nothing written) for shapes it does not take.
+GGML_BACKEND_API bool ggml_cpu_mxfp4_mt_on(void);
+GGML_BACKEND_API bool ggml_cpu_mxfp4_rows(const void * w, size_t row_bytes, int64_t n_rows, int n, int nt,
+                                          const void * const * y, float * const * o);
+
 // Quantization
 // One weight row, up to eight independent activation rows. Returns false if unavailable.
 // exported: the CUDA backend's CPU expert split calls it from another library
