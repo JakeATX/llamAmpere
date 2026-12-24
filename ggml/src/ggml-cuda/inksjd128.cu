@@ -15,6 +15,7 @@
 // GGML_CUDA_INK_SJ_D128=0 = off (the generic route).
 
 #include "inksjd128.cuh"
+#include "amp-fa.cuh"
 #include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-common.cuh"
 #include "fattn-i8qk.cuh"
@@ -396,7 +397,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     for (int i = 1; gqa_ok && i < GGML_MAX_DIMS; ++i) {
         gqa_ok = mask->nb[i] % 16 == 0;
     }
-    int tile_share = 1; // what the last group ran: 1/2/4/8 = MMA ncols2, 0 = int8 Q.K, -1 = INKGQA, -2 = direct
+    int tile_share = 1; // what the last group ran: 1/2/4/8 = MMA ncols2, 0 = int8 Q.K, 100 = amp-fa, -1 = INKGQA, -2 = direct
     for (int hp0 = 0; hp0 < P; hp0 += G) {
         const int Gc = std::min(G, P - hp0);
         const int h0 = 2*g*hp0;
@@ -482,6 +483,8 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             if (try_i8qk && ggml_cuda_fattn_i8qk_applies_f16kv(cc, &out)) {
                 ggml_cuda_flash_attn_ext_i8qk(ctx, &out, 0, 2*Gc, kq_ws, nullptr);
                 tile_share = 0; // int8 Q.K branch
+            } else if (ggml_cuda_amp_fa_try(ctx, &out)) { // F32 sums, two groups of warps per block (amp-fa.cuh)
+                tile_share = 100;
             } else if (gqa_ok && g % 8 == 0) {
                 ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8>(ctx, &out);
                 tile_share = 8;
@@ -516,7 +519,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     static std::atomic<int> noted_share{-100};
     const bool new_epoch = ggml_log_once(noted);
     if (noted_share.exchange(tile_share) != tile_share || new_epoch) {
-        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s, attention branch %d (1/2/4/8 = MMA ncols2, 0 = int8 Q.K, -1 = INKGQA, -2 = direct)\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "",
+        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s, attention branch %d (1/2/4/8 = MMA ncols2, 0 = int8 Q.K, 100 = amp-fa, -1 = INKGQA, -2 = direct)\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "",
             tile_share);
     }
     return true;
