@@ -19,8 +19,8 @@
 #include <string>
 #include <vector>
 
-enum routing { ROUTE_RANDOM, ROUTE_SAME, ROUTE_HOT, ROUTE_SKIP };
-static const char * routing_name[] = { "random", "same", "hot", "skip" };
+enum routing { ROUTE_RANDOM, ROUTE_SAME, ROUTE_HOT, ROUTE_SKIP, ROUTE_UNIQUE };
+static const char * routing_name[] = { "random", "same", "hot", "skip", "unique" };
 
 static const ggml_type types[] = {
     GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_Q1_0, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
@@ -93,6 +93,8 @@ static problem make_problem(const ggml_type type, const shape & s, const bool ne
                         std::swap(perm[v], perm[0]);
                     }
                 }
+            } else if (s.route == ROUTE_UNIQUE) {
+                id = (t * s.n_used + u) % s.n_experts; // one column per expert when experts >= routes
             } else if (s.route == ROUTE_SKIP && (t + u) % 5 == 0) {
                 id = -1;
             }
@@ -102,7 +104,33 @@ static problem make_problem(const ggml_type type, const shape & s, const bool ne
     return p;
 }
 
-static std::vector<float> reference(const problem & p) {
+// activations as the int8 paths see them: one scale per 32 values, codes in [-127, 127]
+static std::vector<float> round_to_int8(const std::vector<float> & x) {
+    std::vector<float> y(x.size());
+    for (size_t i = 0; i < x.size(); i += 32) {
+        float amax = 0.0f;
+        for (size_t j = i; j < i + 32; ++j) {
+            amax = std::max(amax, std::fabs(x[j]));
+        }
+        const float d_inv = 127.0f / amax;
+        const float d = 1.0f / d_inv;
+        for (size_t j = i; j < i + 32; ++j) {
+            y[j] = d * std::round(x[j] * d_inv);
+        }
+    }
+    return y;
+}
+
+// what FP16 activations would see (11 significant bits), for the IQ1_M accuracy note
+static std::vector<float> round_to_fp16(const std::vector<float> & x) {
+    std::vector<float> y(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        y[i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x[i]));
+    }
+    return y;
+}
+
+static std::vector<float> reference(const problem & p, const std::vector<float> & act) {
     const shape & s = p.s;
     std::vector<float> out((size_t) s.m * s.n_used * s.n_tokens, 0.0f);
     for (int t = 0; t < s.n_tokens; ++t) {
@@ -111,7 +139,7 @@ static std::vector<float> reference(const problem & p) {
             if (id < 0) {
                 continue;
             }
-            const float * x = p.x.data() + ((size_t) t * (s.broadcast ? 1 : s.n_used) + (s.broadcast ? 0 : u)) * s.k;
+            const float * x = act.data() + ((size_t) t * (s.broadcast ? 1 : s.n_used) + (s.broadcast ? 0 : u)) * s.k;
             const float * w = p.weights_f32.data() + (size_t) id * s.m * s.k;
             float * o = out.data() + ((size_t) t * s.n_used + u) * s.m;
             for (int r = 0; r < s.m; ++r) {
@@ -187,11 +215,143 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     return n > 0.0 ? d / n : d;
 }
 
+// largest element error relative to the RMS of its output row (m values of one route)
+static double max_rel(const std::vector<float> & a, const std::vector<float> & b, const int m) {
+    double worst = 0.0;
+    for (size_t r = 0; r + m <= a.size(); r += m) {
+        double n = 0.0, e = 0.0;
+        for (int i = 0; i < m; ++i) {
+            if (!std::isfinite(a[r + i])) {
+                return INFINITY;
+            }
+            n += (double) b[r + i] * b[r + i];
+            e = std::max(e, std::fabs((double) a[r + i] - b[r + i]));
+        }
+        const double rms = std::sqrt(n / m);
+        worst = std::max(worst, rms > 0.0 ? e / rms : e);
+    }
+    return worst;
+}
+
+// IQ1_S: the existing path keeps its weight scales in FP16, this one in FP32; the other types do the same arithmetic
+static double nmse_limit(const ggml_type type) { return type == GGML_TYPE_IQ1_S ? 2e-6 : 1e-10; }
+static double elem_limit(const ggml_type type) { return type == GGML_TYPE_IQ1_S ? 1e-2 : 1e-4; }
+
+static std::vector<float> run_counted(ggml_backend_t backend, graph & g, const bool tc, int64_t & launches) {
+    const int64_t before = ggml_backend_cuda_iq_moe_tc_launches();
+    std::vector<float> out = run(backend, g, tc);
+    launches = ggml_backend_cuda_iq_moe_tc_launches() - before;
+    return out;
+}
+
+// cases that must reach the kernel
+static void check_kernel(ggml_backend_t backend, const ggml_type type, const shape & s, int & cases, int & fails) {
+    const problem p = make_problem(type, s, true, 8);
+    const std::vector<float> ref  = reference(p, p.x);
+    const std::vector<float> ref8 = reference(p, round_to_int8(p.x));
+    graph g(backend, p);
+    int64_t n_old = 0, n_new = 0;
+    const std::vector<float> a = run_counted(backend, g, false, n_old);
+    const std::vector<float> b = run_counted(backend, g, true, n_new);
+    const double e_old = nmse(a, ref), e_new = nmse(b, ref), diff = nmse(b, a);
+    const double e8 = nmse(b, ref8), m8 = max_rel(b, ref8, s.m);
+    bool zero_ok = true; // skipped routes must be exact zero
+    for (size_t r = 0; r < p.ids.size(); ++r) {
+        for (int i = 0; p.ids[r] < 0 && i < s.m; ++i) {
+            zero_ok = zero_ok && b[r * s.m + i] == 0.0f;
+        }
+    }
+    bool ok = n_old == 0 && n_new == 1 && zero_ok && e_new < 2e-4 && e8 <= nmse_limit(type) && m8 <= elem_limit(type);
+    if (type != GGML_TYPE_IQ1_M) { // IQ1_M: the existing path is FP32 for experts with many rows
+        ok = ok && diff <= nmse_limit(type) && max_rel(b, a, s.m) <= elem_limit(type);
+    }
+    cases++;
+    fails += !ok;
+    printf("%-4s %-8s k=%-4d m=%-4d experts=%-2d used=%d tokens=%-3d bcast=%d route=%-6s kernel=%d nmse old/new/diff %.3g %.3g %.3g "
+        "int8ref %.3g max %.3g\n", ok ? "OK" : "FAIL", ggml_type_name(type), s.k, s.m, s.n_experts, s.n_used, s.n_tokens,
+        (int) s.broadcast, routing_name[s.route], (int) n_new, e_old, e_new, diff, e8, m8);
+    if (type == GGML_TYPE_IQ1_M) {
+        printf("     iq1_m activations: nmse vs FP32 ref: int8 %.3g, fp16 (host arithmetic) %.3g\n",
+            nmse(ref8, ref), nmse(reference(p, round_to_fp16(p.x)), ref));
+    }
+}
+
+// cases that must stay on the existing path (and must not abort)
+static void check_fallback(ggml_backend_t backend, const ggml_type type, const char * what, const int tokens,
+        const char * env, const char * value, const char * restore, int & cases, int & fails) {
+    const shape s = { 512, 96, 16, 4, tokens, true, ROUTE_RANDOM };
+    const problem p = make_problem(type, s, true, 8);
+    graph g(backend, p);
+    set_env(env, value);
+    int64_t launches = 0;
+    const std::vector<float> b = run_counted(backend, g, true, launches);
+    set_env(env, restore);
+    const double e = nmse(b, reference(p, p.x));
+    const bool ok = launches == 0 && e < 2e-4;
+    cases++;
+    fails += !ok;
+    printf("%-4s %-8s fallback (%s) tokens=%d kernel=%d nmse %.3g\n", ok ? "OK" : "FAIL", ggml_type_name(type), what, tokens,
+        (int) launches, e);
+}
+
+// the MoE feed-forward shape: gate and up MUL_MAT_ID on one activation tensor, then GLU
+static void check_glu(ggml_backend_t backend, const ggml_type type, int & cases, int & fails) {
+    const shape s = { 512, 320, 16, 4, 67, true, ROUTE_RANDOM };
+    const problem up = make_problem(type, s, false, 8);
+    shape sg = s;
+    sg.m = s.m + 1; // another seed for the gate weights
+    const problem gate = make_problem(type, sg, false, 8);
+
+    ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a_up = ggml_new_tensor_3d(ctx, type, s.k, s.m, s.n_experts);
+    ggml_tensor * a_gt = ggml_new_tensor_3d(ctx, type, s.k, s.m, s.n_experts);
+    ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, s.k, 1, s.n_tokens);
+    ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, s.n_used, s.n_tokens);
+    ggml_tensor * u    = ggml_mul_mat_id(ctx, a_up, x, ids);
+    ggml_tensor * v    = ggml_mul_mat_id(ctx, a_gt, x, ids);
+    ggml_tensor * out  = ggml_swiglu_split(ctx, u, v);
+    ggml_cgraph * gf   = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buf);
+    ggml_backend_tensor_set(a_up, up.weights.data(), 0, ggml_nbytes(a_up));
+    ggml_backend_tensor_set(a_gt, gate.weights.data(), 0, ggml_nbytes(a_gt)); // a prefix of the gate problem: whole rows, so valid blocks
+    ggml_backend_tensor_set(x, up.x.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(ids, up.ids.data(), 0, ggml_nbytes(ids));
+
+    std::vector<float> res[2];
+    int64_t launches[2] = { 0, 0 };
+    for (int tc = 0; tc < 2; ++tc) {
+        set_path(tc != 0);
+        for (int rep = 0; rep < 3; ++rep) { // repeated computes of one graph
+            res[tc].assign(ggml_nelements(out), NAN);
+            ggml_backend_tensor_set(out, res[tc].data(), 0, ggml_nbytes(out));
+            const int64_t before = ggml_backend_cuda_iq_moe_tc_launches();
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(out, res[tc].data(), 0, ggml_nbytes(out));
+            launches[tc] += ggml_backend_cuda_iq_moe_tc_launches() - before;
+        }
+    }
+    const double diff = nmse(res[1], res[0]);
+    const bool ok = launches[0] == 0 && launches[1] == 6 && diff <= (type == GGML_TYPE_IQ1_M ? 2e-4 : nmse_limit(type));
+    cases++;
+    fails += !ok;
+    printf("%-4s %-8s gate/up/glu graph, 3 computes: kernel launches off %d on %d, nmse on vs off %.3g\n",
+        ok ? "OK" : "FAIL", ggml_type_name(type), (int) launches[0], (int) launches[1], diff);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 static int correctness(ggml_backend_t backend) {
+    // 9 tokens or more: smaller batches go to the matvec path first
     static const shape shapes[] = {
         // k,   m,  experts, used, tokens, broadcast, routing
-        {  256,  96,   8,  2,    1, true,  ROUTE_RANDOM },
-        {  256, 130,   8,  2,    7, false, ROUTE_RANDOM },
+        {  256,  96,   8,  2,    9, true,  ROUTE_RANDOM },
+        {  256, 130,   8,  2,   17, false, ROUTE_RANDOM },
+        {  256,   7,   8,  2,    9, true,  ROUTE_RANDOM }, // m below the 16 rows of a warp
+        {  512, 129,  18,  2,    9, true,  ROUTE_UNIQUE }, // one column per expert, m = 128 + 1
+        {  256, 257,  40,  2,   12, false, ROUTE_UNIQUE }, // one column per expert, m = 256 + 1
         {  512, 128,  64,  2,    9, true,  ROUTE_RANDOM }, // most experts empty
         {  768, 257,  16,  4,   33, false, ROUTE_RANDOM },
         {  512, 384,  16,  4,  100, true,  ROUTE_SAME   }, // 4 experts take everything
@@ -202,34 +362,14 @@ static int correctness(ggml_backend_t backend) {
     };
     int fails = 0, cases = 0;
     for (const ggml_type type : types) {
-        double worst_old = 0.0, worst_new = 0.0, worst_diff = 0.0;
         for (const shape & s : shapes) {
-            const problem p = make_problem(type, s, true, 8);
-            const std::vector<float> ref = reference(p);
-            graph g(backend, p);
-            const std::vector<float> a = run(backend, g, false);
-            const std::vector<float> b = run(backend, g, true);
-            const double e_old = nmse(a, ref), e_new = nmse(b, ref), diff = nmse(b, a);
-            // skipped routes must be exact zero
-            bool zero_ok = true;
-            for (size_t r = 0; r < p.ids.size(); ++r) {
-                for (int i = 0; p.ids[r] < 0 && i < s.m; ++i) {
-                    zero_ok = zero_ok && b[r * s.m + i] == 0.0f;
-                }
-            }
-            const bool ok = zero_ok && std::isfinite(e_new) && diff < 5e-4 && e_new <= std::max(1.5 * e_old, 2e-4);
-            cases++;
-            fails += !ok;
-            worst_old = std::max(worst_old, e_old);
-            worst_new = std::max(worst_new, e_new);
-            worst_diff = std::max(worst_diff, diff);
-            printf("%-4s %-8s k=%-4d m=%-4d experts=%-2d used=%d tokens=%-3d bcast=%d route=%-6s nmse old/new/diff %.3g %.3g %.3g\n",
-                ok ? "OK" : "FAIL", ggml_type_name(type), s.k, s.m, s.n_experts, s.n_used, s.n_tokens, (int) s.broadcast,
-                routing_name[s.route], e_old, e_new, diff);
+            check_kernel(backend, type, s, cases, fails);
         }
-        printf("== %s worst nmse vs FP32: old %.6g new %.6g; new vs old %.6g\n",
-            ggml_type_name(type), worst_old, worst_new, worst_diff);
+        check_glu(backend, type, cases, fails);
+        check_fallback(backend, type, "5 tokens", 5, "GGML_CUDA_IQ_MOE_TC_MIN", "1", "1", cases, fails);
+        check_fallback(backend, type, "below MIN", 100, "GGML_CUDA_IQ_MOE_TC_MIN", "101", "1", cases, fails);
     }
+    check_fallback(backend, GGML_TYPE_IQ1_M, "IQ1M switch off", 100, "GGML_CUDA_IQ_MOE_TC_IQ1M", "0", "1", cases, fails);
     printf("%d/%d passed\n", cases - fails, cases);
     return fails ? 1 : 0;
 }

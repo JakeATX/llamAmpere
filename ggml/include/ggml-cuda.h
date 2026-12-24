@@ -24,6 +24,9 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
 
 GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 
+// launches of the GGML_CUDA_IQ_MOE_TC kernel in this process, one per MUL_MAT_ID node that took it (tests)
+GGML_BACKEND_API int64_t ggml_backend_cuda_iq_moe_tc_launches(void);
+
 // Synchronize a CUDA backend and discard captured graphs whose device
 // pointers must not survive a compute-arena repartition.
 GGML_BACKEND_API bool ggml_backend_cuda_graph_reset(ggml_backend_t backend);

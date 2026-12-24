@@ -25,6 +25,12 @@
 #include <climits>
 #include <cstdlib>
 
+static std::atomic<int64_t> g_iqtc_launches{0};
+
+int64_t ggml_backend_cuda_iq_moe_tc_launches(void) {
+    return g_iqtc_launches.load(std::memory_order_relaxed);
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 namespace {
@@ -527,6 +533,8 @@ bool ggml_cuda_iq_moe_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             __func__, ggml_type_name(src0->type), (long long) n_tokens, (long long) n_used, (long long) n_experts,
             (long long) m, (long long) ne10, bn);
     }
+
+    g_iqtc_launches.fetch_add(1, std::memory_order_relaxed);
 
     if (bn == 64) {
         iqtc_launch_type<64>(src0->type, a, stream);
