@@ -378,6 +378,45 @@ struct moe_cache_lru {
         g_len++;
     }
 
+    // [B1KEEP] the expert of slot s, with its place in its LRU list, moves to slot perm[s] (perm: a permutation of the
+    // slots); the slot maps follow. The bank bytes are the caller's to move. Ghost lists and ranks are per key: unchanged.
+    void permute(const std::vector<int32_t> & perm) {
+        const int32_t n = n_slots;
+        GGML_ASSERT((int32_t) perm.size() == n);
+        std::vector<int32_t> nkey(n, -1), nprev(n, -1), nnext(n, -1);
+        std::vector<int8_t>  nlist(n, 0);
+        std::vector<uint32_t> nbusy(busy.size(), 0);
+        std::vector<uint8_t>  nscan(arc_is_scan_slot.size(), 0);
+        for (int32_t s = 0; s < n; ++s) {
+            const int32_t t = perm[s];
+            nkey[t]  = key_of[s];
+            nlist[t] = list_of[s];
+            nprev[t] = prev[s] >= 0 ? perm[prev[s]] : -1;
+            nnext[t] = next[s] >= 0 ? perm[next[s]] : -1;
+            if ((size_t) s < busy.size() && (size_t) t < nbusy.size()) {
+                nbusy[t] = busy[s];
+            }
+            if ((size_t) s < arc_is_scan_slot.size() && (size_t) t < nscan.size()) {
+                nscan[t] = arc_is_scan_slot[s];
+            }
+            if (key_of[s] >= 0) {
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = t;
+            }
+        }
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = head[c] >= 0 ? perm[head[c]] : -1;
+            tail[c] = tail[c] >= 0 ? perm[tail[c]] : -1;
+        }
+        key_of.swap(nkey);
+        list_of.swap(nlist);
+        prev.swap(nprev);
+        next.swap(nnext);
+        if (!busy.empty()) {
+            busy.swap(nbusy);
+        }
+        arc_is_scan_slot.swap(nscan);
+    }
+
     // move slot s to the most recently used end of list c
     // Unconfirmed fills go to the victim end once the free slots have been used.
     void move(int32_t s, int c, bool cold = false) {

@@ -25,6 +25,12 @@ struct llama_moe_og_stats;
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+// [B1KEEP] LLAMA_B1_KEEP_CACHE_MIB (read once; needs LLAMA_B1=1 and LLAMA_B1_CTX_CACHE_LEND=1, else 0): a layer-major
+// prompt keeps up to N MiB of the lent context MoE cache on the card (its banks then sit in a VMM buffer) and copies
+// the routed experts it holds device to device. 0 = off (unset), N > 0 = at most N MiB, -1 = "auto" (as much as the
+// prompt's plan leaves).
+int64_t llama_b1_keep_cache_mib();
+
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
@@ -106,11 +112,19 @@ public:
     using uploader = std::function<bool(const std::vector<copy_op> &)>;
     bool   resume(const uploader & up = nullptr);
     bool   suspended() const;
+    // [B1R] whether the slot map puts expert e of host experts w in the cache; read only, also while suspended (the
+    // slot maps stay): what a lent cache held when the prompt took its banks
+    bool   holds(const ggml_tensor * w, int64_t e) const;
     bool   elastic_capable() const; // true if elastic VMM banks are active or configured for resume()
     // fork (PLOAN, LLAMA_INK_PLOAN=1): like suspend(), but the first slots of each bank (about keep_bytes in all) stay
     // mapped with their experts (VMM banks, one device; else a full suspend). Returns the bytes freed. resume() then
     // maps the rest again and uploads only the slots that were dropped; suspend() frees the kept slots too.
     size_t suspend_keep(size_t keep_bytes);
+    // [B1KEEP] while partial: keep about keep_bytes only (never more than now). The hottest kept experts (with
+    // tier_first, those the RAM tier does not hold first) move device to device into the slots that stay; the experts
+    // they displace are uploaded again by resume(), so the cache holds the same experts afterwards. Returns the bytes
+    // freed; when no slot is left (or the pages cannot be set) it is a full suspend.
+    size_t keep_shrink(size_t keep_bytes, bool tier_first = true);
     bool   partial() const;
     // while partial: the slot map of host experts w (expert e is kept iff slots[e] < *n_keep) and its bank; else nullptr
     const int32_t * kept_slots(const ggml_tensor * w, ggml_tensor ** bank, int32_t * n_keep) const;

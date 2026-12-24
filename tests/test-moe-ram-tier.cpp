@@ -297,6 +297,134 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
+    // Test 2c: frequency admission (B1 LLAMA_B1_TIER_ADMIT): read(..., admit) puts whole storage-read experts into the
+    // pool from the bytes it read (bit-exact), takes free slots first, then replaces the lowest-scored sampled slot only
+    // when the newcomer scores higher; partial experts are not admitted; scores age with scale_scores; ensure() touches
+    // add 1
+    // -------------------------------------------------------------------------
+    {
+        const size_t sb = align_up_64(stride_a);
+        const size_t budget = align_up_4k(6 * sb); // 6 slots
+        llama_moe_ram_tier tier(budget, 2);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        std::vector<float> w(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            w[e] = (float) e;
+        }
+        tier.add_scores(0, w.data(), n_exp);
+        tier.add_scores(1, w.data(), n_exp); // another layer: no tensor, no effect
+        CHECK(tier.score(host_a, 7) == 7.0f);
+        tier.epoch();
+        // experts 1..4 with unaligned ends: 2 and 3 are whole -> admitted; 1 and 4 partial -> not
+        {
+            const size_t o = 1 * stride_a + 123, n = 3 * stride_a + 4000;
+            std::vector<char> out(n);
+            CHECK(tier.read(host_a + o, n, out.data(), true, 32));
+            CHECK(memcmp(out.data(), file_a(o), n) == 0);
+            CHECK(!tier.resident(host_a, 1) && tier.resident(host_a, 2) && tier.resident(host_a, 3) && !tier.resident(host_a, 4));
+            CHECK(tier.stats().admitted == 2);
+            CHECK(tier.read(host_a + o, n, out.data(), true, 32)); // pool hits for 2, 3: still exact
+            CHECK(memcmp(out.data(), file_a(o), n) == 0);
+        }
+        // 4 free slots: 10..13 admitted whatever their score
+        {
+            std::vector<char> out(4 * stride_a);
+            CHECK(tier.read(host_a + 10 * stride_a, 4 * stride_a, out.data(), true, 32));
+            CHECK(memcmp(out.data(), file_a(10 * stride_a), 4 * stride_a) == 0);
+            for (int e = 10; e <= 13; ++e) {
+                CHECK(tier.resident(host_a, e));
+            }
+        }
+        // full: expert 5 (score 5) replaces the lowest (2, score 2); expert 1 (score 1) is rejected
+        std::vector<char> one(stride_a);
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 5) && !tier.resident(host_a, 2));
+        const uint64_t rej0 = tier.stats().admit_rejected;
+        CHECK(tier.read(host_a + 1 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(memcmp(one.data(), file_a(1 * stride_a), stride_a) == 0);
+        CHECK(!tier.resident(host_a, 1));
+        CHECK(tier.stats().admit_rejected == rej0 + 1);
+        // plain read() never admits
+        CHECK(tier.read(host_a + 20 * stride_a, stride_a, one.data()));
+        CHECK(!tier.resident(host_a, 20));
+        // aged to 0, expert 20 routed 100 tokens: admitted over the lowest
+        tier.scale_scores(0.0f);
+        CHECK(tier.score(host_a, 13) == 0.0f);
+        std::fill(w.begin(), w.end(), 0.0f);
+        w[20] = 100.0f;
+        tier.add_scores(0, w.data(), n_exp);
+        CHECK(tier.read(host_a + 20 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 20));
+        // the admitted bytes are the file's (pool pointer via ensure); a touch adds 1
+        tier.epoch();
+        for (int e : { 3, 5, 10, 20 }) {
+            const char * pp = (const char *) tier.ensure(host_a + (size_t) e * stride_a, stride_a);
+            CHECK(pp != nullptr && memcmp(pp, file_a((size_t) e * stride_a), stride_a) == 0);
+        }
+        CHECK(tier.score(host_a, 20) == 101.0f);
+        CHECK(tier.stats().resident <= budget);
+    }
+
+    // Test 2e: set_admit_layer_floor(): admission victims only from layers below the floor
+    {
+        const size_t sb = align_up_64(stride_a);
+        llama_moe_ram_tier tier(align_up_4k(2 * sb), 2);
+        const int64_t half = n_exp / 2;
+        CHECK(tier.add(host_a, fd, head_a, stride_a, half, 0, &tier));
+        CHECK(tier.add(host_a + (size_t) half * stride_a, fd, head_a + (size_t) half * stride_a, stride_a, half, 1, &tier));
+        CHECK(tier.finalize(false));
+        tier.epoch();
+        std::vector<char> one(stride_a);
+        for (int64_t e = half; e < half + 2; ++e) { // layer 1, free slots
+            CHECK(tier.read(host_a + (size_t) e * stride_a, stride_a, one.data(), true, 32));
+        }
+        CHECK(tier.resident(host_a + (size_t) half * stride_a, 0) && tier.resident(host_a + (size_t) half * stride_a, 1));
+        std::vector<float> w(half, 0.0f);
+        w[0] = 50.0f;
+        tier.add_scores(0, w.data(), half);
+        tier.set_admit_layer_floor(1); // layer 0 is being read: layer-1 residents are protected
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(!tier.resident(host_a, 0));
+        tier.set_admit_layer_floor(2); // layer 1 passed
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 0));
+        CHECK(memcmp(one.data(), file_a(0), stride_a) == 0);
+    }
+
+    // Test 2f: set_admit_estimate() lifts a newcomer of its layer; set_keep() entries are never admission victims;
+    // clear_admit_state() drops both
+    {
+        const size_t sb = align_up_64(stride_a);
+        llama_moe_ram_tier tier(align_up_4k(2 * sb), 2);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        std::vector<float> w(n_exp, 0.0f);
+        w[0] = 10.0f; w[1] = 20.0f; w[5] = 5.0f;
+        tier.add_scores(0, w.data(), n_exp);
+        tier.epoch();
+        std::vector<char> one(stride_a);
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(tier.read(host_a + stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32)); // 5 < 10: rejected
+        CHECK(!tier.resident(host_a, 5));
+        std::vector<float> est(n_exp, 0.0f);
+        est[5] = 30.0f; // 5 + 30 > 20 > 10
+        tier.set_admit_estimate(0, est.data(), n_exp);
+        tier.set_keep(host_a, 0);                         // expert 0 (score 10) kept: the victim must be expert 1
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 5) && tier.resident(host_a, 0) && !tier.resident(host_a, 1));
+        CHECK(memcmp(one.data(), file_a(5 * stride_a), stride_a) == 0);
+        tier.clear_admit_state();
+        w.assign(n_exp, 0.0f);
+        w[5] = 30.0f; // the layer's true count arrives (route_layer): 35
+        w[7] = 12.0f; // 12 > 10 (expert 0, no longer kept) but < 35
+        tier.add_scores(0, w.data(), n_exp);
+        CHECK(tier.read(host_a + 7 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 7) && !tier.resident(host_a, 0) && tier.resident(host_a, 5));
+    }
+
+    // -------------------------------------------------------------------------
     // Test 3: STRP ranked warm-seeding (gate/down loaded together, 0 evictions)
     // -------------------------------------------------------------------------
     {

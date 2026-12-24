@@ -122,6 +122,7 @@ struct llama_context {
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;
     ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
+    int64_t b1_prompt_min_tokens() const;
     LLAMA_API int b1_status() const;
     bool prompt_small_card() const { return small_prompt_card; }
 
@@ -308,6 +309,10 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    // [B1] reference of the layer-major prompt order (LLAMA_B1) without llama_b1: no expert streaming, the carries in
+    // host memory, any backend. See llama_b1_reference_decode (llama-ext.h)
+    int b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends, std::vector<float> & logits,
+            bool packed_ffn = false, int64_t * routed_skipped = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -1419,6 +1424,8 @@ private:
     size_t b1_ctx_moe_orig_size = 0; // original context MoE cache size before B1 suspension
     void b1_trim_gpu_pools();
     void b1_cache_resume_pending(uint32_t n_tokens_all);
+    bool b1_cache_kept = false;     // [B1KEEP] LLAMA_B1_KEEP_CACHE_MIB: part of the lent cache stays on the card
+    bool b1_keep_off_logged = false;
     struct {
         bool          active = false;   // the graph being built is a B1 graph (memory already applied)
         int32_t       il0    = 0;
@@ -1481,6 +1488,8 @@ private:
     void b1_end(bool failed);
     bool b1_cache_graph_reset();
     void b1_cache_resume();
+    bool b1_plan_kept(const std::vector<uint32_t> & sizes, uint32_t group_ub, size_t lend_cap, bool final_home,
+            bool lean_legacy, bool packed_ffn); // [B1KEEP]
     int64_t b1_final_rows(int64_t n_out, int64_t n_tok) const;
 
     // fork: opt-in prompt routing counts use layer IDs, never temporary B1 weight addresses.

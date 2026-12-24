@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-b1.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -190,6 +191,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --b1                     Check the layer-major prompt order (LLAMA_B1) against the normal one (CPU only)\n");
     LOG("  --ckpt-restore           Check checkpoint reuse and save/erase/restore against a cold read, bit for bit (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2845,6 +2847,472 @@ static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float s
     return ok ? 0 : 1;
 }
 
+// [B1] the layer-major prompt order (LLAMA_B1) against the normal one on the CPU: every ubatch applied first, then
+// each layer range over all ubatches (llama_b1_reference_decode). The expert streaming of llama_b1 needs a GPU and is
+// not run here; what is checked is what the order changes: the layer-range graphs, the hidden state and side rows
+// handed between ranges, and the memory's per-ubatch views (masks, window ring, compressor state). The prompt is
+// longer than the window cache ring (later ubatches reuse the cells of earlier ones), with odd ubatch boundaries (ratio-2
+// blocks split between ubatches), then single-token steps decode from the memory the prompt left
+// [B1KEEP] llama_b1::kept_runs on random slot maps: the device-to-device runs taken from the kept cache bank plus the
+// pieces for the experts left in `rest` must put every wanted expert's bytes (and nothing else) at its place in the
+// layer slot, as a whole read from the host would
+static bool test_b1_kept_runs(const size_t seed) {
+    std::mt19937 rng((uint32_t) seed + 7u);
+    const size_t eb = 8; // bytes per expert
+    for (int it = 0; it < 4000; ++it) {
+        const uint32_t n_exp   = 1 + rng() % 64;
+        const int32_t  n_slots = 1 + (int32_t) (rng() % 80);
+        const int32_t  n_keep  = (int32_t) (rng() % (n_slots + 1));
+        std::vector<uint8_t> host(n_exp*eb), bank((size_t) n_slots*eb), dst(n_exp*eb), want(n_exp);
+        for (auto & b : host) { b = (uint8_t) rng(); }
+        for (auto & b : bank) { b = (uint8_t) rng(); }
+        for (auto & b : dst)  { b = (uint8_t) rng(); }
+        const std::vector<uint8_t> dst0 = dst;
+        std::vector<int32_t> slots(n_exp, it % 2 ? n_slots : -1); // uncached: n_slots or past it (or -1)
+        std::vector<int32_t> free_slots((size_t) n_slots);
+        for (int32_t s = 0; s < n_slots; ++s) { free_slots[s] = s; }
+        std::shuffle(free_slots.begin(), free_slots.end(), rng);
+        if (it % 3 == 0) {
+            std::sort(free_slots.begin(), free_slots.end()); // consecutive experts in consecutive slots: long runs
+        }
+        size_t next = 0;
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            want[e] = rng() % 3 != 0;
+            if (next < free_slots.size() && rng() % 4 != 0) {
+                slots[e] = free_slots[next++];
+                memcpy(bank.data() + (size_t) slots[e]*eb, host.data() + e*eb, eb);
+            }
+        }
+        std::vector<uint8_t> rest = want;
+        const auto runs = llama_b1::kept_runs(slots.data(), n_keep, rest);
+        for (const auto & r : runs) {
+            if (r.s0 < 0 || r.s0 + (int32_t) r.n > n_keep || r.e0 + r.n > n_exp) {
+                return false;
+            }
+            memcpy(dst.data() + r.e0*eb, bank.data() + (size_t) r.s0*eb, r.n*eb);
+        }
+        for (const auto & [first, count] : llama_b1::expert_runs(rest)) {
+            memcpy(dst.data() + first*eb, host.data() + first*eb, count*eb);
+        }
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            const bool kept = slots[e] >= 0 && slots[e] < n_keep;
+            const uint8_t * expect = want[e] ? host.data() + e*eb : dst0.data() + e*eb;
+            if (memcmp(dst.data() + e*eb, expect, eb) != 0 || rest[e] != (want[e] && !kept)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int test_b1_layer_major(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const uint32_t n_prompt = 333; // the window ring holds 256 cells (n_swa + n_ubatch, padded)
+    const uint32_t n_probe  = 3;
+    const uint32_t n_ubatch = 13;
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    {
+        const bool ok = test_b1_kept_runs(seed);
+        n_tests++;
+        n_failed += ok ? 0 : 1;
+        LOG("|%15s|%30s|%4s|\n", "b1-keep", "kept-cache device copy runs", ok ? "OK" : "FAIL");
+    }
+    for (const llm_arch arch : { LLM_ARCH_DEEPSEEK41, LLM_ARCH_QWEN4EXP }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        // a top-k and a candidate count below the compressed rows of the prompt, so that the selections matter
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS).c_str(), 3);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const int32_t  n_layer = llama_model_n_layer(model.get());
+        const std::vector<llama_token> tokens_all = get_tokens(n_prompt + n_probe, n_vocab, seed);
+
+        // [B1R] a model with more experts than a short-vocabulary prompt routes to (deepseek41 routed-only case)
+        llama_model_ptr model_sparse;
+        std::vector<llama_token> tokens_sparse;
+        if (arch == LLM_ARCH_DEEPSEEK41) {
+            gguf_context_ptr gguf_sparse = get_gguf_ctx(arch, true);
+            gguf_set_val_u32(gguf_sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+            gguf_set_val_u32(gguf_sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS).c_str(), 3);
+            gguf_set_val_u32(gguf_sparse.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), 32);
+            model_sparse = get_model(gguf_sparse.get(), nullptr, seed, stdev, {});
+            for (uint32_t i = 0; i < n_prompt + n_probe; ++i) {
+                tokens_sparse.push_back(tokens_all[i % 3]);
+            }
+        }
+
+        std::vector<std::vector<int32_t>> splits = { {} };
+        std::vector<int32_t> each;
+        for (int32_t il = 1; il < n_layer; ++il) {
+            each.push_back(il);
+        }
+        splits.push_back(each);
+        if (arch == LLM_ARCH_DEEPSEEK41) {
+            splits.push_back({ 3 });    // the second range reuses a top-k and the KV of layer 2
+            splits.push_back({ 1, 5 }); // the candidate source and its consumer in one range
+        }
+
+        for (const bool fa : { false, true }) {
+            if (!fa && arch == LLM_ARCH_QWEN4EXP) {
+                continue; // its sparse attention needs flash attention
+            }
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 1024;
+            ctx_params.n_batch         = 1024;
+            ctx_params.swa_full        = false;
+            ctx_params.n_ubatch        = n_ubatch;
+            ctx_params.n_threads       = 4;
+            ctx_params.n_threads_batch = 4;
+            ctx_params.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+            // the normal order, then the single-token steps
+            auto run = [&](const std::vector<int32_t> * ranges, std::vector<float> & out, bool packed = false,
+                    int64_t * skipped = nullptr, llama_model * mdl = nullptr, const std::vector<llama_token> * toks = nullptr) -> int {
+                const std::vector<llama_token> & tokens = toks ? *toks : tokens_all;
+                llama_context_ptr lctx(llama_init_from_model(mdl ? mdl : model.get(), ctx_params));
+                if (!lctx) {
+                    return -100;
+                }
+                out.clear();
+                llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+                for (uint32_t i = 0; i < n_prompt; ++i) {
+                    const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+                    const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                    llama_batch_ext_set_pos(batch.get(), idx, pos);
+                    llama_batch_ext_set_output_logits(batch.get(), idx, true);
+                }
+                if (ranges) {
+                    const int ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out, packed, skipped);
+                    if (ret != 0) {
+                        return ret;
+                    }
+                } else {
+                    const int ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (ret != 0) {
+                        return ret;
+                    }
+                    for (uint32_t i = 0; i < n_prompt; ++i) {
+                        const float * l = llama_get_logits_ith(lctx.get(), i);
+                        out.insert(out.end(), l, l + n_vocab);
+                    }
+                }
+                for (uint32_t i = n_prompt; i < n_prompt + n_probe; ++i) {
+                    llama_batch_ext_clear(batch.get());
+                    const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+                    const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                    llama_batch_ext_set_pos(batch.get(), idx, pos);
+                    llama_batch_ext_set_output_logits(batch.get(), idx, true);
+                    const int ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (ret != 0) {
+                        return ret;
+                    }
+                    const float * l = llama_get_logits_ith(lctx.get(), 0);
+                    out.insert(out.end(), l, l + n_vocab);
+                }
+                return 0;
+            };
+
+            ud.verbosity = verbosity;
+            std::vector<float> ref;
+            const int ret_ref = run(nullptr, ref);
+            if (ret_ref != 0) {
+                LOG("%s FA=%d: the normal decode failed (%d)\n", llama_arch_name(arch), fa, ret_ref);
+                n_tests++;
+                n_failed++;
+                continue;
+            }
+            // the packed whole-group FFN (deepseek41): every layer its own range; the routed experts run once over all
+            // rows and their outputs are added in expert order, so the result matches up to rounding, not bit for bit
+            std::vector<std::vector<int32_t>> runs = splits;
+            const size_t n_exact = runs.size();
+            if (arch == LLM_ARCH_DEEPSEEK41) {
+                runs.push_back(each);
+            }
+            for (size_t si = 0; si < runs.size(); ++si) {
+                const auto & ranges = runs[si];
+                const bool packed = si >= n_exact;
+                std::string name;
+                for (int32_t e : ranges) {
+                    name += (name.empty() ? "" : ",") + std::to_string(e);
+                }
+                if (packed) {
+                    name += " packed FFN";
+                }
+                std::vector<float> got;
+                const int ret = run(&ranges, got, packed);
+                n_tests++;
+                if (ret != 0 || got.size() != ref.size()) {
+                    n_failed++;
+                    LOG("%s FA=%d ranges [%s]: \033[1;31mERROR\033[0m (%d, %zu of %zu logits)\n", llama_arch_name(arch), fa,
+                            name.c_str(), ret, got.size(), ref.size());
+                    continue;
+                }
+                // same ops on the same rows: the CPU result is expected to be bit-identical
+                double max_diff = 0.0;
+                size_t first_bad = SIZE_MAX;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const double d = std::fabs((double) ref[i] - (double) got[i]);
+                    if (!(d <= max_diff)) {
+                        max_diff = std::isnan(d) ? INFINITY : d;
+                    }
+                    if (first_bad == SIZE_MAX && !(d == 0.0)) {
+                        first_bad = i;
+                    }
+                }
+                const bool ok = packed ? nmse(ref, got) < 1e-6 : first_bad == SIZE_MAX;
+                n_failed += !ok;
+                LOG("%s FA=%d ranges [%s]: prompt + %u steps, max |diff| %.3e, nmse %.3e%s%s\n", llama_arch_name(arch), fa,
+                        name.c_str(), n_probe, max_diff, nmse(ref, got), ok ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m",
+                        ok || packed ? "" : (" (first at row " + std::to_string(first_bad / n_vocab) + ")").c_str());
+            }
+
+            if (arch != LLM_ARCH_DEEPSEEK41) {
+                continue;
+            }
+            // LLAMA_B1_ROUTED_ONLY: the experts no token of the call is routed to are not read (here: poisoned with NaN
+            // for each layer's expert GEMMs), which must leave the packed FFN bit for bit as it was. On this model
+            // (2 experts, top-2) every expert is routed; the second model has 32 experts and a prompt of 3 distinct
+            // tokens, so that most experts are unused and the skipped set is exercised.
+            auto routed_case = [&](const char * label, llama_model * mdl, const std::vector<llama_token> * toks, bool need_skip) {
+                std::vector<float> base, got;
+                int64_t skipped = 0;
+                const int ret0 = run(&each, base, true, nullptr, mdl, toks);
+                const int ret1 = ret0 == 0 ? run(&each, got, true, &skipped, mdl, toks) : ret0;
+                n_tests++;
+                if (ret0 != 0 || ret1 != 0 || got.size() != base.size()) {
+                    n_failed++;
+                    LOG("%s FA=%d %s packed FFN routed-only: \033[1;31mERROR\033[0m (%d, %d)\n", llama_arch_name(arch), fa, label,
+                            ret0, ret1);
+                    return;
+                }
+                size_t first_bad = SIZE_MAX;
+                for (size_t i = 0; i < base.size() && first_bad == SIZE_MAX; ++i) {
+                    if (std::memcmp(&base[i], &got[i], sizeof(float)) != 0) {
+                        first_bad = i;
+                    }
+                }
+                const bool ok = first_bad == SIZE_MAX && (!need_skip || skipped > 0);
+                n_failed += !ok;
+                LOG("%s FA=%d %s packed FFN routed-only: %lld (layer, expert) pairs skipped, %s%s\n", llama_arch_name(arch), fa,
+                        label, (long long) skipped, first_bad == SIZE_MAX ? "bit-identical" :
+                        ("differs at row " + std::to_string(first_bad / n_vocab)).c_str(),
+                        ok ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m");
+            };
+            routed_case("random prompt", nullptr, nullptr, false);
+            routed_case("3-token prompt, 32 experts", model_sparse.get(), &tokens_sparse, true);
+            // LLAMA_B1_EARLY_READS: the expert set is the union of the per-ubatch routings, built as the ids land; the
+            // reference checks it equals the routed set and poisons its complement
+#if !defined(_WIN32)
+            {
+                const char * prev = getenv("LLAMA_B1_EARLY_READS");
+                const std::string saved = prev ? prev : "";
+                setenv("LLAMA_B1_EARLY_READS", "1", 1);
+                routed_case("random prompt, early per-ubatch union", nullptr, nullptr, false);
+                routed_case("3-token prompt, 32 experts, early per-ubatch union", model_sparse.get(), &tokens_sparse, true);
+                if (prev) {
+                    setenv("LLAMA_B1_EARLY_READS", saved.c_str(), 1);
+                } else {
+                    unsetenv("LLAMA_B1_EARLY_READS");
+                }
+            }
+#endif
+            // [B1F] the last layer: its FFN runs on the output rows only (deepseek41 crops it), so a prompt with one
+            // output needs only that row's routed experts of the last layer. A normal decode records the last layer's
+            // routing (rows and experts) and expert tensors; then every other expert of that layer is poisoned with
+            // NaN for the prompt (restored for the decode steps), and the normal and the layer-major (packed FFN,
+            // routed-only) orders must give the same logits bit for bit as unpoisoned.
+            {
+                struct final_obs_t {
+                    std::string topk_name;
+                    std::string exps_prefix;
+                    bool        record = false;
+                    int64_t     rows   = 0;
+                    std::vector<uint8_t> routed;
+                    std::vector<ggml_tensor *> exps;
+                };
+                final_obs_t obs;
+                obs.topk_name   = "ffn_moe_topk-" + std::to_string(n_layer - 1);
+                obs.exps_prefix = "blk." + std::to_string(n_layer - 1) + ".ffn_";
+                auto obs_cb = [](ggml_tensor * t, bool ask, void * ud) -> bool {
+                    auto * o = (final_obs_t *) ud;
+                    const bool topk = o->record && o->topk_name == t->name;
+                    const bool mmid = o->record && t->op == GGML_OP_MUL_MAT_ID && t->src[0] &&
+                        strncmp(t->src[0]->name, o->exps_prefix.c_str(), o->exps_prefix.size()) == 0;
+                    if (ask) {
+                        return topk || mmid;
+                    }
+                    if (mmid && std::find(o->exps.begin(), o->exps.end(), t->src[0]) == o->exps.end()) {
+                        o->exps.push_back(t->src[0]);
+                    }
+                    if (topk && t->type == GGML_TYPE_I32 && ggml_nelements(t) > 0) {
+                        // the top-k is a view of the argsort rows: read it with its strides
+                        o->rows += t->ne[1];
+                        std::vector<uint8_t> raw(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+                        for (int64_t r = 0; r < t->ne[1]; ++r) {
+                            for (int64_t k = 0; k < t->ne[0]; ++k) {
+                                int32_t e;
+                                std::memcpy(&e, raw.data() + r*t->nb[1] + k*t->nb[0], sizeof(e));
+                                if (e >= 0 && e < (1 << 20)) {
+                                    o->routed.resize(std::max<size_t>(o->routed.size(), (size_t) e + 1), 0);
+                                    o->routed[e] = 1;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                };
+                llama_model * mdl = model_sparse.get();
+                // random tokens: the whole prompt routes to most of the 32 experts, the output row to its top-k
+                const std::vector<llama_token> & toks = tokens_all;
+                struct poison_t { ggml_tensor * t; size_t offs; std::vector<uint8_t> saved; };
+                std::vector<poison_t> poisoned;
+                auto restore = [&]() {
+                    for (const auto & pz : poisoned) {
+                        ggml_backend_tensor_set(pz.t, pz.saved.data(), pz.offs, pz.saved.size());
+                    }
+                    poisoned.clear();
+                };
+                // prompt with one output (the last token), then the decode steps
+                auto run_last = [&](const std::vector<int32_t> * ranges, std::vector<float> & out, bool poison,
+                        int64_t * skipped) -> int {
+                    llama_context_params cp = ctx_params;
+                    cp.cb_eval           = obs_cb;
+                    cp.cb_eval_user_data = &obs;
+                    llama_context_ptr lctx(llama_init_from_model(mdl, cp));
+                    if (!lctx) {
+                        return -100;
+                    }
+                    out.clear();
+                    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+                    for (uint32_t i = 0; i < n_prompt; ++i) {
+                        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, toks[i]);
+                        const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                        llama_batch_ext_set_pos(batch.get(), idx, pos);
+                        llama_batch_ext_set_output_logits(batch.get(), idx, i + 1 == n_prompt);
+                    }
+                    if (poison) {
+                        for (ggml_tensor * t : obs.exps) {
+                            for (int64_t e = 0; e < t->ne[2]; ++e) {
+                                if ((size_t) e < obs.routed.size() && obs.routed[e]) {
+                                    continue;
+                                }
+                                poisoned.push_back({ t, (size_t) e*t->nb[2], std::vector<uint8_t>(t->nb[2]) });
+                                auto & pz = poisoned.back();
+                                ggml_backend_tensor_get(t, pz.saved.data(), pz.offs, pz.saved.size());
+                                const std::vector<uint8_t> nan_bytes(pz.saved.size(), 0xff);
+                                ggml_backend_tensor_set(t, nan_bytes.data(), pz.offs, nan_bytes.size());
+                            }
+                        }
+                    }
+                    obs.record = !poison;
+                    int ret = 0;
+                    if (ranges) {
+                        ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out, true, skipped);
+                    } else {
+                        ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                        if (ret == 0) {
+                            const float * l = llama_get_logits_ith(lctx.get(), -1);
+                            out.insert(out.end(), l, l + n_vocab);
+                        }
+                    }
+                    obs.record = false;
+                    restore();
+                    for (uint32_t i = n_prompt; ret == 0 && i < n_prompt + n_probe; ++i) {
+                        llama_batch_ext_clear(batch.get());
+                        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, toks[i]);
+                        const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                        llama_batch_ext_set_pos(batch.get(), idx, pos);
+                        llama_batch_ext_set_output_logits(batch.get(), idx, true);
+                        ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                        if (ret == 0) {
+                            const float * l = llama_get_logits_ith(lctx.get(), 0);
+                            out.insert(out.end(), l, l + n_vocab);
+                        }
+                    }
+                    return ret;
+                };
+                auto same_bits = [](const std::vector<float> & a, const std::vector<float> & b) {
+                    return a.size() == b.size() && !a.empty() && std::memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+                };
+                // the normal order: records the routing of the output row, then the poisoned run
+                std::vector<float> base_n, got_n, base_b, got_b;
+                const int r0 = run_last(nullptr, base_n, false, nullptr);
+                const int64_t rows_n = obs.rows;
+                size_t n_routed = 0;
+                for (uint8_t r : obs.routed) {
+                    n_routed += r;
+                }
+                const int r1 = r0 == 0 && !obs.exps.empty() ? run_last(nullptr, got_n, true, nullptr) : -1;
+                const size_t n_pois = (size_t) obs.exps.size()*(size_t) (obs.exps.empty() ? 0 : obs.exps[0]->ne[2]) - n_routed*obs.exps.size();
+                const bool ok_n = r0 == 0 && r1 == 0 && rows_n == 1 && n_routed > 0 && n_pois > 0 && same_bits(base_n, got_n);
+                n_tests++;
+                n_failed += !ok_n;
+                LOG("%s FA=%d final layer, 1 output: last-layer FFN rows %lld, %zu routed experts, %zu (tensor, expert) "
+                        "poisoned, normal order %s%s\n", llama_arch_name(arch), fa, (long long) rows_n, n_routed, n_pois,
+                        r0 || r1 ? "ERROR" : same_bits(base_n, got_n) ? "bit-identical" : "differs",
+                        ok_n ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m");
+                // the layer-major order (packed FFN, routed-only below the last layer): the last range is cropped too
+                obs.rows = 0;
+                obs.routed.clear();
+                int64_t skipped = 0;
+                const int r2 = run_last(&each, base_b, false, nullptr);
+                const int64_t rows_b = obs.rows;
+                size_t n_routed_b = 0;
+                for (uint8_t r : obs.routed) {
+                    n_routed_b += r;
+                }
+                const int r3 = r2 == 0 ? run_last(&each, got_b, true, &skipped) : -1;
+                const bool ok_b = r2 == 0 && r3 == 0 && rows_b == 1 && n_routed_b > 0 && skipped > 0 && same_bits(base_b, got_b) &&
+                    nmse(base_n, base_b) < 1e-6;
+                n_tests++;
+                n_failed += !ok_b;
+                LOG("%s FA=%d final layer, 1 output: layer-major packed routed-only, last-layer FFN rows %lld, %zu routed "
+                        "experts, %lld earlier (layer, expert) pairs skipped, %s, nmse vs normal %.3e%s\n", llama_arch_name(arch), fa,
+                        (long long) rows_b, n_routed_b, (long long) skipped,
+                        r2 || r3 ? "ERROR" : same_bits(base_b, got_b) ? "bit-identical" : "differs", nmse(base_n, base_b),
+                        ok_b ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m");
+            }
+        }
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
 
 // [ERASE-RESTORE-PROB] erase/restore exactness, the server's prompt-cache path in library calls. A prompt of N tokens is
 // read cold (batches of n_batch, one batch boundary at the checkpoint spot c, as the server ends a batch at a checkpoint),
@@ -3045,6 +3513,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool b1_check = false;
     bool ckpt_restore = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -3115,6 +3584,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--b1") == 0) {
+            b1_check = true;
         } else if (strcmp(argv[i], "--ckpt-restore") == 0) {
             ckpt_restore = true;
         } else {
@@ -3137,6 +3608,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (b1_check) {
+            return test_b1_layer_major(arch_filter, seed, stdev, verbosity);
         }
         if (ckpt_restore) {
             return test_ckpt_restore_exact(arch_filter, seed, stdev);
