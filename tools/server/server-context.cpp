@@ -5369,7 +5369,7 @@ private:
             SRV_ERR("failed to load model, '%s': %s\n", params_base.model.path.c_str(), e.what());
             return false;
         }
-        if (had_auto_dflash2 && !params_base.speculative.auto_qwen4_dflash2 && !is_resume) {
+        if (((had_auto_dflash2 && !params_base.speculative.auto_qwen4_dflash2) || params_base.speculative.default_dropped) && !is_resume) {
             params_load.speculative           = params_base.speculative;
             params_load.n_outputs_max         = params_base.n_outputs_max;
             params_load.n_outputs_max_per_seq = params_base.n_outputs_max_per_seq;

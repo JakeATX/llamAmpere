@@ -359,6 +359,7 @@ static void common_speculative_apply_file_default(common_params & params, const 
     spec.draft.mparams.path    = file;
     spec.draft.mparams.hf_file = file;
     spec.types.push_back(type);
+    spec.auto_file_default = true;
     if (row.ngl != -1 && spec.draft.n_gpu_layers == -1) {
         spec.draft.n_gpu_layers = row.ngl;
     }
