@@ -1712,6 +1712,7 @@ void llama_b1::hand_over(int32_t l, size_t ub0, size_t ub1) {
     }
     // this GPU's layers wrote the carries: wait for them, copy, and wait again before the next GPU reads them
     ggml_backend_synchronize(backend_gpu);
+    ggml_backend_synchronize(next->backend_gpu); // it may still be reading the previous group's carries
     for (size_t u = ub0; u < ub1; ++u) {
         ggml_backend_tensor_copy(own_carry(u), next->own_carry(u));
     }

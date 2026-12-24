@@ -18577,6 +18577,13 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         group_ub = (uint32_t) std::max<int64_t>(1, (s_tok + ub_ref / 2) / ub_ref);
     }
 
+    // [B1SPLIT] overlap needs groups to pipeline. Each group streams the experts once more, so few: four equal ones
+    // (two for short prompts) unless LLAMA_B1_GROUP says otherwise
+    if (b1->overlapped() && group_ub == 0 && sizes.size() >= 2) {
+        const size_t n_groups = sizes.size() >= 8 ? 4 : 2;
+        group_ub = (uint32_t) ((sizes.size() + n_groups - 1) / n_groups);
+    }
+
     // the last layer is cropped to the output rows before its FFN; when even all outputs together are too few for the
     // scheduler to copy RAM experts to the GPU, the normal path computes that layer's RAM experts on the CPU in every
     // ubatch, so B1 leaves them home (same result, one layer less to stream). Otherwise ubatch_home() matches it per ubatch.
@@ -19552,7 +19559,8 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
     static const bool pp_layers = pp_level != 0;
 
     status = GGML_STATUS_FAILED;
-    for (int32_t l0 = 0; l0 < l_final; ) {
+    // the layer range starting at l0 for the group [ub0, ub1): returns the next range's first layer, -1 on failure
+    auto run_range = [&](int32_t l0, size_t ub0, size_t ub1) -> int32_t {
         const int64_t pp_t0 = pp_layers ? ggml_time_us() : 0;
         const int64_t pp_compute0 = b1_compute_submit_us;
         const int64_t pp_inputs0 = b1_pp_inputs_us, pp_submit0 = b1_pp_submit_us;
@@ -19566,18 +19574,20 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         if (const char * fail = getenv("LLAMA_B1_DEBUG_FAIL_CALL"); fail && atoi(fail) != 0 && l0 > 0 && !b1_fail_injected) {
             b1_fail_injected = true;
             LLAMA_LOG_ERROR("%s: [B1] injected failure at layer %d\n", __func__, l0);
-            return false;
+            return -1;
         }
-        b1->hand_over(l0, ub0, ub1); // [B1SPLIT] l0 is the first layer of the next GPU
+        if (!b1->overlapped()) {
+            b1->hand_over(l0, ub0, ub1); // [B1SPLIT] l0 is the first layer of the next GPU
+        }
         llama_b1 & part = b1->part(l0);
         if (!b1->layer_begin(l0) || !b1_kv_scratch_bind(l0, l1)) {
-            return false;
+            return -1;
         }
         const int64_t pp_bound = pp_layers ? ggml_time_us() : 0;
         for (size_t u = ub0; u < ub1; ++u) {
             if (!mctx->b1_seek(u)) {
                 LLAMA_LOG_ERROR("%s: [B1] cannot seek to ubatch %zu\n", __func__, u);
-                return false;
+                return -1;
             }
             n_outputs = 0;
             b1_cur = { true, l0, l1, part.own_carry(u), b1->ffn(u), b1->ffn_enabled() ? 1 : 0 };
@@ -19608,7 +19618,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             }
             b1_cur = {};
             if (!res) {
-                return false;
+                return -1;
             }
             if (b1->carry_on_host()) {
                 b1->carry_store(u);
@@ -19630,7 +19640,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         }
         if (b1->ffn_enabled()) {
             if (!b1->ffn_gather() || !mctx->b1_seek(ub0)) {
-                return false;
+                return -1;
             }
             size_t busiest = 0, pieces = 0, used_experts = 0;
             for (const auto & rows : b1->ffn_group()->expert_rows) {
@@ -19658,12 +19668,12 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
                 b1->pass_compute(ub0, compute_us);
                 b1_cur = {};
                 if (!packed) {
-                    return false;
+                    return -1;
                 }
             }
             for (size_t u = ub0; u < ub1; ++u) {
                 if (!mctx->b1_seek(u)) {
-                    return false;
+                    return -1;
                 }
                 b1_cur = { true, l0, l1, b1->carry(u), b1->ffn(u), 3 };
                 t_compute = ggml_time_us();
@@ -19673,7 +19683,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
                 b1->pass_compute(u, compute_us);
                 b1_cur = {};
                 if (!tail) {
-                    return false;
+                    return -1;
                 }
             }
         }
@@ -19700,10 +19710,42 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             }
 #endif
         }
-        l0 = l1;
+        return l1;
+    };
+    auto run_layers = [&](int32_t l0, int32_t end, size_t first, size_t last) {
+        while (l0 >= 0 && l0 < end) {
+            l0 = run_range(l0, first, last);
+        }
+        return l0 >= 0;
+    };
+
+    if (b1->overlapped()) {
+        // [B1SPLIT] GPU 0 is one group ahead: its layers of group 0 first, then per group the second GPU's layers of
+        // that group and GPU 0's layers of the next one, one range each in turn. The hand-over at the second GPU's
+        // first range waits for both, so the step is as long as the slower of the two
+        const int32_t cut  = b1->split_layer();
+        const size_t  ub2  = ub1 < b1->n_ub() ? b1->group_end(ub1) : ub1;
+        if (ub0 == 0 && !run_layers(0, cut, ub0, ub1)) {
+            return false;
+        }
+        b1->hand_over(cut, ub0, ub1);
+        int32_t mine = cut;
+        int32_t ahead = ub1 < ub2 ? 0 : cut;
+        while (mine < l_final || ahead < cut) {
+            if (mine < l_final && (mine = run_range(mine, ub0, ub1)) < 0) {
+                return false;
+            }
+            if (ahead < cut && (ahead = run_range(ahead, ub1, ub2)) < 0) {
+                return false;
+            }
+        }
+    } else {
+        if (!run_layers(0, l_final, ub0, ub1)) {
+            return false;
+        }
+        b1->hand_over(l_final, ub0, ub1);
     }
 
-    b1->hand_over(l_final, ub0, ub1);
     // The final output range can reuse the card space used by the packed expert inputs and accumulator.
     b1->ffn_release();
     if (!mctx->b1_seek(ub0) || !b1->layer_begin(l_final) || !b1_kv_scratch_bind(l_final, model.hparams.n_layer())) {

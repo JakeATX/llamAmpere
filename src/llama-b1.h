@@ -103,6 +103,12 @@ public:
     }
     void attach(std::unique_ptr<llama_b1> upper);
     bool chained() const { return next != nullptr; }
+    // LLAMA_B1_SPLIT_OVERLAP=1 (default off), two GPUs: while the second GPU runs group g, the first one runs group g + 1
+    bool overlapped() const {
+        const char * value = std::getenv("LLAMA_B1_SPLIT_OVERLAP");
+        return next && !next->next && value && std::atoll(value) > 0;
+    }
+    int split_layer() const { return hi_; } // the first layer of the second GPU
     llama_b1 & part(int il) { return next && il >= hi_ ? next->part(il) : *this; }
     ggml_tensor * own_carry(size_t ub);
     // move the carries of ubatches [ub0, ub1) to the GPU whose first layer is l; no-op for any other l
