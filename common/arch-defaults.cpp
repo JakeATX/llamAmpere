@@ -427,7 +427,10 @@ R"ARCHJSON(
       "env_on": [
         {"env": "GGML_CUDA_S4G64_ACT_SHARE", "off": "0", "why": "one D*H64 + A8 writer per shared activation (ffn gate/up), bit-exact (greedy 256/256 tokens identical)"},
         {"env": "GGML_CUDA_AI8H_ACT_SHARE",  "off": "0", "why": "attn_k + attn_v share one rot-quant, bit-exact (whole-model KLD 0.000000 at N=8)"},
-        {"env": "LLAMA_DRAFT_HOT_RAW",       "off": "0", "why": "adaptive hot slots stay live on a same-type compact draft head (draft only; out-of-list target tokens 5.70% -> 0.77% with the 64K list)"}
+        {"env": "LLAMA_DRAFT_HOT_RAW",       "off": "0", "why": "adaptive hot slots stay live on a same-type compact draft head (draft only; out-of-list target tokens 5.70% -> 0.77% with the 64K list)"},
+        {"env": "GGML_CUDA_AI4_IGEMM",       "off": "0", "why": "G15PF: AIT4_U2_512 (trellis 5bpw) prefill (N >= 512) on a predecoded-fragment IGEMM (128x128 CTA, 3-stage cp.async), bit-exact vs ai4k::gemm<128> (0 mismatches, 3 shapes): 111.6 -> 152.9 TOPS at 19968x6656x2048; 24 GB-class cards only unless =1 (borrows up to GGML_CUDA_AI4_IGEMM_STRIP_MB=48 of pool scratch)"},
+        {"env": "GGML_CUDA_AI65_IGEMM",      "off": "0", "why": "G15PF: AI65NL prefill on the same IGEMM after a fragment decode pass, bit-exact vs gemm_s8_ai65nl_v2 (0 mismatches, 4 shapes): 1.6x at 4096x6656 / 6656x19968 x 2048; 24 GB-class cards only unless =1"},
+        {"env": "GGML_CUDA_AI8H_IGEMM",      "off": "0", "why": "G15PF: AI8H prefill (N >= 512, >= 2 CTAs/SM) on an ldmatrix IGEMM straight from the 2112 B units, bit-exact vs k_ai8h_coop (0 mismatches, 5 shapes): 69 -> 90 TOPS at 6656x4096x2048. The three together, HOME 3090 Ti 350 W 95.6K f16 ub 2048 plain prefill: 1,575 -> 1,862 tok/s (+18%); self-KLD vs all three off at ub 2048 (f16, gate3): mean 0.000000, max 0.000063, 99% 0.000037, same top 100%, identical to an off-vs-off run-to-run control and to each kernel alone; decode tg256 unchanged (44.95 vs 44.95, d32768 43.42 vs 43.40)"}
       ],
       "apply_env": [
         {"env": "LLAMA_G15_FUSE",           "value": "1",  "why": "sandwich-norm fusions, bit-identical to the unfused path (-0.25 ms/round); =0 off"},
@@ -444,7 +447,8 @@ R"ARCHJSON(
         {"env": "LLAMA_SJKV_GLIM_HALF",           "value": "1", "kv_sj44": true, "why": "routes the global-only pair128 cache through the half-strip reader instead of the 4x body re-read path"},
         {"env": "LLAMA_SJKV_PAIR_SPLIT",          "value": "0", "kv_sj44": true, "why": "one GQA node per layer for the single-pass reader"},
         {"env": "GGML_SJKVARN_DIRECT_GQA_SPLIT",  "value": "1", "kv_sj44": true, "why": "direct GQA split for the single-pass reader"},
-        {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"}
+        {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"},
+        {"env": "GGML_CUDA_INK_SJ_D128_GQA",      "value": "1", "kv_sj44": true, "why": "G15PF: the 13 global layers' SJ 4/4 D128 prefill attention on the GQA-8 tile (cp.async K/V preload) instead of ncols2 1: HOME 3090 Ti 350 W 95.6K plain prefill 1,273 -> 1,506 tok/s (+18%, ub 2048); KLD vs =0 at ub 2048: mean 0.000000, max 0.000058, same top 99.984%, identical to a =0 vs =0 run-to-run control; =0 off"}
       ],
       "watch": [
         {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4 on a Q4_K target: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open. Already on by default for the Q4_K DFlash 2 drafter when the target has no Q4_K (spec-defaults.cpp, draft only)"},
