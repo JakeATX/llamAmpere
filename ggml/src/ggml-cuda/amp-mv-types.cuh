@@ -16,7 +16,7 @@ static __device__ __forceinline__ float amp_hi(const uint32_t h) {
 // Exact int to float for |i| < 2^22 without the conversion unit: compute capability 8.6 converts 16 lanes per clock and SM, but
 // adds 64 integer and 128 FP32 lanes (CUDA C++ Programming Guide 5.4.1, table 4). The integer is added to the mantissa of
 // 1.5*2^23, and the addend folds into the multiply-add or the dp4a accumulator that produces it.
-#define AMP_I2F_BIAS 0x4B400000
+#define AMP_I2F_BIAS GGML_CUDA_AMP_I2F_BIAS
 static __device__ __forceinline__ float amp_i2f(const int biased) {
     return __int_as_float(biased) - 12582912.0f;
 }
@@ -269,5 +269,90 @@ struct amp_q8_0 {
         const uintptr_t r = (uintptr_t) b;
         const uint32_t  v = ((r & 4) ? w.w[0].y : w.w[0].x) >> (8 * (r & 2));
         return amp_lo(v) * (a.d * amp_i2f(s));
+    }
+};
+
+// the F16 scale of an 18-byte block at address b, from the first of the aligned 8-byte words around it
+static __device__ __forceinline__ float amp_n18_d(const uint2 & w0, const char * b) {
+    const uintptr_t r = (uintptr_t) b;
+    return amp_lo(((r & 4) ? w0.y : w0.x) >> (8 * (r & 2)));
+}
+
+// Q4_0: one lane per 18-byte block, value = nibble - 8: the 8 is in the start value of the sum
+struct amp_q4_0 {
+    static constexpr ggml_type type = GGML_TYPE_Q4_0;
+    static constexpr ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_N18_LH;
+    static constexpr int qk = 32, step = 32, bs = sizeof(block_q4_0);
+    struct lane {};
+    struct act { int4 w[3]; float2 d; };
+    struct hot { uint2 w[3]; };
+
+    static __device__ __forceinline__ lane mk_lane(const int) { return {}; }
+    static __device__ __forceinline__ int  blk(const int i) { return i; }
+    static __device__ __forceinline__ void load(hot & w, const char * b, const lane &) {
+        const uint2 * p = (const uint2 *) ((uintptr_t) b & ~(uintptr_t) 7);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            w.w[i] = __ldg(p + i);
+        }
+    }
+    static __device__ __forceinline__ act load_act(const char * a, const int K, const int k, const lane &) {
+        act r;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            r.w[i] = __ldg((const int4 *) a + 3*k + i);
+        }
+        r.d = __ldg((const float2 *) (a + (K/32)*48) + k);
+        return r;
+    }
+    static __device__ __forceinline__ float dot(const hot & w, const act & a, const lane &, const char * b) {
+        const uint32_t m4 = 0x0F0F0F0Fu;
+        const int lo[6] = { a.w[0].x, a.w[0].y, a.w[0].z, a.w[0].w, a.w[1].x, a.w[1].y };
+        const int hi[6] = { a.w[1].z, a.w[1].w, a.w[2].x, a.w[2].y, a.w[2].z, a.w[2].w };
+        int s = __float_as_int(a.d.y);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            s = __dp4a((int) ( w.w[i].x       & m4), lo[2*i],     s);
+            s = __dp4a((int) ((w.w[i].x >> 4) & m4), hi[2*i],     s);
+            s = __dp4a((int) ( w.w[i].y       & m4), lo[2*i + 1], s);
+            s = __dp4a((int) ((w.w[i].y >> 4) & m4), hi[2*i + 1], s);
+        }
+        return amp_n18_d(w.w[0], b) * (a.d.x * amp_i2f(s));
+    }
+};
+
+// IQ4_NL: the same blocks through the 16-entry table of IQ4_XS
+struct amp_iq4_nl {
+    static constexpr ggml_type type = GGML_TYPE_IQ4_NL;
+    static constexpr ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_N18_IL;
+    static constexpr int qk = 32, step = 32, bs = sizeof(block_iq4_nl);
+    typedef amp_q4_0::lane lane;
+    typedef amp_q4_0::hot  hot;
+    struct act { int4 w[3]; float d; };
+
+    static __device__ __forceinline__ lane mk_lane(const int) { return {}; }
+    static __device__ __forceinline__ int  blk(const int i) { return i; }
+    static __device__ __forceinline__ void load(hot & w, const char * b, const lane & L) { amp_q4_0::load(w, b, L); }
+    static __device__ __forceinline__ act load_act(const char * a, const int K, const int k, const lane &) {
+        act r;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            r.w[i] = __ldg((const int4 *) a + 3*k + i);
+        }
+        r.d = __ldg((const float *) (a + (K/32)*48) + k);
+        return r;
+    }
+    static __device__ __forceinline__ float dot(const hot & w, const act & a, const lane &, const char * b) {
+        int s = AMP_I2F_BIAS;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int2 v0 = amp_iq4_xs::lut(w.w[i].x);
+            const int2 v1 = amp_iq4_xs::lut(w.w[i].y);
+            s = __dp4a(v0.x, a.w[i].x, s);
+            s = __dp4a(v0.y, a.w[i].y, s);
+            s = __dp4a(v1.x, a.w[i].z, s);
+            s = __dp4a(v1.y, a.w[i].w, s);
+        }
+        return amp_n18_d(w.w[0], b) * (a.d * amp_i2f(s));
     }
 };

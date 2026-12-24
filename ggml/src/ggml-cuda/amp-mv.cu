@@ -26,6 +26,8 @@ ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type) {
         case GGML_TYPE_Q6_K: return GGML_CUDA_AMP_FMT_K64;
         case GGML_TYPE_Q8_0: return GGML_CUDA_AMP_FMT_B34;
         case GGML_TYPE_IQ4_XS: return GGML_CUDA_AMP_FMT_IQ32;
+        case GGML_TYPE_Q4_0: return GGML_CUDA_AMP_FMT_N18_LH;
+        case GGML_TYPE_IQ4_NL: return GGML_CUDA_AMP_FMT_N18_IL;
         default:             return GGML_CUDA_AMP_FMT_NONE;
     }
 }
@@ -35,6 +37,8 @@ size_t ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K) {
         case GGML_CUDA_AMP_FMT_K64: return (size_t) K + (size_t) K/64*sizeof(float4);
         case GGML_CUDA_AMP_FMT_B34: return (size_t) K/32*(40 + sizeof(float));
         case GGML_CUDA_AMP_FMT_IQ32: return (size_t) K + (size_t) K/32*sizeof(float);
+        case GGML_CUDA_AMP_FMT_N18_LH: return (size_t) K/32*(48 + sizeof(float2));
+        case GGML_CUDA_AMP_FMT_N18_IL: return (size_t) K/32*(48 + sizeof(float));
         default:                    return 0;
     }
 }
@@ -43,8 +47,8 @@ bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tens
     if (!ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_NONE) {
         return false;
     }
-    // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes (Q8_0, IQ4_XS); Q6_K takes any row
-    const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_IQ4_XS ? 8 : 16;
+    // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes; Q6_K takes any row
+    const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
     return x->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
         w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) &&
         w->ne[1] > 0 && w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 &&
@@ -111,6 +115,8 @@ static void amp_mv_launch_type(const ggml_type type, amp_mv_args & a, const char
         case GGML_TYPE_Q6_K: amp_mv_launch<amp_q6_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_IQ4_XS: amp_mv_launch<amp_iq4_xs>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_Q8_0: amp_mv_launch<amp_q8_0>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_Q4_0: amp_mv_launch<amp_q4_0>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_IQ4_NL: amp_mv_launch<amp_iq4_nl>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         default: GGML_ABORT("amp-mv: unsupported weight type");
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;

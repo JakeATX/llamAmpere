@@ -190,6 +190,8 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             case GGML_TYPE_Q6_K: amp_qkv_launch<amp_q6_k>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q8_0: amp_qkv_launch<amp_q8_0>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_IQ4_XS: amp_qkv_launch<amp_iq4_xs>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_Q4_0: amp_qkv_launch<amp_q4_0>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_IQ4_NL: amp_qkv_launch<amp_iq4_nl>(a, ac, K, rb, ctx.stream()); break;
             default: GGML_ABORT("amp-qkv: unsupported weight type");
         }
     }

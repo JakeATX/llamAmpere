@@ -95,6 +95,44 @@ static __global__ void amp_act_kernel(const float * x, const float * __restrict_
                         ((float *) (act + K))[b] = d;
                     }
                 }
+            } else if constexpr (fmt == GGML_CUDA_AMP_FMT_N18_LH || fmt == GGML_CUDA_AMP_FMT_N18_IL) {
+                const float qs = fmt == GGML_CUDA_AMP_FMT_N18_LH ? warp_reduce_sum<8>((float) (q0 + q1 + q2 + q3)) : 0.0f;
+                if (ok) {
+                    char * win = act + 48*b;
+                    const int o = ((18*b) & 7) + 2; // the 16 nibble bytes start here in the 24-byte window
+                    const int h = l >> 2;           // nibble: low = values 0..15, high = 16..31
+                    if constexpr (fmt == GGML_CUDA_AMP_FMT_N18_LH) {
+                        uint16_t * p = (uint16_t *) (win + 24*h + o + 4*(l & 3));
+                        p[0] = (uint16_t) q;
+                        p[1] = (uint16_t) (q >> 16);
+                    } else {
+                        char * p = win + 2*(o + 4*(l & 3)) + h;
+                        p[0] = (char) q0;
+                        p[2] = (char) q1;
+                        p[4] = (char) q2;
+                        p[6] = (char) q3;
+                    }
+                    if ((l & 3) == 0) { // zeros around the values
+                        constexpr bool lh = fmt == GGML_CUDA_AMP_FMT_N18_LH;
+#pragma unroll
+                        for (int z = 0; z < 24; z += 2) {
+                            if (z < o || z >= o + 16) {
+                                if constexpr (lh) {
+                                    *(uint16_t *) (win + 24*h + z) = 0;
+                                } else if (h == 0) {
+                                    *(uint32_t *) (win + 2*z) = 0;
+                                }
+                            }
+                        }
+                    }
+                    if (l == 0) {
+                        if constexpr (fmt == GGML_CUDA_AMP_FMT_N18_LH) {
+                            ((float2 *) (act + (K/32)*48))[b] = make_float2(d, __int_as_float(GGML_CUDA_AMP_I2F_BIAS - 8*(int) qs));
+                        } else {
+                            ((float *) (act + (K/32)*48))[b] = d;
+                        }
+                    }
+                }
             } else {
                 if (ok) {
                     char * win = act + 40*b;

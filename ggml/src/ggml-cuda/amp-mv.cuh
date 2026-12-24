@@ -1,5 +1,5 @@
 #pragma once
-// One-user decode path for Ampere: one-column mat-vecs of plain GGUF weights (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0).
+// One-user decode path for Ampere: one-column mat-vecs of plain GGUF weights (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, IQ4_NL).
 //  - weights and activation are read with aligned 8 and 16-byte loads (the table kernel uses 2 and 4-byte ones)
 //  - the activation is quantized into a layout that matches the weight lanes (amp-act.cu): the values and the per-32
 //    scales of q8_1, with the scale kept as F32
@@ -21,8 +21,14 @@ enum ggml_cuda_amp_fmt {
     GGML_CUDA_AMP_FMT_B34  = 2,
     // per 32 values: byte 2*(j % 16) + j/16 = value j; then per 32 values a float d
     GGML_CUDA_AMP_FMT_IQ32 = 3,
+    // for the 18-byte blocks { half d, 32 nibbles } of Q4_0 and IQ4_NL, per 32 values: the three 8-byte words around the block, value by value.
+    // N18_LH: 24 bytes for the low nibbles (values 0..15), 24 bytes for the high ones; then per 32 values { float d, int bias - 8*sum }
+    // N18_IL: byte 2*p + h for nibble h of weight byte p; then per 32 values a float d
+    GGML_CUDA_AMP_FMT_N18_LH = 4,
+    GGML_CUDA_AMP_FMT_N18_IL = 5,
 };
-#define GGML_CUDA_AMP_FMT_COUNT 4
+#define GGML_CUDA_AMP_FMT_COUNT 6
+#define GGML_CUDA_AMP_I2F_BIAS 0x4B400000 // the bits of 1.5*2^23, see amp-mv-types.cuh
 
 bool              ggml_cuda_amp_mv_on(int device);
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type);

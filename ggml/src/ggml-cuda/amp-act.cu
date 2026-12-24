@@ -30,6 +30,8 @@ void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, 
         case GGML_CUDA_AMP_FMT_K64: amp_act_launch_quant<GGML_CUDA_AMP_FMT_K64>(x, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_B34: amp_act_launch_quant<GGML_CUDA_AMP_FMT_B34>(x, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_IQ32: amp_act_launch_quant<GGML_CUDA_AMP_FMT_IQ32>(x, act, K, n, stream); break;
+        case GGML_CUDA_AMP_FMT_N18_LH: amp_act_launch_quant<GGML_CUDA_AMP_FMT_N18_LH>(x, act, K, n, stream); break;
+        case GGML_CUDA_AMP_FMT_N18_IL: amp_act_launch_quant<GGML_CUDA_AMP_FMT_N18_IL>(x, act, K, n, stream); break;
         default: GGML_ABORT("amp-act: no layout");
     }
 }
@@ -46,6 +48,8 @@ void ggml_cuda_amp_norm_quantize(const float * x, const float * mul, float eps, 
         case GGML_CUDA_AMP_FMT_K64:  amp_act_launch_norm<GGML_CUDA_AMP_FMT_K64 >(x, mul, eps, dst, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_B34:  amp_act_launch_norm<GGML_CUDA_AMP_FMT_B34 >(x, mul, eps, dst, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_IQ32: amp_act_launch_norm<GGML_CUDA_AMP_FMT_IQ32>(x, mul, eps, dst, act, K, n, stream); break;
+        case GGML_CUDA_AMP_FMT_N18_LH: amp_act_launch_norm<GGML_CUDA_AMP_FMT_N18_LH>(x, mul, eps, dst, act, K, n, stream); break;
+        case GGML_CUDA_AMP_FMT_N18_IL: amp_act_launch_norm<GGML_CUDA_AMP_FMT_N18_IL>(x, mul, eps, dst, act, K, n, stream); break;
         default: GGML_ABORT("amp-act: no layout");
     }
 }
