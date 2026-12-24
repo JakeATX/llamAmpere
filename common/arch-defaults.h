@@ -29,7 +29,6 @@
 // false with LLAMA_ARCH_DEFAULTS=0 (or LLAMA_DEFAULTS=legacy when LLAMA_ARCH_DEFAULTS is unset)
 bool common_arch_defaults_enabled();
 bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legacy);
-bool common_arch_single_slot_default(const std::string & arch);
 
 // general.architecture of the GGUF header (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);

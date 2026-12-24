@@ -2573,6 +2573,22 @@ static void common_apply_qwen4_mtp_draft_cap(
     }
 }
 
+int32_t common_server_default_slots(const common_params & params, bool legacy) {
+    if (params.n_parallel >= 0) {
+        return params.n_parallel;
+    }
+    if (legacy || params.embedding || params.kv_unified_set || !params.slot_ctx.empty() || params.kv_unified_per_slot > 0) {
+        return common_params::n_parallel_auto_slots;
+    }
+    std::string gemma = common_get_env("LLAMA_GEMMA4_ONE_SLOT");
+    std::transform(gemma.begin(), gemma.end(), gemma.begin(), [](unsigned char ch) { return (char) std::tolower(ch); });
+    if ((gemma == "0" || gemma == "off" || gemma == "false" || gemma == "no") && !params.model.path.empty() &&
+            common_arch_model_matches_shape("gemma4", params.model.path)) {
+        return common_params::n_parallel_auto_slots;
+    }
+    return 1;
+}
+
 bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked) {
     if (!o.success || o.n_gpu_layers != ngl_asked) {
         return false;

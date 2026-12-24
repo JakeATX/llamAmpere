@@ -521,10 +521,6 @@ bool common_arch_defaults_enabled() {
     return common_arch_defaults_enabled_from(getenv("LLAMA_ARCH_DEFAULTS"), ggml_defaults_legacy());
 }
 
-bool common_arch_single_slot_default(const std::string & arch) {
-    return arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || arch == "nemochonk";
-}
-
 static const json & arch_table() {
     static const json t = [] {
         try {
@@ -672,6 +668,9 @@ bool common_gemma4_one_slot_default(const common_params & params) {
              common_get_env("LLAMA_ARG_N_PARALLEL").empty());
     if (!auto_slots) {
         return params.n_parallel <= 1; // -np 1 or a one-sequence tool
+    }
+    if (ggml_defaults_legacy()) {
+        return false; // legacy: the server opens 4 auto slots
     }
     // the same conditions as the one-slot arch default in tools/server/server.cpp
     if (params.n_parallel_explicit || params.kv_unified_set || !params.slot_ctx.empty() || params.kv_unified_per_slot > 0) {

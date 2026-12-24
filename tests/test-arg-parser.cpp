@@ -347,12 +347,29 @@ static void test(void) {
 
     // v0.9.2.2 bug-bash targeted assertions: nemochonk single-slot, LLAMA_DEFAULTS=legacy arch-defaults, --decensor-strength
     {
-        assert( common_arch_single_slot_default("nemochonk"));
-        assert( common_arch_single_slot_default("qwen4exp"));
-        assert( common_arch_single_slot_default("inkling2"));
-        assert( common_arch_single_slot_default("inkling2_loop"));
-        assert(!common_arch_single_slot_default("llama"));
-        assert(!common_arch_single_slot_default("qwen35"));
+        // server slot count when -np is not given: 1 for every model
+        {
+            common_params p;
+            p.n_parallel = -1;
+            assert(common_server_default_slots(p, /*legacy=*/false) == 1);
+            assert(common_server_default_slots(p, /*legacy=*/true) == common_params::n_parallel_auto_slots);
+            p.embedding = true;
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.embedding = false;
+            p.kv_unified_set = true;
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.kv_unified_set = false;
+            p.kv_unified_per_slot = 8192;
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.kv_unified_per_slot = 0;
+            p.slot_ctx = { 4096, 4096 };
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.slot_ctx.clear();
+            p.n_parallel = 1;
+            assert(common_server_default_slots(p, true) == 1);
+            p.n_parallel = 4;
+            assert(common_server_default_slots(p, false) == 4);
+        }
 
         assert( common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/false));
         assert(!common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/true));

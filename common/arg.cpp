@@ -1581,7 +1581,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const std::string cap_env = lower(std::getenv("LLAMA_DRAFT_WINDOW_CAP"));
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
-        const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
+        const int  n_parallel = auto_slots ? common_server_default_slots(params, ggml_defaults_legacy()) : params.n_parallel;
         const bool small_card_lt16 = common_is_small_card_preset_or_gpu(params);
         const bool card_16g_mu     = !small_card_lt16 && n_parallel > 1 && string_starts_with(params.card_preset, "16");
         const bool small_card_budget = small_card_lt16 || card_16g_mu;
