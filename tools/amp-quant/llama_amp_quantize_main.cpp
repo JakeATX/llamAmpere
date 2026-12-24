@@ -11,12 +11,15 @@
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
 #include "amp_encfix_c.h"
+#include "amp_floor_meter.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 
 #include "common.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -121,6 +124,16 @@ static void print_usage(const char * prog) {
            "  --mckp-allow-passthrough-fp4 Allow selective per-layer native NVFP4/MXFP4 pass-through (0.0 error) on MCKP ladder\n"
            "  --dump-plan <path>         Write resolved <tensor_name> <ggml_type> plan to file (works with --dry-run)\n"
            "  --plan-file <path>         Override target tensor types from <tensor_name> <ggml_type> plan file\n"
+           "  --floor-meter              Print the rate-distortion floor meter even when the plan has no trellis tensor\n"
+           "                             (printed by default before any AITk/AIF encode and on every --dry-run)\n"
+           "  --no-floor-meter           Skip the floor meter\n"
+           "  --floor-meter-tensors      Floor meter: add the per-tensor table\n"
+           "  --floor-sens <file>        Floor meter: per-weight sensitivity overrides ('<tensor-or-group> <s>' lines)\n"
+           "  --floor-measured-kld <x>   Floor meter: measured KLD of this exact plan (prints absolute per-group projections)\n"
+           "  --scalar-sketch            Two-phase encode, phase 1: plan as usual, then swap every trellis/lattice tensor\n"
+           "                             (AIT2/3/4/5, AIF25/35) to its fast k-quant twin (Q2_K/Q3_K/Q4_K/Q5_K) and encode in\n"
+           "                             minutes. Writes <out>.trellis-plan.txt (the exact trellis plan) and marks the file\n"
+           "                             DRAFT. Phase 2: rerun with --plan-file <out>.trellis-plan.txt and no --scalar-sketch\n"
            "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for qwen4exp)\n"
            "  --expert-id-map <file>     Per layer (or '*'): 'layer id0 id1 ...' = original expert id of each local expert of a subset/permuted GGUF; required when --cal has more experts than the tensor\n"
            "\nCalibration options:\n"
@@ -202,8 +215,10 @@ static void print_usage(const char * prog) {
            "  --polish-ffn-only          Opt-in: polish ONLY token-local FFN blocks (ffn_* + post_attention_norm; freezes attn/SSM/output_norm)\n"
            "  --polish-val-every <N>     Evaluate validation revert guard every N polish steps (default: 8)\n"
            "  --polish-freeze-output-norm Opt-in: freeze final output_norm.weight during polishing\n"
-           "  --polish-guard-kl          Opt-in: require validation full-vocab KL <= baseline in early-stop/revert guard\n"
-           "  --guard-val-kl-tol <frac>  Enable val-KL guard allowing up to +<frac> relative regression (e.g. 0.02 = +2%%)\n"
+           "  --polish-guard-kl          Opt-in: require validation KL256+tail <= baseline in early-stop/revert guard\n"
+           "                             (teacher top-256 + one lumped tail bucket: a LOWER BOUND on full-vocab KL; it cannot\n"
+           "                             see mass moved inside the tail. Gate releases on llama-perplexity --kl-divergence)\n"
+           "  --guard-val-kl-tol <frac>  Enable the KL256+tail guard allowing up to +<frac> relative regression (e.g. 0.02 = +2%%)\n"
            "\nEncoder & safety options:\n"
            "  --draft-encode             Mark the output a DRAFT (required when skipping YAQA, KL polish, or calibration; draft files are not release-eligible)\n"
            "  --check-release <file.gguf> Verify a finished GGUF records quality standard/ultra + YAQA on + KL polish applied + not draft; exit 0 only then\n"
@@ -1329,6 +1344,11 @@ int main(int argc, char ** argv) {
     int32_t     smoke_gen     = 0;
     bool        dry_run       = false;
     bool        draft_encode  = false;
+    int         floor_meter_mode = 0;   // 0 auto (trellis plans + dry runs), 1 always, -1 never
+    bool        floor_meter_tensors = false;
+    std::string floor_sens_path;
+    double      floor_measured_kld = 0.0;
+    bool        scalar_sketch = false;
     bool        allow_cross_prec_cal = false;
     bool        no_yaqa_flag  = false;
     std::string check_release_path;
@@ -1722,6 +1742,12 @@ int main(int argc, char ** argv) {
             smoke_gen = (int32_t) v;
         }
         else if (a == "--dry-run")                                  dry_run       = true;
+        else if (a == "--floor-meter")                              floor_meter_mode = 1;
+        else if (a == "--no-floor-meter")                           floor_meter_mode = -1;
+        else if (a == "--floor-meter-tensors")                      { floor_meter_tensors = true; if (floor_meter_mode == 0) floor_meter_mode = 1; }
+        else if (a == "--floor-sens" && i + 1 < argc)               floor_sens_path = argv[++i];
+        else if (a == "--floor-measured-kld" && i + 1 < argc)       floor_measured_kld = std::atof(argv[++i]);
+        else if (a == "--scalar-sketch")                            { scalar_sketch = true; draft_encode = true; }
         else if ((a == "-ngl" || a == "--gpu-layers") && i + 1 < argc) ngl        = std::atoi(argv[++i]);
         else if ((a == "-t" || a == "--threads") && i + 1 < argc)   n_threads     = std::atoi(argv[++i]);
         else if (a == "--cpu-only")                                 cpu_only      = true;
@@ -4202,6 +4228,103 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // Rate-distortion floor meter + phase 1 of the two-phase scalar-sketch -> trellis encode. Runs on the final plan
+    // (after --plan-file, budget and bucket checks), before anything slow starts.
+    {
+        bool any_slow = false;
+        for (const auto & info : alloc_inputs) {
+            const ggml_type dt = alloc.target_types.at(info.name);
+            if (ai4_v3_is_aitk_type(dt) || ggml_is_aif25_v3(dt) || ggml_is_aif35_v3(dt)) { any_slow = true; break; }
+        }
+        std::vector<amp::AmpFloorTensor> fm;
+        std::vector<int64_t> fm_k;
+        size_t fm_skipped_buckets = 0;
+        for (const auto & info : alloc_inputs) {
+            if (bucket_meta_by_tensor.count(info.name)) { ++fm_skipped_buckets; continue; }
+            if (info.ne[1] <= 1) continue;   // 1D norms / biases
+            const ggml_type dt = alloc.target_types.at(info.name);
+            const int64_t E3 = std::max<int64_t>(1, info.ne[2]) * std::max<int64_t>(1, info.ne[3]);
+            amp::AmpFloorTensor ft;
+            ft.name   = info.name;
+            ft.params = (double) info.ne[0] * (double) info.ne[1] * (double) E3;
+            ft.type   = dt;
+            ft.bytes  = (double) amp::amp_exact_tensor_nbytes(dt, info.ne[0], info.ne[1], E3);
+            fm.push_back(ft);
+            fm_k.push_back(info.ne[0]);
+        }
+        amp::AmpFloorOptions fopt;
+        fopt.measured_total = floor_measured_kld;
+        if (!floor_sens_path.empty()) {
+            std::string ferr;
+            if (!amp::amp_floor_load_sens(floor_sens_path, fopt.sens_override, &ferr)) {
+                fprintf(stderr, "ERROR: --floor-sens: %s\n", ferr.c_str());
+                cleanup_in();
+                return 2;
+            }
+        }
+        const bool show_meter = floor_meter_mode > 0 || (floor_meter_mode == 0 && (any_slow || dry_run || scalar_sketch));
+        if (show_meter && !fm.empty()) {
+            const amp::AmpFloorReport frep = amp::amp_floor_meter(fm, fopt);
+            amp::amp_floor_print(frep, stdout, floor_meter_tensors);
+            if (fm_skipped_buckets) printf("[floor-meter] %zu hot/cold bucketed expert tensors not metered\n", fm_skipped_buckets);
+            fflush(stdout);
+        }
+        if (scalar_sketch) {
+            if (out_path.empty()) {
+                fprintf(stderr, "ERROR: --scalar-sketch needs --out (it writes <out>.trellis-plan.txt next to the sketch)\n");
+                cleanup_in();
+                return 2;
+            }
+            // Exact trellis plan for phase 2, written before any type is swapped.
+            const fs::path tp_p(out_path + ".trellis-plan.txt");
+            const fs::path tp_tmp = amp::make_unique_tmp_path(tp_p);
+            {
+                std::ofstream tofs(tp_tmp, std::ios::binary | std::ios::trunc);
+                for (const auto & info : alloc_inputs) tofs << info.name << " " << ggml_type_name(alloc.target_types.at(info.name)) << "\n";
+                tofs.flush();
+                std::string terr;
+                if (!tofs.good() || (tofs.close(), !amp::atomic_replace_file(tp_tmp, tp_p, &terr))) {
+                    std::error_code ec; fs::remove(tp_tmp, ec);
+                    fprintf(stderr, "ERROR: --scalar-sketch: cannot write '%s'\n", tp_p.string().c_str());
+                    cleanup_in();
+                    return 2;
+                }
+            }
+            std::vector<amp::AmpFloorTensor> fm_sk = fm;
+            uint32_t n_sw = 0, n_keep = 0;
+            uint64_t bytes_tr = 0, bytes_sk = 0;
+            size_t fi = 0;
+            for (const auto & info : alloc_inputs) {
+                const ggml_type dt = alloc.target_types.at(info.name);
+                const bool metered = !bucket_meta_by_tensor.count(info.name) && info.ne[1] > 1;
+                const bool slow = ai4_v3_is_aitk_type(dt) || ggml_is_aif25_v3(dt) || ggml_is_aif35_v3(dt);
+                const int64_t E3 = std::max<int64_t>(1, info.ne[2]) * std::max<int64_t>(1, info.ne[3]);
+                if (slow && !bucket_meta_by_tensor.count(info.name)) {
+                    const ggml_type tw = amp::amp_scalar_sketch_twin(dt, info.ne[0]);
+                    if (tw != GGML_TYPE_COUNT && amp::amp_exact_tensor_nbytes(tw, info.ne[0], info.ne[1], E3) > 0) {
+                        bytes_tr += amp::amp_exact_tensor_nbytes(dt, info.ne[0], info.ne[1], E3);
+                        bytes_sk += amp::amp_exact_tensor_nbytes(tw, info.ne[0], info.ne[1], E3);
+                        alloc.target_types[info.name] = tw;
+                        if (metered && fi < fm_sk.size()) { fm_sk[fi].type = tw; fm_sk[fi].bytes = 0.0; }
+                        ++n_sw;
+                    } else {
+                        ++n_keep;
+                    }
+                }
+                if (metered) ++fi;
+            }
+            const double ratio = amp::amp_floor_plan_ratio(fm_sk, fm, fopt);
+            printf("[scalar-sketch] PHASE 1: %u trellis/lattice tensors -> k-quant twins (%.3f GiB trellis -> %.3f GiB sketch), "
+                   "%u kept (no twin fits K). Output marked DRAFT.\n",
+                   n_sw, bytes_tr / 1073741824.0, bytes_sk / 1073741824.0, n_keep);
+            printf("[scalar-sketch] Projected trellis/sketch error ratio %.3f (Gaussian SQNR; LDLQ gains are not modeled, so "
+                   "calibrate once per model: one trellis + one sketch KLD of the same plan).\n", ratio);
+            printf("[scalar-sketch] PHASE 2 (exact trellis plan): rerun the same command with --plan-file %s and without --scalar-sketch\n",
+                   tp_p.string().c_str());
+            fflush(stdout);
+        }
+    }
+
     // Defense-in-depth final emission gate: enforce centralized amp_fmt_is_allowed across ALL output tensors
     // (ordinary tensors including verbatim passthrough, --plan-file overrides, auto/static B2 buckets, and M5 tiers).
     for (const auto & info : alloc_inputs) {
@@ -4896,7 +5019,19 @@ int main(int argc, char ** argv) {
             ai4_v3_encode_opts o = enc_opts;
             o.ldlq_damp = std::max(0.0, cur_damp);
             o.min_cos   = floor_cos;
-            o.row_w     = (damp_ladder[di].use_rw && !yaqa_row_w.empty()) ? yaqa_row_w.data() : nullptr;
+            const bool use_yaqa_rw = damp_ladder[di].use_rw && !yaqa_row_w.empty();
+            // Two-sided row plans: U_O carries the cross-block feedback but not the metric inside a row block, so AITk
+            // gets per-row weights from the plan's conditional block diagonal S_O (already fold-corrected, since A_full
+            // is divided by p_r p_c). Without this every row inside a block counted the same, whatever its Fisher.
+            // Kill switch: AMP_ROW_PLAN_W=0.
+            static const bool row_plan_w_on = [] { const char * v = getenv("AMP_ROW_PLAN_W"); return !(v && v[0] == '0'); }();
+            std::vector<float> row_plan_w;
+            if (cur_row_ptr && row_plan_w_on && ai4_v3_is_aitk_type(slice_dst_type)) {
+                (void) ai4_v3_row_plan_row_weights(*cur_row_ptr, row_plan_w);
+            }
+            if (!row_plan_w.empty())  o.row_w = row_plan_w.data();
+            else if (use_yaqa_rw)     o.row_w = yaqa_row_w.data();
+            else                      o.row_w = nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
             // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats) or two-sided row plans.
             const bool rw_effective = (o.row_w != nullptr) && ai4_v3_is_aitk_type(slice_dst_type);

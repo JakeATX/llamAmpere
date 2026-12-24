@@ -741,6 +741,42 @@ static bool match_bias_pattern_csv(const std::string & name, const std::string &
 
 } // namespace
 
+double amp_kl_full_vocab(const float * teacher_logits, const float * student_logits, int32_t n_vocab) {
+    if (!teacher_logits || !student_logits || n_vocab <= 0) return 0.0;
+    double mt = -INFINITY, ms = -INFINITY;
+    for (int32_t v = 0; v < n_vocab; ++v) { mt = std::max(mt, (double) teacher_logits[v]); ms = std::max(ms, (double) student_logits[v]); }
+    double st = 0.0, ss = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) { st += std::exp((double) teacher_logits[v] - mt); ss += std::exp((double) student_logits[v] - ms); }
+    const double lzt = mt + std::log(st), lzs = ms + std::log(ss);
+    double kl = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const double lp = (double) teacher_logits[v] - lzt;
+        const double p  = std::exp(lp);
+        if (p > 0.0) kl += p * (lp - ((double) student_logits[v] - lzs));
+    }
+    return std::max(0.0, kl);
+}
+
+double amp_kl_lumped_tail(const float * teacher_logits, const float * student_logits, int32_t n_vocab, int32_t top_k) {
+    if (!teacher_logits || !student_logits || n_vocab <= 0) return 0.0;
+    const AmpTeacherPosCache tp = amp_extract_teacher_pos(teacher_logits, n_vocab, std::max<int32_t>(1, top_k));
+    double ms = -INFINITY;
+    for (int32_t v = 0; v < n_vocab; ++v) ms = std::max(ms, (double) student_logits[v]);
+    double ss = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) ss += std::exp((double) student_logits[v] - ms);
+    const double lzs = ms + std::log(ss);
+    double kl = 0.0, q_in = 0.0;
+    for (size_t i = 0; i < tp.ids.size(); ++i) {
+        const double p  = (double) tp.probs[i];
+        const double lq = (double) student_logits[tp.ids[i]] - lzs;
+        q_in += std::exp(lq);
+        if (p > 1e-30) kl += p * (std::log(p) - lq);
+    }
+    const double p_tail = tp.tail_prob, q_tail = std::max(1e-30, 1.0 - q_in);
+    if (p_tail > 1e-15) kl += p_tail * std::log(p_tail / q_tail);
+    return kl;
+}
+
 bool amp_polish_val_kl_ok(
         double val_kl,
         double val_kl_before,
@@ -2217,7 +2253,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     ValMetrics best_vm = vm_before;
     {
         char p90_buf[32];
-        printf("[amp-kl-polish] Initial val (%s, norm_mode=%s): loss=%.6f | KL=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s (n=%llu) | EAR@50=%.2f%% | sampEAR@%d=%.2f%%\n",
+        printf("[amp-kl-polish] Initial val (%s, norm_mode=%s): loss=%.6f | KL256+tail=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s (n=%llu) | EAR@50=%.2f%% | sampEAR@%d=%.2f%%\n",
                polish_loss_name(opts.loss_type), norm_mult_mode ? "mult" : "add",
                vm_before.loss, vm_before.kl, vm_before.kl_mass, 100.0 * vm_before.top1_agree, vm_before.trim1_kl,
                fmt_p90(vm_before.flip_p90_rate, vm_before.n_p90, p90_buf, sizeof(p90_buf)),
@@ -2591,7 +2627,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
             const double red_pct = (vm_before.loss > 1e-12) ? (100.0 * (vm_before.loss - best_vm.loss) / vm_before.loss) : 0.0;
             char p90_buf[32];
-            printf("[amp-kl-polish] Step %2d/%2d | train_loss=%.6f | val_loss=%.6f (best=%.6f, %.1f%%) | val_KL=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s | EAR@50=%.2f%% | sampEAR=%.2f%%%s\n",
+            printf("[amp-kl-polish] Step %2d/%2d | train_loss=%.6f | val_loss=%.6f (best=%.6f, %.1f%%) | val_KL256+tail=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s | EAR@50=%.2f%% | sampEAR=%.2f%%%s\n",
                    step, steps, step_kl, vm.loss, best_vm.loss, red_pct,
                    vm.kl, vm.kl_mass, 100.0 * vm.top1_agree, vm.trim1_kl,
                    fmt_p90(vm.flip_p90_rate, vm.n_p90, p90_buf, sizeof(p90_buf)),
@@ -2684,7 +2720,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         sum.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         char p90_b[32], p90_a[32];
         printf("[amp-kl-polish] APPLIED atomically in %.1f s (0 extra bytes): norms(req/cap/upd)=%u/%u/%u | biases(req/cap/upd)=%u/%u/%u | scales(req/cap/upd)=%u/%u/%u (patched=%u) | "
-               "%s val %.6f -> %.6f (-%.1f%%) | val KL %.6f -> %.6f | KL_mass %.6f -> %.6f | top1 %.2f%% -> %.2f%% | trim1 %.6f -> %.6f | flip_p90 %s -> %s | EAR@50 %.2f%% -> %.2f%% | sampEAR %.2f%% -> %.2f%%\n",
+               "%s val %.6f -> %.6f (-%.1f%%) | val KL256+tail %.6f -> %.6f | KL_mass %.6f -> %.6f | top1 %.2f%% -> %.2f%% | trim1 %.6f -> %.6f | flip_p90 %s -> %s | EAR@50 %.2f%% -> %.2f%% | sampEAR %.2f%% -> %.2f%%\n",
                sum.elapsed_sec,
                sum.n_norms_requested, sum.n_norms_captured, sum.n_norms_patched,
                sum.n_biases_requested, sum.n_biases_captured, sum.n_biases_patched,

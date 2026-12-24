@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -168,6 +169,13 @@ bool amp_yaqa_cuda_gemm_nn(
     return cudaMemcpy(C_host, s.d_c, nc * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+// Test hook: n >= 0 makes amp_yaqa_cuda_weighted_syrk_f64 fail before its n-th tile; -1 disarms; -2 only reads.
+int amp_yaqa_cuda_test_syrk_fail_after(int n) {
+    static std::atomic<int> v{ -1 };
+    if (n != -2) v.store(n);
+    return v.load();
+}
+
 // Tiled GPU weighted outer product: acc_full_f64 [D, D] += sum_{t=0..T-1} w_t * x_t * x_t^T.
 // Uses tiled <= 4096x4096 scratch (<= 64 MiB VRAM!) and accumulates into exact host FP64.
 bool amp_yaqa_cuda_weighted_syrk_f64(
@@ -200,46 +208,73 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
         return false;
     }
 
+    // Transactional: every tile is computed and copied to host staging first; acc_full_f64 is touched only after the
+    // last GPU call succeeded. A failure part way (cuBLAS error, OOM, a lost device) returns false with the accumulator
+    // unchanged, so the caller's CPU fallback recomputes the whole update exactly once. Committing tile by tile used to
+    // leave the finished tiles in acc_full_f64 and the fallback then added them a second time.
+    struct StagedTile { int64_t r0, mr, c0, mc; size_t off; };
+    std::vector<StagedTile> staged;
+    std::vector<float> stage;
+    {
+        size_t need = 0;
+        for (int64_t r0 = 0; r0 < D; r0 += tile) {
+            const int64_t mr = std::min<int64_t>(tile, D - r0);
+            for (int64_t c0 = r0; c0 < D; c0 += tile) need += (size_t) mr * (size_t) std::min<int64_t>(tile, D - c0);
+        }
+        stage.resize(need);
+    }
+    const int fail_after = amp_yaqa_cuda_test_syrk_fail_after(-2);
+    int n_tiles = 0;
+    size_t off = 0;
     const float one = 1.0f, zero = 0.0f;
     for (int64_t r0 = 0; r0 < D; r0 += tile) {
         const int64_t mr = std::min<int64_t>(tile, D - r0);
-        // Diagonal tile via cublasSsyrk: d_c [mr, mr] lower col-major = Xw[:, r0:r0+mr]^T @ Xw[:, r0:r0+mr]
-        if (cublasSsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                        (int) mr, (int) T,
-                        &one, s.d_a + r0, (int) D,
-                        &zero, s.d_c, (int) mr) != CUBLAS_STATUS_SUCCESS) {
-            return false;
-        }
-        if (cudaMemcpy(s.h_pin, s.d_c, (size_t) mr * (size_t) mr * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            return false;
-        }
-        for (int64_t dr = 0; dr < mr; ++dr) {
-            const int64_t r = r0 + dr;
-            const float * col = s.h_pin + (size_t) dr * (size_t) mr;
-            for (int64_t dc = dr; dc < mr; ++dc) {
-                const int64_t c = r0 + dc;
-                const double v = (double) col[dc];
-                acc_full_f64[(size_t) r * (size_t) D + (size_t) c] += v;
-                if (r != c) acc_full_f64[(size_t) c * (size_t) D + (size_t) r] += v;
-            }
-        }
-        // Off-diagonal tiles (c0 > r0)
-        for (int64_t c0 = r0 + mr; c0 < D; c0 += tile) {
+        for (int64_t c0 = r0; c0 < D; c0 += tile) {
             const int64_t mc = std::min<int64_t>(tile, D - c0);
-            if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                            (int) mc, (int) mr, (int) T,
-                            &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
-                            &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
+            if (fail_after >= 0 && n_tiles >= fail_after) return false;   // test hook: simulated mid-update failure
+            if (c0 == r0) {
+                // Diagonal tile via cublasSsyrk: d_c [mr, mr] lower col-major = Xw[:, r0:r0+mr]^T @ Xw[:, r0:r0+mr]
+                if (cublasSsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                                (int) mr, (int) T,
+                                &one, s.d_a + r0, (int) D,
+                                &zero, s.d_c, (int) mr) != CUBLAS_STATUS_SUCCESS) {
+                    return false;
+                }
+            } else if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                                   (int) mc, (int) mr, (int) T,
+                                   &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
+                                   &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
                 return false;
             }
-            if (cudaMemcpy(s.h_pin, s.d_c, (size_t) mr * (size_t) mc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (cudaMemcpy(stage.data() + off, s.d_c, (size_t) mr * (size_t) mc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 return false;
             }
-            for (int64_t dr = 0; dr < mr; ++dr) {
-                const int64_t r = r0 + dr;
-                const float * src = s.h_pin + (size_t) dr * (size_t) mc;
-                for (int64_t dc = 0; dc < mc; ++dc) {
-                    const int64_t c = c0 + dc;
+            staged.push_back({ r0, mr, c0, mc, off });
+            off += (size_t) mr * (size_t) mc;
+            ++n_tiles;
+        }
+    }
+
+    // Commit (host only, cannot fail).
+    for (const StagedTile & st : staged) {
+        const float * buf = stage.data() + st.off;
+        if (st.c0 == st.r0) {
+            for (int64_t dr = 0; dr < st.mr; ++dr) {
+                const int64_t r = st.r0 + dr;
+                const float * col = buf + (size_t) dr * (size_t) st.mr;
+                for (int64_t dc = dr; dc < st.mr; ++dc) {
+                    const int64_t c = st.r0 + dc;
+                    const double v = (double) col[dc];
+                    acc_full_f64[(size_t) r * (size_t) D + (size_t) c] += v;
+                    if (r != c) acc_full_f64[(size_t) c * (size_t) D + (size_t) r] += v;
+                }
+            }
+        } else {
+            for (int64_t dr = 0; dr < st.mr; ++dr) {
+                const int64_t r = st.r0 + dr;
+                const float * src = buf + (size_t) dr * (size_t) st.mc;
+                for (int64_t dc = 0; dc < st.mc; ++dc) {
+                    const int64_t c = st.c0 + dc;
                     const double v = (double) src[dc];
                     acc_full_f64[(size_t) r * (size_t) D + (size_t) c] += v;
                     acc_full_f64[(size_t) c * (size_t) D + (size_t) r] += v;

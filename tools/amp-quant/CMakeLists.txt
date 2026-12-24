@@ -15,6 +15,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_hessdown.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp
+    amp_floor_meter.cpp
     amp_m5_tiers.cpp
     amp_m5_alloc.cpp
     amp_dkl_alloc.cpp
@@ -106,6 +107,13 @@ if (GGML_CUDA)
     if (LLAMA_TOOLS_INSTALL)
         install(TARGETS llama-s4g64-quantize RUNTIME)
     endif()
+endif()
+
+add_executable(llama-amp-floor-meter llama_amp_floor_meter_main.cpp)
+target_link_libraries(llama-amp-floor-meter PRIVATE amp-quant-core)
+target_compile_features(llama-amp-floor-meter PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-amp-floor-meter RUNTIME)
 endif()
 
 add_executable(test-amp-quant test_amp_quant.cpp)

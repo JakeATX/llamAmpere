@@ -8,6 +8,7 @@
 #endif
 #include "amp_default_calib.h"
 #include "amp_encode_provenance.h"
+#include "amp_floor_meter.h"
 #include "amp_fold.h"
 #include "amp_graph_inspect.h"
 #include "amp_kl_polish.h"
@@ -8965,6 +8966,338 @@ static void test_s4g64_and_nvfp4_gptq(bool cpu_only) {
 }
 #endif
 
+
+
+// ENC-UPGRADE: transactional CUDA syrk. A failure part way through a multi-tile update must leave the accumulator
+// exactly as it was, so the caller's CPU fallback adds the update once (it used to keep the finished tiles: 2x).
+static void test_yaqa_cuda_syrk_transactional(bool cpu_only) {
+#ifdef GGML_USE_CUDA
+    if (cpu_only) return;
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return;
+    const int64_t D = 4500, T = 9;   // 2x2 tile grid -> 3 upper tiles: (0,0), (0,1), (1,1)
+    std::mt19937 rng(77u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> X((size_t) T * (size_t) D), w((size_t) T, 1.0f);
+    for (auto & v : X) v = nd(rng);
+    for (int fail_at : { 0, 1, 2 }) {
+        std::vector<double> acc((size_t) D * (size_t) D, 0.5);
+        amp::amp_yaqa_cuda_test_syrk_fail_after(fail_at);
+        const bool ok = amp::amp_yaqa_cuda_weighted_syrk_f64(X.data(), w.data(), T, D, acc.data());
+        amp::amp_yaqa_cuda_test_syrk_fail_after(-1);
+        size_t touched = 0;
+        for (double v : acc) touched += (v != 0.5);
+        char msg[160];
+        snprintf(msg, sizeof msg, "syrk failing before tile %d returns false and leaves the accumulator untouched (%zu changed)", fail_at, touched);
+        AMP_CHECK(!ok && touched == 0, msg);
+    }
+    // disarmed: one call adds exactly one update (spot check)
+    std::vector<double> acc((size_t) D * (size_t) D, 0.0);
+    const bool ok = amp::amp_yaqa_cuda_weighted_syrk_f64(X.data(), w.data(), T, D, acc.data());
+    double ref = 0.0;
+    for (int64_t t = 0; t < T; ++t) ref += (double) X[(size_t) t * D + 10] * (double) X[(size_t) t * D + 4400];
+    AMP_CHECK(ok && std::abs(acc[(size_t) 10 * D + 4400] - ref) <= 1e-4 * (1.0 + std::abs(ref)), "disarmed syrk adds one update across tiles");
+    printf("  [PASS] cuda syrk transactional on failure\n");
+#else
+    (void) cpu_only;
+#endif
+}
+
+// ENC-UPGRADE (Astra P1 #4): the row plan keeps the conditional within-block metric S_O. U_O alone cannot separate
+// diag(100, 1) from diag(1, 1) (both give U_O = I); S_O_diag can, and its normalized weights must equal the
+// diagonal-A path's weights for a diagonal A at identical damping.
+static void test_row_plan_conditional_metric(bool cpu_only) {
+    // (a) diagonal A: S_O_diag = damped diagonal, weights = diag-path normalization of the damped diagonal
+    {
+        const int64_t M = 64, br = 16;
+        const double damp = 0.05;
+        std::vector<double> A((size_t) M * M, 0.0);
+        for (int64_t i = 0; i < M; ++i) A[(size_t) i * M + i] = (i % 2 == 0) ? 100.0 : 1.0;
+        ai4_v3_row_hess_plan plan;
+        const bool ok = ai4_v3_build_row_hess_plan_fp64(A.data(), M, br, damp, plan);
+        AMP_CHECK(ok && (int64_t) plan.S_O_diag.size() == M, "row plan built with S_O_diag");
+        double mean = 0.0;
+        for (int64_t i = 0; i < M; ++i) mean += A[(size_t) i * M + i];
+        mean /= (double) M;
+        double max_err = 0.0, max_uo = 0.0;
+        std::vector<double> damped((size_t) M);
+        for (int64_t i = 0; i < M; ++i) {
+            const double d = A[(size_t) i * M + i];
+            damped[(size_t) i] = d + std::max(std::max(1e-12, damp * mean), 0.01 * damp * d);
+            max_err = std::max(max_err, std::abs((double) plan.S_O_diag[(size_t) i] - damped[(size_t) i]) / damped[(size_t) i]);
+            for (int64_t j = 0; j < M; ++j) if (j != i) max_uo = std::max(max_uo, (double) std::abs(plan.U_O[(size_t) i * M + j]));
+        }
+        AMP_CHECK(max_uo == 0.0, "diagonal A gives U_O = I (U_O alone cannot weight rows)");
+        AMP_CHECK(max_err < 1e-6, "S_O_diag equals the damped diagonal for a diagonal A (all blocks incl. block 0)");
+        std::vector<float> w;
+        AMP_CHECK(ai4_v3_row_plan_row_weights(plan, w) && (int64_t) w.size() == M, "row-plan weights built");
+        double dm = 0.0;
+        for (double v : damped) dm += v;
+        dm /= (double) M;
+        double werr = 0.0, wsum = 0.0;
+        for (int64_t i = 0; i < M; ++i) { werr = std::max(werr, std::abs((double) w[(size_t) i] - damped[(size_t) i] / dm)); wsum += w[(size_t) i]; }
+        AMP_CHECK(werr < 1e-5 && std::abs(wsum - (double) M) < 1e-3, "row-plan weights = diag-path normalization (mean 1)");
+        AMP_CHECK(w[0] > 20.0f * w[1], "diag(100,1) rows are told apart (weight ratio > 20)");
+    }
+    // (b) dense SPD A, two blocks: block 1 keeps diag(A11), block 0 gets diag(A00 - A01 A11^-1 A10)
+    {
+        const int64_t M = 32, br = 16;
+        const double damp = 1e-6;
+        std::mt19937 rng(5u);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::vector<double> G((size_t) M * 40);
+        for (auto & v : G) v = nd(rng);
+        std::vector<double> A((size_t) M * M, 0.0);
+        for (int64_t i = 0; i < M; ++i) for (int64_t j = 0; j < M; ++j) {
+            double acc = (i == j) ? 0.5 : 0.0;
+            for (int64_t k = 0; k < 40; ++k) acc += G[(size_t) i * 40 + k] * G[(size_t) j * 40 + k];
+            A[(size_t) i * M + j] = acc;
+        }
+        ai4_v3_row_hess_plan plan;
+        const bool ok = ai4_v3_build_row_hess_plan_fp64(A.data(), M, br, damp, plan);
+        AMP_CHECK(ok, "dense row plan built");
+        // reference with the same damping on the diagonal
+        double mean = 0.0;
+        for (int64_t i = 0; i < M; ++i) mean += A[(size_t) i * M + i];
+        mean /= (double) M;
+        std::vector<double> Ad = A;
+        for (int64_t i = 0; i < M; ++i) Ad[(size_t) i * M + i] += std::max(std::max(1e-12, damp * mean), 0.01 * damp * A[(size_t) i * M + i]);
+        // Schur complement of the trailing block by Gaussian elimination of rows/cols 16..31
+        std::vector<double> S = Ad;
+        for (int64_t p = M - 1; p >= br; --p) {
+            const double piv = S[(size_t) p * M + p];
+            for (int64_t i = 0; i < p; ++i) {
+                const double f = S[(size_t) i * M + p] / piv;
+                for (int64_t j = 0; j < p; ++j) S[(size_t) i * M + j] -= f * S[(size_t) p * M + j];
+            }
+        }
+        double e1 = 0.0, e0 = 0.0;
+        for (int64_t i = br; i < M; ++i) e1 = std::max(e1, std::abs(plan.S_O_diag[(size_t) i] - Ad[(size_t) i * M + i]) / Ad[(size_t) i * M + i]);
+        for (int64_t i = 0; i < br; ++i) e0 = std::max(e0, std::abs(plan.S_O_diag[(size_t) i] - S[(size_t) i * M + i]) / S[(size_t) i * M + i]);
+        char msg[160];
+        snprintf(msg, sizeof msg, "dense A: S_O_diag = conditional block diagonals (last block err %.2e, block 0 Schur err %.2e)", e1, e0);
+        AMP_CHECK(e1 < 1e-5 && e0 < 1e-4, msg);
+    }
+#ifdef GGML_USE_CUDA
+    // (c) GPU builder (M > 512) keeps the same S_O_diag as the CPU builder
+    if (!cpu_only) {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            const int64_t M = 640, br = 128;
+            std::mt19937 rng(9u);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            std::vector<double> G((size_t) M * 700);
+            for (auto & v : G) v = nd(rng);
+            std::vector<double> A((size_t) M * M, 0.0);
+            for (int64_t i = 0; i < M; ++i) for (int64_t j = i; j < M; ++j) {
+                double acc = 0.0;
+                for (int64_t k = 0; k < 700; ++k) acc += G[(size_t) i * 700 + k] * G[(size_t) j * 700 + k];
+                A[(size_t) i * M + j] = A[(size_t) j * M + i] = acc;
+            }
+            ai4_v3_row_hess_plan pc, pg;
+            const bool okc = ai4_v3_build_row_hess_plan_fp64(A.data(), M, br, 0.05, pc);
+            const bool okg = ai4_v3_build_row_hess_plan_gpu_fp64(A.data(), M, br, 0.05, pg);
+            double e = 0.0;
+            for (int64_t i = 0; okc && okg && i < M; ++i) e = std::max(e, std::abs((double) pc.S_O_diag[(size_t) i] - pg.S_O_diag[(size_t) i]) / std::max(1e-12, (double) pc.S_O_diag[(size_t) i]));
+            char msg[128];
+            snprintf(msg, sizeof msg, "GPU row plan S_O_diag matches CPU (max rel err %.2e)", e);
+            AMP_CHECK(okc && okg && e < 1e-4, msg);
+        }
+    }
+#else
+    (void) cpu_only;
+#endif
+    printf("  [PASS] row plan conditional within-block metric\n");
+}
+
+// ENC-UPGRADE (Astra P1 #5): the polish validation KL is KL256+tail, a lower bound on full-vocab KL. The gap is
+// exactly p_tail * KL(tail-conditional), and mass moved inside the tail is invisible to the lumped metric.
+static void test_kl_full_vs_lumped_tail() {
+    const int32_t V = 4000, topk = 256;
+    std::mt19937 rng(11u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> zt((size_t) V), zs((size_t) V);
+    for (int32_t v = 0; v < V; ++v) { zt[(size_t) v] = 2.0f * nd(rng); zs[(size_t) v] = zt[(size_t) v] + 0.4f * nd(rng); }
+    const double full = amp::amp_kl_full_vocab(zt.data(), zs.data(), V);
+    const double lump = amp::amp_kl_lumped_tail(zt.data(), zs.data(), V, topk);
+    // exact gap = p_tail * KL(p_tail* || q_tail*) over the teacher's tail ids
+    const amp::AmpTeacherPosCache tp = amp::amp_extract_teacher_pos(zt.data(), V, topk);
+    std::vector<char> in_top((size_t) V, 0);
+    for (int32_t id : tp.ids) in_top[(size_t) id] = 1;
+    double mt = -1e30, ms = -1e30;
+    for (int32_t v = 0; v < V; ++v) { mt = std::max(mt, (double) zt[(size_t) v]); ms = std::max(ms, (double) zs[(size_t) v]); }
+    double st = 0, ss = 0, tt = 0, ts = 0;
+    for (int32_t v = 0; v < V; ++v) {
+        const double a = std::exp(zt[(size_t) v] - mt), b = std::exp(zs[(size_t) v] - ms);
+        st += a; ss += b;
+        if (!in_top[(size_t) v]) { tt += a; ts += b; }
+    }
+    double kl_tail = 0.0;
+    for (int32_t v = 0; v < V; ++v) {
+        if (in_top[(size_t) v]) continue;
+        const double p = std::exp(zt[(size_t) v] - mt) / tt, q = std::exp(zs[(size_t) v] - ms) / ts;
+        kl_tail += p * std::log(p / q);
+    }
+    const double gap = (tt / st) * kl_tail;
+    char msg[192];
+    snprintf(msg, sizeof msg, "full-vocab KL %.6f = KL256+tail %.6f + p_tail*KL(tail) %.6f (residual %.2e)", full, lump, gap, full - lump - gap);
+    AMP_CHECK(full >= lump && std::abs(full - lump - gap) <= 1e-5 * (1.0 + full), msg);
+    // moving mass inside the student's tail: lumped unchanged, full changes
+    std::vector<float> zs2 = zs;
+    int32_t moved = 0;
+    for (int32_t v = 0; v < V && moved < 200; ++v) if (!in_top[(size_t) v]) { zs2[(size_t) v] += (moved % 2 ? 1.5f : -1.5f); ++moved; }
+    // renormalize so the student's total tail mass stays the same
+    double tail_before = 0, tail_after = 0;
+    for (int32_t v = 0; v < V; ++v) if (!in_top[(size_t) v]) { tail_before += std::exp(zs[(size_t) v] - ms); tail_after += std::exp(zs2[(size_t) v] - ms); }
+    const float shift = (float) std::log(tail_before / tail_after);
+    for (int32_t v = 0; v < V; ++v) if (!in_top[(size_t) v]) zs2[(size_t) v] += shift;
+    const double lump2 = amp::amp_kl_lumped_tail(zt.data(), zs2.data(), V, topk);
+    const double full2 = amp::amp_kl_full_vocab(zt.data(), zs2.data(), V);
+    snprintf(msg, sizeof msg, "tail redistribution: KL256+tail %.6f -> %.6f (blind), full %.6f -> %.6f", lump, lump2, full, full2);
+    AMP_CHECK(std::abs(lump2 - lump) < 1e-5 && full2 > full + 1e-4, msg);
+    printf("  [PASS] %s\n", msg);
+}
+
+// ENC-UPGRADE: floor meter + scalar-sketch map.
+static void test_floor_meter_and_sketch_map() {
+    // format efficiency: AIT4_U2_512 0.86 dB from the floor -> 82%; AI65NL ~44%
+    AMP_CHECK(std::abs(amp::amp_floor_pct(GGML_TYPE_AIT4_U2_512) - 82.0) < 1.5, "AIT4_U2_512 ~82% of the Gaussian floor");
+    AMP_CHECK(amp::amp_floor_pct(GGML_TYPE_AI65NL) < 50.0 && amp::amp_floor_pct(GGML_TYPE_AI65NL) > 40.0, "AI65NL 40-50% of the floor");
+    AMP_CHECK(amp::amp_floor_group("blk.12.ffn_up.weight") == "ffn_up" && amp::amp_floor_group("blk.3.attn_output.weight") == "attn_output" &&
+              amp::amp_floor_group("output.weight") == "output" && amp::amp_floor_group("token_embd.weight") == "token_embd",
+              "projection groups from tensor names");
+    // sketch twins
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT4_U2_512, 6656) == GGML_TYPE_Q4_K, "AIT4 -> Q4_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT3_U2_512, 19968) == GGML_TYPE_Q3_K, "AIT3 -> Q3_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT2_U2_512, 4096) == GGML_TYPE_Q2_K, "AIT2 -> Q2_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT5_U, 4096) == GGML_TYPE_Q5_K, "AIT5_U -> Q5_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIF35_V3_128, 4224) == GGML_TYPE_Q4_0, "K % 256 != 0 -> Q4_0 fallback");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AI65NL, 4096) == GGML_TYPE_COUNT, "AI65NL is already fast: no twin");
+    // water-fill: two equal groups at different rates -> the optimum spreads evenly and projects less error
+    {
+        std::vector<amp::AmpFloorTensor> ts(2);
+        ts[0].name = "blk.0.ffn_up.weight";   ts[0].params = 1e8; ts[0].type = GGML_TYPE_AIT4_U2_512;
+        ts[1].name = "blk.0.ffn_gate.weight"; ts[1].params = 1e8; ts[1].type = GGML_TYPE_AI8H;
+        const amp::AmpFloorReport r = amp::amp_floor_meter(ts, amp::AmpFloorOptions{});
+        AMP_CHECK(std::abs(r.wf_bpw[0] - r.wf_bpw[1]) < 1e-3 && std::abs(r.wf_bpw[0] - r.bpw) < 1e-3, "equal sensitivity -> equal water-filled bpw");
+        AMP_CHECK(r.wf_err_practical < r.total_err && r.wf_err_floor < r.wf_err_practical, "water-fill beats the plan; floor beats practical");
+    }
+    // Glimmer-like plan: the AIT4 bucket must come out ~96% of the error and trigger the imbalance warning
+    {
+        std::vector<amp::AmpFloorTensor> ts;
+        auto add = [&](const std::string & n, double p, ggml_type t) { amp::AmpFloorTensor x; x.name = n; x.params = p; x.type = t; ts.push_back(x); };
+        const double ffn = 6656.0 * 19968.0, att = 6656.0 * 4096.0, kv = 6656.0 * 256.0;
+        for (int l = 0; l < 52; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const bool full = (l % 4) == 3;
+            const bool down_hi = (l < 8) || full || (l >= 35 && l <= 39) || l >= 45;
+            const bool gate_hi = (l < 8) || full;
+            add(b + "ffn_gate.weight", ffn, GGML_TYPE_AIT4_U2_512);
+            add(b + "ffn_up.weight", ffn, GGML_TYPE_AIT4_U2_512);
+            add(b + "ffn_down.weight", ffn, down_hi ? GGML_TYPE_AI65NL : GGML_TYPE_AIT4_U2_512);
+            add(b + "attn_q.weight", att, full ? GGML_TYPE_AI8H : GGML_TYPE_AI65NL);
+            add(b + "attn_gate.weight", att, gate_hi ? GGML_TYPE_AI8H : GGML_TYPE_AIT4_U2_512);
+            add(b + "attn_output.weight", att, GGML_TYPE_AI8H);
+            add(b + "attn_k.weight", kv, GGML_TYPE_AI8H);
+            add(b + "attn_v.weight", kv, GGML_TYPE_AI8H);
+        }
+        add("output.weight", 6656.0 * 202048.0, GGML_TYPE_Q6_K);
+        const amp::AmpFloorReport r = amp::amp_floor_meter(ts, amp::AmpFloorOptions{});
+        double ait4 = 0.0;
+        for (size_t i = 0; i < r.tensors.size(); ++i) if (r.tensors[i].type == GGML_TYPE_AIT4_U2_512) ait4 += r.err[i];
+        const double share = ait4 / r.total_err;
+        bool warned = false;
+        for (const auto & w : r.warnings) warned |= (w.find("WARNING:") == 0 && w.find("projected") != std::string::npos);
+        char msg[160];
+        snprintf(msg, sizeof msg, "Glimmer-like plan: AIT4 bucket projected %.1f%% of error (measured map 96.1%%), imbalance warned", 100.0 * share);
+        AMP_CHECK(share > 0.94 && share < 0.98 && warned, msg);
+        printf("  [PASS] %s\n", msg);
+        bool hole = false;
+        for (const auto & w : r.warnings) hole |= w.find("no 5-bit rung") != std::string::npos;
+        AMP_CHECK(hole, "Glimmer-like plan flags the missing 5-bit rung");
+        // the same plan with its FFN moved to a 5-bit type already has the rung: no hole warning
+        std::vector<amp::AmpFloorTensor> t5 = ts;
+        for (auto & x : t5) if (x.type == GGML_TYPE_AIT4_U2_512) { x.type = GGML_TYPE_AIT5_U; x.bytes = 0.0; }
+        const amp::AmpFloorReport r5 = amp::amp_floor_meter(t5, amp::AmpFloorOptions{});
+        bool hole5 = false;
+        for (const auto & w : r5.warnings) hole5 |= w.find("no 5-bit rung") != std::string::npos;
+        AMP_CHECK(!hole5, "a plan that carries a 5-bit type gets no 5-bit-hole warning");
+    }
+    printf("  [PASS] floor meter + sketch map\n");
+}
+
+// ENC-UPGRADE: --scalar-sketch end to end on a tiny model: phase 1 writes the exact trellis plan, emits Q4_K twins.
+static void test_scalar_sketch_cli(const std::string & self_exe, bool cpu_only) {
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path q_exe = bin_dir / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe = bin_dir / "llama-amp-quantize.exe";
+#endif
+    if (!fs::exists(q_exe)) { printf("  [PASS] test_scalar_sketch_cli (CLI binary skipped)\n"); return; }
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_scalar_sketch";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    const fs::path src_gguf = tmp_dir / "src.gguf";
+    struct ggml_init_params mp = { 64u * 1024u * 1024u, nullptr, false };
+    struct ggml_context * mctx = ggml_init(mp);
+    std::mt19937 rng(3u);
+    std::normal_distribution<float> nd(0.0f, 0.02f);
+    auto make_t = [&](const char * name, int64_t K, int64_t M) {
+        ggml_tensor * t = (M == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, K) : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, K, M);
+        ggml_set_name(t, name);
+        float * p = reinterpret_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (M == 1) ? 1.0f : nd(rng);
+        return t;
+    };
+    struct gguf_context * gf = gguf_init_empty();
+    gguf_set_val_str(gf, "general.architecture", "llama");
+    gguf_set_val_u32(gf, "llama.block_count", 1u);
+    gguf_set_val_u32(gf, "llama.attention.head_count_kv", 4u);
+    gguf_set_val_u32(gf, "llama.attention.key_length", 128u);
+    gguf_add_tensor(gf, make_t("token_embd.weight", 512, 256));
+    gguf_add_tensor(gf, make_t("output_norm.weight", 512, 1));
+    gguf_add_tensor(gf, make_t("output.weight", 512, 256));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_up.weight", 1024, 512));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_down.weight", 512, 1024));
+    gguf_write_to_file(gf, src_gguf.string().c_str(), false);
+    gguf_free(gf);
+    ggml_free(mctx);
+    const fs::path plan_p = tmp_dir / "plan.txt";
+    { std::ofstream f(plan_p); f << "blk.0.ffn_up.weight ait4_u2_512\nblk.0.ffn_down.weight ait4_u2_512\n"; }
+    const fs::path out_p = tmp_dir / "sketch.gguf", log_p = tmp_dir / "sketch.log";
+    const std::string cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_p.string() + "\" --work-dir \"" +
+        (tmp_dir / "work").string() + "\" --plan-file \"" + plan_p.string() + "\" --force-plan --no-cal --allow-unweighted --quality fast" +
+        " --smoke-tokens 0 --scalar-sketch" + (cpu_only ? " --cpu-only" : "") + " -t 4 > \"" + log_p.string() + "\" 2>&1";
+    const int rc = run_cmd(cmd.c_str());
+    std::ifstream lf(log_p);
+    const std::string log((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+    std::ifstream tf(out_p.string() + ".trellis-plan.txt");
+    const std::string tplan((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+    AMP_CHECK(rc == 0 && fs::exists(out_p), "--scalar-sketch encode succeeds");
+    AMP_CHECK(tplan.find("blk.0.ffn_up.weight ait4_u2_512") != std::string::npos &&
+              tplan.find("blk.0.ffn_down.weight ait4_u2_512") != std::string::npos, "phase-2 trellis plan keeps the AIT4 types");
+    AMP_CHECK(log.find("[floor-meter]") != std::string::npos && log.find("[scalar-sketch] PHASE 2") != std::string::npos,
+              "floor meter printed and phase-2 command given");
+    bool q4k_up = false, q4k_down = false;
+    if (rc == 0) {
+        struct ggml_context * mc = nullptr;
+        gguf_init_params gp = { true, &mc };
+        gguf_context * g = gguf_init_from_file(out_p.string().c_str(), gp);
+        if (g) {
+            const ggml_tensor * u = ggml_get_tensor(mc, "blk.0.ffn_up.weight");
+            const ggml_tensor * d = ggml_get_tensor(mc, "blk.0.ffn_down.weight");
+            q4k_up = u && u->type == GGML_TYPE_Q4_K;
+            q4k_down = d && d->type == GGML_TYPE_Q4_K;
+            gguf_free(g);
+            ggml_free(mc);
+        }
+    }
+    AMP_CHECK(q4k_up && q4k_down, "sketch GGUF stores the Q4_K twins");
+    if (g_failures == 0) fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] scalar sketch CLI\n");
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false, only_m5_cli = false;
     for (int i = 1; i < argc; ++i) {
@@ -8979,6 +9312,16 @@ int main(int argc, char ** argv) {
         return g_failures == 0 ? 0 : 1;
     }
     if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
+        if (std::string(only) == "encupg") {
+            test_yaqa_cuda_syrk_transactional(cpu_only);
+            test_row_plan_conditional_metric(cpu_only);
+            test_kl_full_vs_lumped_tail();
+            test_floor_meter_and_sketch_map();
+            test_scalar_sketch_cli(argv[0], cpu_only);
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== ENCUPG TESTS PASSED ===\n");
+            return 0;
+        }
         if (std::string(only) == "splitorder") { test_moe_split_order_source(); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "seams") { test_v10_unified_integration_seams(argv[0], cpu_only); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "w2b") {
@@ -9005,6 +9348,11 @@ int main(int argc, char ** argv) {
         }
     }
     test_sha256();
+    test_yaqa_cuda_syrk_transactional(cpu_only);
+    test_row_plan_conditional_metric(cpu_only);
+    test_kl_full_vs_lumped_tail();
+    test_floor_meter_and_sketch_map();
+    test_scalar_sketch_cli(argv[0], cpu_only);
     test_tmask_model_written_targets();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();

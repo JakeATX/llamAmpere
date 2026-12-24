@@ -432,7 +432,9 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
         const float * X_host,   // [T, D] row-major
         const float * w_host,   // [T] non-negative token weights (or nullptr for uniform 1.0)
         int64_t T, int64_t D,
-        double * acc_full_f64); // [D, D] full symmetric FP64 accumulator
+        double * acc_full_f64); // [D, D] full symmetric FP64 accumulator; unchanged when it returns false
+// Test hook for the transactional syrk: n >= 0 fails before tile n, -1 disarms, -2 reads the current value.
+int amp_yaqa_cuda_test_syrk_fail_after(int n);
 
 // In-place CUDA FP16 scale-header patcher for AITk / AIF25_V3 / AI65NL / AI8H tensors (<1% RAM overhead!).
 // hdr_kind: 0 = standard 32B d[16] at offset 0; 1 = AI65NL alternating 1664/0; 2 = AI8H 64B uint32 ds[16] (patches low 16 bits at 4*r).

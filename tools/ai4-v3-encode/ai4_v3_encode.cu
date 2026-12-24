@@ -691,6 +691,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
     plan_out.damp_used = eff_damp;
     plan_out.U_O.assign((size_t) M * (size_t) M, 0.0f);
     for (int64_t i = 0; i < M; ++i) plan_out.U_O[(size_t) i * (size_t) M + (size_t) i] = 1.0f;
+    plan_out.S_O_diag.assign((size_t) M, 0.0f);
 
     V3ThreadDeviceCache & tcache = v3_get_thread_device_cache();
     cublasHandle_t cublas = tcache.cublas;
@@ -743,6 +744,7 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
                     0.5 * (strip[(size_t) r * (size_t) (r0 + nr) + (size_t) (r0 + c)] +
                            strip[(size_t) c * (size_t) (r0 + nr) + (size_t) (r0 + r)]);
             }
+            plan_out.S_O_diag[(size_t) (r0 + r)] = (float) Sk[(size_t) r * (size_t) nr + (size_t) r];
         }
         for (int64_t r = 0; r < nr; ++r) {
             memcpy(RHS.data() + (size_t) r * (size_t) r0,
@@ -774,6 +776,14 @@ bool ai4_v3_build_row_hess_plan_gpu_fp64(
                 d_A, (int) M) != CUBLAS_STATUS_SUCCESS) {
             ok = false; break;
         }
+    }
+    // Block 0 metric (see ai4_v3_row_hess_plan::S_O_diag): the leading block after all later blocks were eliminated.
+    for (int64_t i = 0; ok && i < std::min<int64_t>(br, M); ++i) {
+        double v = 0.0;
+        if (cudaMemcpy(&v, d_A + (size_t) i * (size_t) M + (size_t) i, sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false; break;
+        }
+        plan_out.S_O_diag[(size_t) i] = (float) v;
     }
 
     return ok;

@@ -3552,6 +3552,7 @@ bool ai4_v3_build_row_hess_plan_fp64(
     plan_out.damp_used = eff_damp;
     plan_out.U_O.assign((size_t) M * (size_t) M, 0.0f);
     for (int64_t i = 0; i < M; ++i) plan_out.U_O[(size_t) i * (size_t) M + (size_t) i] = 1.0f;
+    plan_out.S_O_diag.assign((size_t) M, 0.0f);
 
     // Exact FP64 Block Reverse Cholesky at block size br (tail block may be < br if M % br != 0):
     // H_O_damped = U_O * S_O * U_O^T with U_O upper block-unit-triangular.
@@ -3568,6 +3569,7 @@ bool ai4_v3_build_row_hess_plan_fp64(
                     0.5 * (A[(size_t) (r0 + r) * (size_t) M + (size_t) (r0 + c)] +
                            A[(size_t) (r0 + c) * (size_t) M + (size_t) (r0 + r)]);
             }
+            plan_out.S_O_diag[(size_t) (r0 + r)] = (float) Sk[(size_t) r * (size_t) nr + (size_t) r];
         }
         std::vector<double> RHS((size_t) nr * (size_t) r0);
         for (int64_t r = 0; r < nr; ++r) {
@@ -3602,6 +3604,34 @@ bool ai4_v3_build_row_hess_plan_fp64(
             }
         }
     }
+    // Block 0 metric: what is left of the leading block after every later block was eliminated.
+    for (int64_t i = 0; i < std::min<int64_t>(br, M); ++i) {
+        plan_out.S_O_diag[(size_t) i] = (float) A[(size_t) i * (size_t) M + (size_t) i];
+    }
+    return true;
+}
+
+bool ai4_v3_row_plan_row_weights(const ai4_v3_row_hess_plan & plan, std::vector<float> & w) {
+    w.clear();
+    const int64_t M = plan.M;
+    if (M <= 0 || (int64_t) plan.S_O_diag.size() != M) return false;
+    double sum = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double v = (double) plan.S_O_diag[(size_t) r];
+        if (!std::isfinite(v)) return false;
+        sum += std::max(0.0, v);
+    }
+    const double mean = sum / (double) M;
+    if (!(mean > 1e-30) || !std::isfinite(mean)) return false;
+    std::vector<double> raw((size_t) M);
+    double csum = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        raw[(size_t) r] = std::clamp(std::max(0.0, (double) plan.S_O_diag[(size_t) r]) / mean, 1e-3, 1000.0);
+        csum += raw[(size_t) r];
+    }
+    const double inv = (csum > 0.0) ? ((double) M / csum) : 1.0;
+    w.resize((size_t) M);
+    for (int64_t r = 0; r < M; ++r) w[(size_t) r] = (float) (raw[(size_t) r] * inv);
     return true;
 }
 

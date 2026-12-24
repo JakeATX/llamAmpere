@@ -10,7 +10,9 @@
 namespace amp {
 
 enum AmpPolishLoss : uint32_t {
-    AMP_POLISH_KL         = 0, // Default: full-vocab KLD against teacher top-256
+    AMP_POLISH_KL         = 0, // Default: KL256+tail = KL over the teacher top-256 plus ONE lumped tail bucket. A lower
+                                 // bound on full-vocab KL: it misses p_tail * KL(teacher tail || student tail), the part
+                                 // from mass moved INSIDE the tail (see amp_kl_full_vocab / amp_kl_lumped_tail)
     AMP_POLISH_EAR100     = 1, // Smooth bounded Charbonnier EAR against teacher top-100
     AMP_POLISH_EAR50      = 2, // Smooth bounded Charbonnier EAR against teacher top-50
     AMP_POLISH_SAMPLER_KL = 3, // KLD against runtime-sampler-transformed teacher (top-k/temp/top-p/min-p)
@@ -65,7 +67,7 @@ struct AmpKlPolishOptions {
     bool          ffn_only           = false; // Opt-in: polish ONLY token-local exact-gradient FFN blocks (ffn_* + post_attention_norm)
     bool          freeze_output_norm = false; // Opt-in: freeze final output_norm.weight (prevents global logit-temp sharpening)
     bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL * (1 + guard_val_kl_tol)
-    double        guard_val_kl_tol   = 0.0;   // Allowed relative full-vocab val KL tolerance (e.g. 0.02 = +2%) when guarded
+    double        guard_val_kl_tol   = 0.0;   // Allowed relative val KL256+tail tolerance (e.g. 0.02 = +2%) when guarded
     bool          enable_gdn_grad    = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape        = true;  // Fail cleanly on dropped non-zero grads or missing requested hooks
     int32_t       n_gpu_layers     = -1;
@@ -132,7 +134,14 @@ double amp_compute_polish_loss_and_grad(
         const AmpKlPolishOptions & opts,
         float * grad_z_out);
 
-// Validation full-vocab KL guardrail check (returns true when unguarded or within relative tolerance).
+// Validation KL256+tail guardrail check (returns true when unguarded or within relative tolerance). The validation
+// metric is the lumped-tail KL, a lower bound on full-vocab KL (not the full-vocab KL the old help text named).
+
+// Exact full-vocabulary KL(teacher || student) at temperature 1 from raw logits (FP64 log-sum-exp).
+double amp_kl_full_vocab(const float * teacher_logits, const float * student_logits, int32_t n_vocab);
+// KL over the teacher's top_k ids plus one lumped tail bucket, i.e. the validation guard's quantity. For any logits
+// amp_kl_full_vocab - amp_kl_lumped_tail = p_tail * KL(p_tail* || q_tail*) >= 0 (normalized tail distributions).
+double amp_kl_lumped_tail(const float * teacher_logits, const float * student_logits, int32_t n_vocab, int32_t top_k);
 bool amp_polish_val_kl_ok(
         double val_kl,
         double val_kl_before,
