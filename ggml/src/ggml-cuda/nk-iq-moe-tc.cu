@@ -10,7 +10,7 @@
 //   IQ1_M   w1 = (nibble - 1) * odd_scale16, w2 = +-odd_scale16 (the per-8 grid shift), f = d, d / 8
 //   Q1_0    w = +-1, f = d
 //   IQ2_XXS w = signed grid value, f = d * odd_scale32 / 8
-//   IQ2_XS, IQ2_S: w = signed grid value, scale per 16 elements, so two MMAs with one half of K zeroed each
+//   IQ2_XS, IQ2_S: w = signed grid value, scale per 16 elements, so one m16n8k16 per half
 //
 // Tile: 128 weight rows x BN activation columns of one expert, 8 warps of 16 rows. Weights are decoded in registers
 // from global memory (through L1), activations are staged in shared memory with a two-stage cp.async ring.
@@ -242,6 +242,23 @@ static __device__ __forceinline__ void iqtc_mma(float (&acc)[4], const uint32_t 
 #endif
 }
 
+// 16-wide form: one register per row, for the types whose scale changes every 16 elements
+static __device__ __forceinline__ void iqtc_mma16(float (&acc)[4], const uint32_t a0, const uint32_t a1, const int b,
+        const float f_lo, const float f_hi, const float d0, const float d1) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    int c0, c1, c2, c3;
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %7, %7, %7};"
+        : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+        : "r"(a0), "r"(a1), "r"(b), "r"(IQTC_MAGIC));
+    acc[0] += (__int_as_float(c0) - IQTC_MAGICF) * (f_lo * d0);
+    acc[1] += (__int_as_float(c1) - IQTC_MAGICF) * (f_lo * d1);
+    acc[2] += (__int_as_float(c2) - IQTC_MAGICF) * (f_hi * d0);
+    acc[3] += (__int_as_float(c3) - IQTC_MAGICF) * (f_hi * d1);
+#else
+    GGML_UNUSED_VARS(acc, a0, a1, b, f_lo, f_hi, d0, d1);
+#endif
+}
+
 template <ggml_type type, int BN>
 __launch_bounds__(IQTC_THREADS)
 static __global__ void k_iq_moe_tc(
@@ -351,9 +368,15 @@ static __global__ void k_iq_moe_tc(
                             d0 = ((const float *) c0)[k32];
                             d1 = ((const float *) c1)[k32];
                         }
+                        if constexpr (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S) {
+                            // one MMA per 16-element half, each with its own scale
+                            iqtc_mma16(acc[j], A[q][0][0], A[q][0][1], b[2 * q], f0[q][0], f1[q][0], d0, d1);
+                            iqtc_mma16(acc[j], A[q][1][2], A[q][1][3], b[2 * q + 1], f0[q][1], f1[q][1], d0, d1);
+                        } else {
 #pragma unroll
-                        for (int n = 0; n < NMMA; ++n) {
-                            iqtc_mma(acc[j], A[q][n], b[2 * q], b[2 * q + 1], f0[q][n], f1[q][n], d0, d1);
+                            for (int n = 0; n < NMMA; ++n) {
+                                iqtc_mma(acc[j], A[q][n], b[2 * q], b[2 * q + 1], f0[q][n], f1[q][n], d0, d1);
+                            }
                         }
                     }
                 }
