@@ -1,4 +1,4 @@
-// Opt-in SIMD path for the AI+ unit MUL_MAT / MUL_MAT_ID ops of the CPU backend (GGML_CPU_AI4_AVX2=1, default off).
+// SIMD path for the AI+ unit MUL_MAT / MUL_MAT_ID ops of the CPU backend (default on; GGML_CPU_AI4_AVX2=0 = reference path).
 // The reference path dequantizes each 16-row slab to f32 in the original basis (with the inverse rotation) and runs f32
 // dot products. Here each activation row is rotated once into the weights' basis instead (moe_ai::rotate), and the slab
 // rows are dotted against it directly: the 1MAD types (C != 0) through the host expert-split kernels (moe_ai::slab_rows,
@@ -17,7 +17,7 @@
 static bool ai4_avx2_flag() {
     // read per op (not cached) so a process can A/B both paths; the work size check below keeps plan and compute agreeing
     const char * e = getenv("GGML_CPU_AI4_AVX2");
-    return e && strcmp(e, "1") == 0;
+    return !e || strcmp(e, "0") != 0;
 }
 
 static bool ai4_avx2_covered(const ggml_tensor * dst) {
@@ -98,7 +98,7 @@ static void ai4_avx2_log_once(const ggml_tensor * dst) {
     const char * mad_isa = "scalar";
 #endif
     const char * pair_isa = GGML_AI4_PAIR_AVX2 ? "avx2-pair" : "scalar";
-    GGML_LOG_INFO("ggml-cpu: GGML_CPU_AI4_AVX2=1 engaged (op=%s type=%s mad=%s pair=%s)\n",
+    GGML_LOG_INFO("ggml-cpu: AI+ SIMD path engaged (op=%s type=%s mad=%s pair=%s)\n",
                   ggml_op_name(dst->op), ggml_type_name(dst->src[0]->type), mad_isa, pair_isa);
 }
 

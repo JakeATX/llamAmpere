@@ -1757,7 +1757,7 @@ static void ggml_compute_forward_mul_mat_ai4(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    if (ggml_cpu_ai4_avx2_mul_mat(params, dst)) {   // opt-in GGML_CPU_AI4_AVX2=1
+    if (ggml_cpu_ai4_avx2_mul_mat(params, dst)) {   // default on, GGML_CPU_AI4_AVX2=0 off
         return;
     }
 
@@ -1804,7 +1804,7 @@ static void ggml_compute_forward_mul_mat_id_ai4(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    if (ggml_cpu_ai4_avx2_mul_mat_id(params, dst)) {   // opt-in GGML_CPU_AI4_AVX2=1
+    if (ggml_cpu_ai4_avx2_mul_mat_id(params, dst)) {   // default on, GGML_CPU_AI4_AVX2=0 off
         return;
     }
 
@@ -4127,7 +4127,7 @@ struct ggml_cplan ggml_graph_plan(
                         }
                         if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
-                            if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
+                            if (ggml_cpu_ai4_avx2_use(node)) {   // default on, GGML_CPU_AI4_AVX2=0 off: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
                             }
                         } else if (ggml_type_is_exl3_nt(node->src[0]->type)) {
@@ -4170,7 +4170,7 @@ struct ggml_cplan ggml_graph_plan(
                         }
                         if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
-                            if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
+                            if (ggml_cpu_ai4_avx2_use(node)) {   // default on, GGML_CPU_AI4_AVX2=0 off: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
                             }
                             break;
