@@ -23118,6 +23118,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             continue;
         }
 
+        // The fused launch writes bias_node while other blocks still read src1. ggml-alloc may place the add's
+        // output in the bytes src1 frees after the MUL_MAT (when the add cannot go in place, e.g. an alloc dep
+        // holds both of its parents), so a fused launch would race. bias_tensor may alias bias_node: each output
+        // element reads its own bias before writing it.
+        if (ink_overlap(bias_node, src1) || ink_overlap(bias_node, src0) || (ids && ink_overlap(bias_node, ids))) {
+            continue;
+        }
+
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.x_bias = bias_tensor;
 

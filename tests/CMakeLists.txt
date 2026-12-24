@@ -821,6 +821,8 @@ if (GGML_CUDA)
     set_tests_properties(test-moe-hf-copy PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-cuda-buft-names.cpp LABEL cuda LINK ggml)
     set_tests_properties(test-cuda-buft-names PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-cuda-mmvf-bias-alias.cpp LABEL cuda LINK ggml)
+    set_tests_properties(test-cuda-mmvf-bias-alias PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-kv-stream-cuda-buffer.cpp LABEL cuda)
     target_include_directories(test-kv-stream-cuda-buffer PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     # The test exits 77 when no CUDA device is present (e.g. a CUDA build run
