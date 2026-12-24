@@ -1155,7 +1155,7 @@ bool common_speculative_apply_model_default(common_params & params) {
                 // off; LLAMA_GLIMMER_DFLASH2_TUNE=1 turns it on under LLAMA_ARCH_DEFAULTS=0. Explicit -n-max / sampling /
                 // tscale flags still win.
                 // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
-                // and deliberately leaves vocab_map unset (no Qwen4 shortlist for Glimmer's 202K vocab).
+                // and picks the compiled-in Glimmer 64K draft list (auto:glim64h) unless a map was given.
                 spec.draft.dflash2_tune         = true;
                 spec.draft.dflash2_glimmer_tune = true;
                 spec.draft.dflash2_cost_prior   = "1:24.6,2:32.0,8:36.3,12:38.0,16:40.0";
@@ -1172,12 +1172,20 @@ bool common_speculative_apply_model_default(common_params & params) {
                 if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
                     spec.draft.draft_temp_scale = 0.85f;
                 }
+                // Built-in 64K draft shortlist with 8,192 live hot slots (auto:glim64h, compiled in; draft side only, the
+                // target still scores its full head). 6-seed ABBA at 95.6K: draft 4.21 -> 3.09 ms/round, +12% decode.
+                // LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head.
+                if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+                        spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0 && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_VOCAB")) {
+                    spec.draft.vocab_map = "auto:glim64h";
+                }
                 LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
-                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s\n",
+                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s, vocab map %s\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max,
                         spec.draft.probabilistic ? "probabilistic" : "greedy",
                         (double) spec.draft.draft_temp_scale,
-                        spec.draft.cost_ema ? "on" : "off");
+                        spec.draft.cost_ema ? "on" : "off",
+                        spec.draft.vocab_map.c_str());
             }
         }
         return true;

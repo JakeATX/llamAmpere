@@ -147,6 +147,41 @@ static void test_q4df49k_builtin() {
     GGML_ASSERT(b_q35 == nullptr && nh_q35 == 0);
 }
 
+static void test_glim64h_builtin() {
+    const uint64_t fp_g15  = 0xacce799c52257e3bULL;
+    const int64_t  n_vocab = 202048;
+
+    const char * parsed = llama_mtp_vocab_parse_auto_tag("auto:glim64h");
+    GGML_ASSERT(parsed != nullptr && std::strcmp(parsed, "glim64h") == 0);
+
+    int32_t n_hot = -1;
+    const auto * b = llama_mtp_vocab_builtin_find_tagged(fp_g15, n_vocab, "muse-glimmer", "glim64h", n_hot);
+    GGML_ASSERT(b != nullptr);
+    GGML_ASSERT(b->n_sel == 65536 && b->n_vocab == n_vocab && b->ordered_ids != nullptr);
+    GGML_ASSERT(n_hot == 8192);
+
+    const auto ids = llama_mtp_vocab_builtin_ids(*b);
+    GGML_ASSERT(ids.size() == 65536);
+    std::vector<int32_t> pos_of((size_t) n_vocab, -1);
+    for (size_t idx = 0; idx < ids.size(); ++idx) {
+        const int32_t id = ids[idx];
+        GGML_ASSERT(id >= 0 && id < n_vocab && pos_of[id] < 0);
+        pos_of[id] = (int32_t) idx;
+    }
+    // end-of-text / end-of-message / end-of-turn / start / message stay in the static section [0, 57344): live hot-slot
+    // promotion can never evict them
+    for (int32_t tok : { 200001, 200007, 200008, 200022, 200023 }) {
+        GGML_ASSERT(pos_of[tok] >= 0 && pos_of[tok] < 65536 - 8192);
+    }
+
+    // plain "auto" (no tag) and other architectures never pick it
+    int32_t nh_def = -1;
+    GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(fp_g15, n_vocab, "muse-glimmer", nullptr, nh_def) != b);
+    int32_t nh_other = -1;
+    GGML_ASSERT(llama_mtp_vocab_builtin_find_tagged(fp_g15, n_vocab, "qwen4exp", "glim64h", nh_other) == nullptr && nh_other == 0);
+    GGML_ASSERT(llama_mtp_vocab_builtin_find(fp_g15, n_vocab, "muse-glimmer", 0) == nullptr);
+}
+
 static void test_promote_live() {
     llama_mtp_hot_vocab hv;
     std::vector<int32_t> init_ids(20);
@@ -1735,6 +1770,7 @@ int main(int argc, char ** argv) {
 #endif
     const char * self_exe = (argc > 0 && argv[0]) ? argv[0] : "test-dflash2";
     test_q4df49k_builtin();
+    test_glim64h_builtin();
     test_promote_live();
     test_dflash2_conv_parity();
     test_dflash2_selector_parity(self_exe);

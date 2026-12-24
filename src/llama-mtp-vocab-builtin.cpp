@@ -31,6 +31,13 @@ static const llama_mtp_vocab_builtin k_builtin_q4df49k = {
     "qwen4-dflash2-49152-h512", "Qwen4", "qwen4exp", 0x4f951848e41f4b37ULL, 248320, 49152, nullptr, k_q4df49k_ids,
 };
 
+// Muse Glimmer 1.5 DFlash 2 shortlist: 57,344 static ids + 8,192 trailing live hot slots (the gated 64K list).
+#include "llama-mtp-vocab-builtin-glim64h.inc"
+
+static const llama_mtp_vocab_builtin k_builtin_glim64h = {
+    "muse-glimmer15-65536-h8192", "Muse-Glimmer-1.5", "muse-glimmer", 0xacce799c52257e3bULL, 202048, 65536, nullptr, k_glim64h_ids,
+};
+
 // Mistral 5 Nano (nemochonk) calibrated English/code/agentic shortlists with 2,048 trailing live OOV hot slots.
 #include "llama-mtp-vocab-builtin-nano.inc"
 
@@ -168,6 +175,14 @@ const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_tagged(uint64_t tok
             std::strcmp(key, k_builtin_q4df49k.arch) == 0) {
         n_hot = 512;
         return &k_builtin_q4df49k;
+    }
+    // auto:glim64h: Muse Glimmer 1.5 (the Glimmer DFlash 2 default picks it; plain "auto" never matches it).
+    if (tag != nullptr && std::strcmp(tag, "glim64h") == 0 &&
+            tok_fp == k_builtin_glim64h.tok_fp &&
+            n_vocab == k_builtin_glim64h.n_vocab &&
+            std::strcmp(key, k_builtin_glim64h.arch) == 0) {
+        n_hot = 8192;
+        return &k_builtin_glim64h;
     }
     // Explicit opt-in auto:nano32h / auto:nano48h / auto:nano64h (never matched by default "auto").
     if (tag != nullptr && tag[0] != '\0') {

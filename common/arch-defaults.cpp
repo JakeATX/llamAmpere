@@ -419,7 +419,7 @@ R"ARCHJSON(
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
       "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default; Glimmer SJ-KVaRN 4/4 is opt-in again (24 GB f16 fits 110K with the drafter)"},
       "spec": null,
-      "spec_note": "no auto drafter: the DFlash 2 drafter is passed with -md; with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The 64K draft vocab shortlist + 8,192 hot slots (draft 4.21 -> 3.09 ms/round) needs its id list beside the model (--spec-draft-vocab-map <file>, LLAMA_DRAFT_VOCAB_COMPACT=1 LLAMA_DRAFT_VOCAB_COMPACT_TYPE=q8_0 LLAMA_ARG_SPEC_DRAFT_VOCAB_HOT=8192); there is no built-in Glimmer list yet",
+      "spec_note": "no auto drafter: the DFlash 2 drafter is passed with -md; with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The built-in 64K draft vocab shortlist (auto:glim64h, 8,192 live hot slots, same-type compact draft head; draft 4.21 -> 3.09 ms/round) is default ON with it; LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head",
       "parallel": 1,
       "env_on": [
         {"env": "GGML_CUDA_S4G64_ACT_SHARE", "off": "0", "why": "one D*H64 + A8 writer per shared activation (ffn gate/up), bit-exact (greedy 256/256 tokens identical)"},
