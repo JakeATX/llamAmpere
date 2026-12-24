@@ -6019,15 +6019,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (route == GGML_CUDA_MM_ROUTE_MMQ_FEW) {
         ggml_cuda_mmq_few_count.fetch_add(1, std::memory_order_relaxed);
         const int few_mode = ggml_cuda_mmq_few_mode();
-        if (few_mode == 3 || few_mode == 4) {
+        if (few_mode == 3 || few_mode == 4 || few_mode == 0) {
             static std::atomic_flag logged_draft = ATOMIC_FLAG_INIT;
             if (!logged_draft.test_and_set(std::memory_order_relaxed)) {
                 GGML_LOG_INFO("MMQ FEW: %s mode active (type=%s, m=%lld, n=%lld, k=%lld)\n",
-                        few_mode == 4 ? "draftx (bit-exact)" : "draft-only",
+                        few_mode == 4 ? "draftx (bit-exact)" : few_mode == 3 ? "draft-only" : "G15 verify-mma (target)",
                         ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
             }
             // harness audit: one line per distinct weight (type, m, k) that takes MMQ_FEW in draft/draftx mode, so a gate can
-            // prove no target-only weight type/shape is routed here (scope-leak check).
+            // prove no target-only weight type/shape is routed here (scope-leak check). In G15 verify-mma mode (few_mode 0)
+            // the same lines list the target weights it takes, so a gate can prove it never engages on a file without
+            // verify-mma target types (e.g. the 5bpw S4G64 mix). ggml INFO is trace-level here: audit with -lv 4.
             {
                 static std::mutex audit_mu;
                 static std::vector<std::array<int64_t, 3>> audit_seen;
@@ -6035,7 +6037,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
                 std::lock_guard<std::mutex> lk(audit_mu);
                 if (audit_seen.size() < 256 && std::find(audit_seen.begin(), audit_seen.end(), key) == audit_seen.end()) {
                     audit_seen.push_back(key);
-                    GGML_LOG_INFO("MMQ FEW: draft weight (type=%s, m=%lld, k=%lld, name=%s)\n", ggml_type_name(src0->type),
+                    GGML_LOG_INFO("MMQ FEW: %s weight (type=%s, m=%lld, k=%lld, name=%s)\n", few_mode == 0 ? "verify" : "draft",
+                            ggml_type_name(src0->type),
                             (long long) src0->ne[1], (long long) src0->ne[0], src0->name);
                 }
             }

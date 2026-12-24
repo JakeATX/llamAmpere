@@ -433,6 +433,7 @@ R"ARCHJSON(
         {"env": "LLAMA_G15_FUSE",           "value": "1",  "why": "sandwich-norm fusions, bit-identical to the unfused path (-0.25 ms/round); =0 off"},
         {"env": "GGML_CUDA_MMQ_ACT_SHARE",  "value": "1",  "why": "MMQ products under 64 columns share one q8_1 copy of a common activation, exact (-0.23 ms/round on RC6); =0 off"},
         {"env": "LLAMA_KQ_POSMASK",         "value": "1",  "why": "position-descriptor KQ mask where it is smaller than the dense mask, exact; =0 off"},
+        {"env": "LLAMA_G15_VERIFY_MMA",     "value": "1",  "sm80_only": true, "why": "P0-Q4K: K-quant / IQ target verify (Q4_K, IQ4_XS, Q3_K, Q5_K, Q6_K, IQ3_S, IQ4_NL; 3..16 columns per type table) on the few-row int8 MMA kernel, the route upstream llama.cpp takes by default; RC2 sent it to tiled MMQ + stream-k fixup (verify 31.1 ms/round vs upstream ~26). KLD vs F32 reference +0.000068 vs RC2 (rounding). No-op on the 5bpw S4G64 file (custom types + Q8_0 head; draft graphs excluded). Speed/KLD evidence: research/p0_q4k_glimmer_fix_report.md; =0 off"},
         {"env": "GGML_CUDA_S4G64_VLDG",     "value": "1",  "why": "5bpw S4G64 verify GEMM on the direct-LDG streaming kernel (N=5..16): verify -1.9 ms/round; float sum order only, whole-model self-KLD 0.0009 (int8-activation floor, Jake 12-23 Glimmer bar ~0.0008 rounding-only); =0 off"},
         {"env": "GGML_CUDA_AI_FUSE_GLU",    "value": "1",  "why": "AIT4_U2_512 (trellis 5bpw) gate + up + SwiGLU as one fused verify launch, bit-identical (whole-model KLD 0.000000): verify 27.78 -> 26.85 ms/round at N=8, 95.6K (HOME 3090 Ti 350 W); no-op on S4G64 files; =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
@@ -445,7 +446,6 @@ R"ARCHJSON(
         {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"}
       ],
       "watch": [
-        {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales); KLD vs off (N=8, ub 8 verify widths) UD-IQ4_XS 0.001937, Meta INT4 0.001552: about 2x the ~0.0008 rounding bar, a speed-vs-KLD trade for Jake, not a default"},
         {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4 on a Q4_K target: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open. Already on by default for the Q4_K DFlash 2 drafter when the target has no Q4_K (spec-defaults.cpp, draft only)"},
         {"env": "LLAMA_G15_Q4U_S4_COMPACT",    "why": "Q4U packed at upload: peak VRAM -1,176 MiB, KLD 0.000000 vs lazy; 6-seed ABBA pending"},
         {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
