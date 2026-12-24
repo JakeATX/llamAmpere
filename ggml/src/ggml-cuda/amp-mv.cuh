@@ -28,12 +28,12 @@ bool              ggml_cuda_amp_mv_on(int device);
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type);
 size_t            ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K);
 
-// amp-act.cu: quantize one F32 row; with norm: dst = x * rsqrt(mean(x^2) + eps) * mul is computed, stored and quantized in
-// the same launch (fmt NONE: norm only)
+// amp-act.cu: quantize n consecutive F32 rows, one activation of amp_act_bytes(fmt, K) per row; with norm: dst = x * rsqrt(mean(x^2) + eps) * mul
+// is computed, stored and quantized in the same launch (fmt NONE: norm only)
 bool ggml_cuda_amp_norm_fits(int64_t K); // row length the norm launch takes
-void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, int64_t K, cudaStream_t stream);
+void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, int64_t K, int64_t n, cudaStream_t stream);
 void ggml_cuda_amp_norm_quantize(const float * x, const float * mul, float eps, float * dst, char * act, ggml_cuda_amp_fmt fmt,
-                                 int64_t K, cudaStream_t stream);
+                                 int64_t K, int64_t n, cudaStream_t stream);
 
 // the activation of x in layout fmt for this graph eval: from the shared-quantize cache, else quantized now
 // (local holds it when the cache cannot be used)

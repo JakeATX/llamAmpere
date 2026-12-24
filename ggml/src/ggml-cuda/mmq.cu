@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "convrot.cuh"
 #include "amp-mm.cuh"
+#include "amp-mt.cuh"
 #include "mmq.cuh"
 #include "mmq-prefill.cuh"
 #include "mmq-q8pf.cuh"
@@ -366,6 +367,11 @@ static void ggml_cuda_mul_mat_q_impl(
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
     GGML_ASSERT(!convrot || (!ids && mmq_get_q8_1_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_D4));
+
+    // [AMP_MT] up to 8 columns of plain K-quant weights on Ampere (amp-mt.cuh; GGML_CUDA_AMP_MT=0 = off)
+    if (!ids && !convrot && !paired_dst && src1->ne[1] <= 8 && ggml_cuda_amp_mt_try(ctx, src0, src1, dst, fusion)) {
+        return;
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL that applies the weight scale to the MUL_MAT.

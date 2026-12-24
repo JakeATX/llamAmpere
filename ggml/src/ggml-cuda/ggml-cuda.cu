@@ -73,6 +73,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/amp-attn.cuh"
+#include "ggml-cuda/amp-mt.cuh"
 #include "ggml-cuda/amp-mv.cuh"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/kqtc-fast.cuh"
@@ -5924,6 +5925,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW) &&
             ggml_cuda_nk_q6k_head_mul_mat(ctx, src0, src1, dst)) {
         GGML_CUDA_PATH_FAM("nk-q6k-head", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        return;
+    }
+
+    // 2 to 8 rows of plain K-quant weights on Ampere tensor cores (amp-mt.cu, GGML_CUDA_AMP_MT=0 off)
+    if ((route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
+            ggml_cuda_amp_mt_try(ctx, src0, src1, dst, nullptr)) {
+        GGML_CUDA_PATH_FAM("amp-mt", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
 
@@ -21841,7 +21849,7 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     }
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
-    ggml_cuda_amp_norm_quantize((const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, ctx.stream());
+    ggml_cuda_amp_norm_quantize((const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, 1, ctx.stream());
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MV] rms_norm writes the activation of the next mat-vec (first: %s)\n", mul->name);

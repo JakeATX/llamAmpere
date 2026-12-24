@@ -51,22 +51,22 @@ bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
 }
 
-static int64_t amp_act_tag(ggml_cuda_amp_fmt fmt, int64_t K) {
-    return -(((int64_t) fmt << 40) | K); // the cache keys other layouts by a positive padded K or by -K
+static int64_t amp_act_tag(ggml_cuda_amp_fmt fmt, int64_t K, int64_t n) {
+    return -(((int64_t) fmt << 40) | (n << 32) | K); // the cache keys other layouts by a positive padded K or by -K
 }
 
 char * ggml_cuda_amp_act_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt) {
-    const size_t bytes = ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
+    const size_t bytes = x->ne[1]*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
     return ggml_cuda_q8_cacheable(ctx, bytes) ?
-        ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0])) : nullptr;
+        ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0], x->ne[1])) : nullptr;
 }
 
 char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt,
                          ggml_cuda_pool_alloc<char> & local) {
-    const size_t bytes = ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
+    const size_t bytes = x->ne[1]*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
     char * act = nullptr;
     if (ggml_cuda_q8_cacheable(ctx, bytes)) {
-        act = ggml_cuda_q8_cache_lookup(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0]));
+        act = ggml_cuda_q8_cache_lookup(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0], x->ne[1]));
         if (act != nullptr) {
             return act;
         }
@@ -74,7 +74,7 @@ char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
     } else {
         act = local.alloc(bytes);
     }
-    ggml_cuda_amp_quantize((const float *) x->data, act, fmt, x->ne[0], ctx.stream());
+    ggml_cuda_amp_quantize((const float *) x->data, act, fmt, x->ne[0], x->ne[1], ctx.stream());
     return act;
 }
 

@@ -6,11 +6,16 @@
 // one block; quantization alone is spread over blocks.
 template <int NT, int VPT, int fmt, bool norm>
 __launch_bounds__(NT, 1)
-static __global__ void amp_act_kernel(const float * __restrict__ x, const float * __restrict__ mul, const float eps,
-                                      float * __restrict__ dst, char * __restrict__ act, const int K) {
+static __global__ void amp_act_kernel(const float * x, const float * __restrict__ mul, const float eps, float * dst, char * act,
+                                      const int K, const size_t act_stride) {
     const int tid = threadIdx.x;
     const int i0  = norm ? tid : (int) blockIdx.x*NT + tid;
     const int n4  = K/4;
+    // one row per column of the mat-vec
+    const size_t rc = blockIdx.y;
+    x   += rc*K;
+    dst += rc*K;
+    act += rc*act_stride;
     float4 v[VPT];
     float4 m[VPT];
     float  sum = 0.0f;
