@@ -1436,6 +1436,14 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     pimpl->max_route    = env_int("GGML_MOE_CPU_SPLIT_MAX_ROUTES", 16, 1, GGML_MOE_OG_CS_MAX_ROUTES);
     pimpl->max_r_per_e  = env_int("GGML_MOE_CPU_SPLIT_MAX_R", 2, 1, GGML_MOE_OG_CS_MAX_TOKENS);
     pimpl->min_misses_v = env_int("GGML_MOE_CPU_SPLIT_MIN_MISSES", early_demand ? 2 : 1, 1, GGML_MOE_OG_CS_MAX_ROUTES);
+    // Opt-in: drop the fixed per-layer caps and let plan_split's cost model (probed + adapted CPU us per
+    // expert against the PCIe time) decide how many experts to take. Explicit MAX_* settings still win.
+    if (env_int("GGML_MOE_CPU_SPLIT_AUTO", 0, 0, 1) != 0) {
+        pimpl->max_exp     = env_int("GGML_MOE_CPU_SPLIT_MAX_EXPERTS", GGML_MOE_OG_CS_MAX_EXPERTS, 1, GGML_MOE_OG_CS_MAX_EXPERTS);
+        pimpl->max_route   = env_int("GGML_MOE_CPU_SPLIT_MAX_ROUTES", GGML_MOE_OG_CS_MAX_ROUTES, 1, GGML_MOE_OG_CS_MAX_ROUTES);
+        pimpl->max_r_per_e = env_int("GGML_MOE_CPU_SPLIT_MAX_R", GGML_MOE_OG_CS_MAX_TOKENS, 1, GGML_MOE_OG_CS_MAX_TOKENS);
+        LLAMA_LOG_WARN("llama_moe_og_cpu_split: auto caps engaged (GGML_MOE_CPU_SPLIT_AUTO=1)\n");
+    }
     pimpl->adapt_on     = env_int("GGML_MOE_CPU_SPLIT_ADAPT", 1, 0, 1) != 0;
     pimpl->first_on     = env_int("GGML_MOE_CPU_SPLIT_FIRST", early_demand ? 0 : 1, 0, 1) != 0;
     pimpl->admit2_on    = env_int("GGML_MOE_CPU_SPLIT_ADMIT2", 1, 0, 1) != 0;
