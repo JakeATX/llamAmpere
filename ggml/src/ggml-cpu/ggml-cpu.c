@@ -2292,8 +2292,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
 stock:;
 
-    // fork: opt-in (GGML_CPU_MXFP4_MT=1) multi-token rows, one weight decode per up to 8 rows of this expert
-    if (type == GGML_TYPE_MXFP4 && ggml_cpu_mxfp4_mt_on()) {
+    // fork: opt-in (GGML_CPU_MXFP4_MT=1, GGML_CPU_IQ1_MT=1) multi-token rows, one weight decode per up to 8 rows of this expert
+    if (ggml_cpu_mt_on(type)) {
         int64_t first = ir1_start;
         for (; first < ir1_end; first += 8) {
             const int nr = MIN(8, ir1_end - first);
@@ -2306,7 +2306,7 @@ stock:;
                     ? (i11 + row.i2*ne11)*row_size : i11*nb11 + row.i2*nb12);
                 outputs[t] = (float *) ((char *) dst->data + row.i1*nb1 + row.i2*nb2) + ir0_start;
             }
-            if (!ggml_cpu_mxfp4_rows(src0_cur + ir0_start*nb01, nb01, ir0_end - ir0_start, ne00, nr, inputs, outputs)) {
+            if (!ggml_cpu_mt_rows(type, src0_cur + ir0_start*nb01, nb01, ir0_end - ir0_start, ne00, nr, inputs, outputs)) {
                 break;   // shape not taken (row too long): every group gets the same answer, so this is the first one
             }
         }

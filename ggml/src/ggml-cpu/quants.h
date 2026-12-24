@@ -18,6 +18,12 @@ GGML_BACKEND_API bool ggml_cpu_mxfp4_mt_on(void);
 GGML_BACKEND_API bool ggml_cpu_mxfp4_rows(const void * w, size_t row_bytes, int64_t n_rows, int n, int nt,
                                           const void * const * y, float * const * o);
 
+// Either kind of multi-token row kernel (iq1-mt.cpp): IQ1_S / IQ1_M (GGML_CPU_IQ1_MT=1, y = Q8_K rows) or MXFP4 as
+// above. Same contract as ggml_cpu_mxfp4_rows.
+GGML_BACKEND_API bool ggml_cpu_mt_on(enum ggml_type type);
+GGML_BACKEND_API bool ggml_cpu_mt_rows(enum ggml_type type, const void * w, size_t row_bytes, int64_t n_rows, int n, int nt,
+                                       const void * const * y, float * const * o);
+
 // Quantization
 // One weight row, up to eight independent activation rows. Returns false if unavailable.
 // exported: the CUDA backend's CPU expert split calls it from another library
