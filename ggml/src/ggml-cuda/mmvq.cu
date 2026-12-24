@@ -11,6 +11,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "mmvq-lowbit-vdr2.cuh"
+#include "ggml-defaults.h"
 #include "q8a16.cuh"
 #include "q8p.cuh"
 #include "g15-q4u-s4.cuh"
@@ -415,17 +416,24 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
     }
 }
 
-// fork: GGML_CUDA_MMVQ_LOWBIT_VDR2=1 runs the unfused Q2_K / Q3_K / Q6_K mul_mat_vec_q with upstream #30517's VDR 2 vec
-// dots (two ints per thread and step; faster, last bits differ from the default VDR 1). Default off.
+// fork: the unfused Q2_K / Q3_K / Q6_K mul_mat_vec_q takes upstream #30517's VDR 2 vec dots (two ints per thread and
+// step; faster, last bits differ from the VDR 1 kernels). On for Ampere; GGML_CUDA_MMVQ_LOWBIT_VDR2=0 or
+// LLAMA_DEFAULTS=legacy restores the VDR 1 kernels, =1 turns it on elsewhere.
 static constexpr __host__ __device__ bool mmvq_lowbit_vdr2_type(ggml_type type) {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K;
 }
 
 static bool ggml_cuda_mmvq_lowbit_vdr2() {
-    static const bool on = [] {
+    static const int mode = [] {
         const char * e = getenv("GGML_CUDA_MMVQ_LOWBIT_VDR2");
-        return e != nullptr && atoi(e) != 0;
+        return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool on = mode >= 0 ? mode != 0 : cc >= 800 && cc < 900;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (on && !logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("[LOWBIT_VDR2] VDR 2 Q2_K / Q3_K / Q6_K matvec; GGML_CUDA_MMVQ_LOWBIT_VDR2=0 turns it off\n");
+    }
     return on;
 }
 
