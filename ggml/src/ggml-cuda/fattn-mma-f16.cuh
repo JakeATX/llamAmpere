@@ -4307,7 +4307,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
             raise_smem(fattn_kernel, max_smem_raised[use_sparse ? 2 : has_kv_rows ? 1 : 0][id]);
             static std::atomic<bool> noted;
             if (!noted.exchange(true)) {
-                GGML_LOG_INFO("[VACC32] flash attention: FP32 value sums for F16 K/V (D=%d, %d query columns)\n", DKQ, ncols);
+                GGML_LOG_WARN("[VACC32] flash attention: FP32 value sums for F16 K/V (D=%d, %d query columns)\n", DKQ, ncols);
             }
         }
     }
