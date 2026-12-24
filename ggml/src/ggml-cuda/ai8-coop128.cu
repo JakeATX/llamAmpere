@@ -339,19 +339,40 @@ __global__ void k_ai8h_ids_helper(
     }
 }
 
-template <int BM, int BN, int WARP_M, int WARP_N, int ACT_SPAN, bool IS_ID, int MIN_CTAS_PER_SM>
+// [AI8H-KVF] up to AI8H_SEG_MAX dense AI8H matmuls that read one quantized activation, run as ONE launch (SEG > 0).
+// Member s owns CTAs [cta0[s], cta0[s+1]): tile_m = b % tm[s], split slice = b / tm[s] (sk[s] slices, the same balanced
+// unit ranges the single launch uses), so every partial sum is the one the separate launch computes.
+// SEG = 1: partials go to y[s] and one k_ai8h_splitk_reduce_seg launch sums them (k = 0..sk-1, the reduce kernel's order).
+// SEG = 2: the last CTA of each (member, tile_m) sums the slices in the same order inside the kernel (no reduce launch);
+// ctr[ctr0[s] + tile_m] counts arrivals and is reset to 0 by that last CTA.
+#define AI8H_SEG_MAX 4
+struct Ai8hSegs {
+    const void * w[AI8H_SEG_MAX];
+    float *      y[AI8H_SEG_MAX];    // split-K partials (sk > 1) or the output (sk == 1)
+    float *      dst[AI8H_SEG_MAX];  // final output
+    int          M[AI8H_SEG_MAX];
+    int          tm[AI8H_SEG_MAX];   // M tiles
+    int          sk[AI8H_SEG_MAX];
+    int          ctr0[AI8H_SEG_MAX];
+    int          cta0[AI8H_SEG_MAX + 1];
+    int          n;
+    int *        ctr;
+};
+
+template <int BM, int BN, int WARP_M, int WARP_N, int ACT_SPAN, bool IS_ID, int MIN_CTAS_PER_SM, int SEG = 0>
 __global__ void __launch_bounds__(32 * WARP_M * WARP_N, MIN_CTAS_PER_SM)
 k_ai8h_coop(
         const void *   __restrict__ w_base,
         const int8_t * __restrict__ Xq,
         const float *  __restrict__ Xs,
-        float *        __restrict__ Y,
-        int M,
+        float *        __restrict__ Y_in,
+        int M_in,
         int K,
         int N_tot,
         int xs_stride,
         int64_t w_exp_stride_bytes,
-        Ai8hIdMap idmap) {
+        Ai8hIdMap idmap,
+        Ai8hSegs segs) {
     constexpr int STAGES  = 2;
     constexpr int THREADS = 32 * WARP_M * WARP_N;
     constexpr int W_SLABS = BM / 16;
@@ -381,7 +402,27 @@ k_ai8h_coop(
 
     int tile_m = (int) blockIdx.x;
     int tile_n = (int) blockIdx.y;
-    if constexpr (!IS_ID) {
+    int M      = M_in;
+    float * Y  = Y_in;
+    int seg_sk = (int) gridDim.z;
+    int seg_k  = (int) blockIdx.z;
+    int seg    = 0;
+    if constexpr (SEG > 0) {
+        static_assert(!IS_ID, "segmented launch is dense only");
+        int b = (int) blockIdx.x;
+        while (seg + 1 < segs.n && b >= segs.cta0[seg + 1]) {
+            ++seg;
+        }
+        b -= segs.cta0[seg];
+        tile_m = b % segs.tm[seg];
+        seg_k  = b / segs.tm[seg];
+        seg_sk = segs.sk[seg];
+        tile_n = 0;
+        M      = segs.M[seg];
+        Y      = segs.y[seg];
+        w_base = segs.w[seg];
+    }
+    if constexpr (!IS_ID && SEG == 0) {
         // Grouped 2D CTA swizzle (GROUP_M = 4): keeps 4 M-tiles of W hot in L2 across all N-tiles.
         if (gridDim.y > 1 && gridDim.x > 1) {
             constexpr int GROUP_M = 4;
@@ -452,9 +493,9 @@ k_ai8h_coop(
     int u_end   = n_units;
     float * Y_out = Y;
     if constexpr (!IS_ID) {
-        if (gridDim.z > 1) {
-            const int sk   = (int) gridDim.z;
-            const int k_id = (int) blockIdx.z;
+        if (seg_sk > 1) {
+            const int sk   = seg_sk;
+            const int k_id = seg_k;
             // Balanced split across sk slices (host clamps sk <= n_units so u_begin < u_end always).
             u_begin = (k_id * n_units) / sk;
             u_end   = ((k_id + 1) * n_units) / sk;
@@ -726,6 +767,75 @@ k_ai8h_coop(
             }
         }
     }
+
+    if constexpr (SEG == 2) {
+        // [AI8H-KVF] in-kernel split-K reduce: the last of the seg_sk CTAs of this (member, tile_m) sums the slices for the
+        // tile's rows in slice order 0..sk-1, element by element, exactly as k_ai8h_splitk_reduce does.
+        if (seg_sk > 1) {
+            __shared__ int s_last;
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                int * c = segs.ctr + segs.ctr0[seg] + tile_m;
+                const int prev = atomicAdd(c, 1);
+                s_last = prev == seg_sk - 1;
+                if (s_last) {
+                    atomicExch(c, 0); // every slice has arrived: ready for the next launch
+                }
+            }
+            __syncthreads();
+            if (s_last) {
+                __threadfence();
+                const size_t total = (size_t) N_tot * (size_t) M;
+                const int r0 = g0 * 16;
+                const int nr = min(BM, M - r0);
+                float * out = segs.dst[seg];
+                for (int z = tid; z < N_tot * nr; z += THREADS) {
+                    const int n = z / nr;
+                    const size_t off = (size_t) n * M + r0 + (z - n * nr);
+                    float acc = __ldcg(Y + off);
+                    for (int k = 1; k < seg_sk; ++k) {
+                        acc += __ldcg(Y + (size_t) k * total + off);
+                    }
+                    out[off] = acc;
+                }
+            }
+        }
+    }
+}
+
+// [AI8H-KVF] split-K reduce for all members of a segmented launch in one kernel (SEG = 1): same per-element order as
+// k_ai8h_splitk_reduce. Member s owns float4 indices [f0[s], f0[s+1]).
+struct Ai8hSegRed {
+    const float * part[AI8H_SEG_MAX];
+    float *       dst[AI8H_SEG_MAX];
+    int           sk[AI8H_SEG_MAX];
+    int           tot4[AI8H_SEG_MAX];
+    int           f0[AI8H_SEG_MAX + 1];
+    int           n;
+};
+
+__global__ void k_ai8h_splitk_reduce_seg(Ai8hSegRed r) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= r.f0[r.n]) {
+        return;
+    }
+    int s = 0;
+    while (s + 1 < r.n && idx >= r.f0[s + 1]) {
+        ++s;
+    }
+    idx -= r.f0[s];
+    const float4 * src4 = (const float4 *) r.part[s];
+    const int total_f4 = r.tot4[s];
+    float4 acc = src4[idx];
+    for (int k = 1; k < r.sk[s]; ++k) {
+        const float4 v = src4[(size_t) k * total_f4 + idx];
+        acc.x += v.x;
+        acc.y += v.y;
+        acc.z += v.z;
+        acc.w += v.w;
+    }
+    ((float4 *) r.dst[s])[idx] = acc;
 }
 
 template <int BM, int BN, int WARP_M, int WARP_N, int ACT_SPAN, bool IS_ID, int MIN_CTAS>
@@ -759,7 +869,7 @@ static void dispatch_coop_tile(
         smem_configured_mask.fetch_or(bit, std::memory_order_release);
     }
     fn<<<grid, 32 * WARP_M * WARP_N, SMEM_BYTES, stream>>>(
-        w_base, Xq, Xs, Y, M, K, N_tot, xs_stride, w_exp_stride_bytes, idmap);
+        w_base, Xq, Xs, Y, M, K, N_tot, xs_stride, w_exp_stride_bytes, idmap, Ai8hSegs{});
 }
 
 enum TileKind { TILE_32x16, TILE_32x32, TILE_64x16, TILE_64x32, TILE_64x64, TILE_128x64, TILE_64x128, TILE_128x128 };
@@ -870,6 +980,30 @@ static void dispatch_tile_by_kind(
     }
 }
 
+// split-K slices of the dense launch (ggml_cuda_ai8_coop128_mul_mat; the [AI8H-KVF] segmented launch uses the same count
+// per member so its partial sums are the single launch's)
+static int ai8h_dense_split_k(int M, int K, int N, int bm, int bn, int warps, int nsm) {
+    const int n_units = K >> 7;
+    const int base_ctas  = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
+    const int base_warps = base_ctas * warps;
+    int split_k = 1;
+    const int sk_ov = env_splitk_override();
+    if (sk_ov > 0) {
+        split_k = std::min(sk_ov, std::max(1, n_units));
+    } else if (N <= 128 && n_units >= 8 && base_warps < nsm * 12) {
+        const int target_warps = nsm * 12;
+        split_k = (target_warps + base_warps - 1) / base_warps;
+        const int wide = env_splitk_wide_cap();
+        split_k = wide > 4 ? std::min(split_k, std::min(wide, std::max(1, n_units / env_splitk_min_units())))
+                           : std::min(split_k, std::min(4, std::max(1, n_units / 4)));
+        if (split_k < 1) split_k = 1;
+    }
+    if (split_k > n_units) {
+        split_k = std::max(1, n_units);
+    }
+    return split_k;
+}
+
 } // namespace
 
 bool ggml_cuda_ai8_coop128_enabled(void) {
@@ -936,24 +1070,7 @@ bool ggml_cuda_ai8_coop128_mul_mat(
     int bm = 0, bn = 0, warps = 0;
     tile_dims(tile, bm, bn, warps);
 
-    const int n_units = K >> 7;
-    const int base_ctas  = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
-    const int base_warps = base_ctas * warps;
-    int split_k = 1;
-    const int sk_ov = env_splitk_override();
-    if (sk_ov > 0) {
-        split_k = std::min(sk_ov, std::max(1, n_units));
-    } else if (N <= 128 && n_units >= 8 && base_warps < nsm * 12) {
-        const int target_warps = nsm * 12;
-        split_k = (target_warps + base_warps - 1) / base_warps;
-        const int wide = env_splitk_wide_cap();
-        split_k = wide > 4 ? std::min(split_k, std::min(wide, std::max(1, n_units / env_splitk_min_units())))
-                           : std::min(split_k, std::min(4, std::max(1, n_units / 4)));
-        if (split_k < 1) split_k = 1;
-    }
-    if (split_k > n_units) {
-        split_k = std::max(1, n_units);
-    }
+    const int split_k = ai8h_dense_split_k(M, K, N, bm, bn, warps, nsm);
 
     ggml_cuda_pool_alloc<float> y_part;
     float * y_target = (float *) dst->data;

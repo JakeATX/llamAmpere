@@ -12,11 +12,197 @@
 // Off by default: GGML_CUDA_M5_AI8H_VGROUP=1. Not taken when GGML_CUDA_AI8H_A16_DENSE_MAXT / _MAXT would send these widths to the
 // FP32-activation dense kernel (the separate launches would not use coop128 either).
 //
-// UNCOMPILED: written without nvcc access.
+// [AI8H-KVF] GGML_CUDA_AI8H_KV_FUSE=1|2 (off in code; the muse-glimmer row of common/arch-defaults.cpp sets it): the members run
+// as ONE segmented k_ai8h_coop launch (each member keeps its own tile count and split-K slices, the ones
+// ggml_cuda_ai8_coop128_mul_mat picks, so every partial sum is the separate launch's) on the shared quantized activation (the
+// ACT_SHARE cache when it is on). =1 sums the split-K slices of all members in one reduce launch, =2 sums them in the kernel
+// (last CTA per tile, the same order), so a K + V pair costs one launch instead of four. Bitwise equal to the separate launches.
 #include <cstdio>
+#include <map>
+#include <mutex>
 
 namespace {
 static std::atomic<int> g_m5_ai8h_vgroup_told[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int> g_ai8h_kvf_told[GGML_CUDA_MAX_DEVICES];
+
+static int ai8h_kvf_mode() {
+    static const int v = [] {
+        const char * e = std::getenv("GGML_CUDA_AI8H_KV_FUSE");
+        const int m = (e && *e) ? std::atoi(e) : 0;
+        return m < 0 ? 0 : (m > 2 ? 2 : m);
+    }();
+    return v;
+}
+
+// split-K arrival counters for the in-kernel reduce (mode 2), one buffer per backend context (its stream 0 only), handed out
+// in ranges; every launch leaves its counters at 0. Never freed: a captured CUDA graph keeps pointing at them.
+struct ai8h_kvf_ctr_state {
+    int * ptr    = nullptr;
+    int   cap    = 0;
+    int   cursor = 0;
+};
+static std::mutex                                                     g_ai8h_kvf_mu;
+static std::map<const ggml_backend_cuda_context *, ai8h_kvf_ctr_state> g_ai8h_kvf_ctr;
+
+static int * ai8h_kvf_counters(ggml_backend_cuda_context & ctx, int need) {
+    std::lock_guard<std::mutex> lock(g_ai8h_kvf_mu);
+    ai8h_kvf_ctr_state & st = g_ai8h_kvf_ctr[&ctx];
+    if (st.ptr == nullptr) {
+        const int cap = 1 << 16;
+        if (ggml_cuda_device_malloc((void **) &st.ptr, (size_t) cap * sizeof(int), ctx.device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            st.ptr = nullptr;
+            return nullptr;
+        }
+        CUDA_CHECK(cudaMemsetAsync(st.ptr, 0, (size_t) cap * sizeof(int), ctx.stream()));
+        st.cap = cap;
+    }
+    if (need > st.cap) {
+        return nullptr;
+    }
+    if (st.cursor + need > st.cap) {
+        st.cursor = 0;
+    }
+    int * p = st.ptr + st.cursor;
+    st.cursor += need;
+    return p;
+}
+
+template <int ACT_SPAN, int SEG>
+static void ai8h_launch_seg_32x16(const int8_t * xq, const float * xs, int K, int N, int xs_stride, const Ai8hSegs & segs,
+                                  cudaStream_t stream) {
+    constexpr int BM = 32, BN = 16, WM = 2, WN = 1, MIN_CTAS = 4;
+    constexpr size_t SMEM_BYTES = 2 * ((size_t) (BM / 16) * sizeof(Ai8hSmemUnit) + (size_t) BN * 128);
+    auto * fn = k_ai8h_coop<BM, BN, WM, WN, ACT_SPAN, false, MIN_CTAS, SEG>;
+    static std::atomic<uint32_t> smem_configured_mask{0};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const uint32_t bit = 1u << (dev & 31);
+    if ((smem_configured_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        smem_configured_mask.fetch_or(bit, std::memory_order_release);
+    }
+    Ai8hIdMap dummy_id = {};
+    fn<<<segs.cta0[segs.n], 32 * WM * WN, SMEM_BYTES, stream>>>(
+        nullptr, xq, xs, nullptr, 0, K, N, xs_stride, 0, dummy_id, segs);
+}
+
+// [AI8H-KVF] one segmented launch for n members (see the header). Returns false (nothing launched) when the members do not
+// fit it: then the caller's other paths run unchanged.
+static bool ai8h_kvf_launch(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n, const ggml_tensor * src1,
+                            int K, int N, int act_span) {
+    const int mode = ai8h_kvf_mode();
+    if (mode == 0 || n > AI8H_SEG_MAX || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return false;
+    }
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    Ai8hSegs segs = {};
+    segs.n = n;
+    int    tiles_total = 0;
+    size_t part_floats = 0;
+    int    split[AI8H_SEG_MAX];
+    for (int k = 0; k < n; ++k) {
+        const int M = (int) dsts[k]->src[0]->ne[1];
+        if (select_tile_dense(M, K, N, nsm) != TILE_32x16 || N > 16) {
+            return false;
+        }
+        split[k] = ai8h_dense_split_k(M, K, N, 32, 16, 2, nsm);
+        segs.M[k]    = M;
+        segs.tm[k]   = (M + 31) / 32;
+        segs.sk[k]   = split[k];
+        segs.w[k]    = dsts[k]->src[0]->data;
+        segs.dst[k]  = (float *) dsts[k]->data;
+        segs.ctr0[k] = tiles_total;
+        segs.cta0[k + 1] = segs.cta0[k] + segs.tm[k] * split[k];
+        tiles_total += segs.tm[k];
+        if (split[k] > 1) {
+            part_floats += (size_t) split[k] * (size_t) N * (size_t) M;
+        }
+    }
+
+    // the quantized activation: the ACT_SHARE cache (bitwise the same bytes as a fresh rot-quant) or a pool buffer
+    const int n_scales_row = K / act_span;
+    const int N_pad = (N + 127) & ~127;
+    const int xs_stride = (N + 3) & ~3;
+    const size_t xs_off = GGML_PAD((size_t) N_pad * K, 256);
+    bool shared_hit = false;
+    ggml_cuda_ai8h_act_share_allow(src1);
+    char * sh = ggml_cuda_ai8h_act_share(ctx, src1, K, N, xs_off + (size_t) n_scales_row * xs_stride * sizeof(float), shared_hit,
+                                         act_span);
+    ggml_cuda_ai8h_act_share_allow(nullptr);
+    ggml_cuda_pool_alloc<int8_t> xq_buf;
+    ggml_cuda_pool_alloc<float>  xs_buf;
+    int8_t * xq = nullptr;
+    float  * xs = nullptr;
+    if (sh != nullptr) {
+        xq = (int8_t *) sh;
+        xs = (float *) (sh + xs_off);
+    } else {
+        xq = xq_buf.alloc(ctx.pool(), (size_t) N_pad * K);
+        xs = xs_buf.alloc(ctx.pool(), (size_t) n_scales_row * xs_stride);
+    }
+
+    int * ctr = nullptr;
+    if (mode == 2 && part_floats > 0) {
+        ctr = ai8h_kvf_counters(ctx, tiles_total);
+        if (ctr == nullptr) {
+            return false;
+        }
+    }
+    segs.ctr = ctr;
+
+    cudaStream_t stream = ctx.stream();
+    if (!shared_hit) {
+        launch_rot_quant_act(
+            (const float *) src1->data, xq, xs, K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride,
+            src1->nb[1] / (int64_t) sizeof(float), src1->nb[2] / (int64_t) sizeof(float), src1->nb[3] / (int64_t) sizeof(float),
+            act_span, stream);
+    }
+
+    ggml_cuda_pool_alloc<float> y_part;
+    if (part_floats > 0) {
+        y_part.alloc(ctx.pool(), part_floats);
+    }
+    size_t off = 0;
+    Ai8hSegRed red = {};
+    for (int k = 0; k < n; ++k) {
+        if (split[k] > 1) {
+            segs.y[k] = y_part.get() + off;
+            const size_t nm = (size_t) N * (size_t) segs.M[k];
+            off += (size_t) split[k] * nm;
+            red.part[red.n] = segs.y[k];
+            red.dst[red.n]  = segs.dst[k];
+            red.sk[red.n]   = split[k];
+            red.tot4[red.n] = (int) (nm >> 2); // M % 16 == 0
+            red.f0[red.n + 1] = red.f0[red.n] + red.tot4[red.n];
+            red.n++;
+        } else {
+            segs.y[k] = segs.dst[k];
+        }
+    }
+
+    const bool lastred = mode == 2 && part_floats > 0;
+    if (act_span == 128) {
+        if (lastred) ai8h_launch_seg_32x16<128, 2>(xq, xs, K, N, xs_stride, segs, stream);
+        else         ai8h_launch_seg_32x16<128, 1>(xq, xs, K, N, xs_stride, segs, stream);
+    } else {
+        if (lastred) ai8h_launch_seg_32x16<32, 2>(xq, xs, K, N, xs_stride, segs, stream);
+        else         ai8h_launch_seg_32x16<32, 1>(xq, xs, K, N, xs_stride, segs, stream);
+    }
+    if (!lastred && red.n > 0) {
+        k_ai8h_splitk_reduce_seg<<<(red.f0[red.n] + 255) / 256, 256, 0, stream>>>(red);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_ai8h_coop_fire[0].fetch_add((uint64_t) n, std::memory_order_relaxed);
+
+    const int dev = ctx.device;
+    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES && g_ai8h_kvf_told[dev].exchange(1, std::memory_order_relaxed) == 0) {
+        GGML_LOG_INFO("ai8h: KV_FUSE=%d ENGAGED on CUDA device %d: %d AI8H matmuls (K=%d, %d tokens) in one launch, %s "
+                      "(GGML_CUDA_AI8H_KV_FUSE=0 disables)\n", mode, dev, n, K, N,
+                      lastred ? "split-K summed in the kernel" : (red.n > 0 ? "one split-K reduce launch" : "no split-K"));
+    }
+    return true;
+}
 
 static inline int m5_ai8h_dense_max_t() {   // the same rule as a16_env_dense_max_t in ai8a16.cu
     for (const char * name : { "GGML_CUDA_AI8H_A16_DENSE_MAXT", "GGML_CUDA_AI8H_A16_MAXT" }) {
@@ -34,8 +220,12 @@ bool ggml_cuda_m5_ai8h_vgroup_enabled(void) {
     return on;
 }
 
+bool ggml_cuda_ai8h_kv_fuse_enabled(void) {
+    return ai8h_kvf_mode() != 0;
+}
+
 bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
-    if (!ggml_cuda_m5_ai8h_vgroup_enabled() || !ggml_cuda_ai8_coop128_enabled() || n < 2 || n > 8) {
+    if (!(ggml_cuda_m5_ai8h_vgroup_enabled() || ai8h_kvf_mode() != 0) || !ggml_cuda_ai8_coop128_enabled() || n < 2 || n > 8) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -66,6 +256,13 @@ bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     const int act_span = env_flag_on("GGML_CUDA_AI8H_ACT128", true) ? 128 : 32;
+    if (ai8h_kvf_launch(ctx, dsts, n, src1, K, N, act_span)) {
+        ctx.fusion_stats.m5_ai8h_vgroup++;
+        return true;
+    }
+    if (!ggml_cuda_m5_ai8h_vgroup_enabled()) {
+        return false;
+    }
     const int n_scales_row = K / act_span;
     const int N_pad = (N + 127) & ~127;
     const int xs_stride = (N + 3) & ~3;
@@ -79,8 +276,6 @@ bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * 
         act_span, stream);
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-    const int n_units = K >> 7;
-    const int sk_ov = env_splitk_override();
     for (int k = 0; k < n; ++k) {
         const ggml_tensor * w = dsts[k]->src[0];
         ggml_tensor * dst = dsts[k];
@@ -89,20 +284,8 @@ bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const TileKind tile = select_tile_dense(M, K, N, nsm);
         int bm = 0, bn = 0, warps = 0;
         tile_dims(tile, bm, bn, warps);
-        const int base_ctas  = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
-        const int base_warps = base_ctas * warps;
-        int split_k = 1;
-        if (sk_ov > 0) {
-            split_k = std::min(sk_ov, std::max(1, n_units));
-        } else if (N <= 128 && n_units >= 8 && base_warps < nsm * 12) {
-            const int target_warps = nsm * 12;
-            split_k = (target_warps + base_warps - 1) / base_warps;
-            split_k = std::min(split_k, std::min(4, std::max(1, n_units / 4)));
-            if (split_k < 1) split_k = 1;
-        }
-        if (split_k > n_units) {
-            split_k = std::max(1, n_units);
-        }
+        // the same slice count as the separate launch (it honors GGML_CUDA_AI8H_SK_WIDE / _SK_MINU too)
+        const int split_k = ai8h_dense_split_k(M, K, N, bm, bn, warps, nsm);
         ggml_cuda_pool_alloc<float> y_part;
         float * y_target = (float *) dst->data;
         if (split_k > 1) {

@@ -63,6 +63,7 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AI8H_SK_WIDE`    | `0` (muse-glimmer row: `26`) | `<cap>` lets small-M dense AI8H shapes (attn_k/attn_v 6656->256) use Split-K up to cap instead of 4; `0` disables |
 | `GGML_CUDA_AI8H_SK_MINU`    | `3` (muse-glimmer row: `2`) | smallest number of 128-K units per split under SK_WIDE |
 | `GGML_CUDA_AI8H_ACT_SHARE`  | `1`     | AI8H readers of one activation (attn_k + attn_v) share one rot-quant output; bit-exact; `0` disables |
+| `GGML_CUDA_AI8H_KV_FUSE`    | `0` (muse-glimmer row: see arch-defaults) | `1`/`2` run consecutive AI8H matmuls that share one activation at N=2..8 (attn_k + attn_v, 32x16 tiles) as one segmented launch with each member's own split-K slices; `1` adds one reduce launch for all members, `2` reduces in the kernel (last CTA per tile); same sum order, bit-exact; `0` disables |
 
 ### Test gates (all must pass before touching quant/backend code)
 

@@ -15819,7 +15819,8 @@ static int ggml_cuda_try_ai8h_group(ggml_backend_cuda_context & ctx, ggml_cgraph
     }
     const ggml_tensor * src1 = a->src[1];
     // [M5-RES] 2..8 tokens: the verify group (one shared activation quantize), off unless GGML_CUDA_M5_AI8H_VGROUP=1
-    const bool vgroup = src1->ne[1] >= 2 && src1->ne[1] <= 8 && ggml_cuda_m5_ai8h_vgroup_enabled();
+    const bool vgroup = src1->ne[1] >= 2 && src1->ne[1] <= 8 &&
+            (ggml_cuda_m5_ai8h_vgroup_enabled() || ggml_cuda_ai8h_kv_fuse_enabled());
     if ((src1->ne[1] != 1 && !vgroup) || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             !(ggml_is_contiguous(src1) || (vgroup && src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
                     src1->nb[1] >= (size_t) src1->ne[0] * sizeof(float))) ||
