@@ -72,6 +72,7 @@
 #include "ggml-cuda/mmv-cr.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/amp-attn.cuh"
 #include "ggml-cuda/amp-mv.cuh"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/kqtc-fast.cuh"
@@ -1967,6 +1968,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_moe_distinct_stats_flush();
     ggml_cuda_ai5_sk_free_ctx(this);
     ggml_cuda_ai65_sk_free_ctx(this);
+    ggml_cuda_amp_attn_free(this);
     ggml_cuda_graph_mem_clear(this, true);
 
     // [OPT9] which AI+ drop-in fusions ran (graph builds/captures, not replays); only with one of the switches on

@@ -26,6 +26,7 @@
 #include "kv-stream-span-tuner.h"
 #include "kv-tier-buf.cuh"
 #include "inkattn.cuh"
+#include "amp-attn.cuh"
 #include "fattn-q8-tc.cuh"
 #include "inkattn-rag.cuh"
 #include "inkattn-ragrel.cuh"
@@ -5666,6 +5667,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // [UNION-SFA] Opt-in (GGML_CUDA_UNION_SFA=1, default OFF): union block-list sparse attention
     // across N in [2..4] contiguous same-sequence verify rows (D=256 F16 KV, Ampere sm_80+).
     if (ggml_cuda_union_sfa_try(ctx, dst)) {
+        return;
+    }
+
+    // one query token, F16 K/V, head size 64 or 128, Ampere (GGML_CUDA_AMP_ATTN=0 off)
+    if (ggml_cuda_amp_attn_try(ctx, dst)) {
         return;
     }
 
