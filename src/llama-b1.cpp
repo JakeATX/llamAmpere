@@ -719,6 +719,15 @@ void llama_b1::abort_plan(size_t n_dirty_before) {
     release_plan();
 }
 
+void llama_b1::abort() {
+    if (next) {
+        next->abort();
+    }
+    if (has_own_plan()) {
+        abort_plan(n_dirty_before);
+    }
+}
+
 bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_req, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming) {
     for (llama_b1 * p = this; p; p = p->next.get()) {
         p->wait_restore();
@@ -776,6 +785,7 @@ bool llama_b1::begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group
     }
     stop_threads();
     release_plan();
+    n_dirty_before = dirty_tensors.size();
     st = {};
     final_home_ = final_home;
 

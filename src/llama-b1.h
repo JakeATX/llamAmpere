@@ -415,6 +415,8 @@ public:
     void reserve_layer_bind(int il);
     void reserve_layer_restore();
     void start_streaming();
+    // drop a plan made with defer_streaming: nothing was written, so it leaves no layer dirty
+    void abort();
 
     // would the normal path run an expert op with this many rows on the GPU when its weights are in RAM? The
     // scheduler copies such weights to the GPU only for batches the device takes (op offload: 32 rows on CUDA)
@@ -490,6 +492,7 @@ private:
     int hi_ = 0;
     std::unique_ptr<llama_b1> next; // [B1SPLIT] the GPU of the layers from hi_ on
     bool chain_part = false;        // planned as one GPU of several
+    size_t n_dirty_before = 0;      // dirty tensors when the current plan began
     std::thread restore_thread;     // [B1SPLIT] early restore of this GPU's lent layers
     void start_restore();
     bool has_own_plan() const {

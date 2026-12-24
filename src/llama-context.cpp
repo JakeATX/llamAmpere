@@ -15963,6 +15963,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     pp_dec.mark("output_reserve");
 
     // [B1] layer-major prefill: plan the call and apply every ubatch up front, or give lent experts back first
+    // debug: LLAMA_B1_DEBUG_CYCLE=1 drops and re-uploads the whole context expert cache before every decode call, to
+    // tell apart the loan of the cache from the layer-major path
+    if (const char * cycle = getenv("LLAMA_B1_DEBUG_CYCLE"); cycle && atoi(cycle) != 0 && moe_cache &&
+            !moe_cache->suspended() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && b1_cache_graph_reset()) {
+        ggml_backend_sched_reset(sched.get());
+        const size_t freed = moe_cache->suspend();
+        const bool back = moe_cache->resume();
+        LLAMA_LOG_WARN("%s: [B1DEBUG] cycled the expert cache: freed %.1f MiB, resumed %d\n", __func__, freed / 1048576.0, (int) back);
+        GGML_ASSERT(back);
+        b1_debug_check_cache("after the forced cycle");
+    }
     int b1_mode = b1_prepare(mctx.get(), batch_inp, n_tokens_all, n_outputs_all);
     while (b1_mode == 2 || b1_mode == 3) {
         const bool nano_retry = llama_b1::nano_prefill_eligible(model, cparams);
@@ -18642,20 +18653,50 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
         b1->set_extra_keep(est_dsa_bytes);
     }
+    b1_cache_kept = false;
+    bool planned = false;
     if (lend_cache && !moe_cache->suspended()) {
-        // the sched keeps its compute buffers (they are sized for the whole model, a layer range fits in them); only
-        // the graphs that hold bank addresses go, then the banks
-        if (!b1_cache_graph_reset()) {
-            return normal();
+        // [B1SPLIT] plan beside the cache first. Lend it only when the plan does not fit, or needs more passes than
+        // asked for, and the lent room brings the passes down: a loan costs a full upload of the banks afterwards
+        if (sched_need_reserve) {
+            sched_reserve();
         }
-        ggml_backend_sched_reset(sched.get());
-        b1_trim_gpu_pools();
-        b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
-        const size_t freed = moe_cache->suspend();
-        b1_ctx_moe_suspended = true;
-        LLAMA_LOG_INFO("%s: [B1SPLIT] lent the context MoE cache to the prompt (%.1f MiB)\n", __func__, freed / 1048576.0);
+        const size_t want = group_ub ? (sizes.size() + group_ub - 1) / group_ub : 1;
+        auto plan = [&]() { return b1->begin(sizes, group_ub, lend_cap, final_home, nullptr, true); };
+        planned = plan();
+        const size_t beside = planned ? b1->n_groups() : SIZE_MAX;
+        if (beside > want) {
+            b1->abort();
+            // the sched keeps its compute buffers (they are sized for the whole model, a layer range fits in them);
+            // only the graphs that hold bank addresses go, then the banks
+            if (!b1_cache_graph_reset()) {
+                return normal();
+            }
+            ggml_backend_sched_reset(sched.get());
+            b1_trim_gpu_pools();
+            b1_debug_check_cache("before the loan");
+            b1_ctx_moe_orig_size = moe_cache->kvtail_armed() ? moe_cache->size()
+                                                             : std::max(b1_ctx_moe_orig_size, moe_cache->size());
+            const size_t freed = moe_cache->suspend();
+            b1_ctx_moe_suspended = true;
+            planned = plan();
+            if (planned && b1->n_groups() < beside) {
+                LLAMA_LOG_WARN("%s: [B1SPLIT] lent the context MoE cache to the prompt (%.1f MiB, %zu passes)\n",
+                        __func__, freed / 1048576.0, b1->n_groups());
+            } else {
+                b1->abort();
+                b1_cache_resume();
+                sched_reserve();
+                planned = beside != SIZE_MAX && plan();
+            }
+        }
+        if (planned) {
+            b1_cache_kept = !b1_ctx_moe_suspended;
+            b1->start_streaming();
+        }
+    } else {
+        planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating && !b1->chained() ? &borrow : nullptr, lean_legacy);
     }
-    bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating && !b1->chained() ? &borrow : nullptr, lean_legacy);
     if (nano_b1) {
         b1->set_extra_keep(0);
     }
@@ -19311,6 +19352,17 @@ void llama_context::b1_end(bool failed) {
     b1_cache_resume();
 }
 
+void llama_context::b1_debug_check_cache(const char * when) {
+    const char * on = getenv("LLAMA_B1_DEBUG_CHECK");
+    if (!moe_cache || !on || atoi(on) == 0) {
+        return;
+    }
+    synchronize();
+    size_t n = 0;
+    const size_t bad = moe_cache->debug_check_slots(&n);
+    LLAMA_LOG_WARN("%s: [B1DEBUG] %s: %zu bank slot tensors checked, %zu differ from host memory\n", __func__, when, n, bad);
+}
+
 bool llama_context::b1_cache_graph_reset() {
     const char * shared_experts = getenv("GGML_MOE_CACHE_MTP_SHARED");
     if (shared_experts && strcmp(shared_experts, "1") == 0 && compute_peer &&
@@ -19453,6 +19505,7 @@ void llama_context::b1_cache_resume() {
                     }
                 }
                 if (resumed) {
+                    b1_debug_check_cache("after resume");
                     const size_t now_sz = moe_cache->size();
                     const bool full_sz  = now_sz >= b1_ctx_moe_orig_size;
                     b1_ctx_moe_resume_pending = !full_sz;
@@ -19669,7 +19722,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.cross       =*/ &cross,
         /*.hadamard_rotations =*/ &model.hadamard_rotations,
         /*.hadamard_inverses  =*/ &model.hadamard_inverses,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_cache   =*/ b1_cur.active && b1_cache_kept ? nullptr : moe_cache.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.layer_inp_dev =*/ (dspine_pipe_mode() == 0 || layer_inp_dev_call) ? layer_inp_dev : nullptr,

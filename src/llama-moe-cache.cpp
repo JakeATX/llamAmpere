@@ -6651,6 +6651,38 @@ struct llama_moe_cache::impl {
         return suspend_locked();
     }
 
+    // debug: read every filled slot of every bank back and compare it with the expert's bytes in host memory
+    size_t debug_check_slots(size_t * n_checked) {
+        *n_checked = 0;
+        size_t bad = 0;
+        if (is_suspended || ep2 || tsplit) {
+            return 0;
+        }
+        std::vector<uint8_t> got;
+        for (group & g : groups) {
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                const int32_t key = g.lru.key_of[s];
+                if (key < 0) {
+                    continue;
+                }
+                const layer & l = layers[g.lru.key_layer(key)];
+                const int32_t e = g.lru.key_expert(key);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    if (!w->buffer || !ggml_backend_buffer_is_host(w->buffer)) {
+                        continue;
+                    }
+                    const size_t n = g.banks[ip]->nb[2];
+                    got.resize(n);
+                    ggml_backend_tensor_get(g.banks[ip], got.data(), (size_t) s * n, n);
+                    bad += memcmp(got.data(), (const uint8_t *) w->data + (size_t) e * w->nb[2], n) != 0;
+                    ++*n_checked;
+                }
+            }
+        }
+        return bad;
+    }
+
     // ---- fork (ING-S1, LLAMA_MOE_KVTAIL): tail slots, see llama-moe-kvtail.h ----
 
     void kvtail_init() {
@@ -8250,6 +8282,10 @@ size_t llama_moe_cache::kvtail_mapped_bytes() const {
         return pimpl->el_mapped(one->buf.get());
     }
     return pimpl->is_suspended ? 0 : pimpl->bank_bytes();
+}
+
+size_t llama_moe_cache::debug_check_slots(size_t * n_checked) {
+    return pimpl->debug_check_slots(n_checked);
 }
 
 bool llama_moe_cache::suspended() const {

@@ -1480,6 +1480,8 @@ private:
     // ends the B1 call (b1->end) and gives the MoE expert cache back if the call suspended it
     void b1_end(bool failed);
     bool b1_cache_graph_reset();
+    void b1_debug_check_cache(const char * when); // LLAMA_B1_DEBUG_CHECK=1
+    bool b1_cache_kept = false; // [B1SPLIT] layer-major beside the context expert cache: its layer graphs do not use it
     void b1_cache_resume();
     int64_t b1_final_rows(int64_t n_out, int64_t n_tok) const;
 
