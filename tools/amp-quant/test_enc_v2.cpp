@@ -1210,7 +1210,14 @@ static void test_layer_normalized_ranking_g1_g4() {
     const int n_cold_per_layer = 344;
     const int n_top = 963;
     std::mt19937 rng(20261220u);
-    std::lognormal_distribution<double> lnorm_d(0.0, 0.85);
+    // Portable log-normal(0, 0.85): std::lognormal_distribution is implementation-defined (libstdc++ and MSVC draw
+    // different values from the same engine), so build it from the raw mt19937 output, which the standard fixes.
+    auto lnorm_d = [](std::mt19937 & g) -> double {
+        const double u1 = ((double) g() + 0.5) / 4294967296.0;
+        const double u2 = ((double) g() + 0.5) / 4294967296.0;
+        const double z  = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+        return std::exp(0.85 * z);
+    };
 
     struct GrpSpec { int base_l; double mean_energy; double emp_sens; };
     const GrpSpec specs[4] = {
