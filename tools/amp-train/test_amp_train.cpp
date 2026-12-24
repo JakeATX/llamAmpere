@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
@@ -28,6 +29,11 @@
 #endif
 
 namespace {
+
+// Scratch files live in the platform temp directory (there is no /tmp on Windows).
+static std::string tmp_path(const char * name) {
+    return (std::filesystem::temp_directory_path() / name).string();
+}
 
 int g_failures = 0;
 
@@ -460,7 +466,7 @@ void test_mxfp4_dequant_and_backward_parity() {
     }
 
     // 4. Read-only GGUF open roundtrip with 3D MXFP4 expert tensor.
-    const std::string path_mx = "/tmp/test_amp_train_mxfp4.gguf";
+    const std::string path_mx = tmp_path("test_amp_train_mxfp4.gguf");
     {
         gguf_context * g = gguf_init_empty();
         gguf_set_val_str(g, "general.architecture", "mistral3");
@@ -581,8 +587,8 @@ void test_rotated_forward_and_backward_equivalence() {
 }
 
 void test_gguf_roundtrip_and_guards() {
-    const std::string path_ok  = "/tmp/test_amp_train_valid.gguf";
-    const std::string path_bad = "/tmp/test_amp_train_bad.gguf";
+    const std::string path_ok  = tmp_path("test_amp_train_valid.gguf");
+    const std::string path_bad = tmp_path("test_amp_train_bad.gguf");
 
     auto buf_q = make_valid_ai_payload(GGML_TYPE_AIT4_U, 256, 32, 1, 4001);
     auto buf_e = make_valid_ai_payload(GGML_TYPE_AI65NL, 256, 32, 4, 4002); // 3D MoE [K=256, M=32, E=4]
@@ -785,7 +791,7 @@ void test_offload_planner_and_poison_streamer() {
 }
 
 void test_lora_export_gguf_contract() {
-    const std::string path = "/tmp/test_amp_train_lora.gguf";
+    const std::string path = tmp_path("test_amp_train_lora.gguf");
     const int64_t K = 64, M = 128, R = 8, E = 4, V = 32;
     std::vector<float> lin_a(K * R, 0.25f), lin_b(R * M, -0.5f);
     std::vector<float> moe_a(K * R * E, 0.125f), moe_b(R * M * E, 0.75f);
@@ -933,7 +939,7 @@ void test_aif35_v3_roundtrip_and_parity() {
         }
 
         // 3D GGUF open roundtrip
-        const std::string path_v3 = "/tmp/test_amp_train_aif35v3.gguf";
+        const std::string path_v3 = tmp_path("test_amp_train_aif35v3.gguf");
         if (tc.t == GGML_TYPE_AIF35_V3) {
             gguf_context * g = gguf_init_empty();
             gguf_set_val_str(g, "general.architecture", "nemochonk");

@@ -3,6 +3,7 @@
 #include "amp_m5_tiers.h"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -83,7 +84,11 @@ static void test_full_content_fingerprint() {
     CHECK(amp::gguf_split_parts(dir / "a.gguf").size() == 1, "plain file is one part");
     std::array<uint8_t, 32> s1{}, s2{}; uint64_t z1 = 0, z2 = 0;
     CHECK(amp::fingerprint_gguf_header(dir / "m-00001-of-00002.gguf", s1, z1) && z1 == (2u << 20), "split fingerprint covers both parts' bytes");
-    write_file(dir / "m-00002-of-00002.gguf", p2b);
+    {   // the memo is keyed on (path, size, mtime); a same-size rewrite can keep the old timestamp on coarse-clock filesystems, so move it forward explicitly
+        const auto mt_before = fs::last_write_time(dir / "m-00002-of-00002.gguf");
+        write_file(dir / "m-00002-of-00002.gguf", p2b);
+        fs::last_write_time(dir / "m-00002-of-00002.gguf", mt_before + std::chrono::seconds(2));
+    }
     CHECK(amp::fingerprint_gguf_header(dir / "m-00001-of-00002.gguf", s2, z2) && s1 != s2, "a change in a non-first split part changes the identity");
     fs::remove(dir / "m-00002-of-00002.gguf");
     CHECK(!amp::fingerprint_gguf_header(dir / "m-00001-of-00002.gguf", s2, z2), "a missing split part is an error");

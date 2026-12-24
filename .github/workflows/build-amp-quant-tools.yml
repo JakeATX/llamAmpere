@@ -57,6 +57,7 @@ jobs:
             llama-amp-dkl \
             llama-amp-tmask \
             llama-kld-depth \
+            llama-kl-polish \
             ai4-v3-encode \
             amp_train_cpu \
             test-amp-train \
@@ -130,6 +131,8 @@ jobs:
             llama-amp-dkl \
             llama-amp-tmask \
             llama-kld-depth \
+            llama-kl-polish \
+            llama-s4g64-quantize \
             ai4-v3-encode \
             ai4-v3-slice-bench \
             amp_train_cpu \
@@ -167,6 +170,7 @@ jobs:
             llama-amp-dkl ^
             llama-amp-tmask ^
             llama-kld-depth ^
+            llama-kl-polish ^
             ai4-v3-encode ^
             amp_train_cpu ^
             test-amp-train ^

@@ -216,7 +216,13 @@ bool amp_rename_noreplace(const std::string & from, const std::string & to, int 
     if (err_no) *err_no = 0;
 #if defined(_WIN32)
     if (MoveFileExW(std::filesystem::path(from).wstring().c_str(), std::filesystem::path(to).wstring().c_str(), 0)) return true;
-    if (err_no) *err_no = (int) GetLastError();
+    if (err_no) {   // report errno values like the POSIX path so callers can test for EEXIST on every platform
+        const DWORD le = GetLastError();
+        *err_no = (le == ERROR_ALREADY_EXISTS || le == ERROR_FILE_EXISTS) ? EEXIST
+                : (le == ERROR_FILE_NOT_FOUND || le == ERROR_PATH_NOT_FOUND) ? ENOENT
+                : (le == ERROR_ACCESS_DENIED || le == ERROR_SHARING_VIOLATION) ? EACCES
+                : EIO;
+    }
     return false;
 #else
 #  if defined(__linux__) && defined(SYS_renameat2)

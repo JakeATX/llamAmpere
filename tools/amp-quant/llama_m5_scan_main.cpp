@@ -173,7 +173,7 @@ int main(int argc, char ** argv) {
     }
 
     const fs::path out_tmp = amp::make_unique_tmp_path(fs::path(a.out));
-    std::ofstream out(out_tmp, std::ios::trunc);
+    std::ofstream out(out_tmp, std::ios::binary | std::ios::trunc);   // LF line ends on every platform
     if (!out) { fprintf(stderr, "ERROR: cannot write '%s'\n", out_tmp.string().c_str()); return 2; }
     out << "# model_fingerprint " << amp::Sha256::to_hex(model_fp) << "\n";
     out << "# mode " << a.mode << (a.mode == "proxy" ? (have_cal ? (a.allow_unweighted ? " cal-weighted-or-explicitly-unweighted" : " cal-weighted") : " unweighted") : "") << "\n";

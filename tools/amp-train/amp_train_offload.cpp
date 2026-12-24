@@ -15,6 +15,13 @@
 #  include <cuda_runtime.h>
 #endif
 
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 namespace {
 
 #ifdef AMP_TRAIN_HAS_CUDA
@@ -449,6 +456,15 @@ amp_status_t amp_host_mem_available_bytes(uint64_t * out_avail_bytes) {
             return amp_train::set_err(AMP_ERR_INVALID_ARG, "amp_host_mem_available_bytes: null out_avail_bytes");
         }
         uint64_t avail = std::numeric_limits<uint64_t>::max();
+#ifdef _WIN32
+        {
+            MEMORYSTATUSEX ms;
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > 0) {
+                avail = (uint64_t) ms.ullAvailPhys;
+            }
+        }
+#else
         {
             std::ifstream f("/proc/meminfo");
             std::string key;
@@ -462,9 +478,10 @@ amp_status_t amp_host_mem_available_bytes(uint64_t * out_avail_bytes) {
             }
         }
         apply_cgroup_limit(&avail);
+#endif
         if (avail == std::numeric_limits<uint64_t>::max()) {
             *out_avail_bytes = 0;
-            return amp_train::set_err(AMP_ERR_IO, "could not read /proc/meminfo MemAvailable");
+            return amp_train::set_err(AMP_ERR_IO, "could not read the available host memory");
         }
         *out_avail_bytes = avail;
         return AMP_OK;

@@ -8474,11 +8474,7 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
         const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_m.string() + "\" -o \"" + f_stud.string() +
             "\" --bpw 6.5 --no-cal --allow-unweighted --draft-encode --quality fast --smoke-tokens 0 -t 4 --cpu-only --no-verify > \"" +
             (work / "qstud.log").string() + "\" 2>&1";
-#ifdef _WIN32
-        const bool q_ok = run_cmd(("\"" + qcmd + "\"").c_str()) == 0 && fs::exists(f_stud); // cmd.exe strips one outer quote pair
-#else
-        const bool q_ok = run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud);
-#endif
+        const bool q_ok = run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud);   // run_cmd adds the outer quote pair cmd.exe strips
         AMP_CHECK(q_ok, "LONGCAL quantized tiny student ok");
         if (q_ok) {
             amp::AmpKlPolishOptions ko;

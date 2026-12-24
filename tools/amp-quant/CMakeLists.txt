@@ -217,4 +217,6 @@ target_link_libraries(test-hessdown PRIVATE amp-quant-core)
 target_compile_features(test-hessdown PRIVATE cxx_std_17)
 if (BUILD_TESTING)
     add_test(NAME test-hessdown COMMAND test-hessdown)
+    # ~16 min on a 4-core Linux runner and slower on Windows: above the 1500 s ctest default
+    set_tests_properties(test-hessdown PROPERTIES TIMEOUT 3600)
 endif()
