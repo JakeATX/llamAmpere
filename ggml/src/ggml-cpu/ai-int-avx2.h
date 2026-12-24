@@ -12,6 +12,7 @@
 #include "../ggml-ai8h-impl.h"
 #include "../ggml-s4g64-impl.h"
 
+#include <cstring>
 #include <immintrin.h>
 
 namespace ai_int {
@@ -63,21 +64,27 @@ static inline void row_scales(const uint16_t * dh, __m256 * d) {
 }
 
 // ---- AI65NL: 13-bit pair codes, word w of rows 0..15 is contiguous, so one shift serves 8 rows ----
-struct nl_mags {
-    uint32_t v[2048];   // |w0| | |w1| << 16
-    nl_mags() {
-        for (uint32_t u = 0; u < 2048; ++u) {
-            int a, b;
-            ai65nl_decode_pair_i(u, &a, &b);
-            v[u] = (uint32_t) a | ((uint32_t) b << 16);
-        }
-    }
-};
+// The two magnitudes are computed: u = 45*m1 + m0 by a reciprocal multiply (exact for u < 2048), then the 45-entry
+// magnitude list (ai65nl_mag45) through three byte shuffles. The rare escape codes (u >= 2025, one magnitude from
+// the bonus list) are patched per 8 codes.
+static constexpr int NL_DIV45 = 1457;   // ceil(2^16 / 45)
+
+static inline __m256i nl_mag_bytes(const __m256i * tab, __m256i idx) {
+    const __m256i sat = _mm256_set1_epi8(0x70), step = _mm256_set1_epi8(16);
+    const __m256i i1 = _mm256_sub_epi8(idx, step), i2 = _mm256_sub_epi8(i1, step);
+    // adds_epu8 pushes out-of-range indices (including wrapped negatives) to >= 0x80, which shuffles to 0
+    return _mm256_or_si256(_mm256_or_si256(_mm256_shuffle_epi8(tab[0], _mm256_adds_epu8(idx, sat)),
+                                           _mm256_shuffle_epi8(tab[1], _mm256_adds_epu8(i1, sat))),
+                           _mm256_shuffle_epi8(tab[2], _mm256_adds_epu8(i2, sat)));
+}
 
 static inline void decode_ai65nl(const uint8_t * unit, int64_t u, float * B) {
-    static const nl_mags T;
+    uint8_t list[48] = {};
+    memcpy(list, ai65nl_mag45, sizeof(ai65nl_mag45));
+    __m256i tab[3];
+    for (int i = 0; i < 3; ++i) { tab[i] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (list + 16*i))); }
     const uint32_t * words = (const uint32_t *) (unit + ai65nl_unit_words_off(u));
-    const __m256i m13 = _mm256_set1_epi32(0x1FFF), m11 = _mm256_set1_epi32(0x7FF);
+    const __m256i m13 = _mm256_set1_epi32(0x1FFF), m11 = _mm256_set1_epi32(0x7FF), bytes02 = _mm256_set1_epi32(0x00ff00ff);
     const __m256i bit0 = _mm256_set1_epi32(1), bit16 = _mm256_set1_epi32(0x10000);
     for (int h = 0; h < 2; ++h) {
         const uint32_t * hw = words + h*AI65NL_WORDS_PER_HALF*16;
@@ -91,7 +98,24 @@ static inline void decode_ai65nl(const uint8_t * unit, int64_t u, float * B) {
                                                             _mm_cvtsi32_si128(32 - sh)));
                 }
                 c = _mm256_and_si256(c, m13);
-                const __m256i mag = _mm256_i32gather_epi32((const int *) T.v, _mm256_and_si256(c, m11), 4);
+                const __m256i code = _mm256_and_si256(c, m11);
+                const __m256i m1 = _mm256_mulhi_epu16(code, _mm256_set1_epi32(NL_DIV45));
+                const __m256i m0 = _mm256_sub_epi16(code, _mm256_mullo_epi16(m1, _mm256_set1_epi32(45)));
+                __m256i mag = _mm256_and_si256(nl_mag_bytes(tab, _mm256_or_si256(m0, _mm256_slli_epi32(m1, 16))), bytes02);
+                const __m256i esc = _mm256_cmpgt_epi32(code, _mm256_set1_epi32(2024));
+                if (!_mm256_testz_si256(esc, esc)) {
+                    alignas(32) uint32_t cv[8], mv[8];
+                    _mm256_store_si256((__m256i *) cv, code);
+                    _mm256_store_si256((__m256i *) mv, mag);
+                    for (int l = 0; l < 8; ++l) {
+                        if (cv[l] >= 2025) {
+                            int a, b;
+                            ai65nl_decode_pair_i(cv[l], &a, &b);
+                            mv[l] = (uint32_t) a | ((uint32_t) b << 16);
+                        }
+                    }
+                    mag = _mm256_load_si256((const __m256i *) mv);
+                }
                 const __m256i neg = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(c, 11), bit0),
                                                     _mm256_and_si256(_mm256_slli_epi32(c, 4), bit16));
                 const __m256i mask = _mm256_sub_epi16(_mm256_setzero_si256(), neg);

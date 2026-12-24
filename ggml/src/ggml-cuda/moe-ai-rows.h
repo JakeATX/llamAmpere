@@ -1300,8 +1300,10 @@ struct unit_src {
         : slab(s), k(k_), ub(AI4U_UNIT_BYTES(k_)), tb((AI4U_UK/AI4_TC)*AI4U_TILE_BYTES(k_)), v2(slab_v2_units(row_bytes, k_, K)) {}
     ublk at(int64_t u) const {
         if (!v2) { return ublk(slab + u*ub); }
-        const uint8_t * b = slab + (u/v2)*AI4V2_BLOCK_BYTES_N(k, v2);
-        return ublk((const uint16_t *) b, b + AI4U_SCALE_BYTES + (u % v2)*tb);
+        // constant divisors (a U2 block has 5 units, U2_512 has 4): no divide instruction per unit
+        const int64_t blk = v2 == AI4V2_UNITS ? u/AI4V2_UNITS : u/4, in = v2 == AI4V2_UNITS ? u % AI4V2_UNITS : u % 4;
+        const uint8_t * b = slab + blk*AI4V2_BLOCK_BYTES_N(k, v2);
+        return ublk((const uint16_t *) b, b + AI4U_SCALE_BYTES + in*tb);
     }
 };
 

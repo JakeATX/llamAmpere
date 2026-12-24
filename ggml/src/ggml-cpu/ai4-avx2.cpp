@@ -22,6 +22,17 @@ static bool ai4_avx2_flag() {
     return !e || strcmp(e, "0") != 0;
 }
 
+// the families added after the AI+ default have their own off switch each (=0 = reference path), default on
+static bool ai4_avx2_family_on(ggml_type type) {
+    const char * name =
+        ggml_ai4v2_chunks(type) == 4 ? "GGML_CPU_U2_512_AVX2" :
+        type == GGML_TYPE_AI65NL     ? "GGML_CPU_AI65NL_AVX2" :
+        type == GGML_TYPE_AI8H       ? "GGML_CPU_AI8H_AVX2"   :
+        type == GGML_TYPE_S4G64      ? "GGML_CPU_S4G64_AVX2"  : nullptr;
+    const char * e = name ? getenv(name) : nullptr;
+    return !e || strcmp(e, "0") != 0;
+}
+
 static bool ai4_avx2_covered(const ggml_tensor * dst) {
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -29,7 +40,7 @@ static bool ai4_avx2_covered(const ggml_tensor * dst) {
         return false;
     }
     const int64_t K = w->ne[0];
-    if (K <= 0 || w->ne[1] % AI4_TR != 0 || x->ne[0] != K ||
+    if (!ai4_avx2_family_on(w->type) || K <= 0 || w->ne[1] % AI4_TR != 0 || x->ne[0] != K ||
             w->nb[0] != ggml_type_size(w->type) || w->nb[1] != ggml_row_size(w->type, K) ||
             x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || dst->ne[0] != w->ne[1]) {
         return false;
