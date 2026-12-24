@@ -24055,11 +24055,11 @@ static bool llama_context_vgraph_env_enabled(
         }
         return true;
     }
-    // Remove HYBRID_TREE gate for 1-slot nemochonk verify graph plan reuse on >=16 GiB GPUs
-    // (never enabled on CPU-only or small cards <16 GiB; other shipped models keep their existing gated rules).
+    // Verify graph plan reuse for any 1-slot model on >=16 GiB GPUs (V1 FIT; first shipped for NemoChonk): only the
+    // widths a drafter actually verifies get a graph. Never on CPU-only or small cards <16 GiB, or under tensor split.
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
     if (!ggml_defaults_legacy() &&
-            (model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
+            (model.arch == LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) &&
             cparams.n_seq_max == 1 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
@@ -24081,7 +24081,7 @@ static bool llama_context_vgraph_env_enabled(
             if (log_vgraph2c) {
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true)) {
-                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (nemochonk 1-slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (1 slot, >=16 GiB; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
                             maxw);
                 }
             }
