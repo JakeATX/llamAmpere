@@ -3,12 +3,14 @@
 // dot products. Here each activation row is rotated once into the weights' basis instead (moe_ai::rotate), and the slab
 // rows are dotted against it directly: the 1MAD types (C != 0) through the host expert-split kernels (moe_ai::slab_rows,
 // AVX2 row-window / AVX-512 decode), AIT2P_U (C == 0) through the AVX2 pair-table kernel (ggml-ai4-avx2.h), which the
-// host kernels run scalar. Same math, different float summation order.
+// host kernels run scalar. AI65NL, AI8H and S4G64 use the kernels of ai-int-avx2.h. Same math, different float summation
+// order.
 #include "ai4-avx2.h"
 #include "ggml-cpu-impl.h"
 
 #include "../ggml-cuda/moe-ai-rows.h"
 #include "../ggml-ai4-avx2.h"
+#include "ai-int-avx2.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -26,17 +28,23 @@ static bool ai4_avx2_covered(const ggml_tensor * dst) {
     if (!w || !x || dst->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) {
         return false;
     }
-    const int k = ggml_ai4_rate(w->type);
     const int64_t K = w->ne[0];
-    if (k < 2 || k > 5 || K <= 0 || K % AI4U_UK != 0 || w->ne[1] % AI4_TR != 0 || x->ne[0] != K ||
+    if (K <= 0 || w->ne[1] % AI4_TR != 0 || x->ne[0] != K ||
             w->nb[0] != ggml_type_size(w->type) || w->nb[1] != ggml_row_size(w->type, K) ||
             x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || dst->ne[0] != w->ne[1]) {
         return false;
     }
-    // the host kernels tell U from U2 (one row scale per 640 K) by the row size; the 512-K row-scale U2 types are not covered
-    if (ggml_ai4v2_chunks(w->type) == 4 ||
-            (ggml_ai4v2_rate(w->type) != 0) != moe_ai::slab_is_v2(w->nb[1], k, K)) {
-        return false;
+#if AI_INT_AVX2
+    const bool int_type = ai_int::covers(w->type);
+#else
+    const bool int_type = false;
+#endif
+    if (!int_type) {
+        const int k = ggml_ai4_rate(w->type);
+        // the host kernels tell U from U2 (one row scale per 640 or 512 K) by the row size
+        if (k < 2 || k > 5 || K % AI4U_UK != 0 || moe_ai::slab_v2_units(w->nb[1], k, K) != ggml_ai4v2_chunks(w->type)) {
+            return false;
+        }
     }
     if (dst->op == GGML_OP_MUL_MAT) {
         return w->ne[2] == 1 && w->ne[3] == 1;
@@ -64,7 +72,14 @@ static float * ai4_avx2_rotate_all(const ggml_compute_params * params, const ggm
     const int64_t n = ggml_nrows(x);
     for (int64_t i = params->ith; i < n; i += params->nth) {
         const int64_t i1 = i % x->ne[1], i2 = (i / x->ne[1]) % x->ne[2], i3 = i / (x->ne[1]*x->ne[2]);
-        moe_ai::rotate((const float *) ((const char *) x->data + i1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]), rot + i*K, K);
+        const float * src = (const float *) ((const char *) x->data + i1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]);
+#if AI_INT_AVX2
+        if (dst->src[0]->type == GGML_TYPE_S4G64) {   // its own 64-point rotation
+            s4g64_rotate_vec_f32_ex(K, src, rot + i*K, 0u, 0);
+            continue;
+        }
+#endif
+        moe_ai::rotate(src, rot + i*K, K);
     }
     ggml_barrier(params->threadpool);
     return rot;
@@ -73,6 +88,12 @@ static float * ai4_avx2_rotate_all(const ggml_compute_params * params, const ggm
 // rows [16 g, 16 g + 16) of the expert at w against nt <= 8 rotated rows: o[t][0..15]
 static void ai4_avx2_slab(const ggml_tensor * w0, const char * w, int64_t g, int nt, const float * const * xs, float * const * os) {
     const int64_t K = w0->ne[0];
+#if AI_INT_AVX2
+    if (ai_int::covers(w0->type)) {
+        ai_int::slab(w0->type, (const uint8_t *) w + (size_t) g*AI4_TR*w0->nb[1], K, nt, xs, os);
+        return;
+    }
+#endif
     const uint32_t C = ggml_ai4_trellis_mul(w0->type);
 #if GGML_AI4_PAIR_AVX2
     if (C == 0) {

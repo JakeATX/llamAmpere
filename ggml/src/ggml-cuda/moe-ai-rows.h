@@ -1282,16 +1282,26 @@ static inline void host_pf_unit(const uint8_t * base, size_t bytes, int64_t u, i
     host_pf_span((const uint8_t *) ((uintptr_t) base + o0 + (size_t) pf), o1 - o0);
 }
 
+// 128-K units per row-scale block of the tensor at this row size: 5 (U2, 640 K), 4 (U2_512, 512 K) or 0 (U)
+static inline int slab_v2_units(size_t row_bytes, int k, int64_t K) {
+    for (int n : {AI4V2_UNITS, 4}) {
+        if (K % (n*AI4U_UK) == 0 && row_bytes*AI4_TR == (size_t) (K/(n*AI4U_UK))*AI4V2_BLOCK_BYTES_N(k, n)) {
+            return n;
+        }
+    }
+    return 0;
+}
+
 struct unit_src {
     const uint8_t * slab;
     int k, ub, tb;
-    bool v2;
+    int v2;   // units per row-scale block, 0 = U layout
     unit_src(const uint8_t * s, size_t row_bytes, int k_, int64_t K)
-        : slab(s), k(k_), ub(AI4U_UNIT_BYTES(k_)), tb((AI4U_UK/AI4_TC)*AI4U_TILE_BYTES(k_)), v2(slab_is_v2(row_bytes, k_, K)) {}
+        : slab(s), k(k_), ub(AI4U_UNIT_BYTES(k_)), tb((AI4U_UK/AI4_TC)*AI4U_TILE_BYTES(k_)), v2(slab_v2_units(row_bytes, k_, K)) {}
     ublk at(int64_t u) const {
         if (!v2) { return ublk(slab + u*ub); }
-        const uint8_t * b = slab + (u/AI4V2_UNITS)*AI4V2_BLOCK_BYTES(k);
-        return ublk((const uint16_t *) b, b + AI4U_SCALE_BYTES + (u % AI4V2_UNITS)*tb);
+        const uint8_t * b = slab + (u/v2)*AI4V2_BLOCK_BYTES_N(k, v2);
+        return ublk((const uint16_t *) b, b + AI4U_SCALE_BYTES + (u % v2)*tb);
     }
 };
 
