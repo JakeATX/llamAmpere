@@ -2249,7 +2249,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const size_t row_size,
     const bool src1_cont,
     const void * wdata,
-    const bool reuse) {
+    const bool reuse,
+    const bool use_ref) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2293,7 +2294,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 stock:;
 
     // fork: opt-in (GGML_CPU_MXFP4_MT=1, GGML_CPU_IQ1_MT=1) multi-token rows, one weight decode per up to 8 rows of this expert
-    if (ggml_cpu_mt_on(type)) {
+    if (!use_ref && ggml_cpu_mt_on(type)) {
         int64_t first = ir1_start;
         for (; first < ir1_end; first += 8) {
             const int nr = MIN(8, ir1_end - first);
@@ -2733,7 +2734,8 @@ static void ggml_compute_forward_mul_mat_id_impl(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, expert, row, MIN(row + rows_per_chunk, ne01),
                 0, matrix_row_counts[expert], (const char *) src0->data + expert*nb02,
-                matrix_rows, row_size, src1_cont, wdata, ggml_cpu_expert_reuse || ggml_cpu_nvfp4_grouped);
+                matrix_rows, row_size, src1_cont, wdata, ggml_cpu_expert_reuse || ggml_cpu_nvfp4_grouped,
+                params->use_ref);
             task = ggml_threadpool_chunk_add(params->threadpool, 1);
         }
         goto collect_cache;
@@ -2793,7 +2795,8 @@ static void ggml_compute_forward_mul_mat_id_impl(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata, (ggml_cpu_expert_reuse || ggml_cpu_nvfp4_grouped) && !params->use_ref
+                src0_cur, matrix_rows, row_size, src1_cont, wdata, (ggml_cpu_expert_reuse || ggml_cpu_nvfp4_grouped) && !params->use_ref,
+                params->use_ref
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -2819,7 +2822,7 @@ collect_cache:
                     dst, src0, src1, ids, expert,
                     0, ne01, row, row + 1,
                     (const char *) src0->data + expert * nb02,
-                    matrix_rows, row_size, src1_cont, wdata, ggml_cpu_expert_reuse && !params->use_ref);
+                    matrix_rows, row_size, src1_cont, wdata, ggml_cpu_expert_reuse && !params->use_ref, params->use_ref);
             }
         }
         moe_cache.end(moe_cache_node);
