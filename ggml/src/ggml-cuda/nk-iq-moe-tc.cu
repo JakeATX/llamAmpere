@@ -500,7 +500,17 @@ bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * dst) {
     const int64_t n_used    = ids->ne[0];
     const int64_t n_tokens  = src1->ne[2];
     const int64_t m         = src0->ne[1];
-    if (n_tokens < iqtc_env_int("GGML_CUDA_IQ_MOE_TC_MIN", 32) || n_tokens > INT_MAX / 1024 || n_used <= 0) {
+    // smallest batch: IQ2 was not faster than dp4a at 32 tokens in the kernel timing, and was at 128
+    const bool iq2 = src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S;
+    if (n_tokens < iqtc_env_int("GGML_CUDA_IQ_MOE_TC_MIN", iq2 ? 128 : 32) || n_tokens > INT_MAX / 1024 || n_used <= 0 ||
+            n_experts <= 0) {
+        return false;
+    }
+    // largest batch, as columns per expert on average: at 192 IQ1_S and IQ2 were slower than dp4a (IQ2_S already near
+    // parity at 64), Q1_0 and IQ1_M were not
+    const int max_cols = src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_IQ1_M ? INT_MAX :
+        src0->type == GGML_TYPE_IQ2_S ? 48 : 96;
+    if (n_tokens * n_used / n_experts > iqtc_env_int("GGML_CUDA_IQ_MOE_TC_MAX", max_cols)) {
         return false;
     }
     // whole activation blocks of 128, whole weight blocks, plain F32 activations in evenly strided rows

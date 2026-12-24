@@ -373,6 +373,7 @@ static int correctness(ggml_backend_t backend) {
         check_glu(backend, type, cases, fails);
         check_fallback(backend, type, "5 tokens", 5, "GGML_CUDA_IQ_MOE_TC_MIN", "1", "1", cases, fails);
         check_fallback(backend, type, "below MIN", 100, "GGML_CUDA_IQ_MOE_TC_MIN", "101", "1", cases, fails);
+        check_fallback(backend, type, "above MAX", 100, "GGML_CUDA_IQ_MOE_TC_MAX", "24", "1000000", cases, fails);
     }
     check_fallback(backend, GGML_TYPE_IQ1_M, "IQ1M switch off", 100, "GGML_CUDA_IQ_MOE_TC_IQ1M", "0", "1", cases, fails);
     printf("%d/%d passed\n", cases - fails, cases);
@@ -450,6 +451,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     set_env("GGML_CUDA_IQ_MOE_TC_MIN", "1");
+    set_env("GGML_CUDA_IQ_MOE_TC_MAX", "1000000"); // the kernel is tested and timed at every size
     set_env("GGML_CUDA_IQ_MOE_TC_IQ1M", "1");
     const int rc = argc > 1 && strcmp(argv[1], "bench") == 0 ? bench(backend) : correctness(backend);
     ggml_backend_free(backend);
