@@ -36,6 +36,8 @@
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
 #include "ggml-fa-mask.h"
+#include "ggml-fa-kqpos.h"
+#include "g15-attn-maskfree.cuh"
 #include "fattn-union-sfa.cuh"
 #include "wstable-winattn.cuh"
 #include "wstable-farattn.cuh"
@@ -49,6 +51,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+static void ggml_cuda_fattn_kqpos_node(const ggml_tensor * dst, ggml_tensor & tab, ggml_tensor & node); // KQPOS
 
 // kv_rows (upstream FLASH_ATTN_EXT K/V row lists) lives in src[9] in this tree (upstream uses src[5], taken by SJ-KVaRN).
 // Non-SJ-KVaRN kv_rows nodes route via fused TurboQuant/Q8 indirect MMA, VEC decode, or generic MMA f16;
@@ -4619,6 +4623,11 @@ bool ggml_cuda_flash_attn_ext_bounded_prefill_applies(int device, const ggml_ten
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
         return false; // INKATTN only
     }
+    if (ggml_flash_attn_ext_is_kqpos(dst)) {
+        ggml_tensor tab, node;
+        ggml_cuda_fattn_kqpos_node(dst, tab, node);
+        return ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, &node);
+    }
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
         return false; // kv_rows (src[9]): runs on the generic MMA route only
     }
@@ -4912,6 +4921,11 @@ size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(int device, const gg
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    if (ggml_flash_attn_ext_is_kqpos(dst)) {
+        ggml_tensor tab, node;
+        ggml_cuda_fattn_kqpos_node(dst, tab, node);
+        return ggml_cuda_flash_attn_ext_get_alloc_size(device, &node);
+    }
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
         return ggml_nbytes(dst); // INKATTN only: scratch from the pool
     }
@@ -5058,7 +5072,7 @@ static void ggml_cuda_fattn_sj_kvarn_q5g6_refuse(const ggml_tensor * dst, const 
 }
 
 static bool ggml_cuda_fattn_mask_is_packed(const ggml_tensor * dst) {
-    return dst->src[3] != nullptr && dst->src[3]->type == GGML_TYPE_I32;
+    return dst->src[3] != nullptr && dst->src[3]->type == GGML_TYPE_I32 && !ggml_flash_attn_ext_is_kqpos(dst);
 }
 
 // the KV width of the f16 mask the packed one stands for: op_params[0] of the input tensor (a row view's op_params hold
@@ -5320,6 +5334,24 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst, ggml_bac
         ggml_cuda_get_best_fattn_kernel(device, &d2) == BEST_FATTN_KERNEL_MMA_F16;
 }
 
+// KQPOS (mask-free attention, g15-attn-maskfree.cu): the table node the routes see. One-bit table where the packed
+// path reads it natively, else F16 (the 906 MiB graph-input table of the dense path then becomes pool scratch).
+static void ggml_cuda_fattn_kqpos_node(const ggml_tensor * dst, ggml_tensor & tab, ggml_tensor & node) {
+    ggml_cuda_kqpos_table_node(dst, true, tab, node);
+    if (!ggml_cuda_fattn_mask_packed_native(&node)) {
+        ggml_cuda_kqpos_table_node(dst, false, tab, node);
+    }
+}
+
+static void ggml_cuda_flash_attn_ext_kqpos(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_tensor tab, node;
+    ggml_cuda_fattn_kqpos_node(dst, tab, node);
+    ggml_cuda_pool_alloc<char> buf(ctx.pool(), ggml_nbytes(&tab));
+    tab.data = buf.ptr;
+    ggml_cuda_kqpos_fill_table(ctx.stream(), dst, tab);
+    ggml_cuda_flash_attn_ext(ctx, &node);
+}
+
 // LLAMA_QSA_ROWS_MASK: the graph hands attention a zero-filled packed mask (n_kv/32 words per query) and the selected-cell
 // rows (src[8]); each row's cells below n_cells set their bit, the same visible set as the f16 selection mask the graph
 // builds otherwise (cells >= n_kv are dump rows and stay invisible). Bits are ORed, so repeated cells are harmless.
@@ -5426,6 +5458,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_flash_attn_ext_is_kqpos(dst)) {
+        ggml_cuda_flash_attn_ext_kqpos(ctx, dst);
+        return;
+    }
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
         if (ggml_cuda_inkattn_ragrel_try(ctx, dst)) { // [INKRAGREL] ragged multi-stream INKREL (inkattn-ragrel.cu, GGML_CUDA_INKATTN_RAGREL=1)
@@ -5704,6 +5740,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_kqpos(dst)) {
+        ggml_tensor tab, node;
+        ggml_cuda_fattn_kqpos_node(dst, tab, node);
+        return dst->src[0]->ne[1] <= 65535 && ggml_cuda_flash_attn_ext_supported(device, &node);
+    }
     if (dst->src[0] && dst->src[1] && dst->src[0]->ne[3] == 1 && dst->src[1]->ne[3] > 1) {
         return ggml_cuda_inkattn_rag_supported(device, dst) || ggml_cuda_inkattn_ragrel_supported(device, dst);
     }

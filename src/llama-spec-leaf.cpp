@@ -10,6 +10,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-model.h"
+#include "ggml-fa-kqpos.h"
 
 #include <atomic>
 #include <cmath>
@@ -124,7 +125,7 @@ bool leaf_plan_cache(const llama_kv_cache_context * kctx, const llm_attn_mask & 
     if (!has_mask && !has_rel) {
         return true; // no layer reads this cache
     }
-    if (kctx == nullptr || !has_mask || mask.rows != nullptr || mask.block_uniform) {
+    if (kctx == nullptr || !has_mask || mask.rows != nullptr || mask.block_uniform || ggml_kqpos_input_is(mask.raw)) {
         return false;
     }
     leaf_mask_ref m = { mask.raw, mask.raw->type == GGML_TYPE_I32 ? (int64_t) mask.raw->op_params[0] : mask.raw->ne[0] };

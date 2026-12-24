@@ -7,6 +7,7 @@
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-pos-mask.h"
+#include "ggml-fa-kqpos.h"
 #include "llama-kv-stream-plan.h"
 #include "llama-vmm-pool.h"
 #include "llama-kv-moe-lend.h"
@@ -10008,6 +10009,58 @@ bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch
     return llama_pos_mask_deferred_set(dst, p, std::move(desc));
 }
 
+// LLAMA_KQ_MASKFREE: the KQPOS input is [ggml_pos_mask_params | kv_pos[n_groups][n_kv] | rows[n_rows]] (ggml-fa-mask.h).
+// The graph only builds it where this fill cannot fail (llm_graph_kqpos_want), so a failure here is a gating bug.
+void llama_kv_cache::set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform) const {
+    GGML_ASSERT(ggml_kqpos_input_is(dst) && ggml_backend_buffer_is_host(dst->buffer));
+    const int64_t  n_kv     = dst->op_params[0];
+    const uint32_t n_tokens = ubatch->n_tokens;
+    GGML_ASSERT(dst->op_params[2] == (int32_t) n_tokens && n_tokens > 0 && ubatch->pos && ubatch->seq_id);
+    GGML_ASSERT(!ubatch->is_pos_2d() && !hparams.use_alibi && (swa_type == LLAMA_SWA_TYPE_NONE || n_swa > 0));
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+    }
+    GGML_ASSERT(!(!causal_attn && swa_type != LLAMA_SWA_TYPE_NONE && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL));
+
+    std::vector<llama_seq_id> q_seq(n_tokens);
+    std::vector<llama_pos>    q_pos(ubatch->pos, ubatch->pos + n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        q_seq[i] = ubatch->seq_id[i][0];
+        GGML_ASSERT(q_seq[i] >= 0 && (size_t) q_seq[i] < seq_to_stream.size());
+    }
+    if (block_uniform) {
+        // every query of a sequence uses the row of its first token (set_input_kq_mask)
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            for (uint32_t f = 0; f < i; ++f) {
+                if (q_seq[f] == q_seq[i]) {
+                    q_pos[i] = ubatch->pos[f];
+                    break;
+                }
+            }
+        }
+    }
+    ggml_pos_mask_params p = {};
+    p.causal     = causal_attn ? 1 : 0;
+    p.n_swa      = (int32_t) n_swa;
+    p.swa_type   = (int32_t) swa_type;
+    p.n_swa_sink = (int32_t) n_swa_sink;
+    std::vector<int32_t> desc;
+    const auto cells_of = [&](llama_seq_id seq) -> const llama_kv_cells & { return v_cells.at(seq_to_stream[seq]); };
+    bool ok = llama_pos_mask_build(q_pos.data(), q_seq.data(), n_tokens, n_kv, cells_of, p, desc);
+    if (ok && tree1seq_live(ubatch)) {
+        ok = tree1seq_pos_mask_keep(ubatch, n_kv, p, desc);
+    }
+    GGML_ASSERT(ok && "LLAMA_KQ_MASKFREE: position descriptor not buildable for this ubatch (set LLAMA_KQ_MASKFREE=0)");
+    static_assert(sizeof(ggml_pos_mask_params) == GGML_KQPOS_HDR*sizeof(int32_t), "KQPOS header");
+    GGML_ASSERT(p.n_groups <= dst->op_params[3] && GGML_KQPOS_HDR + (int64_t) desc.size() <= dst->ne[0]);
+    int32_t * out = (int32_t *) dst->data;
+    memcpy(out, &p, sizeof(p));
+    memcpy(out + GGML_KQPOS_HDR, desc.data(), desc.size()*sizeof(int32_t));
+}
+
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
         const int32_t * rows, bool block_uniform, bool allow_defer) const {
     const uint32_t n_tokens = ubatch->n_tokens;
@@ -10638,6 +10691,11 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;
+        if (ggml_kqpos_input_is(dst)) {
+            GGML_ASSERT(attn_mask.rows == nullptr);
+            set_input_kq_pos(dst, ubatch, causal_attn, attn_mask.block_uniform);
+            return;
+        }
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         if (rows) {

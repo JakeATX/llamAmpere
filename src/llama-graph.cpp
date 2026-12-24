@@ -3,6 +3,7 @@
 #include "ggml-nano-q8mv.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
+#include "ggml-fa-kqpos.h"
 #include "ggml-inkrel.h"
 #include "ggml-inksjd128.h"
 #include "ggml-inksj.h"
@@ -146,14 +147,59 @@ static bool llm_graph_kv_type_is_turbo(ggml_type t) {
 
 // dedup helpers
 
+static uint32_t llm_graph_n_kv_rows(const llama_kv_cache_context * mctx, const llama_cparams & cparams, bool packed_mask,
+        const llama_ubatch * ubatch);
+
+// LLAMA_KQ_MASKFREE_TREE=1 (opt-in): a TREE1SEQ verify ubatch also takes the position descriptor (its ancestor drops
+// fold into the 64-cell keep window); default: tree ubatches keep the dense mask
+static bool llm_graph_kqpos_tree_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_KQ_MASKFREE_TREE");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_KQ_MASKFREE (ggml-fa-kqpos.h): whether the KQ mask of this cache for the ubatch is a position descriptor.
+// Only plain caches with one mask stream, no kv_rows and no SJ-KVaRN reader; the ubatch fits the descriptor (at most
+// cparams.kq_maskfree sequences, 1-D positions, causal). Build and reuse both ask here, so they agree.
+static bool llm_graph_kqpos_want(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    if (cparams.kq_maskfree == 0 || !cparams.flash_attn || cparams.training || !cparams.causal_attn || mctx == nullptr ||
+            ubatch.n_tokens == 0 || ubatch.is_ragged() || ubatch.is_pos_2d() || ubatch.n_seqs_unq > cparams.kq_maskfree) {
+        return false;
+    }
+    if (mctx->is_sj_kvarn() || mctx->get_sj_src() != nullptr) {
+        return false;
+    }
+    if (!(cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.n_seqs_unq <= 1)) {
+        return false; // one mask plane per stream
+    }
+    if (llm_graph_n_kv_rows(mctx, cparams, false, &ubatch) != 0) {
+        return false;
+    }
+    return llm_graph_kqpos_tree_on() || !mctx->tree1seq_live(&ubatch);
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_packed = false) {
+        bool allow_packed = false,
+        bool allow_kqpos = false) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
+
+    if (allow_kqpos && llm_graph_kqpos_want(mctx, ubatch, cparams)) {
+        ggml_tensor * res = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_kqpos_ints(n_kv, n_tokens, cparams.kq_maskfree));
+        res->op_params[0] = (int32_t) n_kv;
+        res->op_params[1] = GGML_KQPOS_MAGIC;
+        res->op_params[2] = (int32_t) n_tokens;
+        res->op_params[3] = (int32_t) cparams.kq_maskfree;
+        ggml_set_input(res);
+        ggml_set_name(res, "attn_inp_kq_pos");
+        return res;
+    }
     // a unified cache (cparams, or INKKV's shared SWA pool beside a per-stream base) has one-stream masks
     // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
     const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
@@ -271,6 +317,11 @@ static bool can_reuse_kq_mask(
     // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
     const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
 
+    if (ggml_kqpos_input_is(kq_mask)) {
+        return llm_graph_kqpos_want(mctx, ubatch, cparams) &&
+            kq_mask->ne[0] == ggml_kqpos_ints(n_kv, n_tokens, cparams.kq_maskfree);
+    }
+
     bool res = true;
 
     if (kq_mask->type == GGML_TYPE_I32) {
@@ -294,7 +345,7 @@ static uint32_t llm_graph_n_kv_rows(
         const llama_kv_cache_context * mctx,
         const llama_cparams & cparams,
         bool packed_mask,
-        const llama_ubatch * ubatch = nullptr) {
+        const llama_ubatch * ubatch) {
     if (!cparams.fused_kv_rows || packed_mask) {
         return 0;
     }
@@ -347,7 +398,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_packed = false) {
+        bool allow_packed = false,
+        bool allow_kqpos = false) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -357,7 +409,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
-        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams, allow_packed);
+        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams, allow_packed, allow_kqpos);
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -11543,7 +11595,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, false, /*allow_kqpos=*/true);
     }
 
     {
@@ -11552,7 +11604,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, false, /*allow_kqpos=*/true);
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();

@@ -38,6 +38,7 @@ struct llama_context::b1_warm_job {
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-stream-config.h"
+#include "ggml-pos-mask.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
@@ -2277,6 +2278,30 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             cparams.kq_mask_packed = ok;
             if (env) {
                 LLAMA_LOG_INFO("%s: packed KQ mask       = %s\n", __func__, ok ? "on" : "off");
+            }
+        }
+
+        // LLAMA_KQ_MASKFREE (mask-free attention, ggml-fa-kqpos.h): the KQ mask input is the position descriptor
+        // (kv_pos + query rows, ~0.5 MB) and the attention tests visibility per cell, instead of an n_kv x n_tokens F16
+        // table (906 MiB at 110,592 cells x 4096 rows). Muse Glimmer only (default on, 0 = off): other archs build extra
+        // inputs from the iSWA mask shape (LoopCD past masks, INKKV relative masks) and keep the dense table.
+        // CUDA/CPU only, flash attention, no ALiBi, no KV streaming, LSA off; the graph adds per-ubatch conditions.
+        {
+            const char * env = getenv("LLAMA_KQ_MASKFREE");
+            bool ok = (env == nullptr || atoi(env) != 0) && model.arch == LLM_ARCH_MUSE_GLIMMER;
+            for (auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                const char * name = reg ? ggml_backend_reg_name(reg) : "";
+                if (strcmp(name, "CUDA") != 0 && strcmp(name, "CPU") != 0 && strcmp(name, "BLAS") != 0) {
+                    ok = false;
+                }
+            }
+            ok = ok && cparams.flash_attn && cparams.kv_stream_arena_mib == 0 && !model.hparams.use_alibi &&
+                !cparams.training && llama_lsa_cfg().mode == llama_lsa_config::OFF;
+            cparams.kq_maskfree = ok ? (uint8_t) std::min<uint32_t>(GGML_POS_MASK_MAX_GROUPS, std::max<uint32_t>(1, cparams.n_seq_max)) : 0;
+            if (env || ok) {
+                LLAMA_LOG_INFO("%s: mask-free attention  = %s\n", __func__, ok ? "on" : "off");
             }
         }
 

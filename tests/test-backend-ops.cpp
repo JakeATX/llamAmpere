@@ -21,6 +21,8 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-fa-mask.h"
+#include "ggml-fa-kqpos.h"
+#include "ggml-pos-mask.h"
 #include "ggml-tree1seq.h"
 #include "ggml-inkrel.h"
 #include "ggml-inksj.h"
@@ -31567,6 +31569,11 @@ struct test_flash_attn_ext : public test_case {
     // mode 0 = causal prefix per row, 1 = random 0/-inf blocks (plus a random sparse set with n_kv_max)
     int packed_mode = -1;
     std::vector<uint8_t> packed_vis;
+    // KQPOS (mask-free attention, ggml-fa-kqpos.h; set by test_flash_attn_ext_kqpos): the same attention with the F16
+    // table of a position descriptor and with the descriptor itself, outputs concatenated; err() requires equal halves.
+    // mode 0 = causal 1 group, 1 = SWA 64 + sink + 2 groups + empty cells, 2 = mode 1 + a 64-cell keep window
+    int kqpos_mode = -1;
+    std::vector<int32_t> kqpos_desc;
     bool lse_out = false; // LSA compensation: the node also writes its row log-sum-exp (src[9]), appended to out
     uint32_t row_groups = 0; // non-zero: set row-group hint (op_params[12], ggml_flash_attn_ext_set_row_groups)
     int64_t kv_v = 0;        // > 0: override V->ne[1] (mismatched V length guard test)
@@ -31675,6 +31682,20 @@ struct test_flash_attn_ext : public test_case {
             out = ggml_concat(ctx, ggml_reshape_1d(ctx, out, ggml_nelements(out)), ggml_reshape_1d(ctx, lse, ggml_nelements(lse)), 0);
         }
 
+        if (kqpos_mode >= 0) {
+            GGML_ASSERT(mask && max_bias == 0.0f && nr23[1] == 1 && mask_heads == 1);
+            ggml_tensor * mq = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_kqpos_ints(kv, nb, 2));
+            mq->op_params[0] = (int32_t) kv;
+            mq->op_params[1] = GGML_KQPOS_MAGIC;
+            mq->op_params[2] = (int32_t) nb;
+            mq->op_params[3] = 2;
+            ggml_set_name(mq, "mq");
+            ggml_tensor * out_q = ggml_flash_attn_ext(ctx, q, k, v, mq, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
+            GGML_ASSERT(ggml_flash_attn_ext_is_kqpos(out_q));
+            ggml_flash_attn_ext_set_sinks(out_q, s);
+            ggml_prec_set_acc(out_q, prec);
+            out = ggml_concat(ctx, out, out_q, 0);
+        }
         if (packed_mode >= 0) {
             GGML_ASSERT(mask && max_bias == 0.0f);
             ggml_tensor * mp = new_tensor_kq_mask_packed(ctx, kv, nb, 1, nr23[1]);
@@ -31723,10 +31744,52 @@ struct test_flash_attn_ext : public test_case {
         }
     }
 
-    bool run_whole_graph() override { return packed_mode >= 0; }
+    // header + kv_pos[2][kv] + rows[nb]; every row sees cell 0 (position 0, a sink under SWA)
+    void make_kqpos_desc() {
+        std::mt19937 gen(0x4b51 + (uint32_t) (kv*7 + nb + 1000*kqpos_mode));
+        ggml_pos_mask_params p = {};
+        p.n_kv       = (int32_t) kv;
+        p.n_rows     = (int32_t) nb;
+        p.n_groups   = kqpos_mode == 0 ? 1 : 2;
+        p.causal     = 1;
+        p.n_swa      = kqpos_mode == 0 ? 0 : 64;
+        p.swa_type   = kqpos_mode == 0 ? GGML_POS_MASK_SWA_NONE : GGML_POS_MASK_SWA_STANDARD;
+        p.n_swa_sink = kqpos_mode == 0 ? 0 : 1;
+        p.tail_c0    = kqpos_mode == 2 && kv > 80 ? (int32_t) (kv - 70) : -1;
+        kqpos_desc.assign((size_t) ggml_kqpos_ints(kv, nb, 2), 0);
+        memcpy(kqpos_desc.data(), &p, sizeof(p));
+        int32_t * kv_pos = kqpos_desc.data() + GGML_KQPOS_HDR;
+        for (int32_t g = 0; g < p.n_groups; ++g) {
+            int32_t * kp = kv_pos + (int64_t) g*kv;
+            std::vector<int32_t> order(kv);
+            std::iota(order.begin(), order.end(), 0);
+            std::shuffle(order.begin() + 1, order.end(), gen); // cells hold positions out of order
+            for (int64_t j = 0; j < kv; ++j) {
+                kp[j] = (kqpos_mode > 0 && j > 0 && gen() % 10 == 0) ? -1 : order[j];
+            }
+        }
+        auto * rows = (ggml_pos_mask_qrow *) (kv_pos + (int64_t) p.n_groups*kv);
+        for (int64_t r = 0; r < nb; ++r) {
+            rows[r].q_pos   = (int32_t) (kv/2 + gen() % (kv/2 + 8));
+            rows[r].group   = (int32_t) (r % p.n_groups);
+            rows[r].keep_lo = p.tail_c0 >= 0 ? (uint32_t) gen() : ~0u;
+            rows[r].keep_hi = p.tail_c0 >= 0 ? (uint32_t) gen() : ~0u;
+        }
+        packed_vis.assign((size_t) (kv*nb), 0);
+        for (int64_t r = 0; r < nb; ++r) {
+            const int32_t * kp = kv_pos + (int64_t) rows[r].group*kv;
+            for (int64_t j = 0; j < kv; ++j) {
+                packed_vis[r*kv + j] = ggml_pos_mask_visible(p, kp[j], rows[r], j);
+            }
+            GGML_ASSERT(packed_vis[r*kv]);
+        }
+    }
+
+    bool run_whole_graph() override { return packed_mode >= 0 || kqpos_mode >= 0; }
 
     double err(const float * a, const float * b, size_t n) override {
-        if (packed_mode >= 0 && !kq_mask_packed_pair_equal(a, b, n, 2*(size_t) GGML_PAD(hsv, ggml_blck_size(type_V)))) {
+        if ((packed_mode >= 0 || kqpos_mode >= 0) &&
+                !kq_mask_packed_pair_equal(a, b, n, 2*(size_t) GGML_PAD(hsv, ggml_blck_size(type_V)))) {
             return INFINITY;
         }
         return test_case::err(a, b, n);
@@ -31737,6 +31800,15 @@ struct test_flash_attn_ext : public test_case {
             if (strcmp(t->name, "s") == 0) {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
+            } else if (kqpos_mode >= 0 && (strcmp(t->name, "m") == 0 || strcmp(t->name, "mq") == 0)) {
+                if (kqpos_desc.empty()) {
+                    make_kqpos_desc();
+                }
+                if (strcmp(t->name, "mq") == 0) {
+                    ggml_backend_tensor_set(t, kqpos_desc.data(), 0, kqpos_desc.size()*sizeof(int32_t));
+                } else {
+                    set_tensor_kq_mask_binary(t, packed_vis, kv);
+                }
             } else if (packed_mode >= 0 && (strcmp(t->name, "m") == 0 || strcmp(t->name, "mp") == 0)) {
                 if (packed_vis.empty()) {
                     make_packed_vis();
@@ -33716,6 +33788,23 @@ struct test_flash_attn_ext_packed : public test_flash_attn_ext {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "FLASH_ATTN_EXT"; // the graph output is the CONCAT of the f16-mask and packed-mask results
+    }
+};
+
+struct test_flash_attn_ext_kqpos : public test_flash_attn_ext {
+    test_flash_attn_ext_kqpos(int mode, int64_t hsk, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
+                              bool sinks, ggml_type type_K, ggml_type type_V)
+        : test_flash_attn_ext(hsk, hsk, nh, nr23, kv, nb, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, type_K, type_V) {
+        kqpos_mode = mode;
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",kqpos=" + std::to_string(kqpos_mode);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT"; // the graph output is the CONCAT of the f16-table and descriptor results
     }
 };
 
@@ -55800,6 +55889,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int ns : {2, 3}) {
         for (auto [bk, bv] : std::vector<std::pair<int,int>>{{3, 3}, {3, 2}}) {
             test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(512, 24, 4, 40, 600, true, false, GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, bk, bv, 0, ns));
+        }
+    }
+    // KQPOS (mask-free attention): descriptor and F16-table halves must be byte-equal (Muse Glimmer shapes: D 128,
+    // GQA 16, prompt / verify / decode widths), plus the CPU comparison
+    for (int mode : {0, 1, 2}) {
+        for (const auto & types : {std::pair{GGML_TYPE_F16, GGML_TYPE_F16}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}}) {
+            for (int64_t nb : {1, 4, 8, 16, 33, 512}) {
+                for (int64_t kv : {1024, 2304}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_kqpos(mode, 128, 2, {16, 1}, kv, nb, mode == 1, types.first, types.second));
+                }
+            }
         }
     }
     // Packed/F16 twins require byte-equal outputs and the usual CPU comparison. Covers native MMA, fused KV,

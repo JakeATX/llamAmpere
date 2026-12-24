@@ -694,6 +694,8 @@ public:
     // LLAMA_KQ_POSMASK: defer dst as a position-compare descriptor (false: the caller fills it on the host);
     // tree: also fold the TREE1SEQ ancestor drops (tree1seq_patch_mask) into the per-row keep window
     bool set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool tree = false) const;
+    // LLAMA_KQ_MASKFREE: write the position descriptor input (ggml-fa-kqpos.h) of a ubatch into dst
+    void set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
