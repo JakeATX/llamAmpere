@@ -1514,6 +1514,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Window
     target_include_directories(test-glimmer-lsa-pair128 PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
     target_compile_features(test-glimmer-lsa-pair128 PRIVATE cxx_std_17)
     llama_test(test-glimmer-lsa-pair128 LABEL "main;cpu")
+    # GLIMLSA-RES: SJKV128 decode-split follower marker + resident 128-cell block pick
+    add_executable(test-glimlsa-resident test-glimlsa-resident.cpp)
+    target_link_libraries(test-glimlsa-resident PRIVATE llama ggml ggml-base)
+    target_include_directories(test-glimlsa-resident PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-glimlsa-resident PRIVATE cxx_std_17)
+    llama_test(test-glimlsa-resident LABEL "main;cpu")
 endif()
 
 # Pure-CPU verification harness for [NANO-HC-FUSE] multi-token HC residual + RMSNorm fusion
