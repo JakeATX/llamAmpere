@@ -107,6 +107,15 @@ public:
     ggml_tensor * own_carry(size_t ub);
     // move the carries of ubatches [ub0, ub1) to the GPU whose first layer is l; no-op for any other l
     void hand_over(int32_t l, size_t ub0, size_t ub1);
+    // does [off, off + len) share a byte with one of the [off, off + len) ranges in used?
+    static bool range_overwritten(uintptr_t off, size_t len, const std::vector<std::pair<uintptr_t, size_t>> & used) {
+        for (const auto & u : used) {
+            if (len && u.second && off < u.first + u.second && u.first < off + len) {
+                return true;
+            }
+        }
+        return false;
+    }
     // the largest group every GPU can plan: fit(part, g) returns the group part planned for at most g (0 = none)
     template <typename F>
     static size_t agree_group(size_t n_parts, size_t want, F && fit) {

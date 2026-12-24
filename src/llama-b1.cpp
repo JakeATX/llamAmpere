@@ -1454,6 +1454,21 @@ bool llama_b1::begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group
                 __func__, tokens, (double) tokens * (2*n_embd + n_hc + 2*used) * sizeof(float) / 1048576.0, ffn_all->max_rows);
     }
 
+    // [B1SPLIT] nothing is saved when memory is lent (the model file holds the bytes). On several GPUs only the
+    // tensors a slot or a carry of this plan lands on turn dirty: the others keep their bytes and need no restore.
+    // Not with LLAMA_B1_LEND_SCRATCH, which lets the layer graph write anywhere else in the lent regions.
+    const bool by_range = chain_part && b1_env_int("LLAMA_B1_LEND_SCRATCH", 0) == 0;
+    std::vector<std::pair<uintptr_t, size_t>> written;
+    if (by_range) {
+        for (size_t i = 0; i < slot_place.size(); ++i) {
+            const placement & p = slot_place[i];
+            written.push_back({ (uintptr_t) regions[p.region].base + p.offs, role_max[i % n_roles] });
+        }
+        for (const placement & p : carry_place) {
+            written.push_back({ (uintptr_t) regions[p.region].base + p.offs, carry_bytes });
+        }
+    }
+
     lent_layer.assign(n_layer, false);
     for (int il : lent_sel) {
         lent_layer[il] = true;
@@ -1461,7 +1476,8 @@ bool llama_b1::begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group
             if (!exps[ti].resident) {
                 continue;
             }
-            if (!dirty_flag[ti]) {
+            if (!dirty_flag[ti] &&
+                    (!by_range || range_overwritten((uintptr_t) exps[ti].home_data, exps[ti].alloc, written))) {
                 dirty_flag[ti] = true;
                 dirty_tensors.push_back(ti);
             }
@@ -2243,8 +2259,15 @@ void llama_b1::end_one(bool failed) {
 }
 
 bool llama_b1::refill() {
-    const bool upper = !next || next->refill();
-    return refill_one() && upper;
+    if (!next) {
+        return refill_one();
+    }
+    // every GPU copies on its own stream at the same time
+    bool upper = false;
+    std::thread other([&] { upper = next->refill(); });
+    const bool own = refill_one();
+    other.join();
+    return own && upper;
 }
 
 bool llama_b1::refill_one() {
