@@ -280,6 +280,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     set_env("GGML_CUDA_IQ_MOE_TC_MIN", "1");
+    set_env("GGML_CUDA_IQ_MOE_TC_IQ1M", "1");
     const int rc = argc > 1 && strcmp(argv[1], "bench") == 0 ? bench(backend) : correctness(backend);
     ggml_backend_free(backend);
     ggml_quantize_free();

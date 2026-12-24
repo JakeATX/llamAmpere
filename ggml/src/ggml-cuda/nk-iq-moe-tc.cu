@@ -429,6 +429,10 @@ bool ggml_cuda_iq_moe_tc_wants(const ggml_tensor * dst) {
     if (iqtc_env_int("GGML_CUDA_IQ_MOE_TC", 0) == 0) {
         return false;
     }
+    // IQ1_M has its own opt-in on top: large batches on the existing path use FP32 activations, this one int8
+    if (src0->type == GGML_TYPE_IQ1_M && iqtc_env_int("GGML_CUDA_IQ_MOE_TC_IQ1M", 0) == 0) {
+        return false;
+    }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
         return false;

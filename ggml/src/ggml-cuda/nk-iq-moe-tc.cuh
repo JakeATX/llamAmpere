@@ -1,6 +1,7 @@
 #pragma once
 // sm_86 int8 tensor-core MUL_MAT_ID for MoE prompt batches with IQ1_S, IQ1_M, Q1_0, IQ2_XXS, IQ2_XS, IQ2_S experts.
 // Off by default: GGML_CUDA_IQ_MOE_TC=1 turns it on; GGML_CUDA_IQ_MOE_TC_MIN is the smallest token count that takes it.
+// IQ1_M additionally needs GGML_CUDA_IQ_MOE_TC_IQ1M=1 (off until a KLD run decides on int8 activations).
 
 #include "common.cuh"
 
