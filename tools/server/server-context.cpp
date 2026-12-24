@@ -12440,6 +12440,17 @@ private:
                 s->spec_draft_solo_pending = (drafting.size() == 1);
             }
 
+            // nothing after an end-of-generation token can be kept: do not verify it. The rows past it are off any text the
+            // model writes, so with a MoE expert cache they cost several times a normal round (Flash-Next: 1000 experts
+            // copied, ~110 ms at the end of every answer).
+            for (server_slot * s : drafting) {
+                if (s->spec_is_replay) {
+                    continue;
+                }
+                common_speculative_cut_after_eog(s->spec_draft, s->spec_draft_q,
+                        [&](llama_token t) { return llama_vocab_is_eog(vocab, t); });
+            }
+
             // --spec-grammar-forced (default off): cut drafts at the first grammar-rejected token and fill up with
             // grammar-forced tokens. Replay rounds keep their draft as it is.
             if (params_base.speculative.grammar_forced) {
