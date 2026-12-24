@@ -2312,7 +2312,9 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
             sj_live_record_list<<<n_lists, 1024, 0, ctx.stream()>>>(desc, flags.ptr, list.ptr + hdr, nrec_max,
                 head_mask ? nrec_max + 1 : 0, lsa_blk > 0 ? int(lists) : 0, sel_sh, sel_nbs, vka);
             CUDA_CHECK(cudaGetLastError());
-            if (strip_res) {
+            // GLIMLSA-RES: the later sub-nodes of an SJKV128 decode split walk the same records as the first one, whose
+            // resolve already put them in slots (same stream, nothing in between touches this layer's slots)
+            if (strip_res && !ggml_flash_attn_ext_sj_half_follower(dst)) {
                 if (n_lists == 1) {
                     ggml_cuda_qsa_strip_prepare(ctx, dst->src[5], desc, list.ptr + hdr);
                 } else if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) {

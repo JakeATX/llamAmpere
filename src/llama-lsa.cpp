@@ -193,6 +193,16 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.resident_first = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_RESIDENT_FIRST", 0));
         c.recall    = lsa_env_i64("LLAMA_LSA_RECALL",    0) != 0;
         c.block     = lsa_env_i64("LLAMA_LSA_BLOCK",     0);
+        // GLIMLSA-RES: explicit residency (LLAMA_LSA_RESIDENT=<pct> or LLAMA_LSA_RESIDENT_MIB) with no LLAMA_LSA_BLOCK picks
+        // whole 128-cell blocks (= one SJ-KVaRN record each), ranked by the block logsumexp (LLAMA_LSA_BLK_LSE, below). A
+        // per-cell pick of 20% touches 95-99% of the records (Muse Glimmer 1.5 at 95K), so the slots could never hold one
+        // step's read set. Every shipped resident preset already sets LLAMA_LSA_BLOCK=128 (with REFINE=128).
+        // LLAMA_LSA_RESIDENT_BLOCK=0 (or any explicit LLAMA_LSA_BLOCK) keeps the old pick.
+        if (getenv("LLAMA_LSA_BLOCK") == nullptr && lsa_env_i64("LLAMA_LSA_RESIDENT_BLOCK", 1) != 0 &&
+                (lsa_env_f64("LLAMA_LSA_RESIDENT", 0.0) > 0.0 || lsa_env_f64("LLAMA_LSA_RESIDENT_MIB", 0.0) > 0.0)) {
+            c.block = 128;
+            c.resident_block_auto = true;
+        }
         c.block_tau = lsa_env_f64("LLAMA_LSA_BLOCK_TAU", c.block_tau);
         c.block_sum = lsa_env_i64("LLAMA_LSA_BLOCK_SUM", 0) != 0 && c.block > 1 && c.idx_cache && c.mode == llama_lsa_config::KEY;
         c.block_sum_mode = lsa_env_i64("LLAMA_LSA_BLOCK_SUM", 0) == 2 ? 2 : 1;
@@ -223,6 +233,12 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.comp_cnt_exp    = lsa_env_i64("LLAMA_LSA_COMP_CNT_EXP", 0) != 0;
         c.rec_blk         = lsa_env_i64("LLAMA_LSA_REC_BLK", 0) != 0;
         c.blk_lse         = lsa_env_i64("LLAMA_LSA_BLK_LSE", 0) != 0;
+        if (c.resident_block_auto && getenv("LLAMA_LSA_BLK_LSE") == nullptr && !c.rec_blk) {
+            // GLIMLSA-RES: rank the auto blocks by the floor-free block logsumexp. The default share score floors most
+            // blocks at log(1e-30) (softmax(tau*S) is near one-hot), the 1e-4 cell tie-break then spreads the pick over
+            // ~90% of the records (Glimmer 29K smoke: 1,405 strips per resolve vs 628 with the logsumexp score)
+            c.blk_lse = true;
+        }
         c.fused_sel       = lsa_env_i64("LLAMA_LSA_FUSED_SEL", 0) != 0;
         c.headsplit       = lsa_env_i64("LLAMA_LSA_HEADSPLIT", 1) != 0;
         c.graph_reuse     = lsa_env_i64("LLAMA_LSA_GRAPH_REUSE", 1) != 0;
@@ -388,7 +404,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
     std::ostringstream os;
     os << "mode=" << names[c.mode] << " keep=" << c.keep << " keep_frac=" << c.keep_frac << " sinks=" << c.sinks
        << " window=" << c.window << " bucket=" << c.bucket << " max_rows=" << c.max_rows << " min_pos=" << c.min_pos
-       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " headsplit=" << (c.headsplit ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
+       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << (c.resident_block_auto ? " (resident auto)" : "") << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " headsplit=" << (c.headsplit ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
        << " keep_frac_layers=" << (c.keep_frac_layers.empty() ? "none" : c.keep_frac_layers)
        << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched)
        << " adapt=" << (c.adapt ? 1 : 0) << " keep_min_cells=" << c.keep_min_cells

@@ -246,6 +246,8 @@ struct llama_context {
     int32_t set_loop_passes(int32_t n_passes);
     int32_t get_loop_passes() const;
     void set_embeddings_nextn(bool value, bool masked);
+    // a drafter context that leaves media rows out: accept a forward position jump at a batch start
+    void set_pos_jump_ok(bool ok);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 

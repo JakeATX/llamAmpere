@@ -8,7 +8,7 @@ extern "C" {
 
 struct ggml_compute_params;
 
-// Opt-in (GGML_CPU_AI4_AVX2=1) SIMD path for the AI+ unit MUL_MAT / MUL_MAT_ID reference ops: activations rotated once
+// SIMD path (default on, GGML_CPU_AI4_AVX2=0 turns it off) for the AI+ unit MUL_MAT / MUL_MAT_ID reference ops: activations rotated once
 // into the weights' basis, then the host expert-split slab kernels (1MAD types) or the AVX2 pair-table kernel (AIT2P_U).
 // Unset keeps the dequantize + f32 dot reference path. Valid-math change (float summation order), not bit-exact.
 

@@ -821,6 +821,8 @@ if (GGML_CUDA)
     set_tests_properties(test-moe-hf-copy PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-cuda-buft-names.cpp LABEL cuda LINK ggml)
     set_tests_properties(test-cuda-buft-names PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-cuda-mmvf-bias-alias.cpp LABEL cuda LINK ggml)
+    set_tests_properties(test-cuda-mmvf-bias-alias PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-kv-stream-cuda-buffer.cpp LABEL cuda)
     target_include_directories(test-kv-stream-cuda-buffer PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     # The test exits 77 when no CUDA device is present (e.g. a CUDA build run
@@ -1092,7 +1094,7 @@ llama_build_and_test(test-moe-bucket.cpp)
 llama_build_and_test(test-q4fast-v10-moe.cpp)
 llama_build_and_test(test-moe-ai-rows.cpp)   # fork AIPFIX D2: host AI+ slab kernel vs reference
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
-    llama_build_and_test(test-ai4-avx2.cpp test-ai4-avx2-levels.cpp)   # opt-in GGML_CPU_AI4_AVX2=1 AI+ unit CPU path vs the reference path
+    llama_build_and_test(test-ai4-avx2.cpp test-ai4-avx2-levels.cpp)   # AI+ unit SIMD CPU path (GGML_CPU_AI4_AVX2) vs the reference path
     if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
         # only this helper TU; the test calls it after a runtime AVX2 + FMA check
         set_source_files_properties(test-ai4-avx2-levels.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
@@ -1512,6 +1514,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Window
     target_include_directories(test-glimmer-lsa-pair128 PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
     target_compile_features(test-glimmer-lsa-pair128 PRIVATE cxx_std_17)
     llama_test(test-glimmer-lsa-pair128 LABEL "main;cpu")
+    # GLIMLSA-RES: SJKV128 decode-split follower marker + resident 128-cell block pick
+    add_executable(test-glimlsa-resident test-glimlsa-resident.cpp)
+    target_link_libraries(test-glimlsa-resident PRIVATE llama ggml ggml-base)
+    target_include_directories(test-glimlsa-resident PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-glimlsa-resident PRIVATE cxx_std_17)
+    llama_test(test-glimlsa-resident LABEL "main;cpu")
 endif()
 
 # Pure-CPU verification harness for [NANO-HC-FUSE] multi-token HC residual + RMSNorm fusion

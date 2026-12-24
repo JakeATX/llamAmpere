@@ -359,6 +359,7 @@ static void common_speculative_apply_file_default(common_params & params, const 
     spec.draft.mparams.path    = file;
     spec.draft.mparams.hf_file = file;
     spec.types.push_back(type);
+    spec.auto_file_default = true;
     if (row.ngl != -1 && spec.draft.n_gpu_layers == -1) {
         spec.draft.n_gpu_layers = row.ngl;
     }
@@ -1096,6 +1097,38 @@ bool common_speculative_should_skip_low_coverage(
     return gpu_pct < (double) min_pct;
 }
 
+// Q4_K tensors in a single-file GGUF; -1 when unknown (unreadable, split, or no tensor table).
+static int64_t spec_gguf_q4k_tensor_count(const std::string & path) {
+    gguf_context_ptr ctx(llama_model_load_metadata(path.c_str()));
+    if (!ctx) {
+        return -1;
+    }
+    const int64_t kid = gguf_find_key(ctx.get(), "split.count");
+    if (kid >= 0 && (gguf_get_kv_type(ctx.get(), kid) != GGUF_TYPE_UINT16 || gguf_get_val_u16(ctx.get(), kid) > 1)) {
+        return -1; // split files: the other shards are not read here
+    }
+    const int64_t n = gguf_get_n_tensors(ctx.get());
+    if (n <= 0) {
+        return -1;
+    }
+    int64_t q4k = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        q4k += gguf_get_tensor_type(ctx.get(), i) == GGML_TYPE_Q4_K ? 1 : 0;
+    }
+    return q4k;
+}
+
+static void spec_setenv_if_unset(const char * name, const char * value) {
+    if (std::getenv(name) != nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+}
+
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
@@ -1155,7 +1188,7 @@ bool common_speculative_apply_model_default(common_params & params) {
                 // off; LLAMA_GLIMMER_DFLASH2_TUNE=1 turns it on under LLAMA_ARCH_DEFAULTS=0. Explicit -n-max / sampling /
                 // tscale flags still win.
                 // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
-                // and deliberately leaves vocab_map unset (no Qwen4 shortlist for Glimmer's 202K vocab).
+                // and picks the compiled-in Glimmer 64K draft list (auto:glim64h) unless a map was given.
                 spec.draft.dflash2_tune         = true;
                 spec.draft.dflash2_glimmer_tune = true;
                 spec.draft.dflash2_cost_prior   = "1:24.6,2:32.0,8:36.3,12:38.0,16:40.0";
@@ -1172,12 +1205,42 @@ bool common_speculative_apply_model_default(common_params & params) {
                 if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
                     spec.draft.draft_temp_scale = 0.85f;
                 }
+                // Built-in 64K draft shortlist with 8,192 live hot slots (auto:glim64h, compiled in; draft side only, the
+                // target still scores its full head). 6-seed ABBA at 95.6K (3090 Ti 350 W): draft 5.05 -> 3.9 ms/round, +2.5%
+                // decode exact, +7.9% on top of it with mode-biased accept. LLAMA_GLIMMER_DRAFT_VOCAB=0 or
+                // --spec-draft-vocab-map none keeps the full head.
+                if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+                        spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0 && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_VOCAB")) {
+                    spec.draft.vocab_map = "auto:glim64h";
+                }
+                // Drafter-only Q4U: the Q4_K DFlash 2 drafter runs on the Q4U m16n8k64.s4 path (+ shared activations) when the
+                // target has no Q4_K tensor at all (5bpw S4G64 files), so only draft weights take it and p/q verification keeps
+                // the target distribution exact (draft 5.20 -> 4.19 ms/round, HOME 3090 Ti 95.6K). A Q4_K target (Meta INT4,
+                // INT4-fast) keeps it off: there it is a target change with its own KLD gate. LLAMA_GLIMMER_DRAFT_Q4U=0 or an
+                // explicit LLAMA_G15_Q4U_S4 wins.
+                const char * draft_q4u = "off";
+                if (std::getenv("LLAMA_G15_Q4U_S4") == nullptr && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_Q4U") &&
+                        spec_gguf_q4k_tensor_count(params.model.path) == 0 && spec_gguf_q4k_tensor_count(spec.draft.mparams.path) > 0) {
+                    spec_setenv_if_unset("LLAMA_G15_Q4U_S4", "1");
+                    spec_setenv_if_unset("LLAMA_G15_Q4U_S4_ACT_SHARE", "1");
+                    draft_q4u = "on (drafter only: the target has no Q4_K)";
+                }
+                LOG_INF("speculative: Muse Glimmer DFlash 2 drafter Q4U: %s (LLAMA_GLIMMER_DRAFT_Q4U=0 disables)\n", draft_q4u);
+                // Strict mode-biased accept (kappa 3.0 bound, p/3 <= p_mb <= 3p) is the Glimmer DFlash 2 default, as with MTP and
+                // DSpark: 6-seed ABBA at 95.6K with the 64K list, 84.17 -> 90.78 tok/s (6/6 seeds up), mean KL(p||p_mb) 0.010 per
+                // drafted position. --no-spec-mb-mtp keeps exact acceptance.
+                if (!params.sampling.spec_lossy_explicit && !params.sampling.spec_lossy) {
+                    params.sampling.spec_lossy = true;
+                    LOG_INF("FYI: mode-biased accept (--spec-mb-mtp, kappa %.1f) is on by default with the Muse Glimmer DFlash 2 "
+                            "drafter. To turn it off: --no-spec-mb-mtp\n", (double) params.sampling.spec_mb_kappa);
+                }
                 LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
-                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s\n",
+                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s, vocab map %s\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max,
                         spec.draft.probabilistic ? "probabilistic" : "greedy",
                         (double) spec.draft.draft_temp_scale,
-                        spec.draft.cost_ema ? "on" : "off");
+                        spec.draft.cost_ema ? "on" : "off",
+                        spec.draft.vocab_map.c_str());
             }
         }
         return true;

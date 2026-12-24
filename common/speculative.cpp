@@ -4186,6 +4186,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        if (!is_mem_shared) {
+            // process_range() leaves an image batch out of the draft cache: the text after it continues at the
+            // target's positions, past the gap (an M-RoPE draft context accepts the jump already)
+            llama_set_pos_jump_ok(ctx_dft, true);
+        }
         same_position_draft = is_mem_shared && llama_model_uses_shared_position_draft(llama_get_model(ctx_dft));
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
         chain_graph   = !head_confidence && !is_mem_shared && !chain_heads && chain_enabled &&

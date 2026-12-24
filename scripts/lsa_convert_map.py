@@ -167,23 +167,48 @@ def read_pt(path: Path) -> dict[str, np.ndarray]:
     return out
 
 
+def read_gguf_kv(model_path: Path) -> dict:
+    """Header key/values only. GGUFReader also maps every tensor and rejects tensor types gguf-py does not list
+    (llamAmpere formats such as S4G64), so --model-gguf failed on those files; the layer check needs no tensors."""
+    import struct
+
+    scalar = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    with open(model_path, "rb") as fh:
+        def rd(fmt):
+            return struct.unpack("<" + fmt, fh.read(struct.calcsize("<" + fmt)))[0]
+
+        def rstr():
+            return fh.read(rd("Q")).decode("utf-8", errors="replace")
+
+        def rval(t):
+            if t == 8:
+                return rstr()
+            if t == 9:
+                et, n = rd("I"), rd("Q")
+                return [rval(et) for _ in range(n)]
+            return rd(scalar[t])
+
+        if fh.read(4) != b"GGUF":
+            raise ValueError(f"{model_path}: not a GGUF file")
+        rd("I")  # version
+        rd("Q")  # tensor count
+        kv = {}
+        for _ in range(rd("Q")):
+            key = rstr()
+            kv[key] = rval(rd("I"))
+    return kv
+
+
 def model_full_attn_layers(model_path: Path) -> list[int] | None:
-    r = gguf.GGUFReader(str(model_path))
-    arch = None
-    for f in r.fields.values():
-        if f.name == "general.architecture":
-            arch = bytes(f.parts[f.data[0]]).decode()
+    kv = read_gguf_kv(model_path)
+    arch = kv.get("general.architecture")
     if arch is None:
         return None
-    n_layer = interval = None
-    swa_pattern = None
-    for f in r.fields.values():
-        if f.name == f"{arch}.block_count":
-            n_layer = int(f.parts[f.data[0]][0])
-        if f.name == f"{arch}.full_attention_interval":
-            interval = int(f.parts[f.data[0]][0])
-        if f.name == f"{arch}.attention.sliding_window_pattern":
-            swa_pattern = [bool(f.parts[i][0]) for i in f.data]
+    n_layer = kv.get(f"{arch}.block_count")
+    interval = kv.get(f"{arch}.full_attention_interval")
+    swa_pattern = kv.get(f"{arch}.attention.sliding_window_pattern")
+    if swa_pattern is not None:
+        swa_pattern = [bool(x) for x in swa_pattern]
     if n_layer is None:
         return None
     if interval is not None:

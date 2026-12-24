@@ -1386,6 +1386,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.head_k        = get_u32("attention.key_length", 0);
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
+    info.n_expert      = get_u32("expert_count", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.n_head_kv     = get_u32("attention.head_count_kv", 0);
     if (info.n_head_kv == 0) {
@@ -2475,11 +2476,70 @@ static void common_apply_qwen4_mtp_draft_cap(
     }
 }
 
+bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked) {
+    if (!o.success || o.n_gpu_layers != ngl_asked) {
+        return false;
+    }
+    if (o.moe) {
+        return true;
+    }
+    return !(n_ctx_asked > 0 && o.n_ctx < n_ctx_asked) && o.n_tbo <= n_tbo_asked && o.n_cpu_moe == 0;
+}
+
+bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked) {
+    if (!a.success) {
+        return false;
+    }
+    if (!b.success) {
+        return true;
+    }
+    const auto ngl = [](int32_t n) { return n < 0 ? INT32_MAX : n; };
+    if (ngl(a.n_gpu_layers) > ngl(b.n_gpu_layers)) {
+        return true;
+    }
+    if (a.moe || b.moe) {
+        return false;
+    }
+    return (n_ctx_asked > 0 && std::min(a.n_ctx, n_ctx_asked) > b.n_ctx) || a.n_tbo < b.n_tbo || a.n_cpu_moe < b.n_cpu_moe;
+}
+
+std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512) {
+    std::vector<common_fit_drafter_rung> rungs;
+    if (ub_over_512) {
+        rungs.push_back(COMMON_FIT_RUNG_UBATCH);
+    }
+    rungs.push_back(COMMON_FIT_RUNG_DROP);
+    return rungs;
+}
+
+common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & first, uint32_t n_ctx_asked,
+        int32_t ngl_asked, size_t n_tbo_asked, const std::vector<common_fit_drafter_rung> & rungs,
+        const std::function<common_fit_outcome(common_fit_drafter_rung)> & fit) {
+    if (common_fit_outcome_clean(first, n_ctx_asked, ngl_asked, n_tbo_asked)) {
+        return COMMON_FIT_DRAFTER_KEPT;
+    }
+    for (const auto rung : rungs) {
+        const common_fit_outcome o = fit(rung);
+        if (rung == COMMON_FIT_RUNG_DROP) {
+            // when the model does not fit either way, the drafter goes only if that keeps more on the card
+            return common_fit_outcome_better(o, first, n_ctx_asked) ? COMMON_FIT_DRAFTER_DROPPED : COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
+        }
+        if (common_fit_outcome_clean(o, n_ctx_asked, ngl_asked, n_tbo_asked)) {
+            return COMMON_FIT_DRAFTER_KEPT_UBATCH;
+        }
+    }
+    return COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
-        size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out) {
+        size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out,
+        common_fit_outcome * outcome_out) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
     if (force_moe_arena_off_out != nullptr) {
         *force_moe_arena_off_out = false;
+    }
+    if (outcome_out != nullptr) {
+        *outcome_out = {};
     }
     if (verified_free_min_out != nullptr) {
         *verified_free_min_out = 0; // 0 = the fit did not verify a margin (no headroom known)
@@ -2891,6 +2951,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 common_moe_cache_auto_reserve_dev_set("");
                 COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement) stay out of the auto-sized expert cache\n",
                         has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib);
+            }
+        }
+        if (outcome_out != nullptr) {
+            outcome_out->success      = fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified;
+            outcome_out->n_ctx        = cparams.n_ctx;
+            outcome_out->n_gpu_layers = mparams.n_gpu_layers;
+            outcome_out->n_cpu_moe    = moe_placement.n_cpu_moe;
+            outcome_out->moe          = kvgpu_info.n_expert > 0 || moe_placement.has_moe_experts || moe_placement.n_cpu_moe > 0;
+            for (const auto & t : params.tensor_buft_overrides) {
+                if (t.pattern == nullptr) {
+                    break;
+                }
+                outcome_out->n_tbo++;
             }
         }
         *verify_compact_fit_safe = common_fit_verify_compact_margins(fit_margins_verified, fit_targets,
@@ -3308,6 +3381,21 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // Protect fit env mutations (LLAMA_MOE_ARENA, LLAMA_MOEPLACE, LLAMA_ELASTIC_KV_*) across the fit probe +
     // model load window so concurrent common_init_from_params() calls in the same process cannot race.
     std::unique_lock<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    // V1 FIT: a drafter that WE switched on must not cost GPU layers, context or experts on the card. Off with
+    // LLAMA_FIT_DRAFTER_LADDER=0; never used with a card preset, -ngl, --fit off or a user-given --spec-type / -md.
+    const char * fd_env = getenv("LLAMA_FIT_DRAFTER_LADDER");
+    const bool fd_on = !(fd_env && fd_env[0] == '0') && params.fit_params && params.n_gpu_layers == -1 &&
+        params.card_preset.empty() && !params.n_cpu_moe_auto && common_params_should_fit_device_memory(params) &&
+        (params.speculative.auto_family_default || params.speculative.auto_file_default ||
+         params.speculative.auto_qwen4_dflash2);
+    const common_params params_pre_fd  = fd_on ? params : common_params{};
+    const std::string pre_fd_arena     = fd_on ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
+    const std::string pre_fd_mupct     = fd_on ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
+    const std::string pre_fd_keep      = fd_on ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
+    const std::string pre_fd_res_env     = fd_on ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
+    const std::string pre_fd_res_dev_env = fd_on ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
+    const std::string pre_fd_res_g       = g_moe_cache_auto_reserve_mib;
+    common_fit_outcome fd_first;
     const common_params params_pre_df2 = params.speculative.auto_qwen4_dflash2 ? params : common_params{};
     const std::string pre_df2_arena   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
     const std::string pre_df2_mupct   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
@@ -3357,11 +3445,14 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                 params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr,
-                &force_moe_arena_off);
+                &force_moe_arena_off, fd_on ? &fd_first : nullptr);
     } catch (const std::exception & e) {
         const bool is_hard_asset_err =
                 std::strstr(e.what(), "missing Qwen4 N-gram table") != nullptr;
-        if (!params.speculative.auto_qwen4_dflash2 || is_hard_asset_err) {
+        if (fd_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
+            // the drafter may be what does not fit: the ladder below retries without it
+            LOG_WRN("%s: %s\n", __func__, e.what());
+        } else if (!params.speculative.auto_qwen4_dflash2 || is_hard_asset_err) {
             // a fit that cannot load the model (e.g. -sm tensor on an architecture without it, or missing --ple) is a load failure: the
             // caller sees no model and exits with its error, instead of an uncaught exception aborting the tool (rc 134)
             LOG_ERR("%s: %s\n", __func__, e.what());
@@ -3394,10 +3485,105 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                    nullptr, &force_moe_arena_off);
+                    nullptr, &force_moe_arena_off, fd_on ? &fd_first : nullptr);
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
+        }
+    }
+    const bool fd_drafting = params.speculative.has_dft() ||
+        params.speculative.types != std::vector<enum common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE };
+    if (fd_on && fd_drafting) {
+        const common_params params_first = params; // with the draft window (and df2 fallback) already settled
+        const uint32_t ctx_asked = params_pre_fd.n_ctx;
+        size_t tbo_asked = 0;
+        for (const auto & t : params_pre_fd.tensor_buft_overrides) {
+            if (t.pattern == nullptr) {
+                break;
+            }
+            tbo_asked++;
+        }
+        const char * ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
+        const bool ub_ladder = params.ub_auto && !(ladder_env && ladder_env[0] == '0');
+        // with the dynamic ub ladder the fit prices LLAMA_UB_FIT_ROWS (512) rows, so only a fixed auto ub or a draft
+        // ub can be priced above that
+        const int32_t draft_ub = params.speculative.draft.n_ubatch >= 0 ? params.speculative.draft.n_ubatch : 0;
+        const bool main_over  = params.n_ubatch_auto && !ub_ladder && params.n_ubatch > 512;
+        const bool draft_over = draft_ub > 512 && params.speculative.auto_file_default;
+        auto fd_fit = [&](common_fit_drafter_rung rung, bool redo_first = false) -> common_fit_outcome {
+            params = params_pre_fd;
+            common_set_env("LLAMA_MOE_ARENA", pre_fd_arena);
+            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_fd_mupct);
+            common_fit_set_elastic_keep_mib(pre_fd_keep);
+            common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_fd_res_env);
+            common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_fd_res_dev_env);
+            g_moe_cache_auto_reserve_mib = pre_fd_res_g;
+            // keep the drafter settings the first fit settled on (draft window, Qwen4 DFlash 2 fallback)
+            params.speculative = params_first.speculative;
+            params.n_outputs_max         = params_first.n_outputs_max;
+            params.n_outputs_max_per_seq = params_first.n_outputs_max_per_seq;
+            if (!redo_first) {
+                if (main_over) {
+                    params.n_ubatch = 512;
+                }
+                if (draft_over) {
+                    params.speculative.draft.n_ubatch = 512;
+                }
+                if (rung == COMMON_FIT_RUNG_DROP) {
+                    auto & spec = params.speculative;
+                    spec.types               = { COMMON_SPECULATIVE_TYPE_NONE };
+                    spec.draft.mparams       = {};
+                    spec.draft.dflash        = false;
+                    spec.auto_family_default = false;
+                    spec.auto_file_default   = false;
+                    spec.auto_qwen4_dflash2  = false;
+                    spec.default_dropped     = true;
+                    params.draft_window_ladder.clear();
+                }
+            }
+            mparams = common_model_params_to_llama(params);
+            cparams = common_context_params_to_llama(params);
+            rs_copy_want = compute_rs_copy_want();
+            fit_headroom = 0;
+            force_moe_arena_off = false;
+            common_fit_outcome o;
+            try {
+                common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+                        (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
+                        nullptr, &force_moe_arena_off, &o);
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: %s\n", __func__, e.what());
+                o = {};
+            }
+            return o;
+        };
+        std::string drafter_name = "drafter";
+        for (const auto type : params.speculative.types) {
+            if (type != COMMON_SPECULATIVE_TYPE_NONE) {
+                drafter_name = common_speculative_type_to_str(type); // the list may start with "none"
+                break;
+            }
+        }
+        const auto choice = common_fit_drafter_ladder(fd_first, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked,
+                common_fit_drafter_rungs(main_over || draft_over),
+                [&](common_fit_drafter_rung rung) { return fd_fit(rung); });
+        switch (choice) {
+            case COMMON_FIT_DRAFTER_KEPT:
+                break;
+            case COMMON_FIT_DRAFTER_KEPT_UBATCH:
+                LOG_INF("speculative: %s drafter kept: fits with the ubatch priced at 512 rows\n", drafter_name.c_str());
+                break;
+            case COMMON_FIT_DRAFTER_DROPPED:
+                LOG_WRN("speculative: default %s drafter OFF: with it the model does not stay whole on the GPU at this context "
+                        "(layers %d, ctx %u; without it layers %d, ctx %u; -1 = all layers). To keep it: -ctk sjkvarn4 -ctv sjkvarn4 or a smaller -c, "
+                        "or force it with --spec-type %s (layers may move to the CPU)\n",
+                        drafter_name.c_str(), fd_first.n_gpu_layers, fd_first.n_ctx, mparams.n_gpu_layers, cparams.n_ctx,
+                        drafter_name.c_str());
+                break;
+            case COMMON_FIT_DRAFTER_KEPT_NO_GAIN:
+                (void) fd_fit(COMMON_FIT_RUNG_DROP, /*redo_first=*/true);
+                LOG_INF("speculative: %s drafter kept: the model is not whole on the GPU without it either\n", drafter_name.c_str());
+                break;
         }
     }
     if (params.speculative.auto_qwen4_dflash2 || params.speculative.draft.dflash2_tune) {

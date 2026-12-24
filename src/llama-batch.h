@@ -233,6 +233,8 @@ public:
         spots.erase(std::unique(spots.begin(), spots.end()), spots.end());
         split_pos_spots = std::move(spots);
     }
+    // llama_set_pos_jump_ok: a text batch may start past the stored max (a media span left out of this cache)
+    void set_pos_jump_ok(bool ok) { pos_jump_ok = ok; }
 
     // LLAMA_VERIFY_RAGGED: split_equal may take every sequence set's remaining rows as one ragged ubatch when they all
     // fit (llama_verify_ragged_fits) and differ; 0 = off (default)
@@ -279,6 +281,7 @@ private:
 
     uint32_t split_pos_grid = 0;
     std::vector<llama_pos> split_pos_spots;
+    bool     pos_jump_ok    = false;
     uint32_t split_cut      = 0;
 
     uint32_t ragged_rows_max  = 0;

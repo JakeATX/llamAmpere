@@ -252,6 +252,8 @@ struct llama_lsa_config {
                                     // (cells / block / summary, both refine stages) cuts the units into slices of this many cells; each
                                     // slice keeps its own share of keep (largest remainder), no global top-k. A fused
                                     // decode kernel could then pick per slice in one launch. 0 = global pick (unchanged)
+    bool        resident_block_auto = false; // LLAMA_LSA_BLOCK unset + explicit LLAMA_LSA_RESIDENT / _MIB: block = 128 and
+                                    // blk_lse = 1 unless LLAMA_LSA_BLK_LSE / _REC_BLK is set (LLAMA_LSA_RESIDENT_BLOCK=0 = old pick)
     double      resident_sticky = 0.0; // LLAMA_LSA_RESIDENT_STICKY=<b> (opt-in, record pages only): the pick adds b (log
                                     // scale, so e^b times the mass) to a unit whose 128-cell record is already in a card
                                     // slot, so near-ties go to resident records and fewer are fetched. Output then depends

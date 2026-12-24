@@ -4294,6 +4294,10 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
 
     llama_mtp_vocab_map map;
     std::string source = path;
+    // auto:glim64h (Muse Glimmer 1.5): the list was gated on a compact draft head of the head's own type (q8_0 rows
+    // from a Q8_0 head), which keeps the 8,192 hot slots live through HOT_RAW. That is the default for this list;
+    // LLAMA_DRAFT_VOCAB_COMPACT / LLAMA_DRAFT_VOCAB_COMPACT_TYPE still win when set.
+    bool compact_same_type = false;
 
     int64_t auto_size = 0;
     const bool rm24h = std::strcmp(path, "auto:rm24h") == 0;
@@ -4340,6 +4344,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         }
         map.n_vocab = b->n_vocab;
         map.ids     = llama_mtp_vocab_builtin_ids(*b);
+        compact_same_type = tag != nullptr && std::strcmp(tag, "glim64h") == 0;
         source      = format("built-in %s (%s family, tokenizer %016" PRIx64 ")", b->name, b->family, fp);
     } else {
         std::ifstream file(path);
@@ -4689,7 +4694,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     ggml_type compact_type = GGML_TYPE_COUNT;
     {
         const char * env = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
-        const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
+        const int force = env != nullptr && env[0] != '\0' ? atoi(env) : (compact_same_type ? 1 : -1);
         is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_exl3_nt = ggml_type_is_exl3_nt(head->type);
         is_ai   = llama_draft_head_is_ai(head_model->arch == LLM_ARCH_QWEN4EXP || head->type == GGML_TYPE_S4G64, head->type); // [M5-RES] AI8H of other archs: opt-in; S4G64 slabs supported
@@ -4710,6 +4715,9 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 q4_before_type = q4_ref_type;
             } else {
                 compact_type = is_ai ? GGML_TYPE_Q6_K : GGML_TYPE_IQ4_XS;
+                if (compact_same_type && !is_ai && !is_exl3 && !is_exl3_nt && llama_draft_compact_type_ok(head->type, head->ne[0])) {
+                    compact_type = head->type;
+                }
             }
             if (const char * te = getenv("LLAMA_DRAFT_VOCAB_COMPACT_TYPE"); te != nullptr && te[0] != '\0') {
                 compact_type = GGML_TYPE_COUNT;
@@ -24848,6 +24856,14 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_pos_jump_ok(llama_context * ctx, bool ok) {
+    ctx->set_pos_jump_ok(ok);
+}
+
+void llama_context::set_pos_jump_ok(bool ok) {
+    balloc->set_pos_jump_ok(ok);
 }
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {

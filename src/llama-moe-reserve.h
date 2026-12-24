@@ -139,7 +139,7 @@ static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_
 
 // [PP-DIRECT] Multi-GPU layer-split direct VRAM-cache prefill kill switch (LLAMA_MOE_CACHE_PP_DIRECT).
 // Default ON on multi-GPU (!ggml_defaults_legacy()); =0 disables, =1 forces ON even on 1 GPU.
-static constexpr size_t k_mgpu_pp_direct_max_topup_mib = 384;
+static constexpr size_t k_mgpu_pp_direct_max_topup_mib = 768; // 2x 24 GB at -c 262144: Nano is 742 MiB short
 static constexpr size_t k_mgpu_pp_direct_pad_mib       = 256;
 
 static inline int pp_direct_env_override() {

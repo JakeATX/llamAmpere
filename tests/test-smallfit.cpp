@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 static int n_fail = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); n_fail++; } } while (0)
@@ -230,6 +231,74 @@ int main() {
             return ctx <= 700000;
         }) == 699904);
         CHECK(probes <= 14);
+    }
+
+    // V1 FIT: a defaulted drafter never costs GPU layers, context or experts on the card
+    {
+        const auto o = [](bool ok, uint32_t ctx, int32_t ngl, size_t tbo = 0, uint32_t moe = 0) {
+            common_fit_outcome r;
+            r.success = ok; r.n_ctx = ctx; r.n_gpu_layers = ngl; r.n_tbo = tbo; r.n_cpu_moe = moe;
+            return r;
+        };
+        CHECK(common_fit_outcome_clean(o(true, 49152, -1), 49152, -1, 0));
+        CHECK(!common_fit_outcome_clean(o(true, 49152, 64), 49152, -1, 0));
+        CHECK(!common_fit_outcome_clean(o(true, 40000, -1), 49152, -1, 0));
+        CHECK(!common_fit_outcome_clean(o(true, 49152, -1, 2), 49152, -1, 0));
+        CHECK(!common_fit_outcome_clean(o(true, 49152, -1, 0, 3), 49152, -1, 0));
+        CHECK(!common_fit_outcome_clean(o(false, 49152, -1), 49152, -1, 0));
+        CHECK(common_fit_outcome_clean(o(true, 30000, -1), 0, -1, 0)); // no -c: context never counts
+        CHECK(common_fit_outcome_better(o(true, 49152, -1), o(true, 49152, 64), 49152));
+        CHECK(common_fit_outcome_better(o(true, 49152, -1), o(true, 40000, -1), 49152));
+        CHECK(!common_fit_outcome_better(o(true, 60000, -1), o(true, 49152, -1), 0));
+        CHECK(common_fit_outcome_better(o(true, 49152, 40, 0, 1), o(true, 49152, 40, 0, 2), 49152));
+        CHECK(common_fit_outcome_better(o(true, 49152, 40), o(false, 0, -1), 49152));
+        CHECK(!common_fit_outcome_better(o(false, 0, -1), o(true, 49152, 40), 49152));
+        CHECK(!common_fit_outcome_better(o(true, 49152, 40), o(true, 49152, 40), 49152));
+
+        using rungs_t = std::vector<common_fit_drafter_rung>;
+        CHECK(common_fit_drafter_rungs(false) == rungs_t{ COMMON_FIT_RUNG_DROP });
+        CHECK((common_fit_drafter_rungs(true) == rungs_t{ COMMON_FIT_RUNG_UBATCH, COMMON_FIT_RUNG_DROP }));
+
+        std::vector<common_fit_drafter_rung> seen;
+        const auto run = [&](const common_fit_outcome & first, const rungs_t & rungs, common_fit_outcome ub,
+                common_fit_outcome drop) {
+            seen.clear();
+            return common_fit_drafter_ladder(first, 49152, -1, 0, rungs, [&](common_fit_drafter_rung r) {
+                seen.push_back(r);
+                return r == COMMON_FIT_RUNG_UBATCH ? ub : drop;
+            });
+        };
+        const rungs_t all = { COMMON_FIT_RUNG_UBATCH, COMMON_FIT_RUNG_DROP };
+        const auto full = o(true, 49152, -1), spill = o(true, 49152, 64), less = o(true, 49152, 60);
+        CHECK(run(full, all, spill, spill) == COMMON_FIT_DRAFTER_KEPT && seen.empty());
+        CHECK(run(spill, all, full, full) == COMMON_FIT_DRAFTER_KEPT_UBATCH && seen.size() == 1);
+        CHECK(run(spill, all, spill, full) == COMMON_FIT_DRAFTER_DROPPED && seen.size() == 2);
+        CHECK(run(spill, { COMMON_FIT_RUNG_DROP }, full, full) == COMMON_FIT_DRAFTER_DROPPED);
+        CHECK(run(less, { COMMON_FIT_RUNG_DROP }, full, less) == COMMON_FIT_DRAFTER_KEPT_NO_GAIN);
+
+        const rungs_t drop_only = { COMMON_FIT_RUNG_DROP };
+        const auto go = [&](uint32_t ctx_asked, const common_fit_outcome & first, const common_fit_outcome & without) {
+            seen.clear();
+            return common_fit_drafter_ladder(first, ctx_asked, -1, 0, drop_only, [&](common_fit_drafter_rung r) {
+                seen.push_back(r);
+                return without;
+            });
+        };
+        const auto moe = [&](int32_t ngl, uint32_t host, size_t tbo) {
+            auto r = o(true, 49152, ngl, tbo, host);
+            r.moe = true;
+            return r;
+        };
+        // no -c, more context without the drafter: kept, and no extra fit
+        CHECK(go(0, o(true, 30000, -1), o(true, 60000, -1)) == COMMON_FIT_DRAFTER_KEPT && seen.empty());
+        // explicit -c, layers lost: dropped
+        CHECK(go(49152, o(true, 49152, 55), o(true, 49152, -1)) == COMMON_FIT_DRAFTER_DROPPED);
+        // experts: fewer host expert layers without the drafter: kept; GPU layers lost: dropped
+        CHECK(go(0, moe(-1, 5, 5), moe(-1, 4, 4)) == COMMON_FIT_DRAFTER_KEPT && seen.empty());
+        CHECK(go(49152, moe(40, 5, 5), moe(40, 4, 4)) == COMMON_FIT_DRAFTER_KEPT_NO_GAIN);
+        CHECK(go(0, moe(40, 5, 5), moe(-1, 5, 5)) == COMMON_FIT_DRAFTER_DROPPED);
+        // the fit with the drafter failed: dropped
+        CHECK(go(0, o(false, 0, -1), o(true, 49152, -1)) == COMMON_FIT_DRAFTER_DROPPED);
     }
 
     if (n_fail == 0) {

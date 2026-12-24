@@ -2697,13 +2697,16 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         }
         // Layer split: an expert op too large for the device tables still runs on the device that holds its
         // layer, so its experts come from that device's resident copies and not from host memory.
+        // Prompt batches only (the size at which the device takes host weights at all): with a few rows, the experts of every
+        // op but the first in a split were uploaded whole for each token (GH #264, ~11 GB per token on a 16 GB expert set).
         const struct ggml_tensor * w = tensor->src[0];
         int layer = -1;
         if (sched->moe_layer_backend_ids && w && w->buffer && ggml_backend_buffer_is_host(w->buffer) &&
                 w->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                 sscanf(w->name, "blk.%d.", &layer) == 1 && layer >= 0 && layer < sched->moe_n_layer_backends) {
             const int owner = sched->moe_layer_backend_ids[layer];
-            if (owner >= 0 && owner < sched->n_backends - 1 && ggml_backend_supports_op(sched->backends[owner], tensor)) {
+            if (owner >= 0 && owner < sched->n_backends - 1 && ggml_backend_supports_op(sched->backends[owner], tensor) &&
+                    ggml_backend_offload_op(sched->backends[owner], tensor)) {
                 SET_CAUSE(tensor, "1.moe-layer");
                 return owner;
             }

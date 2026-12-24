@@ -1,10 +1,10 @@
-// Opt-in AI+ unit SIMD path of the CPU backend (GGML_CPU_AI4_AVX2=1, ggml-cpu/ai4-avx2.cpp) against the default reference
+// AI+ unit SIMD path of the CPU backend (default on, ggml-cpu/ai4-avx2.cpp) against the GGML_CPU_AI4_AVX2=0 reference
 // path (slab dequantize + inverse rotation + f32 dot), on Flash-Next expert shapes (K = 2560, M = 640):
 //  - the AVX2 AIT2P_U pair-table levels are bit-exact to aik_dequantize_slab_rotated_c (C == 0);
 //  - MUL_MAT (1, 5, 9, 17 activation rows) and MUL_MAT_ID (4 experts, 3 used: 3 tokens with a broadcast src1 row and one
 //    id = -1; 12 tokens with one src1 row per slot, > 8 pairs per expert, ids -1 and n_expert) for AIT2/3/4/5_U, AIT2P_U
 //    and AIT2/3/4_U2: every output within 2e-5 of max |reference| (float summation order differs); the 512-K row-scale
-//    U2 type (not covered) and the flag unset give the reference bytes exactly. dst is NaN-filled before every run.
+//    U2 type (not covered) and GGML_CPU_AI4_AVX2=0 give the reference bytes exactly. dst is NaN-filled before every run.
 //   test-ai4-avx2 [bench reps]: also times MUL_MAT_ID decode (8 experts, 8 used, 1 and 4 tokens) on both paths.
 //   test-ai4-avx2 reps threads ink: AIT3_U / AIT4_U on the Inkling 2 Mini expert shapes, 1..16 rows per expert.
 #include "ggml.h"
@@ -26,7 +26,7 @@ static void set_flag(bool on) {
 #ifdef _WIN32
     _putenv_s("GGML_CPU_AI4_AVX2", on ? "1" : "0");
 #else
-    if (on) { setenv("GGML_CPU_AI4_AVX2", "1", 1); } else { unsetenv("GGML_CPU_AI4_AVX2"); }
+    if (on) { unsetenv("GGML_CPU_AI4_AVX2"); } else { setenv("GGML_CPU_AI4_AVX2", "0", 1); }
 #endif
 }
 

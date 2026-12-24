@@ -569,6 +569,8 @@ struct common_params_speculative {
     // True when a built-in MTP family default was applied automatically (no explicit user spec choice).
     bool        auto_family_default         = false;
     bool        auto_coverage_rule          = false; // the family drops its default drafter when few experts are on the card
+    bool        auto_file_default           = false; // a drafter file found beside the model was switched on by the arch table
+    bool        default_dropped             = false; // the memory fit removed a defaulted drafter
 
     // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
     // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).
@@ -1465,6 +1467,7 @@ struct common_gguf_info {
     uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
     uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
     uint32_t             n_layer_nextn       = 0;                            // <arch>.nextn_predict_layers, 0 if unknown/absent
+    uint32_t             n_expert            = 0;                            // <arch>.expert_count, 0 for a dense model
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
     uint32_t             n_head_kv           = 0;                            // <arch>.attention.head_count_kv (scalar or first entry), 0 if unknown
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent
@@ -1529,10 +1532,47 @@ int32_t common_context_n_batch(const common_params & params);
 
 bool common_params_should_fit_device_memory(const common_params & params);
 
+// What one memory-fit run gave. A drafter that was switched on by default must never cost any of these (V1 FIT).
+struct common_fit_outcome {
+    bool     success         = false; // the fit ran and proved its margin
+    uint32_t n_ctx           = 0;
+    int32_t  n_gpu_layers    = -1;    // -1 = all
+    size_t   n_tbo           = 0;     // buffer type overrides (tensors kept off the card)
+    uint32_t n_cpu_moe       = 0;     // expert layers kept in host memory by the fit's placement
+    bool     moe             = false; // routed experts: only the GPU layer count may cost the drafter (host experts are normal)
+};
+
+// true: nothing left the card against what was asked for. Context counts only when it was asked for (n_ctx_asked > 0); for
+// a model with experts only the GPU layers count.
+bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked);
+// true: `a` keeps more on the card than `b` under the same rules (or b failed and a did not)
+bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked);
+
+// The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
+enum common_fit_drafter_rung {
+    COMMON_FIT_RUNG_UBATCH, // price the prompt ubatch at 512 rows (only when something is priced above that)
+    COMMON_FIT_RUNG_DROP,   // drop the defaulted drafter
+};
+std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512);
+
+enum common_fit_drafter_choice {
+    COMMON_FIT_DRAFTER_KEPT,         // fits as it is
+    COMMON_FIT_DRAFTER_KEPT_UBATCH,  // fits with the smaller ubatch
+    COMMON_FIT_DRAFTER_DROPPED,
+    COMMON_FIT_DRAFTER_KEPT_NO_GAIN, // does not fit, but dropping it keeps nothing more on the card
+};
+// Walks the rungs. `fit(rung)` refits from the pre-fit state with that rung applied (DROP keeps the
+// smaller ubatch) and returns the outcome. After DROPPED / KEPT_UBATCH the last call
+// of `fit` is the chosen one; after KEPT_NO_GAIN the caller must redo the first fit.
+common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & first, uint32_t n_ctx_asked,
+        int32_t ngl_asked, size_t n_tbo_asked, const std::vector<common_fit_drafter_rung> & rungs,
+        const std::function<common_fit_outcome(common_fit_drafter_rung)> & fit);
+
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams,
         bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr,
-        bool * auto_dflash2_fit_ok_out = nullptr, bool * force_moe_arena_off_out = nullptr);
+        bool * auto_dflash2_fit_ok_out = nullptr, bool * force_moe_arena_off_out = nullptr,
+        common_fit_outcome * outcome_out = nullptr);
 
 // Generalized QSA CLOCK paged KV capability & auto-sized GPU page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
 bool     common_gguf_qsa_clock_capable(const common_gguf_info & info);
