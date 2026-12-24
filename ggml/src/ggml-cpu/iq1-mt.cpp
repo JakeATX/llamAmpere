@@ -9,6 +9,7 @@
 #include "../ggml-common.h"
 #include "ggml-cpu-impl.h"
 #include "quants.h"
+#include "../ggml-cuda/moe-iq-rows.h"   // the host pool's grouped IQ2_XXS rows, header only
 
 #include <cmath>
 #include <cstdlib>
@@ -277,7 +278,28 @@ static bool iq1_mt_on() {
     return true;
 }
 
+// IQ2_XXS on the CPU backend (opt-in GGML_CPU_IQ2_MT=1): the pool's row kernel, bit-identical to ggml's one-row dot
+static bool iq2_mt_on() {
+#if defined(MOE_IQ_ROWS)
+    const char * e = getenv("GGML_CPU_IQ2_MT");   // read per call so one process can A/B both paths
+    if (!e || strcmp(e, "1") != 0) {
+        return false;
+    }
+    static const bool logged = [] {
+        GGML_LOG_INFO("ggml-cpu: IQ2_XXS multi-token row kernel engaged (GGML_CPU_IQ2_MT)\n");
+        return true;
+    }();
+    (void) logged;
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool ggml_cpu_mt_on(enum ggml_type type) {
+    if (type == GGML_TYPE_IQ2_XXS) {
+        return iq2_mt_on();
+    }
     if (type == GGML_TYPE_MXFP4) {
         return ggml_cpu_mxfp4_mt_on();
     }
@@ -289,6 +311,30 @@ bool ggml_cpu_mt_rows(enum ggml_type type, const void * w, size_t row_bytes, int
     if (type == GGML_TYPE_MXFP4) {
         return ggml_cpu_mxfp4_rows(w, row_bytes, n_rows, n, nt, vy, o);
     }
+#if defined(MOE_IQ_ROWS)
+    if (type == GGML_TYPE_IQ2_XXS) {
+        if (nt < 1 || nt > 8) {
+            return false;
+        }
+        if (nt == 1) {   // nothing to share
+            for (int64_t r = 0; r < n_rows; ++r) {
+                ggml_vec_dot_iq2_xxs_q8_K(n, &o[0][r], 0, (const char *) w + (size_t) r*row_bytes, 0, vy[0], 0, 1);
+            }
+            return true;
+        }
+        // groups of 4 (8 tokens exceed the registers), over row tiles that stay in L2
+        for (int64_t a = 0; a < n_rows; a += 64) {
+            const int64_t b = a + 64 < n_rows ? a + 64 : n_rows;
+            for (int t = 0; t < nt; t += 4) {
+                const int m = nt - t < 4 ? nt - t : 4;
+                float * out[4];
+                for (int j = 0; j < m; ++j) { out[j] = o[t + j] + a; }
+                moe_iq::get(type, m)((const char *) w, row_bytes, a, b, n/QK_K, (const block_q8_K * const *) vy + t, out, 0);
+            }
+        }
+        return true;
+    }
+#endif
 #if IQ1_MT
     if (nt < 1 || nt > 8 || (type != GGML_TYPE_IQ1_S && type != GGML_TYPE_IQ1_M)) {
         return false;

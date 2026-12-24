@@ -1,4 +1,4 @@
-// Multi-token rows (MXFP4: GGML_CPU_MXFP4_MT=1; IQ1_S / IQ1_M: GGML_CPU_IQ1_MT=1) against the one-row kernel, bit for bit, on the CPU backend's MUL_MAT_ID
+// Multi-token rows (MXFP4: GGML_CPU_MXFP4_MT=1; IQ1_S / IQ1_M: GGML_CPU_IQ1_MT=1; IQ2_XXS: GGML_CPU_IQ2_MT=1) against the one-row kernel, bit for bit, on the CPU backend's MUL_MAT_ID
 // and (CUDA builds; no GPU is used) on the host expert pool.
 //   test-mxfp4-mt                 identity checks
 //   test-mxfp4-mt <reps> <threads> time old / new in ABBA order at 1, 2, 4, 8 tokens over 400 MB of experts (cold)
@@ -40,7 +40,7 @@ static void fill_mx(uint8_t * p, size_t nbytes) {   // blocks of 1 exponent byte
 
 static ggml_type g_type = GGML_TYPE_MXFP4;
 
-static const char * flag() { return g_type == GGML_TYPE_MXFP4 ? "GGML_CPU_MXFP4_MT" : "GGML_CPU_IQ1_MT"; }
+static const char * flag() { return g_type == GGML_TYPE_MXFP4 ? "GGML_CPU_MXFP4_MT" : g_type == GGML_TYPE_IQ2_XXS ? "GGML_CPU_IQ2_MT" : "GGML_CPU_IQ1_MT"; }
 
 // weights of g_type: MXFP4 blocks have 32 values, IQ1 blocks 256
 static void fill_weights(void * p, size_t nbytes) {
@@ -54,7 +54,7 @@ static void fill_weights(void * p, size_t nbytes) {
             const uint16_t ends[5] = { 0x0000, 0x0001, 0x7bff, 0xfbff, 0x7c00 };   // 0, subnormal, +-max, inf
             d = ends[rng() % 5];
         }
-        if (g_type == GGML_TYPE_IQ1_S) {
+        if (g_type == GGML_TYPE_IQ1_S || g_type == GGML_TYPE_IQ2_XXS) {   // leading fp16 scale
             memcpy(b + off, &d, 2);
         } else {   // IQ1_M: the fp16 is split over the top nibbles of the four scale words (last 8 bytes)
             for (int j = 0; j < 4; ++j) {
@@ -115,10 +115,10 @@ static bool scalar_case(int64_t K, int64_t M, int threads) {
                     ggml_fp16_t d;
                     memcpy(&d, blk, 2);
                     for (int j = 0; j < 32; ++j) { xf[b*32 + j] = (float) (int8_t) blk[2 + j]*ggml_fp16_to_fp32(d); }
-                } else {                      // fp32 d, 256 int8, sums: value = q / d
+                } else {                      // fp32 d, 256 int8, sums: value = q * d
                     float d;
                     memcpy(&d, blk, 4);
-                    for (int j = 0; j < 256; ++j) { xf[b*256 + j] = (float) (int8_t) blk[4 + j]/d; }
+                    for (int j = 0; j < 256; ++j) { xf[b*256 + j] = (float) (int8_t) blk[4 + j]*d; }
                 }
             }
             for (int64_t r = 0; r < M; ++r) {
@@ -399,7 +399,7 @@ int main(int argc, char ** argv) {
     const int threads = argc > 2 ? std::max(1, atoi(argv[2])) : 4;
     ggml_cpu_init();
     bool ok = true;
-    const std::vector<ggml_type> types = { GGML_TYPE_MXFP4, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M };
+    const std::vector<ggml_type> types = { GGML_TYPE_MXFP4, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS };
     for (ggml_type type : types) {
         g_type = type;
         if (!reps) {
@@ -434,6 +434,7 @@ int main(int argc, char ** argv) {
         }
         for (ggml_type type : types) {
             g_type = type;
+            if (type == GGML_TYPE_IQ2_XXS) { continue; }   // CPU backend only: the pool has its own grouped IQ2 rows
             if (reps) { pool_cold(*p, threads, reps); } else { ok &= pool_checks(*p); }
         }
     }

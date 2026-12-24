@@ -1728,8 +1728,9 @@ bool moe_cs_register_layer(int layer, const moe_cs_role roles[3]) {
         if (s.avx512 && t == GGML_TYPE_IQ3_XXS) { m.dot = dot_iq3_xxs_q8_K_512; }
 #endif
         m.vec_type = tr->vec_dot_type;
-        // (MXFP4 takes rows up to 16384 activations)
-        m.mt = m.r.n_in <= 16384 && ggml_cpu_mt_on(t);
+        // (MXFP4 takes rows up to 16384 activations). IQ2_XXS stays out: the pool has its own grouped rows for it
+        // (GGML_MOE_CPU_SPLIT_ROWS) and an AVX-512 one-row kernel whose float order the CPU backend's kernel differs from
+        m.mt = m.r.n_in <= 16384 && t != GGML_TYPE_IQ2_XXS && ggml_cpu_mt_on(t);
         for (int nt = 1; nt <= s.group_tokens; ++nt) {
             if (s.iq_rows && m.vec_type == GGML_TYPE_Q8_K) {
                 m.rows[nt] = moe_cs_get_kernels().iq_get(m.r.type, nt, s.iq_variant, s.avx512);
