@@ -1205,8 +1205,9 @@ bool common_speculative_apply_model_default(common_params & params) {
                     spec.draft.draft_temp_scale = 0.85f;
                 }
                 // Built-in 64K draft shortlist with 8,192 live hot slots (auto:glim64h, compiled in; draft side only, the
-                // target still scores its full head). 6-seed ABBA at 95.6K: draft 4.21 -> 3.09 ms/round, +12% decode.
-                // LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head.
+                // target still scores its full head). 6-seed ABBA at 95.6K (3090 Ti 350 W): draft 5.05 -> 3.9 ms/round, +2.5%
+                // decode exact, +7.9% on top of it with mode-biased accept. LLAMA_GLIMMER_DRAFT_VOCAB=0 or
+                // --spec-draft-vocab-map none keeps the full head.
                 if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
                         spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0 && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_VOCAB")) {
                     spec.draft.vocab_map = "auto:glim64h";
@@ -1224,6 +1225,14 @@ bool common_speculative_apply_model_default(common_params & params) {
                     draft_q4u = "on (drafter only: the target has no Q4_K)";
                 }
                 LOG_INF("speculative: Muse Glimmer DFlash 2 drafter Q4U: %s (LLAMA_GLIMMER_DRAFT_Q4U=0 disables)\n", draft_q4u);
+                // Strict mode-biased accept (kappa 3.0 bound, p/3 <= p_mb <= 3p) is the Glimmer DFlash 2 default, as with MTP and
+                // DSpark: 6-seed ABBA at 95.6K with the 64K list, 84.17 -> 90.78 tok/s (6/6 seeds up), mean KL(p||p_mb) 0.010 per
+                // drafted position. --no-spec-mb-mtp keeps exact acceptance.
+                if (!params.sampling.spec_lossy_explicit && !params.sampling.spec_lossy) {
+                    params.sampling.spec_lossy = true;
+                    LOG_INF("FYI: mode-biased accept (--spec-mb-mtp, kappa %.1f) is on by default with the Muse Glimmer DFlash 2 "
+                            "drafter. To turn it off: --no-spec-mb-mtp\n", (double) params.sampling.spec_mb_kappa);
+                }
                 LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
                         "n-max %d, sampling %s, tscale %.2f, cost_ema %s, vocab map %s\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max,

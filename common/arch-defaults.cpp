@@ -419,7 +419,7 @@ R"ARCHJSON(
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
       "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default; Glimmer SJ-KVaRN 4/4 is opt-in again (24 GB f16 fits 110K with the drafter)"},
       "spec": null,
-      "spec_note": "no auto drafter: the DFlash 2 drafter is passed with -md; with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The built-in 64K draft vocab shortlist (auto:glim64h, 8,192 live hot slots, same-type compact draft head; draft 4.21 -> 3.09 ms/round) is default ON with it; LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head",
+      "spec_note": "no auto drafter: the DFlash 2 drafter is passed with -md; with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The built-in 64K draft vocab shortlist (auto:glim64h, 8,192 live hot slots, same-type compact draft head; draft 4.21 -> 3.09 ms/round) is default ON with it; LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head. Strict mode-biased accept (kappa 3.0) is default ON with the DFlash 2 drafter (64K list: 84.17 -> 90.78 tok/s 6-seed ABBA at 95.6K, 3090 Ti 350 W); --no-spec-mb-mtp keeps exact acceptance",
       "parallel": 1,
       "env_on": [
         {"env": "GGML_CUDA_S4G64_ACT_SHARE", "off": "0", "why": "one D*H64 + A8 writer per shared activation (ffn gate/up), bit-exact (greedy 256/256 tokens identical)"},
@@ -435,7 +435,7 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"}
       ],
       "watch": [
-        {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales), no KLD run yet: gate before default"},
+        {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales); KLD vs off (N=8, ub 8 verify widths) UD-IQ4_XS 0.001937, Meta INT4 0.001552: about 2x the ~0.0008 rounding bar, a speed-vs-KLD trade for Jake, not a default"},
         {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4 on a Q4_K target: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open. Already on by default for the Q4_K DFlash 2 drafter when the target has no Q4_K (spec-defaults.cpp, draft only)"},
         {"env": "LLAMA_G15_Q4U_S4_COMPACT",    "why": "Q4U packed at upload: peak VRAM -1,176 MiB, KLD 0.000000 vs lazy; 6-seed ABBA pending"},
         {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
