@@ -385,35 +385,60 @@ static double time_ms(ggml_backend_t backend, graph & g, const bool tc, const in
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
 
+struct bench_config {
+    const char * name;
+    int n_experts, n_used;
+    routing route;
+    bool both;     // gate/up and down shapes, else gate/up only
+    int min_rows;  // smallest token count timed
+};
+
 static int bench(ggml_backend_t backend) {
     // "up": k=2048 -> m=1024, one activation row per token; "down": k=1024 -> m=2048, one row per route
+    static const bench_config configs[] = {
+        { "e64u6",     64, 6, ROUTE_RANDOM, true,   32 },
+        { "e256u8",   256, 8, ROUTE_RANDOM, false, 128 },
+        { "e64u6hot",  64, 6, ROUTE_HOT,    false, 512 },
+    };
     const int rows[] = { 32, 128, 512, 2048 };
-    for (const ggml_type type : types) {
-        for (int down = 0; down < 2; ++down) {
-            for (const int n : rows) {
-                const shape s = { down ? 1024 : 2048, down ? 2048 : 1024, 64, 6, n, down == 0, ROUTE_RANDOM };
-                const problem p = make_problem(type, s, false, 2);
-                graph g(backend, p);
-                const int reps = n <= 128 ? 40 : n <= 512 ? 20 : 8;
-                time_ms(backend, g, false, 2);
-                time_ms(backend, g, true, 2);
-                std::vector<double> a, b;
-                for (int round = 0; round < 5; ++round) { // old and new in turns
-                    a.push_back(time_ms(backend, g, false, reps));
-                    b.push_back(time_ms(backend, g, true, reps));
+    int bad = 0;
+    for (const bench_config & c : configs) {
+        for (const ggml_type type : types) {
+            for (int down = 0; down < (c.both ? 2 : 1); ++down) {
+                for (const int n : rows) {
+                    if (n < c.min_rows) {
+                        continue;
+                    }
+                    const shape s = { down ? 1024 : 2048, down ? 2048 : 1024, c.n_experts, c.n_used, n, down == 0, c.route };
+                    const problem p = make_problem(type, s, false, 2);
+                    graph g(backend, p);
+                    const int reps = n <= 128 ? 30 : n <= 512 ? 15 : 6;
+                    time_ms(backend, g, false, 2);
+                    time_ms(backend, g, true, 2);
+                    const int64_t before = ggml_backend_cuda_iq_moe_tc_launches();
+                    std::vector<double> a, b;
+                    for (int round = 0; round < 5; ++round) { // old and new in turns
+                        a.push_back(time_ms(backend, g, false, reps));
+                        b.push_back(time_ms(backend, g, true, reps));
+                    }
+                    const bool valid = ggml_backend_cuda_iq_moe_tc_launches() - before == 5 * reps;
+                    bad += !valid;
+                    std::sort(a.begin(), a.end());
+                    std::sort(b.begin(), b.end());
+                    printf("%s %-8s %-8s %-4s tokens=%-4d old %.3f ms [%.3f..%.3f] new %.3f ms [%.3f..%.3f] ratio %.2fx\n",
+                        valid ? "BENCH" : "BENCH-INVALID", c.name, ggml_type_name(type), down ? "down" : "up", n,
+                        a[2], a[0], a[4], b[2], b[0], b[4], a[2] / b[2]);
+                    fflush(stdout);
                 }
-                std::sort(a.begin(), a.end());
-                std::sort(b.begin(), b.end());
-                printf("BENCH %-8s %-4s tokens=%-4d old %.3f ms [%.3f..%.3f] new %.3f ms [%.3f..%.3f] ratio %.2fx\n",
-                    ggml_type_name(type), down ? "down" : "up", n, a[2], a[0], a[4], b[2], b[0], b[4], a[2] / b[2]);
-                fflush(stdout);
             }
         }
     }
-    return 0;
+    return bad ? 1 : 0;
 }
 
 int main(int argc, char ** argv) {
+    // a captured CUDA graph replays whatever path was recorded, so the switch would have no effect on later computes
+    set_env("GGML_CUDA_DISABLE_GRAPHS", "1");
     ggml_backend_t backend = ggml_backend_cuda_init(0);
     if (backend == nullptr) {
         fprintf(stderr, "no CUDA device\n");
