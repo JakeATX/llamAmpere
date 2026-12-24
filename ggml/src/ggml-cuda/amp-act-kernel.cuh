@@ -1,0 +1,117 @@
+#pragma once
+// Kernel of amp-act.cu (also built by the lane's microbench).
+#include "amp-mv.cuh"
+
+// Thread i holds values 4i..4i+3, eight neighbours hold one 32-value group. norm needs the sum over the row, so it runs as
+// one block; quantization alone is spread over blocks.
+template <int NT, int VPT, int fmt, bool norm>
+__launch_bounds__(NT, 1)
+static __global__ void amp_act_kernel(const float * __restrict__ x, const float * __restrict__ mul, const float eps,
+                                      float * __restrict__ dst, char * __restrict__ act, const int K) {
+    const int tid = threadIdx.x;
+    const int i0  = norm ? tid : (int) blockIdx.x*NT + tid;
+    const int n4  = K/4;
+    float4 v[VPT];
+    float4 m[VPT];
+    float  sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < VPT; ++r) {
+        const int i = i0 + r*NT;
+        v[r] = m[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < n4) {
+            v[r] = ((const float4 *) x)[i];
+            if constexpr (norm) {
+                m[r] = ((const float4 *) mul)[i]; // requested with x: one global latency, not two
+            }
+        }
+    }
+    if constexpr (norm) {
+#pragma unroll
+        for (int r = 0; r < VPT; ++r) {
+            sum += v[r].x*v[r].x + v[r].y*v[r].y + v[r].z*v[r].z + v[r].w*v[r].w;
+        }
+        sum = warp_reduce_sum<32>(sum);
+        __shared__ float s[NT/32];
+        const int warp = tid / 32;
+        if (tid % 32 == 0) {
+            s[warp] = sum;
+        }
+        __syncthreads();
+        // every warp adds up all warps' sums: NT/32 <= 32 values, one per lane
+        sum = tid % 32 < NT/32 ? s[tid % 32] : 0.0f;
+        sum = warp_reduce_sum<32>(sum);
+        const float scale = rsqrtf(sum / K + eps);
+#pragma unroll
+        for (int r = 0; r < VPT; ++r) {
+            v[r].x = scale*v[r].x*m[r].x;
+            v[r].y = scale*v[r].y*m[r].y;
+            v[r].z = scale*v[r].z*m[r].z;
+            v[r].w = scale*v[r].w*m[r].w;
+            const int i = i0 + r*NT;
+            if (i < n4) {
+                ((float4 *) dst)[i] = v[r];
+            }
+        }
+    }
+    if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
+#pragma unroll
+        for (int r = 0; r < VPT; ++r) {
+            const int  i  = i0 + r*NT;
+            const int  b  = i / 8;  // 32-value group
+            const int  l  = i % 8;
+            const bool ok = i < n4;
+            float amax = fmaxf(fmaxf(fabsf(v[r].x), fabsf(v[r].y)), fmaxf(fabsf(v[r].z), fabsf(v[r].w)));
+            amax = warp_reduce_max<8>(amax);
+            const float d = amax / 127.0f;
+            const int q0 = amax == 0.0f ? 0 : (int) roundf(v[r].x / d);
+            const int q1 = amax == 0.0f ? 0 : (int) roundf(v[r].y / d);
+            const int q2 = amax == 0.0f ? 0 : (int) roundf(v[r].z / d);
+            const int q3 = amax == 0.0f ? 0 : (int) roundf(v[r].w / d);
+            const uint32_t q = (uint32_t) (q0 & 0xff) | ((uint32_t) (q1 & 0xff) << 8) | ((uint32_t) (q2 & 0xff) << 16) | ((uint32_t) (q3 & 0xff) << 24);
+            if constexpr (fmt == GGML_CUDA_AMP_FMT_K64) {
+                // float on purpose: the int warp_reduce_sum adds all 32 lanes on Ampere, whatever its width
+                const float qs = warp_reduce_sum<8>((float) (q0 + q1 + q2 + q3));
+                if (ok) {
+                    ((uint32_t *) act)[(b/2)*16 + (l/2)*4 + (b & 1)*2 + (l & 1)] = q;
+                    if (l == 0) {
+                        float * f = (float *) (act + K) + (b/2)*4 + (b & 1);
+                        f[0] = d;
+                        f[2] = 0.5f*d*qs;
+                    }
+                }
+            } else if constexpr (fmt == GGML_CUDA_AMP_FMT_IQ32) {
+                if (ok) {
+                    char * p = act + 32*b + 8*(l & 3) + (l >> 2);
+                    p[0] = (char) q0;
+                    p[2] = (char) q1;
+                    p[4] = (char) q2;
+                    p[6] = (char) q3;
+                    if (l == 0) {
+                        ((float *) (act + K))[b] = d;
+                    }
+                }
+            } else {
+                if (ok) {
+                    char * win = act + 40*b;
+                    const int o = ((34*b) & 7) + 2; // the 32 values start here in the window, on 2 bytes
+                    uint16_t * p = (uint16_t *) (win + o + 4*l);
+                    p[0] = (uint16_t) q;
+                    p[1] = (uint16_t) (q >> 16);
+                    if (l == 0) {
+#pragma unroll
+                        for (int z = 0; z < 8; z += 2) {
+                            if (z < o) { *(uint16_t *) (win + z) = 0; }
+                        }
+                        ((float *) (act + (K/32)*40))[b] = d;
+                    }
+                    if (l == 7) {
+#pragma unroll
+                        for (int z = 34; z < 40; z += 2) {
+                            if (z >= o + 32) { *(uint16_t *) (win + z) = 0; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

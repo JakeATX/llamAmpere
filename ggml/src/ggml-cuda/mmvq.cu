@@ -5,6 +5,7 @@
 #include <vector>
 #include "mmvq.cuh"
 #include "mmvq-kqrows.cuh"
+#include "amp-mv.cuh"
 #include "mmvq-q8dense.cuh"
 #include "convrot.cuh"
 #include "quantize.cuh"
@@ -4095,6 +4096,11 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ABORT("q8p: unsupported MMVQ path on planar Q8_0 tensor '%s' (fusion=%d, ids=%d, ne11=%lld)",
                 src0->name, fusion != nullptr ? 1 : 0, ids != nullptr ? 1 : 0, (long long) ne11);
         }
+    }
+
+    // [AMP_MV] one-column plain weights on Ampere (amp-mv.cuh; GGML_CUDA_AMP_MV=0 = off)
+    if (!ids && !convrot && ne11 == 1 && !q8p_src0 && !q8p_gate && !q8p_sh && ggml_cuda_amp_mv_try(ctx, src0, src1, dst, fusion)) {
+        return;
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
