@@ -6,7 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 
-static bool amp_q8s_on() {
+bool ggml_cuda_amp_q8s_on() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AMP_Q8S");
         return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
@@ -22,7 +22,7 @@ static void amp_q8s_run(const q8a16_args & a, const int nb, const uint32_t block
 }
 
 bool ggml_cuda_amp_q8s_launch(const int T, q8a16_args & a, const int nb, const int64_t rows, cudaStream_t stream) {
-    if (rows > 320 || nb < 32 || nb % 8 != 0 || a.ids != nullptr || T < 1 || T > 8 || !amp_q8s_on()) {
+    if (rows > 320 || nb < 32 || nb % 8 != 0 || a.ids != nullptr || T < 1 || T > 8 || !ggml_cuda_amp_q8s_on()) {
         return false;
     }
     uint32_t blocks = 0;

@@ -13,6 +13,7 @@
 //     barriers so nvcc -use_fast_math emits the exact same instructions as binbcast.cu / unary.cu / chain.cu
 //     (0 ULP bit-identical across T = 1..8).
 
+#include "amp-q8s.cuh"
 #include "gdn-gates-q4p.cuh"
 #include "gdn-gates-fast.cuh"
 #include "mmvq.cuh"
@@ -99,7 +100,7 @@ static __device__ __forceinline__ void q4p_q8a16_cvt4(const int q, float * f) {
     f[3] = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7543)) - 8388736.0f;
 }
 
-// One warp (NWARPS=1, bit-identical to k_q8a16) or 4 warps (NWARPS=4, 4x HBM latency hiding) per output row.
+// One warp (NWARPS=1, bit-identical to k_q8a16), 4 or 8 warps per output row (one warp needs 12.7 us to walk 5120 values, whatever the row count).
 template <int T, int NWARPS = 1>
 static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 2) q4p_gdn_gates_q8a16_kernel(
         const block_q8_0 * __restrict__ w_alpha,
@@ -116,7 +117,7 @@ static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 2) q4p_gdn_gates_q8
         const int                       nrows) {
     static_assert(WARP_SIZE == 32, "gdn-gates-q4p requires 32-lane warps");
     static_assert(T >= 1 && T <= Q4P_GDNG_MAX_T, "gdn-gates-q4p: unsupported T");
-    static_assert(NWARPS == 1 || NWARPS == 4, "gdn-gates-q4p: unsupported NWARPS");
+    static_assert(NWARPS == 1 || NWARPS == 4 || NWARPS == 8, "gdn-gates-q4p: unsupported NWARPS");
 
     const bool is_beta = (int) blockIdx.x >= nrows;
     const int  row     = is_beta ? (int) blockIdx.x - nrows : (int) blockIdx.x;
@@ -451,11 +452,17 @@ static void q4p_gdn_gates_launch_q8a16(
         int                nrows) {
     static const int nw_cfg = [] {
         const char * e = getenv("GGML_CUDA_Q4P_GDNG_A16_NW");
-        if (!e || !*e) return 1;
-        return atoi(e) == 4 ? 4 : 1;
+        if (!e || !*e) return 0;
+        return atoi(e) == 8 ? 8 : atoi(e) == 4 ? 4 : 1;
     }();
+    const int nw = nw_cfg ? nw_cfg : ggml_cuda_amp_q8s_on() ? 8 : 1;
     const dim3 grid((unsigned) (2 * nrows), 1, 1);
-    if (nw_cfg == 4 && nb >= 64) {
+    if (nw == 8 && nb >= 64) {
+        const dim3 block(WARP_SIZE, 8, 1);
+        q4p_gdn_gates_q8a16_kernel<T, 8><<<grid, block, 0, stream>>>(
+            w_alpha, w_beta, y_f32, dt, a, gate, beta,
+            nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, nrows);
+    } else if (nw == 4 && nb >= 64) {
         const dim3 block(WARP_SIZE, 4, 1);
         q4p_gdn_gates_q8a16_kernel<T, 4><<<grid, block, 0, stream>>>(
             w_alpha, w_beta, y_f32, dt, a, gate, beta,

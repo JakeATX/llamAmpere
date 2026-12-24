@@ -2,7 +2,7 @@
 // (amp-mt.cuh), prompt mat-muls (amp-mm.cuh), decode and prompt attention (amp-attn.cuh, amp-fa.cuh).
 //
 // Every case runs a small graph on the GPU backend twice, in forked children (the switches are read once per process): with
-// GGML_CUDA_AMP_MV, _MT, _MM, _ATTN and _FA = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
+// GGML_CUDA_AMP_MV, _MT, _MM, _Q8S, _ATTN and _FA = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
 // it has no activation quantization. Reported per output: NMSE of the old path, of the new path and of the CPU backend with the
 // quantized weights. One product (mv, glu) fails if the new NMSE is more than 1% above the old one: both quantize the same activation.
 // The outputs of a layer sit behind several quantizations whose roundings differ, so one case scatters by +-25%: they fail together,
@@ -83,6 +83,11 @@ static std::vector<test_def> cases() {
     }
     const int heads[][2] = { { 4, 7 }, { 8, 3 }, { 8, 4 }, { 2, 8 }, { 1, 1 }, { 16, 1 }, { 32, 1 }, { 3, 5 } };
     int m = 0;
+    for (int64_t n : { 1, 2, 3, 4, 8 }) { // few rows: gates and small projections
+        for (int64_t rows : { 1, 48, 300 }) {
+            out.push_back({ "mv", GGML_TYPE_Q8_0, rows == 300 ? 2048 : 5120, rows, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
+        }
+    }
     for (int64_t D : { 64, 128 }) {
         for (int64_t cells : { 256, 1024, 7424, 20480 }) {
             for (const auto & h : heads) {
@@ -292,7 +297,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 
 static int g_engaged = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_Q8S]")) {
         ++g_engaged;
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
@@ -321,6 +326,7 @@ static bool child(const char * amp, const char * path, int & engaged) {
             setenv("GGML_CUDA_AMP_MM", amp, 1);
             setenv("GGML_CUDA_AMP_ATTN", amp, 1);
             setenv("GGML_CUDA_AMP_FA", amp, 1);
+            setenv("GGML_CUDA_AMP_Q8S", amp, 1);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
