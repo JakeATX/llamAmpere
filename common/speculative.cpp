@@ -1312,8 +1312,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         const int m = s.last;
-        const double v = (double) n_tokens / (double) round_ms;
-        s.tpm[m] = s.n[m] == 0 ? v : s.tpm[m] + 0.05 * (v - s.tpm[m]);
+        s.tok[m] = s.tok[m] * 0.995 + (double) n_tokens;
+        s.ms[m]  = s.ms[m]  * 0.995 + (double) round_ms;
+        s.tpm[m] = s.tok[m] / s.ms[m];
         s.n[m]  += 1;
     }
 
@@ -1442,10 +1443,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<common_spec_xtree_suffix> xtree_sfx;
     common_lattice_cost                   xtree_cost;
     uint64_t xtree_n_built = 0, xtree_rows_sum = 0;
-    // tree-or-chain selector (LLAMA_SPEC_XTREE_SELECT, default on): tokens per ms of tree rounds vs plain chain rounds
-    // (EMA over earlier rounds only, so the choice never sees this round's draws); alternate until both have 16 rounds,
-    // then the better mode, with the other one every 32nd round to keep its estimate fresh
+    // tree-or-chain selector (LLAMA_SPEC_XTREE_SELECT, default on): tokens per ms of tree rounds vs plain chain rounds,
+    // as decayed sums of tokens over decayed sums of ms (one round's token count is too noisy for a per-round average),
+    // from earlier rounds only, so the choice never sees this round's draws. Alternate until both have 32 rounds; then
+    // trees only while they beat the chain by 3%, with the other mode every 32nd round to keep its estimate fresh.
     struct xtree_sel_t {
+        double   tok[2]    = { 0.0, 0.0 };
+        double   ms[2]     = { 0.0, 0.0 };
         double   tpm[2]    = { 0.0, 0.0 };
         uint32_t n[2]      = { 0, 0 };
         uint64_t rounds    = 0;
@@ -3366,10 +3370,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     int mode = 1;
                     if (xtree_select) {
                         s.rounds += 1;
-                        if (s.n[0] < 16 || s.n[1] < 16) {
+                        if (s.n[0] < 32 || s.n[1] < 32) {
                             mode = (int) (s.rounds & 1);
                         } else {
-                            mode = s.tpm[1] >= s.tpm[0] ? 1 : 0;
+                            mode = s.tpm[1] > 1.03 * s.tpm[0] ? 1 : 0;
                             if (s.rounds % 32 == 0) {
                                 mode ^= 1;
                             }
