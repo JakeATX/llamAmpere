@@ -2182,6 +2182,10 @@ struct ggml_backend_cuda_context {
 
 #ifdef USE_CUDA_GRAPH
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Guards the structure of cuda_graphs. The thread that computes on this backend may be the prompt pipeline's tail
+    // worker while the main thread already runs graph_optimize for the next ubatch. Only the computing thread adds or
+    // erases entries; graph_optimize looks up with cuda_graph_enabled_peek.
+    std::mutex cuda_graphs_mu;
     // [GRAPHSHARE] topology class -> the executable its graphs share (GGML_CUDA_GRAPH_SHARE=1; empty when off)
     std::unordered_map<uint64_t, std::weak_ptr<ggml_cuda_graph_shared_exec>> graph_share;
 
@@ -2221,6 +2225,7 @@ struct ggml_backend_cuda_context {
     // is ~20 MiB of driver memory (after a checkpoint restore: +24..56 MiB over the fresh fit). Speed only: an erased
     // shape that comes back warms up and captures again.
     size_t supersede_cuda_graphs(const ggml_cuda_graph * keep, uint64_t row_sig, int64_t min_idle_us) {
+        std::lock_guard<std::mutex> graphs_lock(cuda_graphs_mu);
         const int64_t time_now = ggml_time_us();
         size_t n = 0;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
@@ -2236,7 +2241,16 @@ struct ggml_backend_cuda_context {
         return n;
     }
 
+    // whether a graph with this key would run as a CUDA graph; never adds, erases or refreshes an entry
+    bool cuda_graph_enabled_peek(uint64_t graph_key) {
+        std::lock_guard<std::mutex> graphs_lock(cuda_graphs_mu);
+        const auto it = cuda_graphs.find(graph_key);
+        static const bool enabled_by_env = !ggml_cuda_graphs_disabled_by_env();
+        return it != cuda_graphs.end() ? it->second->is_enabled() : enabled_by_env;
+    }
+
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
+        std::lock_guard<std::mutex> graphs_lock(cuda_graphs_mu);
         const int64_t time_now = ggml_time_us();
 
         // sweep every 5s, evicting cuda graphs unused for GGML_CUDA_GRAPH_EVICT_S seconds (default 300):

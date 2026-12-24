@@ -7491,7 +7491,10 @@ static void ggml_backend_cuda_graph_reset_locked(ggml_backend_cuda_context * cud
     ggml_cuda_set_device(cuda_ctx->device);
     CUDA_CHECK(cudaDeviceSynchronize());
 #ifdef USE_CUDA_GRAPH
-    cuda_ctx->cuda_graphs.clear();
+    {
+        std::lock_guard<std::mutex> graphs_lock(cuda_ctx->cuda_graphs_mu);
+        cuda_ctx->cuda_graphs.clear();
+    }
     cuda_ctx->graph_share.clear();  // [GRAPHSHARE] the shared executables went with their last graph
     cuda_ctx->last_graph_eviction_sweep = 0;
 #endif
@@ -7637,7 +7640,10 @@ static bool ggml_backend_cuda_graph_reset_stream(ggml_backend_t backend) {
     });
     ggml_backend_cuda_sync_own_streams(cuda_ctx);
 #ifdef USE_CUDA_GRAPH
-    cuda_ctx->cuda_graphs.clear();
+    {
+        std::lock_guard<std::mutex> graphs_lock(cuda_ctx->cuda_graphs_mu);
+        cuda_ctx->cuda_graphs.clear();
+    }
     cuda_ctx->graph_share.clear();
     cuda_ctx->last_graph_eviction_sweep = 0;
 #endif
@@ -9001,6 +9007,7 @@ static bool ggml_cuda_graph_evict_lru_one(ggml_backend_cuda_context * cuda_ctx, 
     if (cuda_ctx == nullptr) {
         return false;
     }
+    std::lock_guard<std::mutex> graphs_lock(cuda_ctx->cuda_graphs_mu);
     auto lru = cuda_ctx->cuda_graphs.end();
     for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ++it) {
         const ggml_cuda_graph * g = it->second.get();
@@ -27530,7 +27537,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 #ifdef USE_CUDA_GRAPH
     // GGML_CUDA_GRAPH_MAX_ROWS: same rule as graph_compute, so a rejected batch makes no cache entry here either
     const bool use_cuda_graph = !ggml_cuda_graph_rows_reject(cgraph) &&
-        ggml_cuda_graph_set_enabled(cuda_ctx, ggml_cuda_graph_get_key(cgraph));
+        ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_VOLTA &&
+        cuda_ctx->cuda_graph_enabled_peek(ggml_cuda_graph_get_key(cgraph));
 #else
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);
