@@ -6889,7 +6889,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     GGML_ASSERT(!(mask && mask->view_src && ggml_kqpos_input_is(mask->view_src)) && "KQPOS: no views of a position mask");
     if (kqpos) {
         GGML_ASSERT(!kv_rows && !ragged_planes && max_bias == 0.0f && ggml_is_contiguous(mask) &&
-                mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                mask->op_params[0] == k->ne[1] && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
                 mask->ne[0] >= ggml_kqpos_ints(k->ne[1], q->ne[1], 1));
     } else if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32 || mask->type == GGML_TYPE_I64);

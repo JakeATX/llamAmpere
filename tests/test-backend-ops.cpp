@@ -55900,6 +55900,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_flash_attn_ext_kqpos(mode, 128, 2, {16, 1}, kv, nb, mode == 1, types.first, types.second));
                 }
             }
+            // prompt-size ubatch (the widths the graph routes here, LLAMA_KQ_MASKFREE_MIN_ROWS 65)
+            test_cases.emplace_back(new test_flash_attn_ext_kqpos(mode, 128, 2, {16, 1}, 4352, 2048, mode == 1, types.first, types.second));
         }
     }
     // Packed/F16 twins require byte-equal outputs and the usual CPU comparison. Covers native MMA, fused KV,

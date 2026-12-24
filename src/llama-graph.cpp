@@ -160,12 +160,24 @@ static bool llm_graph_kqpos_tree_on() {
     return on;
 }
 
+// LLAMA_KQ_MASKFREE_MIN_ROWS (default 65): fewest ubatch rows that take the descriptor. Decode and verify ubatches keep
+// the dense mask: their table is small (<= 2 MiB at 110K cells) and the dense mask is built once per graph, while the
+// descriptor is expanded per attention node (measured -0.8% decode when every ubatch took it).
+static uint32_t llm_graph_kqpos_min_rows() {
+    static const uint32_t n = [] {
+        const char * e = getenv("LLAMA_KQ_MASKFREE_MIN_ROWS");
+        return e && *e ? (uint32_t) std::max(1, atoi(e)) : 65u;
+    }();
+    return n;
+}
+
 // LLAMA_KQ_MASKFREE (ggml-fa-kqpos.h): whether the KQ mask of this cache for the ubatch is a position descriptor.
 // Only plain caches with one mask stream, no kv_rows and no SJ-KVaRN reader; the ubatch fits the descriptor (at most
-// cparams.kq_maskfree sequences, 1-D positions, causal). Build and reuse both ask here, so they agree.
+// cparams.kq_maskfree sequences, 1-D positions, causal, at least LLAMA_KQ_MASKFREE_MIN_ROWS rows). Build and reuse both
+// ask here, so they agree.
 static bool llm_graph_kqpos_want(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
     if (cparams.kq_maskfree == 0 || !cparams.flash_attn || cparams.training || !cparams.causal_attn || mctx == nullptr ||
-            ubatch.n_tokens == 0 || ubatch.is_ragged() || ubatch.is_pos_2d() || ubatch.n_seqs_unq > cparams.kq_maskfree) {
+            ubatch.n_tokens < llm_graph_kqpos_min_rows() || ubatch.is_ragged() || ubatch.is_pos_2d() || ubatch.n_seqs_unq > cparams.kq_maskfree) {
         return false;
     }
     if (mctx->is_sj_kvarn() || mctx->get_sj_src() != nullptr) {
@@ -318,7 +330,8 @@ static bool can_reuse_kq_mask(
     const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
 
     if (ggml_kqpos_input_is(kq_mask)) {
-        return llm_graph_kqpos_want(mctx, ubatch, cparams) &&
+        return llm_graph_kqpos_want(mctx, ubatch, cparams) && kq_mask->op_params[0] == (int32_t) n_kv &&
+            kq_mask->op_params[2] == (int32_t) n_tokens && kq_mask->op_params[3] == (int32_t) cparams.kq_maskfree &&
             kq_mask->ne[0] == ggml_kqpos_ints(n_kv, n_tokens, cparams.kq_maskfree);
     }
 

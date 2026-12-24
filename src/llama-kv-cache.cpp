@@ -10013,6 +10013,11 @@ bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch
 // The graph only builds it where this fill cannot fail (llm_graph_kqpos_want), so a failure here is a gating bug.
 void llama_kv_cache::set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform) const {
     GGML_ASSERT(ggml_kqpos_input_is(dst) && ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(!block_uniform && "LLAMA_KQ_MASKFREE: block-uniform masks keep the dense table");
+    // a deferred dense fill recorded for a tensor that once sat at this address would overwrite the descriptor
+    kq_mask_deferred_drop(dst);
+    llama_gpu_mask_deferred_drop(dst);
+    llama_pos_mask_deferred_drop(dst);
     const int64_t  n_kv     = dst->op_params[0];
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(dst->op_params[2] == (int32_t) n_tokens && n_tokens > 0 && ubatch->pos && ubatch->seq_id);
@@ -10026,21 +10031,9 @@ void llama_kv_cache::set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(!(!causal_attn && swa_type != LLAMA_SWA_TYPE_NONE && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL));
 
     std::vector<llama_seq_id> q_seq(n_tokens);
-    std::vector<llama_pos>    q_pos(ubatch->pos, ubatch->pos + n_tokens);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         q_seq[i] = ubatch->seq_id[i][0];
         GGML_ASSERT(q_seq[i] >= 0 && (size_t) q_seq[i] < seq_to_stream.size());
-    }
-    if (block_uniform) {
-        // every query of a sequence uses the row of its first token (set_input_kq_mask)
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            for (uint32_t f = 0; f < i; ++f) {
-                if (q_seq[f] == q_seq[i]) {
-                    q_pos[i] = ubatch->pos[f];
-                    break;
-                }
-            }
-        }
     }
     ggml_pos_mask_params p = {};
     p.causal     = causal_attn ? 1 : 0;
@@ -10049,7 +10042,7 @@ void llama_kv_cache::set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ub
     p.n_swa_sink = (int32_t) n_swa_sink;
     std::vector<int32_t> desc;
     const auto cells_of = [&](llama_seq_id seq) -> const llama_kv_cells & { return v_cells.at(seq_to_stream[seq]); };
-    bool ok = llama_pos_mask_build(q_pos.data(), q_seq.data(), n_tokens, n_kv, cells_of, p, desc);
+    bool ok = llama_pos_mask_build(ubatch->pos, q_seq.data(), n_tokens, n_kv, cells_of, p, desc);
     if (ok && tree1seq_live(ubatch)) {
         ok = tree1seq_pos_mask_keep(ubatch, n_kv, p, desc);
     }
