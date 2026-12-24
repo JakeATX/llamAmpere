@@ -18050,6 +18050,21 @@ static int64_t b1_ctx_env(const char * name, int64_t def) {
     return e && *e ? atoll(e) : def;
 }
 
+int64_t llama_context::b1_prompt_min_tokens() const {
+    if (!b1 || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return -1;
+    }
+    if (moe_cache_allocated_bytes() > 0 && !(moe_cache && b1_ctx_env("LLAMA_B1_CTX_CACHE_LEND", 0) != 0)) {
+        return -1;
+    }
+    for (bool extract : cparams.embeddings_layer_inp) {
+        if (extract) {
+            return -1;
+        }
+    }
+    return std::max<int64_t>(1, llama_b1_min_tokens(model));
+}
+
 bool llama_context::b1_kv_scratch_release() {
     if (!b1_kv_backend) {
         b1_kv_views.clear();
@@ -18356,8 +18371,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                     gpu = be.get();
                 }
             }
-            if (model.arch != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
-                why = "only qwen4exp (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
+            if (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_DEEPSEEK41 && !nano_b1_want) {
+                why = "only qwen4exp and deepseek41 (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
             } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 why = "this is a draft (MTP) context; only the main context reads prompts layer-major";
             } else if (n_gpu != 1) {
@@ -18420,7 +18435,25 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     };
 
     // per call: the conditions another component may have changed since construction
-    const bool cache_allocated = moe_cache_allocated_bytes() > 0;
+    bool cache_allocated = moe_cache_allocated_bytes() > 0;
+    if (!nano_b1 && cache_allocated && moe_cache && (int64_t) n_tokens_all >= llama_b1_min_tokens(model) &&
+            b1_ctx_env("LLAMA_B1_CTX_CACHE_LEND", 0) != 0) {
+        // LLAMA_B1_CTX_CACHE_LEND=1: lend the context MoE cache's banks to this layer-major prompt instead of
+        // sending the prompt down the normal path; b1_cache_resume() gives them back and refills them for decode
+        // (the same suspend / resume state as the Nano layer-major prompt, with its step-down and retry)
+        synchronize();
+        b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
+        const size_t lent = moe_cache->suspend();
+        if (lent > 0 || moe_cache_allocated_bytes() == 0) {
+            b1_ctx_moe_suspended = true;
+            sched_need_reserve = true;
+            // [B1R] what the lent cache held, for the routed-only source counts (its slot maps stay while suspended)
+            llama_moe_cache * mc = moe_cache.get();
+            b1->set_lent_cache_probe([mc](const ggml_tensor * w, int64_t e) { return mc->holds(w, e); });
+            cache_allocated = moe_cache_allocated_bytes() > 0;
+            LLAMA_LOG_WARN("%s: [B1LEND] context MoE cache lent for this prompt (%.0f MiB)\n", __func__, lent/1048576.0);
+        }
+    }
     if ((!nano_b1 && cache_allocated) || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
                 [](bool b) { return b; })) {
         if (!b1_off_logged) {
@@ -18529,7 +18562,12 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
     size_t borrow = 0;
     const bool rotating = !nano_b1 && rotate && rotate[0] == '1';
-    const bool packed_ffn = rotating && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
+    // deepseek41: no MoE cache rotation needed (its context cache is lent with LLAMA_B1_CTX_CACHE_LEND), no hot/cold
+    // expert buckets, at most 1024 experts (grouped GEMMs)
+    const bool ffn_arch = (rotating && model.arch == LLM_ARCH_QWEN4EXP) ||
+        (model.arch == LLM_ARCH_DEEPSEEK41 && model.hparams.n_expert <= 1024 &&
+         std::none_of(model.layers.begin(), model.layers.end(), [](const llama_layer & l) { return l.has_moe_bucket_split(); }));
+    const bool packed_ffn = ffn_arch && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
         model.exl3_sides.empty() && model.hadamard_inverses.empty() && n_tokens_all <= (1u << 20) &&
         model.hparams.n_embd <= 65536 && model.hparams.n_expert <= 4096 && model.hparams.n_expert_used() <= 128;
     b1->set_ffn_enabled(packed_ffn);
@@ -19232,6 +19270,10 @@ int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
     if (mtp_ingraph.active && mtp_ingraph.cur_mode == llm_mtp_ingraph_params::MODE_SKIP && mtp_ingraph.cur_crop_carry_only) {
         return std::max<int64_t>(n_out, 1);
     }
+    // deepseek41 crops the last layer's FFN input and mHC output to the output rows (its attention runs on every row)
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        return n_out;
+    }
     // the graph crops the last layer to the output rows before its FFN unless the nextn hidden state needs every row
     return !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ? n_out : n_tok;
 }
@@ -19334,6 +19376,9 @@ void llama_context::b1_cache_resume() {
         b1_mc_suspended = false;
     }
     if (b1_ctx_moe_suspended) {
+        if (b1) {
+            b1->set_lent_cache_probe(nullptr);
+        }
         if (b1 && b1->has_plan()) {
             b1->end(true);
         }
@@ -19389,12 +19434,12 @@ void llama_context::b1_cache_resume() {
                     if (full_sz) {
                         b1_ctx_moe_orig_size = 0;
                     }
-                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
+                    LLAMA_LOG_INFO("%s: [B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
                             __func__, now_sz / 1048576.0, full_sz ? "" : ", stepped down; will retry full size",
                             (ggml_time_us() - t0) / 1000.0);
                 } else {
                     b1_ctx_moe_resume_pending = true;
-                    LLAMA_LOG_ERROR("%s: [NANO-B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
+                    LLAMA_LOG_ERROR("%s: [B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
                 }
             } else {
                 b1_ctx_moe_resume_pending = false;
@@ -19410,6 +19455,255 @@ void llama_context::b1_cache_resume() {
         }
         b1_ctx_moe_suspended = false;
     }
+}
+
+int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends,
+        std::vector<float> & logits, bool packed_ffn, int64_t * routed_skipped) {
+    logits.clear();
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    if (!memory || batch_inp.tokens.empty() || cparams.embeddings || !cparams.causal_attn ||
+            (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_DEEPSEEK41) || model.n_layer_loop_slots > 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < range_ends.size(); ++i) {
+        if (range_ends[i] <= (i == 0 ? 0 : range_ends[i - 1]) || range_ends[i] >= n_layer ||
+                (packed_ffn && range_ends[i] != (int32_t) i + 1)) {
+            return -1;
+        }
+    }
+    if (packed_ffn && (model.arch != LLM_ARCH_DEEPSEEK41 || range_ends.empty())) {
+        return -1;
+    }
+    for (const auto & tok : batch_inp.tokens) {
+        if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != *batch_inp.tokens[0].seq_ids.begin()) {
+            return -1;
+        }
+    }
+    synchronize();
+    if (sched_need_reserve) {
+        sched_reserve();
+    }
+    if (!balloc->init(batch_inp, model.vocab, false)) {
+        return -1;
+    }
+    const llama_seq_id seq    = *batch_inp.tokens[0].seq_ids.begin();
+    const llama_pos    pos0   = balloc->seq_pos_min(seq);
+    const int64_t      n_vocab = model.vocab.n_tokens();
+
+    auto mctx = memory->init_batch(*balloc, cparams.n_ubatch, false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->b1_supported()) {
+        return -1;
+    }
+    const std::vector<uint32_t> sizes = mctx->b1_ubatch_sizes();
+
+    // the host carries, one per ubatch
+    const int64_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1;
+    ggml_init_params ip = { ggml_tensor_overhead()*(5*sizes.size() + 8), nullptr, true };
+    ggml_context_ptr ctx_carry(ggml_init(ip));
+    std::vector<ggml_tensor *> carries;
+    for (uint32_t n : sizes) {
+        carries.push_back(llama_b1::new_carry(ctx_carry.get(), model.hparams.n_embd, n_hc, model.b1_carry_side(), n));
+    }
+    // packed FFN: the routing and accumulator buffers of the whole group, and a view of them per ubatch
+    const uint32_t n_used = model.hparams.n_expert_used();
+    uint32_t n_all = 0;
+    for (uint32_t n : sizes) {
+        n_all += n;
+    }
+    llm_b1_ffn ffn_all;
+    std::vector<llm_b1_ffn> ffn_ub(packed_ffn ? sizes.size() : 0);
+    if (packed_ffn) {
+        ffn_all.input   = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_F32, model.hparams.n_embd, n_all);
+        ffn_all.output  = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_F32, model.hparams.n_embd, n_all);
+        ffn_all.ids     = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_I32, n_used, n_all);
+        ffn_all.weights = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_F32, n_used, n_all);
+        ffn_all.grouped_mmid = true;
+        ffn_all.routed_rows  = 8192;
+    }
+    ggml_backend_buffer_ptr buf_carry(ggml_backend_alloc_ctx_tensors_from_buft(ctx_carry.get(), ggml_backend_cpu_buffer_type()));
+    if (!buf_carry) {
+        return -2;
+    }
+    if (packed_ffn) {
+        uint32_t offs = 0;
+        for (size_t u = 0; u < sizes.size(); ++u) {
+            auto slice = [&](ggml_tensor * base) {
+                ggml_tensor * t = ggml_view_2d(ctx_carry.get(), base, base->ne[0], sizes[u], base->nb[1], (size_t) offs*base->nb[1]);
+                t->buffer = base->buffer;
+                t->data   = (char *) base->data + (size_t) offs*base->nb[1];
+                t->view_src = nullptr;
+                t->view_offs = 0;
+                return t;
+            };
+            ffn_ub[u].input   = slice(ffn_all.input);
+            ffn_ub[u].output  = slice(ffn_all.output);
+            ffn_ub[u].ids     = slice(ffn_all.ids);
+            ffn_ub[u].weights = slice(ffn_all.weights);
+            offs += sizes[u];
+        }
+    }
+    // NaN everywhere (0xff bytes): a range that reads carry values no earlier range wrote fails the comparison
+    ggml_backend_buffer_clear(buf_carry.get(), 0xff);
+
+    size_t n_applied = 0;
+    do {
+        if (!mctx->apply()) {
+            break;
+        }
+        mctx->b1_save();
+        ++n_applied;
+    } while (mctx->next());
+
+    const llm_graph_type gtype = ctx_type_to_graph_type(cparams.ctx_type);
+    auto fail = [&](int ret) {
+        b1_cur = {};
+        if (!memory->seq_rm(seq, pos0, -1)) {
+            memory->seq_rm(seq, -1, -1);
+        }
+        logits.clear();
+        return ret;
+    };
+    if (n_applied != sizes.size()) {
+        return fail(-3);
+    }
+
+    // routed-only emulation: the skipped experts' bytes, restored after the layer's expert GEMMs (or on failure)
+    struct poison_t { ggml_tensor * t; size_t offs; std::vector<uint8_t> saved; };
+    std::vector<poison_t> poisoned;
+    auto unpoison = [&]() {
+        synchronize();
+        for (const auto & pz : poisoned) {
+            ggml_backend_tensor_set(pz.t, pz.saved.data(), pz.offs, pz.saved.size());
+        }
+        poisoned.clear();
+    };
+    struct unpoison_guard_t { std::function<void()> f; ~unpoison_guard_t() { f(); } } unpoison_guard{ unpoison };
+    if (routed_skipped && !packed_ffn) {
+        return fail(-1);
+    }
+
+    int32_t l0 = 0;
+    for (size_t r = 0; r <= range_ends.size(); ++r) {
+        const bool    last = r == range_ends.size();
+        const int32_t l1   = last ? -1 : range_ends[r];
+        if (packed_ffn && !last) {
+            // phase 1 per ubatch, the routing of the group, phase 2 per bucket, phase 3 per ubatch (b1_run_prefix order)
+            for (int phase : { 1, 2, 3 }) {
+                if (phase == 2) {
+                    std::vector<int32_t> ids((size_t) n_all*n_used);
+                    std::vector<float>   w(ids.size());
+                    ggml_backend_tensor_get(ffn_all.ids, ids.data(), 0, ids.size()*sizeof(int32_t));
+                    ggml_backend_tensor_get(ffn_all.weights, w.data(), 0, w.size()*sizeof(float));
+                    if (!llama_b1::ffn_route(ffn_all, ids, w, n_all, n_used, model.hparams.n_expert, false)) {
+                        return fail(-3);
+                    }
+                    if (routed_skipped) {
+                        // LLAMA_B1_ROUTED_ONLY reads only the routed experts: poison the others for the GEMMs
+                        const auto & layer = model.layers[l0];
+                        for (ggml_tensor * t : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+                            if (!t || t->ne[2] != (int64_t) model.hparams.n_expert) {
+                                return fail(-3);
+                            }
+                        }
+                        // LLAMA_B1_EARLY_READS: the copy thread builds the expert set ubatch by ubatch (llama_b1::union_add
+                        // over each ubatch's ids, as they land); it must come out as the final routing's set
+                        std::vector<uint8_t> read_set(model.hparams.n_expert, 0);
+                        const char * early_env = getenv("LLAMA_B1_EARLY_READS");
+                        const bool early = early_env && atoi(early_env) != 0;
+                        if (early) {
+                            size_t row = 0, n_fresh = 0;
+                            for (uint32_t n : sizes) {
+                                n_fresh += llama_b1::union_add(read_set, ids.data() + row*n_used, (size_t) n*n_used).size();
+                                row += n;
+                            }
+                            size_t n_set = 0;
+                            for (size_t e = 0; e < read_set.size(); ++e) {
+                                n_set += read_set[e];
+                                if ((bool) read_set[e] != (e < ffn_all.expert_rows.size() && !ffn_all.expert_rows[e].empty())) {
+                                    LLAMA_LOG_ERROR("%s: [B1E] per-ubatch union differs from the routing at expert %zu\n", __func__, e);
+                                    return fail(-3);
+                                }
+                            }
+                            if (n_fresh != n_set) {
+                                return fail(-3);
+                            }
+                        } else {
+                            for (size_t e = 0; e < read_set.size() && e < ffn_all.expert_rows.size(); ++e) {
+                                read_set[e] = !ffn_all.expert_rows[e].empty();
+                            }
+                        }
+                        for (size_t e = 0; e < read_set.size(); ++e) {
+                            if (read_set[e]) {
+                                continue;
+                            }
+                            ++*routed_skipped;
+                            for (ggml_tensor * t : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+                                poisoned.push_back({ t, e*t->nb[2], std::vector<uint8_t>(t->nb[2]) });
+                                auto & pz = poisoned.back();
+                                ggml_backend_tensor_get(t, pz.saved.data(), pz.offs, pz.saved.size());
+                                const std::vector<uint8_t> nan_bytes(pz.saved.size(), 0xff);
+                                ggml_backend_tensor_set(t, nan_bytes.data(), pz.offs, nan_bytes.size());
+                            }
+                        }
+                    }
+                }
+                if (phase == 3) {
+                    unpoison();
+                }
+                const size_t n_graphs = phase == 2 ? ffn_all.buckets.size() : sizes.size();
+                for (size_t g = 0; g < n_graphs; ++g) {
+                    const size_t u = phase == 2 ? 0 : g;
+                    if (!mctx->b1_seek(u)) {
+                        return fail(-3);
+                    }
+                    ffn_all.bucket_index = g;
+                    n_outputs = 0;
+                    b1_cur = { true, l0, l1, carries[u], phase == 2 ? &ffn_all : &ffn_ub[u], phase, -1 };
+                    ggml_status status = GGML_STATUS_SUCCESS;
+                    llm_graph_result * res = process_ubatch(mctx->get_ubatch(), gtype, mctx.get(), status);
+                    b1_cur = {};
+                    if (!res) {
+                        return fail(-3);
+                    }
+                    synchronize();
+                }
+            }
+            l0 = l1;
+            continue;
+        }
+        for (size_t u = 0; u < sizes.size(); ++u) {
+            if (!mctx->b1_seek(u)) {
+                return fail(-3);
+            }
+            const llama_ubatch & ubatch = mctx->get_ubatch();
+            int32_t n_out = 0;
+            for (uint32_t i = 0; last && i < ubatch.n_tokens; ++i) {
+                n_out += ubatch.output && ubatch.output[i] != 0;
+            }
+            n_outputs = n_out;
+            b1_cur = { true, l0, l1, last && l0 == 0 ? nullptr : carries[u], nullptr, 0, -1 };
+            ggml_status status = GGML_STATUS_SUCCESS;
+            llm_graph_result * res = process_ubatch(ubatch, gtype, mctx.get(), status);
+            b1_cur = {};
+            if (!res) {
+                return fail(-3);
+            }
+            if (n_out > 0) {
+                ggml_tensor * t = res->get_logits();
+                if (!t || t->ne[0] != n_vocab || t->ne[1] != n_out) {
+                    return fail(-3);
+                }
+                synchronize();
+                const size_t at = logits.size();
+                logits.resize(at + (size_t) n_vocab*n_out);
+                ggml_backend_tensor_get(t, logits.data() + at, 0, ggml_nbytes(t));
+            }
+        }
+        l0 = l1;
+    }
+    synchronize();
+    n_outputs = 0;
+    return 0;
 }
 
 bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggml_status & status) {
@@ -19434,7 +19728,10 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         const bool pp_usage = pp_layers && getrusage(RUSAGE_SELF, &pp_before) == 0;
 #endif
         const int32_t l1 = b1->range_end(l0);
-        if (!b1->layer_begin(l0) || !b1_kv_scratch_bind(l0, l1)) {
+        // [B1R] routed-only reads: the layer's experts are bound after the routing phase of all ubatches, which reads
+        // no routed expert (layer_begin waits for the copy of the experts that routing selected)
+        const bool routed = b1->routed_only_on() && b1->ffn_enabled();
+        if ((!routed && !b1->layer_begin(l0)) || !b1_kv_scratch_bind(l0, l1)) {
             return false;
         }
         const int64_t pp_bound = pp_layers ? ggml_time_us() : 0;
@@ -19464,7 +19761,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             b1_compute_submit_us += compute_us;
             b1->pass_compute(u, compute_us);
             if (pp_level >= 2 || (pp_layers && l0 < 2)) {
-                LLAMA_LOG_INFO("%s: [PP] layer=%d ubatch=%zu graph_host_ms=%.3f inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0, u,
+                LLAMA_LOG_WARN("%s: [PP] layer=%d ubatch=%zu graph_host_ms=%.3f inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0, u,
                         compute_us / 1000.0, (b1_pp_inputs_us - u_inputs0) / 1000.0, (b1_pp_submit_us - u_submit0) / 1000.0);
             }
             if (home) {
@@ -19473,6 +19770,9 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             b1_cur = {};
             if (!res) {
                 return false;
+            }
+            if (routed) {
+                b1->route_ubatch(l0, u); // [B1E] early reads: this ubatch's routing goes to the copy thread now
             }
             if (b1->carry_on_host()) {
                 b1->carry_store(u);
@@ -19496,13 +19796,21 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             if (!b1->ffn_gather() || !mctx->b1_seek(ub0)) {
                 return false;
             }
+            if (routed) {
+                b1->route_layer(l0);
+                if (!b1->layer_begin(l0)) {
+                    return false;
+                }
+            }
             size_t busiest = 0, pieces = 0, used_experts = 0;
             for (const auto & rows : b1->ffn_group()->expert_rows) {
                 busiest = std::max(busiest, rows.size());
                 pieces += (rows.size() + b1->ffn_group()->max_rows - 1) / b1->ffn_group()->max_rows;
                 used_experts += !rows.empty();
             }
-            LLAMA_LOG_INFO("%s: [B1] whole-prompt FFN layer %d: %zu experts, busiest %zu rows, %zu GEMM pieces\n", __func__, l0, used_experts, busiest, pieces);
+            static const bool layer_log = b1_ctx_env("LLAMA_B1_LAYER_LOG", 0) != 0;
+            llama_log_internal(layer_log ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO,
+                    "%s: [B1] whole-prompt FFN layer %d: %zu experts, busiest %zu rows, %zu GEMM pieces\n", __func__, l0, used_experts, busiest, pieces);
             int64_t t_compute = 0;
             int64_t compute_us = 0;
             auto * ffn_group = b1->ffn_group();
@@ -19544,13 +19852,13 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         b1->layer_end(l0);
         b1_memory_trim("B1 layer complete");
         if (pp_layers) {
-            LLAMA_LOG_INFO("%s: [PP] layer=%d end=%d host_wall_ms=%.3f bind_ms=%.3f graph_host_ms=%.3f ple=%d\n",
+            LLAMA_LOG_WARN("%s: [PP] layer=%d end=%d host_wall_ms=%.3f bind_ms=%.3f graph_host_ms=%.3f ple=%d\n",
                     __func__, l0, l1, (ggml_time_us() - pp_t0) / 1000.0, (pp_bound - pp_t0) / 1000.0,
                     (b1_compute_submit_us - pp_compute0) / 1000.0, (int) model.hparams.is_ple(l0));
-            LLAMA_LOG_INFO("%s: [PP] layer=%d inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0,
+            LLAMA_LOG_WARN("%s: [PP] layer=%d inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0,
                     (b1_pp_inputs_us - pp_inputs0) / 1000.0, (b1_pp_submit_us - pp_submit0) / 1000.0);
             if (pp_phase_on()) {
-                LLAMA_LOG_INFO("%s: [PP] layer=%d seal_ms=%.3f pre_ms=%.3f sched_reset_ms=%.3f build_ms=%.3f alloc_ms=%.3f\n", __func__,
+                LLAMA_LOG_WARN("%s: [PP] layer=%d seal_ms=%.3f pre_ms=%.3f sched_reset_ms=%.3f build_ms=%.3f alloc_ms=%.3f\n", __func__,
                         l0, pp_phase_us[0] / 1000.0, pp_phase_us[1] / 1000.0, pp_phase_us[2] / 1000.0, pp_phase_us[3] / 1000.0,
                         pp_phase_us[4] / 1000.0);
                 for (auto & us : pp_phase_us) { us = 0; }
@@ -19558,7 +19866,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
 #if defined(__linux__)
             if (pp_usage && getrusage(RUSAGE_SELF, &pp_after) == 0) {
                 auto ms = [](const timeval & t) { return t.tv_sec * 1000.0 + t.tv_usec / 1000.0; };
-                LLAMA_LOG_INFO("%s: [PP] layer=%d process_minflt=%ld process_majflt=%ld process_user_ms=%.3f process_sys_ms=%.3f\n",
+                LLAMA_LOG_WARN("%s: [PP] layer=%d process_minflt=%ld process_majflt=%ld process_user_ms=%.3f process_sys_ms=%.3f\n",
                         __func__, l0, pp_after.ru_minflt - pp_before.ru_minflt, pp_after.ru_majflt - pp_before.ru_majflt,
                         ms(pp_after.ru_utime) - ms(pp_before.ru_utime), ms(pp_after.ru_stime) - ms(pp_before.ru_stime));
             }
@@ -25537,6 +25845,23 @@ void llama_memory_seq_cp(llama_memory_t mem,
 
 // fork: finish the queued memory work (cross-stream KV copies, shifts) now instead of at the next decode, and wait for
 // the device, so the source sequence may change afterwards. Only called by opt-in server paths (LLAMA_CACHE_BORROW).
+int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch, const std::vector<int32_t> & range_ends,
+        std::vector<float> & logits, bool packed_ffn, int64_t * routed_skipped) {
+    if (!ctx || !batch) {
+        return -1;
+    }
+    try {
+        return ctx->b1_reference_decode(*batch, range_ends, logits, packed_ffn, routed_skipped);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -3;
+    }
+}
+
+int64_t llama_b1_prompt_min_tokens(const llama_context * ctx) {
+    return ctx ? ctx->b1_prompt_min_tokens() : -1;
+}
+
 bool llama_memory_update(llama_context * ctx) {
     if (!ctx) { return false; }
     bool success = false;

@@ -13488,6 +13488,17 @@ private:
                     const int64_t n_task = slot.task->n_tokens();
                     const bool sj_exact = sj_exact_ckpt_for_prompt(n_task, n_ubatch);
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
+                    // [B1] a call the context reads layer-major costs one pass over every routed expert whatever its
+                    // length, so every split of it runs another full pass (a one-ubatch remainder costs as much as the
+                    // whole call). When the call up to the 4-token spot is long enough for that, keep it whole: only the
+                    // 4-token spot (the prompt-end checkpoint) ends it; the 4 + n_ubatch spot and the planned / message
+                    // checkpoints inside it are skipped (fewer checkpoints, none wrong: an edit inside the call
+                    // reprocesses it from the checkpoint before). Where the memory can capture a checkpoint inside the call
+                    // (LLAMA_B1_CKPT_IN_PASS: recurrent state) that is used instead and nothing is skipped; the
+                    // deepseek41 cache cannot.
+                    const int64_t b1_min_tokens = llama_b1_prompt_min_tokens(ctx_tgt);
+                    const bool b1_whole_tail = b1_min_tokens >= 0 && !sj_align && llama_state_seq_capture_min_tail(ctx_tgt) < 0 &&
+                            n_task - std::min<int64_t>(n_batch, 4) - ckpt_call0 >= b1_min_tokens;
                     const bool ckpt_mtp_ranges = common_speculative_supports_process_range(spec.get());
                     // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
                     // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
@@ -13793,7 +13804,7 @@ private:
                         }
                         const int64_t off0 = std::min<int64_t>(n_batch, 4 + n_ubatch);
                         const int64_t off1 = std::min<int64_t>(n_batch, 4);
-                        return pos + off0 == n_task || pos + off1 == n_task;
+                        return (!b1_whole_tail && pos + off0 == n_task) || pos + off1 == n_task;
                     };
 
                     auto ckpt_msg_classify = [&](int64_t pos, int64_t last_ckpt, int64_t last_msg_ckpt, bool include_near_end,
@@ -14002,8 +14013,9 @@ private:
                             // instead of paying another pass over streamed experts.
                             const int64_t pos = slot.prompt.n_tokens();
                             if (pos > 0 && pos < n_task && !ckpt_msg_has_existing(pos)) {
-                                const int hit_kind = (batch.size() % n_ubatch == 0) ? ckpt_plan_hit(pos, pos + n_ubatch) : -1;
-                                const bool is_tail = ckpt_tail_spot(pos);
+                                // [B1] see b1_whole_tail: only the 4-token end spot ends such a call
+                                const int hit_kind = (!b1_whole_tail && batch.size() % n_ubatch == 0) ? ckpt_plan_hit(pos, pos + n_ubatch) : -1;
+                                const bool is_tail = !b1_whole_tail && ckpt_tail_spot(pos);
                                 const bool end_or_tail = ckpt_msg_is_end_spot(pos) || is_tail;
                                 const bool in_call_end_ub = !is_tail && ckpt_in_call_end_ub(pos);
                                 const bool ckpt_plan_in_call_ok = model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
@@ -14027,6 +14039,9 @@ private:
                             bool spot_pinned = false, spot_branch = false, spot_force_exact = false;
                             const char * spot_reason = ckpt_msg_classify(pos, ckpt_msg_last_loop, ckpt_msg_last_msg_loop,
                                     /*include_near_end=*/ true, spot_pinned, spot_branch, spot_force_exact);
+                            if (b1_whole_tail && spot_reason != nullptr && !ckpt_msg_is_end_spot(pos)) {
+                                spot_reason = nullptr; // [B1] see b1_whole_tail
+                            }
                             if (spot_reason != nullptr && !ckpt_msg_has_existing(pos)) {
                                 const bool in_call_end_ub = !sj_align && !ckpt_tail_spot(pos) && ckpt_in_call_end_ub(pos);
                                 const bool can_in_call = sj_align
@@ -14061,7 +14076,7 @@ private:
                                 }
                             } else
                             // break at the last user message, or at user messages at least min step past the last checkpoint
-                            if (do_checkpoint && (spans.is_user_start(slot.prompt.n_tokens()) || is_branch(slot.prompt.n_tokens()))) {
+                            if (do_checkpoint && !b1_whole_tail && (spans.is_user_start(slot.prompt.n_tokens()) || is_branch(slot.prompt.n_tokens()))) {
                                 const auto pos = slot.prompt.n_tokens();
                                 const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -14080,6 +14095,9 @@ private:
 
                                 bool should_break = false;
                                 for (int offset : checkpoint_offsets) {
+                                    if (b1_whole_tail && offset != 4) {
+                                        continue; // [B1] see b1_whole_tail
+                                    }
                                     const int n_last = std::min(n_batch, offset);
                                     if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                         const int64_t pos = slot.prompt.n_tokens();
