@@ -269,6 +269,7 @@ static void bench_cold(ggml_type type, int reps, int n_threads, int n_tok) {
     ggml_build_forward_expand(gf, y);
     ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
     ggml_threadpool * tp = ggml_threadpool_new(&tpp);
+    set_flag(true);   // the plan sizes the work buffer for the SIMD path (too small = both sides run the reference)
     ggml_cplan plan = ggml_graph_plan(gf, n_threads, tp);
     std::vector<uint8_t> work(plan.work_size);
     plan.work_data = work.data();

@@ -16,6 +16,13 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__x86_64__) && !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #define IQ1_MT 1
 #include <immintrin.h>
@@ -222,17 +229,11 @@ void tile_m(const char * w, size_t row_bytes, int nb, const block_q8_K * const *
     }
 }
 
-// rows [a, b) against T <= 4 tokens; two rows per tile while the integer accumulators fit the 16 registers
+// rows [a, b) against T <= 4 tokens, one row per tile (two interleaved rows were slower with experts in DRAM, Zen 5)
 template <bool M, int T>
 void rows(const char * w, size_t row_bytes, int64_t a, int64_t b, int nb, const block_q8_K * const * y,
           const int32_t * const * prep, float * const * o) {
-    constexpr int R = M ? (T <= 2 ? 2 : 1) : 2;
-    int64_t r = a;
-    for (; r + R <= b; r += R) {
-        if constexpr (M) { tile_m<R, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, prep, o, r); }
-        else             { tile_s<R, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, o, r); }
-    }
-    for (; r < b; ++r) {
+    for (int64_t r = a; r < b; ++r) {
         if constexpr (M) { tile_m<1, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, prep, o, r); }
         else             { tile_s<1, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, o, r); }
     }
@@ -257,6 +258,27 @@ void by_tokens(const char * w, size_t row_bytes, int64_t n_rows, int nb, int nt,
 
 } // namespace
 #endif
+
+// One token: on Zen 5 ggml's one-row kernel was 1.2-1.3x faster than the kernel here (cold weights), so it is kept
+// except on AMD before Zen 3, where the bit deposit it uses is microcoded and very slow (not measured here).
+static bool slow_bit_deposit() {
+#if defined(_MSC_VER) && defined(_M_X64)
+    int r[4];
+    __cpuid(r, 0);
+    const bool amd = r[1] == 0x68747541;   // "Auth"
+    __cpuid(r, 1);
+#elif defined(__x86_64__)
+    unsigned r[4];
+    __cpuid(0, r[0], r[1], r[2], r[3]);
+    const bool amd = r[1] == 0x68747541;   // "Auth"
+    __cpuid(1, r[0], r[1], r[2], r[3]);
+#else
+    const bool amd = false;
+    const int r[4] = { 0, 0, 0, 0 };
+#endif
+    const unsigned fam = (((unsigned) r[0] >> 8) & 15) + (((unsigned) r[0] >> 20) & 255);
+    return amd && fam < 0x19;
+}
 
 static bool iq1_mt_on() {
     const char * e = getenv("GGML_CPU_IQ1_MT");   // read per call so one process can A/B both paths
@@ -331,6 +353,18 @@ bool ggml_cpu_mt_rows(enum ggml_type type, const void * w, size_t row_bytes, int
 #if IQ1_MT
     if (nt < 1 || nt > 8 || (type != GGML_TYPE_IQ1_S && type != GGML_TYPE_IQ1_M)) {
         return false;
+    }
+    static const bool own_one_token = slow_bit_deposit();
+    if (nt == 1 && !own_one_token) {
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const char * wr = (const char *) w + (size_t) r*row_bytes;
+            if (type == GGML_TYPE_IQ1_M) {
+                ggml_vec_dot_iq1_m_q8_K(n, &o[0][r], 0, wr, 0, vy[0], 0, 1);
+            } else {
+                ggml_vec_dot_iq1_s_q8_K(n, &o[0][r], 0, wr, 0, vy[0], 0, 1);
+            }
+        }
+        return true;
     }
     const block_q8_K * y[8];
     for (int t = 0; t < nt; ++t) { y[t] = (const block_q8_K *) vy[t]; }

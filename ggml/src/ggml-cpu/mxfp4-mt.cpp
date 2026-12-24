@@ -1,6 +1,6 @@
 // MXFP4 weight rows against several Q8_0 activation rows (opt-in GGML_CPU_MXFP4_MT=1), for the CPU backend's MUL_MAT_ID
-// and the host expert pool. Each 32-weight block is expanded to int8 once and serves up to four tokens (one or two:
-// two rows also share each activation load; more tokens go in groups of four); a single token keeps the one-row kernel. Block scales and the even / odd accumulator order are those
+// and the host expert pool. Each 32-weight block is expanded to int8 once and serves up to four tokens (more go in
+// groups of four); a single token keeps the one-row kernel. Block scales and the even / odd accumulator order are those
 // of ggml_vec_dot_mxfp4_q8_0, so every output is bit-identical to it.
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP   // the kvalues_fp4 table; both before the first include of ggml-common.h
@@ -81,14 +81,12 @@ void tile(const char * w, size_t row_bytes, int nb, const block_q8_0 * const * y
     }
 }
 
-// rows [a, b) against T <= 4 tokens. Each (row, token) has two float accumulators, so two rows per tile only up to two
+// rows [a, b) against T <= 4 tokens, one row per tile: with experts in DRAM two interleaved weight rows were 1.3-1.5x
+// slower than ggml's kernel at two tokens (Zen 5), one row is faster than it
 template <int T>
 void rows(const char * w, size_t row_bytes, int64_t a, int64_t b, int nb, const block_q8_0 * const * y,
           const float (*dy)[MAX_BLOCKS], float * const * o) {
-    constexpr int R = T <= 2 ? 2 : 1;
-    int64_t r = a;
-    for (; r + R <= b; r += R) { tile<R, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, dy, o, r); }
-    for (; r < b; ++r) { tile<1, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, dy, o, r); }
+    for (int64_t r = a; r < b; ++r) { tile<1, T>(w + (size_t) r*row_bytes, row_bytes, nb, y, dy, o, r); }
 }
 
 } // namespace
