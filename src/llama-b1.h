@@ -466,9 +466,18 @@ public:
     // the decode call finished (or failed): stop the copy thread, free the fresh VRAM, keep lent layers marked dirty
     void end(bool failed);
 
+    // [B1SPLIT] early restore (same switch): a GPU starts copying its lent layers back on a thread as soon as its own
+    // last prompt ubatch is done. Every method that reads or changes the lent state waits for that thread first; while
+    // it runs, has_plan() is false (the temporary plan is the restore's). A failed restore stays dirty and is retried
+    // by the next refill().
     // copy the lent layers back; a no-op when nothing is dirty. Returns false on an I/O error.
     bool refill();
-    bool dirty() const { return !dirty_tensors.empty() || (next && next->dirty()); }
+    bool dirty() { wait_restore(); return !dirty_tensors.empty() || (next && next->dirty()); }
+    void wait_restore() {
+        if (restore_thread.joinable()) {
+            restore_thread.join();
+        }
+    }
 
     const llama_b1_stats & stats() const { return st; }
 
@@ -481,7 +490,12 @@ private:
     int hi_ = 0;
     std::unique_ptr<llama_b1> next; // [B1SPLIT] the GPU of the layers from hi_ on
     bool chain_part = false;        // planned as one GPU of several
-    bool has_own_plan() const { return !steps.empty() || !carries.empty() || fresh_buf != nullptr || carry_host_buf != nullptr; }
+    std::thread restore_thread;     // [B1SPLIT] early restore of this GPU's lent layers
+    void start_restore();
+    bool has_own_plan() const {
+        return !restore_thread.joinable() &&
+               (!steps.empty() || !carries.empty() || fresh_buf != nullptr || carry_host_buf != nullptr);
+    }
     bool begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming);
     void abort_plan(size_t n_dirty_before);
     bool own_streamed(int il) const;

@@ -385,6 +385,7 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu, int lo
 
 llama_b1::~llama_b1() {
     next.reset();
+    wait_restore();
     stop_threads();
     if (backend_copy) {
         ggml_backend_synchronize(backend_copy);
@@ -719,6 +720,9 @@ void llama_b1::abort_plan(size_t n_dirty_before) {
 }
 
 bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_req, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming) {
+    for (llama_b1 * p = this; p; p = p->next.get()) {
+        p->wait_restore();
+    }
     if (!next) {
         return begin_one(ub_tokens, group_ub_req, lend_cap, final_home, borrow_bytes, defer_streaming);
     }
@@ -1702,6 +1706,10 @@ void llama_b1::hand_over(int32_t l, size_t ub0, size_t ub1) {
         ggml_backend_tensor_copy(own_carry(u), next->own_carry(u));
     }
     ggml_backend_synchronize(next->backend_gpu);
+    if (ub1 == ub_n.size()) {
+        end_one(false); // this GPU has no prompt work left
+        start_restore();
+    }
 }
 
 ggml_tensor * llama_b1::own_carry(size_t ub) {
@@ -2214,10 +2222,27 @@ void llama_b1::end(bool failed) {
         next->end(failed);
     }
     end_one(failed);
+    if (!failed && split_enabled()) {
+        start_restore(); // no-op when nothing is dirty or it already runs
+    }
+}
+
+void llama_b1::start_restore() {
+    if (restore_thread.joinable() || dirty_tensors.empty()) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: [B1SPLIT] restoring %zu lent tensors in the background\n", __func__, dirty_tensors.size());
+    restore_thread = std::thread([this] {
+        try {
+            refill_one();
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: [B1SPLIT] background restore failed: %s\n", __func__, e.what());
+        }
+    });
 }
 
 void llama_b1::end_one(bool failed) {
-    if (chain_part && !has_own_plan()) {
+    if (restore_thread.joinable() || (chain_part && !has_own_plan())) {
         return;
     }
     if (cur_step >= 0) {
@@ -2259,6 +2284,7 @@ void llama_b1::end_one(bool failed) {
 }
 
 bool llama_b1::refill() {
+    wait_restore();
     if (!next) {
         return refill_one();
     }
