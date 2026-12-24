@@ -117,6 +117,12 @@ struct AmpBackwardHooks {
     // Called on every 1D norm weight MUL (y = rms_x * norm_w, norm_w: [K], grad_w: [K]).
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * grad_w, int64_t K)> on_norm_weight;
+
+    // Optional hook called on 1D F32/F16/BF16 model weight ADD (y = x + bias, bias: [K], grad_b: [K]).
+    // Strictly null-guarded so flag-OFF runs have zero overhead and remain bit-identical.
+    // Only differentiable GGML_OP_ADD paths fire this hook (never faked through hard top-k/argsort).
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * grad_b, int64_t K)> on_bias;
 };
 
 // Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
@@ -138,6 +144,16 @@ public:
     void set_use_cuda(bool use_cuda);
     void set_n_threads(int n_threads);
     void set_n_vocab(int32_t n_vocab);
+    // EXTREV-LONGCAL: one-shot. The NEXT run_sequence_backward(_draws) call keeps the context memory (KV/SSM state of
+    // positions [0, base_pos)) instead of clearing it, prefills its prefix_toks at positions [base_pos, base_pos + n_prefix)
+    // and records toks after them. Used to walk several deep windows of one long document with a single prefill.
+    // Default (never called) = unchanged behaviour.
+    void set_continue_from(int32_t base_pos);
+    // EXTREV-LONGCAL: node values above base_val_cap elements (default 16M) are normally not captured. With
+    // large_budget_bytes > 0, such nodes (e.g. K/V views of a 50-100K-token cache feeding FLASH_ATTN_EXT) ARE captured
+    // while their F32 bytes in one sequence stay within the budget; past it, capture stops (strict tape then fails
+    // loudly). Default (never called) = unchanged behaviour.
+    void set_capture_limits(int64_t base_val_cap, uint64_t large_budget_bytes);
     void set_enable_gdn_grad(bool enable);
     void set_strict_unhandled(bool strict);
     size_t n_dropped_ops() const;
@@ -166,6 +182,7 @@ public:
         std::vector<int32_t> ids;                // [total_targets]
         std::vector<float>   probs;              // [total_targets] true full-vocab probs on S
         std::vector<float>   p_tail;             // [n_tok] exact 1 - sum(probs) for primary term (KL in mode 0/2, EAR in mode 1)
+        std::vector<float>   token_w;            // EXTREV-MTOKLOSS: optional [n_tok] per-token loss weight (empty = all 1, unchanged)
     };
     using AmpBuildCudaTargetsFn = std::function<bool(int32_t n_tok, int32_t n_vocab, CudaLogitTargets & out)>;
     void set_cuda_logit_targets_fn(AmpBuildCudaTargetsFn fn);
@@ -258,6 +275,7 @@ struct AmpYaqaOptions {
     std::string   cal_path;                // Existing .ampcal (provides topology + iter-0 B factors)
     std::string   out_path;                // Output .ampyaqa file
     std::string   calib_text_path;         // Optional custom text (else built-in 40/25/20/15 corpus)
+    AmpDepthSchedule depth_sched;          // EXTREV-LONGCAL: default off; on = Fisher windows only inside [min_pos, max_pos) of long docs
     AmpYaqaLevel  level           = AMP_YAQA_TOKEN;
     AmpYaqaTarget target          = AMP_YAQA_TARGET_FULL; // Default: full-vocab Fisher
     int32_t       sampler_top_k   = 20;
@@ -276,12 +294,15 @@ struct AmpYaqaOptions {
     double        vram_budget_gib = 0.0;
     int32_t       n_threads       = 0;
     bool          cpu_only        = false;
+    bool          allow_cross_precision_cal = false; // --allow-cross-precision-cal: accept a lower-precision .ampcal of the same model
     bool          keep_cal_b      = true;  // Keep .ampcal B fixed -> exact 1-pass closed-form A* (A-only .ampyaqa)
     bool          enable_gdn_grad = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape     = true;  // Fail cleanly on dropped non-zero grads or missing active-layer coverage
     uint64_t      seed            = 20261208ULL;
     bool          verbose         = false;
     AmpProgressCb progress_cb;
+    bool          tmask           = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); output
+                                           // Fisher seeded only at model-written positions, normalized per target token
 };
 
 struct AmpYaqaSummary {
@@ -333,7 +354,7 @@ void amp_yaqa_finalize_moe_diag_rows(
 
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts);
 
-// [M5-ENC] Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
+// Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
 // AMP_YAQA_MAX_MASK_ELEMS; empty when the M5 policy is off. Part of the YAQA cache key.
 std::string amp_yaqa_mask_policy_tag();
 

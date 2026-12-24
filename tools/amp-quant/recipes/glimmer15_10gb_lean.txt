@@ -1,0 +1,15 @@
+# Muse Glimmer 1.5-30B 10 GB Headed Lean-Trunk Recipe (pairs with 2.5 bpw DFlash-2 drafter!)
+#
+# Target: real 10 GB card (9,216 MiB headed cap, >= 1.0 GiB headroom) with DFlash-2 2.5 bpw
+# (906.8 MiB w/ S4G64/Q4_0 aux, or 1,013.7 MiB w/ Q8_0 aux), 50K on-card KV (250K effective via LSA).
+#   - Trunk (25.164B params): 6,185.0 MiB (6.040 GiB, 2.062 bpw)
+#   - Total w/ tiered head + DFlash 2.5b (S4/Q4 aux) + 50K KV + LSA Q4 idx: 7,969.4 MiB -> +1,246.6 MiB headroom!
+#   - Total w/ v1 aif25_v3 head + DFlash 2.5b (Q8 aux) + 50K KV + LSA Q4 idx: 8,083.8 MiB -> +1,132.2 MiB headroom!
+
+_norm\.weight$                                                               f32
+^token_embd\.weight$                                                         q8_0
+^output\.weight$                                                             aif25_v3
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             s4g64
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output)\.weight$       aif25_v3
+^blk\.[0-9]+\.attn_(q|output|gate)\.weight$                                  ait2_u2_512
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                    ait2_u2_512

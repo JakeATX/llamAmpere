@@ -10,6 +10,7 @@
 #include "ggml-aif175.h"
 #include "ggml-aif25.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-ait.h"
 
 #include <cublas_v2.h>
@@ -75,6 +76,19 @@ __device__ __constant__ uint8_t d_ai65nl_mag45[45] = {
 __device__ __constant__ uint8_t d_ai65nl_bonus11[11] = {
     4, 11, 19, 27, 35, 43, 55, 62, 75, 88, 105
 };
+
+// Doubled E2M1 table matching ggml-common.h kvalues_fp4 / kvalues_mxfp4.
+__device__ __constant__ int8_t d_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+// Bit-exact match to ggml_e8m0_to_fp32_half (0.5 * 2^(x-127), FTZ-safe for x=0/1).
+__device__ __forceinline__ float dev_e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = (x < 2u) ? (0x00200000u << x) : ((uint32_t) (x - 1u) << 23);
+    float result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
 
 template <typename T>
 __device__ __forceinline__ T cast_from_f32(float v);
@@ -650,6 +664,92 @@ __global__ void k_dequant_aif25_v3_rot(
     }
 }
 
+// ---- AIF35_V3 / AIF35_V3_128 rotated-basis CUDA dequantizer ----
+template <typename dst_t>
+__global__ void k_dequant_aif35_v3_rot(
+    const uint8_t * __restrict__ slice_base,
+    dst_t * __restrict__ dst,
+    int64_t K,
+    int64_t g0,
+    int64_t ng,
+    int span) {
+    const int sc_n = span / AIF35_V3_CHUNK_K;
+    const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
+    const int64_t n_span = K / span;
+    const int64_t sid = (int64_t) blockIdx.x;
+    if (sid >= ng * n_span) {
+        return;
+    }
+    const int64_t ig = sid / n_span;
+    const int64_t sp = sid % n_span;
+    const int64_t g  = g0 + ig;
+    const size_t sb = (size_t) n_span * blk_b;
+    const uint8_t * blk = slice_base + (size_t) g * sb + (size_t) sp * blk_b;
+
+    // 16 * sc_n * 4 threads (64 or 128 threads): one thread per (row, ch, t)
+    const int total_t = 16 * sc_n * 4;
+    const int tid = (int) threadIdx.x;
+    if (tid >= total_t) {
+        return;
+    }
+    const int t  = tid & 3;
+    const int ch = (tid >> 2) % sc_n;
+    const int r  = tid >> (2 + (sc_n == 2 ? 1 : 0));
+
+    const float d = dev_h2f(dev_load_u16_unaligned(blk + (size_t) r * 2u));
+    dst_t * out_ch = dst + (ig * 16 + r) * K + sp * span + ch * 128;
+    if (d == 0.0f) {
+        for (int kg = 0; kg < 4; ++kg) {
+            for (int h = 0; h < 2; ++h) {
+                for (int q = 0; q < 2; ++q) {
+                    const int c0 = kg * 32 + h * 16 + t * 4 + q * 2;
+                    out_ch[c0 + 0] = cast_from_f32<dst_t>(0.0f);
+                    out_ch[c0 + 1] = cast_from_f32<dst_t>(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    const uint8_t * rp_b = blk + AIF35_V3_SCALE_BYTES + (size_t) ch * AIF35_V3_CHUNK_BYTES + (size_t) r * AIF35_V3_ROW_CHUNK_BYTES;
+    const uint32_t sh0 = (t & 1) ? 16u : 0u;
+    const int w_base = (t * 7) >> 1; // 0, 3, 7, 10
+    const uint32_t wa = dev_load_u32_unaligned(rp_b + 4 * w_base);
+    const uint32_t wb = dev_load_u32_unaligned(rp_b + 4 * (w_base + 1));
+    const uint32_t wc = dev_load_u32_unaligned(rp_b + 4 * (w_base + 2));
+    const uint32_t wd = dev_load_u32_unaligned(rp_b + 4 * (w_base + 3));
+    const uint32_t we = dev_load_u32_unaligned(rp_b + 4 * ((w_base + 4 >= 14) ? (w_base + 4 - 14) : (w_base + 4)));
+    const uint32_t u0 = dev_funnel_r(wa, wb, sh0);
+    const uint32_t u1 = dev_funnel_r(wb, wc, sh0);
+    const uint32_t u2 = dev_funnel_r(wc, wd, sh0);
+    const uint32_t u3 = dev_funnel_r(wd, we, sh0);
+    uint32_t f[8];
+    f[0] = u0;
+    f[1] = dev_funnel_r(u0, u1, 14u);
+    f[2] = dev_funnel_r(u0, u1, 28u);
+    f[3] = dev_funnel_r(u1, u2, 10u);
+    f[4] = dev_funnel_r(u1, u2, 24u);
+    f[5] = dev_funnel_r(u2, u3,  6u);
+    f[6] = dev_funnel_r(u2, u3, 20u);
+    f[7] = u3 >> 2u;
+
+    for (int kg = 0; kg < 4; ++kg) {
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t fw = f[2 * kg + h];
+            for (int q = 0; q < 2; ++q) {
+                const uint32_t s16 = (fw >> (7 * q)) & 0xFFFFu;
+                const uint32_t p0  = s16 * AIF35_V3_IH4_MUL_A;
+                const uint32_t p1  = s16 * AIF35_V3_IH4_MUL_B;
+                const uint32_t u0v = ((p0 >> 28) & 15u) + ((p0 >> 24) & 15u) + ((p0 >> 20) & 15u) + ((p0 >> 16) & 15u);
+                const uint32_t u1v = ((p1 >> 28) & 15u) + ((p1 >> 24) & 15u) + ((p1 >> 20) & 15u) + ((p1 >> 16) & 15u);
+                const int c0 = kg * 32 + h * 16 + t * 4 + q * 2;
+                out_ch[c0 + 0] = cast_from_f32<dst_t>(d * ((float) u0v - AIF35_V3_IH4_BIAS));
+                out_ch[c0 + 1] = cast_from_f32<dst_t>(d * ((float) u1v - AIF35_V3_IH4_BIAS));
+            }
+        }
+    }
+}
+
 // ---- Standard GGUF non-rotated CUDA dequantizers ----
 template <typename dst_t>
 __global__ void k_dequant_q8_0(const block_q8_0 * __restrict__ src, dst_t * __restrict__ dst, int64_t n_blocks) {
@@ -833,6 +933,17 @@ __global__ void k_dequant_q6_K(const block_q6_K * __restrict__ src, dst_t * __re
 }
 
 template <typename dst_t>
+__global__ void k_dequant_mxfp4(const block_mxfp4 * __restrict__ src, dst_t * __restrict__ dst, int64_t n_blocks) {
+    const int64_t ib = (int64_t) blockIdx.x;
+    if (ib >= n_blocks) return;
+    const int tid = (int) threadIdx.x; // 0..15
+    const float d = dev_e8m0_to_fp32_half(src[ib].e);
+    const uint8_t v = src[ib].qs[tid];
+    dst[ib * QK_MXFP4 + tid]      = cast_from_f32<dst_t>(d * (float) d_kvalues_mxfp4[v & 0x0Fu]);
+    dst[ib * QK_MXFP4 + tid + 16] = cast_from_f32<dst_t>(d * (float) d_kvalues_mxfp4[v >> 4]);
+}
+
+template <typename dst_t>
 amp_status_t launch_dequant_rows_typed(
     ggml_type       t,
     const uint8_t * slice_base,
@@ -855,6 +966,10 @@ amp_status_t launch_dequant_rows_typed(
             const int span = (t == GGML_TYPE_AIF25_V3) ? 256 : 128;
             const int64_t nblk = ng * (K / span);
             k_dequant_aif25_v3_rot<dst_t><<<(unsigned) nblk, (span == 256) ? 128 : 64, 0, stream>>>(slice_base, dev_out, K, g0, ng, span);
+        } else if (t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128) {
+            const int span = (t == GGML_TYPE_AIF35_V3) ? 256 : 128;
+            const int64_t nblk = ng * (K / span);
+            k_dequant_aif35_v3_rot<dst_t><<<(unsigned) nblk, (span == 256) ? 128 : 64, 0, stream>>>(slice_base, dev_out, K, g0, ng, span);
         } else if (t == GGML_TYPE_AIF25_U || t == GGML_TYPE_AIF25_U2 || t == GGML_TYPE_AIF25_U2_512) {
             const int cps = (t == GGML_TYPE_AIF25_U) ? 1 : (t == GGML_TYPE_AIF25_U2_512) ? 4 : 5;
             const int64_t nblk = ng * (K / 128);
@@ -925,6 +1040,8 @@ amp_status_t launch_dequant_rows_typed(
         k_dequant_q5_K<dst_t><<<(unsigned) (total / QK_K), 64, 0, stream>>>((const block_q5_K *) src_rows, dev_out, total / QK_K);
     } else if (t == GGML_TYPE_Q6_K) {
         k_dequant_q6_K<dst_t><<<(unsigned) (total / QK_K), 64, 0, stream>>>((const block_q6_K *) src_rows, dev_out, total / QK_K);
+    } else if (t == GGML_TYPE_MXFP4) {
+        k_dequant_mxfp4<dst_t><<<(unsigned) (total / QK_MXFP4), 16, 0, stream>>>((const block_mxfp4 *) src_rows, dev_out, total / QK_MXFP4);
     } else {
         return amp_train::set_err(AMP_ERR_UNSUPPORTED_TYPE, "CUDA standard dequant unsupported for %s", ggml_type_name(t));
     }

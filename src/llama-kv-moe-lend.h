@@ -443,6 +443,37 @@ static inline std::vector<uint32_t> llama_kv_moe_lend_compute_idx_want(
     return want;
 }
 
+// Raise per-stream shrink floors across streams spanned by a multi-stream batch so sync_idx_kv()
+// never unmaps below the shared batch n_kv that vmm_preflight_sinfo() requires on the same turn.
+// Leaves single-stream batches and full resets untouched so idle secondary streams still unmap to 0.
+static inline void llama_kv_moe_lend_align_shared_batch_want(
+        std::vector<uint32_t>      & want_cells,
+        const std::vector<uint8_t> & in_batch,
+        bool                         full_reset) {
+    if (full_reset) {
+        return;
+    }
+    const size_t ns = std::min(want_cells.size(), in_batch.size());
+    size_t n_in = 0;
+    size_t s0 = ns;
+    size_t s1 = 0;
+    uint32_t shared_max = 0;
+    for (size_t s = 0; s < ns; ++s) {
+        if (in_batch[s] != 0) {
+            ++n_in;
+            s0 = std::min(s0, s);
+            s1 = std::max(s1, s);
+            shared_max = std::max(shared_max, want_cells[s]);
+        }
+    }
+    if (n_in <= 1 || shared_max == 0) {
+        return;
+    }
+    for (size_t s = s0; s <= s1; ++s) {
+        want_cells[s] = std::max(want_cells[s], shared_max);
+    }
+}
+
 // Cap gate for elastic indexer KV mapping under a fit margin target:
 // returns true when either no explicit fit floor is configured (fit_floor == 0) or
 // dev_free retains at least min_keep bytes AFTER mapping `need + cushion` bytes.

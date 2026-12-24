@@ -9,6 +9,7 @@
 #include "q4-qsa-topk-split.cuh"
 #include "qsa-prefill-tc.cuh"
 #include "topk-hist-direct.cuh"
+#include "topk-bisect.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -128,7 +129,8 @@ static __global__ void topk_tile(const float * src, float * cand_val, int * cand
     for (int i = 0; i < TILE / BLOCK; ++i) {
         const int col = tile * TILE + threadIdx.x + i * BLOCK;
         uint32_t  b   = col < ncols ? __float_as_uint(row_ptr[col]) : 0;
-        b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        { const bool is_nan = (b & 0x7FFFFFFFu) > 0x7F800000u;  // NaN (either sign) ranks below -inf, as on the CPU
+          b = is_nan ? 1u : ((b & 0x80000000u) ? ~b : (b | 0x80000000u)); }
         keys[i] = col < ncols ? (((uint64_t) b << 32) | (uint32_t) (ncols - 1 - col)) : 0;
     }
 
@@ -210,7 +212,8 @@ static __global__ void topk_merge_keys(const float * cand_val, const int * cand_
         uint64_t key = 0;
         if (i < ntiles * k && i % k < min(tile, ncols - (i / k) * tile)) {
             uint32_t b = __float_as_uint(cand_val[in + i]);
-            b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+            { const bool is_nan = (b & 0x7FFFFFFFu) > 0x7F800000u;  // NaN (either sign) ranks below -inf, as on the CPU
+              b = is_nan ? 1u : ((b & 0x80000000u) ? ~b : (b | 0x80000000u)); }
             key = ((uint64_t) b << 32) | (uint32_t) (ncols - 1 - cand_idx[in + i]);
         }
         s_keys[i] = key;
@@ -918,7 +921,8 @@ static __global__ void __launch_bounds__(BLOCK) topk_tile_select(const float * s
     for (int i = 0; i < PER; ++i) {
         const int col = tile * TILE + tid + i * BLOCK;
         uint32_t  b   = col < ncols ? __float_as_uint(row_ptr[col]) : 0;
-        b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        { const bool is_nan = (b & 0x7FFFFFFFu) > 0x7F800000u;  // NaN (either sign) ranks below -inf, as on the CPU
+          b = is_nan ? 1u : ((b & 0x80000000u) ? ~b : (b | 0x80000000u)); }
         hi[i] = b;
         n_valid += col < ncols;
     }
@@ -1214,6 +1218,7 @@ static __device__ __forceinline__ uint64_t topk_split_key(const float v, const i
     uint32_t b = __float_as_uint(v);
     b = b == 0x80000000u ? 0u : b;  // -0 ranks as +0
     b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    b = v != v ? 1u : b;            // NaN (either sign) ranks below -inf, as on the CPU; its raw bits ranked above +inf
     return ((uint64_t) b << 32) | (uint32_t) (ncols - 1 - col);
 }
 
@@ -1274,6 +1279,133 @@ static __global__ void __launch_bounds__(BLOCK) topk_split_merge(const uint64_t 
     }
 }
 
+
+// [TOPK-THR] GGML_CUDA_TOPK_THR=1 (default off): the same keys, tiles and result as the split path above, with a cheaper
+// per-block select. Each thread holds NPT keys in registers. The k-th largest of the BLOCK per-thread maxima is a key T
+// with at least k keys >= T in the block (k distinct threads reach it), so every key of the block's top k is >= T. Only
+// keys >= T are gathered (typically about k of NPT*BLOCK) and sorted; more than TOPK_THR_CAP of them (heavy ties at T,
+// e.g. a row of -inf) sorts all keys instead. Keys are unique (column in the low bits), so the result is the exact top k
+// in descending key order whichever branch runs and whatever order the atomics gather in.
+#define TOPK_THR_BLOCK 256
+#define TOPK_THR_NPT   (TOPK_SPLIT_TILE / TOPK_THR_BLOCK)
+#define TOPK_THR_CAP   1024
+
+template <int N, int BLOCK>
+static __device__ __forceinline__ void topk_thr_sort_desc(uint64_t * s, const int n) {
+    // descending bitonic sort of the first n (a power of two <= N) keys by the whole block
+    for (int size = 2; size <= n; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            __syncthreads();
+            for (int t = threadIdx.x; t < n/2; t += BLOCK) {
+                const int i = 2*t - (t & (stride - 1));
+                const int j = i + stride;
+                const uint64_t a = s[i];
+                const uint64_t b = s[j];
+                if ((a < b) == ((i & size) == 0)) {
+                    s[i] = b;
+                    s[j] = a;
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// On return s_all[0..k) holds the block's k largest keys in descending order.
+template <int NPT, int BLOCK>
+static __device__ __forceinline__ void topk_thr_select(const uint64_t (&v)[NPT], uint64_t * s_all, uint64_t * s_max,
+        int * s_cnt, const int k) {
+    uint64_t m = v[0];
+#pragma unroll
+    for (int i = 1; i < NPT; ++i) {
+        m = v[i] > m ? v[i] : m;
+    }
+    s_max[threadIdx.x] = m;
+    if (threadIdx.x == 0) {
+        *s_cnt = 0;
+    }
+    topk_thr_sort_desc<BLOCK, BLOCK>(s_max, BLOCK);
+    const uint64_t thr = s_max[k - 1];
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        if (v[i] >= thr) {
+            const int slot = atomicAdd(s_cnt, 1);
+            if (slot < TOPK_THR_CAP) {
+                s_all[slot] = v[i];
+            }
+        }
+    }
+    __syncthreads();
+    const int n = *s_cnt;
+    if (n <= TOPK_THR_CAP) {
+        int p = 64;
+        while (p < n) {
+            p <<= 1;
+        }
+        for (int i = n + threadIdx.x; i < p; i += BLOCK) {
+            s_all[i] = 0;
+        }
+        topk_thr_sort_desc<TOPK_THR_CAP, BLOCK>(s_all, p);
+    } else {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < NPT; ++i) {
+            s_all[i*BLOCK + threadIdx.x] = v[i];
+        }
+        topk_thr_sort_desc<NPT*BLOCK, BLOCK>(s_all, NPT*BLOCK);
+    }
+}
+
+template <int NPT, int BLOCK>
+static __global__ void __launch_bounds__(BLOCK) topk_thr_tile(const float * __restrict__ src, uint64_t * __restrict__ cand,
+        const int ncols, const int ntiles, const int k) {
+    __shared__ uint64_t s_all[NPT*BLOCK];
+    __shared__ uint64_t s_max[BLOCK];
+    __shared__ int      s_cnt;
+    const int     tile = blockIdx.x;
+    const int     row  = blockIdx.y;
+    const float * r    = src + (size_t) row * ncols;
+    uint64_t v[NPT];
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int col = tile * (NPT*BLOCK) + i*BLOCK + threadIdx.x;
+        v[i] = col < ncols ? topk_split_key(r[col], col, ncols) : 0;
+    }
+    topk_thr_select<NPT, BLOCK>(v, s_all, s_max, &s_cnt, k);
+    uint64_t * out = cand + ((size_t) row * ntiles + tile) * k;
+    for (int i = threadIdx.x; i < k; i += BLOCK) {
+        out[i] = s_all[i];
+    }
+}
+
+template <int NPT, int BLOCK>
+static __global__ void __launch_bounds__(BLOCK) topk_thr_merge(const uint64_t * __restrict__ cand, int * __restrict__ dst,
+        const int ncand, const int ncols, const int k) {
+    __shared__ uint64_t s_all[NPT*BLOCK];
+    __shared__ uint64_t s_max[BLOCK];
+    __shared__ int      s_cnt;
+    const int        row = blockIdx.x;
+    const uint64_t * c   = cand + (size_t) row * ncand;
+    uint64_t v[NPT];
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int j = i*BLOCK + threadIdx.x;
+        v[i] = j < ncand ? c[j] : 0;
+    }
+    topk_thr_select<NPT, BLOCK>(v, s_all, s_max, &s_cnt, k);
+    for (int i = threadIdx.x; i < k; i += BLOCK) {
+        dst[(size_t) row * k + i] = ncols - 1 - (int) (uint32_t) s_all[i];
+    }
+}
+
+static bool ggml_cuda_top_k_thr_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_TOPK_THR");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static int ggml_cuda_top_k_split_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_TOPK_SPLIT");
@@ -1293,6 +1425,15 @@ static void ggml_cuda_top_k_split(ggml_cuda_pool & pool, const float * src, int 
     const int ntiles = (ncols + TOPK_SPLIT_TILE - 1) / TOPK_SPLIT_TILE;
     const int ncand  = ntiles * k;
     ggml_cuda_pool_alloc<uint64_t> cand(pool, (size_t) nrows * ncand);
+    if (ggml_cuda_top_k_thr_enabled()) {
+        static_assert(TOPK_THR_NPT*TOPK_THR_BLOCK == TOPK_SPLIT_TILE, "same tiles as the split path");
+        topk_thr_tile<TOPK_THR_NPT, TOPK_THR_BLOCK><<<dim3(ntiles, nrows), TOPK_THR_BLOCK, 0, stream>>>(
+                src, cand.get(), ncols, ntiles, k);
+        topk_thr_merge<TOPK_THR_NPT, TOPK_THR_BLOCK><<<nrows, TOPK_THR_BLOCK, 0, stream>>>(
+                cand.get(), dst, ncand, ncols, k);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     topk_split_tile<TOPK_SPLIT_TILE, TOPK_SPLIT_BLOCK><<<dim3(ntiles, nrows), TOPK_SPLIT_BLOCK, 0, stream>>>(
             src, cand.get(), ncols, ntiles, k);
     topk_split_merge<TOPK_SPLIT_TILE, TOPK_SPLIT_BLOCK><<<nrows, TOPK_SPLIT_BLOCK, 0, stream>>>(
@@ -1315,6 +1456,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    if (ggml_cuda_topk_bisect_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
 
     // fork: opt-in radix select for wide rows with a large k, where the fallback sorts whole rows. It keeps the set the
     // stable sort fallback keeps, so 1 uses it only for rows the default path sends to that fallback: the tiled path

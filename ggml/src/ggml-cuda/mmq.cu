@@ -6,11 +6,13 @@
 #include "mmq-sklast.cuh"
 #include "mxfp4-k128.cuh"
 #include "q8p.cuh"
+#include "g15-q4u-s4.cuh"
 #include "quantize.cuh"
 #include "dense-tc.cuh"
 #include "mmid.cuh"
 #include "prefill-glue.cuh"
 #include "pf-wave1-cache.cuh"
+#include "mmq-act-share.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -537,13 +539,23 @@ static void ggml_cuda_mul_mat_q_impl(
                 prequantized = pf_q8_dst;
             }
         }
-        if (prequantized == nullptr && pf_q8_dst == nullptr) {
+        char * share_dst = nullptr;
+        if (prequantized == nullptr && pf_q8_dst == nullptr && ne11 < 64 && !convrot && !use_native_fp4 && !use_bf16 &&
+                !use_nvfp4_k128 && !use_mxfp4_k128 && !use_mmq_prefill && !paired_src0 && !gate && ne12 == 1 && ne13 == 1 &&
+                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && ggml_cuda_mmq_act_share_enabled()) {
+            bool hit = false;
+            share_dst = ggml_cuda_mmq_act_share(ctx, src1, (int) mmq_get_q8_1_ds_layout(src0->type), ne10_padded, nbytes_src1_q8_1, hit);
+            if (hit) {
+                prequantized = share_dst;
+            }
+        }
+        if (prequantized == nullptr && pf_q8_dst == nullptr && share_dst == nullptr) {
             src1_q8_1.alloc(nbytes_src1_q8_1);
         }
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
-        char * q8_write_ptr = pf_q8_dst != nullptr ? pf_q8_dst : src1_q8_1.ptr;
+        char * q8_write_ptr = pf_q8_dst != nullptr ? pf_q8_dst : share_dst != nullptr ? share_dst : src1_q8_1.ptr;
         args.y = (const int *) q8_write_ptr;
         args.y_scale = src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr;
 
@@ -797,12 +809,18 @@ static void ggml_cuda_mul_mat_q_impl(
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(src0) || (fusion && fusion->gate && g15_q4u_s4_touches(fusion->gate)))) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq (%s)", __func__, src0->name);
+    }
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, false, nullptr, fusion);
 }
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, bool convrot) {
+    if (g15_q4u_s4_active() && g15_q4u_s4_touches(src0)) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq (%s)", __func__, src0->name);
+    }
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, convrot, nullptr, nullptr);
 }
 
@@ -854,6 +872,9 @@ bool ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * fir
     }
     const ggml_tensor * a = first->src[0];
     const ggml_tensor * b = second->src[0];
+    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(a) || g15_q4u_s4_touches(b))) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq_pair (%s / %s)", __func__, a->name, b->name);
+    }
     const ggml_tensor * input = first->src[1];
     const ggml_tensor * ids = first->op == GGML_OP_MUL_MAT_ID ? first->src[2] : nullptr;
     const int64_t tokens = ids ? input->ne[2] : input->ne[1];

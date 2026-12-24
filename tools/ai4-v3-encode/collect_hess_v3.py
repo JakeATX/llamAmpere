@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-Leakage Mixed-Length 4-Pillar Full-Hessian (H = X^T X) Collector for ai4-v3-encode (v2).
+"""Mixed-Length Multi-Domain Full-Hessian (H = X^T X) Collector for ai4-v3-encode.
 
 Supports BOTH architectures:
   - --arch qwen35   : Qwen 3.5 / 27B (64 layers, GDN + Full Attention, K_max = 17,408)
@@ -409,7 +409,7 @@ def _finalize_halfsplit_slot(
     return st, diag_rep, H_full
 
 
-DEFAULT_LIB_GGML = "/home/jakek/nvfp4-workstreams/build-v08-hess-ldlq/bin/libggml-base.so"
+DEFAULT_LIB_GGML = "build/bin/libggml-base.so"
 
 
 class Qwen35SpineGGUFLoader:
@@ -417,7 +417,7 @@ class Qwen35SpineGGUFLoader:
 
     Loads quantized linear projections (with exact inverse GDN V-head permutation (3,16,128)->(16,3,128))
     and healed RMSNorm weights (subtracting +1.0 for Gemma-style norms) from a shipped GGUF spine
-    (e.g. L0.gguf or a HEALM10-rehealed GGUF), so collected Hessians match real post-quant/post-heal
+    (e.g. a quantized or polished GGUF), so collected Hessians match real post-quant/post-polish
     activations instead of unquantized BF16 activations.
     """
 
@@ -537,6 +537,10 @@ def test_spine_gguf_layer_cpu(spine_gguf: str, model_dir: str, lib_ggml: str, la
             nb = info["data_offsets"][1] - info["data_offsets"][0]
             if info["dtype"] == "BF16":
                 return bf16_u16_to_f32(np.fromfile(f, np.uint16, nb // 2).reshape(info["shape"]))
+            if info["dtype"] == "F16":
+                return np.fromfile(f, np.float16, nb // 2).astype(np.float32).reshape(info["shape"])
+            if info["dtype"] != "F32":
+                raise ValueError(f"unsupported safetensors dtype {info['dtype']} for {hf_key} (expected BF16/F16/F32)")
             return np.fromfile(f, np.float32, nb // 4).reshape(info["shape"])
 
     pfx = f"model.language_model.layers.{layer_idx}."
@@ -1317,9 +1321,9 @@ def run_dry_run_cpu_selftest(args, halves: Dict[str, Dict[str, List[Tuple[np.nda
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Zero-leakage mixed-length 4-pillar full-Hessian collector (v2)")
+    ap = argparse.ArgumentParser(description="Mixed-length multi-domain full-Hessian collector for ai4-v3-encode")
     ap.add_argument("--arch", choices=("qwen35", "inkling2"), default="qwen35")
-    ap.add_argument("--model-dir", default="/home/jakek/mnt-models/swift15-bf16")
+    ap.add_argument("--model-dir", default="", help="Path to source BF16 model directory (required)")
     ap.add_argument("--spine-gguf", default=None, help="Optional shipped/rehealed GGUF spine (e.g. L0.gguf) decoded via libggml-base.so")
     ap.add_argument("--lib-ggml", default=DEFAULT_LIB_GGML, help="Path to libggml-base.so for --spine-gguf dequantization")
     ap.add_argument("--out-dir", default=None, help="Output directory for full+val Hessians (required for collection; keep off /tmp)")
@@ -1362,7 +1366,7 @@ def main() -> int:
         ap.error("--out-dir is required for Hessian collection")
     out_real = os.path.realpath(args.out_dir)
     if not args.allow_tmp_out and (out_real == "/tmp" or out_real.startswith("/tmp/") or out_real == "/dev/shm" or out_real.startswith("/dev/shm/")):
-        ap.error(f"Refusing to write multi-GB Hessians into {out_real} (pass a /mnt/data path or --allow-tmp-out for tiny tests)")
+        ap.error(f"Refusing to write multi-GB Hessians into {out_real} (pass a persistent disk path or --allow-tmp-out for tiny tests)")
     if args.arch == "qwen35":
         return collect_qwen27b_hessians(args, halves, calib_audit)
     return collect_inkling2_hessians(args, halves, calib_audit)

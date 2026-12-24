@@ -452,6 +452,12 @@ struct common_params_speculative_draft {
     int32_t file_mtp_window    = 0;  // fork (DRAFTCAP): > 0: attention window for an MTP head shipped as a draft file (set only by the
                                      // default 262144 cap when the slot ctx is above it; --spec-draft-window still acts on the in-model head)
     bool    dflash2_tune       = false; // per-instance Qwen4 DFlash 2 tuning defaults (zero process-wide env pollution)
+    bool    dflash2_glimmer_tune = false; // per-instance Muse Glimmer 1.5 DFlash 2 tuning (opt-in LLAMA_GLIMMER_DFLASH2_TUNE=1)
+    float   draft_temp_scale   = 1.0f;  // proposal temperature scale for probabilistic DFlash-2 (exact p/q allows > 0)
+    bool    draft_temp_scale_set = false; // true when --draft-temp-scale / LLAMA_DFLASH2_TSCALE was explicitly provided
+    bool    cost_ema           = false; // online EMA update of lattice verify/draft latency model (LLAMA_SPEC_COST_EMA=1)
+    std::string dflash2_cost_prior;     // optional "rows:ms,..." prior overriding Qwen4's default table when dflash2_tune is active
+    float   dflash2_draft_ms_prior = -1.0f; // optional draft_ms prior (>= 0) overriding Qwen4's default when dflash2_tune is active
 
 };
 
@@ -559,6 +565,10 @@ struct common_params_speculative {
     // per-slot 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark with AIMD sizing and cooldown.
     // -1 = auto, 0 = off, 1 = on.
     int32_t hybrid_ngram = -1;
+
+    // True when a built-in MTP family default was applied automatically (no explicit user spec choice).
+    bool        auto_family_default         = false;
+    bool        auto_coverage_rule          = false; // the family drops its default drafter when few experts are on the card
 
     // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
     // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).
@@ -1049,6 +1059,7 @@ struct common_params {
     int32_t heat_gate_low    = 0; // [#236] ... until it is at or below this temperature (C)
     int32_t heat_gate_device = 0; // [#236] GPU read by the heat gate: index among the server's GPU devices (CUDA order), matched to NVML by PCI bus id
     int32_t cache_ram_ckpt      = 4;     // RAM tier: newest context checkpoints kept per entry (+ log-spaced older), 0 = all
+    int32_t park_mib            = -1;    // [PARK] server slot park pool MiB; -1 = from LLAMA_SERVER_PARK_MIB (default off), replicas get a share
     std::string eval_cache_path;          // --eval-cache DIR: read-mostly folder of pre-built prompt states (empty = off)
     bool        eval_cache_build = false; // --eval-cache-build: requests may add entries to the eval-cache folder
     bool    cache_admission     = false; // --cache-admission: restore a context checkpoint only when pc_admit::check() finds all of its state restorable
@@ -1455,6 +1466,7 @@ struct common_gguf_info {
     uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
     uint32_t             n_layer_nextn       = 0;                            // <arch>.nextn_predict_layers, 0 if unknown/absent
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
+    uint32_t             n_head_kv           = 0;                            // <arch>.attention.head_count_kv (scalar or first entry), 0 if unknown
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent
     uint32_t             indexer_n_head      = 0;                            // <arch>.attention.indexer.head_count, 0 if unknown/absent
     uint32_t             hc_streams          = 0;                            // <arch>.hyper_connection.count, 0 if unknown/absent
@@ -1976,6 +1988,10 @@ struct common_prompt_checkpoint {
 
     // [CKMSG] pinned checkpoint (end of first system message, LLAMA_CKPT_MSG): kept by eviction and RAM thinning
     bool pinned = false;
+
+    // [FUREUSE] reply-start checkpoint of a request that ended with a user message (LLAMA_CKPT_FUREUSE=1): a later
+    // request whose template drops that turn's reasoning resumes here; kept by eviction like pinned (last few only)
+    bool turn_pin = false;
 
     llama_pos pos_min;
     llama_pos pos_max;

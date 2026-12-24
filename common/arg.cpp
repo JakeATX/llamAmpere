@@ -610,6 +610,15 @@ static void common_ink_kv44_default(common_params & params) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         LOG_INF("%s: NemoChonk: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
+    } else if (info.arch == "muse-glimmer" && info.head_k == 128 && info.head_k == info.head_v &&
+            info.n_head_kv > 0 && (info.n_head_kv % 2) == 0 &&
+            kv44_explicit_on) {
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        // opt-in: on a 24 GB card F16 fits and decodes faster (RTX 3090, drafter on: 33.7 vs 37.9 ms/round on a short prompt)
+        LOG_INF("%s: Muse Glimmer: SJ-KVaRN 4/4 KV cache (Q8_0 SWA-2048 & tail; LLAMA_INK_KV44=1)\n", __func__);
     }
 }
 
@@ -1774,6 +1783,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
+    }
+
+    if (common_chat_upstream_enabled() && params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
+        throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
 
     const bool skip_model_download =
@@ -4375,6 +4388,75 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_CACHE_PRIOR_PROTECT_TOP"));
     add_opt(common_arg(
+        {"--moe-cache-prior-code-dyn"}, {"--no-moe-cache-prior-code-dyn"},
+        "decode-only dynamic token-detected coding-mode Cache-Prior protection with exponential decay (default: off; requires --moe-cache-prior > 0)",
+        [](common_params &, bool value) {
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_DYN", value ? "1" : "0");
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_DYN"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-code-prot-low"}, "N",
+        "protect_top value used outside detected coding/JSON mode when --moe-cache-prior-code-dyn is on (default: 0)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || v < 0 || v > 64) {
+                throw std::invalid_argument("expected an integer in [0, 64]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_LOW", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_LOW"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-code-prot-high"}, "N",
+        "protect_top value used inside detected coding/JSON mode when --moe-cache-prior-code-dyn is on (default: 4)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long v = strtol(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || v < 0 || v > 64) {
+                throw std::invalid_argument("expected an integer in [0, 64]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_HIGH", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_PROT_HIGH"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-code-scale"}, "FLOAT",
+        "effective Cache-Prior scale multiplier at full detected coding mode in [0, 1] (default: 1.0; smoothly lerped from prose scale)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 1]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_CODE_SCALE_CODE", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_CODE_SCALE_CODE"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-layer-scale"}, "SPEC",
+        "per-layer multiplier schedule for decode-only Cache-Prior bonus: comma-separated L floats in [0, 4], lo-hi:scale ranges, or file path (default: unset = uniform 1.0)",
+        [](common_params &, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("expected non-empty float list, lo-hi:scale ranges, or file path");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_LAYER_SCALE"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-margin-tau"}, "FLOAT",
+        "decode-only Cache-Prior token boundary margin gate: apply bonus only when unbiased p_(K) - p_(K+1) < tau (default: 0 = off)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 10]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_MARGIN_TAU"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }
@@ -4385,6 +4467,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "weights over PCIe (expert cache with hit-first only; default: on for Flash-Next models)",
         [](common_params &, bool value) { common_set_env("GGML_MOE_CPU_SPLIT", value ? "1" : "0"); }
     ));
+    add_opt(common_arg(
+        {"--embd-host"}, {"--embd-gpu", "--no-embd-host"},
+        "keep untied token_embd.weight pinned in host RAM and serve small GET_ROWS lookups directly on CUDA "
+        "via zero-copy mapped host memory (default: on; safely declines tied embeddings)",
+        [](common_params &, bool value) { common_set_env("LLAMA_EMBD_HOST", value ? "1" : "0"); }
+    ).set_env("LLAMA_EMBD_HOST"));
     add_opt(common_arg(
         {"--moe-cpu-share"}, "F",
         "force the CPU share of missed expert projections (0..1, rounded up per layer, within CPU work caps; "
@@ -6578,6 +6666,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--draft-temp-scale", "--spec-draft-temp-scale"}, "SCALE",
+        string_format("scale DFlash-2 proposal temperature relative to target temperature when sampling (exact p/q, default: %.2f)", (double)params.speculative.draft.draft_temp_scale),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v <= 0.0f) {
+                throw std::invalid_argument("--draft-temp-scale must be a finite positive number");
+            }
+            params.speculative.draft.draft_temp_scale = v;
+            params.speculative.draft.draft_temp_scale_set = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_DFLASH2_TSCALE"));
     add_opt(common_arg(
         {"--spec-grammar-forced"},
         "with a grammar (JSON schema, tool calls): cut each speculative draft at the first token the grammar rejects, "

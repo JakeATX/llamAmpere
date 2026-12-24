@@ -39,9 +39,10 @@ struct common_spec_tree_marg {
 
 // up to n_paths extra full-depth paths (each n_depth tokens, n_depth <= chain size), distinct from the chain's first
 // n_depth tokens and from each other, best-first by the product of the candidate probabilities, with at most n_branch
-// children per node. Empty when the marginals do not hold the chain.
+// children per node. Empty when the marginals do not hold the chain. min_reach > 0 (LLAMA_SPEC_TREE_CTX) also skips a
+// path whose first new node has a reach probability (product of the marginals along the path) below it.
 std::vector<std::vector<llama_token>> common_spec_tree_build(const common_spec_tree_marg & m, size_t n_depth,
-        int32_t n_paths, int32_t n_branch);
+        int32_t n_paths, int32_t n_branch, double min_reach = 0.0);
 
 // one extra path of a verify batch
 struct common_spec_tree_path {

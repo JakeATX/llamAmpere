@@ -339,6 +339,18 @@ void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_
     }
 }
 
+bool common_chat_upstream_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_CHAT_UPSTREAM");
+        const bool v = e != nullptr && atoi(e) != 0;
+        if (v) {
+            LOG_INF("LLAMA_CHAT_UPSTREAM_ENGAGED: upstream chat request rules on (EOG ban + grammar rejected, named tool_choice, tools + json_schema rejected)\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools) {
     if (tool_choice == "auto") {
         return COMMON_CHAT_TOOL_CHOICE_AUTO;

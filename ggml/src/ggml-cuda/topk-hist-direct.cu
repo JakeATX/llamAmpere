@@ -1,4 +1,5 @@
 #include "topk-hist-direct.cuh"
+#include "nano-topk-sort.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-inkrel.h"
@@ -1156,9 +1157,12 @@ bool ggml_cuda_topk_hist_direct_try_ex(ggml_backend_cuda_context & ctx, ggml_ten
     k_topk_hist12_extract<<<grid_t, 256, 0, stream>>>(
         src0_d, g_meta.get(), dst_d, eq_key.get(), eq_col.get(), (int) ncols, (int) k, tile_cols,
         mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
-    k_topk_hist12_finalize<<<(unsigned) nrows, 512, 0, stream>>>(
-        src0_d, g_meta.get(), eq_key.get(), eq_col.get(), dst_d, (int) ncols, (int) k);
-    CUDA_CHECK(cudaGetLastError());
+    if (!ggml_cuda_nano_topk_finalize_try(
+            ctx, src0_d, g_meta.get(), eq_key.get(), eq_col.get(), dst_d, (int) ncols, (int) k, (int) nrows, stream)) {
+        k_topk_hist12_finalize<<<(unsigned) nrows, 512, 0, stream>>>(
+            src0_d, g_meta.get(), eq_key.get(), eq_col.get(), dst_d, (int) ncols, (int) k);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     ctx.fusion_stats.topk_hist_direct++;
     return true;

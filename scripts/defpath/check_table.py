@@ -34,7 +34,7 @@ PATTERNS = [
     (r'(!\s*X|X\s*==\s*nullptr)\s*\|\|', 'ON'),                                                           # !e || atoi(e) != 0
     (r'(return\s+|=\s*|\(\s*)X\s*(!=\s*nullptr\s*)?&&\s*(\*X\s*&&\s*|X\[0\]\s*&&\s*)?((std::)?atoi\(X\)|strcmp\(X,\s*"1"\)\s*==\s*0)', 'OFF'),
 ]
-SRC_DIRS = ['src', 'common', 'ggml/src', 'tools/server', 'tools/llama-bench', 'tools/batched-bench', 'tools/fit-params']
+SRC_DIRS = ['src', 'common', 'ggml/src', 'ggml/include', 'tools/server', 'tools/llama-bench', 'tools/batched-bench', 'tools/fit-params']
 EXTS = {'.c', '.cc', '.cpp', '.h', '.hpp', '.cu', '.cuh'}
 
 

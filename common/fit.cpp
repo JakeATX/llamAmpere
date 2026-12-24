@@ -1016,12 +1016,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         devs.push_back(llama_model_get_device(model.get(), i));
     }
 
+    bool eff_load_mtp = mparams->load_mtp;
+    if (eff_load_mtp) {
+        const char * skip_mtp = getenv("LLAMA_NANO_SKIP_MTP_LOAD");
+        char arch_buf[64] = {};
+        if (skip_mtp != nullptr && skip_mtp[0] != '\0' &&
+                llama_model_meta_val_str(model.get(), "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
+                strcmp(arch_buf, "nemochonk") == 0) {
+            std::string val(skip_mtp);
+            std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if (val != "0" && val != "false" && val != "off" && val != "no") {
+                eff_load_mtp = false;
+            }
+        }
+    }
     hp_ngl         = llama_model_n_layer(model.get());
-    if (mparams->load_mtp) {
+    if (eff_load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model.get());
     }
     // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
-    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model.get());
+    hp_ngl_skip    = eff_load_mtp ? 0 : llama_model_n_layer_nextn(model.get());
     hp_n_ctx_train = llama_model_n_ctx_train(model.get());
     hp_n_expert    = llama_model_n_expert(model.get());
 
@@ -2153,6 +2167,73 @@ static void common_params_fit_impl(
                 verify_final_fit();
                 return;
             }
+        }
+    }
+
+    // fork (KVMU27): a dense model has nothing that lends the unmapped part of the shared KV pool back, so a boot share
+    // below 100% only moves the promise: the context is kept but the pool can never serve it (27B, -np 4, -c 425984 on
+    // 24 GB: the pool stopped at 72% and the 4th 96K user got a 503). Fit the context instead: the largest context whose
+    // whole pool (100% share) keeps the margin. A model with experts keeps the share step-down below (its expert cache
+    // lends the unmapped part and gives it back).
+    {
+        const uint32_t eff_np = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;
+        if (nd == 1 && !sm_tensor && allow_kv_share_stepdown && cparams->offload_kqv &&
+                cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
+                cparams->kv_unified && eff_np > 1 && cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0 &&
+                ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                !llama_kv_pool_share_can_regrow(hp_nex) && llama_elastic_kv_mu_enabled() &&
+                common_get_env("LLAMA_KVMU_CTX_FIT") != "0") {
+            const std::string orig_pct = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+            const uint32_t hi    = cparams->n_ctx;
+            const uint32_t align = 256 * n_streams;
+            const uint32_t lo    = std::max<uint32_t>(n_ctx_min_total, (hi / 2 / align) * align);
+            // the runtime keep line (elastic_kv_prepare) is the fit margin counted from the free memory the process sees; the
+            // preset's target counts it from the card total, so the fit leaves total-free (155 MiB here) less than runtime
+            // keeps. The pool must reach full under the runtime line, so that difference is added back.
+            // LLAMA_KVMU_FIT_EXTRA_MIB (default 270) is what the runtime takes after the fit and the measurement does not show: measured
+            // 27B -np 4 (r2a): free 2028 MiB after boot, pool grew 800 MiB, free bottomed at 1040 instead of 1228 (188 MiB: graphs,
+            // checkpoints, scratch), and the pool then stopped 126 groups (271 MiB) short of its promise (one 128-group step).
+            const std::string post_fit_env = common_get_env("LLAMA_KVMU_FIT_EXTRA_MIB");
+            const int64_t post_fit_mib = std::max<int64_t>(0, post_fit_env.empty() ? 270 : std::atoll(post_fit_env.c_str()));
+            auto surplus_full = [&](uint32_t c, bool & ok) -> int64_t {
+                cparams->n_ctx = c;
+                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", "100");
+                extra_complete = true;
+                dmds_t d = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(d);
+                ok = d.size() > 1 && extra_complete;
+                const int64_t pool_margin = llama_kv_pool_margin(margins[0], int64_t(d[0].total), int64_t(d[0].free), preset_total_margin, post_fit_mib * MiB);
+                return ok ? d[0].free - int64_t(d[0].mb.total()) - pool_margin : 0;
+            };
+            bool ok_lo = false, ok_hi = false;
+            const int64_t s_hi = surplus_full(hi, ok_hi);
+            int64_t s_lo = 0;
+            uint32_t pick = 0;
+            if (ok_hi && s_hi < 0 && hi > lo) {
+                s_lo = surplus_full(lo, ok_lo);
+                if (ok_lo) {
+                    pick = llama_kv_pool_ctx_from_surplus(lo, s_lo, hi, s_hi, align);
+                }
+                for (int it = 0; pick > 0 && it < 12; ++it) {
+                    bool ok = false;
+                    const int64_t s = surplus_full(pick, ok);
+                    if (ok && s >= 0) { break; }
+                    if (pick <= lo) { pick = 0; break; }
+                    pick = llama_kv_pool_ctx_step_down(pick, lo, align);
+                }
+            }
+            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", orig_pct);
+            if (pick > 0 && pick < hi) {
+                cparams->n_ctx = pick;
+                LOG_WRN("%s: [KVMU27] the shared KV pool of this dense model cannot grow past what the card holds after the "
+                        "margin: ctx %" PRIu32 " -> %" PRIu32 " (-np %" PRIu32 ", the whole pool fits with %" PRId64 " MiB margin; "
+                        "a boot share below 100%% would have promised %" PRIu32 " cells the pool never reaches; LLAMA_KVMU_CTX_FIT=0 = old fit)\n",
+                        preset_total_margin ? "card preset fit" : __func__, hi, pick, eff_np, margins[0]/MiB, hi);
+                log_stock_fit();
+                verify_final_fit();
+                return;
+            }
+            cparams->n_ctx = hi; // no smaller context found: leave the old fit path as it was
         }
     }
 

@@ -1,8 +1,15 @@
 #include "server-replica.h"
 
 #include "gguf.h"
+#include "ggml.h"
+#include "ggml-backend.h"
 
+#include <cstring>
+
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <system_error>
 #include <string>
 
 #include <cstdio>
@@ -873,6 +880,217 @@ static void test_asym_slot_ctx_partition_and_routing() {
     }
 }
 
+static void ram_env(const char * name, const char * value) { // value nullptr = unset
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void write_ram_gguf(const std::string & path, const char * arch, const std::vector<std::pair<std::string, int64_t>> & ts,
+                           uint32_t n_layer, uint32_t n_mtp, int split_no = -1, int split_count = 0) {
+    ggml_init_params ip = { /*.mem_size =*/ 64 * 1024 * 1024, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false };
+    ggml_context * ctx = ggml_init(ip);
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", arch);
+    gguf_set_val_u32(g, (std::string(arch) + ".block_count").c_str(), n_layer);
+    if (n_mtp) {
+        gguf_set_val_u32(g, (std::string(arch) + ".nextn_predict_layers").c_str(), n_mtp);
+    }
+    if (split_count > 0) {
+        gguf_set_val_u16(g, "split.no", (uint16_t) split_no);
+        gguf_set_val_u16(g, "split.count", (uint16_t) split_count);
+    }
+    for (const auto & t : ts) {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, t.second);
+        ggml_set_name(x, t.first.c_str());
+        std::memset(x->data, 0, (size_t) t.second);
+        gguf_add_tensor(g, x);
+    }
+    CHECK(gguf_write_to_file(g, path.c_str(), false));
+    gguf_free(g);
+    ggml_free(ctx);
+}
+
+// a per-run scratch dir (concurrent ctest runs do not collide), removed on scope exit
+struct ram_tmpdir {
+    std::filesystem::path dir;
+    ram_tmpdir() {
+        const auto t = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = std::filesystem::temp_directory_path() /
+              ("test-server-replica-ram-" + std::to_string((unsigned long long) t) + "-" +
+               std::to_string((unsigned long long) (uintptr_t) this));
+        std::filesystem::create_directories(dir);
+    }
+    ~ram_tmpdir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::string file(const std::string & name) const { return (dir / name).string(); }
+};
+
+static void test_replica_ram_guard() {
+    const uint64_t MiB = 1024 * 1024, GiB = 1024 * MiB;
+    ram_env("LLAMA_REPLICA_RAM_CHECK", nullptr);
+    ram_env("LLAMA_REPLICA_RAM_OVERHEAD_MIB", nullptr);
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", nullptr);
+
+    // P0: env MiB -> bytes, and the defaults are MiB too (unset used to return 4096 / 8192 *bytes*)
+    CHECK(server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_OVERHEAD_MIB", 4096) == 4096 * MiB);
+    CHECK(server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192) == 8 * GiB);
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", "");
+    CHECK(server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192) == 8 * GiB);
+    for (const char * bad : { "-5", "abc", "12x", " 7", "99999999999", "18446744073709551615" }) {
+        ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", bad);
+        CHECK(server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192) == 8 * GiB);
+    }
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", "0");
+    CHECK(server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192) == 0);
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", "1024");
+    CHECK(server_replica_ram_env_bytes("LLAMA_REPLICA_RAM_MARGIN_MIB", 8192) == 1 * GiB);
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", nullptr);
+
+    // the kill switch, any case
+    CHECK(server_replica_ram_check_enabled());
+    for (const char * off : { "0", "off", "OFF", "False", "no", "NO" }) {
+        ram_env("LLAMA_REPLICA_RAM_CHECK", off);
+        CHECK(!server_replica_ram_check_enabled());
+    }
+    ram_env("LLAMA_REPLICA_RAM_CHECK", "1");
+    CHECK(server_replica_ram_check_enabled());
+    ram_env("LLAMA_REPLICA_RAM_CHECK", nullptr);
+
+    std::vector<server_replica_ram_tensor> ts;
+    for (int i = 0; i < 4; ++i) {
+        const std::string b = "blk." + std::to_string(i) + ".";
+        ts.push_back({ b + "attn_q.weight", 1 * MiB });
+        ts.push_back({ b + "ffn_up_exps_cold.weight", 3 * MiB });
+        ts.push_back({ b + "ffn_up_exps_hot.weight", 2 * MiB });
+    }
+    ts.push_back({ "blk.4.ffn_up_exps.weight", 5 * MiB }); // MTP block (n_mtp = 1 of 5)
+    ts.push_back({ "token_embd.weight", 7 * MiB });
+    const std::vector<server_replica_ram_override> cpu_moe = { { LLM_FFN_EXPS_REGEX, true } };
+    int n = 0;
+    // nemochonk: hot follows cold, MTP block stays on the GPU
+    CHECK(server_replica_host_bytes(ts, cpu_moe, "nemochonk", 5, 1, -1, &n) == 4 * 5 * MiB && n == 8);
+    // other archs: _exps_hot. is an always-resident GPU bucket
+    CHECK(server_replica_host_bytes(ts, cpu_moe, "qwen35moe", 5, 1, -1) == 4 * 3 * MiB);
+    // no MTP metadata: blk.4 is a trunk block and follows the blanket override
+    CHECK(server_replica_host_bytes(ts, cpu_moe, "nemochonk", 5, 0, -1) == 4 * 5 * MiB + 5 * MiB);
+    // an override that names the MTP block moves it; a wider block id or a wildcard id does not name it
+    CHECK(server_replica_host_bytes(ts, { { "blk\\.4\\.ffn", true } }, "nemochonk", 5, 1, -1) == 5 * MiB);
+    CHECK(server_replica_host_bytes(ts, { { "blk\\.4*\\.ffn_up_exps\\.", true } }, "nemochonk", 5, 1, -1) == 0);
+    CHECK(server_replica_host_bytes(ts, { { "blk\\.[0-9]+\\.ffn_up_exps\\.", true } }, "nemochonk", 5, 1, -1) == 0);
+    CHECK(server_replica_host_bytes(ts, { { "nextn|blk\\.4\\.", true } }, "nemochonk", 5, 1, -1) == 5 * MiB);
+    // first match wins: a device override before the host one keeps the tensors on the GPU
+    CHECK(server_replica_host_bytes(ts, { { "exps_cold", false }, { LLM_FFN_EXPS_REGEX, true } }, "nemochonk", 5, 1, -1)
+          == 0);
+    // a malformed pattern is skipped here (the loader reports it), never throws during the plan
+    CHECK(server_replica_host_bytes(ts, { { "exps(", true } }, "nemochonk", 5, 1, -1) == 0);
+    // nothing pinned, all layers on the GPU
+    CHECK(server_replica_host_bytes(ts, {}, "nemochonk", 5, 1, 99) == 0);
+    CHECK(server_replica_host_bytes(ts, {}, "nemochonk", 5, 1, 6) == 0);
+    // -ngl counts the output layer: ngl 2 of 5 blocks -> i_gpu_start = 5 + 1 - 2 = 4, blocks 0..3 on the host
+    CHECK(server_replica_host_bytes(ts, {}, "nemochonk", 5, 1, 2) == 4 * 6 * MiB);
+    // ngl 5 -> only block 0 on the host
+    CHECK(server_replica_host_bytes(ts, {}, "nemochonk", 5, 1, 5) == 6 * MiB);
+    // ngl 0: every block and the output layer on the host (token_embd is an input tensor, not counted)
+    std::vector<server_replica_ram_tensor> ts_out = ts;
+    ts_out.push_back({ "output.weight", 11 * MiB });
+    ts_out.push_back({ "output_norm.weight", 1 * MiB });
+    CHECK(server_replica_host_bytes(ts_out, {}, "nemochonk", 5, 1, 0) == 4 * 6 * MiB + 5 * MiB + 12 * MiB);
+    CHECK(server_replica_host_bytes(ts_out, {}, "nemochonk", 5, 1, 1) == 4 * 6 * MiB + 5 * MiB);
+    // a device override on a CPU block wins over the layer placement (the loader checks overrides first)
+    CHECK(server_replica_host_bytes(ts, { { "exps_(cold|hot)", false } }, "nemochonk", 5, 1, 2) == 4 * 1 * MiB);
+
+    // verdicts: Nano nano-3.4 --cpu-moe (32.72 GiB host experts) x2 on a Taichi-like 68 GiB free host is refused;
+    // the same with a 0-byte replica (27B, all on GPU) or unknown free RAM is not checked
+    const uint64_t nano = (uint64_t) (32.72 * GiB);
+    const std::string r = server_replica_ram_verdict(nano, 2, 4 * GiB, 68 * GiB, 8 * GiB);
+    CHECK(!r.empty() && r.find("LLAMA_REPLICA_RAM_CHECK=0") != std::string::npos && r.find("-sm tensor") != std::string::npos);
+    CHECK(server_replica_ram_verdict(0, 2, 4 * GiB, 10 * GiB, 8 * GiB).empty());
+    CHECK(server_replica_ram_verdict(nano, 2, 4 * GiB, 0, 8 * GiB).empty());
+    CHECK(server_replica_ram_verdict(nano, 1, 4 * GiB, 1 * GiB, 8 * GiB).empty());
+    CHECK(server_replica_ram_verdict(nano, 2, 4 * GiB, 200 * GiB, 8 * GiB).empty());
+    CHECK(server_replica_ram_verdict(10 * GiB, 2, 4 * GiB, 36 * GiB, 8 * GiB).empty());  // need 28 = budget 28: fits
+    CHECK(!server_replica_ram_verdict(10 * GiB, 2, 4 * GiB, 35 * GiB, 8 * GiB).empty()); // need 28 > budget 27
+    CHECK(!server_replica_ram_verdict(UINT64_MAX / 2, 4, UINT64_MAX / 2, UINT64_MAX / 2, 0).empty()); // saturates, no wrap to a small need
+#if defined(__linux__) || defined(_WIN32)
+    CHECK(server_replica_available_ram() > 0);
+#endif
+
+    // whole path from params: header read, overrides, env switches
+    ram_tmpdir tmp;
+    const std::string path = tmp.file("single.gguf");
+    std::vector<std::pair<std::string, int64_t>> gts;
+    for (int i = 0; i < 4; ++i) {
+        gts.push_back({ "blk." + std::to_string(i) + ".ffn_up_exps_cold.weight", 3 * (int64_t) MiB });
+        gts.push_back({ "blk." + std::to_string(i) + ".ffn_up_exps_hot.weight", 2 * (int64_t) MiB });
+    }
+    gts.push_back({ "blk.4.ffn_up_exps.weight", 1 * (int64_t) MiB });
+    write_ram_gguf(path, "nemochonk", gts, 5, 1);
+    common_params p;
+    p.model.path = path;
+    p.n_gpu_layers = 99;
+    p.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+    p.tensor_buft_overrides.push_back({ nullptr, nullptr });
+    ram_env("LLAMA_REPLICA_RAM_OVERHEAD_MIB", "0");
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", "0");
+    CHECK(server_replica_ram_check(p, 2).empty());                              // 2 x 20 MiB fits any host
+#if defined(__linux__) || defined(_WIN32) // free RAM is unknown elsewhere: the check passes
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", "100000000");                     // margin above any real RAM
+    CHECK(server_replica_ram_check(p, 2).find("2 replicas") != std::string::npos);
+    ram_env("LLAMA_REPLICA_RAM_OVERHEAD_MIB", nullptr);                       // P0 end to end: default overhead is 4 GiB
+    CHECK(server_replica_ram_check(p, 2).find("+ 4.0 GiB overhead") != std::string::npos);
+    ram_env("LLAMA_REPLICA_RAM_CHECK", "Off");
+    CHECK(server_replica_ram_check(p, 2).empty());
+    ram_env("LLAMA_REPLICA_RAM_CHECK", nullptr);
+    // CPU extra buffer types (CPU_REPACK) report is_host = false but are host RAM: they count
+    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        auto get_extra = (ggml_backend_dev_get_extra_bufts_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), "ggml_backend_dev_get_extra_bufts");
+        for (ggml_backend_buffer_type_t * e = get_extra ? get_extra(cpu) : nullptr; e && *e; ++e) {
+            if (ggml_backend_buft_is_host(*e)) {
+                continue;
+            }
+            common_params p_rp = p;
+            p_rp.tensor_buft_overrides = { { p.tensor_buft_overrides[0].pattern, *e }, { nullptr, nullptr } };
+            CHECK(server_replica_ram_check(p_rp, 2).find("2 replicas") != std::string::npos);
+            std::fprintf(stderr, "replica RAM guard: %s override counted as host\n", ggml_backend_buft_name(*e));
+        }
+    }
+#endif
+    common_params p_gpu = p;                                                     // nothing pinned: never checked
+    p_gpu.tensor_buft_overrides.clear();
+    p_gpu.n_gpu_layers = -1;
+    CHECK(server_replica_ram_check(p_gpu, 2).empty());
+
+    // split GGUF: tensors from every shard count (shard 1 alone holds 2 of the 4 expert blocks)
+    const std::string prefix = tmp.file("split");
+    char s1[1024], s2[1024];
+    llama_split_path(s1, sizeof(s1), prefix.c_str(), 0, 2);
+    llama_split_path(s2, sizeof(s2), prefix.c_str(), 1, 2);
+    write_ram_gguf(s1, "nemochonk", { gts.begin(), gts.begin() + 4 }, 5, 1, 0, 2);
+    write_ram_gguf(s2, "nemochonk", { gts.begin() + 4, gts.end() }, 5, 1, 1, 2);
+    std::string arch;
+    uint32_t n_layer = 0, n_mtp = 0;
+    std::vector<server_replica_ram_tensor> sts;
+    CHECK(server_replica_model_tensors(s1, arch, n_layer, n_mtp, sts));
+    CHECK(arch == "nemochonk" && n_layer == 5 && n_mtp == 1 && sts.size() == gts.size());
+    std::vector<server_replica_ram_override> sov = { { LLM_FFN_EXPS_REGEX, true } };
+    CHECK(server_replica_host_bytes(sts, sov, arch, n_layer, n_mtp, 99) == 4 * 5 * MiB); // was 2 * 5 MiB from shard 1 only
+    CHECK(!server_replica_model_tensors(s2, arch, n_layer, n_mtp, sts));                // -m must name shard 1
+    std::filesystem::remove(s2);
+    CHECK(!server_replica_model_tensors(s1, arch, n_layer, n_mtp, sts));                // missing shard: not checked
+    ram_env("LLAMA_REPLICA_RAM_OVERHEAD_MIB", nullptr);
+    ram_env("LLAMA_REPLICA_RAM_MARGIN_MIB", nullptr);
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -887,6 +1105,7 @@ int main() {
     test_onegpu_eligibility();
     test_replica_mmproj_placement();
     test_asym_slot_ctx_partition_and_routing();
+    test_replica_ram_guard();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;

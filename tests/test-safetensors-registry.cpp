@@ -1018,6 +1018,74 @@ int main(int argc, char ** argv) try {
     }
 
     {
+        // Multi-layer DFlash2 with sliding + full attention, no_rope_layers index list,
+        // conv_kernel_size=4, bare selector codebooks, and canonical llama-arch tensor names.
+        const auto path = dir.path / "dflash2-nope";
+        write_single_shard_model(path, {
+            {"hidden_norm.weight", "BF16", {128}, std::vector<uint8_t>(256)},
+            {"fc.weight", "BF16", {128, 640}, std::vector<uint8_t>(128 * 640 * 2)},
+            {"layers.0.attention_conv.base_kernel", "BF16", {2, 4, 128}, std::vector<uint8_t>(2 * 4 * 128 * 2, 0x11)},
+            {"layers.0.mlp_conv.kernel_projection.weight", "BF16", {64, 128}, std::vector<uint8_t>(64 * 128 * 2)},
+            {"candidate_selector.hidden_projection.weight", "BF16", {16, 128}, std::vector<uint8_t>(16 * 128 * 2)},
+            {"candidate_selector.predecessor_codebook", "BF16", {256, 16}, std::vector<uint8_t>(256 * 16 * 2, 0x33)},
+            {"candidate_selector.successor_codebook", "BF16", {256, 16}, std::vector<uint8_t>(256 * 16 * 2, 0x44)},
+        });
+        llama_safetensors_json config = {
+            {"architectures", {"DFlash2DraftModel"}}, {"model_type", "qwen3"},
+            {"hidden_size", 128}, {"intermediate_size", 256}, {"num_hidden_layers", 5},
+            {"num_attention_heads", 4}, {"num_key_value_heads", 2}, {"head_dim", 32},
+            {"num_target_layers", 40}, {"vocab_size", 256}, {"max_position_embeddings", 65536},
+            {"rope_parameters", {{"rope_theta", 10000.0}}}, {"rms_norm_eps", 1e-6},
+            {"is_causal", false},
+            {"use_sliding_window", true}, {"sliding_window", 4096},
+            {"layer_types", {"sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"}},
+            {"no_rope_layers", {4}},
+            {"dflash_config", {{"block_size", 16}, {"mask_token_id", 99},
+                {"target_layer_ids", {0, 10, 19, 29, 39}}, {"conv_kernel_size", 4}, {"conv_group_size", 16},
+                {"selector_rank", 16}, {"selector_top_k", 8}, {"tap_mode", "block_readout"}}},
+        };
+        llama_safetensors_qwen3_importer importer(path, config);
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> md(importer.build_metadata(), gguf_free);
+        const int swa_key = gguf_find_key(md.get(), "dflash.attention.sliding_window_pattern");
+        const int rope_key = gguf_find_key(md.get(), "dflash.attention.rope_pattern");
+        require(swa_key >= 0 && gguf_get_arr_type(md.get(), swa_key) == GGUF_TYPE_BOOL && gguf_get_arr_n(md.get(), swa_key) == 5,
+                "DFlash2 sliding_window_pattern missing or wrong size");
+        require(rope_key >= 0 && gguf_get_arr_type(md.get(), rope_key) == GGUF_TYPE_BOOL && gguf_get_arr_n(md.get(), rope_key) == 5,
+                "DFlash2 rope_pattern missing or wrong size");
+        const auto * swa_arr = static_cast<const int8_t *>(gguf_get_arr_data(md.get(), swa_key));
+        const auto * rope_arr = static_cast<const int8_t *>(gguf_get_arr_data(md.get(), rope_key));
+        for (int i = 0; i < 4; ++i) {
+            require(swa_arr[i] == 1 && rope_arr[i] == 1, "DFlash2 SWA/RoPE layers 0..3 should be true");
+        }
+        require(swa_arr[4] == 0 && rope_arr[4] == 0, "DFlash2 layer 4 should be full-attention NoPE");
+        const auto * targets = static_cast<const uint32_t *>(gguf_get_arr_data(md.get(), gguf_find_key(md.get(), "dflash.target_layers")));
+        require(targets[0] == 1 && targets[1] == 11 && targets[2] == 20 && targets[3] == 30 && targets[4] == 40,
+                "DFlash2 target_layers shift mismatch");
+        const int tap_mode_key = gguf_find_key(md.get(), "dflash.tap_mode");
+        require(tap_mode_key >= 0 && std::string(gguf_get_val_str(md.get(), tap_mode_key)) == "block_readout",
+                "DFlash2 tap_mode metadata missing or wrong");
+        ggml_type type;
+        std::array<int64_t, GGML_MAX_DIMS> ne;
+        require(importer.describe("blk.0.attn_conv_base", type, ne) && ne[0] == 128 && ne[1] == 4 && ne[2] == 2,
+                "DFlash2 canonical attn_conv_base mapping failed");
+        require(importer.describe("blk.0.ffn_conv_proj.weight", type, ne) && ne[0] == 128 && ne[1] == 64,
+                "DFlash2 canonical ffn_conv_proj.weight mapping failed");
+        require(importer.describe("selector_hidden.weight", type, ne) && ne[0] == 128 && ne[1] == 16,
+                "DFlash2 canonical selector_hidden.weight mapping failed");
+        require(importer.describe("selector_predecessor.weight", type, ne) && ne[0] == 16 && ne[1] == 256,
+                "DFlash2 canonical selector_predecessor.weight bare fallback failed");
+        require(importer.describe("selector_successor.weight", type, ne) && ne[0] == 16 && ne[1] == 256,
+                "DFlash2 canonical selector_successor.weight bare fallback failed");
+        require(importer.materialize("selector_predecessor.weight", GGML_TYPE_BF16, 256 * 16 * 2) == std::vector<uint8_t>(256 * 16 * 2, 0x33),
+                "DFlash2 canonical selector_predecessor bytes changed");
+        config["no_rope_layers"] = {5};
+        llama_safetensors_qwen3_importer bad_nope(path, config);
+        require_rejected([&] {
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> ignored(bad_nope.build_metadata(), gguf_free);
+        }, "DFlash2 accepted out-of-range no_rope_layers index");
+    }
+
+    {
         // EXL3 quantizes projections, but can store a plain FP8 embedding next
         // to ordinary dense norms. Neither needs EXL3 sign vectors or FP8 scales.
         const auto path = dir.path / "exl3-dense-fp8";

@@ -1615,7 +1615,7 @@ static bool match_df2_selector_pack(
         }
     }
 
-    if (row_off == 1 && (r1.n_score_rows != block_sz - 1 || tokens_per_block != block_sz)) {
+    if (row_off == 1 && (r1.n_score_rows != block_sz - 1 || tokens_per_block < block_sz)) {
         return false;
     }
     if (row_off == 0 && (r1.n_score_rows < block_sz || tokens_per_block != r1.n_score_rows)) {

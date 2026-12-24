@@ -1,7 +1,9 @@
 #include "moe-cache.cuh"
 #include "ai4-mm.cuh"
 #include "aif25v3.cuh"
+#include "aif35v3.cuh"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 
 #if defined(GGML_USE_MUSA)
 
@@ -1980,9 +1982,87 @@ static bool moe_cache_type_supported(ggml_type type) {
             return false;
 #endif
         }
+        case GGML_TYPE_AIF35_V3:
+        case GGML_TYPE_AIF35_V3_128: {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            return false;
+#else
+            if (getenv("GGML_MOE_CACHE_AI") != nullptr && atoi(getenv("GGML_MOE_CACHE_AI")) == 0) {
+                return false;
+            }
+            if (getenv("GGML_MOE_CACHE_AIF35") != nullptr && atoi(getenv("GGML_MOE_CACHE_AIF35")) == 0) {
+                return false;
+            }
+            if (getenv("GGML_CUDA_AIF35_V3") != nullptr && atoi(getenv("GGML_CUDA_AIF35_V3")) == 0) {
+                return false;
+            }
+            const auto & info = ggml_cuda_info();
+            for (int d = 0; d < info.device_count; ++d) {
+                if (GGML_CUDA_CC_IS_NVIDIA(info.devices[d].cc) && info.devices[d].cc >= GGML_CUDA_CC_AMPERE) {
+                    return true;
+                }
+            }
+            return false;
+#endif
+        }
         default:
             return false;
     }
+}
+
+static inline bool moe_is_aif_v3(ggml_type type) {
+    return ggml_is_aif25_v3(type) || ggml_is_aif35_v3(type);
+}
+
+static inline int moe_aif_v3_span(ggml_type type) {
+    return ggml_is_aif25_v3(type) ? ggml_aif25_v3_span(type) : ggml_aif35_v3_span(type);
+}
+
+static inline int moe_aif_v3_slab_rows(ggml_type type) {
+    return ggml_is_aif25_v3(type) ? AIF25_V3_SLAB_ROWS : AIF35_V3_SLAB_ROWS;
+}
+
+static inline size_t moe_aif_v3_act_bytes(ggml_type type, int64_t rows, int64_t K) {
+    return ggml_is_aif25_v3(type)
+        ? ggml_cuda_moe_aif25_v3_act_bytes(rows, K)
+        : ggml_cuda_moe_aif35_v3_act_bytes(rows, K);
+}
+
+static inline void moe_aif_v3_quantize(ggml_type type, const float * x, int64_t rows, int64_t K, char * out, cudaStream_t stream) {
+    if (ggml_is_aif25_v3(type)) {
+        ggml_cuda_moe_aif25_v3_quantize(type, x, rows, K, out, stream);
+    } else {
+        ggml_cuda_moe_aif35_v3_quantize(type, x, rows, K, out, stream);
+    }
+}
+
+static inline bool moe_aif_v3_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok, int cc) {
+    return ggml_is_aif25_v3(type)
+        ? ggml_cuda_moe_aif25_v3_table_supported(type, K, M, n_tok, cc)
+        : ggml_cuda_moe_aif35_v3_table_supported(type, K, M, n_tok, cc);
+}
+
+static inline bool moe_aif_v3_table_mmv(
+        const void * const * table, ggml_type type, const char * act, const int32_t * ids,
+        float * dst, int64_t K, int64_t M, int64_t n_used, int64_t n_tok, int64_t ne11,
+        int64_t ids_stride, int n_expert, const uint8_t * filter, int filter_val, cudaStream_t stream,
+        const void * const * table2 = nullptr, float * dst2 = nullptr, const uint8_t * filter2 = nullptr) {
+    return ggml_is_aif25_v3(type)
+        ? ggml_cuda_moe_aif25_v3_table_mmv(table, type, act, ids, dst, K, M, n_used, n_tok, ne11,
+                ids_stride, n_expert, filter, filter_val, stream, table2, dst2, filter2)
+        : ggml_cuda_moe_aif35_v3_table_mmv(table, type, act, ids, dst, K, M, n_used, n_tok, ne11,
+                ids_stride, n_expert, filter, filter_val, stream, table2, dst2, filter2);
+}
+
+static inline bool moe_aif_v3_slot_mmv(
+        const void * pool_slab, ggml_type type, const char * act, const int32_t * slot_ids,
+        const int32_t * act_map, float * dst, int64_t K, int64_t M, int64_t expert_stride,
+        int n_hits, int act_rows, cudaStream_t stream) {
+    return ggml_is_aif25_v3(type)
+        ? ggml_cuda_moe_aif25_v3_slot_mmv(pool_slab, type, act, slot_ids, act_map, dst, K, M,
+                expert_stride, n_hits, act_rows, stream)
+        : ggml_cuda_moe_aif35_v3_slot_mmv(pool_slab, type, act, slot_ids, act_map, dst, K, M,
+                expert_stride, n_hits, act_rows, stream);
 }
 
 static void moe_cache_lru_remove(moe_cache_pool & pool, int index) {
@@ -2619,9 +2699,10 @@ static int moe_cache_query_shape(
         !moe_cache_type_supported((ggml_type)wtype)) {
         return 0;
     }
-    if (ggml_is_aif25_v3((ggml_type) wtype)) {
-        const int span = ggml_aif25_v3_span((ggml_type) wtype);
-        if (span == 0 || n_in < span || (n_in % span) != 0 || (n_out % AIF25_V3_SLAB_ROWS) != 0) {
+    if (moe_is_aif_v3((ggml_type) wtype)) {
+        const int span = moe_aif_v3_span((ggml_type) wtype);
+        const int slab_rows = moe_aif_v3_slab_rows((ggml_type) wtype);
+        if (span == 0 || n_in < span || (n_in % span) != 0 || (n_out % slab_rows) != 0) {
             return 0;
         }
     }
@@ -4608,40 +4689,42 @@ static void moe_cache_session_leave(void * opaque) {
     g_session_stack.erase(std::next(found).base());
     if (active) {
         std::lock_guard<std::mutex> lock(active->mu);
-        if (active->prefetch_enabled) {
-            if (std::any_of(active->predictions.begin(), active->predictions.end(),
-                    [](const std::shared_ptr<moe_prefetch_copy> & copy) { return copy->published; })) {
-                ggml_cuda_set_device(active->devices[0]->logical);
-                // fork (cachehit): staged slots are read only by compute streams. With swaps on,
-                // wait for those streams, not for the swap copy stream (a whole-device sync here
-                // would stall every scope on the next round's fills).
-                const int n_streams = active->swap_enabled ? active->swap_n_streams.load(std::memory_order_acquire) : 0;
-                if (n_streams > 0 && !active->swap_stream_overflow.load()) {
-                    for (int i = 0; i < n_streams; ++i) {
-                        CUDA_CHECK(cudaStreamSynchronize(active->swap_streams[i]));
+        if (active->active_scopes == 1) {
+            if (active->prefetch_enabled) {
+                if (std::any_of(active->predictions.begin(), active->predictions.end(),
+                        [](const std::shared_ptr<moe_prefetch_copy> & copy) { return copy->published; })) {
+                    ggml_cuda_set_device(active->devices[0]->logical);
+                    // fork (cachehit): staged slots are read only by compute streams. With swaps on,
+                    // wait for those streams, not for the swap copy stream (a whole-device sync here
+                    // would stall every scope on the next round's fills).
+                    const int n_streams = active->swap_enabled ? active->swap_n_streams.load(std::memory_order_acquire) : 0;
+                    if (n_streams > 0 && !active->swap_stream_overflow.load()) {
+                        for (int i = 0; i < n_streams; ++i) {
+                            CUDA_CHECK(cudaStreamSynchronize(active->swap_streams[i]));
+                        }
+                    } else {
+                        CUDA_CHECK(cudaDeviceSynchronize());
                     }
-                } else {
-                    CUDA_CHECK(cudaDeviceSynchronize());
                 }
+                for (const auto & copy : active->predictions) {
+                    moe_prefetch_finish(*active, *copy);
+                    copy->closed = true;
+                    moe_prefetch_log(*copy);
+                }
+                active->predictions.clear();
+                active->last_layer = -1;
+                std::fill(std::begin(active->layer_start), std::end(active->layer_start), 0);
             }
-            for (const auto & copy : active->predictions) {
-                moe_prefetch_finish(*active, *copy);
-                copy->closed = true;
-                moe_prefetch_log(*copy);
-            }
-            active->predictions.clear();
-            active->last_layer = -1;
-            std::fill(std::begin(active->layer_start), std::end(active->layer_start), 0);
+            active->mj_group = -1;
+            active->mj_ids = nullptr;
+            active->mj_pending = 0;
+            active->pc_mask = 0;
+            moe_cache_calibration_on_leave(*active);
         }
-        active->mj_group = -1;
-        active->mj_ids = nullptr;
-        active->mj_pending = 0;
-        active->pc_mask = 0;
-        moe_cache_calibration_on_leave(*active);
         // This is outside CUDA graph capture/replay. The opt-in aggregate
         // diagnostic is separate from the default bounded adaptation below;
         // neither performs a host routing round trip at every layer.
-        if (scope_dispatched && active->device_route_counts && active->device_ready.load()) {
+        if (active->active_scopes == 1 && scope_dispatched && active->device_route_counts && active->device_ready.load()) {
             const uint64_t scopes = ++active->device_stats_scopes;
             // fork (cachehit): GGML_MOE_CACHE_DEVICE_STATS_EVERY=N (default 64) sets the snapshot
             // interval; 0 keeps the counters and resident mask (MISSJOIN) but never syncs here.
@@ -4697,9 +4780,10 @@ static void * moe_cache_begin(
         !moe_cache_type_supported((ggml_type)wtype)) {
         return nullptr;
     }
-    if (ggml_is_aif25_v3((ggml_type) wtype)) {
-        const int span = ggml_aif25_v3_span((ggml_type) wtype);
-        if (span == 0 || n_in < span || (n_in % span) != 0 || (n_out % AIF25_V3_SLAB_ROWS) != 0 ||
+    if (moe_is_aif_v3((ggml_type) wtype)) {
+        const int span = moe_aif_v3_span((ggml_type) wtype);
+        const int slab_rows = moe_aif_v3_slab_rows((ggml_type) wtype);
+        if (span == 0 || n_in < span || (n_in % span) != 0 || (n_out % slab_rows) != 0 ||
             (((uintptr_t) host_base) & 15u) != 0u) {
             return nullptr;
         }
@@ -5453,17 +5537,17 @@ static int moe_cache_dispatch_internal(
     if (ids_bytes > SIZE_MAX - act_bytes) {
         return 0;
     }
-    const bool is_aif25_v3 = ggml_is_aif25_v3((ggml_type) wtype);
-    if (is_aif25_v3) {
+    const bool is_aif_v3 = moe_is_aif_v3((ggml_type) wtype);
+    if (is_aif_v3) {
         const int cc = ggml_cuda_info().devices[device.logical].cc;
         if (fused || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
-            !ggml_cuda_moe_aif25_v3_table_supported((ggml_type) wtype, n_in, n_out, 1, cc)) {
+            !moe_aif_v3_table_supported((ggml_type) wtype, n_in, n_out, 1, cc)) {
             return 0;
         }
     }
     const size_t input_bytes = ids_bytes + act_bytes;
-    const size_t q8_bytes = is_aif25_v3
-        ? ggml_cuda_moe_aif25_v3_act_bytes(activation_rows, n_in)
+    const size_t q8_bytes = is_aif_v3
+        ? moe_aif_v3_act_bytes((ggml_type) wtype, activation_rows, n_in)
         : (size_t)activation_rows * (padded_n_in / QK8_1) * sizeof(block_q8_1);
     const size_t out_bytes = (size_t)n_hits * n_out * sizeof(float);
 
@@ -5532,8 +5616,8 @@ static int moe_cache_dispatch_internal(
                 device.d_input, device.h_input, input_bytes,
                 cudaMemcpyHostToDevice, device.compute_stream), "input upload", true);
     if (ok) {
-        if (is_aif25_v3) {
-            ggml_cuda_moe_aif25_v3_quantize(
+        if (is_aif_v3) {
+            moe_aif_v3_quantize(
                     (ggml_type) wtype, d_act, activation_rows, n_in,
                     (char *) device.d_act_q8, device.compute_stream);
         } else {
@@ -5547,8 +5631,8 @@ static int moe_cache_dispatch_internal(
                 device, cudaPeekAtLastError(), "activation quantization", true);
     }
     if (ok) {
-        if (is_aif25_v3) {
-            ok = ggml_cuda_moe_aif25_v3_slot_mmv(
+        if (is_aif_v3) {
+            ok = moe_aif_v3_slot_mmv(
                     pool.slab, (ggml_type) wtype,
                     (const char *) device.d_act_q8, d_ids,
                     use_activation_map ? d_ids + n_hits : nullptr,
@@ -5740,7 +5824,7 @@ static void * moe_cache_fused_begin(
         up->n_in <= 0 || up->n_out <= 0 ||
         up->n_expert <= 0 ||
         up->type == GGML_TYPE_NVFP4 || ggml_ai4_is_unit((ggml_type) up->type) ||
-        ggml_is_aif25_v3((ggml_type) up->type) ||
+        moe_is_aif_v3((ggml_type) up->type) ||
         !moe_cache_type_supported((ggml_type)up->type)) {
         return nullptr;
     }
@@ -10480,8 +10564,8 @@ static bool moe_cache_device_op_fits(const moe_cache_session & session, const gg
         ids->nb[1] / sizeof(int32_t) <= INT_MAX / MMVQ_MAX_BATCH_SIZE && ids->nb[1] / sizeof(int32_t) >= (size_t)ids->ne[0] &&
         ids->ne[0] > 0 && ids->ne[0] <= 64 && ids->ne[1] > 0 &&
         (ggml_ai4_is_unit(w->type) ? ggml_cuda_moe_ai_table_supported(w->type, w->ne[0], w->ne[1], ids->ne[1], ggml_cuda_info().devices[logical].cc) :
-         ggml_is_aif25_v3(w->type) ? ((((uintptr_t) w->data) & 15u) == 0u &&
-             ggml_cuda_moe_aif25_v3_table_supported(w->type, w->ne[0], w->ne[1], ids->ne[1], ggml_cuda_info().devices[logical].cc)) :
+         moe_is_aif_v3(w->type) ? ((((uintptr_t) w->data) & 15u) == 0u &&
+             moe_aif_v3_table_supported(w->type, w->ne[0], w->ne[1], ids->ne[1], ggml_cuda_info().devices[logical].cc)) :
             ids->ne[1] <= get_mmvq_mmid_max_batch(w->type, ggml_cuda_info().devices[logical].cc)) &&
         ids->ne[2] == 1 && ids->ne[3] == 1 && a->ne[0] == d.n_in &&
         a->ne[1] > 0 && a->ne[1] <= ids->ne[0] && a->ne[2] == ids->ne[1] && a->ne[3] == 1 &&
@@ -10511,7 +10595,7 @@ static int moe_cache_decode_capacity(void * opaque, int64_t n_expert_used, const
         if (!ggml_moe_cache_wtype_supported((ggml_type) types[i])) {
             return 0;
         }
-        if ((ggml_is_aif25_v3((ggml_type) types[i]) || ggml_ai4v2_chunks((ggml_type) types[i]) == 4) &&
+        if ((moe_is_aif_v3((ggml_type) types[i]) || ggml_ai4v2_chunks((ggml_type) types[i]) == 4) &&
                 (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE)) {
             return 0;
         }
@@ -12623,8 +12707,8 @@ static bool moe_hf_type_ok(const moe_cache_device_table & t, int64_t n_tok, int 
     if (ggml_ai4_is_unit(type)) {
         return ggml_cuda_moe_ai_table_supported(type, t.desc.n_in, t.desc.n_out, n_tok, cc);
     }
-    if (ggml_is_aif25_v3(type)) {
-        return ggml_cuda_moe_aif25_v3_table_supported(type, t.desc.n_in, t.desc.n_out, n_tok, cc);
+    if (moe_is_aif_v3(type)) {
+        return moe_aif_v3_table_supported(type, t.desc.n_in, t.desc.n_out, n_tok, cc);
     }
     return ggml_cuda_moe_table_mmv_filtered_supported(type) && n_tok <= get_mmvq_mmid_max_batch(type, cc);
 }
@@ -13799,27 +13883,30 @@ static int moe_q8_share_mode() {
 static char * moe_quantize_act(ggml_backend_cuda_context & ctx, const ggml_tensor * a, ggml_type type, bool share,
         ggml_cuda_pool_alloc<char> & local, const ggml_tensor * bank = nullptr,
         ggml_cuda_pool_alloc<int8_t> * bank_q = nullptr, ggml_cuda_pool_alloc<float> * bank_s = nullptr) {
-    if (ggml_is_aif25_v3(type)) {
+    if (moe_is_aif_v3(type)) {
         GGML_ASSERT(!bank && ggml_is_contiguous(a));
         const int64_t rows = a->ne[1] * a->ne[2];
-        const size_t aif_bytes = ggml_cuda_moe_aif25_v3_act_bytes(rows, a->ne[0]);
-        // Distinct negative tag encoding weight type (256-WHT vs 128-WHT) + K so AIF25_V3 (155),
-        // AIF25_V3_128 (156), AI4 (-K), and Q8_1 (+K_pad) can never share an incompatible q8_cache entry.
-        const int64_t cache_tag = -((int64_t) type << 32) - a->ne[0];
+        const size_t aif_bytes = moe_aif_v3_act_bytes(type, rows, a->ne[0]);
+        // Canonicalize cache key by WHT span (256 vs 128) so AIF25_V3 (155) & AIF35_V3 (157) share
+        // the exact same transposed Q8_1 buffer, and AIF25_V3_128 (156) & AIF35_V3_128 (158) share
+        // theirs, while remaining strictly disjoint from AI4 (-K) and Q8_1 (+K_pad).
+        const int span = moe_aif_v3_span(type);
+        const ggml_type cache_type = (span == 256) ? GGML_TYPE_AIF25_V3 : GGML_TYPE_AIF25_V3_128;
+        const int64_t cache_tag = -((int64_t) cache_type << 32) - a->ne[0];
         if (share && moe_q8_share_mode() && a->type == GGML_TYPE_F32 && a->ne[3] == 1 &&
                 ggml_cuda_q8_cacheable(ctx, aif_bytes)) {
-            char * hit = ggml_cuda_q8_cache_lookup(ctx, a, type, aif_bytes, cache_tag);
+            char * hit = ggml_cuda_q8_cache_lookup(ctx, a, cache_type, aif_bytes, cache_tag);
             if (hit) {
                 g_st_q8hit.fetch_add(1, std::memory_order_relaxed);
                 return hit;
             }
-            char * buf = ggml_cuda_q8_cache_claim(ctx, a, type, aif_bytes, cache_tag);
+            char * buf = ggml_cuda_q8_cache_claim(ctx, a, cache_type, aif_bytes, cache_tag);
             g_st_q8claim.fetch_add(1, std::memory_order_relaxed);
-            ggml_cuda_moe_aif25_v3_quantize(type, (const float *) a->data, rows, a->ne[0], buf, ctx.stream());
+            moe_aif_v3_quantize(type, (const float *) a->data, rows, a->ne[0], buf, ctx.stream());
             return buf;
         }
         char * buf = local.alloc(aif_bytes);
-        ggml_cuda_moe_aif25_v3_quantize(type, (const float *) a->data, rows, a->ne[0], buf, ctx.stream());
+        moe_aif_v3_quantize(type, (const float *) a->data, rows, a->ne[0], buf, ctx.stream());
         return buf;
     }
     if (ggml_ai4_is_unit(type)) {
@@ -14203,10 +14290,10 @@ static void moe_pathlog_leaf(const ggml_tensor * op, ggml_type wt, bool hit_firs
     if (ggml_cuda_path_log_level() < 2) {
         return;
     }
-    const bool aif = ggml_is_aif25_v3(wt), ai = ggml_ai4_is_unit(wt);
+    const bool aif25 = ggml_is_aif25_v3(wt), aif35 = ggml_is_aif35_v3(wt), ai = ggml_ai4_is_unit(wt);
     const char * fam = bank ? "moe-cache-mixed" :
-        hit_first ? (aif ? "moe-cache-hf-aif25v3-table-mmv" : ai ? "moe-cache-hf-ai4-table-gemv" : "moe-cache-hf-table-mmv") :
-                    (aif ? "moe-cache-aif25v3-table-mmv" : ai ? "moe-cache-ai4-table-gemv" : "moe-cache-table-mmv");
+        hit_first ? (aif35 ? "moe-cache-hf-aif35v3-table-mmv" : aif25 ? "moe-cache-hf-aif25v3-table-mmv" : ai ? "moe-cache-hf-ai4-table-gemv" : "moe-cache-hf-table-mmv") :
+                    (aif35 ? "moe-cache-aif35v3-table-mmv"    : aif25 ? "moe-cache-aif25v3-table-mmv"    : ai ? "moe-cache-ai4-table-gemv"    : "moe-cache-table-mmv");
     GGML_CUDA_PATH_FAM(fam, "mul_mat_id", op->src[0], n_tok);
 }
 
@@ -14263,15 +14350,22 @@ static bool moe_cache_device_compute(ggml_backend_cuda_context & ctx, ggml_tenso
         // fork AIPFIX D3: AI+ unit experts run both passes through the AI+ direct GEMV (same per-route kernel,
         // filtered by expert, so the two passes write disjoint routes as the MMVQ ones do)
         const ggml_type wtype = (ggml_type) table.desc.type;
-        const bool ai = ggml_ai4_is_unit(wtype) || ggml_is_aif25_v3(wtype);
+        const bool ai = ggml_ai4_is_unit(wtype) || moe_is_aif_v3(wtype);
         GGML_ASSERT(!ai || !bank);
         auto ai_pass = [&](const void * const * tbl, float * out, const uint8_t * filter, int filter_val) {
-            if (ggml_is_aif25_v3(wtype)) {
-                static std::atomic<bool> logged_aif{false};
-                if (!logged_aif.exchange(true)) {
-                    fprintf(stderr, "[moe-cache-aif25v3] first cached AIF25_V3 slot GEMV: type=%d filter=%d\n", (int) wtype, filter_val);
+            if (moe_is_aif_v3(wtype)) {
+                if (ggml_is_aif25_v3(wtype)) {
+                    static std::atomic<bool> logged_aif25{false};
+                    if (!logged_aif25.exchange(true)) {
+                        fprintf(stderr, "[moe-cache-aif25v3] first cached AIF25_V3 slot GEMV: type=%d filter=%d\n", (int) wtype, filter_val);
+                    }
+                } else {
+                    static std::atomic<bool> logged_aif35{false};
+                    if (!logged_aif35.exchange(true)) {
+                        fprintf(stderr, "[moe-cache-aif35v3] first cached AIF35_V3 slot GEMV: type=%d filter=%d\n", (int) wtype, filter_val);
+                    }
                 }
-                const bool ok = ggml_cuda_moe_aif25_v3_table_mmv(tbl, wtype, quantized, (const int32_t *) ids->data, out,
+                const bool ok = moe_aif_v3_table_mmv(tbl, wtype, quantized, (const int32_t *) ids->data, out,
                         a->ne[0], op->ne[0], ids->ne[0], ids->ne[1], a->ne[1], ids_stride, (int) table.desc.n_expert,
                         filter, filter_val, ctx.stream());
                 GGML_ASSERT(ok);
@@ -14450,9 +14544,9 @@ static bool moe_cache_device_compute(ggml_backend_cuda_context & ctx, ggml_tenso
     }
     moe_cache_effective_table effective(ctx.pool());
     const void * const * mmv_table = moe_cache_resolve_table(ctx, session, table, ids, effective);
-    if (ggml_is_aif25_v3((ggml_type) table.desc.type)) {
+    if (moe_is_aif_v3((ggml_type) table.desc.type)) {
         GGML_ASSERT(!bank);
-        const bool ok = ggml_cuda_moe_aif25_v3_table_mmv(mmv_table, (ggml_type) table.desc.type, quantized,
+        const bool ok = moe_aif_v3_table_mmv(mmv_table, (ggml_type) table.desc.type, quantized,
                 (const int32_t *) ids->data, (float *) op->data, a->ne[0], op->ne[0], ids->ne[0], ids->ne[1], a->ne[1],
                 ids->nb[1] / sizeof(int32_t), (int) table.desc.n_expert, nullptr, 0, ctx.stream());
         GGML_ASSERT(ok);
@@ -14754,11 +14848,11 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
             !ggml_are_same_shape(up, gate) || !ggml_are_same_shape(up, glu) ||
             glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
             (ggml_ai4_is_unit(up->src[0]->type) && (!hitg || !moe_ai_pair_enabled())) ||
-            (ggml_is_aif25_v3(up->src[0]->type) && !legacy_fused && !moe_ai_pair_enabled())) {
+            (moe_is_aif_v3(up->src[0]->type) && !legacy_fused && !moe_ai_pair_enabled())) {
         return false;
     }
     const bool ai = ggml_ai4_is_unit(up->src[0]->type);
-    const bool aif25 = ggml_is_aif25_v3(up->src[0]->type);
+    const bool aif_v3 = moe_is_aif_v3(up->src[0]->type);
     auto & session = *g_session_stack.back().active;
 #if !defined(GGML_USE_HIP)
     // fork PREFETCHRW: table prefetch dispatches per projection; use the unfused path while it is active.
@@ -14776,7 +14870,7 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
                 up_table.mj_layer >= 0 && up_table.mj_layer == gate_table.mj_layer &&
                 a->type == GGML_TYPE_F32 && ids->ne[2] == 1 &&
                 (ai ? ggml_cuda_moe_ai_table_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0], ids->ne[1], ggml_cuda_info().devices[ctx.device].cc) :
-                 aif25 ? ggml_cuda_moe_aif25_v3_table_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0], ids->ne[1], ggml_cuda_info().devices[ctx.device].cc) :
+                 aif_v3 ? moe_aif_v3_table_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0], ids->ne[1], ggml_cuda_info().devices[ctx.device].cc) :
                 ggml_cuda_moe_table_mmv_hitg_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0],
                     ids->ne[0], ids->ne[1], a->ne[1], ids_stride));
         if (ok) {
@@ -14797,14 +14891,22 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
                 ggml_cuda_pool_alloc<char> q8(ctx.pool());
                 char * quantized = moe_quantize_act(ctx, a, (ggml_type) up_table.desc.type, true, q8);
                 g_st_hitg.fetch_add(1, std::memory_order_relaxed);
-                if (ai || aif25) {
+                if (ai || aif_v3) {
                     const ggml_type wtype = (ggml_type) up_table.desc.type;
                     const int64_t n = ggml_nelements(glu);
-                    if (aif25) {
-                        static std::atomic<bool> logged_aif_pair{false};
-                        if (!logged_aif_pair.exchange(true)) {
-                            fprintf(stderr, "[moe-cache-aif25v3] first cached AIF25_V3 paired gate/up launch: type=%d tokens=%lld\n",
-                                    (int) wtype, (long long) ids->ne[1]);
+                    if (aif_v3) {
+                        if (ggml_is_aif25_v3(wtype)) {
+                            static std::atomic<bool> logged_aif25_pair{false};
+                            if (!logged_aif25_pair.exchange(true)) {
+                                fprintf(stderr, "[moe-cache-aif25v3] first cached AIF25_V3 paired gate/up launch: type=%d tokens=%lld\n",
+                                        (int) wtype, (long long) ids->ne[1]);
+                            }
+                        } else {
+                            static std::atomic<bool> logged_aif35_pair{false};
+                            if (!logged_aif35_pair.exchange(true)) {
+                                fprintf(stderr, "[moe-cache-aif35v3] first cached AIF35_V3 paired gate/up launch: type=%d tokens=%lld\n",
+                                        (int) wtype, (long long) ids->ne[1]);
+                            }
                         }
                     } else {
                         static std::atomic<bool> logged{false};
@@ -14820,8 +14922,8 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
                     float * glu_out = fglu ? (float *) glu->data : nullptr;
                     auto pair = [&](const void * const * ut, const void * const * gt, const uint8_t * uf,
                             const uint8_t * gf, int val, const uint8_t * up_prev, const uint8_t * gate_prev) {
-                        const bool pok = aif25
-                            ? ggml_cuda_moe_aif25_v3_table_mmv(ut, wtype, quantized, (const int32_t *) ids->data,
+                        const bool pok = aif_v3
+                            ? moe_aif_v3_table_mmv(ut, wtype, quantized, (const int32_t *) ids->data,
                                     up_out.get(), a->ne[0], glu->ne[0], ids->ne[0], ids->ne[1], a->ne[1], ids_stride,
                                     (int) up_table.desc.n_expert, uf, val, ctx.stream(), gt, gate_out.get(), gf)
                             : ggml_cuda_moe_ai_table_mmv(ut, wtype, quantized, (const int32_t *) ids->data,
@@ -14913,11 +15015,11 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
     moe_cache_effective_table gate_effective(ctx.pool());
     const void * const * up_mmv_table = moe_cache_resolve_table(ctx, session, up_table, ids, up_effective);
     const void * const * gate_mmv_table = moe_cache_resolve_table(ctx, session, gate_table, ids, gate_effective);
-    if (aif25) {
+    if (aif_v3) {
         const int64_t n = ggml_nelements(glu);
         ggml_cuda_pool_alloc<float> up_out(ctx.pool(), n);
         ggml_cuda_pool_alloc<float> gate_out(ctx.pool(), n);
-        const bool pok = ggml_cuda_moe_aif25_v3_table_mmv(up_mmv_table, (ggml_type) up_table.desc.type, quantized,
+        const bool pok = moe_aif_v3_table_mmv(up_mmv_table, (ggml_type) up_table.desc.type, quantized,
                 (const int32_t *) ids->data, up_out.get(), a->ne[0], glu->ne[0], ids->ne[0], ids->ne[1], a->ne[1],
                 ids->nb[1] / sizeof(int32_t), (int) up_table.desc.n_expert, nullptr, 0, ctx.stream(),
                 gate_mmv_table, gate_out.get(), nullptr);

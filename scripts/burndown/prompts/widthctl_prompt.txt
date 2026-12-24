@@ -1,0 +1,1 @@
+A bar chart shows the number of trees of five species counted in a city park. Explain in detail how a careful reader should check such a chart: the axis, the units, the sampling method, the missing categories, and the conclusions that the data can and cannot support. Then write a structured report with a Markdown table of possible errors.

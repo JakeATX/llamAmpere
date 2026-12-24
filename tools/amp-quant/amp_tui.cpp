@@ -271,6 +271,7 @@ std::string amp_tui_build_cli_command(const std::string & prog, const AmpTuiConf
     if (cfg.enable_kl_polish) oss << " --kl-polish";
     if (cfg.preserve_fp4)     oss << " --preserve-nvfp4";
     if (cfg.quality != "standard") oss << " --quality " << cfg.quality;
+    if (cfg.quality == "fast" || !cfg.enable_yaqa || !cfg.enable_kl_polish) oss << " --draft-encode";
     if (cfg.cpu_only)         oss << " --cpu-only";
     else if (cfg.ngl >= 0)    oss << " -ngl " << cfg.ngl;
     return oss.str();

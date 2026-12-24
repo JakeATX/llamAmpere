@@ -170,6 +170,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_AI4           = 52, // AI+ trellis weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 53, // except 1d tensors (local ID: upstream uses 42 = our Q8_CR)
         LLAMA_FTYPE_MOSTLY_AI8H          = 55, // Hadamard-rotated 8-bit integer slabs, except 1d/embd tensors
+        LLAMA_FTYPE_MOSTLY_S4G64         = 56, // Signed INT4 tensor-core group-64 slabs, except 1d/embd tensors
         LLAMA_FTYPE_MOSTLY_AI65NL        = 54, // AI6.5NL Base-45 paired INT8 weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_AIF25_V3      = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
         LLAMA_FTYPE_MOSTLY_AIF35_V3      = 60, // 3.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
@@ -923,6 +924,8 @@ extern "C" {
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+    // true when the drafter carries the DFlash-2 selector tensors (not DSpine)
+    LLAMA_API bool    llama_model_dflash_has_selector(const struct llama_model * model);
 
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

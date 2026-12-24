@@ -1,5 +1,6 @@
 // AI+ unit types (AITk_U) CUDA backend entry: reference and fast-path matmul dispatch.
 #include "ai4-mm.cuh"
+#include "../ggml-nano-mmid2.h"
 #include "path-log.cuh"
 #include "wstable.cuh"
 #include "inksituq.cuh"
@@ -15,6 +16,7 @@
 #include "ai4-exp-turbo.cuh"
 #include "ai4-decode-fast.cuh"
 #include "ai4-qwen4-fast.cuh"
+#include "q4fast-v10-moe.cuh"
 #include "ai4-turbo-ids.cuh"
 #include "ai4-swiglu-epi.cuh"
 #include "ait5a16.cuh"
@@ -2993,9 +2995,10 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
                                 !ggml_cuda_ai4_exp_turbo_mu_groups(ctx, src0->type, M, K, n_tok, n_used, ne11, n_expert);
     static const int aikern_direct_max = ai4_env_int("GGML_CUDA_AIKERN_DIRECT", nullptr, 64);
     const bool u2_512 = ggml_ai4v2_chunks(src0->type) == 4;
+    const int  n_exp_heur = ggml_mmid_heur_n_exp(dst, n_expert);
     const bool aikern_direct = !u2_512 && !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
     const bool direct = aikern_direct ?
-        (n_tok <= aikern_direct_max && ai4_mmvid_route(n_tok, n_used, n_expert, rate)) :
+        (n_tok <= aikern_direct_max && ai4_mmvid_route(n_tok, n_used, n_exp_heur, rate)) :
         (!u2_512 && ai4_mmvr_on_id() && (rate == 2 || rate == 3) && n_tok <= direct_max);
     // fork: one output column per direct block; zero skipped slots in that same kernel.
     const bool verify_compact = ai4_env_int("GGML_CUDA_AI23_VERIFY_COMPACT", nullptr, 1) != 0;
@@ -3119,8 +3122,9 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int8_t * const xq = pre ? pre_q : q_buf.get();
     const float  * const xs = pre ? pre_s : s_buf.get();
 
-    // [B1] Ampere SM 8.0+ fast 4-warp 3D MoE decode for AIT{2,3,4}_U2_512 (N = 1..8, n_pairs <= 64, K % 512 == 0).
-    if (!fd_first && !fused && sms && u2_512 && n_tok <= 8 &&
+    // [B1] Ampere SM 8.0+ fast 4-warp 3D MoE decode for AIT{2,3,4}_U2_512 (N = 1..8, or 1..32 with Q4_V10_U2_DGROUP).
+    if (!fd_first && !fused && sms && u2_512 &&
+            (n_tok <= 8 || (ggml_cuda_q4_v10_u2_dgroup_enabled() && n_tok <= 32)) &&
             ggml_cuda_ai4_u2_512_decode_id_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11, n_expert, y_into != nullptr)) {
         CUDA_CHECK(cudaGetLastError());
         GGML_CUDA_PATH_FAM("ai4-u2-512-moe", "mul_mat_id", src0, n_tok);
@@ -3157,7 +3161,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     // mmv-ID (n_tok <= 8) takes tiles of MMV_ID_BN pairs, so an expert repeated within a token still fits
-    int bn = ai4_mmvid_route(n_tok, n_used, n_expert, ggml_ai4_rate(src0->type)) ? ai4k::MMV_ID_BN : (n_tok >= ai4_bn128_min() ? 128 : 64);
+    int bn = ai4_mmvid_route(n_tok, n_used, n_exp_heur, ggml_ai4_rate(src0->type)) ? ai4k::MMV_ID_BN : (n_tok >= ai4_bn128_min() ? 128 : 64);
     // fork: keep decode and sparse MMV routing unchanged; size the helper and GEMM from the same tile width.
     if ((rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN && ai23_id_bn() != 0) {
         bn = ai23_id_bn();
@@ -3176,7 +3180,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     // mean expert has < R routes (R = 64 splits the two measured points). bn64b: 10 GB route 2 prompt 1.043x (quiet runs, p .0004), writing 1.000x. Logs once at INFO.
     static const int bn64_maxr = ai4_env_int("GGML_CUDA_AI23_ID_BN64_MAXR", nullptr, 64);
     if ((rate == 2 || rate == 3) && bn == 128 && ai23_id_bn() == 0 && bn64_maxr > 0) {
-        const bool take64 = n_pairs < (int64_t) bn64_maxr*n_expert;
+        const bool take64 = n_pairs < (int64_t) bn64_maxr*n_exp_heur;
         static std::atomic<bool> logged[2];
         if (!logged[take64].exchange(true)) {
             GGML_LOG_INFO("%s: 64-route tile rule (R = %d): first %s tile: %lld routes, %d experts, %d tokens\n", __func__, bn64_maxr,
@@ -3306,7 +3310,8 @@ bool ggml_cuda_mul_mat_id_ai4_swiglu_epi(ggml_backend_cuda_context & ctx, const 
             glu->ne[0] != F || glu->ne[1] != n_used || glu->ne[2] != n_tok || glu->ne[3] != 1) {
         return false;
     }
-    if (ai4_mmvid_route(n_tok, n_used, n_expert, 4) || ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0) != 0) {
+    const int n_exp_heur = ggml_mmid_heur_n_exp(gu, n_expert);
+    if (ai4_mmvid_route(n_tok, n_used, n_exp_heur, 4) || ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0) != 0) {
         return false;
     }
     if (((uintptr_t) src0->data & 15) != 0 || ((uintptr_t) src1->data & 15) != 0 || ((uintptr_t) glu->data & 15) != 0) {

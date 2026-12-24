@@ -34,6 +34,9 @@ common_chat_params common_chat_params_init_gigachat_v3(
                 const auto & tool = inputs.tools[i];
                 const auto & function = tool.at("function");
                 std::string name = function.at("name");
+                if (!inputs.tool_choice.allows(name)) {
+                    continue;   // named / allowed_tools tool_choice (LLAMA_CHAT_UPSTREAM=1); default choices allow every tool
+                }
                 const auto  schema = common_chat_tool_parameters(function);
 
                 auto tool_name = p.json_member("name", "\"" + p.tool_name(p.literal(name)) + "\"");

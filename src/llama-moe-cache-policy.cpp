@@ -571,6 +571,150 @@ std::vector<size_t> llama_moe_cache_plan_auto_budgets(
     return out;
 }
 
+double llama_moe_cache_auto_reserve_mib(const llama_moe_cache_auto_reserve_in & in) {
+    const double rows_above = std::max(0.0, (double) in.boot_rows - 512.0);
+    return in.ep2
+        ? (900.0 + 256.0 + (double) in.n_ctx * 1.0 / 1024.0 + rows_above * 1.45 + in.swa_extra_mib + in.extra_mib)
+        : (900.0 + 256.0 + (double) in.n_ctx * in.ctx_mib_per_k / 1024.0 + rows_above * 1.9 + in.swa_extra_mib + in.extra_mib);
+}
+
+double llama_moe_cache_auto_size_mib(double free_mib, double reserve_mib, double kv_tier_extra_mib, double host_cap_mib) {
+    return std::min(free_mib - (reserve_mib + kv_tier_extra_mib), host_cap_mib);
+}
+
+llama_moe_cache_boot_fit_out llama_moe_cache_boot_fit(const llama_moe_cache_boot_fit_in & in) {
+    llama_moe_cache_boot_fit_out out;
+    out.new_cache_bytes = in.cache_bytes;
+    const size_t want = in.need_bytes + in.headroom_bytes + in.later_bytes;
+    out.shortfall_bytes = want > in.free_bytes ? want - in.free_bytes : 0;
+    out.fits = out.shortfall_bytes == 0;
+    const size_t cut = std::max(out.shortfall_bytes, in.force_min_bytes);
+    if (cut == 0) {
+        return out;
+    }
+    const size_t step = std::max<size_t>(1, in.step_bytes);
+    if (cut >= in.cache_bytes || in.cache_bytes - cut < in.min_cache_bytes) {
+        out.new_cache_bytes = 0;
+        return out;
+    }
+    out.new_cache_bytes = (in.cache_bytes - cut) / step * step;
+    if (out.new_cache_bytes < in.min_cache_bytes) {
+        out.new_cache_bytes = 0;
+    }
+    return out;
+}
+
+size_t llama_moe_cache_keep_free_mib() {
+    const char * e = getenv("LLAMA_MOE_CACHE_KEEP_FREE_MIB");
+    if (e == nullptr || e[0] == '\0') {
+        return 0;
+    }
+    char * end = nullptr;
+    const long v = strtol(e, &end, 10);
+    return (end != e && *end == '\0' && v > 0 && v <= 65536) ? (size_t) v : 0;
+}
+
+bool llama_moe_cache_env_sizes_explicit(int32_t n_layer) {
+    llama_moe_cache_controls ux;
+    ux.from_env(n_layer);
+    return ux.slots > 0 || !ux.dev_mib.empty();
+}
+
+bool llama_moe_boot_log_arming(const llama_moe_boot_arm_in & a) {
+    return a.enabled && a.has_cache && a.auto_sized && !a.no_alloc;
+}
+
+bool llama_moe_boot_armed(const llama_moe_boot_arm_in & a) {
+    return llama_moe_boot_log_arming(a) && !a.ink_stream && !a.ink_loan && !a.elastic_kv && !a.ub_loan && !a.kv_tier &&
+            !a.phase_arena_exists && !a.phase_arena_configured && !a.moe_peer && !a.compute_peer;
+}
+
+llama_moe_boot_result llama_moe_boot_run(const llama_moe_boot_cfg & cfg, const llama_moe_boot_ops & ops) {
+    llama_moe_boot_result res;
+    llama_moe_boot_fail fail;
+    if (!cfg.enabled) {
+        res.reserves = 1;
+        res.ok = ops.reserve(fail);
+        res.why = res.ok ? "" : "retry off";
+        return res;
+    }
+    size_t headroom_seen = 0;
+    bool ever_failed = false;
+    // fork (MOECACHE-FIT): when no further cut is possible and the last reserve worked, the boot is accepted as it stands,
+    // short of the floor (res.short_keep), also after an earlier failed reserve: it booted, as it would with no cache.
+    // A last reserve that failed after a failure stays failed (the old throw).
+    auto accept_short = [&](bool state_valid, bool last_ok) {
+        if (ever_failed && !last_ok) {
+            return false;
+        }
+        if (!state_valid) {
+            res.reserves++;
+            llama_moe_boot_fail f2;
+            if (!ops.reserve(f2)) {
+                return false;
+            }
+        }
+        res.ok = true;
+        res.short_keep = true;
+        return true;
+    };
+    for (;;) {
+        res.reserves++;
+        fail = {};
+        const bool ok = ops.reserve(fail);
+        ever_failed = ever_failed || !ok;
+        headroom_seen = std::max(headroom_seen, fail.headroom_bytes);
+        llama_moe_cache_boot_fit_in in;
+        in.later_bytes     = cfg.later_bytes;
+        in.min_cache_bytes = cfg.min_cache_bytes;
+        in.step_bytes      = cfg.step_bytes;
+        // the check_first floor (KEEP_FREE_MIB as set) until a reserve fails; after a failure the cut floor (max(1,024, N))
+        const size_t keep = (!ever_failed && cfg.first_keep_bytes > 0) ? cfg.first_keep_bytes : cfg.keep_bytes;
+        const size_t headroom = std::max({ headroom_seen, cfg.margin_bytes, keep });
+        in.headroom_bytes  = headroom;
+        if (ok) {
+            if (res.shrinks == 0 && !cfg.check_first) {
+                res.ok = true; // nothing was cut: the first reserve worked
+                return res;
+            }
+            in.free_bytes = ops.free_bytes();
+            in.need_bytes = 0;
+            if (in.free_bytes >= headroom + cfg.later_bytes) {
+                res.ok = true;
+                return res;
+            }
+            res.why = "the buffer fits but leaves less than the headroom free";
+        } else {
+            in.free_bytes      = fail.free_bytes;
+            in.need_bytes      = fail.need_bytes;
+            in.force_min_bytes = cfg.force_min_bytes;
+            res.why = "the prompt compute buffer does not fit";
+        }
+        if (res.reserves >= cfg.max_reserves) {
+            accept_short(ok, ok);
+            return res;
+        }
+        const size_t before = ops.cache_bytes();
+        if (before == 0) {
+            res.why = "no cache left to cut";
+            accept_short(ok, ok);
+            return res;
+        }
+        in.cache_bytes = before;
+        const auto plan = llama_moe_cache_boot_fit(in);
+        const size_t actual = ops.rebuild(plan.new_cache_bytes);
+        if (actual >= before) {
+            res.why = "the rebuilt cache did not shrink";
+            accept_short(false, ok); // the rebuild freed the scheduler: reserve once more (if the last reserve worked)
+            return res;
+        }
+        res.shrinks++;
+        if (ops.on_shrunk) {
+            ops.on_shrunk(before, plan.new_cache_bytes, actual, ok ? llama_moe_boot_fail{ 0, in.free_bytes, headroom } : fail);
+        }
+    }
+}
+
 std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
         const std::vector<llama_moe_cache_dev_explicit_input> & devs,
         size_t total_budget,

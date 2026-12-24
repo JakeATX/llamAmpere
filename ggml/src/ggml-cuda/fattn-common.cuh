@@ -2264,7 +2264,15 @@ void launch_fattn(
         // range depends on the number of query tiles (the ubatch size), and a split sums each row in a different order,
         // so -ub 512 and -ub 2048 then differ in the last bits. Off: the efficiency rule as before.
         static const bool fa_det = [] { const char * e = getenv("GGML_CUDA_FA_DET"); return e != nullptr && atoi(e) != 0; }();
-        const bool use_stream_k = stream_k_lse || (!fa_det && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]));
+        // [FA-PF-SPLITKV] GGML_CUDA_FA_PF_SPLITKV=1 (default off): Ampere takes stream-k only when the last wave of whole tiles
+        // is under 75% full. With this switch a query batch of >= 256 rows over >= 16K KV columns always splits the KV range
+        // across every resident block (a fixup pass combines the partial tiles), so long-context prefill has no tail wave.
+        // Summation order changes, so results differ in the last bits (rounding only).
+        // Measured 12-23 (Glimmer 30B, 95.6K, ub 4096, RTX 3090 300 W): 1,260 -> 1,193 tok/s prefill (-5.3%); at ub 4096 the
+        // whole-tile grid already fills the card, so the fixup only adds work. Kept opt-in for small-ubatch / few-head shapes.
+        static const bool pf_splitkv = [] { const char * e = getenv("GGML_CUDA_FA_PF_SPLITKV"); return e != nullptr && atoi(e) != 0; }();
+        const bool pf_split = pf_splitkv && !fa_det && Q->ne[1] >= 256 && n_kv >= 16384;
+        const bool use_stream_k = stream_k_lse || pf_split || (!fa_det && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]));
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;

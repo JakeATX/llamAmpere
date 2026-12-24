@@ -721,18 +721,20 @@ static __global__ void quantize_mmq_few_q8_1(
     float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
     amax = warp_reduce_max<8>(amax);
 
-    const float d_inv = 127.0f / amax;
+    // all-zero sub-block (incl. padded columns): explicit zero codes and scale, no inf/NaN arithmetic
+    const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
-    const float d = 1.0f / d_inv;
+    const float d = amax > 0.0f ? 1.0f / d_inv : 0.0f;
 
     // as in quantize_mmq_q8_1: the sum of the quantized values; the int warp_reduce_sum reduces the whole warp on Ampere+
+    // stored scaled by 2^-4 (the consumer multiplies by 16) so the half range holds block sums up to ~1e6, then clamped finite
     [[maybe_unused]] float sum = 0.0f;
     if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8>(float(q.x + q.y + q.z + q.w));
+        sum = fminf(fmaxf(0.0625f*d*warp_reduce_sum<8>(float(q.x + q.y + q.z + q.w)), -65504.0f), 65504.0f);
     }
 
     const int s = i0 % QK_K / QK8_1;          // sub-block

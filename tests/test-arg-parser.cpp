@@ -2362,7 +2362,6 @@ static void test(void) {
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_model_params, LLAMA_EXAMPLE_SERVER));
         assert(common_speculative_apply_family_default(draft_model_params.speculative, "qwen35", 1) == nullptr);
         assert(draft_model_params.speculative.types == types_none);
-
         // nemochonk <= 12 GB auto-disables built-in MTP unless explicitly requested; >= 16 GB stays ON
         unsetenv("LLAMA_DEFAULTS");
         unsetenv("LLAMA_ARG_SPEC_TYPE");
@@ -2406,6 +2405,48 @@ static void test(void) {
         setenv("LLAMA_DEFAULTS", "legacy", 1);
         assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 12288));
         unsetenv("LLAMA_DEFAULTS");
+        // nemochonk with -np > 1 and offloaded MoE experts skips auto-MTP (explicit --spec-type stays opt-in)
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2", "--cpu-moe"};
+        common_params nc_mu_cmoe;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_mu_cmoe, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_family_default_skip_mu_offload(nc_mu_cmoe, "nemochonk"));
+        assert(!common_speculative_family_default_skip_mu_offload(nc_mu_cmoe, "qwen35"));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2", "--n-cpu-moe", "12"};
+        common_params nc_mu_ncmoe;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_mu_ncmoe, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_family_default_skip_mu_offload(nc_mu_ncmoe, "nemochonk"));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2", "--n-cpu-moe", "auto"};
+        common_params nc_mu_ncmoe_auto;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_mu_ncmoe_auto, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_family_default_skip_mu_offload(nc_mu_ncmoe_auto, "nemochonk"));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2", "--moe-cache", "on"};
+        common_params nc_mu_mcache;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_mu_mcache, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_family_default_skip_mu_offload(nc_mu_mcache, "nemochonk"));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2", "-ngl", "0"};
+        common_params nc_mu_ngl0;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_mu_ngl0, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_family_default_skip_mu_offload(nc_mu_ngl0, "nemochonk"));
+
+        // single-slot, GPU-resident multi-slot, and --n-cpu-moe 0 keep auto-MTP enabled
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "1", "--cpu-moe"};
+        common_params nc_1u_cmoe;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_1u_cmoe, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_mu_offload(nc_1u_cmoe, "nemochonk"));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2"};
+        common_params nc_2u_gpu;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_2u_gpu, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_mu_offload(nc_2u_gpu, "nemochonk"));
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-np", "2", "--n-cpu-moe", "0"};
+        common_params nc_2u_ncmoe0;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nc_2u_ncmoe0, LLAMA_EXAMPLE_SERVER));
+        assert(!common_speculative_family_default_skip_mu_offload(nc_2u_ncmoe0, "nemochonk"));
     }
 
     {

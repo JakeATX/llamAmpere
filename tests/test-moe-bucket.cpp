@@ -1,5 +1,6 @@
 #include "common.h"
 #include "fit.h"
+#include "test-portable-env.h"
 #include "ggml.h"
 #include "ggml-ai4-decode.h"
 #include "ggml-backend.h"
@@ -9,7 +10,9 @@
 #include "../src/llama-model.h"
 #include "../src/llama-moe-bucket.h"
 #include "../src/llama-moe-cache.h"
+#include "../src/llama-moe-cache-lru.h"
 #include "../src/llama-moe-cache-policy.h"
+#include "../src/llama-moe-reserve.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1714,6 +1717,214 @@ static int test_multigpu_2bucket_auto_size() {
     return 0;
 }
 
+static int test_lru_prefill_fill_only() {
+    for (int arc = 0; arc <= 1; ++arc) {
+        // Simulate 2 layers x 10 experts (working set = 20) in a 19-slot cache (95% fit, like CUDA0's 19447/19536 MiB).
+        constexpr int32_t n_layer = 2;
+        constexpr int32_t n_exp   = 10;
+        constexpr int32_t n_slots = 19;
+        moe_cache_lru lru;
+        lru.init(n_layer, n_exp, n_slots);
+        if (arc) {
+            lru.set_arc(true);
+        }
+        std::vector<std::vector<int32_t>> maps(n_layer, std::vector<int32_t>(n_exp, lru.empty));
+        for (int32_t il = 0; il < n_layer; ++il) {
+            lru.slot_map[il] = maps[il].data();
+        }
+        CHECK(lru.verify_invariants(), "initial invariants");
+
+        // Reserve and discard pending slots in reverse order: must restore free list and leave n_filled == 0.
+        const int32_t p0 = lru.pop_empty_slot();
+        const int32_t p1 = lru.pop_empty_slot();
+        CHECK(p0 == 0 && p1 == 1, "pending pops ascending free slots");
+        CHECK(lru.list_of[p0] == moe_cache_lru::list_pending && lru.list_of[p1] == moe_cache_lru::list_pending,
+              "pending slots marked list_pending");
+        lru.push_empty_slot(p1);
+        lru.push_empty_slot(p0);
+        CHECK(lru.verify_invariants() && lru.n_filled == 0 && lru.head[0] == 0,
+              "push_empty_slot restores invariants and head[0]");
+
+        // Multi-projection fill-only scan across 20 experts: 19 commit, 20th is refused without eviction.
+        int32_t filled_total = 0;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            for (int32_t e = 0; e < n_exp; ++e) {
+                const int32_t s = lru.pop_empty_slot();
+                if (s < 0) {
+                    CHECK(filled_total == n_slots, "refuses only when all live slots are occupied");
+                    continue;
+                }
+                lru.commit_empty_slot(s, il, e);
+                CHECK(lru.slot_map[il][e] == s && lru.key_of[s] == lru.make_key(il, e), "committed mapping");
+                if (arc) {
+                    CHECK(lru.arc_is_scan_slot[s] == 1, "ARC marks prefill-filled slot as scan");
+                }
+                filled_total++;
+            }
+        }
+        CHECK(filled_total == n_slots && lru.n_filled == n_slots && lru.verify_invariants(),
+              "19/20 filled with valid invariants");
+
+        // Repeated cyclic scans keep 19/20 hits permanently (zero thrash, unlike pure LRU on 99.5% fit).
+        for (int pass = 0; pass < 4; ++pass) {
+            int32_t hits = 0;
+            for (int32_t il = 0; il < n_layer; ++il) {
+                for (int32_t e = 0; e < n_exp; ++e) {
+                    if (lru.slot_map[il][e] < n_slots) {
+                        hits++;
+                    } else {
+                        CHECK(lru.pop_empty_slot() == -1, "full fill-only cache never evicts");
+                    }
+                }
+            }
+            CHECK(hits == n_slots, "cyclic scan retains 19/20 hits across all passes");
+        }
+
+        // Retired kvtail slot (list_of == -1) must never be handed out by pop_empty_slot().
+        moe_cache_lru tail;
+        tail.init(1, 4, 2);
+        std::vector<int32_t> tmap(4, tail.empty);
+        tail.slot_map[0] = tmap.data();
+        // Retire slot 1 directly as kvtail_retire does.
+        const int32_t dead_s = 1;
+        tail.next[0] = -1;
+        tail.tail[0] = 0;
+        tail.prev[dead_s] = -1;
+        tail.next[dead_s] = -1;
+        tail.list_of[dead_s] = -1;
+        tail.n_dead = 1;
+        CHECK(tail.verify_invariants(), "retired-slot setup valid");
+        const int32_t live_s = tail.pop_empty_slot();
+        CHECK(live_s == 0 && tail.pop_empty_slot() == -1, "pop_empty_slot skips retired kvtail slot");
+        tail.commit_empty_slot(live_s, 0, 2);
+        CHECK(tail.n_filled == 1 && tail.n_dead == 1 && tail.verify_invariants(),
+              "commit preserves retired kvtail slot invariants");
+
+        // Subsequent decode plan() hits prefill-filled experts with 0 misses.
+        std::vector<moe_cache_lru::fill> fills, cpu;
+        size_t n_hit = 0;
+        const int32_t dec_ids[2] = { 0, 1 };
+        auto no_cpu = [](size_t) { return (size_t) 0; };
+        CHECK(lru.plan(0, dec_ids, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true, 0, nullptr),
+              "decode plan succeeds after prefill fill");
+        CHECK(n_hit == 2 && fills.empty() && lru.verify_invariants(),
+              "decode plan hits prefill-filled experts with 0 misses");
+    }
+    printf("  test_lru_prefill_fill_only (ClassLRU + ARC): OK\n");
+    return 0;
+}
+
+static int test_pp_direct_helpers() {
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(10752, 32, 10, 32), "n_tokens == max_batch must decline");
+    CHECK(llama_moe_cache_pp_direct_bounds_ok(10752, 1024, 10, 32), "ub=1024 Nano must pass");
+    CHECK(llama_moe_cache_pp_direct_bounds_ok(10752, 4096, 10, 32), "ub=4096 Nano must pass");
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(32769, 1024, 10, 32), "bank_ne2 > 32768 must decline");
+    CHECK(llama_moe_cache_pp_direct_bounds_ok(32768, 32766, 32, 32), "65534 boundary must pass");
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(32768, 32767, 32, 32), "65535 boundary must decline (+1 margin)");
+    CHECK(!llama_moe_cache_pp_direct_bounds_ok(32768, 65536, 16, 32), "max_tiles > 65535 must decline");
+
+    moe_cache_lru lru;
+    lru.init(2, 4, 7); // 1 short
+    std::vector<std::vector<int32_t>> maps(2, std::vector<int32_t>(5, lru.empty));
+    for (int32_t il = 0; il < 2; ++il) {
+        maps[il][4] = -1; // B2 sentinel ignored
+        lru.slot_map[il] = maps[il].data();
+    }
+    for (int32_t e = 0; e < 4; ++e) {
+        lru.commit_empty_slot(lru.pop_empty_slot(), 0, e);
+    }
+    for (int32_t e = 0; e < 3; ++e) {
+        lru.commit_empty_slot(lru.pop_empty_slot(), 1, e);
+    }
+    CHECK(lru.layer_all_resident(0), "complete layer passes (sentinel ignored)");
+    CHECK(!lru.layer_all_resident(1), "partial layer declines");
+    lru.n_dead = 1;
+    CHECK(!lru.layer_all_resident(0), "retired kvtail slot declines");
+    lru.n_dead = 0;
+    CHECK(lru.verify_invariants(), "pp-direct invariants ok");
+
+    constexpr size_t MiB = 1024ull * 1024ull;
+    // Near-full GPU (89 MiB short): trims 345 MiB (incl. 256 MiB pad, <= 384 MiB max top-up), stays >= reserve_512.
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(22166 * MiB, 2719 * MiB, 19536 * MiB, 1746 * MiB) == 2374 * MiB,
+          "near-full GPU reserve trim matches expected 345 MiB");
+    // Surplus GPU and partial-fit 2x 12 GB remain untouched.
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(19800 * MiB, 2719 * MiB, 16443 * MiB, 1746 * MiB) == 2719 * MiB,
+          "surplus GPU untouched");
+    CHECK(llama_moe_reserve::mgpu_pp_direct_reserve_bytes(10000 * MiB, 2719 * MiB, 18000 * MiB, 1746 * MiB) == 2719 * MiB,
+          "partial-fit GPU untouched");
+    printf("  test_pp_direct_helpers: OK\n");
+    return 0;
+}
+
+static int test_pp_pipe_predicates() {
+    using llama_moe_reserve::mgpu_pp_pipe_enabled;
+    using llama_moe_reserve::mgpu_pp_pipe_max_ub;
+    using llama_moe_reserve::mgpu_pp_pipe_min_free_bytes;
+    using llama_moe_reserve::mgpu_pp_pipe_should_engage;
+    using llama_moe_reserve::mgpu_pp_pipe_tail_must_drop;
+
+    unsetenv("LLAMA_DEFAULTS");
+    unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+    CHECK(mgpu_pp_pipe_enabled(2), "default ON on 2 GPUs");
+    CHECK(!mgpu_pp_pipe_enabled(1), "default OFF on 1 GPU");
+    CHECK(mgpu_pp_pipe_max_ub() == 2048u, "default max_ub is 2048");
+
+    setenv("LLAMA_MOE_CACHE_PP_PIPE", "0", 1);
+    CHECK(!mgpu_pp_pipe_enabled(2), "LLAMA_MOE_CACHE_PP_PIPE=0 disables");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE");
+
+    setenv("LLAMA_MOE_CACHE_PP_DIRECT", "0", 1);
+    CHECK(!mgpu_pp_pipe_enabled(2), "LLAMA_MOE_CACHE_PP_DIRECT=0 disables PP-PIPE");
+    unsetenv("LLAMA_MOE_CACHE_PP_DIRECT");
+
+    setenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB", "1024", 1);
+    CHECK(mgpu_pp_pipe_max_ub() == 1024u, "max_ub override honored");
+    unsetenv("LLAMA_MOE_CACHE_PP_PIPE_MAX_UB");
+
+    // Boundary checks: strictly prefill-only (n_tokens_span > 2 * turn_ubatch), PP-DIRECT ready, no pending fill.
+    CHECK(mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 4097, 2048, 32, true, 1),
+          "4097 tokens at ub=2048 engages");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, true, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+          "pp_pipe_oom_failed latch stays OFF");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 4096, 2048, 32, true, 1),
+          "4096 tokens (== 2*ub) stays serialized");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 8, 2048, 32, true, 8),
+          "decode (8 tokens) never engages");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, true, true, false, 90000, 2048, 32, true, 1),
+          "cold PP-FILL pending serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, false, false, 90000, 2048, 32, true, 1),
+          "incomplete residency serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, false, false, true, false, 90000, 2048, 32, true, 1),
+          "PP-DIRECT ineligible serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, true, false, 0, true, false, true, false, 90000, 2048, 32, true, 1),
+          "full pipeline_parallel keeps legacy path");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 1, true, false, true, false, 90000, 2048, 32, true, 1),
+          "B1 mode disables PP-PIPE");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 32, 32, true, 1),
+          "ub <= max_batch serializes");
+    CHECK(!mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 2048, 32, true, 2),
+          "samplers with multiple outputs serialize");
+    CHECK(mgpu_pp_pipe_should_engage(true, false, false, 0, true, false, true, false, 90000, 2048, 32, false, 90000),
+          "no samplers allows multi-output prefill");
+
+    // VRAM headroom floors (24 GiB cap 23,552 MiB + 256 MiB delta; small cards headed -1,024 / headless -500 + 256 MiB).
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(24) << 30, 0) == (size_t(1280) << 20),
+          "24 GiB card requires 1280 MiB free");
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(12) << 30, 1024) == (size_t(1280) << 20),
+          "12 GiB headed requires 1280 MiB free");
+    CHECK(mgpu_pp_pipe_min_free_bytes(size_t(12) << 30, 500) == (size_t(756) << 20),
+          "12 GiB headless requires 756 MiB free");
+
+    // Tail-chunk drop checks: serialize when remaining tokens or ubatch <= max_batch.
+    CHECK(mgpu_pp_pipe_tail_must_drop(32, 32, 32), "rem == max_batch drops");
+    CHECK(mgpu_pp_pipe_tail_must_drop(100, 32, 32), "ubatch <= max_batch drops");
+    CHECK(!mgpu_pp_pipe_tail_must_drop(33, 2048, 32), "rem > max_batch && ubatch > max_batch stays active");
+    printf("  test_pp_pipe_predicates: OK\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1764,6 +1975,9 @@ int main() {
     if (rc == 0) rc = test_cache_prior_protect_top(cpu);
     if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
     if (rc == 0) rc = test_multigpu_2bucket_auto_size();
+    if (rc == 0) rc = test_lru_prefill_fill_only();
+    if (rc == 0) rc = test_pp_direct_helpers();
+    if (rc == 0) rc = test_pp_pipe_predicates();
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);

@@ -1,10 +1,15 @@
 // [FROWS] float-weight row kernel for narrow weights at 2..8 columns (see mmvf-rows.cuh).
 #include "mmvf-rows.cuh"
+#include "mmf.cuh"
+#include "mmvf.cuh"
+
+#include <atomic>
 
 #include <cstdlib>
 
 int64_t ggml_cuda_frows_count = 0;
 int64_t ggml_cuda_frows_bf16_f32_order_count = 0;
+std::atomic<int64_t> ggml_cuda_skinny_count{0};
 
 namespace {
 
@@ -354,4 +359,90 @@ void ggml_cuda_frows_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
     CUDA_CHECK(cudaGetLastError());
     ++ggml_cuda_frows_count;
+}
+
+// ---- [MMVF-SKINNY] ----
+
+#define SKINNY_MAX_ROWS 64
+#define SKINNY_MAX_N    16
+
+static bool skinny_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_SKINNY");
+        return e != nullptr && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc, int warp_size) {
+    if (!skinny_on() || !GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != WARP_SIZE) {
+        return false;
+    }
+    if (src0->data == nullptr || src1->data == nullptr || dst->data == nullptr) {
+        return false; // scratch-planning pass (no data pointers yet): reserve for the cuBLAS route, the conservative one
+    }
+    const ggml_type type = src0->type;
+    if (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n = src1->ne[1];
+    if (n <= MMVF_MAX_BATCH_SIZE || n > SKINNY_MAX_N || src0->ne[1] < 1 || src0->ne[1] > SKINNY_MAX_ROWS) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (src1->ne[0] != src0->ne[0] || dst->ne[0] != src0->ne[1] || dst->ne[1] != n) {
+        return false;
+    }
+    if (src0->ne[0] % 8 != 0 || src0->ne[0] / 8 > INT32_MAX) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(type) || src0->nb[1] % 16 != 0 || !frows_aligned(src0->data, 16) ||
+            src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || !frows_aligned(src1->data, 16) ||
+            !frows_aligned(dst->data, 4) || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 ||
+            dst->nb[1] < (size_t) dst->ne[0] * sizeof(float)) { // columns must not overlap
+        return false;
+    }
+    // rows that mul_mat_f takes (tensor cores) are not ours
+    return !ggml_cuda_should_use_mmf(type, cc, warp_size, src0->ne, src0->nb, n, /*mul_mat_id =*/ false);
+}
+
+void ggml_cuda_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t nrows = src0->ne[1];
+    const int     n     = (int) src1->ne[1];
+    // one row per block unless GGML_CUDA_MMVF_SKINNY_R = 2|4 (own knob: GGML_CUDA_FROWS_R tunes the 2..8-column route):
+    // 24 rows are 24 blocks, not 6
+    static const int rows = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_SKINNY_R");
+        const int v = e ? atoi(e) : 1;
+        return (v == 2 || v == 4) ? v : 1; // R = 8 at 8 columns spills (ptxas: 44 B), not offered
+    }();
+    const int     nt    = 128;
+    const int64_t stride_row     = src0->nb[1] / ggml_type_size(src0->type);
+    const int64_t stride_col_y   = src1->nb[1] / sizeof(float);
+    const int64_t stride_col_dst = dst->nb[1]  / sizeof(float);
+    const int     n0 = n / 2; // 4..8
+    const int     n1 = n - n0; // 5..8
+    cudaStream_t  stream = ctx.stream();
+
+    const float * y = (const float *) src1->data;
+    float *       d = (float *) dst->data;
+    const int     nchunks = (int) (src0->ne[0] / 8);
+    if (src0->type == GGML_TYPE_BF16) {
+        const nv_bfloat16 * x = (const nv_bfloat16 *) src0->data;
+        frows_switch_ncols<nv_bfloat16>(n0, rows, nt, x, y, d, nchunks, (int) nrows, stride_row, stride_col_y, stride_col_dst, stream);
+        frows_switch_ncols<nv_bfloat16>(n1, rows, nt, x, y + n0*stride_col_y, d + n0*stride_col_dst, nchunks, (int) nrows,
+            stride_row, stride_col_y, stride_col_dst, stream);
+    } else {
+        const half * x = (const half *) src0->data;
+        frows_switch_ncols<half>(n0, rows, nt, x, y, d, nchunks, (int) nrows, stride_row, stride_col_y, stride_col_dst, stream);
+        frows_switch_ncols<half>(n1, rows, nt, x, y + n0*stride_col_y, d + n0*stride_col_dst, nchunks, (int) nrows,
+            stride_row, stride_col_y, stride_col_dst, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    ++ggml_cuda_skinny_count;
 }

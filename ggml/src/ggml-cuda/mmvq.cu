@@ -12,6 +12,7 @@
 #include "vecdotq.cuh"
 #include "q8a16.cuh"
 #include "q8p.cuh"
+#include "g15-q4u-s4.cuh"
 #include "nk-dense-tc.cuh"
 #include "q8a16moe.cuh"
 #include "moeg-q4p.cuh"
@@ -3913,6 +3914,9 @@ bool ggml_cuda_mul_mat_iq4xs_wide_try(ggml_backend_cuda_context & ctx,
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, bool convrot) {
+    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(src0) || (fusion && fusion->gate && g15_q4u_s4_touches(fusion->gate)))) {
+        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmvq (%s)", __func__, src0->name);
+    }
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.

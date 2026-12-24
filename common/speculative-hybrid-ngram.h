@@ -27,6 +27,7 @@
 //   3. On miss or cooldown: falls through to the neural drafter with sub-microsecond overhead.
 
 #include "llama.h"
+#include "speculative-cinf.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -277,6 +278,7 @@ struct common_spec_hybrid_ngram_index {
 // Per-slot AIMD span controller, cooldown state, 4-gram index, and telemetry.
 struct common_spec_hybrid_ngram_state {
     common_spec_hybrid_ngram_index index;
+    common_spec_cinf_state         cinf; // LLAMA_SPEC_CINF / LLAMA_SPEC_SUFFIX (speculative-cinf.h); unused when both are off
 
     // AIMD + cooldown runtime state (cleared on reset())
     int32_t k_cur       = 0;     // current AIMD span target (0 = start at k_start)
@@ -308,6 +310,7 @@ struct common_spec_hybrid_ngram_state {
 
     void reset() {
         index.clear();
+        cinf.reset_request(); // the calibrated rates stay
         k_cur       = 0;
         streak      = 0;
         streak_toks = 0;
@@ -368,7 +371,7 @@ struct common_spec_hybrid_ngram_state {
     std::vector<llama_token> propose(
             const common_spec_hybrid_ngram_params & cfg,
             const llama_token * hist, int32_t n_hist, llama_token id_last,
-            int32_t cap, int32_t rs_cap = -1) {
+            int32_t cap, int32_t rs_cap = -1, const common_spec_cinf_params * cx = nullptr) {
         std::vector<llama_token> span;
         active_n    = 0;
         cooled_last = false;
@@ -384,6 +387,9 @@ struct common_spec_hybrid_ngram_state {
         }
         if (!cfg.enabled || eff_cap <= 0 || hist == nullptr || n_hist < 4) {
             return span;
+        }
+        if (cx != nullptr && (cx->on || cx->suffix)) {
+            return propose_x(cfg, *cx, hist, n_hist, id_last, eff_cap, rs_cap);
         }
 
         // Keep index incrementally updated in O(1) per new token even during cooldown so
@@ -423,6 +429,87 @@ struct common_spec_hybrid_ngram_state {
             const int32_t k = m.next + i;
             span.push_back(k < n_hist ? hist[k] : (k == n_hist ? id_last : span[(size_t) (k - n_hist - 1)]));
         }
+        return span;
+    }
+
+    // the 4-gram index miss: AIMD target back to base width, hot mode decays
+    void on_miss() {
+        k_cur       = 0;
+        streak      = 0;
+        streak_toks = 0;
+        if (wide_cool > 0) {
+            wide_cool--;
+        }
+        if (hot) {
+            if (hot_ttl > 0) {
+                hot_ttl--;
+            }
+            if (hot_ttl <= 0) {
+                hot = false;
+            }
+        }
+    }
+
+    // propose() with the suffix automaton as the match finder (cx.suffix) and/or the calibrated copy gate (cx.on).
+    // With cx.on the gate sizes the span and decides copy vs drafter; the AIMD width and cooldown are not used.
+    std::vector<llama_token> propose_x(
+            const common_spec_hybrid_ngram_params & cfg, const common_spec_cinf_params & cx,
+            const llama_token * hist, int32_t n_hist, llama_token id_last, int32_t eff_cap, int32_t rs_cap) {
+        std::vector<llama_token> span;
+        const bool sam_ok = cx.suffix && cinf.sam.update(hist, n_hist, cx.max_tokens);
+        if (!sam_ok) {
+            index.update(hist, n_hist);
+        }
+        if (cx.on) {
+            cinf.score(cx, hist, n_hist, id_last);
+        }
+        const int32_t k_want = cx.on ? eff_cap : want(cfg, eff_cap, rs_cap);
+        if (k_want <= 0) {
+            return span;
+        }
+
+        n_lookups++;
+        const int32_t req_min = cx.on ? cx.min_len : (hot ? cfg.hot_min : cfg.effective_cold_min(n_hist));
+        int32_t next = -1;
+        int32_t len  = 0;
+        if (sam_ok) {
+            len = cinf.sam.match(id_last, &next);
+        } else {
+            const auto m = index.find(hist, n_hist, id_last, req_min, cfg.scan_max);
+            next = m.next;
+            len  = m.len;
+        }
+        if (next < 0 || len < req_min) {
+            on_miss();
+            cinf.run = false; // the copy run ended: the next match starts cold
+            return span;
+        }
+        if (sam_ok) {
+            cinf.n_sam++;
+        }
+        cinf.max_len = std::max(cinf.max_len, len);
+
+        const int32_t n_chain = cx.on ? std::max(k_want, common_spec_cinf_params::CHAIN_MAX) : k_want;
+        std::vector<llama_token> chain;
+        chain.reserve((size_t) n_chain);
+        for (int32_t i = 0; i < n_chain; ++i) {
+            const int32_t k = next + i;
+            chain.push_back(k < n_hist ? hist[k] : (k == n_hist ? id_last : chain[(size_t) (k - n_hist - 1)]));
+        }
+        if (!cx.on) {
+            n_hits++;
+            return chain;
+        }
+
+        const int32_t bucket = cinf.bucket_of(len);
+        cinf.n_match++;
+        const int32_t W = cinf.width(cx, bucket, n_chain, k_want, rs_cap);
+        if (W > 0) {
+            n_hits++;
+            cinf.n_copy++;
+            span.assign(chain.begin(), chain.begin() + W);
+        }
+        cinf.set_pending(n_hist, id_last, bucket, std::move(chain));
         return span;
     }
 

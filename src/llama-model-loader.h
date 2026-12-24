@@ -116,6 +116,10 @@ struct llama_model_loader {
     bool router_bf16_exact_check(const char * name) const;
     // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 and t is a Flash-Next HC projection weight
     bool hc_q8_wanted(llm_tensor t) const;
+    // [MTPQ4] LLAMA_MTP_Q4=1 (default off): weight matrices of the MTP block (layers >= n_phys_trunk_layers, draft only)
+    // stored on CUDA as Q4_0, quantized from the file type at load; the GGUF and the trunk are unchanged
+    bool mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const;
+    std::set<const ggml_tensor *> mtp_q4_tensors;
     std::set<const ggml_tensor *> arena_tensors;
     // fork (PINHOST): host expert tensors read into the model's one direct buffer, not into a mapping or a CPU buffer
     std::set<const ggml_tensor *> ink_host_tensors;
@@ -319,7 +323,7 @@ struct llama_model_loader {
     static ggml_backend_dev_t mmap_buffer_device(ggml_backend_buffer_type_t buft);
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr, bool private_dense = false, bool fit_ram = false,
-                       llama_progress_callback progress = nullptr, void * progress_data = nullptr);
+                       llama_progress_callback progress = nullptr, void * progress_data = nullptr, bool private_embd = false);
 
     // byte range within a mapped file
     struct mapping_range {
@@ -334,6 +338,11 @@ struct llama_model_loader {
 
     // release a weight's mmap pages
     void unmap_weight(const llama_tensor_weight & w) const;
+
+    // [EMBD_HOST] LLAMA_EMBD_HOST=1 / --embd-host (default on; disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
+    // pin untied token_embd.weight in host RAM for zero-copy mapped CUDA GET_ROWS without moving tied LM heads off the GPU.
+    static bool embd_host_enabled();
+    bool token_embd_remapped_private = false;
 
     // read a byte range of a weight's data
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf

@@ -403,8 +403,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // SJ-KVaRN on both halves: models other than Inkling and the Inkling DSpark drafter (INKKV above) seal the
     // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads; 128-channel
     // heads as head pairs, see llama_kv_cache).
+    static const bool glim_global_only = getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY") != nullptr && atoi(getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY")) != 0;
     const bool sj_both = sj_kvarn.enabled() && model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
-            model.arch != LLM_ARCH_DFLASH;
+            model.arch != LLM_ARCH_DFLASH && !(glim_global_only && model.arch == LLM_ARCH_MUSE_GLIMMER);
     if (sj_both && (has_swa_mid || base_ring)) {
         throw std::runtime_error("SJ-KVaRN on both iSWA halves: no mid sliding tier or windowed full-attention cache");
     }
@@ -415,6 +416,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                     hparams.n_head_kv(il) % 2 == 0) {
                 pack = true;
             }
+        }
+        if (glim_global_only && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+            pack = false; // let llama_kv_cache pack 128->256 head pairs on kv_base while kv_swa stays plain F16
         }
         if (sj_kvarn.bits_k != 4 || sj_kvarn.bits_v != 4 || sj_kvarn.body_type == GGML_TYPE_I16 ||
                 sj_kvarn.body_type == GGML_TYPE_TURBO4_0 || sj_kvarn.edge_layers != 0 || !sj_kvarn.transform.empty()) {

@@ -1005,6 +1005,50 @@ static inline size_t llama_kv_tier_fit_headroom(
     return raw_past_margin > tier_deduct ? (raw_past_margin - tier_deduct) : 0;
 }
 
+// fork (KVMU27): a shared elastic KV pool stepped down to a boot share (< 100%) can only grow back into memory some
+// lender gives it. A dense model has no lender (no expert cache, no KV-tail loan with several slots), so the unmapped
+// part of the pool is memory the card does not have: the context it would serve is never reachable. Only a model
+// with experts can lend the unmapped pool to its expert cache and take it back.
+static inline bool llama_kv_pool_share_can_regrow(uint32_t n_expert) {
+    return n_expert > 0;
+}
+
+// Context (cells) at which the pool fits in full with the margin, from the surplus (free after the fit minus the
+// margin, bytes; negative = over) measured at two contexts c_lo < c_hi with the pool mapped at 100%. Memory is linear
+// in the context apart from small steps, so the zero of the line is the answer; the caller measures it again and steps
+// down (llama_kv_pool_ctx_step_down). Returns 0 when even c_lo is over.
+static inline uint32_t llama_kv_pool_ctx_from_surplus(uint32_t c_lo, int64_t s_lo, uint32_t c_hi, int64_t s_hi, uint32_t align) {
+    if (align == 0) { align = 1; }
+    if (c_hi <= c_lo || s_lo < 0) { return 0; }
+    uint64_t c = c_hi;
+    if (s_hi < 0) {
+        const double frac = (double) s_lo / (double) (s_lo - s_hi); // in (0, 1]
+        c = (uint64_t) c_lo + (uint64_t) ((double) (c_hi - c_lo) * frac);
+    }
+    c = (c / align) * align;
+    return c < c_lo ? c_lo : (uint32_t) c;
+}
+
+// one verification step down: 2% (at least one align step), kept on the align grid; never below lo
+static inline uint32_t llama_kv_pool_ctx_step_down(uint32_t c, uint32_t lo, uint32_t align) {
+    if (align == 0) { align = 1; }
+    const uint32_t d = std::max<uint32_t>(align, (uint32_t) (((uint64_t) c / 50u / align) * align));
+    return c > lo + d ? c - d : lo;
+}
+
+// fork (KVMU27): the margin the whole shared pool must keep, in the fit's units. The preset target counts the line from
+// the card total (free target = line - (total - free)), runtime keeps the line from the free memory the process sees, so
+// the difference is added back; `extra` is what is allocated after the fit and is not in its measurement.
+static inline int64_t llama_kv_pool_margin(int64_t margin, int64_t total, int64_t free, bool preset_total_margin, int64_t extra) {
+    const int64_t gap = preset_total_margin && total > free ? total - free : 0;
+    return margin + gap + (extra > 0 ? extra : 0);
+}
+
+// prompt-buffer budget (ub_fit_rows) with the pool's still unmapped promise held back
+static inline size_t llama_kv_pool_ub_avail(size_t avail, size_t pool_unmapped) {
+    return avail > pool_unmapped ? avail - pool_unmapped : 0;
+}
+
 struct llama_kv_tier_ub_select_out {
     size_t tier_headroom_bytes = 0;
     bool   protect_full_stage1 = false;

@@ -13,6 +13,14 @@ void foreach_function(const json & tools, const std::function<void(size_t, const
     }
 }
 
+void foreach_function(const json & tools, const common_chat_tool_choice & tool_choice, const std::function<void(size_t, const json &)> & fn) {
+    foreach_function(tools, [&](size_t i, const json & tool) {
+        if (tool_choice.allows(tool.at("function").at("name").get<std::string>())) {
+            fn(i, tool);
+        }
+    });
+}
+
 void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn) {
     auto         params = common_chat_tool_parameters(function);
     auto         doc    = std::make_shared<const common_chat_schema_document>(common_chat_schema_from_json(params));

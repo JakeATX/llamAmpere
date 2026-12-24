@@ -319,7 +319,8 @@ static bool aif25_v3_quantize_slab_with_ws(
     uint8_t * dst_u8     = (uint8_t *) dst_slab;
     memset(dst_u8, 0, need);
 
-    const float smul = 1.05f;
+    static const float smul_cands[] = { 1.00f, 1.05f, 1.10f };
+    static const int   n_smul_cands = (int) (sizeof(smul_cands) / sizeof(smul_cands[0]));
     float rot_span[256];
     float qspan[256];
     float tgt[128];
@@ -342,43 +343,70 @@ static bool aif25_v3_quantize_slab_with_ws(
                 continue;
             }
 
-            const float inv = 1.0f / (rrms * smul);
+            double best_mse = INFINITY;
+            uint32_t best_w10[2][10];
+            memset(best_w10, 0, sizeof(best_w10));
+            uint16_t best_dh = 0u;
+            bool have_best = false;
+
+            for (int ci = 0; ci < n_smul_cands; ++ci) {
+                const float inv = 1.0f / fmaxf(rrms * smul_cands[ci], 1e-12f);
+                uint32_t cur_w10[2][10];
+                for (int ch = 0; ch < sc_n; ++ch) {
+                    const float * rch = rot_span + (size_t) ch * 128u;
+                    for (int p = 0; p < 64; ++p) {
+                        const int cp = ggml_aif25_v3_pair_to_colpair(p);
+                        tgt[2 * p + 0] = rch[2 * cp + 0] * inv;
+                        tgt[2 * p + 1] = rch[2 * cp + 1] * inv;
+                    }
+                    aif25_v3_encode_p64(ws, tgt, st);
+                    aif25_v3_pack_row_states_10w(st, cur_w10[ch]);
+
+                    for (int p = 0; p < 64; ++p) {
+                        const int cp = ggml_aif25_v3_pair_to_colpair(p);
+                        qspan[ch * 128 + 2 * cp + 0] = (float) ws->idx0[st[p]] - AIF25_V3_IH3_BIAS;
+                        qspan[ch * 128 + 2 * cp + 1] = (float) ws->idx1[st[p]] - AIF25_V3_IH3_BIAS;
+                    }
+                }
+
+                double xw = 0.0;
+                double ww = 0.0;
+                for (int c = 0; c < span; ++c) {
+                    xw += (double) rot_span[c] * (double) qspan[c];
+                    ww += (double) qspan[c] * (double) qspan[c];
+                }
+                float d_f = (ww > 1e-18) ? (float) (xw / ww) : 0.0f;
+                if (!isfinite(d_f)) {
+                    d_f = 0.0f;
+                }
+                uint16_t d_h = aif25_v3_f32_to_f16(d_f);
+                if ((d_h & 0x7FFFu) >= 0x7C00u) {
+                    d_h = (uint16_t) ((d_h & 0x8000u) | 0x7BFFu);
+                }
+                const float d_q = aif25_v3_f16_to_f32(d_h);
+                double mse = 0.0;
+                for (int c = 0; c < span; ++c) {
+                    const double diff = (double) rot_span[c] - (double) d_q * (double) qspan[c];
+                    mse += diff * diff;
+                }
+                if (isfinite(mse) && (!have_best || mse < best_mse)) {
+                    best_mse  = mse;
+                    best_dh   = d_h;
+                    have_best = true;
+                    for (int ch = 0; ch < sc_n; ++ch) {
+                        memcpy(best_w10[ch], cur_w10[ch], sizeof(cur_w10[ch]));
+                    }
+                }
+            }
+            if (!have_best) {
+                return false;
+            }
+
+            memcpy(blk + (size_t) r * 2u, &best_dh, sizeof(best_dh));
             for (int ch = 0; ch < sc_n; ++ch) {
-                const float * rch = rot_span + (size_t) ch * 128u;
-                for (int p = 0; p < 64; ++p) {
-                    const int cp = ggml_aif25_v3_pair_to_colpair(p);
-                    tgt[2 * p + 0] = rch[2 * cp + 0] * inv;
-                    tgt[2 * p + 1] = rch[2 * cp + 1] * inv;
-                }
-                aif25_v3_encode_p64(ws, tgt, st);
-
-                uint32_t w10[10];
-                aif25_v3_pack_row_states_10w(st, w10);
                 memcpy(blk + AIF25_V3_SCALE_BYTES + (size_t) ch * AIF25_V3_CHUNK_BYTES + (size_t) r * AIF25_V3_ROW_CHUNK_BYTES,
-                       w10, sizeof(w10));
-
-                for (int p = 0; p < 64; ++p) {
-                    const int cp = ggml_aif25_v3_pair_to_colpair(p);
-                    qspan[ch * 128 + 2 * cp + 0] = (float) ws->idx0[st[p]] - AIF25_V3_IH3_BIAS;
-                    qspan[ch * 128 + 2 * cp + 1] = (float) ws->idx1[st[p]] - AIF25_V3_IH3_BIAS;
-                }
+                       best_w10[ch], sizeof(best_w10[ch]));
             }
-
-            double xw = 0.0;
-            double ww = 0.0;
-            for (int c = 0; c < span; ++c) {
-                xw += (double) rot_span[c] * (double) qspan[c];
-                ww += (double) qspan[c] * (double) qspan[c];
-            }
-            float d_f = (ww > 1e-18) ? (float) (xw / ww) : 0.0f;
-            if (!isfinite(d_f)) {
-                d_f = 0.0f;
-            }
-            uint16_t d_h = aif25_v3_f32_to_f16(d_f);
-            if ((d_h & 0x7FFFu) >= 0x7C00u) {
-                d_h = (uint16_t) ((d_h & 0x8000u) | 0x7BFFu);
-            }
-            memcpy(blk + (size_t) r * 2u, &d_h, sizeof(d_h));
         }
     }
     return true;

@@ -1,4 +1,5 @@
 #include "ai8-coop128.cuh"
+#include "s4g64-verify-ldg.cuh"
 #include "ai8h-common.cuh"
 
 #include <atomic>
@@ -21,6 +22,29 @@ static inline int env_splitk_override() {
     if (!v || !*v) return 0;
     const int s = std::atoi(v);
     return (s < 1) ? 1 : (s > 8 ? 8 : s);
+}
+
+// GGML_CUDA_AI8H_SK_WIDE=<cap> (default 0 = cap 4 in code; the muse-glimmer row of common/arch-defaults.cpp sets 26,
+// =0 there turns it off): wider split-K for small-M dense shapes
+// (6656 -> 256 attn_k / attn_v run 32 CTAs at cap 4). Large shapes keep split <= 4 by the warp target.
+static inline int env_splitk_wide_cap() {
+    static const int v = [] {
+        const char * e = std::getenv("GGML_CUDA_AI8H_SK_WIDE");
+        const int c = (e && *e) ? std::atoi(e) : 0;
+        return c < 0 ? 0 : (c > 32 ? 32 : c);
+    }();
+    return v;
+}
+
+// GGML_CUDA_AI8H_SK_MINU=<n> (default 3; muse-glimmer row: 2): smallest number of 128-K units per split under SK_WIDE
+// (attn_k/attn_v K=6656 = 52 units: minu 3 caps the split at 17, minu 2 at 26, minu 1 at 52)
+static inline int env_splitk_min_units() {
+    static const int v = [] {
+        const char * e = std::getenv("GGML_CUDA_AI8H_SK_MINU");
+        const int c = (e && *e) ? std::atoi(e) : 3;
+        return c < 1 ? 1 : (c > 8 ? 8 : c);
+    }();
+    return v;
 }
 
 static inline int env_tile_override() {
@@ -876,17 +900,36 @@ bool ggml_cuda_ai8_coop128_mul_mat(
     const int N_pad = (N + 127) & ~127; // safe upper pad across all BN
     const int xs_stride = (N + 3) & ~3; // 16-byte aligned rows for coalesced LDG.64
 
-    ggml_cuda_pool_alloc<int8_t> xq_buf(ctx.pool(), (size_t) N_pad * K);
-    ggml_cuda_pool_alloc<float>  xs_buf(ctx.pool(), (size_t) n_scales_row * xs_stride);
+    // GGML_CUDA_AI8H_ACT_SHARE=1: attn_k and attn_v read one src1, the second reader skips the rot-quant launch
+    int8_t * xq_ptr = nullptr;
+    float  * xs_ptr = nullptr;
+    bool     shared_hit = false;
+    if (N <= 64) {
+        const size_t xs_off = GGML_PAD((size_t) N_pad * K, 256);
+        char * sh = ggml_cuda_ai8h_act_share(ctx, src1, K, N, xs_off + (size_t) n_scales_row * xs_stride * sizeof(float),
+                                             shared_hit, act_span);
+        if (sh != nullptr) {
+            xq_ptr = (int8_t *) sh;
+            xs_ptr = (float *) (sh + xs_off);
+        }
+    }
+    ggml_cuda_pool_alloc<int8_t> xq_buf;
+    ggml_cuda_pool_alloc<float>  xs_buf;
+    if (xq_ptr == nullptr) {
+        xq_ptr = xq_buf.alloc(ctx.pool(), (size_t) N_pad * K);
+        xs_ptr = xs_buf.alloc(ctx.pool(), (size_t) n_scales_row * xs_stride);
+    }
 
     cudaStream_t stream = ctx.stream();
     const int64_t s11 = src1->nb[1] / (int64_t) sizeof(float);
     const int64_t s12 = src1->nb[2] / (int64_t) sizeof(float);
     const int64_t s13 = src1->nb[3] / (int64_t) sizeof(float);
 
-    launch_rot_quant_act(
-        (const float *) src1->data, xq_buf.get(), xs_buf.get(),
-        K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride, s11, s12, s13, act_span, stream);
+    if (!shared_hit) {
+        launch_rot_quant_act(
+            (const float *) src1->data, xq_ptr, xs_ptr,
+            K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride, s11, s12, s13, act_span, stream);
+    }
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const TileKind tile = select_tile_dense(M, K, N, nsm);
@@ -903,7 +946,9 @@ bool ggml_cuda_ai8_coop128_mul_mat(
     } else if (N <= 128 && n_units >= 8 && base_warps < nsm * 12) {
         const int target_warps = nsm * 12;
         split_k = (target_warps + base_warps - 1) / base_warps;
-        split_k = std::min(split_k, std::min(4, std::max(1, n_units / 4)));
+        const int wide = env_splitk_wide_cap();
+        split_k = wide > 4 ? std::min(split_k, std::min(wide, std::max(1, n_units / env_splitk_min_units())))
+                           : std::min(split_k, std::min(4, std::max(1, n_units / 4)));
         if (split_k < 1) split_k = 1;
     }
     if (split_k > n_units) {
@@ -920,11 +965,11 @@ bool ggml_cuda_ai8_coop128_mul_mat(
     Ai8hIdMap dummy_id = {};
     if (act_span == 128) {
         dispatch_tile_by_kind<128, false>(
-            tile, src0->data, xq_buf.get(), xs_buf.get(), y_target,
+            tile, src0->data, xq_ptr, xs_ptr, y_target,
             M, K, N, xs_stride, 1, split_k, 0, dummy_id, stream);
     } else {
         dispatch_tile_by_kind<32, false>(
-            tile, src0->data, xq_buf.get(), xs_buf.get(), y_target,
+            tile, src0->data, xq_ptr, xs_ptr, y_target,
             M, K, N, xs_stride, 1, split_k, 0, dummy_id, stream);
     }
 

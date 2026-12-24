@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardened Unified Fast GPU/CPU Model Encoder Driver (ai4-encode-v3).
+"""GPU/CPU Model Encoder Driver (ai4-encode-v3).
 
 Encodes any BF16/F16/F32 GGUF (Qwen 3.5 / 27B, Inkling 2 Mini, Llama, Qwen2/3)
 according to a mixed-precision recipe JSON across the locked sm_86 format ladder:
@@ -35,7 +35,14 @@ import argparse
 import collections
 import concurrent.futures
 import ctypes
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import hashlib
 import json
 import os
@@ -231,7 +238,7 @@ _INKLING_PIS_CONSUMERS: Dict[str, Tuple[str, ...]] = {
 
 # Architecture-complete norm consumer tables for --enable-pis.
 # Verified directly against src/models/qwen35.cpp, src/models/inkling2.cpp, src/llama-arch.cpp,
-# and real /mnt/data/inkling2/Inkling-2-Mini-truth-BF16S.gguf (general.architecture = "inkling2_loop").
+# and Inkling-2-Mini GGUF (general.architecture = "inkling2_loop").
 PIS_ARCH_CONSUMERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "qwen35": {
         "attn_norm.weight": (
@@ -605,11 +612,37 @@ def build_encoder_env(lib_ggml: str) -> Tuple[Dict[str, str], str]:
     env = os.environ.copy()
     existing = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = ":".join(dirs + ([existing] if existing else []))
+    if os.name == "nt":
+        env["PATH"] = os.pathsep.join(dirs + ([env["PATH"]] if env.get("PATH") else []))
     return env, lib_ggml_real
 
 
+def _flock_nb(lock_f) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif msvcrt is not None:
+        lock_f.seek(0)
+        try:
+            msvcrt.locking(lock_f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError(str(exc)) from exc
+
+
+def _funlock(lock_f) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        try:
+            lock_f.seek(0)
+            msvcrt.locking(lock_f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
 def verify_encoder_loads_libggml(enc_bin: str, lib_ggml_real: str, env: Dict[str, str]) -> None:
-    """Confirm via ldd that enc_bin actually resolves libggml-base to lib_ggml_real (prevents stale/mismatched .so)."""
+    """Confirm via ldd (POSIX) that enc_bin resolves libggml-base to lib_ggml_real (prevents stale/mismatched .so)."""
+    if os.name == "nt" or shutil.which("ldd") is None:
+        return
     proc = subprocess.run(["ldd", enc_bin], capture_output=True, text=True, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"ldd failed on --enc-bin ({enc_bin}):\n{proc.stdout}\n{proc.stderr}")
@@ -1208,7 +1241,7 @@ def open_output_lock(out_path: Path) -> Tuple[Path, object]:
     out_lock_path = Path(str(out_path) + ".encode.lock")
     lock_f = open(out_lock_path, "a+")
     try:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _flock_nb(lock_f)
     except BlockingIOError:
         lock_f.close()
         raise RuntimeError(
@@ -1241,7 +1274,7 @@ def open_owned_work_dir(work_parent: Path, out_path: Path) -> Tuple[Path, object
     lock_path = owned_dir / ".lock"
     lock_f = open(lock_path, "a+")
     try:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _flock_nb(lock_f)
     except BlockingIOError:
         lock_f.close()
         raise RuntimeError(
@@ -1275,7 +1308,7 @@ def safe_remove_owned_work_dir_while_locked(owned_dir: Path) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Hardened Unified Fast GPU/CPU Model Encoder Driver (ai4-encode-v3)")
+    ap = argparse.ArgumentParser(description="GPU/CPU Model Encoder Driver (ai4-encode-v3)")
     ap.add_argument("--bf16-gguf", required=True, help="Source BF16/F16/F32 GGUF (GGUF-ordered, e.g. convert_hf_to_gguf output)")
     ap.add_argument("--recipe-json", required=True, help="JSON mapping {gguf_tensor_name: fmt_name}")
     ap.add_argument("--out-gguf", required=True, help="Output verified mixed-precision GGUF path")
@@ -1289,8 +1322,10 @@ def main() -> int:
     ap.add_argument("--require-full-hess", action="store_true", help="Require full Hessian (.triu.f32 / .f64.bin) for every recipe tensor (forbid .diag.f64 fallback)")
     ap.add_argument("--allow-unweighted", action="store_true", help="Allow tensors with no matching Hessian in --hess-dir to encode unweighted")
     ap.add_argument("--allow-hess-fallback", action="store_true", help="Allow CLI adaptive damping to fall back from Hessian to unweighted (default: FAIL)")
-    ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "blk8", "auto_blk8", "mm", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
+    ap.add_argument("--ldlq-mode", default="auto", choices=["auto", "blk128", "blk8", "auto_blk8", "mm", "sub8", "sub16", "sub32"], help="Intra-128 Hessian-LDLQ mode (default: auto)")
     ap.add_argument("--mm-iters", type=int, default=2, help="Intra-128 MM-Viterbi proximal iterations")
+    ap.add_argument("--mm-on-subblk", action="store_true", help="Run exact-S_ch MM-Viterbi polish on sub8/sub16/sub32 chunks too")
+    ap.add_argument("--verify-all-slabs", action="store_true", help="Audit all slabs during encoder CLI verification")
     ap.add_argument("--refine-passes", type=int, default=2, help="Span scale + Viterbi refinement passes (1 or 2)")
     ap.add_argument("--cos-guard", type=float, default=0.945, help="CLI adaptive-damping unweighted min_cos guard (decoupled from post-assembly floors)")
     ap.add_argument("--cli-damp-min-cos", type=float, default=0.93, help="CLI --min-cos floor for Hessian-weighted runs (decoupled from post-assembly floors)")
@@ -1317,7 +1352,7 @@ def main() -> int:
     ):
         raise ValueError(
             f"REFUSING --work-dir inside {wd_real} (multi-GB spool/scratch must stay off /tmp and /dev/shm; "
-            "pass a /mnt/data path or --allow-tmp-work for tiny unit tests)"
+            "pass a persistent disk path or --allow-tmp-work for tiny unit tests)"
         )
 
     # Default --require-hess ON whenever --hess-dir is provided (unless --allow-unweighted is explicitly passed)
@@ -1488,8 +1523,12 @@ def main() -> int:
                         "--refine-passes", str(args.refine_passes),
                         "--cos-guard", str(args.cos_guard),
                     ]
+                    if args.mm_on_subblk:
+                        base_extra.append("--mm-on-subblk")
                 else:
                     base_extra += ["--refine-passes", str(args.refine_passes)]
+                if args.verify_all_slabs:
+                    base_extra.append("--verify-all-slabs")
 
                 n_chunks = (M_total + chunk_rows - 1) // chunk_rows
                 shard_tmp = shards_dir / f"{safe_name}.bin.tmp"
@@ -1662,12 +1701,12 @@ def main() -> int:
     finally:
         if lock_f is not None:
             try:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                _funlock(lock_f)
             finally:
                 lock_f.close()
         # Keep out_lock_path persistent (never unlink an active POSIX flock inode!)
         try:
-            fcntl.flock(out_lock_f.fileno(), fcntl.LOCK_UN)
+            _funlock(out_lock_f)
         finally:
             out_lock_f.close()
 

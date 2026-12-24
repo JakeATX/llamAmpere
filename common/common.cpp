@@ -1387,6 +1387,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
+    info.n_head_kv     = get_u32("attention.head_count_kv", 0);
+    if (info.n_head_kv == 0) {
+        const int64_t hk_id = gguf_find_key(gguf_ctx.get(), (arch + ".attention.head_count_kv").c_str());
+        if (hk_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), hk_id) == GGUF_TYPE_ARRAY && gguf_get_arr_n(gguf_ctx.get(), hk_id) > 0) {
+            const gguf_type at = gguf_get_arr_type(gguf_ctx.get(), hk_id);
+            const void * data = gguf_get_arr_data(gguf_ctx.get(), hk_id);
+            if (data != nullptr) {
+                if (at == GGUF_TYPE_UINT32) {
+                    info.n_head_kv = static_cast<const uint32_t *>(data)[0];
+                } else if (at == GGUF_TYPE_INT32) {
+                    info.n_head_kv = (uint32_t) std::max<int32_t>(0, static_cast<const int32_t *>(data)[0]);
+                }
+            }
+        }
+    }
     info.indexer_top_k = get_u32("attention.indexer.top_k", get_u32("attention.indexer_top_k", 0));
     info.indexer_n_head = get_u32("attention.indexer.head_count", 0);
     info.hc_streams    = get_u32("hyper_connection.count", 0);
@@ -2696,6 +2711,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
                     break;
                 }
+                if (i == ladder.size() && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                        mparams.n_gpu_layers == mparams_before.n_gpu_layers && cparams.n_ctx < cparams_before.n_ctx) {
+                    // fork (KVMU27): the context was lowered to what the whole shared KV pool holds (fit.cpp says why)
+                    COM_INF("draft window %d fits (ctx %u -> %u, margin verified)\n", w, cparams_before.n_ctx, cparams.n_ctx);
+                    break;
+                }
                 if (i == ladder.size()) {
                     COM_WRN("draft window %d: the fit still does not prove the margin (this is the old window)\n", w);
                     break;
@@ -3650,21 +3671,35 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // (LLAMA_NANO_UB_DEFAULT=0 off).
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
-        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
-                params.n_parallel <= 1 && !params.embedding;
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
         const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
         const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
+        const char * pp_dir_env = getenv("LLAMA_MOE_CACHE_PP_DIRECT");
+        const bool pp_dir_on = (pp_dir_env && pp_dir_env[0]) ? (atoi(pp_dir_env) != 0) : !ggml_defaults_legacy();
+        const char * ubdef_env = getenv("LLAMA_UBDEFAULT");
+        const char * ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
+        const bool pp_dir_dyn_ub = !(ubdef_env && ubdef_env[0] == '0') &&
+                (!ladder_env || !ladder_env[0] || strcmp(ladder_env, "0") != 0);
+        const bool nano_mgpu_pp_direct = pp_dir_on && pp_dir_dyn_ub && !nano_b1_on &&
+                !params.embedding && !cparams.embeddings &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
+                cparams.op_offload && !moe_cap_off &&
+                (qwen4_auto_cache_on || params.moe_cache_size > 0) &&
+                llama_model_n_devices(model) > 1 && params.split_mode == LLAMA_SPLIT_MODE_LAYER;
         const int32_t uc_v = nano_ub_env();
         int32_t target = 0;
         if (!nano_off) {
             if (uc_v > 0) {
                 target = uc_v;
-            } else if ((ggml_defaults_legacy() || cparams.op_offload || moe_cap_off) && !nano_b1_on) {
+            } else if ((ggml_defaults_legacy() || cparams.op_offload || moe_cap_off) && !nano_b1_on && !nano_mgpu_pp_direct) {
                 target = 1024;
             }
         }
         if (nano_b1_on && !nano_off && uc_v <= 0) {
             LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                    __func__, cparams.n_ubatch);
+        } else if (nano_mgpu_pp_direct && !nano_off && uc_v <= 0) {
+            LOG_INF("%s: [NANOUB] LLAMA_MOE_CACHE_PP_DIRECT: keeping dynamic ub ceiling %d on multi-GPU layer split (reserve stays capped at 1024 rows; LLAMA_MOE_CACHE_PP_DIRECT=0 restores 1024 cap)\n",
                     __func__, cparams.n_ubatch);
         }
         if (uc_v > 0 && !nano_off) {
@@ -3690,19 +3725,66 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
-    // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables): raise logical
-    // n_batch automatically so single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read)
-    // instead of slicing at -b 4096.
-    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1), embeddings/perplexity/imatrix, and low-RAM hosts.
+    // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables) and
+    // multi-GPU pipelined PP-DIRECT prefill (LLAMA_MOE_CACHE_PP_PIPE, default ON; =0 disables): raise logical
+    // n_batch automatically so single-slot prompts up to 128K run in a single pass instead of slicing at -b 4096.
+    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1 with LLAMA_NANO_B1_MU=0), embeddings/perplexity/imatrix, and low-RAM hosts.
     {
-        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
-                params.n_parallel <= 1 && !params.embedding;
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) && !params.embedding;
+        const char * pp_dir_env = getenv("LLAMA_MOE_CACHE_PP_DIRECT");
+        const char * pp_pipe_env = getenv("LLAMA_MOE_CACHE_PP_PIPE");
+        const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
+        const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
+        const bool pp_dir_on = (pp_dir_env && pp_dir_env[0]) ? (atoi(pp_dir_env) != 0) : !ggml_defaults_legacy();
+        const bool pp_pipe_on = pp_dir_on && ((pp_pipe_env && pp_pipe_env[0]) ? (atoi(pp_pipe_env) != 0) : !ggml_defaults_legacy());
+        const char * mtp_dev_env = getenv("GGML_MTP_PREFILL_DEVICE");
+        const char * mtp_async_env = getenv("GGML_MTP_PREFILL_ASYNC");
+        const char * mtp_scratch_env = getenv("LLAMA_MTP_PREFILL_SCRATCH");
+        const bool mtp_hidden_env = !(mtp_scratch_env && strcmp(mtp_scratch_env, "1") == 0) &&
+                ((mtp_dev_env && strcmp(mtp_dev_env, "1") == 0) || (mtp_async_env && strcmp(mtp_async_env, "1") == 0));
+        bool spec_uses_layer_inp = false;
+        for (const auto st : params.speculative.types) {
+            if (st == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                st == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                st == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) {
+                spec_uses_layer_inp = true;
+                break;
+            }
+        }
+        size_t min_gpu_total = 0;
+        auto consider_gpu = [&](ggml_backend_dev_t dev) {
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                return;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            if (total_b > 0) {
+                min_gpu_total = min_gpu_total ? std::min(min_gpu_total, total_b) : total_b;
+            }
+        };
+        if (!params.devices.empty()) {
+            for (auto * dev : params.devices) { consider_gpu(dev); }
+        } else {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) { consider_gpu(ggml_backend_dev_get(i)); }
+        }
+        const bool mgpu_full_vram = min_gpu_total >= (size_t(16) << 30);
+        const bool nano_mgpu_pp_pipe = pp_pipe_on && !nano_b1_on && mgpu_full_vram &&
+                !mtp_hidden_env && !spec_uses_layer_inp &&
+                llama_model_is_nano(model) && llama_model_host_expert_bytes(model) > 0 &&
+                !params.embedding && !cparams.embeddings &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
+                cparams.op_offload && !moe_cap_off && cparams.n_seq_max <= 1 &&
+                (qwen4_auto_cache_on || params.moe_cache_size > 0) &&
+                llama_model_n_devices(model) > 1 && params.split_mode == LLAMA_SPLIT_MODE_LAYER;
         const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
         const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
-        if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
+        if ((nano_b1_on || nano_mgpu_pp_pipe) && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
                 params.n_gpu_layers != 0) {
             uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
-            const uint32_t ctx_eff = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            const uint32_t ctx_raw = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            const uint32_t ctx_eff = (params.kv_unified || cparams.n_seq_max <= 1)
+                ? ctx_raw
+                : ctx_raw / std::max<uint32_t>(1u, cparams.n_seq_max);
             if (ctx_eff > 0) {
                 target_b = std::min(target_b, ctx_eff);
             }
@@ -3719,8 +3801,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 const uint32_t old_b = cparams.n_batch;
                 cparams.n_batch = target_b;
                 params.n_batch  = (int32_t) target_b;
-                LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
-                        __func__, old_b, target_b);
+                if (nano_b1_on) {
+                    LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
+                            __func__, old_b, target_b);
+                } else {
+                    LOG_INF("%s: [PP-PIPE] auto n_batch %u -> %u for pipelined multi-GPU prefill (LLAMA_MOE_CACHE_PP_PIPE=0 or explicit -b overrides)\n",
+                            __func__, old_b, target_b);
+                }
             }
         }
     }
@@ -5364,6 +5451,7 @@ void common_prompt_checkpoint::clear() {
 
     branch = false;
     pinned = false;
+    turn_pin = false;
 
     data_tgt.clear();
     data_dft.clear();

@@ -2,6 +2,7 @@
 #include "llama-moe-onegraph.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-idle-prefetch.h"
+#include "llama-moe-arena.h"
 
 #include "llama-impl.h"
 
@@ -43,6 +44,21 @@ bool llama_moe_og::requested(bool default_on) {
 bool llama_moe_og::is_explicit() {
     const char * e = getenv("LLAMA_MOE_ONEGRAPH");
     return e != nullptr && e[0] != '\0';
+}
+
+bool llama_moe_og::pin_room(const std::vector<std::pair<void *, size_t>> & pins) {
+    // On Windows (WDDM) the first GPU work after pinning charges the pinned bytes to the commit limit. If the page file
+    // has to grow at that moment the driver can report out of memory, and the CUDA context does not recover from it.
+    size_t need = (size_t) 2 << 30;
+    for (const auto & p : pins) {
+        need += p.second;
+    }
+    if (llama_moe_arena::commit_room(need, 15000)) {
+        return true;
+    }
+    LLAMA_LOG_WARN("%s: [ONEGRAPH] off: Windows cannot commit %.1f GiB more to page-lock the host experts; decode is slower. "
+            "Free some RAM or allow a larger page file, then restart for full speed\n", __func__, need/1073741824.0);
+    return false;
 }
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
@@ -87,6 +103,9 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         return nullptr;
     }
     if (!pre_pinned) {
+        if (!pin_room(pins)) {
+            return nullptr;
+        }
         og->pinned.reserve(pins.size());
     }
     og->aliases.reserve(pins.size());

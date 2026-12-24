@@ -198,8 +198,12 @@ std::optional<llama_safetensors_source_name> llama_safetensors_qwen3_importer::m
             return std::nullopt;
         }
         if (name == "enc.output_norm.weight") return plain_source(source_prefix_ + "hidden_norm.weight");
-        for (const auto & item : std::array<std::pair<std::string, std::string>, 4>{{
-                {"fc", "fc"}, {"selector.hidden_proj", "candidate_selector.hidden_projection"},
+        for (const auto & item : std::array<std::pair<std::string, std::string>, 7>{{
+                {"fc", "fc"},
+                {"selector_hidden", "candidate_selector.hidden_projection"},
+                {"selector_predecessor", "candidate_selector.predecessor_codebook"},
+                {"selector_successor", "candidate_selector.successor_codebook"},
+                {"selector.hidden_proj", "candidate_selector.hidden_projection"},
                 {"selector.pred_codebook", "candidate_selector.predecessor_codebook"},
                 {"selector.succ_codebook", "candidate_selector.successor_codebook"}}}) {
             const auto & canonical = item.first;
@@ -207,11 +211,16 @@ std::optional<llama_safetensors_source_name> llama_safetensors_qwen3_importer::m
             if (name == canonical) {
                 return plain_source(registry_.find(module + ".weight") ? module + ".weight" : module);
             }
-            if (name == canonical + ".weight") return projection_source(module, llama_safetensors_quant_role::WEIGHT);
+            if (name == canonical + ".weight") {
+                if (registry_.find(module + ".weight") || !registry_.find(module)) {
+                    return projection_source(module, llama_safetensors_quant_role::WEIGHT);
+                }
+                return plain_source(module);
+            }
             if (name == canonical + ".scale") return projection_source(module, llama_safetensors_quant_role::WEIGHT_SCALE);
             if (name == canonical + ".input_scale") return projection_source(module, llama_safetensors_quant_role::INPUT_SCALE);
         }
-        static const std::regex conv(R"(^blk\.([0-9]+)\.(attn|ffn)_conv\.(base|proj\.weight)$)");
+        static const std::regex conv(R"(^blk\.([0-9]+)\.(attn|ffn)_conv(?:\.|_)(base|proj\.weight)$)");
         std::smatch match;
         if (std::regex_match(name, match, conv)) {
             if (std::stoul(match[1].str()) >= n_layer_) return std::nullopt;
@@ -308,27 +317,70 @@ gguf_context * llama_safetensors_qwen3_importer::build_metadata() const {
         for (const char * key : {"conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"}) {
             sink.set_u32(prefix + key, cfg.at(key).get<uint32_t>());
         }
+        const auto tap_mode_val = cfg.value("tap_mode", config_.value("tap_mode", llama_safetensors_json()));
+        if (tap_mode_val.is_string() && !tap_mode_val.get<std::string>().empty()) {
+            sink.set_string(prefix + "tap_mode", tap_mode_val.get<std::string>());
+        }
         const auto draft_window = cfg.value("swa_window_size", llama_safetensors_json());
         const auto model_window = config_.value("sliding_window", llama_safetensors_json());
         const uint32_t window = !draft_window.is_null() && draft_window.get<uint32_t>() > 0 ?
             draft_window.get<uint32_t>() : model_window.is_null() ? 0U : model_window.get<uint32_t>();
+        std::unique_ptr<bool[]> swa_pattern;
         if ((config_.value("use_sliding_window", false) || cfg.value("use_swa", false)) && window > 0) {
             const auto types = config_.at("layer_types").get<std::vector<std::string>>();
             if (types.size() != n_layer_) throw std::runtime_error("invalid DFlash2 sliding-window pattern");
-            auto pattern = std::make_unique<bool[]>(n_layer_);
+            swa_pattern = std::make_unique<bool[]>(n_layer_);
             for (uint32_t i = 0; i < n_layer_; ++i) {
                 if (types[i] != "sliding_attention" && types[i] != "full_attention") {
                     throw std::runtime_error("unsupported DFlash2 layer type");
                 }
-                pattern[i] = types[i] == "sliding_attention";
+                swa_pattern[i] = types[i] == "sliding_attention";
             }
             sink.set_u32(prefix + "attention.sliding_window", window);
-            gguf_context * metadata = sink.release();
-            gguf_set_arr_data(metadata, (prefix + "attention.sliding_window_pattern").c_str(),
-                    GGUF_TYPE_BOOL, pattern.get(), n_layer_);
-            return metadata;
         }
-        return sink.release();
+        std::unique_ptr<bool[]> rope_pattern;
+        const auto no_rope_val = config_.value("no_rope_layers",
+                cfg.value("no_rope_layers", llama_safetensors_json()));
+        if (!no_rope_val.is_null()) {
+            if (!no_rope_val.is_array()) {
+                throw std::runtime_error("invalid DFlash2 no_rope_layers");
+            }
+            rope_pattern = std::make_unique<bool[]>(n_layer_);
+            const bool all_bool = no_rope_val.size() == n_layer_ &&
+                std::all_of(no_rope_val.begin(), no_rope_val.end(), [](const llama_safetensors_json & v) { return v.is_boolean(); });
+            if (all_bool) {
+                for (uint32_t i = 0; i < n_layer_; ++i) {
+                    rope_pattern[i] = no_rope_val.at(i).get<bool>();
+                }
+            } else {
+                const auto no_rope = no_rope_val.get<std::vector<int64_t>>();
+                const bool is_mask = no_rope.size() == n_layer_ &&
+                    std::all_of(no_rope.begin(), no_rope.end(), [](int64_t v) { return v == 0 || v == 1; });
+                if (is_mask) {
+                    for (uint32_t i = 0; i < n_layer_; ++i) {
+                        rope_pattern[i] = no_rope[i] != 0;
+                    }
+                } else {
+                    std::fill(rope_pattern.get(), rope_pattern.get() + n_layer_, true);
+                    for (const int64_t idx : no_rope) {
+                        if (idx < 0 || idx >= (int64_t) n_layer_) {
+                            throw std::runtime_error("DFlash2 no_rope_layers index out of range");
+                        }
+                        rope_pattern[idx] = false;
+                    }
+                }
+            }
+        }
+        gguf_context * metadata = sink.release();
+        if (swa_pattern) {
+            gguf_set_arr_data(metadata, (prefix + "attention.sliding_window_pattern").c_str(),
+                    GGUF_TYPE_BOOL, swa_pattern.get(), n_layer_);
+        }
+        if (rope_pattern) {
+            gguf_set_arr_data(metadata, (prefix + "attention.rope_pattern").c_str(),
+                    GGUF_TYPE_BOOL, rope_pattern.get(), n_layer_);
+        }
+        return metadata;
     }
 
     const uint32_t bos = llama_safetensors_first_token_id(generation_.at("bos_token_id"), "bos_token_id");
