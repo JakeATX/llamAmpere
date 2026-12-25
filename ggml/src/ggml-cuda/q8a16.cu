@@ -2,10 +2,12 @@
 #include "q8a16.cuh"
 #include "q8p.cuh"
 #include "q8tc.cuh"
+#include "ggml-defaults.h"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8a16-kern.cuh"
 #endif
 
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 
@@ -77,6 +79,27 @@ static void q8a16_dispatch(q8a16_args & a, int T, int nb, cudaStream_t stream) {
         default: GGML_ABORT("q8a16: batch width");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_q8a16_wanted(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const int64_t T) {
+    static const bool limit = [] {
+        const char * e = getenv("GGML_CUDA_Q8A16_MAXT");
+        return !(e && *e) && !ggml_defaults_legacy();
+    }();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // RTX 3090, held load: 8-bit rows are 1.1 to 1.9 times as fast with 4 to 8 columns on 12M values and more, with 7 or 8 columns from 3M on;
+    // with 3 columns, on smaller weights and on the LM head they are not faster
+    const int64_t size = ggml_nelements(w);
+    const bool large = w->ne[1] < 65536 && ((T >= 4 && size >= (8 << 20)) || (T >= 7 && size >= (3 << 20)));
+    if (!limit || !large || cc < 800 || cc >= 890 || ggml_cuda_q8tc_mode() != 0 || ggml_cuda_q8p_touches(w)) {
+        return true;
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (T <= ggml_cuda_q8a16_max_t() && !logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[Q8A16] Q8_0 mat-muls of 4 to 8 rows read 8-bit activations (first: %s, %d rows); GGML_CUDA_Q8A16_MAXT=8 = F32 activations as before\n",
+                w->name, (int) T);
+    }
+    return false;
 }
 
 bool ggml_cuda_q8a16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -167,6 +190,11 @@ bool ggml_cuda_q8a16_group(ggml_backend_cuda_context & ctx, ggml_tensor * const 
     if (T < 1 || T > ggml_cuda_q8a16_max_t()) {
         return false;
     }
+    for (int k = 0; k < n; ++k) {
+        if (!ggml_cuda_q8a16_wanted(ctx, dsts[k]->src[0], T)) {
+            return false;
+        }
+    }
     bool is_planar[Q8A16_MAX_GROUP] = {};
     int  n_planar = 0;
     for (int k = 0; k < n; ++k) {
@@ -252,6 +280,7 @@ bool ggml_cuda_q8a16_group(ggml_backend_cuda_context & ctx, ggml_tensor * const 
 
 #else
 
+bool ggml_cuda_q8a16_wanted(const ggml_backend_cuda_context &, const ggml_tensor *, int64_t) { return true; }
 bool ggml_cuda_q8a16_mul_mat(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
 bool ggml_cuda_q8a16_group(ggml_backend_cuda_context &, ggml_tensor * const *, int, bool) { return false; }
 bool ggml_cuda_q8a16_mul_mat_id(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
