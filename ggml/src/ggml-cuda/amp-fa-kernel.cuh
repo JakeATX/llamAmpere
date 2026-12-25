@@ -68,7 +68,7 @@ static __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4]
 static __device__ __forceinline__ float ex2(const float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 static __device__ __forceinline__ uint32_t pack(const float a, const float b) { const half2 h = __floats2half2_rn(a, b); return *(const uint32_t *) &h; }
 
-enum { TOK = 1 /* + group */ };
+enum { TOK = 1 /* + group */, READ = 3 /* the 4 warps of group 1 have read a tile */ };
 constexpr int E2 = 6; // pairs of products issued after the token has gone
 
 template <int D>
@@ -230,6 +230,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if (grp == 1) {
             const int jl = j1; // the tile S places after this K: K or V of the next step
             if (jl >= 0) {
+                bar_sync(READ, GT);
                 load(slot, S & 1, jl);
             }
             cp_commit();
@@ -323,6 +324,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if (grp == 1) {
             const int jl = S == 2 ? j1 : j2; // S places after this V: V of the next step or K of the one after
             if (jl >= 0) {
+                bar_sync(READ, GT);
                 load(vslot, !(S & 1), jl);
             }
             cp_commit();
