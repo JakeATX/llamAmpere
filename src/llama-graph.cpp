@@ -1132,6 +1132,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= rs_in_place == mctx->get_rs_in_place();
 
     // DRC phase 2: a nonzero (or changed) replay length needs a differently-shaped extra
     // reconstruction node in the graph, so it can't be satisfied by reusing existing topology --
@@ -2154,6 +2155,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
     // differently-shaped reconstruction subtree, which reused topology cannot express.
@@ -2205,6 +2207,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
     // differently-shaped reconstruction subtree, which reused topology cannot express.
@@ -2298,6 +2301,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
     // differently-shaped reconstruction subtree, which reused topology cannot express.
@@ -2596,6 +2600,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
     res &= inp_rs->conv_span == mctx->get_recr()->get_conv_span();
     res &= inp_rs->fast_verify == mctx->get_recr()->get_fast_verify();
 
@@ -11695,6 +11700,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->rs_in_place = mctx_cur->get_rs_in_place();
     inp->replay_len = mctx_cur->get_replay_len();
     inp->ckpt_span  = mctx_cur->get_ckpt_span();
     inp->s_stale    = mctx_cur->get_s_stale();
@@ -11894,6 +11900,26 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_build_forward_expand(gf, ggml_set_rows(ctx0, states, older, inp->rs_old_dst));
     }
 
+    return out;
+}
+
+// The input state of a gated delta net. When every sequence's state lies in its own cell the op reads the cache rows themselves: its only other
+// access to them is the store of the new state, each sequence into the row it was read from, after the last read.
+ggml_tensor * llm_graph_context::build_rs_gdn(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+            int32_t   state_size,
+            int32_t   n_seqs) const {
+    if (!inp->rs_in_place || inp->hydra_full != nullptr || inp->hydra_ns >= 0 || inp->rs_old_src != nullptr || inp->s_copy_pair != nullptr ||
+            inp->tree1seq_live || s->type != GGML_TYPE_F32 || s->nb[1] != state_size*sizeof(float)) {
+        return build_rs(inp, s, state_size, n_seqs);
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        LLAMA_LOG_WARN("[RS_IN_PLACE] recurrent states of %d sequences read from their cells, no copy; LLAMA_RS_IN_PLACE=0 turns it off\n", n_seqs);
+    }
+    ggml_tensor * out = ggml_view_2d(ctx0, s, state_size, n_seqs, s->nb[1], inp->head_eff()*s->nb[1]);
+    ggml_build_forward_expand(gf, out);
     return out;
 }
 

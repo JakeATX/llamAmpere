@@ -441,6 +441,7 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+    bool rs_in_place = false; // build_rs_gdn hands out views of the cache, see llama_memory_recurrent_context::get_rs_in_place
 
     // DRC phase 2: pending-replay length, checkpoint span and s-staleness baked into this
     // graph's topology (the shape of the ggml_gated_delta_net(K=1) reconstruction subtree and
@@ -2837,6 +2838,13 @@ struct llm_graph_context {
 
     // [CONVGATHER] the conv history of the layer whose state is s (a plane of the memory's r_all), from one gather of
     // every layer's rows per graph; nullptr when the graph cannot take it (then build_rs)
+    // the input state of a gated delta net: build_rs, or a view of the cache rows when inp->rs_in_place
+    ggml_tensor * build_rs_gdn(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+                int32_t   state_size,
+                int32_t   n_seqs) const;
+
     ggml_tensor * build_rs_all(
             llm_graph_input_rs * inp,
             ggml_tensor * s,

@@ -460,7 +460,7 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
     ggml_tensor * state = gdn_getter ?
         build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs,
                  [](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) { return ggml_get_rows(ctx, states, ids); }) :
-        build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        build_rs_gdn(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
