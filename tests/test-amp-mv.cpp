@@ -460,6 +460,7 @@ static bool child(const char * amp, const char * path, int & engaged, int & expe
             setenv("GGML_CUDA_AMP_ME", amp, 1);
             setenv("GGML_CUDA_AMP_MX", amp, 1);
             setenv("GGML_CUDA_ROUTERT_V2", amp, 1);
+            setenv("GGML_CUDA_NARROW_MMVF", amp, 1);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();

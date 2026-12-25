@@ -289,7 +289,7 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("%s: F32 router and top-k in one launch (GGML_CUDA_ROUTERT_V2=0 = off): %s, %d experts x K %lld, top-%d, %d row(s)%s\n", __func__,
+        GGML_LOG_WARN("[ROUTERT_V2] F32 router and top-k in one launch (first: %s, %d experts, K %lld, top-%d, %d row(s)%s); GGML_CUDA_ROUTERT_V2=0 turns it off\n",
                       w->name, n_experts, (long long) w->ne[0], a.n_expert_used, n_rows, redux ? ", TOPK_REDUX" : "");
     }
     return true;

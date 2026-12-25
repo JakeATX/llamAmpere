@@ -3,9 +3,11 @@
 #include "unary.cuh"
 #include "mmvf.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include "mmf.cuh"
 #include "convert.cuh"
+#include "ggml-defaults.h"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -719,6 +721,13 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(src0->type != GGML_TYPE_F8_E4M3 || (uintptr_t) src0->data % alignof(uint16_t) == 0);
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (src0->type == GGML_TYPE_F32 && !ids && ne11 > 3 && cc >= 800 && cc < 890) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[NARROW_MMVF] narrow F32 weights with 4 to 8 rows on the vector kernel (first: %s, K %lld, %lld rows, %lld columns); GGML_CUDA_NARROW_MMVF=0 turns it off\n",
+                    src0->name, (long long) ne00, (long long) ne01, (long long) ne11);
+        }
+    }
     // the fused GLU path gets the GLU node as dst, which carries no matmul precision, so it accumulates in F32
     const enum ggml_prec prec = fast_fp16_available(cc) && !(fusion && fusion->gate) ? ggml_prec_get_acc(dst) : GGML_PREC_F32;
 
@@ -959,13 +968,19 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, int warp_size, const
     // 320- or 512-row weight runs on 10-16 blocks of an 84-SM card (the qwen4exp hyper-connection down
     // projection and the MoE router: 14-28 us each at 5 columns); the vector kernel puts one block on
     // every row. Same f32 sums, but src1 stays f32 instead of being rounded to the weight type first,
-    // so the logits move by rounding (valid math, checked with KLD). Default off.
+    // so the logits move by rounding (valid math, checked with KLD).
+    // Not set: F32 weights on Ampere while rows x columns stays small against the SM count (the tile kernel reads F32 as TF32, 10 mantissa
+    // bits, so this is also the more exact path). GGML_CUDA_NARROW_MMVF=0 or LLAMA_DEFAULTS=legacy = the tile kernel from 4 columns on.
     {
-        static const bool narrow = [] {
+        static const int narrow = [] {
             const char * e = getenv("GGML_CUDA_NARROW_MMVF");
-            return e != nullptr && atoi(e) != 0;
+            return e && *e ? (atoi(e) != 0 ? 1 : 0) : ggml_defaults_legacy() ? 0 : -1;
         }();
-        if (narrow && GGML_CUDA_CC_IS_NVIDIA(cc) && src0_ne[1] <= 1024 && src0_ne[2]*src0_ne[3] == 1 &&
+        if (narrow == -1 && type == GGML_TYPE_F32 && cc >= 800 && cc < 890 && ne11 > 3 && ne11 <= MMVF_MAX_BATCH_SIZE && src0_ne[0] >= 1024 &&
+            src0_ne[2]*src0_ne[3] == 1 && src0_ne[1]*ne11*256 <= (int64_t) ggml_cuda_info().devices[ggml_cuda_get_device()].nsm*std::min<int64_t>(src0_ne[0], 4096)) {
+            return true;
+        }
+        if (narrow == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && src0_ne[1] <= 1024 && src0_ne[2]*src0_ne[3] == 1 &&
             ne11 <= MMVF_MAX_BATCH_SIZE &&
             (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
             return true;
