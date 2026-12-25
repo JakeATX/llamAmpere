@@ -65,6 +65,7 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/g15-verify-mma.cuh"
+#include "ggml-cuda/g15-draft-mma.cuh"
 #include "ggml-cuda/g15-q4u-s4.cuh"
 #include "ggml-cuda/dense-tc.cuh"
 #include "ggml-cuda/mmq-prefill.cuh"
@@ -5472,7 +5473,7 @@ static int ggml_cuda_mmq_few_mode() {
 
 static bool ggml_cuda_mmq_few_draft_scoped() {
     const int mode = ggml_cuda_mmq_few_mode();
-    return mode == 3 || mode == 4 || g15_verify_mma_on(); // [G15 VERIFY-MMA] needs the draft tag to stay off draft graphs
+    return mode == 3 || mode == 4 || g15_verify_mma_on() || g15_draft_mma_on(); // [G15 VERIFY-MMA / DRAFT-MMA] need the draft tag
 }
 
 static int ggml_cuda_mmq_exact_mode() {
@@ -5541,7 +5542,9 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
     }
     if (mode <= 0) {
         // [G15 VERIFY-MMA] opt-in, target graphs only, 2..16 plain columns; explicit few-row / exact modes always win
-        return g15_verify_mma_applies(src0->type, cc) && !g_cuda_graph_is_draft && ggml_cuda_mmq_exact_mode() == 0 &&
+        // [G15 DRAFT-MMA] opt-in, the same kernel and widths on draft-tagged graphs
+        const bool take = g_cuda_graph_is_draft ? g15_draft_mma_applies(src0->type, cc) : g15_verify_mma_applies(src0->type, cc);
+        return take && ggml_cuda_mmq_exact_mode() == 0 &&
             ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override());
     }
     if (mode == 4) {
@@ -6019,9 +6022,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (route == GGML_CUDA_MM_ROUTE_MMQ_FEW) {
         ggml_cuda_mmq_few_count.fetch_add(1, std::memory_order_relaxed);
         const int few_mode = ggml_cuda_mmq_few_mode();
+        if (few_mode == 0 && g_cuda_graph_is_draft) {
+            static std::atomic_flag logged_g15_draft = ATOMIC_FLAG_INIT;
+            if (!logged_g15_draft.test_and_set(std::memory_order_relaxed)) {
+                GGML_LOG_WARN("[G15 DRAFT-MMA] engaged: draft-graph products on the few-row MMA kernel (first: type=%s, m=%lld, n=%lld, k=%lld; LLAMA_G15_DRAFT_MMA=0 disables)\n",
+                        ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
+            }
+        }
         if (few_mode == 3 || few_mode == 4 || few_mode == 0) {
             static std::atomic_flag logged_draft = ATOMIC_FLAG_INIT;
-            if (!logged_draft.test_and_set(std::memory_order_relaxed)) {
+            // mode 0 on a draft graph is G15 DRAFT-MMA (logged above): keep this line for the target route
+            if (!(few_mode == 0 && g_cuda_graph_is_draft) && !logged_draft.test_and_set(std::memory_order_relaxed)) {
                 GGML_LOG_INFO("MMQ FEW: %s mode active (type=%s, m=%lld, n=%lld, k=%lld)\n",
                         few_mode == 4 ? "draftx (bit-exact)" : few_mode == 3 ? "draft-only" : "G15 verify-mma (target)",
                         ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
@@ -6032,12 +6043,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             // verify-mma target types (e.g. the 5bpw S4G64 mix). ggml INFO is trace-level here: audit with -lv 4.
             {
                 static std::mutex audit_mu;
-                static std::vector<std::array<int64_t, 3>> audit_seen;
-                const std::array<int64_t, 3> key = { (int64_t) src0->type, src0->ne[1], src0->ne[0] };
+                static std::vector<std::array<int64_t, 4>> audit_seen;
+                const std::array<int64_t, 4> key = { (int64_t) src0->type, src0->ne[1], src0->ne[0], (int64_t) g_cuda_graph_is_draft };
                 std::lock_guard<std::mutex> lk(audit_mu);
                 if (audit_seen.size() < 256 && std::find(audit_seen.begin(), audit_seen.end(), key) == audit_seen.end()) {
                     audit_seen.push_back(key);
-                    GGML_LOG_INFO("MMQ FEW: %s weight (type=%s, m=%lld, k=%lld, name=%s)\n", few_mode == 0 ? "verify" : "draft",
+                    GGML_LOG_INFO("MMQ FEW: %s weight (type=%s, m=%lld, k=%lld, name=%s)\n",
+                            few_mode == 0 && !g_cuda_graph_is_draft ? "verify" : "draft",
                             ggml_type_name(src0->type),
                             (long long) src0->ne[1], (long long) src0->ne[0], src0->name);
                 }
