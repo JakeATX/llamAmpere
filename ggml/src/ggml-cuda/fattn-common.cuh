@@ -11,6 +11,7 @@
 #include "turbo-quant.cuh"
 #include "fattn-query-layout.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "fattn-tilerot.h"
 #include "fattn-sjkvarn-fill.h"
 #include "ggml-fa-mask.h"
 
@@ -1956,6 +1957,22 @@ static inline void ggml_cuda_sj_fill_log(const int r, const char * fn, const voi
     }
 }
 
+// fork: [TILEROT] KV_max trims visits after the stream-K partition is fixed.
+inline bool ggml_cuda_fa_tilerot_should_rotate(const int blocks, const int tiles, const int kv_tiles) {
+    static std::atomic<int> n_rot{0};
+    static std::atomic<bool> noted_whole{false};
+    if (ggml_fa_tilerot_changes_order(blocks, tiles, kv_tiles)) {
+        const int n = n_rot.fetch_add(1);
+        if (n < 8) {
+            GGML_LOG_WARN("[TILEROT] ENGAGED rotated launch %d: blocks=%d output_tiles=%d kv_tiles=%d\n", n + 1, blocks, tiles, kv_tiles);
+        }
+        return true;
+    } else if (!noted_whole.exchange(true)) {
+        GGML_LOG_WARN("[TILEROT] armed, but this grid keeps the K/V order (blocks=%d output_tiles=%d): default kernel instance\n", blocks, tiles);
+    }
+    return false;
+}
+
 template <int DV, int ncols1, int ncols2, bool compact_q5g6 = false>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -1964,7 +1981,7 @@ void launch_fattn(
     float * partial_dst = nullptr, float2 * partial_meta = nullptr,
     const int parallel_blocks_override = 0, const bool async_kv_preload = false, const int sj_fill_kv_splits = 0,
     const bool skip_dead_tiles = false, const int sj_fill_route = SJ_FILL_ROUTE_STREAM,
-    const char * sj_kernel_name = nullptr
+    const char * sj_kernel_name = nullptr, fattn_kernel_t tilerot_kernel = nullptr
 ) {
     if constexpr (compact_q5g6) {
         GGML_ASSERT(stream_k && !use_sparse && dst->src[0]->ne[1] == 5 && dst->src[0]->ne[3] == 1);
@@ -2452,6 +2469,11 @@ void launch_fattn(
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
+
+    // fork: [TILEROT] Plan occupancy and fixup storage with the default kernel since register usage can differ.
+    if (tilerot_kernel && stream_k && ggml_cuda_fa_tilerot_should_rotate((int) blocks_num.x, ntiles_dst, ntiles_KV)) {
+        fattn_kernel = tilerot_kernel;
+    }
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,

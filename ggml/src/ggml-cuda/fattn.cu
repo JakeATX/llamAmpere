@@ -5462,6 +5462,18 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_kqpos(ctx, dst);
         return;
     }
+    // fork: [TILEROT] Keep the outer node across recursive dispatch of expanded caches and masks.
+    struct tilerot_scope {
+        const bool owner = ggml_cuda_fa_tilerot_enabled() && !ggml_cuda_fa_tilerot_root;
+        ~tilerot_scope() {
+            if (owner) {
+                ggml_cuda_fa_tilerot_root = nullptr;
+            }
+        }
+    } tilerot_guard;
+    if (tilerot_guard.owner) {
+        ggml_cuda_fa_tilerot_root = dst;
+    }
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
         if (ggml_cuda_inkattn_ragrel_try(ctx, dst)) { // [INKRAGREL] ragged multi-stream INKREL (inkattn-ragrel.cu, GGML_CUDA_INKATTN_RAGREL=1)

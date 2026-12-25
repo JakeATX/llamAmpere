@@ -1044,6 +1044,10 @@ target_include_directories(test-fattn-mma-config PRIVATE ${PROJECT_SOURCE_DIR}/g
 target_compile_features(test-fattn-mma-config PRIVATE cxx_std_17)
 llama_test(test-fattn-mma-config)
 
+add_executable(test-fa-tilerot test-fa-tilerot.cpp) # [TILEROT] GGML_CUDA_FA_KVROT stream-K partition (CPU only)
+target_compile_features(test-fa-tilerot PRIVATE cxx_std_17)
+llama_test(test-fa-tilerot)
+
 add_executable(test-rpb-knobs test-rpb-knobs.cpp)
 target_include_directories(test-rpb-knobs PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 target_compile_features(test-rpb-knobs PRIVATE cxx_std_17)
