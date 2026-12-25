@@ -1,0 +1,149 @@
+// See amp-me.cuh.
+#include "amp-me.cuh"
+#include "amp-me-kernel.cuh"
+#include "ggml-defaults.h"
+#include "mmvq.cuh"
+
+#include <atomic>
+#include <cstdlib>
+
+static bool amp_me_flag(const char * name) {
+    const char * e = getenv(name);
+    return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
+}
+
+bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids) {
+    static const bool on = amp_me_flag("GGML_CUDA_AMP_ME");
+    // expert banks: slots of experts that live elsewhere point at a zero block
+    if (!on || ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_moe_bank_zero_active()) {
+        return false;
+    }
+    switch (w->type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0: break;
+        default:             return false;
+    }
+    const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q8_0 ? 8 : 16;
+    return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+        ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[1] <= GGML_CUDA_AMP_ME_TOKENS && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
+        w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
+        w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
+}
+
+static amp_me_args amp_me_mk(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const char * act) {
+    const size_t stride = ggml_cuda_amp_act_bytes(ggml_cuda_amp_mv_fmt(w->type), w->ne[0]);
+    amp_me_args a{};
+    a.x          = (const char *) w->data;
+    a.nb1        = w->nb[1];
+    a.nb2        = w->nb[2];
+    a.ids        = (const int32_t *) ids->data;
+    a.ids_stride = ids->nb[1]/sizeof(int32_t);
+    a.act        = act;
+    a.act_e      = x->ne[1] == 1 ? 0 : stride;
+    a.act_t      = x->ne[1]*stride;
+    a.K          = (int) w->ne[0];
+    a.n_used     = (int) ids->ne[0];
+    a.nrows      = (int) w->ne[1];
+    return a;
+}
+
+static void amp_me_log(const ggml_tensor * w, const ggml_tensor * ids, const char * what) {
+    GGML_LOG_WARN("[AMP_ME] wide-load %s of the selected experts (first: %s, K %lld, %lld rows, %lld of %lld experts); GGML_CUDA_AMP_ME=0 turns them off\n",
+            what, ggml_type_name(w->type), (long long) w->ne[0], (long long) w->ne[1], (long long) ids->ne[0], (long long) w->ne[2]);
+}
+
+template <typename C>
+static void amp_me_launch(const amp_me_args & a, const int64_t rows, const int64_t used, const int64_t tokens, const ggml_glu_op glu_op, const float glu_limit,
+                          cudaStream_t stream) {
+    constexpr int P = 2;
+    const ggml_cuda_kernel_launch_params lp(dim3(rows, used, tokens), dim3(32, P, 1), 0, stream);
+    if (!a.gate) {
+        ggml_cuda_kernel_launch(amp_me_kernel<C, P, 0>, lp, a, glu_op, glu_limit);
+    } else if (glu_op == GGML_GLU_OP_SWIGLU) {
+        ggml_cuda_kernel_launch(amp_me_kernel<C, P, 1>, lp, a, glu_op, glu_limit);
+    } else {
+        ggml_cuda_kernel_launch(amp_me_kernel<C, P, 2>, lp, a, glu_op, glu_limit);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename C>
+static void amp_me_launch_sum(const amp_me_args & a, const int64_t tokens, cudaStream_t stream) {
+    constexpr int P = 4, R = 2;
+    const ggml_cuda_kernel_launch_params lp(dim3((a.nrows + R - 1)/R, tokens, 1), dim3(32, P, 1), 0, stream);
+    ggml_cuda_kernel_launch(amp_me_sum_kernel<C, P, R>, lp, a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+                          ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (!ggml_cuda_amp_me_can(ctx, src0, src1, ids) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != src0->ne[1] ||
+            dst->ne[1] != ids->ne[0] || dst->ne[2] != ids->ne[1] || dst->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
+    if (fusion && (fusion->x_scale || fusion->gate_scale || fusion->shared_up || fusion->shared_gate || fusion->x_bias || fusion->gate_bias)) {
+        return false;
+    }
+    if (gate && (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_cuda_amp_me_can(ctx, gate, src1, ids))) {
+        return false;
+    }
+    ggml_cuda_pool_alloc<char> local(ctx.pool());
+    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local);
+    amp_me_args a = amp_me_mk(src0, src1, ids, act);
+    a.dst = (float *) dst->data;
+    a.ld  = dst->ne[0];
+    ggml_glu_op glu_op    = GGML_GLU_OP_SWIGLU;
+    float       glu_limit = 0.0f;
+    if (gate) {
+        a.gate    = (const char *) gate->data;
+        a.gb1     = gate->nb[1];
+        a.gb2     = gate->nb[2];
+        glu_op    = fusion->glu_op;
+        glu_limit = fusion->glu_limit;
+    }
+    const int64_t rows = src0->ne[1], used = ids->ne[0], tokens = ids->ne[1];
+    switch (src0->type) {
+        case GGML_TYPE_Q4_K: amp_me_launch<amp_q4_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        case GGML_TYPE_Q5_K: amp_me_launch<amp_q5_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        case GGML_TYPE_Q6_K: amp_me_launch<amp_q6_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        case GGML_TYPE_Q8_0: amp_me_launch<amp_q8_0>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        default: GGML_ABORT("amp-me: unsupported weight type");
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        amp_me_log(src0, ids, "mat-vecs");
+    }
+    return true;
+}
+
+bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+                              const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst) {
+    static const bool on = amp_me_flag("GGML_CUDA_AMP_ME_SUM");
+    if (!on || !ggml_cuda_amp_me_can(ctx, src0, src1, ids) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != src0->ne[1] ||
+            ggml_nrows(dst) != ids->ne[1] || weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) || ggml_nelements(weights) != ids->ne[0]*ids->ne[1]) {
+        return false;
+    }
+    ggml_cuda_pool_alloc<char> local(ctx.pool());
+    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local);
+    amp_me_args a = amp_me_mk(src0, src1, ids, act);
+    a.w   = (const float *) weights->data;
+    a.res = residual ? (const float *) residual->data : nullptr;
+    a.dst = (float *) dst->data;
+    a.ld  = dst->ne[0];
+    switch (src0->type) {
+        case GGML_TYPE_Q4_K: amp_me_launch_sum<amp_q4_k>(a, ids->ne[1], ctx.stream()); break;
+        case GGML_TYPE_Q5_K: amp_me_launch_sum<amp_q5_k>(a, ids->ne[1], ctx.stream()); break;
+        case GGML_TYPE_Q6_K: amp_me_launch_sum<amp_q6_k>(a, ids->ne[1], ctx.stream()); break;
+        case GGML_TYPE_Q8_0: amp_me_launch_sum<amp_q8_0>(a, ids->ne[1], ctx.stream()); break;
+        default: GGML_ABORT("amp-me: unsupported weight type");
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        amp_me_log(src0, ids, "down projection and weighted sum");
+    }
+    return true;
+}

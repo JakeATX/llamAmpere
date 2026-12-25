@@ -5,6 +5,7 @@
 #include <vector>
 #include "mmvq.cuh"
 #include "mmvq-kqrows.cuh"
+#include "amp-me.cuh"
 #include "amp-mt.cuh"
 #include "amp-mv.cuh"
 #include "mmvq-q8dense.cuh"
@@ -4124,6 +4125,11 @@ void ggml_cuda_mul_mat_vec_q(
     }
     // [AMP_MT] 2 to 8 columns of plain K-quant weights on Ampere (amp-mt.cuh; GGML_CUDA_AMP_MT=0 = off)
     if (!ids && !convrot && ne11 > 1 && ggml_cuda_amp_mt_try(ctx, src0, src1, dst, fusion)) {
+        return;
+    }
+
+    // [AMP_ME] the selected experts of 1 to 8 tokens (amp-me.cuh; GGML_CUDA_AMP_ME=0 = off)
+    if (ids && !convrot && !q8p_src0 && !q8p_gate && !q8p_sh && ggml_cuda_amp_me_try(ctx, src0, src1, ids, dst, fusion)) {
         return;
     }
 

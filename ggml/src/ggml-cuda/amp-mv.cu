@@ -79,17 +79,19 @@ static int64_t amp_act_tag(ggml_cuda_amp_fmt fmt, int64_t K, int64_t n) {
 }
 
 char * ggml_cuda_amp_act_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt) {
-    const size_t bytes = x->ne[1]*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
+    const int64_t n = ggml_nrows(x);
+    const size_t bytes = n*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
     return ggml_cuda_q8_cacheable(ctx, bytes) ?
-        ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0], x->ne[1])) : nullptr;
+        ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0], n)) : nullptr;
 }
 
 char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt,
                          ggml_cuda_pool_alloc<char> & local) {
-    const size_t bytes = x->ne[1]*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
+    const int64_t n = ggml_nrows(x);
+    const size_t bytes = n*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
     char * act = nullptr;
     if (ggml_cuda_q8_cacheable(ctx, bytes)) {
-        act = ggml_cuda_q8_cache_lookup(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0], x->ne[1]));
+        act = ggml_cuda_q8_cache_lookup(ctx, x, GGML_TYPE_Q4_K, bytes, amp_act_tag(fmt, x->ne[0], n));
         if (act != nullptr) {
             return act;
         }
@@ -97,7 +99,7 @@ char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
     } else {
         act = local.alloc(bytes);
     }
-    ggml_cuda_amp_quantize((const float *) x->data, act, fmt, x->ne[0], x->ne[1], ctx.stream());
+    ggml_cuda_amp_quantize((const float *) x->data, act, fmt, x->ne[0], n, ctx.stream());
     return act;
 }
 

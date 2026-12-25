@@ -74,6 +74,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/amp-attn.cuh"
+#include "ggml-cuda/amp-me.cuh"
 #include "ggml-cuda/amp-mt.cuh"
 #include "ggml-cuda/amp-mq8.cuh"
 #include "ggml-defaults.h"
@@ -21980,6 +21981,41 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     return true;
 }
 
+// [AMP_ME] MUL_MAT_ID (experts' down projection) whose only reader is the weighted sum behind it. Returns how many nodes after i were run.
+static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL || (cgraph->nodes[i + 1]->src[0] != mm && cgraph->nodes[i + 1]->src[1] != mm) ||
+            (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || mm->view_src || !ggml_node_has_n_uses(cgraph, i, 1) || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != mm || match.expert_scale || match.bank_ids) {
+        return 0;
+    }
+    // the launch reads the ids and the weights while it writes; the activation is quantized before
+    const auto reads_ok = [&](const ggml_tensor * dst) {
+        return !ink_overlap(dst, match.weights) && !ink_overlap(dst, mm->src[2]);
+    };
+    if (!ggml_cuda_amp_plain_weight(mm->src[0]) || ggml_cuda_amp_keeps_q8a16(mm->src[0])) {
+        return 0;
+    }
+    // the residual ADD behind the sum
+    const int k = i + match.node_count + 1;
+    ggml_tensor * add = k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
+    if (add && add->op == GGML_OP_ADD && (add->src[0] == match.dst || add->src[1] == match.dst) && add->src[0] != add->src[1] &&
+            add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_node_has_n_uses(cgraph, k - 1, 1) && !(match.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        const ggml_tensor * res = add->src[0] == match.dst ? add->src[1] : add->src[0];
+        if (res->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && ggml_are_same_shape(res, add) && ggml_are_same_shape(match.dst, add) &&
+                res->buffer && ggml_backend_buffer_is_cuda(res->buffer) &&
+                (res->data == add->data || !ink_overlap(add, res)) && reads_ok(add) &&
+                ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], match.weights, res, add)) {
+            return match.node_count + 1;
+        }
+    }
+    return reads_ok(match.dst) &&
+        ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], match.weights, nullptr, match.dst) ? match.node_count : 0;
+}
+
 // [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation
 // the MMQ kernels read, and nobody reads the F32 result, so it is not written. Both nodes run here, so the mat-mul finds that activation for
 // certain. GGML_CUDA_PREFILL_GLU_MM=0 = GLU with F32 output, then the mat-mul. Returns how many nodes after i were run.
@@ -22288,6 +22324,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
         }
         return 0;
+    }
+
+    // [AMP_ME] down projection of the selected experts and the weighted sum over them in one launch (amp-me.cuh; GGML_CUDA_AMP_ME_SUM=0 = off)
+    if (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] <= GGML_CUDA_AMP_ME_TOKENS) {
+        const int n_skip = ggml_cuda_try_fuse_amp_me_sum(*cuda_ctx, cgraph, i);
+        if (n_skip > 0) {
+            return n_skip;
+        }
     }
 
     // Native safetensors EXL3: whole MoE layer fusion at decode (up, gate, swiglu, down, weighted expert reduction + optional shared expert).
