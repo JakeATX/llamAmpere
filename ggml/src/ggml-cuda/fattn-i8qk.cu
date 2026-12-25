@@ -1629,3 +1629,114 @@ void ggml_cuda_flash_attn_ext_i8qk(ggml_backend_cuda_context & ctx, ggml_tensor 
         default: GGML_ABORT("i8qk: unsupported head size");
     }
 }
+
+void ggml_cuda_flash_attn_ext_i8qk_prequant_d128(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                                 const int first, const int heads,
+                                                 const int8_t * Kq, const float * ksc) {
+    constexpr int D = 128;
+    const ggml_tensor * Q     = dst->src[0];
+    const ggml_tensor * K     = dst->src[1];
+    const ggml_tensor * V     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * lse   = ggml_flash_attn_ext_get_lse(dst);
+
+    GGML_ASSERT(Q->ne[0] == D && V->type == GGML_TYPE_F16 && Kq != nullptr && ksc != nullptr);
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+    const i8qk_modes & md = ggml_cuda_fattn_i8qk_modes();
+
+    const int n_q      = (int) Q->ne[1];
+    const int n_kv     = (int) K->ne[1];
+    const int gqa      = (int) (Q->ne[2] / K->ne[2]);
+    const int n_qtiles = (n_q + I8QK_BM - 1) / I8QK_BM;
+    const int n_ktiles = (n_kv + I8QK_BN - 1) / I8QK_BN;
+    const int n_kv_pad = n_ktiles * I8QK_BN;
+    const int mask_ne2 = mask ? (int) mask->ne[2] : 1;
+    GGML_ASSERT(n_kv == n_kv_pad);
+
+    const size_t n_flags = (size_t) mask_ne2 * n_qtiles * n_ktiles;
+    ggml_cuda_pool_alloc<uint8_t> flags(pool, n_flags);
+    uint8_t * flags_ptr = flags.ptr;
+    if (mask != nullptr) {
+        const int64_t mask_stride = mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1] / sizeof(uint32_t)) : int64_t(mask->nb[1] / sizeof(half));
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        const bool enabled = ggml_cuda_fattn_i8qk_flagcache() && ctx.curr_stream_no == 0 && mask_ne2 == 1 &&
+                n_kv % I8QK_BN == 0;
+        if (enabled) {
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        }
+        auto & fc = ctx.i8qk_flags;
+        const bool can_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32 * 1024 * 1024;
+        const bool hit = can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
+                fc.data == mask->data && fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
+                fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles;
+        if (hit) {
+            flags_ptr = (uint8_t *) fc.ptr;
+        } else {
+            if (can_cache && i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask)) {
+                if (!(fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags)) {
+                    const size_t cap = std::min<size_t>(32 * 1024 * 1024, std::max<size_t>(GGML_PAD(n_flags, 4096),
+                                                                                            fc.dev == ctx.device ? 2 * fc.cap : 0));
+                    char * next = nullptr;
+                    if (ggml_cuda_device_malloc((void **) &next, cap, ctx.device) == cudaSuccess) {
+                        if (fc.ptr) {
+                            ctx.i8qk_flags_retired.push_back({ fc.ptr, fc.cap, fc.dev });
+                        }
+                        fc = {};
+                        fc.ptr = next; fc.cap = cap; fc.dev = ctx.device;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags) {
+                    fc.epoch = ctx.graph_epoch;
+                    fc.mask = mask; fc.data = mask->data; fc.type = mask->type; fc.stride = mask_stride;
+                    fc.n_q = n_q; fc.n_qtiles = n_qtiles; fc.n_ktiles = n_ktiles;
+                    flags_ptr = (uint8_t *) fc.ptr;
+                }
+            }
+            i8qk_tile_flags<<<dim3(n_ktiles, n_qtiles, mask_ne2), 256, 0, stream>>>(
+                (const half *) mask->data, mask->nb[2], mask_stride, n_q, n_kv, flags_ptr);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(flags_ptr, 1, n_flags, stream));
+    }
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    const float scale_log2 = scale * 1.4426950408889634f;
+
+    const int head0 = first * gqa;
+    const char * Qp = (const char *) Q->data + (size_t) head0 * Q->nb[2];
+    const char * Vp = (const char *) V->data + (size_t) first * V->nb[2];
+    float * dstp    = (float *) dst->data + (size_t) head0 * (dst->nb[1] / sizeof(float));
+    const float * sinksp = sinks ? (const float *) sinks->data + head0 : nullptr;
+    float * lsep    = lse ? (float *) lse->data + head0 : nullptr;
+    const int64_t lse_s_q = lse ? (int64_t) (lse->nb[1] / sizeof(float)) : 0;
+
+    bool pp = false;
+    if (ggml_cuda_fattn_i8qk_pp() && !md.q2l) {
+        pp = md.pv16
+            ? i8qk_pp_try_launch<D, true,  1>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
+                                              dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, stream)
+            : i8qk_pp_try_launch<D, false, 1>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
+                                              dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, stream);
+    }
+    if (!pp) {
+        if (md.pv16) {
+            if (md.q2l) {
+                i8qk_launch_attn<D, true, 1, true, false>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
+                                                          dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, 0, 1, stream);
+            } else {
+                i8qk_launch_attn<D, true, 1, false, false>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
+                                                           dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, 0, 1, stream);
+            }
+        } else {
+            i8qk_launch_attn<D, false, 1, false, false>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
+                                                        dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, 0, 1, stream);
+        }
+    }
+}
