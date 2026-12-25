@@ -122,7 +122,9 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "mv", t, 18944, 1537, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 897  });
     }
     for (int64_t n : { 1000, 1024 }) { // enough blocks for the two-group kernel (amp-mm2.cuh), odd and even numbers of superblocks
-        out.push_back({ "mv", GGML_TYPE_Q5_K, n == 1000 ? 1280 : 2048, n == 1000 ? 6100 : 6144, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
+        for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+            out.push_back({ "mv", t, n == 1000 ? 1280 : 2048, n == 1000 ? 6100 : 6144, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
+        }
     }
     const int heads[][2] = { { 4, 7 }, { 8, 3 }, { 8, 4 }, { 2, 8 }, { 1, 1 }, { 16, 1 }, { 32, 1 }, { 3, 5 } };
     int m = 0;
