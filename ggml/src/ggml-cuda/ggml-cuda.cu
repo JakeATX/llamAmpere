@@ -21911,6 +21911,59 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     return true;
 }
 
+// [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation
+// the MMQ kernels read, and nobody reads the F32 result, so it is not written. Both nodes run here, so the mat-mul finds that activation for
+// certain. GGML_CUDA_PREFILL_GLU_MM=0 = GLU with F32 output, then the mat-mul. Returns how many nodes after i were run.
+static int ggml_cuda_try_prefill_glu_mm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_PREFILL_GLU_MM");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const ggml_tensor * glu = cgraph->nodes[i];
+    if (!on || glu->ne[1] <= 64 || glu->ne[2] != 1 || glu->ne[3] != 1 || glu->view_src != nullptr || (glu->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            ggml_node_get_use_count(cgraph, i) != 1 || ggml_backend_sched_eval_cb_active()) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mm = cgraph->nodes[j];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != glu || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(mm, 1) != 0) {
+        return 0;
+    }
+    const ggml_tensor * w = mm->src[0];
+    switch (w->type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL: break;
+        default: return 0;
+    }
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    // weights that a switch has rewritten in place, or that a kernel for more than 64 rows takes before the MMQ route
+    if (g15_q4u_s4_enabled() || ggml_cuda_q8p_active() || ggml_cuda_bf16_det_takes(w) || w->ne[2] != 1 || w->ne[3] != 1 ||
+            ggml_cuda_mul_mat_route(w, glu, mm, dev.cc, dev.warp_size) != GGML_CUDA_MM_ROUTE_MMQ) {
+        return 0;
+    }
+    if (!ggml_cuda_try_fuse_prefill_glu(&ctx, cgraph, i, /*q8_only =*/ true)) {
+        return 0;
+    }
+    const auto hits = ctx.fusion_stats.prefill_actq_hits;
+    GGML_CUDA_PATH_FAM("mmq", "mul_mat", w, glu->ne[1]);
+    ggml_cuda_mul_mat_q(ctx, w, glu, nullptr, mm);
+    GGML_ASSERT(ctx.fusion_stats.prefill_actq_hits == hits + 1 && "the mat-mul did not read the activation of its GLU");
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[PREFILL_GLU_MM] GLU of a prompt writes only the 8-bit activation of the mat-mul after it (first: %s, %lld rows, K %lld); GGML_CUDA_PREFILL_GLU_MM=0 turns it off\n",
+                ggml_type_name(w->type), (long long) glu->ne[1], (long long) glu->ne[0]);
+    }
+    return j - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
                               const ggml_cgraph * look_graph = nullptr,
                               int look_skip_begin = -1, int look_skip_end = -1) {
@@ -26266,6 +26319,17 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                         head2_nofuse = ggml_cuda_head2_touches(cgraph->nodes[j]) ||
                                        ggml_cuda_hotcold_head_touches(cgraph->nodes[j]);
                     }
+                }
+                // [PREFILL-GLUE] GLU and the prompt mat-mul that is its only reader: no f32 output in between
+                if (const int n_glu_mm = pf_on && !head2_nofuse && shexp_runs.empty() && node->op == GGML_OP_GLU ? ggml_cuda_try_prefill_glu_mm(*cuda_ctx, &fusion_graph, i) : 0) {
+                    for (int j = i + 1; j <= i + n_glu_mm; ++j) {
+                        ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, cgraph->nodes[j]->data, ggml_nbytes(cgraph->nodes[j]), pf_tick);
+                    }
+                    i += n_glu_mm;
+                    if (ew_conv_plan.has_checks) {
+                        ggml_cuda_q4p_ew_conv_check_ready(*cuda_ctx, ew_conv_plan, i);
+                    }
+                    continue;
                 }
                 // [PREFILL-GLUE] opt-in fused GLU / SWIGLU: f32 output plus the consumer's quantized activation
                 if (pf_on && !head2_nofuse && node->op == GGML_OP_GLU && ggml_cuda_try_fuse_prefill_glu(cuda_ctx, &fusion_graph, i)) {

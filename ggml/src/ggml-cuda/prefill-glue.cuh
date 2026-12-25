@@ -6,7 +6,8 @@
 
 // [PREFILL-GLUE] Default-on switches. With both set to 0 no hook below changes anything: dispatch and numerics are
 // those of rc/v0.7.4-small @ a0360f2e3. A fused producer always writes its normal f32 output; the quantized copy it
-// adds is a cache a consumer matmul takes only on an exact match.
+// adds is a cache a consumer matmul takes only on an exact match. One exception: a GLU whose only reader is the prompt
+// mat-mul after it runs together with that mat-mul and leaves the f32 output out (GGML_CUDA_PREFILL_GLU_MM=0 turns it off).
 bool ggml_cuda_prefill_fuse_glu_actq_on();   // GGML_CUDA_PREFILL_FUSE_GLU_ACTQ=0 turns it off (default 1)
 bool ggml_cuda_prefill_fuse_norm_actq_on();  // GGML_CUDA_PREFILL_FUSE_NORM_ACTQ=0 turns it off (default 1)
 bool ggml_cuda_prefill_any_on();
@@ -31,7 +32,8 @@ bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tens
 // Graph-level matchers & launchers called from ggml-cuda.cu
 bool ggml_cuda_prefill_situ_launch(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,
         const ggml_tensor * g, const ggml_tensor * u, ggml_tensor * out, const ink_situ_params & p);
-bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
+// q8_only: only for a dense MMQ consumer, the F32 output is not written. The caller must run that consumer right after it.
+bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, bool q8_only = false);
 int  ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i,
         const ggml_cgraph * look_graph = nullptr, int look_skip_begin = -1, int look_skip_end = -1);
 // depth mix + norm: true = an entry for mul was created; quantize into q / s (kf = 0: AI+ H256, 32 / 64: NVFP4PF)
@@ -57,6 +59,7 @@ GGML_BACKEND_API void ggml_cuda_prefill_launch_glu_nvfp4pf(
         int64_t g_nb1, int64_t g_nb2, int64_t u_nb1, int64_t u_nb2, int kf,
         const ink_situ_params & situ, float glu_limit, float oai_alpha, float oai_limit, cudaStream_t stream);
 
+// out == nullptr: only the quantized activation
 GGML_BACKEND_API void ggml_cuda_prefill_launch_glu_mmq(
         int glu_kind, const void * g, const void * u, float * out,
         void * vy, int ds_layout, bool swizzle_iq4,

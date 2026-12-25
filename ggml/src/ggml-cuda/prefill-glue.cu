@@ -308,7 +308,9 @@ static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE_MMQ) k_prefill
             for (int e = 0; e < 4; ++e) {
                 xf[e] = pf_eval_glu_dev(glu_kind, gv[e], uv[e], situ, glu_limit, oai_alpha, oai_limit);
             }
-            *(float4 *) (out + tok * K + i0) = make_float4(xf[0], xf[1], xf[2], xf[3]);
+            if (out != nullptr) {
+                *(float4 *) (out + tok * K + i0) = make_float4(xf[0], xf[1], xf[2], xf[3]);
+            }
         }
         const int64_t ib = k_block * rows_dst + col;
         pf_emit_mmq_q8_1<DS_LAYOUT, SWIZZLE_IQ4>(xf, y, ib, iqs, qsum);
@@ -1253,7 +1255,7 @@ static bool pf_can_skip_f32_for_target(
 static bool pf_exec_glu(
         ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
         int glu_kind, const ggml_tensor * g, const ggml_tensor * u, ggml_tensor * out,
-        const ink_situ_params & situ, float glu_limit, float oai_alpha, float oai_limit) {
+        const ink_situ_params & situ, float glu_limit, float oai_alpha, float oai_limit, const bool q8_only = false) {
     if (!ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx)) {
         return false;
     }
@@ -1287,7 +1289,10 @@ static bool pf_exec_glu(
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && out->ne[2] != 1) {
         return false;
     }
-    const bool want_skip = pf_can_skip_f32_for_target(ctx, cgraph, prod_idx, out, tgt, uses);
+    if (q8_only && (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_MMQ || uses != 1)) {
+        return false;
+    }
+    const bool want_skip = !q8_only && pf_can_skip_f32_for_target(ctx, cgraph, prod_idx, out, tgt, uses);
     pf_buffers b;
     bool write_f32 = true;
     if (want_skip && pf_reserve_for(ctx, out, tgt, uses, rows, K, b, /*pin_no_f32=*/true)) {
@@ -1312,7 +1317,7 @@ static bool pf_exec_glu(
             gn1, gn2, un1, un2, tgt.param, situ, glu_limit, oai_alpha, oai_limit, stream);
     } else {
         GGML_ASSERT(write_f32);
-        ggml_cuda_prefill_launch_glu_mmq(glu_kind, g->data, u->data, (float *) out->data, b.q, tgt.param & 0xf,
+        ggml_cuda_prefill_launch_glu_mmq(glu_kind, g->data, u->data, q8_only ? nullptr : (float *) out->data, b.q, tgt.param & 0xf,
             (tgt.param & 0x10) != 0, K, b.k_padded, rows, ne1, gn1, gn2, un1, un2, situ, glu_limit, oai_alpha, oai_limit, stream);
     }
     ctx.fusion_stats.prefill_glu_actq++;
@@ -1324,7 +1329,7 @@ bool ggml_cuda_prefill_situ_launch(ggml_backend_cuda_context & ctx, ggml_cgraph 
     return pf_exec_glu(ctx, cgraph, last, PF_GLU_SITU, g, u, out, p, 0.0f, 0.0f, 0.0f);
 }
 
-bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, const bool q8_only) {
     if (!ctx || !ggml_cuda_prefill_fuse_glu_actq_on()) {
         return false;
     }
@@ -1365,7 +1370,7 @@ bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph
         (swapped ? g_tmp : u_tmp).data = (void *) ((char *) src0->data + half_bytes);
     }
     ink_situ_params none{};
-    return pf_exec_glu(*ctx, cgraph, i, kind, g, u, glu, none, limit, oai_alpha, oai_limit);
+    return pf_exec_glu(*ctx, cgraph, i, kind, g, u, glu, none, limit, oai_alpha, oai_limit, q8_only);
 }
 
 // =================================================================================================
