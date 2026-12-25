@@ -3541,7 +3541,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             const common_fit_outcome orig_outcome = fd_first;
 
             common_fit_outcome best_o = fd_first;
-            int32_t best_ub = params_pre_fd.n_ubatch;
+            const int32_t settled_ub = params.n_ubatch;
+            int32_t best_ub = settled_ub;
             bool picked_smaller = false;
 
             auto try_ub_rung = [&](int32_t cand_ub) -> common_fit_outcome {
@@ -3557,6 +3558,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 params.n_outputs_max_per_seq = orig_params.n_outputs_max_per_seq;
                 params.n_ubatch              = cand_ub;
                 params.n_batch               = std::max(params.n_batch, cand_ub);
+                const bool saved_ub_auto     = params.n_ubatch_auto;
+                params.n_ubatch_auto         = false;
                 mparams = common_model_params_to_llama(params);
                 cparams = common_context_params_to_llama(params);
                 rs_copy_want = compute_rs_copy_want();
@@ -3571,10 +3574,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
                     o = {};
                 }
+                params.n_ubatch_auto = saved_ub_auto;
                 return o;
             };
 
-            for (int32_t cand_ub = params_pre_fd.n_ubatch / 2; cand_ub >= 512; cand_ub /= 2) {
+            for (int32_t cand_ub = settled_ub / 2; cand_ub >= 512; cand_ub /= 2) {
                 const common_fit_outcome cand_o = try_ub_rung(cand_ub);
                 if (common_fit_outcome_better(cand_o, best_o, ctx_asked_ub)) {
                     best_o = cand_o;
@@ -3598,7 +3602,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 params_pre_fd.n_batch  = std::max(params_pre_fd.n_batch, best_ub);
                 fd_first = best_o;
             } else {
-                fd_first = try_ub_rung(params_pre_fd.n_ubatch);
+                fd_first = try_ub_rung(settled_ub);
             }
         }
     }

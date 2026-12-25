@@ -167,10 +167,6 @@ static bool detect_isa_supported(cpu_isa_tier tier) {
         const bool avx512vnni = (ecx & (1u << 11)) != 0;
         return zmm_ok && has_avx2 && avx512f && avx512dq && avx512bw && avx512vl && avx512vnni;
     }
-#elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
-    if (tier == cpu_isa_tier::AVX2_FMA) {
-        return true;
-    }
 #endif
     return false;
 }

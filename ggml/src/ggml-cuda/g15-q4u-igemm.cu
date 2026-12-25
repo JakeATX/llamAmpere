@@ -4,6 +4,7 @@
 #include "ampere-opt.cuh"
 #include "cp-async.cuh"
 #include "ggml-backend-impl.h"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +39,13 @@ static inline int env_int(const char * name, int defval) {
 
 static inline int igemm_mode() {
     // -1 = auto (default ON on >= 20 GiB Ampere GPUs), 0 = OFF, 1 = force ON
-    static const int m = env_int("GGML_CUDA_Q4U_IGEMM", -1);
+    static const int m = []() {
+        const char * e = std::getenv("GGML_CUDA_Q4U_IGEMM");
+        if (e && *e) {
+            return std::atoi(e);
+        }
+        return ggml_defaults_legacy() ? 0 : -1;
+    }();
     return m;
 }
 
