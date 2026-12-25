@@ -5447,11 +5447,12 @@ bool llama_nc_seq_group_on(const llama_model & model) {
         const char * e = std::getenv("LLAMA_NC_SEQ_GROUP");
         return (e == nullptr || *e == '\0') ? -1 : (std::atoi(e) != 0 ? 1 : 0);
     }();
-    const bool on = env != 0 && model.arch == LLM_ARCH_DFLASH;
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
-        LLAMA_LOG_INFO("%s: [NCGROUP] non-causal whole-sequence grouping %s (LLAMA_NC_SEQ_GROUP=%d)\n", __func__,
-                on ? "ON" : "off", env);
+    // the multi-card partition of split_equal / split_simple has no grouped counterpart: keep split_seq there
+    const bool on = env != 0 && model.arch == LLM_ARCH_DFLASH && !llama_hydra_active(model);
+    static std::atomic<bool> logged[2] = { false, false }; // once per state, so an "off" context does not hide the "ON"
+    if (!logged[on ? 1 : 0].exchange(true)) {
+        LLAMA_LOG_INFO("%s: [NCGROUP] non-causal whole-sequence grouping %s (arch %s, LLAMA_NC_SEQ_GROUP=%d)\n", __func__,
+                on ? "ON" : "off", llm_arch_name(model.arch), env);
     }
     return on;
 }
