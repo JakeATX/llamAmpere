@@ -416,7 +416,7 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
     }
 }
 
-// fork: the unfused Q2_K / Q3_K / Q6_K mul_mat_vec_q takes upstream #30517's VDR 2 vec dots (two ints per thread and
+// fork: Q2_K / Q3_K / Q6_K mul_mat_vec_q, also with a fused GLU gate or bias, takes upstream #30517's VDR 2 vec dots (two ints per thread and
 // step; faster, last bits differ from the VDR 1 kernels). On for Ampere; GGML_CUDA_MMVQ_LOWBIT_VDR2=0 or
 // LLAMA_DEFAULTS=legacy restores the VDR 1 kernels, =1 turns it on elsewhere.
 static constexpr __host__ __device__ bool mmvq_lowbit_vdr2_type(ggml_type type) {
@@ -2023,6 +2023,15 @@ static void mul_mat_vec_q_switch_fusion(
                     const bool reuse = type == GGML_TYPE_IQ4_XS ? ggml_cuda_sm86_iq4_reuse() : ggml_cuda_sm86_exact_reuse();
                     if (cc == 860 && reuse) {
                         ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, true, nw1, false, check_rows, rows_override>, launch_params,
+                            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, nrows_x);
+                        return;
+                    }
+                }
+                if constexpr (mmvq_lowbit_vdr2_type(type)) {
+                    if (ggml_cuda_mmvq_lowbit_vdr2()) {
+                        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, false, nw1, false, check_rows, rows_override, true>, launch_params,
                             vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                             channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, nrows_x);
