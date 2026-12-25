@@ -139,6 +139,11 @@ GGML_API float ggml_ait5v_encode_ring512_rotated(
         const float * x_rot512, float d_f32, int keep, int starts,
         uint32_t * out_coarse32, uint32_t * out_fine48, float * out_q512);
 
+// Weighted variant: col_w512 (nullable; nullptr = uniform 1.0f) weights squared errors per rotated coordinate.
+GGML_API float ggml_ait5v_encode_ring512_rotated_w(
+        const float * x_rot512, const float * col_w512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine48, float * out_q512);
+
 // Rotate original-basis FP32 vector x[K] with H256 and quantize per 256-col block to exact FP32-scale Q8:
 //   x_q8[K] in [-127..127], x_d[K/256] (FP32), x_s[K/256] = (float)sum(x_q8) * x_d (exact FP32, never FP16).
 GGML_API bool ggml_ait5v_rotate_quantize_x_q8(

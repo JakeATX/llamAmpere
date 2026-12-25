@@ -3870,7 +3870,9 @@ int main(int argc, char ** argv) {
                 case GGML_TYPE_AIF35_V3_128: return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AI65NL })
                                                          : pick({ GGML_TYPE_AI65NL });
                 case GGML_TYPE_AIT4_U2_512:
-                case GGML_TYPE_AIT4_U:       return pick({ GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL });
+                case GGML_TYPE_AIT4_U:       return k512 ? pick({ GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL })
+                                                         : pick({ GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL });
+                case GGML_TYPE_AIT5V_U2_512: return GGML_TYPE_AI65NL;
                 case GGML_TYPE_AI65NL:       return GGML_TYPE_AI8H;
                 default:                     return t;
             }
@@ -3887,8 +3889,9 @@ int main(int argc, char ** argv) {
             };
             switch (t) {
                 case GGML_TYPE_AI8H:         return GGML_TYPE_AI65NL;
-                case GGML_TYPE_AI65NL:       return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF25_V3 })
+                case GGML_TYPE_AI65NL:       return k512 ? pick({ GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
+                case GGML_TYPE_AIT5V_U2_512:
                 case GGML_TYPE_AIT5_U:       return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
                 case GGML_TYPE_AIT4_U2_512:

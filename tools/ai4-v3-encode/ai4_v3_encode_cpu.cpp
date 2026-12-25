@@ -3455,7 +3455,11 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (need == 0 || dst_nbytes != need) return false;
 
     if (type == GGML_TYPE_AIT5V_U2_512) {
-        return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes);
+        int keep   = 1024;
+        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+        if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
+        return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
     }
 
     if (!ai4_v3_is_v3_type(type)) {
@@ -3693,7 +3697,7 @@ bool ai4_v3_cpu_encode_tensor_twosided(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
+    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type) || type == GGML_TYPE_AIT5V_U2_512) {
         return ai4_v3_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
     }
     if (!W || !dst || M <= 0 || K <= 0 || (M % 16) != 0) return false;

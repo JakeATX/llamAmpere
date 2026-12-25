@@ -157,7 +157,7 @@ static int ait5v_cmp_g_cost(const void * pa, const void * pb) {
 }
 
 static float ait5v_run_beam_pass512(
-        const float * x_rot512, float d_f32, int roll_steps,
+        const float * x_rot512, const float * col_w512, float d_f32, int roll_steps,
         uint32_t start_g, bool has_end, uint32_t end_g, int keep,
         uint32_t * out_mid_g, uint8_t out_syms[AIT5V_STEPS_PER_BLOCK]) {
     const int n_steps = AIT5V_STEPS_PER_BLOCK;
@@ -183,13 +183,14 @@ static float ait5v_run_beam_pass512(
         const int ph = tx & 3;
         for (int v = 0; v < 4; ++v) {
             const float xv = x_rot512[4 * tx + v];
+            const float wv = col_w512 ? col_w512[4 * tx + v] : 1.0f;
             for (int c = 0; c <= AIT5V_MAX_C; ++c) {
                 float best = 1e30f;
                 const int bq = AIT5V_SC * c;
                 for (int f = 0; f < 8; ++f) {
                     const float qv = ((float) (bq + AIT5V_DELTA * f) - AIT5V_CENTRE) * d_f32;
                     const float df = xv - qv;
-                    const float e  = df * df;
+                    const float e  = wv * df * df;
                     if (e < best) best = e;
                 }
                 tab_err[v][c] = best;
@@ -276,8 +277,8 @@ static float ait5v_run_beam_pass512(
     return final_cost;
 }
 
-float ggml_ait5v_encode_ring512_rotated(
-        const float * x_rot512, float d_f32, int keep, int starts,
+float ggml_ait5v_encode_ring512_rotated_w(
+        const float * x_rot512, const float * col_w512, float d_f32, int keep, int starts,
         uint32_t * out_coarse32, uint32_t * out_fine48, float * out_q512) {
     if (keep <= 0) keep = 1024;
     if (starts <= 0) starts = 1;
@@ -292,8 +293,8 @@ float ggml_ait5v_encode_ring512_rotated(
         const int roll1 = (roll0 + AIT5V_STEPS_PER_BLOCK / 2) & 127;
         uint32_t mid_g = 0u;
         uint8_t cand_syms[AIT5V_STEPS_PER_BLOCK];
-        (void) ait5v_run_beam_pass512(x_rot512, d_f32, roll1, 0u, false, 0u, keep, &mid_g, NULL);
-        const float c = ait5v_run_beam_pass512(x_rot512, d_f32, roll0, mid_g, true, mid_g, keep, NULL, cand_syms);
+        (void) ait5v_run_beam_pass512(x_rot512, col_w512, d_f32, roll1, 0u, false, 0u, keep, &mid_g, NULL);
+        const float c = ait5v_run_beam_pass512(x_rot512, col_w512, d_f32, roll0, mid_g, true, mid_g, keep, NULL, cand_syms);
         if (c < best_cost) {
             best_cost = c;
             memcpy(best_syms, cand_syms, sizeof(best_syms));
@@ -313,6 +314,7 @@ float ggml_ait5v_encode_ring512_rotated(
             for (int e = 0; e < 4; ++e) {
                 const int c = (int) ((cw >> (8 * e)) & 0xFFu);
                 const float xv = x_rot512[4 * s + e];
+                const float wv = col_w512 ? col_w512[4 * s + e] : 1.0f;
                 int best_f = 0;
                 float best_e = 1e30f;
                 float best_q = 0.0f;
@@ -327,7 +329,7 @@ float ggml_ait5v_encode_ring512_rotated(
                     }
                 }
                 f_pack |= ((uint32_t) best_f << (8 * e));
-                exact_err += best_e;
+                exact_err += wv * best_e;
                 if (out_q512) {
                     out_q512[4 * s + e] = best_q;
                 }
@@ -337,6 +339,12 @@ float ggml_ait5v_encode_ring512_rotated(
         ait5v_pack_fine8(f_steps, out_fine48 + grp * 3);
     }
     return exact_err;
+}
+
+float ggml_ait5v_encode_ring512_rotated(
+        const float * x_rot512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine48, float * out_q512) {
+    return ggml_ait5v_encode_ring512_rotated_w(x_rot512, NULL, d_f32, keep, starts, out_coarse32, out_fine48, out_q512);
 }
 
 bool ggml_ait5v_quantize_slab_ex(

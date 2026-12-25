@@ -6417,6 +6417,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128:
             return ggml_aif35_v3_validate_data(type, data, nbytes);
+        case GGML_TYPE_AIT5V_U2_512:
+            return ggml_ait5v_validate_data(data, nbytes);
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
         case GGML_TYPE_TURBO3_0:

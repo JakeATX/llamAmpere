@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 #include "amp_cal_cuda.h"
 #include "amp_cal_engine.h"
 #include "amp_cal_format.h"
@@ -9346,6 +9347,65 @@ static void test_nextgen_v5_alloc_and_guards() {
         CHECK_TRUE(max_rel_err < 3e-3); // FP16 header quantization tolerance
         CHECK_TRUE(ai4_v3_parse_type("ait5v_u2_512") == GGML_TYPE_AIT5V_U2_512);
         CHECK_TRUE(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT5V_U2_512, 512) == GGML_TYPE_Q5_K);
+
+        // 1b. Verify ggml_validate_row_data + ai4_v3_verify_dequant_cpu + full-H inter-512 LDLQ reduction (K=1024, 2 blocks)
+        {
+            const int64_t LM = 16, LK = 1024;
+            std::vector<float> WL((size_t) LM * (size_t) LK);
+            for (float & v : WL) v = nd(rng);
+            // Strongly correlated cross-block Hessian H = B^T B + 0.02 I (strong coupling between block 0 and block 1)
+            const int64_t R = 64;
+            std::vector<double> B((size_t) R * (size_t) LK);
+            for (double & v : B) v = (double) nd(rng);
+            std::vector<double> H((size_t) LK * (size_t) LK, 0.0);
+            for (int64_t k = 0; k < R; ++k) {
+                const double * bk = B.data() + (size_t) k * (size_t) LK;
+                for (int64_t i = 0; i < LK; ++i) {
+                    for (int64_t j = 0; j < LK; ++j) {
+                        H[(size_t) i * (size_t) LK + (size_t) j] += bk[i] * bk[j];
+                    }
+                }
+            }
+            for (int64_t i = 0; i < LK; ++i) H[(size_t) i * (size_t) LK + (size_t) i] += 0.05;
+
+            ai4_v3_hess_plan hplan;
+            CHECK_TRUE(ai4_v3_build_hess_plan_fp64(H.data(), LK, 256, GGML_TYPE_AIT5V_U2_512, 0.05, nullptr, hplan));
+
+            const size_t nb_l = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, LM, LK);
+            std::vector<uint8_t> enc_unwt(nb_l, 0u), enc_ldlq(nb_l, 0u);
+            ai4_v3_encode_opts o_u, o_h;
+            o_u.use_ldlq = false; o_u.refine_passes = 1;
+            o_h.use_ldlq = true;  o_h.refine_passes = 1;
+            CHECK_TRUE(ait5v_cpu_encode_tensor_ex(WL.data(), LM, LK, nullptr, nullptr, o_u, enc_unwt.data(), nb_l, 128, 1));
+            CHECK_TRUE(ait5v_cpu_encode_tensor_ex(WL.data(), LM, LK, &hplan,  nullptr, o_h, enc_ldlq.data(), nb_l, 128, 1));
+
+            const auto vs = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIT5V_U2_512, WL.data(), enc_ldlq.data(), nb_l, LM, LK, 0.98, true);
+            CHECK_TRUE(vs.ok && vs.nan_count == 0);
+
+            std::vector<float> dq_u((size_t) LM * (size_t) LK), dq_h((size_t) LM * (size_t) LK);
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc_unwt.data(), LK, 0, dq_u.data()));
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc_ldlq.data(), LK, 0, dq_h.data()));
+
+            auto quad_err = [&](const std::vector<float> & dq) {
+                double tot = 0.0;
+                for (int64_t r = 0; r < LM; ++r) {
+                    std::vector<double> e((size_t) LK);
+                    for (int64_t c = 0; c < LK; ++c) e[(size_t) c] = (double) WL[(size_t) r * (size_t) LK + (size_t) c] - (double) dq[(size_t) r * (size_t) LK + (size_t) c];
+                    for (int64_t i = 0; i < LK; ++i) {
+                        double he = 0.0;
+                        const double * hi = H.data() + (size_t) i * (size_t) LK;
+                        for (int64_t j = 0; j < LK; ++j) he += hi[j] * e[(size_t) j];
+                        tot += e[(size_t) i] * he;
+                    }
+                }
+                return tot;
+            };
+            const double qe_u = quad_err(dq_u);
+            const double qe_h = quad_err(dq_h);
+            printf("  [nextgen_v5] AIT5V full-H LDLQ quad_err: unwt=%.6g -> fullH=%.6g (%.1f%% reduction)\n",
+                   qe_u, qe_h, 100.0 * (1.0 - qe_h / std::max(1e-30, qe_u)));
+            CHECK_TRUE(qe_h < qe_u * 0.70);
+        }
     }
 
     // 2. Deliverable 2: Multi-domain 2.5x outlier capping + 52-layer Glimmer depth rebalancing + Global Lagrangian
