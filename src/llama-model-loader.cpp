@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-ext.h"
 #include "llama-ait-format.h"
 
 #include "ggml-alloc.h"
@@ -2169,6 +2170,12 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
+static std::atomic<bool> g_cpu_unsupported_measured{false};
+
+bool llama_model_take_cpu_unsupported_measured() {
+    return g_cpu_unsupported_measured.exchange(false);
+}
+
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
@@ -2638,6 +2645,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 // a measurement only counts bytes: the memory fit probes layer splits that leave layers on the CPU, also
                 // for weight types the CPU cannot run; a real load still refuses them
                 buft = ggml_backend_cpu_buffer_type();
+                g_cpu_unsupported_measured = true;
             }
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));

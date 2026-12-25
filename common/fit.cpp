@@ -3580,7 +3580,41 @@ enum common_params_fit_status common_fit_params(
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     g_fit_last_error.clear();
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
+        const llama_model_params   mparams_in   = *mparams;
+        const llama_context_params cparams_in   = *cparams;
+        const common_moe_cache_params moe_cache_in = moe_cache ? *moe_cache : common_moe_cache_params{};
+        const bool     ctx_auto = cparams_in.n_ctx == 0 || n_ctx_preset_max != 0;
+        uint32_t       ctx_try  = 0; // 0: the first, ordinary attempt
+        for (int attempt = 0; ; ++attempt) {
+            common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, ctx_try ? 0 : n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
+            // the fit may leave layers on the CPU; a model with weights the CPU cannot run must get a smaller context instead
+            llama_model_take_cpu_unsupported_measured();
+            std::vector<ggml_backend_dev_t> devs;
+            uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
+            common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            if (!llama_model_take_cpu_unsupported_measured()) {
+                break;
+            }
+            const uint32_t step = 256u * std::max<uint32_t>(1, cparams->n_seq_max);
+            ctx_try = cparams->n_ctx / 8 * 7 / step * step;
+            if (!ctx_auto || attempt >= 6 || ctx_try == 0 || ctx_try < n_ctx_min) {
+                throw std::runtime_error("the fit leaves layers on the CPU that hold weights the CPU cannot run; lower -c/--ctx-size");
+            }
+            LOG_INF("%s: layers would stay on the CPU with weights it cannot run: fitting again at ctx %" PRIu32 "\n", __func__, ctx_try);
+            *mparams = mparams_in;
+            *cparams = cparams_in;
+            cparams->n_ctx = ctx_try;
+            if (moe_cache) {
+                *moe_cache = moe_cache_in;
+            }
+            if (tensor_split) {
+                std::fill(tensor_split, tensor_split + llama_max_devices(), 0.0f);
+            }
+            if (tensor_buft_overrides) {
+                std::fill(tensor_buft_overrides, tensor_buft_overrides + llama_max_tensor_buft_overrides(),
+                        llama_model_tensor_buft_override{nullptr, nullptr});
+            }
+        }
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         g_fit_last_error = e.what();
