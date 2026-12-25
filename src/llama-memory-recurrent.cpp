@@ -3666,8 +3666,17 @@ bool llama_memory_recurrent_context::s_stale_seq(llama_seq_id seq) const {
     return seq >= 0 && (size_t) seq < mem->s_stale.size() && mem->s_stale[seq] != 0;
 }
 
+// [TAG_RECURRENT_ROLLBACK_SHIFT]
+bool llama_memory_recurrent_context::get_shift_extra() const {
+    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->gdn_replay || mem->conv_span || mem->gdp_tapefold || mem->fast_ssm_verify) {
+        return false;
+    }
+    const llama_ubatch & ubatch = get_ubatch();
+    return !tree1seq_live(&ubatch) && get_n_rs() > ubatch.n_seqs;
+}
+
 uint32_t llama_memory_recurrent_context::get_snap_shift() const {
-    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->rs_shift_skip || mem->conv_span) {
+    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->rs_shift_skip || mem->conv_span || get_shift_extra()) {
         return 0;
     }
     const llama_ubatch & ubatch = get_ubatch();
@@ -3743,6 +3752,12 @@ static bool rs_ring_extra_needs_older(const llama_memory_recurrent * mem, uint32
 }
 
 uint32_t llama_memory_recurrent_context::get_n_older() const {
+    if (get_shift_extra()) {
+        const llama_ubatch & ubatch = get_ubatch();
+        const uint32_t K = mem->n_rs_seq + 1;
+        const uint32_t n = std::min<uint32_t>(ubatch.n_seq_tokens, K);
+        return (get_n_rs() - ubatch.n_seqs) * (K - 1) + (mem->rs_shift_skip ? 0 : ubatch.n_seqs * (K - n));
+    }
     if (!get_rs_ring()) {
         return 0;
     }
@@ -3766,6 +3781,29 @@ uint32_t llama_memory_recurrent_context::get_n_older() const {
         }
     }
     return rows;
+}
+
+void llama_memory_recurrent_context::fill_rs_shift(const int32_t * copy, int32_t * old_src, int32_t * old_dst) const {
+    const llama_ubatch & ubatch = get_ubatch();
+    const uint32_t K    = mem->n_rs_seq + 1;
+    const uint32_t size = mem->size;
+
+    uint32_t k_old = 0;
+    // [VSHIFT] leaves the older groups of the ubatch's own seqs behind
+    for (uint32_t i = mem->rs_shift_skip ? ubatch.n_seqs : 0; i < get_n_rs(); ++i) {
+        const uint32_t cell = mem->head + i;
+        const uint32_t src0 = copy[i] % size;
+        const uint32_t r    = copy[i] / size;
+        const uint32_t n    = i < ubatch.n_seqs ? ubatch.n_seq_tokens : 0; // groups this ubatch puts in front
+        for (uint32_t g = std::max<uint32_t>(n, 1); g < K; ++g) {
+            const uint32_t plane = r + g - n;
+            old_dst[k_old] = (int32_t) (g * size + cell);
+            // rs_valid does not credit groups past the last plane, so those rows are copied onto themselves
+            old_src[k_old] = plane < K ? (int32_t) (plane * size + src0) : old_dst[k_old];
+            ++k_old;
+        }
+    }
+    GGML_ASSERT(k_old == get_n_older());
 }
 
 void llama_memory_recurrent_context::fill_rs_ring(int32_t * copy, int32_t * wr, int32_t * const * wr_conv, int32_t * old_src, int32_t * old_dst) const {

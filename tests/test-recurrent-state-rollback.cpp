@@ -764,8 +764,8 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         const llama_pos end = (llama_pos) (n_prefill + n_single); // every head is at end - 1
 
         // the ring layout (qwen35 / qwen35moe / qwen3next) carries the displaced sequence's history and must
-        // accept. The shift and gdn_replay layouts do not carry it yet: a refusal is accepted there, but a
-        // rollback that restores a foreign state is still a failure (open on those layouts, PCRAM1 notes)
+        // accept. The shift layout carries it too, but [VSHIFT] credits nothing after 1-token steps (see gate I), and gdn_replay does not carry it yet.
+        // A refusal is accepted on those layouts, but a rollback that restores a foreign state is still a failure
         bool ring = false;
         {
             char arch[64] = {};
@@ -832,6 +832,67 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
             fprintf(stderr, "rb1b : gate H PASS (%s layout) -- %d rollbacks of a sequence displaced by another ubatch match "
                             "a fresh context exactly, %d refused\n", ring ? "ring" : "non-ring", n_checked, n_refused);
         }
+    }
+
+    // --- Gate I: gate H with a bystander whose last ubatch is a 4-token draft verification instead of 1-token steps.
+    // [VSHIFT] credits only the snapshots of the last ubatch, so gate H restores nothing on the shift layout.
+    // Both runs below do the same work and differ only in whether sequences 0 and 1 decode their last token in one ubatch (sequence 2 is swapped out of cell 1) or in two (it stays there).
+    {
+        const auto tok_of = [&](llama_seq_id seq, llama_pos pos) {
+            return (llama_token) ((5*(uint32_t) pos + 37*(uint32_t) seq + 11) % (uint32_t) n_vocab);
+        };
+        const auto decode = [&](llama_context * ctx, std::initializer_list<llama_seq_id> seqs, llama_pos p0, llama_pos n) {
+            llama_batch batch = llama_batch_init(64, 0, 1);
+            for (llama_seq_id seq : seqs) {
+                for (llama_pos pos = p0; pos < p0 + n; ++pos) {
+                    common_batch_add(batch, tok_of(seq, pos), pos, { seq }, true);
+                }
+            }
+            const bool ok = llama_decode(ctx, batch) == 0;
+            llama_batch_free(batch);
+            return ok;
+        };
+        std::vector<llama_token> toks_by;
+        for (llama_pos pos = 0; pos < 16; ++pos) {
+            toks_by.push_back(tok_of(2, pos));
+        }
+        int n_exact = 0, n_wrong = 0, n_refused = 0;
+        for (llama_pos n_rejected : { 1, 2, 3 }) {
+            const llama_pos p0 = 13 - n_rejected;
+            std::vector<std::vector<float>> lg[2];
+            for (int joint : { 0, 1 }) {
+                auto cparams = common_context_params_to_llama(params);
+                cparams.n_seq_max  = 3;
+                cparams.n_rs_seq   = n_rs_seq;
+                cparams.n_ctx      = 384;
+                cparams.n_batch    = 64;
+                cparams.n_ubatch   = 64;
+                cparams.kv_unified = false;
+                llama_context * ctx = llama_init_from_model(model, cparams);
+                if (ctx == nullptr) { fprintf(stderr, "rb1b : gate I context init failed\n"); return 1; }
+                bool ok = true;
+                for (llama_seq_id seq : { 0, 2, 1 }) { ok = ok && decode(ctx, { seq }, 0, 9); } // cells hold 0 | 2 | 1
+                for (llama_seq_id seq : { 0, 2, 1 }) { ok = ok && decode(ctx, { seq }, 9, 4); } // one draft each
+                ok = ok && (joint ? decode(ctx, { 0, 1 }, 13, 1) : decode(ctx, { 0 }, 13, 1) && decode(ctx, { 1 }, 13, 1));
+                if (ok && llama_memory_seq_rm(llama_get_memory(ctx), 2, p0, -1)) {
+                    ok = replay_capture(ctx, toks_by, p0, 3, 2, n_vocab, lg[joint]);
+                }
+                llama_free(ctx);
+                if (!ok) { fprintf(stderr, "rb1b : gate I decode failed\n"); return 1; }
+            }
+            char what[64];
+            snprintf(what, sizeof(what), "gate I (%d of 4 tokens rejected, displaced vs not)", (int) n_rejected);
+            if (lg[1].empty()) {
+                n_refused++;
+            } else if (logits_match(lg[1], lg[0], 0.0f, what)) {
+                n_exact++;
+            } else {
+                n_wrong++;
+                failures++;
+            }
+        }
+        fprintf(stderr, "rb1b : gate I %s -- rollbacks of a displaced sequence: %d exact, %d wrong, %d refused\n",
+                n_wrong == 0 ? "PASS" : "FAIL", n_exact, n_wrong, n_refused);
     }
 
     fprintf(stderr, "rb1b : %d gate failure(s)\n", failures);

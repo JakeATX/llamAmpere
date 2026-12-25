@@ -617,6 +617,11 @@ public:
     // Never nonzero on the speculative verify path (n = n_draft + 1 = K).
     uint32_t get_snap_shift() const;
 
+    // [TAG_RECURRENT_ROLLBACK_SHIFT] true on the shift layout when the cells of this ubatch include extra cells (see find_slot).
+    // build_rs moves only the logical plane of an extra cell, so the older groups of all these cells then go through the older-group copy below.
+    // That copy reads them before build_rs writes, the snapshot shift would read them after.
+    bool get_shift_extra() const;
+
     // [TAG_RECURRENT_ROLLBACK_RING] ring mode accessors (all 0/false when rs_ring is off)
     bool     get_rs_ring()   const;
     // snapshot groups this ubatch writes through set_rows at ring rows: min(n_seq_tokens, K) for a
@@ -626,6 +631,8 @@ public:
     // per-slot gather (LLAMA_RS_RING_ROWS=1 keeps the set_rows form for every ubatch, for A/B)
     uint32_t get_n_written() const;
     uint32_t get_n_older()   const; // rows of the older-group copy for relocated cells ((K - n) per moved seq)
+    // the rows of that copy for get_shift_extra(), from the read rows `copy` [n_rs] returned by s_copy()
+    void fill_rs_shift(const int32_t * copy, int32_t * old_src, int32_t * old_dst) const;
     // one-shot input fill for ring mode, replacing the s_copy(i) loop: `copy` [n_rs] read rows
     // (plane (base + rollback) of the source cell), `wr` [n_written * n_seqs] write rows for group
     // g at [g * n_seqs + s], `wr_conv[j]` [n_seqs] the same rows of group n_written - 1 - j (oldest
