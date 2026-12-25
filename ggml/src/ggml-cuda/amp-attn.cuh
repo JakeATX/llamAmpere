@@ -3,7 +3,9 @@
 // the generic vector kernel sums in FP32 and stays).
 // K and V go from memory straight into the fragments of m16n8k16 products with 16-byte loads, the partial results of the blocks are
 // merged inside the same launch. GGML_CUDA_AMP_ATTN=0 or LLAMA_DEFAULTS=legacy: the generic kernel and its fixup launch.
-#include "common.cuh"
+#include "amp-mv.cuh"
 
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// before dst is computed on this thread: next_x is the view of dst that a mat-vec with activation layout fmt reads, so the launch writes that activation, too
+void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt);
 void ggml_cuda_amp_attn_free(const ggml_backend_cuda_context * ctx);

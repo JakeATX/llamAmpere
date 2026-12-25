@@ -21566,11 +21566,12 @@ static constexpr int GGML_CUDA_AMP_GROUP_LOOKAHEAD = 80;
 //   GGML_CUDA_AMP_GROUP=0  every MUL_MAT is its own launch, node order untouched
 //   GGML_CUDA_AMP_ROPE=0   the grouped launch stops before the rotation (and so before the cache writes behind it)
 //   GGML_CUDA_AMP_KVW=0    the grouped launch stops before the F16 cache writes
+//   GGML_CUDA_AMP_ATTN_ACT=0  the attention does not write the activation of the output product (own quantize launch)
 static bool ggml_cuda_amp_part_on(const int part) {
-    static const std::array<bool, 4> on = [] {
-        std::array<bool, 4> r;
-        const char * names[4] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP", "GGML_CUDA_AMP_ROPE", "GGML_CUDA_AMP_KVW" };
-        for (int i = 0; i < 4; ++i) {
+    static const std::array<bool, 5> on = [] {
+        std::array<bool, 5> r;
+        const char * names[5] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP", "GGML_CUDA_AMP_ROPE", "GGML_CUDA_AMP_KVW", "GGML_CUDA_AMP_ATTN_ACT" };
+        for (int i = 0; i < 5; ++i) {
             const char * e = getenv(names[i]);
             r[i] = !(e && *e) || atoi(e) != 0;
         }
@@ -21578,7 +21579,7 @@ static bool ggml_cuda_amp_part_on(const int part) {
     }();
     return on[part];
 }
-enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP, GGML_CUDA_AMP_PART_ROPE, GGML_CUDA_AMP_PART_KVW };
+enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP, GGML_CUDA_AMP_PART_ROPE, GGML_CUDA_AMP_PART_KVW, GGML_CUDA_AMP_PART_ATTN };
 
 // the weight bytes are the GGUF ones (not repacked in place by q8p or the Q4_K compact layout)
 static bool ggml_cuda_amp_plain_weight(const ggml_tensor * w) {
@@ -21921,6 +21922,27 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
     return 2;
 }
 
+// Attention of one token whose result one of the next nodes, an amp-mv product, reads: the attention launch writes its activation
+static void ggml_cuda_amp_attn_hint(ggml_backend_cuda_context & ctx, const ggml_cgraph * lg, const int i, const int look_skip_begin, const int look_skip_end) {
+    if (!ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_ATTN) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return;
+    }
+    const ggml_tensor * attn = lg->nodes[i];
+    for (int j = i + 1; j < std::min(lg->n_nodes, i + 6); ++j) {
+        const ggml_tensor * mm = lg->nodes[j];
+        if ((j >= look_skip_begin && j <= look_skip_end) || mm->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        const ggml_tensor * w = mm->src[0], * x = mm->src[1];
+        if (x->view_src == attn && x->data == attn->data && ggml_nelements(x) == ggml_nelements(attn) && w->buffer != nullptr &&
+                ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) && ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE &&
+                ggml_cuda_amp_mv_can(ctx, w, x)) {
+            ggml_cuda_amp_attn_next(attn, x, ggml_cuda_amp_mv_fmt(w->type));
+        }
+        return;
+    }
+}
+
 // RMS_NORM + MUL of one row whose next reader is an amp-mv weight: one launch norms, scales and writes the activation
 static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                    const int look_skip_begin, const int look_skip_end) {
@@ -22215,6 +22237,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n_grp > 0) {
             return n_grp;
         }
+    }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] == 1) {
+        ggml_cuda_amp_attn_hint(*cuda_ctx, look_graph ? look_graph : cgraph, i, look_skip_begin, look_skip_end);
     }
     if (node->op == GGML_OP_MUL) {
         const int n_fill = ggml_cuda_try_moe_onechain_fill(*cuda_ctx, cgraph, i);

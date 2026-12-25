@@ -7,6 +7,7 @@
 // Each warp keeps its own softmax maximum and rescales its sums when it rises; warps meet in shared memory, blocks in a scratch
 // buffer. The block that finishes last for a KV head (one atomic counter per head, back to zero in the same launch) adds them up.
 #include "amp-attn.cuh"
+#include "amp-act-kernel.cuh"
 #include "fattn-common.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
@@ -30,6 +31,7 @@ struct amp_attn_args {
     size_t        nbv1, nbv2;
     const half *  mask;
     float *       dst;                 // [D, H]
+    char *        act;                 // the same D*H values as the activation of the next mat-vec (amp-mv.cuh), layout fmt
     float *       part;                // [Hkv][blocks][8][D]
     float2 *      part_ms;             // [Hkv][blocks][8]: maximum, sum
     uint32_t *    count;               // [Hkv]
@@ -87,7 +89,7 @@ static __device__ __forceinline__ void amp_attn_load(amp_attn_tile<D> & t, const
     }
 }
 
-template <int D>
+template <int D, int fmt>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_attn_kernel(const amp_attn_args a) {
     constexpr int W = AMP_ATTN_WARPS;
@@ -291,8 +293,8 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
         }
     }
     __syncthreads();
+    float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (mine) {
-        float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int i = 0; i < AMP_ATTN_BLOCKS; ++i) {
             if (i < a.blocks) {
@@ -304,6 +306,9 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
             }
         }
         ((float4 *) (a.dst + (size_t) (hk*a.r + qh)*D))[d4] = x;
+    }
+    if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
+        amp_act_store<fmt>(x, (hk*a.r + qh)*(D/4) + d4, mine, a.act, a.hkv*a.r*D);
     }
 }
 
@@ -344,7 +349,31 @@ static bool amp_attn_on(const int cc) {
     return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
+template <int D>
+static void amp_attn_launch(const amp_attn_args & a, const ggml_cuda_amp_fmt fmt, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, a.hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), 0, stream);
+    if (fmt == GGML_CUDA_AMP_FMT_K64) {
+        ggml_cuda_kernel_launch(amp_attn_kernel<D, GGML_CUDA_AMP_FMT_K64>,  lp, a);
+    } else {
+        ggml_cuda_kernel_launch(amp_attn_kernel<D, GGML_CUDA_AMP_FMT_NONE>, lp, a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+struct amp_attn_next {
+    const ggml_tensor * dst    = nullptr;
+    const ggml_tensor * next_x = nullptr;
+    ggml_cuda_amp_fmt   fmt    = GGML_CUDA_AMP_FMT_NONE;
+};
+static thread_local amp_attn_next t_amp_attn_next;
+
+void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt) {
+    t_amp_attn_next = { dst, next_x, fmt };
+}
+
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const amp_attn_next next = t_amp_attn_next;
+    t_amp_attn_next = {};
     if (!amp_attn_on(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
@@ -407,13 +436,14 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.part    = (float *) part.get();
     a.part_ms = (float2 *) (part.get() + (size_t) Hkv*a.blocks*8*D*sizeof(float));
 
-    const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, Hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), 0, ctx.stream());
-    if (D == 64) {
-        ggml_cuda_kernel_launch(amp_attn_kernel<64>,  lp, a);
-    } else {
-        ggml_cuda_kernel_launch(amp_attn_kernel<128>, lp, a);
+    if (next.dst == dst && next.fmt == GGML_CUDA_AMP_FMT_K64 && next.next_x->data == dst->data && next.next_x->ne[0] == D*H && ggml_nrows(next.next_x) == 1) {
+        a.act = ggml_cuda_amp_act_claim(ctx, next.next_x, next.fmt);
     }
-    CUDA_CHECK(cudaGetLastError());
+    if (D == 64) {
+        amp_attn_launch<64>(a, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
+    } else {
+        amp_attn_launch<128>(a, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
+    }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_ATTN] one-launch tensor-core decode attention (head size %d, %d x %d query heads, %d cells); GGML_CUDA_AMP_ATTN=0 turns it off\n",
