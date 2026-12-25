@@ -76,7 +76,9 @@ static void i8qk_pp_no_kernel_notice() {
 
 // Ping-pong warp-group attention kernel; exact same parameter list, smem layout and launch bounds as i8qk_flash_attn.
 // Host-enforced scope: n_kv % I8QK_BN == 0, mask_ne2 == 1, sinks == nullptr, lse == nullptr, Q2L = false, KBF = false.
-template <int D, bool PV16, int NS>
+// SEG: the key tiles are split into nblk ranges, one block each (blockIdx.z). dst then takes the undivided sums of P.V [D, heads, n_q, nblk] and
+// lse (as float2) the log2 row maximum and the row sum of P [heads, n_q, nblk]; amp_fa_merge (amp-fa-kernel.cuh) puts them together.
+template <int D, bool PV16, int NS, bool SEG>
 __launch_bounds__(I8QK_NW*WARP_SIZE, 1)
 static __global__ void i8qk_flash_attn_pp(
         const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2,
@@ -96,6 +98,11 @@ static __global__ void i8qk_flash_attn_pp(
     static_assert(I8QK_BN*NS/4 <= GT, "i8qk pp: K scales must fit in one warp group");
 
     GGML_UNUSED_VARS(mask_nb2, mask_ne2, n_qtiles, sinks, lse, lse_s_q, head0, kmean, blk_tiles, nblk);
+    int j_begin = 0, j_end = n_ktiles;
+    if constexpr (SEG) {
+        j_begin = (int) ((int64_t) n_ktiles*blockIdx.z/nblk);
+        j_end   = (int) ((int64_t) n_ktiles*(blockIdx.z + 1)/nblk);
+    }
 
     using L = i8qk_smem<D, NS>;
     extern __shared__ __align__(16) char smem[];
@@ -145,7 +152,7 @@ static __global__ void i8qk_flash_attn_pp(
         }
     };
     auto next_tile = [&](int j) {
-        for (++j; j < n_ktiles; ++j) {
+        for (++j; j < j_end; ++j) {
             if (fl[j] != 0) {
                 return j;
             }
@@ -153,7 +160,7 @@ static __global__ void i8qk_flash_attn_pp(
         return -1;
     };
 
-    int j = next_tile(-1);
+    int j = next_tile(j_begin - 1);
     if (j >= 0) {
         load_K(j, tid, i8qk_nthreads);
         load_V(j, tid, i8qk_nthreads);
@@ -417,11 +424,23 @@ static __global__ void i8qk_flash_attn_pp(
     l0 += __shfl_xor_sync(0xFFFFFFFF, l0, 2);
     l1 += __shfl_xor_sync(0xFFFFFFFF, l1, 1);
     l1 += __shfl_xor_sync(0xFFFFFFFF, l1, 2);
-    const float il0 = l0 > 0.0f ? 1.0f/l0 : 0.0f;
-    const float il1 = l1 > 0.0f ? 1.0f/l1 : 0.0f;
+    float il0 = l0 > 0.0f ? 1.0f/l0 : 0.0f;
+    float il1 = l1 > 0.0f ? 1.0f/l1 : 0.0f;
 
     const int qa = q0 + warp*16 + g;
     const int qb = qa + 8;
+    if constexpr (SEG) {
+        il0 = il1 = 1.0f;
+        const int64_t rows = dst_s_q/dst_s_head; // query heads of this launch
+        float2 * ml = (float2 *) lse + (int64_t) blockIdx.z*n_q*rows + h;
+        if (t == 0 && qa < n_q) {
+            ml[qa*rows] = make_float2(m0, l0);
+        }
+        if (t == 0 && qb < n_q) {
+            ml[qb*rows] = make_float2(m1, l1);
+        }
+        dst += (int64_t) blockIdx.z*n_q*dst_s_q;
+    }
     if (qa < n_q) {
         float * o = dst + qa*dst_s_q + h*dst_s_head;
 #pragma unroll
@@ -462,7 +481,7 @@ static bool i8qk_pp_try_launch(const ggml_tensor * dst, const char * Qp, const i
                                const int n_qtiles, const int n_ktiles, float * dstp, const float * sinksp,
                                float * lsep, const int64_t lse_s_q, const int head0, const int heads, const int gqa,
                                const int n_q, const int n_kv, const int n_kv_pad, const float scale_log2,
-                               const float * kmean, cudaStream_t stream) {
+                               const float * kmean, char * part, const size_t part_bytes, cudaStream_t stream) {
     const ggml_tensor * mask = dst->src[3];
     const int mask_ne2 = mask ? (int) mask->ne[2] : 1;
     if (!ggml_cuda_fattn_i8qk_pp() || sinksp != nullptr || lsep != nullptr || mask_ne2 != 1 || n_kv % I8QK_BN != 0) {
@@ -474,12 +493,44 @@ static bool i8qk_pp_try_launch(const ggml_tensor * dst, const char * Qp, const i
     const size_t nbytes = i8qk_smem<D, NS>::bytes;
     static bool smem_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!smem_raised[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute(i8qk_flash_attn_pp<D, PV16, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes));
+        CUDA_CHECK(cudaFuncSetAttribute(i8qk_flash_attn_pp<D, PV16, NS, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes));
+        CUDA_CHECK(cudaFuncSetAttribute(i8qk_flash_attn_pp<D, PV16, NS, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes));
         smem_raised[id] = true;
     }
     const int64_t mask_nb2 = mask ? mask->nb[2] : 0;
     const int64_t mask_s1  = mask ? (mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1]/sizeof(uint32_t)) : int64_t(mask->nb[1]/sizeof(half))) : 0;
-    i8qk_flash_attn_pp<D, PV16, NS><<<dim3(n_qtiles, heads*gqa), i8qk_nthreads, nbytes, stream>>>(
+    // rows split by keys when that fills the card better and the caller has room for the partial sums (GGML_CUDA_FA_I8QK_SEG=0: never)
+    static const bool seg_on = [] {
+        const char * e = getenv("GGML_CUDA_FA_I8QK_SEG");
+        return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
+    }();
+    const int64_t rows = (int64_t) n_q*heads*gqa, seg_bytes = rows*(D*sizeof(float) + sizeof(float2));
+    const int segs = !seg_on || part == nullptr ? 1 :
+        ggml_cuda_amp_fa_segs((int64_t) n_qtiles*heads*gqa, std::max(1, ggml_cuda_info().devices[id].nsm), n_ktiles, seg_bytes, (int64_t) part_bytes);
+    if (segs > 1) {
+        amp_fa_args a{};
+        a.dst     = dstp;
+        a.dst_h   = dst->nb[1]/sizeof(float);
+        a.dst_q   = dst->nb[2]/sizeof(float);
+        a.n_q     = n_q;
+        a.segs    = segs;
+        a.part    = (float *) part;
+        a.part_ml = (float2 *) (a.part + segs*rows*D);
+        i8qk_flash_attn_pp<D, PV16, NS, true><<<dim3(n_qtiles, heads*gqa, segs), i8qk_nthreads, nbytes, stream>>>(
+            Qp, Q->nb[1], Q->nb[2], Kq, ksc, Vp, v_nb1, v_nb2,
+            mask ? (const half *) mask->data : nullptr, mask_s1, mask_nb2, mask_ne2,
+            flags, n_qtiles, n_ktiles, a.part, D, (int64_t) heads*gqa*D,
+            nullptr, (float *) a.part_ml, 0, head0, n_q, n_kv, n_kv_pad, gqa, scale_log2, kmean, 0, segs);
+        CUDA_CHECK(cudaGetLastError());
+        amp_fa::amp_fa_merge<D><<<(unsigned) ((rows + 7)/8), dim3(32, 8, 1), 0, stream>>>(a, heads*gqa);
+        CUDA_CHECK(cudaGetLastError());
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[I8QK_SEG] int8 prompt attention: rows split into %d key ranges (%d query tiles x %d heads, %d cells); GGML_CUDA_FA_I8QK_SEG=0 turns it off\n",
+                    segs, n_qtiles, heads*gqa, n_kv);
+        }
+    } else
+    i8qk_flash_attn_pp<D, PV16, NS, false><<<dim3(n_qtiles, heads*gqa), i8qk_nthreads, nbytes, stream>>>(
         Qp, Q->nb[1], Q->nb[2], Kq, ksc, Vp, v_nb1, v_nb2,
         mask ? (const half *) mask->data : nullptr, mask_s1, mask_nb2, mask_ne2,
         flags, n_qtiles, n_ktiles, dstp, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)),
@@ -494,7 +545,7 @@ static bool i8qk_pp_try_launch(const ggml_tensor * dst, const char * Qp, const i
     GGML_UNUSED(Qp); GGML_UNUSED(Kq); GGML_UNUSED(ksc); GGML_UNUSED(Vp); GGML_UNUSED(v_nb1); GGML_UNUSED(v_nb2);
     GGML_UNUSED(flags); GGML_UNUSED(n_qtiles); GGML_UNUSED(n_ktiles); GGML_UNUSED(dstp); GGML_UNUSED(lse_s_q);
     GGML_UNUSED(head0); GGML_UNUSED(heads); GGML_UNUSED(gqa); GGML_UNUSED(n_q); GGML_UNUSED(n_kv_pad);
-    GGML_UNUSED(scale_log2); GGML_UNUSED(kmean); GGML_UNUSED(stream);
+    GGML_UNUSED(scale_log2); GGML_UNUSED(kmean); GGML_UNUSED(stream); GGML_UNUSED(part); GGML_UNUSED(part_bytes);
     i8qk_pp_no_kernel_notice();
     return false;
 #endif

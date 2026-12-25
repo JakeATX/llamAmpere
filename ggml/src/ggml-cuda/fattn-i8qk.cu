@@ -1339,12 +1339,15 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
     CUDA_CHECK(cudaGetLastError());
 }
 
+#include "ggml-defaults.h"
+#include "amp-fa.cuh"
+#include "amp-fa-kernel.cuh" // amp_fa_merge
 #include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (default on, =0 off)
 #include "fattn-i8qk-i8v.cuh" // [I8V] opt-in variants (GGML_CUDA_FA_I8QK_VDEC, GGML_CUDA_FA_I8QK_PV8)
 
 template <int D>
 static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first,
-                                               const int heads, void * ws_k, half * ws_v) {
+                                               const int heads, void * ws_k, half * ws_v, char * part, const size_t part_bytes) {
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
@@ -1583,7 +1586,7 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     constexpr int NH = D/128;
     // [#210] ping-pong kernel (default on, GGML_CUDA_FA_I8QK_PP=0 off); false = out of its scope or not built in
 #define I8QK_PP(PV16, NS) i8qk_pp_try_launch<D, PV16, NS>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, \
-        n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream)
+        n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, part, part_room, stream)
     if (pv8) { // [#211] opt-in, in place of the PP / v2 kernels for this op (f32 O)
         i8qk_i8v_launch<D, false, false, true>(dst, Qp, Kq, ksc.ptr, (const char *) vq.ptr, v_nb1, v_nb2, flags_ptr,
             n_qtiles, n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2,
@@ -1605,6 +1608,20 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         }
     }
     bool pp = false;
+    // no room from the caller: pool memory for the partial sums, only as much as the split needs
+    static const int64_t part_limit = [] {
+        const char * e = getenv("GGML_CUDA_FA_I8QK_PART_MIB");
+        return (int64_t) (e && atoi(e) > 0 ? atoi(e) : 0) << 20;
+    }();
+    ggml_cuda_pool_alloc<char> part_pool(pool);
+    if (part == nullptr && part_limit > 0) {
+        const int64_t seg_bytes = (int64_t) n_q*heads*gqa*(D*sizeof(float) + sizeof(float2));
+        const int segs = ggml_cuda_amp_fa_segs((int64_t) n_qtiles*heads*gqa, std::max(1, ggml_cuda_info().devices[ctx.device].nsm), n_ktiles, seg_bytes, part_limit);
+        if (segs > 1) {
+            part = part_pool.alloc(segs*seg_bytes);
+        }
+    }
+    const size_t part_room = part_pool.ptr ? (size_t) part_limit : part_bytes;
     if (ggml_cuda_fattn_i8qk_pp() && !md.q2l && !kbf) {
         pp = ns == 1 ? (md.pv16 ? I8QK_PP(true, 1)  : I8QK_PP(false, 1))
                      : (md.pv16 ? I8QK_PP(true, NH) : I8QK_PP(false, NH));
@@ -1622,10 +1639,10 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
 }
 
 void ggml_cuda_flash_attn_ext_i8qk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first, const int heads,
-                                   void * ws_k, half * ws_v) {
+                                   void * ws_k, half * ws_v, char * part, const size_t part_bytes) {
     switch (dst->src[0]->ne[0]) {
-        case 128: ggml_cuda_flash_attn_ext_i8qk_impl<128>(ctx, dst, first, heads, ws_k, ws_v); break;
-        case 256: ggml_cuda_flash_attn_ext_i8qk_impl<256>(ctx, dst, first, heads, ws_k, ws_v); break;
+        case 128: ggml_cuda_flash_attn_ext_i8qk_impl<128>(ctx, dst, first, heads, ws_k, ws_v, part, part_bytes); break;
+        case 256: ggml_cuda_flash_attn_ext_i8qk_impl<256>(ctx, dst, first, heads, ws_k, ws_v, part, part_bytes); break;
         default: GGML_ABORT("i8qk: unsupported head size");
     }
 }

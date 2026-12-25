@@ -39,5 +39,6 @@ bool ggml_cuda_fattn_i8qk_sj_kvarn_wanted(int cc, const ggml_tensor * dst);
 
 // Run KV heads [first, first + heads) of dst. ws_k: >= n_kv*D*heads bytes for the int8 K; ws_v: >= n_kv*D*heads halves
 // for the f16 K staging and/or f16 V when either K or V is quantized (may be nullptr when both K and V are F16).
+// part: room for partial sums; when the launch would leave much of the card idle its rows are split by keys (ggml_cuda_amp_fa_segs).
 void ggml_cuda_flash_attn_ext_i8qk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int first, int heads,
-                                   void * ws_k, half * ws_v);
+                                   void * ws_k, half * ws_v, char * part = nullptr, size_t part_bytes = 0);
