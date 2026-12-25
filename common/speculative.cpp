@@ -9644,7 +9644,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // the draft/MTP context shares cells with the target (or is a separate small cache): never SJ-KVaRN.
         // A SJ-KVaRN trunk (-ctk/-ctv sj_kvarnN) leaves cache_type_k/v at the plain type -ctk/-ctv sj_kvarnN set (F16),
         // so an unset draft type is resolved above to tq5_0/turbo4 instead of that plain cache.
-        if (spec_mtp && params.n_parallel > 1 &&
+        if (spec_mtp && (params.n_parallel > 1 || params.n_parallel_defaulted) &&
                 !(params.speculative.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
                 params_spec.vocab_map == "auto" && params_spec.vocab_hot == 0) {
             const char * multi_rm24h = std::getenv("LLAMA_MTP_MULTI_RM24H");

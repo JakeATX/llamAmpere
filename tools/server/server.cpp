@@ -138,6 +138,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         if (params.n_parallel < 0) {
             if (common_server_default_slots(params, ggml_defaults_legacy()) == 1) {
                 params.n_parallel = 1;
+                params.n_parallel_defaulted = true;
                 SRV_INF("%s", "n_parallel: 1 slot (the default); more requests wait their turn, pass -np N to serve N users at once\n");
             } else {
                 params.n_parallel = common_params::n_parallel_auto_slots;

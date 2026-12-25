@@ -2223,6 +2223,15 @@ static void test(void) {
                 common_set_env("LLAMA_MTP_MULTI_RM24H", "0");
                 const auto fallback_off = common_base_params_to_speculative(unsupported);
                 assert(!fallback_off.speculative.draft.sj_kvarn && fallback_off.speculative.draft.vocab_map == "auto");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", "");
+                // one slot picked by the server keeps the shortlist of the auto slots; an explicit -np 1 does not
+                auto one_slot = unsupported;
+                one_slot.sj_kvarn_bits_k = 0; // no SJ-KVaRN trunk, so one slot takes the plain drafter path too
+                one_slot.n_parallel = 1;
+                one_slot.n_parallel_defaulted = false;
+                assert(common_base_params_to_speculative(one_slot).speculative.draft.vocab_map == "auto");
+                one_slot.n_parallel_defaulted = true;
+                assert(common_base_params_to_speculative(one_slot).speculative.draft.vocab_map == "auto:rm24h");
                 common_set_env("LLAMA_MTP_MULTI_RM24H", saved_rm24h);
             } else {
                 const auto fallback = common_base_params_to_speculative(unsupported);
