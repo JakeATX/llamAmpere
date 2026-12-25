@@ -13565,9 +13565,18 @@ private:
                     // keep speculative state in one.
                     int32_t ckpt_min_tail = -1;
                     const bool ckpt_in_call_arch_ok = sj_align || (model_tgt != nullptr && llama_model_is_nano(model_tgt));
+                    static const bool nano_win_in_call_env = [] {
+                        const char * e = getenv("LLAMA_NANO_B1_WIN_IN_CALL");
+                        return !e || !*e || atoi(e) != 0;
+                    }();
+                    const bool ckpt_dft_in_call_ok = !ckpt_needs_dft() ||
+                            (ckpt_mtp_ranges && (!dft_windowed() ||
+                                (model_tgt != nullptr && llama_model_is_nano(model_tgt) &&
+                                 !common_speculative_prompt_skip_enabled(spec.get()) &&
+                                 !ggml_defaults_legacy() && nano_win_in_call_env)));
                     if (do_checkpoint && ckpt_in_call_arch_ok && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
                             alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
-                            !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
+                            !wait_shared && ckpt_dft_in_call_ok && mix_prompt_cap < 0) {
                         std::vector<uint8_t> spec_state;
                         if (ckpt_mtp_ranges || (!common_speculative_get_state(spec.get(), slot.id, spec_state) && spec_state.empty())) {
                             ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
