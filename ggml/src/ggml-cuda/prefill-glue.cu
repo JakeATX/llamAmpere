@@ -1425,7 +1425,9 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
         return 0;
     }
     if (pf_overlap(mul_node, w) || (mul_node->data != x->data && pf_overlap(mul_node, x)) ||
-            (r && (pf_overlap(mul_node, r) || (add_node->data != r->data && pf_overlap(add_node, r)) ||
+            // the graph allocator usually puts the MUL into the buffer of r, which the ADD was the last to read: fine, the kernel has read
+            // the whole row of r before it writes that row
+            (r && ((mul_node->data != r->data && pf_overlap(mul_node, r)) || (add_node->data != r->data && pf_overlap(add_node, r)) ||
                    (add_node->data != x->data && pf_overlap(add_node, x)) || pf_overlap(add_node, mul_node)))) {
         return 0;
     }
