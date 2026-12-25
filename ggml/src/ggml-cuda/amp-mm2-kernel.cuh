@@ -17,8 +17,9 @@ constexpr int ROWS = 128, COLS = 128, NW = 8, NT = NW*32, ST = 2;
 
 constexpr int EARLY = 3; // column blocks (of 8) computed after the token is passed on
 
+constexpr int XP = 80; // bytes from row to row: an odd number of 16-byte words, so the 8 rows of an ldmatrix lie in 8 different bank groups
 template <typename T> struct smem {
-    char     x[ST][ROWS][64];
+    char     x[ST][ROWS][XP];
     char     y[ST][COLS][AMP_MM_YCHUNK];
     float    dx[ST][ROWS][4];
     char     h[2][ROWS][T::hdr];
@@ -80,7 +81,7 @@ static __global__ void kernel(const amp_mm_args a) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             if (r0 + 32*i < nrow) {
-                amp_mm_copy16((uint32_t) __cvta_generic_to_shared(x + (r0 + 32*i)*64 + piece), p + 32*i*a.nbx + T::hdr + 64*half);
+                amp_mm_copy16((uint32_t) __cvta_generic_to_shared(x + (r0 + 32*i)*XP + piece), p + 32*i*a.nbx + T::hdr + 64*half);
             }
         }
         amp_mm_commit();
@@ -177,7 +178,7 @@ static __global__ void kernel(const amp_mm_args a) {
 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
                     uint32_t r[4];
-                    amp_mm_ldmatrix(r, xs + (16*t + (lane & 15))*64 + 32*jj + (lane & 16));
+                    amp_mm_ldmatrix(r, xs + (16*t + (lane & 15))*XP + 32*jj + (lane & 16));
                     T::frag(fa[0][t], fa[1][t], r, hs[t], jj);
                 }
             }
