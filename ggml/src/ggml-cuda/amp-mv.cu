@@ -44,7 +44,8 @@ size_t ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K) {
 }
 
 bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x) {
-    if (!ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_NONE) {
+    // borrowed scratch holds what the generic kernels need, not these activations
+    if (ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_NONE) {
         return false;
     }
     // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes; Q6_K takes any row

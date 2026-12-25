@@ -74,7 +74,8 @@ static void amp_mt_launch_k(const amp_mt_args & a, cudaStream_t stream) {
 
 bool ggml_cuda_amp_mt_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                           const ggml_cuda_mm_fusion_args_host * fusion) {
-    if (!ggml_cuda_amp_mt_can(ctx.device, src0, src1) || dst->type != GGML_TYPE_F32 || dst->ne[0] != src0->ne[1] || dst->ne[1] != src1->ne[1] ||
+    // borrowed scratch holds what the generic kernels need, not this activation
+    if (ctx.scratch_borrowed || !ggml_cuda_amp_mt_can(ctx.device, src0, src1) || dst->type != GGML_TYPE_F32 || dst->ne[0] != src0->ne[1] || dst->ne[1] != src1->ne[1] ||
             dst->ne[2] != 1 || dst->ne[3] != 1 || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0) {
         return false;
     }
