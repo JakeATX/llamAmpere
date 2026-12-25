@@ -429,7 +429,7 @@ static bool ggml_cuda_mmvq_lowbit_vdr2() {
         return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool on = mode >= 0 ? mode != 0 : cc >= 800 && cc < 900;
+    const bool on = mode >= 0 ? mode != 0 : cc >= 800 && cc < 890; // Ampere; not measured on Ada
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (on && !logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_INFO("[LOWBIT_VDR2] VDR 2 Q2_K / Q3_K / Q6_K matvec; GGML_CUDA_MMVQ_LOWBIT_VDR2=0 turns it off\n");
