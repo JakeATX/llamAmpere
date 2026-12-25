@@ -15,6 +15,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_hessdown.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp
+    amp_global_alloc.cpp
     amp_floor_meter.cpp
     amp_m5_tiers.cpp
     amp_m5_alloc.cpp
@@ -24,6 +25,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_tmask.cpp
     amp_tui.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
+    ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode_cpu.cpp
 )
 
 if (GGML_CUDA)
@@ -34,6 +36,7 @@ if (GGML_CUDA)
         amp_yaqa_cuda.cu
         s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
+        ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode.cu
     )
     if (GGML_OPENMP)
         find_package(OpenMP)
@@ -107,6 +110,14 @@ if (GGML_CUDA)
     if (LLAMA_TOOLS_INSTALL)
         install(TARGETS llama-s4g64-quantize RUNTIME)
     endif()
+
+    add_executable(bench-ait5v bench_ait5v.cu)
+    target_link_libraries(bench-ait5v PRIVATE amp-quant-core CUDA::cudart)
+    target_compile_features(bench-ait5v PRIVATE cxx_std_17)
+    if (AMP_QUANT_CUDA_ARCHS)
+        set_target_properties(bench-ait5v PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+    endif()
+    set_target_properties(bench-ait5v PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
 endif()
 
 add_executable(llama-amp-floor-meter llama_amp_floor_meter_main.cpp)
