@@ -14004,23 +14004,43 @@ static bool ggml_cuda_try_rms_norm_mmq(ggml_backend_cuda_context & ctx, ggml_cgr
 }
 
 // [#46] ADD -> RMS_NORM -> MUL(gamma) at nodes i..i+2 (the pre-norm residual of every layer): one kernel writes the
-// residual sum and the normed activation, and prefills the MMVQ q8_1 cache for the first consumer. Opt-in with
-// GGML_CUDA_ADD_RMS_Q8=1 (bit-identical to the unfused path, see tests/test-add-rms-q8.cpp). Returns nodes to skip.
-static bool ggml_cuda_add_rms_q8_enabled() {
-    static const bool enabled = [] {
+// residual sum and the normed activation, and prefills the MMVQ q8_1 cache for the first consumer. Bit-identical to the
+// unfused path, see tests/test-add-rms-q8.cpp. GGML_CUDA_ADD_RMS_Q8: not set = on Ampere for one row whose first consumer
+// reads that cache, in graphs with experts (many short launches: 30B-A3B Q4_K +1.6% replies, RTX 3090; dense models gain
+// nothing measurable and keep the separate launches), 1 = always, 0 or LLAMA_DEFAULTS=legacy = off. Returns nodes to skip.
+static int ggml_cuda_add_rms_q8_mode() {
+    static const int mode = [] {
         const char * e = getenv("GGML_CUDA_ADD_RMS_Q8");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr && *e != '\0' ? (atoi(e) != 0 ? 1 : 0) : ggml_defaults_legacy() ? 0 : -1;
     }();
-    return enabled;
+    return mode;
+}
+
+// an expert mat-mul within a layer's distance of node i
+static bool ggml_cuda_experts_near(const ggml_cgraph * cgraph, const int i) {
+    const int end = std::min(cgraph->n_nodes, i + 96);
+    for (int j = std::max(0, i - 96); j < end; ++j) {
+        if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int ggml_cuda_try_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
                                           const ggml_cgraph * look_graph = nullptr,
                                           const int look_skip_begin = -1, const int look_skip_end = -1) {
-    if (!ggml_cuda_add_rms_q8_enabled() || i + 2 >= cgraph->n_nodes) {
+    const int mode = ggml_cuda_add_rms_q8_mode();
+    if (mode == 0 || i + 2 >= cgraph->n_nodes) {
         return 0;
     }
     ggml_tensor * add = cgraph->nodes[i];
+    if (mode < 0) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || add->op != GGML_OP_ADD || ggml_nrows(add) != 1 || !ggml_cuda_experts_near(cgraph, i)) {
+            return 0;
+        }
+    }
     ggml_tensor * rms = cgraph->nodes[i + 1];
     ggml_tensor * mul = cgraph->nodes[i + 2];
     if (add->op != GGML_OP_ADD || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rms->src[0] != add) {
@@ -14063,6 +14083,9 @@ static int ggml_cuda_try_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_
     ggml_type q8_type = GGML_TYPE_COUNT;
     const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i + 2,
                                                                   look_skip_begin, look_skip_end);
+    if (mode < 0 && consumer == GGML_TYPE_COUNT) {
+        return 0;
+    }
     if (consumer != GGML_TYPE_COUNT) {
         const int64_t ne10_padded = GGML_PAD(mul->ne[0], MATRIX_ROW_PADDING);
         const size_t  q8_bytes    = mul->ne[3]*mul->ne[2] * mul->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
@@ -14070,9 +14093,17 @@ static int ggml_cuda_try_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_
             q8      = ggml_cuda_q8_cache_claim(ctx, mul, consumer, q8_bytes, ne10_padded);
             q8_type = consumer;
             ctx.fusion_stats.add_rms_q8++;
+        } else if (mode < 0) {
+            return 0;
         }
     }
     ggml_cuda_op_add_rms_norm_mul(ctx, add, rms, mul, q8, q8_type);
+    if (mode < 0) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[ADD_RMS_Q8] residual add, norm and 8-bit activation in one launch (first: %s); GGML_CUDA_ADD_RMS_Q8=0 turns it off\n", mul->name);
+        }
+    }
     ctx.fusion_stats.add_rms++;
     return 2;
 }

@@ -164,7 +164,7 @@ static std::vector<uint8_t> run_child(bool fused) {
         if (fused) {
             setenv("GGML_CUDA_ADD_RMS_Q8", "1", 1);
         } else {
-            unsetenv("GGML_CUDA_ADD_RMS_Q8");
+            setenv("GGML_CUDA_ADD_RMS_Q8", "0", 1); // not set = on where it helps
         }
         std::vector<uint8_t> blob;
         run_all(blob);
@@ -245,7 +245,7 @@ int main() {
            (long long) cnt_fus[0], (long long) cnt_fus[1], (long long) cnt_fus[2], cs.size(), (long long) min_q8);
     if (cnt_fus[0] >= 0) {
         if (cnt_ref[0] != 0 || cnt_ref[1] != 0) {
-            printf("fusion fired with GGML_CUDA_ADD_RMS_Q8 unset\n");
+            printf("fusion fired with GGML_CUDA_ADD_RMS_Q8=0\n");
             n_fail++;
         }
         if (cnt_fus[0] != (int64_t) cs.size()) {
