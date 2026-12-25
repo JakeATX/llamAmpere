@@ -359,6 +359,8 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
         const int Knext = (m < K_beam) ? m : K_beam;
         if (tid == 0) s_meta[8] = 0u;
         __syncthreads();
+        // Stage next (g, u) into dead s_cand_u[0..1023] / s_cand_u[1024..2047] before overwriting s_bG/s_bM
+        // to avoid any in-place read-after-write race on s_bG[slot]!
         for (int k = tid; k < Knext; k += ENC_NT) {
             const uint64_t kv = s_keys[k];
             if (kv != ~0ull) {
@@ -368,15 +370,20 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
                 const uint32_t slot = tag >> 8;
                 const uint32_t sym  = tag & 0xFFu;
                 const uint32_t s    = (s_bG[slot] << 8) | sym;
-                s_bG[k] = s & 0x00FFFFFFu;
-                s_bM[k] = __uint_as_float(u);
+                s_cand_u[k]         = s & 0x00FFFFFFu;
+                s_cand_u[1024 + k]  = u;
                 hist_s[(size_t) t * (size_t) K_beam + (size_t) k] = s;
                 hist_p[(size_t) t * (size_t) K_beam + (size_t) k] = (uint16_t) slot;
                 atomicMax(&s_meta[8], (uint32_t) (k + 1));
             }
         }
         __syncthreads();
-        if (tid == 0) s_meta[0] = s_meta[8];
+        const int Klive = (int) s_meta[8];
+        for (int k = tid; k < Klive; k += ENC_NT) {
+            s_bG[k] = s_cand_u[k];
+            s_bM[k] = __uint_as_float(s_cand_u[1024 + k]);
+        }
+        if (tid == 0) s_meta[0] = (uint32_t) Klive;
         __syncthreads();
     }
 

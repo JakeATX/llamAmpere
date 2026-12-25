@@ -632,12 +632,12 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_prefill_imma(
         int N,
         int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int M_SLABS = 4;
-    constexpr int NTILES  = 4; // BN = 32
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int slab = blockIdx.x * M_SLABS + warp;
-    const int col_base = blockIdx.y * (NTILES * 8);
+    constexpr int NTILES  = 4; // 32 cols/warp x 4 warps = BN=128 cols/CTA sharing ONE 10.3 KiB double-buffered slab!
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slab = blockIdx.x;
+    const int col_base = blockIdx.y * 128 + warp * 32;
     if (slab * 16 >= M) return;
 
     const int g = lane >> 2;
@@ -647,7 +647,7 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_prefill_imma(
     const int64_t slab_bytes = (int64_t) n_blk * BLK_B;
     const uint8_t * slab_ptr = W + (int64_t) slab * slab_bytes;
 
-    __shared__ __align__(16) uint8_t s_ring[M_SLABS][2][BLK_B];
+    __shared__ __align__(16) uint8_t s_ring[2][BLK_B]; // 10,304 B total -> 4x higher SM occupancy!
 
     const uint32_t k0_t   = c_k0[t];
     const uint32_t k1_t   = c_k1[t];
@@ -660,23 +660,31 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_prefill_imma(
         acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
 
+    auto stage_cta128 = [&](uint8_t * dst_sm, const uint8_t * src_gm) {
+        const uint32_t sm_base = (uint32_t) __cvta_generic_to_shared(dst_sm);
+#pragma unroll
+        for (int i = tid; i < 322; i += 128) {
+            cp_async_cg16(sm_base + (uint32_t) (i * 16), src_gm + (size_t) i * 16u);
+        }
+    };
+
     int stage = 0;
     if (n_blk > 0) {
-        stage_block_5152(s_ring[warp][0], slab_ptr, lane);
+        stage_cta128(s_ring[0], slab_ptr);
         cp_async_commit();
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
         if (blk + 1 < n_blk) {
-            stage_block_5152(s_ring[warp][stage ^ 1], slab_ptr + (int64_t) (blk + 1) * BLK_B, lane);
+            stage_cta128(s_ring[stage ^ 1], slab_ptr + (int64_t) (blk + 1) * BLK_B);
             cp_async_commit();
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
         }
-        __syncwarp();
+        __syncthreads();
 
-        const uint8_t  * cur = s_ring[warp][stage];
+        const uint8_t  * cur = s_ring[stage];
         const half     * sd  = reinterpret_cast<const half *>(cur + SC_OFF);
         const uint32_t * cw0 = reinterpret_cast<const uint32_t *>(cur + CW_OFF) + g * 32;
         const uint32_t * cw1 = cw0 + 8 * 32;
@@ -840,7 +848,7 @@ void ggml_cuda_ait5v_mul_mat_raw(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) N, (int) K);
         }
     } else {
-        const dim3 grid((n_slabs + 3) / 4, (int) ((N + 31) / 32));
+        const dim3 grid(n_slabs, (int) ((N + 127) / 128));
         if (mode == 0) {
             ait5v_kern::k_ait5v_prefill_imma<true><<<grid, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) N, (int) K);
