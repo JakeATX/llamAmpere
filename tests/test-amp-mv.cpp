@@ -20,6 +20,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -161,9 +162,9 @@ static std::vector<test_def> all_cases() {
             }
         }
     }
-    for (int64_t n : { 1, 2, 3, 8 }) {
+    for (int64_t n : { 1, 2, 3, 4, 8 }) {
         for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
-            const bool big = n == 1 || n == 3;
+            const bool big = n == 1 || n == 3 || n == 4;
             out.push_back({ "moe", t, big ? 2048 : 1024, big ? 768 : 512, 0, false, n == 1 && t == GGML_TYPE_Q4_K ? GGML_TYPE_Q6_K : t, big ? 128 : 64, 0, 0, n });
         }
     }
@@ -331,7 +332,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * ex = ggml_mul(cg, dn, w);
         ggml_build_forward_expand(gf, ex);
         ggml_tensor * sum;
-        if (T == 1) {
+        if (T <= 8) { // as llm_graph_context::build_moe_ffn
             sum = ggml_reshape_2d(cg, ggml_sum_rows(cg, ggml_cont(cg, ggml_permute(cg, ex, 1, 0, 2, 3))), c.K, T);
         } else {
             ggml_tensor * part[8];
@@ -422,10 +423,11 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
     return res;
 }
 
-static int g_engaged = 0;
+static int g_engaged = 0, g_expert_sum = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_Q8S]")) {
         ++g_engaged;
+        g_expert_sum += strstr(text, "weighted sum") != nullptr;
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -443,7 +445,7 @@ static ggml_backend_dev_t gpu() {
 }
 
 // all cases in a forked child; results come back through a file
-static bool child(const char * amp, const char * path, int & engaged) {
+static bool child(const char * amp, const char * path, int & engaged, int & expert_sum) {
     fflush(stdout);
     const pid_t pid = fork();
     if (pid == 0) {
@@ -471,6 +473,7 @@ static bool child(const char * amp, const char * path, int & engaged) {
                 fwrite(v.data(), sizeof(float), v.size(), f);
             }
         }
+        fwrite(&g_expert_sum, sizeof(int), 1, f);
         fwrite(&g_engaged, sizeof(int), 1, f);
         fclose(f);
         ggml_backend_free(b);
@@ -487,8 +490,8 @@ static bool child(const char * amp, const char * path, int & engaged) {
         return false;
     }
     FILE * f = fopen(path, "rb");
-    fseek(f, -(long) sizeof(int), SEEK_END);
-    const bool ok = fread(&engaged, sizeof(int), 1, f) == 1;
+    fseek(f, -2*(long) sizeof(int), SEEK_END);
+    const bool ok = fread(&expert_sum, sizeof(int), 1, f) == 1 && fread(&engaged, sizeof(int), 1, f) == 1;
     fclose(f);
     return ok;
 }
@@ -497,9 +500,9 @@ int main(int argc, char ** argv) {
     only.assign(argv + 1, argv + argc);
     const std::string dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     const std::string f0 = dir + "/test-amp-mv-old." + std::to_string(getpid()), f1 = dir + "/test-amp-mv-new." + std::to_string(getpid());
-    int e0 = 0, e1 = 0;
+    int e0 = 0, e1 = 0, s0 = 0, s1 = 0;
     // the GPU children first: the parent must not have touched CUDA before fork
-    const bool ok0 = child("0", f0.c_str(), e0), ok1 = child(nullptr, f1.c_str(), e1);
+    const bool ok0 = child("0", f0.c_str(), e0, s0), ok1 = child(nullptr, f1.c_str(), e1, s1);
     if (!ok0 || !ok1) {
         return 1;
     }
@@ -557,6 +560,11 @@ int main(int argc, char ** argv) {
     printf("engage lines: old %d, new %d\n", e0, e1);
     if (e0 != 0) {
         printf("FAIL: the switch did not turn the path off\n");
+        ++bad;
+    }
+    const auto all = cases();
+    if (e1 != 0 && s1 == 0 && std::any_of(all.begin(), all.end(), [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; })) {
+        printf("FAIL: the experts' down projection and their weighted sum did not run in one launch\n");
         ++bad;
     }
     if (e1 == 0) {

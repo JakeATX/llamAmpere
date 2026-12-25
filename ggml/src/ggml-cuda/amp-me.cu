@@ -72,7 +72,7 @@ static void amp_me_launch(const amp_me_args & a, const int64_t rows, const int64
 
 template <typename C>
 static void amp_me_launch_sum(const amp_me_args & a, const int64_t tokens, cudaStream_t stream) {
-    constexpr int P = 4, R = 2;
+    constexpr int P = 4, R = 4;
     const ggml_cuda_kernel_launch_params lp(dim3((a.nrows + R - 1)/R, tokens, 1), dim3(32, P, 1), 0, stream);
     ggml_cuda_kernel_launch(amp_me_sum_kernel<C, P, R>, lp, a);
     CUDA_CHECK(cudaGetLastError());
@@ -87,6 +87,9 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
     if (fusion && (fusion->x_scale || fusion->gate_scale || fusion->shared_up || fusion->shared_gate || fusion->x_bias || fusion->gate_bias)) {
         return false;
+    }
+    if (!gate && src0->ne[0] < 2048) {
+        return false; // a short row does not fill two warps: the generic kernel, two rows per block, is faster
     }
     if (gate && (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_cuda_amp_me_can(ctx, gate, src1, ids))) {
         return false;

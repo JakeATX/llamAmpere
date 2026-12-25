@@ -22026,10 +22026,12 @@ static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const 
             (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || mm->view_src || !ggml_node_has_n_uses(cgraph, i, 1) || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
-    ggml_cuda_moe_weighted_reduction_match match;
-    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != mm || match.expert_scale || match.bank_ids) {
+    // MUL, PERMUTE, CONT, SUM_ROWS, RESHAPE: how graphs of up to 8 rows sum the experts
+    ggml_cuda_moe_reduce_par_match match;
+    if (ggml_cuda_match_moe_reduce_par(cgraph, i + 1, ggml_cuda_info().devices[ctx.device].nsm, match) != 5 || match.a != mm) {
         return 0;
     }
+    ggml_tensor * out = cgraph->nodes[i + 5]; // the RESHAPE, a view of match.dst
     // the launch reads the ids and the weights while it writes; the activation is quantized before
     const auto reads_ok = [&](const ggml_tensor * dst) {
         return !ink_overlap(dst, match.weights) && !ink_overlap(dst, mm->src[2]);
@@ -22038,20 +22040,20 @@ static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const 
         return 0;
     }
     // the residual ADD behind the sum
-    const int k = i + match.node_count + 1;
+    const int k = i + 6;
     ggml_tensor * add = k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
-    if (add && add->op == GGML_OP_ADD && (add->src[0] == match.dst || add->src[1] == match.dst) && add->src[0] != add->src[1] &&
-            add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_node_has_n_uses(cgraph, k - 1, 1) && !(match.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-        const ggml_tensor * res = add->src[0] == match.dst ? add->src[1] : add->src[0];
-        if (res->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && ggml_are_same_shape(res, add) && ggml_are_same_shape(match.dst, add) &&
+    if (add && add->op == GGML_OP_ADD && (add->src[0] == out || add->src[1] == out) && add->src[0] != add->src[1] &&
+            add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_node_has_n_uses(cgraph, k - 1, 1) && ggml_node_has_n_uses(cgraph, k - 2, 1) &&
+            !(out->flags & GGML_TENSOR_FLAG_OUTPUT) && !(match.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        const ggml_tensor * res = add->src[0] == out ? add->src[1] : add->src[0];
+        if (res->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && ggml_are_same_shape(res, add) && ggml_are_same_shape(out, add) &&
                 res->buffer && ggml_backend_buffer_is_cuda(res->buffer) &&
                 (res->data == add->data || !ink_overlap(add, res)) && reads_ok(add) &&
                 ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], match.weights, res, add)) {
-            return match.node_count + 1;
+            return 6;
         }
     }
-    return reads_ok(match.dst) &&
-        ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], match.weights, nullptr, match.dst) ? match.node_count : 0;
+    return reads_ok(out) && ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], match.weights, nullptr, out) ? 5 : 0;
 }
 
 // [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation
