@@ -76,6 +76,7 @@
 #include "ggml-cuda/amp-attn.cuh"
 #include "ggml-cuda/amp-me.cuh"
 #include "ggml-cuda/amp-mt.cuh"
+#include "ggml-cuda/amp-mx.cuh"
 #include "ggml-cuda/amp-mq8.cuh"
 #include "ggml-defaults.h"
 #include "ggml-cuda/amp-mv.cuh"
@@ -7115,7 +7116,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
                     return bctx != nullptr && bctx->device == c.device;
                 };
-                if (ggml_cuda_try_moe_prefill_var_id(ctx, dst, is_local)) {
+                if (ggml_cuda_amp_mx_try(ctx, dst, is_local)) {
+                    GGML_CUDA_PATH_FAM("amp-mx", "mul_mat_id", dst->src[0], dst->ne[2]);   // KLM-TYPECOV
+                } else if (ggml_cuda_try_moe_prefill_var_id(ctx, dst, is_local)) {
                     GGML_CUDA_PATH_FAM("moe-prefill-var", "mul_mat_id", dst->src[0], dst->ne[2]);   // KLM-TYPECOV
                 } else {
                     ggml_cuda_mul_mat_id(ctx, dst);
@@ -22557,6 +22560,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
             return bctx != nullptr && bctx->device == c.device;
         };
+        const int n_mx = ggml_cuda_try_fuse_amp_mx(*cuda_ctx, cgraph, i, is_local);
+        if (n_mx > 0) {
+            return n_mx;
+        }
         const int n_mpv = ggml_cuda_try_fuse_moe_prefill_var_gu(cuda_ctx, cgraph, i, is_local);
         if (n_mpv > 0) {
             return n_mpv;

@@ -8,9 +8,10 @@
 
 template <typename T>
 static void amp_mm2_run(amp_mm_args a, const uint32_t blocks, cudaStream_t stream) {
-    CUDA_SET_SHARED_MEMORY_LIMIT(amp_mm2::kernel<T>, (int) sizeof(amp_mm2::smem<T>)); // per device
+    static constexpr auto kernel = amp_mm2::kernel<T, amp_mm_all>;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, (int) sizeof(amp_mm2::smem<T>)); // per device
     a.panel = 4;
-    amp_mm2::kernel<T><<<dim3(blocks, 1, 1), dim3(amp_mm2::NT, 1, 1), sizeof(amp_mm2::smem<T>), stream>>>(a);
+    amp_mm2::kernel<T, amp_mm_all><<<dim3(blocks, 1, 1), dim3(amp_mm2::NT, 1, 1), sizeof(amp_mm2::smem<T>), stream>>>(a, amp_mm_all{});
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -2240,3 +2240,20 @@ bool ggml_cuda_try_moe_prefill_var_id(
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+bool ggml_cuda_moe_route_get(ggml_backend_cuda_context & ctx, const ggml_tensor * ids, const int ne11, const int n_expert, ggml_cuda_moe_route & route) {
+    moe_pf_var::var_idmap m{};
+    bool hit = false;
+    if (n_expert > moe_pf_var::MAX_EXPERTS ||
+            !moe_pf_var::build_or_reuse_route(ctx, ids, (int) ids->ne[0], (int) ids->ne[1], ne11, n_expert, 0, 0, m, hit)) {
+        return false;
+    }
+    route = { m.hdr, m.exps, m.off, m.rows, m.cols, { m.tiles128, m.tiles64, m.tiles32 }, { m.max_t128, m.max_t64, m.max_t32 } };
+    return true;
+}
+
+void ggml_cuda_moe_route_zero_skipped(const ggml_cuda_moe_route & route, const ggml_tensor * ids, const int n_expert, const int m, float * y, cudaStream_t stream) {
+    moe_pf_var::k_moe_var_zero_skipped_f32<<<(int) std::min<int64_t>(ids->ne[1], 65535), 256, 0, stream>>>(
+        route.hdr, (const char *) ids->data, ids->nb[0], ids->nb[1], (int) ids->ne[0], (int) ids->ne[1], n_expert, m, y, nullptr, nullptr, 0, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}

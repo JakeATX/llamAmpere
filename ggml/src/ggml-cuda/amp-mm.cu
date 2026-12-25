@@ -23,9 +23,10 @@ static int amp_mm_min_cols() {
 template <typename T>
 static void amp_mm_launch(const amp_mm_args & a, cudaStream_t stream) {
     const size_t smem = sizeof(amp_mm_shared<T>) + amp_mm_shared<T>::extra;
-    CUDA_SET_SHARED_MEMORY_LIMIT(amp_mm_kernel<T>, (int) smem); // per device
+    static constexpr auto kernel = amp_mm_kernel<T, amp_mm_all>;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, (int) smem); // per device
     const int64_t blocks = (int64_t) ((a.m + AMP_MM_ROWS - 1)/AMP_MM_ROWS)*((a.n + AMP_MM_COLS - 1)/AMP_MM_COLS);
-    amp_mm_kernel<T><<<dim3((uint32_t) blocks, 1, 1), dim3(AMP_MM_THREADS, 1, 1), smem, stream>>>(a);
+    amp_mm_kernel<T, amp_mm_all><<<dim3((uint32_t) blocks, 1, 1), dim3(AMP_MM_THREADS, 1, 1), smem, stream>>>(a, amp_mm_all{});
     CUDA_CHECK(cudaGetLastError());
 }
 
