@@ -4083,7 +4083,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (src0->type == GGML_TYPE_Q8_0 && !fusion && !convrot &&
             (ids ? (ids->ne[1] == 1 ? ggml_cuda_q8a16_mul_mat_id(ctx, src0, src1, ids, dst)
                                     : ggml_cuda_q8a16_moe_mul_mat_id(ctx, src0, src1, ids, dst)) // INKNVFP4K T = 2..8, deduped
-                 : ggml_cuda_q8a16_mul_mat(ctx, src0, src1, dst))) {
+                 : ggml_cuda_q8a16_wanted(ctx, src0, src1->ne[1]) && ggml_cuda_q8a16_mul_mat(ctx, src0, src1, dst))) {
         return;
     }
 
