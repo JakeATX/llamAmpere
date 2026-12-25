@@ -229,8 +229,9 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
         if (tid == 0) s_meta[2] = s_red[0];
         __syncthreads();
 
-        // 2. Select top K_over <= ENC_MAX_CAND via 4-pass 256-bin radix histogram
-        const int K_over = (N_trans < ENC_MAX_CAND) ? N_trans : ENC_MAX_CAND;
+        // 2. Select top K_over <= ENC_MAX_CAND via radix histogram (scale K_over to 2*K_beam)
+        const int max_cand_k = (2 * K_beam < ENC_MAX_CAND) ? ((2 * K_beam > 512) ? (2 * K_beam) : 512) : ENC_MAX_CAND;
+        const int K_over = (N_trans < max_cand_k) ? N_trans : max_cand_k;
         if (N_trans <= K_over) {
             for (int i = tid; i < N_trans; i += ENC_NT) {
                 s_cand_u[i]   = g_cost[i];
@@ -246,39 +247,36 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
             }
             __syncthreads();
             for (int pass = 0; pass < 4; ++pass) {
-                s_hist[tid] = 0u;
-                __syncthreads();
                 const uint32_t lo = s_meta[3];
                 const uint32_t hi = s_meta[4];
                 const int sh = (3 - pass) * 8;
                 const uint32_t span = hi - lo;
-                if (span > 0u) {
-                    for (int i = tid; i < N_trans; i += ENC_NT) {
-                        const uint32_t u = g_cost[i];
-                        if (u >= lo && u <= hi) {
-                            const uint32_t bin = (u - lo) >> sh;
-                            atomicAdd(&s_hist[bin < 256u ? bin : 255u], 1u);
-                        }
+                if (span == 0u || (sh > 0 && span < (1u << sh))) {
+                    continue; // all elements fall into bin 0; lo/hi/need unchanged
+                }
+                s_hist[tid] = 0u;
+                __syncthreads();
+                for (int i = tid; i < N_trans; i += ENC_NT) {
+                    const uint32_t u = g_cost[i];
+                    if (u >= lo && u <= hi) {
+                        const uint32_t bin = (u - lo) >> sh;
+                        atomicAdd(&s_hist[bin < 256u ? bin : 255u], 1u);
                     }
                 }
                 __syncthreads();
                 if (tid == 0) {
-                    if (span == 0u) {
-                        s_meta[6] = 0u;
-                    } else {
-                        uint32_t cum = 0u;
-                        const uint32_t need = s_meta[6];
-                        int bstar = 255;
-                        for (int bb = 0; bb < 256; ++bb) {
-                            if (cum + s_hist[bb] >= need) { bstar = bb; break; }
-                            cum += s_hist[bb];
-                        }
-                        const uint32_t new_lo = lo + ((uint32_t) bstar << sh);
-                        const uint64_t new_hi64 = (uint64_t) new_lo + ((sh == 0) ? 0ull : ((1ull << sh) - 1ull));
-                        s_meta[3] = new_lo;
-                        s_meta[4] = (new_hi64 > (uint64_t) hi) ? hi : (uint32_t) new_hi64;
-                        s_meta[6] = need - cum;
+                    uint32_t cum = 0u;
+                    const uint32_t need = s_meta[6];
+                    int bstar = 255;
+                    for (int bb = 0; bb < 256; ++bb) {
+                        if (cum + s_hist[bb] >= need) { bstar = bb; break; }
+                        cum += s_hist[bb];
                     }
+                    const uint32_t new_lo = lo + ((uint32_t) bstar << sh);
+                    const uint64_t new_hi64 = (uint64_t) new_lo + ((sh == 0) ? 0ull : ((1ull << sh) - 1ull));
+                    s_meta[3] = new_lo;
+                    s_meta[4] = (new_hi64 > (uint64_t) hi) ? hi : (uint32_t) new_hi64;
+                    s_meta[6] = need - cum;
                 }
                 __syncthreads();
             }
@@ -296,17 +294,19 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
                 }
             }
             __syncthreads();
-            for (int i = tid; i < N_trans; i += ENC_NT) {
-                const uint32_t u = g_cost[i];
-                if (u == u_th) {
-                    const uint32_t pos = atomicAdd(&s_meta[7], 1u);
-                    if (pos < (uint32_t) K_over) {
-                        s_cand_u[pos]   = u;
-                        s_cand_tag[pos] = g_tag[i];
+            if (s_meta[7] < (uint32_t) K_over) {
+                for (int i = tid; i < N_trans; i += ENC_NT) {
+                    const uint32_t u = g_cost[i];
+                    if (u == u_th) {
+                        const uint32_t pos = atomicAdd(&s_meta[7], 1u);
+                        if (pos < (uint32_t) K_over) {
+                            s_cand_u[pos]   = u;
+                            s_cand_tag[pos] = g_tag[i];
+                        }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
             if (tid == 0) {
                 s_meta[5] = (s_meta[7] < (uint32_t) K_over) ? s_meta[7] : (uint32_t) K_over;
             }
@@ -669,8 +669,9 @@ int ait5v_cuda_encode_tensor_ex(
     std::vector<float> E_all((do_ldlq && !gpu_ldlq_resident) ? (size_t) M * (size_t) K : 0u, 0.0f);
     std::vector<float> W_blk((size_t) M * (size_t) AIT5V_BLOCK_K);
 
-    // Bounded GPU chunk (128 rows => ~350 MiB total workspace, fits comfortably on any 8-24 GB card!)
-    const int chunk_max = (int) std::min<int64_t>(M, 128);
+    // Full-wave GPU chunk (164 rows for keep=1024, 328 for keep<=512 => 100% 3090 SM fill, ~460 MiB VRAM!)
+    const int64_t wave_cap = (keep <= 512) ? 328 : 164;
+    const int chunk_max = (int) std::min<int64_t>(M, wave_cap);
     const size_t max_tr = (size_t) keep * 256u;
 
     float    * d_Y      = nullptr;
