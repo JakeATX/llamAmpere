@@ -1345,6 +1345,97 @@ common_decision_type common_get_decision_type(const struct llama_model * model) 
     return common_decision_type_from_string(buf);
 }
 
+std::string common_sjkvarn_unfit_reason(const std::string & fname) {
+    gguf_context_ptr gguf_ctx(llama_model_load_metadata(fname.c_str()));
+    if (!gguf_ctx) {
+        return "the model metadata cannot be read";
+    }
+    const gguf_context * ctx = gguf_ctx.get();
+    const int64_t arch_id = gguf_find_key(ctx, "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(ctx, arch_id) != GGUF_TYPE_STRING) {
+        return "the model metadata cannot be read";
+    }
+    const std::string arch = gguf_get_val_str(ctx, arch_id);
+    const auto key = [&](const char * suffix) { return gguf_find_key(ctx, (arch + "." + suffix).c_str()); };
+    // one unsigned value per entry: a scalar key gives one entry, an array one per layer
+    const auto get = [&](const char * suffix) {
+        std::vector<uint64_t> out;
+        const int64_t id = key(suffix);
+        if (id < 0) {
+            return out;
+        }
+        const bool      arr = gguf_get_kv_type(ctx, id) == GGUF_TYPE_ARRAY;
+        const gguf_type t   = arr ? gguf_get_arr_type(ctx, id) : gguf_get_kv_type(ctx, id);
+        const size_t    n   = arr ? gguf_get_arr_n(ctx, id) : 1;
+        const void * data   = arr ? gguf_get_arr_data(ctx, id) : gguf_get_val_data(ctx, id);
+        for (size_t i = 0; i < n; ++i) {
+            if (t == GGUF_TYPE_UINT32 || t == GGUF_TYPE_INT32) {
+                out.push_back(static_cast<const uint32_t *>(data)[i]);
+            } else if (t == GGUF_TYPE_UINT64 || t == GGUF_TYPE_INT64) {
+                out.push_back(static_cast<const uint64_t *>(data)[i]);
+            }
+        }
+        return out;
+    };
+    const auto first = [&](const char * suffix, uint64_t def) {
+        const std::vector<uint64_t> v = get(suffix);
+        return v.empty() ? def : v[0];
+    };
+
+    // architectures whose memory class does not take the SJ-KVaRN settings (llama_model::create_memory)
+    for (const char * own : { "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "glm-dsa", "glm5-next",
+                              "minimax-m3", "moshi", "mistral-large4", "hy_v4", "hy_v4_flash", "dots3note", "t5", "t5encoder" }) {
+        if (arch == own) {
+            return "this architecture has its own KV cache";
+        }
+    }
+    if (key("pooling_type") >= 0 || (key("attention.causal") >= 0 && !gguf_get_val_bool(ctx, key("attention.causal")))) {
+        return "not a text generation model";
+    }
+    if (first("attention.key_length_mla", 0) != 0) {
+        return "MLA attention";
+    }
+    if (first("attention.shared_kv_layers", 0) != 0 || arch == "gemma3n") {
+        return "layers that share the KV of another layer";
+    }
+
+    const uint64_t n_head = first("attention.head_count", 0);
+    const uint64_t n_embd = first("embedding_length", 0);
+    const uint64_t def    = n_head != 0 ? n_embd/n_head : 0;
+    const uint64_t k      = first("attention.key_length", def);
+    const uint64_t v      = first("attention.value_length", def);
+    std::vector<std::pair<uint64_t, uint64_t>> widths = { { k, v } };
+    if (first("attention.sliding_window", 0) != 0) {
+        widths.push_back({ first("attention.key_length_swa", k), first("attention.value_length_swa", v) });
+    }
+    std::vector<uint64_t> n_head_kv = get("attention.head_count_kv");
+    if (n_head_kv.empty()) {
+        n_head_kv = get("attention.head_count");
+    }
+    bool pair = false;
+    for (const auto & w : widths) {
+        if (w.first != w.second || (w.first != 128 && w.first != 256 && w.first != 512)) {
+            return string_format("%u/%u-wide K/V heads", (unsigned) w.first, (unsigned) w.second);
+        }
+        pair = pair || w.first == 128;
+    }
+    if (pair) {
+        // 128-wide heads are stored as pairs: an even KV head count everywhere, one width per cache, the generic graph
+        if (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" || arch == "dflash") {
+            return "128-wide heads in this architecture's own attention graph";
+        }
+        for (const uint64_t n : n_head_kv) {
+            if (n % 2 != 0) {
+                return "128-wide heads with an odd KV head count";
+            }
+        }
+        if (first("nextn_predict_layers", 0) != 0) {
+            return "128-wide heads with a built-in MTP drafter that shares the KV cache";
+        }
+    }
+    return "";
+}
+
 common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 

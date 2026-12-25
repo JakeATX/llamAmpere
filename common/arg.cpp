@@ -11,6 +11,7 @@
 #include "llama.h"
 #include "ggml-defaults.h"
 #include "gguf.h"
+#include "ggml-backend.h"
 #include "log.h"
 #include "loop-passes.h"
 #include "sampling.h"
@@ -566,9 +567,10 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
-// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4, Gemma 4 and NemoChonk take the same default. Applied here, once the model path is final and before
-// anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
-// the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
+// SJ-KVaRN 4/4 is the default KV cache for every model it fits (common_sjkvarn_unfit_reason); the others keep F16 and say
+// why. Applied here, once the model path is final and before anything reads the KV settings, so the default run is the
+// same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at the default F16, no SJ-KVaRN bits are set and flash
+// attention is not off. LLAMA_INK_KV44=0 (or LLAMA_DEFAULTS=legacy) = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
     if (params.kv_cache_type_explicit || params.sj_kvarn_bits_k != 0 || params.sj_kvarn_bits_v != 0 ||
             params.model.path.empty() || params.cache_type_k != GGML_TYPE_F16 ||
@@ -582,43 +584,52 @@ static void common_ink_kv44_default(common_params & params) {
     }
     const bool kv44_explicit_on = e && e[0] != '\0' && atoi(e) != 0;
     const common_gguf_info info = common_get_gguf_info(params.model.path);
-    if (info.arch == "inkling2" || info.arch == "inkling2_loop") {
-        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
-        LOG_INF("%s: Inkling 2: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
-    } else if (info.arch == "qwen4exp" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v) {
-        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
-        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (info.arch.empty()) {
+        return; // no such file (yet)
+    }
+    // Inkling 2 and Qwen4 took this default before it became general and keep it under every condition below, as NemoChonk
+    // does without a CUDA GPU
+    const bool inkling = info.arch == "inkling2" || info.arch == "inkling2_loop";
+    const bool prior   = inkling || info.arch == "qwen4exp";
+    std::string why;
+    if (!prior && !kv44_explicit_on) {
+        bool cuda = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            cuda = cuda || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "CUDA";
         }
-        if ((!common_gguf_qsa_clock_capable(info) || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) && !params.kv_gpu_tokens_set) {
-            params.kv_gpu_tokens = 0;
+        if (ggml_defaults_legacy()) {
+            return;
+        } else if (params.kv_default_plain || params.embedding) {
+            return;
+        } else if (info.arch != "nemochonk" && (!cuda || params.n_gpu_layers == 0 || params.no_kv_offload)) {
+            why = "the KV cache is not on a CUDA GPU";
+        } else if (params.ctx_shift) {
+            why = "--context-shift";
         }
-        LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
-    } else if (info.arch == "gemma4" && info.head_k == 512 && info.head_k == info.head_v && common_gemma4_one_slot_default(params)) {
-        // GEMDEF (REL083 row 6): plain Gemma 4 31B ran F16 KV x 4 slots, spilled 19 of 61 layers to the CPU and decoded
-        // 14.1 tok/s; -np 1 -ctk/-ctv sjkvarn4 = 105.4 tok/s (HOME 3090 Ti 350 W, 32K, 1-run screen). Only at one slot
-        // and on the 31B file (common_gemma4_one_slot_default); the one-slot default itself: tools/server/server.cpp.
-        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
-        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+    if (why.empty() && !inkling) {
+        why = common_sjkvarn_unfit_reason(params.model.path);
+    }
+    static std::string logged; // the default is applied from two places
+    const bool say = logged != params.model.path;
+    logged = params.model.path;
+    if (!why.empty()) {
+        if (say) {
+            LOG_INF("%s: F16 KV cache: SJ-KVaRN 4/4 does not fit (%s)\n", __func__, why.c_str());
         }
-        LOG_INF("%s: Gemma 4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
-    } else if (info.arch == "nemochonk" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v &&
-            (kv44_explicit_on || !ggml_defaults_legacy())) {
-        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
-        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        }
-        LOG_INF("%s: NemoChonk: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
-    } else if (info.arch == "muse-glimmer" && info.head_k == 128 && info.head_k == info.head_v &&
-            info.n_head_kv > 0 && (info.n_head_kv % 2) == 0 &&
-            kv44_explicit_on) {
-        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
-        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        }
-        // opt-in: on a 24 GB card F16 fits and decodes faster (RTX 3090, drafter on: 33.7 vs 37.9 ms/round on a short prompt)
-        LOG_INF("%s: Muse Glimmer: SJ-KVaRN 4/4 KV cache (Q8_0 SWA-2048 & tail; LLAMA_INK_KV44=1)\n", __func__);
+        return;
+    }
+    params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+    if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && !inkling) {
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+    if (info.arch == "qwen4exp" &&
+            (!common_gguf_qsa_clock_capable(info) || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) && !params.kv_gpu_tokens_set) {
+        params.kv_gpu_tokens = 0;
+    }
+    if (say) {
+        LOG_INF("%s: SJ-KVaRN 4/4 KV cache (default; -ctk f16 -ctv f16 or LLAMA_INK_KV44=0 = F16)\n", __func__);
     }
 }
 
@@ -992,6 +1003,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // config file applies first, so env variables and CLI arguments override it
     common_sys_config_flags sys_flags;
+    params.kv_default_plain = ctx_arg.ex == LLAMA_EXAMPLE_EMBEDDING || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY ||
+            ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX || ctx_arg.ex == LLAMA_EXAMPLE_FINETUNE;
     // MOECACHE-OFF-IGNORED: start from clean layer state (a params object parsed twice must not keep the first parse's layers)
     params.moe_cache.parse_layer = 0;
     params.moe_cache.off_layer = params.moe_cache.size_layer = params.moe_cache.draft_layer = -1;

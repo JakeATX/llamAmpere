@@ -8,6 +8,7 @@
 #include "preset.h"
 #include "preset-auto.h"
 #include "fit.h"
+#include "gguf.h"
 #include "test-portable-env.h"
 
 #include <algorithm>
@@ -25,6 +26,37 @@
 
 #undef NDEBUG
 #include <cassert>
+
+// the SJ-KVaRN default: which GGUF shapes it takes (common_sjkvarn_unfit_reason)
+static void test_sjkvarn_unfit() {
+    const std::string path = (std::filesystem::temp_directory_path() / ("sjfit-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    const auto reason = [&](const std::string & arch, uint32_t k, uint32_t n_kv, const std::vector<std::pair<std::string, uint32_t>> & extra) {
+        gguf_context * ctx = gguf_init_empty();
+        gguf_set_val_str(ctx, "general.architecture", arch.c_str());
+        gguf_set_val_u32(ctx, (arch + ".attention.key_length").c_str(), k);
+        gguf_set_val_u32(ctx, (arch + ".attention.value_length").c_str(), k);
+        gguf_set_val_u32(ctx, (arch + ".attention.head_count_kv").c_str(), n_kv);
+        for (const auto & e : extra) {
+            gguf_set_val_u32(ctx, (arch + "." + e.first).c_str(), e.second);
+        }
+        assert(gguf_write_to_file(ctx, path.c_str(), false));
+        gguf_free(ctx);
+        return common_sjkvarn_unfit_reason(path);
+    };
+    assert(reason("qwen2",     128, 4, {}).empty());
+    assert(reason("qwen35",    256, 4, {}).empty());
+    assert(reason("gemma4",    512, 4, { { "attention.sliding_window", 1024 }, { "attention.key_length_swa", 256 }, { "attention.value_length_swa", 256 } }).empty());
+    assert(!reason("llama",     64, 8, {}).empty());
+    assert(!reason("phi3",      96, 8, {}).empty());
+    assert(!reason("gemma3",   128, 1, {}).empty());
+    assert(!reason("qwen35",   128, 4, {}).empty());
+    assert(!reason("llama",    128, 4, { { "nextn_predict_layers", 1 } }).empty());
+    assert(!reason("gemma4",   256, 4, { { "attention.shared_kv_layers", 10 } }).empty());
+    assert(!reason("deepseek2", 256, 4, {}).empty());
+    assert(!reason("llama",    256, 4, { { "attention.key_length_mla", 512 } }).empty());
+    std::filesystem::remove(path);
+    assert(!common_sjkvarn_unfit_reason(path).empty()); // no file
+}
 
 static void test(void) {
     common_params params;
@@ -3191,6 +3223,7 @@ static void test(void) {
 
 int main(void) {
     try {
+        test_sjkvarn_unfit();
         test();
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());
