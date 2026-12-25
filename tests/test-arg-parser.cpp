@@ -2232,6 +2232,21 @@ static void test(void) {
                 assert(common_base_params_to_speculative(one_slot).speculative.draft.vocab_map == "auto");
                 one_slot.n_parallel_defaulted = true;
                 assert(common_base_params_to_speculative(one_slot).speculative.draft.vocab_map == "auto:rm24h");
+                // SJ-KVaRN trunk: one slot (server-picked or -np 1) keeps the drafter SJ-KVaRN and takes rm24h like 4 slots do;
+                // with a draft window the drafter is plain, and only the server-picked slot keeps the auto slots' list
+                for (const bool defaulted : { false, true }) {
+                    auto sj = unsupported;
+                    sj.n_parallel = 1;
+                    sj.n_parallel_defaulted = defaulted;
+                    const auto sj_out = common_base_params_to_speculative(sj);
+                    assert(sj_out.speculative.draft.sj_kvarn && sj_out.speculative.draft.vocab_map == "auto:rm24h");
+                    sj.speculative.draft.attn_window = 4096;
+                    const auto windowed = common_base_params_to_speculative(sj);
+                    assert(!windowed.speculative.draft.sj_kvarn);
+                    assert(windowed.speculative.draft.vocab_map == (defaulted ? "auto:rm24h" : "auto"));
+                    sj.n_parallel = 4;
+                    assert(common_base_params_to_speculative(sj).speculative.draft.vocab_map == "auto:rm24h");
+                }
                 common_set_env("LLAMA_MTP_MULTI_RM24H", saved_rm24h);
             } else {
                 const auto fallback = common_base_params_to_speculative(unsupported);
