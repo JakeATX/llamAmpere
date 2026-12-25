@@ -2748,7 +2748,7 @@ static void dispatch_moe(
             g_aif25v3_fire[8].fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (ggml_cuda_nano_aif25_down_try(ctx, src0, x_q8_ptr, x_ds_ptr, ids, dst, M, K, n_exp, n_ids, n_tok, ne11)) {
+        if (ctx.nano_mmid2_force == 0 && ggml_cuda_nano_aif25_down_try(ctx, src0, x_q8_ptr, x_ds_ptr, ids, dst, M, K, n_exp, n_ids, n_tok, ne11)) {
             g_aif25v3_fire[8].fetch_add(1, std::memory_order_relaxed);
             return;
         }
