@@ -233,7 +233,6 @@ int main() {
         CHECK(probes <= 14);
     }
 
-<<<<<<< HEAD
     // V1 FIT: a defaulted drafter never costs GPU layers, context or experts on the card
     {
         const auto o = [](bool ok, uint32_t ctx, int32_t ngl, size_t tbo = 0, uint32_t moe = 0) {
