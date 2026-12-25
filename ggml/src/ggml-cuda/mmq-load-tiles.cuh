@@ -1052,6 +1052,28 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
         const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
 
+#if defined(TURING_MMA_AVAILABLE)
+        // Upstream's layout: blocks of 32 int8 values as Q8_0. w = d*sc*(q - 4) = (-d)*(sc*(4 - q)), sc in -32 .. 31 and q in 0 .. 7, and sc*(4 - q)
+        // is an exact int8. A table of the 8 products of each scale, one byte permute per 4 values.
+        if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0) {
+            if (kqsx < 8) {
+                x_df[i*sram_stride + kqsx] = -__half2float(bxi->d);
+            }
+            const int      sc     = (int8_t) (unpack_scales_q3_K(bxi->scales, kqsx/4) >> (8*(kqsx % 4)));
+            const uint32_t lut_lo = __byte_perm(__byte_perm(4*sc, 3*sc, 0x0040), __byte_perm( 2*sc,    sc, 0x0040), 0x5410);
+            const uint32_t lut_hi = __byte_perm(__byte_perm(0,     -sc, 0x0040), __byte_perm(-2*sc, -3*sc, 0x0040), 0x5410);
+#pragma unroll
+            for (int l = 0; l < QR3_K; ++l) {
+                const int      k = (kqsx/8)*32 + l*8 + kqsx % 8;
+                const uint32_t t = __shfl_sync(0xffffffffu, lut_lo, k/4, 16); // the scale of values 4k .. 4k + 3
+                const uint32_t u = __shfl_sync(0xffffffffu, lut_hi, k/4, 16);
+                const uint32_t v = ((x_ql_0 >> (2*l)) & 0x03030303) | (((x_qh_0 >> l) << 2) & 0x04040404);
+                x_qs[i*sram_stride + k] = __byte_perm(t, u, __byte_perm(v | (v >> 4), 0, 0x0020));
+            }
+            continue;
+        }
+#endif // defined(TURING_MMA_AVAILABLE)
+
 #pragma unroll
         for (int l = 0; l < QR3_K; ++l) {
             const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
@@ -1068,6 +1090,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
     }
+
+#if defined(TURING_MMA_AVAILABLE)
+    if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0) {
+        return;
+    }
+#endif // defined(TURING_MMA_AVAILABLE)
 
     constexpr int rows_per_warp = warp_size / 4;
 #pragma unroll

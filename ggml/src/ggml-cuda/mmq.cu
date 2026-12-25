@@ -50,6 +50,10 @@ static bool ggml_cuda_mul_mat_q_amp(ggml_backend_cuda_context & ctx, const mmq_a
     return ggml_cuda_amp_mm_try(ctx, p, stream);
 }
 
+// mmq-q3k-old.cu
+template <ggml_type type, ggml_prec prec_src1>
+void ggml_cuda_mmq_q3k_old_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     if (ggml_cuda_mul_mat_q_amp(ctx, args, stream, prec_src1)) {
         return;
@@ -96,9 +100,18 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q2_K:
             mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
-        case GGML_TYPE_Q3_K:
-            mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
+        case GGML_TYPE_Q3_K: {
+            static const bool q8_layout = [] {
+                const char * e = getenv("GGML_CUDA_MMQ_Q3K_Q8");
+                return e == nullptr || atoi(e) != 0;
+            }();
+            if (q8_layout) {
+                mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
+            } else {
+                ggml_cuda_mmq_q3k_old_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
+            }
             break;
+        }
         case GGML_TYPE_Q4_K:
             mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
