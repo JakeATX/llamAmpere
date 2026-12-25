@@ -10317,7 +10317,7 @@ static void llm_graph_sj_pair_mark_d128(ggml_tensor * cur, bool kunrot, bool bas
                     ggml_flash_attn_ext_get_sj_kvarn_rot(t) != 256 && !ggml_flash_attn_ext_is_sj_kunrot(t);
             if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
                     ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
-                    (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 &&
+                    (t->op_params[GGML_INK_SJ_D128_PARAM] & ~(GGML_INKSJ_KUNROT_BIT | GGML_FA_MASK_ARBITRARY_BIT)) == 0 &&
                     (!kunrot || ggml_flash_attn_ext_is_sj_kunrot(t) || unfused_kplain)) {
                 ggml_flash_attn_ext_set_ink_sj_d128(t);
                 if (unfused_kplain) {

@@ -27,6 +27,9 @@
 #include "kv-tier-buf.cuh"
 #include "inkattn.cuh"
 #include "fattn-q8-tc.cuh"
+#include "fattn-q8-verify.cuh"
+#include "fattn-sjkvarn-gqa16h.cuh"
+#include "ggml-inksj.h"
 #include "inkattn-rag.cuh"
 #include "inkattn-ragrel.cuh"
 #include "inkfa.cuh"
@@ -4942,6 +4945,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
+    if (ggml_cuda_fattn_q8_verify_would_run(device, dst)) {
+        return ggml_nbytes(dst); // direct Q8_0/Q4_0 verify: pool partials only, no f16 K/V copies
+    }
+
     // dry run: nothing launches and dst is not modified
     const bool fused = ggml_cuda_flash_attn_ext_fused(nullptr, const_cast<ggml_tensor *>(dst), device);
 
@@ -5290,8 +5297,11 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst, ggml_bac
         ggml_cuda_fattn_mask_f16_desc(mask, m16);
         ggml_tensor d16 = *dst;
         d16.src[3] = &m16;
-        // the 4/4 direct decode reader (also each GGML_SJKVARN_ROWSPLIT chunk, V16, and wide verify) still needs F16
-        return dst->src[0]->ne[1] > 8 && !ggml_cuda_fattn_sj_kvarn_rowsplit(dst) &&
+        // the 4/4 direct decode reader (also each GGML_SJKVARN_ROWSPLIT chunk, GQA16H wide 9..32, V16, and wide verify) still needs F16
+        const bool gqa16h_wide = dst->src[0]->ne[1] <= 32 &&
+            (ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) || ggml_flash_attn_ext_sj_half(dst) >= 0) &&
+            getenv("GGML_SJKVARN_GQA16H") != nullptr && atoi(getenv("GGML_SJKVARN_GQA16H")) > 0;
+        return dst->src[0]->ne[1] > 8 && !gqa16h_wide && !ggml_cuda_fattn_sj_kvarn_rowsplit(dst) &&
             !ggml_cuda_flash_attn_ext_sj_kvarn_v16_supported(&d16) &&
             !ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(&d16);
     }
@@ -5595,6 +5605,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_sj_kvarn_w8(ctx, dst);
             return;
         }
+        if (!ggml_cuda_fattn_sj_kvarn_rot(dst) && dst->src[0]->ne[1] >= 9 && dst->src[0]->ne[1] <= 32 &&
+                ggml_cuda_fattn_sj_kvarn_gqa16h_try(ctx, dst, ggml_flash_attn_ext_sj_half(dst))) {
+            return;
+        }
         if (ggml_cuda_fattn_sj_kvarn_rowsplit(dst)) {
             ggml_cuda_fattn_sj_kvarn_rowsplit_run(ctx, dst);
             return;
@@ -5622,6 +5636,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // SM 8.6 Tensor Core Q8_0 / Q4_0 KV decode attention (D=128, g*T <= 32, GGML_CUDA_FATTN_Q8_TC=1)
     if (ggml_cuda_fattn_q8_tc_try(ctx, dst)) {
+        return;
+    }
+
+    // Direct Ampere+ Tensor Core Q8_0 / Q4_0 KV verify attention (D=128, T <= 32, arbitrary GQA, GGML_CUDA_FATTN_Q8_VERIFY=0 off)
+    if (ggml_cuda_fattn_q8_verify_try(ctx, dst)) {
         return;
     }
 

@@ -23723,7 +23723,9 @@ static bool llama_context_vgraph_env_enabled(
     // Remove HYBRID_TREE gate for 1-slot nemochonk verify graph plan reuse on >=16 GiB GPUs
     // (never enabled on CPU-only or small cards <16 GiB; other shipped models keep their existing gated rules).
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
-    if (!ggml_defaults_legacy() && model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max == 1 &&
+    if (!ggml_defaults_legacy() &&
+            (model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
+            cparams.n_seq_max == 1 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
         for (const auto & d : model.devices) {
