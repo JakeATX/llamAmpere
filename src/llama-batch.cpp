@@ -1092,6 +1092,72 @@ void llama_batch_allocr::clear() {
     std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
+llama_ubatch llama_batch_allocr::split_seq_group(uint32_t n_ubatch) {
+    uint32_t cur_idx = 0;
+    while (cur_idx < used.size() && used[cur_idx]) {
+        ++cur_idx;
+    }
+    if (cur_idx >= used.size()) {
+        return {};
+    }
+
+    // a whole single sequence: every row of its set unused, one seq id per row
+    auto whole_rows = [&](const seq_set_t & set, idx_vec_t & out) -> bool {
+        if (set.count() != 1) {
+            return false;
+        }
+        const auto it = seq_set_map.find(set);
+        if (it == seq_set_map.end()) {
+            return false;
+        }
+        for (const int32_t i : it->second) {
+            if (used[i] || batch.n_seq_id[i] != 1) {
+                return false;
+            }
+        }
+        out = it->second;
+        return true;
+    };
+
+    idx_vec_t first;
+    if (!whole_rows(seq_set[cur_idx], first) || first.empty() || first.size() > n_ubatch) {
+        return split_seq(n_ubatch);
+    }
+
+    const size_t n_rows = first.size();
+    std::vector<int32_t> idxs(first.begin(), first.end());
+    uint32_t n_seqs = 1;
+    llama_seq_id last_seq_id = batch.seq_id[first[0]][0];
+
+    // the batch is sequence-major: the next candidate starts at the first unused row after the taken ones
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (used[i] || batch.n_seq_id[i] != 1) {
+            continue;
+        }
+        const llama_seq_id s = batch.seq_id[i][0];
+        if (s <= last_seq_id) {
+            continue;
+        }
+        if (s != last_seq_id + 1 || idxs.size() + n_rows > n_ubatch) {
+            break;
+        }
+        idx_vec_t rows;
+        if (!whole_rows(seq_set[i], rows) || rows.size() != n_rows) {
+            break;
+        }
+        idxs.insert(idxs.end(), rows.begin(), rows.end());
+        ++n_seqs;
+        last_seq_id = s;
+    }
+
+    for (const int32_t i : idxs) {
+        used[i] = true;
+        ++n_used;
+    }
+
+    return ubatch_add(idxs, n_seqs, true);
+}
+
 llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs, const std::vector<uint32_t> * seq_rows) {
     const uint32_t n_tokens = idxs.size();
 

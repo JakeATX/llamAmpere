@@ -113,8 +113,15 @@ struct llama_kv_rot_drafter_scope {
 // (default on; LLAMA_KV_SWA_SHARED_REUSE=0 restores the old single-owner rule)
 bool llama_kv_swa_shared_reuse_enabled();
 
+// [NCGROUP] a non-causal multi-stream batch (the DFlash drafter's noise blocks of several slots) packs whole
+// sequences of equal width into one ubatch instead of one ubatch per sequence. On by default for DFlash drafters;
+// LLAMA_NC_SEQ_GROUP=0 restores split_seq.
+bool llama_nc_seq_group_on(const llama_model & model);
+
 class llama_kv_cache : public llama_memory_i {
 public:
+    bool nc_seq_group_on() const { return llama_nc_seq_group_on(model); } // [NCGROUP]
+
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());

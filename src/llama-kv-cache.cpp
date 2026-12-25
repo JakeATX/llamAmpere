@@ -5442,6 +5442,20 @@ std::vector<llama_kv_stream_target> llama_kv_cache::get_kv_stream_targets() cons
     return { { const_cast<llama_kv_cache *>(this) } };
 }
 
+bool llama_nc_seq_group_on(const llama_model & model) {
+    static const int env = [] {
+        const char * e = std::getenv("LLAMA_NC_SEQ_GROUP");
+        return (e == nullptr || *e == '\0') ? -1 : (std::atoi(e) != 0 ? 1 : 0);
+    }();
+    const bool on = env != 0 && model.arch == LLM_ARCH_DFLASH;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        LLAMA_LOG_INFO("%s: [NCGROUP] non-causal whole-sequence grouping %s (LLAMA_NC_SEQ_GROUP=%d)\n", __func__,
+                on ? "ON" : "off", env);
+    }
+    return on;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
@@ -5454,7 +5468,8 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch)
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch)
+                    : embd_all ? (llama_nc_seq_group_on(model) ? balloc.split_seq_group(n_ubatch) : balloc.split_seq(n_ubatch))
                     : balloc.split_equal(n_ubatch, true, 0, nullptr, nullptr, 0, nullptr, allow_seq_gap);
 
             if (ubatch.n_tokens == 0) {

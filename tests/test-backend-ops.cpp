@@ -2880,7 +2880,11 @@ struct test_dspine_draft_mmq_few : public test_case {
         if (mode == 0 || mode == 5) { // LLAMA_G15_VERIFY_MMA=1: untagged Q4_K / IQ4_XS, 4..16 columns (type minimum: Q4_K 4, IQ4_XS 6)
             const char * g = getenv("LLAMA_G15_VERIFY_MMA");
             const char * x = getenv("GGML_CUDA_MMQ_EXACT");
-            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n <= 16 &&
+            // [G15 WIDE] LLAMA_G15_FEW_MAX raises the 16-column cap to 24 or 32
+            const char * w = getenv("LLAMA_G15_FEW_MAX");
+            const int wv = w && *w ? atoi(w) : 16;
+            const int64_t n_max = wv <= 16 ? 16 : wv <= 24 ? 24 : 32;
+            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n <= n_max &&
                 ((type_a == GGML_TYPE_Q4_K && n >= 4) || (type_a == GGML_TYPE_IQ4_XS && n >= 6));
         }
         return mode == 3 && draft_tag > 0;
@@ -2923,6 +2927,11 @@ static void add_dspine_fuse_cases(std::vector<std::unique_ptr<test_case>> & test
         test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q4_K, 17408, 8, 5120, 1));
         test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q6_K, 24576, 7, 5120, 0));
         test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q6_K, 24576, 7, 5120, 2));
+        // [G15 WIDE] multi-slot verify widths at the Muse Glimmer 1.5 FFN shape
+        for (int64_t n : {8, 16, 24, 32}) {
+            test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q4_K, 19968, n, 6656, 0));
+            test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q4_K, 6656, n, 19968, 0));
+        }
         return;
     }
     test_cases.emplace_back(new test_dspine_write_epilogue(5120, 8, 1, false));
@@ -2954,6 +2963,12 @@ static void add_dspine_fuse_cases(std::vector<std::unique_ptr<test_case>> & test
             test_cases.emplace_back(new test_dspine_draft_mmq_few(type, 1024, n, 3584, 0));
         }
     }
+    // [G15 WIDE] 17..32 columns (3 and 4 column groups, ragged last group)
+    for (int64_t n : {17, 20, 24, 25, 31, 32}) {
+        test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q4_K, 512, n, 2048, 0));
+        test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_IQ4_XS, 512, n, 2048, 0));
+    }
+    test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q4_K, 1024, 32, 6656, 0));
 }
 
 
