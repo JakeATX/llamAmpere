@@ -34,7 +34,7 @@ static bool amp_mt_q6_few() {
 bool ggml_cuda_amp_mt_can(int device, const ggml_tensor * w, const ggml_tensor * x) {
     const int min_cols = amp_mt_min_cols();
     const int cc       = ggml_cuda_info().devices[device].cc;
-    if (min_cols == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 900) {
+    if (min_cols == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890) {
         return false;
     }
     if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K) {

@@ -15,7 +15,7 @@ static bool amp_fa_on(const int cc) {
         const char * e = getenv("GGML_CUDA_AMP_FA");
         return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
-    return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 900;
+    return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
 template <int D>

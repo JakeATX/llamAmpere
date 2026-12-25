@@ -16,7 +16,7 @@ bool ggml_cuda_amp_mv_on(int device) {
     if (mode == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_TURING) {
         return false;
     }
-    return mode > 0 || (cc >= 800 && cc < 900);
+    return mode > 0 || (cc >= 800 && cc < 890);
 }
 
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type) {
