@@ -9,6 +9,7 @@
 //   - 1x decode/unpack per K/V tile reused across both 8-head MMA groups (ILP=2)
 
 #include "fattn-sjkvarn-gqa16h.cuh"
+#include "fattn-sjkvarn-gqa16h-imma.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "mma.cuh"
@@ -992,6 +993,9 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
     }();
     if (mode == 0) {
         return false;
+    }
+    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_imma_try(ctx, dst, half)) {
+        return true;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !cp_async_available(cc) || !turing_mma_available(cc)) {
