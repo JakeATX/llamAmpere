@@ -2,14 +2,13 @@
 // Mat-mul of plain weights with 2 to 8 F32 rows (parallel users, draft checks) on the int8 tensor cores of Ampere, see amp-mt.cuh.
 //
 // The weights are the traffic here: one pass over them serves up to 8 columns, so 8 columns should cost what one costs. A block computes
-// 32 rows, its P warps take the steps of 256 values in turn and meet in shared memory. Weights go from memory straight into the A
+// 16*RP rows, its P warps take the steps of 256 values in turn and meet in shared memory. Weights go from memory straight into the A
 // fragments of m16n8k32 (PTX ISA 9.7.13.4.8, 9.7.13.4.10): thread (g, q) = (lane/4, lane%4) needs 8 of 32 values of rows g and g + 8, and
 // because the order of values inside a dot product is free it takes bytes 8q .. 8q+7 with one load. The activation layout of
 // the one-column path (FMT_K64) gives column g of the B fragment in the same order.
 #include "amp-mv-types.cuh"
 #include "unary.cuh"
 
-static constexpr int AMP_MT_ROWS = 32;
 static constexpr int AMP_MT_COLS = 8;
 
 static __device__ __forceinline__ void amp_mt_mma(int (&c)[4], const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3,
@@ -33,6 +32,7 @@ template <typename C>
 struct amp_mt_k {
     static constexpr bool q5  = C::type == GGML_TYPE_Q5_K;
     static constexpr int  bs  = C::bs;
+    static constexpr bool halves = false;
     struct row { uint4 s; uint2 h; uint2 l[4]; };
 
     static __device__ __forceinline__ void load(row & r, const char * b, const int q) {
@@ -106,93 +106,111 @@ struct amp_mt_k {
     }
 };
 
-// Q6_K: 210-byte superblocks on 2 bytes, so three aligned words cover 8 bytes; one int8 scale per 16 values. Threads q = 0, 1 hold the first 16
-// of 32 values and 2, 3 the others: two products with the other half masked out keep the two sums apart.
+// Q6_K: a superblock lies on 2 bytes only, but its 210 bytes touch at most 27 aligned 8-byte words. The four threads of a row take a word each,
+// seven times, and get what they need of the word behind their own from their neighbour. One int8 scale per 16 values, so the two halves of 32
+// values need sums of their own. halves (up to 4 columns): columns 0 to 3 and 4 to 7 of the B fragment are the first and the second half of the
+// same 4 columns, one product. Else threads q = 0, 1 hold the first half and 2, 3 the second: two products, the other half masked out.
+template <bool half_cols>
 struct amp_mt_q6_k {
-    static constexpr int bs = sizeof(block_q6_K);
-    struct row { uint32_t l[4][3]; uint32_t h[2][3]; uint32_t s[5]; half d; };
+    static constexpr int  bs     = sizeof(block_q6_K);
+    static constexpr bool halves = half_cols;
+    struct row { uint2 w[7]; };
 
-    static __device__ __forceinline__ void words(uint32_t * v, const char * p, const int n) {
-        const uint32_t * w = (const uint32_t *) ((uintptr_t) p & ~(uintptr_t) 3);
-#pragma unroll
-        for (int i = 0; i < n; ++i) {
-            v[i] = __ldg(w + i);
-        }
-    }
     static __device__ __forceinline__ void load(row & r, const char * b, const int q) {
+        const uint2 * p = (const uint2 *) ((uintptr_t) b & ~(uintptr_t) 7) + q;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { // bytes 0..31 of half h: values 0..31 | 64..95, 32..63: values 32..63 | 96..127
-            words(r.l[i], b + 32*i + 8*q, 3);
+        for (int i = 0; i < 6; ++i) {
+            r.w[i] = __ldg(p + 4*i);
         }
-        words(r.h[0], b + 128 + 8*q, 3);
-        words(r.h[1], b + 160 + 8*q, 3);
-        words(r.s, b + 192, 5);
-        r.d = *(const half *) (b + 208);
+        r.w[6] = __ldg(p + 24 - (q >> 1 & q)); // the last word with a byte of the superblock is number 26
     }
     template <int i>
     static __device__ __forceinline__ float s8(const uint32_t v) { // v = bytes ^ 0x80
         return __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7650 + i)) - 8388736.0f;
     }
+    static __device__ __forceinline__ uint2 cut(const uint2 w, const uint2 n, const bool hi, const int sh) {
+        const uint32_t a = hi ? w.y : w.x, b = hi ? n.x : w.y, c = hi ? n.y : n.x;
+        return make_uint2(__funnelshift_r(a, b, sh), __funnelshift_r(b, c, sh));
+    }
     static __device__ __forceinline__ void dot(float (*acc)[2], const row * w, const char * b0, const char * b1, const uint4 (&u)[4],
                                                const float4 (&f)[2][4], const int q, const int bias) {
-        const int sh[2] = { 8*(int) ((uintptr_t) b0 & 2), 8*(int) ((uintptr_t) b1 & 2) };
-        const uint32_t m0 = q < 2 ? 0xFFFFFFFFu : 0u;
-        const uint32_t m1 = ~m0;
-        float ls[2][16];
-        uint32_t l[2][4][2], h[2][2][2];
+        const int lane = threadIdx.x, base = lane & ~3, from = base | ((q + 1) & 3);
+        uint2 v[2][6];
+        float ls[2][16], d[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
+            const int  m  = (int) (uintptr_t) (r ? b1 : b0) & 6, sh = 8*(m & 2);
+            const bool hi = (m & 4) != 0;
+            uint2 e;
+#pragma unroll
+            for (int i = 0; i < 7; ++i) {
+                uint2 t = q == 0 && i < 6 ? w[r].w[i < 6 ? i + 1 : i] : w[r].w[i];
+                t.x = __shfl_sync(0xFFFFFFFFu, t.x, from);
+                t.y = __shfl_sync(0xFFFFFFFFu, t.y, from);
+                e = cut(w[r].w[i], t, hi, sh);
+                if (i < 6) {
+                    v[r][i] = e;
+                }
+            }
+            uint32_t s[4];
+            s[0] = __shfl_sync(0xFFFFFFFFu, e.x, base)     ^ 0x80808080u;
+            s[1] = __shfl_sync(0xFFFFFFFFu, e.y, base)     ^ 0x80808080u;
+            s[2] = __shfl_sync(0xFFFFFFFFu, e.x, base + 1) ^ 0x80808080u;
+            s[3] = __shfl_sync(0xFFFFFFFFu, e.y, base + 1) ^ 0x80808080u;
+            d[r] = 0.25f*amp_lo(__shfl_sync(0xFFFFFFFFu, e.x, base + 2));
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint32_t s = __funnelshift_r(w[r].s[i], w[r].s[i + 1], sh[r]) ^ 0x80808080u;
-                ls[r][4*i]     = s8<0>(s);
-                ls[r][4*i + 1] = s8<1>(s);
-                ls[r][4*i + 2] = s8<2>(s);
-                ls[r][4*i + 3] = s8<3>(s);
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    l[r][i][e] = __funnelshift_r(w[r].l[i][e], w[r].l[i][e + 1], sh[r]);
-                    if (i < 2) {
-                        h[r][i][e] = __funnelshift_r(w[r].h[i][e], w[r].h[i][e + 1], sh[r]);
-                    }
+                if constexpr (halves) {
+                    const uint32_t t = s[i] >> ((q >> 1)*8);
+                    ls[r][2*i]     = s8<0>(t);
+                    ls[r][2*i + 1] = s8<2>(t);
+                } else {
+                    ls[r][4*i]     = s8<0>(s[i]);
+                    ls[r][4*i + 1] = s8<1>(s[i]);
+                    ls[r][4*i + 2] = s8<2>(s[i]);
+                    ls[r][4*i + 3] = s8<3>(s[i]);
                 }
             }
         }
-        float v[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+        const uint32_t m0 = q < 2 ? 0xFFFFFFFFu : 0u, m1 = ~m0;
+        float a[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
 #pragma unroll
-            for (int p = 0; p < 2; ++p) {     // low or high nibbles = 64-value group 2*hf + p
+            for (int e = 0; e < 2; ++e) {
 #pragma unroll
-                for (int e = 0; e < 2; ++e) { // its first or second 32 values
-                    uint32_t fr[2][2][2]; // [half][row][word]: 4*(value - 32) as int8
+                for (int p = 0; p < 2; ++p) { // values 64*(2*hf + p) + 32*e ..
+                    const int s = 6 - 4*p - 2*e;
+                    uint2 fr[2];              // 4*(value - 32) as int8
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                        for (int i = 0; i < 2; ++i) {
-                            const uint32_t n = p ? l[r][2*hf + e][i] >> 2 : l[r][2*hf + e][i] << 2;
-                            const int      s = 6 - 4*p - 2*e; // the two upper bits go to bits 6 and 7
-                            const uint32_t t = (n & 0x3C3C3C3Cu) | ((h[r][hf][i] << s) & 0xC0C0C0C0u);
-                            fr[0][r][i] = (t ^ 0x80808080u) & m0;
-                            fr[1][r][i] = (t ^ 0x80808080u) & m1;
-                        }
+                        const uint2 l = v[r][2*hf + e], h = v[r][4 + hf];
+                        fr[r].x = (((p ? l.x >> 2 : l.x << 2) & 0x3C3C3C3Cu) | ((h.x << s) & 0xC0C0C0C0u)) ^ 0x80808080u;
+                        fr[r].y = (((p ? l.y >> 2 : l.y << 2) & 0x3C3C3C3Cu) | ((h.y << s) & 0xC0C0C0C0u)) ^ 0x80808080u;
                     }
                     const uint4 & y = u[2*hf + p];
-                    int s0[4], s1[4];
-                    amp_mt_mma(s0, fr[0][0][0], fr[0][1][0], fr[0][0][1], fr[0][1][1], e ? y.z : y.x, e ? y.w : y.y, bias);
-                    amp_mt_mma(s1, fr[1][0][0], fr[1][1][0], fr[1][0][1], fr[1][1][1], e ? y.z : y.x, e ? y.w : y.y, bias);
+                    const uint32_t y0 = e ? y.z : y.x, y1 = e ? y.w : y.y;
+                    int c0[4], c1[4];
+                    if constexpr (halves) {
+                        amp_mt_mma(c0, fr[0].x, fr[1].x, fr[0].y, fr[1].y, y0, y1, bias);
+                    } else {
+                        amp_mt_mma(c0, fr[0].x & m0, fr[1].x & m0, fr[0].y & m0, fr[1].y & m0, y0, y1, bias);
+                        amp_mt_mma(c1, fr[0].x & m1, fr[1].x & m1, fr[0].y & m1, fr[1].y & m1, y0, y1, bias);
+                    }
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
-                        const float x0 = ls[r][8*hf + 4*p + 2*e];
-                        const float x1 = ls[r][8*hf + 4*p + 2*e + 1];
-                        const float o0 = -12582912.0f*x0; // exact: 2 + 8 bits
-                        const float o1 = -12582912.0f*x1;
 #pragma unroll
                         for (int c = 0; c < 2; ++c) {
                             const float4 & g = f[c][2*hf + p];
-                            const float    d = e ? g.y : g.x;
-                            v[r][c] = fmaf(fmaf(__int_as_float(s0[2*r + c]), x0, o0), d, v[r][c]);
-                            v[r][c] = fmaf(fmaf(__int_as_float(s1[2*r + c]), x1, o1), d, v[r][c]);
+                            const float    k = e ? g.y : g.x;
+                            if constexpr (halves) {
+                                const float x = ls[r][4*hf + 2*p + e];
+                                a[r][c] = fmaf(fmaf(__int_as_float(c0[2*r + c]), x, -12582912.0f*x), k, a[r][c]); // exact: 2 + 8 bits
+                            } else {
+                                const float x = ls[r][8*hf + 4*p + 2*e], z = ls[r][8*hf + 4*p + 2*e + 1];
+                                a[r][c] = fmaf(fmaf(__int_as_float(c0[2*r + c]), x, -12582912.0f*x), k, a[r][c]);
+                                a[r][c] = fmaf(fmaf(__int_as_float(c1[2*r + c]), z, -12582912.0f*z), k, a[r][c]);
+                            }
                         }
                     }
                 }
@@ -200,10 +218,9 @@ struct amp_mt_q6_k {
         }
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const float d = 0.25f*__half2float(w[r].d);
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
-                acc[r][c] = fmaf(d, v[r][c], acc[r][c]);
+                acc[r][c] = fmaf(d[r], a[r][c], acc[r][c]);
             }
         }
     }
@@ -223,7 +240,9 @@ struct amp_mt_args {
     ggml_glu_op   glu_op;
 };
 
-// The activation as a thread needs it: 8 bytes of column g for the B fragment, the scales of columns 2q and 2q + 1 for the results
+// The activation as a thread needs it: 8 bytes of column g for the B fragment, the scales of columns 2q and 2q + 1 for the results.
+// halves: columns 4 to 7 are 0 to 3 again, and a column has only the bytes of its half (threads q = 0, 1 or 2, 3)
+template <bool halves>
 struct amp_mt_act {
     const char * b;
     const char * f[2];
@@ -231,12 +250,14 @@ struct amp_mt_act {
     bool         hf[2];
 
     __device__ __forceinline__ amp_mt_act(const amp_mt_args & a, const int g, const int q) {
-        hb    = g < a.n;
-        hf[0] = 2*q     < a.n;
-        hf[1] = 2*q + 1 < a.n;
-        b     = a.act + (size_t) g*a.act_stride;
-        f[0]  = a.act + (size_t) (2*q)*a.act_stride + a.K;
-        f[1]  = a.act + (size_t) (2*q + 1)*a.act_stride + a.K;
+        const int cb = halves ? g & 3 : g;
+        const int c0 = halves ? 2*(q & 1) : 2*q;
+        hb    = cb < a.n && (!halves || (g >> 2) == (q >> 1));
+        hf[0] = c0     < a.n;
+        hf[1] = c0 + 1 < a.n;
+        b     = a.act + (size_t) cb*a.act_stride;
+        f[0]  = a.act + (size_t) c0*a.act_stride + a.K;
+        f[1]  = a.act + (size_t) (c0 + 1)*a.act_stride + a.K;
     }
     // group j of 64 values: { values 8q .., values 32 + 8q .. }, and { d0, d1, d0*sum0/2, d1*sum1/2 }
     __device__ __forceinline__ uint4 load(const int j, const int q) const {
@@ -253,22 +274,22 @@ static __device__ __forceinline__ int amp_mt_bias() {
     return b;
 }
 
-// Sums of 32 rows x 8 columns of one matrix over the superblocks warp, warp + P, ..: thread (g, q) adds up rows g + 8r, columns 2q + c.
-template <typename T, int P>
-static __device__ __forceinline__ void amp_mt_sum(float (&acc)[4][2], const amp_mt_args & a, const char * x, const size_t nbx, const int row0,
+// Sums of 16*RP rows x 8 columns of one matrix over the superblocks warp, warp + P, ..: thread (g, q) adds up rows g + 8r, columns 2q + c.
+template <typename T, int P, int RP>
+static __device__ __forceinline__ void amp_mt_sum(float (&acc)[2*RP][2], const amp_mt_args & a, const char * x, const size_t nbx, const int row0,
                                                   const int warp, const int g, const int q) {
-    const char * p[4];
+    const char * p[2*RP];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < 2*RP; ++r) {
         p[r] = x + (size_t) min(row0 + g + 8*r, a.m - 1)*nbx;
         acc[r][0] = 0.0f;
         acc[r][1] = 0.0f;
     }
-    const amp_mt_act y(a, g, q);
+    const amp_mt_act<T::halves> y(a, g, q);
     const int bias = amp_mt_bias();
     const int nb   = a.K/256;
     for (int k = warp; k < nb; k += P) {
-        typename T::row w[4];
+        typename T::row w[2*RP];
         uint4  u[4];
         float4 f[2][4];
 #pragma unroll
@@ -278,36 +299,37 @@ static __device__ __forceinline__ void amp_mt_sum(float (&acc)[4][2], const amp_
             f[1][j] = y.scale(1, 4*k + j);
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < 2*RP; ++r) {
             T::load(w[r], p[r] + (size_t) k*T::bs, q);
         }
 #pragma unroll
-        for (int t = 0; t < 2; ++t) { // rows g + 16t and g + 16t + 8
+        for (int t = 0; t < RP; ++t) { // rows g + 16t and g + 16t + 8
             T::dot(&acc[2*t], &w[2*t], p[2*t] + (size_t) k*T::bs, p[2*t + 1] + (size_t) k*T::bs, u, f, q, bias);
         }
     }
 }
 
-template <typename T, int P, bool glu>
-__launch_bounds__(32*P, 1)
+template <typename T, int P, bool glu, int RP = 2, int MB = 1>
+__launch_bounds__(32*P, MB)
 static __global__ void amp_mt_kernel(const amp_mt_args a) {
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int g    = lane >> 2;
     const int q    = lane & 3;
-    const int row0 = blockIdx.x*AMP_MT_ROWS;
+    const int row0 = blockIdx.x*16*RP;
     constexpr int NM = glu ? 2 : 1;
-    float acc[NM][4][2];
-    amp_mt_sum<T, P>(acc[0], a, a.x, a.nbx, row0, warp, g, q);
+    float acc[NM][2*RP][2];
+    constexpr int NV = NM*4*RP;
+    amp_mt_sum<T, P, RP>(acc[0], a, a.x, a.nbx, row0, warp, g, q);
     if constexpr (glu) {
-        amp_mt_sum<T, P>(acc[1], a, a.gate, a.nbg, row0, warp, g, q);
+        amp_mt_sum<T, P, RP>(acc[1], a, a.gate, a.nbg, row0, warp, g, q);
     }
     if constexpr (P > 1) {
-        __shared__ float sm[P - 1][NM*8][32];
+        __shared__ float sm[P - 1][NV][32];
         if (warp > 0) {
 #pragma unroll
-            for (int i = 0; i < NM*8; ++i) {
-                sm[warp - 1][i][lane] = acc[i >> 3][(i >> 1) & 3][i & 1];
+            for (int i = 0; i < NV; ++i) {
+                sm[warp - 1][i][lane] = acc[i/(4*RP)][(i >> 1) % (2*RP)][i & 1];
             }
         }
         __syncthreads();
@@ -317,13 +339,23 @@ static __global__ void amp_mt_kernel(const amp_mt_args a) {
 #pragma unroll
         for (int l = 0; l < P - 1; ++l) {
 #pragma unroll
-            for (int i = 0; i < NM*8; ++i) {
-                acc[i >> 3][(i >> 1) & 3][i & 1] += sm[l][i][lane];
+            for (int i = 0; i < NV; ++i) {
+                acc[i/(4*RP)][(i >> 1) % (2*RP)][i & 1] += sm[l][i][lane];
             }
         }
     }
+    if constexpr (T::halves) {
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+        for (int i = 0; i < NV; ++i) {
+            float & v = acc[i/(4*RP)][(i >> 1) % (2*RP)][i & 1];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+        }
+        if (q >= 2) {
+            return;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2*RP; ++r) {
         const int row = row0 + g + 8*r;
         if (row >= a.m) {
             continue;

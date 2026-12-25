@@ -3,9 +3,10 @@
 #include "amp-mt-kernel.cuh"
 #include "ggml-defaults.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+
+static constexpr int AMP_MT_K_LONG = 12288; // values per row
 
 static int amp_mt_min_cols() {
     static const int value = [] {
@@ -25,6 +26,11 @@ static bool amp_mt_forced() {
     return value;
 }
 
+static bool amp_mt_q6_few() {
+    static const bool value = [] { const char * e = getenv("GGML_CUDA_AMP_MT_Q6"); return !e || !e[0] || atoi(e) != 0; }();
+    return value;
+}
+
 bool ggml_cuda_amp_mt_can(int device, const ggml_tensor * w, const ggml_tensor * x) {
     const int min_cols = amp_mt_min_cols();
     const int cc       = ggml_cuda_info().devices[device].cc;
@@ -34,34 +40,35 @@ bool ggml_cuda_amp_mt_can(int device, const ggml_tensor * w, const ggml_tensor *
     if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K) {
         return false;
     }
-    // Q6_K: two products per 32 values and 2-byte alignment, ahead of the generic kernel (vdr 2) from 5 columns on
-    if (w->type == GGML_TYPE_Q6_K && x->ne[1] < std::max(min_cols, 5) && !amp_mt_forced()) {
+    // Q6_K with 2 to 4 columns: GGML_CUDA_AMP_MT_Q6=0 leaves them to the generic kernel
+    if (w->type == GGML_TYPE_Q6_K && x->ne[1] < 5 && !amp_mt_q6_few() && !amp_mt_forced()) {
         return false;
     }
     const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : 16;
     return x->type == GGML_TYPE_F32 && x->ne[1] >= min_cols && x->ne[1] <= AMP_MT_COLS && x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x) &&
-        w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= AMP_MT_ROWS &&
+        w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 32 &&
         w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && (uintptr_t) w->data % (align == 2 ? 4 : 16) == 0;
 }
 
-template <typename T, int P>
-static void amp_mt_launch_p(const amp_mt_args & a, cudaStream_t stream) {
-    const ggml_cuda_kernel_launch_params lp(dim3((a.m + AMP_MT_ROWS - 1)/AMP_MT_ROWS, 1, 1), dim3(32, P, 1), 0, stream);
+// Blocks of 16 rows and 8 warps. MB = 2: two of them on every SM, so the end of one is covered by the middle of the other.
+template <typename T, int MB>
+static void amp_mt_launch(const amp_mt_args & a, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params lp(dim3((a.m + 15)/16, 1, 1), dim3(32, 8, 1), 0, stream);
     if (a.gate) {
-        ggml_cuda_kernel_launch(amp_mt_kernel<T, P, true>,  lp, a);
+        ggml_cuda_kernel_launch(amp_mt_kernel<T, 8, true,  1, MB>, lp, a);
     } else {
-        ggml_cuda_kernel_launch(amp_mt_kernel<T, P, false>, lp, a);
+        ggml_cuda_kernel_launch(amp_mt_kernel<T, 8, false, 1, MB>, lp, a);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
-// long rows: more warps per block, so a block does not outlive the others by much
-template <typename T>
-static void amp_mt_launch(const amp_mt_args & a, cudaStream_t stream) {
-    if (a.K >= 4608) {
-        amp_mt_launch_p<T, 8>(a, stream);
+// Q4_K and Q5_K: with long rows two blocks per SM get in each other's way in L1, one is faster
+template <typename C>
+static void amp_mt_launch_k(const amp_mt_args & a, cudaStream_t stream) {
+    if (a.K > AMP_MT_K_LONG) {
+        amp_mt_launch<amp_mt_k<C>, 1>(a, stream);
     } else {
-        amp_mt_launch_p<T, 4>(a, stream);
+        amp_mt_launch<amp_mt_k<C>, 2>(a, stream);
     }
 }
 
@@ -105,9 +112,15 @@ bool ggml_cuda_amp_mt_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     a.act        = ggml_cuda_amp_act(ctx, src1, GGML_CUDA_AMP_FMT_K64, local);
     a.act_stride = ggml_cuda_amp_act_bytes(GGML_CUDA_AMP_FMT_K64, a.K);
     switch (src0->type) {
-        case GGML_TYPE_Q4_K: amp_mt_launch<amp_mt_k<amp_q4_k>>(a, ctx.stream()); break;
-        case GGML_TYPE_Q5_K: amp_mt_launch<amp_mt_k<amp_q5_k>>(a, ctx.stream()); break;
-        case GGML_TYPE_Q6_K: amp_mt_launch<amp_mt_q6_k>(a, ctx.stream()); break;
+        case GGML_TYPE_Q4_K: amp_mt_launch_k<amp_q4_k>(a, ctx.stream()); break;
+        case GGML_TYPE_Q5_K: amp_mt_launch_k<amp_q5_k>(a, ctx.stream()); break;
+        case GGML_TYPE_Q6_K:
+            if (a.n <= 4) {
+                amp_mt_launch<amp_mt_q6_k<true>,  2>(a, ctx.stream());
+            } else {
+                amp_mt_launch<amp_mt_q6_k<false>, 2>(a, ctx.stream());
+            }
+            break;
         default: GGML_ABORT("amp-mt: unsupported weight type");
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
