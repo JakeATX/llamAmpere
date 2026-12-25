@@ -197,6 +197,7 @@
 #include "ggml-cuda/dflash2-sel.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-rot.cuh"
+#include "ggml-cuda/set-rows-sjkvarn-v1.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/turbo-wht.cuh"
 #include "ggml-cuda/lsa-select.cuh"
@@ -10002,6 +10003,12 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
         return false;
     }
 
+    // Never fuse RoPE with SJ-KVaRN rotated or F16-sink-mirrored SET_ROWS (would silently drop WHT/sink)
+    if (ggml_cuda_set_rows_is_sj_kvarn_rot(set_rows) || ggml_cuda_set_rows_is_sj_kvarn_v1(set_rows) ||
+            ggml_get_op_params_i32(set_rows, 2) > 0) {
+        return false;
+    }
+
     if (set_rows->src[1]->type != GGML_TYPE_I64) {
         return false;
     }
@@ -18155,6 +18162,10 @@ static int ggml_cuda_try_fuse_ink_prep(ggml_backend_cuda_context * ctx, ggml_cgr
         }
         if (ggml_cuda_kv_stream_runtime_from_tensor(t) != nullptr) {
             break; // a streamed KV cache: its SET_ROWS also maintain the mirror
+        }
+        if (ggml_cuda_set_rows_is_sj_kvarn_rot(t) || ggml_cuda_set_rows_is_sj_kvarn_v1(t) ||
+                ggml_get_op_params_i32(t, 2) > 0) {
+            break; // SJ-KVaRN fused-rot / F16-sink SET_ROWS must run its own writer kernel
         }
         const ggml_tensor * src = t->src[0];
         const ggml_tensor * idx = t->src[1];
@@ -28633,9 +28644,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
         case GGML_OP_SET_ROWS:
             {
-                if (ggml_cuda_set_rows_is_sj_kvarn_rot(op)) {  // SJ-KVaRN fused write rotation (#139)
+                if (ggml_cuda_set_rows_is_sj_kvarn_rot(op)) {  // SJ-KVaRN fused write rotation (#139 + v1 Q8_0/F16)
                     const int64_t group = ggml_get_op_params_i32(op, 1) == GGML_SET_ROWS_SJKVARN_ROT256 ? 256 : 128;
-                    return op->type == GGML_TYPE_TQ6_0 && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % group == 0 &&
+                    return (op->type == GGML_TYPE_TQ6_0 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_F16) &&
+                           op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % group == 0 &&
                            (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
                 }
                 // turbo types require head_dim divisible by appropriate group size

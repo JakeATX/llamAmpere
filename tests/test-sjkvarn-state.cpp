@@ -2353,6 +2353,7 @@ int main(int argc, char ** argv) {
     const sj_cfg s32t = { "3/2t",       3, 2, GGML_TYPE_I16 };
     sj_cfg tier = s32t; tier.name = "3/2t+edge4/4"; tier.edge_layers = 1; tier.edge_body = GGML_TYPE_F32;
     sj_cfg q8   = s44; q8.name = "4/4 q8_0"; q8.staging = GGML_TYPE_Q8_0; q8.sink = GGML_TYPE_COUNT;
+    sj_cfg q8_f16 = s44; q8_f16.name = "4/4 q8_0+f16sink"; q8_f16.staging = GGML_TYPE_Q8_0; q8_f16.sink = GGML_TYPE_F16;
     sj_cfg f16  = s33t; f16.name = "3/3t f16"; f16.staging = GGML_TYPE_F16; f16.sink = GGML_TYPE_COUNT;
     sj_cfg chunk = s33t; chunk.name = "3/3t chunk1"; chunk.flush_chunk = 1;
     sj_cfg fixed = s44; fixed.name = "4/4 fixed"; fixed.tail_max = 0;
@@ -2378,7 +2379,8 @@ int main(int argc, char ** argv) {
         { s33t,  { s33, s32t, f16 } },
         { s32t,  { s33t, tier } },
         { tier,  { s32t } },
-        { q8,    { s44 } },
+        { q8,    { s44, q8_f16 } },
+        { q8_f16, { s44, q8 } },
         { f16,   { s33t } },
         { chunk, { s33t } },
         { fixed, { s44 } },
@@ -2388,7 +2390,7 @@ int main(int argc, char ** argv) {
     const bool multi_only = getenv("SJ_TEST_MULTI_ONLY") != nullptr; // debugging: only the multi-sequence checks
     for (const auto & c : cases) {
         if (multi_only) { break; }
-        if (scalar_only && strcmp(c.first.name, s44.name) != 0) { continue; }
+        if (scalar_only && strcmp(c.first.name, s44.name) != 0 && strcmp(c.first.name, q8_f16.name) != 0) { continue; }
         if (getenv("SJ_TEST_CASE") && strcmp(getenv("SJ_TEST_CASE"), c.first.name) != 0) { continue; } // debugging
         ++cases_run;
         fails += run_case(model, c.first, c.second, tmp_dir);

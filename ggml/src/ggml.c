@@ -5012,7 +5012,7 @@ struct ggml_tensor * ggml_set_rows_tq6_rotated(
 struct ggml_tensor * ggml_set_rows_sj_kvarn_rot(
         struct ggml_context * ctx, struct ggml_tensor * a,
         struct ggml_tensor * b, struct ggml_tensor * c, int group) {
-    GGML_ASSERT(a->type == GGML_TYPE_TQ6_0 && b->type == GGML_TYPE_F32);
+    GGML_ASSERT((a->type == GGML_TYPE_TQ6_0 || a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_F16) && b->type == GGML_TYPE_F32);
     GGML_ASSERT((group == 256 || group == 128) && b->ne[0] % group == 0);
     GGML_ASSERT(b->nb[0] == sizeof(float));
     const bool stream_rows = a->ne[2] > 1 && b->ne[2] == 1;

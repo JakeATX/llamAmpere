@@ -3716,47 +3716,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: q8_0, tq6_0 or f16 (default: q8_0 with sink inheriting q8_0 and tail-max 4864; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink + tail-max 8192; tq6 = tq6_0)",
+        "SJ-KVaRN warm tail storage: q8_0, tq6_0 or f16 (default: q8_0 with f16 sink and tail-max 8192; LLAMA_SJKVARN_3TIER=0 = legacy q8_0 sink + tail-max 4864; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink; tq6 = tq6_0)",
         [](common_params & params, const std::string & value) {
             if (value != "f16" && value != "q8_0" && value != "tq6_0" && value != "tq6") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
             }
             params.sj_kvarn_staging_type = kv_cache_type_from_str(value == "tq6" ? std::string("tq6_0") : value);
             params.sj_kvarn_staging_type_set = true;
-            // a card preset's f16 sink is not the user's choice either: re-derive it, so 10dense + q8_0 staging is not
-            // rejected as q8_0 staging + f16 sink (llama-context.cpp)
             const bool sink_from_preset = params.sj_kvarn_tail_from_preset;
-            params.sj_kvarn_tail_from_preset = false; // a card preset sets it back after its own apply
-            // the default F16 sink exists only beside TQ6 staging; other staging types inherit unless --sjkvarn-sink-type was given
+            params.sj_kvarn_tail_from_preset = false;
             if (!params.sj_kvarn_sink_type_set || sink_from_preset) {
-                params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+                params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_F16 ? GGML_TYPE_COUNT : GGML_TYPE_F16;
                 params.sj_kvarn_sink_type_set = false;
             }
             if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-                const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
-                params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+                params.sj_kvarn_tail_max = std::max<uint32_t>(8192u, params.sj_kvarn_tail);
             }
         }
     ).set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE"));
     add_opt(common_arg(
         {"--sjkvarn-sink-type"}, "TYPE",
-        "SJ-KVaRN sink storage: staging or f16 (default: f16 with tq6_0 staging, staging otherwise)",
+        "SJ-KVaRN sink storage: staging or f16 (default: f16 with q8_0 or tq6_0 staging, staging with f16)",
         [](common_params & params, const std::string & value) {
             if (value != "staging" && value != "f16") {
                 throw std::invalid_argument("SJ-KVaRN sink type must be staging or f16");
             }
             params.sj_kvarn_sink_type = value == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
             params.sj_kvarn_sink_type_set = true;
-            // An independent F16 sink requires TQ6 staging: if staging was not explicitly chosen, select TQ6_0
-            // automatically so `--sjkvarn-sink-type f16` alone stays valid; explicit q8_0 + f16 is still rejected.
-            if (params.sj_kvarn_sink_type == GGML_TYPE_F16 &&
-                (!params.sj_kvarn_staging_type_set || params.sj_kvarn_tail_from_preset) &&
-                params.sj_kvarn_staging_type == GGML_TYPE_Q8_0) {
-                params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
-                if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-                    params.sj_kvarn_tail_max = std::max<uint32_t>(8192u, params.sj_kvarn_tail);
-                }
-            }
             params.sj_kvarn_tail_from_preset = false;
         }
     ).set_env("LLAMA_ARG_SJKVARN_SINK_TYPE"));
@@ -3793,8 +3779,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sj_kvarn_tail = (uint32_t) value;
             // recompute implicit adaptive ceiling from the current staging type and tail; explicit --sjkvarn-tail-max or fixed tail (0) is kept
             if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-                const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
-                params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+                params.sj_kvarn_tail_max = std::max<uint32_t>(8192u, params.sj_kvarn_tail);
             }
         }
     ).set_env("LLAMA_ARG_SJKVARN_TAIL"));

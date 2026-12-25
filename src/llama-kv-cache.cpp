@@ -1150,10 +1150,15 @@ llama_kv_cache::llama_kv_cache(
             if (it_pre != sjkv_pre_hkv_local.end() && it_pre->second > 0) {
                 hkv_local = it_pre->second;
             }
-            const size_t ring_rows = size_t(sj_kvarn.sink + sj_kvarn_cap) * size_t(n_stream);
-            const size_t ring_bytes_local = ring_rows * (
-                    ggml_row_size(type_k, int64_t(hkv_local) * int64_t(D)) +
-                    ggml_row_size(type_v, int64_t(hkv_local) * int64_t(D)));
+            const size_t k_row_local = ggml_row_size(type_k, int64_t(hkv_local) * int64_t(D));
+            const size_t v_row_local = ggml_row_size(type_v, int64_t(hkv_local) * int64_t(D));
+            const size_t f16_row_local = size_t(hkv_local) * size_t(D) * sizeof(ggml_fp16_t);
+            size_t per_stream_rows = size_t(sj_kvarn.sink + sj_kvarn_cap);
+            if (sj_kvarn.sink_type == GGML_TYPE_F16 && k_row_local > 0) {
+                per_stream_rows += (size_t(sj_kvarn.sink) * f16_row_local + k_row_local - 1) / k_row_local;
+            }
+            const size_t ring_rows = per_stream_rows * size_t(n_stream);
+            const size_t ring_bytes_local = ring_rows * (k_row_local + v_row_local);
             const size_t body_raw_local = noseal ? 0 : (size_t(sj_kvarn_n_groups) * rb * size_t(hkv_local));
             const size_t body_bytes_local = body_raw_local > 0
                     ? (((body_raw_local + (size_t(2) << 20) - 1) / (size_t(2) << 20)) * (size_t(2) << 20))
@@ -2740,7 +2745,9 @@ llama_kv_cache::llama_kv_cache(
     if (!sj_wush.empty()) {
         LLAMA_LOG_INFO("%s: SJ-KVaRN WUSH transform active on %zu layers: fused write rotation off\n", __func__, sj_wush.size());
     }
-    if (sj_kvarn.enabled() && sj_wush.empty() && type_k == GGML_TYPE_TQ6_0 && type_v == GGML_TYPE_TQ6_0 && llama_sj_kvarn_fused_rot_switch()) {
+    if (sj_kvarn.enabled() && sj_wush.empty() && type_k == type_v &&
+            (type_k == GGML_TYPE_TQ6_0 || type_k == GGML_TYPE_Q8_0 || type_k == GGML_TYPE_F16) &&
+            llama_sj_kvarn_fused_rot_switch()) {
         sj_kvarn_fused_rot_on = true;
         const int group = sj_kvarn_rot_group();
         for (const auto & layer : layers) {
@@ -2754,16 +2761,18 @@ llama_kv_cache::llama_kv_cache(
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { continue; }
             ggml_init_params params = { 4*ggml_tensor_overhead(), NULL, true };
             ggml_context_ptr tctx { ggml_init(params) };
-            ggml_tensor * dst = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_TQ6_0, ne0, 2);
+            ggml_tensor * dst = ggml_new_tensor_2d(tctx.get(), type_k, ne0, 2);
             ggml_tensor * src = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, ne0, 1);
             ggml_tensor * idx = ggml_new_tensor_1d(tctx.get(), GGML_TYPE_I64, 1);
             if (!ggml_backend_dev_supports_op(dev, ggml_set_rows_sj_kvarn_rot(tctx.get(), dst, src, idx, group))) {
-                LLAMA_LOG_WARN("%s: SJ-KVaRN fused write rotation not supported on %s, using the unfused path\n", __func__, ggml_backend_dev_name(dev));
+                LLAMA_LOG_WARN("%s: SJ-KVaRN fused write rotation (%s) not supported on %s, using the unfused path\n",
+                        __func__, ggml_type_name(type_k), ggml_backend_dev_name(dev));
                 sj_kvarn_fused_rot_on = false;
                 break;
             }
         }
-        LLAMA_LOG_INFO("%s: SJ-KVaRN K/V rotation %s the cache write (GGML_SJKVARN_FUSED_ROT)\n", __func__, sj_kvarn_fused_rot_on ? "fused into" : "NOT fused into");
+        LLAMA_LOG_INFO("%s: SJ-KVaRN K/V rotation (%s) %s the cache write (GGML_SJKVARN_FUSED_ROT)\n",
+                __func__, ggml_type_name(type_k), sj_kvarn_fused_rot_on ? "fused into" : "NOT fused into");
     }
 
     if (sj_kvarn.enabled() && llama_inkkv_kunrot_switch() && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
@@ -7756,10 +7765,16 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
         : (sj_kvarn.enabled() && k->type == GGML_TYPE_TQ6_0)
         ? ggml_set_rows_tq6_rotated(ctx, k, k_cur, k_idxs) : ggml_set_rows(ctx, k, k_cur, k_idxs);
 
-    if (sj_kvarn.enabled() && sj_kvarn.sink_type == GGML_TYPE_F16) {
-        result->op_params[2] = sj_kvarn.sink;
-        result->op_params[3] = sj_kvarn.sink + sj_kvarn_cap;
-        result->op_params[4] = n_stream > 1 ? (int32_t) sj_kvarn_kv_rows : 0; // rows per stream (0: one stream)
+    if (sj_kvarn.enabled()) {
+        const bool padded_3d = n_stream > 1 && k->ne[2] > 1;
+        if (sj_kvarn.sink_type == GGML_TYPE_F16) {
+            result->op_params[2] = sj_kvarn.sink;
+            result->op_params[3] = sj_kvarn.sink + sj_kvarn_cap;
+            result->op_params[4] = (!padded_3d && n_stream > 1) ? (int32_t) sj_kvarn_kv_rows : 0; // rows per stream (0: one stream or 3D padded)
+        }
+        if (padded_3d) {
+            result->op_params[5] = (int32_t) sj_kvarn_kv_rows;
+        }
     }
 
     // For turbo: store WHT group size in op_params so the CUDA kernel knows.
@@ -7823,10 +7838,16 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         ggml_tensor * result = sj_kvarn_fused_rot_on ? ggml_set_rows_sj_kvarn_rot(ctx, v, v_cur, v_idxs, sj_kvarn_rot_group())
             : (sj_kvarn.enabled() && v->type == GGML_TYPE_TQ6_0)
             ? ggml_set_rows_tq6_rotated(ctx, v, v_cur, v_idxs) : ggml_set_rows(ctx, v, v_cur, v_idxs);
-        if (sj_kvarn.enabled() && sj_kvarn.sink_type == GGML_TYPE_F16) {
-            result->op_params[2] = sj_kvarn.sink;
-            result->op_params[3] = sj_kvarn.sink + sj_kvarn_cap;
-            result->op_params[4] = n_stream > 1 ? (int32_t) sj_kvarn_kv_rows : 0; // rows per stream (0: one stream)
+        if (sj_kvarn.enabled()) {
+            const bool padded_3d = n_stream > 1 && v->ne[2] > 1;
+            if (sj_kvarn.sink_type == GGML_TYPE_F16) {
+                result->op_params[2] = sj_kvarn.sink;
+                result->op_params[3] = sj_kvarn.sink + sj_kvarn_cap;
+                result->op_params[4] = (!padded_3d && n_stream > 1) ? (int32_t) sj_kvarn_kv_rows : 0; // rows per stream (0: one stream or 3D padded)
+            }
+            if (padded_3d) {
+                result->op_params[5] = (int32_t) sj_kvarn_kv_rows;
+            }
         }
         // With zero-padding, all groups are always full 128-element WHT groups
         if (v_is_turbo) {

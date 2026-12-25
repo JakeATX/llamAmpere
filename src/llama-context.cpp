@@ -23177,8 +23177,8 @@ void llama_context::opt_epoch(ggml_opt_dataset_t      dataset,
 // interface implementation
 //
 
-static bool llama_sjkvarn_q8_staging_off() {
-    const char * v = getenv("LLAMA_SJKVARN_Q8_STAGING");
+static bool llama_sjkvarn_env_off(const char * name) {
+    const char * v = getenv(name);
     if (!v || v[0] == '\0') {
         return false;
     }
@@ -23190,7 +23190,16 @@ static bool llama_sjkvarn_q8_staging_off() {
 }
 
 llama_context_params llama_context_default_params() {
-    const bool q8_staging = !llama_sjkvarn_q8_staging_off();
+    const bool q8_staging = !llama_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING");
+    const bool v1_on      = q8_staging && !llama_sjkvarn_env_off("LLAMA_SJKVARN_3TIER");
+    const bool f16_sink   = !llama_sjkvarn_env_off("LLAMA_SJKVARN_F16_SINK");
+    uint32_t default_tail_max = v1_on ? 8192u : (q8_staging ? 4864u : 8192u);
+    if (const char * tm = getenv("LLAMA_SJKVARN_TAIL_MAX"); tm && tm[0] != '\0') {
+        const long v = strtol(tm, nullptr, 10);
+        if (v >= 0 && v % 128 == 0) {
+            default_tail_max = (uint32_t) v;
+        }
+    }
     llama_context_params result = {
         /*.n_ctx                       =*/ 512,
         /*.n_batch                     =*/ 2048,
@@ -23235,9 +23244,9 @@ llama_context_params llama_context_default_params() {
         /*.sj_kvarn_tail                  =*/ 4096,
         /*.sj_kvarn_sink                  =*/ 128,
         /*.sj_kvarn_body_type             =*/ GGML_TYPE_F32,
-        /*.sj_kvarn_sink_type             =*/ q8_staging ? GGML_TYPE_COUNT : GGML_TYPE_F16,
+        /*.sj_kvarn_sink_type             =*/ (v1_on || !q8_staging) ? (f16_sink ? GGML_TYPE_F16 : GGML_TYPE_COUNT) : GGML_TYPE_COUNT,
         /*.sj_kvarn_staging_type          =*/ q8_staging ? GGML_TYPE_Q8_0  : GGML_TYPE_TQ6_0,
-        /*.sj_kvarn_tail_max              =*/ q8_staging ? 4864u           : 8192u,
+        /*.sj_kvarn_tail_max              =*/ default_tail_max,
         /*.sj_kvarn_edge_layers           =*/ 0,
         /*.sj_kvarn_edge_bits_k           =*/ 4,
         /*.sj_kvarn_edge_bits_v           =*/ 4,
@@ -23420,10 +23429,6 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         }
         if (params.sj_kvarn_sink_type != GGML_TYPE_COUNT && params.sj_kvarn_sink_type != GGML_TYPE_F16) {
             LLAMA_LOG_ERROR("%s: SJ-KVaRN sink type must inherit staging or be f16\n", __func__);
-            return nullptr;
-        }
-        if (params.sj_kvarn_sink_type == GGML_TYPE_F16 && params.sj_kvarn_staging_type == GGML_TYPE_Q8_0) {
-            LLAMA_LOG_ERROR("%s: independent F16 SJ-KVaRN sink requires TQ6 staging\n", __func__);
             return nullptr;
         }
         if (params.sj_kvarn_staging_type == GGML_TYPE_F16) {

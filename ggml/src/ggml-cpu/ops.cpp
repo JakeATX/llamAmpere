@@ -14019,8 +14019,9 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_TQ6_0);
-    GGML_ASSERT(ne00 % group == 0 && nb00 == sizeof(float));
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 &&
+            (dst->type == GGML_TYPE_TQ6_0 || dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_F16));
+    GGML_ASSERT((group == 0 || ne00 % group == 0) && nb00 == sizeof(float));
 
     const int64_t nc = ne00;
     const int64_t nr = ne01;
@@ -14031,9 +14032,13 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
     const int64_t ir0 = dr*ith;
     const int64_t ir1 = std::min(ir0 + dr, nr);
 
-    const float inv_sqrt = 1.0f / sqrtf((float)group);
+    const float inv_sqrt = group > 0 ? 1.0f / sqrtf((float)group) : 1.0f;
     std::vector<float> rot(nc);
+    const int     sink            = ggml_get_op_params_i32(dst, 2);
+    const int64_t sink_base       = ggml_get_op_params_i32(dst, 3);
+    const int64_t sink_rps        = ggml_get_op_params_i32(dst, 4);
     const int64_t rows_per_stream = ggml_get_op_params_i32(dst, 5);
+    const int64_t stride_rows     = rows_per_stream > 0 ? rows_per_stream : sink_rps;
 
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {
@@ -14043,45 +14048,61 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
                 const int64_t i10 = i;
 
                 const int64_t i1 = *(idx_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-                GGML_ASSERT(i1 >= 0 && i1 < ne1*(rows_per_stream ? ne2 : 1));
-                const int64_t stream = rows_per_stream ? i1/rows_per_stream : i02;
-                const int64_t row = rows_per_stream ? i1%rows_per_stream : i1;
-
-                const float * in = (const float *) ((const char *) src0->data + i*nb01 + i02*nb02 + i03*nb03);
-                for (int64_t base = 0; base < nc; base += group) {
-                    float * x = rot.data() + base;
-                    for (int k = 0; k < group; k++) x[k] = in[base + k];
-                    if (group != 256) {
-                        for (int k = 0; k < group; k++) x[k] *= turbo_wht_s1[k];
-                    }
-                    for (int h = 1; h < group; h *= 2) {
-                        for (int k0 = 0; k0 < group; k0 += h * 2) {
-                            for (int k = k0; k < k0 + h; k++) {
-                                float a = x[k], b = x[k + h];
-                                x[k] = a + b;
-                                x[k + h] = a - b;
-                            }
-                        }
-                    }
-                    for (int k = 0; k < group; k++) {
-                        x[k] = x[k] * inv_sqrt * (group != 256 ? turbo_wht_s2[k] : 1.0f);
-                    }
-                }
-
-                const int sink = ggml_get_op_params_i32(dst, 2);
-                const int64_t sink_rps = ggml_get_op_params_i32(dst, 4); // multi-stream cache: rows per stream (0: single)
-                const int64_t i1_s = sink_rps > 0 ? i1/sink_rps : 0;
-                const int64_t i1_r = i1 - i1_s*sink_rps;
-                if (sink > 0 && i1_r < sink) {
-                    GGML_ASSERT(ne02 == 1 && ne03 == 1);
-                    const size_t sink_stride = rows_per_stream ? nb2 : (size_t) sink_rps*nb1;
-                    const size_t offset = (size_t) ggml_get_op_params_i32(dst, 3)*nb1 + i1_s*sink_stride;
-                    GGML_ASSERT(offset + (size_t) sink*nc*sizeof(ggml_fp16_t) <= ggml_nbytes(dst));
-                    ggml_fp32_to_fp16_row(rot.data(), (ggml_fp16_t *) ((char *) dst->data + offset) + i1_r*nc, nc);
+                if (i1 < 0) {
                     continue;
                 }
+                GGML_ASSERT(i1 < ne1*(rows_per_stream ? ne2 : 1));
+                const int64_t stream = stride_rows > 0 ? i1/stride_rows : i02;
+                const int64_t row    = stride_rows > 0 ? i1%stride_rows : i1;
 
-                quantize_row_tq6_0_rotated_ref(rot.data(), (block_tq6_0 *) ((char *) dst->data + row*nb1 + stream*nb2 + i03*nb3), nc);
+                const float * in = (const float *) ((const char *) src0->data + i*nb01 + i02*nb02 + i03*nb03);
+                if (group > 0) {
+                    for (int64_t base = 0; base < nc; base += group) {
+                        float * x = rot.data() + base;
+                        for (int k = 0; k < group; k++) x[k] = in[base + k];
+                        if (group != 256) {
+                            for (int k = 0; k < group; k++) x[k] *= turbo_wht_s1[k];
+                        }
+                        for (int h = 1; h < group; h *= 2) {
+                            for (int k0 = 0; k0 < group; k0 += h * 2) {
+                                for (int k = k0; k < k0 + h; k++) {
+                                    float a = x[k], b = x[k + h];
+                                    x[k] = a + b;
+                                    x[k + h] = a - b;
+                                }
+                            }
+                        }
+                        for (int k = 0; k < group; k++) {
+                            x[k] = x[k] * inv_sqrt * (group != 256 ? turbo_wht_s2[k] : 1.0f);
+                        }
+                    }
+                } else {
+                    memcpy(rot.data(), in, (size_t) nc * sizeof(float));
+                }
+
+                const size_t stream_bytes = rows_per_stream > 0 ? nb2 : (size_t) sink_rps * nb1;
+                char * sbase = (char *) dst->data + (rows_per_stream > 0 ? (size_t) stream * nb2 : (size_t) stream * stream_bytes) + i03 * nb3;
+                if (dst->type == GGML_TYPE_F16) {
+                    const int64_t f_stream = rows_per_stream > 0 ? i1 / rows_per_stream : i02;
+                    const int64_t f_row    = rows_per_stream > 0 ? i1 % rows_per_stream : i1;
+                    ggml_fp32_to_fp16_row(rot.data(), (ggml_fp16_t *) ((char *) dst->data + f_row * nb1 + f_stream * nb2 + i03 * nb3), nc);
+                    continue;
+                }
+                if (sink > 0 && row < sink) {
+                    GGML_ASSERT(ne02 == 1 && ne03 == 1);
+                    const size_t offset = (size_t) sink_base * nb1;
+                    GGML_ASSERT((size_t) (sbase - (char *) dst->data) + offset + (size_t) sink * nc * sizeof(ggml_fp16_t) <= ggml_nbytes(dst));
+                    ggml_fp32_to_fp16_row(rot.data(), (ggml_fp16_t *) (sbase + offset) + row * nc, nc);
+                    if (dst->type == GGML_TYPE_TQ6_0) {
+                        continue;
+                    }
+                }
+
+                if (dst->type == GGML_TYPE_TQ6_0) {
+                    quantize_row_tq6_0_rotated_ref(rot.data(), (block_tq6_0 *) ((char *) dst->data + (rows_per_stream ? row : i1)*nb1 + (rows_per_stream ? stream : i02)*nb2 + i03*nb3), nc);
+                } else {
+                    quantize_row_q8_0_ref(rot.data(), (block_q8_0 *) (sbase + (size_t) row * nb1), nc);
+                }
             }
         }
     }
@@ -14089,10 +14110,12 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
 
 static bool ggml_compute_forward_set_rows_sj_kvarn_rot(const ggml_compute_params * params, ggml_tensor * dst) {
     const int32_t mode = ggml_get_op_params_i32(dst, 1);
-    if (mode != GGML_SET_ROWS_SJKVARN_ROT256 && mode != GGML_SET_ROWS_SJKVARN_ROT128) {
+    const bool is_rot = (mode == GGML_SET_ROWS_SJKVARN_ROT256 || mode == GGML_SET_ROWS_SJKVARN_ROT128);
+    const bool is_q8_f16sink = (dst->type == GGML_TYPE_Q8_0 && ggml_get_op_params_i32(dst, 2) > 0);
+    if (!is_rot && !is_q8_f16sink) {
         return false;
     }
-    const int group = mode == GGML_SET_ROWS_SJKVARN_ROT256 ? 256 : 128;
+    const int group = is_rot ? (mode == GGML_SET_ROWS_SJKVARN_ROT256 ? 256 : 128) : 0;
     if (dst->src[1]->type == GGML_TYPE_I64) {
         ggml_compute_forward_set_rows_sj_kvarn_rot_impl<int64_t>(params, dst, group);
     } else {

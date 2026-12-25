@@ -2716,9 +2716,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         bool kvgpu_no_host_experts = true;
         const std::string arena_env_before = common_get_env("LLAMA_MOE_ARENA");
         const std::string mu_pct_before    = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+        uint32_t  sj_keep_tail_max = cparams_before.sj_kvarn_tail_max;
+        ggml_type sj_keep_sink     = cparams_before.sj_kvarn_sink_type;
         auto restore_prefit = [&]() {
             mparams = mparams_before;
             cparams = cparams_before;
+            cparams.sj_kvarn_tail_max  = sj_keep_tail_max;
+            cparams.sj_kvarn_sink_type = sj_keep_sink;
             params.kv_gpu_tokens = params_kvgpu_before;
             std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
             params.tensor_buft_overrides = tbo_before;
@@ -2733,6 +2737,45 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         };
         bool allow_kv_share = !has_draft_ladder;
         common_params_fit_status fit_status = run_fit(allow_kv_share);
+        // SJ-KVaRN v1 VRAM cap safety ladder: if the larger default warm ceiling (8192) or F16 sink prevents
+        // proving the hard VRAM margin at the requested context / GPU layers, step down non-explicit headroom
+        // (tail_max 8192 -> 4864 -> sink staging) before shrinking context or spilling layers.
+        if (cparams_before.sj_kvarn_bits_k > 0 && cparams_before.sj_kvarn_bits_v > 0 &&
+                cparams_before.sj_kvarn_staging_type == GGML_TYPE_Q8_0) {
+            auto sj1_fits = [&]() {
+                return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                    (cparams_before.n_ctx == 0 || cparams.n_ctx >= cparams_before.n_ctx) &&
+                    mparams.n_gpu_layers == mparams_before.n_gpu_layers;
+            };
+            const bool sink_user_set = !params.sj_kvarn_tail_from_preset && params.sj_kvarn_sink_type_set;
+            const bool can_step_tail = !params.sj_kvarn_tail_max_set && sj_keep_tail_max > 4864u && 4864u >= cparams_before.sj_kvarn_tail;
+            const bool can_step_sink = !sink_user_set && sj_keep_sink == GGML_TYPE_F16;
+            if (!sj1_fits() && (can_step_tail || can_step_sink)) {
+                struct sj1_step { uint32_t tmax; ggml_type stype; const char * label; };
+                std::vector<sj1_step> steps;
+                uint32_t cur_tmax = sj_keep_tail_max;
+                ggml_type cur_snk = sj_keep_sink;
+                if (can_step_tail) {
+                    cur_tmax = std::max<uint32_t>(4864u, cparams_before.sj_kvarn_tail);
+                    steps.push_back({cur_tmax, cur_snk, "tail_max 8192 -> 4864"});
+                }
+                if (can_step_sink) {
+                    cur_snk = GGML_TYPE_COUNT;
+                    steps.push_back({cur_tmax, cur_snk, "sink f16 -> staging"});
+                }
+                for (const auto & st : steps) {
+                    sj_keep_tail_max = st.tmax;
+                    sj_keep_sink     = st.stype;
+                    restore_prefit();
+                    fit_status = run_fit(allow_kv_share);
+                    COM_INF("SJ-KVaRN fit step-down: %s (fit=%d verified=%d ctx=%u)\n",
+                            st.label, (int) fit_status, (int) fit_margins_verified, cparams.n_ctx);
+                    if (sj1_fits()) {
+                        break;
+                    }
+                }
+            }
+        }
         // fork (SWAFIT): a sliding-window cache holds window + ubatch cells per sequence, so the auto ub ceiling can push
         // layers to the CPU. Layers come first: with layers spilled, take the largest ceiling that keeps as many as 512 rows.
         if (params.n_ubatch_auto && kvgpu_info.n_swa > 0 && cparams.n_ubatch > 512 &&
@@ -3041,7 +3084,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 ncmoe_all_cpu();
             }
         } else {
-            params.kv_gpu_tokens = cparams.kv_gpu_tokens;
+            params.kv_gpu_tokens      = cparams.kv_gpu_tokens;
+            params.sj_kvarn_tail_max  = cparams.sj_kvarn_tail_max;
+            params.sj_kvarn_sink_type = cparams.sj_kvarn_sink_type;
             common_inkling_sync_host_moe_op_offload(params, mparams, cparams);
             if (!params.op_offload_explicit && !cparams.op_offload) {
                 params.no_op_offload = true;
@@ -3165,6 +3210,8 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     const bool global_off  = common_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING");
     const bool gemma_off   = arch == "gemma4" && common_sjkvarn_env_off("LLAMA_SJKVARN_GEMMA_Q8TAIL");
     const bool nanb_off    = arch == "nanbeige" && common_sjkvarn_env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING");
+    const bool v1_off      = common_sjkvarn_env_off("LLAMA_SJKVARN_3TIER");
+    const bool f16_sink_off = common_sjkvarn_env_off("LLAMA_SJKVARN_F16_SINK");
     if (global_off || gemma_off || nanb_off) {
         bool changed = false;
         if (!staging_set) {
@@ -3194,9 +3241,28 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
         }
         return;
     }
-    if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-        const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
-        params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+    if (v1_off) {
+        if (!sink_set && params.sj_kvarn_staging_type == GGML_TYPE_Q8_0) {
+            params.sj_kvarn_sink_type = GGML_TYPE_COUNT;
+        }
+        if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+            const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+            params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+        }
+    } else {
+        if (f16_sink_off && !sink_set) {
+            params.sj_kvarn_sink_type = GGML_TYPE_COUNT;
+        }
+        if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+            uint32_t target_max = 8192u;
+            if (const char * tm = std::getenv("LLAMA_SJKVARN_TAIL_MAX"); tm && tm[0] != '\0') {
+                const long v = std::strtol(tm, nullptr, 10);
+                if (v >= 0 && v % 128 == 0) {
+                    target_max = (uint32_t) v;
+                }
+            }
+            params.sj_kvarn_tail_max = target_max == 0 ? 0u : std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+        }
     }
     if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
         return;
@@ -3210,12 +3276,13 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
         return;
     }
     params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
-    params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+    params.sj_kvarn_sink_type    = (v1_off || f16_sink_off) ? GGML_TYPE_COUNT : GGML_TYPE_F16;
     if (gemma) {
         LOG_INF("SJ-KVaRN tail q8_0 (Gemma default%s)\n", params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
     } else {
-        LOG_INF("SJ-KVaRN ring q8_0, sink follows (Nanbeige default%s; --sjkvarn-staging-type tq6_0 or "
+        LOG_INF("SJ-KVaRN ring q8_0%s (Nanbeige default%s; --sjkvarn-staging-type tq6_0 or "
                 "LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = TQ6 ring + f16 sink)\n",
+                params.sj_kvarn_sink_type == GGML_TYPE_F16 ? ", f16 sink" : ", sink follows",
                 params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
     }
 }
