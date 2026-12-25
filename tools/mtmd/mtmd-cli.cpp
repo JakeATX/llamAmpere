@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include <algorithm>
 #include <vector>
 #include <limits.h>
 #include <cinttypes>
@@ -518,6 +519,108 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
     return 0;
 }
 
+static std::vector<ggml_backend_dev_t> mtmd_cli_target_fit_devices(const common_params & params) {
+    std::vector<ggml_backend_dev_t> devices;
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t dev : params.devices) {
+            if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                devices.push_back(dev);
+            }
+        }
+    } else {
+        std::vector<ggml_backend_dev_t> rpc_devices;
+        std::vector<ggml_backend_dev_t> gpu_devices;
+        ggml_backend_dev_t igpu_device = nullptr;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+            if (type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                if (igpu_device == nullptr) {
+                    igpu_device = dev;
+                }
+                continue;
+            }
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (reg && std::string(ggml_backend_reg_name(reg)) == "RPC") {
+                rpc_devices.push_back(dev);
+                continue;
+            }
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            const bool dup = std::any_of(gpu_devices.begin(), gpu_devices.end(), [&](ggml_backend_dev_t existing) {
+                ggml_backend_dev_props existing_props;
+                ggml_backend_dev_get_props(existing, &existing_props);
+                return props.device_id && existing_props.device_id &&
+                       std::string(props.device_id) == existing_props.device_id;
+            });
+            if (!dup) {
+                gpu_devices.push_back(dev);
+            }
+        }
+        devices.insert(devices.end(), rpc_devices.begin(), rpc_devices.end());
+        devices.insert(devices.end(), gpu_devices.begin(), gpu_devices.end());
+        if (gpu_devices.empty() && igpu_device != nullptr) {
+            devices.push_back(igpu_device);
+        }
+    }
+    if (params.split_mode != LLAMA_SPLIT_MODE_NONE) {
+        return devices;
+    }
+    if (params.main_gpu < 0 || (size_t) params.main_gpu >= devices.size()) {
+        return {};
+    }
+    return { devices[params.main_gpu] };
+}
+
+static void mtmd_cli_reserve_mmproj_vram(common_params & params) {
+    if (params.mmproj.path.empty() || !params.mmproj_use_gpu) {
+        return;
+    }
+    mtmd_context_params mparams = mtmd_context_params_default();
+    mparams.use_gpu          = params.mmproj_use_gpu;
+    mparams.host_weights     = params.mmproj_host_weights;
+    mparams.device           = params.mmproj_device;
+    mparams.n_threads        = params.cpuparams.n_threads;
+    mparams.flash_attn_type  = params.flash_attn_type;
+    mparams.warmup           = true;
+    mparams.image_min_tokens = params.image_min_tokens;
+    mparams.image_max_tokens = params.image_max_tokens;
+
+    const auto usage = mtmd_get_memory_usage(
+        params.mmproj.path.c_str(), mparams, /* allocation_free */ !params.mmproj_host_weights);
+    if (usage.backend_mem_usage.empty()) {
+        return;
+    }
+
+    if (params.moe_cache_size == 0) {
+        size_t mm_dev = 0;
+        for (const auto & [dev, size] : usage.backend_mem_usage) {
+            if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                mm_dev += size;
+            }
+        }
+        if (mm_dev > 0) {
+            common_set_env("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB", std::to_string((mm_dev >> 20) + 1));
+        }
+    }
+
+    if (params.fit_params) {
+        const auto target_devs = mtmd_cli_target_fit_devices(params);
+        for (const auto & [dev, size] : usage.backend_mem_usage) {
+            for (size_t i = 0; i < target_devs.size(); i++) {
+                if (target_devs[i] == dev && i < params.fit_params_target.size() && i < params.fit_params_mmproj.size()) {
+                    params.fit_params_target[i] += size;
+                    params.fit_params_mmproj[i] += size;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -540,6 +643,8 @@ int main(int argc, char ** argv) {
     }
 
     ggml_backend_load_all();
+
+    mtmd_cli_reserve_mmproj_vram(params);
 
     mtmd_cli_context ctx(params);
     LOG_INF("%s: loading model: %s\n", __func__, params.model.path.c_str());
