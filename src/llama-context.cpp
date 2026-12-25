@@ -18652,6 +18652,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         released_ub_loan = true;
     }
     detach_compute_borrower();
+    size_t nano_est_dsa_bytes = 0;
     if (nano_b1) {
         // Release any dual-prefill staging VRAM before B1 bulk streaming plans its macro-chunks.
         if (moe_dual_pf) {
@@ -18667,17 +18668,6 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         ggml_backend_sched_reset_compute(sched.get());
         sched_need_reserve = true;
         b1_trim_gpu_pools();
-        if (moe_cache && !moe_cache->suspended()) {
-            // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
-            // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
-            b1_ctx_moe_orig_size = moe_cache->kvtail_armed()
-                    ? moe_cache->size()
-                    : std::max(b1_ctx_moe_orig_size, moe_cache->size());
-            const size_t freed = moe_cache->suspend();
-            b1_ctx_moe_suspended = true;
-            LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
-                    __func__, freed / 1048576.0);
-        }
         // Pre-reserve estimated worst single-layer DSA scratch so the initial plan sizes macro-chunks cleanly
         // without wasting a re-plan. When LLAMA_NANO_IDX_PREFILL is active (default ON for ub > 16), the indexer
         // uses causal mrange + 32-row sub-tiled scoring + 1-bit packed mask (~1.25 GiB @ ub=4096 regardless of n_ctx)
@@ -18690,13 +18680,66 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         const char * idx_pf_env = getenv("LLAMA_NANO_IDX_PREFILL");
         const bool idx_pf_on = (idx_pf_env && idx_pf_env[0]) ? (atoi(idx_pf_env) != 0) : !ggml_defaults_legacy();
         const bool mrange_mu_blocked = cparams.kv_unified && cparams.n_seq_max > 1;
-        const size_t est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
+        nano_est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
             ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
-        b1->set_extra_keep(est_dsa_bytes);
+        if (moe_cache && !moe_cache->suspended()) {
+            // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
+            // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
+            b1_ctx_moe_orig_size = moe_cache->kvtail_armed()
+                    ? moe_cache->size()
+                    : std::max(b1_ctx_moe_orig_size, moe_cache->size());
+            const bool partial_on = !ggml_defaults_legacy() &&
+                    b1_ctx_env("LLAMA_NANO_B1_PARTIAL_SUSPEND", 1) != 0;
+            bool did_partial = false;
+            if (partial_on && moe_cache->elastic_capable()) {
+                size_t free_vram = 0, total_vram = 0;
+                for (ggml_backend_t be : backend_ptrs) {
+                    if (be == backend_tsplit_sampler) { continue; }
+                    auto dev = ggml_backend_get_device(be);
+                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+                        break;
+                    }
+                }
+                const size_t slot2 = 2 * b1->slot_bytes_total();
+                const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
+                const size_t carry_ub = max_ub_tok * (size_t) model.hparams.n_embd * (size_t) n_hc * sizeof(float);
+                const size_t n_carry_vram = std::clamp<size_t>(sizes.size(), 2u, 4u);
+                const size_t carry_need = n_carry_vram * carry_ub;
+                const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
+                const size_t safety = (size_t) 512 << 20;
+                const size_t total_need = slot2 + carry_need + nano_est_dsa_bytes + keep_free + safety;
+                const size_t need_from_cache = total_need > free_vram ? (total_need - free_vram) : 0;
+                const size_t cur_sz = moe_cache->size();
+                if (cur_sz > need_from_cache + ((size_t) 1024 << 20)) {
+                    const size_t keep_bytes = cur_sz - need_from_cache;
+                    const size_t freed = moe_cache->suspend_keep(keep_bytes);
+                    b1_ctx_moe_suspended = true;
+                    did_partial = true;
+                    LLAMA_LOG_INFO("%s: [NANO-B1] partial-suspended context MoE cache for layer-major prefill (freed %.1f MiB, kept %.1f MiB)\n",
+                            __func__, freed / 1048576.0, moe_cache->kept_bytes() / 1048576.0);
+                }
+            }
+            if (!did_partial) {
+                const size_t freed = moe_cache->suspend();
+                b1_ctx_moe_suspended = true;
+                LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
+                        __func__, freed / 1048576.0);
+            }
+        }
+        b1->set_extra_keep(nano_est_dsa_bytes);
     }
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
     if (nano_b1) {
+        b1->set_extra_keep(0);
+    }
+    if (!planned && nano_b1 && moe_cache && moe_cache->partial()) {
+        const size_t extra_freed = moe_cache->suspend();
+        LLAMA_LOG_WARN("%s: [NANO-B1] partial suspend insufficient for B1 plan; escalated to full suspend (+%.1f MiB freed)\n",
+                __func__, extra_freed / 1048576.0);
+        b1->set_extra_keep(nano_est_dsa_bytes);
+        planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
         b1->set_extra_keep(0);
     }
     pp_clock.mark("plan");
@@ -18779,6 +18822,20 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         b1_kv_outputs = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(n_tokens_all, n_outputs_all));
         const bool kv_scratch_wanted = b1_kv_scratch_enabled, lend_wanted = b1_lend_scratch;
         bool reserved = (b1->n_groups() == 1 || allow_multi_pass) && b1_reserve_legacy_layers(sizes, n_outputs_all);
+        if (!reserved && nano_b1 && moe_cache && moe_cache->partial()) {
+            b1->end(true);
+            const size_t extra_freed = moe_cache->suspend();
+            LLAMA_LOG_WARN("%s: [NANO-B1] partial suspend insufficient for legacy layer reserve; escalated to full suspend (+%.1f MiB freed)\n",
+                    __func__, extra_freed / 1048576.0);
+            b1->set_extra_keep(nano_est_dsa_bytes);
+            const bool replanned = b1->begin(sizes, group_ub, lend_cap, final_home, nullptr, lean_legacy);
+            b1->set_extra_keep(0);
+            if (replanned && (b1->n_groups() == 1 || allow_multi_pass)) {
+                b1_kv_scratch_enabled = kv_scratch_wanted && b1->n_groups() == 1;
+                b1_lend_scratch = lend_wanted && b1->n_groups() == 1;
+                reserved = b1_reserve_legacy_layers(sizes, n_outputs_all);
+            }
+        }
         // fork: the plan sizes carries and slots before the layer graph is measured. When the graph then lacks VRAM,
         // plan once more leaving that deficit free: the plan lends more resident experts (refilled after the prompt)
         // instead of allocating fresh VRAM. Opt-in: LLAMA_B1_REPLAN=1 (enabled automatically for Nano B1).
@@ -19474,15 +19531,49 @@ void llama_context::b1_cache_resume() {
             }
             if (moe_cache->suspended()) {
                 const int64_t t0 = ggml_time_us();
-                bool resumed = moe_cache->resume();
+                const bool was_partial = moe_cache->partial();
+                const size_t kept_before = was_partial ? moe_cache->kept_bytes() : 0;
+                llama_moe_cache::uploader async_up;
+                if (!ggml_defaults_legacy() && b1_ctx_env("LLAMA_NANO_B1_ASYNC_RESUME", 1) != 0) {
+                    ggml_backend_t gpu_be = nullptr;
+                    int n_gpu_be = 0;
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be == backend_tsplit_sampler) { continue; }
+                        auto dev = ggml_backend_get_device(be);
+                        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            gpu_be = be;
+                            ++n_gpu_be;
+                        }
+                    }
+                    if (n_gpu_be == 1 && gpu_be != nullptr) {
+                        ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu_be);
+                        async_up = [gpu_be, gpu_dev](const std::vector<llama_moe_cache::copy_op> & ops) -> bool {
+                            for (const auto & op : ops) {
+                                if (!op.dst || !op.dst->buffer) {
+                                    return false;
+                                }
+                                auto buft = ggml_backend_buffer_get_type(op.dst->buffer);
+                                if (ggml_backend_buft_get_device(buft) != gpu_dev) {
+                                    return false;
+                                }
+                            }
+                            for (const auto & op : ops) {
+                                ggml_backend_tensor_set_async(gpu_be, op.dst, op.src, op.offs, op.len);
+                            }
+                            ggml_backend_synchronize(gpu_be);
+                            return true;
+                        };
+                    }
+                }
+                bool resumed = moe_cache->resume(async_up);
                 if (!resumed) {
                     b1_trim_gpu_pools();
-                    resumed = moe_cache->resume();
+                    resumed = moe_cache->resume(async_up);
                 }
                 if (!resumed && moe_cache->size() > (size_t(256) << 20)) {
                     size_t target = (moe_cache->size() * 3) / 4;
                     for (int tries = 0; tries < 3 && !resumed && target >= (size_t(256) << 20); ++tries) {
-                        if (moe_cache->resize(target) && moe_cache->resume()) {
+                        if (moe_cache->resize(target) && moe_cache->resume(async_up)) {
                             resumed = true;
                             break;
                         }
@@ -19499,9 +19590,15 @@ void llama_context::b1_cache_resume() {
                     if (full_sz) {
                         b1_ctx_moe_orig_size = 0;
                     }
-                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
-                            __func__, now_sz / 1048576.0, full_sz ? "" : ", stepped down; will retry full size",
+                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s%s) in %.1f ms\n",
+                            __func__, now_sz / 1048576.0,
+                            was_partial ? " partial" : "",
+                            full_sz ? "" : ", stepped down; will retry full size",
                             (ggml_time_us() - t0) / 1000.0);
+                    if (was_partial && kept_before > 0) {
+                        LLAMA_LOG_INFO("%s: [NANO-B1] partial-resume preserved %.1f MiB mapped across prefill\n",
+                                __func__, kept_before / 1048576.0);
+                    }
                 } else {
                     b1_ctx_moe_resume_pending = true;
                     LLAMA_LOG_ERROR("%s: [NANO-B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
