@@ -179,8 +179,8 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
-    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool());
-    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3 };
+    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool());
+    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5 };
     const char * act[GGML_CUDA_AMP_FMT_COUNT] = {};
     for (int f = 1; f < GGML_CUDA_AMP_FMT_COUNT; ++f) {
         for (int i = 0; i < n && act[f] == nullptr; ++i) {

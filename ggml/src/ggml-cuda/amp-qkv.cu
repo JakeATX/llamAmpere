@@ -149,8 +149,8 @@ static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, 
 void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n, const ggml_cuda_amp_rope & rope) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
-    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool());
-    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3 };
+    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool());
+    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5 };
     const char * act[GGML_CUDA_AMP_FMT_COUNT] = {};
     for (int f = 1; f < GGML_CUDA_AMP_FMT_COUNT; ++f) {
         for (int i = 0; i < n && act[f] == nullptr; ++i) {
