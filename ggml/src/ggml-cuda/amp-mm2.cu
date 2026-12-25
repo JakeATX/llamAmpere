@@ -6,6 +6,14 @@
 #include <atomic>
 #include <cstdlib>
 
+template <typename T>
+static void amp_mm2_run(amp_mm_args a, const uint32_t blocks, cudaStream_t stream) {
+    CUDA_SET_SHARED_MEMORY_LIMIT(amp_mm2::kernel<T>, (int) sizeof(amp_mm2::smem<T>)); // per device
+    a.panel = 4;
+    amp_mm2::kernel<T><<<dim3(blocks, 1, 1), dim3(amp_mm2::NT, 1, 1), sizeof(amp_mm2::smem<T>), stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool ggml_cuda_amp_mm2_launch(const int device, const ggml_type type, amp_mm_args a, cudaStream_t stream) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_MM2");
@@ -13,14 +21,14 @@ bool ggml_cuda_amp_mm2_launch(const int device, const ggml_type type, amp_mm_arg
     }();
     // one block per SM: with less than four rounds over the card the last, partly filled one costs more than the larger block saves
     const int64_t blocks = (int64_t) ((a.m + amp_mm2::ROWS - 1)/amp_mm2::ROWS)*((a.n + amp_mm2::COLS - 1)/amp_mm2::COLS);
-    if (!on || type != GGML_TYPE_Q5_K || blocks < 4*(int64_t) ggml_cuda_info().devices[device].nsm) {
+    if (!on || a.m < amp_mm2::ROWS || a.n < amp_mm2::COLS || a.nbx > UINT32_MAX || blocks < 4*(int64_t) ggml_cuda_info().devices[device].nsm) {
         return false;
     }
-    using T = amp_mm_q5_k;
-    CUDA_SET_SHARED_MEMORY_LIMIT(amp_mm2::kernel<T>, (int) sizeof(amp_mm2::smem<T>)); // per device
-    a.panel = 4;
-    amp_mm2::kernel<T><<<dim3((uint32_t) blocks, 1, 1), dim3(amp_mm2::NT, 1, 1), sizeof(amp_mm2::smem<T>), stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
+    switch (type) {
+        case GGML_TYPE_Q4_K: amp_mm2_run<amp_mm_q4_k>(a, (uint32_t) blocks, stream); break;
+        case GGML_TYPE_Q5_K: amp_mm2_run<amp_mm_q5_k>(a, (uint32_t) blocks, stream); break;
+        default: return false;
+    }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MM2] prompt mat-mul with two groups of warps (first: %s, %d rows, %d columns, K %d); GGML_CUDA_AMP_MM2=0 turns it off\n",

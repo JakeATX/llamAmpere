@@ -1,5 +1,5 @@
 #pragma once
-// Prompt mat-mul of Q5_K weights on the int8 tensor cores of Ampere, for products with enough rows and columns to fill the card with larger
+// Prompt mat-mul of Q4_K and Q5_K weights on the int8 tensor cores of Ampere, for products with enough rows and columns to fill the card with larger
 // blocks (amp-mm2.cu decides): one block per SM computes 128 rows x 128 columns with 8 warps in two groups of 4, 32 rows x 64 columns per warp.
 // Same products, scales and sums as amp-mm-kernel.cuh, which it uses; per product it copies the weights half as often.
 //
@@ -8,7 +8,9 @@
 // Every K step of 128 values has four turns per group. The token also orders all other work, there is no block-wide barrier inside the loop:
 //   group 1, turn 0: copies the activation of the next step (both groups have left the step before), turn 2: unpacks its scales
 //   group 0, turn 1: copies the weights of the next step, turn 3: unpacks their scales
-// RTX 3090, 300 W: 6 to 11% less time than amp-mm-kernel.cuh for Q5_K with 5120 to 17408 rows, no difference for Q4_K.
+//   both, after turn 3: load the first fragments of the next step (turns 2 and 3 have made them visible), so the token is not held for loads (Q4_K)
+// A group's time per step is what limits the kernel (a scheduler has two warps), so every instruction outside the products and sums counts:
+// tiles are always full (the last ones move up and compute some rows or columns twice), the copies need no conditions and few additions.
 #include "amp-mm-kernel.cuh"
 
 namespace amp_mm2 {
@@ -22,6 +24,7 @@ template <typename T> struct smem {
     char     x[ST][ROWS][XP];
     char     y[ST][COLS][AMP_MM_YCHUNK];
     float    dx[ST][ROWS][4];
+    float    dy[ST][2][COLS/2][4]; // [32-value groups 0, 1 / 2, 3][column pair]: groups of the even column, of the odd one
     char     h[2][ROWS][T::hdr];
     uint32_t mn[2][ROWS][8]; // -dmin*m of 512 values, F16
     uint32_t sm[2][COLS][8]; // d*sum of 512 values, F16
@@ -34,12 +37,17 @@ AMP_MM_FN void cp_wait0() { asm volatile("cp.async.wait_group 0;" ::: "memory");
 #else
 AMP_MM_FN void cp_wait0() {}
 #endif
+AMP_MM_FN uint64_t mad(const uint32_t a, const uint32_t b, const uint64_t c) {
+    uint64_t r;
+    asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(a), "r"(b), "l"(c));
+    return r;
+}
 
 enum { TOK = 1 /* + group */ };
 
 template <typename T>
 __launch_bounds__(NT, 1)
-static __global__ void kernel(const amp_mm_args a) {
+static __global__ void kernel(const amp_mm_args a) { // a.m >= ROWS, a.n >= COLS
     extern __shared__ __align__(16) char mem[];
     smem<T> & S = *reinterpret_cast<smem<T> *>(mem);
     const int nk   = a.K/128;
@@ -49,52 +57,53 @@ static __global__ void kernel(const amp_mm_args a) {
     const int pan  = bid/(mt*a.panel);
     const int pw   = min(a.panel, nt - pan*a.panel);
     const int in   = bid - pan*mt*a.panel;
-    const int m0   = (in/pw)*ROWS;
-    const int n0   = (pan*a.panel + in%pw)*COLS;
+    const int m0   = min((in/pw)*ROWS, a.m - ROWS);
+    const int n0   = min((pan*a.panel + in%pw)*COLS, a.n - COLS);
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int grp  = tid >> 7, w = (tid >> 5) & 3, gt = tid & 127;
     const int g    = lane >> 2, q = lane & 3; // fragment layout of m16n8k*: rows g and g + 8, columns 2q and 2q + 1
-    const int nrow = min(a.m - m0, ROWS);
-    const int ncol = min(a.n - n0, COLS);
+    const uint32_t nbx = (uint32_t) a.nbx;
 
     // neighbouring threads copy neighbouring bytes
     const int r0 = gt >> 2, piece = 16*(gt & 3);
     auto copy_w = [&](const int kc) { // rows r0 + 32 i, group 0
-        const int half = kc & 1;
-        const char * p = a.x + (size_t) (m0 + r0)*a.nbx + (size_t) (kc >> 1)*T::block + piece;
-        char * const h = S.h[(kc >> 1) & 1][0], * const x = S.x[kc % ST][0];
+        const int      half = kc & 1, sp = (kc >> 1) & 1;
+        const uint64_t b    = mad(kc >> 1, T::block, (uint64_t) a.x);
+        const uint64_t p    = mad(m0 + r0, nbx, b);
         if (!half) {
+            const uint32_t h = (uint32_t) __cvta_generic_to_shared(S.h[sp][0]);
             if constexpr (T::hdr == 16) { // one row per thread
-                if (gt < nrow) {
-                    amp_mm_copy16((uint32_t) __cvta_generic_to_shared(h + 16*gt), a.x + (size_t) (m0 + gt)*a.nbx + (size_t) (kc >> 1)*T::block);
-                }
+                amp_mm_copy16(h + 16*gt, (const char *) mad(m0 + gt, nbx, b));
             } else {
+                if ((gt & 3) < T::hdr/16) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    if (r0 + 32*i < nrow && (gt & 3) < T::hdr/16) {
-                        amp_mm_copy16((uint32_t) __cvta_generic_to_shared(h + (r0 + 32*i)*T::hdr + piece), p + 32*i*a.nbx);
+                    for (int i = 0; i < 4; ++i) {
+                        amp_mm_copy16(h + (r0 + 32*i)*T::hdr + piece, (const char *) mad(32*i, nbx, p + piece));
                     }
                 }
             }
         }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (r0 + 32*i < nrow) {
-                amp_mm_copy16((uint32_t) __cvta_generic_to_shared(x + (r0 + 32*i)*XP + piece), p + 32*i*a.nbx + T::hdr + 64*half);
-            }
-        }
+        const uint32_t x = (uint32_t) __cvta_generic_to_shared(S.x[kc % ST][0]) + r0*XP + piece;
+        const uint64_t s = p + (uint32_t) (piece + 64*half);
+        amp_mm_copy16_at<T::hdr>(x - T::hdr, (const char *) s);
+        amp_mm_copy16_at<T::hdr>(x - T::hdr + 32*XP, (const char *) mad(32, nbx, s));
+        amp_mm_copy16_at<T::hdr>(x - T::hdr + 64*XP, (const char *) mad(64, nbx, s));
+        amp_mm_copy16_at<T::hdr>(x - T::hdr + 96*XP, (const char *) mad(96, nbx, s));
         amp_mm_commit();
     };
     auto copy_y = [&](const int kc) { // group 1
-        const char * p = a.y + ((size_t) kc*a.n + n0)*AMP_MM_YCHUNK + 16*gt;
-        char * const y = S.y[kc % ST][0] + 16*gt;
-#pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            if (16*gt + 2048*i < ncol*AMP_MM_YCHUNK) {
-                amp_mm_copy16((uint32_t) __cvta_generic_to_shared(y + 2048*i), p + 2048*i);
-            }
-        }
+        const char *   p = (const char *) mad((uint32_t) (kc*a.n + n0)*(AMP_MM_YCHUNK/16) + gt, 16, (uint64_t) a.y);
+        const uint32_t y = (uint32_t) __cvta_generic_to_shared(S.y[kc % ST][0]) + 16*gt;
+        amp_mm_copy16_at<0*2048>(y, p);
+        amp_mm_copy16_at<1*2048>(y, p);
+        amp_mm_copy16_at<2*2048>(y, p);
+        amp_mm_copy16_at<3*2048>(y, p);
+        amp_mm_copy16_at<4*2048>(y, p);
+        amp_mm_copy16_at<5*2048>(y, p);
+        amp_mm_copy16_at<6*2048>(y, p);
+        amp_mm_copy16_at<7*2048>(y, p);
+        amp_mm_copy16_at<8*2048>(y, p);
         amp_mm_commit();
     };
     auto scales_w = [&](const int kc) {
@@ -117,9 +126,10 @@ static __global__ void kernel(const amp_mm_args a) {
         }
     };
     auto scales_y = [&](const int kc) {
-        char * const yr = S.y[kc % ST][gt];
-        const uint4  u  = *(const uint4 *) yr;
-        *(float4 *) yr = make_float4(amp_mm_half0(u.x), amp_mm_half0(u.y), amp_mm_half0(u.z), amp_mm_half0(u.w));
+        const uint4 u = *(const uint4 *) S.y[kc % ST][gt];
+        float * const d = S.dy[kc % ST][0][gt >> 1] + 2*(gt & 1);
+        *(float2 *) d              = make_float2(amp_mm_half0(u.x), amp_mm_half0(u.y));
+        *(float2 *) (d + 2*COLS)   = make_float2(amp_mm_half0(u.z), amp_mm_half0(u.w));
         *(uint2 *) (S.sm[(kc >> 2) & 1][gt] + 2*(kc & 3)) = make_uint2(__byte_perm(u.x, u.y, 0x7632), __byte_perm(u.z, u.w, 0x7632));
     };
 
@@ -147,46 +157,47 @@ static __global__ void kernel(const amp_mm_args a) {
     int bias[4];
     asm volatile("mov.b32 %0, 0x4B400000; mov.b32 %1, 0x4B400000; mov.b32 %2, 0x4B400000; mov.b32 %3, 0x4B400000;"
         : "=r"(bias[0]), "=r"(bias[1]), "=r"(bias[2]), "=r"(bias[3]));
-    // The conditions of these are always true: branches keep the assembler from moving products over the barriers
+    // The condition of the products is always true: a branch keeps the assembler from moving them over the barrier before them. The token leaves
+    // with a value that depends on one of the products (the sign of 1.5*2^23 + sum, zero), so it cannot leave before that one is done
     auto take = [&]() { if (a.K > 0) { bar_sync(TOK + grp, NT); } };
-    auto pass = [&]() { if (a.m > 0) { bar_arrive(TOK + 1 - grp, NT); } };
+    auto pass = [&](const uint32_t dep) { bar_arrive(TOK + 1 - grp + (dep >> 31), NT); };
     if (grp == 1) {
         bar_arrive(TOK, NT); // group 0 starts
     }
+    typename T::state hs[2];
+    uint32_t fa[2][2][4]; // [low / high 32 values][t]
+    uint32_t fb[8][4];    // both 32-value groups of a pair of phases
+    auto load = [&](const int kc, const int jj) {
+        const char * const xs = S.x[kc % ST][w*32];
+        const char * const ys = S.y[kc % ST][64*grp];
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            if (jj == 0) {
+                T::begin(hs[t], S.h[(kc >> 1) & 1][w*32 + 16*t], lane, kc & 1);
+            }
+            uint32_t r[4];
+            amp_mm_ldmatrix(r, xs + (16*t + (lane & 15))*XP + 32*jj + (lane & 16));
+            T::frag(fa[0][t], fa[1][t], r, hs[t], jj);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            amp_mm_ldmatrix(fb[j], ys + (8*j + (lane & 7))*AMP_MM_YCHUNK + 16 + 64*jj + 16*(lane >> 3));
+        }
+    };
+    constexpr bool ahead = T::hdr == 16; // Q5_K has a third load per fragment, there the registers are worth more
+    if (ahead) {
+        load(0, 0);
+    }
     for (int kc = 0; kc < nk; ++kc) {
-        const int st = kc % ST, half = kc & 1, sp = (kc >> 1) & 1, mb = (kc >> 2) & 1;
-        const char * const xs = S.x[st][w*32];
-        const char * const ys = S.y[st][64*grp];
+        const int st = kc % ST, mb = (kc >> 2) & 1;
         const bool more = kc + 1 < nk;
-        typename T::state hs[2];
-        uint32_t fa[2][2][4]; // [low / high 32 values][t]
-        uint32_t fb[8][4];    // both 32-value groups of a pair of phases
-        float2   dy[8][2];
+        float4   dy[8];
         float2   dw[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int jj = i >> 1, p = i & 1;
-            // group 0 sees what group 1 wrote only after its token: in phase 0 the fragments are loaded after it
-            if (i == 0) {
-                take();
-#pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    T::begin(hs[t], S.h[sp][w*32 + 16*t], lane, half);
-                }
-            }
-            if (p == 0) {
-#pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    uint32_t r[4];
-                    amp_mm_ldmatrix(r, xs + (16*t + (lane & 15))*XP + 32*jj + (lane & 16));
-                    T::frag(fa[0][t], fa[1][t], r, hs[t], jj);
-                }
-            }
-            if (p == 0) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    amp_mm_ldmatrix(fb[j], ys + (8*j + (lane & 7))*AMP_MM_YCHUNK + 16 + 64*jj + 16*(lane >> 3));
-                }
+            if (i == 2) {
+                load(kc, 1);
             }
             if (i == 2 && grp == 1 && more) {
                 cp_wait0();
@@ -194,27 +205,21 @@ static __global__ void kernel(const amp_mm_args a) {
             if (i == 3 && grp == 0 && more) {
                 cp_wait0();
             }
-            if (i != 0) {
-                take();
+            take();
+            if (i == 0 && !ahead) {
+                load(kc, 0);
             }
-            auto products = [&](const int j0, const int j1) {
+            if (a.n > 0) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    if (j < j0 || j >= j1) {
-                        continue;
-                    }
 #pragma unroll
                     for (int t = 0; t < 2; ++t) {
                         amp_mm_mma_i8(c[t][j], fa[p][t], fb[j][2*p], fb[j][2*p + 1], bias);
                     }
+                    if (j == 7 - EARLY) {
+                        pass(c[1][2][0]);
+                    }
                 }
-            };
-            if (a.n > 0) {
-                products(0, 8 - EARLY);
-            }
-            pass();
-            if (a.nbx > 0) {
-                products(8 - EARLY, 8);
             }
             if (more) {
                 if (i == 0 && grp == 1) {
@@ -237,8 +242,7 @@ static __global__ void kernel(const amp_mm_args a) {
                 }
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    dy[j][0] = *(const float2 *) (ys + (8*j + 2*q)*AMP_MM_YCHUNK     + 8*jj);
-                    dy[j][1] = *(const float2 *) (ys + (8*j + 2*q + 1)*AMP_MM_YCHUNK + 8*jj);
+                    dy[j] = *(const float4 *) S.dy[st][jj][32*grp + 4*j + q];
                 }
             }
             float dx[4], cx[4];
@@ -249,8 +253,8 @@ static __global__ void kernel(const amp_mm_args a) {
             }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const float y0 = p ? dy[j][0].y : dy[j][0].x;
-                const float y1 = p ? dy[j][1].y : dy[j][1].x;
+                const float y0 = p ? dy[j].y : dy[j].x;
+                const float y1 = p ? dy[j].w : dy[j].z;
 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
                     float * s = sum[t][j];
@@ -289,7 +293,12 @@ static __global__ void kernel(const amp_mm_args a) {
                     }
                 }
             }
-            pass();
+            if (a.nbx > 0) {
+                pass(0);
+            }
+        }
+        if (more && ahead) {
+            load(kc + 1, 0);
         }
     }
     if (grp == 0) {
@@ -304,9 +313,7 @@ static __global__ void kernel(const amp_mm_args a) {
             for (int l = 0; l < 4; ++l) {
                 const int r = w*32 + 16*t + g + 8*(l >> 1);
                 const int cc = 64*grp + 8*j + 2*q + (l & 1);
-                if (r < nrow && cc < ncol) {
-                    a.dst[(size_t) (n0 + cc)*a.ld + m0 + r] = sum[t][j][l];
-                }
+                a.dst[(size_t) (n0 + cc)*a.ld + m0 + r] = sum[t][j][l];
             }
         }
     }
