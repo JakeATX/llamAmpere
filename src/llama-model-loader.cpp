@@ -2634,6 +2634,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            if (!buft && no_alloc) {
+                // a measurement only counts bytes: the memory fit probes layer splits that leave layers on the CPU, also
+                // for weight types the CPU cannot run; a real load still refuses them
+                buft = ggml_backend_cpu_buffer_type();
+            }
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
