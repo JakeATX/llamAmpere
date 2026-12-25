@@ -4697,6 +4697,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ));
         add_opt(common_arg(
+            {"--moe-warmboot-profile"}, "PATH|auto|off",
+            "MoE cache: persistent hot-expert warm-boot profile (default: auto; disabled when LLAMA_ARG_NO_CACHE_DISK=1 unless explicitly set; PATH selects a profile file, off disables)",
+            [](common_params &, const std::string & value) {
+                common_set_env("LLAMA_MOE_WARMBOOT_PROFILE", value);
+            }
+        ).set_env("LLAMA_MOE_WARMBOOT_PROFILE"));
+        add_opt(common_arg(
             {"--moe-cache-split"}, "minimax|sched",
             "MoE cache: choose the CPU/PCIe split of the misses from measured costs (needs --moe-cache-cpu-share > 0)",
             [](common_params &, const std::string & value) {

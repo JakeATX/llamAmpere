@@ -69,6 +69,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory.cpp
     llama-moe-cache.cpp
     llama-moe-cache-policy.cpp
+    llama-moe-warmboot-profile.cpp
     llama-moe-ramlock.cpp
     llama-moe-prefetch.cpp
     llama-moe-onegraph.cpp

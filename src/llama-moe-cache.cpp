@@ -4,6 +4,7 @@
 #include "llama-moe-kvtail.h"
 #include "llama-kv-moe-lend.h"
 #include "llama-moe-cache-policy.h"
+#include "llama-moe-warmboot-profile.h"
 #include "llama-moe-ramlock.h"
 #include "llama-moe-reserve.h"
 #include "llama-moe-prefetch.h"
@@ -1020,9 +1021,10 @@ struct llama_moe_cache::impl {
     bool    cal_alloc  = false; // the banks are allocated (not a dry run)
 
     // fork (INKCACHEUX): GS1 controls, GS4 heat profile, #249/GS9 miss split, GS8 boundary (llama-moe-cache-policy.h)
-    llama_moe_cache_controls ux;
-    llama_moe_cache_heat     heat;
-    llama_moe_split_policy   split;
+    llama_moe_cache_controls   ux;
+    llama_moe_cache_heat       heat;
+    llama_moe_warmboot_profile warmboot;
+    llama_moe_split_policy     split;
     stats req_small, req_large; // stats at the previous request end
     // fork (NVMETIER, LLAMA_MOE_NVME_TIER=1): the uploads read the host experts from the RAM tier, which reads the
     // missing ones from the model file; nullptr (the default) reads them from the mapping as before
@@ -2649,10 +2651,11 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        og_init(model, no_alloc);
+        warmboot_init(model, no_alloc);
         if (prior_on && !no_alloc) {
             cache_prior_refresh_all(true);
         }
-        og_init(model, no_alloc);
     }
 
     // fork (ONEGRAPH): one or more devices (-sm layer), every active group sized with one expert count,
@@ -3402,6 +3405,9 @@ struct llama_moe_cache::impl {
             if (!replay_capture && heat.on() && llama_moe_og_should_observe_heat(exact_exec, plan_tok)) {
                 heat.observe(ci, dev.og_ids.data(), dev.og_ids.size());
                 heat.add_rows(ci, plan_tok);
+            }
+            if (!replay_capture && warmboot.active() && llama_moe_og_should_observe_heat(exact_exec, plan_tok)) {
+                warmboot.observe(ci, dev.og_ids.data(), dev.og_ids.size(), plan_tok);
             }
         }
         ggml_h2d_budget_demand(bytes); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
@@ -4323,14 +4329,19 @@ struct llama_moe_cache::impl {
                         dev_og->mark_dirty();
                     }
                 }
-                if (heat.on()) {
+                if (heat.on() || warmboot.active()) {
                     std::lock_guard<std::mutex> slk(stats_mu);
                     for (const auto & st : group_steps[ig]) {
                         const int32_t pfx   = std::clamp(st.n_skip_prefix, 0, st.n_rows);
                         const int32_t k_acc = std::clamp(n_accepted_rows, 0, st.n_rows - pfx);
                         if (k_acc > 0 && st.ids != nullptr && st.n_used > 0) {
-                            heat.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used);
-                            heat.add_rows(st.ci, k_acc);
+                            if (heat.on()) {
+                                heat.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used);
+                                heat.add_rows(st.ci, k_acc);
+                            }
+                            if (warmboot.active()) {
+                                warmboot.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used, k_acc);
+                            }
                         }
                     }
                 }
@@ -4442,14 +4453,19 @@ struct llama_moe_cache::impl {
                         dev_og->mark_dirty();
                     }
                 }
-                if (heat.on() && !group_steps[ig].empty()) {
+                if ((heat.on() || warmboot.active()) && !group_steps[ig].empty()) {
                     std::lock_guard<std::mutex> slk(stats_mu);
                     for (const auto & st : group_steps[ig]) {
                         const int32_t pfx   = std::clamp(st.n_skip_prefix, 0, st.n_rows);
                         const int32_t k_acc = std::clamp(n_accepted_rows, 0, st.n_rows - pfx);
                         if (k_acc > 0 && st.ids != nullptr && st.n_used > 0) {
-                            heat.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used);
-                            heat.add_rows(st.ci, k_acc);
+                            if (heat.on()) {
+                                heat.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used);
+                                heat.add_rows(st.ci, k_acc);
+                            }
+                            if (warmboot.active()) {
+                                warmboot.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used, k_acc);
+                            }
                         }
                     }
                 }
@@ -5169,6 +5185,14 @@ struct llama_moe_cache::impl {
         if (heat.on()) {
             std::lock_guard<std::mutex> slk(stats_mu);
             heat.save();
+        }
+        if (warmboot.active()) {
+            llama_moe_warmboot_snapshot wb_snap;
+            {
+                std::lock_guard<std::mutex> slk(stats_mu);
+                wb_snap = warmboot.snapshot_session();
+            }
+            warmboot.save_snapshot(wb_snap);
         }
         if (trace != nullptr) {
             fclose(trace);
@@ -5911,10 +5935,15 @@ struct llama_moe_cache::impl {
         if (split_on) {
             split.record(cpu.size(), fills.size());
         }
-        if (!copy_replay_capture && heat.on() && sel->src[0]->ne[1] <= 8) {
+        if (!copy_replay_capture && (heat.on() || warmboot.active()) && sel->src[0]->ne[1] <= 8) {
             std::lock_guard<std::mutex> slk(stats_mu);
-            heat.observe(ci, ids.data(), ids.size()); // fork (INKCACHEUX) GS4: decode rows only
-            heat.add_rows(ci, sel->src[0]->ne[1]);
+            if (heat.on()) {
+                heat.observe(ci, ids.data(), ids.size()); // fork (INKCACHEUX) GS4: decode rows only
+                heat.add_rows(ci, sel->src[0]->ne[1]);
+            }
+            if (warmboot.active()) {
+                warmboot.observe(ci, ids.data(), ids.size(), sel->src[0]->ne[1]);
+            }
         }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
@@ -7858,6 +7887,199 @@ struct llama_moe_cache::impl {
         slot_invariant_check("heat");
     }
 
+    // Persistent hot-expert warm-boot profile: runs after og_init() so host experts are already pinned
+    // when ONEGRAPH is active, enabling full-speed bulk async pinned DMA transfers into GPU banks.
+    void warmboot_init(const llama_model & model, bool no_alloc) {
+        if (no_alloc || groups.empty() || ep2) {
+            return;
+        }
+        const char * seed_env = getenv("LLAMA_MOE_CACHE_SEED");
+        const char * heat_env = getenv("LLAMA_MOE_CACHE_HEAT");
+        bool any_filled = false;
+        for (const group & g : groups) {
+            if (g.lru.n_filled > 0) {
+                any_filled = true;
+                break;
+            }
+        }
+        const bool has_conflict = warm_conflict || any_filled ||
+                (seed_env && seed_env[0]) || (heat_env && heat_env[0]);
+
+        llama_moe_warmboot_identity id;
+        id.arch_id        = (uint32_t) model.arch;
+        id.n_model_layers = (uint32_t) n_model_layers;
+        id.n_cache_layers = (uint32_t) layers.size();
+        id.n_expert_total = (uint32_t) model.hparams.n_expert;
+        id.layer_n_expert.assign(layers.size(), 0u);
+
+        llama_moe_warmboot_fingerprint_builder fp;
+        fp.add_model_meta(id.arch_id, model.arch_name(), id.n_model_layers, id.n_cache_layers,
+                id.n_expert_total, (uint32_t) n_expert_used, (uint32_t) model.ftype(), (uint64_t) model.size());
+        for (size_t cil = 0; cil < layers.size(); ++cil) {
+            if (layers[cil].ig < 0 || canon[cil] != (int32_t) cil) {
+                continue;
+            }
+            const group & g = groups[layers[cil].ig];
+            if (g.n_slots == 0 || g.lru.n_expert <= 0) {
+                continue;
+            }
+            id.layer_n_expert[cil] = (uint32_t) g.lru.n_expert;
+            for (const ggml_tensor * t : layers[cil].experts) {
+                if (t == nullptr) {
+                    continue;
+                }
+                const bool can_sample = ram_tier == nullptr && nvme == nullptr && t->data != nullptr &&
+                        t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
+                const size_t nbytes = ggml_nbytes(t);
+                fp.add_tensor_desc((int32_t) cil, t->name, (int32_t) t->type, t->ne,
+                        (uint64_t) t->nb[2], (uint64_t) nbytes,
+                        can_sample ? t->data : nullptr, can_sample ? nbytes : 0);
+            }
+        }
+        id.fingerprint = fp.finish();
+
+        const llama_moe_warmboot_config cfg = llama_moe_warmboot_config::resolve_from_env(
+                id.fingerprint, has_conflict, det_on);
+        if (!warmboot.init(id, cfg)) {
+            return;
+        }
+        if (!warmboot.load()) {
+            return;
+        }
+
+        const int64_t t0_us = ggml_time_us();
+        size_t n_warm = 0;
+        size_t bytes  = 0;
+        std::vector<uint8_t> dev_async_dirty(devices.size(), 0u);
+
+        for (group & g : groups) {
+            moe_cache_lru & lru = g.lru;
+            if (g.n_slots == 0 || lru.n_filled > 0 || lru.n_expert <= 0) {
+                continue;
+            }
+            std::vector<int32_t> canon_layers;
+            canon_layers.reserve(g.layers.size());
+            for (int32_t il : g.layers) {
+                if (canon[il] == il && lru.slot_map[il] != nullptr) {
+                    canon_layers.push_back(il);
+                }
+            }
+            if (canon_layers.empty()) {
+                continue;
+            }
+            // Seed LFU/CRF scores for every expert with nonzero profile frequency so initial
+            // eviction ordering reflects cross-session usage from the very first token.
+            for (int32_t il : canon_layers) {
+                for (int32_t e = 0; e < lru.n_expert; ++e) {
+                    const float sc = warmboot.loaded_score(il, e);
+                    if (sc > 0.0f) {
+                        const int32_t key = lru.make_key(il, e);
+                        lru.crf[key]      = llama_moe_warmboot_profile::score_to_initial_crf(sc, moe_cache_lru::crf_half_life);
+                        lru.last_use[key] = -1;
+                    }
+                }
+            }
+
+            const std::vector<llama_moe_warmboot_plan_entry> ranked = warmboot.select_group_top_k(canon_layers, g.n_slots);
+            if (ranked.empty()) {
+                continue;
+            }
+
+            // Place selected experts in ascending (layer, expert) order so contiguous experts
+            // coalesce into large bulk pinned DMA transfers into the GPU bank.
+            std::vector<int32_t> keep;
+            keep.reserve(ranked.size());
+            for (const auto & entry : ranked) {
+                keep.push_back(lru.make_key(entry.layer, entry.expert));
+            }
+            std::sort(keep.begin(), keep.end());
+
+            for (size_t s = 0; s < keep.size(); ++s) {
+                const int32_t key = keep[s];
+                lru.key_of[s] = key;
+                lru.slot_map[lru.key_layer(key)][lru.key_expert(key)] = (int32_t) s;
+            }
+            // Insert into LRU lists coldest-first so head[c] holds the coldest pre-populated expert.
+            for (size_t i = ranked.size(); i-- > 0; ) {
+                const int32_t key  = lru.make_key(ranked[i].layer, ranked[i].expert);
+                const int32_t slot = lru.slot_map[ranked[i].layer][ranked[i].expert];
+                if (lru.arc_enabled) {
+                    const int dst_list = lru.crf[key] >= 2.0f ? moe_cache_lru::ARC_LIST_T2 : moe_cache_lru::ARC_LIST_T1;
+                    lru.move(slot, dst_list);
+                } else {
+                    lru.move(slot, lru.class_of(key));
+                }
+            }
+            lru.n_filled = (int32_t) keep.size();
+            if (lru.arc_enabled) {
+                lru.arc_sync_lengths_force();
+            }
+
+            ggml_backend_t dev_backend = devices[g.id].backend;
+            for (size_t s = 0; s < keep.size(); ) {
+                const int32_t key = keep[s];
+                const int32_t il  = lru.key_layer(key);
+                const int32_t e   = lru.key_expert(key);
+                size_t n = 1;
+                while (s + n < keep.size() && keep[s + n] == key + (int32_t) n && lru.key_layer(key + (int32_t) n) == il) {
+                    n++;
+                }
+                const layer & l = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+                    for (size_t k = 0; k < n; ) {
+                        if (ram_tier != nullptr) {
+                            ram_tier_upload_expert(nullptr, bank, w, e + (int32_t) k, (int32_t) (s + k), false);
+                            bytes += expert_size;
+                            k++;
+                        } else if (nvme != nullptr) {
+                            ggml_backend_tensor_set(bank, host_src(w, (size_t) (e + k) * w->nb[2], expert_size),
+                                    (s + k) * expert_size, expert_size);
+                            bytes += expert_size;
+                            k++;
+                        } else {
+                            const size_t run = w->nb[2] == expert_size ? n - k : 1;
+                            const uint8_t * src = (const uint8_t *) w->data + (size_t) (e + k) * w->nb[2];
+                            if (tsplit) {
+                                ggml_backend_tensor_set(bank, src, (s + k) * expert_size, run * expert_size);
+                            } else {
+                                ggml_backend_tensor_set_async(dev_backend, bank, src, (s + k) * expert_size, run * expert_size);
+                                dev_async_dirty[g.id] = 1u;
+                            }
+                            bytes += run * expert_size;
+                            k += run;
+                        }
+                    }
+                }
+                s += n;
+            }
+            n_warm += keep.size();
+        }
+
+        for (size_t dev_i = 0; dev_i < devices.size(); ++dev_i) {
+            if (dev_async_dirty[dev_i]) {
+                ggml_backend_synchronize(devices[dev_i].backend);
+            }
+        }
+        if (n_warm > 0) {
+            prior_dirty_all = true;
+            for (auto & dev_og : og_devs) {
+                if (dev_og) {
+                    dev_og->mark_dirty();
+                }
+            }
+            slot_invariant_check("warmboot");
+            const double elapsed_ms = (double) (ggml_time_us() - t0_us) / 1000.0;
+            LLAMA_LOG_INFO("%s: [WARMBOOT] loaded %s (sessions=%llu, rows=%llu): pre-populated %zu experts (%.2f MiB) in %.1f ms\n",
+                    __func__, warmboot.path().c_str(),
+                    (unsigned long long) warmboot.loaded_sessions(),
+                    (unsigned long long) warmboot.loaded_total_rows(),
+                    n_warm, bytes / 1048576.0, elapsed_ms);
+        }
+    }
+
     // fork (INKCACHEUX) GS8: a decode step has been submitted; run the window work now, while the device computes the
     // tail of the step, instead of at the first lookup of the next step. Same decisions: nothing plans in between.
     // The bank writes queue on the device stream behind the step that is still running.
@@ -8049,23 +8271,34 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        std::lock_guard<std::mutex> stats_lk(stats_mu);
-        if (ux.req_stats) {
-            auto line = [](const char * name, const stats & now, stats & prev) {
-                const size_t hits = now.hits - prev.hits, misses = now.misses - prev.misses;
-                const size_t cpu  = now.cpu - prev.cpu, bytes = now.bytes - prev.bytes;
-                prev = now;
-                if (hits + misses == 0) {
-                    return;
-                }
-                LLAMA_LOG_WARN("llama_moe_cache: request %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
-                        name, hits, misses, cpu, 100.0*hits/(hits + misses), bytes/1024.0/1024.0);
-            };
-            line("decode", stats_small, req_small);
-            line("prompt", stats_large, req_large);
+        llama_moe_warmboot_snapshot wb_snap;
+        bool wb_try_save = false;
+        {
+            std::lock_guard<std::mutex> stats_lk(stats_mu);
+            if (ux.req_stats) {
+                auto line = [](const char * name, const stats & now, stats & prev) {
+                    const size_t hits = now.hits - prev.hits, misses = now.misses - prev.misses;
+                    const size_t cpu  = now.cpu - prev.cpu, bytes = now.bytes - prev.bytes;
+                    prev = now;
+                    if (hits + misses == 0) {
+                        return;
+                    }
+                    LLAMA_LOG_WARN("llama_moe_cache: request %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
+                            name, hits, misses, cpu, 100.0*hits/(hits + misses), bytes/1024.0/1024.0);
+                };
+                line("decode", stats_small, req_small);
+                line("prompt", stats_large, req_large);
+            }
+            if (heat.on()) {
+                heat.maybe_save();
+            }
+            if (warmboot.active()) {
+                wb_snap = warmboot.snapshot_session();
+                wb_try_save = true;
+            }
         }
-        if (heat.on()) {
-            heat.maybe_save();
+        if (wb_try_save) {
+            warmboot.maybe_save_snapshot(wb_snap);
         }
     }
 };
