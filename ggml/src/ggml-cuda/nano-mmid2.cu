@@ -9,6 +9,7 @@
 
 #include "nano-mmid2.cuh"
 #include "nano-aif25-fast.cuh"
+#include "nano-mxfp4-fast.cuh"
 #include "nano-mmid2-common.h"
 #include "mmid-mxfp4-down.cuh"
 #include "ggml-defaults.h"
@@ -861,6 +862,9 @@ static bool nano_mmid2_launch_mxfp4_small(
     cudaStream_t stream   = ctx.stream();
 
     if (nb == 24) {
+        if (ggml_cuda_nano_mxfp4_up_preq_try(ctx, src0, src1, ids, dst, multi_tok)) {
+            return true;
+        }
         const dim3 grid((unsigned) ((M + 31) / 32), (unsigned) n_routes);
         if (multi_tok) {
             static std::atomic<uint32_t> co{0};
