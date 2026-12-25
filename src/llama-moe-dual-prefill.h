@@ -269,10 +269,12 @@ public:
     }
 
     // Crossover threshold: prompts with n_tokens < max_tokens() use dual-engine interactive prefill;
-    // prompts with n_tokens >= max_tokens() hand off cleanly to B1 layer-major bulk streaming.
+    // prompts with n_tokens >= max_tokens() hand off cleanly to B1 layer-major bulk streaming
+    // (empirically measured on RTX 3090: dual-prefill wins 1.5x-2.3x on 1.5K-4K, while single-pass
+    // partial-suspend B1 wins at >= 4.6K where multi-chunk dual-prefill would re-stream RAM experts).
     static int64_t max_tokens() {
         const char * e = std::getenv("LLAMA_NANO_DUAL_PREFILL_MAX_TOKENS");
-        const int64_t v = (e && *e) ? std::atoll(e) : 16384;
+        const int64_t v = (e && *e) ? std::atoll(e) : 4608;
         return std::max<int64_t>(min_tokens(), v);
     }
 

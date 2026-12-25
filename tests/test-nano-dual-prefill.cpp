@@ -181,8 +181,8 @@ static void test_config_and_crossover() {
 
     CHECK(llama_moe_dual_prefill::enabled(), "LLAMA_NANO_DUAL_PREFILL must default ON");
     CHECK(llama_moe_dual_prefill::min_tokens() == 128, "default min_tokens must be 128");
-    CHECK(llama_moe_dual_prefill::max_tokens() == 16384, "default max_tokens crossover must be 16384");
-    CHECK(llama_moe_dual_prefill::b1_crossover_tokens(512) == 16384, "B1 crossover must raise to 16384 when enabled");
+    CHECK(llama_moe_dual_prefill::max_tokens() == 4608, "default max_tokens crossover must be 4608");
+    CHECK(llama_moe_dual_prefill::b1_crossover_tokens(512) == 4608, "B1 crossover must raise to 4608 when enabled");
 
     set_env_var("LLAMA_NANO_DUAL_PREFILL", "0");
     CHECK(!llama_moe_dual_prefill::enabled(), "LLAMA_NANO_DUAL_PREFILL=0 must disable");

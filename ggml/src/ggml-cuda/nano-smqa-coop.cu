@@ -734,7 +734,7 @@ bool ggml_cuda_nano_smqa_coop_try(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
 
     if (!g_coop_logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("[NANO-SMQA-COOP] cooperative SMEM MQA tile sharing engaged (device=%d, T=%d, ns=%d, topk=%d, kv=%s, sj_body=%d)\n",
+        GGML_LOG_WARN("[NANO-SMQA-COOP] cooperative SMEM MQA tile sharing engaged (device=%d, T=%d, ns=%d, topk=%d, kv=%s, sj_body=%d)\n",
                 ctx.device, T, ns, topk, ggml_type_name(k->type), body != nullptr ? 1 : 0);
     }
     g_coop_runs.fetch_add(1, std::memory_order_relaxed);

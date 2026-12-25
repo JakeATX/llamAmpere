@@ -908,7 +908,7 @@ static bool fr_mm_eligible(const ggml_backend_cuda_context & ctx, const ggml_ten
 static void fr_log_once() {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("[NANO-FUSED-ROUTER] engaged (LLAMA_NANO_FUSED_ROUTER=1): fused router (512) + latent_down (768) dual projection active for K=3072, T=1..8\n");
+        GGML_LOG_WARN("[NANO-FUSED-ROUTER] engaged (LLAMA_NANO_FUSED_ROUTER=1): fused router (512) + latent_down (768) dual projection active for K=3072, T=1..8\n");
     }
 }
 

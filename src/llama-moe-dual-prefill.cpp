@@ -1645,10 +1645,16 @@ struct gpu_chunk_workspace {
             buft_host = ggml_backend_cpu_buffer_type();
         }
 
-        // Check free VRAM and size workspace conservatively (leave >= 256 MiB margin on GPU).
+        // Check free VRAM and size workspace conservatively respecting the 24 GB (23,552 MiB) hard cap.
         size_t free_mem = 0, total_mem = 0;
         ggml_backend_dev_memory(dev, &free_mem, &total_mem);
-        const size_t safety_margin = (size_t) 256 << 20;
+        size_t avail_mem = free_mem;
+        const size_t cap_24g = (size_t) 23552 << 20;
+        if (total_mem > cap_24g) {
+            const size_t used_mem = (total_mem > free_mem) ? (total_mem - free_mem) : 0;
+            avail_mem = (cap_24g > used_mem) ? (cap_24g - used_mem) : 0;
+        }
+        const size_t safety_margin = (size_t) 384 << 20;
 
         L = l_dim;
         Fx = fx_dim;
@@ -1670,19 +1676,19 @@ struct gpu_chunk_workspace {
         };
 
         if (free_mem > 0) {
-            while (max_chunk_pairs > 512 && est_vram() + safety_margin > free_mem) {
+            while (max_chunk_pairs > 512 && est_vram() + safety_margin > avail_mem) {
                 max_chunk_pairs /= 2;
             }
-            while (n_banks > 2 && est_vram() + safety_margin > free_mem) {
+            while (n_banks > 2 && est_vram() + safety_margin > avail_mem) {
                 --n_banks;
             }
-            while (bank_exp > 4 && est_vram() + safety_margin > free_mem) {
+            while (bank_exp > 4 && est_vram() + safety_margin > avail_mem) {
                 bank_exp /= 2;
                 bank_bytes = align_up_sz(max_exp_pair_bytes * (size_t) bank_exp + 1024u, 512u);
             }
-            if (est_vram() + (size_t(128) << 20) > free_mem) {
-                LLAMA_LOG_WARN("%s: [NANO-DUAL-PF] insufficient free VRAM (%.1f MiB free, need %.1f MiB): declining\n",
-                        __func__, free_mem / 1048576.0, est_vram() / 1048576.0);
+            if (est_vram() + (size_t(128) << 20) > avail_mem) {
+                LLAMA_LOG_WARN("%s: [NANO-DUAL-PF] insufficient cap-budget VRAM (%.1f MiB avail under cap, %.1f MiB free, need %.1f MiB): declining\n",
+                        __func__, avail_mem / 1048576.0, free_mem / 1048576.0, est_vram() / 1048576.0);
                 return false;
             }
         }
@@ -2740,7 +2746,7 @@ struct llama_moe_dual_prefill::impl {
         if (!engaged_log) {
             engaged_log = true;
             const auto & c0 = ld.buckets[0].cost;
-            LLAMA_LOG_INFO("%s: [NANO-DUAL-PF] calibrated & engaged: pcie=%.1f GB/s, cpu_threads=%d (isa=%s, ext_cpu=%s), "
+            LLAMA_LOG_WARN("%s: [NANO-DUAL-PF] calibrated & engaged: pcie=%.1f GB/s, cpu_threads=%d (isa=%s, ext_cpu=%s), "
                            "ring=%dx%d, b0(dma=%.0fus tc=%.0fus cpu_exp=%.0fus cpu_pair=%.2fus), "
                            "regime=[%lld..%lld), max_ub=%u\n",
                     __func__, pcie_gbps, cpu_pool->num_threads(), isa_tier_cstr(cpu_isa),
@@ -2769,7 +2775,7 @@ struct llama_moe_dual_prefill::impl {
 
         // Lazily initialize compact GPU staging ring + workspace sized for this chunk
         if (!gpu_ws.ready || gpu_ws.max_T < T) {
-            const int64_t alloc_T = std::max<int64_t>(T, std::min<int64_t>(max_ub_tok, 2048));
+            const int64_t alloc_T = std::min<int64_t>(std::max<int64_t>(T, 512), max_ub_tok);
             gpu_ws.init(backend_gpu, max_L, max_Fx, max_R, alloc_T, max_exp_pair_bytes,
                         llama_moe_dual_prefill::ring_banks_cfg(),
                         llama_moe_dual_prefill::bank_experts_cfg());
