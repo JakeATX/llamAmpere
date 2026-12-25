@@ -363,6 +363,16 @@ static bool ggml_cuda_sm86_iq2_smem_grid_use(ggml_type type, int ncols_dst) {
     }
 }
 
+// A plain mat-vec of up to 8192 columns does not earn the per-block copy back. RTX 3090, 300 W, held load, us with / without the copy,
+// 17408 x 5120: iq3_xxs 75.5 / 72.3, iq3_s 80.7 / 79.1, iq2_xxs 66.9 / 62.3, iq2_xs 74.6 / 67.4; with a fused gate or longer rows the copy wins.
+// Same values either way. The two switches above, when set, decide alone (=4 for IQ3, =1 for IQ2: with the copy as before).
+static bool ggml_cuda_sm86_smem_grid_short(ggml_type type, int ncols_dst, uint32_t ncols_x, bool gate) {
+    static const bool iq3_set = getenv("GGML_CUDA_SM86_IQ3_SMEM_GRID") != nullptr;
+    static const bool iq2_set = getenv("GGML_CUDA_SM86_IQ2_SMEM_GRID") != nullptr;
+    const bool set = type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ? iq3_set : iq2_set;
+    return !set && ncols_dst == 1 && !gate && ncols_x <= 8192;
+}
+
 static constexpr __host__ __device__ bool ggml_cuda_mmvq_smem_grid_type(ggml_type type) {
     return type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
@@ -2002,7 +2012,7 @@ static void mul_mat_vec_q_switch_fusion(
             const int cc = ggml_cuda_info().devices[device].cc;
             const bool use = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S) ?
                 c_ncols_dst <= ggml_cuda_sm86_iq3_smem_grid_max_ncols(type) : ggml_cuda_sm86_iq2_smem_grid_use(type, c_ncols_dst);
-            iq3_smem = cc == 860 && use;
+            iq3_smem = cc == 860 && use && !ggml_cuda_sm86_smem_grid_short(type, c_ncols_dst, ncols_x, fusion.gate != nullptr);
         }
 
         // [SMALLM] rows_override launches are only made without fusion (see MMVQ_SMALLM_TRY), so skip the fused kernels.
