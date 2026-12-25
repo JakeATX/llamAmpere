@@ -451,6 +451,9 @@ struct common_speculative_impl {
     // Optional online verify/draft latency observation for adaptive cost models (no-op unless enabled).
     virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
 
+    // [MUPLAN] verify latency of a uniform multi-sequence pass (no-op unless the impl plans multi-sequence widths)
+    virtual void observe_round_mu(int32_t /*n_seq*/, int32_t /*rows_per_seq*/, float /*verify_ms*/, float /*draft_ms*/) {}
+
     // Called when a higher-priority relay (e.g. hybrid 4-gram or copy-first) supplies the draft for seq_id
     // instead of this drafter, allowing deferred rejected rows at >= pos0 to be pruned before peer flushes.
     virtual void on_skip_draft(llama_seq_id /*seq_id*/, llama_pos /*pos0*/) {}
@@ -1299,6 +1302,88 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    void observe_round_mu(int32_t n_seq_obs, int32_t rows, float verify_ms, float draft_ms) override {
+        if (!mu_plan || n_seq_obs < 2 || n_seq_obs >= (int32_t) mu_cost.size() || rows < 1 ||
+                rows >= (int32_t) mu_cost[n_seq_obs].ms.size() || !std::isfinite(verify_ms) || verify_ms <= 0.05f || verify_ms > 5000.0f) {
+            return;
+        }
+        auto & t = mu_cost[n_seq_obs];
+        const float a = 0.25f;
+        t.ms[rows]   = t.n[rows] == 0 ? verify_ms : (1.0f - a) * t.ms[rows] + a * verify_ms;
+        t.n[rows]   += 1;
+        t.last[rows] = mu_rounds;
+        mu_obs++;
+        if (std::isfinite(draft_ms) && draft_ms > 0.0f && draft_ms < 1000.0f) {
+            mu_draft_ms = mu_draft_n == 0 ? draft_ms : 0.75f * mu_draft_ms + 0.25f * draft_ms;
+            mu_draft_n++;
+        }
+    }
+
+    float mu_verify_ms(int32_t n_s, int32_t rows) const {
+        const auto & t = mu_cost[n_s];
+        if (t.n[rows] > 0) {
+            return t.ms[rows];
+        }
+        float lo = -1.0f; // dearest observed shorter width: a lower bound when cost grows with rows
+        for (int32_t r = 1; r < rows; ++r) {
+            if (t.n[r] > 0) {
+                lo = std::max(lo, t.ms[r]);
+            }
+        }
+        return lo > 0.0f ? lo : lattice_cost.verify_ms(std::min(n_s * rows, (int32_t) common_lattice_cost::EMA_MAX_ROWS));
+    }
+
+    // L for this round, or -1 (fewer than two planned sequences). n_pos_s: each sequence's walk cap; fc: forecasts.
+    int32_t mu_plan_pick(int32_t n_s, const std::vector<int32_t> & n_pos_s, const std::vector<std::vector<float>> & fc, int32_t l_min) {
+        int32_t n_pos_max = 0;
+        for (int32_t v : n_pos_s) {
+            n_pos_max = std::max(n_pos_max, v);
+        }
+        if (n_s < 2 || n_s >= (int32_t) mu_cost.size() || n_pos_max < 1) {
+            return -1;
+        }
+        n_pos_max = std::min<int32_t>(n_pos_max, (int32_t) mu_cost[n_s].ms.size() - 2);
+        l_min     = std::max(0, std::min(l_min, n_pos_max));
+        mu_rounds++;
+        const auto & t = mu_cost[n_s];
+        if (mu_probe_every > 0 && mu_rounds % (uint64_t) mu_probe_every == 0) {
+            int32_t  pick = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int32_t L = std::max(1, l_min); L <= n_pos_max; ++L) {
+                const uint64_t when = t.n[L + 1] == 0 ? 0 : t.last[L + 1] + 1;
+                if (when < oldest) {
+                    oldest = when;
+                    pick   = L;
+                }
+            }
+            if (pick > 0) {
+                mu_probes++;
+                return pick;
+            }
+        }
+        const float  d_ms   = mu_draft_n > 0 ? mu_draft_ms : lattice_cost.draft_ms;
+        int32_t      best   = l_min;
+        double       best_r = -1.0;
+        for (int32_t L = l_min; L <= n_pos_max; ++L) {
+            double e = 0.0;
+            for (size_t s = 0; s < fc.size(); ++s) {
+                double es = 1.0, prod = 1.0;
+                const int32_t ls = std::min(L, n_pos_s[s]);
+                for (int32_t j = 0; j < ls && j < (int32_t) fc[s].size(); ++j) {
+                    prod *= fc[s][j];
+                    es   += prod;
+                }
+                e += es;
+            }
+            const double r = e / ((double) d_ms + (double) mu_verify_ms(n_s, L + 1));
+            if (r > best_r * (1.0 + 1e-9)) { // ties keep the shorter draft
+                best_r = r;
+                best   = L;
+            }
+        }
+        return best;
+    }
+
     void prestage_log_counts() const {
         LOG_INF("verify prestage COUNTS: armed %llu patched %llu partial %llu mismatch %llu dropped %llu\n",
                 (unsigned long long) n_prestage_armed, (unsigned long long) n_prestage_patched, (unsigned long long) n_prestage_partial,
@@ -1327,6 +1412,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<common_lattice_calib> lattice_calib;
     std::vector<std::vector<float>>   lattice_conf;
     std::vector<uint64_t>             lattice_n_plan;
+
+    // [MUPLAN] multi-sequence verify-length planner (LLAMA_SPEC_MU_PLAN=1, default off; needs the lattice planner).
+    // The per-sequence planner prices a draft with a one-sequence verify curve learned from solo rounds. With two or
+    // more sequences in one verify batch that curve is wrong twice: the rows of all sequences share one weight pass,
+    // and a target that splits the batch by sequence (one KV stream per sequence) runs one more pass for every distinct
+    // width. Rare solo observations (a prefill tail, one slot left) also lock the curve, so a run can stay at a short
+    // width for its whole life. MUPLAN picks ONE length L for every sequence of a multi-sequence round, before any
+    // token is drawn, maximising
+    //     sum_s E_s(L) / (draft_ms + verify_mu(n, L + 1))       E_s(L) = 1 + sum_{j < L} prod_{m <= j} a_s[m]
+    // where a_s is the argmax-chain forecast the per-sequence planner makes at the anchor (lattice + calibration only)
+    // and verify_mu(n, r) is learned from uniform n-sequence passes only (every sequence r rows, one call, no prompt
+    // rows). An unseen (n, r) is priced at the dearest observed r' < r for that n (cost grows with rows), else at the
+    // one-sequence curve for n * r rows: optimistic, so each width gets tried once and an early outlier cannot hide a
+    // width for ever; every LLAMA_SPEC_MU_PLAN_PROBE (64) rounds the width observed longest ago is re-measured.
+    // Exact: L depends on the lattice, the calibration and past timings only, never on this round's draws; the walk
+    // then drafts exactly L positions (the planner's stop is held off, its acceptance record and calibration go on).
+    struct mu_cost_tab {
+        std::vector<float>    ms;     // [rows] EMA verify ms
+        std::vector<uint32_t> n;      // [rows] observations
+        std::vector<uint64_t> last;   // [rows] mu round of the last observation
+    };
+    bool                     mu_plan        = false;
+    int32_t                  mu_probe_every = 64;
+    std::vector<mu_cost_tab> mu_cost;          // [n_seq]
+    float                    mu_draft_ms    = -1.0f;
+    uint32_t                 mu_draft_n     = 0;
+    uint64_t                 mu_rounds      = 0;
+    uint64_t                 mu_probes      = 0;
+    uint64_t                 mu_obs         = 0;
+    std::vector<uint64_t>    mu_n_len;         // [L] rounds planned at L
 
     // [DSPINE4] acceptance-adaptive draft width (LLAMA_DSPINE_ADAPT="lo:up:down[:alpha]", default off): each seq drafts lo
     // tokens or the full --spec-draft-n-max, from an EMA of its past kept tokens per round (kept drafts + 1): widen when
@@ -1521,6 +1636,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             LOG_INF("%s: lattice verify-length planner on (LLAMA_SPEC_LATTICE_PLAN): verify ms by rows %s, draft %.2f ms (ema=%s)\n",
                     __func__, pts.c_str(), lattice_cost.draft_ms, lattice_cost_ema ? "on" : "off");
+            if (const char * e = getenv("LLAMA_SPEC_MU_PLAN"); e && atoi(e) != 0 && n_seq >= 2) {
+                mu_plan = true;
+                if (const char * pe = getenv("LLAMA_SPEC_MU_PLAN_PROBE"); pe && *pe) {
+                    mu_probe_every = std::max(0, atoi(pe));
+                }
+                const size_t n_rows = (size_t) std::max(1, this->params.n_max) + 2; // rows 1..n_max+1
+                mu_cost.assign(std::min<size_t>((size_t) n_seq, 16) + 1, mu_cost_tab{ std::vector<float>(n_rows, 0.0f),
+                        std::vector<uint32_t>(n_rows, 0), std::vector<uint64_t>(n_rows, 0) });
+                mu_n_len.assign((size_t) std::max(1, this->params.n_max) + 1, 0);
+                LOG_INF("%s: [MUPLAN] multi-sequence verify-length planner ON (LLAMA_SPEC_MU_PLAN=1): one shared length per "
+                        "multi-sequence round, cost learned from uniform passes, probe every %d rounds\n", __func__, mu_probe_every);
+            }
         }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
@@ -1916,6 +2043,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 LOG_INF("lattice cost EMA: draft %.2f ms (%u obs), observed verify ms (rows:ms(n)):%s\n",
                         lattice_cost.draft_ms, lattice_cost.draft_ema_count, curve.c_str());
+            }
+            if (mu_plan) {
+                std::string hist, tabs;
+                for (size_t n = 0; n < mu_n_len.size(); ++n) {
+                    if (mu_n_len[n] > 0) {
+                        hist += string_format(" %zu:%llu", n, (unsigned long long) mu_n_len[n]);
+                    }
+                }
+                for (size_t ns = 2; ns < mu_cost.size(); ++ns) {
+                    std::string row;
+                    for (size_t r = 1; r < mu_cost[ns].ms.size(); ++r) {
+                        if (mu_cost[ns].n[r] > 0) {
+                            row += string_format(" %zu:%.2f(%u)", r, mu_cost[ns].ms[r], mu_cost[ns].n[r]);
+                        }
+                    }
+                    if (!row.empty()) {
+                        tabs += string_format(" [n=%zu%s]", ns, row.c_str());
+                    }
+                }
+                LOG_INF("[MUPLAN] multi-sequence rounds %llu (probes %llu, uniform-pass observations %llu), shared length (L:count):%s; "
+                        "draft %.2f ms; verify ms by rows per seq:%s\n", (unsigned long long) mu_rounds, (unsigned long long) mu_probes,
+                        (unsigned long long) mu_obs, hist.c_str(), mu_draft_ms, tabs.c_str());
             }
         }
         if (dspine_adapt) {
@@ -2936,6 +3085,62 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // [MUPLAN] one shared draft length for a multi-sequence round, picked before any walk (see mu_plan_pick)
+        int32_t mu_len = -1;
+        if (mu_plan && is_dflash2 && lattice_plan && !has_rnn_context && !aw_on && !common_spec_tree_any()) {
+            const float * lat = llama_get_embeddings_nextn(ctx_dft);
+            std::vector<int32_t>            nps;
+            std::vector<std::vector<float>> fcs;
+            bool ok = lat != nullptr;
+            for (llama_seq_id s = 0; ok && s < (llama_seq_id) n_seq; ++s) {
+                if (i_block_beg[s] < 0) {
+                    continue;
+                }
+                const auto & dps = dparams[s];
+                // sampled rounds only (a greedy request keeps the per-sequence planner)
+                if (!(params.probabilistic && dps.result_q && dps.temp > 0.0f)) {
+                    ok = false;
+                    break;
+                }
+                int32_t np = std::min(n_draft_seq[s], n_block[s] - 1);
+                if (dps.n_max > 0) {
+                    np = std::min(np, dps.n_max);
+                }
+                np = std::max(0, np);
+                // the walk temperature, as the walk below computes it (request temp x proposal scale)
+                float ts = params.draft_temp_scale;
+                if (!params.draft_temp_scale_set) {
+                    if (const char * e = getenv("LLAMA_DFLASH2_TSCALE"); e && *e) {
+                        char * end = nullptr;
+                        const float v = std::strtof(e, &end);
+                        if (end != e && *end == '\0' && std::isfinite(v) && v > 0.0f) {
+                            ts = v;
+                        }
+                    }
+                }
+                const float rt   = dps.temp * ts;
+                const float temp = (std::isfinite(rt) && rt > 0.0f) ? rt : dps.temp;
+                // the anchor-time argmax-chain forecast of the per-sequence planner
+                const float * base = lat + (size_t) i_block_beg[s] * (size_t) n_embd_dec;
+                std::vector<float> a((size_t) np, 0.0f);
+                int32_t pf = 0;
+                for (int32_t j = 1; j <= np; ++j) {
+                    const float * rj = base + (size_t) j * (size_t) n_embd_dec;
+                    int32_t am = 0;
+                    const float c = common_lattice_top_prob(rj + selector_top_k + (size_t) pf * selector_top_k, selector_top_k, temp, &am);
+                    a[(size_t) j - 1] = std::min(1.0f, lattice_calib[s].beta(j - 1) * c);
+                    pf = am;
+                }
+                nps.push_back(np);
+                fcs.push_back(std::move(a));
+            }
+            if (ok && nps.size() >= 2) {
+                mu_len = mu_plan_pick((int32_t) nps.size(), nps, fcs, std::max(0, params.n_min));
+                if (mu_len >= 0 && (size_t) mu_len < mu_n_len.size()) {
+                    mu_n_len[(size_t) mu_len]++;
+                }
+            }
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -3032,6 +3237,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         n_pos = std::min(n_pos, dp.n_max);
                     }
                     lattice_conf[seq_id].clear();
+                }
+                if (plan && mu_len >= 0) {
+                    // [MUPLAN] the round's shared length: draft exactly that many (l_min = n_pos holds off the
+                    // per-sequence stop; the acceptance record that feeds the calibration is kept)
+                    n_pos     = std::min(n_pos, mu_len);
+                    wp.l_min  = n_pos;
                 }
 
                 common_spec_tree_marg * tm = is_dflash2 && tree_dspine && seq_id < (llama_seq_id) tree_margs.size() ?
@@ -8636,6 +8847,21 @@ void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id
     common_speculative_impl * impl = spec->impl_last[seq_id];
     if (impl != nullptr) {
         impl->observe_round_ms(seq_id, verify_rows, verify_ms, draft_ms);
+    }
+}
+
+void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_seq, int32_t rows_per_seq,
+        float verify_ms, float draft_ms) {
+    if (spec == nullptr || n_seq < 2 || rows_per_seq < 1) {
+        return;
+    }
+    // every distinct impl that drafted last round, once (relays ignore it; the neural drafter keeps the table)
+    std::vector<common_speculative_impl *> seen;
+    for (common_speculative_impl * impl : spec->impl_last) {
+        if (impl != nullptr && std::find(seen.begin(), seen.end(), impl) == seen.end()) {
+            seen.push_back(impl);
+            impl->observe_round_mu(n_seq, rows_per_seq, verify_ms, draft_ms);
+        }
     }
 }
 

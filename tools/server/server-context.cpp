@@ -137,6 +137,7 @@ extern "C" {
 #include <cctype>
 #include <cerrno>
 #include <array>
+#include <map>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -11365,6 +11366,11 @@ private:
     int64_t      t_decode_pass = 0; // llama_decode + sync wall time (us) of the current update_slots pass, for the per-round split
     int32_t      decode_pass_n_calls  = 0;
     llama_seq_id decode_pass_solo_seq = -1; // >= 0 iff this pass ran exactly 1 llama_decode of 1 slot with zero prompt tokens
+    // [MUPLAN] > 0 iff this pass ran exactly 1 llama_decode of >= 2 sequences, zero prompt tokens, every sequence the same
+    // row count (the value); fed once per pass to the drafter's multi-sequence verify cost
+    int32_t      decode_pass_mu_rows  = -1;
+    int32_t      decode_pass_mu_nseq  = 0;
+    bool         decode_pass_mu_fed   = false;
     int64_t t_post_decode = 0;
     int64_t t_sampl       = 0;
     int64_t n_pre_decode  = 0;
@@ -11759,6 +11765,9 @@ private:
         t_decode_pass = 0;
         decode_pass_n_calls  = 0;
         decode_pass_solo_seq = -1;
+        decode_pass_mu_rows  = -1;
+        decode_pass_mu_nseq  = 0;
+        decode_pass_mu_fed   = false;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = tree1seq_view_len(off, std::min(n_batch, batch.size() - off));
 
@@ -14812,6 +14821,26 @@ private:
                 decode_pass_n_calls += 1;
                 decode_pass_solo_seq = (decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
                         server_view_one_seq(batch.view)) ? batch.view.tokens.front().seq_id : -1;
+                decode_pass_mu_rows = -1;
+                decode_pass_mu_nseq = 0;
+                if (decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION && decode_pass_solo_seq < 0 && spec) {
+                    std::map<llama_seq_id, int32_t> rows;
+                    bool plain = true;
+                    for (const auto & t : batch.view.tokens) {
+                        if (!t.seq_ids_extra.empty()) {
+                            plain = false;
+                            break;
+                        }
+                        rows[t.seq_id]++;
+                    }
+                    if (plain && rows.size() >= 2) {
+                        const int32_t r0 = rows.begin()->second;
+                        if (std::all_of(rows.begin(), rows.end(), [r0](const auto & kv) { return kv.second == r0; })) {
+                            decode_pass_mu_rows = r0;
+                            decode_pass_mu_nseq = (int32_t) rows.size();
+                        }
+                    }
+                }
                 mmproj_rotate_prompt_left = -1; // [GH172]
                 // [SPLITOVL] a single-slot verify longer than the first window runs as pipelined windows
                 // (verify rows only: a prompt chunk keeps its ubatch size)
@@ -16475,6 +16504,12 @@ private:
                                 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f;
                         common_speculative_observe_round_ms(spec.get(), slot.id, (int32_t) w + 1,
                                 (float) t_decode_pass * 1e-3f, obs_draft_ms);
+                    } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&
+                            decode_pass_mu_rows == (int32_t) w + 1) {
+                        decode_pass_mu_fed = true; // one observation per pass, from its first accepted slot
+                        common_speculative_observe_round_mu(spec.get(), decode_pass_mu_nseq, decode_pass_mu_rows,
+                                (float) t_decode_pass * 1e-3f,
+                                slot.spec_draft_us_pending > 0 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f);
                     }
                     slot.spec_clock.finish(w);
                     if (slot.spec_sample_end_us > 0) {
