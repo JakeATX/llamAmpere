@@ -2877,15 +2877,23 @@ struct test_dspine_draft_mmq_few : public test_case {
                 default:               return false;
             }
         }
-        if (mode == 0 || mode == 5) { // LLAMA_G15_VERIFY_MMA=1: untagged Q4_K / IQ4_XS, 4..16 columns (type minimum: Q4_K 4, IQ4_XS 6)
+        if (mode == 0 || mode == 5) { // LLAMA_G15_VERIFY_MMA=1: untagged K-quant / IQ products, type minimum .. 16 columns (P0-Q4K table)
             const char * g = getenv("LLAMA_G15_VERIFY_MMA");
             const char * x = getenv("GGML_CUDA_MMQ_EXACT");
             // [G15 WIDE] LLAMA_G15_FEW_MAX raises the 16-column cap to 24 or 32
             const char * w = getenv("LLAMA_G15_FEW_MAX");
             const int wv = w && *w ? atoi(w) : 16;
             const int64_t n_max = wv <= 16 ? 16 : wv <= 24 ? 24 : 32;
-            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n <= n_max &&
-                ((type_a == GGML_TYPE_Q4_K && n >= 4) || (type_a == GGML_TYPE_IQ4_XS && n >= 6));
+            int64_t n_min = 0; // mmq-few.cu ggml_cuda_mmq_few_min_ncols (all GPUs except DGX Spark)
+            switch (type_a) {
+                case GGML_TYPE_Q3_K: case GGML_TYPE_Q5_K:                       n_min = 3; break;
+                case GGML_TYPE_Q4_K: case GGML_TYPE_IQ4_NL: case GGML_TYPE_Q6_K: n_min = 4; break;
+                case GGML_TYPE_IQ3_S:                                           n_min = 5; break;
+                case GGML_TYPE_IQ4_XS:                                          n_min = 6; break;
+                default:                                                        n_min = 0; break;
+            }
+            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n_min > 0 &&
+                n >= n_min && n <= n_max;
         }
         return mode == 3 && draft_tag > 0;
     }
