@@ -10,6 +10,7 @@
 // =================================================================================================
 
 #include "aif25v3.cuh"
+#include "aif-v3-igemm.cuh"
 #include "../ggml-nano-mmid2.h"
 #include "nano-aif25-fast.cuh"
 #include "q4fast-v10-moe.cuh"
@@ -2452,6 +2453,7 @@ static void launch_moe_bucket(
 
 template <int SPAN>
 static void dispatch_dense_slice(
+        ggml_backend_cuda_context & ctx,
         const uint8_t * W, const int8_t * X_q8, const float2 * X_ds, float * Y,
         int M, int K, int N, cudaStream_t stream) {
     const int nch = K >> 7;
@@ -2569,6 +2571,11 @@ static void dispatch_dense_slice(
                 W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, swiz);
             g_aif25v3_fire[5].fetch_add(1, std::memory_order_relaxed);
         }
+        return;
+    }
+
+    if (ggml_cuda_aif_v3_igemm_try(ctx, /*is_35=*/false, SPAN, W, X_q8, X_ds, Y, M, N, K, stream)) {
+        g_aif25v3_fire[6].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
@@ -2941,8 +2948,8 @@ void ggml_cuda_op_mul_mat_aif25_v3(
     float * Y         = (float *) dst->data;
 
     if (ne02 == 1 && ne03 == 1) {
-        if (span == 256) aif25v3::dispatch_dense_slice<256>(W, x_q8_ptr, x_ds_ptr, Y, M, K, N_tot, stream);
-        else             aif25v3::dispatch_dense_slice<128>(W, x_q8_ptr, x_ds_ptr, Y, M, K, N_tot, stream);
+        if (span == 256) aif25v3::dispatch_dense_slice<256>(ctx, W, x_q8_ptr, x_ds_ptr, Y, M, K, N_tot, stream);
+        else             aif25v3::dispatch_dense_slice<128>(ctx, W, x_q8_ptr, x_ds_ptr, Y, M, K, N_tot, stream);
         return;
     }
 
@@ -2958,8 +2965,8 @@ void ggml_cuda_op_mul_mat_aif25_v3(
             const int8_t * xq_sl = x_q8_ptr + row0 * K;
             const float2 * xd_sl = x_ds_ptr + row0 * nch;
             float * y_sl         = Y + row0 * M;
-            if (span == 256) aif25v3::dispatch_dense_slice<256>(w_sl, xq_sl, xd_sl, y_sl, M, K, n_slice, stream);
-            else             aif25v3::dispatch_dense_slice<128>(w_sl, xq_sl, xd_sl, y_sl, M, K, n_slice, stream);
+            if (span == 256) aif25v3::dispatch_dense_slice<256>(ctx, w_sl, xq_sl, xd_sl, y_sl, M, K, n_slice, stream);
+            else             aif25v3::dispatch_dense_slice<128>(ctx, w_sl, xq_sl, xd_sl, y_sl, M, K, n_slice, stream);
         }
     }
 }

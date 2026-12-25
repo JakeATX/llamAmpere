@@ -74,10 +74,25 @@ bool ggml_cuda_ai4_igemm_try(
         int xsh,
         cudaStream_t stream) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (!ggml_cuda_ai4_igemm_on() || w_type != GGML_TYPE_AIT4_U2_512) {
+    if (!ggml_cuda_ai4_igemm_on()) {
         return false;
     }
-    if (N < 512 || M <= 0 || (M % 16) != 0 || K <= 0 || (K % 512) != 0 || xsh != 1) {
+    if (N < 512 || M <= 0 || (M % 16) != 0 || K <= 0 || (K % 128) != 0) {
+        return false;
+    }
+    if (xsh != 0 && xsh != 1) {
+        return false;
+    }
+    const bool is_u2_512 = (w_type == GGML_TYPE_AIT2_U2_512 || w_type == GGML_TYPE_AIT3_U2_512 || w_type == GGML_TYPE_AIT4_U2_512);
+    const bool is_u2_640 = (w_type == GGML_TYPE_AIT2_U2     || w_type == GGML_TYPE_AIT3_U2     || w_type == GGML_TYPE_AIT4_U2);
+    const bool is_u_128  = (w_type == GGML_TYPE_AIT2_U      || w_type == GGML_TYPE_AIT3_U      || w_type == GGML_TYPE_AIT4_U || w_type == GGML_TYPE_AIT5_U);
+    if (!is_u2_512 && !is_u2_640 && !is_u_128) {
+        return false;
+    }
+    if (is_u2_512 && ((K % 512) != 0 || xsh != 1)) {
+        return false;
+    }
+    if (is_u2_640 && (K % 640) != 0) {
         return false;
     }
     if (W == nullptr || Xq == nullptr || Xs == nullptr || Y == nullptr ||
@@ -109,16 +124,48 @@ bool ggml_cuda_ai4_igemm_try(
     if (dec.get() == nullptr || (reinterpret_cast<uintptr_t>(dec.get()) & 15u) != 0u) {
         return false;
     }
-    const int64_t sbytes = ai4k::slab_bytes_l<ai4k::LAY_AIT4_U2_512>(K);
-    int strips = 0;
-    for (int m0 = 0; m0 < M; m0 += m_strip, ++strips) {
-        const int m_cur = std::min(m_strip, M - m0);
-        ai4ig::launch_strip<ai4k::LAY_AIT4_U2_512, 1>(W + (int64_t) (m0/16)*sbytes, (uint4 *) dec.get(), Xq, Xs, Y + m0, M,
-                                                     m_cur, N, K, stream);
+    auto run_lay = [&](auto lay_tag) {
+        constexpr int LAY = decltype(lay_tag)::value;
+        const int64_t sbytes = ai4k::slab_bytes_l<LAY>(K);
+        int strips = 0;
+        for (int m0 = 0; m0 < M; m0 += m_strip, ++strips) {
+            const int m_cur = std::min(m_strip, M - m0);
+            if (xsh == 1) {
+                ai4ig::launch_strip<LAY, 1>(W + (int64_t) (m0/16)*sbytes, (uint4 *) dec.get(), Xq, Xs, Y + m0, M,
+                                            m_cur, N, K, stream);
+            } else {
+                ai4ig::launch_strip<LAY, 0>(W + (int64_t) (m0/16)*sbytes, (uint4 *) dec.get(), Xq, Xs, Y + m0, M,
+                                            m_cur, N, K, stream);
+            }
+        }
+        g_ai4ig_strips.fetch_add(strips, std::memory_order_relaxed);
+    };
+    auto run_lay_x1 = [&](auto lay_tag) {
+        constexpr int LAY = decltype(lay_tag)::value;
+        const int64_t sbytes = ai4k::slab_bytes_l<LAY>(K);
+        int strips = 0;
+        for (int m0 = 0; m0 < M; m0 += m_strip, ++strips) {
+            const int m_cur = std::min(m_strip, M - m0);
+            ai4ig::launch_strip<LAY, 1>(W + (int64_t) (m0/16)*sbytes, (uint4 *) dec.get(), Xq, Xs, Y + m0, M,
+                                        m_cur, N, K, stream);
+        }
+        g_ai4ig_strips.fetch_add(strips, std::memory_order_relaxed);
+    };
+    switch (w_type) {
+        case GGML_TYPE_AIT2_U2_512: run_lay_x1(std::integral_constant<int, ai4k::LAY_AIT2_U2_512>{}); break;
+        case GGML_TYPE_AIT3_U2_512: run_lay_x1(std::integral_constant<int, ai4k::LAY_AIT3_U2_512>{}); break;
+        case GGML_TYPE_AIT4_U2_512: run_lay_x1(std::integral_constant<int, ai4k::LAY_AIT4_U2_512>{}); break;
+        case GGML_TYPE_AIT5_U:      run_lay   (std::integral_constant<int, ai4k::LAY_AIT5_U>{});      break;
+        case GGML_TYPE_AIT2_U:      run_lay   (std::integral_constant<int, ai4k::LAY_AIT2_U>{});      break;
+        case GGML_TYPE_AIT3_U:      run_lay   (std::integral_constant<int, ai4k::LAY_AIT3_U>{});      break;
+        case GGML_TYPE_AIT4_U:      run_lay   (std::integral_constant<int, ai4k::LAY_AIT4_U>{});      break;
+        case GGML_TYPE_AIT2_U2:     run_lay   (std::integral_constant<int, ai4k::LAY_AIT2_U2>{});     break;
+        case GGML_TYPE_AIT3_U2:     run_lay   (std::integral_constant<int, ai4k::LAY_AIT3_U2>{});     break;
+        case GGML_TYPE_AIT4_U2:     run_lay   (std::integral_constant<int, ai4k::LAY_AIT4_U2>{});     break;
+        default: return false;
     }
     CUDA_CHECK(cudaGetLastError());
     g_ai4ig_fires.fetch_add(1, std::memory_order_relaxed);
-    g_ai4ig_strips.fetch_add(strips, std::memory_order_relaxed);
     return true;
 #else
     GGML_UNUSED_VARS(ctx, w_type, W, Xq, Xs, Y, M, N, K, xsh, stream);
