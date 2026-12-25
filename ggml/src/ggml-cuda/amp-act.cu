@@ -1,5 +1,6 @@
 // Activation side of amp-mv.cuh: RMS norm of one row and its quantization into the amp-mv layouts, in one launch.
 #include "amp-act-kernel.cuh"
+#include "amp-mq8.cuh"
 
 template <int fmt>
 static void amp_act_launch_quant(const float * x, char * act, int64_t K, int64_t n, cudaStream_t stream) {
@@ -34,6 +35,7 @@ void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, 
         case GGML_CUDA_AMP_FMT_N18_IL: amp_act_launch_quant<GGML_CUDA_AMP_FMT_N18_IL>(x, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_K128: amp_act_launch_quant<GGML_CUDA_AMP_FMT_K128>(x, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_B32: amp_act_launch_quant<GGML_CUDA_AMP_FMT_B32>(x, act, K, n, stream); break;
+        case GGML_CUDA_AMP_FMT_F16: ggml_cuda_amp_mq8_quantize(x, act, ggml_cuda_amp_act_bytes(fmt, K), K, n, stream); break;
         default: GGML_ABORT("amp-act: no layout");
     }
 }

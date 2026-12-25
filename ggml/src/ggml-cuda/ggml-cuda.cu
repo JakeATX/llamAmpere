@@ -75,6 +75,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/amp-attn.cuh"
 #include "ggml-cuda/amp-mt.cuh"
+#include "ggml-cuda/amp-mq8.cuh"
 #include "ggml-cuda/amp-mv.cuh"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/kqtc-fast.cuh"
@@ -5933,6 +5934,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if ((route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mt_try(ctx, src0, src1, dst, nullptr)) {
         GGML_CUDA_PATH_FAM("amp-mt", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        return;
+    }
+    // 3 to 8 rows of plain Q8_0 weights, F16 products (amp-mq8.cu, GGML_CUDA_AMP_MQ8=0 off)
+    if ((route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
+            ggml_cuda_amp_mq8_try(ctx, src0, src1, dst, nullptr)) {
+        GGML_CUDA_PATH_FAM("amp-mq8", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
 
@@ -21774,7 +21781,7 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     return m.end - i - 1;
 }
 
-// gate + up + GLU of 2 to 8 rows in one launch of amp-mt: the generic fusion of several rows is off by default. GGML_CUDA_AMP_MT_GLU=0: two
+// gate + up + GLU of 2 to 8 rows in one launch of amp-mt or amp-mq8: the generic fusion of several rows is off by default. GGML_CUDA_AMP_MT_GLU=0: two
 // mat-muls and the GLU node. Returns the nodes to skip after i.
 static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GLU"); return !e || !e[0] || atoi(e) != 0; }();
@@ -21795,7 +21802,7 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
         const ggml_tensor * w = mm->src[0];
         if (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) ||
                 ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_cuda_amp_plain_weight(w) ||
-                !ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1])) {
+                (!ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1]) && !ggml_cuda_amp_mq8_can(ctx.device, w, mm->src[1], true))) {
             return 0;
         }
     }
@@ -21804,7 +21811,7 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
     fusion.gate      = gate->src[0];
     fusion.glu_op    = ggml_get_glu_op(glu);
     fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
-    if (!ggml_cuda_amp_mt_try(ctx, up->src[0], up->src[1], glu, &fusion)) {
+    if (!ggml_cuda_amp_mt_try(ctx, up->src[0], up->src[1], glu, &fusion) && !ggml_cuda_amp_mq8_try(ctx, up->src[0], up->src[1], glu, &fusion)) {
         return 0;
     }
     ctx.fusion_stats.mul_mat_glu++;
