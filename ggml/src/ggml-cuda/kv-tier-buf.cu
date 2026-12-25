@@ -1,4 +1,5 @@
 #include "kv-tier-buf.cuh"
+#include "kv-tier-meta-plan.h"
 #include "elastic-buf.cuh"
 #include "sjkvarn-seal-keep.cuh"
 #include "ggml-backend-impl.h"
@@ -1715,10 +1716,9 @@ static bool kv_tier_meta_reserve(kv_tier_buffer * b, uint32_t need_records) {
         if (need <= e->meta_cap) {
             continue;
         }
-        uint32_t cap = std::max<uint32_t>(need, e->meta_cap + e->meta_cap / 2);
-        cap = std::min<uint32_t>(e->records, ((std::max<uint32_t>(cap, 256u) + 255u) / 256u) * 256u);
+        const uint32_t cap = ggml_kv_tier_meta_grow_cap(e->meta_cap, need, e->records);
         char * nb = nullptr;
-        if (cudaMalloc(&nb, std::max<size_t>(kv_tier_meta_rec_bytes(spec, cap), 256)) != cudaSuccess) {
+        if (cudaMalloc(&nb, ggml_kv_tier_meta_buf_bytes(spec.heads_local, spec.meta_head_bytes, cap)) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
@@ -3799,6 +3799,7 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
 
     size_t meta_for_slots = 0;
     size_t meta_zero_slots = 0;
+    size_t meta_rec_peak   = 0; // per-record metadata allocated during the plan (old + new coexist on growth)
     size_t growth_delta = 0;
     size_t hot_rounding = 0;
     size_t head_vmm_growth = 0;
@@ -3809,13 +3810,16 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
         const uint32_t layer_slots = std::max<uint32_t>(1u, std::min(eff_slots, e->total_units));
         meta_for_slots  += kv_tier_meta_layout(e.get(), layer_slots, eff_stage, spec, nullptr);
         meta_zero_slots += kv_tier_meta_layout(e.get(), 0u, eff_stage, spec, nullptr);
-        // Per-record metadata: only what the records in use (and the growth asked for) still need on top of what is
-        // already allocated (kv_tier_meta_reserve), not one entry for every record the context could hold.
+        // Per-record metadata: the capacity kv_tier_meta_reserve will really allocate for the records needed (same
+        // rounding), as new memory in the steady budget and, with old and new buffers coexisting during a growth, in
+        // the transient peak; not one entry for every record the context could hold.
         {
-            const uint32_t need_rec = std::min(e->records, std::max(grow_to_groups, b->stage1_mapped_groups));
-            if (need_rec > e->meta_cap) {
-                meta_zero_slots += align_up(kv_tier_meta_rec_bytes(spec, need_rec) - kv_tier_meta_rec_bytes(spec, e->meta_cap), 256);
-            }
+            const bool in_s1 = (b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM);
+            const ggml_kv_tier_meta_plan mp = ggml_kv_tier_meta_plan_layer(spec.heads_local, spec.meta_head_bytes,
+                    e->records, in_s1, e->meta_cap, b->stage1_mapped_groups,
+                    std::max(grow_to_groups, b->stage1_mapped_groups));
+            meta_zero_slots += mp.new_bytes;
+            meta_rec_peak   += mp.peak_bytes;
         }
 
         // R4-M1: Exact per-layer 2 MiB VMM page delta using ACTUAL mapped prefix coverage (including enlarged hot arena head_pages)!
@@ -3855,7 +3859,7 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
     out->fixed_meta_bytes         = meta_zero_slots;
     out->per_slot_meta_bytes      = b->tensors.size() * (6u * sizeof(uint32_t)); // tags, stamp, ref, imp16, miss_page, miss_slot
     out->vmm_hot_rounding_bytes   = hot_rounding;
-    out->cutover_peak_extra_bytes = meta_for_slots + stage_bytes + head_vmm_growth;
+    out->cutover_peak_extra_bytes = meta_for_slots + meta_rec_peak + stage_bytes + head_vmm_growth;
     out->pinned_host_total_bytes  = host_total + ahead_host_est;
     return true;
 }

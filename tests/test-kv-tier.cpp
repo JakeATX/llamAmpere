@@ -15,6 +15,7 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-split-buft.h"
 #include "test-kv-writer.h"
+#include "ggml-cuda/kv-tier-meta-plan.h"
 #include "llama.h"
 #include "gguf.h"
 #include "ggml-sjkvarn.h"
@@ -82,6 +83,46 @@ static llama_kv_tier_step_in make_base_in(int64_t total_mib, int64_t free_mib, i
     in.n_active_streams            = 1;
     in.quantum_bytes               = 32 * MiB;
     return in;
+}
+
+// Stage 2/3 per-record metadata: the estimate must charge the capacity the reserve allocates (same rounding), and
+// the transient peak must include the per-record buffer, old and new together during a growth.
+static void test_meta_plan_matches_reserve() {
+    const size_t   H = 2, MB = 1536;  // heads, bytes per record and head (QSA)
+    const uint32_t R = 16318;         // records of a 2 x 1M context
+    // initial reserve: 1 record needed -> 256 records allocated
+    CHECK(ggml_kv_tier_meta_grow_cap(0, 1, R) == 256);
+    // 256 -> 257: x1.5 = 384, rounded up to 512
+    CHECK(ggml_kv_tier_meta_grow_cap(256, 257, R) == 512);
+    // covered need: unchanged; never above the record count
+    CHECK(ggml_kv_tier_meta_grow_cap(512, 400, R) == 512);
+    CHECK(ggml_kv_tier_meta_grow_cap(16000, 16318, R) == R);
+    CHECK(ggml_kv_tier_meta_grow_cap(0, 100000, R) == R);
+    {   // Stage 2/3 growth 256 -> 257: new memory = 512 - 256 records, peak = the whole new buffer
+        const auto p = ggml_kv_tier_meta_plan_layer(H, MB, R, false, 256, 0, 257);
+        CHECK(p.final_cap == 512);
+        CHECK(p.new_bytes == (512 - 256) * H * MB);
+        CHECK(p.peak_bytes == 512 * H * MB);
+    }
+    {   // Stage 2/3, need already covered: nothing allocated
+        const auto p = ggml_kv_tier_meta_plan_layer(H, MB, R, false, 512, 0, 300);
+        CHECK(p.final_cap == 512 && p.new_bytes == 0 && p.peak_bytes == 0);
+    }
+    {   // cutover: Stage 1 high-water 1, need 1 -> one 256-record buffer
+        const auto p = ggml_kv_tier_meta_plan_layer(H, MB, R, true, 0, 1, 1);
+        CHECK(p.final_cap == 256);
+        CHECK(p.new_bytes == 256 * H * MB && p.peak_bytes == 256 * H * MB);
+    }
+    {   // cutover reserves the high-water (256), then the batch grows it to 300: both buffers coexist
+        const auto p = ggml_kv_tier_meta_plan_layer(H, MB, R, true, 0, 256, 300);
+        CHECK(p.final_cap == 512);
+        CHECK(p.new_bytes == 512 * H * MB);
+        CHECK(p.peak_bytes == (256 + 512) * H * MB);
+    }
+    {   // no per-record metadata on this spec: nothing
+        const auto p = ggml_kv_tier_meta_plan_layer(H, 0, R, true, 0, 256, 300);
+        CHECK(p.final_cap == 0 && p.new_bytes == 0 && p.peak_bytes == 0);
+    }
 }
 
 static void test_vram_band_and_hard_caps() {
@@ -3953,6 +3994,7 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
 }
 
 int main() {
+    test_meta_plan_matches_reserve();
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
     test_host_ram_5gib_floor_veto();
