@@ -3481,6 +3481,22 @@ const char * common_fit_last_error() {
     return g_fit_last_error.c_str();
 }
 
+uint32_t common_fit_swa_ubatch(uint32_t ub_max, int64_t layers_max, const std::function<int64_t(uint32_t)> & layers_at) {
+    if (ub_max <= 512) {
+        return ub_max;
+    }
+    const int64_t floor_layers = layers_at(512);
+    if (floor_layers <= layers_max) {
+        return ub_max;
+    }
+    for (uint32_t ub = ub_max / 2; ub > 512; ub /= 2) {
+        if (layers_at(ub) >= floor_layers) {
+            return ub;
+        }
+    }
+    return 512;
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,

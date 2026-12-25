@@ -1387,6 +1387,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
     info.n_expert      = get_u32("expert_count", 0);
+    info.n_swa         = get_u32("attention.sliding_window", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.n_head_kv     = get_u32("attention.head_count_kv", 0);
     if (info.n_head_kv == 0) {
@@ -2615,7 +2616,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
         // Snapshot the pre-fit state before any temporary fit mutations so failed-fit rollback is exact.
         const llama_model_params mparams_before = mparams;
-        const llama_context_params cparams_before = cparams;
+        llama_context_params cparams_before = cparams; // n_ubatch: the SWA reserve step below may lower it
         const std::vector<float> tensor_split_before(
                 params.tensor_split, params.tensor_split + llama_max_devices());
         const std::vector<llama_model_tensor_buft_override> tbo_before =
@@ -2723,6 +2724,32 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         };
         bool allow_kv_share = !has_draft_ladder;
         common_params_fit_status fit_status = run_fit(allow_kv_share);
+        // fork (SWAFIT): a sliding-window cache holds window + ubatch cells per sequence, so the auto ub ceiling can push
+        // layers to the CPU. Layers come first: with layers spilled, take the largest ceiling that keeps as many as 512 rows.
+        if (params.n_ubatch_auto && kvgpu_info.n_swa > 0 && cparams.n_ubatch > 512 &&
+                fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && mparams.n_gpu_layers != mparams_before.n_gpu_layers) {
+            const uint32_t ub_max = cparams.n_ubatch;
+            const auto layers_at = [&](uint32_t ub) -> int64_t {
+                restore_prefit();
+                cparams.n_ubatch = ub;
+                fit_status = run_fit(allow_kv_share);
+                if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                    return -1;
+                }
+                return mparams.n_gpu_layers == mparams_before.n_gpu_layers ? INT32_MAX : mparams.n_gpu_layers;
+            };
+            const int64_t layers_max = mparams.n_gpu_layers;
+            const uint32_t ub = common_fit_swa_ubatch(ub_max, layers_max, layers_at);
+            restore_prefit();
+            cparams.n_ubatch = ub;
+            fit_status = run_fit(allow_kv_share);
+            if (ub < ub_max) {
+                cparams_before.n_ubatch = ub;
+                params.n_ubatch         = ub;
+                COM_INF("fit: sliding-window cache: ub ceiling %u -> %u so that %d layers stay on the GPU instead of %d "
+                        "(-ub N keeps a ceiling of your choice)\n", ub_max, ub, mparams.n_gpu_layers, (int) layers_max);
+            }
+        }
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.

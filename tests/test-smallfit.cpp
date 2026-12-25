@@ -301,6 +301,19 @@ int main() {
         CHECK(go(0, o(false, 0, -1), o(true, 49152, -1)) == COMMON_FIT_DRAFTER_DROPPED);
     }
 
+    // a sliding-window cache: GPU layers before ubatch headroom
+    {
+        const auto pick = [](int64_t at_max, int64_t at2048, int64_t at1024, int64_t at512) {
+            return common_fit_swa_ubatch(4096, at_max, [&](uint32_t ub) { return ub == 2048 ? at2048 : ub == 1024 ? at1024 : at512; });
+        };
+        CHECK(pick(39, 45, 52, 58) == 512);
+        CHECK(pick(39, 58, 58, 58) == 2048);
+        CHECK(pick(39, 45, 58, 58) == 1024);
+        CHECK(pick(58, 58, 58, 58) == 4096);
+        CHECK(pick(39, -1, -1, -1) == 4096);
+        CHECK(common_fit_swa_ubatch(512, 39, [](uint32_t) { return int64_t(60); }) == 512);
+    }
+
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
     }

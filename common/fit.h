@@ -207,6 +207,10 @@ struct common_fit_moe_placement {
     void log() const;
 };
 
+// The ubatch ceiling for a model whose sliding-window cache spills layers at ub_max (layers_max on the GPU). layers_at(ub)
+// is the GPU layer count of a fit at ub (negative = failed). Returns ub_max when 512 rows gain no layer.
+uint32_t common_fit_swa_ubatch(uint32_t ub_max, int64_t layers_max, const std::function<int64_t(uint32_t)> & layers_at);
+
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
