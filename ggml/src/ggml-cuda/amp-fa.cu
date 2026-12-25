@@ -28,15 +28,11 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
 
     // One block runs per SM, so the blocks finish in waves: split the rows by keys where that fills the last wave better
     const int64_t row_bytes = (int64_t) a.n_q*heads*(D*sizeof(float) + sizeof(float2));
-    double best = 0.0;
-    a.segs = 1;
-    for (int s = 1; s <= 8 && (s == 1 || (s*row_bytes <= (32 << 20) && a.n_ktiles >= 8*s)); ++s) {
-        const double waves = (double) n_qt*heads*s/nsm, fill = waves/std::ceil(waves) - 0.01*(s - 1);
-        if (fill > best + 0.02) {
-            best   = fill;
-            a.segs = s;
-        }
-    }
+    static const int64_t part_limit = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_PART_MIB"); // pool memory for the partial sums of rows that are split by keys
+        return (int64_t) (e && atoi(e) > 0 ? atoi(e) : 32) << 20;
+    }();
+    a.segs = ggml_cuda_amp_fa_segs((int64_t) n_qt*heads, nsm, a.n_ktiles, row_bytes, part_limit);
     const size_t n_flags = GGML_PAD((size_t) n_qt*a.n_ktiles, 128);
     ggml_cuda_pool_alloc<char> pool(ctx.pool(), n_flags + (a.segs > 1 ? a.segs*row_bytes : 0));
     uint8_t * flags = (uint8_t *) pool.get();
