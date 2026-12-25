@@ -139,12 +139,11 @@ static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve
     size_t skip_n = 0;
     if (reserve_cores >= 0) {
         skip_n = (leaders.size() > (size_t) reserve_cores) ? (size_t) reserve_cores : 0;
-    } else if (!all_cores) {
-        // Legacy mode reserves core 0 (OS) and core 1 (doorbell) when >= 4 cores.
-        skip_n = leaders.size() >= 4 ? 2 : (leaders.size() >= 3 ? 1 : 0);
     } else {
-        // Modern all-core mode uses every physical core in the affinity mask (highest core ID first).
-        skip_n = 0;
+        // Reserve 2 physical cores when >= 4 cores are available (server/CUDA submit + ONEGRAPH doorbell),
+        // so spinning CPU-split workers never starve host dispatch or MTP drafting under pinned masks.
+        (void) all_cores;
+        skip_n = leaders.size() >= 4 ? 2 : (leaders.size() >= 3 ? 1 : 0);
     }
 
     for (size_t i = leaders.size(); i-- > skip_n;) {
@@ -1210,9 +1209,9 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     const int pin_mode = env_int("GGML_MOE_CPU_SPLIT_PIN", -1, -1, 1);
     auto cpu_of = [&](int i) {
         if (pin_mode == 0 || cpus.empty()) { return -1; }
-        // When using all physical cores (no reserved OS/caller core), leave the final worker unpinned
+        // When explicitly unreserved (reserve_c == 0) and using every core, leave the final worker unpinned
         // (inheriting process sched_getaffinity) so it runs on core 0 when idle without 6ms CFS stalls when core 0 is busy.
-        if (pin_mode < 0 && all_cores && pimpl->threads >= (int) cpus.size() && pimpl->threads > 1 && i == pimpl->threads - 1) {
+        if (pin_mode < 0 && reserve_c == 0 && all_cores && pimpl->threads >= (int) cpus.size() && pimpl->threads > 1 && i == pimpl->threads - 1) {
             return -1;
         }
         return cpus[(size_t) i % cpus.size()];

@@ -6,6 +6,7 @@
 #include "llama-model.h"
 #include "llama-moe-bucket.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-og-cpu-kernels.h"
 
 #include "ggml-aif25v3.h"
 #include "ggml-alloc.h"
@@ -251,6 +252,247 @@ struct ext_cpu_kernel_hook {
     std::atomic<void *>                      ud{nullptr};
 };
 static ext_cpu_kernel_hook g_ext_cpu_kernel;
+
+// Nano-1 shared runtime AVX-512 VBMI+VNNI / AVX2+FMA CPU kernel adapter for dual-prefill.
+static bool nano1_dual_pf_type_ok(ggml_type t) {
+    return t == GGML_TYPE_MXFP4 || ggml_is_aif25_v3(t) || t == GGML_TYPE_Q4_K || t == GGML_TYPE_IQ4_XS;
+}
+
+static llama_moe_cs_isa nano1_dual_pf_pick_isa() {
+    const char * env = std::getenv("LLAMA_NANO_DUAL_PREFILL_CPU_ISA");
+    if (env && *env) {
+        return llama_moe_cs_isa_select("LLAMA_NANO_DUAL_PREFILL_CPU_ISA");
+    }
+    return llama_moe_cs_isa_select("GGML_MOE_CPU_SPLIT_ISA");
+}
+
+struct nano1_dual_pf_scratch {
+    std::vector<float>                hidden;
+    std::vector<float>                down_out;
+    std::vector<int8_t>               q8_up_qs;
+    std::vector<float>                q8_up_df;
+    std::vector<int8_t>               q8_dn_qs;
+    std::vector<float>                q8_dn_df;
+    std::vector<int8_t>               aif_xq_up;
+    std::vector<float>                aif_xd_up;
+    std::vector<float>                aif_xs_up;
+    std::vector<int8_t>               aif_xq_dn;
+    std::vector<float>                aif_xd_dn;
+    std::vector<float>                aif_xs_dn;
+    std::vector<llama_moe_cs_q8k_blk> q8k_up;
+    std::vector<llama_moe_cs_q8k_blk> q8k_dn;
+};
+
+static bool nano1_dual_pf_cpu_kernel(
+        const llama_dual_pf_cpu_expert_task & task,
+        const float                         * latent,
+        int64_t                               L,
+        int64_t                               Fx,
+        float                                 relu_clamp,
+        float                               * out_accum,
+        void                                * /*user_data*/) {
+    if (!nano1_dual_pf_type_ok(task.type_up) || !nano1_dual_pf_type_ok(task.type_down)) {
+        return false;
+    }
+    if ((L & 31) != 0 || (Fx & 31) != 0) {
+        return false;
+    }
+    if (ggml_is_aif25_v3(task.type_up) &&
+            ((L % ggml_aif25_v3_span(task.type_up)) != 0 || (Fx % AIF25_V3_SLAB_ROWS) != 0)) {
+        return false;
+    }
+    if (ggml_is_aif25_v3(task.type_down) &&
+            ((Fx % ggml_aif25_v3_span(task.type_down)) != 0 || (L % AIF25_V3_SLAB_ROWS) != 0)) {
+        return false;
+    }
+    if ((task.type_up == GGML_TYPE_Q4_K || task.type_up == GGML_TYPE_IQ4_XS) && (L & 255) != 0) {
+        return false;
+    }
+    if ((task.type_down == GGML_TYPE_Q4_K || task.type_down == GGML_TYPE_IQ4_XS) && (Fx & 255) != 0) {
+        return false;
+    }
+
+    thread_local nano1_dual_pf_scratch sc;
+    const llama_moe_cs_isa isa = nano1_dual_pf_pick_isa();
+    const float * e8m0_lut     = llama_moe_cs_e8m0_half_lut();
+    constexpr int kMaxNt       = LLAMA_MOE_CS_MAX_NT; // 8
+
+    const size_t need_h = (size_t) kMaxNt * (size_t) Fx;
+    const size_t need_d = (size_t) kMaxNt * (size_t) L;
+    if (sc.hidden.size() < need_h)   { sc.hidden.resize(need_h); }
+    if (sc.down_out.size() < need_d) { sc.down_out.resize(need_d); }
+
+    const bool up_aif = ggml_is_aif25_v3(task.type_up);
+    const bool dn_aif = ggml_is_aif25_v3(task.type_down);
+    const int64_t nb_up = L / 32;
+    const int64_t nb_dn = Fx / 32;
+    const int64_t ch_up = L / AIF25_V3_CHUNK_K;
+    const int64_t ch_dn = Fx / AIF25_V3_CHUNK_K;
+
+    if (task.type_up == GGML_TYPE_MXFP4) {
+        if (sc.q8_up_qs.size() < (size_t) kMaxNt * (size_t) L)     { sc.q8_up_qs.resize((size_t) kMaxNt * (size_t) L); }
+        if (sc.q8_up_df.size() < (size_t) kMaxNt * (size_t) nb_up) { sc.q8_up_df.resize((size_t) kMaxNt * (size_t) nb_up); }
+    } else if (up_aif) {
+        if (sc.aif_xq_up.size() < (size_t) kMaxNt * (size_t) L)     { sc.aif_xq_up.resize((size_t) kMaxNt * (size_t) L); }
+        if (sc.aif_xd_up.size() < (size_t) kMaxNt * (size_t) ch_up) { sc.aif_xd_up.resize((size_t) kMaxNt * (size_t) ch_up); }
+        if (sc.aif_xs_up.size() < (size_t) kMaxNt * (size_t) ch_up) { sc.aif_xs_up.resize((size_t) kMaxNt * (size_t) ch_up); }
+    } else {
+        const size_t nblk = (size_t) kMaxNt * (size_t) (L / 256);
+        if (sc.q8k_up.size() < nblk) { sc.q8k_up.resize(nblk); }
+    }
+
+    if (task.type_down == GGML_TYPE_MXFP4) {
+        if (sc.q8_dn_qs.size() < (size_t) kMaxNt * (size_t) Fx)    { sc.q8_dn_qs.resize((size_t) kMaxNt * (size_t) Fx); }
+        if (sc.q8_dn_df.size() < (size_t) kMaxNt * (size_t) nb_dn) { sc.q8_dn_df.resize((size_t) kMaxNt * (size_t) nb_dn); }
+    } else if (dn_aif) {
+        if (sc.aif_xq_dn.size() < (size_t) kMaxNt * (size_t) Fx)    { sc.aif_xq_dn.resize((size_t) kMaxNt * (size_t) Fx); }
+        if (sc.aif_xd_dn.size() < (size_t) kMaxNt * (size_t) ch_dn) { sc.aif_xd_dn.resize((size_t) kMaxNt * (size_t) ch_dn); }
+        if (sc.aif_xs_dn.size() < (size_t) kMaxNt * (size_t) ch_dn) { sc.aif_xs_dn.resize((size_t) kMaxNt * (size_t) ch_dn); }
+    } else {
+        const size_t nblk = (size_t) kMaxNt * (size_t) (Fx / 256);
+        if (sc.q8k_dn.size() < nblk) { sc.q8k_dn.resize(nblk); }
+    }
+
+    for (int p0 = 0; p0 < task.n_pairs; ) {
+        const int nt = std::min(kMaxNt, task.n_pairs - p0);
+
+        float * h_ptrs[kMaxNt];
+        for (int t = 0; t < nt; ++t) {
+            h_ptrs[t] = sc.hidden.data() + (size_t) t * (size_t) Fx;
+        }
+
+        // 1. Up projection using Nano-1's runtime SIMD kernels
+        if (task.type_up == GGML_TYPE_MXFP4) {
+            const int8_t * yq[kMaxNt];
+            const float  * ydf[kMaxNt];
+            for (int t = 0; t < nt; ++t) {
+                const int32_t tok = task.pair_toks[p0 + t];
+                int8_t * qs = sc.q8_up_qs.data() + (size_t) t * (size_t) L;
+                float  * df = sc.q8_up_df.data() + (size_t) t * (size_t) nb_up;
+                llama_moe_cs_quant_q8_0(isa, latent + (size_t) tok * (size_t) L, qs, df, L);
+                yq[t]  = qs;
+                ydf[t] = df;
+            }
+            llama_moe_cs_dot_mxfp4(isa, (const char *) task.w_up, task.row_nb_up, 0, Fx, L, nt,
+                                   yq, ydf, e8m0_lut, h_ptrs, /*skip_zero=*/false);
+        } else if (up_aif) {
+            const int span = ggml_aif25_v3_span(task.type_up);
+            const size_t slab_bytes = ggml_aif25_v3_slab_nbytes(task.type_up, L);
+            const int8_t * xq_p[kMaxNt];
+            const float  * xd_p[kMaxNt];
+            const float  * xs_p[kMaxNt];
+            for (int t = 0; t < nt; ++t) {
+                const int32_t tok = task.pair_toks[p0 + t];
+                int8_t * xq = sc.aif_xq_up.data() + (size_t) t * (size_t) L;
+                float  * xd = sc.aif_xd_up.data() + (size_t) t * (size_t) ch_up;
+                float  * xs = sc.aif_xs_up.data() + (size_t) t * (size_t) ch_up;
+                llama_moe_cs_aif25_prep(isa, span, latent + (size_t) tok * (size_t) L, L, xq, xd, xs);
+                xq_p[t] = xq;
+                xd_p[t] = xd;
+                xs_p[t] = xs;
+            }
+            const int64_t n_slabs = Fx / AIF25_V3_SLAB_ROWS;
+            const uint8_t * base  = (const uint8_t *) task.w_up;
+            for (int64_t g = 0; g < n_slabs; ++g) {
+                float * dst_g[kMaxNt];
+                for (int t = 0; t < nt; ++t) {
+                    dst_g[t] = h_ptrs[t] + g * AIF25_V3_SLAB_ROWS;
+                }
+                llama_moe_cs_dot_aif25(isa, span, base + (size_t) g * slab_bytes, L, nt,
+                                       xq_p, xd_p, xs_p, dst_g, /*skip_zero=*/false);
+            }
+        } else {
+            const int64_t nblk = L / 256;
+            const llama_moe_cs_q8k_blk * yp[kMaxNt];
+            for (int t = 0; t < nt; ++t) {
+                const int32_t tok = task.pair_toks[p0 + t];
+                llama_moe_cs_q8k_blk * yb = sc.q8k_up.data() + (size_t) t * (size_t) nblk;
+                llama_moe_cs_quant_q8_k(isa, latent + (size_t) tok * (size_t) L, yb, L);
+                yp[t] = yb;
+            }
+            if (task.type_up == GGML_TYPE_Q4_K) {
+                llama_moe_cs_dot_q4_k(isa, (const char *) task.w_up, task.row_nb_up, 0, Fx, L, nt, yp, h_ptrs, false);
+            } else {
+                llama_moe_cs_dot_iq4_xs(isa, (const char *) task.w_up, task.row_nb_up, 0, Fx, L, nt, yp, h_ptrs, false);
+            }
+        }
+
+        // 2. Clamped ReLU^2 activation in-place
+        for (int t = 0; t < nt; ++t) {
+            llama_moe_cs_act_relu2_clamp(h_ptrs[t], Fx, relu_clamp);
+        }
+
+        // 3. Down projection with zero-block skipping
+        float * d_ptrs[kMaxNt];
+        for (int t = 0; t < nt; ++t) {
+            d_ptrs[t] = sc.down_out.data() + (size_t) t * (size_t) L;
+        }
+        if (task.type_down == GGML_TYPE_MXFP4) {
+            const int8_t * yq[kMaxNt];
+            const float  * ydf[kMaxNt];
+            for (int t = 0; t < nt; ++t) {
+                int8_t * qs = sc.q8_dn_qs.data() + (size_t) t * (size_t) Fx;
+                float  * df = sc.q8_dn_df.data() + (size_t) t * (size_t) nb_dn;
+                llama_moe_cs_quant_q8_0(isa, h_ptrs[t], qs, df, Fx);
+                yq[t]  = qs;
+                ydf[t] = df;
+            }
+            llama_moe_cs_dot_mxfp4(isa, (const char *) task.w_down, task.row_nb_dn, 0, L, Fx, nt,
+                                   yq, ydf, e8m0_lut, d_ptrs, /*skip_zero=*/true);
+        } else if (dn_aif) {
+            const int span = ggml_aif25_v3_span(task.type_down);
+            const size_t slab_bytes = ggml_aif25_v3_slab_nbytes(task.type_down, Fx);
+            const int8_t * xq_p[kMaxNt];
+            const float  * xd_p[kMaxNt];
+            const float  * xs_p[kMaxNt];
+            for (int t = 0; t < nt; ++t) {
+                int8_t * xq = sc.aif_xq_dn.data() + (size_t) t * (size_t) Fx;
+                float  * xd = sc.aif_xd_dn.data() + (size_t) t * (size_t) ch_dn;
+                float  * xs = sc.aif_xs_dn.data() + (size_t) t * (size_t) ch_dn;
+                llama_moe_cs_aif25_prep(isa, span, h_ptrs[t], Fx, xq, xd, xs);
+                xq_p[t] = xq;
+                xd_p[t] = xd;
+                xs_p[t] = xs;
+            }
+            const int64_t n_slabs = L / AIF25_V3_SLAB_ROWS;
+            const uint8_t * base  = (const uint8_t *) task.w_down;
+            for (int64_t g = 0; g < n_slabs; ++g) {
+                float * dst_g[kMaxNt];
+                for (int t = 0; t < nt; ++t) {
+                    dst_g[t] = d_ptrs[t] + g * AIF25_V3_SLAB_ROWS;
+                }
+                llama_moe_cs_dot_aif25(isa, span, base + (size_t) g * slab_bytes, Fx, nt,
+                                       xq_p, xd_p, xs_p, dst_g, /*skip_zero=*/true);
+            }
+        } else {
+            const int64_t nblk = Fx / 256;
+            const llama_moe_cs_q8k_blk * yp[kMaxNt];
+            for (int t = 0; t < nt; ++t) {
+                llama_moe_cs_q8k_blk * yb = sc.q8k_dn.data() + (size_t) t * (size_t) nblk;
+                llama_moe_cs_quant_q8_k(isa, h_ptrs[t], yb, Fx);
+                yp[t] = yb;
+            }
+            if (task.type_down == GGML_TYPE_Q4_K) {
+                llama_moe_cs_dot_q4_k(isa, (const char *) task.w_down, task.row_nb_dn, 0, L, Fx, nt, yp, d_ptrs, true);
+            } else {
+                llama_moe_cs_dot_iq4_xs(isa, (const char *) task.w_down, task.row_nb_dn, 0, L, Fx, nt, yp, d_ptrs, true);
+            }
+        }
+
+        // 4. Accumulate weighted expert outputs into thread-local out_accum[tok, 0..L)
+        for (int t = 0; t < nt; ++t) {
+            const float w = task.pair_wts[p0 + t];
+            float * dst   = out_accum + (size_t) task.pair_toks[p0 + t] * (size_t) L;
+            const float * src = d_ptrs[t];
+            for (int64_t i = 0; i < L; ++i) {
+                dst[i] += w * src[i];
+            }
+        }
+        p0 += nt;
+    }
+
+    return true;
+}
 
 // =================================================================================================
 // MXFP4 + Q8_0 Quantization & Multi-Token Dot Products
@@ -2379,6 +2621,11 @@ struct llama_moe_dual_prefill::impl {
 
         const int n_thr = discover_physical_cores();
         cpu_pool = std::make_unique<dual_pf_worker_pool>(n_thr);
+        // Bind Nano-1's shared runtime AVX-512 VBMI+VNNI / AVX2 kernels via the external CPU kernel hook
+        // if no custom hook has been installed by a caller/test.
+        if (g_ext_cpu_kernel.fn.load(std::memory_order_acquire) == nullptr) {
+            llama_dual_pf_register_cpu_kernel(&nano1_dual_pf_cpu_kernel, nullptr);
+        }
         init_ok  = true;
     }
 
@@ -2493,10 +2740,13 @@ struct llama_moe_dual_prefill::impl {
         if (!engaged_log) {
             engaged_log = true;
             const auto & c0 = ld.buckets[0].cost;
-            LLAMA_LOG_INFO("%s: [NANO-DUAL-PF] calibrated & engaged: pcie=%.1f GB/s, cpu_threads=%d (isa=%s), "
+            LLAMA_LOG_INFO("%s: [NANO-DUAL-PF] calibrated & engaged: pcie=%.1f GB/s, cpu_threads=%d (isa=%s, ext_cpu=%s), "
                            "ring=%dx%d, b0(dma=%.0fus tc=%.0fus cpu_exp=%.0fus cpu_pair=%.2fus), "
                            "regime=[%lld..%lld), max_ub=%u\n",
                     __func__, pcie_gbps, cpu_pool->num_threads(), isa_tier_cstr(cpu_isa),
+                    g_ext_cpu_kernel.fn.load(std::memory_order_acquire) == &nano1_dual_pf_cpu_kernel
+                        ? llama_moe_cs_isa_label(nano1_dual_pf_pick_isa())
+                        : (g_ext_cpu_kernel.fn.load(std::memory_order_acquire) ? "custom" : "builtin"),
                     gpu_ws.n_banks, gpu_ws.bank_exp,
                     c0.pcie_us_per_exp, c0.gpu_tc_us_per_exp, c0.cpu_fixed_us_exp, c0.cpu_us_per_pair,
                     (long long) llama_moe_dual_prefill::min_tokens(),

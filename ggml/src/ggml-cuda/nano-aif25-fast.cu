@@ -26,7 +26,7 @@ static bool nano_aif25_env_on(const char * name, bool def) {
 }
 
 static bool nano_aif25_w8_enabled() {
-    static const bool on = !nano_aif25_is_legacy() && nano_aif25_env_on("GGML_CUDA_NANO_AIF25_W8", true);
+    static const bool on = !nano_aif25_is_legacy() && nano_aif25_env_on("GGML_CUDA_NANO_AIF25_W8", false);
     return on;
 }
 
@@ -75,7 +75,7 @@ bool ggml_cuda_nano_aif25_up_preq_try(
 
 namespace naif25 {
 
-static constexpr int      MAX_ROUTES  = 64;
+static constexpr int      MAX_ROUTES  = 128;
 
 __constant__ static const uint32_t c_sign_bits[8] = {
     0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced2a1bu,

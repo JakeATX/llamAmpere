@@ -1139,15 +1139,19 @@ static void apply_capability_defaults(const common_params & params, const common
     if (caps.arch == "nemochonk" && caps.all_cuda && !env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
         set_if_unset("GGML_CUDA_COMPACT_NUCLEUS", "1");
     }
-    // Nano decode kernel set (one slot, one sm_80+ card): dedicated FP matvecs, small-op fusions, sparse-attention kernels and
-    // the coarse n_kv pad. Measured together on a 3090 Ti at 96K: +11% tok/s against v0.9.2.1, whole-model KLD
-    // unchanged. Each variable =0 turns one off; LLAMA_DEFAULTS=legacy turns all off.
-    if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
+    // Nano decode kernel set (one sm_80+ card, single or multi-slot): dedicated FP matvecs, small-op fusions,
+    // and cooperative SMEM sparse-attention kernels. Coarse n_kv pad (LLAMA_NANO_KVPAD_AUTO) stays single-slot
+    // only. Each variable =0 turns one off; LLAMA_DEFAULTS=legacy turns all off.
+    if (caps.arch == "nemochonk" && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
             caps.all_sm80_plus) {
         for (const char * e : { "GGML_CUDA_NANO_FPMV", "GGML_CUDA_NANO_BUCKET_REMAP", "GGML_CUDA_NANO_HC_FUSE_EXT",
                 "GGML_CUDA_NANO_RELU_SQR_PREP", "GGML_CUDA_NANO_SMQA_MERGE", "GGML_CUDA_NANO_SMQA_SORT",
-                "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN", "GGML_CUDA_NANO_QSA_IMMA", "LLAMA_NANO_KVPAD_AUTO" }) {
+                "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN", "GGML_CUDA_NANO_SMQA_COOP",
+                "GGML_CUDA_NANO_QSA_IMMA" }) {
             set_if_unset(e, "1");
+        }
+        if (caps.single_slot) {
+            set_if_unset("LLAMA_NANO_KVPAD_AUTO", "1");
         }
     }
     // LLAMA_NANO_KVPAD_AUTO=1 (default on for one slot and one card): coarse decode n_kv pad on one-slot nemochonk. The base 256-cell pad changes the

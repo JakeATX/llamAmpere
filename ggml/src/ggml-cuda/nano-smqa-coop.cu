@@ -98,6 +98,10 @@ static bool coop_smqa_enabled() {
         if (e != nullptr && e[0] != '\0') {
             return coop_parse_env_bool(e, true);
         }
+        const char * defs = std::getenv("LLAMA_DEFAULTS");
+        if (defs != nullptr && std::strcmp(defs, "legacy") == 0) {
+            return false;
+        }
         // Respect explicit opt-in to legacy GGML_CUDA_NANO_SMQA_ATTN when COOP is unset.
         const char * legacy_attn = std::getenv("GGML_CUDA_NANO_SMQA_ATTN");
         if (legacy_attn != nullptr && coop_parse_env_bool(legacy_attn, false)) {
