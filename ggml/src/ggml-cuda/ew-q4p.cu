@@ -914,10 +914,14 @@ void ggml_cuda_q4p_ew_conv_plan_build(
 
         // Standard read/write/output/between pointer overlap checks (using exact strided spans).
         std::vector<const ggml_tensor *> reads  = { xnew, weight };
-        if (!use_direct) {
-            reads.push_back(keep);
-        } else {
+        // The state read from its own cells, two or more sequences: the one window lies exactly on it. Every thread reads its channel before it
+        // writes it, and the write covers the same bytes, so the checks against the writes below cover the state too.
+        const bool in_place = !use_direct && m.n_win == 1 && m.win[0].rows == nullptr && m.win[0].dst->data == keep->data &&
+                keep->nb[1] == 3 * sizeof(float) && keep->nb[2] == m.win[0].dst->nb[1];
+        if (use_direct) {
             reads.push_back(m.state_rows);
+        } else if (!in_place) {
+            reads.push_back(keep);
         }
         std::vector<const ggml_tensor *> writes;
         for (int k = 0; k < m.n_win; ++k) {

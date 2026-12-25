@@ -536,7 +536,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
                 (size_t) conv_rollback * mem_size * conv_states_all->nb[1]);
     }
 
-    ggml_tensor * conv_states = build_rs_conv(inp, conv_src, hparams.n_embd_r(il), n_seqs);
+    // short batches of two or more sequences, each in its own cell: the fused convolution kernel of the CUDA backend reads and updates the rows
+    // of the cache. The only write to them depends on the concat below, so the unfused graph is right as well.
+    const bool conv_in_place = qkv_mixed->ne[1] <= 8 && inp->s_copy_conv == nullptr && conv_src == conv_states_all;
+    ggml_tensor * conv_states = conv_in_place ? build_rs_gdn(inp, conv_src, hparams.n_embd_r(il), n_seqs) :
+            build_rs_conv(inp, conv_src, hparams.n_embd_r(il), n_seqs);
     cb(conv_states, "conv_states", il);
 
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);

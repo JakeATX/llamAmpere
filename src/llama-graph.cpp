@@ -11903,8 +11903,8 @@ ggml_tensor * llm_graph_context::build_rs(
     return out;
 }
 
-// The input state of a gated delta net. When every sequence's state lies in its own cell the op reads the cache rows themselves: its only other
-// access to them is the store of the new state, each sequence into the row it was read from, after the last read.
+// The input state (or convolution state) of a gated delta net. When every sequence's state lies in its own cell the op reads the cache rows
+// themselves: its only other access to them is the store of the new state, each sequence into the row it was read from, after the last read.
 ggml_tensor * llm_graph_context::build_rs_gdn(
         llm_graph_input_rs * inp,
         ggml_tensor * s,
