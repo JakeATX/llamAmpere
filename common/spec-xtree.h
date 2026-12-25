@@ -62,7 +62,47 @@ struct common_spec_xtree_cfg {
     float   trim0      = 0.02f; // LLAMA_SPEC_XTREE_TRIM: prior/fixed tail trim (fraction of max q)
     int32_t depth_cap  = 0;     // LLAMA_SPEC_XTREE_DEPTH: max depth (0 = the drafter's n_max)
     int32_t log        = 0;     // LLAMA_SPEC_XTREE_LOG: 1 = summary, 2 = per-round lines
+    // v5 (LLAMA_SPEC_XTREE_FIT, default on): fitted accept / take models and q table (common_spec_xtree_fit), fixed
+    // children conditioned on the drawn token and opened one at a time from a ranked list of fix_n candidates
+    bool    fit        = true;
+    int32_t fix_n      = 8;     // LLAMA_SPEC_XTREE_FIX_N
+    // context-ramped verify cost per extra row (ms) for widths the online cost model has not seen yet
+    // (LLAMA_SPEC_XTREE_ROWCOST=lo,hi: lo at ctx_lo, hi at ctx_hi, linear between)
+    float   rowcost_lo = 0.35f;
+    float   rowcost_hi = 1.10f;
+    int32_t explore    = 64;    // LLAMA_SPEC_XTREE_EXPLORE: every n-th tree round may open one block past the cost rule (0 = never)
 };
+
+// v5 fitted calibration (built-in; LLAMA_SPEC_XTREE_MODEL=path reads the same numbers, whitespace separated, in this order)
+struct common_spec_xtree_fit {
+    static constexpr int NDB = 4;  // depth buckets (common_spec_xtree_calib::bucket)
+    static constexpr int NTB = 5;  // drafter top-1 probability buckets: < 0.3, < 0.5, < 0.7, < 0.9, >= 0.9
+    static constexpr int NA  = 9;  // accept model inputs
+    static constexpr int NT  = 13; // take model inputs
+    float qts  [NDB][NTB];         // q temperature scale
+    float qtrim[NDB][NTB];         // q tail trim (fraction of max q)
+    float wa[NA];                  // P(drawn d accepted)      = sigmoid(wa . xa)
+    float wt[NT];                  // P(emitted = c | drawn d) = sigmoid(wt . xt), c != d
+    // optional one-hidden-layer take model (replaces wt when th > 0): sigmoid(tw2 . tanh(xt . tw1) + tb2)
+    static constexpr int MAXH = 32;
+    int32_t th = 0;
+    float tw1[NT][MAXH] = {};
+    float tw2[MAXH] = {};
+    float tb2 = 0.0f;
+
+    static int top1_bucket(float top1) {
+        return top1 < 0.3f ? 0 : top1 < 0.5f ? 1 : top1 < 0.7f ? 2 : top1 < 0.9f ? 3 : 4;
+    }
+    // inputs (the offline fitter computes the same): lg(x) = log(max(x, 1e-4)) / 3; ent = recent target entropy (nats,
+    // 1.0 when unknown); H = drafter entropy over the nucleus (nats)
+    static void xa(float q_d, float p_d, float top1, float H, int depth, float ent, bool in_lat, float a_raw, float * x);
+    static void xt(float p_c, float q_c, float p_d, float q_d, float a_d, int depth, float ent, bool in_lat,
+                   bool is_sfx, int sfx_len, int rank, bool c_in_lat, float * x);
+    float accept(const float * x) const;
+    float take(const float * x) const;
+};
+
+const common_spec_xtree_fit & common_spec_xtree_get_fit();
 
 const common_spec_xtree_cfg & common_spec_xtree_get_cfg();
 
@@ -82,6 +122,8 @@ struct common_spec_xtree_calib {
     // branch yield per child kind (0 = fixed lattice child, 1 = prompt-match child): decayed hits vs decayed estimated
     // take chances of the children whose parent the walk reached
     double  g_obs[2] = {}, g_est[2] = {}, g_w[2] = {};
+    // recent target entropy (nats) of the walked columns, about the last 8 tokens; < 0 = none yet
+    double  ent_ema         = -1.0;
     double  decay           = 0.998;
     int32_t min_obs         = 64;
     uint64_t n_obs          = 0;
@@ -121,6 +163,8 @@ struct common_spec_xtree_params {
     float   f_min_p  = 0.0f;
     int32_t max_depth = 7;
     int64_t n_past   = 0;      // context depth (growth threshold ramp)
+    float   ent_ema  = -1.0f;  // recent target entropy (calibration feature), < 0 = unknown
+    uint64_t round   = 0;      // tree rounds built so far for this sequence (exploration schedule)
     const common_lattice_cost     * cost  = nullptr;
     const common_spec_xtree_calib * calib = nullptr;
     const common_spec_xtree_suffix * sfx  = nullptr;
@@ -144,11 +188,21 @@ struct common_spec_xtree {
     std::vector<uint8_t> kind;                    // [col] common_spec_xtree_kind
     std::vector<float>   reach;                   // [col] estimated reach chance
     std::vector<float>   ahat;                    // [col] drafter-estimated alpha of its drawn child before beta, 0 = none
+                                                  //       (v5: the fitted accept chance of the drawn token)
+    std::vector<float>   west;                    // [col] v5: fitted chance (before the online adapters) that the walk
+                                                  //       takes this column given its parent is reached, 0 = none
     // per column: depth of its children's lattice row (-1 = none) and that row's candidate ids and scores given the
     // column's token (copied, so the walk does not need the drafter's buffers)
     std::vector<int32_t> crow;
     std::vector<std::vector<llama_token>> cids;
     std::vector<std::vector<float>>       cscore;
+    // per column: lattice slot of its own token (-1 = not a lattice candidate: its children row is the predecessor
+    // mixture), prompt-match proposal for its children (token, match length; LLAMA_TOKEN_NULL / 0 = none)
+    std::vector<int16_t>     pslot;
+    std::vector<llama_token> sfx_tok;
+    std::vector<int16_t>     sfx_len;
+    int64_t n_past  = 0;
+    float   ent_ema = -1.0f;
     // the proposal settings of the build (calibration replays the grid with them)
     float   temp = 1.0f;
     int32_t f_top_k = 0;
@@ -186,6 +240,22 @@ struct common_spec_xtree_walk_result {
 common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & xt,
         const std::function<llama_token(int32_t col, const std::vector<llama_token_data> * q, llama_token d)> & emit,
         const std::function<bool(llama_token)> & stop);
+
+// The request law at one row from raw logits (top_k, then top_p and min_p on the survivors at temperature 1, then the
+// temperature), as the default sampler chain applies them; out = (id, logit, p), p normalized. ids = the token id of
+// each logit (backend top-k rows), nullptr = logits[i] is token i (full vocab). Trace use only.
+void common_spec_xtree_law_from_logits(const float * logits, const llama_token * ids, int32_t n, float temp, int32_t top_k,
+        float top_p, float min_p, std::vector<llama_token_data> & out);
+
+// LLAMA_SPEC_XTREE_TRACE=path: append one line per tree column that has a lattice row (lattice candidates and scores,
+// prompt-match features, the target law there, the drawn and the emitted token when the walk reached it). law(col, out)
+// fills the target law of a column. For fitting the calibration offline; off = no cost.
+bool common_spec_xtree_trace_on();
+void common_spec_xtree_trace_round(const common_spec_xtree & xt, const common_spec_xtree_walk_result & w,
+        const std::function<void(int32_t col, std::vector<llama_token_data> & p)> & law);
+
+// Feed the recent-entropy feature with the target law of one emitted column (normalized, any order)
+void common_spec_xtree_observe_entropy(common_spec_xtree_calib & cal, const llama_token_data * p, size_t n_p);
 
 // Feed one verified column to the calibration: p = the target law at that column (filtered, normalized; any order).
 // No-op for columns without a lattice row or without a drawn child.

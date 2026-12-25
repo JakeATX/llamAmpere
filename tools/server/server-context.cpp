@@ -16320,6 +16320,7 @@ private:
                                             [&](llama_token id) { return is_stop(id, pre); }, &pa);
                                     if (cal != nullptr && pa != nullptr) {
                                         common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);
+                                        common_spec_xtree_observe_entropy(*cal, pa->data, pa->size);
                                     }
                                     return y;
                                 },
@@ -16330,6 +16331,41 @@ private:
                                 });
                         if (cal != nullptr) {
                             common_spec_xtree_observe_walk(*cal, xt, w);
+                        }
+                        if (common_spec_xtree_trace_on()) {
+                            // offline calibration data: the target law at every tree column (walked or not)
+                            const auto & sp = slot.task->params.sampling;
+                            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                            const int32_t b0 = slot.spec_tree1_b0 - off;
+                            common_spec_xtree_trace_round(xt, w, [&](int32_t col, std::vector<llama_token_data> & law) {
+                                // backend-sampled rows hold the top-k (or the final probs) with their candidate ids, not
+                                // the full vocab
+                                law.clear();
+                                const int32_t i = b0 + col;
+                                const llama_token * cand = llama_get_sampled_candidates_ith(slot.ctx_tgt, i);
+                                const uint32_t n_cand = llama_get_sampled_candidates_count_ith(slot.ctx_tgt, i);
+                                if (const float * pr = llama_get_sampled_probs_ith(slot.ctx_tgt, i);
+                                        pr != nullptr && cand != nullptr && n_cand > 0) {
+                                    const uint32_t n = std::min(n_cand, llama_get_sampled_probs_count_ith(slot.ctx_tgt, i));
+                                    double z = 0.0;
+                                    for (uint32_t j = 0; j < n; ++j) {
+                                        z += pr[j];
+                                    }
+                                    for (uint32_t j = 0; j < n && z > 0.0; ++j) {
+                                        if (pr[j] > 0.0f) {
+                                            law.push_back({ cand[j], 0.0f, (float) (pr[j] / z) });
+                                        }
+                                    }
+                                } else if (const float * lg = llama_get_sampled_logits_ith(slot.ctx_tgt, i);
+                                        lg != nullptr && cand != nullptr && n_cand > 0) {
+                                    const uint32_t n = std::min(n_cand, llama_get_sampled_logits_count_ith(slot.ctx_tgt, i));
+                                    common_spec_xtree_law_from_logits(lg, cand, (int32_t) n, sp.temp, sp.top_k, sp.top_p,
+                                            sp.min_p, law);
+                                } else {
+                                    common_spec_xtree_law_from_logits(llama_get_logits_ith(slot.ctx_tgt, i), nullptr, n_vocab,
+                                            sp.temp, sp.top_k, sp.top_p, sp.min_p, law);
+                                }
+                            });
                         }
                         // the leading chain columns are the chain's accepted drafts; the rest is a branch. k stops at the
                         // chain length: in pre-order the last chain node's first fixed/prompt-match child is column L+1,

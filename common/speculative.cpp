@@ -3410,6 +3410,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     xp.n_past    = dp.pos0;
                     xp.cost      = &xtree_cost;
                     xp.calib     = xc.cal ? &xtree_cal[seq_id] : nullptr;
+                    xp.ent_ema   = (float) xtree_cal[seq_id].ent_ema;
+                    xp.round     = xtree_sel[seq_id].n_mode[1];
                     if (!xc.cal) {
                         xp.ts_fixed   = dflash2_tscale;
                         xp.trim_fixed = xc.trim0;

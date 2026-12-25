@@ -355,6 +355,8 @@ int main() {
         { "A small vocab, joint t1..t3, suffix on",          { 9, 6, false, 0.8f, 1.3f }, 3, n_big,     7, true,  false, -1.0f, -1.0f, 0, 1.0f },
         { "B vocab 200, temp1/top_k64/top_p0.95, joint t1..t2", { 200, 32, true, 1.0f, 1.0f }, 2, n_big, 7, true,  false, -1.0f, -1.0f, 64, 0.95f },
         { "C suffix-heavy, q ts 0.6 trim 0.05",              { 7, 5, false, 2.0f, 0.5f }, 3, n_big,     8, true,  false, 0.6f, 0.05f, 0, 1.0f },
+        // fitted q table + ranked fixed children + prompt-match children outside the lattice (predecessor-mixture rows)
+        { "D suffix-heavy, fitted q table",                  { 7, 5, false, 2.0f, 0.5f }, 3, n_big,     8, true,  false, -1.0f, -1.0f, 0, 1.0f },
     };
     bool ok = true;
     for (const auto & rc : runs) {
@@ -364,7 +366,7 @@ int main() {
                rc.name, rc.n_gen, s.chi2, s.df, s.pval, s.tv, s.tv_ref, s.tok_per_round, s.rows, s.acc, s.rej, s.fixed_hits, s.suffix_hits,
                pass ? "PASS" : "FAIL");
         ok = ok && pass && s.fixed_hits > 0;
-        if (rc.suffix && std::string(rc.name).rfind("C", 0) == 0) {
+        if (rc.suffix && (std::string(rc.name).rfind("C", 0) == 0 || std::string(rc.name).rfind("D", 0) == 0)) {
             ok = ok && s.suffix_hits > 0;
         }
     }

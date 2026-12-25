@@ -2933,8 +2933,9 @@ llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, stru
     const auto & p = gsmpl->cur_p;
     const bool have_p = p.size > 0 && p.selected >= 0 && (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
     llama_token y = x;
-    if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && have_p && common_sampler_pq_supported(gsmpl) &&
-            !gsmpl->params.spec_lossy) {
+    // the tree column always takes the exact p/q rule (mb default {} = kappa 1), also when the chain path runs the
+    // mode-biased accept (spec_lossy): the tree is exact by contract, and a plain draw of p would only lower acceptance
+    if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && have_p && common_sampler_pq_supported(gsmpl)) {
         const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
         y = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, false, gsmpl->pq_stats, vocab, is_stop).id;
     }
