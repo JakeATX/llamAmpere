@@ -7,6 +7,7 @@
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-pos-mask.h"
+#include "ggml-fa-kqpos.h"
 #include "llama-kv-stream-plan.h"
 #include "llama-vmm-pool.h"
 #include "llama-kv-moe-lend.h"
@@ -5441,6 +5442,21 @@ std::vector<llama_kv_stream_target> llama_kv_cache::get_kv_stream_targets() cons
     return { { const_cast<llama_kv_cache *>(this) } };
 }
 
+bool llama_nc_seq_group_on(const llama_model & model) {
+    static const int env = [] {
+        const char * e = std::getenv("LLAMA_NC_SEQ_GROUP");
+        return (e == nullptr || *e == '\0') ? -1 : (std::atoi(e) != 0 ? 1 : 0);
+    }();
+    // the multi-card partition of split_equal / split_simple has no grouped counterpart: keep split_seq there
+    const bool on = env != 0 && model.arch == LLM_ARCH_DFLASH && !llama_hydra_active(model);
+    static std::atomic<bool> logged[2] = { false, false }; // once per state, so an "off" context does not hide the "ON"
+    if (!logged[on ? 1 : 0].exchange(true)) {
+        LLAMA_LOG_INFO("%s: [NCGROUP] non-causal whole-sequence grouping %s (arch %s, LLAMA_NC_SEQ_GROUP=%d)\n", __func__,
+                on ? "ON" : "off", llm_arch_name(model.arch), env);
+    }
+    return on;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
@@ -5453,7 +5469,8 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch)
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch)
+                    : embd_all ? (llama_nc_seq_group_on(model) ? balloc.split_seq_group(n_ubatch) : balloc.split_seq(n_ubatch))
                     : balloc.split_equal(n_ubatch, true, 0, nullptr, nullptr, 0, nullptr, allow_seq_gap);
 
             if (ubatch.n_tokens == 0) {
@@ -10008,6 +10025,51 @@ bool llama_kv_cache::set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch
     return llama_pos_mask_deferred_set(dst, p, std::move(desc));
 }
 
+// LLAMA_KQ_MASKFREE: the KQPOS input is [ggml_pos_mask_params | kv_pos[n_groups][n_kv] | rows[n_rows]] (ggml-fa-mask.h).
+// The graph only builds it where this fill cannot fail (llm_graph_kqpos_want), so a failure here is a gating bug.
+void llama_kv_cache::set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform) const {
+    GGML_ASSERT(ggml_kqpos_input_is(dst) && ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(!block_uniform && "LLAMA_KQ_MASKFREE: block-uniform masks keep the dense table");
+    // a deferred dense fill recorded for a tensor that once sat at this address would overwrite the descriptor
+    kq_mask_deferred_drop(dst);
+    llama_gpu_mask_deferred_drop(dst);
+    llama_pos_mask_deferred_drop(dst);
+    const int64_t  n_kv     = dst->op_params[0];
+    const uint32_t n_tokens = ubatch->n_tokens;
+    GGML_ASSERT(dst->op_params[2] == (int32_t) n_tokens && n_tokens > 0 && ubatch->pos && ubatch->seq_id);
+    GGML_ASSERT(!ubatch->is_pos_2d() && !hparams.use_alibi && (swa_type == LLAMA_SWA_TYPE_NONE || n_swa > 0));
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+    }
+    GGML_ASSERT(!(!causal_attn && swa_type != LLAMA_SWA_TYPE_NONE && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL));
+
+    std::vector<llama_seq_id> q_seq(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        q_seq[i] = ubatch->seq_id[i][0];
+        GGML_ASSERT(q_seq[i] >= 0 && (size_t) q_seq[i] < seq_to_stream.size());
+    }
+    ggml_pos_mask_params p = {};
+    p.causal     = causal_attn ? 1 : 0;
+    p.n_swa      = (int32_t) n_swa;
+    p.swa_type   = (int32_t) swa_type;
+    p.n_swa_sink = (int32_t) n_swa_sink;
+    std::vector<int32_t> desc;
+    const auto cells_of = [&](llama_seq_id seq) -> const llama_kv_cells & { return v_cells.at(seq_to_stream[seq]); };
+    bool ok = llama_pos_mask_build(ubatch->pos, q_seq.data(), n_tokens, n_kv, cells_of, p, desc);
+    if (ok && tree1seq_live(ubatch)) {
+        ok = tree1seq_pos_mask_keep(ubatch, n_kv, p, desc);
+    }
+    GGML_ASSERT(ok && "LLAMA_KQ_MASKFREE: position descriptor not buildable for this ubatch (set LLAMA_KQ_MASKFREE=0)");
+    static_assert(sizeof(ggml_pos_mask_params) == GGML_KQPOS_HDR*sizeof(int32_t), "KQPOS header");
+    GGML_ASSERT(p.n_groups <= dst->op_params[3] && GGML_KQPOS_HDR + (int64_t) desc.size() <= dst->ne[0]);
+    int32_t * out = (int32_t *) dst->data;
+    memcpy(out, &p, sizeof(p));
+    memcpy(out + GGML_KQPOS_HDR, desc.data(), desc.size()*sizeof(int32_t));
+}
+
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
         const int32_t * rows, bool block_uniform, bool allow_defer) const {
     const uint32_t n_tokens = ubatch->n_tokens;
@@ -10638,6 +10700,11 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;
+        if (ggml_kqpos_input_is(dst)) {
+            GGML_ASSERT(attn_mask.rows == nullptr);
+            set_input_kq_pos(dst, ubatch, causal_attn, attn_mask.block_uniform);
+            return;
+        }
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         if (rows) {

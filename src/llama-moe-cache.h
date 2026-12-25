@@ -23,6 +23,15 @@ struct llama_moe_verify_armed;
 struct llama_moe_verify_tx_tracker;
 struct llama_moe_og_stats;
 
+// Read-only VRAM residency snapshot for a single (up, down) expert bucket (zero eviction, zero LRU mutation).
+struct llama_moe_cache_vram_view {
+    ggml_tensor * bank_up   = nullptr;
+    ggml_tensor * bank_down = nullptr;
+    int32_t       n_slots   = 0;
+    int32_t       n_expert  = 0;
+    std::vector<int32_t> slot_of_expert; // [n_expert]: [0, n_slots) if VRAM-resident, else -1
+};
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
@@ -88,6 +97,8 @@ public:
     void    fill_experts_from_dst(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last);
     // fork (GS12 cached-gap row): the count copy_experts would return, read only (no copy, no stats)
     int64_t peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last);
+    // Read-only snapshot of VRAM-resident expert slots for (w_up, w_down) (zero eviction, zero LRU mutation).
+    bool    snapshot_vram_experts(const ggml_tensor * w_up, const ggml_tensor * w_down, llama_moe_cache_vram_view & out) const;
 
     size_t allocated_bytes() const;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;

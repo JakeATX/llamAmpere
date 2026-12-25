@@ -346,6 +346,13 @@ public:
     int64_t keep_override_mib = -1;
     size_t last_fresh() const { return fresh_last; }
     size_t fresh_last = 0;
+    size_t slot_bytes_total() const {
+        size_t total = 0;
+        for (size_t r : role_max) {
+            total += r;
+        }
+        return total;
+    }
     // [PINRE] keep the pinned host carry across a re-plan inside one call (begin() releases the plan first);
     // re-pinning 3.9 GiB costs ~2 s. drop_carry_spare() frees what the re-plan did not reuse.
     void hold_carry_pin(bool hold) { carry_pin_hold = hold; }

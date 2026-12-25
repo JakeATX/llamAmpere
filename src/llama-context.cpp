@@ -38,6 +38,7 @@ struct llama_context::b1_warm_job {
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-stream-config.h"
+#include "ggml-pos-mask.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
@@ -53,6 +54,7 @@ struct llama_context::b1_warm_job {
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
+#include "llama-moe-dual-prefill.h"
 #include "llama-moe-og-exact.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
@@ -2279,6 +2281,30 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
         }
 
+        // LLAMA_KQ_MASKFREE (mask-free attention, ggml-fa-kqpos.h): the KQ mask input is the position descriptor
+        // (kv_pos + query rows, ~0.5 MB) and the attention tests visibility per cell, instead of an n_kv x n_tokens F16
+        // table (906 MiB at 110,592 cells x 4096 rows). Muse Glimmer only (default on, 0 = off): other archs build extra
+        // inputs from the iSWA mask shape (LoopCD past masks, INKKV relative masks) and keep the dense table.
+        // CUDA/CPU only, flash attention, no ALiBi, no KV streaming, LSA off; the graph adds per-ubatch conditions.
+        {
+            const char * env = getenv("LLAMA_KQ_MASKFREE");
+            bool ok = (env == nullptr || atoi(env) != 0) && model.arch == LLM_ARCH_MUSE_GLIMMER;
+            for (auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                const char * name = reg ? ggml_backend_reg_name(reg) : "";
+                if (strcmp(name, "CUDA") != 0 && strcmp(name, "CPU") != 0 && strcmp(name, "BLAS") != 0) {
+                    ok = false;
+                }
+            }
+            ok = ok && cparams.flash_attn && cparams.kv_stream_arena_mib == 0 && !model.hparams.use_alibi &&
+                !cparams.training && llama_lsa_cfg().mode == llama_lsa_config::OFF;
+            cparams.kq_maskfree = ok ? (uint8_t) std::min<uint32_t>(GGML_POS_MASK_MAX_GROUPS, std::max<uint32_t>(1, cparams.n_seq_max)) : 0;
+            if (env || ok) {
+                LLAMA_LOG_INFO("%s: mask-free attention  = %s\n", __func__, ok ? "on" : "off");
+            }
+        }
+
         // LSA config at WARN once per context: the config static is first built inside the server's memory-fit dry
         // run, whose logger demotes WARN to DEBUG, so a line logged only there never reaches server.log
         if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
@@ -3433,6 +3459,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             moe_peer = llama_peer_experts::create(model, backend_ptrs);
         }
+        // Hybrid dual-engine interactive prefill (128..16K) for NemoChonk Nano
+        if (llama_moe_dual_prefill::eligible(model, cparams)) {
+            ggml_backend_t gpu_be = nullptr;
+            int n_gpu_be = 0;
+            for (auto & be : backends) {
+                if (be.get() == backend_tsplit_sampler) { continue; }
+                ggml_backend_dev_t d = ggml_backend_get_device(be.get());
+                if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    ++n_gpu_be;
+                    gpu_be = be.get();
+                }
+            }
+            if (n_gpu_be == 1 && gpu_be != nullptr) {
+                moe_dual_pf = std::make_unique<llama_moe_dual_prefill>(model, gpu_be, moe_cache.get());
+                if (!moe_dual_pf->ok()) {
+                    moe_dual_pf.reset();
+                }
+            }
+        }
         // fork (INKSTREAM): prompt ubatches above 512 rows stream the host experts through two VRAM slots, funded by
         // lending the MoE cache. Boot (and the fit's dry run) still reserve 512 rows, so the fit and the cache size
         // are those of -ub 512; the prompt ladder grows the scratch while the cache is lent. LLAMA_INK_STREAM=0 = off.
@@ -3954,6 +3999,7 @@ llama_context::~llama_context() {
     if (!b1_kv_scratch_release()) { GGML_ABORT("cannot return B1 KV scratch"); }
 
     // [B1] give lent expert layers back to the model before the backends go away
+    moe_dual_pf.reset();
     b1.reset();
     ple_pf.reset();
     if (ink_headloan) { // [HEADLOAN] after synchronize: the head points at its host copy again; the VRAM copy goes
@@ -5634,9 +5680,10 @@ static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
     const char * env = model.arch == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
     return !(env && strcmp(env, "0") == 0);
 }
-static int64_t llama_b1_min_tokens(const llama_model & model, uint32_t n_seq_max = 1) {
+static int64_t llama_b1_min_tokens(const llama_model & model, uint32_t n_seq_max = 1, bool dual_pf_ready = false) {
     if (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && llama_b1::nano_prefill_enabled()) {
-        return n_seq_max > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
+        const int64_t base = n_seq_max > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
+        return dual_pf_ready ? llama_moe_dual_prefill::b1_crossover_tokens(base) : base;
     }
     const char * env = getenv("LLAMA_B1_MIN_TOKENS");
     return (env && env[0]) ? strtoll(env, nullptr, 10) : 16384;
@@ -5886,6 +5933,9 @@ void llama_context::sched_reserve_boot() {
             // no cache stays: keep the scheduler's own expert cache off too (sched_reserve() enables it once moe_cache
             // is null), or the VRAM this cut freed would go to a second cache
             cparams.moe_cache_mode = llama_moe_boot_mode_after_rebuild(false, cparams.moe_cache_mode);
+        }
+        if (moe_dual_pf) {
+            moe_dual_pf->set_moe_cache(moe_cache.get());
         }
         sched_need_reserve = true; // sched_reserve() cleared it before it failed
         return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;
@@ -9312,9 +9362,17 @@ static bool llama_gemma4_device_feedback_env() {
 
 bool llama_context::mtp_device_feedback_init() {
     const char * value = getenv("LLAMA_MTP_DEVICE_FEEDBACK");
+    const char * def_env = getenv("LLAMA_DEFAULTS");
+    const bool is_legacy = def_env != nullptr && strcmp(def_env, "legacy") == 0;
     const bool gemma_assistant = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    const bool is_nemochonk    = model.arch == LLM_ARCH_NEMOCHONK;
+    const char * fuse_d0 = getenv("LLAMA_NANO_FUSE_DRAFT0");
+    const bool nano_fb_on = is_nemochonk && !is_legacy &&
+            !(value && strcmp(value, "0") == 0) &&
+            !(fuse_d0 && strcmp(fuse_d0, "0") == 0);
     const bool enabled = gemma_assistant ? llama_gemma4_device_feedback_env()
                                          : ((value && strcmp(value, "1") == 0) ||
+                                            nano_fb_on ||
                                             (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0)));
     if (!enabled) {
         return false;
@@ -9362,7 +9420,7 @@ bool llama_context::mtp_device_feedback_init() {
                 model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             return false;
         }
-    } else if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) ||
+    } else if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_NEMOCHONK) ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -9414,11 +9472,25 @@ void llama_context::mtp_device_feedback_capture(ggml_tensor * hidden, const llam
     auto & stage = mtp_feedback;
     auto * backend = hidden ? ggml_backend_sched_get_tensor_backend(sched.get(), hidden) : nullptr;
     GGML_ASSERT(stage.active && stage.rows);
-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT &&
-            (!hidden || backend != stage.backend || ubatch.n_tokens != 1 || hidden->type != GGML_TYPE_F32 ||
+    if ((model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.arch == LLM_ARCH_NEMOCHONK) &&
+            (!hidden || backend != stage.backend ||
+             (!stage.capture_only && ubatch.n_tokens != 1) ||
+             hidden->type != GGML_TYPE_F32 ||
              !ggml_is_contiguous(hidden) || hidden->ne[0] != stage.rows->ne[0] || hidden->ne[1] != 1)) {
-        // [GEMMA4-FB] never abort from a placement the init check could not see: leave the stage invalid, the next
-        // continuation step is refused (-4) and the driver falls back to the host path
+        // Never abort from a placement or multi-ubatch split the init check could not see:
+        // leave the stage invalid so host extraction runs and the next continuation falls back cleanly.
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                LLAMA_LOG_WARN("%s: [NANO-FUSE-DRAFT0] device feedback capture deferred to host "
+                        "(hidden=%p backend=%s stage_backend=%s n_tok=%u ne1=%lld capture_only=%d)\n",
+                        __func__, (const void *) hidden,
+                        backend ? ggml_backend_name(backend) : "null",
+                        stage.backend ? ggml_backend_name(stage.backend) : "null",
+                        ubatch.n_tokens, hidden ? (long long) hidden->ne[1] : -1LL,
+                        stage.capture_only ? 1 : 0);
+            }
+        }
         stage.valid = false;
         return;
     }
@@ -9475,10 +9547,29 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     // Gemma 4 assistant: every draft step of a round sits at the same position, so the previous row is the one captured at
     // that position (the stage is only valid within one round: any other decode on this context clears it)
     const bool same_pos = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    // Support both single-row draft steps and fused catch-up + draft-0 batches (n_tokens >= 1,
+    // only the final row has output=1, single seq 0) when !use_previous: host embd uploads all
+    // n_tokens rows while stage.capture_only=true keeps the draft-0 h_nextn on GPU for step i>=1.
+    const bool fused_step0 = !use_previous && !same_pos && req_src_row < 0 &&
+            batch.n_tokens > 1 && batch.n_tokens <= (int32_t) cparams.n_ubatch &&
+            batch.token && batch.embd && batch.pos && batch.logits && batch.n_seq_id && batch.seq_id;
+    bool fused_step0_ok = fused_step0;
+    if (fused_step0_ok) {
+        for (int32_t r = 0; r < batch.n_tokens; ++r) {
+            const bool want_out = (r + 1 == batch.n_tokens);
+            if (batch.n_seq_id[r] != 1 || !batch.seq_id[r] || batch.seq_id[r][0] != 0 ||
+                    ((batch.logits[r] != 0) != want_out)) {
+                fused_step0_ok = false;
+                break;
+            }
+        }
+    }
+    const bool single_step_ok = batch.n_tokens == 1 && batch.token && (batch.embd || req_src_row >= 0) &&
+            batch.pos && batch.logits && batch.logits[0] &&
+            batch.n_seq_id && batch.n_seq_id[0] == 1 && batch.seq_id && batch.seq_id[0] && batch.seq_id[0][0] == 0;
     if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
             !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked || (same_pos && (req_src_row >= 0 || cparams.cb_eval)) ||
-            batch.n_tokens != 1 || !batch.token || (!batch.embd && req_src_row < 0) || !batch.pos || !batch.logits || !batch.logits[0] ||
-            !batch.n_seq_id || batch.n_seq_id[0] != 1 || !batch.seq_id || !batch.seq_id[0] || batch.seq_id[0][0] != 0 ||
+            (!single_step_ok && !fused_step0_ok) ||
             (use_previous && (!stage.valid || batch.pos[0] < (same_pos ? 0 : 1) || stage.pos != (same_pos ? batch.pos[0] : batch.pos[0] - 1)))) {
         return -4;
     }
@@ -9491,7 +9582,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     }
     stage.active = true;
     stage.use_previous = use_previous;
-    stage.capture_only = false;
+    stage.capture_only = fused_step0_ok;
     stage.src_row = req_src_row;
     stage.valid = false;
     int result;
@@ -9510,7 +9601,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     stage.capture_only = false;
     stage.src_row = -1;
     stage.valid = stage.valid && result == 0;
-    stage.pos = batch.pos[0];
+    stage.pos = batch.pos[batch.n_tokens - 1];
     if (same_pos && use_previous && result == 0 && stage.valid) {
         stage.n_continue++;
         if (!stage.engaged_logged) {
@@ -13284,12 +13375,17 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
-        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 16 rows when op_offload +
-        // reserve v2 are active so 32..511-tok batches never miss moe_cache / trigger the ~1.63 GiB host-expert
-        // GPU offload copy scratch (and always <= 384 MiB lightning-indexer scratch); >= nano_min_tokens() takes B1.
-        const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
-                cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
-        rows = std::min(rows, norm_cap);
+        // Below B1 crossover: when dual-engine interactive prefill covers this prompt [128..16K), keep ubatch up
+        // to dual-prefill's warm-cache ceiling (default 2048); otherwise cap <= 16 rows so 32..127-tok batches
+        // never trigger the ~1.63 GiB full-layer host-expert GPU offload copy scratch.
+        if (moe_dual_pf && moe_dual_pf->should_handle_call((int64_t) n_tokens) &&
+                loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty()) {
+            rows = std::min(rows, moe_dual_pf->max_ubatch_tokens());
+        } else {
+            const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
+                    cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
+            rows = std::min(rows, norm_cap);
+        }
     }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
         // fork (SWA-GROW): the loan went back without the window cache (the elastic KV shrank the cache) and this call
@@ -13355,7 +13451,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     const char * layer_reserve = getenv("LLAMA_B1_LAYER_RESERVE");
     const char * layer_major = getenv("LLAMA_B1");
-    const int64_t nano_b1_min_tok = n_seq_max() > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
+    const int64_t nano_b1_min_tok = llama_b1_min_tokens(model, n_seq_max(), moe_dual_pf != nullptr);
     const bool nano_b1_layer_reserve = llama_b1::nano_prefill_eligible(model, cparams) &&
             !(b1_tried && !b1) &&
             single_seq_batch && (alone || llama_b1::nano_mu_enabled()) &&
@@ -16005,6 +16101,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
         ink_stream->place_residents(keep_base + (size_t) (per_row * std::min<uint32_t>(turn_ubatch, std::max<uint32_t>(1, n_tokens_all))));
     }
+    // Track whether this call runs in dual-engine interactive prefill regime [128..crossover)
+    // so non-trivial tail ubatches (> 16 rows) stay on dual-prefill instead of offloading a full host layer.
+    struct dual_pf_call_guard {
+        bool & flag;
+        ~dual_pf_call_guard() { flag = false; }
+    } dual_pf_g { dual_pf_call_active };
+    dual_pf_call_active = (b1_mode == 0) && moe_dual_pf != nullptr &&
+            moe_dual_pf->should_handle_call((int64_t) n_tokens_all) &&
+            loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty();
+
     // [INKB1] an exception out of a layer-major call: abandon it (binds, carries, kept inputs, swapped SWA cells)
     struct ink_b1_unwind {
         llama_context * lctx;
@@ -16589,7 +16695,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the helper reads the staged rows; the host keeps only each ubatch's last row (the next carry), and the
         // call's final ubatch in full (later draft rounds read rows from it)
         const bool handoff_last_only = handoff_ub && n_tokens_prev + (int64_t) ubatch.n_tokens < (int64_t) n_tokens_all;
-        if (mtp_feedback.active) {
+        if (mtp_feedback.active && (!mtp_feedback.capture_only || n_outputs > 0)) {
             pipe_tail_drain_be(t_h_nextn ? ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn) : nullptr);
             mtp_device_feedback_capture(t_h_nextn, ubatch);
         }
@@ -16624,10 +16730,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             float * logits_out = logits.data + n_outputs_prev * n_vocab;
 
             if (n_outputs) {
-                // chain mode: logits are [2, n_chain] pairs, not [n_vocab, n_outputs]
-                const size_t extract_bytes =
-                    cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                const bool prefix_shortlist_host = !cparams.mtp_chain &&
+                        res->t_logits_ids != nullptr && draft_vocab.prefix_src != nullptr &&
+                        t_logits->ne[0] > 0 && t_logits->ne[0] < (int64_t) n_vocab;
+                if (prefix_shortlist_host) {
+                    // [NANO-SHORTLIST] Zero-copy prefix shortlist without a backend sampler:
+                    // copy only [0..n_sel) per row and fill [n_sel..n_vocab) with -INFINITY
+                    // so non-shortlist tokens have exact q = 0 (100% lossless p/q verification).
+                    const size_t n_sel = (size_t) t_logits->ne[0];
+                    const size_t row_sel_bytes = n_sel * sizeof(float);
+                    for (uint32_t r = 0; r < n_outputs; ++r) {
+                        float * dst_row = logits_out + (size_t) r * n_vocab;
+                        ggml_backend_tensor_get_async(backend_res, t_logits, dst_row,
+                                (size_t) r * row_sel_bytes, row_sel_bytes);
+                        std::fill(dst_row + n_sel, dst_row + n_vocab, -INFINITY);
+                    }
+                } else {
+                    // chain mode: logits are [2, n_chain] pairs, not [n_vocab, n_outputs]
+                    const size_t extract_bytes =
+                        cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                }
                 if (!cparams.mtp_chain && (size_t) (n_outputs_prev + n_outputs) <= last_logits.host_copied.size()) {
                     for (uint32_t k = 0; k < n_outputs; ++k) {
                         last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
@@ -16844,8 +16967,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !mtp_feedback.active &&
-                    !write_h_nextn) {
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+                    (!mtp_feedback.active || !mtp_feedback.valid) && !write_h_nextn) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -18463,7 +18586,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     // expert bytes as the normal path but overlaps the copies with compute (the server sends the last n_ubatch + 4
     // prompt tokens as their own calls for its context checkpoints)
     const int64_t min_tok = nano_b1
-            ? (n_seq_max() > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens())
+            ? llama_b1_min_tokens(model, n_seq_max(), moe_dual_pf != nullptr)
             : b1_ctx_env("LLAMA_B1_MIN_TOKENS", 16384);
     // fork: let a short continuation of a long prompt use B1, without lowering the fresh-prompt threshold.
     const int64_t tail_min = b1_ctx_env("LLAMA_B1_TAIL_MIN_TOKENS", 0);
@@ -18554,7 +18677,12 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         released_ub_loan = true;
     }
     detach_compute_borrower();
+    size_t nano_est_dsa_bytes = 0;
     if (nano_b1) {
+        // Release any dual-prefill staging VRAM before B1 bulk streaming plans its macro-chunks.
+        if (moe_dual_pf) {
+            moe_dual_pf->release_vram();
+        }
         // Release any full-model prompt scratch (including any 1.63 GiB host-expert copy buffer)
         // and suspend context MoE cache banks for the duration of layer-major prefill.
         // b1_cache_resume() restores the exact MoE cache banks before decode begins.
@@ -18565,17 +18693,6 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         ggml_backend_sched_reset_compute(sched.get());
         sched_need_reserve = true;
         b1_trim_gpu_pools();
-        if (moe_cache && !moe_cache->suspended()) {
-            // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
-            // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
-            b1_ctx_moe_orig_size = moe_cache->kvtail_armed()
-                    ? moe_cache->size()
-                    : std::max(b1_ctx_moe_orig_size, moe_cache->size());
-            const size_t freed = moe_cache->suspend();
-            b1_ctx_moe_suspended = true;
-            LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
-                    __func__, freed / 1048576.0);
-        }
         // Pre-reserve estimated worst single-layer DSA scratch so the initial plan sizes macro-chunks cleanly
         // without wasting a re-plan. When LLAMA_NANO_IDX_PREFILL is active (default ON for ub > 16), the indexer
         // uses causal mrange + 32-row sub-tiled scoring + 1-bit packed mask (~1.25 GiB @ ub=4096 regardless of n_ctx)
@@ -18588,13 +18705,66 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         const char * idx_pf_env = getenv("LLAMA_NANO_IDX_PREFILL");
         const bool idx_pf_on = (idx_pf_env && idx_pf_env[0]) ? (atoi(idx_pf_env) != 0) : !ggml_defaults_legacy();
         const bool mrange_mu_blocked = cparams.kv_unified && cparams.n_seq_max > 1;
-        const size_t est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
+        nano_est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
             ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
-        b1->set_extra_keep(est_dsa_bytes);
+        if (moe_cache && !moe_cache->suspended()) {
+            // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
+            // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
+            b1_ctx_moe_orig_size = moe_cache->kvtail_armed()
+                    ? moe_cache->size()
+                    : std::max(b1_ctx_moe_orig_size, moe_cache->size());
+            const bool partial_on = !ggml_defaults_legacy() &&
+                    b1_ctx_env("LLAMA_NANO_B1_PARTIAL_SUSPEND", 1) != 0;
+            bool did_partial = false;
+            if (partial_on && moe_cache->elastic_capable()) {
+                size_t free_vram = 0, total_vram = 0;
+                for (ggml_backend_t be : backend_ptrs) {
+                    if (be == backend_tsplit_sampler) { continue; }
+                    auto dev = ggml_backend_get_device(be);
+                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+                        break;
+                    }
+                }
+                const size_t slot2 = 2 * b1->slot_bytes_total();
+                const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
+                const size_t carry_ub = max_ub_tok * (size_t) model.hparams.n_embd * (size_t) n_hc * sizeof(float);
+                const size_t n_carry_vram = std::clamp<size_t>(sizes.size(), 2u, 4u);
+                const size_t carry_need = n_carry_vram * carry_ub;
+                const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
+                const size_t safety = (size_t) 512 << 20;
+                const size_t total_need = slot2 + carry_need + nano_est_dsa_bytes + keep_free + safety;
+                const size_t need_from_cache = total_need > free_vram ? (total_need - free_vram) : 0;
+                const size_t cur_sz = moe_cache->size();
+                if (cur_sz > need_from_cache + ((size_t) 1024 << 20)) {
+                    const size_t keep_bytes = cur_sz - need_from_cache;
+                    const size_t freed = moe_cache->suspend_keep(keep_bytes);
+                    b1_ctx_moe_suspended = true;
+                    did_partial = true;
+                    LLAMA_LOG_INFO("%s: [NANO-B1] partial-suspended context MoE cache for layer-major prefill (freed %.1f MiB, kept %.1f MiB)\n",
+                            __func__, freed / 1048576.0, moe_cache->kept_bytes() / 1048576.0);
+                }
+            }
+            if (!did_partial) {
+                const size_t freed = moe_cache->suspend();
+                b1_ctx_moe_suspended = true;
+                LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
+                        __func__, freed / 1048576.0);
+            }
+        }
+        b1->set_extra_keep(nano_est_dsa_bytes);
     }
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
     if (nano_b1) {
+        b1->set_extra_keep(0);
+    }
+    if (!planned && nano_b1 && moe_cache && moe_cache->partial()) {
+        const size_t extra_freed = moe_cache->suspend();
+        LLAMA_LOG_WARN("%s: [NANO-B1] partial suspend insufficient for B1 plan; escalated to full suspend (+%.1f MiB freed)\n",
+                __func__, extra_freed / 1048576.0);
+        b1->set_extra_keep(nano_est_dsa_bytes);
+        planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
         b1->set_extra_keep(0);
     }
     pp_clock.mark("plan");
@@ -18677,6 +18847,20 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         b1_kv_outputs = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(n_tokens_all, n_outputs_all));
         const bool kv_scratch_wanted = b1_kv_scratch_enabled, lend_wanted = b1_lend_scratch;
         bool reserved = (b1->n_groups() == 1 || allow_multi_pass) && b1_reserve_legacy_layers(sizes, n_outputs_all);
+        if (!reserved && nano_b1 && moe_cache && moe_cache->partial()) {
+            b1->end(true);
+            const size_t extra_freed = moe_cache->suspend();
+            LLAMA_LOG_WARN("%s: [NANO-B1] partial suspend insufficient for legacy layer reserve; escalated to full suspend (+%.1f MiB freed)\n",
+                    __func__, extra_freed / 1048576.0);
+            b1->set_extra_keep(nano_est_dsa_bytes);
+            const bool replanned = b1->begin(sizes, group_ub, lend_cap, final_home, nullptr, lean_legacy);
+            b1->set_extra_keep(0);
+            if (replanned && (b1->n_groups() == 1 || allow_multi_pass)) {
+                b1_kv_scratch_enabled = kv_scratch_wanted && b1->n_groups() == 1;
+                b1_lend_scratch = lend_wanted && b1->n_groups() == 1;
+                reserved = b1_reserve_legacy_layers(sizes, n_outputs_all);
+            }
+        }
         // fork: the plan sizes carries and slots before the layer graph is measured. When the graph then lacks VRAM,
         // plan once more leaving that deficit free: the plan lends more resident experts (refilled after the prompt)
         // instead of allocating fresh VRAM. Opt-in: LLAMA_B1_REPLAN=1 (enabled automatically for Nano B1).
@@ -19372,15 +19556,49 @@ void llama_context::b1_cache_resume() {
             }
             if (moe_cache->suspended()) {
                 const int64_t t0 = ggml_time_us();
-                bool resumed = moe_cache->resume();
+                const bool was_partial = moe_cache->partial();
+                const size_t kept_before = was_partial ? moe_cache->kept_bytes() : 0;
+                llama_moe_cache::uploader async_up;
+                if (!ggml_defaults_legacy() && b1_ctx_env("LLAMA_NANO_B1_ASYNC_RESUME", 1) != 0) {
+                    ggml_backend_t gpu_be = nullptr;
+                    int n_gpu_be = 0;
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be == backend_tsplit_sampler) { continue; }
+                        auto dev = ggml_backend_get_device(be);
+                        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            gpu_be = be;
+                            ++n_gpu_be;
+                        }
+                    }
+                    if (n_gpu_be == 1 && gpu_be != nullptr) {
+                        ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu_be);
+                        async_up = [gpu_be, gpu_dev](const std::vector<llama_moe_cache::copy_op> & ops) -> bool {
+                            for (const auto & op : ops) {
+                                if (!op.dst || !op.dst->buffer) {
+                                    return false;
+                                }
+                                auto buft = ggml_backend_buffer_get_type(op.dst->buffer);
+                                if (ggml_backend_buft_get_device(buft) != gpu_dev) {
+                                    return false;
+                                }
+                            }
+                            for (const auto & op : ops) {
+                                ggml_backend_tensor_set_async(gpu_be, op.dst, op.src, op.offs, op.len);
+                            }
+                            ggml_backend_synchronize(gpu_be);
+                            return true;
+                        };
+                    }
+                }
+                bool resumed = moe_cache->resume(async_up);
                 if (!resumed) {
                     b1_trim_gpu_pools();
-                    resumed = moe_cache->resume();
+                    resumed = moe_cache->resume(async_up);
                 }
                 if (!resumed && moe_cache->size() > (size_t(256) << 20)) {
                     size_t target = (moe_cache->size() * 3) / 4;
                     for (int tries = 0; tries < 3 && !resumed && target >= (size_t(256) << 20); ++tries) {
-                        if (moe_cache->resize(target) && moe_cache->resume()) {
+                        if (moe_cache->resize(target) && moe_cache->resume(async_up)) {
                             resumed = true;
                             break;
                         }
@@ -19397,9 +19615,15 @@ void llama_context::b1_cache_resume() {
                     if (full_sz) {
                         b1_ctx_moe_orig_size = 0;
                     }
-                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
-                            __func__, now_sz / 1048576.0, full_sz ? "" : ", stepped down; will retry full size",
+                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s%s) in %.1f ms\n",
+                            __func__, now_sz / 1048576.0,
+                            was_partial ? " partial" : "",
+                            full_sz ? "" : ", stepped down; will retry full size",
                             (ggml_time_us() - t0) / 1000.0);
+                    if (was_partial && kept_before > 0) {
+                        LLAMA_LOG_INFO("%s: [NANO-B1] partial-resume preserved %.1f MiB mapped across prefill\n",
+                                __func__, kept_before / 1048576.0);
+                    }
                 } else {
                     b1_ctx_moe_resume_pending = true;
                     LLAMA_LOG_ERROR("%s: [NANO-B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
@@ -19625,6 +19849,10 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.pf_upload = &pf_upload;
     p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.moe_peer = moe_peer.get();
+    p.moe_dual_pf = (moe_dual_pf && !b1_cur.active &&
+            moe_dual_pf->active_for_ubatch((int64_t) ubatch.n_tokens, b1_cur.active, dual_pf_call_active) &&
+            loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty())
+            ? moe_dual_pf.get() : nullptr;
     p.backend_sampler = backend_tsplit_sampler;
     p.tsplit_shard_offs = tsplit_shard_offs.empty() ? nullptr : &tsplit_shard_offs;
     p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;
@@ -23520,7 +23748,9 @@ static bool llama_context_vgraph_env_enabled(
     // Remove HYBRID_TREE gate for 1-slot nemochonk verify graph plan reuse on >=16 GiB GPUs
     // (never enabled on CPU-only or small cards <16 GiB; other shipped models keep their existing gated rules).
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
-    if (!ggml_defaults_legacy() && model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max == 1 &&
+    if (!ggml_defaults_legacy() &&
+            (model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
+            cparams.n_seq_max == 1 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
         for (const auto & d : model.devices) {

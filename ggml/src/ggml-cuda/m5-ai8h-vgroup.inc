@@ -28,8 +28,11 @@ static std::atomic<int> g_ai8h_kvf_told[GGML_CUDA_MAX_DEVICES];
 static int ai8h_kvf_mode() {
     static const int v = [] {
         const char * e = std::getenv("GGML_CUDA_AI8H_KV_FUSE");
-        const int m = (e && *e) ? std::atoi(e) : 0;
-        return m < 0 ? 0 : (m > 2 ? 2 : m);
+        if (e && *e) {
+            const int m = std::atoi(e);
+            return m < 0 ? 0 : (m > 2 ? 2 : m);
+        }
+        return ggml_defaults_legacy() ? 0 : 1;
     }();
     return v;
 }

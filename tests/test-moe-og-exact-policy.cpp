@@ -2002,13 +2002,31 @@ int main() {
         printf("ok 14: Blocker #4 exact-gated ONEGRAPH HEAT parity & Should-Fix #4 victim_keep() busy-slot exclusion verified\n");
     }
 
-    // 15. Track C P0-2: CPU-split discover_pool_cpus honors sched_getaffinity and caps default threads at 8
+    // 15. CPU-split all-core scaling, legacy 8-thread cap kill switch, and sched_getaffinity filter
     {
-        CHECK(llama_moe_og_cpu_pool::default_pool_threads(64) == 8);
-        CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 8);
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("GGML_MOE_CPU_SPLIT_V2", nullptr);
+        set_env_var("GGML_MOE_CPU_SPLIT_LEGACY", nullptr);
+        set_env_var("GGML_MOE_CPU_SPLIT_ALL_CORES", nullptr);
+        CHECK(!llama_moe_og_cpu_pool::legacy_defaults());
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(64) == 64);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 16);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(12) == 12);
         CHECK(llama_moe_og_cpu_pool::default_pool_threads(8) == 8);
         CHECK(llama_moe_og_cpu_pool::default_pool_threads(4) == 4);
         CHECK(llama_moe_og_cpu_pool::default_pool_threads(1) == 1);
+
+        // Legacy kill switch restores the <= 8 cap
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(llama_moe_og_cpu_pool::legacy_defaults());
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(64) == 8);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 8);
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(4) == 4);
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+
+        set_env_var("GGML_MOE_CPU_SPLIT_ALL_CORES", "0");
+        CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 8);
+        set_env_var("GGML_MOE_CPU_SPLIT_ALL_CORES", nullptr);
 #if defined(__linux__)
         cpu_set_t allowed;
         CPU_ZERO(&allowed);
@@ -2019,7 +2037,7 @@ int main() {
             }
         }
 #endif
-        printf("ok 15: CPU-split pool thread cap (<= 8) & affinity filter verified\n");
+        printf("ok 15: CPU-split all-core scaling, legacy <= 8 kill switch & affinity filter verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");

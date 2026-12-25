@@ -85,6 +85,7 @@ struct llama_cparams {
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     bool kq_mask_packed = false; // fork: opt-in binary attention masks
+    uint8_t kq_maskfree = 0;     // LLAMA_KQ_MASKFREE: max sequences of a position-descriptor mask (0 = dense masks)
     uint32_t kv_stream_arena_mib;
     size_t moe_cache_size;
     bool   moe_cache_auto; // fork (INKSMALL2): moe_cache_size 0 was passed (not SIZE_MAX = off), the context may size the cache

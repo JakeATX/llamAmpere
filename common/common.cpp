@@ -1387,6 +1387,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
     info.n_expert      = get_u32("expert_count", 0);
+    info.n_swa         = get_u32("attention.sliding_window", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.n_head_kv     = get_u32("attention.head_count_kv", 0);
     if (info.n_head_kv == 0) {
@@ -2615,7 +2616,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
         // Snapshot the pre-fit state before any temporary fit mutations so failed-fit rollback is exact.
         const llama_model_params mparams_before = mparams;
-        const llama_context_params cparams_before = cparams;
+        llama_context_params cparams_before = cparams; // n_ubatch: the SWA reserve step below may lower it
         const std::vector<float> tensor_split_before(
                 params.tensor_split, params.tensor_split + llama_max_devices());
         const std::vector<llama_model_tensor_buft_override> tbo_before =
@@ -2723,6 +2724,32 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         };
         bool allow_kv_share = !has_draft_ladder;
         common_params_fit_status fit_status = run_fit(allow_kv_share);
+        // fork (SWAFIT): a sliding-window cache holds window + ubatch cells per sequence, so the auto ub ceiling can push
+        // layers to the CPU. Layers come first: with layers spilled, take the largest ceiling that keeps as many as 512 rows.
+        if (params.n_ubatch_auto && kvgpu_info.n_swa > 0 && cparams.n_ubatch > 512 &&
+                fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && mparams.n_gpu_layers != mparams_before.n_gpu_layers) {
+            const uint32_t ub_max = cparams.n_ubatch;
+            const auto layers_at = [&](uint32_t ub) -> int64_t {
+                restore_prefit();
+                cparams.n_ubatch = ub;
+                fit_status = run_fit(allow_kv_share);
+                if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                    return -1;
+                }
+                return mparams.n_gpu_layers == mparams_before.n_gpu_layers ? INT32_MAX : mparams.n_gpu_layers;
+            };
+            const int64_t layers_max = mparams.n_gpu_layers;
+            const uint32_t ub = common_fit_swa_ubatch(ub_max, layers_max, layers_at);
+            restore_prefit();
+            cparams.n_ubatch = ub;
+            fit_status = run_fit(allow_kv_share);
+            if (ub < ub_max) {
+                cparams_before.n_ubatch = ub;
+                params.n_ubatch         = ub;
+                COM_INF("fit: sliding-window cache: ub ceiling %u -> %u so that %d layers stay on the GPU instead of %d "
+                        "(-ub N keeps a ceiling of your choice)\n", ub_max, ub, mparams.n_gpu_layers, (int) layers_max);
+            }
+        }
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
@@ -3388,12 +3415,21 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         params.card_preset.empty() && !params.n_cpu_moe_auto && common_params_should_fit_device_memory(params) &&
         (params.speculative.auto_family_default || params.speculative.auto_file_default ||
          params.speculative.auto_qwen4_dflash2);
-    const common_params params_pre_fd  = fd_on ? params : common_params{};
-    const std::string pre_fd_arena     = fd_on ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
-    const std::string pre_fd_mupct     = fd_on ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
-    const std::string pre_fd_keep      = fd_on ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
-    const std::string pre_fd_res_env     = fd_on ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
-    const std::string pre_fd_res_dev_env = fd_on ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
+    // [FIT-UB] An auto-raised n_ubatch (>512, e.g. 4096) scales sliding-window (iSWA) KV buffers proportionally to
+    // (n_swa + n_ubatch) * n_parallel and can push layers off the GPU when the card is near capacity. Step an
+    // auto-raised n_ubatch down (4096 -> 2048 -> 1024 -> 512) before accepting layer offload or context cuts.
+    // Kill switch: LLAMA_FIT_UB_STEPDOWN=0 or LLAMA_DEFAULTS=legacy.
+    const char * fub_env = getenv("LLAMA_FIT_UB_STEPDOWN");
+    const bool fub_on = ((fub_env && fub_env[0]) ? (atoi(fub_env) != 0) : !ggml_defaults_legacy()) &&
+        params.n_ubatch_auto && params.n_ubatch > 512 && params.fit_params && params.n_gpu_layers == -1 &&
+        params.card_preset.empty() && !params.n_cpu_moe_auto && common_params_should_fit_device_memory(params);
+    const bool save_pre_fit = fd_on || fub_on;
+    common_params params_pre_fd        = save_pre_fit ? params : common_params{};
+    const std::string pre_fd_arena     = save_pre_fit ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
+    const std::string pre_fd_mupct     = save_pre_fit ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
+    const std::string pre_fd_keep      = save_pre_fit ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
+    const std::string pre_fd_res_env     = save_pre_fit ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
+    const std::string pre_fd_res_dev_env = save_pre_fit ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
     const std::string pre_fd_res_g       = g_moe_cache_auto_reserve_mib;
     common_fit_outcome fd_first;
     const common_params params_pre_df2 = params.speculative.auto_qwen4_dflash2 ? params : common_params{};
@@ -3445,7 +3481,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                 params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr,
-                &force_moe_arena_off, fd_on ? &fd_first : nullptr);
+                &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr);
     } catch (const std::exception & e) {
         const bool is_hard_asset_err =
                 std::strstr(e.what(), "missing Qwen4 N-gram table") != nullptr;
@@ -3485,10 +3521,89 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                    nullptr, &force_moe_arena_off, fd_on ? &fd_first : nullptr);
+                    nullptr, &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr);
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
+        }
+    }
+    if (fub_on) {
+        size_t tbo_asked_ub = 0;
+        for (const auto & t : params_pre_fd.tensor_buft_overrides) {
+            if (t.pattern == nullptr) {
+                break;
+            }
+            tbo_asked_ub++;
+        }
+        const uint32_t ctx_asked_ub = params_pre_fd.n_ctx;
+        if (!common_fit_outcome_clean(fd_first, ctx_asked_ub, params_pre_fd.n_gpu_layers, tbo_asked_ub)) {
+            const common_params      orig_params  = params;
+            const common_fit_outcome orig_outcome = fd_first;
+
+            common_fit_outcome best_o = fd_first;
+            const int32_t settled_ub = params.n_ubatch;
+            int32_t best_ub = settled_ub;
+            bool picked_smaller = false;
+
+            auto try_ub_rung = [&](int32_t cand_ub) -> common_fit_outcome {
+                params = params_pre_fd;
+                common_set_env("LLAMA_MOE_ARENA", pre_fd_arena);
+                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_fd_mupct);
+                common_fit_set_elastic_keep_mib(pre_fd_keep);
+                common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_fd_res_env);
+                common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_fd_res_dev_env);
+                g_moe_cache_auto_reserve_mib = pre_fd_res_g;
+                params.speculative           = orig_params.speculative;
+                params.n_outputs_max         = orig_params.n_outputs_max;
+                params.n_outputs_max_per_seq = orig_params.n_outputs_max_per_seq;
+                params.n_ubatch              = cand_ub;
+                params.n_batch               = std::max(params.n_batch, cand_ub);
+                const bool saved_ub_auto     = params.n_ubatch_auto;
+                params.n_ubatch_auto         = false;
+                mparams = common_model_params_to_llama(params);
+                cparams = common_context_params_to_llama(params);
+                rs_copy_want = compute_rs_copy_want();
+                fit_headroom = 0;
+                force_moe_arena_off = false;
+                common_fit_outcome o;
+                try {
+                    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+                            (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
+                            nullptr, &force_moe_arena_off, &o);
+                } catch (const std::exception & e) {
+                    LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
+                    o = {};
+                }
+                params.n_ubatch_auto = saved_ub_auto;
+                return o;
+            };
+
+            for (int32_t cand_ub = settled_ub / 2; cand_ub >= 512; cand_ub /= 2) {
+                const common_fit_outcome cand_o = try_ub_rung(cand_ub);
+                if (common_fit_outcome_better(cand_o, best_o, ctx_asked_ub)) {
+                    best_o = cand_o;
+                    best_ub = cand_ub;
+                    picked_smaller = true;
+                    if (common_fit_outcome_clean(best_o, ctx_asked_ub, params_pre_fd.n_gpu_layers, tbo_asked_ub)) {
+                        break;
+                    }
+                }
+            }
+            if (picked_smaller) {
+                if (params.n_ubatch != best_ub) {
+                    best_o = try_ub_rung(best_ub);
+                }
+                LOG_WRN("%s: [FIT-UB] auto ubatch %d -> %d to keep layers/context on GPU "
+                        "(layers %d -> %d, ctx %u -> %u; -1 = all layers; LLAMA_FIT_UB_STEPDOWN=0 disables)\n",
+                        __func__, params_pre_fd.n_ubatch, best_ub,
+                        orig_outcome.n_gpu_layers, best_o.n_gpu_layers,
+                        orig_outcome.n_ctx, best_o.n_ctx);
+                params_pre_fd.n_ubatch = best_ub;
+                params_pre_fd.n_batch  = std::max(params_pre_fd.n_batch, best_ub);
+                fd_first = best_o;
+            } else {
+                fd_first = try_ub_rung(settled_ub);
+            }
         }
     }
     const bool fd_drafting = params.speculative.has_dft() ||
@@ -4377,7 +4492,19 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     tmp.push_back(0);
 
     {
-        common_batch batch = common_batch_get_one(ctx, tmp);
+        // On MTP/draft contexts (ctx_other != nullptr), probe KV sequence removal with output=false
+        // so we do not invoke the full LM head or trigger a false draft shortlist fallback before
+        // speculative initialization attaches backend samplers.
+        const bool is_draft_probe = llama_get_ctx_other(ctx) != nullptr;
+        common_batch batch(ctx);
+        if (is_draft_probe) {
+            llama_pos pos = llama_memory_seq_pos_max(mem, 0) + 1;
+            for (const llama_token tok : tmp) {
+                batch.add(tok, pos++, 0, /*output=*/ false);
+            }
+        } else {
+            batch = common_batch_get_one(ctx, tmp);
+        }
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
         for (int32_t off = 0; off < batch.size();) {

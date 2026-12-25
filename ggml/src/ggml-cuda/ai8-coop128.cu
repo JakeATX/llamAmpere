@@ -1,6 +1,8 @@
 #include "ai8-coop128.cuh"
 #include "s4g64-verify-ldg.cuh"
 #include "ai8h-common.cuh"
+#include "ai8h-igemm-glue.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -1063,6 +1065,11 @@ bool ggml_cuda_ai8_coop128_mul_mat(
         launch_rot_quant_act(
             (const float *) src1->data, xq_ptr, xs_ptr,
             K, (int) src1->ne[1], (int) src1->ne[2], N, xs_stride, s11, s12, s13, act_span, stream);
+    }
+
+    if (act_span == 128 && ggml_cuda_ai8h_igemm_try(ctx.device, src0->data, xq_ptr, xs_ptr, (float *) dst->data, M, N, K, xs_stride, stream)) {
+        g_ai8h_coop_fire[0].fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;

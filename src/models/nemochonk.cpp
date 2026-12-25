@@ -1710,17 +1710,47 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     auto * attn_out = ggml_add(ctx0, x, cur);
     cb(attn_out, "mtp_attn_residual", il);
 
-    cur = build_norm(attn_out, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
+    // [NANO-FUSE-DRAFT0] In a fused catch-up + draft-0 batch (n_outputs < n_tokens, masked h_nextn),
+    // only K/V + indexer keys of catch-up rows survive past build_dsa(). Slice attn_out and x to the
+    // selected output rows BEFORE ffn_norm / build_latent_moe so we skip MoE FFN on all catch-up rows
+    // (bit-exact; kill switches: LLAMA_NANO_FUSE_DRAFT0=0 or LLAMA_DEFAULTS=legacy).
+    const bool pre_ffn_slice = [&]() {
+        if (ids == nullptr || !cparams.embeddings_nextn_masked || n_outputs <= 0 || n_outputs >= n_tokens) {
+            return false;
+        }
+        const char * e = std::getenv("LLAMA_NANO_FUSE_DRAFT0");
+        if (e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0)) {
+            return false;
+        }
+        const char * def = std::getenv("LLAMA_DEFAULTS");
+        if (def != nullptr && std::strcmp(def, "legacy") == 0 && !(e != nullptr && std::strcmp(e, "1") == 0)) {
+            return false;
+        }
+        return true;
+    }();
+    if (pre_ffn_slice && !is_reserve) {
+        static std::atomic_flag fused_noted = ATOMIC_FLAG_INIT;
+        if (!fused_noted.test_and_set()) {
+            LLAMA_LOG_WARN("%s: [NANO-FUSE-DRAFT0] ENGAGED pre-FFN output slice in MTP catch-up+draft0 "
+                    "(n_tokens=%lld -> n_outputs=%lld, skipping MoE FFN on %lld catch-up rows; "
+                    "LLAMA_NANO_FUSE_DRAFT0=0 disables)\n",
+                    __func__, (long long) n_tokens, (long long) n_outputs, (long long) (n_tokens - n_outputs));
+        }
+    }
+    ggml_tensor * ffn_in = pre_ffn_slice ? ggml_get_rows(ctx0, attn_out, ids) : attn_out;
+    ggml_tensor * x_ffn  = pre_ffn_slice ? ggml_get_rows(ctx0, x, ids)        : x;
+
+    cur = build_norm(ffn_in, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     // the shortcut reads the input of the block; without one, the routed experts read the same input as the shared ones
-    auto * shortcut = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
-    cur = ggml_add(ctx0, attn_out, build_latent_moe(cur, shortcut, il));
+    auto * shortcut = l.ffn_pre_exp_norm ? build_norm(x_ffn, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
+    cur = ggml_add(ctx0, ffn_in, build_latent_moe(cur, shortcut, il));
 
     // the next draft step reads this normed output as its h
     cur = build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    if (ids) {
+    if (ids && !pre_ffn_slice) {
         cur = ggml_get_rows(ctx0, cur, ids);
         // fork: keep masked MTP carries aligned with the selected draft output rows
         if (cparams.embeddings_nextn_masked) {

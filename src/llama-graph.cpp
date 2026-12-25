@@ -3,6 +3,7 @@
 #include "ggml-nano-q8mv.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
+#include "ggml-fa-kqpos.h"
 #include "ggml-inkrel.h"
 #include "ggml-inksjd128.h"
 #include "ggml-inksj.h"
@@ -22,6 +23,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-dual-prefill.h"
 #include "ggml-moe-onegraph.h"
 #include "llama-ink-stream.h"
 #include "llama-peer-experts.h"
@@ -145,14 +147,71 @@ static bool llm_graph_kv_type_is_turbo(ggml_type t) {
 
 // dedup helpers
 
+static uint32_t llm_graph_n_kv_rows(const llama_kv_cache_context * mctx, const llama_cparams & cparams, bool packed_mask,
+        const llama_ubatch * ubatch);
+
+// LLAMA_KQ_MASKFREE_TREE=1 (opt-in): a TREE1SEQ verify ubatch also takes the position descriptor (its ancestor drops
+// fold into the 64-cell keep window); default: tree ubatches keep the dense mask
+static bool llm_graph_kqpos_tree_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_KQ_MASKFREE_TREE");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_KQ_MASKFREE_MIN_ROWS (default 65): fewest ubatch rows that take the descriptor. Decode and verify ubatches keep
+// the dense mask: their table is small (<= 2 MiB at 110K cells) and the dense mask is built once per graph, while the
+// descriptor is expanded per attention node (measured -0.8% decode when every ubatch took it).
+static uint32_t llm_graph_kqpos_min_rows() {
+    static const uint32_t n = [] {
+        const char * e = getenv("LLAMA_KQ_MASKFREE_MIN_ROWS");
+        return e && *e ? (uint32_t) std::max(1, atoi(e)) : 65u;
+    }();
+    return n;
+}
+
+// LLAMA_KQ_MASKFREE (ggml-fa-kqpos.h): whether the KQ mask of this cache for the ubatch is a position descriptor.
+// Only plain caches with one mask stream, no kv_rows and no SJ-KVaRN reader; the ubatch fits the descriptor (at most
+// cparams.kq_maskfree sequences, 1-D positions, causal, at least LLAMA_KQ_MASKFREE_MIN_ROWS rows). Build and reuse both
+// ask here, so they agree.
+static bool llm_graph_kqpos_want(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    if (cparams.kq_maskfree == 0 || !cparams.flash_attn || cparams.training || !cparams.causal_attn || mctx == nullptr ||
+            ubatch.n_tokens < llm_graph_kqpos_min_rows() || ubatch.is_ragged() || ubatch.is_pos_2d() || ubatch.n_seqs_unq > cparams.kq_maskfree) {
+        return false;
+    }
+    if (mctx->is_sj_kvarn() || mctx->get_sj_src() != nullptr) {
+        return false;
+    }
+    if (!(cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.n_seqs_unq <= 1)) {
+        return false; // one mask plane per stream
+    }
+    if (llm_graph_n_kv_rows(mctx, cparams, false, &ubatch) != 0) {
+        return false;
+    }
+    return llm_graph_kqpos_tree_on() || !mctx->tree1seq_live(&ubatch);
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_packed = false) {
+        bool allow_packed = false,
+        bool allow_kqpos = false) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
+
+    if (allow_kqpos && llm_graph_kqpos_want(mctx, ubatch, cparams)) {
+        ggml_tensor * res = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_kqpos_ints(n_kv, n_tokens, cparams.kq_maskfree));
+        res->op_params[0] = (int32_t) n_kv;
+        res->op_params[1] = GGML_KQPOS_MAGIC;
+        res->op_params[2] = (int32_t) n_tokens;
+        res->op_params[3] = (int32_t) cparams.kq_maskfree;
+        ggml_set_input(res);
+        ggml_set_name(res, "attn_inp_kq_pos");
+        return res;
+    }
     // a unified cache (cparams, or INKKV's shared SWA pool beside a per-stream base) has one-stream masks
     // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
     const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
@@ -270,6 +329,12 @@ static bool can_reuse_kq_mask(
     // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
     const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
 
+    if (ggml_kqpos_input_is(kq_mask)) {
+        return llm_graph_kqpos_want(mctx, ubatch, cparams) && kq_mask->op_params[0] == (int32_t) n_kv &&
+            kq_mask->op_params[2] == (int32_t) n_tokens && kq_mask->op_params[3] == (int32_t) cparams.kq_maskfree &&
+            kq_mask->ne[0] == ggml_kqpos_ints(n_kv, n_tokens, cparams.kq_maskfree);
+    }
+
     bool res = true;
 
     if (kq_mask->type == GGML_TYPE_I32) {
@@ -293,7 +358,7 @@ static uint32_t llm_graph_n_kv_rows(
         const llama_kv_cache_context * mctx,
         const llama_cparams & cparams,
         bool packed_mask,
-        const llama_ubatch * ubatch = nullptr) {
+        const llama_ubatch * ubatch) {
     if (!cparams.fused_kv_rows || packed_mask) {
         return 0;
     }
@@ -346,7 +411,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_packed = false) {
+        bool allow_packed = false,
+        bool allow_kqpos = false) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -356,7 +422,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
-        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams, allow_packed);
+        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams, allow_packed, allow_kqpos);
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -3091,6 +3157,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     moe_stream       (params.moe_stream),
     moe_peer         (params.moe_peer),
+    moe_dual_pf      (params.moe_dual_pf),
     backend_sampler  (params.backend_sampler),
     tsplit_shard_offs(params.tsplit_shard_offs),
     draft_vocab_backend(params.draft_vocab_backend),
@@ -4566,6 +4633,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (slots) {
                 ggml_build_forward_expand(gf, slots);
             }
+        }
+    }
+
+    // Hybrid dual-engine interactive prefill (128..16K): executes VRAM-resident experts in-place on GPU,
+    // heaviest k RAM experts via multi-bank pinned PCIe DMA ring -> GPU Tensor Cores, and lightest RAM tail
+    // concurrently on all physical CPU cores, avoiding full-layer host-expert offload buffers and cache eviction.
+    if (moe_dual_pf != nullptr && !weight_before_ffn && !moe_defer_reduce &&
+            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 &&
+            type_op == LLM_FFN_RELU_SQR && gate_exps == nullptr && gate_up_exps == nullptr &&
+            !up_exps_b && !down_exps_b && !up_exps_s && !down_exps_s &&
+            (!loras || loras->empty()) && (!hadamard_rotations || hadamard_rotations->empty()) &&
+            moe_hot.hot_map == nullptr && !moe_split.on() && moe_stream == nullptr &&
+            moe_dual_pf->layer_supported(il, n_tokens, n_expert_used)) {
+        moe_bucket = {};
+        if (ggml_tensor * dual_out = moe_dual_pf->build_layer_node(
+                ctx0, gf, sched, backend_cpu, cur, selected_experts, weights, il)) {
+            cb(dual_out, "ffn_moe_dual_pf_out", il);
+            return dual_out;
         }
     }
 
@@ -10297,7 +10382,7 @@ static void llm_graph_sj_pair_mark_d128(ggml_tensor * cur, bool kunrot, bool bas
                     ggml_flash_attn_ext_get_sj_kvarn_rot(t) != 256 && !ggml_flash_attn_ext_is_sj_kunrot(t);
             if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
                     ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
-                    (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 &&
+                    (t->op_params[GGML_INK_SJ_D128_PARAM] & ~(GGML_INKSJ_KUNROT_BIT | GGML_FA_MASK_ARBITRARY_BIT)) == 0 &&
                     (!kunrot || ggml_flash_attn_ext_is_sj_kunrot(t) || unfused_kplain)) {
                 ggml_flash_attn_ext_set_ink_sj_d128(t);
                 if (unfused_kplain) {
@@ -11523,7 +11608,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, false, /*allow_kqpos=*/true);
     }
 
     {
@@ -11532,7 +11617,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, false, /*allow_kqpos=*/true);
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
@@ -14341,9 +14426,11 @@ void llm_graph_context::build_sampling() const {
             strcmp(mdf_env, "off") != 0 && strcmp(mdf_env, "OFF") != 0 &&
             strcmp(mdf_env, "false") != 0 && strcmp(mdf_env, "FALSE") != 0 &&
             strcmp(mdf_env, "no") != 0 && strcmp(mdf_env, "NO") != 0;
+    const bool prefix_shortlist_ids = res->t_logits_ids != nullptr && draft_vocab_prefix_src != nullptr;
     const bool mdf_mtp_topk = mdf_on && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain &&
             res->t_logits->ne[1] == 1 && !backend_sampler;
-    bool all_topk = (llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0) ||
+    bool all_topk = (llm_graph_head_topk_enabled() && !cparams.mtp_chain &&
+                     (res->t_logits_ids == nullptr || prefix_shortlist_ids) && res->t_logits->ne[1] > 0) ||
             mdf_mtp_topk;
     bool any_topk = false;
     // [TSPLITBS] tensor split: the head's logits are split by vocab rows across the cards, while the sampler ops (argmax,
@@ -14447,7 +14534,9 @@ void llm_graph_context::build_sampling() const {
     int32_t logit_row_idx = 0;
 
     // shortlisted logits: sampler picks are compact row indices and must be mapped back to token ids
+    // (for an identity prefix shortlist [0..n_sel-1], compact index r == token id r directly)
     ggml_tensor * ids_map = res->t_logits_ids;
+    ggml_tensor * ids_map_gather = prefix_shortlist_ids ? nullptr : ids_map;
 
     // Which chains can share the single argmax over all output rows below.
     //
@@ -14484,8 +14573,8 @@ void llm_graph_context::build_sampling() const {
     if (!res->greedy_rows.empty()) {
         all_topk = false;
         res->t_greedy_rows = ggml_argmax(ctx0, t_logits);
-        if (ids_map) {
-            ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map, 1, ids_map->ne[0]);
+        if (ids_map_gather) {
+            ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map_gather, 1, ids_map_gather->ne[0]);
             res->t_greedy_rows = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, rows, res->t_greedy_rows), res->t_greedy_rows->ne[0]);
         }
         ggml_set_name(res->t_greedy_rows, "greedy_verify_rows");
@@ -14561,7 +14650,7 @@ void llm_graph_context::build_sampling() const {
             if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }
             if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
-            if (data.sampled == nullptr && !ids_map && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
+            if (data.sampled == nullptr && !ids_map_gather && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
                 all_topk = all_topk && data.candidates->ne[0] <= llm_graph_topk_kmax();
                 any_topk = true;
                 // truncation-only chain: export the kept ids and logits of every row, the host finishes the sampling
@@ -14585,7 +14674,7 @@ void llm_graph_context::build_sampling() const {
             res->t_sampled_rows[seq_id] = data.sampled;
             res->sampled_rows[seq_id].assign(rows.begin(), rows.end());
 
-            if (!argmax_only && !ids_map && data.probs != nullptr &&
+            if (!argmax_only && !ids_map_gather && data.probs != nullptr &&
                     data.probs->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(data.probs) &&
                     data.probs->ne[0] > 0 && data.probs->ne[1] == n_rows) {
@@ -14635,7 +14724,7 @@ void llm_graph_context::build_sampling() const {
             /*.logits      =*/ logits_seq,
             /*.probs       =*/ nullptr,
             /*.sampled     =*/ nullptr,
-            /*.candidates  =*/ shard_ids ? ggml_view_1d(ctx0, shard_ids, shard_ids->ne[0], row_idx * shard_ids->nb[1]) : ids_map,
+            /*.candidates  =*/ shard_ids ? ggml_view_1d(ctx0, shard_ids, shard_ids->ne[0], row_idx * shard_ids->nb[1]) : ids_map_gather,
         };
 
         assert(sampler->iface->backend_apply);
@@ -14872,8 +14961,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
     }
-    // fork: Reserve graphs precede sampler setup; real compact output rows need a backend sampler.
-    std::map<llama_seq_id, int32_t> seq_out_count;
+    // fork: Reserve graphs precede sampler setup; real non-prefix compact output rows need a backend sampler.
+    // For zero-copy identity prefix shortlists [0..n_sel-1], compact row r == token id r directly:
+    //   - with a backend sampler (normal fast path): zero host logit D2H, single-row and multi-row top-k both work;
+    //   - without a backend sampler: still score only [0..n_sel) on GPU and fill [n_sel..n_vocab) with -INFINITY
+    //     on host (exact q=0 outside shortlist; target verify keeps full vocab so p/q rejection stays 100% lossless).
+    bool prefix_all_backend = prefix;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (!ubatch.output[i]) {
             continue;
@@ -14889,14 +14982,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
                 }
                 const auto it = samplers.find(sid);
                 if (it == samplers.end()) {
-                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                    prefix_all_backend = false;
+                    continue;
                 }
                 const int32_t tk = llama_sampler_topk_only_k(it->second);
                 if (tk > 0 && tk > draft_vocab_ids->ne[0]) {
                     return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "backend top-k exceeds shortlist size");
-                }
-                if (++seq_out_count[sid] > 1 && tk > 0) {
-                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "multi-row top-k sequence cannot use shortlisted logits");
                 }
             }
         }
@@ -14922,14 +15013,17 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
         cb(logits, "draft_vocab_logits", -1);
         res->t_logits_ids = draft_vocab_ids;
         if (!is_reserve) {
-            static std::atomic<int> told{-1};
+            static std::atomic<int> told_gpu{-1};
+            static std::atomic<int> told_host{-1};
+            auto & told = prefix_all_backend ? told_gpu : told_host;
             if (llama_log_once(told)) {
                 const double read_mib = (double) n_sel * (double) head_w->nb[1] / 1048576.0;
                 const double full_mib = (double) ggml_nbytes(head_w) / 1048576.0;
-                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy draft prefix shortlist (once per process): "
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy draft prefix shortlist (once per process, mode=%s): "
                         "scoring %lld of %lld rows of %s (%s, %.1f of %.1f MiB read/step, 0.0 MiB extra weight VRAM); "
                         "target verify keeps full vocab\n",
-                        __func__, (long long) n_sel, (long long) head_w->ne[1],
+                        __func__, prefix_all_backend ? "gpu-backend-sampler" : "lossless-host-tail",
+                        (long long) n_sel, (long long) head_w->ne[1],
                         ggml_get_name(head_w), ggml_type_name(head_w->type), read_mib, full_mib);
             }
         }

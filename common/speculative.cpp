@@ -30,11 +30,13 @@
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-json.h"
 #include "speculative-hybrid-ngram.h"
+#include "speculative-chain.h"
 #include "speculative-occdraft.h"
 #include "speculative-lookconf.h"
 #include "speculative-dgate.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+#include "../src/llama-nano-draft-shortlist.h"
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
 
 #include <algorithm>
@@ -448,6 +450,9 @@ struct common_speculative_impl {
 
     // Optional online verify/draft latency observation for adaptive cost models (no-op unless enabled).
     virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
+
+    // [MUPLAN] verify latency of a uniform multi-sequence pass (no-op unless the impl plans multi-sequence widths)
+    virtual void observe_round_mu(int32_t /*n_seq*/, int32_t /*rows_per_seq*/, float /*verify_ms*/, float /*draft_ms*/) {}
 
     // Called when a higher-priority relay (e.g. hybrid 4-gram or copy-first) supplies the draft for seq_id
     // instead of this drafter, allowing deferred rejected rows at >= pos0 to be pruned before peer flushes.
@@ -1297,6 +1302,90 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    void observe_round_mu(int32_t n_seq_obs, int32_t rows, float verify_ms, float draft_ms) override {
+        if (!mu_plan || n_seq_obs < 2 || n_seq_obs >= (int32_t) mu_cost.size() || rows < 1 ||
+                rows >= (int32_t) mu_cost[n_seq_obs].ms.size() || !std::isfinite(verify_ms) || verify_ms <= 0.05f || verify_ms > 5000.0f) {
+            return;
+        }
+        auto & t = mu_cost[n_seq_obs];
+        const float a = 0.25f;
+        t.ms[rows]   = t.n[rows] == 0 ? verify_ms : (1.0f - a) * t.ms[rows] + a * verify_ms;
+        t.n[rows]   += 1;
+        t.last[rows] = mu_rounds;
+        mu_obs++;
+        if (std::isfinite(draft_ms) && draft_ms > 0.0f && draft_ms < 1000.0f) {
+            mu_draft_ms = mu_draft_n == 0 ? draft_ms : 0.75f * mu_draft_ms + 0.25f * draft_ms;
+            mu_draft_n++;
+        }
+    }
+
+    float mu_verify_ms(int32_t n_s, int32_t rows) const {
+        const auto & t = mu_cost[n_s];
+        if (t.n[rows] > 0) {
+            return t.ms[rows];
+        }
+        float lo = -1.0f; // dearest observed shorter width: a lower bound when cost grows with rows
+        for (int32_t r = 1; r < rows; ++r) {
+            if (t.n[r] > 0) {
+                lo = std::max(lo, t.ms[r]);
+            }
+        }
+        return lo > 0.0f ? lo : lattice_cost.verify_ms(std::min(n_s * rows, (int32_t) common_lattice_cost::EMA_MAX_ROWS));
+    }
+
+    // L for this round, or -1 (fewer than two planned sequences). n_pos_s: each sequence's walk cap; fc: forecasts.
+    int32_t mu_plan_pick(int32_t n_s, const std::vector<int32_t> & n_pos_s, const std::vector<std::vector<float>> & fc, int32_t l_min) {
+        // the shared length stays within every planned sequence's own cap, so each planned pass is uniform and gets observed
+        // (a longer L would leave the capped sequence short, the pass ragged, and an optimistic unseen width never measured)
+        int32_t n_pos_max = n_pos_s.empty() ? 0 : INT32_MAX;
+        for (int32_t v : n_pos_s) {
+            n_pos_max = std::min(n_pos_max, v);
+        }
+        if (n_s < 2 || n_s >= (int32_t) mu_cost.size() || n_pos_max < 1) {
+            return -1;
+        }
+        n_pos_max = std::min<int32_t>(n_pos_max, (int32_t) mu_cost[n_s].ms.size() - 2);
+        l_min     = std::max(0, std::min(l_min, n_pos_max));
+        mu_rounds++;
+        const auto & t = mu_cost[n_s];
+        if (mu_probe_every > 0 && mu_rounds % (uint64_t) mu_probe_every == 0) {
+            int32_t  pick = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int32_t L = std::max(1, l_min); L <= n_pos_max; ++L) {
+                const uint64_t when = t.n[L + 1] == 0 ? 0 : t.last[L + 1] + 1;
+                if (when < oldest) {
+                    oldest = when;
+                    pick   = L;
+                }
+            }
+            if (pick > 0) {
+                mu_probes++;
+                return pick;
+            }
+        }
+        const float  d_ms   = mu_draft_n > 0 ? mu_draft_ms : lattice_cost.draft_ms;
+        int32_t      best   = l_min;
+        double       best_r = -1.0;
+        for (int32_t L = l_min; L <= n_pos_max; ++L) {
+            double e = 0.0;
+            for (size_t s = 0; s < fc.size(); ++s) {
+                double es = 1.0, prod = 1.0;
+                const int32_t ls = std::min(L, n_pos_s[s]);
+                for (int32_t j = 0; j < ls && j < (int32_t) fc[s].size(); ++j) {
+                    prod *= fc[s][j];
+                    es   += prod;
+                }
+                e += es;
+            }
+            const double r = e / ((double) d_ms + (double) mu_verify_ms(n_s, L + 1));
+            if (r > best_r * (1.0 + 1e-9)) { // ties keep the shorter draft
+                best_r = r;
+                best   = L;
+            }
+        }
+        return best;
+    }
+
     void prestage_log_counts() const {
         LOG_INF("verify prestage COUNTS: armed %llu patched %llu partial %llu mismatch %llu dropped %llu\n",
                 (unsigned long long) n_prestage_armed, (unsigned long long) n_prestage_patched, (unsigned long long) n_prestage_partial,
@@ -1325,6 +1414,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<common_lattice_calib> lattice_calib;
     std::vector<std::vector<float>>   lattice_conf;
     std::vector<uint64_t>             lattice_n_plan;
+
+    // [MUPLAN] multi-sequence verify-length planner (LLAMA_SPEC_MU_PLAN=1, default off; needs the lattice planner).
+    // The per-sequence planner prices a draft with a one-sequence verify curve learned from solo rounds. With two or
+    // more sequences in one verify batch that curve is wrong twice: the rows of all sequences share one weight pass,
+    // and a target that splits the batch by sequence (one KV stream per sequence) runs one more pass for every distinct
+    // width. Rare solo observations (a prefill tail, one slot left) also lock the curve, so a run can stay at a short
+    // width for its whole life. MUPLAN picks ONE length L for every sequence of a multi-sequence round, before any
+    // token is drawn, maximising
+    //     sum_s E_s(L) / (draft_ms + verify_mu(n, L + 1))       E_s(L) = 1 + sum_{j < L} prod_{m <= j} a_s[m]
+    // where a_s is the argmax-chain forecast the per-sequence planner makes at the anchor (lattice + calibration only)
+    // and verify_mu(n, r) is learned from uniform n-sequence passes only (every sequence r rows, one call, no prompt
+    // rows). An unseen (n, r) is priced at the dearest observed r' < r for that n (cost grows with rows), else at the
+    // one-sequence curve for n * r rows: optimistic, so each width gets tried once and an early outlier cannot hide a
+    // width for ever; every LLAMA_SPEC_MU_PLAN_PROBE (64) rounds the width observed longest ago is re-measured.
+    // Exact: L depends on the lattice, the calibration and past timings only, never on this round's draws; the walk
+    // then drafts exactly L positions (the planner's stop is held off, its acceptance record and calibration go on).
+    struct mu_cost_tab {
+        std::vector<float>    ms;     // [rows] EMA verify ms
+        std::vector<uint32_t> n;      // [rows] observations
+        std::vector<uint64_t> last;   // [rows] mu round of the last observation
+    };
+    bool                     mu_plan        = false;
+    int32_t                  mu_probe_every = 64;
+    std::vector<mu_cost_tab> mu_cost;          // [n_seq]
+    float                    mu_draft_ms    = -1.0f;
+    uint32_t                 mu_draft_n     = 0;
+    uint64_t                 mu_rounds      = 0;
+    uint64_t                 mu_probes      = 0;
+    uint64_t                 mu_obs         = 0;
+    std::vector<uint64_t>    mu_n_len;         // [L] rounds planned at L
 
     // [DSPINE4] acceptance-adaptive draft width (LLAMA_DSPINE_ADAPT="lo:up:down[:alpha]", default off): each seq drafts lo
     // tokens or the full --spec-draft-n-max, from an EMA of its past kept tokens per round (kept drafts + 1): widen when
@@ -1519,6 +1638,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             LOG_INF("%s: lattice verify-length planner on (LLAMA_SPEC_LATTICE_PLAN): verify ms by rows %s, draft %.2f ms (ema=%s)\n",
                     __func__, pts.c_str(), lattice_cost.draft_ms, lattice_cost_ema ? "on" : "off");
+            if (const char * e = getenv("LLAMA_SPEC_MU_PLAN"); e && atoi(e) != 0 && n_seq >= 2) {
+                mu_plan = true;
+                if (const char * pe = getenv("LLAMA_SPEC_MU_PLAN_PROBE"); pe && *pe) {
+                    mu_probe_every = std::max(0, atoi(pe));
+                }
+                const size_t n_rows = (size_t) std::max(1, this->params.n_max) + 2; // rows 1..n_max+1
+                mu_cost.assign(std::min<size_t>((size_t) n_seq, 16) + 1, mu_cost_tab{ std::vector<float>(n_rows, 0.0f),
+                        std::vector<uint32_t>(n_rows, 0), std::vector<uint64_t>(n_rows, 0) });
+                mu_n_len.assign((size_t) std::max(1, this->params.n_max) + 1, 0);
+                LOG_INF("%s: [MUPLAN] multi-sequence verify-length planner ON (LLAMA_SPEC_MU_PLAN=1): one shared length per "
+                        "multi-sequence round, cost learned from uniform passes, probe every %d rounds\n", __func__, mu_probe_every);
+            }
         }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
@@ -1914,6 +2045,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 LOG_INF("lattice cost EMA: draft %.2f ms (%u obs), observed verify ms (rows:ms(n)):%s\n",
                         lattice_cost.draft_ms, lattice_cost.draft_ema_count, curve.c_str());
+            }
+            if (mu_plan) {
+                std::string hist, tabs;
+                for (size_t n = 0; n < mu_n_len.size(); ++n) {
+                    if (mu_n_len[n] > 0) {
+                        hist += string_format(" %zu:%llu", n, (unsigned long long) mu_n_len[n]);
+                    }
+                }
+                for (size_t ns = 2; ns < mu_cost.size(); ++ns) {
+                    std::string row;
+                    for (size_t r = 1; r < mu_cost[ns].ms.size(); ++r) {
+                        if (mu_cost[ns].n[r] > 0) {
+                            row += string_format(" %zu:%.2f(%u)", r, mu_cost[ns].ms[r], mu_cost[ns].n[r]);
+                        }
+                    }
+                    if (!row.empty()) {
+                        tabs += string_format(" [n=%zu%s]", ns, row.c_str());
+                    }
+                }
+                LOG_INF("[MUPLAN] multi-sequence rounds %llu (probes %llu, uniform-pass observations %llu), shared length (L:count):%s; "
+                        "draft %.2f ms; verify ms by rows per seq:%s\n", (unsigned long long) mu_rounds, (unsigned long long) mu_probes,
+                        (unsigned long long) mu_obs, hist.c_str(), mu_draft_ms, tabs.c_str());
             }
         }
         if (dspine_adapt) {
@@ -2934,6 +3087,62 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // [MUPLAN] one shared draft length for a multi-sequence round, picked before any walk (see mu_plan_pick)
+        int32_t mu_len = -1;
+        if (mu_plan && is_dflash2 && lattice_plan && !has_rnn_context && !aw_on && !common_spec_tree_any()) {
+            const float * lat = llama_get_embeddings_nextn(ctx_dft);
+            std::vector<int32_t>            nps;
+            std::vector<std::vector<float>> fcs;
+            bool ok = lat != nullptr;
+            for (llama_seq_id s = 0; ok && s < (llama_seq_id) n_seq; ++s) {
+                if (i_block_beg[s] < 0) {
+                    continue;
+                }
+                const auto & dps = dparams[s];
+                // sampled rounds only (a greedy request keeps the per-sequence planner)
+                if (!(params.probabilistic && dps.result_q && dps.temp > 0.0f)) {
+                    ok = false;
+                    break;
+                }
+                int32_t np = std::min(n_draft_seq[s], n_block[s] - 1);
+                if (dps.n_max > 0) {
+                    np = std::min(np, dps.n_max);
+                }
+                np = std::max(0, np);
+                // the walk temperature, as the walk below computes it (request temp x proposal scale)
+                float ts = params.draft_temp_scale;
+                if (!params.draft_temp_scale_set) {
+                    if (const char * e = getenv("LLAMA_DFLASH2_TSCALE"); e && *e) {
+                        char * end = nullptr;
+                        const float v = std::strtof(e, &end);
+                        if (end != e && *end == '\0' && std::isfinite(v) && v > 0.0f) {
+                            ts = v;
+                        }
+                    }
+                }
+                const float rt   = dps.temp * ts;
+                const float temp = (std::isfinite(rt) && rt > 0.0f) ? rt : dps.temp;
+                // the anchor-time argmax-chain forecast of the per-sequence planner
+                const float * base = lat + (size_t) i_block_beg[s] * (size_t) n_embd_dec;
+                std::vector<float> a((size_t) np, 0.0f);
+                int32_t pf = 0;
+                for (int32_t j = 1; j <= np; ++j) {
+                    const float * rj = base + (size_t) j * (size_t) n_embd_dec;
+                    int32_t am = 0;
+                    const float c = common_lattice_top_prob(rj + selector_top_k + (size_t) pf * selector_top_k, selector_top_k, temp, &am);
+                    a[(size_t) j - 1] = std::min(1.0f, lattice_calib[s].beta(j - 1) * c);
+                    pf = am;
+                }
+                nps.push_back(np);
+                fcs.push_back(std::move(a));
+            }
+            if (ok && nps.size() >= 2) {
+                mu_len = mu_plan_pick((int32_t) nps.size(), nps, fcs, std::max(0, params.n_min));
+                if (mu_len >= 0 && (size_t) mu_len < mu_n_len.size()) {
+                    mu_n_len[(size_t) mu_len]++;
+                }
+            }
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -3030,6 +3239,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         n_pos = std::min(n_pos, dp.n_max);
                     }
                     lattice_conf[seq_id].clear();
+                }
+                if (plan && mu_len >= 0) {
+                    // [MUPLAN] the round's shared length: draft exactly that many (l_min = n_pos holds off the
+                    // per-sequence stop; the acceptance record that feeds the calibration is kept)
+                    n_pos     = std::min(n_pos, mu_len);
+                    wp.l_min  = n_pos;
                 }
 
                 common_spec_tree_marg * tm = is_dflash2 && tree_dspine && seq_id < (llama_seq_id) tree_margs.size() ?
@@ -3764,6 +3979,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     //   chain_heads (step35): n_mtp_layers trained heads, one per draft step.
     //   neither (qwen35 / qwen35moe): a single trained MTP head.
     int32_t n_mtp_layers  = 1;
+    bool    is_nemochonk  = false;
+    bool    nano_fuse_draft0 = false;
     bool    is_mem_shared = false;   // gemma4
     bool    same_position_draft = false; // gemma4-assistant only: every draft row in a round shares n_past
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
@@ -4178,6 +4395,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
         const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
+        is_nemochonk           = has_arch_name && std::strcmp(arch_name, "nemochonk") == 0;
         llama_mtp_set_confidence(ctx_dft, head_confidence);
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
@@ -4334,7 +4552,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // into its first draft decode, the way the chain decode does: one helper decode (and one helper graph
         // build) fewer per round. The first draft batch changes shape, so the draft's own numbers can move by
         // rounding; the verifier still checks every draft token against the target, so the output distribution
-        // is unchanged. Off by default.
+        // is unchanged. Off by default except on Nano (LLAMA_NANO_FUSE_DRAFT0=0 or LLAMA_DEFAULTS=legacy off).
         if (!chain_graph && !is_mem_shared && !chain_heads) {
             const char * env_d = getenv("LLAMA_SPEC_DEFER_CATCHUP");
             if (env_d != nullptr && atoi(env_d) != 0) {
@@ -4354,24 +4572,45 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // hidden row on the card between draft steps. One user only; the context checks the card/KV/graph side.
         const char * gemma_fb_env = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK");
         const bool gemma_fb = same_position_draft && gemma_fb_env != nullptr && std::strcmp(gemma_fb_env, "1") == 0;
-        device_feedback = n_seq == 1 && !chain_heads && !chain_graph && (!defer_enabled || win_defer) &&
-            (!same_position_draft || gemma_fb) && llama_mtp_device_feedback_init(ctx_dft);
-        if (win_defer && !device_feedback) {
-            win_defer     = false;
-            defer_enabled = false;
+        if (is_nemochonk && !chain_graph && !is_mem_shared && !chain_heads) {
+            // Check GPU draft-ahead first so <=160K 1-slot 24GB keeps draft-ahead when enabled.
+            draft_ahead_on = !head_confidence && !mtp_pipe && n_seq == 1 &&
+                    llama_mtp_ahead_init(ctx_dft, ctx_tgt);
+            const char * fuse_env = getenv("LLAMA_NANO_FUSE_DRAFT0");
+            const char * defer_env = getenv("LLAMA_SPEC_DEFER_CATCHUP");
+            const char * def_env   = getenv("LLAMA_DEFAULTS");
+            const bool legacy_off  = def_env != nullptr && std::strcmp(def_env, "legacy") == 0 &&
+                    !(fuse_env != nullptr && std::strcmp(fuse_env, "1") == 0);
+            const bool explicitly_off = (fuse_env != nullptr && (std::strcmp(fuse_env, "0") == 0 || std::strcmp(fuse_env, "off") == 0)) ||
+                    (defer_env != nullptr && std::strcmp(defer_env, "0") == 0) || legacy_off;
+            if (!draft_ahead_on && !explicitly_off) {
+                nano_fuse_draft0 = true;
+                defer_enabled    = true;
+                device_feedback  = (n_seq == 1) && llama_mtp_device_feedback_init(ctx_dft);
+                SPC_INF("[NANO-FUSE-DRAFT0] engaged: fused catch-up + draft-0 single-launch MTP active "
+                        "(n_seq=%u, device_feedback=%d, LLAMA_NANO_FUSE_DRAFT0=0 disables)\n",
+                        n_seq, device_feedback ? 1 : 0);
+            }
+        } else {
+            device_feedback = n_seq == 1 && !chain_heads && !chain_graph && (!defer_enabled || win_defer) &&
+                (!same_position_draft || gemma_fb) && llama_mtp_device_feedback_init(ctx_dft);
+            if (win_defer && !device_feedback) {
+                win_defer     = false;
+                defer_enabled = false;
+            }
+            if (device_feedback && !same_position_draft) {
+                SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
+            } else if (gemma_fb && !device_feedback) {
+                SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");
+            }
+            mtp_pipe = device_feedback && !same_position_draft && llama_mtp_pipe_init(ctx_dft);
+            if (mtp_pipe) {
+                SPC_INF("%s", "sequential MTP: next guess step queued before its token is drawn (LLAMA_MTP_PIPELINE)\n");
+            }
+            draft_ahead_on = !is_mem_shared && !chain_heads && !chain_graph && !head_confidence &&
+                    !mtp_pipe && !device_feedback && n_seq == 1 &&
+                    llama_mtp_ahead_init(ctx_dft, ctx_tgt);
         }
-        if (device_feedback && !same_position_draft) {
-            SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
-        } else if (gemma_fb && !device_feedback) {
-            SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");
-        }
-        mtp_pipe = device_feedback && !same_position_draft && llama_mtp_pipe_init(ctx_dft);
-        if (mtp_pipe) {
-            SPC_INF("%s", "sequential MTP: next guess step queued before its token is drawn (LLAMA_MTP_PIPELINE)\n");
-        }
-        draft_ahead_on = !is_mem_shared && !chain_heads && !chain_graph && !head_confidence &&
-                !mtp_pipe && !device_feedback && n_seq == 1 &&
-                llama_mtp_ahead_init(ctx_dft, ctx_tgt);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -6682,6 +6921,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (any_drafting && !defer.tok.empty()) {
                 ensure_host_defer();
+                // Trim any stale draft KV at/above the deferred batch's minimum position per sequence
+                // before merging catch-up + draft-0 into a single decode batch.
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    llama_pos pos_min = -1;
+                    for (size_t k = 0; k < defer.pos.size(); ++k) {
+                        if (defer.seq[k] == s) {
+                            pos_min = pos_min < 0 ? defer.pos[k] : std::min(pos_min, defer.pos[k]);
+                        }
+                    }
+                    if (pos_min >= 0) {
+                        const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, s);
+                        if (pos_max_pre >= pos_min) {
+                            if (!llama_memory_seq_rm(mem_dft, s, pos_min, -1)) {
+                                SPC_ERR("failed to trim draft memory before fused catch-up+draft0 for seq %d at pos %d\n",
+                                        (int) s, (int) pos_min);
+                                return;
+                            }
+                        }
+                    }
+                }
                 for (size_t k = 0; k < defer.tok.size(); ++k) {
                     common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
@@ -6709,6 +6969,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (ensure_backend_top_k(seq_id, want_k) && (want_pq || !dqk_cfg().auto_req)) {
                     dqk_log_engaged_once(want_k);
                 }
+            } else if (is_nemochonk && params.backend_sampling && !llama_nano_draft_shortlist_force_off()) {
+                // [NANO-SHORTLIST] Match backend top-k to the request's top_k (<= 64) under standard chat
+                // sampling (e.g. temp=1.0, top_k=20, top_p=0.95) so the 64K prefix shortlist never drops
+                // candidates 11..20 or falls back to CPU full-vocab logits.
+                const bool want_pq = pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
+                int32_t want_k = 10;
+                if (want_pq && dp.sampling != nullptr) {
+                    bool has_top_k = false;
+                    for (const auto st : dp.sampling->samplers) {
+                        if (st == COMMON_SAMPLER_TYPE_TOP_K) {
+                            has_top_k = true;
+                            break;
+                        }
+                    }
+                    want_k = (has_top_k && dp.sampling->top_k > 0)
+                            ? std::min<int32_t>(dp.sampling->top_k, 64)
+                            : 64;
+                }
+                want_k = dqk_clamp_vocab(want_k);
+                (void) ensure_backend_top_k(seq_id, want_k);
             }
 
             n_drafting++;
@@ -6825,16 +7105,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 ahead_fallback.clear();
                 i_last[s0] = ahead_sample_idx;
             } else {
-                // Miss: private scratch discarded, committed KV untouched; flush catch-up and run normal step 0.
-                if (!flush_ahead_fallback(single_slot ? dp0.pos0 : -1)) {
-                    return;
+                // Miss: private scratch discarded, committed KV untouched.
+                // When single-slot catch-up rows + step 0 fit in one ubatch, fuse them into a single
+                // batched decode (skipping MoE FFN on catch-up rows via nemochonk.cpp pre-FFN slice).
+                const size_t cap = (size_t) std::min(batch_capacity, ubatch_capacity);
+                size_t n_keep_fb = ahead_fallback.tok.size();
+                if (single_slot && dp0.pos0 >= 0) {
+                    n_keep_fb = 0;
+                    while (n_keep_fb < ahead_fallback.tok.size() && ahead_fallback.pos[n_keep_fb] < dp0.pos0) {
+                        ++n_keep_fb;
+                    }
                 }
-                if (single_slot) {
+                if (is_nemochonk && single_slot && n_keep_fb > 0 && n_keep_fb + 1 <= cap) {
+                    auto * mem_dft = llama_get_memory(ctx_dft);
+                    const llama_pos pos_min = ahead_fallback.pos[0];
+                    if (llama_memory_seq_pos_max(mem_dft, s0) >= pos_min) {
+                        if (!llama_memory_seq_rm(mem_dft, s0, pos_min, -1)) {
+                            ahead_fallback.clear();
+                            return;
+                        }
+                    }
                     common_batch_clear(batch);
+                    for (size_t k = 0; k < n_keep_fb; ++k) {
+                        common_batch_add(batch, ahead_fallback.tok[k], ahead_fallback.pos[k], { ahead_fallback.seq[k] }, false);
+                        std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd,
+                                    ahead_fallback.embd.data() + k * (size_t) n_embd, row_bytes);
+                    }
+                    ahead_fallback.clear();
                     ensure_host_carry(s0);
                     common_batch_add(batch, dp0.id_last, dp0.pos0, { s0 }, true);
-                    std::memcpy(batch.embd, pending_h[s0].data(), row_bytes);
-                    i_last[s0] = 0;
+                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[s0].data(), row_bytes);
+                    i_last[s0] = batch.n_tokens - 1;
+                } else {
+                    if (!flush_ahead_fallback(single_slot ? dp0.pos0 : -1)) {
+                        return;
+                    }
+                    if (single_slot) {
+                        common_batch_clear(batch);
+                        ensure_host_carry(s0);
+                        common_batch_add(batch, dp0.id_last, dp0.pos0, { s0 }, true);
+                        std::memcpy(batch.embd, pending_h[s0].data(), row_bytes);
+                        i_last[s0] = 0;
+                    }
                 }
             }
         } else if (draft_ahead_on && !ahead_fallback.empty()) {
@@ -6978,14 +7290,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
                     }
                     ret = device_feedback ? llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0) : llama_decode(ctx_dft, batch);
-                    if (ret == -4 && same_position_draft && device_feedback) {
-                        // [GEMMA4-FB] the context refused the on-device step. Step 0 still carries the host row, so the plain
-                        // decode gives the old path's result; a later step has no host row, so the round ends with the
-                        // tokens it has. Later rounds use the host path.
-                        SPC_WRN("[GEMMA4-FB] device feedback refused step %d; falling back to the host path\n", i);
-                        device_feedback = false;
+                    if (ret == -4 && (same_position_draft || is_nemochonk) && device_feedback) {
+                        // The context refused the on-device step. Step 0 still carries the host row, so the plain
+                        // decode gives the old path's result; for step i > 0, if the previous step extracted host
+                        // h_nextn (e.g. Nano fallback), copy it and continue via plain decode, else stop cleanly.
+                        if (same_position_draft) {
+                            SPC_WRN("[GEMMA4-FB] device feedback refused step %d; falling back to the host path\n", i);
+                            device_feedback = false;
+                        }
                         if (i == 0) {
                             ret = llama_decode(ctx_dft, batch);
+                        } else if (is_nemochonk && batch.n_tokens == 1 && batch.embd != nullptr) {
+                            const float * h_prev = llama_get_embeddings_nextn_ith(ctx_dft, -1);
+                            if (h_prev != nullptr) {
+                                std::memcpy(batch.embd, h_prev, row_bytes);
+                                ret = llama_decode(ctx_dft, batch);
+                            } else {
+                                ret = 0;
+                                break;
+                            }
                         } else {
                             ret = 0;
                             break;
@@ -8465,6 +8788,12 @@ struct common_speculative {
     std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state {}; // [n_seq]
     common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 
+    // T=8 MTP-to-suffix-lookup tail chaining + online cost-aware depth policy (LLAMA_SPEC_MTP_LOOKUP_CHAIN)
+    common_spec_chain_config                    chain_cfg {};
+    std::vector<common_spec_chain_controller>   chain_state {}; // [n_seq]
+    common_speculative_impl *                   chain_impl  = nullptr;
+    int32_t                                     chain_n_min = 1;
+
     // per-round tuning log (LLAMA_SPEC_DGATE_LOG=<path>, default off), see speculative-dgate.h
     common_spec_dgate_logger dgate_log {};
 };
@@ -8511,12 +8840,30 @@ void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id
     if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size()) {
         return;
     }
+    if (spec->chain_cfg.enabled && seq_id < (llama_seq_id) spec->chain_state.size()) {
+        spec->chain_state[seq_id].observe_timing(verify_rows, (double) verify_ms, (double) draft_ms);
+    }
     if (common_speculative_last_round_copy(spec, seq_id)) {
         return;
     }
     common_speculative_impl * impl = spec->impl_last[seq_id];
     if (impl != nullptr) {
         impl->observe_round_ms(seq_id, verify_rows, verify_ms, draft_ms);
+    }
+}
+
+void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_seq, int32_t rows_per_seq,
+        float verify_ms, float draft_ms) {
+    if (spec == nullptr || n_seq < 2 || rows_per_seq < 1) {
+        return;
+    }
+    // every distinct impl that drafted last round, once (relays ignore it; the neural drafter keeps the table)
+    std::vector<common_speculative_impl *> seen;
+    for (common_speculative_impl * impl : spec->impl_last) {
+        if (impl != nullptr && std::find(seen.begin(), seen.end(), impl) == seen.end()) {
+            seen.push_back(impl);
+            impl->observe_round_mu(n_seq, rows_per_seq, verify_ms, draft_ms);
+        }
     }
 }
 
@@ -10093,6 +10440,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
         }
     }
+    if (!params.has_synth() && result->hybrid_ngram_impl != nullptr && result->hybrid_ngram.enabled) {
+        const bool is_mtp_impl =
+            result->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+            result->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        const auto ccfg = common_spec_chain_config::from_env(/*default_on=*/false);
+        if (is_mtp_impl && ccfg.enabled) {
+            result->chain_cfg   = ccfg;
+            result->chain_impl  = result->hybrid_ngram_impl;
+            result->chain_n_min = std::max<int32_t>(1, params.draft.n_min_adaptive);
+            result->chain_state.assign(n_seq, common_spec_chain_controller());
+            LOG_INF("%s: MTP-to-suffix-lookup chain (LLAMA_SPEC_MTP_LOOKUP_CHAIN): ENGAGED "
+                    "(max_draft=%d [T=%d], pre_min=%d, full_min=%d, tail_min=%d, cost_ctrl=%s, slots=%u)\n",
+                    __func__, ccfg.max_total_drafts, ccfg.max_total_drafts + 1,
+                    ccfg.pre_min_match, ccfg.pre_full_match, ccfg.tail_min_match,
+                    ccfg.cost_ctrl ? "on" : "off", n_seq);
+        }
+    }
     {
         const auto cx = common_spec_cinf_params::from_env();
         if (cx.on || cx.suffix) {
@@ -10196,6 +10560,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
     if (seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size()) {
         spec->hybrid_ngram_state[seq_id].reset();
+    }
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->chain_state.size()) {
+        spec->chain_state[seq_id].begin_request();
     }
     spec->dgate_log.flush_seq(seq_id);
 }
@@ -10639,9 +11006,70 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // T=8 MTP-to-suffix-lookup chain + cost-aware policy (single-slot MTP):
+    // Stage 1 runs pre-MTP suffix lookup (match >= 4, cost-benefit gated against EMA MTP throughput).
+    // If Stage 1 does not fire, Stage 2 caps MTP depth via the online cost-aware controller, and
+    // Stage 3 chains zero-cost lookup continuations on (history ++ id_last ++ mtp_block) up to T=8.
+    bool    chain_solo_active = false;
+    size_t  chain_solo_idx    = 0;
+    int32_t chain_hard_max    = 0;
+    if (spec->chain_impl != nullptr && spec->chain_cfg.enabled &&
+            spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
+        size_t n_chain_active = 0;
+        for (size_t i = 0; i < dparams.size() && i < spec->chain_state.size() && i < spec->hybrid_ngram_state.size(); ++i) {
+            spec->chain_state[i].active_kind = COMMON_SPEC_CHAIN_ROUND_NONE;
+            if (dparams[i].drafting) {
+                n_chain_active++;
+                chain_solo_idx = i;
+            }
+        }
+        if (n_chain_active == 1) {
+            auto & dp = dparams[chain_solo_idx];
+            auto & hs = spec->hybrid_ngram_state[chain_solo_idx];
+            auto & cs = spec->chain_state[chain_solo_idx];
+            int32_t lim = spec->chain_cfg.max_total_drafts;
+            if (dp.n_hybrid_ngram_max >= 0) {
+                lim = std::min(lim, dp.n_hybrid_ngram_max);
+            } else if (dp.n_max > 0) {
+                lim = std::min(lim, dp.n_max);
+            }
+            if (dp.n_hybrid_ngram_rs_cap > 0 && !spec->hybrid_ngram.rs_wide) {
+                lim = std::min(lim, dp.n_hybrid_ngram_rs_cap);
+            }
+            chain_hard_max = std::max<int32_t>(0, lim);
+            if (chain_hard_max > 0) {
+                chain_solo_active = true;
+                hs.active_n    = 0;
+                hs.cooled_last = false;
+                if (dp.prompt != nullptr) {
+                    llama_tokens span = cs.try_pre_lookup(spec->chain_cfg, hs.index,
+                            dp.prompt->data(), (int32_t) dp.prompt->size(), dp.id_last, chain_hard_max);
+                    if (!span.empty()) {
+                        *dp.result = std::move(span);
+                        if (dp.result_q) {
+                            dp.result_q->clear(); // exact point-mass id-match verify
+                        }
+                        dp.drafting = false;
+                        dp.round_draft_len = (int32_t) dp.result->size();
+                        spec->impl_last[chain_solo_idx] = spec->chain_impl;
+                        if (chain_solo_idx < spec->copy_state.size()) {
+                            spec->copy_state[chain_solo_idx].first_n    = 0;
+                            spec->copy_state[chain_solo_idx].first_json = false;
+                            spec->copy_state[chain_solo_idx].on_draft(0, 0);
+                        }
+                        for (auto & impl : spec->impls) {
+                            impl->on_skip_draft((llama_seq_id) chain_solo_idx, dp.pos0);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // hybrid 4-gram prompt-lookup relay: per-slot isolated 4-gram hash lookup ahead of DFlash2 / built-in MTP / DSpark.
     // On hit, proposes an AIMD-sized span directly from the slot's history with point-mass verify and skips the neural drafter.
-    if (spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
+    if (!chain_solo_active && spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
         int n_active = 0;
         for (size_t i = 0; i < dparams.size() && i < spec->hybrid_ngram_state.size(); ++i) {
             if (dparams[i].drafting) {
@@ -10922,6 +11350,21 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // Stage 2 of MTP-to-suffix-lookup chain: apply online cost-aware MTP depth cap before neural drafting.
+    bool    chain_n_max_clamped = false;
+    int32_t chain_saved_n_max   = -1;
+    if (chain_solo_active && chain_solo_idx < dparams.size() && dparams[chain_solo_idx].drafting) {
+        auto & dp = dparams[chain_solo_idx];
+        auto & cs = spec->chain_state[chain_solo_idx];
+        const int32_t n_hist   = dp.prompt != nullptr ? (int32_t) dp.prompt->size() : 0;
+        const int32_t cost_cap = cs.plan_mtp_cap(spec->chain_cfg, chain_hard_max, spec->chain_n_min, n_hist);
+        if (cost_cap > 0) {
+            chain_saved_n_max   = dp.n_max;
+            chain_n_max_clamped = true;
+            dp.n_max            = dp.n_max > 0 ? std::min(dp.n_max, cost_cap) : cost_cap;
+        }
+    }
+
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
@@ -10982,6 +11425,9 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     // these sequences failed to generate a draft
+    if (chain_n_max_clamped && chain_solo_idx < dparams.size()) {
+        dparams[chain_solo_idx].n_max = chain_saved_n_max;
+    }
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
 
@@ -11064,6 +11510,33 @@ void common_speculative_draft(common_speculative * spec) {
         }
         cs.on_draft(n_block, (int32_t) tail.size());
     }
+
+    // Stage 3 of MTP-to-suffix-lookup chain: extend MTP drafts with zero-cost suffix-lookup continuations
+    // queried against the virtual stream (history ++ id_last ++ mtp_drafts) up to T=8 on the same verify pass.
+    if (chain_solo_active && chain_solo_idx < dparams.size() &&
+            chain_solo_idx < spec->chain_state.size() && chain_solo_idx < spec->hybrid_ngram_state.size()) {
+        auto & dp = dparams[chain_solo_idx];
+        auto & hs = spec->hybrid_ngram_state[chain_solo_idx];
+        auto & cs = spec->chain_state[chain_solo_idx];
+        const bool has_copy_tail = !copy_seq.empty() && chain_solo_idx < copy_seq.size() && copy_seq[chain_solo_idx] &&
+                chain_solo_idx < spec->copy_state.size() && spec->copy_state[chain_solo_idx].n_tail > 0;
+        const bool was_copy_first = chain_solo_idx < spec->copy_state.size() && spec->copy_state[chain_solo_idx].first_n > 0;
+        if (!was_copy_first && spec->impl_last[chain_solo_idx] == spec->chain_impl && dp.result != nullptr && !dp.result->empty()) {
+            const int32_t n_mtp  = (int32_t) dp.result->size();
+            const int32_t n_hist = dp.prompt != nullptr ? (int32_t) dp.prompt->size() : 0;
+            cs.note_mtp_draft(n_mtp, n_hist);
+            if (!has_copy_tail && dp.prompt != nullptr && n_mtp < chain_hard_max) {
+                const llama_tokens tail = cs.try_tail_chain(
+                        spec->chain_cfg, hs.index,
+                        dp.prompt->data(), n_hist, dp.id_last,
+                        dp.result->data(), n_mtp, chain_hard_max);
+                if (!tail.empty()) {
+                    common_spec_chain_append_tail(*dp.result, dp.result_q, tail);
+                    dp.round_draft_len = (int32_t) dp.result->size();
+                }
+            }
+        }
+    }
 }
 
 void common_speculative_note_target_conf(common_speculative * spec, llama_seq_id seq_id, const float * p, size_t n) {
@@ -11119,6 +11592,20 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+
+        // MTP-to-suffix-lookup chain: pre-MTP lookup rounds skip neural MTP; update chain controller
+        // and notify every drafter via accept(..., is_other = true) so MTP keeps KV & hidden carry synced.
+        if (seq_id >= 0 && seq_id < (llama_seq_id) spec->chain_state.size() &&
+                spec->chain_state[seq_id].active_kind == COMMON_SPEC_CHAIN_ROUND_PRE_LOOKUP) {
+            if (seq_id < (llama_seq_id) spec->last_copy.size()) {
+                spec->last_copy[seq_id] = 1;
+            }
+            spec->chain_state[seq_id].on_accept(n_accepted, n_drafted);
+            for (auto & impl_other : spec->impls) {
+                impl_other->accept(seq_id, n_accepted, true);
+            }
+            return;
+        }
 
         // hybrid 4-gram relay: a hit round was not drafted by the neural drafter; update only the hybrid controller
         // and notify every drafter via accept(..., is_other = true) so MTP/DFlash2 keep KV & hidden carry synced
@@ -11179,6 +11666,19 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
                 n_acc_stat      = (uint16_t) acc_block;
                 n_accepted_ctrl = n_accepted_ctrl >= 0 ? std::min(n_accepted_ctrl, acc_block) : acc_block;
                 n_drafted       = n_drafted >= 0 ? std::min(n_drafted, n_block) : n_block;
+            }
+        }
+
+        if (seq_id >= 0 && seq_id < (llama_seq_id) spec->chain_state.size() &&
+                spec->chain_state[seq_id].active_kind != COMMON_SPEC_CHAIN_ROUND_NONE) {
+            int32_t mtp_block = 0;
+            int32_t mtp_acc   = 0;
+            const auto ckind = spec->chain_state[seq_id].on_accept(n_accepted, n_drafted, &mtp_block, &mtp_acc);
+            if (ckind == COMMON_SPEC_CHAIN_ROUND_MTP_TAIL) {
+                tail_round      = true;
+                n_acc_stat      = (uint16_t) mtp_acc;
+                n_accepted_ctrl = n_accepted_ctrl >= 0 ? std::min(n_accepted_ctrl, mtp_acc) : mtp_acc;
+                n_drafted       = n_drafted >= 0 ? std::min(n_drafted, mtp_block) : mtp_block;
             }
         }
 
@@ -11287,6 +11787,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
         LOG_INF("statistics occupancy draft counts: #rounds = %" PRIu64 ", #drafted = %" PRIu64 ", #cut = %" PRIu64 " (%.1f%%)\n",
                 spec->occ_rounds, spec->occ_drafted, spec->occ_cut,
                 spec->occ_drafted > 0 ? 100.0 * (double) spec->occ_cut / (double) spec->occ_drafted : 0.0);
+    }
+
+    for (size_t i = 0; i < spec->chain_state.size(); ++i) {
+        const auto & cs = spec->chain_state[i];
+        if (cs.has_activity()) {
+            LOG_INF("statistics mtp-lookup-chain: %s\n", cs.stats_summary(i).c_str());
+        }
     }
 
     for (size_t i = 0; i < spec->hybrid_ngram_state.size(); ++i) {

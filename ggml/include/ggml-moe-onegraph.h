@@ -257,7 +257,7 @@ struct ggml_moe_og_exact_ext {
 // keeping ggml_moe_og_ring layout and size unchanged).
 #define GGML_MOE_OG_CS_RING        16
 #define GGML_MOE_OG_CS_MAX_TOKENS  8
-#define GGML_MOE_OG_CS_MAX_EXPERTS 16
+#define GGML_MOE_OG_CS_MAX_EXPERTS 32
 #define GGML_MOE_OG_CS_MAX_ROUTES  GGML_MOE_OG_RECORD_IDS
 #define GGML_MOE_OG_CS_MAX_EMBD    1024
 

@@ -8,6 +8,7 @@
 #include "ggml-defaults.h"
 #include "log.h"
 #include "gguf.h"
+#include "g15-q4u-scan.h"
 #include "spec-pipestop.h"
 #include "speculative.h"
 
@@ -20,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 
 using json = nlohmann::ordered_json;
 
@@ -224,7 +226,9 @@ R"ARCHJSON(
         {"env": "GGML_MOE_CPU_SPLIT",         "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "no_tsplit": true, "why": "native ONEGRAPH CPU-split for single-slot single-card Mistral 5 Nano (np=1 only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "value": "0", "cap_default": true, "why": "keep hybrid 4-gram relay in-place (<= rs_cap) on NemoChonk so wide w15/w23/w31 rounds do not trigger 286-544 ms offloaded-MoE miss storms + non-SMQA fallback + GDP checkpoint/replay stalls (=1 or LLAMA_DEFAULTS=legacy restores wide AIMD)"},
         {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "sm80_only": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; sm_80+ layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0, LLAMA_NANO_SHORTLIST_FORCE=0, or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_FUSE_DRAFT0",     "value": "1",     "cap_default": true, "why": "fuse accepted-token MTP catch-up + draft-0 into one launch and skip MoE FFN on catch-up rows (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_COMPACT_NUCLEUS",  "value": "1",     "cap_default": true, "why": "fused GPU compact nucleus sampler (top_k<=64, top_p, min_p, temp, dist) with zero host logit D2H (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_DRAFT_AHEAD",      "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "overlapped GPU draft-ahead paired with EXACT_PQ=1 and GPU_VERIFY=1 (24 GB 1-card 1-slot <=160K ctx only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_AHEAD_EXACT_PQ",   "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "exact p/q acceptance paired with LLAMA_MTP_DRAFT_AHEAD=1 (=0 disables paired trio)"},
         {"env": "LLAMA_MTP_GPU_VERIFY",       "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "GPU-side verify IDs paired with LLAMA_MTP_DRAFT_AHEAD=1 (auto-guarded >160K ctx / <24 GB; =0 disables paired trio)"},
@@ -415,8 +419,8 @@ R"ARCHJSON(
     {
       "name": "Muse Glimmer 1.5 30B (UD-IQ4_XS, INT4-Q4_K, 5bpw S4G64 mix)",
       "arch": ["muse-glimmer"],
-      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
-             "why": "generic 24 GB ceiling (same as with no row; no Glimmer ub sweep yet)"},
+      "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 2048,
+             "why": "G15 lane E HP1 12-25 (HOME 3090 Ti 350 W, 95.6K plain prefill, ABBA, 2 reps per arm): ladder ceiling 2048 vs 4096: 5bpw trellis f16 1,723 -> 1,841 tok/s (+6.8%, 4/4 reps above), SJ 4/4 1,684 -> 1,785 (+6.0%), INT4-Q4_K f16 1,434 -> 1,499 (+4.5%), 3072 in between (1,807); at the same 347 W the 4096 rows run at ~1,385 MHz vs ~1,565, peak VRAM -1.2 GiB. Ladder still steps down when 2048 does not fit; LLAMA_UB_CEILING=4096 restores the old ceiling"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
       "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default; Glimmer SJ-KVaRN 4/4 is opt-in again (24 GB f16 fits 110K with the drafter)"},
       "spec": null,
@@ -425,28 +429,35 @@ R"ARCHJSON(
       "env_on": [
         {"env": "GGML_CUDA_S4G64_ACT_SHARE", "off": "0", "why": "one D*H64 + A8 writer per shared activation (ffn gate/up), bit-exact (greedy 256/256 tokens identical)"},
         {"env": "GGML_CUDA_AI8H_ACT_SHARE",  "off": "0", "why": "attn_k + attn_v share one rot-quant, bit-exact (whole-model KLD 0.000000 at N=8)"},
-        {"env": "LLAMA_DRAFT_HOT_RAW",       "off": "0", "why": "adaptive hot slots stay live on a same-type compact draft head (draft only; out-of-list target tokens 5.70% -> 0.77% with the 64K list)"}
+        {"env": "LLAMA_DRAFT_HOT_RAW",       "off": "0", "why": "adaptive hot slots stay live on a same-type compact draft head (draft only; out-of-list target tokens 5.70% -> 0.77% with the 64K list)"},
+        {"env": "GGML_CUDA_AI4_IGEMM",       "off": "0", "why": "G15PF: AIT4_U2_512 (trellis 5bpw) prefill (N >= 512) on a predecoded-fragment IGEMM (128x128 CTA, 3-stage cp.async), bit-exact vs ai4k::gemm<128> (0 mismatches, 3 shapes): 111.6 -> 152.9 TOPS at 19968x6656x2048; 24 GB-class cards only unless =1 (borrows up to GGML_CUDA_AI4_IGEMM_STRIP_MB=48 of pool scratch)"},
+        {"env": "GGML_CUDA_AI65_IGEMM",      "off": "0", "why": "G15PF: AI65NL prefill on the same IGEMM after a fragment decode pass, bit-exact vs gemm_s8_ai65nl_v2 (0 mismatches, 4 shapes): 1.6x at 4096x6656 / 6656x19968 x 2048; 24 GB-class cards only unless =1"},
+        {"env": "GGML_CUDA_AI8H_IGEMM",      "off": "0", "why": "G15PF: AI8H prefill (N >= 512, >= 2 CTAs/SM) on an ldmatrix IGEMM straight from the 2112 B units, bit-exact vs k_ai8h_coop (0 mismatches, 5 shapes): 69 -> 90 TOPS at 6656x4096x2048. The three together, HOME 3090 Ti 350 W 95.6K f16 ub 2048 plain prefill: 1,575 -> 1,862 tok/s (+18%); self-KLD vs all three off at ub 2048 (f16, gate3): mean 0.000000, max 0.000063, 99% 0.000037, same top 100%, identical to an off-vs-off run-to-run control and to each kernel alone; decode tg256 unchanged (44.95 vs 44.95, d32768 43.42 vs 43.40)"}
       ],
       "apply_env": [
         {"env": "LLAMA_G15_FUSE",           "value": "1",  "why": "sandwich-norm fusions, bit-identical to the unfused path (-0.25 ms/round); =0 off"},
         {"env": "GGML_CUDA_MMQ_ACT_SHARE",  "value": "1",  "why": "MMQ products under 64 columns share one q8_1 copy of a common activation, exact (-0.23 ms/round on RC6); =0 off"},
         {"env": "LLAMA_KQ_POSMASK",         "value": "1",  "why": "position-descriptor KQ mask where it is smaller than the dense mask, exact; =0 off"},
+        {"env": "LLAMA_G15_VERIFY_MMA",     "value": "1",  "sm80_only": true, "why": "P0-Q4K: K-quant / IQ target verify (Q4_K, IQ4_XS, Q3_K, Q5_K, Q6_K, IQ3_S, IQ4_NL; 3..16 columns per type table) on the few-row int8 MMA kernel, the route upstream llama.cpp takes by default; RC2 sent it to tiled MMQ + stream-k fixup (verify 31.1 ms/round vs upstream ~26). KLD vs F32 reference +0.000068 vs RC2 (rounding). No-op on the 5bpw S4G64 file (custom types + Q8_0 head; draft graphs excluded). Speed/KLD evidence: research/p0_q4k_glimmer_fix_report.md; =0 off"},
+        {"env": "LLAMA_G15_DRAFT_MMA",      "value": "1",  "sm80_only": true, "why": "DFlash 2 drafter (draft-tagged graphs) K-quant / IQ products on the few-row int8 MMA kernel: draft 4.4 -> 3.4 ms/round; target p untouched (KLD 0 by construction), acceptance -0.005; 3090 300 W 95.6K 6-seed ABBA with the exact GPU top-k: +2.62% INT4-Q4_K (5/6 up), +1.26% UD-IQ4_XS (5/6 up), research/g15_laneD_drafter_topk_report.md; =0 off"},
         {"env": "GGML_CUDA_S4G64_VLDG",     "value": "1",  "why": "5bpw S4G64 verify GEMM on the direct-LDG streaming kernel (N=5..16): verify -1.9 ms/round; float sum order only, whole-model self-KLD 0.0009 (int8-activation floor, Jake 12-23 Glimmer bar ~0.0008 rounding-only); =0 off"},
         {"env": "GGML_CUDA_AI_FUSE_GLU",    "value": "1",  "why": "AIT4_U2_512 (trellis 5bpw) gate + up + SwiGLU as one fused verify launch, bit-identical (whole-model KLD 0.000000): verify 27.78 -> 26.85 ms/round at N=8, 95.6K (HOME 3090 Ti 350 W); no-op on S4G64 files; =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"},
         {"env": "GGML_CUDA_AI8H_KV_FUSE",   "value": "1",  "why": "attn_k + attn_v (and attn_q + attn_gate on the 13 AI8H-Q layers) in one segmented AI8H launch + one split-K reduce: verify 26.86 -> 26.57 ms/round; HOME 3090 Ti 350 W 95.6K f16 6-seed ABBA 92.69 -> 93.61 tok/s, +0.99% CI [+0.98, +1.00] 6/6, identical tokens, whole-model KLD 0.000000; =2 (in-kernel reduce) is slower (26.68); =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4",                "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "Q4_K files whose blocks are uniform per 256 (Meta INT4; a CPU scan decides before load, UD files stay stock): 133 B Q4U layout + m16n8k64.s4 verify GEMM (g15-u4v, 1..32 columns, fused gate + up + SwiGLU); GATE PENDING; =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4_COMPACT",        "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "Q4U packed while it uploads into a 133 B/block allocation (no 144 B copy resident): peak VRAM -1.1 GiB; =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",       "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "products over 32 columns rebuild Q4_K and run stock MMQ, so prefill matches the stock path; =0 off"},
+        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK_MIN",   "value": "33", "sm80_only": true, "q4k_uniform": true, "why": "with PF_STOCK: every product over 32 columns takes the stock path (no u8.s8 prefill GEMM)"},
+        {"env": "LLAMA_G15_Q4U_S4_SKIP_HEAD",      "value": "1",  "sm80_only": true, "q4k_uniform": true, "why": "output.weight stays Q4_K: the draft vocab shortlist copies its rows raw (live hot slots)"},
         {"env": "LLAMA_SJKV_GLIM_GLOBAL_ONLY",    "value": "1", "kv_sj44": true, "why": "SJ-KVaRN 4/4 on the 13 global layers only, F16 SWA cache (the single-pass reader below needs it)"},
         {"env": "LLAMA_SJKV_GLIM_HALF",           "value": "1", "kv_sj44": true, "why": "routes the global-only pair128 cache through the half-strip reader instead of the 4x body re-read path"},
         {"env": "LLAMA_SJKV_PAIR_SPLIT",          "value": "0", "kv_sj44": true, "why": "one GQA node per layer for the single-pass reader"},
         {"env": "GGML_SJKVARN_DIRECT_GQA_SPLIT",  "value": "1", "kv_sj44": true, "why": "direct GQA split for the single-pass reader"},
-        {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"}
+        {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"},
+        {"env": "GGML_CUDA_INK_SJ_D128_GQA",      "value": "1", "kv_sj44": true, "why": "G15PF: the 13 global layers' SJ 4/4 D128 prefill attention on the GQA-8 tile (cp.async K/V preload) instead of ncols2 1: HOME 3090 Ti 350 W 95.6K plain prefill 1,273 -> 1,506 tok/s (+18%, ub 2048); KLD vs =0 at ub 2048: mean 0.000000, max 0.000058, same top 99.984%, identical to a =0 vs =0 run-to-run control; =0 off"}
       ],
       "watch": [
-        {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales); KLD vs off (N=8, ub 8 verify widths) UD-IQ4_XS 0.001937, Meta INT4 0.001552: about 2x the ~0.0008 rounding bar, a speed-vs-KLD trade for Jake, not a default"},
-        {"env": "LLAMA_G15_Q4U_S4",            "why": "INT4 Q4U 133 B repack + m16n8k64.s4 on a Q4_K target: lazy prefill KLD 0.000524 vs stock Q4_K (over bar), E21 gate open. Already on by default for the Q4_K DFlash 2 drafter when the target has no Q4_K (spec-defaults.cpp, draft only)"},
-        {"env": "LLAMA_G15_Q4U_S4_COMPACT",    "why": "Q4U packed at upload: peak VRAM -1,176 MiB, KLD 0.000000 vs lazy; 6-seed ABBA pending"},
-        {"env": "LLAMA_G15_Q4U_S4_PF_STOCK",   "why": "Q4U prefill on stock MMQ: +8.6% prefill, KLD 0.000001 vs stock; 6-seed ABBA pending"},
         {"env": "GGML_CUDA_TOPK_THR",          "why": "threshold top-k, exact set and order, -0.15 ms/round (below seed noise): gate pending"},
         {"env": "GGML_CUDA_AI65NL_VLDG",       "why": "MEASURED-NEGATIVE: +0.88 ms/round vs the IMMA verify kernel on the 3090 Ti; re-test at N > 8 or SMEM-bound cards"},
         {"env": "GGML_CUDA_FA_PF_SPLITKV",     "why": "MEASURED-NEGATIVE: -5.3% prefill at ub 4096; re-test at ub <= 512"},
@@ -996,6 +1007,25 @@ static bool mtp_draft_ahead_pair_killed() {
            env_explicitly_zero("LLAMA_MTP_GPU_VERIFY");
 }
 
+// Rows flagged "q4k_uniform" need every Q4_K weight of the model (and of the drafter, if it has any) to hold one (scale, min)
+// pair per 256 block: the compact 133 B Q4U layout is sized before the weights load, so this is decided by a CPU scan first.
+static bool q4k_uniform_files(const common_params & params) {
+    static int verdict = -1;
+    if (verdict < 0) {
+        const int nt = (int) std::max(1u, std::min(4u, std::thread::hardware_concurrency() / 2));
+        std::string why_t, why_d = "no drafter";
+        const int t = common_g15_q4k_uniform_scan(params.model.path, nt, &why_t);
+        int d = 2;
+        if (t == 1 && !params.speculative.draft.mparams.path.empty()) {
+            d = common_g15_q4k_uniform_scan(params.speculative.draft.mparams.path, nt, &why_d);
+        }
+        verdict = (t == 1 && (d == 1 || d == 2)) ? 1 : 0;
+        LOG_INF("arch-defaults: Q4_K uniform-per-256 scan: %s (model: %s; drafter: %s)\n",
+                verdict ? "yes, compact Q4U eligible" : "no", why_t.c_str(), why_d.c_str());
+    }
+    return verdict == 1;
+}
+
 static bool apply_env_entry_skipped(
         const json & e, const common_params & params, const common_runtime_caps & caps,
         uint32_t effective_ctx, std::string * reason_out = nullptr) {
@@ -1029,6 +1059,9 @@ static bool apply_env_entry_skipped(
     if (e.value("kv_sj44", false) && !(params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4)) {
         return skip("SJ-KVaRN 4/4 KV only");
     }
+    if (e.value("q4k_uniform", false) && !q4k_uniform_files(params)) {
+        return skip("Q4_K weights not uniform per 256 block (or no Q4_K)");
+    }
     const uint32_t max_ctx = e.value("max_ctx", (uint32_t) 0);
     // LLAMA_NANO_DA_ANYCTX=1 (default off): the reserved-context bound does not apply to the paired draft-ahead trio on nemochonk
     // (its scratch follows the live n_kv, not -c); the below-24 GB guard stays.
@@ -1051,8 +1084,21 @@ static bool apply_env_entry_skipped(
     }
     const std::string name = e["env"].get<std::string>();
     if (name == "LLAMA_NANO_DRAFT_SHORTLIST" && e.value("cap_default", false)) {
+        if (env_explicitly_zero("LLAMA_NANO_SHORTLIST_FORCE")) {
+            return skip("LLAMA_NANO_SHORTLIST_FORCE=0 kill switch");
+        }
         if (caps.n_layer_nextn != 1 || (caps.n_vocab > 0 && caps.n_vocab <= 65536)) {
             return skip("requires single-block MTP with vocab > 65536");
+        }
+    }
+    if (name == "LLAMA_NANO_FUSE_DRAFT0" && e.value("cap_default", false)) {
+        if (caps.n_layer_nextn != 1) {
+            return skip("requires single-block MTP");
+        }
+    }
+    if (name == "GGML_CUDA_COMPACT_NUCLEUS" && e.value("cap_default", false)) {
+        if (!caps.all_cuda || env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
+            return skip("requires CUDA and LLAMA_NANO_COMPACT_NUCLEUS != 0");
         }
     }
     if (name == "LLAMA_NANO_GPU_MASK" && env_explicitly_zero("GGML_CUDA_GPU_MASK")) {
@@ -1083,8 +1129,8 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("GGML_CUDA_AMP_L2_SWIZZLE",  "1");
         set_if_unset("GGML_CUDA_AMP_QPTX",        "1");
     }
-    // Hardware-gated sm_80+ GPU causal/SWA mask (respects GGML_CUDA_GPU_MASK=0 alias)
-    if (cap_arch_ok && caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
+    // Hardware-gated sm_80+ GPU causal/SWA mask for all models (respects GGML_CUDA_GPU_MASK=0 / LLAMA_NANO_GPU_MASK=0)
+    if (caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
         set_if_unset("LLAMA_NANO_GPU_MASK", "1");
     }
     // Model-capability-gated sm_80+ 3-stream hyper-connection fusion
@@ -1104,23 +1150,39 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "0");
         set_if_unset("LLAMA_MOE_CACHE_PRIOR_BONUS", "0.04");
     }
+    // T=8 verify window + MTP-to-suffix-lookup tail chaining + cost-aware depth policy (single-slot nemochonk)
+    if (caps.arch == "nemochonk" && caps.single_slot) {
+        set_if_unset("LLAMA_SPEC_MTP_LOOKUP_CHAIN", "1");
+    }
     // Native ONEGRAPH CPU-split for Mistral 5 Nano (scoped strictly to np=1, single-card, layer-split)
     if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split) {
         set_if_unset("GGML_MOE_CPU_SPLIT", "1");
     }
     // Frequency-ranked Tekken 262K BPE draft shortlist (nemochonk single-block MTP)
-    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
+    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536) &&
+            !env_explicitly_zero("LLAMA_NANO_SHORTLIST_FORCE")) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
     }
-    // Nano decode kernel set (one slot, one sm_80+ card): dedicated FP matvecs, small-op fusions, sparse-attention kernels and
-    // the coarse n_kv pad. Measured together on a 3090 Ti at 96K: +11% tok/s against v0.9.2.1, whole-model KLD
-    // unchanged. Each variable =0 turns one off; LLAMA_DEFAULTS=legacy turns all off.
-    if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
+    // Fused catch-up + draft-0 single-launch MTP & GPU compact nucleus sampler
+    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1) {
+        set_if_unset("LLAMA_NANO_FUSE_DRAFT0", "1");
+    }
+    if (caps.arch == "nemochonk" && caps.all_cuda && !env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
+        set_if_unset("GGML_CUDA_COMPACT_NUCLEUS", "1");
+    }
+    // Nano decode kernel set (one sm_80+ card, single or multi-slot): dedicated FP matvecs, small-op fusions,
+    // and cooperative SMEM sparse-attention kernels. Coarse n_kv pad (LLAMA_NANO_KVPAD_AUTO) stays single-slot
+    // only. Each variable =0 turns one off; LLAMA_DEFAULTS=legacy turns all off.
+    if (caps.arch == "nemochonk" && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
             caps.all_sm80_plus) {
         for (const char * e : { "GGML_CUDA_NANO_FPMV", "GGML_CUDA_NANO_BUCKET_REMAP", "GGML_CUDA_NANO_HC_FUSE_EXT",
                 "GGML_CUDA_NANO_RELU_SQR_PREP", "GGML_CUDA_NANO_SMQA_MERGE", "GGML_CUDA_NANO_SMQA_SORT",
-                "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN", "GGML_CUDA_NANO_QSA_IMMA", "LLAMA_NANO_KVPAD_AUTO" }) {
+                "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN", "GGML_CUDA_NANO_SMQA_COOP",
+                "GGML_CUDA_NANO_QSA_IMMA" }) {
             set_if_unset(e, "1");
+        }
+        if (caps.single_slot) {
+            set_if_unset("LLAMA_NANO_KVPAD_AUTO", "1");
         }
     }
     // LLAMA_NANO_KVPAD_AUTO=1 (default on for one slot and one card): coarse decode n_kv pad on one-slot nemochonk. The base 256-cell pad changes the
@@ -1162,11 +1224,13 @@ void common_arch_defaults_apply(const common_params & params) {
             "GGML_CUDA_AMP_EVICT_FIRST", "GGML_CUDA_AMP_L2_SWIZZLE", "GGML_CUDA_AMP_QPTX",
             "LLAMA_NANO_GPU_MASK", "GGML_CUDA_GPU_MASK", "GGML_CUDA_NANO_HC_FUSE",
             "GGML_CUDA_TOPK_HIST_DIRECT", "LLAMA_M5_GDP_TAPEFOLD", "LLAMA_NANO_DRAFT_SHORTLIST",
+            "LLAMA_NANO_SHORTLIST_FORCE", "LLAMA_NANO_FUSE_DRAFT0", "GGML_CUDA_COMPACT_NUCLEUS", "LLAMA_NANO_COMPACT_NUCLEUS",
             "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY",
             "LLAMA_MTP_AUTO_CTX_MAX", "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE",
             "LLAMA_MOE_CACHE_PRIOR_BONUS", "GGML_MOE_CPU_SPLIT",
             "GGML_CUDA_NANO_FPMV", "GGML_CUDA_NANO_BUCKET_REMAP", "GGML_CUDA_NANO_HC_FUSE_EXT", "GGML_CUDA_NANO_RELU_SQR_PREP",
             "GGML_CUDA_NANO_SMQA_MERGE", "GGML_CUDA_NANO_SMQA_SORT", "GGML_CUDA_NANO_TOPK_SORT", "GGML_CUDA_NANO_SMQA_ATTN",
+            "GGML_CUDA_NANO_SMQA_COOP", "LLAMA_SPEC_MTP_LOOKUP_CHAIN",
             "GGML_CUDA_NANO_QSA_IMMA", "LLAMA_NANO_KVPAD_AUTO"}) {
         note_env(cap_env);
     }

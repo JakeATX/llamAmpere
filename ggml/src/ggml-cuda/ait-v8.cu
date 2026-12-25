@@ -2,6 +2,7 @@
 // Opt-in via GGML_CUDA_AIT_V8=1 (default OFF). Bit-for-bit equal to stock k_ait_mmv.
 
 #include "ait-v8.cuh"
+#include "ggml-defaults.h"
 #include "../ggml-ait.h"
 
 #include <atomic>
@@ -30,7 +31,10 @@ void ait_v8_log_once(const char * kernel, const int M, const int K, const int k,
 
 bool ggml_cuda_ait_v8_enabled() {
     const char * e = getenv("GGML_CUDA_AIT_V8");
-    return e != nullptr && *e != '\0' && atoi(e) != 0;
+    if (e != nullptr && *e != '\0') {
+        return atoi(e) != 0;
+    }
+    return !ggml_defaults_legacy();
 }
 
 bool ggml_cuda_ait_v8_log_enabled() {
@@ -482,6 +486,11 @@ bool ggml_cuda_ait_v8_try(
         else         { ait_v8::launch_v8<3, 7>(dev.nsm, stream, w, xq, sa, Y, M, K, partial, det); }
     }
     g_ait_v8_launch_count.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<bool> logged_once{false};
+    if (!logged_once.exchange(true)) {
+        GGML_LOG_INFO("[ait-v8] engaged on sm_%d (first launch: M=%d K=%d k=%d NT=%d; GGML_CUDA_AIT_V8=0 disables)\n",
+                      dev.cc / 10, M, K, k, NT);
+    }
     if (ggml_cuda_ait_v8_log_enabled()) {
         ait_v8_log_once("k_ait_mmv_v8", M, K, k, NT, det, true);
     }

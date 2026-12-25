@@ -6,6 +6,7 @@
 // Preserves exact ascending kc = 0..K/128-1 accumulation order (bitwise identical to gemm<128>).
 
 #include "ai4-prefill-v2.cuh"
+#include "ai4-igemm-glue.cuh"
 #include "ai4-kern.cuh"
 #include "ampere-opt.cuh"
 
@@ -493,6 +494,10 @@ bool ggml_cuda_ai4_prefill_v2_ext_try(
         int xsh,
         cudaStream_t stream) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // fork G15PF: the predecoded-fragment IGEMM (default ON for AIT4_U2_512, GGML_CUDA_AI4_IGEMM=0 = off) goes first
+    if (ggml_cuda_ai4_igemm_try(ctx, w_type, W, Xq, Xs, Y, M, N, K, xsh, stream)) {
+        return true;
+    }
     if (!ggml_cuda_ai4_prefill_v2_ext_on()) {
         return false;
     }

@@ -12,6 +12,7 @@
 #include "server-warm-stagger.h"
 #include "server-chunkstall.h"
 #include "server-cb.h"
+#include "server-draft-cap.h"
 #include "server-park.h"
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
@@ -136,6 +137,7 @@ extern "C" {
 #include <cctype>
 #include <cerrno>
 #include <array>
+#include <map>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -1545,10 +1547,20 @@ struct server_slot {
 
     // list_full: the next checkpoint erases an old one, whose buffer becomes the spare
     void ckpt_prefault_start(bool list_full) {
-        static const bool on = [] { const char * e = getenv("LLAMA_CKPT_PREFAULT_NEXT"); return e != nullptr && atoi(e) != 0; }();
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_PREFAULT_NEXT");
+            if (e != nullptr && e[0] != '\0') {
+                return atoi(e) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
         const size_t need = ckpt_size_next();
         if (!on || list_full || need == 0 || need > (1ull << 31) || ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
             return;
+        }
+        static std::atomic<bool> logged_once{false};
+        if (!logged_once.exchange(true)) {
+            SRV_INF("%s", "[CKPT-PREFAULT] background prompt checkpoint buffer prefaulting engaged (LLAMA_CKPT_PREFAULT_NEXT=0 disables)\n");
         }
         const size_t size = need + need / 64;
         try {
@@ -4338,6 +4350,8 @@ private:
     server_chunkstall             chunkstall = server_chunkstall::from_env();
     // CB-ONECARD-96U (LLAMA_SERVER_CB=1, default off): KV budget admission + FIFO wait queue + draft gate, see server-cb.h
     server_cb                     cb = server_cb::from_env();
+    // Multi-user concurrent draft-slot cap & verify-token scheduler (LLAMA_SERVER_MAX_DRAFT_SLOTS; 0 = kill switch)
+    server_draft_cap              draft_cap = server_draft_cap::from_env();
     int64_t                       cb_t_log_us = 0;
     int32_t                       chunkstall_round_writer_rows = 0; // this round's writer rows (set by pre_decode)
     int32_t                       chunkstall_round_prompt_rows = 0; // this round's prompt rows (set by pre_decode)
@@ -11362,6 +11376,11 @@ private:
     int64_t      t_decode_pass = 0; // llama_decode + sync wall time (us) of the current update_slots pass, for the per-round split
     int32_t      decode_pass_n_calls  = 0;
     llama_seq_id decode_pass_solo_seq = -1; // >= 0 iff this pass ran exactly 1 llama_decode of 1 slot with zero prompt tokens
+    // [MUPLAN] > 0 iff this pass ran exactly 1 llama_decode of >= 2 sequences, zero prompt tokens, every sequence the same
+    // row count (the value); fed once per pass to the drafter's multi-sequence verify cost
+    int32_t      decode_pass_mu_rows  = -1;
+    int32_t      decode_pass_mu_nseq  = 0;
+    bool         decode_pass_mu_fed   = false;
     int64_t t_post_decode = 0;
     int64_t t_sampl       = 0;
     int64_t n_pre_decode  = 0;
@@ -11756,6 +11775,9 @@ private:
         t_decode_pass = 0;
         decode_pass_n_calls  = 0;
         decode_pass_solo_seq = -1;
+        decode_pass_mu_rows  = -1;
+        decode_pass_mu_nseq  = 0;
+        decode_pass_mu_fed   = false;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = tree1seq_view_len(off, std::min(n_batch, batch.size() - off));
 
@@ -12194,6 +12216,71 @@ private:
             if (!verify_budget_logged) {
                 SRV_INF("cached concurrent row budget: capacity = %d, slots = %zu\n", verify_capacity, generating.size());
                 verify_budget_logged = true;
+            }
+        }
+
+        // Concurrent draft-slot cap & budgeted verify-token scheduler (LLAMA_SERVER_MAX_DRAFT_SLOTS; 0 = kill switch).
+        // Prevents multi-user speculative verify batch explosion while keeping non-drafting slots advancing via
+        // compact 0-draft plain batched steps (exact lossless, zero starvation).
+        if (spec != nullptr && generating.size() > 1) {
+            const bool auto_moe_sweet_spot =
+                ctx_tgt != nullptr &&
+                !ggml_defaults_legacy() &&
+                llama_context_og_active(ctx_tgt) &&
+                llama_context_nano_b1_eligible(ctx_tgt);
+
+            std::vector<server_draft_cap_slot_req> cap_reqs;
+            cap_reqs.reserve(generating.size());
+            const int32_t spec_n_max_cap = common_speculative_n_max(spec.get());
+            for (auto * slot : generating) {
+                int32_t wish = std::max<int32_t>(0, std::min<int32_t>(slot->get_n_draft_max(), spec_n_max_cap));
+                if (slot->spec_draft.empty() && wish > 0) {
+                    if (spec_adapt_ctrl::enabled()) {
+                        if (!slot->spec_adapt.active()) {
+                            slot->spec_adapt.reset(spec_n_max_cap);
+                        }
+                        wish = std::min(wish, slot->spec_adapt.pick());
+                    } else if (server_rtb_costdepth()) {
+                        const int d = rtb_depth_pick(*slot);
+                        if (d > 0) {
+                            wish = std::min(wish, d);
+                        }
+                    }
+                }
+                if (!cb_spec_ok && slot->spec_draft.empty() && !slot->spec_smpl_after_verify && slot->spec_replay_prefix.empty()) {
+                    wish = 0;
+                }
+                server_draft_cap_slot_req req;
+                req.slot_id         = slot->id;
+                req.requested_draft = wish;
+                req.retained_draft  = slot->spec_draft.empty() ? -1 : (int32_t) slot->spec_draft.size();
+                req.existing_cap    = draft_budget[slot->id];
+                if (slot->spec_adapt.active()) {
+                    req.accept_prob = slot->spec_adapt.p;
+                } else {
+                    slot->verify_budget_accept.resize(spec_n_max_cap, 0.85);
+                    req.accept_prob = slot->verify_budget_accept;
+                }
+                cap_reqs.push_back(std::move(req));
+            }
+
+            const auto cap_plan = draft_cap.plan(cap_reqs, auto_moe_sweet_spot);
+            if (cap_plan.engaged) {
+                for (size_t i = 0; i < generating.size(); ++i) {
+                    if (cap_plan.draft_limits[i] >= 0) {
+                        const int32_t sid = generating[i]->id;
+                        draft_budget[sid] = draft_budget[sid] >= 0
+                            ? std::min(draft_budget[sid], cap_plan.draft_limits[i])
+                            : cap_plan.draft_limits[i];
+                    }
+                }
+                if (!draft_cap.logged) {
+                    SRV_INF("[DRAFT-CAP] multi-user concurrent draft cap active: max_draft_slots=%d max_verify_tokens=%d policy=%s (active=%zu drafting=%d verify_rows=%d; kill switch LLAMA_SERVER_MAX_DRAFT_SLOTS=0)\n",
+                            cap_plan.effective_slot_cap, cap_plan.effective_token_cap,
+                            server_draft_cap::policy_name(draft_cap.cfg.policy),
+                            generating.size(), cap_plan.n_drafting_slots, cap_plan.total_verify_tokens);
+                    draft_cap.logged = true;
+                }
             }
         }
 
@@ -13497,9 +13584,18 @@ private:
                     // keep speculative state in one.
                     int32_t ckpt_min_tail = -1;
                     const bool ckpt_in_call_arch_ok = sj_align || (model_tgt != nullptr && llama_model_is_nano(model_tgt));
+                    static const bool nano_win_in_call_env = [] {
+                        const char * e = getenv("LLAMA_NANO_B1_WIN_IN_CALL");
+                        return !e || !*e || atoi(e) != 0;
+                    }();
+                    const bool ckpt_dft_in_call_ok = !ckpt_needs_dft() ||
+                            (ckpt_mtp_ranges && (!dft_windowed() ||
+                                (model_tgt != nullptr && llama_model_is_nano(model_tgt) &&
+                                 !common_speculative_prompt_skip_enabled(spec.get()) &&
+                                 !ggml_defaults_legacy() && nano_win_in_call_env)));
                     if (do_checkpoint && ckpt_in_call_arch_ok && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
                             alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
-                            !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
+                            !wait_shared && ckpt_dft_in_call_ok && mix_prompt_cap < 0) {
                         std::vector<uint8_t> spec_state;
                         if (ckpt_mtp_ranges || (!common_speculative_get_state(spec.get(), slot.id, spec_state) && spec_state.empty())) {
                             ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
@@ -14735,6 +14831,27 @@ private:
                 decode_pass_n_calls += 1;
                 decode_pass_solo_seq = (decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
                         server_view_one_seq(batch.view)) ? batch.view.tokens.front().seq_id : -1;
+                decode_pass_mu_rows = -1;
+                decode_pass_mu_nseq = 0;
+                static const bool mu_plan_env = [] { const char * e = getenv("LLAMA_SPEC_MU_PLAN"); return e && atoi(e) != 0; }();
+                if (mu_plan_env && decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION && decode_pass_solo_seq < 0 && spec) {
+                    std::map<llama_seq_id, int32_t> rows;
+                    bool plain = true;
+                    for (const auto & t : batch.view.tokens) {
+                        if (!t.seq_ids_extra.empty()) {
+                            plain = false;
+                            break;
+                        }
+                        rows[t.seq_id]++;
+                    }
+                    if (plain && rows.size() >= 2) {
+                        const int32_t r0 = rows.begin()->second;
+                        if (std::all_of(rows.begin(), rows.end(), [r0](const auto & kv) { return kv.second == r0; })) {
+                            decode_pass_mu_rows = r0;
+                            decode_pass_mu_nseq = (int32_t) rows.size();
+                        }
+                    }
+                }
                 mmproj_rotate_prompt_left = -1; // [GH172]
                 // [SPLITOVL] a single-slot verify longer than the first window runs as pipelined windows
                 // (verify rows only: a prompt chunk keeps its ubatch size)
@@ -16398,6 +16515,12 @@ private:
                                 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f;
                         common_speculative_observe_round_ms(spec.get(), slot.id, (int32_t) w + 1,
                                 (float) t_decode_pass * 1e-3f, obs_draft_ms);
+                    } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&
+                            decode_pass_mu_rows == (int32_t) w + 1) {
+                        decode_pass_mu_fed = true; // one observation per pass, from its first accepted slot
+                        common_speculative_observe_round_mu(spec.get(), decode_pass_mu_nseq, decode_pass_mu_rows,
+                                (float) t_decode_pass * 1e-3f,
+                                slot.spec_draft_us_pending > 0 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f);
                     }
                     slot.spec_clock.finish(w);
                     if (slot.spec_sample_end_us > 0) {

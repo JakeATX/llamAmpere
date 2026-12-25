@@ -1468,6 +1468,7 @@ struct common_gguf_info {
     uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
     uint32_t             n_layer_nextn       = 0;                            // <arch>.nextn_predict_layers, 0 if unknown/absent
     uint32_t             n_expert            = 0;                            // <arch>.expert_count, 0 for a dense model
+    uint32_t             n_swa               = 0;                            // <arch>.attention.sliding_window, 0 without one
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
     uint32_t             n_head_kv           = 0;                            // <arch>.attention.head_count_kv (scalar or first entry), 0 if unknown
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent

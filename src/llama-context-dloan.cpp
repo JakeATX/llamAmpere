@@ -124,29 +124,44 @@ void llama_context::dloan_tick(bool allow_grow) {
     if (kv == nullptr) {
         return;
     }
-    const size_t   free = dloan_dev_free(kv->dwin_device());
-    const uint32_t cur  = kv->get_size();
-    const size_t   cb   = std::max<size_t>(1, kv->swa_cell_bytes());
+    static const long test_cycle = [] { const char * e = getenv("LLAMA_DRAFT_LOAN_TEST_CYCLE"); return e && e[0] ? strtol(e, nullptr, 10) : 0l; }();
+    static const int64_t poll_us = [] {
+        const char * e = getenv("LLAMA_DLOAN_POLL_MS");
+        if (e != nullptr && e[0] != '\0') {
+            return std::max<int64_t>(0, strtoll(e, nullptr, 10)) * 1000;
+        }
+        return ggml_defaults_legacy() ? (int64_t) 0 : (int64_t) 250000;
+    }();
+    const uint32_t cur       = kv->get_size();
+    const uint32_t floor_c   = kv->dwin_cells_floor();
+    const int64_t  now       = ggml_time_us();
+    const bool     want_grow = allow_grow && (now - dloan_last_us >= 1000000);
+    if (test_cycle == 0) {
+        // Avoid calling cudaMemGetInfo (~18 us) on every verify round when neither a grow window nor a
+        // periodic external-pressure shrink check is due (internal callers use dloan_give_back directly).
+        const bool want_shrink = (cur > floor_c) && (poll_us == 0 || dloan_check_last_us == 0 || (now - dloan_check_last_us) >= poll_us);
+        if (!want_grow && !want_shrink) {
+            return;
+        }
+    }
+    dloan_check_last_us = now;
+    const size_t free = dloan_dev_free(kv->dwin_device());
+    const size_t cb   = std::max<size_t>(1, kv->swa_cell_bytes());
     // give back: something else took memory and the device is under half the keep line
-    if (free < dloan_keep/2 && cur > kv->dwin_cells_floor()) {
+    if (free < dloan_keep/2 && cur > floor_c) {
         dloan_give_back(dloan_keep - free, "device memory short");
         return;
     }
-    static const long test_cycle = [] { const char * e = getenv("LLAMA_DRAFT_LOAN_TEST_CYCLE"); return e && e[0] ? strtol(e, nullptr, 10) : 0l; }();
-    if (test_cycle > 0 && ++dloan_ticks % (uint64_t) test_cycle == 0 && cur > kv->dwin_cells_floor()) {
-        dloan_resize(kv->dwin_cells_floor(), "test cycle (LLAMA_DRAFT_LOAN_TEST_CYCLE)");
+    if (test_cycle > 0 && ++dloan_ticks % (uint64_t) test_cycle == 0 && cur > floor_c) {
+        dloan_resize(floor_c, "test cycle (LLAMA_DRAFT_LOAN_TEST_CYCLE)");
         dloan_last_us = 0; // the next tick may grow again at once
         return;
     }
     // fork (ELASTICMEM): do not grow the draft window while the elastic KV pool is map-capped
-    if (!allow_grow) {
+    if (!want_grow) {
         return;
     }
     // grow: at most once a second, while the cells (not the ceiling) limit the window within a quarter step
-    const int64_t now = ggml_time_us();
-    if (now - dloan_last_us < 1000000) {
-        return;
-    }
     dloan_last_us = now;
     if (cur >= kv->dwin_cells_max() || kv->dwin_need(kv->dwin_max_window(), {}, dloan_step/4) <= cur) {
         return;

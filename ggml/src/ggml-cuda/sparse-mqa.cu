@@ -17,6 +17,7 @@
 #ifndef SMQA_HOST_EMU // tests/sparse-mqa-host-emu.cpp includes this file with emulated CUDA, see there
 #include "sparse-mqa.cuh"
 #include "smqa-prefill-tc.cuh"
+#include "nano-smqa-coop.cuh"
 #include "nano-smqa-fast.cuh"
 #include "../ggml-sparse-mqa.h"
 #endif
@@ -478,6 +479,10 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_sparse_mqa_supported(ctx.device, dst)); // every shape check lives there and in ggml_sparse_mqa_valid
 
     if (ggml_cuda_smqa_prefill_tc_try(ctx, dst)) {
+        return;
+    }
+
+    if (ggml_cuda_nano_smqa_coop_try(ctx, dst)) {
         return;
     }
 

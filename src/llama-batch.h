@@ -272,6 +272,12 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // [NCGROUP] split_seq for non-causal graphs that take several whole sequences per ubatch: the first unused
+    // sequence plus the following consecutive single sequences with the same row count, each taken whole, up to
+    // n_ubatch rows. Each sequence stays in one ubatch, so non-causal attention sees the same rows as split_seq.
+    // Falls back to split_seq when the first set is not a single whole sequence.
+    llama_ubatch split_seq_group(uint32_t n_ubatch);
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);

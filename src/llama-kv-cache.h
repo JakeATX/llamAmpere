@@ -113,8 +113,15 @@ struct llama_kv_rot_drafter_scope {
 // (default on; LLAMA_KV_SWA_SHARED_REUSE=0 restores the old single-owner rule)
 bool llama_kv_swa_shared_reuse_enabled();
 
+// [NCGROUP] a non-causal multi-stream batch (the DFlash drafter's noise blocks of several slots) packs whole
+// sequences of equal width into one ubatch instead of one ubatch per sequence. On by default for DFlash drafters;
+// LLAMA_NC_SEQ_GROUP=0 restores split_seq.
+bool llama_nc_seq_group_on(const llama_model & model);
+
 class llama_kv_cache : public llama_memory_i {
 public:
+    bool nc_seq_group_on() const { return llama_nc_seq_group_on(model); } // [NCGROUP]
+
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());
@@ -694,6 +701,8 @@ public:
     // LLAMA_KQ_POSMASK: defer dst as a position-compare descriptor (false: the caller fills it on the host);
     // tree: also fold the TREE1SEQ ancestor drops (tree1seq_patch_mask) into the per-row keep window
     bool set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool tree = false) const;
+    // LLAMA_KQ_MASKFREE: write the position descriptor input (ggml-fa-kqpos.h) of a ubatch into dst
+    void set_input_kq_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_lsa_pos   (ggml_tensor * cell_pos, ggml_tensor * q_pos, const llama_ubatch * ubatch) const; // LSA probe
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
