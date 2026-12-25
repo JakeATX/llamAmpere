@@ -87,7 +87,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     const int64_t D = Q->ne[0], T = Q->ne[1], H = Q->ne[2], ns = Q->ne[3], Hkv = K->ne[2], n_kv = K->ne[1];
     if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || T < 96 || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
-            V->ne[1] != n_kv || H % Hkv != 0 || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || M->ne[0] < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
+            V->ne[1] != n_kv || H % Hkv != 0 || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0] < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
             M->ne[3] != ns || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
             dst->nb[0] != sizeof(float) || dst->ne[0] != D || dst->ne[1] != H || dst->ne[2] != T) {
         return false;

@@ -1,12 +1,11 @@
 #pragma once
 // Prompt attention for F16 K and V on Ampere (compute capability 8.6): softmax(scale Q K^T + mask) V for 128 queries of one head per block.
 //
-// Two groups of 4 warps share one key tile in shared memory. Each scheduler holds one warp of each group, and group 1 trails group 0 by about
-// one softmax, so its tensor cores work for one group while the other one runs scalar code. One buffer for K and one for V: group 1 is the
-// last reader of both and starts every copy.
-//   group 0:  [K full] Q K^T  (K free)  softmax  [V full] P V  (V free)
-//   group 1:  Q K^T  wait V (V full)  [K free] load next K  softmax  wait K (K full)  P V  [V free] load next V
-// [x] = bar.sync of all 8 warps, (x) = bar.arrive.
+// Two groups of 4 warps take turns on the tensor cores, each scheduler holds one warp of each group. A token goes round: Q K^T of group 0, Q K^T
+// of group 1, P V of group 0, P V of group 1. While one group has it the other one does its softmax. The last products of a turn are issued after
+// the token has gone (their fragments are loaded before), so the tensor cores stay busy while the next group starts.
+// Both groups read the same key tiles, group 1 is the last reader and copies a new tile over each one it has read: K and V tiles lie in the order of
+// use, K V K V .., in SLOTS places of shared memory. With three places a copy has the time of a whole turn before its tile is needed.
 //
 // Numbers: Q K^T and P V are F16 products with F32 sums (mma.sync m16n8k16). log2(e) and the softmax scale are part of the F16 query, so the
 // exponent is one ex2 per value. P is stored times 2^15: that uses the range of F16 (largest 65504), values down to 2^-29 of the row maximum
@@ -34,18 +33,26 @@ struct amp_fa_args {
 namespace amp_fa {
 
 constexpr int ROWS = 128, NW = 8, NT = NW*32, GT = NT/2;
-template <int D> constexpr int KEYS = 8192/D; // per tile: 128 x 64, 64 x 128, 32 x 256
+template <int D> constexpr int KEYS  = 8192/D;           // per tile: 128 x 64, 64 x 128, 32 x 256
+template <int D> constexpr int SLOTS = D == 256 ? 2 : 3; // key tiles (K or V) in shared memory; three of 256 do not fit
 
 // shared memory: rows padded so that the rows of one ldmatrix fall into different banks
 template <int D> struct smem {
     static constexpr int q_row = 2*D + 16, k_row = 2*D + 16;
-    static constexpr int k = ROWS*q_row, v = k + KEYS<D>*k_row, bytes = v + KEYS<D>*k_row;
+    static constexpr int k = ROWS*q_row, slot = KEYS<D>*k_row, bytes = k + SLOTS<D>*slot;
 };
 
 static __device__ __forceinline__ uint32_t sp(const void * p) { return (uint32_t) __cvta_generic_to_shared(p); }
-static __device__ __forceinline__ void cp16(void * s, const void * g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sp(s)), "l"(g)); }
+template <int OFF> static __device__ __forceinline__ void cp16(const uint32_t s, const uint64_t g) {
+    asm volatile("cp.async.cg.shared.global [%0 + %2], [%1], 16;" :: "r"(s), "l"(g), "n"(OFF));
+}
+static __device__ __forceinline__ uint64_t mad(const uint32_t a, const uint32_t b, const uint64_t c) {
+    uint64_t r;
+    asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(a), "r"(b), "l"(c));
+    return r;
+}
 static __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
-static __device__ __forceinline__ void cp_wait()   { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+template <int N> static __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 static __device__ __forceinline__ void bar_sync(const int id, const int n)   { asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(n) : "memory"); }
 static __device__ __forceinline__ void bar_arrive(const int id, const int n) { asm volatile("bar.arrive %0, %1;" :: "r"(id), "r"(n) : "memory"); }
 static __device__ __forceinline__ void ldm(uint32_t (&r)[4], const uint32_t a) {
@@ -61,42 +68,73 @@ static __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4]
 static __device__ __forceinline__ float ex2(const float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 static __device__ __forceinline__ uint32_t pack(const float a, const float b) { const half2 h = __floats2half2_rn(a, b); return *(const uint32_t *) &h; }
 
-enum { K_FULL = 1, K_FREE = 2, V_FULL = 3, V_FREE = 4, START = 5 };
+enum { TOK = 1 /* + group */ };
+constexpr int E2 = 6; // pairs of products issued after the token has gone
 
 template <int D>
 __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using S = smem<D>;
-    constexpr int BN = KEYS<D>;
+    using M = smem<D>;
+    constexpr int BN = KEYS<D>, S = SLOTS<D>;
     constexpr float L2E = 1.4426950408889634f;
     extern __shared__ __align__(16) char mem[];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2), gtid = tid % GT;
     const int g = lane/4, t = lane%4, r8 = lane%8, m4 = lane/8;
     const int qt = blockIdx.x, h = blockIdx.y, hkv = h/a.gqa, q0 = qt*ROWS;
-    const char * Kh = a.K + hkv*a.k_nb2, * Vh = a.V + hkv*a.v_nb2;
     const uint8_t * fl = a.flags + (size_t) qt*a.n_ktiles;
-    char * const Kt = mem + S::k, * const Vt = mem + S::v;
 
-    auto load = [&](char * tile, const char * src, const int64_t nb1, const int j, const int i0, const int n) {
-        constexpr int per_row = 2*D/16;
-        for (int i = i0; i < BN*per_row; i += n) {
-            cp16(tile + (i/per_row)*S::k_row + (i%per_row)*16, src + ((int64_t) j*BN + i/per_row)*nb1 + (i%per_row)*16);
-        }
+    // K and V tiles in the order of use, K V K V ..: tile n of this list goes to slot n % S as soon as group 1 has read tile n - S.
+    // One group copies one tile: thread and copy i take row r0 + i*(128/per_row), 16 bytes at piece
+    constexpr int per_row = D/8, rstep = GT/per_row;
+    const uint32_t piece = 16*(gtid % per_row), r0 = gtid/per_row;
+    const uint64_t kv[2] = { (uint64_t) a.K + hkv*a.k_nb2 + piece, (uint64_t) a.V + hkv*a.v_nb2 + piece };
+    const uint32_t nb[2] = { (uint32_t) a.k_nb1, (uint32_t) a.v_nb1 };
+    const uint32_t s0 = sp(mem + M::k);
+    auto load = [&](const uint32_t slot, const int v, const int j) {
+        const uint32_t to = s0 + slot + r0*M::k_row + piece;
+        const uint64_t p  = mad(j*BN + r0, nb[v], kv[v]);
+        cp16<0*rstep*M::k_row>(to, p);
+        cp16<1*rstep*M::k_row>(to, mad(1*rstep, nb[v], p));
+        cp16<2*rstep*M::k_row>(to, mad(2*rstep, nb[v], p));
+        cp16<3*rstep*M::k_row>(to, mad(3*rstep, nb[v], p));
+        cp16<4*rstep*M::k_row>(to, mad(4*rstep, nb[v], p));
+        cp16<5*rstep*M::k_row>(to, mad(5*rstep, nb[v], p));
+        cp16<6*rstep*M::k_row>(to, mad(6*rstep, nb[v], p));
+        cp16<7*rstep*M::k_row>(to, mad(7*rstep, nb[v], p));
+    };
+    auto after = [&](const uint32_t slot, const int n) { // slot of the tile n places later
+        uint32_t x = slot + (n % S)*M::slot;
+        return x >= (uint32_t) S*M::slot ? x - S*M::slot : x;
     };
     const int k_end = (int) ((int64_t) (blockIdx.z + 1)*a.n_ktiles/a.segs);
-    auto next = [&](int j) {
+    auto next = [&](int j, int & f) { // the next tile with a visible cell, -1 at the end
+        if (j < 0) {
+            return -1;
+        }
         for (++j; j < k_end; ++j) {
-            if (fl[j]) {
+            f = fl[j];
+            if (f) {
                 return j;
             }
         }
         return -1;
     };
 
-    int j = next((int) ((int64_t) blockIdx.z*a.n_ktiles/a.segs) - 1);
-    if (j >= 0) {
-        load(Kt, Kh, a.k_nb1, j, tid, NT);
-        load(Vt, Vh, a.v_nb1, j, tid, NT);
+    int f0 = 0, f1 = 0, f2 = 0, j = -1, j1 = -1, j2 = -1; // this tile and the next two
+    for (int i = (int) ((int64_t) blockIdx.z*a.n_ktiles/a.segs); i < k_end; ++i) {
+        f0 = fl[i];
+        if (f0) {
+            j = i;
+            break;
+        }
+    }
+    j1 = next(j, f1);
+    j2 = next(j1, f2);
+    for (int n = 0; n < S; ++n) {
+        const int jj = n < 2 ? j : j1;
+        if (n % 2 == grp && jj >= 0) {
+            load(n*M::slot, n % 2, jj);
+        }
     }
     cp_commit();
     { // queries to F16, times scale log2(e)
@@ -109,7 +147,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                 if (q < a.n_q) {
                     x = ((const float2 *) qr)[lane];
                 }
-                ((uint32_t *) (mem + row*S::q_row))[lane] = pack(x.x*s, x.y*s);
+                ((uint32_t *) (mem + row*M::q_row))[lane] = pack(x.x*s, x.y*s);
             } else {
 #pragma unroll
                 for (int i = 0; i < D/128; ++i) {
@@ -117,17 +155,17 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                     if (q < a.n_q) {
                         x = ((const float4 *) qr)[i*32 + lane];
                     }
-                    ((uint2 *) (mem + row*S::q_row))[i*32 + lane] = make_uint2(pack(x.x*s, x.y*s), pack(x.z*s, x.w*s));
+                    ((uint2 *) (mem + row*M::q_row))[i*32 + lane] = make_uint2(pack(x.x*s, x.y*s), pack(x.z*s, x.w*s));
                 }
             }
         }
     }
-    cp_wait();
+    cp_wait<0>();
     __syncthreads();
 
-    const uint32_t qa = sp(mem + (warp*16 + r8 + (m4 & 1)*8)*S::q_row + (m4 >> 1)*16); // rows by matrix: 0-7, 8-15, values 0-7 / 8-15
-    const uint32_t ka = sp(Kt + (r8 + (m4 >> 1)*8)*S::k_row + (m4 & 1)*16);           // keys 0-7 (values 0-7, 8-15), keys 8-15
-    const uint32_t va = sp(Vt + (r8 + (m4 & 1)*8)*S::k_row + (m4 >> 1)*16);           // keys 0-7, 8-15 of values 0-7, then of 8-15
+    const uint32_t qa = sp(mem + (warp*16 + r8 + (m4 & 1)*8)*M::q_row + (m4 >> 1)*16); // rows by matrix: 0-7, 8-15, values 0-7 / 8-15
+    const uint32_t kl = s0 + (r8 + (m4 >> 1)*8)*M::k_row + (m4 & 1)*16;               // keys 0-7 (values 0-7, 8-15), keys 8-15
+    const uint32_t vl = s0 + (r8 + (m4 & 1)*8)*M::k_row + (m4 >> 1)*16;               // keys 0-7, 8-15 of values 0-7, then of 8-15
 
     float O[D/8][4];
 #pragma unroll
@@ -135,50 +173,68 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.0f;
     }
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f; // rows g and g + 8: running maximum, this lane's part of the sum
-    bool first = true;
+    uint32_t slot = 0; // of this K tile
+    // The branches around the products are always taken: they keep the assembler from moving products over the token
+    auto take = [&]() { bar_sync(TOK + grp, NT); };
+    auto pass = [&]() { bar_arrive(TOK + 1 - grp, NT); };
+    if (grp == 1) {
+        bar_arrive(TOK, NT);
+    }
 
     while (j >= 0) {
-        const int jn = next(j);
-        const int flag = fl[j];
-        if (grp == 0) {
-            if (!first) {
-                bar_sync(K_FULL, NT);
-            }
-        } else if (first) {
-            bar_sync(START, NT);
-        }
+        const uint32_t vslot = after(slot, 1), ka = kl + slot, va = vl + vslot;
 
         float C[BN/8][4];
 #pragma unroll
         for (int i = 0; i < BN/8; ++i) {
             C[i][0] = C[i][1] = C[i][2] = C[i][3] = 0.0f;
         }
+        if (grp == 1) {
+            cp_wait<S - 2>(); // V of this step, for group 0
+        }
+        take();
+        uint32_t EA[E2][4], EB[E2][4];
+        if (a.n_q > 0) {
+            uint32_t A[4], B[4]; // the last pairs of products are issued after the token, their fragments are loaded before it
 #pragma unroll
-        for (int s = 0; s < D/16; ++s) {
-            uint32_t A[4], B[4];
-            ldm(A, qa + s*32);
+            for (int s = 0; s < D/16; ++s) {
+                ldm(A, qa + s*32);
 #pragma unroll
-            for (int n = 0; n < BN/16; ++n) {
-                ldm(B, ka + n*16*S::k_row + s*32);
-                mma(C[2*n + 0], A, B[0], B[1]);
-                mma(C[2*n + 1], A, B[2], B[3]);
+                for (int n = 0; n < BN/16; ++n) {
+                    const int e = s*(BN/16) + n - (D/16*(BN/16) - E2);
+                    if (e >= 0) {
+                        ldm(EB[e], ka + n*16*M::k_row + s*32);
+#pragma unroll
+                        for (int x = 0; x < 4; ++x) {
+                            EA[e][x] = A[x];
+                        }
+                        continue;
+                    }
+                    ldm(B, ka + n*16*M::k_row + s*32);
+                    mma(C[2*n + 0], A, B[0], B[1]);
+                    mma(C[2*n + 1], A, B[2], B[3]);
+                }
             }
         }
-
-        if (grp == 0) {
-            if (first) {
-                bar_arrive(START, NT);
+        if (a.n_kv > 0) {
+            pass();
+        }
+        if (a.gqa > 0) {
+#pragma unroll
+            for (int e = 0; e < E2; ++e) {
+                const int n = (D/16*(BN/16) - E2 + e) % (BN/16);
+                mma(C[2*n + 0], EA[e], EB[e][0], EB[e][1]);
+                mma(C[2*n + 1], EA[e], EB[e][2], EB[e][3]);
             }
-            bar_arrive(K_FREE, NT);
-        } else {
-            cp_wait();
-            bar_arrive(V_FULL, NT);
-            bar_sync(K_FREE, NT);
-            if (jn >= 0) {
-                load(Kt, Kh, a.k_nb1, jn, gtid, GT);
+        }
+        if (grp == 1) {
+            const int jl = j1; // the tile S places after this K: K or V of the next step
+            if (jl >= 0) {
+                load(slot, S & 1, jl);
             }
             cp_commit();
         }
+        const int flag = f0;
 
         if (flag == 2) {
             const int q = q0 + warp*16 + g;
@@ -232,37 +288,56 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             P[i/2][(i%2)*2 + 1] = pack(p2, p3);
         }
 
-        if (grp == 0) {
-            bar_sync(V_FULL, NT);
-        } else {
-            cp_wait();
-            if (jn >= 0) {
-                bar_arrive(K_FULL, NT);
+        if (grp == 1) {
+            cp_wait<S - 2>(); // K of the next step, for group 0
+        }
+        take();
+        if (a.n_q > 0) {
+            uint32_t B[4];
+#pragma unroll
+            for (int n = 0; n < BN/16; ++n) {
+#pragma unroll
+                for (int d = 0; d < D/16; ++d) {
+                    const int e = n*(D/16) + d - (D/16*(BN/16) - E2);
+                    if (e >= 0) {
+                        ldm_t(EB[e], va + n*16*M::k_row + d*32);
+                        continue;
+                    }
+                    ldm_t(B, va + n*16*M::k_row + d*32);
+                    mma(O[2*d + 0], P[n], B[0], B[1]);
+                    mma(O[2*d + 1], P[n], B[2], B[3]);
+                }
             }
         }
+        if (a.n_kv > 0) {
+            pass();
+        }
+        if (a.gqa > 0) {
 #pragma unroll
-        for (int n = 0; n < BN/16; ++n) {
-#pragma unroll
-            for (int d = 0; d < D/16; ++d) {
-                uint32_t B[4];
-                ldm_t(B, va + n*16*S::k_row + d*32);
-                mma(O[2*d + 0], P[n], B[0], B[1]);
-                mma(O[2*d + 1], P[n], B[2], B[3]);
+            for (int e = 0; e < E2; ++e) {
+                const int p = D/16*(BN/16) - E2 + e, d = p % (D/16);
+                mma(O[2*d + 0], P[p/(D/16)], EB[e][0], EB[e][1]);
+                mma(O[2*d + 1], P[p/(D/16)], EB[e][2], EB[e][3]);
             }
         }
-        if (grp == 0) {
-            bar_arrive(V_FREE, NT);
-        } else {
-            bar_sync(V_FREE, NT);
-            if (jn >= 0) {
-                load(Vt, Vh, a.v_nb1, jn, gtid, GT);
+        if (grp == 1) {
+            const int jl = S == 2 ? j1 : j2; // S places after this V: V of the next step or K of the one after
+            if (jl >= 0) {
+                load(vslot, !(S & 1), jl);
             }
             cp_commit();
         }
-        first = false;
-        j = jn;
+        slot = after(slot, 2);
+        j  = j1;
+        f0 = f1;
+        j1 = j2;
+        f1 = f2;
+        j2 = next(j2, f2);
     }
-    cp_wait();
+    cp_wait<0>();
+    if (grp == 0) {
+        take(); // the last token of group 1
+    }
 
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 1);
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 2);
