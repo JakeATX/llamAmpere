@@ -30,6 +30,7 @@
 #include "ggml-cuda/ai8-verify-fuse.cuh"
 #include "ggml-cuda/s4g64.cuh"
 #include "ggml-cuda/s4g64-verify-ldg.cuh"
+#include "ggml-cuda/g15-q4u-igemm.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -5684,6 +5685,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             g_q4u_stock_bypass = false;
             return;
         }
+    }
+    if (src0_->type == GGML_TYPE_Q4_K && !g_q4u_stock_bypass &&
+            ggml_cuda_q4u_igemm_try_q4k(ctx, src0_, src1_, dst)) {
+        return;
     }
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);

@@ -1,4 +1,5 @@
 #include "g15-q4u-s4.cuh"
+#include "g15-q4u-igemm.cuh"
 #include "cp-async.cuh"
 
 #include <algorithm>
@@ -1126,6 +1127,7 @@ bool g15_q4u_s4_touches(const ggml_tensor * t) {
 }
 
 void g15_q4u_s4_on_buffer_clear(ggml_backend_buffer_t buffer) {
+    ggml_cuda_q4u_igemm_on_buffer_free(buffer);
     if (!g15_q4u_s4_active()) return;
     std::lock_guard<std::mutex> lk(g_q4u_mu);
     for (auto it = g_q4u_map.begin(); it != g_q4u_map.end(); ) {
@@ -1526,6 +1528,10 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
             GGML_LOG_INFO("g15-q4u-s4: ENGAGED (LLAMA_G15_Q4U_S4=1, planes=%d, pf_s8=%d, pf_v7=%d), packed %llu tensors, logical read reduction %.1f MiB\n",
                     g15_q4u_s4_planes(), q4u_pf_s8_enabled() ? 1 : 0, q4u_pf_v7_enabled() ? 1 : 0, (unsigned long long) cnt, double(saved) / (1024.0 * 1024.0));
         }
+    }
+
+    if (ggml_cuda_q4u_igemm_try_q4u(ctx, src0, src1, dst)) {
+        return true;
     }
 
     if (q4u_pf_stock_wants(src0, (int) src1->ne[1])) {
