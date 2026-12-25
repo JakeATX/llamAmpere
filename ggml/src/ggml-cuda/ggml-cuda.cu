@@ -71,6 +71,7 @@
 #include "ggml-cuda/mmv-cr.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-defaults.h"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/kqtc-fast.cuh"
 #include "ggml-cuda/mmvq-kqrows.cuh"
@@ -5296,7 +5297,8 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 // 2 = on for every width it supports, PARW included; draft = mode 1 restricted to DFlash/DSpine draft and KV-inject
 // graphs (target model weights stay untouched so target logits remain bit-identical); draftx = bit-exact row-parallel
 // Q4_K/Q6_K MMQ restricted to DFlash/DSpine draft/inject graphs on widths baseline routes to MMQ (matches regular MMQ
-// to 0 ULP, leaving n<=4 on MMVQ); 0 (default) = off (the pre-merge routes).
+// to 0 ULP, leaving n<=4 on MMVQ); 0 or LLAMA_DEFAULTS=legacy = off (the pre-merge routes). Not set: Ampere, target and draft graphs, the K-quant,
+// IQ3_S and IQ4_NL widths of ggml_cuda_mmq_few_default, as in upstream; Q8_0 and IQ4_XS keep the fork's own kernels.
 // GGML_CUDA_MMQ_EXACT: 0 (default) = off; 1 = bit-exact row-parallel Q4_K/Q6_K MMQ on ROUTE_MMQ (e.g. target output.weight
 // at n=5..8); 2 = same plus on-GPU bit-exact self-check against regular MMQ (traps on any 1-bit mismatch).
 static thread_local bool g_cuda_graph_is_draft = false;
@@ -5441,7 +5443,10 @@ static bool ggml_cuda_mu_groups_mul_mat(ggml_backend_cuda_context & ctx, const g
 static int ggml_cuda_mmq_few_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_MMQ_FEW");
-        if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+        if (e == nullptr || *e == '\0') {
+            return ggml_defaults_legacy() ? 0 : -1;
+        }
+        if (strcmp(e, "0") == 0) {
             return 0;
         }
         if (strcmp(e, "1") == 0) {
@@ -5456,7 +5461,7 @@ static int ggml_cuda_mmq_few_mode() {
         if (strcmp(e, "draftx") == 0) {
             return 4;
         }
-        GGML_LOG_WARN("%s: GGML_CUDA_MMQ_FEW=\"%s\" is not 0, 1, 2, draft or draftx: few-row MMQ falls back to 0 (the default)\n", __func__, e);
+        GGML_LOG_WARN("%s: GGML_CUDA_MMQ_FEW=\"%s\" is not 0, 1, 2, draft or draftx: few-row MMQ is off, as with 0\n", __func__, e);
         return 0;
     }();
     return mode;
@@ -5485,12 +5490,53 @@ static int ggml_cuda_mmq_exact_mode() {
     return mode;
 }
 
+// GGML_CUDA_MMQ_FEW not set: weight types and widths where the few-row kernel is faster than the MMVQ or MMQ launch it replaces (RTX 3090 and 3090 Ti)
+static bool ggml_cuda_mmq_few_default(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
+    const int64_t n = src1->ne[1];
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || n < 3 || n > (src0->ne[0] > 8192 ? 16 : 24) || ggml_cuda_mmq_exact_mode() != 0 ||
+            ggml_cuda_q8p_touches(src0) || (g15_q4u_s4_active() && g15_q4u_s4_touches(src0))) {
+        return false;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            break;
+        case GGML_TYPE_Q6_K:
+            if ((n > 16 && src0->ne[1] > 8192) || (n > 4 && src0->ne[1] > 32768) || // LM heads: no gain at 5 to 8 columns, slower than MMQ above
+                    ggml_cuda_nk_q6k_head_takes_rows(src0->ne[1])) {
+                return false;
+            }
+            break;
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+            if (n < 5) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    if (!ggml_cuda_should_use_mmq_few(src0, src1, cc)) { // smallest width per type, shape, alignment
+        return false;
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[MMQ_FEW] tensor-core mat-mul for few rows (first: %s, %lld rows, K %lld, %lld columns); GGML_CUDA_MMQ_FEW=0 turns it off\n",
+                ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src0->ne[0], (long long) n);
+    }
+    return true;
+}
+
 static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
     if (ggml_cuda_q8p_is_planar(src0)) {
         return false;
     }
     const int mode = ggml_cuda_mmq_few_mode();
-    if (mode == 0) {
+    if (mode == -1 && !g15_verify_mma_on()) {
+        return ggml_cuda_mmq_few_default(src0, src1, cc);
+    }
+    if (mode <= 0) {
         // [G15 VERIFY-MMA] opt-in, target graphs only, 2..16 plain columns; explicit few-row / exact modes always win
         return g15_verify_mma_applies(src0->type, cc) && !g_cuda_graph_is_draft && ggml_cuda_mmq_exact_mode() == 0 &&
             ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override());

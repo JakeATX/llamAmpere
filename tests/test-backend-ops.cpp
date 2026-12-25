@@ -2529,7 +2529,10 @@ static int dspine_fuse_mode_env() {
 
 static int mmq_few_mode_env() {
     const char * e = getenv("GGML_CUDA_MMQ_FEW");
-    if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+    if (e == nullptr || *e == '\0') {
+        return ggml_defaults_legacy() ? 0 : 5; // 5 = not set: on by default for some weight types and widths
+    }
+    if (strcmp(e, "0") == 0) {
         return 0;
     }
     if (strcmp(e, "1") == 0) {
@@ -2856,7 +2859,23 @@ struct test_dspine_draft_mmq_few : public test_case {
         if (mode == 4) {
             return draft_tag > 0 && n >= 5;
         }
-        if (mode == 0) { // LLAMA_G15_VERIFY_MMA=1: untagged Q4_K / IQ4_XS, 4..16 columns (type minimum: Q4_K 4, IQ4_XS 6)
+        const char * v = getenv("LLAMA_G15_VERIFY_MMA");
+        if (mode == 5 && !(v && strcmp(v, "1") == 0)) { // Ampere defaults, target and draft graphs
+            const char * x = getenv("GGML_CUDA_MMQ_EXACT");
+            if (x && *x && strcmp(x, "0") != 0) {
+                return false;
+            }
+            switch (type_a) {
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:   return n >= 4 && n <= 24;
+                case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ4_NL: return n >= 5 && n <= 24;
+                default:               return false;
+            }
+        }
+        if (mode == 0 || mode == 5) { // LLAMA_G15_VERIFY_MMA=1: untagged Q4_K / IQ4_XS, 4..16 columns (type minimum: Q4_K 4, IQ4_XS 6)
             const char * g = getenv("LLAMA_G15_VERIFY_MMA");
             const char * x = getenv("GGML_CUDA_MMQ_EXACT");
             return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n <= 16 &&
@@ -2927,6 +2946,12 @@ static void add_dspine_fuse_cases(std::vector<std::unique_ptr<test_case>> & test
     test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q4_K, 512, 8, 2048, 1));
     test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q6_K, 512, 7, 2048, 0));
     test_cases.emplace_back(new test_dspine_draft_mmq_few(GGML_TYPE_Q6_K, 512, 7, 2048, 2));
+    // the types and widths of the default
+    for (ggml_type type : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}) {
+        for (int64_t n : {5, 8, 16, 24}) {
+            test_cases.emplace_back(new test_dspine_draft_mmq_few(type, 1024, n, 3584, 0));
+        }
+    }
 }
 
 
