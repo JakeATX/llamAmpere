@@ -1365,6 +1365,17 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
         set_target_properties(bench-nano-fpmv PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
     endif()
 
+    add_executable(test-nano-graph-sync test-nano-graph-sync.cu)
+    target_link_libraries(test-nano-graph-sync PRIVATE llama ggml ggml-base ggml-cuda)
+    target_include_directories(test-nano-graph-sync PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/include)
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set_target_properties(test-nano-graph-sync PROPERTIES CUDA_STANDARD 17)
+    else()
+        set_target_properties(test-nano-graph-sync PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+    endif()
+    llama_test(test-nano-graph-sync LABEL "cuda")
+    set_tests_properties(test-nano-graph-sync PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(test-allreduce-graph test-allreduce-graph.cu)
     target_link_libraries(test-allreduce-graph PRIVATE ggml ggml-base ggml-cuda)
     target_include_directories(test-allreduce-graph PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)

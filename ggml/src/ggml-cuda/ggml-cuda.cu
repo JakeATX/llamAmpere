@@ -77,6 +77,7 @@
 #include "ggml-cuda/mmvq-kqrows.cuh"
 #include "ggml-cuda/mmvf-rows.cuh"
 #include "ggml-cuda/nano-fpmv.cuh"
+#include "ggml-cuda/nano-graph-sync.cuh"
 #include "ggml-cuda/small-gemv.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/nemotron-moe.cuh"
@@ -1962,6 +1963,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_moe_og_exact_free(this);
     ggml_cuda_exl3_ctx_free(this);
     ggml_cuda_routergate_ctx_free(this);
+    ggml_cuda_nano_fused_router_ctx_free(this);
     ggml_cuda_router_union_ctx_free(this);
     ggml_cuda_moe_distinct_stats_flush();
     ggml_cuda_ai5_sk_free_ctx(this);
@@ -25866,6 +25868,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     continue;
                 }
 
+                // [NANO-FUSED-ROUTER] paired router/latent_down MUL_MAT already computed in the fused launch
+                if (ggml_cuda_nano_fused_router_try_skip(*cuda_ctx, node)) {
+                    continue;
+                }
+
                 // [HCPN] the hc_pre whose xn the norm did not write (GGML_CUDA_HC_PRE_XN)
                 if (ggml_cuda_hc_pre_xn_launch(*cuda_ctx, node)) {
                     continue;
@@ -26026,6 +26033,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             lid_gather_skip, gdn_state_read_skip, gdn_direct_skip, conv_ring_skip,
                             ink_pfconv_plan, head_topk_plan, pf_on);
                 }
+                // [NANO-FUSED-ROUTER] fused router (512) + latent_down (768) dual projection for Nano decode (T=1..8)
+                if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
+                        autofuse == nullptr && !is_concurrent_event_active && shexp_state == 0) {
+                    ok = ggml_cuda_nano_fused_router_try_launch(*cuda_ctx, cgraph, i, pf_on);
+                }
                 // [NANO-HC-FUSE] fast custom 3x3 HC stream mix (GGML_CUDA_NANO_HC_FUSE=1, default off)
                 if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                         !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0 &&
@@ -26127,6 +26139,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 shexp_state = 0;
             }
             ggml_cuda_routergate_eval_end(*cuda_ctx, graph_failed);
+            ggml_cuda_nano_fused_router_eval_end(*cuda_ctx, graph_failed);
             if (op_times) {
                 op_times->finish(op_times_stream, cgraph);
             }
@@ -26649,6 +26662,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // tq_rot_cache and ai_prep_cache in common.cuh).
     cuda_ctx->graph_epoch++;
     ggml_cuda_routergate_eval_begin(*cuda_ctx);
+    ggml_cuda_nano_fused_router_eval_begin(*cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -30227,6 +30241,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_og_unpin_token") == 0) {
         return (void *) ggml_backend_cuda_moe_og_unpin_token;
+    }
+    if (strcmp(name, "ggml_nano_hs_alloc") == 0) {
+        return (void *) ggml_nano_hs_alloc;
+    }
+    if (strcmp(name, "ggml_nano_hs_free") == 0) {
+        return (void *) ggml_nano_hs_free;
+    }
+    if (strcmp(name, "ggml_nano_hs_launch_signal") == 0) {
+        return (void *) ggml_nano_hs_launch_signal;
+    }
+    if (strcmp(name, "ggml_nano_hs_launch_wait_combine") == 0) {
+        return (void *) ggml_nano_hs_launch_wait_combine;
     }
     if (strcmp(name, GGML_MOE_OG_HOST_ALIAS) == 0) {
         return (void *) ggml_backend_cuda_moe_og_host_alias;

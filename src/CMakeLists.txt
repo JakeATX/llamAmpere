@@ -76,6 +76,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-og-cpu-split.cpp
     llama-moe-og-cpu-kernels.cpp
     llama-moe-dual-prefill.cpp
+    llama-nano-graph-handshake.cpp
     llama-ink-stream.cpp
     llama-ink-headloan.cpp
     llama-ink-host.cpp
