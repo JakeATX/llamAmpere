@@ -5279,6 +5279,50 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    bool snapshot_vram_experts(const ggml_tensor * w_up, const ggml_tensor * w_down, llama_moe_cache_vram_view & out) const {
+        out = {};
+        if (is_suspended || is_partial || tsplit || !w_up || !w_down) {
+            return false;
+        }
+        const auto it_up = bindings.find(w_up);
+        const auto it_dn = bindings.find(w_down);
+        if (it_up == bindings.end() || it_dn == bindings.end()) {
+            return false;
+        }
+        const binding & b_up = it_up->second;
+        const binding & b_dn = it_dn->second;
+        if (b_up.il != b_dn.il || b_up.il < 0 || (size_t) b_up.il >= layers.size()) {
+            return false;
+        }
+        const int32_t ig = layers[(size_t) b_up.il].ig;
+        if (ig < 0 || (size_t) ig >= groups.size()) {
+            return false;
+        }
+        const group & g = groups[(size_t) ig];
+        if (g.n_slots <= 0 || b_up.ip < 0 || b_dn.ip < 0 ||
+                (size_t) b_up.ip >= g.banks.size() || (size_t) b_dn.ip >= g.banks.size()) {
+            return false;
+        }
+        std::unique_lock<std::mutex> og_lock;
+        if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+            og_lock = std::unique_lock<std::mutex>(dev_og->mu);
+        }
+        const int32_t * slots = g.lru.slot_map[(size_t) b_up.il];
+        if (!slots || g.lru.n_expert <= 0) {
+            return false;
+        }
+        out.bank_up   = g.banks[(size_t) b_up.ip];
+        out.bank_down = g.banks[(size_t) b_dn.ip];
+        out.n_slots   = g.n_slots;
+        out.n_expert  = g.lru.n_expert;
+        out.slot_of_expert.resize((size_t) g.lru.n_expert);
+        for (int32_t e = 0; e < g.lru.n_expert; ++e) {
+            const int32_t s = slots[e];
+            out.slot_of_expert[(size_t) e] = (s >= 0 && s < g.n_slots) ? s : -1;
+        }
+        return true;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         if (is_suspended || tsplit) { // [INKTSPLIT] dst is replicated, the banks are split: the caller uploads from the host
             return 0;
@@ -8163,6 +8207,10 @@ void llama_moe_cache::fill_experts_from_dst(ggml_backend_t backend, const ggml_t
 
 int64_t llama_moe_cache::peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) {
     return pimpl->peek_experts(backend, w, e, last);
+}
+
+bool llama_moe_cache::snapshot_vram_experts(const ggml_tensor * w_up, const ggml_tensor * w_down, llama_moe_cache_vram_view & out) const {
+    return pimpl->snapshot_vram_experts(w_up, w_down, out);
 }
 
 size_t llama_moe_cache::suspend() {

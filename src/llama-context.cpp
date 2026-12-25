@@ -53,6 +53,7 @@ struct llama_context::b1_warm_job {
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
+#include "llama-moe-dual-prefill.h"
 #include "llama-moe-og-exact.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
@@ -3433,6 +3434,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             moe_peer = llama_peer_experts::create(model, backend_ptrs);
         }
+        // Hybrid dual-engine interactive prefill (128..16K) for NemoChonk Nano
+        if (llama_moe_dual_prefill::eligible(model, cparams)) {
+            ggml_backend_t gpu_be = nullptr;
+            int n_gpu_be = 0;
+            for (auto & be : backends) {
+                if (be.get() == backend_tsplit_sampler) { continue; }
+                ggml_backend_dev_t d = ggml_backend_get_device(be.get());
+                if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    ++n_gpu_be;
+                    gpu_be = be.get();
+                }
+            }
+            if (n_gpu_be == 1 && gpu_be != nullptr) {
+                moe_dual_pf = std::make_unique<llama_moe_dual_prefill>(model, gpu_be, moe_cache.get());
+                if (!moe_dual_pf->ok()) {
+                    moe_dual_pf.reset();
+                }
+            }
+        }
         // fork (INKSTREAM): prompt ubatches above 512 rows stream the host experts through two VRAM slots, funded by
         // lending the MoE cache. Boot (and the fit's dry run) still reserve 512 rows, so the fit and the cache size
         // are those of -ub 512; the prompt ladder grows the scratch while the cache is lent. LLAMA_INK_STREAM=0 = off.
@@ -3954,6 +3974,7 @@ llama_context::~llama_context() {
     if (!b1_kv_scratch_release()) { GGML_ABORT("cannot return B1 KV scratch"); }
 
     // [B1] give lent expert layers back to the model before the backends go away
+    moe_dual_pf.reset();
     b1.reset();
     ple_pf.reset();
     if (ink_headloan) { // [HEADLOAN] after synchronize: the head points at its host copy again; the VRAM copy goes
@@ -5634,9 +5655,10 @@ static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
     const char * env = model.arch == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
     return !(env && strcmp(env, "0") == 0);
 }
-static int64_t llama_b1_min_tokens(const llama_model & model, uint32_t n_seq_max = 1) {
+static int64_t llama_b1_min_tokens(const llama_model & model, uint32_t n_seq_max = 1, bool dual_pf_ready = false) {
     if (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && llama_b1::nano_prefill_enabled()) {
-        return n_seq_max > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
+        const int64_t base = n_seq_max > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
+        return dual_pf_ready ? llama_moe_dual_prefill::b1_crossover_tokens(base) : base;
     }
     const char * env = getenv("LLAMA_B1_MIN_TOKENS");
     return (env && env[0]) ? strtoll(env, nullptr, 10) : 16384;
@@ -5886,6 +5908,9 @@ void llama_context::sched_reserve_boot() {
             // no cache stays: keep the scheduler's own expert cache off too (sched_reserve() enables it once moe_cache
             // is null), or the VRAM this cut freed would go to a second cache
             cparams.moe_cache_mode = llama_moe_boot_mode_after_rebuild(false, cparams.moe_cache_mode);
+        }
+        if (moe_dual_pf) {
+            moe_dual_pf->set_moe_cache(moe_cache.get());
         }
         sched_need_reserve = true; // sched_reserve() cleared it before it failed
         return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;
@@ -13284,12 +13309,17 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
-        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 16 rows when op_offload +
-        // reserve v2 are active so 32..511-tok batches never miss moe_cache / trigger the ~1.63 GiB host-expert
-        // GPU offload copy scratch (and always <= 384 MiB lightning-indexer scratch); >= nano_min_tokens() takes B1.
-        const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
-                cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
-        rows = std::min(rows, norm_cap);
+        // Below B1 crossover: when dual-engine interactive prefill covers this prompt [128..16K), keep ubatch up
+        // to dual-prefill's warm-cache ceiling (default 2048); otherwise cap <= 16 rows so 32..127-tok batches
+        // never trigger the ~1.63 GiB full-layer host-expert GPU offload copy scratch.
+        if (moe_dual_pf && moe_dual_pf->should_handle_call((int64_t) n_tokens) &&
+                loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty()) {
+            rows = std::min(rows, moe_dual_pf->max_ubatch_tokens());
+        } else {
+            const uint32_t norm_cap = llama_moe_reserve::nano_norm_cap(
+                    cparams.n_ctx, cparams.op_offload, llama_moe_reserve::nano_reserve_v2_enabled());
+            rows = std::min(rows, norm_cap);
+        }
     }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
         // fork (SWA-GROW): the loan went back without the window cache (the elastic KV shrank the cache) and this call
@@ -13355,7 +13385,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     const char * layer_reserve = getenv("LLAMA_B1_LAYER_RESERVE");
     const char * layer_major = getenv("LLAMA_B1");
-    const int64_t nano_b1_min_tok = n_seq_max() > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
+    const int64_t nano_b1_min_tok = llama_b1_min_tokens(model, n_seq_max(), moe_dual_pf != nullptr);
     const bool nano_b1_layer_reserve = llama_b1::nano_prefill_eligible(model, cparams) &&
             !(b1_tried && !b1) &&
             single_seq_batch && (alone || llama_b1::nano_mu_enabled()) &&
@@ -16005,6 +16035,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
         ink_stream->place_residents(keep_base + (size_t) (per_row * std::min<uint32_t>(turn_ubatch, std::max<uint32_t>(1, n_tokens_all))));
     }
+    // Track whether this call runs in dual-engine interactive prefill regime [128..crossover)
+    // so non-trivial tail ubatches (> 16 rows) stay on dual-prefill instead of offloading a full host layer.
+    struct dual_pf_call_guard {
+        bool & flag;
+        ~dual_pf_call_guard() { flag = false; }
+    } dual_pf_g { dual_pf_call_active };
+    dual_pf_call_active = (b1_mode == 0) && moe_dual_pf != nullptr &&
+            moe_dual_pf->should_handle_call((int64_t) n_tokens_all) &&
+            loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty();
+
     // [INKB1] an exception out of a layer-major call: abandon it (binds, carries, kept inputs, swapped SWA cells)
     struct ink_b1_unwind {
         llama_context * lctx;
@@ -18463,7 +18503,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     // expert bytes as the normal path but overlaps the copies with compute (the server sends the last n_ubatch + 4
     // prompt tokens as their own calls for its context checkpoints)
     const int64_t min_tok = nano_b1
-            ? (n_seq_max() > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens())
+            ? llama_b1_min_tokens(model, n_seq_max(), moe_dual_pf != nullptr)
             : b1_ctx_env("LLAMA_B1_MIN_TOKENS", 16384);
     // fork: let a short continuation of a long prompt use B1, without lowering the fresh-prompt threshold.
     const int64_t tail_min = b1_ctx_env("LLAMA_B1_TAIL_MIN_TOKENS", 0);
@@ -18555,6 +18595,10 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     }
     detach_compute_borrower();
     if (nano_b1) {
+        // Release any dual-prefill staging VRAM before B1 bulk streaming plans its macro-chunks.
+        if (moe_dual_pf) {
+            moe_dual_pf->release_vram();
+        }
         // Release any full-model prompt scratch (including any 1.63 GiB host-expert copy buffer)
         // and suspend context MoE cache banks for the duration of layer-major prefill.
         // b1_cache_resume() restores the exact MoE cache banks before decode begins.
@@ -19625,6 +19669,10 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.pf_upload = &pf_upload;
     p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.moe_peer = moe_peer.get();
+    p.moe_dual_pf = (moe_dual_pf && !b1_cur.active &&
+            moe_dual_pf->active_for_ubatch((int64_t) ubatch.n_tokens, b1_cur.active, dual_pf_call_active) &&
+            loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty())
+            ? moe_dual_pf.get() : nullptr;
     p.backend_sampler = backend_tsplit_sampler;
     p.tsplit_shard_offs = tsplit_shard_offs.empty() ? nullptr : &tsplit_shard_offs;
     p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;

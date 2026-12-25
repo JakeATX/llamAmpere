@@ -1636,6 +1636,13 @@ target_include_directories(test-nano-b1-prefill PRIVATE ${PROJECT_SOURCE_DIR}/sr
 target_compile_features(test-nano-b1-prefill PRIVATE cxx_std_17)
 llama_test(test-nano-b1-prefill LABEL "main;cpu")
 
+# Hybrid dual-engine interactive prefill unit & numerical parity tests (VRAM in-place + PCIe ring GPU + CPU tail)
+add_executable(test-nano-dual-prefill test-nano-dual-prefill.cpp)
+target_link_libraries(test-nano-dual-prefill PRIVATE llama ggml)
+target_include_directories(test-nano-dual-prefill PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-nano-dual-prefill PRIVATE cxx_std_17)
+llama_test(test-nano-dual-prefill LABEL "main;cpu")
+
 if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda directly and uses internals a Windows DLL does not export
     # GPU parity & microbench harness for NANOSPD-EXPERTS sparse-attention levers
     add_executable(test-nano-sparse-attn-gpu test-nano-sparse-attn-gpu.cpp)

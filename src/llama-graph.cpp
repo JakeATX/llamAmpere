@@ -22,6 +22,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-dual-prefill.h"
 #include "ggml-moe-onegraph.h"
 #include "llama-ink-stream.h"
 #include "llama-peer-experts.h"
@@ -3091,6 +3092,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     moe_stream       (params.moe_stream),
     moe_peer         (params.moe_peer),
+    moe_dual_pf      (params.moe_dual_pf),
     backend_sampler  (params.backend_sampler),
     tsplit_shard_offs(params.tsplit_shard_offs),
     draft_vocab_backend(params.draft_vocab_backend),
@@ -4566,6 +4568,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (slots) {
                 ggml_build_forward_expand(gf, slots);
             }
+        }
+    }
+
+    // Hybrid dual-engine interactive prefill (128..16K): executes VRAM-resident experts in-place on GPU,
+    // heaviest k RAM experts via multi-bank pinned PCIe DMA ring -> GPU Tensor Cores, and lightest RAM tail
+    // concurrently on all physical CPU cores, avoiding full-layer host-expert offload buffers and cache eviction.
+    if (moe_dual_pf != nullptr && !weight_before_ffn && !moe_defer_reduce &&
+            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 &&
+            type_op == LLM_FFN_RELU_SQR && gate_exps == nullptr && gate_up_exps == nullptr &&
+            !up_exps_b && !down_exps_b && !up_exps_s && !down_exps_s &&
+            (!loras || loras->empty()) && (!hadamard_rotations || hadamard_rotations->empty()) &&
+            moe_hot.hot_map == nullptr && !moe_split.on() && moe_stream == nullptr &&
+            moe_dual_pf->layer_supported(il, n_tokens, n_expert_used)) {
+        moe_bucket = {};
+        if (ggml_tensor * dual_out = moe_dual_pf->build_layer_node(
+                ctx0, gf, sched, backend_cpu, cur, selected_experts, weights, il)) {
+            cb(dual_out, "ffn_moe_dual_pf_out", il);
+            return dual_out;
         }
     }
 

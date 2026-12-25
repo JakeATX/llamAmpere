@@ -32,6 +32,7 @@ class llama_moe_cache;
 class llama_ink_stream;
 class llama_ink_headloan;
 class llama_b1;
+class llama_moe_dual_prefill;
 class llama_ple_prefetch;
 struct llama_ple_hinter;
 struct llama_moe_output;
@@ -1384,6 +1385,9 @@ private:
     // [B1] layer-major prefill (LLAMA_B1=1, opt-in; see llama-b1.h). Declared after the backends so it is
     // destroyed first; the destructor also resets it explicitly.
     std::unique_ptr<llama_b1> b1;
+    // Hybrid dual-engine interactive prefill (128..16K prompt regime; see llama-moe-dual-prefill.h).
+    std::unique_ptr<llama_moe_dual_prefill> moe_dual_pf;
+    bool dual_pf_call_active = false;
     // [PLEPF] PLE page prefetch (LLAMA_PLE_PREFETCH=<threads>, default 4, 0 = off; see llama-ple-prefetch.h)
     std::unique_ptr<llama_ple_prefetch> ple_pf;
     bool ple_pf_tried = false;
