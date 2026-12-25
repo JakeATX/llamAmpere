@@ -9,6 +9,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+
+static constexpr int AMP_FA_SUMS_HALF_RATE = 1; // the sums on cards that add in F32 at half rate
 
 static bool amp_fa_on(const int cc) {
     static const int mode = [] {
@@ -18,8 +21,91 @@ static bool amp_fa_on(const int cc) {
     return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
+// Rate of the tensor cores with F32 sums over the rate with F16 sums: 0.5 on GA10x as sold, 1 on GA100 and on cards with the full rate. Measured
+// on a stream of its own, 24 launches of about 20 us. A failed measurement counts as the full rate.
+static float amp_fa_measure_f32_rate(const int device) {
+    float rate = 1.0f;
+    const int nsm = std::max(1, ggml_cuda_info().devices[device].nsm);
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev[25] = {};
+    void * out = nullptr;
+    bool ok = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&out, sizeof(uint32_t)) == cudaSuccess;
+    for (cudaEvent_t & e : ev) {
+        ok = ok && cudaEventCreateWithFlags(&e, cudaEventBlockingSync) == cudaSuccess;
+    }
+    for (int i = 0; ok && i < 25; ++i) {
+        ok = cudaEventRecord(ev[i], stream) == cudaSuccess;
+        if (i < 24 && (i + 1)/2 % 2 == 0) {
+            amp_fa::amp_fa_rate<true><<<nsm, amp_fa::NT, 0, stream>>>((uint32_t *) out, 128);
+        } else if (i < 24) {
+            amp_fa::amp_fa_rate<false><<<nsm, amp_fa::NT, 0, stream>>>((uint32_t *) out, 128);
+        }
+    }
+    ok = ok && cudaEventSynchronize(ev[24]) == cudaSuccess;
+    float best[2] = { 1e9f, 1e9f }; // ms with F32, F16 sums
+    for (int i = 0; ok && i < 24; ++i) {
+        float ms = 0.0f;
+        ok = cudaEventElapsedTime(&ms, ev[i], ev[i + 1]) == cudaSuccess;
+        float & b = best[(i + 1)/2 % 2 == 0];
+        b = std::min(b, ms);
+    }
+    for (cudaEvent_t e : ev) {
+        if (e) {
+            cudaEventDestroy(e);
+        }
+    }
+    if (out) {
+        cudaFree(out);
+    }
+    if (stream) {
+        cudaStreamDestroy(stream);
+    }
+    cudaGetLastError();
+    if (ok && best[0] > 0.0f) {
+        rate = best[1]/best[0];
+    }
+    return rate;
+}
+
+// True where F32 sums run at half the rate. Once per device; one disturbed measurement cannot say so, three of three must
+static bool amp_fa_half_rate(const int device) {
+    static std::mutex mutex;
+    static int8_t half[GGML_CUDA_MAX_DEVICES] = {}; // 0: not measured, 1: full rate, 2: half rate
+    std::lock_guard<std::mutex> lock(mutex);
+    if (half[device] == 0) {
+        float hi = 0.0f;
+        for (int i = 0; i < 3 && hi < 0.75f; ++i) {
+            hi = std::max(hi, amp_fa_measure_f32_rate(device));
+        }
+        half[device] = hi < 0.75f ? 2 : 1;
+        GGML_LOG_INFO("[AMP_FA] device %d: mat-mul rate with F32 sums over F16 sums %.2f, %s\n", device, hi, hi < 0.75f ? "half rate" : "full rate");
+    }
+    return half[device] == 2;
+}
+
+// Which sums the kernel uses, see amp-fa-kernel.cuh: F32 where they cost nothing. GGML_CUDA_AMP_FA_SUMS=0..4 picks one.
+static int amp_fa_sums(const int device) {
+    static const int pick = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_SUMS");
+        return e && e[0] ? std::min(4, std::max(0, atoi(e))) : -1;
+    }();
+    return pick >= 0 ? pick : amp_fa_half_rate(device) ? AMP_FA_SUMS_HALF_RATE : 0;
+}
+
+template <int D, int SUMS>
+static void amp_fa_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
+    using namespace amp_fa;
+    static bool raised[GGML_CUDA_MAX_DEVICES] = {};
+    if (!raised[ctx.device]) {
+        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D, SUMS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
+        raised[ctx.device] = true;
+    }
+    amp_fa_prompt<D, SUMS><<<grid, NT, smem<D>::bytes, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <int D>
-static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int heads) {
+static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int heads, const int sums) {
     using namespace amp_fa;
     constexpr int BN = KEYS<D>;
     const int nsm = std::max(1, ggml_cuda_info().devices[ctx.device].nsm);
@@ -43,13 +129,14 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
     cudaStream_t stream = ctx.stream();
     amp_fa_flags<BN><<<dim3(n_qt, (a.n_kv + 255)/256, 1), dim3(32, 8, 1), 256/BN*sizeof(uint32_t), stream>>>(a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
     CUDA_CHECK(cudaGetLastError());
-    static bool raised[GGML_CUDA_MAX_DEVICES] = {};
-    if (!raised[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
-        raised[ctx.device] = true;
+    const dim3 grid(n_qt, heads, a.segs);
+    switch (sums) {
+        case 0:  amp_fa_launch<D, 0>(ctx, a, grid); break;
+        case 1:  amp_fa_launch<D, 1>(ctx, a, grid); break;
+        case 2:  amp_fa_launch<D, 2>(ctx, a, grid); break;
+        case 3:  amp_fa_launch<D, 3>(ctx, a, grid); break;
+        default: amp_fa_launch<D, 4>(ctx, a, grid); break;
     }
-    amp_fa_prompt<D><<<dim3(n_qt, heads, a.segs), NT, smem<D>::bytes, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
     if (a.segs > 1) {
         amp_fa_merge<D><<<(unsigned) (((int64_t) a.n_q*heads + 7)/8), dim3(32, 8, 1), 0, stream>>>(a, heads);
         CUDA_CHECK(cudaGetLastError());
@@ -79,7 +166,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (max_bias != 0.0f || softcap != 0.0f) {
         return false;
     }
-    for (int i = 4; i < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++i) { // 3: precision, the sums here are F32
+    for (int i = 4; i < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++i) { // 3: precision, see the sums in amp-fa-kernel.cuh
         const int32_t p = ggml_get_op_params_i32(dst, i);
         if (p != 0 && !(i == GGML_FA_MASK_ARBITRARY_PARAM && p == GGML_FA_MASK_ARBITRARY_BIT)) {
             return false;
@@ -99,6 +186,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (al % 16 != 0) {
         return false;
     }
+    const int sums = amp_fa_sums(ctx.device);
     for (int64_t s = 0; s < ns; ++s) {
         amp_fa_args a{};
         a.Q     = (const char *) Q->data + s*Q->nb[3];
@@ -119,12 +207,12 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.n_kv  = (int) n_kv;
         a.gqa   = (int) (H/Hkv);
         a.scale = scale;
-        D == 64 ? amp_fa_run<64>(ctx, a, (int) H) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H) : amp_fa_run<256>(ctx, a, (int) H);
+        D == 64 ? amp_fa_run<64>(ctx, a, (int) H, sums) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H, sums) : amp_fa_run<256>(ctx, a, (int) H, sums);
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells); GGML_CUDA_AMP_FA=0 turns it off\n",
-                (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv);
+        GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells, sums %d); GGML_CUDA_AMP_FA=0 turns it off\n",
+                (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, sums);
     }
     return true;
 }

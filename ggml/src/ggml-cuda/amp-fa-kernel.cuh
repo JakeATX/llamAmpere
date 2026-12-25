@@ -9,9 +9,10 @@
 //
 // Numbers: Q K^T and P V are F16 products with F32 sums (mma.sync m16n8k16). log2(e) and the softmax scale are part of the F16 query, so the
 // exponent is one ex2 per value. P is stored times 2^15: that uses the range of F16 (largest 65504), values down to 2^-29 of the row maximum
-// stay normal numbers.
+// stay normal numbers. GA10x cards as sold add in F32 at half the rate of F16: for them SUMS picks F16 sums over short ranges, see below.
 
 #include <cstdint>
+#include <type_traits>
 
 struct amp_fa_args {
     const char    * Q;       // F32 [D, n_q, heads]
@@ -34,7 +35,7 @@ namespace amp_fa {
 
 constexpr int ROWS = 128, NW = 8, NT = NW*32, GT = NT/2;
 template <int D> constexpr int KEYS  = 8192/D;           // per tile: 128 x 64, 64 x 128, 32 x 256
-template <int D> constexpr int SLOTS = D == 256 ? 2 : 3; // key tiles (K or V) in shared memory; three of 256 do not fit
+template <int D> constexpr int SLOTS = D == 256 ? 2 : 3; // key tiles (K or V) in shared memory; three of 256 do not fit next to F16 queries
 
 // shared memory: rows padded so that the rows of one ldmatrix fall into different banks
 template <int D> struct smem {
@@ -65,18 +66,28 @@ static __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4]
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+static __device__ __forceinline__ void mma(uint32_t (&c)[2], const uint32_t (&a)[4], const uint32_t b0, const uint32_t b1) { // F16 sums: (0, 1), (2, 3) of the above
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+        : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+static __device__ __forceinline__ float2 unpack(const uint32_t x) { return __half22float2(*(const half2 *) &x); }
+template <bool HALF> struct acc { float x[4]; };
+template <> struct acc<true> { uint32_t x[2]; };
 static __device__ __forceinline__ float ex2(const float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 static __device__ __forceinline__ uint32_t pack(const float a, const float b) { const half2 h = __floats2half2_rn(a, b); return *(const uint32_t *) &h; }
 
 enum { TOK = 1 /* + group */, READ = 3 /* the 4 warps of group 1 have read a tile */ };
 constexpr int E2 = 6; // pairs of products issued after the token has gone
 
-template <int D>
+// SUMS: 0 = F32 sums, 1 = P V in F16 within a key tile (F32 over the tiles), 2, 3, 4 = Q K^T in F16 too, in 1, 2 or 4 chains that are added in F32. On cards with the F32 sums at half rate the
+// F16 sums run at the full rate
+template <int D, int SUMS>
 __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using M = smem<D>;
     constexpr int BN = KEYS<D>, S = SLOTS<D>;
     constexpr float L2E = 1.4426950408889634f;
+    constexpr float PS  = SUMS ? 0.0f : 15.0f; // P is stored times 2^PS; F16 sums of a tile stay finite for |V| up to 65504/KEYS
     extern __shared__ __align__(16) char mem[];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2), gtid = tid % GT;
     const int g = lane/4, t = lane%4, r8 = lane%8, m4 = lane/8;
@@ -185,9 +196,15 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         const uint32_t vslot = after(slot, 1), ka = kl + slot, va = vl + vslot;
 
         float C[BN/8][4];
+        constexpr bool H16 = SUMS >= 2;
+        constexpr int NC = !H16 ? 1 : SUMS == 4 ? 4 : SUMS == 3 ? 2 : 1, NS = D/16, CL = NS/NC; // chains, steps along D, products per chain
+        acc<H16> Q[NC][BN/8];
 #pragma unroll
-        for (int i = 0; i < BN/8; ++i) {
-            C[i][0] = C[i][1] = C[i][2] = C[i][3] = 0.0f;
+        for (int i = 0; i < NC*BN/8; ++i) {
+#pragma unroll
+            for (int x = 0; x < (H16 ? 2 : 4); ++x) {
+                Q[i/(BN/8)][i%(BN/8)].x[x] = 0;
+            }
         }
         if (grp == 1) {
             cp_wait<S - 2>(); // V of this step, for group 0
@@ -197,11 +214,11 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if (a.n_q > 0) {
             uint32_t A[4], B[4]; // the last pairs of products are issued after the token, their fragments are loaded before it
 #pragma unroll
-            for (int s = 0; s < D/16; ++s) {
+            for (int s = 0; s < NS; ++s) {
                 ldm(A, qa + s*32);
 #pragma unroll
                 for (int n = 0; n < BN/16; ++n) {
-                    const int e = s*(BN/16) + n - (D/16*(BN/16) - E2);
+                    const int e = s*(BN/16) + n - (NS*(BN/16) - E2);
                     if (e >= 0) {
                         ldm(EB[e], ka + n*16*M::k_row + s*32);
 #pragma unroll
@@ -211,8 +228,8 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                         continue;
                     }
                     ldm(B, ka + n*16*M::k_row + s*32);
-                    mma(C[2*n + 0], A, B[0], B[1]);
-                    mma(C[2*n + 1], A, B[2], B[3]);
+                    mma(Q[s/CL][2*n + 0].x, A, B[0], B[1]);
+                    mma(Q[s/CL][2*n + 1].x, A, B[2], B[3]);
                 }
             }
         }
@@ -222,9 +239,27 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if (a.gqa > 0) {
 #pragma unroll
             for (int e = 0; e < E2; ++e) {
-                const int n = (D/16*(BN/16) - E2 + e) % (BN/16);
-                mma(C[2*n + 0], EA[e], EB[e][0], EB[e][1]);
-                mma(C[2*n + 1], EA[e], EB[e][2], EB[e][3]);
+                const int p = NS*(BN/16) - E2 + e, n = p % (BN/16), c = p/(BN/16)/CL;
+                mma(Q[c][2*n + 0].x, EA[e], EB[e][0], EB[e][1]);
+                mma(Q[c][2*n + 1].x, EA[e], EB[e][2], EB[e][3]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < BN/8; ++i) {
+            if constexpr (H16) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float2 u = unpack(Q[c][i].x[0]), w = unpack(Q[c][i].x[1]);
+                    C[i][0] = c ? C[i][0] + u.x : u.x;
+                    C[i][1] = c ? C[i][1] + u.y : u.y;
+                    C[i][2] = c ? C[i][2] + w.x : w.x;
+                    C[i][3] = c ? C[i][3] + w.y : w.y;
+                }
+            } else {
+#pragma unroll
+                for (int x = 0; x < 4; ++x) {
+                    C[i][x] = Q[0][i].x[x];
+                }
             }
         }
         if (grp == 1) {
@@ -278,7 +313,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                 O[i][3] *= f1;
             }
         }
-        const float s0 = m0 == -INFINITY ? 0.0f : 15.0f - m0, s1 = m1 == -INFINITY ? 0.0f : 15.0f - m1;
+        const float s0 = m0 == -INFINITY ? 0.0f : PS - m0, s1 = m1 == -INFINITY ? 0.0f : PS - m1;
         uint32_t P[BN/16][4];
 #pragma unroll
         for (int i = 0; i < BN/8; ++i) {
@@ -293,6 +328,20 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             cp_wait<S - 2>(); // K of the next step, for group 0
         }
         take();
+        acc<true> T[SUMS ? D/8 : 1];
+#pragma unroll
+        for (int i = 0; i < (SUMS ? D/8 : 1); ++i) {
+            T[i].x[0] = T[i].x[1] = 0;
+        }
+        auto pv = [&](const int d, const uint32_t (&p)[4], const uint32_t (&b)[4]) {
+            if constexpr (SUMS) {
+                mma(T[2*d + 0].x, p, b[0], b[1]);
+                mma(T[2*d + 1].x, p, b[2], b[3]);
+            } else {
+                mma(O[2*d + 0], p, b[0], b[1]);
+                mma(O[2*d + 1], p, b[2], b[3]);
+            }
+        };
         if (a.n_q > 0) {
             uint32_t B[4];
 #pragma unroll
@@ -305,8 +354,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                         continue;
                     }
                     ldm_t(B, va + n*16*M::k_row + d*32);
-                    mma(O[2*d + 0], P[n], B[0], B[1]);
-                    mma(O[2*d + 1], P[n], B[2], B[3]);
+                    pv(d, P[n], B);
                 }
             }
         }
@@ -316,9 +364,18 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if (a.gqa > 0) {
 #pragma unroll
             for (int e = 0; e < E2; ++e) {
-                const int p = D/16*(BN/16) - E2 + e, d = p % (D/16);
-                mma(O[2*d + 0], P[p/(D/16)], EB[e][0], EB[e][1]);
-                mma(O[2*d + 1], P[p/(D/16)], EB[e][2], EB[e][3]);
+                const int p = D/16*(BN/16) - E2 + e;
+                pv(p % (D/16), P[p/(D/16)], EB[e]);
+            }
+        }
+        if constexpr (SUMS != 0) {
+#pragma unroll
+            for (int i = 0; i < D/8; ++i) {
+                const float2 u = unpack(T[i].x[0]), w = unpack(T[i].x[1]);
+                O[i][0] += u.x;
+                O[i][1] += u.y;
+                O[i][2] += w.x;
+                O[i][3] += w.y;
             }
         }
         if (grp == 1) {
@@ -434,6 +491,34 @@ static __global__ void amp_fa_flags(const uint16_t * mask, const int64_t stride,
             flags[(size_t) blockIdx.x*n_ktiles + kt] = v <= 1u ? 0 : v == 2u ? 1 : 2;
         }
     }
+}
+
+// rate of the tensor core products with F16 (HALF) or F32 sums: nothing but products
+template <bool HALF>
+__launch_bounds__(NT, 1) static __global__ void amp_fa_rate(uint32_t * out, const int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    acc<HALF> C[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+        for (int x = 0; x < (HALF ? 2 : 4); ++x) {
+            C[i].x[x] = 0;
+        }
+    }
+    const uint32_t A[4] = { (uint32_t) n >> 20, (uint32_t) n >> 21, (uint32_t) n >> 22, (uint32_t) n >> 23 }; // zeros the compiler does not know
+    for (int r = 0; r < n; ++r) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            mma(C[i].x, A, A[0], A[1]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (C[i].x[0] != 0) {
+            *out = 1;
+        }
+    }
+#endif
 }
 
 } // namespace amp_fa
