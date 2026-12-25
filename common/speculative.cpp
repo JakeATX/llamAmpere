@@ -1335,9 +1335,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // L for this round, or -1 (fewer than two planned sequences). n_pos_s: each sequence's walk cap; fc: forecasts.
     int32_t mu_plan_pick(int32_t n_s, const std::vector<int32_t> & n_pos_s, const std::vector<std::vector<float>> & fc, int32_t l_min) {
-        int32_t n_pos_max = 0;
+        // the shared length stays within every planned sequence's own cap, so each planned pass is uniform and gets observed
+        // (a longer L would leave the capped sequence short, the pass ragged, and an optimistic unseen width never measured)
+        int32_t n_pos_max = n_pos_s.empty() ? 0 : INT32_MAX;
         for (int32_t v : n_pos_s) {
-            n_pos_max = std::max(n_pos_max, v);
+            n_pos_max = std::min(n_pos_max, v);
         }
         if (n_s < 2 || n_s >= (int32_t) mu_cost.size() || n_pos_max < 1) {
             return -1;

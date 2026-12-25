@@ -14823,7 +14823,8 @@ private:
                         server_view_one_seq(batch.view)) ? batch.view.tokens.front().seq_id : -1;
                 decode_pass_mu_rows = -1;
                 decode_pass_mu_nseq = 0;
-                if (decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION && decode_pass_solo_seq < 0 && spec) {
+                static const bool mu_plan_env = [] { const char * e = getenv("LLAMA_SPEC_MU_PLAN"); return e && atoi(e) != 0; }();
+                if (mu_plan_env && decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION && decode_pass_solo_seq < 0 && spec) {
                     std::map<llama_seq_id, int32_t> rows;
                     bool plain = true;
                     for (const auto & t : batch.view.tokens) {
