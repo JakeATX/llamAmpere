@@ -1,4 +1,8 @@
 #include "moe-devsort.cuh"
+#include "common.cuh"
+
+#include <atomic>
+#include <cstdlib>
 
 // One thread per expert-count slot: zero an int32 array.
 static __global__ void k_moe_zero_i32(int32_t * p, int n) {
@@ -53,6 +57,110 @@ static __global__ void k_moe_scatter(const char * __restrict__ ids, int n_slots,
     from_sorted[slot] = pos;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// [MOE-DEVSORT-1L] Single-launch CTA counting sort + parallel warp-level exclusive prefix scan + SMEM scatter.
+// Eliminates 4 kernel launches per MoE layer, the single-threaded O(E) scan, and global scratch_offsets/scratch_fill
+// round-trips. Kill switch: GGML_CUDA_MOE_DEVSORT_1L=0.
+static constexpr int MOE_DEVSORT_1L_TPB      = 256;
+static constexpr int MOE_DEVSORT_1L_WARPS    = MOE_DEVSORT_1L_TPB / 32;
+static constexpr int MOE_DEVSORT_1L_MAX_EXP  = 1024;
+static constexpr int MOE_DEVSORT_1L_MAX_SLOT = 65536;
+
+static __global__ void __launch_bounds__(MOE_DEVSORT_1L_TPB) k_moe_devsort_1l(
+        const char * __restrict__ ids, int n_slots, int n_used, int ne11, int n_experts,
+        size_t nb0, size_t nb1,
+        int32_t * __restrict__ to_sorted, int32_t * __restrict__ from_sorted,
+        int32_t * __restrict__ tpe_dev) {
+    extern __shared__ int32_t smem[];
+    int32_t * s_tpe  = smem;
+    int32_t * s_off  = smem + n_experts;
+    int32_t * s_warp = smem + 2 * n_experts; // MOE_DEVSORT_1L_WARPS + 1 ints
+
+    const int tid     = threadIdx.x;
+    const int lane    = tid & 31;
+    const int warp_id = tid >> 5;
+
+    // 1. Zero shared histogram
+    for (int e = tid; e < n_experts; e += MOE_DEVSORT_1L_TPB) {
+        s_tpe[e] = 0;
+    }
+    __syncthreads();
+
+    // 2. Shared-memory histogram over all (token, used) slots
+    for (int slot = tid; slot < n_slots; slot += MOE_DEVSORT_1L_TPB) {
+        const int i12 = slot / n_used;
+        const int iex = slot % n_used;
+        const int e = *(const int32_t *)(ids + (size_t)i12 * nb1 + (size_t)iex * nb0);
+        if (e >= 0 && e < n_experts) {
+            atomicAdd(&s_tpe[e], 1);
+        }
+    }
+    __syncthreads();
+
+    // 3. Parallel warp-level exclusive prefix scan across experts in 256-wide chunks
+    int32_t running_base = 0;
+    for (int base = 0; base < n_experts; base += MOE_DEVSORT_1L_TPB) {
+        const int     e   = base + tid;
+        const int32_t val = (e < n_experts) ? s_tpe[e] : 0;
+        if (e < n_experts) {
+            tpe_dev[e] = val;
+        }
+        int32_t w_inc = val;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int32_t n = __shfl_up_sync(0xffffffffu, w_inc, d);
+            if (lane >= d) {
+                w_inc += n;
+            }
+        }
+        const int32_t w_excl = w_inc - val;
+        if (lane == 31) {
+            s_warp[warp_id] = w_inc;
+        }
+        __syncthreads();
+
+        if (warp_id == 0) {
+            const int32_t wt0 = (lane < MOE_DEVSORT_1L_WARPS) ? s_warp[lane] : 0;
+            int32_t wt = wt0;
+#pragma unroll
+            for (int d = 1; d < MOE_DEVSORT_1L_WARPS; d <<= 1) {
+                const int32_t n = __shfl_up_sync(0xffffffffu, wt, d);
+                if (lane >= d) {
+                    wt += n;
+                }
+            }
+            if (lane < MOE_DEVSORT_1L_WARPS) {
+                s_warp[lane] = wt - wt0;
+            }
+            if (lane == MOE_DEVSORT_1L_WARPS - 1) {
+                s_warp[MOE_DEVSORT_1L_WARPS] = wt;
+            }
+        }
+        __syncthreads();
+
+        if (e < n_experts) {
+            s_off[e] = running_base + s_warp[warp_id] + w_excl;
+        }
+        running_base += s_warp[MOE_DEVSORT_1L_WARPS];
+        __syncthreads();
+    }
+
+    // 4. Scatter directly using s_off[e] as an in-SMEM running cursor (zero global fill traffic)
+    for (int slot = tid; slot < n_slots; slot += MOE_DEVSORT_1L_TPB) {
+        const int i12 = slot / n_used;
+        const int iex = slot % n_used;
+        const int e = *(const int32_t *)(ids + (size_t)i12 * nb1 + (size_t)iex * nb0);
+        if (e < 0 || e >= n_experts) {
+            from_sorted[slot] = 0;
+            continue;
+        }
+        const int pos = atomicAdd(&s_off[e], 1);
+        to_sorted[pos]    = i12 * ne11 + (iex % ne11);
+        from_sorted[slot] = pos;
+    }
+}
+#endif
+
 void ggml_cuda_moe_build_sorted_ids(
         const void * ids, int ne12, int n_expert_used, int ne02, int ne11,
         size_t ids_nb0, size_t ids_nb1,
@@ -60,7 +168,29 @@ void ggml_cuda_moe_build_sorted_ids(
         int32_t * tokens_per_expert_dev,
         int32_t * scratch_offsets, int32_t * scratch_fill,
         cudaStream_t stream) {
+    if (ne02 <= 0) {
+        return;
+    }
     const int n_slots = ne12 * n_expert_used;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool devsort_1l = [] {
+        const char * e = getenv("GGML_CUDA_MOE_DEVSORT_1L");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (devsort_1l && ne02 <= MOE_DEVSORT_1L_MAX_EXP && n_slots <= MOE_DEVSORT_1L_MAX_SLOT) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("%s: [MOE-DEVSORT-1L] ENGAGED single-launch CTA counting sort (experts=%d, slots=%d)\n",
+                __func__, ne02, n_slots);
+        }
+        const size_t smem_bytes = (size_t)(2 * ne02 + MOE_DEVSORT_1L_WARPS + 1) * sizeof(int32_t);
+        k_moe_devsort_1l<<<1, MOE_DEVSORT_1L_TPB, smem_bytes, stream>>>(
+            (const char *)ids, n_slots, n_expert_used, ne11, ne02, ids_nb0, ids_nb1,
+            ids_to_sorted, ids_from_sorted, tokens_per_expert_dev);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     const int TPB = 256;
     const dim3 g_experts((ne02 + TPB - 1) / TPB);
     const dim3 g_slots((n_slots + TPB - 1) / TPB);
