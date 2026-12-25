@@ -76,6 +76,7 @@
 #include "ggml-cuda/amp-attn.cuh"
 #include "ggml-cuda/amp-mt.cuh"
 #include "ggml-cuda/amp-mq8.cuh"
+#include "ggml-defaults.h"
 #include "ggml-cuda/amp-mv.cuh"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/kqtc-fast.cuh"
@@ -5232,6 +5233,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 
 static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 static int  ggml_cuda_mmq_exact_mode();
+static bool ggml_cuda_amp_plain_weight(const ggml_tensor * w);
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
         const ggml_tensor * up_scale = nullptr, const ggml_tensor * gate_scale = nullptr) {
@@ -5303,7 +5305,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 // 2 = on for every width it supports, PARW included; draft = mode 1 restricted to DFlash/DSpine draft and KV-inject
 // graphs (target model weights stay untouched so target logits remain bit-identical); draftx = bit-exact row-parallel
 // Q4_K/Q6_K MMQ restricted to DFlash/DSpine draft/inject graphs on widths baseline routes to MMQ (matches regular MMQ
-// to 0 ULP, leaving n<=4 on MMVQ); 0 (default) = off (the pre-merge routes).
+// to 0 ULP, leaving n<=4 on MMVQ); 0 = off (the pre-merge routes). Not set: ggml_cuda_mmq_few_default.
 // GGML_CUDA_MMQ_EXACT: 0 (default) = off; 1 = bit-exact row-parallel Q4_K/Q6_K MMQ on ROUTE_MMQ (e.g. target output.weight
 // at n=5..8); 2 = same plus on-GPU bit-exact self-check against regular MMQ (traps on any 1-bit mismatch).
 static thread_local bool g_cuda_graph_is_draft = false;
@@ -5467,6 +5469,51 @@ static int ggml_cuda_mmq_few_mode() {
         return 0;
     }();
     return mode;
+}
+
+// Fewest rows (of at most 8) from which the few-row MMQ kernel beats amp-mt / amp-mq8: large weights, above all long rows. RTX 3090 at 300 W under
+// load, 5120 x 13824 to 19968 x 6656. glu: gate + up + GLU, which those kernels run in one launch
+static int64_t ggml_cuda_mmq_few_from(const ggml_tensor * w, const bool glu) {
+    const int64_t K = w->ne[0];
+    if (K*w->ne[1] >= (int64_t) 56*1000*1000) {
+        switch (w->type) {
+            case GGML_TYPE_Q4_K: return glu ? (K >= 6144 ? 6 : 9) : K > 8192 ? 4 : K >= 5120 ? 6 : 9;
+            case GGML_TYPE_Q5_K: return glu ? 9 : K >= 6144 ? 4 : 9;
+            case GGML_TYPE_Q6_K: return glu ? 9 : K > 8192 ? 6 : 9;
+            default: break;
+        }
+    }
+    return 9;
+}
+
+// GGML_CUDA_MMQ_FEW not set: few-row MMQ for the types and widths where it is faster than the route below (RTX 3090 Ti, 18944 x 3584,
+// 3584 x 18944 and 3584 x 3584, widths 3 to 32). Decided at the launch: planners that ask for the route see no change.
+static bool ggml_cuda_mmq_few_default(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const bool glu = false) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_FEW");
+        return (e == nullptr || *e == '\0') && !ggml_defaults_legacy();
+    }();
+    const int     cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t n  = src1->ne[1];
+    if (!on || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || ctx.scratch_borrowed || g15_verify_mma_on() || ggml_cuda_mmq_exact_mode() != 0 ||
+            n > (src0->ne[0] > 8192 ? 16 : 24) || !ggml_cuda_amp_plain_weight(src0)) {
+        return false;
+    }
+    if (n > 16 && src0->ne[1] > 8192 && (src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0)) {
+        return false; // 17408 x 5120, 24 rows: 4 to 9% slower than the generic kernel
+    }
+    int64_t n_min = 0;
+    switch (src0->type) {
+        case GGML_TYPE_Q3_K:   n_min = 3; break;
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL: n_min = 5; break;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0:   n_min = ggml_cuda_mmq_few_from(src0, glu); break; // fewer rows have their own kernels
+        default:               return false;
+    }
+    return n >= n_min && ggml_cuda_should_use_mmq_few(src0, src1, cc);
 }
 
 static bool ggml_cuda_mmq_few_draft_scoped() {
@@ -5930,14 +5977,22 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    // [KQROWS] a shape the row kernel's default table claims stays on the row kernel even with KQTC on: the table only
+    // claims cells where the row kernel measured faster than both the default route and KQTC (kq_table.py KQ_RIVALS)
+    const bool kqrows_claims = route == GGML_CUDA_MM_ROUTE_MMVQ &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_cuda_kqrows_wants(src0->type, cc, src0->ne[0], src0->ne[1], src1->ne[1]);
+    const bool few_default = (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ) && !kqrows_claims &&
+        ggml_cuda_mmq_few_default(ctx, src0, src1);
+
     // 2 to 8 rows of plain K-quant weights on Ampere tensor cores (amp-mt.cu, GGML_CUDA_AMP_MT=0 off)
-    if ((route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
+    if (!few_default && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mt_try(ctx, src0, src1, dst, nullptr)) {
         GGML_CUDA_PATH_FAM("amp-mt", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // 3 to 8 rows of plain Q8_0 weights, F16 products (amp-mq8.cu, GGML_CUDA_AMP_MQ8=0 off)
-    if ((route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
+    if (!few_default && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mq8_try(ctx, src0, src1, dst, nullptr)) {
         GGML_CUDA_PATH_FAM("amp-mq8", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
@@ -5947,11 +6002,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // never mmvq/mmq (mmvq's type switch has no TQ cases and aborts).
     const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     // [KQTC] K-quant / IQ3_S at 2..8 columns on int8 tensor cores (GGML_CUDA_KQ_TC, default off)
-    // [KQROWS] a shape the row kernel's default table claims stays on the row kernel even with KQTC on: the table only
-    // claims cells where the row kernel measured faster than both the default route and KQTC (kq_table.py KQ_RIVALS)
-    const bool kqrows_claims = route == GGML_CUDA_MM_ROUTE_MMVQ &&
-        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-        ggml_cuda_kqrows_wants(src0->type, cc, src0->ne[0], src0->ne[1], src1->ne[1]);
     if (!kqrows_claims && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_mul_mat_kq_tc_try(ctx, src0, src1, dst)) {
         GGML_CUDA_PATH_FAM("kq-tc", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
@@ -5985,6 +6035,16 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_wstable_head_try(ctx, src0, src1, dst)) {
         GGML_CUDA_PATH_FAM("wstable-head", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        return;
+    }
+    if (few_default) {
+        ggml_cuda_mul_mat_q_few(ctx, src0, src1, dst);
+        static std::atomic_flag logged_default = ATOMIC_FLAG_INIT;
+        if (!logged_default.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[MMQ_FEW] tensor-core mat-mul for few rows is the default (first: %s, %lld rows, K %lld, %lld columns); GGML_CUDA_MMQ_FEW=0 turns it off\n",
+                    ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src0->ne[0], (long long) src1->ne[1]);
+        }
+        GGML_CUDA_PATH_FAM("mmq-few", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ_FEW) {
@@ -21802,7 +21862,8 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
         const ggml_tensor * w = mm->src[0];
         if (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) ||
                 ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_cuda_amp_plain_weight(w) ||
-                (!ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1]) && !ggml_cuda_amp_mq8_can(ctx.device, w, mm->src[1], true))) {
+                (!ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1]) && !ggml_cuda_amp_mq8_can(ctx.device, w, mm->src[1], true)) ||
+                ggml_cuda_mmq_few_default(ctx, w, mm->src[1], /*glu =*/ true)) { // two launches of the few-row kernel are faster
             return 0;
         }
     }
