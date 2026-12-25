@@ -1547,10 +1547,20 @@ struct server_slot {
 
     // list_full: the next checkpoint erases an old one, whose buffer becomes the spare
     void ckpt_prefault_start(bool list_full) {
-        static const bool on = [] { const char * e = getenv("LLAMA_CKPT_PREFAULT_NEXT"); return e != nullptr && atoi(e) != 0; }();
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_PREFAULT_NEXT");
+            if (e != nullptr && e[0] != '\0') {
+                return atoi(e) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
         const size_t need = ckpt_size_next();
         if (!on || list_full || need == 0 || need > (1ull << 31) || ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
             return;
+        }
+        static std::atomic<bool> logged_once{false};
+        if (!logged_once.exchange(true)) {
+            SRV_INF("%s", "[CKPT-PREFAULT] background prompt checkpoint buffer prefaulting engaged (LLAMA_CKPT_PREFAULT_NEXT=0 disables)\n");
         }
         const size_t size = need + need / 64;
         try {
