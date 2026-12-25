@@ -1,9 +1,11 @@
 #include "common.cuh"
+#include "amp-fa.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-i8qk.cuh"
 #include "fattn-prefill-policy.h"
 #include "fattn-sjkvarn-rot.cuh"
+#include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inksj.h"
 #include "inkgqa.cuh"
@@ -141,6 +143,17 @@ static size_t fattn_sj_kvarn_prefill_budget() {
     return budget;
 }
 
+// 4/4 past about 200K cells: one KV head's expanded K/V, int8 K and output no longer fit 256 MiB. The node then ran in chunks of the KV axis on
+// the F16 kernel. With the default budget the scratch may grow to what one head and its partial sums need, up to this limit (one head: about 290K
+// cells, 256 wide, 2048 queries); it lies in the compute buffer, so the fit counts it. GGML_SJKVARN_PREFILL_MIB set, or GGML_SJKVARN_PREFILL_ONE_HEAD=0: as before.
+static size_t fattn_sj_kvarn_prefill_one_head_limit() {
+    static const size_t limit = [] {
+        const char * e = getenv("GGML_SJKVARN_PREFILL_ONE_HEAD");
+        return getenv("GGML_SJKVARN_PREFILL_MIB") != nullptr || (e ? atoi(e) == 0 : ggml_defaults_legacy()) ? size_t(0) : size_t(384) << 20;
+    }();
+    return limit;
+}
+
 // [TRPF] 2/3-bit trellis bodies (3/3, 3/2, 2/2 with body type I16) take the same expand-once path: the body records are
 // decoded by ggml_cuda_sj_kvarn_trellis_expand_body with the fused kernel's own tile loader (identical f16 values), the
 // sink/ring rows by fattn_sj_kvarn_expand_prefill. Before this, n_q >= 128 trellis attention re-decoded every KV tile once
@@ -209,11 +222,14 @@ struct fattn_sj_kvarn_prefill_plan {
     // behind the output temporary; the head grouping counts those bytes, so the scratch stays within the same budget.
     bool   i8qk             = false;
     size_t i8qk_offset      = 0;     // bytes from the scratch start to the int8 K
+    size_t part_offset      = 0;     // rest of the budget behind it, room for partial sums of rows split by keys
+    size_t part_bytes       = 0;
     size_t master_offset    = 0;
     size_t master_bytes     = 0;
     // INKKV v2: an LSE node (src[9], Inkling far part) runs the f16 MMA (stream-k: the uniform fixup writes the LSE), never
     // the int8-QK kernel, the chunked fold or the strip master; grouped plans stage each group's LSE behind its output
     size_t lse_offset       = 0;
+    size_t reserve          = 0;     // 4/4: the most scratch any n_kv up to this one can ask for
 };
 
 static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc, const ggml_tensor * dst) {
@@ -235,7 +251,7 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
         return p;
     }
     // Canonical scratch is at most 41% of f16 K/V. Leave a third of the cap for it and alignment.
-    const size_t budget = master ? budget_cap/3*2 : budget_cap;
+    size_t budget = master ? budget_cap/3*2 : budget_cap;
     if (budget == 0 || Q->ne[1] < 128 || !ampere_mma_available(cc) || (ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16 && !trellis) ||
             Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 ||
             Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
@@ -269,6 +285,16 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
     const bool i8qk = (!lse || ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) &&
         ggml_cuda_fattn_i8qk_sj_kvarn_wanted(cc, dst);
     const size_t i8qk_bytes_per_head = i8qk ? kv_elements_per_head : 0; // int8 K
+    if (!trellis && budget > 0) {
+        // the reserve covers every shorter n_kv of the context too: past the limit it stays at the limit
+        const size_t one_head = kv_bytes_per_head + output_bytes_per_head + i8qk_bytes_per_head + 256, limit = fattn_sj_kvarn_prefill_one_head_limit();
+        // the query heads of one KV head fill the card poorly: with room for up to 5 sets of partial sums their rows are split by keys
+        const size_t parts = i8qk ? 5*size_t(Q->ne[1])*gqa*(256*sizeof(float) + sizeof(float2)) + 128 : 0;
+        p.reserve = std::max(budget, std::min(one_head + parts, limit));
+        if (one_head <= limit) {
+            budget = p.reserve;
+        }
+    }
     // the trellis chunk decision keeps the f16-only test; the int8 K bytes only regroup the expanded (unchunked) plan
     const bool grouped_f16 = size_t(K->ne[2]) > budget/kv_bytes_per_head;
     const bool grouped = size_t(K->ne[2]) > budget/(kv_bytes_per_head + i8qk_bytes_per_head);
@@ -359,6 +385,10 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
         p.i8qk = true;
         p.i8qk_offset = GGML_PAD(p.scratch_bytes, 128);
         p.scratch_bytes = p.i8qk_offset + i8qk_bytes_per_head*heads_per_group;
+        p.part_offset = GGML_PAD(p.scratch_bytes, 128);
+        if (grouped && !master && p.part_offset < budget) {
+            p.part_bytes = budget - p.part_offset; // a grouped node has the whole budget reserved (prefill_alloc_size)
+        }
     }
     return finish();
 }
@@ -374,7 +404,7 @@ size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(const int device, co
         return 0;
     }
     const size_t n_head_kv = dst->src[1]->ne[2];
-    const size_t budget = fattn_sj_kvarn_prefill_trellis(dst) ? fattn_sj_kvarn_prefill_trellis_budget() : fattn_sj_kvarn_prefill_budget();
+    const size_t budget = fattn_sj_kvarn_prefill_trellis(dst) ? fattn_sj_kvarn_prefill_trellis_budget() : std::max(p.reserve, fattn_sj_kvarn_prefill_budget());
     const size_t bound = std::max(p.scratch_bytes,
         std::min(budget, n_head_kv*(2*sizeof(half) + (p.i8qk ? 1 : 0))*size_t(ggml_get_op_params_i32(dst, 6))*256));
     return GGML_PAD(ggml_nbytes(dst), 128) + bound;
@@ -384,6 +414,14 @@ size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(const int device, co
 // node is planned like its unflagged copy, so the caller can route it through the separate rotation passes first).
 bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill_applies(const int device, const ggml_tensor * dst) {
     return fattn_sj_kvarn_prefill_make_plan(ggml_cuda_info().devices[device].cc, dst).ok;
+}
+
+// K and V are plain F16 here: without the slots that describe the packed cache this is an ordinary attention node
+static bool fattn_sj_prefill_amp_fa(ggml_backend_cuda_context & ctx, ggml_tensor out) {
+    for (int i = 4; i < GGML_MAX_OP_PARAMS/(int) sizeof(int32_t); ++i) {
+        ggml_set_op_params_i32(&out, i, 0);
+    }
+    return ggml_cuda_amp_fa_try(ctx, &out);
 }
 
 bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -625,7 +663,9 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             256, 256, Q->ne[1], gqa, Q->ne[3] == 1, true);
         if (plan.i8qk && ggml_cuda_fattn_i8qk_applies_f16kv(ggml_cuda_info().devices[ctx.device].cc, &out)) {
             // [I8SJ] int8 Q.K on the expanded f16 K (v1 K prep: mean smoothing + per-token scale), f16 V read in place
-            ggml_cuda_flash_attn_ext_i8qk(ctx, &out, 0, heads, (char *) scratch_ptr + plan.i8qk_offset, (half *) v.data);
+            const bool part = reserved && plan.part_bytes > 0 && offset + plan.part_offset + plan.part_bytes <= ggml_backend_buffer_get_alloc_size(dst->buffer, dst);
+            ggml_cuda_flash_attn_ext_i8qk(ctx, &out, 0, heads, (char *) scratch_ptr + plan.i8qk_offset, (half *) v.data,
+                part ? (char *) scratch_ptr + plan.part_offset : nullptr, part ? plan.part_bytes : 0);
         } else if (gqa > 8 && gqa <= 16 && ggml_cuda_fa_sparse_g16() != 0 && out.src[0]->ne[1] >= ggml_cuda_fa_sparse_g16_minq() &&
                 ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_AMPERE &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(ggml_cuda_info().devices[ctx.device].cc, &out, ggml_cuda_fa_sparse_g16(), 16)) {
@@ -640,6 +680,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2>(ctx, &out);
         } else if (hq4 == 1) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64, 1>(ctx, &out);
+        } else if (fattn_sj_prefill_amp_fa(ctx, out)) { // F32 sums, two groups of warps per block (amp-fa.cuh)
         } else if (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled()) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 4>(ctx, &out);
         } else if (gqa > 4) {
