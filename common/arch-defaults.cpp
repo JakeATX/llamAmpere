@@ -1104,6 +1104,10 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "0");
         set_if_unset("LLAMA_MOE_CACHE_PRIOR_BONUS", "0.04");
     }
+    // T=8 verify window + MTP-to-suffix-lookup tail chaining + cost-aware depth policy (single-slot nemochonk)
+    if (caps.arch == "nemochonk" && caps.single_slot) {
+        set_if_unset("LLAMA_SPEC_MTP_LOOKUP_CHAIN", "1");
+    }
     // Native ONEGRAPH CPU-split for Mistral 5 Nano (scoped strictly to np=1, single-card, layer-split)
     if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split) {
         set_if_unset("GGML_MOE_CPU_SPLIT", "1");

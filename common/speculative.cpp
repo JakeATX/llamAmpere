@@ -30,6 +30,7 @@
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-json.h"
 #include "speculative-hybrid-ngram.h"
+#include "speculative-chain.h"
 #include "speculative-occdraft.h"
 #include "speculative-lookconf.h"
 #include "speculative-dgate.h"
@@ -8465,6 +8466,12 @@ struct common_speculative {
     std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state {}; // [n_seq]
     common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 
+    // T=8 MTP-to-suffix-lookup tail chaining + online cost-aware depth policy (LLAMA_SPEC_MTP_LOOKUP_CHAIN)
+    common_spec_chain_config                    chain_cfg {};
+    std::vector<common_spec_chain_controller>   chain_state {}; // [n_seq]
+    common_speculative_impl *                   chain_impl  = nullptr;
+    int32_t                                     chain_n_min = 1;
+
     // per-round tuning log (LLAMA_SPEC_DGATE_LOG=<path>, default off), see speculative-dgate.h
     common_spec_dgate_logger dgate_log {};
 };
@@ -8510,6 +8517,9 @@ void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id
         int32_t verify_rows, float verify_ms, float draft_ms) {
     if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size()) {
         return;
+    }
+    if (spec->chain_cfg.enabled && seq_id < (llama_seq_id) spec->chain_state.size()) {
+        spec->chain_state[seq_id].observe_timing(verify_rows, (double) verify_ms, (double) draft_ms);
     }
     if (common_speculative_last_round_copy(spec, seq_id)) {
         return;
@@ -10093,6 +10103,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
         }
     }
+    if (!params.has_synth() && result->hybrid_ngram_impl != nullptr && result->hybrid_ngram.enabled) {
+        const bool is_mtp_impl =
+            result->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+            result->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        const auto ccfg = common_spec_chain_config::from_env(/*default_on=*/false);
+        if (is_mtp_impl && ccfg.enabled) {
+            result->chain_cfg   = ccfg;
+            result->chain_impl  = result->hybrid_ngram_impl;
+            result->chain_n_min = std::max<int32_t>(1, params.draft.n_min_adaptive);
+            result->chain_state.assign(n_seq, common_spec_chain_controller());
+            LOG_INF("%s: MTP-to-suffix-lookup chain (LLAMA_SPEC_MTP_LOOKUP_CHAIN): ENGAGED "
+                    "(max_draft=%d [T=%d], pre_min=%d, full_min=%d, tail_min=%d, cost_ctrl=%s, slots=%u)\n",
+                    __func__, ccfg.max_total_drafts, ccfg.max_total_drafts + 1,
+                    ccfg.pre_min_match, ccfg.pre_full_match, ccfg.tail_min_match,
+                    ccfg.cost_ctrl ? "on" : "off", n_seq);
+        }
+    }
     {
         const auto cx = common_spec_cinf_params::from_env();
         if (cx.on || cx.suffix) {
@@ -10196,6 +10223,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
     if (seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size()) {
         spec->hybrid_ngram_state[seq_id].reset();
+    }
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->chain_state.size()) {
+        spec->chain_state[seq_id].begin_request();
     }
     spec->dgate_log.flush_seq(seq_id);
 }
@@ -10639,9 +10669,70 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // T=8 MTP-to-suffix-lookup chain + cost-aware policy (single-slot MTP):
+    // Stage 1 runs pre-MTP suffix lookup (match >= 4, cost-benefit gated against EMA MTP throughput).
+    // If Stage 1 does not fire, Stage 2 caps MTP depth via the online cost-aware controller, and
+    // Stage 3 chains zero-cost lookup continuations on (history ++ id_last ++ mtp_block) up to T=8.
+    bool    chain_solo_active = false;
+    size_t  chain_solo_idx    = 0;
+    int32_t chain_hard_max    = 0;
+    if (spec->chain_impl != nullptr && spec->chain_cfg.enabled &&
+            spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
+        size_t n_chain_active = 0;
+        for (size_t i = 0; i < dparams.size() && i < spec->chain_state.size() && i < spec->hybrid_ngram_state.size(); ++i) {
+            spec->chain_state[i].active_kind = COMMON_SPEC_CHAIN_ROUND_NONE;
+            if (dparams[i].drafting) {
+                n_chain_active++;
+                chain_solo_idx = i;
+            }
+        }
+        if (n_chain_active == 1) {
+            auto & dp = dparams[chain_solo_idx];
+            auto & hs = spec->hybrid_ngram_state[chain_solo_idx];
+            auto & cs = spec->chain_state[chain_solo_idx];
+            int32_t lim = spec->chain_cfg.max_total_drafts;
+            if (dp.n_hybrid_ngram_max >= 0) {
+                lim = std::min(lim, dp.n_hybrid_ngram_max);
+            } else if (dp.n_max > 0) {
+                lim = std::min(lim, dp.n_max);
+            }
+            if (dp.n_hybrid_ngram_rs_cap > 0 && !spec->hybrid_ngram.rs_wide) {
+                lim = std::min(lim, dp.n_hybrid_ngram_rs_cap);
+            }
+            chain_hard_max = std::max<int32_t>(0, lim);
+            if (chain_hard_max > 0) {
+                chain_solo_active = true;
+                hs.active_n    = 0;
+                hs.cooled_last = false;
+                if (dp.prompt != nullptr) {
+                    llama_tokens span = cs.try_pre_lookup(spec->chain_cfg, hs.index,
+                            dp.prompt->data(), (int32_t) dp.prompt->size(), dp.id_last, chain_hard_max);
+                    if (!span.empty()) {
+                        *dp.result = std::move(span);
+                        if (dp.result_q) {
+                            dp.result_q->clear(); // exact point-mass id-match verify
+                        }
+                        dp.drafting = false;
+                        dp.round_draft_len = (int32_t) dp.result->size();
+                        spec->impl_last[chain_solo_idx] = spec->chain_impl;
+                        if (chain_solo_idx < spec->copy_state.size()) {
+                            spec->copy_state[chain_solo_idx].first_n    = 0;
+                            spec->copy_state[chain_solo_idx].first_json = false;
+                            spec->copy_state[chain_solo_idx].on_draft(0, 0);
+                        }
+                        for (auto & impl : spec->impls) {
+                            impl->on_skip_draft((llama_seq_id) chain_solo_idx, dp.pos0);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // hybrid 4-gram prompt-lookup relay: per-slot isolated 4-gram hash lookup ahead of DFlash2 / built-in MTP / DSpark.
     // On hit, proposes an AIMD-sized span directly from the slot's history with point-mass verify and skips the neural drafter.
-    if (spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
+    if (!chain_solo_active && spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
         int n_active = 0;
         for (size_t i = 0; i < dparams.size() && i < spec->hybrid_ngram_state.size(); ++i) {
             if (dparams[i].drafting) {
@@ -10922,6 +11013,21 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // Stage 2 of MTP-to-suffix-lookup chain: apply online cost-aware MTP depth cap before neural drafting.
+    bool    chain_n_max_clamped = false;
+    int32_t chain_saved_n_max   = -1;
+    if (chain_solo_active && chain_solo_idx < dparams.size() && dparams[chain_solo_idx].drafting) {
+        auto & dp = dparams[chain_solo_idx];
+        auto & cs = spec->chain_state[chain_solo_idx];
+        const int32_t n_hist   = dp.prompt != nullptr ? (int32_t) dp.prompt->size() : 0;
+        const int32_t cost_cap = cs.plan_mtp_cap(spec->chain_cfg, chain_hard_max, spec->chain_n_min, n_hist);
+        if (cost_cap > 0) {
+            chain_saved_n_max   = dp.n_max;
+            chain_n_max_clamped = true;
+            dp.n_max            = dp.n_max > 0 ? std::min(dp.n_max, cost_cap) : cost_cap;
+        }
+    }
+
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
@@ -10982,6 +11088,9 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     // these sequences failed to generate a draft
+    if (chain_n_max_clamped && chain_solo_idx < dparams.size()) {
+        dparams[chain_solo_idx].n_max = chain_saved_n_max;
+    }
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
 
@@ -11064,6 +11173,33 @@ void common_speculative_draft(common_speculative * spec) {
         }
         cs.on_draft(n_block, (int32_t) tail.size());
     }
+
+    // Stage 3 of MTP-to-suffix-lookup chain: extend MTP drafts with zero-cost suffix-lookup continuations
+    // queried against the virtual stream (history ++ id_last ++ mtp_drafts) up to T=8 on the same verify pass.
+    if (chain_solo_active && chain_solo_idx < dparams.size() &&
+            chain_solo_idx < spec->chain_state.size() && chain_solo_idx < spec->hybrid_ngram_state.size()) {
+        auto & dp = dparams[chain_solo_idx];
+        auto & hs = spec->hybrid_ngram_state[chain_solo_idx];
+        auto & cs = spec->chain_state[chain_solo_idx];
+        const bool has_copy_tail = !copy_seq.empty() && chain_solo_idx < copy_seq.size() && copy_seq[chain_solo_idx] &&
+                chain_solo_idx < spec->copy_state.size() && spec->copy_state[chain_solo_idx].n_tail > 0;
+        const bool was_copy_first = chain_solo_idx < spec->copy_state.size() && spec->copy_state[chain_solo_idx].first_n > 0;
+        if (!was_copy_first && spec->impl_last[chain_solo_idx] == spec->chain_impl && dp.result != nullptr && !dp.result->empty()) {
+            const int32_t n_mtp  = (int32_t) dp.result->size();
+            const int32_t n_hist = dp.prompt != nullptr ? (int32_t) dp.prompt->size() : 0;
+            cs.note_mtp_draft(n_mtp, n_hist);
+            if (!has_copy_tail && dp.prompt != nullptr && n_mtp < chain_hard_max) {
+                const llama_tokens tail = cs.try_tail_chain(
+                        spec->chain_cfg, hs.index,
+                        dp.prompt->data(), n_hist, dp.id_last,
+                        dp.result->data(), n_mtp, chain_hard_max);
+                if (!tail.empty()) {
+                    common_spec_chain_append_tail(*dp.result, dp.result_q, tail);
+                    dp.round_draft_len = (int32_t) dp.result->size();
+                }
+            }
+        }
+    }
 }
 
 void common_speculative_note_target_conf(common_speculative * spec, llama_seq_id seq_id, const float * p, size_t n) {
@@ -11119,6 +11255,20 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+
+        // MTP-to-suffix-lookup chain: pre-MTP lookup rounds skip neural MTP; update chain controller
+        // and notify every drafter via accept(..., is_other = true) so MTP keeps KV & hidden carry synced.
+        if (seq_id >= 0 && seq_id < (llama_seq_id) spec->chain_state.size() &&
+                spec->chain_state[seq_id].active_kind == COMMON_SPEC_CHAIN_ROUND_PRE_LOOKUP) {
+            if (seq_id < (llama_seq_id) spec->last_copy.size()) {
+                spec->last_copy[seq_id] = 1;
+            }
+            spec->chain_state[seq_id].on_accept(n_accepted, n_drafted);
+            for (auto & impl_other : spec->impls) {
+                impl_other->accept(seq_id, n_accepted, true);
+            }
+            return;
+        }
 
         // hybrid 4-gram relay: a hit round was not drafted by the neural drafter; update only the hybrid controller
         // and notify every drafter via accept(..., is_other = true) so MTP/DFlash2 keep KV & hidden carry synced
@@ -11179,6 +11329,19 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
                 n_acc_stat      = (uint16_t) acc_block;
                 n_accepted_ctrl = n_accepted_ctrl >= 0 ? std::min(n_accepted_ctrl, acc_block) : acc_block;
                 n_drafted       = n_drafted >= 0 ? std::min(n_drafted, n_block) : n_block;
+            }
+        }
+
+        if (seq_id >= 0 && seq_id < (llama_seq_id) spec->chain_state.size() &&
+                spec->chain_state[seq_id].active_kind != COMMON_SPEC_CHAIN_ROUND_NONE) {
+            int32_t mtp_block = 0;
+            int32_t mtp_acc   = 0;
+            const auto ckind = spec->chain_state[seq_id].on_accept(n_accepted, n_drafted, &mtp_block, &mtp_acc);
+            if (ckind == COMMON_SPEC_CHAIN_ROUND_MTP_TAIL) {
+                tail_round      = true;
+                n_acc_stat      = (uint16_t) mtp_acc;
+                n_accepted_ctrl = n_accepted_ctrl >= 0 ? std::min(n_accepted_ctrl, mtp_acc) : mtp_acc;
+                n_drafted       = n_drafted >= 0 ? std::min(n_drafted, mtp_block) : mtp_block;
             }
         }
 
@@ -11287,6 +11450,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
         LOG_INF("statistics occupancy draft counts: #rounds = %" PRIu64 ", #drafted = %" PRIu64 ", #cut = %" PRIu64 " (%.1f%%)\n",
                 spec->occ_rounds, spec->occ_drafted, spec->occ_cut,
                 spec->occ_drafted > 0 ? 100.0 * (double) spec->occ_cut / (double) spec->occ_drafted : 0.0);
+    }
+
+    for (size_t i = 0; i < spec->chain_state.size(); ++i) {
+        const auto & cs = spec->chain_state[i];
+        if (cs.has_activity()) {
+            LOG_INF("statistics mtp-lookup-chain: %s\n", cs.stats_summary(i).c_str());
+        }
     }
 
     for (size_t i = 0; i < spec->hybrid_ngram_state.size(); ++i) {
