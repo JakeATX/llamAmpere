@@ -934,7 +934,8 @@ bool llama_kv_tier_runtime::evaluate(
 
         const uint32_t clamped_need = std::min(std::max(groups_needed, e.mapped_groups), e.total_records);
         // Stage 2/3: the per-record metadata covers the record high-water only, so grow it before this batch writes
-        // or reads records past it.
+        // or reads records past it; if it cannot grow, this batch is refused (evaluate() returns false) and nothing
+        // runs on records the metadata does not cover.
         if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
             auto meta_fn = reinterpret_cast<kv_tier_ensure_meta_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_ensure_meta"));
             if (meta_fn && !meta_fn(e.buf, std::max(clamped_need, groups_needed))) {
@@ -1362,13 +1363,8 @@ bool llama_kv_tier_runtime::evaluate(
                 p.admit_2hit       = dec.enable_admit_2hit;
                 p.imp_lookahead    = 4;
                 p.owning_be        = be; // R5-M6: stream-scoped sync owner (no cudaDeviceSynchronize!)
+                p.meta_records     = clamped_need; // covered by begin_cutover itself, or it rolls back and stays in Stage 1
                 cutover_started = begin_fn(e.buf, &p);
-                if (cutover_started) {
-                    auto meta_fn = reinterpret_cast<kv_tier_ensure_meta_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_ensure_meta"));
-                    if (meta_fn && !meta_fn(e.buf, clamped_need)) {
-                        LLAMA_LOG_ERROR("%s: [KV-TIER] cannot grow the record metadata to %u records\n", __func__, clamped_need);
-                    }
-                }
             }
             if (reserved_host_bytes > 0) {
                 llama_kv_tier_release_host_ram(reserved_host_bytes);

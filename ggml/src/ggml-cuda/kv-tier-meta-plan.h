@@ -33,9 +33,9 @@ struct ggml_kv_tier_meta_plan {
     size_t   peak_bytes  = 0; // device bytes allocated beyond what is held now at the worst moment of the plan
 };
 
-// One layer's metadata plan. In Stage 1 (`in_stage1`) the cutover first reserves the Stage 1 high-water
-// (`mapped`) and the next evaluate() grows it to `need`; during a growth the old and the new buffer coexist until
-// the copy is done, so the peak counts both.
+// One layer's metadata plan. In Stage 1 (`in_stage1`) the cutover reserves, in one allocation, the Stage 1
+// high-water (`mapped`) and the records the batch needs (`need`). In Stage 2/3 a growth allocates the new buffer
+// while the old one is still held, until the copy is done, so the peak is the whole new buffer.
 static inline ggml_kv_tier_meta_plan ggml_kv_tier_meta_plan_layer(
         size_t heads, size_t meta_head_bytes, uint32_t records,
         bool in_stage1, uint32_t cur_cap, uint32_t mapped, uint32_t need) {
@@ -43,18 +43,16 @@ static inline ggml_kv_tier_meta_plan ggml_kv_tier_meta_plan_layer(
     if (meta_head_bytes == 0 || heads == 0 || records == 0) {
         return p;
     }
-    const size_t held = (!in_stage1 && cur_cap > 0) ? ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, cur_cap) : 0;
     if (in_stage1) {
-        const uint32_t c1 = ggml_kv_tier_meta_grow_cap(0, std::max<uint32_t>(1u, mapped), records);
-        const uint32_t c2 = ggml_kv_tier_meta_grow_cap(c1, need, records);
-        const size_t   b1 = ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, c1);
-        const size_t   b2 = ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, c2);
-        p.final_cap   = c2;
-        p.final_bytes = b2;
-        p.new_bytes   = b2;
-        p.peak_bytes  = (c2 > c1) ? (b1 + b2) : b1;
+        const uint32_t c = ggml_kv_tier_meta_grow_cap(0, std::max<uint32_t>(1u, std::max(mapped, need)), records);
+        const size_t   b = ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, c);
+        p.final_cap   = c;
+        p.final_bytes = b;
+        p.new_bytes   = b;
+        p.peak_bytes  = b;
         return p;
     }
+    const size_t held = cur_cap > 0 ? ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, cur_cap) : 0;
     const uint32_t c2 = ggml_kv_tier_meta_grow_cap(cur_cap, need, records);
     p.final_cap   = c2;
     p.final_bytes = c2 > 0 ? ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, c2) : 0;

@@ -1709,6 +1709,11 @@ static bool kv_tier_meta_reserve(kv_tier_buffer * b, uint32_t need_records) {
     if (!grow) {
         return true;
     }
+    // TEST-ONLY (off unless set): GGML_KV_TIER_TEST_FAIL_META=1 makes every metadata growth fail, to check that a
+    // failed growth rolls a cutover back and refuses the batch instead of letting kernels read past the metadata.
+    if (const char * f = getenv("GGML_KV_TIER_TEST_FAIL_META"); f && atoi(f) != 0) {
+        return false;
+    }
     ggml_cuda_set_device(b->device);
     CUDA_CHECK(cudaDeviceSynchronize());
     for (auto & e : b->tensors) {
@@ -3772,6 +3777,11 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     // R4-M6: Report total pinned host RAM including unified OS-page-aligned ahead mirror/applied/ctl buffer!
     out->pinned_host_bytes = b->host_bytes + b->ahead_host_bytes;
     out->meta_vram_bytes   = b->meta_pool_bytes + b->stage_buf_bytes;
+    for (const auto & e : b->tensors) {
+        if (e->meta_rec != nullptr) {
+            out->meta_vram_bytes += ggml_kv_tier_meta_buf_bytes(b->type->spec.heads_local, b->type->spec.meta_head_bytes, e->meta_cap);
+        }
+    }
     out->evac_done_bytes   = b->evac_done_bytes;
     out->evac_total_bytes  = b->evac_total_bytes;
     out->graph_generation  = g_kv_tier_gen.load(std::memory_order_acquire);
@@ -4091,8 +4101,9 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
     }
     b->meta_pool_bytes = meta_total;
     CUDA_CHECK(cudaMemset(b->meta_pool, 0, meta_total));
-    // Per-record metadata for the records written so far (the Stage 1 high-water); grown later with the high-water.
-    if (!kv_tier_meta_reserve(b, std::max<uint32_t>(1u, b->stage1_mapped_groups))) {
+    // Per-record metadata for the records written so far (the Stage 1 high-water) and the ones this batch needs, so no
+    // kernel can index past it; if it cannot be allocated, the cutover is rolled back and Stage 1 is kept.
+    if (!kv_tier_meta_reserve(b, std::max<uint32_t>(1u, std::max(b->stage1_mapped_groups, params->meta_records)))) {
         return rollback();
     }
 

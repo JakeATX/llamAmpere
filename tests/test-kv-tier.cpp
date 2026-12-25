@@ -113,11 +113,17 @@ static void test_meta_plan_matches_reserve() {
         CHECK(p.final_cap == 256);
         CHECK(p.new_bytes == 256 * H * MB && p.peak_bytes == 256 * H * MB);
     }
-    {   // cutover reserves the high-water (256), then the batch grows it to 300: both buffers coexist
+    {   // cutover with Stage 1 high-water 256 and a batch needing 300: one 512-record buffer, all of it in the peak
         const auto p = ggml_kv_tier_meta_plan_layer(H, MB, R, true, 0, 256, 300);
         CHECK(p.final_cap == 512);
         CHECK(p.new_bytes == 512 * H * MB);
-        CHECK(p.peak_bytes == (256 + 512) * H * MB);
+        CHECK(p.peak_bytes == 512 * H * MB);
+    }
+    {   // Stage 2/3 growth 512 -> need 900: x1.5 = 768 < 900 -> 1024; peak = the whole new buffer (old still held)
+        const auto p = ggml_kv_tier_meta_plan_layer(H, MB, R, false, 512, 0, 900);
+        CHECK(p.final_cap == 1024);
+        CHECK(p.new_bytes == (1024 - 512) * H * MB);
+        CHECK(p.peak_bytes == 1024 * H * MB);
     }
     {   // no per-record metadata on this spec: nothing
         const auto p = ggml_kv_tier_meta_plan_layer(H, 0, R, true, 0, 256, 300);
@@ -739,6 +745,7 @@ using fn_first_ranges   = void (*)(const size_t *, const size_t *, int);
 using fn_buft           = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, const llama_kv_tier_spec *);
 using fn_get_stats      = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
 using fn_set_reserve    = bool (*)(ggml_backend_buffer_t, size_t);
+using fn_ensure_meta    = bool (*)(ggml_backend_buffer_t, uint32_t);
 using fn_estimate_bytes = bool (*)(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, llama_kv_tier_budget_est *);
 using fn_map_groups     = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
 using fn_extend_s2_vmm  = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
@@ -771,6 +778,7 @@ struct cuda_tier_procs {
     fn_buft           get_buft       = nullptr;
     fn_get_stats      get_stats      = nullptr;
     fn_set_reserve    set_reserve    = nullptr;
+    fn_ensure_meta    ensure_meta    = nullptr;
     fn_estimate_bytes estimate_bytes = nullptr;
     fn_map_groups     map_groups     = nullptr;
     fn_extend_s2_vmm  extend_s2_vmm  = nullptr;
@@ -842,6 +850,7 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
         p.update_pol     = reinterpret_cast<fn_update_pol>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_update_policy"));
         p.shrink_slots   = reinterpret_cast<fn_shrink_slots>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_shrink_slots"));
         p.reset          = reinterpret_cast<fn_reset>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_reset_to_stage1"));
+        p.ensure_meta    = reinterpret_cast<fn_ensure_meta>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_ensure_meta"));
         p.unbind_scores  = reinterpret_cast<fn_unbind_scores>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_unbind_scores"));
         p.test_resolve   = reinterpret_cast<fn_test_resolve>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_resolve"));
         p.test_capture   = reinterpret_cast<fn_test_capture>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_capture_replay"));
@@ -877,6 +886,82 @@ static void fill_deterministic(std::vector<uint8_t> & buf, uint32_t seed) {
         x ^= x << 5;
         buf[i] = uint8_t(x & 0xFFu);
     }
+}
+
+// A failed per-record metadata reserve must roll the cutover back (Stage 1 kept, data intact), and a failed growth in
+// Stage 2/3 must report failure (so evaluate() refuses the batch) without changing what is covered.
+static void test_cuda_meta_reserve_failure_rolls_back(const cuda_tier_procs & p) {
+    printf("[META] per-record metadata reserve failure: cutover rollback and refused growth\n");
+    if (!p.ensure_meta) { CHECK(false); return; }
+    const uint32_t n_records = 1024;          // > 256 so a growth past the first reserve exists
+    const uint32_t heads     = 2;
+    const size_t   stride    = 128 * 1024;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_qsa(heads, stride);
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    if (!buft) return;
+    ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true });
+    ggml_tensor * t0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(size_t(n_records) * stride));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+    if (!buf) { ggml_free(ctx); return; }
+    const uint32_t used = 8;                  // records written in Stage 1
+    CHECK(p.map_groups(buf, used, nullptr));
+    std::vector<uint8_t> ref(size_t(used) * stride), chk(size_t(used) * stride);
+    fill_deterministic(ref, 303);
+    ggml_backend_tensor_set(t0, ref.data(), 0, ref.size());
+
+    llama_kv_tier_stats st{};
+    CHECK(p.get_stats(buf, &st));
+    const uint32_t mapped = st.mapped_groups;
+
+    llama_kv_tier_cutover_params cp{};
+    cp.target_hot_units = 64;
+    cp.stage_units      = 0;
+    cp.sink_units       = 1;
+    cp.protect          = 1;
+    cp.n_sealed_records = used;
+    cp.meta_records     = used;
+
+    // 1. the reserve fails -> begin_cutover fails and the buffer stays in Stage 1 with its data
+    setenv("GGML_KV_TIER_TEST_FAIL_META", "1", 1);
+    CHECK(!p.begin(buf, &cp));
+    unsetenv("GGML_KV_TIER_TEST_FAIL_META");
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+    CHECK(!st.use_device_map);
+    CHECK(st.meta_vram_bytes == 0);
+    ggml_backend_tensor_get(t0, chk.data(), 0, chk.size());
+    CHECK(std::memcmp(chk.data(), ref.data(), ref.size()) == 0);
+
+    // 2. without the failure the same cutover starts and covers max(high-water, the batch's need)
+    CHECK(p.begin(buf, &cp));
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+    const uint32_t cap0 = ggml_kv_tier_meta_grow_cap(0, std::max<uint32_t>(1u, std::max(mapped, used)), n_records);
+    const size_t   per  = ggml_kv_tier_meta_buf_bytes(heads, spec.meta_head_bytes, cap0);
+    const size_t   meta_s2 = st.meta_vram_bytes;
+    CHECK(meta_s2 >= per);
+    CHECK(p.ensure_meta(buf, cap0));          // already covered: no growth
+
+    // 3. a growth that fails is reported (evaluate() then refuses the batch) and leaves the coverage unchanged
+    if (cap0 < n_records) {
+        setenv("GGML_KV_TIER_TEST_FAIL_META", "1", 1);
+        CHECK(!p.ensure_meta(buf, cap0 + 1));
+        unsetenv("GGML_KV_TIER_TEST_FAIL_META");
+        CHECK(p.get_stats(buf, &st));
+        CHECK(st.meta_vram_bytes == meta_s2);
+        // and the same growth succeeds without the failure: the buffer grows to the planned capacity
+        CHECK(p.ensure_meta(buf, cap0 + 1));
+        CHECK(p.get_stats(buf, &st));
+        const uint32_t cap1 = ggml_kv_tier_meta_grow_cap(cap0, cap0 + 1, n_records);
+        CHECK(st.meta_vram_bytes == meta_s2 - per + ggml_kv_tier_meta_buf_bytes(heads, spec.meta_head_bytes, cap1));
+    } else {
+        printf("  (Stage 1 mapped every record: growth case not reachable here)\n");
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
 }
 
 static void test_cuda_inplace_3stage_lifecycle(const cuda_tier_procs & p) {
@@ -4011,6 +4096,7 @@ int main() {
     const proc_load_status lstat = load_cuda_tier_procs(procs);
     if (lstat == proc_load_status::OK) {
         printf("CUDA VMM device detected (%s): running GPU 3-stage tests...\n", ggml_backend_dev_name(procs.dev));
+        test_cuda_meta_reserve_failure_rolls_back(procs);
         test_cuda_inplace_3stage_lifecycle(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);

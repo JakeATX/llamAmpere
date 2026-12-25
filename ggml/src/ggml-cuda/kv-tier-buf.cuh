@@ -72,6 +72,7 @@ struct ggml_kv_tier_cutover_params {
     bool           admit_2hit       = false; // enable 2-hit admission filter
     uint32_t       imp_lookahead    = 4;     // K lookahead window for imp16 victim selection
     ggml_backend_t owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
+    uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
 };
 
 struct ggml_kv_tier_stats {
