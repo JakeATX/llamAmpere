@@ -21774,6 +21774,43 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     return m.end - i - 1;
 }
 
+// gate + up + GLU of 2 to 8 rows in one launch of amp-mt: the generic fusion of several rows is off by default. GGML_CUDA_AMP_MT_GLU=0: two
+// mat-muls and the GLU node. Returns the nodes to skip after i.
+static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GLU"); return !e || !e[0] || atoi(e) != 0; }();
+    if (!enabled || i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 2]->op != GGML_OP_GLU ||
+            !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a = cgraph->nodes[i];
+    const ggml_tensor * b = cgraph->nodes[i + 1];
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (a->src[1]->ne[1] < 2 || !((gate == a && up == b) || (gate == b && up == a)) || !ggml_cuda_should_fuse_mul_mat(up, gate, glu) ||
+            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
+        return 0;
+    }
+    for (const ggml_tensor * mm : { gate, up }) {
+        const ggml_tensor * w = mm->src[0];
+        if (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_cuda_amp_plain_weight(w) ||
+                !ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1])) {
+            return 0;
+        }
+    }
+    // glu may lie on the bytes of the activation: the launch reads the quantized copy, made before it
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.gate      = gate->src[0];
+    fusion.glu_op    = ggml_get_glu_op(glu);
+    fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
+    if (!ggml_cuda_amp_mt_try(ctx, up->src[0], up->src[1], glu, &fusion)) {
+        return 0;
+    }
+    ctx.fusion_stats.mul_mat_glu++;
+    return 2;
+}
+
 // gate + up + SWIGLU of one row whose weights are two different K-quant types: the generic GLU fusion wants one type.
 // Returns the nodes to skip after i.
 static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -22906,6 +22943,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_glu = ggml_cuda_try_fuse_amp_glu(*cuda_ctx, cgraph, i);
         if (n_glu > 0) {
             return n_glu;
+        }
+        const int n_mt_glu = ggml_cuda_try_fuse_amp_mt_glu(*cuda_ctx, cgraph, i);
+        if (n_mt_glu > 0) {
+            return n_mt_glu;
         }
         const int n_amp = ggml_cuda_try_fuse_amp_group(*cuda_ctx, cgraph, i);
         if (n_amp > 0) {
