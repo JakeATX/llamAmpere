@@ -1,6 +1,7 @@
 // See amp-fa.cuh and amp-fa-kernel.cuh.
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
+#include "amp-fa8.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
 
@@ -92,6 +93,15 @@ static int amp_fa_sums(const int device) {
     return pick >= 0 ? pick : amp_fa_half_rate(device) ? AMP_FA_SUMS_HALF_RATE : 0;
 }
 
+// Q K^T in int8 (amp-fa8-kernel.cuh). GGML_CUDA_AMP_FA_I8=1 on, not set or 0: F16 products
+static bool amp_fa_i8() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_I8");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+
 template <int D, int SUMS>
 static void amp_fa_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
     using namespace amp_fa;
@@ -130,16 +140,46 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
     amp_fa_flags<BN><<<dim3(n_qt, (a.n_kv + 255)/256, 1), dim3(32, 8, 1), 256/BN*sizeof(uint32_t), stream>>>(a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
     CUDA_CHECK(cudaGetLastError());
     const dim3 grid(n_qt, heads, a.segs);
-    switch (sums) {
-        case 0:  amp_fa_launch<D, 0>(ctx, a, grid); break;
-        case 1:  amp_fa_launch<D, 1>(ctx, a, grid); break;
-        case 2:  amp_fa_launch<D, 2>(ctx, a, grid); break;
-        case 3:  amp_fa_launch<D, 3>(ctx, a, grid); break;
-        default: amp_fa_launch<D, 4>(ctx, a, grid); break;
+    if (a.q_scale != nullptr) {
+        ggml_cuda_amp_fa8_launch(ctx, a, D, sums, grid);
+    } else {
+        switch (sums) {
+            case 0:  amp_fa_launch<D, 0>(ctx, a, grid); break;
+            case 1:  amp_fa_launch<D, 1>(ctx, a, grid); break;
+            case 2:  amp_fa_launch<D, 2>(ctx, a, grid); break;
+            case 3:  amp_fa_launch<D, 3>(ctx, a, grid); break;
+            default: amp_fa_launch<D, 4>(ctx, a, grid); break;
+        }
     }
     if (a.segs > 1) {
         amp_fa_merge<D><<<(unsigned) (((int64_t) a.n_q*heads + 7)/8), dim3(32, 8, 1), 0, stream>>>(a, heads);
         CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+// 8-bit rows of Q and K, then the attention, for as many heads of K at a time as fit into the pool memory it may take
+template <int D>
+static void amp_fa8_run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int heads, const int sums) {
+    static const size_t limit = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_I8_MIB"); // pool memory for the 8-bit rows
+        return (size_t) (e && atoi(e) > 0 ? atoi(e) : 64) << 20;
+    }();
+    const int hkv = heads/a.gqa;
+    int nh = hkv, runs = 1; // even runs
+    while (nh > 1 && ggml_cuda_amp_fa8_rows::bytes(D, a.n_kv, a.n_q, nh, a.gqa) > limit) {
+        ++runs;
+        nh = (hkv + runs - 1)/runs;
+    }
+    ggml_cuda_pool_alloc<char> pool(ctx.pool(), ggml_cuda_amp_fa8_rows::bytes(D, a.n_kv, a.n_q, nh, a.gqa));
+    const ggml_cuda_amp_fa8_rows rows(pool.get(), D, a.n_kv, a.n_q, nh, a.gqa);
+    for (int h = 0; h < hkv; h += nh) {
+        const int m = std::min(nh, hkv - h);
+        amp_fa_args b = a;
+        b.K   = a.K + h*a.k_nb2;
+        b.Q   = a.Q + (int64_t) h*a.gqa*a.q_nb2;
+        b.V   = a.V + h*a.v_nb2;
+        b.dst = a.dst + (int64_t) h*a.gqa*a.dst_h;
+        amp_fa_run<D>(ctx, ggml_cuda_amp_fa8_prep(ctx, b, rows, D, m), m*a.gqa, sums);
     }
 }
 
@@ -186,7 +226,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (al % 16 != 0) {
         return false;
     }
-    const int sums = amp_fa_sums(ctx.device);
+    const int  sums = amp_fa_sums(ctx.device);
+    const bool i8   = amp_fa_i8() && T*n_kv >= (1 << 20); // small launches do not pay for the rotation
     for (int64_t s = 0; s < ns; ++s) {
         amp_fa_args a{};
         a.Q     = (const char *) Q->data + s*Q->nb[3];
@@ -207,12 +248,16 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.n_kv  = (int) n_kv;
         a.gqa   = (int) (H/Hkv);
         a.scale = scale;
-        D == 64 ? amp_fa_run<64>(ctx, a, (int) H, sums) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H, sums) : amp_fa_run<256>(ctx, a, (int) H, sums);
+        if (i8) {
+            D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums) : amp_fa8_run<256>(ctx, a, (int) H, sums);
+        } else {
+            D == 64 ? amp_fa_run<64>(ctx, a, (int) H, sums) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H, sums) : amp_fa_run<256>(ctx, a, (int) H, sums);
+        }
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells, sums %d); GGML_CUDA_AMP_FA=0 turns it off\n",
-                (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, sums);
+        GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells, sums %d%s); GGML_CUDA_AMP_FA=0 turns it off\n",
+                (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, sums, i8 ? ", Q K^T in int8" : "");
     }
     return true;
 }

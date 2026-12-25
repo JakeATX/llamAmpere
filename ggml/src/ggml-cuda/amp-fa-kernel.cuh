@@ -29,6 +29,9 @@ struct amp_fa_args {
     int             segs;    // the key tiles of a row are split into this many blocks (blockIdx.z); above 1 the blocks write partial sums
     float         * part;    // [D, heads, n_q, segs]: sums of P V, not divided
     float2        * part_ml; // [heads, n_q, segs]: exponent of the row maximum, sum of P
+    const float   * q_scale; // amp-fa8-kernel.cuh, Q and K are rows of D 8-bit values: [n_q, heads], with scale log2(e)
+    const float   * k_scale; // [n_kv, heads of K]
+    const float   * k_bias;  // [n_kv, heads], added to the product
 };
 
 namespace amp_fa {
