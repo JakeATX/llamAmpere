@@ -1,6 +1,7 @@
 // See amp-mm.cuh. amp-mm-kernel.cuh is instantiated here only.
 #include "amp-mm.cuh"
 #include "amp-mm-kernel.cuh"
+#include "amp-mm2.cuh"
 #include "ggml-defaults.h"
 
 #include <atomic>
@@ -49,7 +50,9 @@ bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_m
     a.n     = (int) p.n;
     a.K     = (int) p.K;
     a.panel = 8;
-    if (p.type == GGML_TYPE_Q4_K) {
+    if (ggml_cuda_amp_mm2_launch(ctx.device, p.type, a, stream)) {
+        // done
+    } else if (p.type == GGML_TYPE_Q4_K) {
         amp_mm_launch<amp_mm_q4_k>(a, stream);
     } else {
         amp_mm_launch<amp_mm_q5_k>(a, stream);
