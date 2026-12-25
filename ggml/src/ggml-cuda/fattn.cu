@@ -5685,7 +5685,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
 
-    // SM 8.6 Tensor Core Q8_0 / Q4_0 KV decode attention (D=128, g*T <= 32, GGML_CUDA_FATTN_Q8_TC=1)
+    // SM 8.6 Tensor Core Q8_0 / Q4_0 KV decode attention (heads of 128 and 256, GGML_CUDA_FATTN_Q8_TC=0 off)
     if (ggml_cuda_fattn_q8_tc_try(ctx, dst)) {
         return;
     }
