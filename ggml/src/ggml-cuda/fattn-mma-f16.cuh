@@ -459,7 +459,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
                     const unsigned int smem_off = swizzle_bytes<swz, half2>(i, k*h2_per_chunk, stride_tile);
-                    if (i_KV >= 0) {
+                    if (indices == nullptr || i_KV >= 0) { // without indices the compiler must not see a zero row
                         cp_async_cg_16<preload>(tile_KV_32 + smem_off, KV + i_KV*stride_KV + k*h2_per_chunk);
                     } else {
                         *(uint4 *) ((char *) tile_KV + smem_off) = uint4{};
@@ -504,7 +504,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
                         src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
                     } else if (!oob_check || i < i_sup) {
                         const int64_t i_KV = indices ? indices[i] : k_VKQ_0 + i;
-                        src = i_KV >= 0 ? KV + i_KV*stride_KV + k*h2_per_chunk : zero;
+                        src = indices == nullptr || i_KV >= 0 ? KV + i_KV*stride_KV + k*h2_per_chunk : zero;
                     } else {
                         src = zero;
                     }
@@ -2347,7 +2347,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
             }
         } else if constexpr (nstages <= 1) {
-            const int k0_diff = k0_stop - k0_start;
+            // the width as a constant: for heads of 512 the compiler does not see that every tile is equally wide and keeps all loop variants of the loader
+            const int k0_diff = (DKQ/2) % nbatch_K2 == 0 ? nbatch_K2 : k0_stop - k0_start;
             constexpr bool use_cp_async = nstages == 1;
             flash_attn_ext_f16_load_tile<stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, use_sparse ? indices : tile_idx_cur);
@@ -2876,11 +2877,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
             }
         } else if constexpr (nstages <= 1) {
-            const int i0_diff = i0_stop - i0_start;
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_ext_f16_load_tile<stride_tile_V, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, use_sparse ? indices : tile_idx_cur);
+                    (V_h2 + i0_start/2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, use_sparse ? indices : tile_idx_cur);
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
