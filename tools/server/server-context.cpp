@@ -12,6 +12,7 @@
 #include "server-warm-stagger.h"
 #include "server-chunkstall.h"
 #include "server-cb.h"
+#include "server-draft-cap.h"
 #include "server-park.h"
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
@@ -4338,6 +4339,8 @@ private:
     server_chunkstall             chunkstall = server_chunkstall::from_env();
     // CB-ONECARD-96U (LLAMA_SERVER_CB=1, default off): KV budget admission + FIFO wait queue + draft gate, see server-cb.h
     server_cb                     cb = server_cb::from_env();
+    // Multi-user concurrent draft-slot cap & verify-token scheduler (LLAMA_SERVER_MAX_DRAFT_SLOTS; 0 = kill switch)
+    server_draft_cap              draft_cap = server_draft_cap::from_env();
     int64_t                       cb_t_log_us = 0;
     int32_t                       chunkstall_round_writer_rows = 0; // this round's writer rows (set by pre_decode)
     int32_t                       chunkstall_round_prompt_rows = 0; // this round's prompt rows (set by pre_decode)
@@ -12194,6 +12197,71 @@ private:
             if (!verify_budget_logged) {
                 SRV_INF("cached concurrent row budget: capacity = %d, slots = %zu\n", verify_capacity, generating.size());
                 verify_budget_logged = true;
+            }
+        }
+
+        // Concurrent draft-slot cap & budgeted verify-token scheduler (LLAMA_SERVER_MAX_DRAFT_SLOTS; 0 = kill switch).
+        // Prevents multi-user speculative verify batch explosion while keeping non-drafting slots advancing via
+        // compact 0-draft plain batched steps (exact lossless, zero starvation).
+        if (spec != nullptr && generating.size() > 1) {
+            const bool auto_moe_sweet_spot =
+                ctx_tgt != nullptr &&
+                !ggml_defaults_legacy() &&
+                llama_context_og_active(ctx_tgt) &&
+                llama_context_nano_b1_eligible(ctx_tgt);
+
+            std::vector<server_draft_cap_slot_req> cap_reqs;
+            cap_reqs.reserve(generating.size());
+            const int32_t spec_n_max_cap = common_speculative_n_max(spec.get());
+            for (auto * slot : generating) {
+                int32_t wish = std::max<int32_t>(0, std::min<int32_t>(slot->get_n_draft_max(), spec_n_max_cap));
+                if (slot->spec_draft.empty() && wish > 0) {
+                    if (spec_adapt_ctrl::enabled()) {
+                        if (!slot->spec_adapt.active()) {
+                            slot->spec_adapt.reset(spec_n_max_cap);
+                        }
+                        wish = std::min(wish, slot->spec_adapt.pick());
+                    } else if (server_rtb_costdepth()) {
+                        const int d = rtb_depth_pick(*slot);
+                        if (d > 0) {
+                            wish = std::min(wish, d);
+                        }
+                    }
+                }
+                if (!cb_spec_ok && slot->spec_draft.empty() && !slot->spec_smpl_after_verify && slot->spec_replay_prefix.empty()) {
+                    wish = 0;
+                }
+                server_draft_cap_slot_req req;
+                req.slot_id         = slot->id;
+                req.requested_draft = wish;
+                req.retained_draft  = slot->spec_draft.empty() ? -1 : (int32_t) slot->spec_draft.size();
+                req.existing_cap    = draft_budget[slot->id];
+                if (slot->spec_adapt.active()) {
+                    req.accept_prob = slot->spec_adapt.p;
+                } else {
+                    slot->verify_budget_accept.resize(spec_n_max_cap, 0.85);
+                    req.accept_prob = slot->verify_budget_accept;
+                }
+                cap_reqs.push_back(std::move(req));
+            }
+
+            const auto cap_plan = draft_cap.plan(cap_reqs, auto_moe_sweet_spot);
+            if (cap_plan.engaged) {
+                for (size_t i = 0; i < generating.size(); ++i) {
+                    if (cap_plan.draft_limits[i] >= 0) {
+                        const int32_t sid = generating[i]->id;
+                        draft_budget[sid] = draft_budget[sid] >= 0
+                            ? std::min(draft_budget[sid], cap_plan.draft_limits[i])
+                            : cap_plan.draft_limits[i];
+                    }
+                }
+                if (!draft_cap.logged) {
+                    SRV_INF("[DRAFT-CAP] multi-user concurrent draft cap active: max_draft_slots=%d max_verify_tokens=%d policy=%s (active=%zu drafting=%d verify_rows=%d; kill switch LLAMA_SERVER_MAX_DRAFT_SLOTS=0)\n",
+                            cap_plan.effective_slot_cap, cap_plan.effective_token_cap,
+                            server_draft_cap::policy_name(draft_cap.cfg.policy),
+                            generating.size(), cap_plan.n_drafting_slots, cap_plan.total_verify_tokens);
+                    draft_cap.logged = true;
+                }
             }
         }
 
