@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
@@ -42,6 +43,8 @@ ggml_type ai4_v3_parse_type(const char * name) {
     if (strcasecmp(name, "ait4_u2_512") == 0 || strcasecmp(name, "ait4u2_512") == 0)   return GGML_TYPE_AIT4_U2_512;
     if (strcasecmp(name, "ait4_u") == 0 || strcasecmp(name, "ait4u") == 0)             return GGML_TYPE_AIT4_U;
     if (strcasecmp(name, "ait5_u") == 0 || strcasecmp(name, "ait5u") == 0)             return GGML_TYPE_AIT5_U;
+    if (strcasecmp(name, "ait5v_u2_512") == 0 || strcasecmp(name, "ait5vu2_512") == 0 ||
+        strcasecmp(name, "ait5v") == 0)                                              return GGML_TYPE_AIT5V_U2_512;
     if (strcasecmp(name, "ai65nl") == 0 || strcasecmp(name, "ai6.5nl") == 0)          return GGML_TYPE_AI65NL;
     if (strcasecmp(name, "ai8h") == 0)                                                return GGML_TYPE_AI8H;
     if (strcasecmp(name, "q8_0") == 0)                                                return GGML_TYPE_Q8_0;
@@ -85,6 +88,7 @@ bool ai4_v3_is_v3_type(ggml_type type) {
            type == GGML_TYPE_AIF35_V3 ||
            type == GGML_TYPE_AIF35_V3_128 ||
            ai4_v3_is_aitk_type(type) ||
+           type == GGML_TYPE_AIT5V_U2_512 ||
            type == GGML_TYPE_AI65NL ||
            type == GGML_TYPE_AI8H;
 }
@@ -3449,6 +3453,10 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (!W || !dst || M <= 0 || K <= 0) return false;
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);
     if (need == 0 || dst_nbytes != need) return false;
+
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes);
+    }
 
     if (!ai4_v3_is_v3_type(type)) {
         const struct ggml_type_traits * tt = ggml_get_type_traits(type);

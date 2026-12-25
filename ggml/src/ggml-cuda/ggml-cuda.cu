@@ -154,6 +154,7 @@
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/aif25v3.cuh"
 #include "ggml-cuda/aif35v3.cuh"
+#include "ggml-cuda/ait5v.cuh"
 #include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/moe-sparse-down.cuh"
 #include "ggml-cuda/moe-fused-relu2-q8.cuh"
@@ -161,6 +162,7 @@
 #include "ggml-cuda/ai5-verify-fast.cuh"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-ait5v.h"
 #include "ggml-cuda/nvfp4moe.cuh"
 #include "ggml-cuda/nvfp4-planar.cuh"
 #include "ggml-cuda/nvfp4moe-split.cuh"
@@ -5914,6 +5916,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    if (ggml_is_ait5v(src0->type)) {
+        GGML_CUDA_PATH_FAM("ait5v", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_op_mul_mat_ait5v(ctx, src0, src1, dst);
+        return;
+    }
+
     if (src0->type == GGML_TYPE_AIF25_U || src0->type == GGML_TYPE_AIF25_U2 || src0->type == GGML_TYPE_AIF175_U2 || src0->type == GGML_TYPE_AIF25_U2_512) {
         GGML_CUDA_PATH_FAM("aif25:entry", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_aif25(ctx, src0, src1, dst);
@@ -6265,6 +6273,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     if (ggml_is_aif35_v3(src0->type)) {
         return ggml_cuda_aif35_v3_id_needs_sync(cc, src0->type);
     }
+    if (ggml_is_ait5v(src0->type)) {
+        return ggml_cuda_ait5v_id_needs_sync(cc, src0->type);
+    }
     if (src0->type == GGML_TYPE_AI65NL) {
         return ggml_cuda_ai65nl_id_needs_sync(cc, dst);
     }
@@ -6412,6 +6423,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (ggml_is_aif35_v3(src0->type)) {
         GGML_CUDA_PATH_FAM("aif35-v3", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_aif35_v3(ctx, dst);
+        return;
+    }
+    if (ggml_is_ait5v(src0->type)) {
+        GGML_CUDA_PATH_FAM("ait5v", "mul_mat_id", src0, ne2);
+        ggml_cuda_op_mul_mat_id_ait5v(ctx, dst);
         return;
     }
     if (src0->type == GGML_TYPE_AI65NL) {
@@ -28726,6 +28742,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (ggml_is_aif35_v3(a->type)) {
                     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
                     return ggml_cuda_aif35_v3_supported(op, cc);
+                }
+                if (ggml_is_ait5v(a->type)) {
+                    const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                    return ggml_cuda_ait5v_supported(op, cc);
                 }
                 if (a->type == GGML_TYPE_AIF25_U || a->type == GGML_TYPE_AIF25_U2 || a->type == GGML_TYPE_AIF175_U2 || a->type == GGML_TYPE_AIF25_U2_512) {
                     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;

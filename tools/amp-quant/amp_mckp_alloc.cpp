@@ -66,7 +66,8 @@ static bool is_u2_640_type(ggml_type t) {
 }
 
 static bool is_u2_512_type(ggml_type t) {
-    return t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIT4_U2_512;
+    return t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIT3_U2_512 ||
+           t == GGML_TYPE_AIT4_U2_512 || t == GGML_TYPE_AIT5V_U2_512;
 }
 
 // Role-based sensitivity prior used ONLY when direct probe measurements are absent (e.g. --no-probe).
@@ -359,6 +360,7 @@ double amp_format_eff_bpw(ggml_type type) {
         case GGML_TYPE_AIT4_U2_512:  return 4.03125;
         case GGML_TYPE_AIT4_U:       return 4.1250;
         case GGML_TYPE_AIT5_U:       return 5.1250;
+        case GGML_TYPE_AIT5V_U2_512: return 5.03125;
         case GGML_TYPE_Q6_K:         return 6.5625;
         case GGML_TYPE_AI65NL:       return 6.6250;
         case GGML_TYPE_Q8_0:         return 8.5000;
@@ -427,7 +429,8 @@ AmpFmtPolicy amp_fmt_policy(ggml_type type, const std::string & arch, int64_t K)
     }
     // 512-K shared-header formats (128=AIT2_U2_512, 129=AIT3_U2_512, 130=AIT4_U2_512):
     // qualified whenever K % 512 == 0 (or K <= 0 shape-agnostic); dead/incompatible otherwise (never degrade to 115/116/117).
-    if (type == GGML_TYPE_AIT2_U2_512 || type == GGML_TYPE_AIT3_U2_512 || type == GGML_TYPE_AIT4_U2_512) {
+    if (type == GGML_TYPE_AIT2_U2_512 || type == GGML_TYPE_AIT3_U2_512 ||
+        type == GGML_TYPE_AIT4_U2_512 || type == GGML_TYPE_AIT5V_U2_512) {
         if (K > 0 && (K % 512) != 0) {
             return AMP_FMT_DEAD;
         }
@@ -1082,6 +1085,7 @@ AmpAllocResult amp_allocate_mixed_precision(
         GGML_TYPE_AIT3_U2_512,
         GGML_TYPE_AIF35_V3,
         GGML_TYPE_AIT4_U2_512,
+        GGML_TYPE_AIT5V_U2_512,
         GGML_TYPE_AIT5_U,
         GGML_TYPE_AI65NL,
     };
@@ -1202,6 +1206,7 @@ AmpAllocResult amp_allocate_mixed_precision(
             case GGML_TYPE_AIT4_U2:
             case GGML_TYPE_AIT4_U2_512:  base_rel = 0.46; break;
             case GGML_TYPE_AIT4_U:       base_rel = 0.42; break;
+            case GGML_TYPE_AIT5V_U2_512: base_rel = 0.110; break;
             case GGML_TYPE_AIT5_U:       base_rel = 0.115; break;
             case GGML_TYPE_Q6_K:         base_rel = 0.036; break;
             case GGML_TYPE_AI65NL:       base_rel = 0.024; break;

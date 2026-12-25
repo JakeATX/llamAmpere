@@ -32,6 +32,7 @@ AmpFloorFmt amp_floor_fmt(ggml_type type) {
         case GGML_TYPE_AIT4_U2_512:  set(23.41, true); break;
         case GGML_TYPE_AIT4_U2:      set(23.41, true); break;
         case GGML_TYPE_AIT4_U:       set(23.80, true); f.measured = false; break;
+        case GGML_TYPE_AIT5V_U2_512: set(29.63, true); break;
         case GGML_TYPE_AIT5_U:       set(29.53, true); break;
         case GGML_TYPE_AI65NL:       set(36.32, false); break;
         case GGML_TYPE_AI8H:         set(45.62, false); break;
@@ -110,7 +111,8 @@ ggml_type amp_scalar_sketch_twin(ggml_type type, int64_t K) {
         case GGML_TYPE_AIT3_U2: case GGML_TYPE_AIT3_U2_512: case GGML_TYPE_AIT3_U: t = GGML_TYPE_Q3_K; break;
         case GGML_TYPE_AIF35_V3: case GGML_TYPE_AIF35_V3_128:
         case GGML_TYPE_AIT4_U2: case GGML_TYPE_AIT4_U2_512: case GGML_TYPE_AIT4_U: t = GGML_TYPE_Q4_K; break;
-        case GGML_TYPE_AIT5_U: t = GGML_TYPE_Q5_K; break;
+        case GGML_TYPE_AIT5_U:
+        case GGML_TYPE_AIT5V_U2_512: t = GGML_TYPE_Q5_K; break;
         default: return GGML_TYPE_COUNT;
     }
     if (K > 0 && (K % 256) == 0) return t;
@@ -166,7 +168,7 @@ std::string fmt_types(const std::map<std::string, int> & m) {
 }
 
 // Qualified (non-retired, Ampere) rungs the planner can pick for a dense 2D linear.
-const double kRungs[] = { 2.03125, 2.5625, 3.03125, 3.5625, 4.03125, 6.5625, 6.625, 8.25 };
+const double kRungs[] = { 2.03125, 2.5625, 3.03125, 3.5625, 4.03125, 5.03125, 6.5625, 6.625, 8.25 };
 
 } // namespace
 

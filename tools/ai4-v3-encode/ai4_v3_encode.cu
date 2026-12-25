@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 #include "aif25-survivor.h"
 
 #include "ggml-ai4-decode.h"
@@ -5339,6 +5340,9 @@ int ai4_v3_cuda_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        return ait5v_cuda_encode_tensor_ex(W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    }
     return gpu_encode_impl(type, W_host, M, K, plan, nullptr, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
 }
 
