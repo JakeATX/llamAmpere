@@ -20,7 +20,22 @@ bool ggml_cuda_amp_mv_on(int device) {
 }
 
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type) {
+    static const bool low_bit = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MV_LB");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static const bool codebook = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MV_CB");
+        return e == nullptr || atoi(e) != 0;
+    }();
     switch (type) {
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S: return codebook ? GGML_CUDA_AMP_FMT_B32 : GGML_CUDA_AMP_FMT_NONE;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K: return low_bit ? GGML_CUDA_AMP_FMT_K128 : GGML_CUDA_AMP_FMT_NONE;
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K: return GGML_CUDA_AMP_FMT_K64;
@@ -39,6 +54,9 @@ size_t ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K) {
         case GGML_CUDA_AMP_FMT_IQ32: return (size_t) K + (size_t) K/32*sizeof(float);
         case GGML_CUDA_AMP_FMT_N18_LH: return (size_t) K/32*(48 + sizeof(float2));
         case GGML_CUDA_AMP_FMT_N18_IL: return (size_t) K/32*(48 + sizeof(float));
+        case GGML_CUDA_AMP_FMT_K128: return (size_t) K + (size_t) K/256*96;
+        case GGML_CUDA_AMP_FMT_B32: return (size_t) K + (size_t) K/32*sizeof(float2);
+        case GGML_CUDA_AMP_FMT_F16: return GGML_PAD((size_t) K*sizeof(uint16_t) + (size_t) K/256*sizeof(float), 16);
         default:                    return 0;
     }
 }
@@ -48,8 +66,8 @@ bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tens
     if (ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_NONE) {
         return false;
     }
-    // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes; Q6_K takes any row
-    const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
+    // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes, 4 for Q2_K; Q3_K, Q6_K and the codebook types take any row
+    const size_t align = w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q3_K || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_B32 ? 2 : w->type == GGML_TYPE_Q2_K ? 4 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
     return x->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
         w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) &&
         w->ne[1] > 0 && w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 &&
@@ -86,15 +104,57 @@ char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
 template <typename C>
 static void amp_mv_launch(amp_mv_args & a, const char * act, const int64_t K, const size_t row_bytes, const ggml_glu_op glu_op,
                           const float glu_limit, cudaStream_t stream) {
-    constexpr int P = 4;
+    constexpr int  P  = amp_mv_warps<C>();
+    constexpr bool cb = C::fmt == GGML_CUDA_AMP_FMT_B32; // codebook types: four rows, or two with their gate rows, share one copy of the table
+    // plain products: two rows per block pay up to about 8K columns; longer rows are limited by the reads alone (RTX 3090, 300 W, under load)
+    static const bool pair_on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MV_PAIR");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    constexpr bool lb = C::fmt == GGML_CUDA_AMP_FMT_K128; // Q2_K and Q3_K: also two rows with their gate rows (2 to 5% on gate + up)
+    const bool glu  = a.m[0].gate != nullptr;
+    const bool pair = !cb && pair_on && (glu ? lb : K <= 8192);
+    const int  R    = cb ? (glu ? 2 : 4) : (pair ? 2 : 1);
     uint32_t blk = 0;
     for (int i = 0; i < a.n; ++i) {
-        blk += a.m[i].nrows;
+        blk += (a.m[i].nrows + R - 1)/R;
         a.m[i].blk_end = blk;
     }
     const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
-    if (a.m[0].gate) {
-        GGML_ASSERT(a.n == 1);
+    GGML_ASSERT(!glu || a.n == 1);
+    if constexpr (cb || lb) {
+        if (glu && R == 2) {
+            if (glu_op == GGML_GLU_OP_SWIGLU) {
+                ggml_cuda_kernel_launch(amp_mv_rows_kernel<C, P, 2, 1, false>, lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
+            } else {
+                ggml_cuda_kernel_launch(amp_mv_rows_kernel<C, P, 2, 2, false>, lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    // gate + up of Q6_K, and of Q5_K with long rows: two warps per block, 1 to 2.6% faster than four
+    if constexpr (C::type == GGML_TYPE_Q5_K || C::type == GGML_TYPE_Q6_K) {
+        if (glu && glu_op == GGML_GLU_OP_SWIGLU && pair_on && (C::type == GGML_TYPE_Q6_K || K > 4096)) {
+            const ggml_cuda_kernel_launch_params lp2(dim3(blk, 1, 1), dim3(32, 2, 1), 0, stream);
+            ggml_cuda_kernel_launch(amp_mv_kernel<C, 2, 1, false>, lp2, a, act, (int) K, row_bytes, glu_op, glu_limit);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    if constexpr (cb) {
+        if (a.n == 1) {
+            ggml_cuda_kernel_launch(amp_mv_rows_kernel<C, P, 4, 0, false>, lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
+        } else {
+            ggml_cuda_kernel_launch(amp_mv_rows_kernel<C, P, 4, 0, true>,  lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
+        }
+    } else if (pair) {
+        if (a.n == 1) {
+            ggml_cuda_kernel_launch(amp_mv_rows_kernel<C, P, 2, 0, false>, lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
+        } else {
+            ggml_cuda_kernel_launch(amp_mv_rows_kernel<C, P, 2, 0, true>,  lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
+        }
+    } else if (glu) {
         if (glu_op == GGML_GLU_OP_SWIGLU) {
             ggml_cuda_kernel_launch(amp_mv_kernel<C, P, 1, false>, lp, a, act, (int) K, row_bytes, glu_op, glu_limit);
         } else {
@@ -111,6 +171,13 @@ static void amp_mv_launch(amp_mv_args & a, const char * act, const int64_t K, co
 static void amp_mv_launch_type(const ggml_type type, amp_mv_args & a, const char * act, const int64_t K, const size_t row_bytes,
                                const ggml_glu_op glu_op, const float glu_limit, cudaStream_t stream) {
     switch (type) {
+        case GGML_TYPE_IQ2_XXS: amp_mv_launch<amp_iq2_xxs>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_IQ2_XS: amp_mv_launch<amp_iq2_xs>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_IQ2_S: amp_mv_launch<amp_iq2_s>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_IQ3_XXS: amp_mv_launch<amp_iq3_xxs>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_IQ3_S: amp_mv_launch<amp_iq3_s>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_Q2_K: amp_mv_launch<amp_q2_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_Q3_K: amp_mv_launch<amp_q3_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_Q4_K: amp_mv_launch<amp_q4_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_Q5_K: amp_mv_launch<amp_q5_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_Q6_K: amp_mv_launch<amp_q6_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
@@ -180,8 +247,8 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
-    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool());
-    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5 };
+    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool()), local7(ctx.pool()), local8(ctx.pool());
+    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5, nullptr, &local7, &local8 }; // no weight type takes FMT_F16 here
     const char * act[GGML_CUDA_AMP_FMT_COUNT] = {};
     for (int f = 1; f < GGML_CUDA_AMP_FMT_COUNT; ++f) {
         for (int i = 0; i < n && act[f] == nullptr; ++i) {

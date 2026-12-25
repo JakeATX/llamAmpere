@@ -1,7 +1,7 @@
 // Q, K and V of one decode token in one launch (see amp-mv.cuh): mat-vec, bias, rotary embedding and the F16 write into the
 // KV cache. A block computes the two rows of a rotated pair, P warps share them. The angles are those of rope.cu (rope_norm /
 // rope_neox with n_dims = head size), same expressions, same bits.
-#include "amp-mv-types.cuh"
+#include "amp-iq-types.cuh"
 
 #include <atomic>
 
@@ -140,7 +140,7 @@ static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, 
         blk += (a.m[i].nrows + 1)/2;
         a.m[i].blk_end = blk;
     }
-    constexpr int P = 4;
+    constexpr int P = amp_mv_warps<C>();
     const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
     ggml_cuda_kernel_launch(amp_qkv_kernel<C, P>, lp, a, act, (int) K, row_bytes);
     CUDA_CHECK(cudaGetLastError());
@@ -149,8 +149,8 @@ static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, 
 void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n, const ggml_cuda_amp_rope & rope) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
-    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool());
-    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5 };
+    ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool()), local7(ctx.pool()), local8(ctx.pool());
+    ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5, nullptr, &local7, &local8 }; // no weight type takes FMT_F16 here
     const char * act[GGML_CUDA_AMP_FMT_COUNT] = {};
     for (int f = 1; f < GGML_CUDA_AMP_FMT_COUNT; ++f) {
         for (int i = 0; i < n && act[f] == nullptr; ++i) {
@@ -185,6 +185,13 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
         const size_t  rb = it[i].w->nb[1];
         const char *  ac = act[ggml_cuda_amp_mv_fmt(it[i].w->type)];
         switch (it[i].w->type) {
+            case GGML_TYPE_IQ2_XXS: amp_qkv_launch<amp_iq2_xxs>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_IQ2_XS: amp_qkv_launch<amp_iq2_xs>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_IQ2_S: amp_qkv_launch<amp_iq2_s>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_IQ3_XXS: amp_qkv_launch<amp_iq3_xxs>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_IQ3_S: amp_qkv_launch<amp_iq3_s>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_Q2_K: amp_qkv_launch<amp_q2_k>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_Q3_K: amp_qkv_launch<amp_q3_k>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q4_K: amp_qkv_launch<amp_q4_k>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q5_K: amp_qkv_launch<amp_q5_k>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q6_K: amp_qkv_launch<amp_q6_k>(a, ac, K, rb, ctx.stream()); break;

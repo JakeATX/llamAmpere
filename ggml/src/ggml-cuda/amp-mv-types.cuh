@@ -190,6 +190,117 @@ struct amp_q6_k {
     }
 };
 
+// Q2_K and Q3_K, 32 values per lane: 8 bytes of 2-bit fields carry the values 8e..8e+7 of four 32-value groups. The constant part of the
+// weights (-4 of Q3_K, the minimum of Q2_K) takes the stored sums of the activation, one load for all rows of a block
+struct amp_lane_128 {
+    int t, h, e; // lane in the 256-value block, its half, byte offset in the 32-value groups
+};
+
+struct amp_act_k128 {
+    int4   a, b;
+    float4 d;
+    short4 s;
+};
+
+static __device__ __forceinline__ amp_lane_128 amp_mk_lane_128(const int i) {
+    return { i & 7, (i & 7) >> 2, 8*(i & 3) };
+}
+
+static __device__ __forceinline__ amp_act_k128 amp_load_act_k128(const char * act, const int K, const int k, const amp_lane_128 & L) {
+    const int4 * u = (const int4 *) (act + (size_t) k*256 + 32*L.t);
+    const char * m = act + K + (size_t) k*96;
+    return { __ldg(u), __ldg(u + 1), __ldg((const float4 *) m + L.h), __ldg((const short4 *) (m + 32) + L.t) };
+}
+
+// 84-byte superblocks { scale and min nibbles[16], qs[64], d, dmin }
+struct amp_q2_k {
+    static constexpr ggml_type type = GGML_TYPE_Q2_K;
+    static constexpr ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_K128;
+    static constexpr int qk = 256, step = 4, bs = sizeof(block_q2_K);
+    typedef amp_lane_128 lane;
+    typedef amp_act_k128 act;
+    struct hot { uint32_t q[2], s[2], d; };
+
+    static __device__ __forceinline__ lane mk_lane(const int i) { return amp_mk_lane_128(i); }
+    static __device__ __forceinline__ int  blk(const int i) { return i >> 3; }
+    static __device__ __forceinline__ act  load_act(const char * a, const int K, const int k, const lane & L) { return amp_load_act_k128(a, K, k, L); }
+    static __device__ __forceinline__ void load(hot & w, const char * b, const lane & L) {
+        const uint32_t * p = (const uint32_t *) b;
+        w.q[0] = __ldg(p + 4 + 8*L.h + L.e/4);
+        w.q[1] = __ldg(p + 5 + 8*L.h + L.e/4);
+        w.s[0] = __ldg(p + 2*L.h);
+        w.s[1] = __ldg(p + 2*L.h + 1);
+        w.d    = __ldg(p + 20);
+    }
+    static __device__ __forceinline__ float dot(const hot & w, const act & y, const lane & L, const char *) {
+        const uint32_t M  = 0x03030303u;
+        const int      ss = 8*(L.e >> 4);
+        const uint32_t s0 = w.s[0] >> ss;
+        const uint32_t s1 = w.s[1] >> ss;
+        float m = 0.0f;
+        auto part = [&](const int f, const int u0, const int u1, const float d, const int sum, const uint32_t s) -> float {
+            const uint32_t c = s >> (16*(f & 1));
+            const int v = __dp4a((int) ((w.q[1] >> (2*f)) & M), u1, __dp4a((int) ((w.q[0] >> (2*f)) & M), u0, 0));
+            m += d*amp_i2f(sum*(int) ((c >> 4) & 15) + AMP_I2F_BIAS);
+            return d*amp_i2f(v*(int) (c & 15) + AMP_I2F_BIAS);
+        };
+        const float r = part(0, y.a.x, y.a.y, y.d.x, y.s.x, s0) + part(1, y.a.z, y.a.w, y.d.y, y.s.y, s0) +
+                        part(2, y.b.x, y.b.y, y.d.z, y.s.z, s1) + part(3, y.b.z, y.b.w, y.d.w, y.s.w, s1);
+        return amp_lo(w.d)*r - amp_hi(w.d)*m;
+    }
+};
+
+// 110-byte superblocks { hmask[32], qs[64], scales[12], d }, so only 2-byte alignment: aligned words around every field.
+// Group g = 4h + f: low bits qs[32h + i] >> 2f, high bit hmask[i] >> g, 6-bit scales in 4 + 2 bits
+struct amp_q3_k {
+    static constexpr ggml_type type = GGML_TYPE_Q3_K;
+    static constexpr ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_K128;
+    static constexpr int qk = 256, step = 4, bs = sizeof(block_q3_K);
+    typedef amp_lane_128 lane;
+    typedef amp_act_k128 act;
+    struct hot { uint32_t l[3], h[3], s[4]; };
+
+    static __device__ __forceinline__ lane mk_lane(const int i) { return amp_mk_lane_128(i); }
+    static __device__ __forceinline__ int  blk(const int i) { return i >> 3; }
+    static __device__ __forceinline__ act  load_act(const char * a, const int K, const int k, const lane & L) { return amp_load_act_k128(a, K, k, L); }
+    static __device__ __forceinline__ void load(hot & w, const char * b, const lane & L) {
+        const uint32_t * p = (const uint32_t *) ((uintptr_t) b & ~(uintptr_t) 3);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            w.h[i] = __ldg(p + L.e/4 + i);
+            w.l[i] = __ldg(p + 8 + 8*L.h + L.e/4 + i);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            w.s[i] = __ldg(p + 24 + i); // scales and d
+        }
+    }
+    static __device__ __forceinline__ float dot(const hot & w, const act & y, const lane & L, const char * b) {
+        const int      sh = 8*(int) ((uintptr_t) b & 2);
+        const uint32_t M  = 0x03030303u;
+        const uint32_t l0 = __funnelshift_r(w.l[0], w.l[1], sh);
+        const uint32_t l1 = __funnelshift_r(w.l[1], w.l[2], sh);
+        const uint32_t h0 = __funnelshift_r(w.h[0], w.h[1], sh) >> (4*L.h);
+        const uint32_t h1 = __funnelshift_r(w.h[1], w.h[2], sh) >> (4*L.h);
+        const int      ss = 8*(L.e >> 4) + 4*L.h;
+        const uint32_t s0 = __funnelshift_r(w.s[0], w.s[1], sh) >> ss;
+        const uint32_t s1 = __funnelshift_r(w.s[1], w.s[2], sh) >> ss;
+        const uint32_t s2 = __funnelshift_r(w.s[2], w.s[3], sh) >> ss;
+        const float    d3 = amp_lo(sh ? w.s[3] >> 16 : w.s[3]);
+        auto val = [&](const uint32_t l, const uint32_t h, const int f) -> int {
+            const uint32_t hh = f < 2 ? h << (2 - f) : h >> (f - 2);
+            return (int) ((((l >> (2*f)) & M) | (hh & ~M)) & 0x07070707u);
+        };
+        auto part = [&](const int f, const int u0, const int u1, const float d, const int sum, const uint32_t lo) -> float {
+            const int sc = (int) (((lo >> (16*(f & 1))) & 15) | (((s2 >> (16*(f & 1) + 2*(f >> 1))) & 3) << 4)) - 32;
+            const int v  = __dp4a(val(l1, h1, f), u1, __dp4a(val(l0, h0, f), u0, 0)) - 4*sum;
+            return d*amp_i2f(v*sc + AMP_I2F_BIAS);
+        };
+        return d3*(part(0, y.a.x, y.a.y, y.d.x, y.s.x, s0) + part(1, y.a.z, y.a.w, y.d.y, y.s.y, s0) +
+                   part(2, y.b.x, y.b.y, y.d.z, y.s.z, s1) + part(3, y.b.z, y.b.w, y.d.w, y.s.w, s1));
+    }
+};
+
 // IQ4_XS: 136-byte superblocks (8-byte aligned). Byte j of a 32-value group holds values j and j + 16, and a byte permute turns four
 // nibbles into four table values in nibble order, so the activation comes interleaved the same way (fmt IQ32)
 struct amp_iq4_xs {

@@ -84,6 +84,30 @@ static __global__ void amp_act_kernel(const float * x, const float * __restrict_
                         f[2] = 0.5f*d*qs;
                     }
                 }
+            } else if constexpr (fmt == GGML_CUDA_AMP_FMT_K128) {
+                const int s4 = q0 + q1 + q2 + q3;
+                const int s8 = s4 + __shfl_xor_sync(0xffffffffu, s4, 1);
+                if (ok) {
+                    const int g = b & 7;                       // 32-value group in the block
+                    const int t = (g & 4) + (l >> 1);          // lane
+                    const int f = g & 3;
+                    char * tail = act + K + (b >> 3)*96;
+                    ((uint32_t *) act)[(b >> 3)*64 + 8*t + 2*f + (l & 1)] = q;
+                    if ((l & 1) == 0) {
+                        ((int16_t *) (tail + 32))[4*t + f] = (int16_t) s8;
+                    }
+                    if (l == 0) {
+                        ((float *) tail)[g] = d;
+                    }
+                }
+            } else if constexpr (fmt == GGML_CUDA_AMP_FMT_B32) {
+                const float qs = warp_reduce_sum<8>((float) (q0 + q1 + q2 + q3));
+                if (ok) {
+                    ((uint32_t *) act)[i] = q;
+                    if (l == 0) {
+                        ((float2 *) (act + K))[b] = make_float2(d, __int_as_float((int) qs));
+                    }
+                }
             } else if constexpr (fmt == GGML_CUDA_AMP_FMT_IQ32) {
                 if (ok) {
                     char * p = act + 32*b + 8*(l & 3) + (l >> 2);

@@ -1,5 +1,5 @@
 #pragma once
-// One-user decode path for Ampere: one-column mat-vecs of plain GGUF weights (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, IQ4_NL).
+// One-user decode path for Ampere: one-column mat-vecs of plain GGUF weights (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q8_0, Q4_0).
 //  - weights and activation are read with aligned 8 and 16-byte loads (the table kernel uses 2 and 4-byte ones)
 //  - the activation is quantized into a layout that matches the weight lanes (amp-act.cu): the values and the per-32
 //    scales of q8_1, with the scale kept as F32
@@ -26,8 +26,16 @@ enum ggml_cuda_amp_fmt {
     // N18_IL: byte 2*p + h for nibble h of weight byte p; then per 32 values a float d
     GGML_CUDA_AMP_FMT_N18_LH = 4,
     GGML_CUDA_AMP_FMT_N18_IL = 5,
+    // K values as F16, times a power of two per 256 values that brings the largest to 2^10 .. 2^11; then per 256 values a float with the
+    // inverse, padded to 16 bytes (amp-mq8.cu, not for the norm launch)
+    GGML_CUDA_AMP_FMT_F16 = 6,
+    // per 256 values 8 x 32 bytes: lane t = 4h + e holds values 8e..8e+7 of the 32-value groups 4h..4h+3
+    // then per 256 values float4 d[2] (d of the 32-value groups) and short4 s[8]: the sums of the 32 runs of 8 values, in lane order
+    GGML_CUDA_AMP_FMT_K128 = 7,
+    // K values in order; then per 32 values { float d, int sum } (IQ2 and IQ3 types)
+    GGML_CUDA_AMP_FMT_B32 = 8,
 };
-#define GGML_CUDA_AMP_FMT_COUNT 6
+#define GGML_CUDA_AMP_FMT_COUNT 9
 #define GGML_CUDA_AMP_I2F_BIAS 0x4B400000 // the bits of 1.5*2^23, see amp-mv-types.cuh
 
 bool              ggml_cuda_amp_mv_on(int device);

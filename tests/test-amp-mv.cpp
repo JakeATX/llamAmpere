@@ -1,8 +1,8 @@
 // The Ampere paths of plain weights must not be less accurate than the generic kernels: one-row mat-vecs (ggml-cuda/amp-mv.cuh), 2 to 8 rows
-// (amp-mt.cuh), prompt mat-muls (amp-mm.cuh), decode and prompt attention (amp-attn.cuh, amp-fa.cuh).
+// (amp-mt.cuh, amp-mq8.cuh), prompt mat-muls (amp-mm.cuh), decode and prompt attention (amp-attn.cuh, amp-fa.cuh).
 //
 // Every case runs a small graph on the GPU backend twice, in forked children (the switches are read once per process): with
-// GGML_CUDA_AMP_MV, _MT, _MM, _Q8S, _ATTN and _FA = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
+// GGML_CUDA_AMP_MV, _MT, _MQ8, _MM, _Q8S, _ATTN and _FA = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
 // it has no activation quantization. Reported per output: NMSE of the old path, of the new path and of the CPU backend with the
 // quantized weights. One product (mv, glu) fails if the new NMSE is more than 1% above the old one: both quantize the same activation.
 // The outputs of a layer sit behind several quantizations whose roundings differ, so one case scatters by +-25%: they fail together,
@@ -50,9 +50,39 @@ struct test_def {
     int64_t     cols = 1; // mv, glu: rows of x, attn: query tokens
 };
 
+// command line: only cases of these kinds and weight types, e.g. "test-amp-mv layer q4_0 iq4_nl"
+static std::vector<std::string> only;
+
+static bool wanted(const test_def & c) {
+    bool kind = true, type = true, has_kind = false, has_type = false;
+    for (const std::string & o : only) {
+        if (o == "mv" || o == "glu" || o == "layer" || o == "attn") {
+            has_kind = has_kind || o == c.kind;
+            kind = false;
+        } else {
+            has_type = has_type || o == ggml_type_name(c.type);
+            type = false;
+        }
+    }
+    return (kind || has_kind) && (type || has_type);
+}
+
+static std::vector<test_def> all_cases();
+
 static std::vector<test_def> cases() {
     std::vector<test_def> out;
-    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL }) {
+    for (const test_def & c : all_cases()) {
+        if (wanted(c)) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+static std::vector<test_def> all_cases() {
+    std::vector<test_def> out;
+    for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
+                         GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
         for (int64_t K : { 256, 1024, 3072, 3584, 5120, 18944 }) {
             out.push_back({ "mv",  t, K, K > 8192 ? 512 : 1024, 0, false });
         }
@@ -80,6 +110,16 @@ static std::vector<test_def> cases() {
             out.push_back({ "mv",  t, 3584, 1000, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
             out.push_back({ "mv",  t, n == 200 ? 18944 : 1280, 300, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
         }
+    }
+    for (int64_t n : { 2, 3, 4, 5, 8 }) {
+        out.push_back({ "mv",  GGML_TYPE_Q8_0, 3584, 1000, 0, n % 2 == 0, GGML_TYPE_COUNT, 0, 0, 0, n });
+        out.push_back({ "mv",  GGML_TYPE_Q8_0, n == 3 ? 18944 : 1280, n == 4 ? 4608 : n == 5 ? 6000 : 1500, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
+        out.push_back({ "glu", GGML_TYPE_Q8_0, 3072, 1024, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
+    }
+    for (ggml_type t : { GGML_TYPE_Q6_K, GGML_TYPE_Q3_K }) { // weights with a scale per 16 values
+        out.push_back({ "mv", t, 1280,  6100, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 1000 });
+        out.push_back({ "mv", t, 2048,  6144, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 512  });
+        out.push_back({ "mv", t, 18944, 1537, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 897  });
     }
     for (int64_t n : { 1000, 1024 }) { // enough blocks for the two-group kernel (amp-mm2.cuh), odd and even numbers of superblocks
         out.push_back({ "mv", GGML_TYPE_Q5_K, n == 1000 ? 1280 : 2048, n == 1000 ? 6100 : 6144, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
@@ -142,18 +182,25 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         const ggml_type type = strcmp(name, "gate") == 0 && c.gate != GGML_TYPE_COUNT ? c.gate : c.type;
         const auto & v = gen(l, name, K*rows, ++seed, 0.02f);
         std::vector<char> q(ggml_row_size(type, K)*rows);
+        // the codebook search is slow: 61 rows, repeated
+        const bool cb = type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+        const int64_t nq = cb ? std::min<int64_t>(rows, 61) : rows;
+        const std::vector<float> im(cb ? K : 0, 1.0f);
         const int nt = std::max(1, (int) std::thread::hardware_concurrency()/2);
         std::vector<std::thread> th;
         ggml_quantize_init(type);
         for (int i = 0; i < nt; ++i) {
             th.emplace_back([&, i] {
-                const int64_t r0 = rows*i/nt, r1 = rows*(i + 1)/nt;
+                const int64_t r0 = nq*i/nt, r1 = nq*(i + 1)/nt;
                 if (r1 > r0) {
-                    ggml_quantize_chunk(type, v.data(), q.data(), r0*K, r1 - r0, K, nullptr);
+                    ggml_quantize_chunk(type, v.data(), q.data(), r0*K, r1 - r0, K, cb ? im.data() : nullptr);
                 }
             });
         }
         for (auto & t : th) { t.join(); }
+        for (int64_t i = nq; i < rows; ++i) {
+            memcpy(q.data() + i*ggml_row_size(type, K), q.data() + (i % nq)*ggml_row_size(type, K), ggml_row_size(type, K));
+        }
         ggml_tensor * t = ggml_new_tensor_2d(cw, exact ? GGML_TYPE_F32 : type, K, rows);
         if (exact) {
             std::vector<char> f(K*rows*sizeof(float));
@@ -330,6 +377,7 @@ static bool child(const char * amp, const char * path, int & engaged) {
             setenv("GGML_CUDA_AMP_ATTN", amp, 1);
             setenv("GGML_CUDA_AMP_FA", amp, 1);
             setenv("GGML_CUDA_AMP_Q8S", amp, 1);
+            setenv("GGML_CUDA_AMP_MQ8", amp, 1);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
@@ -365,7 +413,8 @@ static bool child(const char * amp, const char * path, int & engaged) {
     return ok;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    only.assign(argv + 1, argv + argc);
     const std::string dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     const std::string f0 = dir + "/test-amp-mv-old." + std::to_string(getpid()), f1 = dir + "/test-amp-mv-new." + std::to_string(getpid());
     int e0 = 0, e1 = 0;
@@ -400,7 +449,11 @@ int main() {
                 ec += (cq[i][j] - r)*(cq[i][j] - r);
             }
             const bool layer = c.kind == "layer";
-            const bool ok = std::isfinite(en) && en <= eo*(layer ? 1.5 : c.kind == "attn" ? 1.25 : 1.01) + 1e-12*nr;
+            // several rows of Q8_0 weights: the old path reads the activation as F32, the new one as F16 (the CPU's 8-bit rows give about 1e-5)
+            const double slack = c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 : 1e-12;
+            // codebook types have 61 different rows only, so their mean error moves more
+            const bool cb = c.type == GGML_TYPE_IQ2_XXS || c.type == GGML_TYPE_IQ2_XS || c.type == GGML_TYPE_IQ2_S || c.type == GGML_TYPE_IQ3_XXS || c.type == GGML_TYPE_IQ3_S;
+            const bool ok = std::isfinite(en) && en <= eo*(layer ? (cb ? 2.0 : 1.5) : c.kind == "attn" ? 1.25 : cb ? 1.05 : 1.01) + slack*nr;
             if (layer && eo > 0 && en > 0) {
                 lsum += std::log(en/eo);
                 ++nl;
