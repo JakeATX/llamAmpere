@@ -5,6 +5,7 @@
 #include "qsa-resident.cuh"
 #include "ggml-cuda-kv-stream-testing.h"
 #include "moe-devsort.cuh"
+#include "amp-q8s.cuh"
 #include "q8p.cuh"
 #include "q8p-wide.cuh"
 #include "ggml-impl.h"
@@ -14488,13 +14489,24 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
     const int64_t max_t = is_bf16 ? 32 : (ggml_cuda_gdng_fast_wide_enabled() ? 32 : 8);
     if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > max_t) ||
             ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE ||
-            ggml_cuda_bf16_det_takes(node->src[0]) || ggml_cuda_q8p_touches(node->src[0])) {
+            ggml_cuda_bf16_det_takes(node->src[0])) {
+        return false;
+    }
+    // planar weights (Q8P): only the kernel that reads them (amp-q8s), only two planar weights together, at most 8 columns
+    const bool planar = ggml_cuda_q8p_touches(node->src[0]);
+    const auto planar_ok = [&](const ggml_tensor * w, int64_t rows) {
+        return planar ? is_q8 && (any_width || y->ne[1] <= 8) && ggml_cuda_amp_q8s_gates_can(device, w, rows) : !ggml_cuda_q8p_touches(w);
+    };
+    if (planar && !planar_ok(node->src[0], 1)) {
         return false;
     }
     const int64_t T = y->ne[1];
     const auto gdn_supported = [&](const ggml_tensor * wa, int64_t oa, const ggml_tensor * wb, int64_t ob,
             int64_t nrows, const ggml_tensor * dt, const ggml_tensor * a,
             const ggml_tensor * gate, const ggml_tensor * beta) -> bool {
+        if (!planar_ok(wa, nrows) || !planar_ok(wb, nrows)) {
+            return false;
+        }
         if (is_q8) {
             return ggml_cuda_q4p_gdn_gates_q8_supported(device, wa, oa, wb, ob, nrows, y, dt, a, gate, beta, any_width);
         }
@@ -14556,7 +14568,7 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
             c0.is_beta != c1.is_beta && c0.mm->src[1] == c1.mm->src[1] &&
             c1.mm->type == GGML_TYPE_F32 && c1.mm->src[0]->type == node->src[0]->type &&
             ggml_get_op_params_i32(c1.mm, 1) == GGML_HINT_NONE &&
-            !ggml_cuda_bf16_det_takes(c1.mm->src[0]) && !ggml_cuda_q8p_touches(c1.mm->src[0])) {
+            !ggml_cuda_bf16_det_takes(c1.mm->src[0])) {
         const ggml_cuda_gdn_gates_chain & ca = c0.is_beta ? c1 : c0;
         const ggml_cuda_gdn_gates_chain & cb = c0.is_beta ? c0 : c1;
         const int64_t nrows = ca.mm->src[0]->ne[1];
@@ -14636,7 +14648,12 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
     }
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-    if (!is_bf16) {
+    const bool planar   = !is_bf16 && ggml_cuda_q8p_touches(m.w_alpha);
+    if (planar) {
+        if ((uintptr_t) m.y->data % 16 != 0 || m.y->nb[1] % 16 != 0) {
+            return -1;
+        }
+    } else if (!is_bf16) {
         const bool allow_wide_q8 = (mode == 1) && ggml_cuda_gdng_fast_wide_enabled() && (m.y->ne[1] > 8);
         if (m.y->ne[1] > 8 && !allow_wide_q8) {
             return -1;
@@ -14713,7 +14730,7 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
             ggml_cuda_q4_gdn_gates_bf16(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
                                         m.y, m.dt, m.a, &fg, &fb);
         } else {
-            ggml_cuda_q4p_gdn_gates_q8(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
+            (planar ? ggml_cuda_amp_q8s_gates : ggml_cuda_q4p_gdn_gates_q8)(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
                                        m.y, m.dt, m.a, fused_gate.get(), fused_beta.get());
         }
         for (int k = 0; k < m.count; ++k) {
@@ -14731,7 +14748,7 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
         ggml_cuda_q4_gdn_gates_bf16(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
                                     m.y, m.dt, m.a, m.gate, m.beta);
     } else {
-        ggml_cuda_q4p_gdn_gates_q8(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
+        (planar ? ggml_cuda_amp_q8s_gates : ggml_cuda_q4p_gdn_gates_q8)(ctx, m.w_alpha, m.row_off_alpha, m.w_beta, m.row_off_beta, m.nrows,
                                    m.y, m.dt, m.a, (float *) m.gate->data, (float *) m.beta->data);
     }
     return m.count - 1;
