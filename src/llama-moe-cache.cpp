@@ -227,6 +227,14 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_ptr prior_buf;
         size_t prior_buf_size = 0;
 
+        // 2-slot pinned host staging for async prior_bias uploads (LLAMA_MOE_PRIOR_ASYNC_UPLOAD, default ON)
+        ggml_backend_buffer_t prior_stage_buf[2]     = { nullptr, nullptr };
+        ggml_backend_event_t  prior_stage_ev[2]      = { nullptr, nullptr };
+        bool                  prior_stage_pending[2] = { false, false };
+        int                   prior_stage_slot       = 0;
+        size_t                prior_stage_cap        = 0;
+        bool                  prior_stage_failed     = false;
+
         // per-device ONEGRAPH worker scratch (each GPU worker accesses only its own device's layers)
         std::vector<int32_t> og_ids;
         std::vector<moe_cache_lru::fill> og_fills, og_cpu;
@@ -1481,14 +1489,140 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void cache_prior_snapshot() {
-        prior_res_snap = prior_bucket_res;
-        for (size_t mil = 0; mil < prior_host.size() && mil < prior_nz_snap.size(); ++mil) {
-            int nz = 0;
-            for (float v : prior_host[mil]) {
-                nz += v > 0.0f ? 1 : 0;
+    static bool cache_prior_async_upload_enabled() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_MOE_PRIOR_ASYNC_UPLOAD");
+            if (e != nullptr && e[0] != '\0') {
+                return atoi(e) != 0;
             }
-            prior_nz_snap[mil] = nz;
+            return !ggml_defaults_legacy();
+        }();
+        return on;
+    }
+
+    bool cache_prior_ensure_stage(device & d, size_t need_bytes) {
+        if (d.prior_stage_failed || d.backend == nullptr || need_bytes == 0) {
+            return false;
+        }
+        if (d.prior_stage_buf[0] != nullptr && d.prior_stage_buf[1] != nullptr && d.prior_stage_cap >= need_bytes) {
+            return true;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            d.prior_stage_failed = true;
+            return false;
+        }
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (host_buft == nullptr) {
+            d.prior_stage_failed = true;
+            return false;
+        }
+        const size_t alloc_sz = (need_bytes + 4095u) & ~size_t(4095u);
+        for (int s = 0; s < 2; ++s) {
+            if (d.prior_stage_pending[s] && d.prior_stage_ev[s] != nullptr) {
+                ggml_backend_event_synchronize(d.prior_stage_ev[s]);
+                d.prior_stage_pending[s] = false;
+            }
+            if (d.prior_stage_buf[s] != nullptr) {
+                ggml_backend_buffer_free(d.prior_stage_buf[s]);
+                d.prior_stage_buf[s] = nullptr;
+            }
+            d.prior_stage_buf[s] = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
+            if (d.prior_stage_buf[s] == nullptr) {
+                d.prior_stage_failed = true;
+                return false;
+            }
+            if (d.prior_stage_ev[s] == nullptr) {
+                d.prior_stage_ev[s] = ggml_backend_event_new(dev);
+                if (d.prior_stage_ev[s] == nullptr) {
+                    d.prior_stage_failed = true;
+                    return false;
+                }
+            }
+        }
+        d.prior_stage_cap = alloc_sz;
+        return true;
+    }
+
+    void cache_prior_upload_batch(const std::vector<int32_t> & to_upload) {
+        if (to_upload.empty()) {
+            return;
+        }
+        if (ep2 || !cache_prior_async_upload_enabled() || prior_n_expert <= 0 || n_model_layers == 0) {
+            for (int32_t mil : to_upload) {
+                cache_prior_upload_layer(mil, true);
+            }
+            return;
+        }
+        const size_t layer_bytes = (size_t) prior_n_expert * sizeof(float);
+        const size_t total_bytes = n_model_layers * layer_bytes;
+        // Single-pass per-device async H2D from a 2-slot pinned host ring: eliminates ~15 synchronous
+        // cudaStreamSynchronize stalls per verify round (~100 us/rd) while remaining stream-ordered before verify.
+        std::vector<int32_t> touched_devs;
+        for (int32_t mil : to_upload) {
+            if (mil < 0 || (size_t) mil >= prior_bias.size() || prior_bias[mil] == nullptr) {
+                continue;
+            }
+            const int32_t did = prior_dev_id[mil];
+            if (did < 0 || (size_t) did >= devices.size() || !devices[did].prior_buf) {
+                continue;
+            }
+            if (std::find(touched_devs.begin(), touched_devs.end(), did) == touched_devs.end()) {
+                touched_devs.push_back(did);
+            }
+        }
+        for (int32_t did : touched_devs) {
+            device & d = devices[did];
+            if (!cache_prior_ensure_stage(d, total_bytes)) {
+                for (int32_t mil : to_upload) {
+                    if (mil >= 0 && (size_t) mil < prior_dev_id.size() && prior_dev_id[mil] == did) {
+                        cache_prior_upload_layer(mil, true);
+                    }
+                }
+                continue;
+            }
+            const int slot = d.prior_stage_slot;
+            if (d.prior_stage_pending[slot]) {
+                ggml_backend_event_synchronize(d.prior_stage_ev[slot]);
+                d.prior_stage_pending[slot] = false;
+            }
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(d.prior_stage_buf[slot]);
+            for (int32_t mil : to_upload) {
+                if (mil < 0 || (size_t) mil >= prior_bias.size() || prior_bias[mil] == nullptr || prior_dev_id[mil] != did) {
+                    continue;
+                }
+                const auto & hbuf = prior_host[mil];
+                const size_t nbytes = hbuf.size() * sizeof(float);
+                uint8_t * dst_p = base + (size_t) mil * layer_bytes;
+                std::memcpy(dst_p, hbuf.data(), nbytes);
+                ggml_backend_tensor_set_async(d.backend, prior_bias[mil], dst_p, 0, nbytes);
+            }
+            ggml_backend_event_record(d.prior_stage_ev[slot], d.backend);
+            d.prior_stage_pending[slot] = true;
+            d.prior_stage_slot ^= 1;
+        }
+    }
+
+    void cache_prior_snapshot() {
+        if (prior_res_snap.size() != prior_bucket_res.size()) {
+            prior_res_snap = prior_bucket_res;
+        } else {
+            for (size_t i = 0; i < prior_bucket_res.size(); ++i) {
+                if (prior_res_snap[i].size() != prior_bucket_res[i].size()) {
+                    prior_res_snap[i] = prior_bucket_res[i];
+                } else if (!prior_bucket_res[i].empty()) {
+                    std::memcpy(prior_res_snap[i].data(), prior_bucket_res[i].data(), prior_bucket_res[i].size());
+                }
+            }
+        }
+        if (!prior_engaged_logged) {
+            for (size_t mil = 0; mil < prior_host.size() && mil < prior_nz_snap.size(); ++mil) {
+                int nz = 0;
+                for (float v : prior_host[mil]) {
+                    nz += v > 0.0f ? 1 : 0;
+                }
+                prior_nz_snap[mil] = nz;
+            }
         }
     }
 
@@ -5165,6 +5299,22 @@ struct llama_moe_cache::impl {
             ggml_backend_synchronize(nw_backend);
             ggml_backend_event_free(nw_event);
             ggml_backend_free(nw_backend);
+        }
+        for (device & d : devices) {
+            for (int s = 0; s < 2; ++s) {
+                if (d.prior_stage_pending[s] && d.prior_stage_ev[s] != nullptr) {
+                    ggml_backend_event_synchronize(d.prior_stage_ev[s]);
+                    d.prior_stage_pending[s] = false;
+                }
+                if (d.prior_stage_ev[s] != nullptr) {
+                    ggml_backend_event_free(d.prior_stage_ev[s]);
+                    d.prior_stage_ev[s] = nullptr;
+                }
+                if (d.prior_stage_buf[s] != nullptr) {
+                    ggml_backend_buffer_free(d.prior_stage_buf[s]);
+                    d.prior_stage_buf[s] = nullptr;
+                }
+            }
         }
         if (arc_on) {
             for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -9031,9 +9181,7 @@ float llama_moe_cache::cache_prior_exec_begin_ex(
             }
         }
     }
-    for (int32_t mil : to_upload) {
-        m.cache_prior_upload_layer(mil, true);
-    }
+    m.cache_prior_upload_batch(to_upload);
     if (og_log_il >= 0) {
         m.prior_engaged_logged = true;
         LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, protect_top=%d, margin_tau=%.4f, code_dyn=%d, nonzero_experts=%d/%d, onegraph=1)\n",

@@ -1226,7 +1226,8 @@ private:
     // into free device memory above the keep line while the cells limit the window, and gives them back when the
     // device runs short; dloan_give_back() is the call for a cache that needs the memory (elastic KV records).
     llama_kv_cache * dloan_kv = nullptr;
-    int64_t  dloan_last_us = 0;
+    int64_t  dloan_last_us       = 0;
+    int64_t  dloan_check_last_us = 0;
     size_t   dloan_keep    = 0; // free device bytes the loan never takes
     uint32_t dloan_step    = 0; // positions of look-ahead per sequence when growing
     uint64_t dloan_grows = 0, dloan_shrinks = 0, dloan_ticks = 0;
