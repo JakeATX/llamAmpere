@@ -59,10 +59,16 @@ static int ai65vf_mode() {
     return v;
 }
 
-// 0 = disable SPLIT_K=2, 1 = auto (M <= 2048), 2 = force SPLIT_K=2 for M <= 4096
+// 0 = disable SPLIT_K=2, 1 = auto (M <= nsm*16), 2 = force SPLIT_K=2 for M <= 4096,
+// 3 = opt-in Nano wave-fill mode: SPLIT_K=2 + MaxShared for medium M (nslabs*2 <= 5*nsm, nk >= 12)
 static int ai65vf_sk_mode() {
     static const int v = ai65vf_env_int("GGML_CUDA_AI65NL_VERIFY_SK", 1);
     return v;
+}
+
+static bool ai65vf_group_maxshm_on() {
+    static const bool on = ai65vf_env_int("GGML_CUDA_AI65NL_GROUP_MAXSHM", 0) != 0;
+    return on;
 }
 
 static bool ai65vf_cross_plain_on() {
@@ -1479,7 +1485,8 @@ static void launch_imma_group_impl(
         int N, int K, int device, cudaStream_t stream) {
     constexpr int smem_bytes = AI65_LUT_BYTES + WARPS * 2 * AI65_UNIT_BYTES;
     static std::atomic<uint32_t> done{0};
-    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_group<WARPS, S256>), 50);
+    const int carveout = ai65vf_group_maxshm_on() ? (int) cudaSharedmemCarveoutMaxShared : 50;
+    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_group<WARPS, S256>), carveout);
     const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1);
     k_ai65nl_verify_imma_group<WARPS, S256><<<total_slabs, WARPS * 32, smem_bytes, stream>>>(
         desc, Xq, Xs, N, K, ef256);
@@ -2117,13 +2124,15 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     //     nslabs in (3*nsm, 5*nsm] (e.g. 4096x14336 & 5120x17408) instead use MaxShared (5 CTAs/SM)
     //     to fit in a single wave with zero split-K overhead (+26% faster than SK=2!).
     const int  sk_m_cap  = (sk_cfg >= 2) ? 4096 : (nsm * 16);
+    const int  sk_min_nk = (sk_cfg >= 3) ? 12 : 16;
     const bool sk_long_k = (T == 1 && M <= 4096 && K >= 8192);
     const bool can_sk    = (sk_cfg > 0) && (M <= sk_m_cap || sk_long_k) &&
                            nslabs <= ai65vf::AI65_SK_MAX_SLABS &&
-                           nk >= 16 && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
+                           nk >= sk_min_nk && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
     cudaStream_t stream = ctx.stream();
     const ai65vf::SkWorkspace ws = can_sk ? ai65vf::get_sk_workspace(ctx, stream) : ai65vf::SkWorkspace{};
     const bool use_sk = (ws.part != nullptr && ws.cnt != nullptr);
+    const bool use_sk_max_shm = use_sk && (sk_cfg >= 3) && (nslabs * 2 > nsm * 3) && (nslabs * 2 <= nsm * 5);
     const bool use_max_shm = (!use_sk) && (nslabs > nsm * 3 && nslabs <= nsm * 5);
 
     const int device    = ctx.device;
@@ -2162,12 +2171,24 @@ bool ggml_cuda_ai65nl_verify_fast_try(
         }
         const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
         if (use_sk) {
-            if (s256) {
-                if (use3) ai65vf::launch_imma_impl<3, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+            const int eff_nk = nk >> 1;
+            const bool use3_sk = ((eff_nk % 4) != 0 && (eff_nk % 3) == 0);
+            if (use_sk_max_shm) {
+                if (s256) {
+                    if (use3_sk) ai65vf::launch_imma_impl<3, true,  true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                    else         ai65vf::launch_imma_impl<4, true,  true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                } else {
+                    if (use3_sk) ai65vf::launch_imma_impl<3, false, true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                    else         ai65vf::launch_imma_impl<4, false, true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                }
             } else {
-                if (use3) ai65vf::launch_imma_impl<3, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
-                else      ai65vf::launch_imma_impl<4, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                if (s256) {
+                    if (use3) ai65vf::launch_imma_impl<3, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                    else      ai65vf::launch_imma_impl<4, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                } else {
+                    if (use3) ai65vf::launch_imma_impl<3, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                    else      ai65vf::launch_imma_impl<4, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
+                }
             }
         } else if (use_max_shm) {
             if (s256) {
