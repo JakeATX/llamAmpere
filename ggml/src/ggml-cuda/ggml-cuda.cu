@@ -21942,15 +21942,28 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     }
     const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
     ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_NONE;
-    for (int j = i + 2; j < lg->n_nodes; ++j) {
+    const ggml_tensor * reader = mul; // the tensor the products name as their activation
+    int look_end = lg->n_nodes;
+    for (int j = i + 2; j < look_end; ++j) {
         if (j >= look_skip_begin && j <= look_skip_end) {
             continue;
         }
         const ggml_tensor * node = lg->nodes[j];
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[1]->view_src == mul && node->src[1]->data == mul->data &&
+                node->src[0]->buffer != nullptr && ggml_backend_buffer_is_cuda(node->src[0]->buffer) && ggml_cuda_amp_plain_weight(node->src[0]) &&
+                ggml_cuda_amp_me_can(ctx, node->src[0], node->src[1], node->src[2])) {
+            fmt    = ggml_cuda_amp_mv_fmt(node->src[0]->type);
+            reader = node->src[1];
+            break;
+        }
         if (node->op != GGML_OP_MUL_MAT || node->src[1] != mul) {
             continue;
         }
         const ggml_tensor * w = node->src[0];
+        if (!ggml_is_quantized(w->type)) {
+            look_end = std::min(look_end, j + 32); // the router of a mixture-of-experts layer: the experts read the same row soon
+            continue;
+        }
         if (w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) &&
                 ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE && ggml_cuda_amp_mv_can(ctx, w, mul)) {
             // a plain Q8_0 product reads the F32 row itself
@@ -21967,7 +21980,7 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     if (fmt == GGML_CUDA_AMP_FMT_NONE) {
         return false;
     }
-    char * act = ggml_cuda_amp_act_claim(ctx, mul, fmt);
+    char * act = ggml_cuda_amp_act_claim(ctx, reader, fmt);
     if (act == nullptr) {
         return false;
     }
