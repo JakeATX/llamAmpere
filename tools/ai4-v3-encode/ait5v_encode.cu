@@ -176,6 +176,18 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
         }
         __syncthreads();
 
+        // Exact lower bound min_e = sum_v min_c s_tab[v][c] for early slot pruning
+        if (tid < 4) {
+            float mv = s_tab[tid][0];
+            for (int c = 1; c < 61; ++c) {
+                if (s_tab[tid][c] < mv) mv = s_tab[tid][c];
+            }
+            s_red[tid] = __float_as_uint(mv);
+        }
+        __syncthreads();
+        const float min_e = __uint_as_float(s_red[0]) + __uint_as_float(s_red[1])
+                          + __uint_as_float(s_red[2]) + __uint_as_float(s_red[3]);
+
         const int Kcur = (int) s_meta[0];
         int c_bits = 0;
         uint32_t forced_low = 0u;
@@ -191,113 +203,192 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
         const int ns      = 1 << ns_bits;
         const int N_trans = Kcur * ns;
 
-        uint32_t l_min = 0xFFFFFFFFu;
-        uint32_t l_max = 0u;
-        for (int i = tid; i < N_trans; i += ENC_NT) {
-            const int slot = i >> ns_bits;
-            const uint32_t si  = (uint32_t) (i & (ns - 1));
-            const uint32_t sym = (si << c_bits) | forced_low;
-            const uint32_t s   = (s_bG[slot] << 8) | sym;
-            const uint32_t cw  = dev_coarse_ih4(s, ph);
-            const float step_e = s_tab[0][ cw        & 0xFFu]
-                               + s_tab[1][(cw >>  8) & 0xFFu]
-                               + s_tab[2][(cw >> 16) & 0xFFu]
-                               + s_tab[3][(cw >> 24) & 0xFFu];
-            const float cost = s_bM[slot] + step_e;
-            const uint32_t u = __float_as_uint(cost); // non-negative float -> monotone u32!
-            g_cost[i] = u;
-            g_tag[i]  = ((uint32_t) slot << 8) | sym;
-            if (u < l_min) l_min = u;
-            if (u > l_max) l_max = u;
-        }
-
-        // Reduce min & max across CTA
-        s_red[tid] = l_min;
-        __syncthreads();
-        for (int off = ENC_NT >> 1; off > 0; off >>= 1) {
-            if (tid < off && s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
-            __syncthreads();
-        }
-        if (tid == 0) s_meta[1] = s_red[0];
-        __syncthreads();
-        s_red[tid] = l_max;
-        __syncthreads();
-        for (int off = ENC_NT >> 1; off > 0; off >>= 1) {
-            if (tid < off && s_red[tid + off] > s_red[tid]) s_red[tid] = s_red[tid + off];
-            __syncthreads();
-        }
-        if (tid == 0) s_meta[2] = s_red[0];
-        __syncthreads();
-
-        // 2. Select top K_over <= ENC_MAX_CAND via radix histogram (scale K_over to 2*K_beam)
-        const int max_cand_k = (2 * K_beam < ENC_MAX_CAND) ? ((2 * K_beam > 512) ? (2 * K_beam) : 512) : ENC_MAX_CAND;
+        // 2. Select exact top K_over <= ENC_MAX_CAND via 2-stage bounded filter:
+        //    K_beam + 128 gives >=128 spare slots for 24-bit suffix dedup (<0.05 expected collisions)
+        //    while keeping the S0=8 (2048-entry) SMEM seed tight for both K=512 and K=1024.
+        const int max_cand_k = (K_beam + 128 < ENC_MAX_CAND) ? (K_beam + 128) : ENC_MAX_CAND;
         const int K_over = (N_trans < max_cand_k) ? N_trans : max_cand_k;
         if (N_trans <= K_over) {
             for (int i = tid; i < N_trans; i += ENC_NT) {
-                s_cand_u[i]   = g_cost[i];
-                s_cand_tag[i] = g_tag[i];
+                const int slot = i >> ns_bits;
+                const uint32_t si  = (uint32_t) (i & (ns - 1));
+                const uint32_t sym = (si << c_bits) | forced_low;
+                const uint32_t s   = (s_bG[slot] << 8) | sym;
+                const uint32_t cw  = dev_coarse_ih4(s, ph);
+                const float step_e = s_tab[0][ cw        & 0xFFu]
+                                   + s_tab[1][(cw >>  8) & 0xFFu]
+                                   + s_tab[2][(cw >> 16) & 0xFFu]
+                                   + s_tab[3][(cw >> 24) & 0xFFu];
+                s_cand_u[i]   = __float_as_uint(s_bM[slot] + step_e);
+                s_cand_tag[i] = ((uint32_t) slot << 8) | sym;
             }
             if (tid == 0) s_meta[5] = (uint32_t) N_trans;
             __syncthreads();
         } else {
-            if (tid == 0) {
-                s_meta[3] = s_meta[1]; // lo
-                s_meta[4] = s_meta[2]; // hi
-                s_meta[6] = (uint32_t) K_over; // need
+            // Stage A: Evaluate best S0 slots (N0 = S0 * ns <= 2048) purely in SMEM to get exact u_bound
+            const int S0_cap = ENC_MAX_CAND >> ns_bits;
+            const int S0 = (Kcur < S0_cap) ? Kcur : S0_cap;
+            const int N0 = S0 * ns;
+            for (int i = tid; i < N0; i += ENC_NT) {
+                const int slot = i >> ns_bits;
+                const uint32_t si  = (uint32_t) (i & (ns - 1));
+                const uint32_t sym = (si << c_bits) | forced_low;
+                const uint32_t s   = (s_bG[slot] << 8) | sym;
+                const uint32_t cw  = dev_coarse_ih4(s, ph);
+                const float step_e = s_tab[0][ cw        & 0xFFu]
+                                   + s_tab[1][(cw >>  8) & 0xFFu]
+                                   + s_tab[2][(cw >> 16) & 0xFFu]
+                                   + s_tab[3][(cw >> 24) & 0xFFu];
+                const uint32_t u = __float_as_uint(s_bM[slot] + step_e);
+                s_keys[i] = ((uint64_t) u << 12) | (uint64_t) i;
             }
             __syncthreads();
-            for (int pass = 0; pass < 4; ++pass) {
-                const uint32_t lo = s_meta[3];
-                const uint32_t hi = s_meta[4];
-                const int sh = (3 - pass) * 8;
-                const uint32_t span = hi - lo;
-                if (span == 0u || (sh > 0 && span < (1u << sh))) {
-                    continue; // all elements fall into bin 0; lo/hi/need unchanged
-                }
-                s_hist[tid] = 0u;
-                __syncthreads();
-                for (int i = tid; i < N_trans; i += ENC_NT) {
-                    const uint32_t u = g_cost[i];
-                    if (u >= lo && u <= hi) {
-                        const uint32_t bin = (u - lo) >> sh;
-                        atomicAdd(&s_hist[bin < 256u ? bin : 255u], 1u);
+            bitonic_sort_u64(s_keys, N0);
+
+            const uint32_t u_bound = (uint32_t) (s_keys[K_over - 1] >> 12);
+            const float    f_bound = __uint_as_float(u_bound);
+            uint32_t l_min = (uint32_t) (s_keys[0] >> 12);
+
+            for (int k = tid; k < K_over; k += ENC_NT) {
+                const uint64_t kv  = s_keys[k];
+                const uint32_t idx = (uint32_t) (kv & 0xFFFu);
+                const int slot = (int) (idx >> ns_bits);
+                const uint32_t si  = idx & (uint32_t) (ns - 1);
+                const uint32_t sym = (si << c_bits) | forced_low;
+                g_cost[k] = (uint32_t) (kv >> 12);
+                g_tag[k]  = ((uint32_t) slot << 8) | sym;
+            }
+            if (tid == 0) s_meta[7] = (uint32_t) K_over;
+            __syncthreads();
+
+            // Stage B: Stream remaining slots S0..Kcur-1 with early exit & warp-aggregated filtering
+            const int lane = tid & 31;
+            const unsigned lane_lt_mask = (1u << lane) - 1u;
+            const float min_e_safe = min_e * 0.999999f;
+            if (ns == ENC_NT) {
+                const uint32_t sym = (uint32_t) tid;
+                for (int slot = S0; slot < Kcur; ++slot) {
+                    const float bm = s_bM[slot];
+                    if (bm + min_e_safe >= f_bound) break;
+                    const uint32_t s  = (s_bG[slot] << 8) | sym;
+                    const uint32_t cw = dev_coarse_ih4(s, ph);
+                    const float step_e = s_tab[0][ cw        & 0xFFu]
+                                       + s_tab[1][(cw >>  8) & 0xFFu]
+                                       + s_tab[2][(cw >> 16) & 0xFFu]
+                                       + s_tab[3][(cw >> 24) & 0xFFu];
+                    const uint32_t u = __float_as_uint(bm + step_e);
+                    const bool keep = (u < u_bound);
+                    const unsigned mask = __ballot_sync(0xFFFFFFFFu, keep);
+                    if (mask) {
+                        if (keep && u < l_min) l_min = u;
+                        uint32_t base = 0u;
+                        if (lane == 0) base = atomicAdd(&s_meta[7], (uint32_t) __popc(mask));
+                        base = __shfl_sync(0xFFFFFFFFu, base, 0);
+                        if (keep) {
+                            const uint32_t pos = base + (uint32_t) __popc(mask & lane_lt_mask);
+                            g_cost[pos] = u;
+                            g_tag[pos]  = ((uint32_t) slot << 8) | sym;
+                        }
                     }
                 }
+            } else {
+                for (int i = N0 + tid; i < N_trans; i += ENC_NT) {
+                    const int slot = i >> ns_bits;
+                    const uint32_t si  = (uint32_t) (i & (ns - 1));
+                    const uint32_t sym = (si << c_bits) | forced_low;
+                    const uint32_t s   = (s_bG[slot] << 8) | sym;
+                    const uint32_t cw  = dev_coarse_ih4(s, ph);
+                    const float step_e = s_tab[0][ cw        & 0xFFu]
+                                       + s_tab[1][(cw >>  8) & 0xFFu]
+                                       + s_tab[2][(cw >> 16) & 0xFFu]
+                                       + s_tab[3][(cw >> 24) & 0xFFu];
+                    const uint32_t u = __float_as_uint(s_bM[slot] + step_e);
+                    if (u < u_bound) {
+                        if (u < l_min) l_min = u;
+                        const uint32_t pos = atomicAdd(&s_meta[7], 1u);
+                        g_cost[pos] = u;
+                        g_tag[pos]  = ((uint32_t) slot << 8) | sym;
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Stage C: Select exact top K_over from the compact L2-resident filtered buffer
+            const int n_filt = (int) s_meta[7];
+            if (n_filt <= K_over) {
+                for (int i = tid; i < n_filt; i += ENC_NT) {
+                    s_cand_u[i]   = g_cost[i];
+                    s_cand_tag[i] = g_tag[i];
+                }
+                if (tid == 0) s_meta[5] = (uint32_t) n_filt;
                 __syncthreads();
+            } else if (n_filt <= ENC_MAX_CAND) {
+                for (int i = tid; i < n_filt; i += ENC_NT) {
+                    s_keys[i] = ((uint64_t) g_cost[i] << 12) | (uint64_t) i;
+                }
+                __syncthreads();
+                bitonic_sort_u64(s_keys, n_filt);
+                for (int k = tid; k < K_over; k += ENC_NT) {
+                    const uint64_t kv = s_keys[k];
+                    const uint32_t idx = (uint32_t) (kv & 0xFFFu);
+                    s_cand_u[k]   = (uint32_t) (kv >> 12);
+                    s_cand_tag[k] = g_tag[idx];
+                }
+                if (tid == 0) s_meta[5] = (uint32_t) K_over;
+                __syncthreads();
+            } else {
+                s_red[tid] = l_min;
+                __syncthreads();
+                for (int off = ENC_NT >> 1; off > 0; off >>= 1) {
+                    if (tid < off && s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
+                    __syncthreads();
+                }
                 if (tid == 0) {
-                    uint32_t cum = 0u;
-                    const uint32_t need = s_meta[6];
-                    int bstar = 255;
-                    for (int bb = 0; bb < 256; ++bb) {
-                        if (cum + s_hist[bb] >= need) { bstar = bb; break; }
-                        cum += s_hist[bb];
-                    }
-                    const uint32_t new_lo = lo + ((uint32_t) bstar << sh);
-                    const uint64_t new_hi64 = (uint64_t) new_lo + ((sh == 0) ? 0ull : ((1ull << sh) - 1ull));
-                    s_meta[3] = new_lo;
-                    s_meta[4] = (new_hi64 > (uint64_t) hi) ? hi : (uint32_t) new_hi64;
-                    s_meta[6] = need - cum;
+                    s_meta[3] = s_red[0]; // lo
+                    s_meta[4] = u_bound;  // hi
+                    s_meta[6] = (uint32_t) K_over; // need
                 }
                 __syncthreads();
-            }
-            const uint32_t u_th = s_meta[3];
-            if (tid == 0) s_meta[7] = 0u;
-            __syncthreads();
-            for (int i = tid; i < N_trans; i += ENC_NT) {
-                const uint32_t u = g_cost[i];
-                if (u < u_th) {
-                    const uint32_t pos = atomicAdd(&s_meta[7], 1u);
-                    if (pos < (uint32_t) K_over) {
-                        s_cand_u[pos]   = u;
-                        s_cand_tag[pos] = g_tag[i];
+                for (int pass = 0; pass < 4; ++pass) {
+                    const uint32_t lo = s_meta[3];
+                    const uint32_t hi = s_meta[4];
+                    const int sh = (3 - pass) * 8;
+                    const uint32_t span = hi - lo;
+                    if (span == 0u || (sh > 0 && span < (1u << sh))) {
+                        continue;
                     }
+                    s_hist[tid] = 0u;
+                    __syncthreads();
+                    for (int i = tid; i < n_filt; i += ENC_NT) {
+                        const uint32_t u = g_cost[i];
+                        if (u >= lo && u <= hi) {
+                            const uint32_t bin = (u - lo) >> sh;
+                            atomicAdd(&s_hist[bin < 256u ? bin : 255u], 1u);
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        uint32_t cum = 0u;
+                        const uint32_t need = s_meta[6];
+                        int bstar = 255;
+                        for (int bb = 0; bb < 256; ++bb) {
+                            if (cum + s_hist[bb] >= need) { bstar = bb; break; }
+                            cum += s_hist[bb];
+                        }
+                        const uint32_t new_lo = lo + ((uint32_t) bstar << sh);
+                        const uint64_t new_hi64 = (uint64_t) new_lo + ((sh == 0) ? 0ull : ((1ull << sh) - 1ull));
+                        s_meta[3] = new_lo;
+                        s_meta[4] = (new_hi64 > (uint64_t) hi) ? hi : (uint32_t) new_hi64;
+                        s_meta[6] = need - cum;
+                    }
+                    __syncthreads();
                 }
-            }
-            __syncthreads();
-            if (s_meta[7] < (uint32_t) K_over) {
-                for (int i = tid; i < N_trans; i += ENC_NT) {
+                const uint32_t u_th = s_meta[3];
+                if (tid == 0) s_meta[7] = 0u;
+                __syncthreads();
+                for (int i = tid; i < n_filt; i += ENC_NT) {
                     const uint32_t u = g_cost[i];
-                    if (u == u_th) {
+                    if (u < u_th) {
                         const uint32_t pos = atomicAdd(&s_meta[7], 1u);
                         if (pos < (uint32_t) K_over) {
                             s_cand_u[pos]   = u;
@@ -306,11 +397,24 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
                     }
                 }
                 __syncthreads();
+                if (s_meta[7] < (uint32_t) K_over) {
+                    for (int i = tid; i < n_filt; i += ENC_NT) {
+                        const uint32_t u = g_cost[i];
+                        if (u == u_th) {
+                            const uint32_t pos = atomicAdd(&s_meta[7], 1u);
+                            if (pos < (uint32_t) K_over) {
+                                s_cand_u[pos]   = u;
+                                s_cand_tag[pos] = g_tag[i];
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0) {
+                    s_meta[5] = (s_meta[7] < (uint32_t) K_over) ? s_meta[7] : (uint32_t) K_over;
+                }
+                __syncthreads();
             }
-            if (tid == 0) {
-                s_meta[5] = (s_meta[7] < (uint32_t) K_over) ? s_meta[7] : (uint32_t) K_over;
-            }
-            __syncthreads();
         }
 
         // 3. Deduplicate candidates by 24-bit suffix g = s & 0xFFFFFFu (keep min cost per unique g)
