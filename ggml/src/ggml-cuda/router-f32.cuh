@@ -2,20 +2,22 @@
 
 #include "common.cuh"
 #include "topk-moe.cuh"
+#include "ggml-defaults.h"
 
 #include <cstdlib>
 
-// GGML_CUDA_ROUTERT_V2=1 combines the F32 MMVF and sigmoid top-k launches for 1..8 rows.
+// The F32 router product and the top-k launch (softmax or sigmoid) in one launch for 1..8 rows, 1..4 with 64 or 128 experts.
+// On by default, GGML_CUDA_ROUTERT_V2=0 or LLAMA_DEFAULTS=legacy: two launches.
 // The last expert block runs one warp per token with the same logits and row code as the separate kernels.
 static inline bool ggml_cuda_router_f32_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_ROUTERT_V2");
-        return e && atoi(e) != 0;
+        return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }
 
-// w = F32 [ncols, n_expert] (contiguous), y = F32 [ncols, n_rows]; n_expert 256 / 512, n_rows 1..8, and
+// w = F32 [ncols, n_expert] (contiguous), y = F32 [ncols, n_rows]; n_expert 64 / 128 / 256 / 512, and
 // mul_mat_vec_f must pick its 256-thread block for ncols (else its per-thread order differs from this kernel's).
 bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y, int64_t n_expert_used, int64_t n_rows,
                                     int warp_size);

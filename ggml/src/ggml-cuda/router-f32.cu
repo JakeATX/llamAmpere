@@ -7,6 +7,10 @@
 #define ROUTER_F32_BLOCK     256
 #define ROUTER_F32_MAX_ROWS  8
 
+static int router_f32_max_rows(const int64_t n_expert) {
+    return n_expert < 256 ? 4 : ROUTER_F32_MAX_ROWS;
+}
+
 // Grid = n_experts blocks of (32, 8) threads (linear id = mul_mat_vec_f's tid for its block of 256). Block `row` computes
 // expert row `row` against every column as mul_mat_vec_f<float, float, ncols, 256> does (its float2 branch: thread tid
 // adds col2 = tid, tid + 256, ... in that order, x then y halves; then warp, block and warp reductions per column).
@@ -135,10 +139,10 @@ bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y
     if (warp_size != WARP_SIZE || w->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32) {
         return false;
     }
-    if (n_expert != 256 && n_expert != 512) {
+    if (n_expert != 64 && n_expert != 128 && n_expert != 256 && n_expert != 512) {
         return false;
     }
-    if (n_rows < 1 || n_rows > ROUTER_F32_MAX_ROWS || n_expert_used < 1 || n_expert_used > WARP_SIZE) {
+    if (n_rows < 1 || n_rows > router_f32_max_rows(n_expert) || n_expert_used < 1 || n_expert_used > WARP_SIZE) {
         return false;
     }
     if (ncols <= 0 || ncols % 2 != 0 || ncols > INT_MAX / n_rows || y->ne[0] != ncols || y->nb[1] % sizeof(float2) != 0) {
@@ -174,11 +178,13 @@ static void router_f32_launch(const ggml_cuda_kernel_launch_params & lp, const r
 // niter 6 = K 3072, 0 = the general loop
 template <int n_experts, int ncols, bool redux>
 static void router_f32_launch_k(const ggml_cuda_kernel_launch_params & lp, const router_f32_args & a) {
-    if (a.ncols2 == 6*ROUTER_F32_BLOCK) {
-        router_f32_launch<n_experts, ncols, 6, redux>(lp, a);
-    } else {
-        router_f32_launch<n_experts, ncols, 0, redux>(lp, a);
+    if constexpr (n_experts >= 256) {
+        if (a.ncols2 == 6*ROUTER_F32_BLOCK) {
+            router_f32_launch<n_experts, ncols, 6, redux>(lp, a);
+            return;
+        }
     }
+    router_f32_launch<n_experts, ncols, 0, redux>(lp, a);
 }
 
 template <int n_experts, bool redux>
@@ -188,11 +194,16 @@ static void router_f32_launch_rows(const ggml_cuda_kernel_launch_params & lp, co
         case 2: router_f32_launch_k<n_experts, 2, redux>(lp, a); break;
         case 3: router_f32_launch_k<n_experts, 3, redux>(lp, a); break;
         case 4: router_f32_launch_k<n_experts, 4, redux>(lp, a); break;
+        default: break;
+    }
+    if constexpr (n_experts < 256) {
+        return;
+    } else switch (n_rows) {
         case 5: router_f32_launch_k<n_experts, 5, redux>(lp, a); break;
         case 6: router_f32_launch_k<n_experts, 6, redux>(lp, a); break;
         case 7: router_f32_launch_k<n_experts, 7, redux>(lp, a); break;
         case 8: router_f32_launch_k<n_experts, 8, redux>(lp, a); break;
-        default: GGML_ABORT("router_f32: unsupported row count %d", n_rows);
+        default: break;
     }
 }
 
@@ -200,6 +211,8 @@ template <bool redux>
 static void router_f32_launch_experts(const ggml_cuda_kernel_launch_params & lp, const router_f32_args & a,
                                       const int n_experts, const int n_rows) {
     switch (n_experts) {
+        case  64: router_f32_launch_rows< 64, redux>(lp, a, n_rows); break;
+        case 128: router_f32_launch_rows<128, redux>(lp, a, n_rows); break;
         case 256: router_f32_launch_rows<256, redux>(lp, a, n_rows); break;
         case 512: router_f32_launch_rows<512, redux>(lp, a, n_rows); break;
         default: GGML_ABORT("router_f32: unsupported n_expert %d", n_experts);
@@ -222,8 +235,8 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
 
     const int n_experts = (int) logits->ne[0];
     const int n_rows    = (int) logits->ne[1];
-    if (ctx.curr_stream_no != 0 || n_rows < 1 || n_rows > ROUTER_F32_MAX_ROWS ||
-            (n_experts != 256 && n_experts != 512)) {
+    if (ctx.curr_stream_no != 0 || n_rows < 1 || n_rows > router_f32_max_rows(n_experts) ||
+            (n_experts != 64 && n_experts != 128 && n_experts != 256 && n_experts != 512)) {
         return false;
     }
     if (!ctx.router_f32_done || ctx.device != ggml_cuda_get_device()) {
@@ -276,7 +289,7 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("%s: GGML_CUDA_ROUTERT_V2 engaged: F32 router %s, %d experts x K %lld, top-%d, %d row(s)%s\n", __func__,
+        GGML_LOG_INFO("%s: F32 router and top-k in one launch (GGML_CUDA_ROUTERT_V2=0 = off): %s, %d experts x K %lld, top-%d, %d row(s)%s\n", __func__,
                       w->name, n_experts, (long long) w->ne[0], a.n_expert_used, n_rows, redux ? ", TOPK_REDUX" : "");
     }
     return true;

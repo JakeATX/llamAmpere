@@ -18564,7 +18564,7 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     // [FUSE ROUTERT] (fuse-routert.cuh, default on): also 2..8 rows
     const int64_t n_rows = y->ne[1];
     const bool    multi  = n_rows > 1;
-    // [ROUTERT_V2] (router-f32.cuh, GGML_CUDA_ROUTERT_V2=1, default off): F32 gate weights, 1..8 rows, MMVF route only
+    // [ROUTERT_V2] (router-f32.cuh, GGML_CUDA_ROUTERT_V2=0 = off): F32 gate weights, softmax or sigmoid, 1..8 rows, MMVF route only
     const bool    f32w   = w->type == GGML_TYPE_F32 && ggml_cuda_router_f32_on();
     if (f32w && (n_rows < 1 || n_rows > GGML_CUDA_ROUTERT_MAX_ROWS)) {
         return 0;
@@ -18594,18 +18594,19 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     }
 
     ggml_tensor * gating = cgraph->nodes[i + 1];
-    if (gating->op != GGML_OP_UNARY || ggml_get_unary_op(gating) != GGML_UNARY_OP_SIGMOID || gating->src[0] != mm) {
+    const bool softmax = f32w && gating->op == GGML_OP_SOFT_MAX;
+    if ((!softmax && (gating->op != GGML_OP_UNARY || ggml_get_unary_op(gating) != GGML_UNARY_OP_SIGMOID)) || gating->src[0] != mm) {
         return 0;
     }
     ggml_cuda_topk_moe_args args;
-    if (!ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) || !args.sigmoid || args.delayed_softmax || args.n_groups != 0) {
+    if (!ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) || (softmax ? !args.softmax : !args.sigmoid) || args.delayed_softmax || args.n_groups != 0) {
         return 0;
     }
 
     // the "//topk-moe" block's op list, with the MUL_MAT in front
     std::vector<ggml_op> ops;
     ops.reserve(16);
-    ops.insert(ops.end(), { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_RESHAPE });
+    ops.insert(ops.end(), { GGML_OP_MUL_MAT, gating->op, GGML_OP_RESHAPE });
     const ggml_tensor * bias = nullptr;
     if (args.prob_bias) {
         ops.push_back(GGML_OP_ADD);
