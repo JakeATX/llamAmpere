@@ -11,6 +11,7 @@
 
 #include "aif25v3.cuh"
 #include "../ggml-nano-mmid2.h"
+#include "nano-aif25-fast.cuh"
 #include "q4fast-v10-moe.cuh"
 #include "pf-wave1-cache.cuh"
 #include "common.cuh"
@@ -2744,6 +2745,10 @@ static void dispatch_moe(
 
     if constexpr (SPAN == 256) {
         if (ggml_cuda_q4_v10_aif_dgroup_try(ctx, src0, x_q8_ptr, x_ds_ptr, ids, dst, M, K, n_exp, n_ids, n_tok, ne11)) {
+            g_aif25v3_fire[8].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (ggml_cuda_nano_aif25_down_try(ctx, src0, x_q8_ptr, x_ds_ptr, ids, dst, M, K, n_exp, n_ids, n_tok, ne11)) {
             g_aif25v3_fire[8].fetch_add(1, std::memory_order_relaxed);
             return;
         }

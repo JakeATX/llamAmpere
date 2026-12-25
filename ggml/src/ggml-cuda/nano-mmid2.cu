@@ -8,6 +8,7 @@
 // =================================================================================================
 
 #include "nano-mmid2.cuh"
+#include "nano-aif25-fast.cuh"
 #include "nano-mmid2-common.h"
 #include "mmid-mxfp4-down.cuh"
 #include "ggml-defaults.h"
@@ -1900,6 +1901,9 @@ static bool nano_mmid2_launch_aif25_small(
         bool multi_tok) {
     const int span = ggml_aif25_v3_span(src0->type);
     const int nch  = (int) (src0->ne[0] >> 7);
+    if (multi_tok && ggml_cuda_nano_aif25_up_preq_try(ctx, src0, src1, ids, dst)) {
+        return true;
+    }
     if (span == 256) {
         if (nch == 4) { nano_mmid2_launch_aif25_small_inst<256, 4>(ctx, src0, src1, ids, dst, multi_tok); return true; }
         if (nch == 6) { nano_mmid2_launch_aif25_small_inst<256, 6>(ctx, src0, src1, ids, dst, multi_tok); return true; }
