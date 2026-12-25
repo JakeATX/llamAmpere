@@ -1514,9 +1514,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 #endif
-    // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits
+    // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits.
+    // When GGML_CUDA_TOPK_AMPERE=1 (can_ampere_topk) is requested for strict ascending index order, defer to the
+    // Ampere exact path unless split_mode >= 2 explicitly forces the split path (fixes TOPK-TIES-STRICT on ne=202048 k=64).
     if (select_mode != 2 && select_mode != 3 && split_mode > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&
-            (ncols > 32768 || split_mode >= 2 || !can_ampere_topk) &&
+            (!can_ampere_topk || split_mode >= 2) &&
             (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k))) {
         // [FTK] same list as the split path (same keys, descending), one register pass per tile instead of a tile sort
         if (split_mode == 1 && !ggml_cuda_top_k_thr_enabled() &&
