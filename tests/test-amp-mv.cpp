@@ -2,14 +2,17 @@
 // (amp-mt.cuh, amp-mq8.cuh), prompt mat-muls (amp-mm.cuh), decode and prompt attention (amp-attn.cuh, amp-fa.cuh).
 //
 // Every case runs a small graph on the GPU backend twice, in forked children (the switches are read once per process): with
-// GGML_CUDA_AMP_MV, _MT, _MQ8, _MM, _Q8S, _ATTN and _FA = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
+// GGML_CUDA_AMP_MV, _MT, _MQ8, _MM, _ME, _Q8S, _ATTN, _FA and GGML_CUDA_ROUTERT_V2 = 0 and with the defaults. The reference is the same graph on the CPU backend with the weights dequantized to F32, so
 // it has no activation quantization. Reported per output: NMSE of the old path, of the new path and of the CPU backend with the
 // quantized weights. One product (mv, glu) fails if the new NMSE is more than 1% above the old one: both quantize the same activation.
 // The outputs of a layer sit behind several quantizations whose roundings differ, so one case scatters by +-25%: they fail together,
 // if the geometric mean of new/old is above 1.03, or alone above 1.5.
 //   mv    y = W x + b                        glu   y = GLU(Wg x, Wu x)      x: `cols` rows
 //   layer o = Wo a + r, norm, GLU FFN + o, norm, Q / K / V with bias, rotation, F16 cache writes: every launch of the path
-//   attn  `cols` query tokens against F16 K / V: head size K, rows cells, masks with holes; fails above 1.25 x the generic kernel
+//   attn  `cols` query tokens against F16 K / V: head size K, rows cells, masks with holes; fails above 1.25 x the generic kernel.
+//         With a gate type: also o = Wo y, whose activation the attention launch writes
+//   moe   norm, F32 router with softmax and top 8 of hkv experts, GLU experts, weighted sum + residual; `gate` is the type of the down
+//         projection. Judged like layer: the activation is quantized twice
 // Needs a CUDA device, skips without one.
 
 #include "ggml.h"
@@ -56,7 +59,7 @@ static std::vector<std::string> only;
 static bool wanted(const test_def & c) {
     bool kind = true, type = true, has_kind = false, has_type = false;
     for (const std::string & o : only) {
-        if (o == "mv" || o == "glu" || o == "layer" || o == "attn") {
+        if (o == "mv" || o == "glu" || o == "layer" || o == "attn" || o == "moe") {
             has_kind = has_kind || o == c.kind;
             kind = false;
         } else {
@@ -149,6 +152,28 @@ static std::vector<test_def> all_cases() {
             }
         }
     }
+    for (int64_t cells : { 256, 5000 }) { // attention, then its output projection
+        for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            for (const auto & h : heads) {
+                if (h[0]*h[1] % 4 == 0) {
+                    out.push_back({ "attn", GGML_TYPE_F16, h[0] == 8 ? 64 : 128, cells, 0, false, t, h[0], h[1], m++ % 4 });
+                }
+            }
+        }
+    }
+    for (int64_t n : { 1, 2, 3, 8 }) {
+        for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            const bool big = n == 1 || n == 3;
+            out.push_back({ "moe", t, big ? 2048 : 1024, big ? 768 : 512, 0, false, n == 1 && t == GGML_TYPE_Q4_K ? GGML_TYPE_Q6_K : t, big ? 128 : 64, 0, 0, n });
+        }
+    }
+    // prompts: about 8, 25, 64 and 128 tokens per expert; the down projection in the same type, in one with its own kernel, in one without
+    const ggml_type prompt[][2] = { { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K } };
+    for (int64_t n : { 64, 200, 512, 1024 }) {
+        for (const auto & t : prompt) {
+            out.push_back({ "moe", t[0], 1024, 512, 0, false, t[1], 64, 0, 0, n });
+        }
+    }
     return out;
 }
 
@@ -180,13 +205,16 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
     struct init { ggml_tensor * t; std::vector<char> data; };
     std::vector<init> inits;
     unsigned seed = 100;
-    auto weight = [&](const char * name, int64_t K, int64_t rows) {
-        const ggml_type type = strcmp(name, "gate") == 0 && c.gate != GGML_TYPE_COUNT ? c.gate : c.type;
-        const auto & v = gen(l, name, K*rows, ++seed, 0.02f);
+    auto weight = [&](const char * name, int64_t K, int64_t rows_one, int64_t n_expert = 1) {
+        const bool other = strcmp(name, c.kind == "moe" ? "down" : c.kind == "attn" ? "wo" : "gate") == 0;
+        const ggml_type type = other && c.gate != GGML_TYPE_COUNT ? c.gate : c.type;
+        const int64_t rows = rows_one*n_expert;
         std::vector<char> q(ggml_row_size(type, K)*rows);
         // the codebook search is slow: 61 rows, repeated
         const bool cb = type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
-        const int64_t nq = cb ? std::min<int64_t>(rows, 61) : rows;
+        // experts: 4099 rows (a prime), repeated, so no two experts have the same rows in the same places
+        const int64_t nq = cb ? std::min<int64_t>(rows, 61) : n_expert > 1 ? std::min<int64_t>(rows, 4099) : rows;
+        const auto & v = gen(l, name, K*nq, ++seed, 0.02f);
         const std::vector<float> im(cb ? K : 0, 1.0f);
         const int nt = std::max(1, (int) std::thread::hardware_concurrency()/2);
         std::vector<std::thread> th;
@@ -203,7 +231,8 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         for (int64_t i = nq; i < rows; ++i) {
             memcpy(q.data() + i*ggml_row_size(type, K), q.data() + (i % nq)*ggml_row_size(type, K), ggml_row_size(type, K));
         }
-        ggml_tensor * t = ggml_new_tensor_2d(cw, exact ? GGML_TYPE_F32 : type, K, rows);
+        ggml_tensor * t = n_expert > 1 ? ggml_new_tensor_3d(cw, exact ? GGML_TYPE_F32 : type, K, rows_one, n_expert) :
+                                         ggml_new_tensor_2d(cw, exact ? GGML_TYPE_F32 : type, K, rows);
         if (exact) {
             std::vector<char> f(K*rows*sizeof(float));
             ggml_get_type_traits(type)->to_float(q.data(), (float *) f.data(), K*rows);
@@ -271,6 +300,52 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n*T)) });
         ggml_tensor * y = ggml_flash_attn_ext(cg, q, p[0], p[1], m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         ggml_prec_set_acc(y, GGML_PREC_F32);
+        ggml_build_forward_expand(gf, y);
+        outs = { y };
+        if (c.gate != GGML_TYPE_COUNT) {
+            ggml_tensor * o = ggml_mul_mat(cg, weight("wo", D*H, 1024), ggml_reshape_2d(cg, y, D*H, T));
+            ggml_build_forward_expand(gf, o);
+            outs.push_back(o);
+        }
+    } else if (c.kind == "moe") {
+        const int64_t E = c.hkv, T = c.cols, top = 8;
+        ggml_tensor * h  = vec("h", c.K, 1.0f, 0.0f, T);
+        ggml_tensor * n1 = ggml_mul(cg, ggml_rms_norm(cg, h, 1e-6f), vec("g1", c.K, 0.2f, 1.0f));
+        ggml_tensor * rs = ggml_scale(cg, h, 0.01f); // a small residual, so that the experts' error shows
+        ggml_build_forward_expand(gf, rs);
+        ggml_build_forward_expand(gf, n1);
+        const auto & rv = gen(l, "router", c.K*E, ++seed, 0.05f);
+        ggml_tensor * router = ggml_new_tensor_2d(cw, GGML_TYPE_F32, c.K, E);
+        inits.push_back({ router, std::vector<char>((const char *) rv.data(), (const char *) (rv.data() + c.K*E)) });
+        ggml_tensor * probs = ggml_soft_max(cg, ggml_mul_mat(cg, router, n1));
+        ggml_tensor * sel   = ggml_argsort_top_k(cg, probs, top);
+        ggml_tensor * w     = ggml_get_rows(cg, ggml_reshape_3d(cg, probs, 1, E, T), sel);
+        w = ggml_reshape_2d(cg, w, top, T);
+        w = ggml_div(cg, w, ggml_clamp(cg, ggml_sum_rows(cg, w), 6.103515625e-5f, INFINITY));
+        w = ggml_reshape_3d(cg, w, 1, top, T);
+        ggml_build_forward_expand(gf, w);
+        ggml_tensor * x  = ggml_reshape_3d(cg, n1, c.K, 1, T);
+        ggml_tensor * up = ggml_mul_mat_id(cg, weight("up", c.K, c.rows, E), x, sel);
+        ggml_tensor * gt = ggml_mul_mat_id(cg, weight("gate", c.K, c.rows, E), x, sel);
+        ggml_tensor * dn = ggml_mul_mat_id(cg, weight("down", c.rows, c.K, E), ggml_swiglu_split(cg, gt, up), sel);
+        ggml_tensor * ex = ggml_mul(cg, dn, w);
+        ggml_build_forward_expand(gf, ex);
+        ggml_tensor * sum;
+        if (T == 1) {
+            sum = ggml_reshape_2d(cg, ggml_sum_rows(cg, ggml_cont(cg, ggml_permute(cg, ex, 1, 0, 2, 3))), c.K, T);
+        } else {
+            ggml_tensor * part[8];
+            for (int64_t i = 0; i < top; ++i) {
+                part[i] = ggml_view_2d(cg, ex, c.K, T, ex->nb[2], i*ex->nb[1]);
+                ggml_build_forward_expand(gf, part[i]);
+            }
+            sum = part[0];
+            for (int64_t i = 1; i < top; ++i) {
+                sum = ggml_add(cg, sum, part[i]);
+                ggml_build_forward_expand(gf, sum);
+            }
+        }
+        ggml_tensor * y = ggml_add(cg, sum, rs);
         ggml_build_forward_expand(gf, y);
         outs = { y };
     } else {
@@ -380,6 +455,9 @@ static bool child(const char * amp, const char * path, int & engaged) {
             setenv("GGML_CUDA_AMP_FA", amp, 1);
             setenv("GGML_CUDA_AMP_Q8S", amp, 1);
             setenv("GGML_CUDA_AMP_MQ8", amp, 1);
+            setenv("GGML_CUDA_AMP_ME", amp, 1);
+            setenv("GGML_CUDA_AMP_MX", amp, 1);
+            setenv("GGML_CUDA_ROUTERT_V2", amp, 1);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
@@ -435,7 +513,7 @@ int main(int argc, char ** argv) {
     for (const test_def & c : cases()) {
         const auto ref = run(cpu, c, true);
         const auto cq  = run(cpu, c, false);
-        const char * names[5] = { c.kind == "layer" ? "o" : "y", "down", "q", "k", "v" };
+        const char * names[5] = { c.kind == "layer" ? "o" : "y", c.kind == "attn" ? "wo" : "down", "q", "k", "v" };
         for (size_t i = 0; i < ref.size(); ++i) {
             std::vector<float> o(ref[i].size()), w(ref[i].size());
             if (fread(o.data(), sizeof(float), o.size(), a) != o.size() || fread(w.data(), sizeof(float), w.size(), b) != w.size()) {
@@ -450,7 +528,7 @@ int main(int argc, char ** argv) {
                 en += (w[j] - r)*(w[j] - r);
                 ec += (cq[i][j] - r)*(cq[i][j] - r);
             }
-            const bool layer = c.kind == "layer";
+            const bool layer = c.kind == "layer" || c.kind == "moe" || (c.kind == "attn" && i == 1);
             // several rows of Q8_0 weights: the old path reads the activation as F32, the new one as F16 (the CPU's 8-bit rows give about 1e-5)
             const double slack = c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
