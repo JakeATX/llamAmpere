@@ -57,7 +57,23 @@ static void test_env_parsing_and_flag_off() {
     std::printf("[a] env parsing & flag-OFF\n");
 
     unsetenv("LLAMA_NANO_DRAFT_SHORTLIST");
+    unsetenv("LLAMA_NANO_SHORTLIST_FORCE");
+    unsetenv("LLAMA_DEFAULTS");
     check(llama_nano_draft_shortlist_env().mode == LLAMA_NANO_DRAFT_SHORTLIST_OFF, "unset -> OFF");
+
+    // Kill switches: LLAMA_NANO_SHORTLIST_FORCE=0 and LLAMA_DEFAULTS=legacy
+    setenv("LLAMA_NANO_DRAFT_SHORTLIST", "65536", 1);
+    setenv("LLAMA_NANO_SHORTLIST_FORCE", "0", 1);
+    check(llama_nano_draft_shortlist_env().mode == LLAMA_NANO_DRAFT_SHORTLIST_OFF, "LLAMA_NANO_SHORTLIST_FORCE=0 kills shortlist");
+    unsetenv("LLAMA_NANO_SHORTLIST_FORCE");
+    setenv("LLAMA_DEFAULTS", "legacy", 1);
+    check(llama_nano_draft_shortlist_env().mode == LLAMA_NANO_DRAFT_SHORTLIST_OFF, "LLAMA_DEFAULTS=legacy kills shortlist");
+    setenv("LLAMA_NANO_SHORTLIST_FORCE", "1", 1);
+    check(llama_nano_draft_shortlist_env().mode == LLAMA_NANO_DRAFT_SHORTLIST_PREFIX &&
+          llama_nano_draft_shortlist_env().prefix_k == 65536, "LLAMA_NANO_SHORTLIST_FORCE=1 overrides legacy");
+    unsetenv("LLAMA_NANO_SHORTLIST_FORCE");
+    unsetenv("LLAMA_DEFAULTS");
+    unsetenv("LLAMA_NANO_DRAFT_SHORTLIST");
 
     const char * off_vals[] = { "", "   ", "0", " 0 ", "off", "OFF", "false", "FALSE", "no", "NO", "none", "NONE" };
     for (const char * v : off_vals) {

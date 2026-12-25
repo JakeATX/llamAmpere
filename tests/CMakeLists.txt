@@ -1056,6 +1056,7 @@ llama_build_and_test(test-gdn-ingr-compact.cpp) # [#63] CPU always, the GPU when
 llama_build_and_test(test-draft-vocab-hot.cpp)
 llama_build_and_test(test-draft-vocab-compact.cpp)
 llama_build_and_test(test-nano-draft-shortlist.cpp)
+llama_build_and_test(test-nano-shortlist-nucleus.cpp)
 llama_build_and_test(test-spec-tree-light.cpp) # TREELITE-b: leaf layout, leaf conv window graph (CPU), leaf pick
 llama_build_and_test(test-spec-tree-ctx.cpp) # LLAMA_SPEC_TREE_CTX: context-dependent tree width (threshold ramp, verify-cost budget)
 llama_build_and_test(test-nmse-masked-inf.cpp)

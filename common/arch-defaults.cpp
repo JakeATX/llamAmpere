@@ -224,7 +224,9 @@ R"ARCHJSON(
         {"env": "GGML_MOE_CPU_SPLIT",         "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "no_tsplit": true, "why": "native ONEGRAPH CPU-split for single-slot single-card Mistral 5 Nano (np=1 only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "value": "0", "cap_default": true, "why": "keep hybrid 4-gram relay in-place (<= rs_cap) on NemoChonk so wide w15/w23/w31 rounds do not trigger 286-544 ms offloaded-MoE miss storms + non-SMQA fallback + GDP checkpoint/replay stalls (=1 or LLAMA_DEFAULTS=legacy restores wide AIMD)"},
         {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "sm80_only": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; sm_80+ layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0, LLAMA_NANO_SHORTLIST_FORCE=0, or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_FUSE_DRAFT0",     "value": "1",     "cap_default": true, "why": "fuse accepted-token MTP catch-up + draft-0 into one launch and skip MoE FFN on catch-up rows (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_COMPACT_NUCLEUS",  "value": "1",     "cap_default": true, "why": "fused GPU compact nucleus sampler (top_k<=64, top_p, min_p, temp, dist) with zero host logit D2H (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_DRAFT_AHEAD",      "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "overlapped GPU draft-ahead paired with EXACT_PQ=1 and GPU_VERIFY=1 (24 GB 1-card 1-slot <=160K ctx only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_AHEAD_EXACT_PQ",   "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "exact p/q acceptance paired with LLAMA_MTP_DRAFT_AHEAD=1 (=0 disables paired trio)"},
         {"env": "LLAMA_MTP_GPU_VERIFY",       "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "GPU-side verify IDs paired with LLAMA_MTP_DRAFT_AHEAD=1 (auto-guarded >160K ctx / <24 GB; =0 disables paired trio)"},
@@ -1051,8 +1053,21 @@ static bool apply_env_entry_skipped(
     }
     const std::string name = e["env"].get<std::string>();
     if (name == "LLAMA_NANO_DRAFT_SHORTLIST" && e.value("cap_default", false)) {
+        if (env_explicitly_zero("LLAMA_NANO_SHORTLIST_FORCE")) {
+            return skip("LLAMA_NANO_SHORTLIST_FORCE=0 kill switch");
+        }
         if (caps.n_layer_nextn != 1 || (caps.n_vocab > 0 && caps.n_vocab <= 65536)) {
             return skip("requires single-block MTP with vocab > 65536");
+        }
+    }
+    if (name == "LLAMA_NANO_FUSE_DRAFT0" && e.value("cap_default", false)) {
+        if (caps.n_layer_nextn != 1) {
+            return skip("requires single-block MTP");
+        }
+    }
+    if (name == "GGML_CUDA_COMPACT_NUCLEUS" && e.value("cap_default", false)) {
+        if (!caps.all_cuda || env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
+            return skip("requires CUDA and LLAMA_NANO_COMPACT_NUCLEUS != 0");
         }
     }
     if (name == "LLAMA_NANO_GPU_MASK" && env_explicitly_zero("GGML_CUDA_GPU_MASK")) {
@@ -1113,8 +1128,16 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("GGML_MOE_CPU_SPLIT", "1");
     }
     // Frequency-ranked Tekken 262K BPE draft shortlist (nemochonk single-block MTP)
-    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
+    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536) &&
+            !env_explicitly_zero("LLAMA_NANO_SHORTLIST_FORCE")) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
+    }
+    // Fused catch-up + draft-0 single-launch MTP & GPU compact nucleus sampler
+    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1) {
+        set_if_unset("LLAMA_NANO_FUSE_DRAFT0", "1");
+    }
+    if (caps.arch == "nemochonk" && caps.all_cuda && !env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
+        set_if_unset("GGML_CUDA_COMPACT_NUCLEUS", "1");
     }
     // Nano decode kernel set (one slot, one sm_80+ card): dedicated FP matvecs, small-op fusions, sparse-attention kernels and
     // the coarse n_kv pad. Measured together on a 3090 Ti at 96K: +11% tok/s against v0.9.2.1, whole-model KLD
@@ -1166,6 +1189,7 @@ void common_arch_defaults_apply(const common_params & params) {
             "GGML_CUDA_AMP_EVICT_FIRST", "GGML_CUDA_AMP_L2_SWIZZLE", "GGML_CUDA_AMP_QPTX",
             "LLAMA_NANO_GPU_MASK", "GGML_CUDA_GPU_MASK", "GGML_CUDA_NANO_HC_FUSE",
             "GGML_CUDA_TOPK_HIST_DIRECT", "LLAMA_M5_GDP_TAPEFOLD", "LLAMA_NANO_DRAFT_SHORTLIST",
+            "LLAMA_NANO_SHORTLIST_FORCE", "LLAMA_NANO_FUSE_DRAFT0", "GGML_CUDA_COMPACT_NUCLEUS", "LLAMA_NANO_COMPACT_NUCLEUS",
             "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY",
             "LLAMA_MTP_AUTO_CTX_MAX", "LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE",
             "LLAMA_MOE_CACHE_PRIOR_BONUS", "GGML_MOE_CPU_SPLIT",

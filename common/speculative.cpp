@@ -36,6 +36,7 @@
 #include "speculative-dgate.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+#include "../src/llama-nano-draft-shortlist.h"
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
 
 #include <algorithm>
@@ -3765,6 +3766,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     //   chain_heads (step35): n_mtp_layers trained heads, one per draft step.
     //   neither (qwen35 / qwen35moe): a single trained MTP head.
     int32_t n_mtp_layers  = 1;
+    bool    is_nemochonk  = false;
+    bool    nano_fuse_draft0 = false;
     bool    is_mem_shared = false;   // gemma4
     bool    same_position_draft = false; // gemma4-assistant only: every draft row in a round shares n_past
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
@@ -4179,6 +4182,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
         const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
+        is_nemochonk           = has_arch_name && std::strcmp(arch_name, "nemochonk") == 0;
         llama_mtp_set_confidence(ctx_dft, head_confidence);
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
@@ -4335,7 +4339,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // into its first draft decode, the way the chain decode does: one helper decode (and one helper graph
         // build) fewer per round. The first draft batch changes shape, so the draft's own numbers can move by
         // rounding; the verifier still checks every draft token against the target, so the output distribution
-        // is unchanged. Off by default.
+        // is unchanged. Off by default except on Nano (LLAMA_NANO_FUSE_DRAFT0=0 or LLAMA_DEFAULTS=legacy off).
         if (!chain_graph && !is_mem_shared && !chain_heads) {
             const char * env_d = getenv("LLAMA_SPEC_DEFER_CATCHUP");
             if (env_d != nullptr && atoi(env_d) != 0) {
@@ -4355,24 +4359,45 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // hidden row on the card between draft steps. One user only; the context checks the card/KV/graph side.
         const char * gemma_fb_env = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK");
         const bool gemma_fb = same_position_draft && gemma_fb_env != nullptr && std::strcmp(gemma_fb_env, "1") == 0;
-        device_feedback = n_seq == 1 && !chain_heads && !chain_graph && (!defer_enabled || win_defer) &&
-            (!same_position_draft || gemma_fb) && llama_mtp_device_feedback_init(ctx_dft);
-        if (win_defer && !device_feedback) {
-            win_defer     = false;
-            defer_enabled = false;
+        if (is_nemochonk && !chain_graph && !is_mem_shared && !chain_heads) {
+            // Check GPU draft-ahead first so <=160K 1-slot 24GB keeps draft-ahead when enabled.
+            draft_ahead_on = !head_confidence && !mtp_pipe && n_seq == 1 &&
+                    llama_mtp_ahead_init(ctx_dft, ctx_tgt);
+            const char * fuse_env = getenv("LLAMA_NANO_FUSE_DRAFT0");
+            const char * defer_env = getenv("LLAMA_SPEC_DEFER_CATCHUP");
+            const char * def_env   = getenv("LLAMA_DEFAULTS");
+            const bool legacy_off  = def_env != nullptr && std::strcmp(def_env, "legacy") == 0 &&
+                    !(fuse_env != nullptr && std::strcmp(fuse_env, "1") == 0);
+            const bool explicitly_off = (fuse_env != nullptr && (std::strcmp(fuse_env, "0") == 0 || std::strcmp(fuse_env, "off") == 0)) ||
+                    (defer_env != nullptr && std::strcmp(defer_env, "0") == 0) || legacy_off;
+            if (!draft_ahead_on && !explicitly_off) {
+                nano_fuse_draft0 = true;
+                defer_enabled    = true;
+                device_feedback  = (n_seq == 1) && llama_mtp_device_feedback_init(ctx_dft);
+                SPC_INF("[NANO-FUSE-DRAFT0] engaged: fused catch-up + draft-0 single-launch MTP active "
+                        "(n_seq=%u, device_feedback=%d, LLAMA_NANO_FUSE_DRAFT0=0 disables)\n",
+                        n_seq, device_feedback ? 1 : 0);
+            }
+        } else {
+            device_feedback = n_seq == 1 && !chain_heads && !chain_graph && (!defer_enabled || win_defer) &&
+                (!same_position_draft || gemma_fb) && llama_mtp_device_feedback_init(ctx_dft);
+            if (win_defer && !device_feedback) {
+                win_defer     = false;
+                defer_enabled = false;
+            }
+            if (device_feedback && !same_position_draft) {
+                SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
+            } else if (gemma_fb && !device_feedback) {
+                SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");
+            }
+            mtp_pipe = device_feedback && !same_position_draft && llama_mtp_pipe_init(ctx_dft);
+            if (mtp_pipe) {
+                SPC_INF("%s", "sequential MTP: next guess step queued before its token is drawn (LLAMA_MTP_PIPELINE)\n");
+            }
+            draft_ahead_on = !is_mem_shared && !chain_heads && !chain_graph && !head_confidence &&
+                    !mtp_pipe && !device_feedback && n_seq == 1 &&
+                    llama_mtp_ahead_init(ctx_dft, ctx_tgt);
         }
-        if (device_feedback && !same_position_draft) {
-            SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
-        } else if (gemma_fb && !device_feedback) {
-            SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");
-        }
-        mtp_pipe = device_feedback && !same_position_draft && llama_mtp_pipe_init(ctx_dft);
-        if (mtp_pipe) {
-            SPC_INF("%s", "sequential MTP: next guess step queued before its token is drawn (LLAMA_MTP_PIPELINE)\n");
-        }
-        draft_ahead_on = !is_mem_shared && !chain_heads && !chain_graph && !head_confidence &&
-                !mtp_pipe && !device_feedback && n_seq == 1 &&
-                llama_mtp_ahead_init(ctx_dft, ctx_tgt);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -6683,6 +6708,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (any_drafting && !defer.tok.empty()) {
                 ensure_host_defer();
+                // Trim any stale draft KV at/above the deferred batch's minimum position per sequence
+                // before merging catch-up + draft-0 into a single decode batch.
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    llama_pos pos_min = -1;
+                    for (size_t k = 0; k < defer.pos.size(); ++k) {
+                        if (defer.seq[k] == s) {
+                            pos_min = pos_min < 0 ? defer.pos[k] : std::min(pos_min, defer.pos[k]);
+                        }
+                    }
+                    if (pos_min >= 0) {
+                        const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, s);
+                        if (pos_max_pre >= pos_min) {
+                            if (!llama_memory_seq_rm(mem_dft, s, pos_min, -1)) {
+                                SPC_ERR("failed to trim draft memory before fused catch-up+draft0 for seq %d at pos %d\n",
+                                        (int) s, (int) pos_min);
+                                return;
+                            }
+                        }
+                    }
+                }
                 for (size_t k = 0; k < defer.tok.size(); ++k) {
                     common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
@@ -6710,6 +6756,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (ensure_backend_top_k(seq_id, want_k) && (want_pq || !dqk_cfg().auto_req)) {
                     dqk_log_engaged_once(want_k);
                 }
+            } else if (is_nemochonk && params.backend_sampling && !llama_nano_draft_shortlist_force_off()) {
+                // [NANO-SHORTLIST] Match backend top-k to the request's top_k (<= 64) under standard chat
+                // sampling (e.g. temp=1.0, top_k=20, top_p=0.95) so the 64K prefix shortlist never drops
+                // candidates 11..20 or falls back to CPU full-vocab logits.
+                const bool want_pq = pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
+                int32_t want_k = 10;
+                if (want_pq && dp.sampling != nullptr) {
+                    bool has_top_k = false;
+                    for (const auto st : dp.sampling->samplers) {
+                        if (st == COMMON_SAMPLER_TYPE_TOP_K) {
+                            has_top_k = true;
+                            break;
+                        }
+                    }
+                    want_k = (has_top_k && dp.sampling->top_k > 0)
+                            ? std::min<int32_t>(dp.sampling->top_k, 64)
+                            : 64;
+                }
+                want_k = dqk_clamp_vocab(want_k);
+                (void) ensure_backend_top_k(seq_id, want_k);
             }
 
             n_drafting++;
@@ -6826,16 +6892,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 ahead_fallback.clear();
                 i_last[s0] = ahead_sample_idx;
             } else {
-                // Miss: private scratch discarded, committed KV untouched; flush catch-up and run normal step 0.
-                if (!flush_ahead_fallback(single_slot ? dp0.pos0 : -1)) {
-                    return;
+                // Miss: private scratch discarded, committed KV untouched.
+                // When single-slot catch-up rows + step 0 fit in one ubatch, fuse them into a single
+                // batched decode (skipping MoE FFN on catch-up rows via nemochonk.cpp pre-FFN slice).
+                const size_t cap = (size_t) std::min(batch_capacity, ubatch_capacity);
+                size_t n_keep_fb = ahead_fallback.tok.size();
+                if (single_slot && dp0.pos0 >= 0) {
+                    n_keep_fb = 0;
+                    while (n_keep_fb < ahead_fallback.tok.size() && ahead_fallback.pos[n_keep_fb] < dp0.pos0) {
+                        ++n_keep_fb;
+                    }
                 }
-                if (single_slot) {
+                if (is_nemochonk && single_slot && n_keep_fb > 0 && n_keep_fb + 1 <= cap) {
+                    auto * mem_dft = llama_get_memory(ctx_dft);
+                    const llama_pos pos_min = ahead_fallback.pos[0];
+                    if (llama_memory_seq_pos_max(mem_dft, s0) >= pos_min) {
+                        if (!llama_memory_seq_rm(mem_dft, s0, pos_min, -1)) {
+                            ahead_fallback.clear();
+                            return;
+                        }
+                    }
                     common_batch_clear(batch);
+                    for (size_t k = 0; k < n_keep_fb; ++k) {
+                        common_batch_add(batch, ahead_fallback.tok[k], ahead_fallback.pos[k], { ahead_fallback.seq[k] }, false);
+                        std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd,
+                                    ahead_fallback.embd.data() + k * (size_t) n_embd, row_bytes);
+                    }
+                    ahead_fallback.clear();
                     ensure_host_carry(s0);
                     common_batch_add(batch, dp0.id_last, dp0.pos0, { s0 }, true);
-                    std::memcpy(batch.embd, pending_h[s0].data(), row_bytes);
-                    i_last[s0] = 0;
+                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[s0].data(), row_bytes);
+                    i_last[s0] = batch.n_tokens - 1;
+                } else {
+                    if (!flush_ahead_fallback(single_slot ? dp0.pos0 : -1)) {
+                        return;
+                    }
+                    if (single_slot) {
+                        common_batch_clear(batch);
+                        ensure_host_carry(s0);
+                        common_batch_add(batch, dp0.id_last, dp0.pos0, { s0 }, true);
+                        std::memcpy(batch.embd, pending_h[s0].data(), row_bytes);
+                        i_last[s0] = 0;
+                    }
                 }
             }
         } else if (draft_ahead_on && !ahead_fallback.empty()) {
@@ -6979,14 +7077,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
                     }
                     ret = device_feedback ? llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0) : llama_decode(ctx_dft, batch);
-                    if (ret == -4 && same_position_draft && device_feedback) {
-                        // [GEMMA4-FB] the context refused the on-device step. Step 0 still carries the host row, so the plain
-                        // decode gives the old path's result; a later step has no host row, so the round ends with the
-                        // tokens it has. Later rounds use the host path.
-                        SPC_WRN("[GEMMA4-FB] device feedback refused step %d; falling back to the host path\n", i);
-                        device_feedback = false;
+                    if (ret == -4 && (same_position_draft || is_nemochonk) && device_feedback) {
+                        // The context refused the on-device step. Step 0 still carries the host row, so the plain
+                        // decode gives the old path's result; for step i > 0, if the previous step extracted host
+                        // h_nextn (e.g. Nano fallback), copy it and continue via plain decode, else stop cleanly.
+                        if (same_position_draft) {
+                            SPC_WRN("[GEMMA4-FB] device feedback refused step %d; falling back to the host path\n", i);
+                            device_feedback = false;
+                        }
                         if (i == 0) {
                             ret = llama_decode(ctx_dft, batch);
+                        } else if (is_nemochonk && batch.n_tokens == 1 && batch.embd != nullptr) {
+                            const float * h_prev = llama_get_embeddings_nextn_ith(ctx_dft, -1);
+                            if (h_prev != nullptr) {
+                                std::memcpy(batch.embd, h_prev, row_bytes);
+                                ret = llama_decode(ctx_dft, batch);
+                            } else {
+                                ret = 0;
+                                break;
+                            }
                         } else {
                             ret = 0;
                             break;

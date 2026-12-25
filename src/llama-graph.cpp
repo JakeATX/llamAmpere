@@ -14361,9 +14361,11 @@ void llm_graph_context::build_sampling() const {
             strcmp(mdf_env, "off") != 0 && strcmp(mdf_env, "OFF") != 0 &&
             strcmp(mdf_env, "false") != 0 && strcmp(mdf_env, "FALSE") != 0 &&
             strcmp(mdf_env, "no") != 0 && strcmp(mdf_env, "NO") != 0;
+    const bool prefix_shortlist_ids = res->t_logits_ids != nullptr && draft_vocab_prefix_src != nullptr;
     const bool mdf_mtp_topk = mdf_on && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain &&
             res->t_logits->ne[1] == 1 && !backend_sampler;
-    bool all_topk = (llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0) ||
+    bool all_topk = (llm_graph_head_topk_enabled() && !cparams.mtp_chain &&
+                     (res->t_logits_ids == nullptr || prefix_shortlist_ids) && res->t_logits->ne[1] > 0) ||
             mdf_mtp_topk;
     bool any_topk = false;
     // [TSPLITBS] tensor split: the head's logits are split by vocab rows across the cards, while the sampler ops (argmax,
@@ -14467,7 +14469,9 @@ void llm_graph_context::build_sampling() const {
     int32_t logit_row_idx = 0;
 
     // shortlisted logits: sampler picks are compact row indices and must be mapped back to token ids
+    // (for an identity prefix shortlist [0..n_sel-1], compact index r == token id r directly)
     ggml_tensor * ids_map = res->t_logits_ids;
+    ggml_tensor * ids_map_gather = prefix_shortlist_ids ? nullptr : ids_map;
 
     // Which chains can share the single argmax over all output rows below.
     //
@@ -14504,8 +14508,8 @@ void llm_graph_context::build_sampling() const {
     if (!res->greedy_rows.empty()) {
         all_topk = false;
         res->t_greedy_rows = ggml_argmax(ctx0, t_logits);
-        if (ids_map) {
-            ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map, 1, ids_map->ne[0]);
+        if (ids_map_gather) {
+            ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map_gather, 1, ids_map_gather->ne[0]);
             res->t_greedy_rows = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, rows, res->t_greedy_rows), res->t_greedy_rows->ne[0]);
         }
         ggml_set_name(res->t_greedy_rows, "greedy_verify_rows");
@@ -14581,7 +14585,7 @@ void llm_graph_context::build_sampling() const {
             if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }
             if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
-            if (data.sampled == nullptr && !ids_map && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
+            if (data.sampled == nullptr && !ids_map_gather && data.candidates != nullptr && data.logits != nullptr && data.candidates->ne[1] == n_rows) {
                 all_topk = all_topk && data.candidates->ne[0] <= llm_graph_topk_kmax();
                 any_topk = true;
                 // truncation-only chain: export the kept ids and logits of every row, the host finishes the sampling
@@ -14605,7 +14609,7 @@ void llm_graph_context::build_sampling() const {
             res->t_sampled_rows[seq_id] = data.sampled;
             res->sampled_rows[seq_id].assign(rows.begin(), rows.end());
 
-            if (!argmax_only && !ids_map && data.probs != nullptr &&
+            if (!argmax_only && !ids_map_gather && data.probs != nullptr &&
                     data.probs->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(data.probs) &&
                     data.probs->ne[0] > 0 && data.probs->ne[1] == n_rows) {
@@ -14655,7 +14659,7 @@ void llm_graph_context::build_sampling() const {
             /*.logits      =*/ logits_seq,
             /*.probs       =*/ nullptr,
             /*.sampled     =*/ nullptr,
-            /*.candidates  =*/ shard_ids ? ggml_view_1d(ctx0, shard_ids, shard_ids->ne[0], row_idx * shard_ids->nb[1]) : ids_map,
+            /*.candidates  =*/ shard_ids ? ggml_view_1d(ctx0, shard_ids, shard_ids->ne[0], row_idx * shard_ids->nb[1]) : ids_map_gather,
         };
 
         assert(sampler->iface->backend_apply);
@@ -14892,8 +14896,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
     }
-    // fork: Reserve graphs precede sampler setup; real compact output rows need a backend sampler.
-    std::map<llama_seq_id, int32_t> seq_out_count;
+    // fork: Reserve graphs precede sampler setup; real non-prefix compact output rows need a backend sampler.
+    // For zero-copy identity prefix shortlists [0..n_sel-1], compact row r == token id r directly:
+    //   - with a backend sampler (normal fast path): zero host logit D2H, single-row and multi-row top-k both work;
+    //   - without a backend sampler: still score only [0..n_sel) on GPU and fill [n_sel..n_vocab) with -INFINITY
+    //     on host (exact q=0 outside shortlist; target verify keeps full vocab so p/q rejection stays 100% lossless).
+    bool prefix_all_backend = prefix;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (!ubatch.output[i]) {
             continue;
@@ -14909,14 +14917,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
                 }
                 const auto it = samplers.find(sid);
                 if (it == samplers.end()) {
-                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                    prefix_all_backend = false;
+                    continue;
                 }
                 const int32_t tk = llama_sampler_topk_only_k(it->second);
                 if (tk > 0 && tk > draft_vocab_ids->ne[0]) {
                     return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "backend top-k exceeds shortlist size");
-                }
-                if (++seq_out_count[sid] > 1 && tk > 0) {
-                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "multi-row top-k sequence cannot use shortlisted logits");
                 }
             }
         }
@@ -14942,14 +14948,17 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
         cb(logits, "draft_vocab_logits", -1);
         res->t_logits_ids = draft_vocab_ids;
         if (!is_reserve) {
-            static std::atomic<int> told{-1};
+            static std::atomic<int> told_gpu{-1};
+            static std::atomic<int> told_host{-1};
+            auto & told = prefix_all_backend ? told_gpu : told_host;
             if (llama_log_once(told)) {
                 const double read_mib = (double) n_sel * (double) head_w->nb[1] / 1048576.0;
                 const double full_mib = (double) ggml_nbytes(head_w) / 1048576.0;
-                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy draft prefix shortlist (once per process): "
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy draft prefix shortlist (once per process, mode=%s): "
                         "scoring %lld of %lld rows of %s (%s, %.1f of %.1f MiB read/step, 0.0 MiB extra weight VRAM); "
                         "target verify keeps full vocab\n",
-                        __func__, (long long) n_sel, (long long) head_w->ne[1],
+                        __func__, prefix_all_backend ? "gpu-backend-sampler" : "lossless-host-tail",
+                        (long long) n_sel, (long long) head_w->ne[1],
                         ggml_get_name(head_w), ggml_type_name(head_w->type), read_mib, full_mib);
             }
         }

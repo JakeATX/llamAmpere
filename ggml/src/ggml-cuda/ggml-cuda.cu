@@ -110,6 +110,7 @@
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/gumbel-sample.cuh"
+#include "ggml-cuda/compact-nucleus.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
 #include "ggml-cuda/pos-mask.cuh"
@@ -21636,6 +21637,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n_mdf;
         }
     }
+    if ((node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGSORT) &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_compact_nucleus_enabled()) {
+        const int n_cn = ggml_cuda_try_fuse_compact_nucleus(*cuda_ctx, cgraph, i);
+        if (n_cn > 0) {
+            return n_cn;
+        }
+    }
     if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
             (ggml_cuda_try_q4p_qsa_topk_rows_packed(*cuda_ctx, cgraph, i) ||
              ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i))) {
@@ -30096,6 +30105,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_mtp_draft_fast_fire_count") == 0) {
         return (void *) ggml_cuda_mtp_draft_fast_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_compact_nucleus_fire_count") == 0) {
+        return (void *) ggml_cuda_compact_nucleus_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_compact_nucleus_launch_direct") == 0) {
+        return (void *) ggml_cuda_compact_nucleus_launch_direct;
     }
     if (strcmp(name, "ggml_cuda_dflash2_head_fire_count") == 0) {
         return (void *) ggml_cuda_dflash2_head_fire_count;

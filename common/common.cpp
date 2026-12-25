@@ -4404,7 +4404,19 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     tmp.push_back(0);
 
     {
-        common_batch batch = common_batch_get_one(ctx, tmp);
+        // On MTP/draft contexts (ctx_other != nullptr), probe KV sequence removal with output=false
+        // so we do not invoke the full LM head or trigger a false draft shortlist fallback before
+        // speculative initialization attaches backend samplers.
+        const bool is_draft_probe = llama_get_ctx_other(ctx) != nullptr;
+        common_batch batch(ctx);
+        if (is_draft_probe) {
+            llama_pos pos = llama_memory_seq_pos_max(mem, 0) + 1;
+            for (const llama_token tok : tmp) {
+                batch.add(tok, pos++, 0, /*output=*/ false);
+            }
+        } else {
+            batch = common_batch_get_one(ctx, tmp);
+        }
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
         for (int32_t off = 0; off < batch.size();) {

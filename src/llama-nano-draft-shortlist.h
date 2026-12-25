@@ -2,8 +2,12 @@
 
 // Draft-pass-only vocabulary shortlist helpers for Mistral 5 Nano (nemochonk MTP draft head).
 //
-// Explicit default-OFF opt-in via LLAMA_NANO_DRAFT_SHORTLIST:
+// Configured via LLAMA_NANO_DRAFT_SHORTLIST (with kill switches LLAMA_NANO_SHORTLIST_FORCE=0
+// and LLAMA_DEFAULTS=legacy):
 //   - unset / empty / 0 / off / false / no : OFF (zero behavior change)
+//   - LLAMA_NANO_SHORTLIST_FORCE=0 / off / false / no : hard kill switch (always OFF)
+//   - LLAMA_NANO_SHORTLIST_FORCE=1 : forces 65536 prefix shortlist when LLAMA_NANO_DRAFT_SHORTLIST is unset
+//   - LLAMA_DEFAULTS=legacy : OFF unless LLAMA_NANO_SHORTLIST_FORCE=1 overrides
 //   - positive integer K (e.g. 32768, 65536) or "prefix:<K>" :
 //       zero-copy top-K prefix slice [0, K) of existing model.output via ggml_view_2d
 //       (0 extra weight VRAM; only K * 4 B int32 id map). On Nano's Tekken 262,144-token
@@ -162,8 +166,81 @@ inline llama_nano_draft_shortlist_cfg llama_nano_draft_shortlist_parse(const cha
     return cfg;
 }
 
+inline bool llama_nano_draft_shortlist_is_off_literal(const char * env) {
+    if (env == nullptr) {
+        return false;
+    }
+    std::string raw(env);
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && std::isspace((unsigned char) raw[b])) { ++b; }
+    while (e > b && std::isspace((unsigned char) raw[e - 1])) { --e; }
+    if (b == e) {
+        return false;
+    }
+    const std::string s = raw.substr(b, e - b);
+    return s == "0" ||
+           llama_nano_draft_shortlist_ieq(s, "off") ||
+           llama_nano_draft_shortlist_ieq(s, "false") ||
+           llama_nano_draft_shortlist_ieq(s, "no") ||
+           llama_nano_draft_shortlist_ieq(s, "none");
+}
+
+inline bool llama_nano_draft_shortlist_is_on_literal(const char * env) {
+    if (env == nullptr) {
+        return false;
+    }
+    std::string raw(env);
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && std::isspace((unsigned char) raw[b])) { ++b; }
+    while (e > b && std::isspace((unsigned char) raw[e - 1])) { --e; }
+    if (b == e) {
+        return false;
+    }
+    return !llama_nano_draft_shortlist_is_off_literal(env);
+}
+
+inline bool llama_nano_draft_shortlist_force_off() {
+    if (llama_nano_draft_shortlist_is_off_literal(std::getenv("LLAMA_NANO_SHORTLIST_FORCE"))) {
+        return true;
+    }
+    const char * def = std::getenv("LLAMA_DEFAULTS");
+    if (def != nullptr && llama_nano_draft_shortlist_ieq(def, "legacy") &&
+            !llama_nano_draft_shortlist_is_on_literal(std::getenv("LLAMA_NANO_SHORTLIST_FORCE"))) {
+        return true;
+    }
+    return false;
+}
+
+inline llama_nano_draft_shortlist_cfg llama_nano_draft_shortlist_resolve(
+        const char * shortlist_env,
+        const char * force_env,
+        const char * defaults_env) {
+    llama_nano_draft_shortlist_cfg off_cfg;
+    if (llama_nano_draft_shortlist_is_off_literal(force_env)) {
+        return off_cfg;
+    }
+    const bool force_on = llama_nano_draft_shortlist_is_on_literal(force_env);
+    const bool legacy   = defaults_env != nullptr && llama_nano_draft_shortlist_ieq(defaults_env, "legacy");
+    if (legacy && !force_on) {
+        return off_cfg;
+    }
+    llama_nano_draft_shortlist_cfg cfg = llama_nano_draft_shortlist_parse(shortlist_env);
+    if (cfg.mode == LLAMA_NANO_DRAFT_SHORTLIST_OFF && force_on &&
+            !llama_nano_draft_shortlist_is_off_literal(shortlist_env)) {
+        cfg.mode     = LLAMA_NANO_DRAFT_SHORTLIST_PREFIX;
+        cfg.prefix_k = 65536;
+        cfg.raw      = "65536";
+    }
+    return cfg;
+}
+
 inline llama_nano_draft_shortlist_cfg llama_nano_draft_shortlist_env() {
-    return llama_nano_draft_shortlist_parse(std::getenv("LLAMA_NANO_DRAFT_SHORTLIST"));
+    return llama_nano_draft_shortlist_resolve(
+            std::getenv("LLAMA_NANO_DRAFT_SHORTLIST"),
+            std::getenv("LLAMA_NANO_SHORTLIST_FORCE"),
+            std::getenv("LLAMA_DEFAULTS"));
 }
 
 inline bool llama_nano_draft_shortlist_is_identity_prefix(const int32_t * ids, int64_t n) {

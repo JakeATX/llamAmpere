@@ -9337,9 +9337,17 @@ static bool llama_gemma4_device_feedback_env() {
 
 bool llama_context::mtp_device_feedback_init() {
     const char * value = getenv("LLAMA_MTP_DEVICE_FEEDBACK");
+    const char * def_env = getenv("LLAMA_DEFAULTS");
+    const bool is_legacy = def_env != nullptr && strcmp(def_env, "legacy") == 0;
     const bool gemma_assistant = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    const bool is_nemochonk    = model.arch == LLM_ARCH_NEMOCHONK;
+    const char * fuse_d0 = getenv("LLAMA_NANO_FUSE_DRAFT0");
+    const bool nano_fb_on = is_nemochonk && !is_legacy &&
+            !(value && strcmp(value, "0") == 0) &&
+            !(fuse_d0 && strcmp(fuse_d0, "0") == 0);
     const bool enabled = gemma_assistant ? llama_gemma4_device_feedback_env()
                                          : ((value && strcmp(value, "1") == 0) ||
+                                            nano_fb_on ||
                                             (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0)));
     if (!enabled) {
         return false;
@@ -9387,7 +9395,7 @@ bool llama_context::mtp_device_feedback_init() {
                 model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             return false;
         }
-    } else if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) ||
+    } else if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_NEMOCHONK) ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -9439,11 +9447,25 @@ void llama_context::mtp_device_feedback_capture(ggml_tensor * hidden, const llam
     auto & stage = mtp_feedback;
     auto * backend = hidden ? ggml_backend_sched_get_tensor_backend(sched.get(), hidden) : nullptr;
     GGML_ASSERT(stage.active && stage.rows);
-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT &&
-            (!hidden || backend != stage.backend || ubatch.n_tokens != 1 || hidden->type != GGML_TYPE_F32 ||
+    if ((model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.arch == LLM_ARCH_NEMOCHONK) &&
+            (!hidden || backend != stage.backend ||
+             (!stage.capture_only && ubatch.n_tokens != 1) ||
+             hidden->type != GGML_TYPE_F32 ||
              !ggml_is_contiguous(hidden) || hidden->ne[0] != stage.rows->ne[0] || hidden->ne[1] != 1)) {
-        // [GEMMA4-FB] never abort from a placement the init check could not see: leave the stage invalid, the next
-        // continuation step is refused (-4) and the driver falls back to the host path
+        // Never abort from a placement or multi-ubatch split the init check could not see:
+        // leave the stage invalid so host extraction runs and the next continuation falls back cleanly.
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                LLAMA_LOG_WARN("%s: [NANO-FUSE-DRAFT0] device feedback capture deferred to host "
+                        "(hidden=%p backend=%s stage_backend=%s n_tok=%u ne1=%lld capture_only=%d)\n",
+                        __func__, (const void *) hidden,
+                        backend ? ggml_backend_name(backend) : "null",
+                        stage.backend ? ggml_backend_name(stage.backend) : "null",
+                        ubatch.n_tokens, hidden ? (long long) hidden->ne[1] : -1LL,
+                        stage.capture_only ? 1 : 0);
+            }
+        }
         stage.valid = false;
         return;
     }
@@ -9500,10 +9522,29 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     // Gemma 4 assistant: every draft step of a round sits at the same position, so the previous row is the one captured at
     // that position (the stage is only valid within one round: any other decode on this context clears it)
     const bool same_pos = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    // Support both single-row draft steps and fused catch-up + draft-0 batches (n_tokens >= 1,
+    // only the final row has output=1, single seq 0) when !use_previous: host embd uploads all
+    // n_tokens rows while stage.capture_only=true keeps the draft-0 h_nextn on GPU for step i>=1.
+    const bool fused_step0 = !use_previous && !same_pos && req_src_row < 0 &&
+            batch.n_tokens > 1 && batch.n_tokens <= (int32_t) cparams.n_ubatch &&
+            batch.token && batch.embd && batch.pos && batch.logits && batch.n_seq_id && batch.seq_id;
+    bool fused_step0_ok = fused_step0;
+    if (fused_step0_ok) {
+        for (int32_t r = 0; r < batch.n_tokens; ++r) {
+            const bool want_out = (r + 1 == batch.n_tokens);
+            if (batch.n_seq_id[r] != 1 || !batch.seq_id[r] || batch.seq_id[r][0] != 0 ||
+                    ((batch.logits[r] != 0) != want_out)) {
+                fused_step0_ok = false;
+                break;
+            }
+        }
+    }
+    const bool single_step_ok = batch.n_tokens == 1 && batch.token && (batch.embd || req_src_row >= 0) &&
+            batch.pos && batch.logits && batch.logits[0] &&
+            batch.n_seq_id && batch.n_seq_id[0] == 1 && batch.seq_id && batch.seq_id[0] && batch.seq_id[0][0] == 0;
     if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
             !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked || (same_pos && (req_src_row >= 0 || cparams.cb_eval)) ||
-            batch.n_tokens != 1 || !batch.token || (!batch.embd && req_src_row < 0) || !batch.pos || !batch.logits || !batch.logits[0] ||
-            !batch.n_seq_id || batch.n_seq_id[0] != 1 || !batch.seq_id || !batch.seq_id[0] || batch.seq_id[0][0] != 0 ||
+            (!single_step_ok && !fused_step0_ok) ||
             (use_previous && (!stage.valid || batch.pos[0] < (same_pos ? 0 : 1) || stage.pos != (same_pos ? batch.pos[0] : batch.pos[0] - 1)))) {
         return -4;
     }
@@ -9516,7 +9557,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     }
     stage.active = true;
     stage.use_previous = use_previous;
-    stage.capture_only = false;
+    stage.capture_only = fused_step0_ok;
     stage.src_row = req_src_row;
     stage.valid = false;
     int result;
@@ -9535,7 +9576,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     stage.capture_only = false;
     stage.src_row = -1;
     stage.valid = stage.valid && result == 0;
-    stage.pos = batch.pos[0];
+    stage.pos = batch.pos[batch.n_tokens - 1];
     if (same_pos && use_previous && result == 0 && stage.valid) {
         stage.n_continue++;
         if (!stage.engaged_logged) {
@@ -16629,7 +16670,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the helper reads the staged rows; the host keeps only each ubatch's last row (the next carry), and the
         // call's final ubatch in full (later draft rounds read rows from it)
         const bool handoff_last_only = handoff_ub && n_tokens_prev + (int64_t) ubatch.n_tokens < (int64_t) n_tokens_all;
-        if (mtp_feedback.active) {
+        if (mtp_feedback.active && (!mtp_feedback.capture_only || n_outputs > 0)) {
             pipe_tail_drain_be(t_h_nextn ? ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn) : nullptr);
             mtp_device_feedback_capture(t_h_nextn, ubatch);
         }
@@ -16664,10 +16705,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             float * logits_out = logits.data + n_outputs_prev * n_vocab;
 
             if (n_outputs) {
-                // chain mode: logits are [2, n_chain] pairs, not [n_vocab, n_outputs]
-                const size_t extract_bytes =
-                    cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                const bool prefix_shortlist_host = !cparams.mtp_chain &&
+                        res->t_logits_ids != nullptr && draft_vocab.prefix_src != nullptr &&
+                        t_logits->ne[0] > 0 && t_logits->ne[0] < (int64_t) n_vocab;
+                if (prefix_shortlist_host) {
+                    // [NANO-SHORTLIST] Zero-copy prefix shortlist without a backend sampler:
+                    // copy only [0..n_sel) per row and fill [n_sel..n_vocab) with -INFINITY
+                    // so non-shortlist tokens have exact q = 0 (100% lossless p/q verification).
+                    const size_t n_sel = (size_t) t_logits->ne[0];
+                    const size_t row_sel_bytes = n_sel * sizeof(float);
+                    for (uint32_t r = 0; r < n_outputs; ++r) {
+                        float * dst_row = logits_out + (size_t) r * n_vocab;
+                        ggml_backend_tensor_get_async(backend_res, t_logits, dst_row,
+                                (size_t) r * row_sel_bytes, row_sel_bytes);
+                        std::fill(dst_row + n_sel, dst_row + n_vocab, -INFINITY);
+                    }
+                } else {
+                    // chain mode: logits are [2, n_chain] pairs, not [n_vocab, n_outputs]
+                    const size_t extract_bytes =
+                        cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                }
                 if (!cparams.mtp_chain && (size_t) (n_outputs_prev + n_outputs) <= last_logits.host_copied.size()) {
                     for (uint32_t k = 0; k < n_outputs; ++k) {
                         last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
@@ -16884,8 +16942,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !mtp_feedback.active &&
-                    !write_h_nextn) {
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+                    (!mtp_feedback.active || !mtp_feedback.valid) && !write_h_nextn) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
