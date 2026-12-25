@@ -9966,6 +9966,17 @@ private:
         return unset && params_base.n_parallel == 1 && ckpt_msg_on();
     }
 
+    // [CKMSG1-SJ] When [CKMSG1] skips message-start checkpoints on a cold single-slot prompt, skip periodic mid-prompt
+    // SJ-KVaRN grid checkpoints too (matching non-SJ caches while keeping end-of-prompt / user-turn targets).
+    // Kill switch: LLAMA_SJKVARN_COLD_CKPT_SKIP=0.
+    static bool sj_cold_ckpt_skip_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SJKVARN_COLD_CKPT_SKIP");
+            return e && e[0] ? (atoi(e) != 0) : !ggml_defaults_legacy();
+        }();
+        return on;
+    }
+
     static int64_t ckpt_msg_min() {
         static const int64_t v = [] {
             const char * e = getenv("LLAMA_CKPT_MSG_MIN");
@@ -13805,14 +13816,17 @@ private:
                     // this prompt continues what the slot already holds (shared prefix >= LLAMA_CKPT_MSG_MIN); a cold prompt
                     // (fresh benchmark prompt, new unrelated chat) gets the plain checkpoints as with LLAMA_CKPT_MSG=0
                     bool ckpt_msg = ckpt_msg_on();
+                    bool sj_cold_skip = false;
                     if (ckpt_msg && ckpt_msg_np1_gated() && slot.ckpt_msg_prefix_seen >= 0 &&
                             slot.ckpt_msg_prefix_seen < ckpt_msg_min()) {
                         ckpt_msg = false;
+                        sj_cold_skip = sj_align && sj_cold_ckpt_skip_on() && !server_rtb_ckptgap();
                         static std::atomic<bool> ckmsg1_logged{false};
                         if (ckpt_possible && !ckmsg1_logged.exchange(true)) {
                             SRV_INF("[CKMSG1] cold prompt (shared prefix %" PRId64 " < %d): message-start checkpoints skipped for it "
-                                    "(single slot; LLAMA_CKPT_MSG=1 always takes them)\n",
-                                    slot.ckpt_msg_prefix_seen, (int) ckpt_msg_min());
+                                    "(single slot; LLAMA_CKPT_MSG=1 always takes them%s)\n",
+                                    slot.ckpt_msg_prefix_seen, (int) ckpt_msg_min(),
+                                    sj_cold_skip ? "; SJ periodic mid-prompt grid skipped via LLAMA_SJKVARN_COLD_CKPT_SKIP=1" : "");
                         }
                     }
                     if (ckpt_possible && ckpt_msg) {
@@ -14303,7 +14317,7 @@ private:
                         } else {
                             if (do_checkpoint && sj_align) {
                                 const int64_t pos = slot.prompt.n_tokens();
-                                const bool periodic_unaligned = (ckpt_call0 % n_ubatch) != 0 &&
+                                const bool periodic_unaligned = !sj_cold_skip && (ckpt_call0 % n_ubatch) != 0 &&
                                         pos > 0 && pos < n_task &&
                                         sj_kvarn_ckpt_floor((llama_pos) pos) == pos && sj_periodic_ok(pos);
                                 if (sj_ckpt_target(pos) || periodic_unaligned) {
@@ -14507,9 +14521,13 @@ private:
                         // [#240] exact spot (seal state + open rows in the checkpoint)
                     } else if (sj_align) {
                         // boundary checkpoints: the targeted spots, plus one per min step along a long prompt
+                        // (when [CKMSG1] skipped message-start checkpoints on a cold prompt, skip periodic mid-prompt
+                        // grid checkpoints too, matching non-SJ caches while keeping end-of-prompt / user targets)
+                        const bool periodic_grid = !sj_cold_skip && sj_periodic_ok(n_tokens_start);
                         do_checkpoint = do_checkpoint && n_tokens_start > 0 &&
                             sj_kvarn_ckpt_floor((llama_pos) n_tokens_start) == n_tokens_start && (
-                                sj_ckpt_target(n_tokens_start) || sj_periodic_ok(n_tokens_start));
+                                sj_ckpt_target(n_tokens_start) ||
+                                periodic_grid);
                         ckpt_exact = false;
                     } else {
                         // no need to create checkpoints that are too close together, unless it's the last user message
