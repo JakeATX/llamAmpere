@@ -1,4 +1,34 @@
+#include "../llama-head-tiers.h"
+#include "../llama-impl.h"
 #include "models.h"
+
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// [HEADTIERS] every map entry must name a row of the tiers (the graph's GET_ROWS does not check).
+static void muse_glimmer_check_output_tier_map(const llama_model_muse_glimmer & model) {
+    const ggml_tensor * output_tier_map = model.output_tier_map;
+    if (output_tier_map == nullptr || output_tier_map->buffer == nullptr) {
+        return;
+    }
+    int64_t n_rows = 0;
+    for (const ggml_tensor * t : model.output_tier) {
+        n_rows += t ? t->ne[1] : 0;
+    }
+    std::vector<int32_t> m(ggml_nelements(output_tier_map));
+    ggml_backend_tensor_get(output_tier_map, m.data(), 0, m.size() * sizeof(int32_t));
+    for (size_t i = 0; i < m.size(); ++i) {
+        if (m[i] < 0 || m[i] >= n_rows) {
+            throw std::runtime_error("muse-glimmer: output_tier_map[" + std::to_string(i) + "] = " + std::to_string(m[i]) +
+                    " is outside the " + std::to_string(n_rows) + " tier rows");
+        }
+    }
+}
+
+void llama_model_muse_glimmer::load_arch_data_post() {
+    muse_glimmer_check_output_tier_map(*this);
+}
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -19,12 +49,40 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+    // [HEADTIERS] a frequency-tiered head (output_tier0..2 + output_tier_map, no output.weight) loads only with
+    // LLAMA_HEAD_TIERS=1; a single-head file loads as before with the flag on or off.
+    const bool tiered = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_TIER_MAP).str().c_str()) != nullptr;
+    if (tiered && !llama_head_tiers_enabled()) {
+        throw std::runtime_error("muse-glimmer: this file has a frequency-tiered output head (output_tier*); load it with LLAMA_HEAD_TIERS=1");
+    }
+    if (tiered) {
+        int64_t n_rows = 0;
+        for (int t = 0; t < 3; ++t) {
+            const LLM_TN_IMPL tt = tn((llm_tensor) (LLM_TENSOR_OUTPUT_TIER0 + t));
+            const ggml_tensor * meta = ml.get_tensor_meta(tt.str().c_str());
+            if (meta == nullptr) {
+                break;
+            }
+            output_tier[t] = create_tensor(tt, {n_embd, meta->ne[1]}, 0);
+            n_rows += meta->ne[1];
+        }
+        output_tier_map = create_tensor(tn(LLM_TENSOR_OUTPUT_TIER_MAP), {n_vocab}, 0);
+        if (output_tier[0] == nullptr || output_tier_map->type != GGML_TYPE_I32 || n_rows < n_vocab) {
+            throw std::runtime_error("muse-glimmer: tiered output head needs output_tier0 and an I32 output_tier_map covering the vocabulary");
+        }
+        LLAMA_LOG_INFO("%s: [HEADTIERS] output head in %d tier(s): %s%s%s (%lld rows)\n", __func__,
+                       output_tier[2] ? 3 : output_tier[1] ? 2 : 1, ggml_type_name(output_tier[0]->type),
+                       output_tier[1] ? (std::string("/") + ggml_type_name(output_tier[1]->type)).c_str() : "",
+                       output_tier[2] ? (std::string("/") + ggml_type_name(output_tier[2]->type)).c_str() : "", (long long) n_rows);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -170,7 +228,17 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     res->t_embd = cur;
 
     // lm_head, followed by output multiplier
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    if (model.output_tier[0] != nullptr) {
+        const int n_tiers = model.output_tier[2] ? 3 : model.output_tier[1] ? 2 : 1;
+        for (int t = 0; t < n_tiers; ++t) {
+            if (hadamard_rotations != nullptr && hadamard_rotations->count(model.output_tier[t])) {
+                GGML_ABORT("muse-glimmer: a Hadamard rotation on the frequency-tiered output head is not supported");
+            }
+        }
+        cur = llama_head_tiers_logits(ctx0, model.output_tier, n_tiers, model.output_tier_map, cur);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
 
     // Final logit tanh softcap (from gemma3.cpp).

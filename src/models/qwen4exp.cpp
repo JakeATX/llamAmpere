@@ -1,3 +1,4 @@
+#include "../llama-head-tiers.h"
 #include "models.h"
 #include "llama-hydra.h"
 #include "ggml-tree1seq.h"
@@ -316,9 +317,33 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-    if (output == NULL && tok_embd != NULL) {
-        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+    // [HEADTIERS] frequency-tiered output head (output_tier0..2 + output_tier_map, no output.weight) loads only with LLAMA_HEAD_TIERS=1
+    const bool tiered = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_TIER_MAP).str().c_str()) != nullptr;
+    if (tiered && !llama_head_tiers_enabled()) {
+        throw std::runtime_error("qwen4exp: this file has a frequency-tiered output head (output_tier*); load it with LLAMA_HEAD_TIERS=1");
+    }
+    if (tiered) {
+        int64_t n_rows = 0;
+        for (int t = 0; t < 3; ++t) {
+            const LLM_TN_IMPL tt = tn((llm_tensor) (LLM_TENSOR_OUTPUT_TIER0 + t));
+            const ggml_tensor * meta = ml.get_tensor_meta(tt.str().c_str());
+            if (meta == nullptr) break;
+            output_tier[t] = create_tensor(tt, { n_embd, meta->ne[1] }, 0);
+            n_rows += meta->ne[1];
+        }
+        output_tier_map = create_tensor(tn(LLM_TENSOR_OUTPUT_TIER_MAP), { n_vocab }, 0);
+        if (output_tier[0] == nullptr || output_tier_map->type != GGML_TYPE_I32 || n_rows < n_vocab) {
+            throw std::runtime_error("qwen4exp: tiered output head needs output_tier0 and an I32 output_tier_map covering the vocabulary");
+        }
+        LLAMA_LOG_INFO("%s: [HEADTIERS] qwen4exp output head in %d tier(s): %s%s%s (%lld rows)\n", __func__,
+                       output_tier[2] ? 3 : output_tier[1] ? 2 : 1, ggml_type_name(output_tier[0]->type),
+                       output_tier[1] ? (std::string("/") + ggml_type_name(output_tier[1]->type)).c_str() : "",
+                       output_tier[2] ? (std::string("/") + ggml_type_name(output_tier[2]->type)).c_str() : "", (long long) n_rows);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+        if (output == NULL && tok_embd != NULL) {
+            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+        }
     }
 
     // flat [ple_head_dim, n_rows] gather target
@@ -1987,7 +2012,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     ggml_tensor * head_in = cur;
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    if (model.output_tier[0] != nullptr) {
+        const int n_tiers = model.output_tier[2] ? 3 : model.output_tier[1] ? 2 : 1;
+        for (int t = 0; t < n_tiers; ++t) {
+            if (hadamard_rotations != nullptr && hadamard_rotations->count(model.output_tier[t])) {
+                GGML_ABORT("qwen4exp: a Hadamard rotation on the frequency-tiered output head is not supported");
+            }
+        }
+        cur = llama_head_tiers_logits(ctx0, model.output_tier, n_tiers, model.output_tier_map, cur);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cur = build_head_hotword(cur, head_in); // HOTWORD-ROWS (LLAMA_HEAD_HOTWORD; unchanged when unset)
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -2342,6 +2377,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         remap_weight(model.output ? model.output : (other_model ? other_model->output : nullptr));
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s :
         remap_weight(model.output ? model.output_s : (other_model ? other_model->output_s : nullptr));
+    const llama_model * tier_src = (!head_w && model.output_tier[0] != nullptr) ? &model
+                                 : (!head_w && other_model && other_model->output_tier[0] != nullptr) ? other_model
+                                 : nullptr;
+    ggml_tensor * head_tiers[3] = {
+        tier_src ? remap_weight(tier_src->output_tier[0]) : nullptr,
+        tier_src ? remap_weight(tier_src->output_tier[1]) : nullptr,
+        tier_src ? remap_weight(tier_src->output_tier[2]) : nullptr,
+    };
+    ggml_tensor * head_tier_map = tier_src ? remap_weight(tier_src->output_tier_map) : nullptr;
+    const int head_n_tiers = head_tiers[2] ? 3 : head_tiers[1] ? 2 : head_tiers[0] ? 1 : 0;
+    auto eval_full_head = [&](ggml_tensor * h_in) -> ggml_tensor * {
+        if (head_w) return build_lora_mm(head_w, h_in, head_s);
+        GGML_ASSERT(head_n_tiers > 0 && head_tier_map != nullptr && "MTP block missing LM head");
+        return llama_head_tiers_logits(ctx0, head_tiers, head_n_tiers, head_tier_map, h_in);
+    };
     ggml_tensor * w_head_norm = layer.nextn.hc_head_norm ? layer.nextn.hc_head_norm : remap_weight(other_model ? other_model->hc_head_norm : model.hc_head_norm);
     ggml_tensor * w_head_down = layer.nextn.hc_head_down ? layer.nextn.hc_head_down : remap_weight(other_model ? other_model->hc_head_down : model.hc_head_down);
     ggml_tensor * w_head_up   = layer.nextn.hc_head_up   ? layer.nextn.hc_head_up   : remap_weight(other_model ? other_model->hc_head_up   : model.hc_head_up);
@@ -2640,7 +2690,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         const int32_t chain_k = cparams.mtp_chain_top_k;
         // FULL_HEAD always emits the full-vocabulary q, even when a mapped rollout cannot be built.
         // Only the bounded sampled rollout uses the map, solely to guess its next conditioning token.
-        GGML_ASSERT(head_w && "MTP block missing LM head");
+        GGML_ASSERT((head_w || head_n_tiers > 0) && "MTP block missing LM head");
         bool batch_full_head = full_head_mode && chain_k > 0 && chain_k <= LLAMA_MTP_CHAIN_TOP_K_MAX &&
                 hparams.n_layer_nextn == 1 && n_chain <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX &&
                 head_w && head_w->ne[0] == n_embd && head_w->ne[2] == 1 &&
@@ -2727,10 +2777,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 }
             } else {
                 ggml_tensor * logits = full_head_mode ? nullptr :
-                        build_draft_vocab_logits_chain(head_w, head_s, head);
+                        build_draft_vocab_logits_chain(head_w ? head_w : head_tiers[0], head_w ? head_s : nullptr, head);
                 ggml_tensor * id_map = logits ? draft_vocab_ids : nullptr;
                 if (!logits) {
-                    logits = build_lora_mm(head_w, head, head_s);
+                    logits = eval_full_head(head);
                     if (logits && logits->op == GGML_OP_MUL_MAT) {
                         logits->op_params[4] = chain_k > 0 ? (int32_t) chain_k : -1;
                     }
@@ -2908,16 +2958,30 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    GGML_ASSERT(head_w && "MTP block missing LM head");
+    GGML_ASSERT((head_w || head_n_tiers > 0) && "MTP block missing LM head");
     // draft-only vocabulary shortlist (when the context carries a map, e.g. the built-in flash-next-65536):
     // score only the shortlisted head rows; the backend sampler maps its picks back to token ids.
     // head_s is null except for an NVFP4 head; both calls accept a null scale.
     // (ported from bl/grok-242 cbafc8c3f; before this the map was loaded but the draft scored all 248,320 rows)
     // Repair and unsupported-chain fallbacks must retain full q while the provisional map remains loaded.
-    ggml_tensor * logits = full_head_mode ? nullptr : build_draft_vocab_logits(head_w, head_s, cur);
-    cur = logits ? logits : build_lora_mm(head_w, cur, head_s);
+    ggml_tensor * logits = full_head_mode ? nullptr : build_draft_vocab_logits(head_w ? head_w : head_tiers[0], head_w ? head_s : nullptr, cur);
+    cur = logits ? logits : eval_full_head(cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
+
+void llama_model_qwen4exp::load_arch_data_post() {
+    if (output_tier_map == nullptr || output_tier_map->buffer == nullptr) return;
+    int64_t n_rows = 0;
+    for (const ggml_tensor * t : output_tier) n_rows += t ? t->ne[1] : 0;
+    std::vector<int32_t> m(ggml_nelements(output_tier_map));
+    ggml_backend_tensor_get(output_tier_map, m.data(), 0, m.size() * sizeof(int32_t));
+    for (size_t i = 0; i < m.size(); ++i) {
+        if (m[i] < 0 || m[i] >= n_rows) {
+            throw std::runtime_error("qwen4exp: output_tier_map[" + std::to_string(i) + "] = " + std::to_string(m[i]) +
+                    " is outside the " + std::to_string(n_rows) + " tier rows");
+        }
+    }
 }
 
 // fork (LOOPQFN): t = g (A x) for the group's stacked A, then B_k on rows [off_k, off_k + r_k) of t

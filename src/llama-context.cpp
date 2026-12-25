@@ -4444,11 +4444,15 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                     head = it->second;
                 }
             }
-            if (head == nullptr && model.arch == LLM_ARCH_DFLASH && model_other->output_tier[0] != nullptr) {
+            if (head == nullptr && (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) && model_other->output_tier[0] != nullptr) {
                 tiered = model_other;
                 head   = model_other->output_tier[0];
             }
         }
+    }
+    if (head == nullptr && model.output_tier[0] != nullptr) {
+        tiered = &model;
+        head   = model.output_tier[0];
     }
     if ((head == nullptr || head->buffer == nullptr) && model.arch == LLM_ARCH_DFLASH && model.dspine_codebook != nullptr) {
         LLAMA_LOG_WARN("%s: DSpine drafter has no output head to shortlist (no target context), full head\n", __func__);
@@ -4533,6 +4537,11 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 (!ggml_type_is_exl3_nt(types[t]) && ggml_get_type_traits(types[t])->to_float != nullptr);
         }
         const ggml_type ct = use_q4 ? GGML_TYPE_Q4_0 : orig_ct;
+        if (ggml_type_is_exl3_nt(ct) || (ct != GGML_TYPE_F32 && ggml_get_type_traits(ct)->to_float == nullptr)) {
+            LLAMA_LOG_WARN("%s: [HEADTIERS] slab-layout tier type %s cannot be row-gathered for shortlist; drafter scores the full tiered head\n",
+                    __func__, ggml_type_name(ct));
+            return;
+        }
         ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
         draft_vocab.ctx.reset(ggml_init(ip));
         draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
@@ -4562,6 +4571,20 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                         ggml_backend_tensor_get(w, out, (size_t) r * w->nb[1], w->nb[1]);
                     });
             if (!ok) {
+                bool any_slab = false;
+                for (int t = 0; t < n_tiers; ++t) {
+                    if (types[t] != ct && (ggml_type_is_exl3_nt(types[t]) || ggml_get_type_traits(types[t])->to_float == nullptr)) {
+                        any_slab = true;
+                    }
+                }
+                if (any_slab) {
+                    draft_vocab.ids = nullptr;
+                    draft_vocab.compact = nullptr;
+                    draft_vocab.buf.reset();
+                    draft_vocab.ctx.reset();
+                    LLAMA_LOG_WARN("%s: [HEADTIERS] shortlist hits a slab-layout tier; drafter scores the full tiered head\n", __func__);
+                    return;
+                }
                 throw std::runtime_error("draft vocabulary map: a shortlist id or tier map entry is out of range");
             }
             const size_t cbytes = (size_t) cn * dst_row;

@@ -1189,6 +1189,7 @@ struct llama_model_muse_glimmer : public llama_model_base {
     llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -2826,6 +2827,7 @@ struct llama_model_qwen35 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_tensors_post(llama_model_loader & ml) override;
+    void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check
 
     // fork (LOOPQ): looped core from a loopedqwen adapter (Jason Titus, MIT). A file with qwen35.loop.* keys runs core
     // layers [loop_start, loop_end) loop_T times (env LLAMA_LOOP_PASSES, default qwen35.loop.count); T = 1 is the stock
@@ -3067,6 +3069,7 @@ struct llama_model_nemochonk : public llama_model_base {
     llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check
 
     struct graph : public llm_build_nemochonk_base {
         graph(const llm_graph_params & params);
@@ -3088,6 +3091,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_tensors_post(llama_model_loader & ml) override;
+    void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check
 
     // fork (LOOPQFN): looped core from the looped-qwen4exp adapter (alesha-pro, MIT), given as its own GGUF in
     // LLAMA_LOOP_ADAPTER (llama-model-loader.cpp). Core layers [loop_start, loop_end) run loop_T times (env

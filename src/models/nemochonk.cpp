@@ -1,3 +1,4 @@
+#include "../llama-head-tiers.h"
 #include "models.h"
 #include "../../ggml/src/ggml-sparse-mqa.h" // ggml_smqa_dims_ok_impl: the op's size limits, shared with the validator
 #include "ggml-nano-q8mv.h"
@@ -463,8 +464,32 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     // the input embedding is a GET_ROWS tensor: it stays in host RAM unless a preset moves it (8-bit in shipped files)
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
-    mark_q8mv_head(output);
+    // [HEADTIERS] frequency-tiered output head (output_tier0..2 + output_tier_map, no output.weight) loads only with LLAMA_HEAD_TIERS=1
+    const bool tiered = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_TIER_MAP).str().c_str()) != nullptr;
+    if (tiered && !llama_head_tiers_enabled()) {
+        throw std::runtime_error("nemochonk: this file has a frequency-tiered output head (output_tier*); load it with LLAMA_HEAD_TIERS=1");
+    }
+    if (tiered) {
+        int64_t n_rows = 0;
+        for (int t = 0; t < 3; ++t) {
+            const LLM_TN_IMPL tt = tn((llm_tensor) (LLM_TENSOR_OUTPUT_TIER0 + t));
+            const ggml_tensor * meta = ml.get_tensor_meta(tt.str().c_str());
+            if (meta == nullptr) break;
+            output_tier[t] = create_tensor(tt, { n_embd, meta->ne[1] }, 0);
+            n_rows += meta->ne[1];
+        }
+        output_tier_map = create_tensor(tn(LLM_TENSOR_OUTPUT_TIER_MAP), { n_vocab }, 0);
+        if (output_tier[0] == nullptr || output_tier_map->type != GGML_TYPE_I32 || n_rows < n_vocab) {
+            throw std::runtime_error("nemochonk: tiered output head needs output_tier0 and an I32 output_tier_map covering the vocabulary");
+        }
+        LLAMA_LOG_INFO("%s: [HEADTIERS] nemochonk output head in %d tier(s): %s%s%s (%lld rows)\n", __func__,
+                       output_tier[2] ? 3 : output_tier[1] ? 2 : 1, ggml_type_name(output_tier[0]->type),
+                       output_tier[1] ? (std::string("/") + ggml_type_name(output_tier[1]->type)).c_str() : "",
+                       output_tier[2] ? (std::string("/") + ggml_type_name(output_tier[2]->type)).c_str() : "", (long long) n_rows);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+        mark_q8mv_head(output);
+    }
     output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, trunk_flags);
     hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, trunk_flags);
 
@@ -1580,8 +1605,18 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    const bool allow_q8mv_head = n_tokens == 1 && ggml_is_nano_q8mv_head_weight(model.output);
-    res->t_logits = build_lora_mm(model.output, x, model.output_s, allow_q8mv_head);
+    if (model.output_tier[0] != nullptr) {
+        const int n_tiers = model.output_tier[2] ? 3 : model.output_tier[1] ? 2 : 1;
+        for (int t = 0; t < n_tiers; ++t) {
+            if (hadamard_rotations != nullptr && hadamard_rotations->count(model.output_tier[t])) {
+                GGML_ABORT("nemochonk: a Hadamard rotation on the frequency-tiered output head is not supported");
+            }
+        }
+        res->t_logits = llama_head_tiers_logits(ctx0, model.output_tier, n_tiers, model.output_tier_map, x);
+    } else {
+        const bool allow_q8mv_head = n_tokens == 1 && ggml_is_nano_q8mv_head_weight(model.output);
+        res->t_logits = build_lora_mm(model.output, x, model.output_s, allow_q8mv_head);
+    }
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -1764,7 +1799,33 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit --spec-draft-vocab-map);
     // target verify graph always scores the full 262,144-token head so p/q stays exact
-    ggml_tensor * logits = (draft_vocab_ids != nullptr) ? build_draft_vocab_logits(head_w, head_s, cur) : nullptr;
-    res->t_logits = logits ? logits : build_lora_mm(head_w, cur, head_s);
+    if (!head_w && model.output_tier[0] != nullptr) {
+        ggml_tensor * tiers[3] = {
+            remap_weight(model.output_tier[0]),
+            remap_weight(model.output_tier[1]),
+            remap_weight(model.output_tier[2]),
+        };
+        ggml_tensor * tmap = remap_weight(model.output_tier_map);
+        const int n_tiers = tiers[2] ? 3 : tiers[1] ? 2 : 1;
+        ggml_tensor * logits = (draft_vocab_ids != nullptr) ? build_draft_vocab_logits(tiers[0], nullptr, cur) : nullptr;
+        res->t_logits = logits ? logits : llama_head_tiers_logits(ctx0, tiers, n_tiers, tmap, cur);
+    } else {
+        ggml_tensor * logits = (draft_vocab_ids != nullptr) ? build_draft_vocab_logits(head_w, head_s, cur) : nullptr;
+        res->t_logits = logits ? logits : build_lora_mm(head_w, cur, head_s);
+    }
     cb(res->t_logits, "result_output", -1);
+}
+
+void llama_model_nemochonk::load_arch_data_post() {
+    if (output_tier_map == nullptr || output_tier_map->buffer == nullptr) return;
+    int64_t n_rows = 0;
+    for (const ggml_tensor * t : output_tier) n_rows += t ? t->ne[1] : 0;
+    std::vector<int32_t> m(ggml_nelements(output_tier_map));
+    ggml_backend_tensor_get(output_tier_map, m.data(), 0, m.size() * sizeof(int32_t));
+    for (size_t i = 0; i < m.size(); ++i) {
+        if (m[i] < 0 || m[i] >= n_rows) {
+            throw std::runtime_error("nemochonk: output_tier_map[" + std::to_string(i) + "] = " + std::to_string(m[i]) +
+                    " is outside the " + std::to_string(n_rows) + " tier rows");
+        }
+    }
 }
