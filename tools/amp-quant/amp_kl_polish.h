@@ -68,6 +68,10 @@ struct AmpKlPolishOptions {
     bool          freeze_output_norm = false; // Opt-in: freeze final output_norm.weight (prevents global logit-temp sharpening)
     bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL * (1 + guard_val_kl_tol)
     double        guard_val_kl_tol   = 0.0;   // Allowed relative val KL256+tail tolerance (e.g. 0.02 = +2%) when guarded
+    std::string   guard_text_path;            // Optional general-domain text for TRUE full-vocab rollback guard
+    double        guard_max_regress_pct = 0.5;// Max allowed general-domain full-vocab KL regression % before alpha-blend / rollback
+    int64_t       guard_tokens       = 2048;  // General-domain tokens evaluated for true full-vocab rollback guard
+    double        polish_vram_cap_gib = 20.0; // Peak VRAM cap (GiB) enforcing pinned-CPU / packed-mmap streaming when model > cap
     bool          enable_gdn_grad    = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape        = true;  // Fail cleanly on dropped non-zero grads or missing requested hooks
     int32_t       n_gpu_layers     = -1;
@@ -111,6 +115,11 @@ struct AmpKlPolishSummary {
     uint32_t    n_scales_captured     = 0;
     uint32_t    n_tensors_scaled      = 0;
     uint32_t    n_scales_updated      = 0;
+    bool        guard_checked         = false;
+    bool        guard_rolled_back     = false;
+    double      guard_kl_before       = 0.0;
+    double      guard_kl_after        = 0.0;
+    double      applied_alpha         = 1.0;
     double      elapsed_sec           = 0.0;
     std::string error_msg;
 };
@@ -147,6 +156,44 @@ bool amp_polish_val_kl_ok(
         double val_kl_before,
         bool guard_val_kl,
         double guard_val_kl_tol);
+
+// Exact FP16-rounded tied-row scale export helper: computes d'_rg = fp16(d0_rg * exp(alpha * delta_r)).
+void amp_polish_round_tied_row_scales_fp16(
+        const std::vector<uint16_t> & d0_u16,
+        const std::vector<float> & delta_r,
+        int64_t n_slabs,
+        int64_t n_sp,
+        float alpha,
+        float max_delta_clamp,
+        std::vector<uint16_t> & d_out_u16);
+
+// True full-vocabulary general-domain rollback guard with alpha-blend sweep {1.0, 0.75, 0.5}.
+// `eval_alpha_fn(alpha)` MUST apply FP16-rounded candidate scales/norms and return mean true full-vocab KL (amp_kl_full_vocab).
+struct AmpGuardSelectResult {
+    bool   accepted      = false;
+    bool   rolled_back   = false;
+    double best_alpha    = 0.0;
+    double guard_kl      = 0.0;
+};
+AmpGuardSelectResult amp_polish_select_guarded_alpha(
+        double guard_kl_before,
+        double max_regress_pct,
+        const std::function<double(double alpha)> & eval_alpha_fn,
+        const std::vector<double> & alphas = { 1.0, 0.75, 0.5 });
+
+// VRAM-aware streaming planner keeping peak healer VRAM strictly under `vram_cap_gib` (default 20.0 GiB).
+struct AmpPolishStreamPlan {
+    bool    use_host_weight_stream = false;
+    int32_t recommended_ngl        = -1;
+    int32_t vocab_chunk_tokens     = 32;
+    double  est_vram_gib           = 0.0;
+};
+AmpPolishStreamPlan amp_plan_polish_streaming(
+        uint64_t model_bytes,
+        int32_t n_layers,
+        int32_t n_vocab,
+        int32_t seq_len,
+        double vram_cap_gib = 20.0);
 
 // Applies one AdamW step to a 1D parameter vector (add or sign-preserving bounded mult mode).
 void amp_apply_norm_adam_step(

@@ -298,6 +298,8 @@ struct AmpYaqaOptions {
     bool          keep_cal_b      = true;  // Keep .ampcal B fixed -> exact 1-pass closed-form A* (A-only .ampyaqa)
     bool          enable_gdn_grad = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape     = true;  // Fail cleanly on dropped non-zero grads or missing active-layer coverage
+    double        spike_cap_mult  = 25.0;  // Microbatch gradient-energy spike cap (multiple of running median after 4 warmup samples; <= 0 disables)
+    std::string   sens_out_path;           // Optional fused single-pass sensitivity TSV export (per-tensor + EB-shrunk per-expert)
     uint64_t      seed            = 20261208ULL;
     bool          verbose         = false;
     AmpProgressCb progress_cb;
@@ -312,10 +314,45 @@ struct AmpYaqaSummary {
     uint32_t    n_diag_a        = 0;
     uint32_t    n_moe_diag_a    = 0;
     uint32_t    n_zero_grad     = 0;
+    uint64_t    n_spike_clamped = 0;
+    double      max_spike_ratio = 1.0;
     double      max_rel_change  = 0.0;
     double      elapsed_sec     = 0.0;
     std::string error_msg;
 };
+
+// Per-tensor microbatch gradient-energy spike cap (default 25x running median after 4 warmup samples).
+// Computes e_tok = ||G||_F^2 / T; if e_tok > cap_mult * median, rescales G by sqrt(cap_mult * median / e_tok).
+struct AmpGradSpikeCap {
+    double              cap_mult    = 25.0;
+    size_t              min_samples = 4;
+    size_t              max_window  = 256;
+    std::vector<double> history;
+    uint64_t            n_clamped   = 0;
+    double              max_ratio   = 1.0;
+
+    double compute_scale(double energy_per_tok);
+};
+
+// Returns G untouched (zero-copy) when no spike is triggered; otherwise fills G_buf with scaled G and returns G_buf.data().
+const float * amp_apply_grad_spike_cap(
+        AmpGradSpikeCap & cap,
+        const float * G,
+        int64_t T,
+        int64_t M,
+        std::vector<float> & G_buf);
+
+// Bounded square-root row-weight shrinkage: w_r = clamp(0.5 + 0.5 * sqrt(a_r / mean), lo, hi), renormalized to mean 1.0.
+// Prevents extreme dynamic-range row-weight overfitting (e.g. 1e6:1 raw diag(H_out)) while preserving gentle row emphasis.
+void amp_yaqa_shrink_row_weights(
+        const float * raw_rows,
+        int64_t M,
+        float * out_rows,
+        double lo = 0.5,
+        double hi = 2.0);
+
+// Caps extreme row outliers at cap_mult * median (default 10x) before sensitivity aggregation.
+uint64_t amp_yaqa_cap_row_outliers(std::vector<float> & rows, double cap_mult = 10.0);
 
 // Pure helpers for multi-draw Fisher score estimation & MoE per-expert diag(H_out) finalization.
 // Writes `n_draws` independent single-draw score vectors [n_draws, n_vocab] into `gz_out` (stride `n_vocab`),

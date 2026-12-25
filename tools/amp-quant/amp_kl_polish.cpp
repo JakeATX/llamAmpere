@@ -12,6 +12,7 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-ait5v.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -68,6 +69,22 @@ bool amp_scale_v3_tensor_rows_inplace(
     if (nbytes != expect) return false;
 
     const int64_t n_slabs = E * (M / 16);
+
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        if ((K % AIT5V_BLOCK_K) != 0) return false;
+        const int64_t n_sp = K / AIT5V_BLOCK_K;
+        if ((size_t) n_sp * AIT5V_BLOCK_BYTES != slab_b) return false;
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            uint8_t * slab = raw_bytes + (size_t) g * slab_b;
+            for (int64_t sp = 0; sp < n_sp; ++sp) {
+                uint16_t * dh = reinterpret_cast<uint16_t *>(slab + (size_t) sp * AIT5V_BLOCK_BYTES);
+                for (int r = 0; r < 16; ++r) {
+                    dh[r] = scale_fp16_u16(dh[r], row_mul[(size_t) (g * 16 + r)]);
+                }
+            }
+        }
+        return true;
+    }
 
     if (ai4_v3_is_aitk_decode_type(type)) {
         const int kbits = ggml_ai4_rate(type);
@@ -788,6 +805,97 @@ bool amp_polish_val_kl_ok(
     return val_kl <= val_kl_before * (1.0 + tol) + 1e-7;
 }
 
+void amp_polish_round_tied_row_scales_fp16(
+        const std::vector<uint16_t> & d0_u16,
+        const std::vector<float> & delta_r,
+        int64_t n_slabs,
+        int64_t n_sp,
+        float alpha,
+        float max_delta_clamp,
+        std::vector<uint16_t> & d_out_u16) {
+    const size_t total = (size_t) (n_slabs * n_sp * 16);
+    d_out_u16.resize(total);
+    if (d0_u16.size() < total) return;
+    for (int64_t g = 0; g < n_slabs; ++g) {
+        for (int64_t s = 0; s < n_sp; ++s) {
+            const size_t base = (size_t) ((g * n_sp + s) * 16);
+            for (int r = 0; r < 16; ++r) {
+                const size_t row_idx = (size_t) (g * 16 + r);
+                const float dr = (row_idx < delta_r.size()) ? delta_r[row_idx] : 0.0f;
+                const float mul = std::exp(std::clamp(alpha * dr, -max_delta_clamp, max_delta_clamp));
+                d_out_u16[base + (size_t) r] = scale_fp16_u16(d0_u16[base + (size_t) r], mul);
+            }
+        }
+    }
+}
+
+AmpGuardSelectResult amp_polish_select_guarded_alpha(
+        double guard_kl_before,
+        double max_regress_pct,
+        const std::function<double(double alpha)> & eval_alpha_fn,
+        const std::vector<double> & alphas) {
+    AmpGuardSelectResult res;
+    res.guard_kl = guard_kl_before;
+    if (!eval_alpha_fn || !std::isfinite(guard_kl_before) || guard_kl_before < 0.0) {
+        res.rolled_back = true;
+        return res;
+    }
+    const double rel_lim = std::max(0.0, max_regress_pct) / 100.0;
+    const double ceiling = guard_kl_before * (1.0 + rel_lim) + 1e-12;
+    for (double a : alphas) {
+        if (!(a > 0.0) || !std::isfinite(a)) continue;
+        const double kl = eval_alpha_fn(a);
+        if (std::isfinite(kl) && kl <= ceiling) {
+            res.accepted    = true;
+            res.rolled_back = false;
+            res.best_alpha  = a;
+            res.guard_kl    = kl;
+            return res;
+        }
+    }
+    res.accepted    = false;
+    res.rolled_back = true;
+    res.best_alpha  = 0.0;
+    res.guard_kl    = guard_kl_before;
+    return res;
+}
+
+AmpPolishStreamPlan amp_plan_polish_streaming(
+        uint64_t model_bytes,
+        int32_t n_layers,
+        int32_t n_vocab,
+        int32_t seq_len,
+        double vram_cap_gib) {
+    AmpPolishStreamPlan p;
+    const double cap = (vram_cap_gib > 2.0) ? vram_cap_gib : 20.0;
+    const double gib = 1073741824.0;
+    const double model_gib = (double) model_bytes / gib;
+    const double per_tok_vocab_gib = (2.0 * (double) std::max<int32_t>(1, n_vocab) * 4.0) / gib;
+    const double target_vocab_gib  = 0.50;
+    int32_t chunk_t = (per_tok_vocab_gib > 1e-9)
+        ? (int32_t) std::floor(target_vocab_gib / per_tok_vocab_gib)
+        : seq_len;
+    chunk_t = std::clamp(chunk_t, 8, std::max<int32_t>(8, seq_len));
+    p.vocab_chunk_tokens = chunk_t;
+
+    const double runtime_overhead_gib = 2.8 + (double) chunk_t * per_tok_vocab_gib;
+    const double avail_for_weights = std::max(0.0, cap - runtime_overhead_gib);
+    if (model_gib <= avail_for_weights) {
+        p.use_host_weight_stream = false;
+        p.recommended_ngl        = (n_layers > 0) ? (n_layers + 1) : 999;
+        p.est_vram_gib           = model_gib + runtime_overhead_gib;
+    } else {
+        p.use_host_weight_stream = true;
+        const int32_t nl = std::max<int32_t>(1, n_layers);
+        const double per_layer_gib = model_gib / (double) nl;
+        int32_t ngl = (per_layer_gib > 1e-6) ? (int32_t) std::floor(avail_for_weights / per_layer_gib) : 0;
+        ngl = std::clamp(ngl, 0, nl);
+        p.recommended_ngl = ngl;
+        p.est_vram_gib    = (double) ngl * per_layer_gib + runtime_overhead_gib;
+    }
+    return p;
+}
+
 void amp_apply_norm_adam_step(
         const std::vector<float> & w0,
         std::vector<float> & w,
@@ -1031,6 +1139,15 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
     if (M / 16 > INT64_MAX / E) return lay;
     lay.n_slabs = E * (M / 16);
     if ((size_t) lay.n_slabs > SIZE_MAX / lay.slab_b) return lay;
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        if ((K % AIT5V_BLOCK_K) != 0) return lay;
+        lay.n_sp     = K / AIT5V_BLOCK_K;
+        lay.blk_b    = AIT5V_BLOCK_BYTES;
+        lay.hdr_kind = 0;
+        if ((size_t) lay.n_sp * lay.blk_b != lay.slab_b) return lay;
+        lay.valid    = true;
+        return lay;
+    }
     if (ai4_v3_is_aitk_decode_type(type)) {
         const int kbits = ggml_ai4_rate(type);
         const int units = (ggml_ai4v2_chunks(type) > 0) ? ggml_ai4v2_chunks(type) : 1;
@@ -1342,8 +1459,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     // ---------------------------------------------------------------------------------------------
     // Pass A: Collect Compact Top-256 Teacher Probabilities, then FREE Teacher Completely!
     // ---------------------------------------------------------------------------------------------
+    struct GuardSeqCache {
+        std::vector<llama_token> toks;
+        std::vector<uint16_t>    teacher_logits_f16; // [seq_len * n_vocab] exact full-vocab teacher logits
+    };
     std::vector<TeacherSeqCache> train_seqs;
     std::vector<TeacherSeqCache> val_seqs;
+    std::vector<GuardSeqCache>   guard_seqs;
     int32_t n_vocab = 0;
     float   tm_train_w = 1.0f; // EXTREV-MTOKLOSS: train positions / train targets (mean weight 1 over positions)
     {
@@ -1710,6 +1832,49 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
             train_seqs = std::move(mixed);
         }
+        if (!opts.guard_text_path.empty()) {
+            std::ifstream gfs(opts.guard_text_path, std::ios::binary);
+            std::string gtext((std::istreambuf_iterator<char>(gfs)), std::istreambuf_iterator<char>());
+            if (!gtext.empty()) {
+                std::vector<std::vector<llama_token>> gdummy;
+                std::vector<llama_token> gtoks;
+                amp_tokenize_calib_docs_preserving_controls(
+                    vocab, amp_split_calib_text_docs_with_delims(gtext), gdummy, gtoks);
+                const int64_t n_gseq = std::max<int64_t>(1, std::min<int64_t>(
+                    std::max<int64_t>(1, opts.guard_tokens / seq_len),
+                    (int64_t) gtoks.size() / seq_len));
+                if ((int64_t) gtoks.size() >= seq_len) {
+                    guard_seqs.resize((size_t) n_gseq);
+                    for (int64_t gi = 0; gi < n_gseq; ++gi) {
+                        auto & gs = guard_seqs[(size_t) gi];
+                        gs.toks.assign(gtoks.begin() + gi * seq_len, gtoks.begin() + (gi + 1) * seq_len);
+                        llama_memory_clear(llama_get_memory(tctx), true);
+                        llama_batch gb = llama_batch_init(seq_len, 0, 1);
+                        gb.n_tokens = seq_len;
+                        for (int32_t k = 0; k < seq_len; ++k) {
+                            gb.token[k]     = gs.toks[(size_t) k];
+                            gb.pos[k]       = k;
+                            gb.n_seq_id[k]  = 1;
+                            gb.seq_id[k][0] = 0;
+                            gb.logits[k]    = 1;
+                        }
+                        const int rc_g = llama_decode(tctx, gb);
+                        llama_batch_free(gb);
+                        if (rc_g == 0) {
+                            gs.teacher_logits_f16.resize((size_t) seq_len * (size_t) n_vocab);
+                            for (int32_t k = 0; k < seq_len; ++k) {
+                                const float * lg = llama_get_logits_ith(tctx, k);
+                                if (lg) {
+                                    ggml_fp32_to_fp16_row(lg, reinterpret_cast<ggml_fp16_t *>(gs.teacher_logits_f16.data() + (size_t) k * (size_t) n_vocab), n_vocab);
+                                }
+                            }
+                        }
+                    }
+                    printf("[amp-kl-polish] Guard Pass A: cached exact full-vocab teacher logits for %zu general-domain seqs (%lld tokens, max_regress=%.2f%%)\n",
+                           guard_seqs.size(), (long long) (guard_seqs.size() * (size_t) seq_len), opts.guard_max_regress_pct);
+                }
+            }
+        }
         llama_free(tctx);
         llama_model_free(tmodel);
         if (opts.tmask) {
@@ -1848,9 +2013,18 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     const float max_delta_clamp = (float) std::clamp(opts.max_scale_delta, 0.01, 0.50);
 
+    const double eff_vram_budget = (opts.vram_budget_gib > 0.0 && opts.polish_vram_cap_gib > 0.0)
+        ? std::min(opts.vram_budget_gib, opts.polish_vram_cap_gib)
+        : ((opts.vram_budget_gib > 0.0) ? opts.vram_budget_gib : opts.polish_vram_cap_gib);
+    const AmpPolishStreamPlan stream_plan = amp_plan_polish_streaming(
+        s_size, 0, n_vocab, seq_len, eff_vram_budget > 0.0 ? eff_vram_budget : 20.0);
+    if (stream_plan.use_host_weight_stream) {
+        printf("[amp-kl-polish] Streaming planner: model %.2f GiB exceeds %.1f GiB cap -> host-streamed weights + chunked vocab (%d tok/chunk)\n",
+               (double) s_size / 1073741824.0, eff_vram_budget, stream_plan.vocab_chunk_tokens);
+    }
     const int32_t s_ngl = (opts.n_gpu_layers >= 0)
         ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
-        : amp_estimate_auto_ngl(opts.student_gguf_path, s_size, opts.cpu_only, opts.vram_budget_gib,
+        : amp_estimate_auto_ngl(opts.student_gguf_path, s_size, opts.cpu_only, eff_vram_budget,
                                 3.0 + (pdepth ? amp_depth_kv_cache_gib(opts.student_gguf_path, max_ctx, 4.0) : 0.0));
 
     llama_model_params smp = llama_model_default_params();
@@ -2234,6 +2408,49 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         else          std::snprintf(buf, cap, "%.3f%%", 100.0 * rate);
         return buf;
     };
+
+    auto eval_guard_full_vocab_kl = [&]() -> double {
+        if (guard_seqs.empty()) return 0.0;
+        double kl_sum = 0.0;
+        uint64_t n_toks = 0;
+        std::vector<float> t_lg((size_t) n_vocab);
+        for (const auto & gs : guard_seqs) {
+            if (gs.teacher_logits_f16.size() != (size_t) seq_len * (size_t) n_vocab) continue;
+            llama_memory_clear(llama_get_memory(sctx), true);
+            llama_batch gb = llama_batch_init(seq_len, 0, 1);
+            gb.n_tokens = seq_len;
+            for (int32_t k = 0; k < seq_len; ++k) {
+                gb.token[k]     = gs.toks[(size_t) k];
+                gb.pos[k]       = k;
+                gb.n_seq_id[k]  = 1;
+                gb.seq_id[k][0] = 0;
+                gb.logits[k]    = 1;
+            }
+            const int rc_g = llama_decode(sctx, gb);
+            llama_batch_free(gb);
+            if (rc_g != 0) return std::numeric_limits<double>::quiet_NaN();
+            for (int32_t k = 0; k < seq_len; ++k) {
+                const float * s_lg = llama_get_logits_ith(sctx, k);
+                if (!s_lg) return std::numeric_limits<double>::quiet_NaN();
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(gs.teacher_logits_f16.data() + (size_t) k * (size_t) n_vocab), t_lg.data(), n_vocab);
+                const double kl_t = amp_kl_full_vocab(t_lg.data(), s_lg, n_vocab);
+                if (!std::isfinite(kl_t)) return std::numeric_limits<double>::quiet_NaN();
+                kl_sum += kl_t;
+                ++n_toks;
+            }
+        }
+        return (n_toks > 0) ? (kl_sum / (double) n_toks) : std::numeric_limits<double>::quiet_NaN();
+    };
+
+    double guard_kl_before = 0.0;
+    if (!guard_seqs.empty()) {
+        guard_kl_before = eval_guard_full_vocab_kl();
+        sum.guard_checked   = true;
+        sum.guard_kl_before = guard_kl_before;
+        sum.guard_kl_after  = guard_kl_before;
+        printf("[amp-kl-polish] Initial general-domain TRUE full-vocab guard KL = %.6f (max allowed regress = +%.2f%%)\n",
+               guard_kl_before, opts.guard_max_regress_pct);
+    }
 
     const ValMetrics vm_before = eval_val_metrics();
     if (!vm_before.ok) {
@@ -2642,6 +2859,45 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
     }
 
+    double chosen_alpha = 1.0;
+    bool guard_passed = true;
+    const bool final_kl_ok = amp_polish_val_kl_ok(best_vm.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol);
+    if (!guard_seqs.empty() && best_vm.loss < vm_before.loss - 1e-6 && final_kl_ok) {
+        // Post-FP16-rounding TRUE full-vocab general-domain guard with alpha-blend sweep {1.0, 0.75, 0.5}
+        auto eval_alpha_after_fp16 = [&](double alpha) -> double {
+            const float af = (float) alpha;
+            for (auto & kv : norm_params) {
+                auto & np = kv.second;
+                for (int64_t i = 0; i < np.K; ++i) np.w[(size_t) i] = np.w0[(size_t) i] + af * (np.best_w[(size_t) i] - np.w0[(size_t) i]);
+            }
+            for (auto & kv : bias_params) {
+                auto & bp = kv.second;
+                for (int64_t i = 0; i < bp.K; ++i) bp.w[(size_t) i] = bp.w0[(size_t) i] + af * (bp.best_w[(size_t) i] - bp.w0[(size_t) i]);
+            }
+            for (auto & kv : scale_params) {
+                auto & sp = kv.second;
+                for (int64_t r = 0; r < sp.tot_rows; ++r) sp.delta[(size_t) r] = af * sp.best_delta[(size_t) r];
+            }
+            push_params_to_live();
+            return eval_guard_full_vocab_kl();
+        };
+        const AmpGuardSelectResult gsel = amp_polish_select_guarded_alpha(
+            guard_kl_before, opts.guard_max_regress_pct, eval_alpha_after_fp16);
+        sum.guard_checked     = true;
+        sum.guard_rolled_back = gsel.rolled_back;
+        sum.guard_kl_after    = gsel.guard_kl;
+        sum.applied_alpha     = gsel.best_alpha;
+        chosen_alpha          = gsel.best_alpha;
+        guard_passed          = gsel.accepted;
+        if (gsel.accepted) {
+            printf("[amp-kl-polish] General-domain TRUE full-vocab guard PASS at alpha=%.2f: %.6f -> %.6f\n",
+                   gsel.best_alpha, guard_kl_before, gsel.guard_kl);
+        } else {
+            printf("[amp-kl-polish] General-domain TRUE full-vocab guard ROLLBACK (exceeded +%.2f%% at all alphas): preserving pre-polish GGUF untouched\n",
+                   opts.guard_max_regress_pct);
+        }
+    }
+
     tape.clear_weight_cache();
     llama_free(sctx);
     llama_model_free(smodel);
@@ -2663,22 +2919,26 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     sum.val_sampler_ear_after  = best_vm.sampler_ear;
     sum.kl_reduction_pct       = (vm_before.loss > 1e-12) ? (100.0 * (vm_before.loss - best_vm.loss) / vm_before.loss) : 0.0;
 
-    // Strict Revert-If-Worse Guard: only patch GGUF if held-out validation loss strictly improved (and KL stayed within guard tolerance)!
-    const bool final_kl_ok = amp_polish_val_kl_ok(best_vm.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol);
-    if (best_vm.loss < vm_before.loss - 1e-6 && final_kl_ok) {
+    // Strict Revert-If-Worse Guard: only patch GGUF if held-out validation loss strictly improved, KL stayed within guard tolerance, AND general-domain full-vocab guard passed!
+    if (best_vm.loss < vm_before.loss - 1e-6 && final_kl_ok && guard_passed) {
+        const float af = (float) chosen_alpha;
         std::unordered_map<std::string, std::vector<uint8_t>> patched_norms;
         std::unordered_map<std::string, ScaleHeaderPatch>     patched_scales;
         for (const auto & kv : norm_params) {
             const auto & np = kv.second;
+            std::vector<float> blended((size_t) np.K);
+            for (int64_t i = 0; i < np.K; ++i) blended[(size_t) i] = np.w0[(size_t) i] + af * (np.best_w[(size_t) i] - np.w0[(size_t) i]);
             std::vector<uint8_t> buf;
-            encode_norm_f32_to_type(np.best_w.data(), np.K, np.dtype, buf);
+            encode_norm_f32_to_type(blended.data(), np.K, np.dtype, buf);
             patched_norms[np.name] = std::move(buf);
             ++sum.n_norms_patched;
         }
         for (const auto & kv : bias_params) {
             const auto & bp = kv.second;
+            std::vector<float> blended((size_t) bp.K);
+            for (int64_t i = 0; i < bp.K; ++i) blended[(size_t) i] = bp.w0[(size_t) i] + af * (bp.best_w[(size_t) i] - bp.w0[(size_t) i]);
             std::vector<uint8_t> buf;
-            encode_norm_f32_to_type(bp.best_w.data(), bp.K, bp.dtype, buf);
+            encode_norm_f32_to_type(blended.data(), bp.K, bp.dtype, buf);
             patched_norms[bp.name] = std::move(buf);
             ++sum.n_biases_patched;
         }
@@ -2687,21 +2947,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             if (!sp.layout.valid || sp.d0_u16.empty()) continue;
             ScaleHeaderPatch shp;
             shp.layout = sp.layout;
-            shp.d_new_u16.resize(sp.d0_u16.size());
-            std::vector<float> mul((size_t) sp.tot_rows);
             bool any_changed = false;
             for (int64_t r = 0; r < sp.tot_rows; ++r) {
-                if (std::fabs(sp.best_delta[(size_t) r]) > 1e-7f) any_changed = true;
-                mul[(size_t) r] = std::exp(std::clamp(sp.best_delta[(size_t) r], -max_delta_clamp, max_delta_clamp));
+                if (std::fabs(af * sp.best_delta[(size_t) r]) > 1e-7f) any_changed = true;
             }
-            for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                    const size_t base = (size_t) ((g * sp.layout.n_sp + s) * 16);
-                    for (int r = 0; r < 16; ++r) {
-                        shp.d_new_u16[base + (size_t) r] = scale_fp16_u16(sp.d0_u16[base + (size_t) r], mul[(size_t) (g * 16 + r)]);
-                    }
-                }
-            }
+            amp_polish_round_tied_row_scales_fp16(
+                sp.d0_u16, sp.best_delta, sp.layout.n_slabs, sp.layout.n_sp,
+                af, max_delta_clamp, shp.d_new_u16);
             patched_scales[sp.name] = std::move(shp);
             ++sum.n_tensors_scaled;
             if (any_changed) ++sum.n_scales_updated;

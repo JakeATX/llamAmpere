@@ -1,4 +1,5 @@
 #include "amp_yaqa.h"
+#include "amp_global_alloc.h"
 #include "amp_cal_engine.h"
 #include "amp_default_calib.h"
 #include "amp_graph_inspect.h"
@@ -4484,6 +4485,108 @@ double amp_yaqa_sample_fisher_grad_sparse(
     return nll_sum / (double) draws;
 }
 
+double AmpGradSpikeCap::compute_scale(double energy_per_tok) {
+    if (!std::isfinite(energy_per_tok) || !(energy_per_tok > 0.0)) return 1.0;
+    double scale = 1.0;
+    double recorded = energy_per_tok;
+    if (cap_mult > 1.0 && history.size() >= min_samples) {
+        std::vector<double> tmp = history;
+        std::sort(tmp.begin(), tmp.end());
+        const size_t n = tmp.size();
+        const double med = (n & 1u) ? tmp[n / 2u] : 0.5 * (tmp[n / 2u - 1u] + tmp[n / 2u]);
+        if (med > 0.0 && energy_per_tok > cap_mult * med) {
+            const double ratio = energy_per_tok / med;
+            if (ratio > max_ratio) max_ratio = ratio;
+            ++n_clamped;
+            recorded = cap_mult * med;
+            scale = std::sqrt(recorded / energy_per_tok);
+        }
+    }
+    if (history.size() < max_window) {
+        history.push_back(recorded);
+    } else if (max_window > 0) {
+        // Bounded FIFO ring to keep median adaptive & O(1) memory
+        history.erase(history.begin());
+        history.push_back(recorded);
+    }
+    return scale;
+}
+
+const float * amp_apply_grad_spike_cap(
+        AmpGradSpikeCap & cap,
+        const float * G,
+        int64_t T,
+        int64_t M,
+        std::vector<float> & G_buf) {
+    if (!G || T <= 0 || M <= 0 || !(cap.cap_mult > 1.0)) return G;
+    const size_t n = (size_t) T * (size_t) M;
+    double e_sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = (double) G[i];
+        e_sum += g * g;
+    }
+    const double e_tok = e_sum / (double) T;
+    const double sc = cap.compute_scale(e_tok);
+    if (!(sc < 1.0 - 1e-12)) return G;
+    G_buf.resize(n);
+    const float sc_f = (float) sc;
+    for (size_t i = 0; i < n; ++i) G_buf[i] = G[i] * sc_f;
+    return G_buf.data();
+}
+
+void amp_yaqa_shrink_row_weights(
+        const float * raw_rows,
+        int64_t M,
+        float * out_rows,
+        double lo,
+        double hi) {
+    if (!raw_rows || !out_rows || M <= 0) return;
+    if (lo <= 0.0) lo = 0.5;
+    if (hi < lo)   hi = lo;
+    double mean_a = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double v = (std::isfinite(raw_rows[r]) && raw_rows[r] > 0.0f) ? (double) raw_rows[r] : 0.0;
+        mean_a += v;
+    }
+    mean_a /= (double) M;
+    if (!(mean_a > 1e-30)) {
+        for (int64_t r = 0; r < M; ++r) out_rows[r] = 1.0f;
+        return;
+    }
+    double sum_w = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double v = (std::isfinite(raw_rows[r]) && raw_rows[r] > 0.0f) ? (double) raw_rows[r] : 0.0;
+        const double w = std::clamp(0.5 + 0.5 * std::sqrt(v / mean_a), lo, hi);
+        out_rows[r] = (float) w;
+        sum_w += w;
+    }
+    const double inv_mean = (sum_w > 1e-30) ? ((double) M / sum_w) : 1.0;
+    for (int64_t r = 0; r < M; ++r) out_rows[r] = (float) ((double) out_rows[r] * inv_mean);
+}
+
+uint64_t amp_yaqa_cap_row_outliers(std::vector<float> & rows, double cap_mult) {
+    if (rows.empty() || !(cap_mult > 1.0)) return 0;
+    std::vector<double> pos;
+    pos.reserve(rows.size());
+    for (float v : rows) {
+        if (std::isfinite(v) && v > 0.0f) pos.push_back((double) v);
+    }
+    if (pos.size() < 3u) return 0;
+    std::sort(pos.begin(), pos.end());
+    const size_t n = pos.size();
+    const double med = (n & 1u) ? pos[n / 2u] : 0.5 * (pos[n / 2u - 1u] + pos[n / 2u]);
+    if (!(med > 0.0)) return 0;
+    const float cap_v = (float) (cap_mult * med);
+    uint64_t capped = 0;
+    for (float & v : rows) {
+        if (std::isfinite(v) && v > cap_v) {
+            v = cap_v;
+            ++capped;
+        }
+    }
+    return capped;
+}
+
 void amp_yaqa_finalize_moe_diag_rows(
         int64_t E,
         int64_t M,
@@ -5391,6 +5494,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             double                grad_norm_sq         = 0.0;
             uint64_t              hits                 = 0;
             bool                  a_valid              = true;
+            AmpGradSpikeCap       spike_cap;
         };
         std::unordered_map<std::string, TensorKronState> st_map;
         std::vector<std::string> slice_names;
@@ -5407,6 +5511,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             ts.unaligned_moe_b = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
             ts.expert_hits.assign((size_t) ts.E, 0u);
             ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+            ts.spike_cap.cap_mult = opts.spike_cap_mult;
 
             const uint32_t gid = cal.find_group_for_tensor(tr.name);
             AmpHessGroupData hg;
@@ -5587,14 +5692,16 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
                 AmpBackwardHooks hooks;
                 hooks.on_linear = [&](const std::string & wname, const ggml_tensor *,
-                                      const float * X, const float *, const float * G,
+                                      const float * X, const float *, const float * G_raw,
                                       int64_t T, int64_t M, int64_t K) {
                     auto it = st_map.find(wname);
                     if (it == st_map.end()) return;
                     auto & ts = it->second;
-                    if (ts.is_moe || ts.M != M || ts.K != K || !X || !G) return;
+                    if (ts.is_moe || ts.M != M || ts.K != K || !X || !G_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
                     ts.hits += 1u;
+                    std::vector<float> G_cap_buf;
+                    const float * G = amp_apply_grad_spike_cap(ts.spike_cap, G_raw, T, M, G_cap_buf);
 
                     if (pass == 0) {
                         double g2_sum = 0.0;
@@ -5866,15 +5973,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
                 hooks.on_moe_linear = [&](const std::string & wname, const ggml_tensor *,
                                           int32_t expert_idx, const float * X_ex, const float *,
-                                          const float * G_ex, int64_t ns, int64_t M, int64_t K) {
+                                          const float * G_ex_raw, int64_t ns, int64_t M, int64_t K) {
                     auto it = st_map.find(wname);
                     if (it == st_map.end()) return;
                     auto & ts = it->second;
-                    if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex) return;
+                    if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
                     ts.hits += (uint64_t) ns;
                     ts.expert_hits[(size_t) expert_idx] += (uint64_t) ns;
                     ts.expert_seq_hits[(size_t) expert_idx] += 1u;
+                    std::vector<float> G_ex_cap_buf;
+                    const float * G_ex = amp_apply_grad_spike_cap(ts.spike_cap, G_ex_raw, ns, M, G_ex_cap_buf);
 
                     double * a_row = ts.A_acc.data() + (size_t) expert_idx * (size_t) M;
                     if (pass == 0) {
@@ -6302,6 +6411,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         // Stream slice factors to .ampyaqa and free RAM immediately!
         for (const auto & nm : slice_names) {
             const auto & ts = st_map[nm];
+            sum.n_spike_clamped += ts.spike_cap.n_clamped;
+            if (ts.spike_cap.max_ratio > sum.max_spike_ratio) sum.max_spike_ratio = ts.spike_cap.max_ratio;
             if (ts.hits == 0 || !std::isfinite(ts.grad_norm_sq) || !(ts.grad_norm_sq > 0.0)) continue;
             if (ts.single_pass_only && !ts.a_valid) continue;
             std::vector<float> a_out, b_out;
@@ -6412,6 +6523,41 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     sum.ok             = true;
     sum.max_rel_change = worst_rel;
     sum.elapsed_sec    = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!opts.sens_out_path.empty()) {
+        // Export fused single-pass sensitivity records (per-tensor + EB-shrunk per-expert) directly from the written .ampyaqa!
+        AmpYaqaReader sr;
+        std::string serr;
+        if (sr.open(opts.out_path, &serr)) {
+            std::vector<AmpSensRecord> recs;
+            for (const std::string & nm : sr.tensor_names()) {
+                const double rt = sr.tensor_raw_trace(nm);
+                if (!(rt > 0.0) || !std::isfinite(rt)) continue;
+                if (sr.tensor_has_moe_diag_a(nm)) {
+                    AmpYaqaFactor fac;
+                    if (sr.load_factor(nm, fac) && !fac.expert_trace_f32.empty()) {
+                        for (size_t e = 0; e < fac.expert_trace_f32.size(); ++e) {
+                            const double pi = (e < fac.expert_freq_f32.size()) ? (double) fac.expert_freq_f32[e] : (1.0 / (double) fac.expert_trace_f32.size());
+                            const double s_e = rt * (double) fac.expert_trace_f32[e] * std::max(pi * (double) fac.expert_trace_f32.size(), 1e-4);
+                            recs.push_back({ nm, (int32_t) e, "*", s_e });
+                        }
+                        continue;
+                    }
+                }
+                recs.push_back({ nm, -1, "*", rt });
+            }
+            if (!amp_save_sens_file(opts.sens_out_path, recs, &serr)) {
+                fprintf(stderr, "[amp-yaqa] WARNING: failed writing fused sensitivity file '%s': %s\n",
+                        opts.sens_out_path.c_str(), serr.c_str());
+            } else {
+                printf("[amp-yaqa] Exported %zu fused sensitivity records to '%s' (spike_clamped=%llu, max_ratio=%.1fx)\n",
+                       recs.size(), opts.sens_out_path.c_str(),
+                       (unsigned long long) sum.n_spike_clamped, sum.max_spike_ratio);
+            }
+        }
+    } else if (sum.n_spike_clamped > 0) {
+        printf("[amp-yaqa] Gradient spike cap (%.1fx): clamped %llu microbatches (max_ratio=%.1fx)\n",
+               opts.spike_cap_mult, (unsigned long long) sum.n_spike_clamped, sum.max_spike_ratio);
+    }
     if (sum.n_zero_grad > 0) {
         fprintf(stderr, "[amp-yaqa] WARNING: %u/%zu active tensors received ZERO backward gradient across all slices!\n",
                 sum.n_zero_grad, active_tensors.size());

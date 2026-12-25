@@ -9,6 +9,7 @@
 #include "amp_default_calib.h"
 #include "amp_encode_provenance.h"
 #include "amp_floor_meter.h"
+#include "amp_global_alloc.h"
 #include "amp_fold.h"
 #include "amp_graph_inspect.h"
 #include "amp_kl_polish.h"
@@ -23,6 +24,7 @@
 
 #include "common.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ait5v.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -9214,14 +9216,14 @@ static void test_floor_meter_and_sketch_map() {
         printf("  [PASS] %s\n", msg);
         bool hole = false;
         for (const auto & w : r.warnings) hole |= w.find("no 5-bit rung") != std::string::npos;
-        AMP_CHECK(hole, "Glimmer-like plan flags the missing 5-bit rung");
-        // the same plan with its FFN moved to a 5-bit type already has the rung: no hole warning
+        AMP_CHECK(!hole, "qualified ladder with AIT5V_U2_512 (5.03125 bpw) closes the 5-bit rung hole");
+        // Moving the AIT4 FFN bucket to AIT5V_U2_512 reduces projected total error cleanly with zero 5-bit hole warning
         std::vector<amp::AmpFloorTensor> t5 = ts;
-        for (auto & x : t5) if (x.type == GGML_TYPE_AIT4_U2_512) { x.type = GGML_TYPE_AIT5_U; x.bytes = 0.0; }
+        for (auto & x : t5) if (x.type == GGML_TYPE_AIT4_U2_512) { x.type = GGML_TYPE_AIT5V_U2_512; x.bytes = 0.0; }
         const amp::AmpFloorReport r5 = amp::amp_floor_meter(t5, amp::AmpFloorOptions{});
         bool hole5 = false;
         for (const auto & w : r5.warnings) hole5 |= w.find("no 5-bit rung") != std::string::npos;
-        AMP_CHECK(!hole5, "a plan that carries a 5-bit type gets no 5-bit-hole warning");
+        AMP_CHECK(!hole5 && r5.total_err < r.total_err * 0.35, "AIT5V_U2_512 plan has no 5-bit-hole warning and cuts projected error >65%");
     }
     printf("  [PASS] floor meter + sketch map\n");
 }
@@ -9298,6 +9300,222 @@ static void test_scalar_sketch_cli(const std::string & self_exe, bool cpu_only) 
     printf("  [PASS] scalar sketch CLI\n");
 }
 
+static void test_nextgen_v5_alloc_and_guards() {
+#define CHECK_TRUE(cond) AMP_CHECK((cond), #cond)
+    printf("[test] nextgen_v5: AIT5V_U2_512 CPU roundtrip + scale patch + Global Allocator + Spike Cap + Full-Vocab Guard...\n");
+
+    // 1. AIT5V_U2_512 CPU encode -> dequant -> in-place FP16 row-scale patch verification
+    {
+        const int64_t M = 16, K = 512;
+        std::mt19937 rng(20261225u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, M, K);
+        CHECK_TRUE(nb == AIT5V_BLOCK_BYTES);
+        std::vector<uint8_t> enc(nb, 0u);
+        ai4_v3_encode_opts eopts;
+        eopts.use_ldlq = false;
+        CHECK_TRUE(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT5V_U2_512, W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb));
+        std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc.data(), K, 0, deq.data()));
+        double mse = 0.0, pow_w = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            const double d = (double) W[i] - (double) deq[i];
+            mse   += d * d;
+            pow_w += (double) W[i] * (double) W[i];
+        }
+        const double rel_mse = mse / pow_w;
+        CHECK_TRUE(rel_mse < 0.00130); // well below 5-bit floor bar
+
+        // In-place row-scale patch test (exact +0 B tied-row scaling)
+        std::vector<float> mul((size_t) M, 1.0f);
+        for (int64_t r = 0; r < M; ++r) mul[(size_t) r] = 0.85f + 0.02f * (float) r;
+        CHECK_TRUE(amp::amp_scale_v3_tensor_rows_inplace(GGML_TYPE_AIT5V_U2_512, M, K, enc.data(), nb, mul.data(), 1));
+        std::vector<float> deq2((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc.data(), K, 0, deq2.data()));
+        double max_rel_err = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const double expect = (double) deq[(size_t) r * (size_t) K + (size_t) c] * (double) mul[(size_t) r];
+                const double got    = (double) deq2[(size_t) r * (size_t) K + (size_t) c];
+                const double rel    = std::fabs(got - expect) / std::max(1.0, std::fabs(expect));
+                if (rel > max_rel_err) max_rel_err = rel;
+            }
+        }
+        CHECK_TRUE(max_rel_err < 3e-3); // FP16 header quantization tolerance
+        CHECK_TRUE(ai4_v3_parse_type("ait5v_u2_512") == GGML_TYPE_AIT5V_U2_512);
+        CHECK_TRUE(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT5V_U2_512, 512) == GGML_TYPE_Q5_K);
+    }
+
+    // 2. Deliverable 2: Multi-domain 2.5x outlier capping + 52-layer Glimmer depth rebalancing + Global Lagrangian
+    {
+        std::vector<amp::AmpGlobalUnit> units;
+        // 52 synthetic MoE layers (4 experts each, exponentially decaying raw Fisher at late layers blk.40..51)
+        for (int l = 0; l < 52; ++l) {
+            const double raw_decay = std::exp(-3.0 * (double) l / 51.0); // 20x drop at blk.51 without depth rebalancing!
+            for (int e = 0; e < 4; ++e) {
+                amp::AmpGlobalUnit u;
+                u.name          = "blk." + std::to_string(l) + ".ffn_down_exps.weight";
+                u.layer_idx     = l;
+                u.expert_idx    = e;
+                u.is_routed_moe = true;
+                u.K             = 2048;
+                u.M             = 512;
+                u.n_params      = (uint64_t) u.K * (uint64_t) u.M;
+                const double hot_fac = (e == 0) ? 4.0 : 1.0;
+                // 4 calibration domains with a 100x outlier spike in domain 3 on layer 10!
+                const double base = raw_decay * hot_fac * (double) u.n_params;
+                u.domain_scores = { base, base * 1.05, base * 0.95, (l == 10 ? base * 100.0 : base * 1.02) };
+                u.sens          = base;
+                units.push_back(std::move(u));
+            }
+            // One dense attention tensor per layer (must remain 100% untouched by MoE depth rebalance!)
+            amp::AmpGlobalUnit d;
+            d.name          = "blk." + std::to_string(l) + ".attn_output.weight";
+            d.layer_idx     = l;
+            d.expert_idx    = -1;
+            d.is_routed_moe = false;
+            d.K             = 2048;
+            d.M             = 512;
+            d.n_params      = (uint64_t) d.K * (uint64_t) d.M;
+            d.sens          = 3.0 * (double) d.n_params;
+            units.push_back(std::move(d));
+        }
+
+        // Verify 2.5x outlier capping directly
+        std::vector<amp::AmpGlobalUnit> cap_copy = units;
+        const auto daudit = amp::amp_winsorize_domain_sensitivities(cap_copy, 2.5);
+        CHECK_TRUE(daudit.n_units_capped == 4u);
+        CHECK_TRUE(daudit.n_values_capped == 4u);
+        CHECK_TRUE(daudit.max_raw_ratio > 90.0);
+
+        // Verify depth rebalancing conserves routed mass & leaves dense units strictly invariant
+        const auto raudit = amp::amp_apply_moe_depth_rebalance(cap_copy, 1.2, 8);
+        CHECK_TRUE(raudit.applied);
+        CHECK_TRUE(raudit.n_moe_layers == 52);
+        CHECK_TRUE(std::fabs(raudit.routed_mass_after - raudit.routed_mass_before) / raudit.routed_mass_before < 1e-10);
+        CHECK_TRUE(std::fabs(raudit.dense_mass_after - raudit.dense_mass_before) < 1e-12);
+        CHECK_TRUE(raudit.layer_mult.back() > raudit.layer_mult.front() * 20.0); // late layers blk.40..51 boosted automatically!
+
+        // Solve global Lagrangian at 4.8 bpw budget with B2 hot/cold (max_expert_codes = 2)
+        uint64_t tot_p = 0;
+        for (const auto & u : units) tot_p += u.n_params;
+        amp::AmpGlobalAllocOptions gopts;
+        gopts.budget_bytes               = (uint64_t) ((double) tot_p * 4.80 / 8.0);
+        gopts.domain_outlier_cap         = 2.5;
+        gopts.depth_rebalance_beta       = 1.2;
+        gopts.max_expert_codes_per_layer = 2;
+        const auto res_b2 = amp::amp_solve_global_lagrangian(units, gopts);
+        CHECK_TRUE(res_b2.ok);
+        CHECK_TRUE(res_b2.used_bytes <= gopts.budget_bytes);
+
+        // Verify late-layer cliffs (blk.40..51) get higher avg bpw than early layers (blk.0..11) and AIT5V_U2_512 is selected!
+        double early_bpw = 0.0, late_bpw = 0.0;
+        int n_early = 0, n_late = 0, n_ait5v = 0;
+        for (size_t i = 0; i < units.size(); ++i) {
+            if (res_b2.choices[i].type == GGML_TYPE_AIT5V_U2_512) ++n_ait5v;
+            if (units[i].is_routed_moe) {
+                if (units[i].layer_idx < 12)  { early_bpw += res_b2.choices[i].bpw; ++n_early; }
+                if (units[i].layer_idx >= 40) { late_bpw  += res_b2.choices[i].bpw; ++n_late;  }
+            }
+        }
+        CHECK_TRUE(n_ait5v > 0);
+        CHECK_TRUE((late_bpw / n_late) > (early_bpw / n_early) + 0.3);
+
+        // Verify max_expert_codes_per_layer == 1 enforces strictly 1 code per MoE layer
+        gopts.max_expert_codes_per_layer = 1;
+        const auto res_u1 = amp::amp_solve_global_lagrangian(units, gopts);
+        CHECK_TRUE(res_u1.ok);
+        CHECK_TRUE(res_u1.used_bytes <= gopts.budget_bytes);
+        for (int l = 0; l < 52; ++l) {
+            ggml_type seen = GGML_TYPE_COUNT;
+            for (size_t i = 0; i < units.size(); ++i) {
+                if (units[i].is_routed_moe && units[i].layer_idx == l) {
+                    if (seen == GGML_TYPE_COUNT) seen = res_u1.choices[i].type;
+                    else CHECK_TRUE(res_u1.choices[i].type == seen);
+                }
+            }
+        }
+
+        // Sensitivity TSV save/load roundtrip
+        const std::string spath = "/tmp/test_amp_global_sens.tsv";
+        std::vector<amp::AmpSensRecord> s_in = {
+            { "blk.0.attn_q.weight", -1, "code", 1.25 },
+            { "blk.0.ffn_down_exps.weight", 3, "math", 4.50 },
+        };
+        std::vector<amp::AmpSensRecord> s_out;
+        CHECK_TRUE(amp::amp_save_sens_file(spath, s_in));
+        CHECK_TRUE(amp::amp_load_sens_file(spath, s_out));
+        CHECK_TRUE(s_out.size() == 2u && s_out[1].expert_idx == 3 && std::fabs(s_out[1].sensitivity - 4.50) < 1e-6);
+        std::error_code ec;
+        fs::remove(spath, ec);
+    }
+
+    // 3. Deliverable 3: 25x Spike Cap + Bounded Sqrt Row Shrinkage + FP16 Tied-Row Guard & Rollback + <20 GiB Streaming
+    {
+        amp::AmpGradSpikeCap cap;
+        cap.cap_mult    = 25.0;
+        cap.min_samples = 4;
+        std::vector<float> G_norm(64, 1.0f); // T=4, M=16 -> energy/tok = 16.0
+        std::vector<float> buf;
+        for (int i = 0; i < 4; ++i) {
+            const float * p = amp::amp_apply_grad_spike_cap(cap, G_norm.data(), 4, 16, buf);
+            CHECK_TRUE(p == G_norm.data()); // zero-copy warmup
+        }
+        // 1000x energy spike (amplitude * sqrt(1000)) -> must clamp energy/tok to 25 * 16 = 400!
+        std::vector<float> G_spike(64, std::sqrt(1000.0f));
+        const float * pc = amp::amp_apply_grad_spike_cap(cap, G_spike.data(), 4, 16, buf);
+        CHECK_TRUE(pc == buf.data());
+        double e_after = 0.0;
+        for (float v : buf) e_after += (double) v * (double) v;
+        e_after /= 4.0;
+        CHECK_TRUE(std::fabs(e_after - 400.0) < 1e-3);
+        CHECK_TRUE(cap.n_clamped == 1u && cap.max_ratio > 999.0);
+
+        // Bounded sqrt row-weight shrinkage on 1e6:1 raw diag(H_out)
+        std::vector<float> raw_rows = { 1e-3f, 1.0f, 1.0f, 1e3f };
+        std::vector<float> shrunk(4, 0.0f);
+        amp::amp_yaqa_shrink_row_weights(raw_rows.data(), 4, shrunk.data(), 0.5, 2.0);
+        double mean_s = 0.0;
+        for (float v : shrunk) {
+            CHECK_TRUE(v >= 0.49f && v <= 2.5f); // renormalized bounded dynamic range <= 4:1
+            mean_s += v;
+        }
+        CHECK_TRUE(std::fabs(mean_s / 4.0 - 1.0) < 1e-5);
+        CHECK_TRUE(shrunk[3] / shrunk[0] <= 4.01f); // crushed 1e6:1 down to <= 4:1!
+
+        // 10x median row outlier cap
+        std::vector<float> r_out = { 1.0f, 1.0f, 1.0f, 500.0f };
+        CHECK_TRUE(amp::amp_yaqa_cap_row_outliers(r_out, 10.0) == 1u);
+        CHECK_TRUE(std::fabs(r_out[3] - 10.0f) < 1e-5f);
+
+        // True full-vocab general-domain guard + alpha-blend sweep {1.0, 0.75, 0.5} + clean rollback
+        const double kl0 = 0.0200;
+        // Case A: alpha=1.0 regresses +1.0% (> 0.5%), alpha=0.75 regresses +0.6% (> 0.5%), alpha=0.50 passes (+0.2%)
+        const auto gA = amp::amp_polish_select_guarded_alpha(kl0, 0.5, [&](double a) {
+            if (a > 0.9) return kl0 * 1.010;
+            if (a > 0.6) return kl0 * 1.006;
+            return kl0 * 1.002;
+        });
+        CHECK_TRUE(gA.accepted && !gA.rolled_back && std::fabs(gA.best_alpha - 0.5) < 1e-9);
+
+        // Case B: ALL alphas regress > 0.5% -> strict rollback (alpha = 0.0, 0 bytes modified)
+        const auto gB = amp::amp_polish_select_guarded_alpha(kl0, 0.5, [&](double) {
+            return kl0 * 1.015;
+        });
+        CHECK_TRUE(!gB.accepted && gB.rolled_back && gB.best_alpha == 0.0);
+
+        // <20 GiB VRAM streaming planner on 32 GiB model
+        const auto sp = amp::amp_plan_polish_streaming(32ULL << 30, 52, 152064, 512, 20.0);
+        CHECK_TRUE(sp.use_host_weight_stream);
+        CHECK_TRUE(sp.est_vram_gib <= 20.0 + 1e-6);
+        CHECK_TRUE(sp.vocab_chunk_tokens >= 8 && sp.vocab_chunk_tokens <= 512);
+    }
+    printf("  PASS: nextgen_v5 (AIT5V CPU+scale, Global Allocator, 25x Spike Cap, Sqrt Shrink, True Full-Vocab Guard)\n");
+#undef CHECK_TRUE
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false, only_m5_cli = false;
     for (int i = 1; i < argc; ++i) {
@@ -9312,6 +9530,12 @@ int main(int argc, char ** argv) {
         return g_failures == 0 ? 0 : 1;
     }
     if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
+        if (std::string(only) == "nextgen") {
+            test_nextgen_v5_alloc_and_guards();
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== NEXTGEN TESTS PASSED ===\n");
+            return 0;
+        }
         if (std::string(only) == "encupg") {
             test_yaqa_cuda_syrk_transactional(cpu_only);
             test_row_plan_conditional_metric(cpu_only);
@@ -9348,6 +9572,7 @@ int main(int argc, char ** argv) {
         }
     }
     test_sha256();
+    test_nextgen_v5_alloc_and_guards();
     test_yaqa_cuda_syrk_transactional(cpu_only);
     test_row_plan_conditional_metric(cpu_only);
     test_kl_full_vs_lumped_tail();

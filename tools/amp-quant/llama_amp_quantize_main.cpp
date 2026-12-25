@@ -12,6 +12,7 @@
 #include "amp_portability.h"
 #include "amp_encfix_c.h"
 #include "amp_floor_meter.h"
+#include "amp_global_alloc.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 
@@ -134,6 +135,11 @@ static void print_usage(const char * prog) {
            "                             (AIT2/3/4/5, AIF25/35) to its fast k-quant twin (Q2_K/Q3_K/Q4_K/Q5_K) and encode in\n"
            "                             minutes. Writes <out>.trellis-plan.txt (the exact trellis plan) and marks the file\n"
            "                             DRAFT. Phase 2: rerun with --plan-file <out>.trellis-plan.txt and no --scalar-sketch\n"
+           "  --global-alloc             Use global cross-layer + depth-rebalanced Lagrangian bit allocator (includes AIT5V_U2_512)\n"
+           "  --global-sens-file <tsv>   Multi-domain / per-expert sensitivity TSV (<tensor> <expert|-1> <domain|*> <score>) for --global-alloc\n"
+           "  --depth-rebalance-beta <f> Routed-expert late-layer emphasis for --global-alloc (default: 1.2; 0 disables)\n"
+           "  --domain-outlier-cap <f>   Multi-domain Winsorization cap for --global-alloc (default: 2.5x median)\n"
+           "  --max-expert-codes <N>     Max distinct formats per MoE layer in --global-alloc (1=uniform, 2=B2, 0=free; default: 1)\n"
            "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for qwen4exp)\n"
            "  --expert-id-map <file>     Per layer (or '*'): 'layer id0 id1 ...' = original expert id of each local expert of a subset/permuted GGUF; required when --cal has more experts than the tensor\n"
            "\nCalibration options:\n"
@@ -182,6 +188,8 @@ static void print_usage(const char * prog) {
            "  --yaqa-iters <N>           YAQA ALS power-iteration passes (default: 2)\n"
            "  --yaqa-tokens <N>          Calibration tokens per YAQA pass (default: 262144; 1048576 with --cal-tier moe4m|flagship)\n"
            "  --yaqa-draws <1..4>        Stochastic softmax label draws per token in YAQA Fisher (default: 2)\n"
+           "  --yaqa-spike-cap <float>   Microbatch gradient-energy spike cap multiple of median (default: 25.0; 0 disables)\n"
+           "  --yaqa-sens-out <tsv>      Export fused single-pass sensitivity TSV alongside .ampyaqa\n"
            "  --yaqa-moe-diag / --no-yaqa-moe-diag  Collect [E,M] per-expert diag(H_out) for 3D MoE experts (default: ON)\n"
            "  --yaqa-damp-out <float>    Output-factor damping for two-sided LDLQ (default: 0.05)\n"
            "  --yaqa-row-block <N>       Row block size (multiple of 16) for two-sided wavefront LDLQ (default: 128)\n"
@@ -219,6 +227,10 @@ static void print_usage(const char * prog) {
            "                             (teacher top-256 + one lumped tail bucket: a LOWER BOUND on full-vocab KL; it cannot\n"
            "                             see mass moved inside the tail. Gate releases on llama-perplexity --kl-divergence)\n"
            "  --guard-val-kl-tol <frac>  Enable the KL256+tail guard allowing up to +<frac> relative regression (e.g. 0.02 = +2%%)\n"
+           "  --guard-text <txt>         General-domain text file for post-FP16-rounding TRUE full-vocab rollback guard\n"
+           "  --guard-max-regress-pct <f> Max allowed general-domain full-vocab KL regression %% before alpha-blend/rollback (default: 0.5)\n"
+           "  --guard-tokens <N>         Tokens evaluated for general-domain full-vocab guard (default: 2048)\n"
+           "  --polish-vram-cap-gib <f>  Peak VRAM cap (GiB) enforcing host-streamed weights during KL polish (default: 20.0)\n"
            "\nEncoder & safety options:\n"
            "  --draft-encode             Mark the output a DRAFT (required when skipping YAQA, KL polish, or calibration; draft files are not release-eligible)\n"
            "  --check-release <file.gguf> Verify a finished GGUF records quality standard/ultra + YAQA on + KL polish applied + not draft; exit 0 only then\n"
@@ -311,6 +323,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AI8H:         return 0.9985;
             case GGML_TYPE_AI65NL:       return 0.9950;
             case GGML_TYPE_Q6_K:         return 0.9940;
+            case GGML_TYPE_AIT5V_U2_512: return 0.9880;
             case GGML_TYPE_AIT5_U:       return 0.9850;
             case GGML_TYPE_AIT4_U:
             case GGML_TYPE_AIT4_U2:
@@ -332,6 +345,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_Q8_0:         return 0.9990;
         case GGML_TYPE_AI8H:         return 0.9990;
         case GGML_TYPE_AI65NL:       return 0.9980;
+        case GGML_TYPE_AIT5V_U2_512: return 0.9940;
         case GGML_TYPE_AIT5_U:       return 0.9920;
         case GGML_TYPE_AIT4_U:
         case GGML_TYPE_AIT4_U2:
@@ -1324,6 +1338,17 @@ int main(int argc, char ** argv) {
     bool        kl_freeze_out = false;
     bool        kl_guard_kl   = false;
     double      kl_guard_kl_tol = 0.0;
+    std::string kl_guard_text;
+    double      kl_guard_max_regress_pct = 0.5;
+    int64_t     kl_guard_tokens = 2048;
+    double      kl_vram_cap_gib = 20.0;
+    double      yaqa_spike_cap  = 25.0;
+    std::string yaqa_sens_out;
+    bool        use_global_alloc = false;
+    std::string global_sens_file;
+    double      depth_rebalance_beta = 1.2;
+    double      domain_outlier_cap   = 2.5;
+    int32_t     max_expert_codes     = 1;
     bool        enable_fold   = true;
     bool        use_psp       = true;
     double      damp_floor    = 0.025;
@@ -1591,6 +1616,8 @@ int main(int argc, char ** argv) {
             }
             yaqa_draws = (int32_t) v;
         }
+        else if (a == "--yaqa-spike-cap" && i + 1 < argc)            yaqa_spike_cap = std::atof(argv[++i]);
+        else if (a == "--yaqa-sens-out" && i + 1 < argc)             yaqa_sens_out  = argv[++i];
         else if (a == "--yaqa-moe-diag")                            yaqa_moe_diag = true;
         else if (a == "--no-yaqa-moe-diag")                         yaqa_moe_diag = false;
         else if (a == "--yaqa-damp-out" && i + 1 < argc)            yaqa_damp_out = std::atof(argv[++i]);
@@ -1720,6 +1747,10 @@ int main(int argc, char ** argv) {
             kl_guard_kl     = true;
             kl_guard_kl_tol = v;
         }
+        else if (a == "--guard-text" && i + 1 < argc)                kl_guard_text = argv[++i];
+        else if (a == "--guard-max-regress-pct" && i + 1 < argc)     kl_guard_max_regress_pct = std::atof(argv[++i]);
+        else if (a == "--guard-tokens" && i + 1 < argc)              kl_guard_tokens = std::atoll(argv[++i]);
+        else if (a == "--polish-vram-cap-gib" && i + 1 < argc)       kl_vram_cap_gib = std::atof(argv[++i]);
         else if (a == "--quality" && i + 1 < argc)                  quality_str   = argv[++i];
         else if (a == "--psp")                                      use_psp       = true;
         else if (a == "--no-psp")                                   use_psp       = false;
@@ -1748,6 +1779,11 @@ int main(int argc, char ** argv) {
         else if (a == "--floor-sens" && i + 1 < argc)               floor_sens_path = argv[++i];
         else if (a == "--floor-measured-kld" && i + 1 < argc)       floor_measured_kld = std::atof(argv[++i]);
         else if (a == "--scalar-sketch")                            { scalar_sketch = true; draft_encode = true; }
+        else if (a == "--global-alloc")                             use_global_alloc = true;
+        else if (a == "--global-sens-file" && i + 1 < argc)         global_sens_file = argv[++i];
+        else if (a == "--depth-rebalance-beta" && i + 1 < argc)     depth_rebalance_beta = std::atof(argv[++i]);
+        else if (a == "--domain-outlier-cap" && i + 1 < argc)       domain_outlier_cap   = std::atof(argv[++i]);
+        else if (a == "--max-expert-codes" && i + 1 < argc)         max_expert_codes     = std::atoi(argv[++i]);
         else if ((a == "-ngl" || a == "--gpu-layers") && i + 1 < argc) ngl        = std::atoi(argv[++i]);
         else if ((a == "-t" || a == "--threads") && i + 1 < argc)   n_threads     = std::atoi(argv[++i]);
         else if (a == "--cpu-only")                                 cpu_only      = true;
@@ -2236,6 +2272,10 @@ int main(int argc, char ** argv) {
         kopts.freeze_output_norm = kl_freeze_out;
         kopts.guard_val_kl       = kl_guard_kl;
         kopts.guard_val_kl_tol   = kl_guard_kl_tol;
+        kopts.guard_text_path    = kl_guard_text;
+        kopts.guard_max_regress_pct = kl_guard_max_regress_pct;
+        kopts.guard_tokens       = kl_guard_tokens;
+        kopts.polish_vram_cap_gib = kl_vram_cap_gib;
         kopts.enable_gdn_grad    = yaqa_gdn_grad;
         kopts.strict_tape        = strict_tape;
         kopts.n_gpu_layers       = ngl;
@@ -2694,6 +2734,8 @@ int main(int argc, char ** argv) {
             yopts.keep_cal_b      = yaqa_keep_cal_b;
             yopts.enable_gdn_grad = yaqa_gdn_grad;
             yopts.strict_tape     = strict_tape;
+            yopts.spike_cap_mult  = yaqa_spike_cap;
+            yopts.sens_out_path   = yaqa_sens_out;
             yopts.verbose         = verbose;
             yopts.progress_cb     = progress_cb;
             const std::string want_ycfg = amp::amp_compute_yaqa_cache_hex(model_sha, cal_reader.meta_toc_sha256(), yopts);
@@ -3381,6 +3423,98 @@ int main(int argc, char ** argv) {
                (double) (alloc.fixed_bytes - alloc.external_fixed_bytes) / 1073741824.0, (double) alloc.alloc_bytes / 1073741824.0,
                (double) alloc.min_alloc_bytes / 1073741824.0, (double) hdr_res / 1073741824.0, (unsigned long long) hdr_res,
                ((double) alloc.budget_bytes - (double) alloc.total_bytes - (double) hdr_res) / 1073741824.0);
+    }
+
+    if (use_global_alloc) {
+        std::unordered_map<std::string, std::vector<double>> sens_domains;
+        if (!global_sens_file.empty()) {
+            std::vector<amp::AmpSensRecord> srecs;
+            std::string serr;
+            if (!amp::amp_load_sens_file(global_sens_file, srecs, &serr)) {
+                fprintf(stderr, "ERROR: --global-sens-file: %s\n", serr.c_str());
+                cleanup_in();
+                return 2;
+            }
+            for (const auto & r : srecs) {
+                if (r.expert_idx < 0) sens_domains[r.tensor_name].push_back(r.sensitivity);
+            }
+        }
+        std::vector<amp::AmpGlobalUnit> gunits;
+        std::vector<size_t> g_to_info;
+        uint64_t fixed_b = 0;
+        for (size_t idx = 0; idx < alloc_inputs.size(); ++idx) {
+            const auto & info = alloc_inputs[idx];
+            const ggml_type cur_dt = alloc.target_types.at(info.name);
+            const int64_t K = info.ne[0], M = std::max<int64_t>(1, info.ne[1]);
+            const int64_t E = std::max<int64_t>(1, info.ne[2]), D3 = std::max<int64_t>(1, info.ne[3]);
+            const uint64_t cur_nb = (uint64_t) amp::amp_exact_tensor_nbytes(cur_dt, K, M, E * D3);
+            const bool is_allocatable = (M >= 16 && (M % 16) == 0 && (K % 512) == 0 && D3 == 1 &&
+                                         ai4_v3_is_v3_type(cur_dt));
+            if (!is_allocatable) {
+                fixed_b += cur_nb;
+                continue;
+            }
+            amp::AmpGlobalUnit u;
+            u.name          = info.name;
+            u.layer_idx     = info.layer_idx;
+            u.expert_idx    = -1;
+            u.is_routed_moe = info.is_moe_3d || (E > 1);
+            u.K             = K;
+            u.M             = M;
+            u.n_params      = (uint64_t) K * (uint64_t) M * (uint64_t) E;
+            auto sit = sens_domains.find(info.name);
+            if (sit != sens_domains.end() && !sit->second.empty()) {
+                u.domain_scores = sit->second;
+                u.sens          = sit->second[0];
+            } else if (have_yaqa && yaqa_reader.tensor_raw_trace(info.name) > 0.0) {
+                u.sens = yaqa_reader.tensor_raw_trace(info.name) * (double) u.n_params;
+            } else {
+                u.sens = amp::amp_floor_default_sens(amp::amp_floor_group(info.name)) * (double) u.n_params;
+            }
+            const auto rungs = amp::amp_global_default_rungs(/*allow_ait5v=*/true, aopts.allow_ait3, /*allow_ai8h=*/true);
+            for (const auto & rg : rungs) {
+                if (amp::amp_is_type_compatible_for_shape(rg.type, K, M, E)) {
+                    u.allowed_rungs.push_back(rg);
+                    u.rung_bytes.push_back((uint64_t) amp::amp_exact_tensor_nbytes(rg.type, K, M, E));
+                }
+            }
+            if (!u.allowed_rungs.empty()) {
+                gunits.push_back(std::move(u));
+                g_to_info.push_back(idx);
+            } else {
+                fixed_b += cur_nb;
+            }
+        }
+        if (!gunits.empty() && alloc.total_bytes > fixed_b) {
+            amp::AmpGlobalAllocOptions gopts;
+            gopts.budget_bytes               = alloc.total_bytes - fixed_b;
+            gopts.domain_outlier_cap         = domain_outlier_cap;
+            gopts.depth_rebalance_beta       = depth_rebalance_beta;
+            gopts.max_expert_codes_per_layer = max_expert_codes;
+            gopts.allow_sub4                 = aopts.allow_ait3;
+            const amp::AmpGlobalAllocResult gres = amp::amp_solve_global_lagrangian(gunits, gopts);
+            if (gres.ok) {
+                for (size_t gi = 0; gi < gunits.size(); ++gi) {
+                    alloc.target_types[alloc_inputs[g_to_info[gi]].name] = gres.choices[gi].type;
+                }
+                alloc.format_counts.clear();
+                alloc.total_bytes = 0;
+                for (const auto & info : alloc_inputs) {
+                    const ggml_type dt = alloc.target_types.at(info.name);
+                    alloc.format_counts[ggml_type_name(dt)]++;
+                    alloc.total_bytes += (uint64_t) amp::amp_exact_tensor_nbytes(
+                        dt, info.ne[0], std::max<int64_t>(1, info.ne[1]),
+                        std::max<int64_t>(1, info.ne[2]) * std::max<int64_t>(1, info.ne[3]));
+                }
+                printf("[global-alloc] Joint Lagrangian plan: %zu units | %.3f GiB (avg %.4f bpw) | domain_caps=%llu | depth_rebal=%s (beta=%.2f, layers=%d)\n",
+                       gunits.size(), (double) gres.used_bytes / 1073741824.0, gres.avg_bpw,
+                       (unsigned long long) gres.domain_audit.n_values_capped,
+                       gres.depth_audit.applied ? "ON" : "OFF",
+                       depth_rebalance_beta, gres.depth_audit.n_moe_layers);
+            } else {
+                fprintf(stderr, "[global-alloc] WARNING: %s (keeping MCKP baseline plan)\n", gres.error_msg.c_str());
+            }
+        }
     }
 
     // tensors that must be Hessian-weighted: explicit --plan-file V3 overrides, M5-planned and B2-split experts
@@ -5885,6 +6019,10 @@ int main(int argc, char ** argv) {
         kopts.freeze_output_norm = kl_freeze_out;
         kopts.guard_val_kl       = kl_guard_kl;
         kopts.guard_val_kl_tol   = kl_guard_kl_tol;
+        kopts.guard_text_path    = kl_guard_text;
+        kopts.guard_max_regress_pct = kl_guard_max_regress_pct;
+        kopts.guard_tokens       = kl_guard_tokens;
+        kopts.polish_vram_cap_gib = kl_vram_cap_gib;
         kopts.enable_gdn_grad    = yaqa_gdn_grad;
         kopts.strict_tape        = strict_tape;
         kopts.n_gpu_layers       = ngl;
