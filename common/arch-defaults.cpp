@@ -1129,8 +1129,8 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("GGML_CUDA_AMP_L2_SWIZZLE",  "1");
         set_if_unset("GGML_CUDA_AMP_QPTX",        "1");
     }
-    // Hardware-gated sm_80+ GPU causal/SWA mask (respects GGML_CUDA_GPU_MASK=0 alias)
-    if (cap_arch_ok && caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
+    // Hardware-gated sm_80+ GPU causal/SWA mask for all models (respects GGML_CUDA_GPU_MASK=0 / LLAMA_NANO_GPU_MASK=0)
+    if (caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
         set_if_unset("LLAMA_NANO_GPU_MASK", "1");
     }
     // Model-capability-gated sm_80+ 3-stream hyper-connection fusion

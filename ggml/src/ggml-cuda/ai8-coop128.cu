@@ -2,6 +2,7 @@
 #include "s4g64-verify-ldg.cuh"
 #include "ai8h-common.cuh"
 #include "ai8h-igemm-glue.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
