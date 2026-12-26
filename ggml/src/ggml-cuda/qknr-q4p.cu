@@ -10,6 +10,7 @@
 //     and exact SJ-KVaRN 256-pt WHT + TQ6_0 packing -> bit-identical (0 ULP) to unfused CUDA ops.
 
 #include "qknr-q4p.cuh"
+#include "amp-qkp.cuh"
 #include "convert.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -883,6 +884,43 @@ static q4p_kv_kargs q4p_make_kv_kargs(const q4p_qknr_kv_desc & d, const int32_t 
     return a;
 }
 
+// Prompt batches with F16 cache rows: amp-qkp.cu
+static bool q4p_qknr_amp(
+        ggml_backend_cuda_context &  ctx,
+        const q4p_qknr_launch_desc & desc,
+        const q4p_nr_kargs &         q,
+        const q4p_nr_kargs &         k,
+        const q4p_kv_kargs &         kv_k,
+        const q4p_kv_kargs &         kv_v) {
+    ggml_cuda_amp_qkp_rows part[3] = {};
+    const auto normed = [](ggml_cuda_amp_qkp_rows & p, const q4p_nr_kargs & a) {
+        p.x = a.x; p.sx1 = a.sx1; p.sx2 = a.sx2; p.gamma = a.mul; p.eps = a.eps; p.dst = a.dst; p.sd1 = a.sd1; p.sd2 = a.sd2;
+        p.D = a.ncols; p.H = a.n_heads; p.n = a.n_tok;
+        p.pos = a.rope.pos; p.freq_factors = a.rope.freq_factors; p.mode = a.rope.mode;
+        p.sec[0] = a.rope.sec0; p.sec[1] = a.rope.sec1; p.sec[2] = a.rope.sec2; p.sec[3] = a.rope.sec3;
+        p.freq_scale = a.rope.freq_scale; p.ext_factor = a.rope.ext_factor; p.attn_factor = a.rope.attn_factor;
+        p.corr0 = a.rope.corr_dims_0; p.corr1 = a.rope.corr_dims_1; p.theta_scale = a.rope.theta_scale;
+        return a.rope.n_dims == a.ncols && !a.do_wht256;
+    };
+    const auto stored = [](ggml_cuda_amp_qkp_rows & p, const q4p_kv_kargs & a) {
+        p.cache = a.dst; p.cache_nb = a.dst_nb1; p.idx = a.src1; p.idx_step = a.s10; p.idx_i64 = a.idx_i64;
+        return a.kind == Q4P_QKNR_KV_F16;
+    };
+    const bool has_kv_k = desc.kv_k.sr != nullptr, has_kv_v = desc.kv_v.sr != nullptr;
+    if ((desc.q.rms && !normed(part[0], q)) || (desc.k.rms && (!normed(part[1], k) || (has_kv_k && !stored(part[1], kv_k)))) || (!desc.q.rms && !desc.k.rms)) {
+        return false;
+    }
+    const int D = desc.k.rms ? k.ncols : q.ncols;
+    const auto plain = [&](ggml_cuda_amp_qkp_rows & p, const q4p_kv_kargs & a) {
+        p.x = a.src0; p.sx1 = D; p.sx2 = a.s01; p.D = D; p.H = a.ne00/D; p.n = a.n_tok; p.mode = 1;
+        return a.ne00 % D == 0 && stored(p, a);
+    };
+    if ((!desc.k.rms && has_kv_k && !plain(part[1], kv_k)) || (has_kv_v && !plain(part[2], kv_v))) {
+        return false;
+    }
+    return ggml_cuda_amp_qkp(ctx, part);
+}
+
 static bool q4p_qknr_launch(
         ggml_backend_cuda_context &  ctx,
         const q4p_qknr_launch_desc & desc) {
@@ -915,6 +953,11 @@ static bool q4p_qknr_launch(
     const int64_t total_blks = n_q + n_k + n_v;
     if (total_blks <= 0 || total_blks > INT_MAX) {
         return false;
+    }
+
+    if (!is_sj && ggml_cuda_q4p_qknr_mode() != 2 && q4p_qknr_amp(ctx, desc, q_a, k_a, kk_a, kv_a)) {
+        g_q4p_qknr_count.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     cudaStream_t stream = ctx.stream();
