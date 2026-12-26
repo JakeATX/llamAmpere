@@ -6675,6 +6675,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         if (!model.no_alloc()) {
             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
             backend_buf_exp_epoch   = ggml_backend_sched_get_alloc_epoch(sched.get());
+            prime_prompt_host_buffer(buft, backend_buf_exp_size[i], n_tokens);
         }
         if (model.no_alloc() && llama_lsa_cfg().resident_auto) {
             // LLAMA_LSA_RESIDENT=auto: the memory-check pass measured this device's compute buffer; the real context's
@@ -6709,6 +6710,35 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n", __func__, (t_end_us - t_start_us) / 1000.0,
                    ggml_backend_sched_get_n_copies(sched.get()));
     note_prompt_reserve();
+}
+
+// The first long prompt grows the compute buffers from the rows of the boot reserve to n_ubatch. On the host that is page-locked memory, 800 MiB for the mask
+// of 4096 rows at 100K cells, and takes 0.1 to 0.8 ms per MiB: get it now, while the model loads. LLAMA_PROMPT_HOST_PRIME=0 = with the first prompt
+void llama_context::prime_prompt_host_buffer(ggml_backend_buffer_type_t buft, size_t boot_bytes, uint32_t boot_rows) {
+    static const bool on = [] { const char * e = getenv("LLAMA_PROMPT_HOST_PRIME"); return (!e || !e[0] || atoi(e) != 0) && !ggml_defaults_legacy(); }();
+    if (!on || prompt_host_primed || !dynamic_ubatch || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || boot_rows != ub_boot_rows || boot_rows < 256 ||
+            cparams.n_ubatch <= boot_rows || !ggml_backend_buft_is_host(buft)) {
+        return;
+    }
+    prompt_host_primed = true;
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev || !cpu || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return;
+    }
+    // all inputs have one row per token
+    const size_t bytes = (size_t) ((double) boot_bytes/boot_rows*cparams.n_ubatch*1.02) + (1u << 20);
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(cpu, &free, &total);
+    auto prime = (bool (*)(size_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_host_reuse_prime");
+    if (!prime || bytes < (64u << 20) || bytes > std::min(free, total)/16) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    if (prime(bytes)) {
+        LLAMA_LOG_WARN("%s: %.0f MiB of page-locked memory for prompts of %u rows taken in %.0f ms (LLAMA_PROMPT_HOST_PRIME=0: with the first prompt)\n",
+                __func__, bytes/1048576.0, cparams.n_ubatch, (ggml_time_us() - t0)/1000.0);
+    }
 }
 
 void llama_context::synchronize() {

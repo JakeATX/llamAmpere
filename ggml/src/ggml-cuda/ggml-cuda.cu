@@ -3526,10 +3526,27 @@ static size_t     g_host_reuse_size = 0;
 static void *     g_host_lent_ptr   = nullptr; // kept block on loan, with its true size
 static size_t     g_host_lent_size  = 0;
 
-static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffer) {
+static bool ggml_backend_cuda_host_reuse_on() {
     static const bool on = [] { std::string v = getenv("GGML_CUDA_HOST_REUSE") ? getenv("GGML_CUDA_HOST_REUSE") : "";
         for (char & c : v) { c = (char) tolower((unsigned char) c); }
         return v != "0" && v != "off" && v != "false"; }();
+    return on;
+}
+
+// Takes the block to keep before it is needed: llama_context calls this while a server loads, so that its first long prompt does not
+// wait for the page-locked memory. false: a block is there already, the reuse is off or the memory is not to be had
+static bool ggml_backend_cuda_host_reuse_prime(size_t size) {
+    std::lock_guard<std::mutex> lock(g_host_reuse_mu);
+    if (!ggml_backend_cuda_host_reuse_on() || g_host_reuse_ptr || g_host_lent_ptr) {
+        return false;
+    }
+    g_host_reuse_ptr  = ggml_cuda_host_malloc(size);
+    g_host_reuse_size = g_host_reuse_ptr ? size : 0;
+    return g_host_reuse_ptr != nullptr;
+}
+
+static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffer) {
+    const bool on = ggml_backend_cuda_host_reuse_on();
     // Wait until no CUDA context on another thread is mid-graph-capture before cudaDeviceSynchronize()/cudaFreeHost().
     std::unique_lock<std::mutex> cuda_lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(cuda_lock, [] {
@@ -31241,6 +31258,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_graph_reset") == 0) {
         return (void *) ggml_backend_cuda_graph_reset;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_reuse_prime") == 0) {
+        return (void *) ggml_backend_cuda_host_reuse_prime;
     }
     if (strcmp(name, "ggml_backend_cuda_pool_trim") == 0) {
         return (void *) ggml_backend_cuda_pool_trim;

@@ -1258,6 +1258,8 @@ private:
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     // rows of the first (boot) compute reserve; prompt_buffers_resize starts from them (0 = not reserved yet)
     uint32_t ub_boot_rows = 0;
+    bool prompt_host_primed = false;
+    void prime_prompt_host_buffer(ggml_backend_buffer_type_t buft, size_t boot_bytes, uint32_t boot_rows);
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     uint64_t ub_memo_pp_direct_sig = 0; // [PP-DIRECT] cold<->warm signature invalidating stale 60s ub memo
     int64_t ub_memo_us = 0;
