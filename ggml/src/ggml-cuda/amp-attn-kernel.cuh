@@ -64,9 +64,30 @@ static __device__ __forceinline__ uint32_t amp_word(const uint4 & u, const int i
     return i == 0 ? u.x : i == 1 ? u.y : i == 2 ? u.z : u.w;
 }
 
+// Partial sums of the warps of a block in shared memory, dims in order: entry [u*(D/32) + i][lane 4g + q] holds dims (2q + u)*D/8 + 4i .. of query g
+template <int D>
+struct amp_attn_sums {
+    float4 x[AMP_ATTN_WARPS][D/16][32];
+
+    // entry j of a lane, added up over the warps
+    __device__ __forceinline__ float4 get(const int j, const int lane) const {
+        float4 r = x[0][j][lane];
+#pragma unroll
+        for (int l = 1; l < AMP_ATTN_WARPS; ++l) {
+            const float4 y = x[l][j][lane];
+            r.x += y.x;
+            r.y += y.y;
+            r.z += y.z;
+            r.w += y.w;
+        }
+        return r;
+    }
+};
+
 // the cells of one KV head as F16
 template <int D>
 struct amp_cache_f16 {
+    using sums = amp_attn_sums<D>;
     static constexpr int NQ = D/16; // products of a query fragment with 8 cells
     static constexpr int NO = D/8;  // products of the weights with 8 values of 16 cells
     static constexpr int ROW = 2*D; // bytes of a head of one cell
@@ -117,13 +138,18 @@ struct amp_cache_f16 {
         b1 = __byte_perm(amp_word(t.v[2][j], w), amp_word(t.v[3][j], w), sel);
     }
 
-    // the same for a query head in shared memory
-    static __device__ __forceinline__ float4 query_shared(const float * x, const int s, const int q) {
-        return *(const float4 *) (x + 32*(s >> 1) + 8*q + 4*(s & 1));
+    // the same by way of shared memory: values 4 lane .. of query row go in, product s of row g comes out
+    static __device__ __forceinline__ void put_query(void * mem, const int row, const int lane, const float4 x) {
+        ((float4 *) mem)[row*(D/4) + lane] = x;
+    }
+    static __device__ __forceinline__ void get_query(uint32_t (&a)[2], const void * mem, const int g, const int s, const int q) {
+        const float4 x = ((const float4 *) mem)[g*(D/4) + 8*(s >> 1) + 2*q + (s & 1)];
+        a[0] = amp_h2u(x.x, x.y);
+        a[1] = amp_h2u(x.z, x.w);
     }
 
-    // the sums of a warp as float4 [D/16][32]: entry [u*(D/32) + i][lane] holds dims (2q + u)*D/8 + 4i ..
-    static __device__ __forceinline__ void put(float4 (*so)[32], const float (&o)[NO][2], const float f, const int g, const int q) {
+    static __device__ __forceinline__ void put(sums & to, const int warp, const float (&o)[NO][2], const float f, const int g, const int q) {
+        float4 (* const so)[32] = to.x[warp];
         const int lane = 4*g + q;
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
@@ -211,11 +237,9 @@ static __device__ __forceinline__ void amp_attn_sum(const amp_attn_args & a, con
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
 }
 
-// The partial results of the block's warps in so (as cache::put leaves them, all scaled to bm) and ssum are added up and leave for the scratch buffer.
-// The block that is last for KV head hs adds up the blocks: thread 32*row + d4 of it hands values 4*d4 .. of the result of query row qh to place
-template <int D, typename P>
-static __device__ __forceinline__ void amp_attn_finish(const amp_attn_args & a, const int hs, const int b, const float bm, const float (*ssum)[8],
-        const float4 (*so)[D/16][32], const P & place) {
+// The partial results of the block's warps in so (as cache::put leaves them, all scaled to bm) and ssum are added up and leave for the scratch buffer
+template <int D, typename S>
+static __device__ __forceinline__ void amp_attn_block_out(const amp_attn_args & a, const int hs, const int b, const float bm, const float (*ssum)[8], const S & so) {
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
     const int g    = lane >> 2;
@@ -226,15 +250,7 @@ static __device__ __forceinline__ void amp_attn_finish(const amp_attn_args & a, 
     for (int j = 2*warp; j < D/16; j += 2*AMP_ATTN_WARPS) {
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            float4 x = so[0][j + e][lane];
-#pragma unroll
-            for (int l = 1; l < AMP_ATTN_WARPS; ++l) {
-                const float4 y = so[l][j + e][lane];
-                x.x += y.x;
-                x.y += y.y;
-                x.z += y.z;
-                x.w += y.w;
-            }
+            const float4 x = so.get(j + e, lane);
             const int u = (j + e)/(D/32);
             const int i = (j + e)%(D/32);
             *(float4 *) (po + g*D + (2*q + u)*(D/8) + 4*i) = x;
@@ -248,8 +264,13 @@ static __device__ __forceinline__ void amp_attn_finish(const amp_attn_args & a, 
         }
         pm[g] = make_float2(bm, s);
     }
+}
 
-    // ---- blocks of the KV head
+// The block that is last for KV head hs adds up the blocks: thread 32*row + d4 of it hands values 4*d4 .. of the result of query row qh to place
+template <int D, typename P>
+static __device__ __forceinline__ void amp_attn_head_out(const amp_attn_args & a, const int hs, const P & place) {
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
     __shared__ int last;
     __threadfence();
     __syncthreads();
@@ -264,56 +285,58 @@ static __device__ __forceinline__ void amp_attn_finish(const amp_attn_args & a, 
         return;
     }
     __threadfence();
-    __shared__ float2 fm[8][AMP_ATTN_BLOCKS];
+    __shared__ __align__(16) float fm[8][AMP_ATTN_BLOCKS]; // the weight of every block for every query row
     const float *  ph  = a.part + (size_t) hs*a.blocks*8*D;
     const float2 * pmh = a.part_ms + (size_t) hs*a.blocks*8;
     const int tid = 32*warp + lane;
-    static_assert(8*(D/4) <= 32*AMP_ATTN_WARPS, "one float4 of the result per thread");
+    static_assert(8*(D/4) <= 32*AMP_ATTN_WARPS && AMP_ATTN_WARPS == 8 && AMP_ATTN_BLOCKS <= 32 && AMP_ATTN_BLOCKS % 4 == 0, "one float4 of the result and one weight per thread");
     const int  qh   = tid/(D/4);
     const int  d4   = tid%(D/4);
     const bool mine = qh < a.r;
+    const int  row  = warp; // a query row per warp, a block per lane
+    const int  from = lane;
     // every partial in one round of loads
+    float2 ms = make_float2(-INFINITY, 0.0f);
+    if (row < a.r && from < a.blocks) {
+        ms = pmh[from*8 + row];
+    }
     float4 v[AMP_ATTN_BLOCKS];
 #pragma unroll
     for (int i = 0; i < AMP_ATTN_BLOCKS; ++i) {
+        v[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (mine && i < a.blocks) {
             v[i] = *(const float4 *) (ph + (size_t) (i*8 + qh)*D + 4*d4);
         }
     }
-    if (tid < 8*a.blocks) {
-        fm[tid & 7][tid >> 3] = pmh[tid];
-    }
-    __syncthreads();
-    if (tid < 8) {
-        const float sink = a.sinks && tid < a.r ? __ldg(a.sinks + (hs%a.hkv)*a.r + tid) : -INFINITY;
-        float m = sink;
-        for (int i = 0; i < a.blocks; ++i) {
-            m = fmaxf(m, fm[tid][i].x);
+    {
+        const float sink = a.sinks && row < a.r ? __ldg(a.sinks + (hs%a.hkv)*a.r + row) : -INFINITY;
+        float m = fmaxf(ms.x, sink);
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         }
-        float z = sink == -INFINITY ? 0.0f : expf(sink - m);
-        for (int i = 0; i < a.blocks; ++i) {
-            const float f = fm[tid][i].x == -INFINITY ? 0.0f : expf(fm[tid][i].x - m);
-            z += f*fm[tid][i].y;
-            fm[tid][i].x = f;
+        const float f = ms.x == -INFINITY ? 0.0f : expf(ms.x - m);
+        float z = f*ms.y;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            z += __shfl_xor_sync(0xffffffffu, z, o);
         }
-        z = z > 0.0f ? 1.0f/z : 0.0f; // no visible cell: zeros
-        for (int i = 0; i < a.blocks; ++i) {
-            fm[tid][i].x *= z;
+        if (sink != -INFINITY) {
+            z += expf(sink - m);
+        }
+        if (from < AMP_ATTN_BLOCKS) {
+            fm[row][from] = z > 0.0f ? f/z : 0.0f; // no visible cell: zeros
         }
     }
     __syncthreads();
     float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (mine) {
 #pragma unroll
-        for (int i = 0; i < AMP_ATTN_BLOCKS; ++i) {
-            if (i < a.blocks) {
-                const float f = fm[qh][i].x;
-                x.x += f*v[i].x;
-                x.y += f*v[i].y;
-                x.z += f*v[i].z;
-                x.w += f*v[i].w;
-            }
-        }
+    for (int i = 0; i < AMP_ATTN_BLOCKS; i += 4) {
+        const float4 f = *(const float4 *) &fm[qh][i];
+        x.x += f.x*v[i].x + f.y*v[i + 1].x + f.z*v[i + 2].x + f.w*v[i + 3].x;
+        x.y += f.x*v[i].y + f.y*v[i + 1].y + f.z*v[i + 2].y + f.w*v[i + 3].y;
+        x.z += f.x*v[i].z + f.y*v[i + 1].z + f.z*v[i + 2].z + f.w*v[i + 3].z;
+        x.w += f.x*v[i].w + f.y*v[i + 1].w + f.z*v[i + 2].w + f.w*v[i + 3].w;
     }
     place(x, qh, d4, mine);
 }
@@ -383,7 +406,8 @@ static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
     // ---- warps of the block
     __shared__ float smax[W][8];
     __shared__ float ssum[W][8];
-    __shared__ __align__(16) float4 so[W][D/16][32];
+    __shared__ __align__(16) char mem[sizeof(typename C::sums)];
+    typename C::sums & so = *(typename C::sums *) mem;
     if (q == 0) {
         smax[warp][g] = mx;
     }
@@ -395,14 +419,15 @@ static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
     }
     {
         const float f = mx == -INFINITY ? 0.0f : expf(mx - bm);
-        C::put(so[warp], o, f, g, q);
+        C::put(so, warp, o, f, g, q);
         if (q == 0) {
             ssum[warp][g] = sum*f;
         }
     }
     __syncthreads();
 
-    amp_attn_finish<D>(a, hs, b, bm, ssum, so, [&](const float4 x, const int qh, const int d4, const bool mine) {
+    amp_attn_block_out<D>(a, hs, b, bm, ssum, so);
+    amp_attn_head_out<D>(a, hs, [&](const float4 x, const int qh, const int d4, const bool mine) {
         if (mine) {
             ((float4 *) (a.dst + (size_t) (hs*a.r + qh)*D))[d4] = x;
         }

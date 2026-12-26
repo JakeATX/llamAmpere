@@ -335,18 +335,11 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
     const int q    = lane & 3;
     __shared__ float smax[W][8];
     __shared__ float ssum[W][8];
-    __shared__ __align__(16) float4 so[W][D/16][32];
+    using S_rec  = amp_attn_sums<D>;
+    using S_ring = typename R::sums;
+    __shared__ __align__(16) char mem[sizeof(S_rec) > sizeof(S_ring) ? sizeof(S_rec) : sizeof(S_ring)]; // first the queries, then the sums of the warps
     const amp_sj_user u = amp_sj_pick<MS>(a, st);
-    float (* const sq)[D] = (float (*)[D]) &so[0][0][0]; // the queries in the basis of the cache, times scale: read until the first barrier behind the sums
 
-    {
-        float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (warp < a.r) {
-            x = __ldg((const float4 *) (a.q + (size_t) (st*a.tokens + warp/a.gqa)*a.nbqt + (size_t) (hk*a.gqa + warp%a.gqa)*a.nbq) + lane);
-        }
-        x = amp_rotate<0>(x, lane);
-        *((float4 *) sq[warp] + lane) = make_float4(x.x*a.scale, x.y*a.scale, x.z*a.scale, x.w*a.scale);
-    }
     const int S    = __ldg(u.desc + GGML_SJKVARN_DESC_S);
     const int cap  = __ldg(u.desc + GGML_SJKVARN_DESC_CAP);
     const int B    = __ldg(u.desc + GGML_SJKVARN_DESC_B);
@@ -367,14 +360,30 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
     }
     const int nb = a.blocks - nr;
 
+    { // the queries in the basis of the cache, times scale, as the block wants them
+        float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (warp < a.r) {
+            x = __ldg((const float4 *) (a.q + (size_t) (st*a.tokens + warp/a.gqa)*a.nbqt + (size_t) (hk*a.gqa + warp%a.gqa)*a.nbq) + lane);
+        }
+        x = amp_rotate<0>(x, lane);
+        x = make_float4(x.x*a.scale, x.y*a.scale, x.z*a.scale, x.w*a.scale);
+        if (b < nb) {
+            ((float4 *) mem)[warp*(D/4) + lane] = x;
+        } else {
+            R::put_query(mem, warp, lane, x);
+        }
+    }
+
     float bm = -INFINITY;
     __syncthreads();
     if (b < nb) {
         ggml_cuda_mma::tile<16, 8, float> acc[AMP_SJ_TILES];
         float mx[2]  = { -FLT_MAX/2, -FLT_MAX/2 };
         float sum[2] = {};
-        const int s0 = (int) ((int64_t) body*(W*b + warp    )/(W*nb));
-        const int s1 = (int) ((int64_t) body*(W*b + warp + 1)/(W*nb));
+        S_rec & so = *(S_rec *) mem;
+        const float (* sq)[D] = (const float (*)[D]) mem;
+        const int s0 = body*(W*b + warp    )/(W*nb);
+        const int s1 = body*(W*b + warp + 1)/(W*nb);
         const char * recs = a.body + (size_t) (hk >> 1)*size;
         amp_sj_records<MT>(a, u.mask, sq, recs, table, (size_t) (a.hkv/2)*size, S, G, side, s0, s1, acc, mx, sum);
         if (lane < 4) {
@@ -396,13 +405,15 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
             for (int e = 0; e < 4; ++e) { // channel w*16 + n of query row j: the place amp_cache_f16::put gives it
                 const int j = 2*q + (e & 1);
                 const int n = g + 8*(e >> 1);
-                ((float *) &so[warp][(i & 1)*(D/32) + (n >> 2)][4*j + (i >> 1)])[n & 3] = acc[i].x[e]*f[e & 1];
+                ((float *) &so.x[warp][(i & 1)*(D/32) + (n >> 2)][4*j + (i >> 1)])[n & 3] = acc[i].x[e]*f[e & 1];
             }
         }
         if (lane < 4) {
             ssum[warp][2*q]     = sum[0]*f[0];
             ssum[warp][2*q + 1] = sum[1]*f[1];
         }
+        __syncthreads();
+        amp_attn_block_out<D>(a, st*a.hkv + hk, b, bm, ssum, so);
     } else {
         const size_t half_k = side*R::ROW;
         const char * kh = u.k + (size_t) (hk >> 1)*a.nbk2 + half_k;
@@ -411,9 +422,7 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
         uint32_t qa[R::NQ][2];
 #pragma unroll
         for (int s = 0; s < R::NQ; ++s) {
-            const float4 x = R::query_shared(sq[g], s, q);
-            qa[s][0] = amp_h2u(x.x, x.y);
-            qa[s][1] = amp_h2u(x.z, x.w);
+            R::get_query(qa[s], mem, g, s, q);
         }
         float o[R::NO][2] = {};
         float mx  = -INFINITY;
@@ -434,14 +443,16 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
             bm = fmaxf(bm, smax[i][g]);
         }
         const float f = mx == -INFINITY ? 0.0f : expf(mx - bm);
-        R::put(so[warp], o, f, g, q);
+        S_ring & so = *(S_ring *) mem;
+        R::put(so, warp, o, f, g, q);
         if (q == 0) {
             ssum[warp][g] = sum*f;
         }
+        __syncthreads();
+        amp_attn_block_out<D>(a, st*a.hkv + hk, b, bm, ssum, so);
     }
-    __syncthreads();
 
-    amp_attn_finish<D>(a, st*a.hkv + hk, b, bm, ssum, so, [&](float4 x, const int qh, const int d4, const bool mine) { // one warp per query row
+    amp_attn_head_out<D>(a, st*a.hkv + hk, [&](float4 x, const int qh, const int d4, const bool mine) { // one warp per query row
         x = amp_rotate<1>(x, d4);
         const int t = qh/a.gqa;
         const int h = hk*a.gqa + qh - t*a.gqa;
