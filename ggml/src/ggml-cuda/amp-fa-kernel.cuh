@@ -19,10 +19,11 @@ struct amp_fa_args {
     const char    * K;       // F16 rows of D values
     const char    * V;
     const uint16_t * mask;   // F16 [n_kv, n_q], values added to the scaled product; not read where the flags say 1
+    bool            bits;    // the mask is one bit per cell instead, 32-bit words, set = visible
     const uint8_t * flags;   // [n_ktiles, n_qtiles]: 0 = no visible cell, 1 = all visible (mask 0), 2 = read the mask
     float         * dst;     // [D, heads, n_q]
     int64_t         q_nb1, q_nb2, k_nb1, k_nb2, v_nb1, v_nb2;
-    int64_t         mask_stride; // values per row
+    int64_t         mask_stride; // values (bits: words) per row
     int64_t         dst_q, dst_h; // floats between queries, between heads
     int             n_q, n_kv, gqa, n_ktiles;
     float           scale;
@@ -37,6 +38,17 @@ struct amp_fa_args {
 namespace amp_fa {
 
 constexpr int ROWS = 128, NW = 8, NT = NW*32, GT = NT/2;
+// values of the mask for keys k (even) and k + 1 of query q
+static __device__ __forceinline__ half2 mask2(const amp_fa_args & a, const int64_t q, const int k) {
+    if (a.bits) {
+        const uint32_t w = ~(((const uint32_t *) a.mask)[q*a.mask_stride + (k >> 5)] >> (k & 31));
+        const uint32_t x = (w & 1u)*0xFC00u + ((w >> 1) & 1u)*0xFC000000u;
+        return *(const half2 *) &x;
+    }
+    const uint32_t w = *(const uint32_t *) (a.mask + q*a.mask_stride + k);
+    return *(const half2 *) &w;
+}
+
 template <int D> constexpr int KEYS  = 8192/D;           // per tile: 128 x 64, 64 x 128, 32 x 256
 template <int D> constexpr int SLOTS = D == 256 ? 2 : 3; // key tiles (K or V) in shared memory; three of 256 do not fit next to F16 queries
 
@@ -284,8 +296,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                 for (int u = 0; u < 2; ++u) {
                     float2 x = make_float2(0.0f, 0.0f);
                     if (q + 8*u < a.n_q) {
-                        const uint32_t w = *(const uint32_t *) (a.mask + (int64_t) (q + 8*u)*a.mask_stride + k);
-                        x = __half22float2(*(const half2 *) &w);
+                        x = __half22float2(mask2(a, q + 8*u, k));
                     }
                     C[i][2*u + 0] += x.x*L2E;
                     C[i][2*u + 1] += x.y*L2E;
@@ -486,6 +497,39 @@ static __global__ void amp_fa_flags(const uint16_t * mask, const int64_t stride,
         }
     }
     atomicOr(&acc[threadIdx.x*8/BN], f);
+    __syncthreads();
+    if (threadIdx.x < nt && threadIdx.y == 0) {
+        const uint32_t v = acc[threadIdx.x];
+        const int kt = k0/BN + threadIdx.x;
+        if (kt < n_ktiles) {
+            flags[(size_t) blockIdx.x*n_ktiles + kt] = v <= 1u ? 0 : v == 2u ? 1 : 2;
+        }
+    }
+}
+
+// the same from one bit per cell; a block takes 1024 cells, lane l the word of the cells at 32 l
+template <int BN>
+static __global__ void amp_fa_flags_bits(const uint32_t * mask, const int64_t stride, uint8_t * flags, const int n_q, const int n_kv, const int n_ktiles) {
+    static_assert(BN >= 32);
+    const int q0 = blockIdx.x*ROWS, k0 = blockIdx.y*1024;
+    extern __shared__ uint32_t acc[]; // per key tile: bit 0 = a hidden cell, bit 1 = a visible one
+    constexpr int nt = 1024/BN;
+    if (threadIdx.x < nt && threadIdx.y == 0) {
+        acc[threadIdx.x] = 0;
+    }
+    __syncthreads();
+    uint32_t f = 0;
+    const int k = k0 + threadIdx.x*32;
+    if (k < n_kv) {
+        for (int r = 0; r < 16; ++r) {
+            const int q = q0 + threadIdx.y*16 + r;
+            if (q < n_q) {
+                const uint32_t w = mask[(int64_t) q*stride + k/32];
+                f |= w == 0 ? 1u : w == ~0u ? 2u : 3u;
+            }
+        }
+    }
+    atomicOr(&acc[threadIdx.x*32/BN], f);
     __syncthreads();
     if (threadIdx.x < nt && threadIdx.y == 0) {
         const uint32_t v = acc[threadIdx.x];

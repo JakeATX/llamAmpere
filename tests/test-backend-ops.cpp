@@ -55947,6 +55947,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 2, {6, 2}, 1024, 16, kv_t.first, kv_t.second, 1, true));
         }
         test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 2, {2, 1}, 1024, 1025, GGML_TYPE_F16, GGML_TYPE_F16, 0, false));
+        // prompt batches, F16 K/V: the kernels of 96 rows and more read the packed mask
+        for (int variant : {0, 1, 2}) {
+            for (int64_t nb : {65, 128, 300}) {
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq( 64,  64, 4, {2, 1}, 1024, nb, GGML_TYPE_F16, GGML_TYPE_F16, variant, true));
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 2, {7, 1}, 2304, nb, GGML_TYPE_F16, GGML_TYPE_F16, variant, true));
+                test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 2, {6, 1}, 1024, nb, GGML_TYPE_F16, GGML_TYPE_F16, variant, true));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {4, 2}, 1024, 200, GGML_TYPE_F16, GGML_TYPE_F16, 2, true));
         // Vec kernel sanity with non-causal interior holes (nb = 1).
         test_cases.emplace_back(new test_flash_attn_ext_tree1seq(256, 256, 4, {6, 1}, 1024, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
         test_cases.emplace_back(new test_flash_attn_ext_tree1seq(128, 128, 4, {4, 1}, 1024, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  2, false));

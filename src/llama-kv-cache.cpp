@@ -5,6 +5,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
+#include "llama-kq-mask-bits.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-pos-mask.h"
 #include "llama-kv-stream-plan.h"
@@ -9453,6 +9454,11 @@ bool llama_nk_dev_mask_check_enabled() {
 }
 
 namespace {
+// a mask of n_kv cells per row, F16 or one bit per cell (I32)
+bool kq_mask_row_is(const ggml_tensor * t, const int64_t n_kv) {
+    return t->type == GGML_TYPE_F16 ? t->ne[0] == n_kv : t->type == GGML_TYPE_I32 && t->ne[0] == (n_kv + 31)/32;
+}
+
 struct kq_mask_deferred {
     const ggml_tensor *  t;
     void *               data;
@@ -9477,11 +9483,11 @@ void kq_mask_deferred_drop(const ggml_tensor * t) {
 }
 
 kq_mask_deferred * kq_mask_deferred_find(const ggml_tensor * t) {
-    if (!t || !t->data || t->type != GGML_TYPE_F16 || !ggml_is_contiguous(t)) {
+    if (!t || !t->data || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_I32) || !ggml_is_contiguous(t)) {
         return nullptr;
     }
     for (auto & d : g_kq_deferred) {
-        if (d.t == t && d.data == t->data && t->ne[0] == d.n_kv &&
+        if (d.t == t && d.data == t->data && kq_mask_row_is(t, d.n_kv) &&
                 ggml_nrows(t) == (int64_t) d.n_visible.size()) {
             return &d;
         }
@@ -9506,7 +9512,7 @@ bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector
             return false; // the caller fills the mask on the host
         }
     }
-    if (!t || !t->data || t->type != GGML_TYPE_F16 || n_kv <= 0 || t->ne[0] != n_kv ||
+    if (!t || !t->data || n_kv <= 0 || !kq_mask_row_is(t, n_kv) ||
             !ggml_is_contiguous(t) || ggml_nrows(t) != (int64_t) n_visible.size()) {
         return false;
     }
@@ -9543,7 +9549,11 @@ bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector
 
 static void kq_mask_deferred_fill_host_locked(kq_mask_deferred * d) {
     const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
-    for (size_t i = 0; i < d->n_visible.size(); ++i) {
+    for (size_t i = 0; i < d->n_visible.size() && d->t->type == GGML_TYPE_I32; ++i) {
+        const int64_t n_w = (d->n_kv + 31)/32;
+        llama_kq_mask_prefix_bits((uint32_t *) d->data + n_w*i, n_w, d->n_visible[i]);
+    }
+    for (size_t i = 0; i < d->n_visible.size() && d->t->type == GGML_TYPE_F16; ++i) {
         ggml_fp16_t * row = (ggml_fp16_t *) d->data + (uint64_t) d->n_kv*i;
         std::fill(row, row + d->n_visible[i], keep);
         std::fill(row + d->n_visible[i], row + d->n_kv, drop);
@@ -9567,8 +9577,8 @@ bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_
         if (!d) {
             return false;
         }
-        const size_t row_bytes = (size_t) d->n_kv * sizeof(ggml_fp16_t);
-        const bool ok = t->type == GGML_TYPE_F16 && ggml_is_contiguous(t) && t->ne[0] == d->n_kv &&
+        const size_t row_bytes = ggml_row_size(t->view_src->type, t->view_src->ne[0]);
+        const bool ok = t->type == t->view_src->type && ggml_is_contiguous(t) && t->ne[0] == t->view_src->ne[0] &&
                 t->nb[1] == row_bytes && t->view_offs % row_bytes == 0 &&
                 (const char *) t->data == (const char *) d->data + t->view_offs;
         row0 = ok ? (int64_t) (t->view_offs / row_bytes) : -1;
@@ -10102,6 +10112,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         const int64_t n_kv = dst->op_params[0];
         const int64_t n_w  = dst->ne[0];
         GGML_ASSERT(n_kv > 0 && n_w == (n_kv + 31)/32);
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (n_tokens > 64 && !logged.test_and_set(std::memory_order_relaxed)) {
+            LLAMA_LOG_WARN("[KQ_MASK_BITS] one-bit attention mask for prompt batches (first: %u tokens, %lld cells, %lld streams); LLAMA_KQ_MASK_PROMPT_BITS=0 = F16\n",
+                    n_tokens, (long long) n_kv, (long long) dst->ne[3]);
+        }
 
         // fork: pack the common sequence-prefix mask without an intermediate F16 allocation.
         if (dst->ne[3] == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !block_uniform &&
@@ -10140,16 +10155,20 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                     }
                     ordered = n_unordered == 0;
                 }
+                if (ordered && allow_defer && n_tokens > 32 && kq_mask_defer_ok && llama_kq_mask_device_enabled() && dst->ne[1] == (int64_t) n_tokens) {
+                    std::vector<int32_t> counts(n_tokens); // the card fills the rows of a prompt batch
+                    for (uint32_t i = 0; i < n_tokens; ++i) {
+                        counts[i] = (int32_t) (std::upper_bound(pos, pos + n_prefix, ubatch->pos[i]) - pos);
+                    }
+                    if (llama_kq_mask_deferred_set(dst, n_kv, std::move(counts), "kq_bits", false)) {
+                        return;
+                    }
+                }
                 if (ordered) {
                     for (uint32_t i = 0; i < n_tokens; ++i) {
                         const int64_t n_visible = all_visible || clear_tail ? n_prefix : std::upper_bound(pos, pos + n_prefix, ubatch->pos[i]) - pos;
                         uint32_t * row = words + i*n_w;
-                        int64_t end = n_visible/32;
-                        std::fill(row, row + end, ~uint32_t(0));
-                        if (n_visible%32) {
-                            row[end++] = (uint32_t(1) << (n_visible%32)) - 1;
-                        }
-                        std::fill(row + end, row + n_w, uint32_t(0));
+                        llama_kq_mask_prefix_bits(row, n_w, n_visible);
                         if (clear_tail) {
                             for (auto it = first_hidden; it != seq_pos.end(); ++it) {
                                 if (it->first > ubatch->pos[i] && it->second < n_prefix) {
@@ -10176,6 +10195,13 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         }
 
         if (allow_defer && !block_uniform && set_input_kq_mask_pos(dst, ubatch, causal_attn)) {
+            return;
+        }
+
+        if (swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !block_uniform && n_tokens > 0 && !ubatch->is_ragged() &&
+                n_kv <= (int64_t) v_cells[0].size() && ggml_nrows(dst) == (int64_t) n_tokens) {
+            const bool causal = causal_attn || hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY; // the F16 fill below says the same
+            llama_kq_mask_seq_bits(v_cells, seq_to_stream, *ubatch, n_kv, n_w, causal, (uint32_t *) dst->data);
             return;
         }
 

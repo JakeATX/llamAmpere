@@ -132,7 +132,7 @@ bool ggml_cuda_amp_sjp_on(const int device) {
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run) {
     const ggml_tensor * fa = run.fa;
     const ggml_tensor * m  = fa->src[3];
-    if (!ggml_cuda_amp_sjp_on(ctx.device) || !ggml_flash_attn_ext_is_ink_sj_d128_basis128(fa) || fa->src[4] != nullptr || m == nullptr || m->type != GGML_TYPE_F16 ||
+    if (!ggml_cuda_amp_sjp_on(ctx.device) || !ggml_flash_attn_ext_is_ink_sj_d128_basis128(fa) || fa->src[4] != nullptr || m == nullptr || (m->type != GGML_TYPE_F16 && m->type != GGML_TYPE_I32) ||
             ggml_flash_attn_ext_get_lse(fa) != nullptr || ggml_flash_attn_ext_get_sj_kvarn_streams(fa, nullptr, 0) > 0 ||
             ggml_cuda_sj_kvarn_seal_keep_emu_enabled()) {
         return false;

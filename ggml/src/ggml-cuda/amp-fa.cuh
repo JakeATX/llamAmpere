@@ -6,6 +6,9 @@
 
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// prompt batches on this card may come with a mask of one bit per cell (I32) instead of F16
+bool ggml_cuda_amp_fa_mask_bits(int device);
+
 // One attention block runs per SM, so the blocks of a launch finish in waves and the last one can leave most of the card idle. Number of key
 // ranges to split every row into so that it is filled best: each range is a block of its own that writes partial sums (part_bytes per range, at
 // most part_limit for all of them), a small kernel adds them up. 1 = no split.

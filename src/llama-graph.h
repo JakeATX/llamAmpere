@@ -28,6 +28,7 @@ struct ggml_tensor;
 // W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE (width-stable verify mask, ggml-cuda/wstable.cuh) as the graph sees it; bit 128
 // keeps the <= 8-token graph form (fused loop gate, SUM_ROWS expert sum) at 9..64 tokens. Default 0 = off.
 #define LLAMA_WSTABLE_MAX_T     64
+#define LLM_KQ_MASK_F16_ROWS    64 // cparams.kq_mask_packed_prompt: batches of more rows have a mask of one bit per cell
 #define LLAMA_WSTABLE_HEAD_MISC 32u  // ggml-cuda bit 32: slices LOOP_GATE (and the head / router) at 9..64 tokens
 #define LLAMA_WSTABLE_GRAPH     128u
 uint32_t llama_wstable_mask();

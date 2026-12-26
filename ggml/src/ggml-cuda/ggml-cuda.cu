@@ -8,6 +8,7 @@
 #include "amp-q8s.cuh"
 #include "ggml-inksj.h"
 #include "amp-sj.cuh"
+#include "amp-fa.cuh"
 #include "amp-sjp.cuh"
 #include "inksjd128.cuh"
 #include "q8p.cuh"
@@ -8397,12 +8398,26 @@ static __global__ void k_cuda_fill_prefix_mask(half * __restrict__ dst, const in
     }
 }
 
+// the same for a mask of one bit per cell, 32-bit words
+static __global__ void k_cuda_fill_prefix_bits(uint32_t * __restrict__ dst, const int32_t * __restrict__ n_visible, const int64_t n_w, const int n_rows) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    if (row >= n_rows) {
+        return;
+    }
+    const int64_t c = n_visible[row];
+    uint32_t * r = dst + row*n_w;
+    for (int64_t j = threadIdx.x; j < n_w; j += blockDim.x) {
+        const int64_t n = c - 32*j;
+        r[j] = n >= 32 ? ~0u : n > 0 ? (1u << n) - 1 : 0u;
+    }
+}
+
 static bool ggml_backend_cuda_fill_prefix_mask(ggml_backend_t backend, ggml_tensor * dst, const int32_t * n_visible,
                                                int64_t n_rows, int64_t n_kv) {
     constexpr int    N_SLOTS    = 4;
     constexpr size_t SLOT_BYTES = 256u << 10;
-    if (!backend || !ggml_backend_is_cuda(backend) || !dst || !dst->data || dst->type != GGML_TYPE_F16 ||
-            !ggml_is_contiguous(dst) || dst->ne[0] != n_kv || n_rows <= 0 ||
+    if (!backend || !ggml_backend_is_cuda(backend) || !dst || !dst->data || (dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_I32) ||
+            !ggml_is_contiguous(dst) || dst->ne[0] != (dst->type == GGML_TYPE_I32 ? (n_kv + 31)/32 : n_kv) || n_rows <= 0 ||
             n_rows != dst->ne[1]*dst->ne[2]*dst->ne[3] || (size_t) n_rows*sizeof(int32_t) > SLOT_BYTES) {
         return false;
     }
@@ -8442,8 +8457,12 @@ static bool ggml_backend_cuda_fill_prefix_mask(ggml_backend_t backend, ggml_tens
     CUDA_CHECK(cudaEventSynchronize(r.ev[slot]));  // the fill that read this slot N_SLOTS uploads ago
     memcpy(r.host + slot*SLOT_BYTES, n_visible, (size_t) n_rows*sizeof(int32_t));
     cudaStream_t stream = ctx->stream();
-    k_cuda_fill_prefix_mask<<<(unsigned) n_rows, 256, 0, stream>>>((half *) dst->data,
-            (const int32_t *) (r.dev + slot*SLOT_BYTES), n_kv, n_rows);
+    const int32_t * counts = (const int32_t *) (r.dev + slot*SLOT_BYTES);
+    if (dst->type == GGML_TYPE_I32) {
+        k_cuda_fill_prefix_bits<<<(unsigned) (n_rows + 7)/8, dim3(32, 8, 1), 0, stream>>>((uint32_t *) dst->data, counts, dst->ne[0], (int) n_rows);
+    } else {
+        k_cuda_fill_prefix_mask<<<(unsigned) n_rows, 256, 0, stream>>>((half *) dst->data, counts, n_kv, n_rows);
+    }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(r.ev[slot], stream));
     return true;
@@ -29241,6 +29260,11 @@ struct ggml_backend_cuda_device_context {
     int op_offload_min_batch_size;
 };
 
+// the prompt attention of this card reads masks of one bit per cell (LLAMA_KQ_MASK_PROMPT_BITS)
+static bool ggml_backend_cuda_prompt_mask_bits(ggml_backend_dev_t dev) {
+    return dev != nullptr && ggml_cuda_amp_fa_mask_bits(((ggml_backend_cuda_device_context *) dev->context)->device);
+}
+
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->name.c_str();
@@ -32057,6 +32081,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_upload_flush") == 0) {
         return (void *) ggml_backend_cuda_upload_flush;
+    }
+    if (strcmp(name, "ggml_backend_cuda_prompt_mask_bits") == 0) {
+        return (void *) ggml_backend_cuda_prompt_mask_bits;
     }
     if (strcmp(name, "ggml_backend_cuda_fill_prefix_mask") == 0) {
         return (void *) ggml_backend_cuda_fill_prefix_mask;

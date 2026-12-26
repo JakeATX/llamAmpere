@@ -193,6 +193,7 @@ llama_build_and_test(test-typecov.cpp ARGS selftest --allow-file ${CMAKE_CURRENT
 target_include_directories(test-typecov PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/common)
 llama_build_and_test(test-inkling2-conv-span.cpp LABEL "turbo")
 llama_build_and_test(test-kq-mask-pack.cpp)
+llama_build_and_test(test-kq-mask-bits.cpp)
 llama_build_and_test(test-kld-topk.cpp)
 target_include_directories(test-kld-topk PRIVATE ${PROJECT_SOURCE_DIR}/tools/perplexity)
 llama_build_and_test(test-pass-scale.cpp) # [LOOPSCALE] per-pass expert row scales, absent = same graph

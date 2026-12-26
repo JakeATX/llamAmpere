@@ -261,8 +261,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa8_prompt(const amp_fa_args
                     for (int u = 0; u < 2; ++u) {
                         float2 x = make_float2(0.0f, 0.0f);
                         if (q + 8*u < a.n_q) {
-                            const uint32_t w = *(const uint32_t *) (a.mask + (int64_t) (q + 8*u)*a.mask_stride + k);
-                            x = unpack(w);
+                            x = __half22float2(mask2(a, q + 8*u, k));
                         }
                         C[i][2*u + 0] += x.x*L2E;
                         C[i][2*u + 1] += x.y*L2E;

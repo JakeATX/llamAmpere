@@ -2248,11 +2248,24 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // (non-binary mask values), KV streaming and training keep the f16 mask
         {
             const char * env = getenv("LLAMA_KQ_MASK_PACKED");
-            bool ok = env && atoi(env) != 0;
+            const bool all = env && atoi(env) != 0;
+            // prompt batches on by default where the card's prompt kernels read the bits: LLAMA_KQ_MASK_PROMPT_BITS=0 (or LLAMA_DEFAULTS=legacy) = F16
+            const char * env_pb = getenv("LLAMA_KQ_MASK_PROMPT_BITS");
+            const bool kv_f16 = params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16 && params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0;
+            const bool kv_sj4 = params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4;
+            // caches of other types go to kernels that would expand the bits
+            bool prompt = !env && (env_pb && env_pb[0] ? atoi(env_pb) != 0 : !ggml_defaults_legacy()) && (kv_f16 || kv_sj4) && cparams.causal_attn &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.fused_kv_rows && !cparams.auto_fkvr &&
+                llama_lsa_cfg().mode == llama_lsa_config::OFF;
+            bool ok = all || prompt;
             for (auto & backend : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                 const char * name = reg ? ggml_backend_reg_name(reg) : "";
+                if (prompt && strcmp(name, "CUDA") == 0) {
+                    auto bits = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_prompt_mask_bits");
+                    prompt = bits != nullptr && bits(dev);
+                }
                 if (strcmp(name, "CUDA") != 0 && strcmp(name, "CPU") != 0 && strcmp(name, "BLAS") != 0) {
                     ok = false;
                 }
@@ -2265,6 +2278,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 case LLM_ARCH_DEEPSEEK4:
                 case LLM_ARCH_GLM5_NEXT:
                 case LLM_ARCH_MINIMAX_M3:
+                case LLM_ARCH_DEEPSEEK41:
+                case LLM_ARCH_KIMI_K31:
                     ok = false;
                     break;
                 default:
@@ -2274,7 +2289,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // the LSA probe edits an f16 mask: LLAMA_LSA_PACKED=1 gives the LSA layers their own f16 input and keeps the
             // packed mask for the rest; otherwise the whole context uses the f16 mask while LSA is on
             ok = ok && (llama_lsa_cfg().mode == llama_lsa_config::OFF || llama_lsa_cfg().packed);
-            cparams.kq_mask_packed = ok;
+            cparams.kq_mask_packed        = ok && all;
+            cparams.kq_mask_packed_prompt = !ok || all || !prompt ? 0 : kv_f16 ? 2 : 1; // SJ-KVaRN: nodes of several streams read F16
             if (env) {
                 LLAMA_LOG_INFO("%s: packed KQ mask       = %s\n", __func__, ok ? "on" : "off");
             }
@@ -6469,9 +6485,12 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     } else {
         // fork: common/speculative.cpp defers at most 64 catch-up rows before a generation batch.
         const uint64_t n_mtp_rows = 64ull + std::max(n_seqs, cparams.n_outputs_max);
-        const uint32_t n_tg = reserve_mtp_tight ? std::max(n_seqs, uint32_t(std::min<uint64_t>(n_tokens, n_mtp_rows))) : n_seqs;
-        const uint32_t n_outputs_tg = reserve_mtp_tight ? std::min(n_tg, cparams.n_outputs_max) : n_tg;
-        std::vector<size_t> tg_sizes(reserve_mtp_tight && model.no_alloc() ? backend_ptrs.size() : 0);
+        // prompt masks of one bit per cell: a batch of up to 64 rows has an F16 mask, which can be larger than that of the prompt graph
+        const bool f16_rows = cparams.kq_mask_packed_prompt != 0;
+        const uint32_t n_tg = reserve_mtp_tight ? std::max(n_seqs, uint32_t(std::min<uint64_t>(n_tokens, n_mtp_rows))) :
+            f16_rows ? std::max(n_seqs, std::min<uint32_t>(n_tokens, LLM_KQ_MASK_F16_ROWS)) : n_seqs;
+        const uint32_t n_outputs_tg = reserve_mtp_tight ? std::min(n_tg, cparams.n_outputs_max) : n_seqs;
+        std::vector<size_t> tg_sizes((reserve_mtp_tight || f16_rows) && model.no_alloc() ? backend_ptrs.size() : 0);
         auto * gf = graph_reserve(n_tg, n_seqs, n_outputs_tg, mctx.get(), model.no_alloc(),
                 tg_sizes.empty() ? nullptr : tg_sizes.data());
         if (!gf) {
@@ -14595,7 +14614,7 @@ void llama_context::ink_b1_capture(llm_graph_result * res) {
             }
         }
         // a deferred sequence-prefix mask is filled on the card from row counts at copy time: fill its host bytes now
-        if (t->type == GGML_TYPE_F16) {
+        if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_I32) {
             llama_kq_mask_deferred_fill_host(t);
         }
         if (ggml_gpu_mask_enabled() && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32)) {
@@ -20260,7 +20279,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
     // [PPIMPL] LLAMA_KQ_MASK_DEVICE (and LLAMA_NK_DEV_MASK): a deferred sequence-prefix mask is filled on the card from
     // its row counts, in stream order (no host wait, no mask copy). Otherwise its host buffer is filled now and the normal copy follows.
     const bool nk_dev_mask = llama_nk_dev_mask_enabled();
-    if ((llama_kq_mask_device_enabled() || nk_dev_mask) && src->type == GGML_TYPE_F16) {
+    if ((llama_kq_mask_device_enabled() || nk_dev_mask) && (src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_I32)) {
         if (src->view_src != nullptr && !(llama_mtp_mixed_kvonly_enabled() && lctx->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !lctx->cparams.mtp_chain)) {
             // a view of a deferred mask (row chunks, per-stream nodes): the record is keyed on the whole tensor, so
             // fill its host bytes before any part of it is copied (no-op without a pending record)
@@ -20278,7 +20297,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
                     auto * dev  = ggml_backend_get_device(backend);
                     auto * reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                     fill_fn fill = nullptr;
-                    if (reg && nk_dev_mask) {
+                    if (reg && nk_dev_mask && src->type == GGML_TYPE_F16) {
                         fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_fill_prefix_mask");
                     }
                     if (!fill && reg) {
@@ -20307,7 +20326,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
             }
             bool filled = false;
             if (ggml_backend_is_meta(backend)) {
-                if (ggml_nbytes(dst) == ggml_nbytes(src)) {
+                if (src->type == GGML_TYPE_F16 && ggml_nbytes(dst) == ggml_nbytes(src)) {
                     filled = ggml_backend_meta_fill_prefix_mask(
                             backend, dst, n_visible.data(), (int64_t) n_visible.size(), n_kv, nk_dev_mask);
                 }
@@ -20316,7 +20335,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
                 auto * dev  = ggml_backend_get_device(backend);
                 auto * reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                 fill_fn fill = nullptr;
-                if (reg && nk_dev_mask) {
+                if (reg && nk_dev_mask && src->type == GGML_TYPE_F16) {
                     fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_fill_prefix_mask");
                 }
                 if (!fill && reg) {

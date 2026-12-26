@@ -168,7 +168,11 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
 
     cudaStream_t stream = ctx.stream();
     if (!have) {
-        amp_fa_flags<BN><<<dim3(n_qt, (a.n_kv + 255)/256, 1), dim3(32, 8, 1), 256/BN*sizeof(uint32_t), stream>>>(a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
+        if (a.bits) {
+            amp_fa_flags_bits<BN><<<dim3(n_qt, (a.n_kv + 1023)/1024, 1), dim3(32, 8, 1), 1024/BN*sizeof(uint32_t), stream>>>((const uint32_t *) a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
+        } else {
+            amp_fa_flags<BN><<<dim3(n_qt, (a.n_kv + 255)/256, 1), dim3(32, 8, 1), 256/BN*sizeof(uint32_t), stream>>>(a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
     const dim3 grid(n_qt, heads, a.segs);
@@ -215,6 +219,10 @@ static void amp_fa8_run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, 
     }
 }
 
+bool ggml_cuda_amp_fa_mask_bits(const int device) {
+    return amp_fa_on(ggml_cuda_info().devices[device].cc);
+}
+
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (!amp_fa_on(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
@@ -223,9 +231,10 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     const ggml_tensor * M = dst->src[3];
-    if (dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || M == nullptr || M->type != GGML_TYPE_F16) {
+    if (dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || M == nullptr || (M->type != GGML_TYPE_F16 && M->type != GGML_TYPE_I32)) {
         return false;
     }
+    const bool bits = M->type == GGML_TYPE_I32; // one bit per cell
     for (int i = 4; i < GGML_MAX_SRC; ++i) {
         if (dst->src[i] != nullptr) {
             return false; // sinks and the fork's extra inputs
@@ -246,8 +255,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     const int64_t D = Q->ne[0], T = Q->ne[1], H = Q->ne[2], ns = Q->ne[3], Hkv = K->ne[2], n_kv = K->ne[1];
     if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || T < 96 || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
-            V->ne[1] != n_kv || H % Hkv != 0 || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0] < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
-            M->ne[3] != ns || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
+            V->ne[1] != n_kv || H % Hkv != 0 || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0]*(bits ? 32 : 1) < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
+            M->ne[3] != ns || M->nb[0] != (bits ? sizeof(uint32_t) : sizeof(half)) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
             dst->nb[0] != sizeof(float) || dst->ne[0] != D || dst->ne[1] != H || dst->ne[2] != T) {
         return false;
     }
@@ -273,7 +282,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.k_nb2 = K->nb[2];
         a.v_nb1 = V->nb[1];
         a.v_nb2 = V->nb[2];
-        a.mask_stride = M->nb[1]/sizeof(half);
+        a.bits  = bits;
+        a.mask_stride = M->nb[1]/M->nb[0];
         a.dst_h = dst->nb[1]/sizeof(float);
         a.dst_q = dst->nb[2]/sizeof(float);
         a.n_q   = (int) T;
@@ -289,8 +299,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells, sums %d%s); GGML_CUDA_AMP_FA=0 turns it off\n",
-                (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, sums, i8 ? ", Q K^T in int8" : "");
+        GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells, sums %d%s%s); GGML_CUDA_AMP_FA=0 turns it off\n",
+                (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, sums, i8 ? ", Q K^T in int8" : "", bits ? ", one-bit mask" : "");
     }
     return true;
 }

@@ -265,6 +265,9 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // (GQA 3, T >= 64); without the flag such nodes keep the generic route as before
     const bool mpk = mask && ggml_flash_attn_ext_mask_packed(mask) && ggml_cuda_inkgqa_far_enabled() && K->ne[2] >= 1 &&
         Q->ne[2] == 6*K->ne[2] && Q->ne[1] >= 64 && mask->ne[0]*32 >= n_kv && mask->nb[1] % 4 == 0;
+    // one bit per cell for ggml_cuda_amp_fa_try, which takes every group of such a node
+    const bool bits = !mpk && mask && ggml_flash_attn_ext_mask_packed(mask) && ggml_cuda_amp_fa_mask_bits(ctx.device) && !snk && !lse &&
+        mask->ne[0]*32 >= n_kv && mask->nb[1] % 16 == 0;
     if (!ampere_mma_available(cc) || dst->src[5] == nullptr || dst->src[6] == nullptr ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16 ||
             ggml_get_op_params_i32(dst, 7) == GGML_TYPE_TURBO4_0 || ggml_get_op_params_i32(dst, 4) != 0 ||
@@ -273,8 +276,8 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) ||
             (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_TQ6_0) ||
             Q->ne[2] % (2*K->ne[2]) != 0 || n_kv <= 0 || n_kv % 256 != 0 ||
-            !mask || (mask->type != GGML_TYPE_F16 && !mpk) || mask->ne[2] != 1 || mask->ne[3] != 1 ||
-            (!mpk && mask->ne[0] < n_kv) || mask->ne[1] < Q->ne[1] ||
+            !mask || (mask->type != GGML_TYPE_F16 && !mpk && !bits) || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            (!mpk && !bits && mask->ne[0] < n_kv) || mask->ne[1] < Q->ne[1] ||
             (snk && (snk->type != GGML_TYPE_F32 || snk->ne[0] != Q->ne[2])) ||
             dst->type != GGML_TYPE_F32 || dst->ne[0] != 256 || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] || dst->nb[0] != sizeof(float) ||
             (lse && (lse->type != GGML_TYPE_F32 || !ggml_is_contiguous(lse) || lse->ne[0] != Q->ne[2] || lse->ne[1] != Q->ne[1])) ||
@@ -331,13 +334,13 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         (!snk || (ggml_is_contiguous(snk) && ggml_nelements(snk) == n_head)) &&
         (mpk ? (mask->nb[0] == sizeof(uint32_t) && mask->nb[1] % sizeof(uint32_t) == 0)
              : (mask->nb[0] == sizeof(half)     && mask->nb[1] % sizeof(half)     == 0));
-    const bool direct = !kunrot && ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() && direct_shape_ok &&
+    const bool direct = !kunrot && ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() && direct_shape_ok && !bits &&
         ggml_cuda_inkgqa_direct_supported(ctx.device, g, T, n_kv, mpk, lse != nullptr, snk != nullptr);
     const bool reserved_ref = avail_r >= kv_head_bytes;
     const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
     // [I8SJ] GGML_CUDA_FA_I8QK_SJ=1 (opt-in, default off) takes this route as F16=1 + EXT=1 did
     const bool sj = ggml_cuda_fattn_i8qk_sj_enabled();
-    bool try_i8qk_ref = ggml_cuda_fattn_i8qk_enabled() && (ggml_cuda_fattn_i8qk_f16_enabled() || sj) &&
+    bool try_i8qk_ref = !bits && ggml_cuda_fattn_i8qk_enabled() && (ggml_cuda_fattn_i8qk_f16_enabled() || sj) &&
         T >= ggml_cuda_fattn_i8qk_min_q() && ((!snk && !lse) || ggml_cuda_fattn_i8qk_ext_enabled() || sj);
     // the pool part (Q, the group's output and LSE, K/V unless reserved, and i8qk Kq when enabled) stays within pool_cap:
     // shrink the group if needed, or fall back to f16 if even G=1 with Kq would exceed pool_cap
@@ -402,7 +405,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     // the stock ncols2 selector's guards (fattn.cu ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2): broadcast mask, 16-byte
     // strides on Q (Qu: 512-byte rows), the expanded K/V (256-byte rows) and the mask, n_kv a multiple of FATTN_KQ_STRIDE
-    bool gqa_ok = ink_sj_d128_gqa_enabled() && !mpk && mask->ne[2] == 1 && n_kv % FATTN_KQ_STRIDE == 0;
+    bool gqa_ok = ink_sj_d128_gqa_enabled() && !mpk && !bits && mask->ne[2] == 1 && n_kv % FATTN_KQ_STRIDE == 0;
     for (int i = 1; gqa_ok && i < GGML_MAX_DIMS; ++i) {
         gqa_ok = mask->nb[i] % 16 == 0;
     }
@@ -494,6 +497,8 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 tile_share = 0; // int8 Q.K branch
             } else if (ggml_cuda_amp_fa_try(ctx, &out)) { // F32 sums, two groups of warps per block (amp-fa.cuh)
                 tile_share = 100;
+            } else if (bits) {
+                GGML_ABORT("[INKSJD128] no kernel for a one-bit mask here");
             } else if (gqa_ok && g % 8 == 0) {
                 ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8>(ctx, &out);
                 tile_share = 8;

@@ -145,6 +145,13 @@ static bool llm_graph_kv_type_is_turbo(ggml_type t) {
 
 // dedup helpers
 
+// One bit per cell instead of F16. Prompt batches: the F16 mask of 4,096 rows is 2 x 0.8 GB at 100K cells, on the card and page-locked in host memory.
+// A generation batch (up to 64 rows, see sched_reserve) keeps F16, which its kernels read
+static bool llm_graph_kq_mask_packed(const llama_cparams & cparams, const int64_t n_tokens, const int64_t n_stream, const bool allow) {
+    return allow && cparams.flash_attn && !cparams.training &&
+        (cparams.kq_mask_packed || (cparams.kq_mask_packed_prompt >= (n_stream > 1 ? 2 : 1) && n_tokens > LLM_KQ_MASK_F16_ROWS));
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
@@ -157,7 +164,7 @@ static ggml_tensor * build_attn_inp_kq_mask(
     // LLAMA_VERIFY_RAGGED: a ragged ubatch has one mask of all rows, stream-major (each row masked on its own stream)
     const auto n_stream = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
 
-    if (allow_packed && cparams.kq_mask_packed && cparams.flash_attn && !cparams.training) {
+    if (llm_graph_kq_mask_packed(cparams, n_tokens, n_stream, allow_packed)) {
         // [#175] one-bit packed mask: 32 KV positions per I32 word (see ggml_flash_attn_ext); op_params[0] keeps n_kv
         // for the fill and for the users that need the KV length
         ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, (n_kv + 31)/32, n_tokens/n_stream, 1, n_stream);
@@ -273,7 +280,7 @@ static bool can_reuse_kq_mask(
     bool res = true;
 
     if (kq_mask->type == GGML_TYPE_I32) {
-        // [#175] packed mask (the choice is fixed per context)
+        // [#175] packed mask (the choice depends on the context and the number of rows)
         res &= (kq_mask->op_params[0] == (int32_t) n_kv);
         res &= (kq_mask->ne[0] == (int64_t) (n_kv + 31)/32);
     } else {
@@ -351,7 +358,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const bool     packed    = allow_packed && cparams.kq_mask_packed && cparams.flash_attn && !cparams.training;
+    const int64_t  n_stream  = (cparams.kv_unified || mctx->get_n_stream_cache() == 1 || ubatch.is_ragged()) ? 1 : ubatch.n_seqs_unq;
+    const bool     packed    = llm_graph_kq_mask_packed(cparams, ubatch.n_tokens, n_stream, allow_packed);
     const uint32_t n_kv_rows = llm_graph_n_kv_rows(mctx, cparams, packed, &ubatch);
 
     if (n_kv_rows == 0) {
@@ -11528,7 +11536,8 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        // the mask of the layers without a window covers the whole context: one bit per cell in prompt batches over F16 caches
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, /*allow_packed=*/cparams.kq_mask_packed_prompt == 2);
     }
 
     {
