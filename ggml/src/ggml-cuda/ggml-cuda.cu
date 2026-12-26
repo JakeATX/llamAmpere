@@ -21838,7 +21838,7 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
         if (node->op == GGML_OP_TURBO_WHT) { // K and V of an SJ-KVaRN cache, in groups of 128
             if (it[k].gamma != nullptr || it[k].hadamard || node->type != GGML_TYPE_F32 || node->src[1] != nullptr || ggml_get_op_params_i32(node, 0) != 0 ||
                     ggml_get_op_params_i32(node, 4) != 128 || node->ne[0] % 128 != 0 || node->ne[2] != 1 || node->ne[3] != 1 || !ggml_is_contiguous(node) ||
-                    (rope_node != nullptr && rope.n_dims > 128) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_KVW) ||
+                    (rope_node != nullptr && (rope.n_dims > 128 || 128 % rope.n_dims != 0)) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_KVW) ||
                     rotated + ggml_nelements(node) > std::min<int64_t>(GGML_CUDA_AMP_QK_ROWS, 128*GGML_CUDA_AMP_QK_HEADS)) {
                 break;
             }
