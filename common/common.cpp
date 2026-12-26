@@ -3418,10 +3418,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // [FIT-UB] An auto-raised n_ubatch (>512, e.g. 4096) scales sliding-window (iSWA) KV buffers proportionally to
     // (n_swa + n_ubatch) * n_parallel and can push layers off the GPU when the card is near capacity. Step an
     // auto-raised n_ubatch down (4096 -> 2048 -> 1024 -> 512) before accepting layer offload or context cuts.
+    // Also with a user -ngl (the fit keeps those layers, a smaller auto ub is what lets them fit); not with -ngl 0.
     // Kill switch: LLAMA_FIT_UB_STEPDOWN=0 or LLAMA_DEFAULTS=legacy.
     const char * fub_env = getenv("LLAMA_FIT_UB_STEPDOWN");
     const bool fub_on = ((fub_env && fub_env[0]) ? (atoi(fub_env) != 0) : !ggml_defaults_legacy()) &&
-        params.n_ubatch_auto && params.n_ubatch > 512 && params.fit_params && params.n_gpu_layers == -1 &&
+        params.n_ubatch_auto && params.n_ubatch > 512 && params.fit_params && params.n_gpu_layers != 0 &&
         params.card_preset.empty() && !params.n_cpu_moe_auto && common_params_should_fit_device_memory(params);
     const bool save_pre_fit = fd_on || fub_on;
     common_params params_pre_fd        = save_pre_fit ? params : common_params{};
@@ -3477,6 +3478,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const bool ink_ub_check = params.card_preset == "24ink" && params.n_ubatch_auto && cparams.n_ubatch > 1024;
     bool dflash2_fit_ok = true;
     bool force_moe_arena_off = false;
+    std::string fub_first_err; // the first fit failed at the auto ub: the [FIT-UB] rungs below retry, else this error stands
     try {
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
@@ -3488,6 +3490,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         if (fd_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
             // the drafter may be what does not fit: the ladder below retries without it
             LOG_WRN("%s: %s\n", __func__, e.what());
+        } else if (fub_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
+            // e.g. -ngl 99 locks the layers and the auto ub does not fit: the [FIT-UB] rungs below retry at smaller ub
+            LOG_WRN("%s: %s (trying a smaller auto ubatch)\n", __func__, e.what());
+            fub_first_err = e.what();
+            fd_first = {};
         } else if (!params.speculative.auto_qwen4_dflash2 || is_hard_asset_err) {
             // a fit that cannot load the model (e.g. -sm tensor on an architecture without it, or missing --ple) is a load failure: the
             // caller sees no model and exits with its error, instead of an uncaught exception aborting the tool (rc 134)
@@ -3601,6 +3608,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 params_pre_fd.n_ubatch = best_ub;
                 params_pre_fd.n_batch  = std::max(params_pre_fd.n_batch, best_ub);
                 fd_first = best_o;
+            } else if (!fub_first_err.empty()) {
+                LOG_ERR("%s: %s\n", __func__, fub_first_err.c_str());
+                return;
             } else {
                 fd_first = try_ub_rung(settled_ub);
             }
