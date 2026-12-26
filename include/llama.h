@@ -558,6 +558,11 @@ extern "C" {
         // True when --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS was explicitly set by the caller
         // (distinguishes explicit GPU-only --kv-gpu-tokens 0 from implicit default clearing).
         bool kv_gpu_tokens_explicit;
+
+        // Draft contexts: LSA (LLAMA_LSA_*) never runs on this context's KV cache and its LSA checks are skipped, so a
+        // target-only LSA setup (e.g. LLAMA_LSA_RESIDENT) does not refuse a plain drafter cache. DFlash/DSpark/EAGLE3
+        // models are exempt without it; MTP contexts keep their own rule.
+        bool no_lsa;
     };
 
     struct llama_model_tensor_override {

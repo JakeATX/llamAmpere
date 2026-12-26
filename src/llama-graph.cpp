@@ -6903,11 +6903,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     // LSA probe (llama-lsa.h): one stream only; rotated-K caches stay dense. SJ-KVaRN: key/pos mode with the index
     // cache only (its K is stored rotated and sealed, so the index keys must come from k_cur as it is stored)
     const auto & lsa_cfg = llama_lsa_cfg();
+    const bool lsa_on = lsa_cfg.mode != llama_lsa_config::OFF && !cparams.no_lsa; // never on a drafter's cache (DRAFTLSA)
     const bool lsa_sj_ok = !mctx_cur->is_sj_kvarn() || (lsa_cfg.idx_cache && !lsa_cfg.fast &&
         (lsa_cfg.mode == llama_lsa_config::KEY || lsa_cfg.mode == llama_lsa_config::POS));
     // LLAMA_LSA_MULTI=1 (opt-in): SJ-KVaRN keeps one stream per sequence; each stream gets its own LSA side caches
     // (keyed by its sequence id) and, when the ubatch spans several streams, its own LSA input set
-    const bool lsa_multi = lsa_cfg.mode != llama_lsa_config::OFF && lsa_cfg.multi && !cparams.training && lsa_sj_ok &&
+    const bool lsa_multi = lsa_on && lsa_cfg.multi && !cparams.training && lsa_sj_ok &&
             mctx_cur->is_sj_kvarn() && !cparams.kv_unified;
     const int64_t lsa_ns = std::max<int64_t>(1, (int64_t) inp->sj_kvarn_n_kv_streams.size());
     // the sequence of stream chunk s, or -1 when the chunk is not one sequence (reserve graphs: the chunk index)
@@ -6962,7 +6963,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             const uint32_t T = ubatch.n_tokens/(uint32_t) lsa_ns;
             llama_lsa_seq_guard(seq, ubatch.pos && ubatch.pos[s*T] == 0, false, is_reserve);
         }
-    } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && lsa_sj_ok && mctx_cur->is_sj_kvarn()) {
+    } else if (lsa_on && !cparams.training && lsa_sj_ok && mctx_cur->is_sj_kvarn()) {
         const int32_t lsa_seq = llama_lsa_ubatch_seq(&ubatch);
         llama_lsa_seq_guard(lsa_seq, ubatch.pos && ubatch.pos[0] == 0, ubatch.n_seqs_unq > 1 && ubatch.seq_id != nullptr, is_reserve);
     }
@@ -7034,7 +7035,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             lsa_make_inputs(x.get(), x->lsa_n_kv_s, T, x->lsa_sub_ub);
             inp->lsa_streams.push_back(std::move(x));
         }
-    } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
+    } else if (lsa_on && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
             !mctx_cur->is_sj_kvarn_swa() && mctx_cur->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
             (lsa_multi ? lsa_multi_ok : (cparams.kv_unified || ubatch.n_seqs_unq == 1))) {
         // LLAMA_LSA_MULTI: LSA inputs only when every chunk is one in-range sequence (never stream 0's caches for another)
@@ -11605,7 +11606,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
             mctx_cur->get_base()->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
             mctx_cur->get_swa_mid() == nullptr &&
             mctx_cur->get_base()->get_sj_src() == nullptr &&
-            llama_lsa_cfg().mode != llama_lsa_config::OFF && !cparams.training &&
+            llama_lsa_cfg().mode != llama_lsa_config::OFF && !cparams.no_lsa && !cparams.training &&
             (cparams.kv_unified || ubatch.n_seqs_unq == 1);
     if (use_plain_base_lsa) {
         inp->plain_base_lsa = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_base(), is_reserve, /*is_iswa=*/true);

@@ -10002,6 +10002,9 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+    // DRAFTLSA: LSA (LLAMA_LSA_*) is set up for the target's cache; a separate drafter (DFlash, DSpark, EAGLE3, -md) never
+    // runs it, and its plain cache is not refused for target-only options such as LLAMA_LSA_RESIDENT
+    cparams.no_lsa    = !spec_mtp;
 
     std::string model_path;
     if (has_draft) {

@@ -109,6 +109,16 @@ struct llama_kv_rot_drafter_scope {
     bool prev;
 };
 
+// DRAFTLSA: set (RAII) while llama_model::create_memory builds the caches of a drafter context (llama_cparams::no_lsa).
+// Their layers count as unmapped for LSA: no resident pools, J3 prefetch, KV-tier LSA strips or adaptive keep state.
+struct llama_kv_lsa_off_scope {
+    explicit llama_kv_lsa_off_scope(bool on);
+    ~llama_kv_lsa_off_scope();
+    llama_kv_lsa_off_scope(const llama_kv_lsa_off_scope &) = delete;
+    llama_kv_lsa_off_scope & operator=(const llama_kv_lsa_off_scope &) = delete;
+    bool prev;
+};
+
 // upstream #32309: a cell shared by several sequences may be reused once it is SWA-masked for all of them
 // (default on; LLAMA_KV_SWA_SHARED_REUSE=0 restores the old single-owner rule)
 bool llama_kv_swa_shared_reuse_enabled();

@@ -753,6 +753,11 @@ static llama_memory_recurrent * llama_fold_mem_recr(llama_memory_i * mem) {
     return dynamic_cast<llama_memory_recurrent *>(mem);
 }
 
+// fork (DRAFTLSA): drafter contexts never run LSA: the target's map, resident pools and checks are for the target's cache
+static bool llama_ctx_no_lsa(const llama_model & model, const llama_context_params & params) {
+    return params.no_lsa || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3;
+}
+
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
     cparams(),
@@ -908,6 +913,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
+    cparams.no_lsa            = llama_ctx_no_lsa(model, params);
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
@@ -2308,7 +2314,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         // LSA config at WARN once per context: the config static is first built inside the server's memory-fit dry
         // run, whose logger demotes WARN to DEBUG, so a line logged only there never reaches server.log
-        if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+        if (llama_lsa_cfg().mode != llama_lsa_config::OFF && cparams.no_lsa) {
+            LLAMA_LOG_INFO("%s: LSA off for this drafter context (LSA runs on the target's cache only)\n", __func__);
+        } else if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
             LLAMA_LOG_WARN("%s: LSA probe ON (lossy): %s\n", __func__, llama_lsa_describe().c_str());
             llama_lsa_log_epoch_bump(); // one-shot graph-build lines fire again for this context
             // the SJ-KVaRN row split (CUDA, default on) stays off while LSA is on; an explicit GGML_SJKVARN_ROWSPLIT wins.
@@ -23258,6 +23266,7 @@ llama_context_params llama_context_default_params() {
         /*.dspine_pipe_mode            =*/ -1,
         /*.kv_tier_mode                =*/ -1,
         /*.kv_gpu_tokens_explicit      =*/ false,
+        /*.no_lsa                      =*/ false,
     };
 
     return result;
@@ -23440,8 +23449,9 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     // LSA (opt-in, lossy): refuse, before anything is allocated, a cache LSA cannot serve or a sub-feature that would
     // silently do nothing on it (llama_lsa_check_cache); the edge tier of a tiered SJ-KVaRN body is checked too. MTP
-    // draft contexts are not checked: the draft layer has no map, so LSA never runs there
-    if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+    // draft contexts are not checked: the draft layer has no map, so LSA never runs there. Other drafters (no_lsa, DFlash,
+    // DSpark, EAGLE3) are not checked either: LSA is off on their caches (DRAFTLSA)
+    if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && !llama_ctx_no_lsa(*model, params)) {
         const bool sj = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
         std::string why = llama_lsa_check_cache(params.sj_kvarn_bits_k, params.sj_kvarn_bits_v, params.sj_kvarn_body_type,
                 params.type_k, params.type_v);
@@ -23517,7 +23527,8 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 } else if (params.sj_kvarn_transform && params.sj_kvarn_transform[0]) {
                     why = "--sjkvarn-transform (WUSH)";
                 } else if (const std::string lsa_pair_why = llama_lsa_check_pair128(
-                        model->arch == LLM_ARCH_MUSE_GLIMMER, params.ctx_type == LLAMA_CONTEXT_TYPE_MTP); !lsa_pair_why.empty()) {
+                        model->arch == LLM_ARCH_MUSE_GLIMMER,
+                        params.ctx_type == LLAMA_CONTEXT_TYPE_MTP || llama_ctx_no_lsa(*model, params)); !lsa_pair_why.empty()) {
                     LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: 128-channel K/V heads (layer %u, %u KV heads) are stored as head pairs, "
                             "which does not support %s; supported: 128-channel heads with an even KV head count, 256- or 512-channel heads\n",
                             __func__, il, n_kv_h, lsa_pair_why.c_str());

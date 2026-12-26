@@ -6576,6 +6576,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     // KVROT: caches built here for a drafter context skip the KV rotation default (llama-kv-cache.h)
     const llama_kv_rot_drafter_scope kvrot_drafter_scope(params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
             arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3);
+    // DRAFTLSA: no LSA state on a drafter's caches (MTP contexts keep their own rule)
+    const llama_kv_lsa_off_scope lsa_off_scope(cparams.no_lsa);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
     if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {

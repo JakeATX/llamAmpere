@@ -300,6 +300,15 @@ static thread_local bool g_kv_rot_drafter = false;
 llama_kv_rot_drafter_scope::llama_kv_rot_drafter_scope(bool on) : prev(g_kv_rot_drafter) { g_kv_rot_drafter = on; }
 llama_kv_rot_drafter_scope::~llama_kv_rot_drafter_scope() { g_kv_rot_drafter = prev; }
 
+static thread_local bool g_kv_lsa_off = false;
+llama_kv_lsa_off_scope::llama_kv_lsa_off_scope(bool on) : prev(g_kv_lsa_off) { g_kv_lsa_off = on; }
+llama_kv_lsa_off_scope::~llama_kv_lsa_off_scope() { g_kv_lsa_off = prev; }
+
+// a layer of the cache being built that LSA serves (none of a drafter's)
+static bool llama_kv_lsa_map_layer(int32_t il) {
+    return !g_kv_lsa_off && llama_lsa_map_has_layer(il);
+}
+
 // SJKV128: LLAMA_SJKV_PAIR128=0 turns the head-pair storage of 128-wide K/V heads off (the context then refuses them)
 bool llama_sj_kvarn_pair128_enabled() {
     static const bool on = [] {
@@ -1941,11 +1950,11 @@ llama_kv_cache::llama_kv_cache(
             bool lsa_j3_whole = false;
             bool lsa_first_whole = false;
             if (llama_lsa_cfg().resident_first > 0 && llama_lsa_cfg().resident > 0.0 && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
-                    llama_lsa_map_has_layer((int32_t) il)) {
+                    llama_kv_lsa_map_layer((int32_t) il)) {
                 const auto & lc = llama_lsa_cfg();
                 int before = 0;
                 for (uint32_t jl = 0; jl < il; ++jl) {
-                    before += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_lsa_map_has_layer((int) jl);
+                    before += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_kv_lsa_map_layer((int) jl);
                 }
                 lsa_first_whole = !hparams.is_recr(il) && lc.layer_enabled((int) il) && before < lc.resident_first;
                 if (lsa_first_whole) {
@@ -1960,7 +1969,7 @@ llama_kv_cache::llama_kv_cache(
                 static std::atomic<int> said_all{-1};
                 int n_mapped = 0;
                 for (uint32_t jl = 0; jl < hparams.n_layer(); ++jl) {
-                    n_mapped += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_lsa_map_has_layer((int) jl);
+                    n_mapped += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_kv_lsa_map_layer((int) jl);
                 }
                 if (lc.resident_first >= n_mapped && llama_log_once(said_all)) {
                     LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST=%d covers all %d mapped LSA layers: every body stays whole on the card "
@@ -1968,11 +1977,11 @@ llama_kv_cache::llama_kv_cache(
                         lc.j3 && lc.j3_lead ? "; LLAMA_LSA_J3_LEAD issues no prefetch" : "");
                 }
             }
-            if (llama_lsa_cfg().j3 && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_map_has_layer((int32_t) il)) {
+            if (llama_lsa_cfg().j3 && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_kv_lsa_map_layer((int32_t) il)) {
                 const auto & lc = llama_lsa_cfg();
                 int before = 0;
                 for (uint32_t jl = 0; jl < il; ++jl) {
-                    before += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_lsa_map_has_layer((int) jl);
+                    before += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_kv_lsa_map_layer((int) jl);
                 }
                 lsa_j3_whole = !hparams.is_recr(il) && lc.layer_enabled((int) il) && before < lc.j3_first;
                 if (lsa_j3_whole && llama_lsa_cfg().resident > 0.0) {
@@ -2003,7 +2012,7 @@ llama_kv_cache::llama_kv_cache(
                     const bool is_qsa_layer = hparams.dsv4_compress_ratios[il] > 0;
                     const bool is_qsa = scalar44 && hparams.indexer_top_k > 0 && hparams.dsv4_compress_ratios[il] == 4;
                     const bool is_lsa_layer = lc.mode != llama_lsa_config::OFF &&
-                            lc.layer_enabled((int) il) && llama_lsa_map_has_layer((int32_t) il);
+                            lc.layer_enabled((int) il) && llama_kv_lsa_map_layer((int32_t) il);
                     // M1: Per-layer static LSA residency precedence (auto/default respects fixed LSA budgets such as
                     // 8/10/12dense and whole-body leading layers; force_on overrides; QSA layers are unaffected).
                     const bool defer_lsa_layer = is_lsa_layer && !kv_tier_force_on &&
@@ -2298,7 +2307,7 @@ llama_kv_cache::llama_kv_cache(
             // (lsa_j3_whole and lsa_first_whole were resolved above before dynamic KV-tier placement.)
             // H1-R12: Never route QSA layers (dsv4_compress_ratios[il] > 0) into static 16-cell LSA strip residency.
             if (body_ctx == ctx && hparams.dsv4_compress_ratios[il] == 0 && llama_lsa_cfg().resident > 0.0 &&
-                    offload && llama_lsa_map_has_layer((int32_t) il) &&
+                    offload && llama_kv_lsa_map_layer((int32_t) il) &&
                     !lsa_j3_whole && !lsa_first_whole && ggml_backend_dev_type(body_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 static std::atomic<int> warned{-1};
                 if (llama_lsa_cfg().resident_sticky != 0.0 && ggml_backend_meta_dev_n_devs(body_dev) > 0) {
@@ -2319,8 +2328,8 @@ llama_kv_cache::llama_kv_cache(
                     for (uint32_t jl = 0; jl < hparams.n_layer(); ++jl) {
                         const bool jedge = sj_kvarn.edge_layers > 0 && (jl < sj_kvarn.edge_layers || jl + sj_kvarn.edge_layers >= sj_kvarn_n_layers_model);
                         const bool lead = lc.resident_first > 0 && !hparams.is_recr(jl) && lc.layer_enabled((int) jl) &&
-                            llama_lsa_map_has_layer((int) jl) && n_lead++ < lc.resident_first;
-                        n_res += !jedge && !lead && llama_lsa_map_has_layer((int) jl) && model.dev_layer(jl) &&
+                            llama_kv_lsa_map_layer((int) jl) && n_lead++ < lc.resident_first;
+                        n_res += !jedge && !lead && llama_kv_lsa_map_layer((int) jl) && model.dev_layer(jl) &&
                             ggml_backend_dev_type(model.dev_layer(jl)) != GGML_BACKEND_DEVICE_TYPE_CPU;
                     }
                     const double per = lc.resident_mib*1024.0*1024.0/std::max<uint32_t>(1, n_res);
@@ -3491,7 +3500,7 @@ llama_kv_cache::llama_kv_cache(
         const auto & lc = llama_lsa_cfg();
         bool has_lsa_layer = false;
         for (const auto & layer : layers) {
-            if (lc.layer_enabled((int) layer.il) && (lc.mapless_probe() || llama_lsa_map_has_layer((int) layer.il))) {
+            if (lc.layer_enabled((int) layer.il) && ((!g_kv_lsa_off && lc.mapless_probe()) || llama_kv_lsa_map_layer((int) layer.il))) {
                 has_lsa_layer = true;
                 break;
             }
