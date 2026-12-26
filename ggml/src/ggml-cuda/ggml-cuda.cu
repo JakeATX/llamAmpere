@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "host-wait-policy.h"
+#include "win-vram.h"
 
 #include <chrono>
 #include "qsa-resident.cuh"
@@ -762,6 +763,7 @@ cudaError_t ggml_cuda_mem_get_info_capped(size_t * free, size_t * total) {
         err = cudaMemGetInfo(free, total);
     }
     if (err == cudaSuccess) {
+        ggml_cuda_win_nvml_clamp_free(dev, free);
         ggml_cuda_vram_cap_adjust(dev, free, total);
     }
     return err;
@@ -29495,7 +29497,9 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     ggml_cuda_set_device(device);
 
     CUDA_CHECK(cudaMemGetInfo(free, total));
-    ggml_cuda_vram_cap_adjust(ggml_cuda_get_physical_device(device), free, total);
+    const int phys_dev = ggml_cuda_get_physical_device(device);
+    ggml_cuda_win_nvml_clamp_free(phys_dev, free);
+    ggml_cuda_vram_cap_adjust(phys_dev, free, total);
 
     // virtual devices sharing one physical GPU share its memory pool; split it between them
     const int share_count = ggml_cuda_physical_device_share_count(device);
@@ -29667,7 +29671,9 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
     }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
 
-    ggml_cuda_vram_cap_adjust(ggml_cuda_get_physical_device(ctx->device), free, total);
+    const int phys_dev = ggml_cuda_get_physical_device(ctx->device);
+    ggml_cuda_win_nvml_clamp_free(phys_dev, free);
+    ggml_cuda_vram_cap_adjust(phys_dev, free, total);
 
     // virtual devices sharing one physical GPU share its memory pool; split it between them
     const int share_count = ggml_cuda_physical_device_share_count(ctx->device);

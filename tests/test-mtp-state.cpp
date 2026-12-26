@@ -38,6 +38,7 @@
 #include "../src/llama-memory.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-moe-cache.h"
 #include "../src/llama-mtp-chain-sample.h"
 #include "../src/llama-model.h"
 #include "../src/llama-mmap.h"
@@ -197,7 +198,7 @@ struct model_geometry {
 };
 
 static llama_model * make_model(bool no_alloc = false, const model_geometry & g = {}, llm_arch arch = LLM_ARCH_QWEN35, ggml_backend_dev_t device = nullptr,
-        const llama_model_tensor_buft_override * overrides = nullptr) {
+        const llama_model_tensor_buft_override * overrides = nullptr, llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER) {
     gguf_context * meta = gguf_init_empty();
     test_kv_writer ms(arch, meta); // the saver no longer takes (arch, ctx)
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, llm_arch_name(arch));
@@ -251,8 +252,13 @@ static llama_model * make_model(bool no_alloc = false, const model_geometry & g 
     ms.add_kv(LLM_KV_TOKENIZER_LIST, tokens);
     ms.add_kv(LLM_KV_TOKENIZER_SCORES, std::vector<float>(g.vocab, 0.0f));
     llama_model_params mp = llama_model_default_params();
-    ggml_backend_dev_t devices[] = { device, nullptr };
+    ggml_backend_dev_t dev0 = device;
+    if (!dev0 && split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        dev0 = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    ggml_backend_dev_t devices[] = { dev0, nullptr };
     mp.n_gpu_layers = device ? 999 : 0;
+    mp.split_mode = split_mode;
     mp.devices = devices;
     mp.load_mtp = true;
     mp.no_alloc = no_alloc;
@@ -2027,6 +2033,9 @@ static void run_qwen4exp_compact_pool(bool cuda) {
             auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
             require(mem && mem->is_kpool_windowed() && mem->has_compact_pool() == use_compact,
                     "wrapped SWA MTP compact_pool state matches");
+            // GH #252: neither windowed MTP attention (n_swa_sink > 0) nor indexer (is_indexer) uses kv_rows.
+            require(!mem->get_mem_attn()->kv_rows_supported(), "windowed SWA MTP attention disables kv_rows");
+            require(!mem->get_mem_idx()->kv_rows_supported(), "indexer cache disables kv_rows");
             return ctx;
         };
 
@@ -2155,6 +2164,34 @@ static void run_qwen4exp_compact_pool(bool cuda) {
                 cuda ? "GPU" : "CPU", (unsigned long long) (rebuilds_after - rebuilds_before),
                 (unsigned long long) (rebuilds_forced - rebuilds_after),
                 n_diff_after_warmup, n_diff_final);
+    }
+
+    // GH #264: -sm tensor + --moe-cache on must report tensor-parallelism unsupported before GPU-backend check.
+    if (!cuda) {
+        llama_model_ptr tsplit_model(make_model(false, geometry, LLM_ARCH_QWEN4EXP, nullptr, nullptr, LLAMA_SPLIT_MODE_TENSOR));
+        ggml_backend_t cpu_be = ggml_backend_cpu_init();
+        require(cpu_be != nullptr, "GH #264 cpu backend init");
+        std::vector<ggml_backend_t> bes = { cpu_be };
+        std::vector<ggml_backend_buffer_type_t> bufts = { ggml_backend_get_default_buffer_type(cpu_be) };
+        std::string err_tsplit;
+        try {
+            llama_moe_cache mc(*tsplit_model, false, bes, bufts, 64ull << 20, 0.0f);
+        } catch (const std::exception & e) {
+            err_tsplit = e.what();
+        }
+        require(err_tsplit.find("tensor parallelism") != std::string::npos,
+                "GH #264: -sm tensor --moe-cache on throws tensor-parallelism error (not missing GPU)");
+
+        std::string err_nogpu;
+        try {
+            llama_moe_cache mc(*model, false, bes, bufts, 64ull << 20, 0.0f);
+        } catch (const std::exception & e) {
+            err_nogpu = e.what();
+        }
+        require(err_nogpu.find("requires a GPU backend") != std::string::npos,
+                "GH #264: -sm layer CPU-only --moe-cache on still reports missing GPU backend");
+        ggml_backend_free(cpu_be);
+        printf("PASS GH #264 MoE cache error order: tsplit='%s' nogpu='%s'\n", err_tsplit.c_str(), err_nogpu.c_str());
     }
 
     common_set_env("LLAMA_QSA_POOL_COMPACT", old_env);

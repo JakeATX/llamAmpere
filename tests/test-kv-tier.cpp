@@ -12,17 +12,23 @@
 
 #include "../src/llama-kv-tier.h"
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-kv-cells.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-split-buft.h"
+#include "../ggml/src/ggml-backend-impl.h"
+#include "../ggml/src/ggml-backend-moe-cache.h"
+#include "../ggml/src/ggml-cuda/win-vram.h"
 #include "test-kv-writer.h"
 #include "llama.h"
 #include "gguf.h"
 #include "ggml-sjkvarn.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3952,6 +3958,255 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
     printf("    PASS: test_cuda_boot_baseline_reconcile\n");
 }
 
+// GH #252: Windows WDDM device-wide NVML free-VRAM clamp helper & env kill-switch unit tests.
+static void test_gh252_win_nvml_vram_clamp() {
+    printf("[A12] GH #252 Windows WDDM NVML free-VRAM clamp & env kill switch\n");
+
+    // NVML reports less free VRAM (e.g. DWM/browser holding 2 GiB missed by cudaMemGetInfo) -> clamp down.
+    CHECK(ggml_cuda_win_vram_clamp_free(size_t(4096) * MiB, size_t(2048) * MiB) == size_t(2048) * MiB);
+    // NVML reports more free VRAM than CUDA per-process estimate -> keep stricter CUDA estimate.
+    CHECK(ggml_cuda_win_vram_clamp_free(size_t(1500) * MiB, size_t(2500) * MiB) == size_t(1500) * MiB);
+    // Boundary values (0 and equal).
+    CHECK(ggml_cuda_win_vram_clamp_free(size_t(1024) * MiB, 0) == 0);
+    CHECK(ggml_cuda_win_vram_clamp_free(0, size_t(1024) * MiB) == 0);
+    CHECK(ggml_cuda_win_vram_clamp_free(size_t(3000) * MiB, size_t(3000) * MiB) == size_t(3000) * MiB);
+
+    // Env kill switch parsing (default ON; 0/false/off/no disable case-insensitively).
+    CHECK(ggml_cuda_win_nvml_enabled_from_env(nullptr));
+    CHECK(ggml_cuda_win_nvml_enabled_from_env(""));
+    CHECK(ggml_cuda_win_nvml_enabled_from_env("1"));
+    CHECK(ggml_cuda_win_nvml_enabled_from_env("true"));
+    CHECK(ggml_cuda_win_nvml_enabled_from_env("ON"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("0"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("false"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("FALSE"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("off"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("Off"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("no"));
+    CHECK(!ggml_cuda_win_nvml_enabled_from_env("NO"));
+    printf("    PASS: test_gh252_win_nvml_vram_clamp\n");
+}
+
+// GH #252: llama_kv_cells::seq_n_cells(seq_id, p_min) exact parity & O(min(below, above)) scaling at 250K.
+static void test_gh252_swa_seq_n_cells() {
+    printf("[A13] GH #252 SWA seq_n_cells(seq_id, p_min) parity & 250K performance guard\n");
+
+    auto ref_count = [](const llama_kv_cells & cells, llama_seq_id s, llama_pos p_min) -> uint32_t {
+        const auto & sp = cells.seq_pos_get(s);
+        return (uint32_t) std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+    };
+
+    // 1. Small exhaustive check with gaps (sinks + VISSPEC-DRAFT image gaps + wrap).
+    {
+        llama_kv_cells cells;
+        cells.resize(64);
+        CHECK(cells.seq_n_cells(0, 0) == 0);
+        CHECK(cells.seq_n_cells(0, 10) == 0);
+
+        const std::vector<llama_pos> positions = {
+            0, 1, 2, 3,             // sinks
+            10, 11, 12,             // gap 4..9
+            50, 51, 52, 53, 54,     // gap 13..49
+            1000, 1001, 1002        // large gap
+        };
+        for (uint32_t i = 0; i < positions.size(); ++i) {
+            cells.pos_set(i, positions[i]);
+            cells.seq_add(i, 0);
+        }
+        for (llama_pos q : { -5, 0, 1, 3, 4, 9, 10, 11, 12, 13, 49, 50, 52, 54, 55, 999, 1000, 1002, 1003, 5000 }) {
+            CHECK(cells.seq_n_cells(0, q) == ref_count(cells, 0, q));
+        }
+    }
+
+    // 2. 250K-cell windowed SWA scale & latency guard (regression check for the ~11 ms O(N) std::distance cliff).
+    {
+        constexpr uint32_t N = 250496;
+        llama_kv_cells cells;
+        cells.resize(N);
+        for (uint32_t i = 0; i < 250025; ++i) {
+            cells.pos_set(i, (llama_pos) i);
+            cells.seq_add(i, 0);
+        }
+        CHECK(cells.seq_n_cells(0, 0)      == 250025);
+        CHECK(cells.seq_n_cells(0, 169)    == 250025 - 169);
+        CHECK(cells.seq_n_cells(0, 249900) == 250025 - 249900);
+        CHECK(cells.seq_n_cells(0, 250025) == 0);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t acc = 0;
+        for (int r = 0; r < 20; ++r) {
+            acc += cells.seq_n_cells(0, 128 + r);
+            acc += cells.seq_n_cells(0, 249900 + r);
+        }
+        const double ms_per_call = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count() / 40.0;
+        CHECK(acc > 0);
+        CHECK(ms_per_call < 2.0);
+        printf("    250K seq_n_cells avg = %.4f ms/call (limit < 2.0 ms) PASS\n", ms_per_call);
+    }
+}
+
+// GH #264: 2-GPU layer-split (-sm layer) host-resident MUL_MAT_ID routing regression test.
+// Verifies 1.moe-layer routes prompt batches (>= offload threshold) to the layer's owning GPU,
+// keeps decode batches (< offload threshold) on CPU (avoiding per-token host expert uploads),
+// and honors --no-op-offload (op_offload = false).
+static void test_gh264_moe_layer_split_routing() {
+    printf("[A14] GH #264 2-GPU layer-split host MoE routing (decode CPU, prompt owning GPU, --no-op-offload)\n");
+
+    struct mock_gpu_ctx {
+        const char * name;
+        int64_t      offload_min_batch;
+        ggml_backend_buffer_type_t host_buft;
+    };
+
+    static const auto mock_buft_get_name = [](ggml_backend_buffer_type_t buft) -> const char * {
+        return static_cast<mock_gpu_ctx *>(buft->context)->name;
+    };
+    static const auto mock_buft_alloc = [](ggml_backend_buffer_type_t buft, size_t size) -> ggml_backend_buffer_t {
+        ggml_backend_buffer_t hb = ggml_backend_buft_alloc_buffer(
+                static_cast<mock_gpu_ctx *>(buft->context)->host_buft, size);
+        if (hb) {
+            hb->buft = buft;
+        }
+        return hb;
+    };
+    static const auto mock_buft_align = [](ggml_backend_buffer_type_t) -> size_t { return 32; };
+    static const auto mock_buft_is_host = [](ggml_backend_buffer_type_t) -> bool { return false; };
+
+    static const auto mock_dev_name = [](ggml_backend_dev_t dev) -> const char * {
+        return static_cast<mock_gpu_ctx *>(dev->context)->name;
+    };
+    static const auto mock_dev_desc = [](ggml_backend_dev_t dev) -> const char * {
+        return static_cast<mock_gpu_ctx *>(dev->context)->name;
+    };
+    static const auto mock_dev_mem = [](ggml_backend_dev_t, size_t * free, size_t * total) {
+        *free = size_t(16) * GiB;
+        *total = size_t(24) * GiB;
+    };
+    static const auto mock_dev_type = [](ggml_backend_dev_t) -> enum ggml_backend_dev_type {
+        return GGML_BACKEND_DEVICE_TYPE_GPU;
+    };
+    static const auto mock_dev_props = [](ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
+        std::memset(props, 0, sizeof(*props));
+        props->name = static_cast<mock_gpu_ctx *>(dev->context)->name;
+        props->description = props->name;
+        props->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+        props->memory_free = size_t(16) * GiB;
+        props->memory_total = size_t(24) * GiB;
+    };
+    static const auto mock_dev_supports_op = [](ggml_backend_dev_t, const struct ggml_tensor *) -> bool {
+        return true;
+    };
+    static const auto mock_dev_supports_buft = [](ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) -> bool {
+        return buft->device == dev;
+    };
+    static const auto mock_dev_offload_op = [](ggml_backend_dev_t dev, const struct ggml_tensor * op) -> bool {
+        auto * mc = static_cast<mock_gpu_ctx *>(dev->context);
+        // Mirror ggml-cuda offload heuristic for MUL_MAT_ID: offload only when batch rows >= threshold.
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            return op->ne[2] >= mc->offload_min_batch;
+        }
+        return ggml_nrows(op) >= mc->offload_min_batch;
+    };
+
+    static const auto mock_be_name = [](ggml_backend_t be) -> const char * {
+        return static_cast<mock_gpu_ctx *>(be->context)->name;
+    };
+    static const auto mock_be_free = [](ggml_backend_t) {};
+    static const auto mock_be_compute = [](ggml_backend_t, struct ggml_cgraph *) -> enum ggml_status {
+        return GGML_STATUS_SUCCESS;
+    };
+
+    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    CHECK(cpu_be != nullptr);
+    if (!cpu_be) {
+        return;
+    }
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu_be);
+
+    mock_gpu_ctx gctx[2] = {
+        { "MOCK_GPU0", 32, cpu_buft },
+        { "MOCK_GPU1", 32, cpu_buft },
+    };
+    ggml_backend_device devs[2]{};
+    ggml_backend_buffer_type bufts[2]{};
+    ggml_backend bes[2]{};
+    for (int i = 0; i < 2; ++i) {
+        bufts[i].iface.get_name      = mock_buft_get_name;
+        bufts[i].iface.alloc_buffer  = mock_buft_alloc;
+        bufts[i].iface.get_alignment = mock_buft_align;
+        bufts[i].iface.is_host       = mock_buft_is_host;
+        bufts[i].device              = &devs[i];
+        bufts[i].context             = &gctx[i];
+
+        devs[i].iface.get_name        = mock_dev_name;
+        devs[i].iface.get_description = mock_dev_desc;
+        devs[i].iface.get_memory      = mock_dev_mem;
+        devs[i].iface.get_type        = mock_dev_type;
+        devs[i].iface.get_props       = mock_dev_props;
+        devs[i].iface.supports_op     = mock_dev_supports_op;
+        devs[i].iface.supports_buft   = mock_dev_supports_buft;
+        devs[i].iface.offload_op      = mock_dev_offload_op;
+        devs[i].context               = &gctx[i];
+
+        bes[i].iface.get_name      = mock_be_name;
+        bes[i].iface.free          = mock_be_free;
+        bes[i].iface.graph_compute = mock_be_compute;
+        bes[i].device              = &devs[i];
+        bes[i].context             = &gctx[i];
+    }
+
+    ggml_backend_t sched_bes[3] = { &bes[0], &bes[1], cpu_be };
+    ggml_backend_buffer_type_t sched_bufts[3] = { &bufts[0], &bufts[1], cpu_buft };
+    // Layer 0..1 owned by GPU0, Layer 2..3 owned by GPU1.
+    ggml_backend_t layer_owners[4] = { &bes[0], &bes[0], &bes[1], &bes[1] };
+
+    auto run_case = [&](int64_t n_tokens, bool op_offload, ggml_backend_t expected_be, const char * label) {
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_bes, sched_bufts, 3, 256, false, op_offload);
+        CHECK(sched != nullptr);
+        ggml_backend_sched_set_moe_cache_layer_backends(sched, layer_owners, 4);
+
+        ggml_context * wctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true });
+        ggml_tensor * w = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, 16, 16, 4);
+        ggml_set_name(w, "blk.3.ffn_up_exps.weight");
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, cpu_buft);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_context * gctx_c = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true });
+        ggml_tensor * x   = ggml_new_tensor_3d(gctx_c, GGML_TYPE_F32, 16, 1, n_tokens);
+        ggml_tensor * ids = ggml_new_tensor_2d(gctx_c, GGML_TYPE_I32, 2, n_tokens);
+        ggml_set_input(x);
+        ggml_set_input(ids);
+        ggml_tensor * y = ggml_mul_mat_id(gctx_c, w, x, ids);
+        ggml_cgraph * gf = ggml_new_graph(gctx_c);
+        ggml_build_forward_expand(gf, y);
+
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        ggml_backend_t got = ggml_backend_sched_get_tensor_backend(sched, y);
+        if (got != expected_be) {
+            fprintf(stderr, "FAIL GH #264 [%s]: got=%s expected=%s\n",
+                    label, got ? ggml_backend_name(got) : "null", ggml_backend_name(expected_be));
+            g_fail++;
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx_c);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    };
+
+    // Decode (n_tokens=1 < 32): MUST run on CPU even though layer 3 is owned by MOCK_GPU1!
+    run_case(1,  /*op_offload=*/true,  cpu_be,  "decode-n1-op_offload_on");
+    run_case(8,  /*op_offload=*/true,  cpu_be,  "decode-n8-op_offload_on");
+    // Prompt (n_tokens=64 >= 32): routes to layer 3's owning GPU (MOCK_GPU1, not MOCK_GPU0) via 1.moe-layer!
+    run_case(64, /*op_offload=*/true,  &bes[1], "prompt-n64-op_offload_on");
+    // Prompt with --no-op-offload (op_offload=false): MUST stay on CPU!
+    run_case(64, /*op_offload=*/false, cpu_be,  "prompt-n64-no_op_offload");
+
+    ggml_backend_free(cpu_be);
+    printf("    PASS: test_gh264_moe_layer_split_routing\n");
+}
+
 int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
@@ -3964,6 +4219,9 @@ int main() {
     test_gh233_win_ram_floor_and_soft_ceiling();
     test_gh237_eager_floor();
     test_bugbash_auto_engage_windows_and_debounce();
+    test_gh252_win_nvml_vram_clamp();
+    test_gh252_swa_seq_n_cells();
+    test_gh264_moe_layer_split_routing();
 
     cuda_tier_procs procs{};
     const proc_load_status lstat = load_cuda_tier_procs(procs);

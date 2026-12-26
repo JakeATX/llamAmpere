@@ -487,8 +487,28 @@ public:
         assert(seq_id < LLAMA_MAX_SEQ);
 
         const auto & sp = seq_pos[seq_id];
+        if (sp.empty() || p_min > sp.rbegin()->first) {
+            return 0;
+        }
+        if (p_min <= sp.begin()->first) {
+            return (uint32_t) sp.size();
+        }
 
-        return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+        // Exact O(min(below, above)) count on the std::set: avoids O(N) tail walks on
+        // large sliding-window caches (e.g. 250K SWA rings where almost all cells are >= p_min).
+        const auto it = sp.lower_bound({ p_min, 0 });
+        auto it_lo = sp.begin();
+        auto it_hi = it;
+        size_t steps = 0;
+        while (it_lo != it && it_hi != sp.end()) {
+            ++it_lo;
+            ++it_hi;
+            ++steps;
+        }
+        if (it_lo == it) {
+            return (uint32_t) (sp.size() - steps);
+        }
+        return (uint32_t) steps;
     }
 
     // get the lists of the cells that contain any of the sequences of each slice, in cell order

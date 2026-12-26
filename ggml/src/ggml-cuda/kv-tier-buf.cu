@@ -1,6 +1,7 @@
 #include "kv-tier-buf.cuh"
 #include "elastic-buf.cuh"
 #include "sjkvarn-seal-keep.cuh"
+#include "win-vram.h"
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
 
@@ -2455,7 +2456,7 @@ static bool kv_tier_detect_linux_headless() {
 }
 
 // R5-M5: Return bool so an unavailable cudaMemGetInfo probe FAILS CLOSED instead of silently bypassing boot cap!
-static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_out, size_t & free_out) {
+static bool kv_tier_compute_default_hard_reserve(int device, int physical, size_t & reserve_out, size_t & free_out) {
     ggml_cuda_set_device(device);
     size_t dfree = 0, dtotal = 0;
     if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess || dtotal == 0) {
@@ -2464,6 +2465,7 @@ static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_ou
         free_out    = 0;
         return false;
     }
+    ggml_cuda_win_nvml_clamp_free(physical, &dfree);
     constexpr size_t MiB = size_t(1) << 20;
     const char * hl = std::getenv("LLAMA_KV_TIER_HEADLESS");
     const bool headless = (hl && hl[0]) ? (std::atoi(hl) != 0) : kv_tier_detect_linux_headless();
@@ -2540,7 +2542,7 @@ static ggml_backend_buffer_t kv_tier_buft_alloc(ggml_backend_buffer_type_t buft,
     // calling ggml_cuda_elastic_create()! Fail CLOSED if cudaMemGetInfo fails!
     size_t dfree = 0;
     const size_t boot_map_bytes = kv_tier_calc_boot_map_bytes(size, t->vmm_page, has_first, first_off, first_len);
-    if (!kv_tier_compute_default_hard_reserve(t->device, b->hard_reserve_bytes, dfree)) {
+    if (!kv_tier_compute_default_hard_reserve(t->device, t->physical, b->hard_reserve_bytes, dfree)) {
         ggml_cuda_elastic_first_ranges(nullptr, nullptr, -1);
         GGML_LOG_ERROR("%s: [KV-TIER] boot VMM allocation rejected (fail-closed: cudaMemGetInfo failed on device %d)\n",
                 __func__, t->device);
@@ -3809,6 +3811,7 @@ static bool kv_tier_check_hard_reserve_for_growth(const kv_tier_buffer * b, size
         (void) cudaGetLastError();
         return false;
     }
+    ggml_cuda_win_nvml_clamp_free(b->physical, &dfree);
     if (dfree < b->hard_reserve_bytes || (dfree - b->hard_reserve_bytes) < delta_bytes) {
         GGML_LOG_ERROR("%s: [KV-TIER] backend hard-cap guard rejected VMM growth (+%.1f MiB; free=%.1f MiB, reserve=%.1f MiB)\n",
                 __func__, double(delta_bytes) / (1024.0 * 1024.0),

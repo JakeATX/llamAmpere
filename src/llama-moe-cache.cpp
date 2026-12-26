@@ -1833,11 +1833,11 @@ struct llama_moe_cache::impl {
                 d.buft    = bufts[i];
             }
         }
-        if (devices.empty()) {
-            throw std::runtime_error("MoE cache requires a GPU backend");
-        }
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !tsplit) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
+        }
+        if (devices.empty()) {
+            throw std::runtime_error("MoE cache requires a GPU backend");
         }
         if (ep2) {
             if (devices.size() != 1 || !ggml_backend_is_meta(devices[0].backend) ||
