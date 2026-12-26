@@ -41,5 +41,11 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
 
 bool ggml_cuda_amp_sjp_on(int device);
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
+
+// Prompts, both ends inside the attention launch (amp-fa.cuh) instead of launches of their own. GGML_CUDA_AMP_SJP_FUSE: 1 = the result is rotated back there,
+// 2 = the queries get their bias, norm and rotations there as well; default 0
+struct amp_sjp_row;
+int         ggml_cuda_amp_sjp_fuse();
+amp_sjp_row ggml_cuda_amp_sjp_queries(const ggml_cuda_amp_sjp_run & run, int h0); // of the heads from h0 on
 void ggml_cuda_amp_sjp_in (ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run, float * q);                          // q: [128, T, H]
 void ggml_cuda_amp_sjp_out(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run, const float * o, int h0, int n_h); // o: [128, n_h, T]

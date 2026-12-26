@@ -11,6 +11,7 @@
 // exponent is one ex2 per value. P is stored times 2^15: that uses the range of F16 (largest 65504), values down to 2^-29 of the row maximum
 // stay normal numbers. GA10x cards as sold add in F32 at half the rate of F16: for them SUMS picks F16 sums over short ranges, see below.
 
+#include "amp-sjp-row.cuh"
 #include "pf-q8-emit.cuh"
 
 #include <cstdint>
@@ -38,6 +39,9 @@ struct amp_fa_args {
     const float   * k_scale; // [n_kv, heads of K]
     const float   * k_bias;  // [n_kv, heads], added to the product
     amp_fa_act      act;     // y set: the result as 8-bit rows of the mat-mul that reads it, dst is not written
+    // K and V in the basis of an SJ-KVaRN 4/4 cache of paired heads (D = 128): the result is rotated back; in.x set: the queries come from there, not from Q
+    bool            sj;
+    amp_sjp_row     in;
 };
 
 namespace amp_fa {
@@ -107,8 +111,8 @@ enum { TOK = 1 /* + group */, READ = 3 /* the 4 warps of group 1 have read a til
 constexpr int E2 = 6; // pairs of products issued after the token has gone
 
 // SUMS: 0 = F32 sums, 1 = P V in F16 within a key tile (F32 over the tiles), 2, 3, 4 = Q K^T in F16 too, in 1, 2 or 4 chains that are added in F32. On cards with the F32 sums at half rate the
-// F16 sums run at the full rate
-template <int D, int SUMS>
+// F16 sums run at the full rate. SJ: see amp_fa_args
+template <int D, int SUMS, bool SJ = false>
 __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using M = smem<D>;
@@ -177,7 +181,22 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     cp_commit();
     { // queries to F16, times scale log2(e)
         const float s = a.scale*L2E;
-        for (int r = 0; r < 16; ++r) {
+        if constexpr (SJ) {
+            if (a.in.x) {
+                const amp_sjp_lane l(a.in, lane);
+                for (int r = 0; r < 16; ++r) {
+                    const int row = warp*16 + r, q = q0 + row;
+                    float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (q < a.n_q) {
+                        x = amp_sjp_head(a.in, l, amp_sjp_angles(a.in, l, q, lane), a.in.x + (size_t) q*a.in.H*128, h, lane);
+                    }
+                    uint32_t * to = (uint32_t *) (mem + row*M::q_row);
+                    to[l.apart ? lane : 2*lane]          = pack(x.x*s, x.y*s);
+                    to[l.apart ? 32 + lane : 2*lane + 1] = pack(x.z*s, x.w*s);
+                }
+            }
+        }
+        for (int r = 0; r < (SJ && a.in.x ? 0 : 16); ++r) {
             const int row = warp*16 + r, q = q0 + row;
             const float * qr = (const float *) (a.Q + q*a.q_nb1 + h*a.q_nb2);
             if constexpr (D == 64) {
@@ -441,12 +460,22 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                 a.part_ml[pr] = make_float2(u ? m1 : m0, u ? l1 : l0);
             }
             if constexpr (D % 128 == 0) {
-                if (whole && a.act.y) {
+                if (whole && (SJ || a.act.y)) {
                     float v[D/8][2];
 #pragma unroll
                     for (int i = 0; i < D/8; ++i) {
                         v[i][0] = O[i][2*u + 0]*f;
                         v[i][1] = O[i][2*u + 1]*f;
+                    }
+                    if constexpr (SJ) {
+                        amp_rotate_back4(v, t);
+                        if (a.act.y == nullptr) {
+#pragma unroll
+                            for (int i = 0; i < D/8; ++i) {
+                                *(float2 *) (o + i*8) = make_float2(v[i][0], v[i][1]);
+                            }
+                            continue;
+                        }
                     }
                     const int c = h*(D/128);
                     a.act.layout == PF_Q8_D2S6 ? amp_fa_emit4<D, PF_Q8_D2S6>(a.act, q + 8*u, c, v, t) :
@@ -494,7 +523,7 @@ static __global__ void amp_fa_merge(const amp_fa_args a, const int heads) {
     }
     const float f = l > 0.0f ? 1.0f/(l + amp_fa::sink_p(a, (int) (row % heads), m)) : 0.0f;
     if constexpr (D % 128 == 0) {
-        if (a.act.y) { // from value 32 i + lane to four neighbours per lane
+        if (a.act.y || a.sj) { // from value 32 i + lane to four neighbours per lane
             const int lane = threadIdx.x;
 #pragma unroll
             for (int b = 0; b < D/128; ++b) {
@@ -507,6 +536,17 @@ static __global__ void amp_fa_merge(const amp_fa_args a, const int heads) {
                         v[n] = i == 0 || lane/8 == i ? x : v[n];
                     }
                     v[n] *= f;
+                }
+                if (a.sj) {
+                    const float4 r = amp_rotate<1>(make_float4(v[0], v[1], v[2], v[3]), lane);
+                    if (a.act.y == nullptr) {
+                        *(float4 *) (a.dst + (row / heads)*a.dst_q + (row % heads)*a.dst_h + b*128 + 4*lane) = r;
+                        continue;
+                    }
+                    v[0] = r.x;
+                    v[1] = r.y;
+                    v[2] = r.z;
+                    v[3] = r.w;
                 }
                 amp_fa_emit(a.act, row / heads, (int) (row % heads)*(D/128) + b, v, lane);
             }

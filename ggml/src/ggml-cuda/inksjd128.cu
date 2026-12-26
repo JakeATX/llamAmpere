@@ -16,6 +16,7 @@
 
 #include "inksjd128.cuh"
 #include "amp-sjp.cuh"
+#include "amp-sjp-row.cuh"
 #include "amp-fa.cuh"
 #include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-common.cuh"
@@ -390,8 +391,27 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     half  * Ks    = direct ? nullptr : (half *) kvp;
     half  * Vs    = direct ? nullptr : Ks + (size_t) G*n_kv*256;
 
+    // the attention launch may rotate its result back itself and write it to raw->dst, which then must not lie on anything it reads; from level 2 on it takes the raw
+    // queries as well
+    const auto apart = [&](const void * p, const size_t n) {
+        const char * a = (const char *) p, * b = (const char *) raw->dst->data;
+        return p == nullptr || a + n <= b || b + ggml_nbytes(raw->dst) <= a;
+    };
+    const int fuse = raw == nullptr ? 0 : ggml_cuda_amp_sjp_fuse();
+    bool fused = fuse > 0 && !direct && !try_i8qk && !ggml_cuda_inkgqa_far_enabled() && apart(Ks, (size_t) G*kv_head_bytes) && apart(mask->data, ggml_nbytes(mask)) &&
+        apart(dst->src[5]->data, ggml_nbytes(dst->src[5])) && apart(dst->src[6]->data, ggml_nbytes(dst->src[6])) && apart(raw->x->data, ggml_nbytes(raw->x));
+    int  rotated = 0; // heads whose results are in raw->dst
+    bool queries = false;
+    const auto prepare = [&] {
+        if (raw != nullptr && !queries) {
+            ggml_cuda_amp_sjp_in(ctx, *raw, Qu);
+            queries = true;
+        }
+    };
     if (raw != nullptr) {
-        ggml_cuda_amp_sjp_in(ctx, *raw, Qu);
+        if (!fused || fuse < 2) {
+            prepare();
+        }
     } else {
         const int64_t rows_q = (int64_t) T*n_head;
         const dim3 grid((unsigned) ((rows_q + 7)/8));
@@ -475,7 +495,25 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             out.nb[d] = out.nb[d - 1]*out.ne[d - 1];
         }
         out.data = late ? Ou + (size_t) h0*T*128 : Ou; out.buffer = nullptr; out.view_src = nullptr; out.view_offs = 0;
-        if (direct) { // [INKGQA-4] key tiles decoded from the 4/4 records inside the attention kernel
+        if (fused) {
+            amp_sjp_row in = ggml_cuda_amp_sjp_queries(*raw, h0);
+            ggml_tensor o = out;
+            o.data  = (float *) raw->dst->data + (size_t) h0*128;
+            o.nb[2] = o.nb[1]*n_head;
+            o.nb[3] = o.nb[2]*T;
+            if (fuse < 2) {
+                in.x = nullptr;
+            }
+            fused = ggml_cuda_amp_fa_try(ctx, &o, &in);
+            if (fused) {
+                rotated   += Hg;
+                tile_share = 100;
+            } else {
+                prepare();
+            }
+        }
+        if (fused) { // done
+        } else if (direct) { // [INKGQA-4] key tiles decoded from the 4/4 records inside the attention kernel
             ink_gqa_direct_job job;
             job.K = (const char *) K->data; job.V = (const char *) V->data;
             job.body = body; job.desc = (const int32_t *) dst->src[6]->data;
@@ -517,7 +555,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
 
         if (raw != nullptr) {
-            for (int h = 0; h0 + Hg == n_head && h < n_head; h += Hg_max) {
+            for (int h = rotated; h0 + Hg == n_head && h < n_head; h += Hg_max) {
                 ggml_cuda_amp_sjp_out(ctx, *raw, Ou + (size_t) h*T*128, h, std::min(Hg_max, n_head - h));
             }
             continue;
@@ -539,6 +577,10 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     static std::atomic<int> noted_share{-100};
     const bool new_epoch = ggml_log_once(noted);
     if (noted_share.exchange(tile_share) != tile_share || new_epoch) {
+        if (rotated > 0) {
+            GGML_LOG_WARN("[AMP_SJP_FUSE] prompt attention on an SJ-KVaRN 4/4 cache rotates its result back%s in its own launch; GGML_CUDA_AMP_SJP_FUSE=0 turns it off\n",
+                    queries ? "" : " and its queries");
+        }
         GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s, attention branch %d (1/2/4/8 = MMA ncols2, 0 = int8 Q.K, 100 = amp-fa, -1 = INKGQA, -2 = direct)\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "",
             tile_share);
     }

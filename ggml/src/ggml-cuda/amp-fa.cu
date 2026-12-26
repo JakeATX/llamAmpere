@@ -141,15 +141,21 @@ struct amp_fa_mask {
     int64_t             stream;
 };
 
-template <int D, int SUMS>
+template <int D, int SUMS, bool SJ = false>
 static void amp_fa_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
     using namespace amp_fa;
+    if constexpr (D == 128 && !SJ) {
+        if (a.sj) {
+            amp_fa_launch<D, SUMS, true>(ctx, a, grid);
+            return;
+        }
+    }
     static bool raised[GGML_CUDA_MAX_DEVICES] = {};
     if (!raised[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D, SUMS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
+        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D, SUMS, SJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
         raised[ctx.device] = true;
     }
-    amp_fa_prompt<D, SUMS><<<grid, NT, smem<D>::bytes, ctx.stream()>>>(a);
+    amp_fa_prompt<D, SUMS, SJ><<<grid, NT, smem<D>::bytes, ctx.stream()>>>(a);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -258,8 +264,8 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
     return amp_fa_on(ggml_cuda_info().devices[device].cc);
 }
 
-bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!amp_fa_on(ggml_cuda_info().devices[ctx.device].cc)) {
+bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj) {
+    if (!amp_fa_on(ggml_cuda_info().devices[ctx.device].cc) || (sj != nullptr && (dst->src[0]->ne[0] != 128 || amp_fa_i8()))) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
@@ -331,6 +337,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.scale = scale;
         a.sinks = sinks ? (const float *) sinks->data : nullptr;
         a.act   = i8 ? amp_fa_act{} : ggml_cuda_fa_act_part(a.dst, D, H, T, dst->nb[1], dst->nb[2]);
+        a.sj    = sj != nullptr;
+        a.in    = sj ? *sj : amp_sjp_row{};
         const amp_fa_mask m = { M, s };
         if (i8) {
             D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);

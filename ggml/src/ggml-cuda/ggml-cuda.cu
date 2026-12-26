@@ -22884,6 +22884,12 @@ static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_op
                 keep(m.run.fa[s]->src[k]);
             }
         }
+        if (m.prompt.fa != nullptr && ggml_cuda_amp_sjp_fuse() > 0) { // so does the launch of a prompt that rotates its result back, its scratch lies behind the attention node
+            keep(m.prompt.fa);
+            for (int k = 1; k < GGML_MAX_SRC; ++k) {
+                keep(m.prompt.fa->src[k]);
+            }
+        }
     }
 }
 

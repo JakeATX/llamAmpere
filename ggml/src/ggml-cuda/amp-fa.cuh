@@ -4,7 +4,11 @@
 // sums are F32, so the result is closer to the exact one. GGML_CUDA_AMP_FA=0 or LLAMA_DEFAULTS=legacy: the generic kernel.
 #include "common.cuh"
 
-bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+struct amp_sjp_row;
+
+// sj: K and V are in the basis of an SJ-KVaRN 4/4 cache of paired heads, the launch rotates the result back; with sj->x also the queries are read from there, and
+// their norm and rotations done where they are loaded. Q only gives the shape then
+bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr);
 
 // prompt batches on this card may come with a mask of one bit per cell (I32) instead of F16
 bool ggml_cuda_amp_fa_mask_bits(int device);

@@ -23,6 +23,45 @@ static __device__ __forceinline__ float4 amp_rotate(float4 v, const int lane) {
     return make_float4(flip(v.x*norm, s1 & 1u), flip(v.y*norm, (s1 >> 1) & 1u), flip(v.z*norm, (s1 >> 2) & 1u), flip(v.w*norm, (s1 >> 3) & 1u));
 }
 
+// amp_rotate<1> for a row held by four lanes, lane t values 8 i + 2 t and 8 i + 2 t + 1 (tensor core fragments): the same operations in the same order
+static __device__ __forceinline__ void amp_rotate_back4(float (&v)[16][2], const int t) {
+    const auto flip = [](const float x, const uint32_t bit) { return __uint_as_float(__float_as_uint(x) ^ (bit << 31)); };
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t s = TURBO_WHT_SIGNBITS2[i/4] >> (8*(i%4) + 2*t);
+        const float a = flip(v[i][0], s & 1u), b = flip(v[i][1], (s >> 1) & 1u);
+        v[i][0] = a + b;
+        v[i][1] = a - b;
+#pragma unroll
+        for (int m = 1; m <= 2; m <<= 1) {
+            const float p = __shfl_xor_sync(0xffffffffu, v[i][0], m), q = __shfl_xor_sync(0xffffffffu, v[i][1], m);
+            v[i][0] = t & m ? p - v[i][0] : v[i][0] + p;
+            v[i][1] = t & m ? q - v[i][1] : v[i][1] + q;
+        }
+    }
+#pragma unroll
+    for (int m = 1; m < 16; m <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if ((i & m) == 0) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const float a = v[i][j], b = v[i | m][j];
+                    v[i][j]     = a + b;
+                    v[i | m][j] = a - b;
+                }
+            }
+        }
+    }
+    constexpr float norm = 0.08838834764831845f; // 1/sqrt(128)
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t s = TURBO_WHT_SIGNBITS1[i/4] >> (8*(i%4) + 2*t);
+        v[i][0] = flip(v[i][0]*norm, s & 1u);
+        v[i][1] = flip(v[i][1]*norm, (s >> 1) & 1u);
+    }
+}
+
 // The plain 256-point rotation (Hadamard, no signs: its own inverse) of heads of 256; one warp per vector, v[0] holds values 4*lane .., v[1] values
 // 128 + 4*lane .. (same operations and order as k_turbo_wht_f32_plain256)
 static __device__ __forceinline__ void amp_rotate256(float4 (&v)[2], const int lane) {
