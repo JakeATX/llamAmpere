@@ -29024,6 +29024,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         !ggml_cuda_kv_tier_bypass_graph(cuda_ctx->device, cgraph)) {   // a rejected batch, OOM cooldown, or repacked Stage 2 runs eagerly
         graph_key = ggml_cuda_graph_get_key(cgraph);
 
+        // GGML_CUDA_GRAPH_SEEN_MS=<n>: a shape counts as seen again only if its last call is no more than n ms ago (0 = any time, default). A new turn of a chat may have
+        // the length of an earlier one, but that says nothing about the next, and a capture costs about 10 ms
+        static const int64_t seen_us = [] { const char * s = getenv("GGML_CUDA_GRAPH_SEEN_MS"); return s ? std::max<int64_t>(atoll(s), 0)*1000 : 0; }();
+        bool seen_long_ago = false;
+        if (seen_us > 0) {
+            const auto it = cuda_ctx->cuda_graphs.find(graph_key);
+            seen_long_ago = it != cuda_ctx->cuda_graphs.end() && ggml_time_us() - it->second->last_used_time > seen_us;
+        }
+
         ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
@@ -29061,7 +29070,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
                 if (!graph->warmup_complete) {
                     // Warmup: need at least 2 calls with no property change on the 2nd call
-                    graph->stable_calls = properties_changed ? 0 : graph->stable_calls + 1;
+                    graph->stable_calls = properties_changed || seen_long_ago ? 0 : graph->stable_calls + 1;
                     if (graph->stable_calls >= warmup_calls - 1) {
                         graph->warmup_complete = true;
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
