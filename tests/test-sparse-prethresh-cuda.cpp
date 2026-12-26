@@ -7,7 +7,10 @@
 //   - =2 (runtime check) gives the same indices
 //   - the scheduler gives the score matrix no memory when fused, and that elided path gives the same indices
 //   - one fused run captured into a CUDA graph and replayed gives the same indices
-// --mode bench: unfused vs fused time, compute buffer size, survivor ratio, fallback rows and agreement per shape.
+// Cases the fused path must decline (below the n_tokens floor, rotated pool outside D 128 with 4/16 heads, n_kv below the
+// floor) check that =1 leaves the unfused results unchanged and the scheduler still allocates the score matrix.
+// --mode bench: unfused vs fused time, compute buffer size, survivor ratio, fallback rows and agreement per shape, then
+// a reserve-only compute buffer comparison at n_kv 262144 x 2048 tokens.
 //
 // Exits 77 when the CUDA backend or an sm_80..sm_89 device is not available.
 
@@ -36,12 +39,14 @@ typedef void (*spt_set_test_t)(int, int, int);
 typedef void (*spt_get_stats_t)(int, uint64_t *, int);
 typedef int  (*spt_capture_test_t)(ggml_backend_t, ggml_tensor *, int);
 typedef int  (*spt_device_ok_t)(int);
+typedef int  (*spt_min_tok_t)(int);
 
 struct spt_api {
     spt_set_test_t     set_test     = nullptr;
     spt_get_stats_t    get_stats    = nullptr;
     spt_capture_test_t capture_test = nullptr;
     spt_device_ok_t    device_ok    = nullptr;
+    spt_min_tok_t      min_tok      = nullptr;
 };
 
 enum dist_t { DIST_GAUSS, DIST_TIES, DIST_SPIKE, DIST_RAMP, DIST_FEW, DIST_LARGE };
@@ -359,14 +364,17 @@ agree_result compare_to_base(const test_case & c, const run_result & f, const ru
 }
 
 struct sched_result {
-    size_t               buf_size = 0;
-    bool                 elided   = false;
+    size_t               buf_size     = 0;
+    size_t               cpu_buf_size = 0;
+    bool                 elided       = false;
     std::vector<int32_t> idx;
 };
 
+enum sched_stage { SCHED_RESERVE, SCHED_ALLOC, SCHED_COMPUTE };
+
 // builds the indexer -> top-k graph on the given inputs through the scheduler (graph_optimize plans the elision)
 bool run_sched(ggml_backend_t be, ggml_backend_t cpu, const spt_api & api, const test_case & c, const direct_graph & in, const int mode,
-        const bool compute, sched_result & r) {
+        const sched_stage stage, sched_result & r) {
     api.set_test(mode, 0, 0);
     ggml_backend_t backends[2] = { be, cpu };
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, false);
@@ -380,12 +388,15 @@ bool run_sched(ggml_backend_t be, ggml_backend_t cpu, const spt_api & api, const
 
     bool ok = ggml_backend_sched_reserve(sched, gf);
     if (ok) {
-        r.buf_size = ggml_backend_sched_get_buffer_size(sched, be);
+        r.buf_size     = ggml_backend_sched_get_buffer_size(sched, be);
+        r.cpu_buf_size = ggml_backend_sched_get_buffer_size(sched, cpu);
     }
-    if (ok && compute) {
+    if (ok && stage != SCHED_RESERVE) {
         ok = ggml_backend_sched_alloc_graph(sched, gf);
         r.elided = ok && L->data == nullptr && L->buffer == nullptr;
-        ok = ok && ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+    }
+    if (ok && stage == SCHED_COMPUTE) {
+        ok = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
         if (ok) {
             r.idx.resize(ggml_nelements(T));
             ggml_backend_tensor_get(T, r.idx.data(), 0, ggml_nbytes(T));
@@ -416,8 +427,11 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
         printf("  FAIL %s: could not build the graph\n", case_name(c).c_str());
         return false;
     }
-    const int64_t n_rows    = (int64_t) c.n_tok*c.ns;
-    const bool    fusable   = c.n_kv >= 4096 && c.K < c.n_kv;
+    const int64_t n_rows  = (int64_t) c.n_tok*c.ns;
+    const bool    tok_ok  = c.n_tok >= api.min_tok(c.NH);
+    const bool    rot_ok  = !c.rot || (c.D == 128 && (c.NH == 4 || c.NH == 16));
+    const bool    kv_ok   = c.n_kv >= 4096 && c.K < c.n_kv;
+    const bool    fusable = tok_ok && rot_ok && kv_ok;
     checker       ck;
 
     run_result base, fused, under, over, checked;
@@ -430,9 +444,14 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
     }
 
     if (!fusable) {
-        ck.expect(fused.stats[3] == 0, "fused below the size floor");
+        sched_result s1;
+        ck.expect(fused.stats[3] == 0, "fused a shape it must decline");
         ck.expect(fused.idx == base.idx, "unfused results changed with =1");
-        printf("  %s %s: not fused (as expected)%s%s\n", ck.ok ? "PASS" : "FAIL", case_name(c).c_str(), ck.ok ? "" : ": ", ck.why.c_str());
+        ck.expect(run_sched(be, cpu, api, c, g, 1, SCHED_ALLOC, s1), "sched =1 alloc failed");
+        ck.expect(!s1.elided, "sched =1 elided the score matrix of a declined shape");
+        const char * why = !tok_ok ? "n_tokens below the floor" : (!rot_ok ? "rotated pool outside D128 NH4/16" : "n_kv below the floor");
+        printf("  %s %s: not fused (%s, min_tok %d)%s%s\n", ck.ok ? "PASS" : "FAIL", case_name(c).c_str(), why, api.min_tok(c.NH),
+                ck.ok ? "" : ": ", ck.why.c_str());
         return ck.ok;
     }
 
@@ -485,8 +504,8 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
 
     // 5. scheduler: no score matrix memory when fused, and the elided path gives the same indices
     sched_result s0, s1;
-    ck.expect(run_sched(be, cpu, api, c, g, 0, false, s0), "sched =0 reserve failed");
-    ck.expect(run_sched(be, cpu, api, c, g, 1, true, s1), "sched =1 run failed");
+    ck.expect(run_sched(be, cpu, api, c, g, 0, SCHED_RESERVE, s0), "sched =0 reserve failed");
+    ck.expect(run_sched(be, cpu, api, c, g, 1, SCHED_COMPUTE, s1), "sched =1 run failed");
     ck.expect(s0.buf_size >= ggml_nbytes(g.L), "sched =0 buffer smaller than the score matrix");
     ck.expect(s1.elided, "sched =1 allocated the score matrix");
     ck.expect(s1.buf_size <= ggml_nbytes(g.T) + 65536, "sched =1 buffer larger than the top-k output");
@@ -518,24 +537,37 @@ std::vector<test_case> parity_cases(const bool quick) {
         //  D   NH  tok ns  n_kv     K     kt    mask rot    dist
         { 128, 64,  64, 1,  16384, 2048,  F16,  0, false, DIST_GAUSS },
         { 128, 32,  32, 1,  65536, 1024,  BF16, 2, false, DIST_GAUSS },
-        { 128, 16,   1, 1,  65536, 2048,  Q8,   2, true,  DIST_GAUSS },
-        { 128,  4,   1, 1,  16384,  512,  Q4,   0, false, DIST_GAUSS },
+        { 128, 16,  16, 1,  65536, 2048,  Q8,   2, true,  DIST_GAUSS },
+        { 128,  4,  16, 1,  16384,  512,  Q4,   0, false, DIST_GAUSS },
         { 256, 16,  16, 1,  32768, 2048,  F16,  4, false, DIST_GAUSS },
-        { 256,  4,   4, 2,  16384,  256,  F32,  0, false, DIST_LARGE },
+        { 256,  4,  16, 2,  16384,  256,  F32,  0, false, DIST_LARGE },
         { 128, 64,  64, 1, 131072, 2048,  F16,  0, false, DIST_SPIKE },
         { 128, 32,  16, 2,  65536, 2048,  F16,  0, false, DIST_TIES },
         { 128, 16,   8, 1,  16384, 2048,  F32,  0, false, DIST_FEW },
         { 128, 64,   4, 1,  32768, 2048,  Q8,   2, false, DIST_FEW },
         { 128,  4, 256, 1,  16384,   64,  BF16, 4, false, DIST_GAUSS },
-        { 128, 32,   2, 1,  32768, 2048,  Q4,   0, true,  DIST_GAUSS },
-        { 128, 16,   4, 1,  16384,    1,  F16,  2, false, DIST_GAUSS },
-        { 128, 64,   2, 2,  16384, 2048,  F16,  2, true,  DIST_RAMP },
-        { 128, 16,   2, 1,   3000,  512,  F16,  0, false, DIST_GAUSS },
+        { 128,  4,  16, 1,  32768, 2048,  Q4,   0, true,  DIST_GAUSS },
+        { 128, 16,   8, 1,  16384,    1,  F16,  2, false, DIST_GAUSS },
+        { 128, 16,   8, 2,  16384, 2048,  F16,  2, true,  DIST_RAMP },
+        { 128,  4,  64, 1,  65536, 2048,  Q8,   2, true,  DIST_SPIKE },
+        { 128, 32,   4, 1,  65536, 2048,  F16,  2, false, DIST_GAUSS },
+        // declined: n_kv below the floor, rotated pool with 32/64 heads, decode and one token below the floor
+        { 128, 16,   8, 1,   3000,  512,  F16,  0, false, DIST_GAUSS },
+        { 128, 32,   4, 1,  32768, 2048,  Q4,   0, true,  DIST_GAUSS },
+        { 128, 64,   4, 2,  16384, 2048,  F16,  2, true,  DIST_RAMP },
+        { 128, 64,   1, 1,  65536, 2048,  F16,  2, false, DIST_GAUSS },
+        { 128, 16,   1, 1,  65536, 2048,  Q8,   2, true,  DIST_GAUSS },
+        { 128,  4,   1, 1,  16384,  512,  Q4,   0, false, DIST_GAUSS },
+        { 256, 16,   1, 1,  32768, 2048,  F16,  4, false, DIST_GAUSS },
+        { 128,  4,  15, 1,  16384, 2048,  Q8,   2, false, DIST_GAUSS },
+        { 128, 16,   7, 1,  16384, 2048,  F16,  2, false, DIST_GAUSS },
+        { 128, 32,   3, 1,  16384, 2048,  F16,  2, false, DIST_GAUSS },
     };
     if (!quick) {
-        v.push_back({ 128, 64,   1, 1, 262144, 2048, Q8,  2, false, DIST_GAUSS });
+        v.push_back({ 128, 64,   4, 1, 262144, 2048, Q8,  2, false, DIST_GAUSS });
         v.push_back({ 128, 64,   8, 1, 262144, 2048, F16, 0, false, DIST_RAMP });
-        v.push_back({ 256, 16,   1, 1, 262144, 2048, F16, 4, false, DIST_SPIKE });
+        v.push_back({ 256, 16,   8, 1, 262144, 2048, F16, 4, false, DIST_SPIKE });
+        v.push_back({ 128,  4,  64, 1, 262144, 2048, Q8,  2, true,  DIST_GAUSS });
     }
     return v;
 }
@@ -554,27 +586,52 @@ double time_ms(ggml_backend_t be, ggml_cgraph * gf, const int iters) {
     return t[iters/2];
 }
 
-bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api & api, const int iters) {
-    struct shape { int D, NH; ggml_type kt; int mask; int64_t n_kv; int n_tok; };
-    std::vector<shape> shapes;
-    for (const int64_t n_kv : { 16384, 32768, 65536, 131072, 262144 }) {
-        for (const int n_tok : { 1, 4, 64 }) {
-            shapes.push_back({ 128, 64, GGML_TYPE_F16, 2, n_kv, n_tok });
-        }
+// compute buffer of the indexer -> top-k graph with =0 and =1, from ggml_backend_sched_reserve only (inputs are allocated,
+// never filled, nothing is computed)
+bool bench_reserve(ggml_backend_t be, ggml_backend_t cpu, const spt_api & api, const test_case & c) {
+    direct_graph g;
+    const ggml_init_params ip = { ggml_tensor_overhead()*8, nullptr, true };
+    g.ctx = ggml_init(ip);
+    g.q = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, c.D, c.NH, c.n_tok, c.ns);
+    g.k = ggml_new_tensor_4d(g.ctx, c.kt, c.D, 1, c.n_kv, c.ns);
+    g.w = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, c.NH, c.n_tok, 1, c.ns);
+    g.m = ggml_new_tensor_4d(g.ctx, GGML_TYPE_I32, c.mask, c.n_tok, 1, 1);
+    g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, be);
+    sched_result s0, s1;
+    if (g.buf == nullptr || !run_sched(be, cpu, api, c, g, 0, SCHED_RESERVE, s0) || !run_sched(be, cpu, api, c, g, 1, SCHED_RESERVE, s1)) {
+        printf("%s: reserve failed\n", case_name(c).c_str());
+        return false;
     }
-    for (const int64_t n_kv : { 32768, 131072, 262144 }) {
-        for (const int n_tok : { 1, 64 }) {
-            shapes.push_back({ 128, 16, GGML_TYPE_Q8_0, 2, n_kv, n_tok });
-        }
-    }
-    shapes.push_back({ 256, 16, GGML_TYPE_F16, 2, 65536, 1 });
-    shapes.push_back({ 256, 16, GGML_TYPE_F16, 2, 65536, 64 });
-    shapes.push_back({ 128, 64, GGML_TYPE_F16, 0, 65536, 64 });
+    const double mib = 1048576.0;
+    printf("reserve-only D%d NH%d %s n_kv %lld tok %d K %d: CUDA buf =0 %.2f MiB, =1 %.2f MiB (CPU buf %.2f / %.2f MiB), "
+            "score matrix %.2f MiB, top-k output %.2f MiB\n", c.D, c.NH, ggml_type_name(c.kt), (long long) c.n_kv, c.n_tok, c.K,
+            s0.buf_size/mib, s1.buf_size/mib, s0.cpu_buf_size/mib, s1.cpu_buf_size/mib,
+            (double) c.n_kv*c.n_tok*c.ns*sizeof(float)/mib, (double) c.K*c.n_tok*c.ns*sizeof(int32_t)/mib);
+    fflush(stdout);
+    return true;
+}
 
-    printf("%-44s %10s %10s %7s %12s %12s %9s %9s %9s\n", "shape (K 2048)", "=0 ms", "=1 ms", "speedup", "=0 buf MiB",
-            "=1 buf MiB", "kept/K", "fb rows", "agree %");
+bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api & api, const int iters) {
+    struct shape { int D, NH; ggml_type kt; int64_t n_kv; int n_tok; };
+    std::vector<shape> shapes;
+    const auto add = [&](const int D, const int NH, const ggml_type kt, const std::vector<int64_t> & kvs, const std::vector<int> & toks) {
+        for (const int64_t n_kv : kvs) {
+            for (const int n_tok : toks) {
+                shapes.push_back({ D, NH, kt, n_kv, n_tok });
+            }
+        }
+    };
+    add(128,  4, GGML_TYPE_Q8_0, { 65536, 131072, 262144 }, { 64, 256 });
+    add(128,  4, GGML_TYPE_F16,  { 65536, 131072, 262144 }, { 64, 256 });
+    add(128, 16, GGML_TYPE_Q8_0, { 65536, 131072, 262144 }, { 64, 256 });
+    add(128, 32, GGML_TYPE_F16,  { 65536, 131072, 262144 }, { 4, 64, 256 });
+    add(128, 64, GGML_TYPE_F16,  { 65536, 131072, 262144 }, { 4, 64, 256 });
+    add(256, 16, GGML_TYPE_F16,  { 65536, 131072 },         { 64 });
+
+    printf("%-44s %5s %10s %10s %7s %12s %12s %9s %9s %9s\n", "shape (K 2048, I32 mask)", "fused", "=0 ms", "=1 ms", "speedup",
+            "=0 buf MiB", "=1 buf MiB", "kept/K", "fb rows", "agree %");
     for (const shape & sh : shapes) {
-        const test_case c = { sh.D, sh.NH, sh.n_tok, 1, sh.n_kv, 2048, sh.kt, sh.mask, false, DIST_GAUSS };
+        const test_case c = { sh.D, sh.NH, sh.n_tok, 1, sh.n_kv, 2048, sh.kt, 2, false, DIST_GAUSS };
         host_data d;
         gen_data(c, 99, d);
         direct_graph g;
@@ -595,19 +652,23 @@ bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api &
         const double t1 = time_ms(be, g.gf, iters);
 
         sched_result s0, s1;
-        run_sched(be, cpu, api, c, g, 0, false, s0);
-        run_sched(be, cpu, api, c, g, 1, false, s1);
+        run_sched(be, cpu, api, c, g, 0, SCHED_RESERVE, s0);
+        run_sched(be, cpu, api, c, g, 1, SCHED_RESERVE, s1);
 
         char name[128];
-        snprintf(name, sizeof(name), "D%d NH%d %s %s n_kv %lld tok %d", c.D, c.NH, ggml_type_name(c.kt),
-                c.mask == 0 ? "F16 mask" : "I32 mask", (long long) c.n_kv, c.n_tok);
+        snprintf(name, sizeof(name), "D%d NH%d %s n_kv %lld tok %d", c.D, c.NH, ggml_type_name(c.kt), (long long) c.n_kv, c.n_tok);
         const double surv = fused.stats[0] > 0 ? (double) fused.stats[1]/(double) fused.stats[0]/c.K : 0.0;
-        printf("%-44s %10.3f %10.3f %6.2fx %12.2f %12.2f %9.2f %4llu/%-4d %9.4f\n", name, t0, t1, t1 > 0.0 ? t0/t1 : 0.0,
-                s0.buf_size/1048576.0, s1.buf_size/1048576.0, surv, (unsigned long long) fused.stats[2], c.n_tok,
+        printf("%-44s %5s %10.3f %10.3f %6.2fx %12.2f %12.2f %9.2f %4llu/%-4d %9.4f\n", name, fused.stats[3] > 0 ? "yes" : "no",
+                t0, t1, t1 > 0.0 ? t0/t1 : 0.0, s0.buf_size/1048576.0, s1.buf_size/1048576.0, surv,
+                (unsigned long long) fused.stats[2], c.n_tok,
                 a.total > 0 ? 100.0*(double) (a.total - a.mismatched)/(double) a.total : 100.0);
         fflush(stdout);
     }
-    return true;
+
+    bool ok = true;
+    ok = bench_reserve(be, cpu, api, { 128, 64, 2048, 1, 262144, 2048, GGML_TYPE_F16,  2, false, DIST_GAUSS }) && ok;
+    ok = bench_reserve(be, cpu, api, { 128,  4, 2048, 1, 262144, 2048, GGML_TYPE_Q8_0, 2, false, DIST_GAUSS }) && ok;
+    return ok;
 }
 
 void set_env(const char * name, const char * value) {
@@ -654,7 +715,9 @@ int main(int argc, char ** argv) {
     api.get_stats    = (spt_get_stats_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_get_stats");
     api.capture_test = (spt_capture_test_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_capture_test");
     api.device_ok    = (spt_device_ok_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_device_ok");
-    if (api.set_test == nullptr || api.get_stats == nullptr || api.capture_test == nullptr || api.device_ok == nullptr) {
+    api.min_tok      = (spt_min_tok_t)      ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_min_tok");
+    if (api.set_test == nullptr || api.get_stats == nullptr || api.capture_test == nullptr || api.device_ok == nullptr ||
+        api.min_tok == nullptr) {
         printf("SKIP: CUDA backend without the sparse pre-threshold test hooks\n");
         return 77;
     }

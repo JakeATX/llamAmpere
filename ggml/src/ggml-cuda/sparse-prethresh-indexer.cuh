@@ -8,6 +8,8 @@
 //
 // GGML_CUDA_SPARSE_PRETHRESH: unset or 1 = on (LLAMA_DEFAULTS=legacy: off), 0 = off,
 // 2 = on and every fused call is checked against the exact path outside CUDA graph capture.
+// Only fuses at n_tokens >= 16 / 8 / 4 for 4 / 16 / 32+ heads (decode keeps the streaming scorers);
+// GGML_CUDA_SPARSE_PRETHRESH_MIN_TOK=<n> overrides that floor for every head count.
 
 // 0 = off, 1 = on, 2 = on + runtime check
 int ggml_cuda_sparse_prethresh_mode();
@@ -28,6 +30,8 @@ void ggml_cuda_sparse_prethresh_run_elided(ggml_backend_cuda_context & ctx, ggml
 //   bias: -1 = follow GGML_CUDA_SPARSE_PRETHRESH_TEST_BIAS, 0 = none, 1 = force every row to underflow, 2 = to overflow
 //   dump: 1 = also write the fused scorer's dense scores into the indexer tensor when it is allocated
 void ggml_backend_cuda_sparse_prethresh_set_test(int mode, int bias, int dump);
+// the smallest n_tokens fused for this head count (GGML_CUDA_SPARSE_PRETHRESH_MIN_TOK or the per-head default)
+int ggml_backend_cuda_sparse_prethresh_min_tok(int n_head);
 // 1 when the fused pipeline can run on this device (NVIDIA sm_80..sm_89 with sm_80+ device code)
 int ggml_backend_cuda_sparse_prethresh_device_ok(int device);
 // stats[0] rows, [1] candidates kept, [2] rows that took the exact fallback, [3] fused calls; reset = 1 zeroes them after reading

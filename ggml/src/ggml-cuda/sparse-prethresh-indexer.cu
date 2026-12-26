@@ -47,6 +47,23 @@ static int spt_bias() {
     return v == 1 || v == 2 ? v : 0;
 }
 
+// Below this many tokens the streaming decode scorers are faster than a part-filled 64-row MMA tile (64/NH tokens)
+static int spt_min_tok(const int n_head) {
+    const int v = spt_env_int("GGML_CUDA_SPARSE_PRETHRESH_MIN_TOK", 0);
+    if (v > 0) {
+        return v;
+    }
+    switch (n_head) {
+        case 4:  return 16;
+        case 16: return 8;
+        default: return 4;
+    }
+}
+
+int ggml_backend_cuda_sparse_prethresh_min_tok(int n_head) {
+    return spt_min_tok(n_head);
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // ordered keys (topk_hist_ord_key): NaN = 0, -inf = SPT_KEY_NINF, every finite score and +inf is above SPT_KEY_NINF
@@ -1165,7 +1182,11 @@ static bool spt_shape_ok(const ggml_tensor * L, const ggml_tensor * T) {
     if (L->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || T->type != GGML_TYPE_I32) {
         return false;
     }
-    if ((D != 128 && D != 256) || (NH != 4 && NH != 16 && NH != 32 && NH != 64) || n_tok < 1 || ns < 1) {
+    if ((D != 128 && D != 256) || (NH != 4 && NH != 16 && NH != 32 && NH != 64) || n_tok < spt_min_tok((int) NH) || ns < 1) {
+        return false;
+    }
+    // the WHT-128 rotated pool exists only for D 128 with 4 or 16 heads (ggml_cuda_lightning_indexer_supported)
+    if ((L->op_params[0] & 1) != 0 && !(D == 128 && (NH == 4 || NH == 16))) {
         return false;
     }
     if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32 &&

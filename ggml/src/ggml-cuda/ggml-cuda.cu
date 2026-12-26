@@ -34089,6 +34089,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_sparse_prethresh_device_ok") == 0) {
         return (void *) ggml_backend_cuda_sparse_prethresh_device_ok;
     }
+    if (strcmp(name, "ggml_backend_cuda_sparse_prethresh_min_tok") == 0) {
+        return (void *) ggml_backend_cuda_sparse_prethresh_min_tok;
+    }
     if (strcmp(name, "ggml_backend_cuda_whole_graph_init") == 0) {
         return (void *) ggml_backend_cuda_whole_graph_init;
     }
