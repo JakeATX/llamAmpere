@@ -4,6 +4,7 @@
 #include "ggml-defaults.h"
 #include "mmvq.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 
@@ -55,11 +56,21 @@ static void amp_me_log(const ggml_tensor * w, const ggml_tensor * ids, const cha
             what, ggml_type_name(w->type), (long long) w->ne[0], (long long) w->ne[1], (long long) ids->ne[0], (long long) w->ne[2]);
 }
 
+// Blocks per group of rows, see amp-me-kernel.cuh. One token never picks an expert twice: all rows of an expert in one go.
+static uint32_t amp_me_group(const int64_t blocks, const int64_t tokens) {
+    static const int group = [] {
+        const char * e = getenv("GGML_CUDA_AMP_ME_GROUP"); // 0: one group
+        return e && *e ? atoi(e) : 16;
+    }();
+    return (uint32_t) (tokens > 1 && group > 0 ? std::min<int64_t>(group, blocks) : blocks);
+}
+
 template <typename C>
 static void amp_me_launch(const amp_me_args & a, const int64_t rows, const int64_t used, const int64_t tokens, const ggml_glu_op glu_op, const float glu_limit,
                           cudaStream_t stream) {
     constexpr int P = 2;
-    const ggml_cuda_kernel_launch_params lp(dim3(rows, used, tokens), dim3(32, P, 1), 0, stream);
+    const uint32_t group = amp_me_group(rows, tokens);
+    const ggml_cuda_kernel_launch_params lp(dim3(group, used*tokens, (rows + group - 1)/group), dim3(32, P, 1), 0, stream);
     if (!a.gate) {
         ggml_cuda_kernel_launch(amp_me_kernel<C, P, 0>, lp, a, glu_op, glu_limit);
     } else if (glu_op == GGML_GLU_OP_SWIGLU) {
@@ -73,7 +84,8 @@ static void amp_me_launch(const amp_me_args & a, const int64_t rows, const int64
 template <typename C>
 static void amp_me_launch_sum(const amp_me_args & a, const int64_t tokens, cudaStream_t stream) {
     constexpr int P = 4, R = 4;
-    const ggml_cuda_kernel_launch_params lp(dim3((a.nrows + R - 1)/R, tokens, 1), dim3(32, P, 1), 0, stream);
+    const uint32_t blocks = (a.nrows + R - 1)/R, group = amp_me_group(blocks, tokens);
+    const ggml_cuda_kernel_launch_params lp(dim3(group, tokens, (blocks + group - 1)/group), dim3(32, P, 1), 0, stream);
     ggml_cuda_kernel_launch(amp_me_sum_kernel<C, P, R>, lp, a);
     CUDA_CHECK(cudaGetLastError());
 }

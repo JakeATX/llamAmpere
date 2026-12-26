@@ -19,16 +19,23 @@ struct amp_me_args {
     int             K, n_used, nrows;
 };
 
-// y_e = W_e h_e, or glu(gate_e h_e) * (up_e h_e): one row of one expert per block. blockIdx = { row, selected expert, token }
+// Order of the blocks: gridDim.x rows of every selected expert of every token, then the next rows. Tokens that picked the same expert read
+// the same rows at nearly the same time, so all but the first find them in the L2 cache.
+
+// y_e = W_e h_e, or glu(gate_e h_e) * (up_e h_e): one row of one expert per block. blockIdx = { row, token and selected expert, group of rows }
 // An expert id below 0 is a route that another device computes: its result is 0.
 template <typename C, int P, int glu>
 __launch_bounds__(32*P, 1)
 static __global__ void amp_me_kernel(const amp_me_args a, const ggml_glu_op glu_op, const float glu_limit) {
-    const int lane = threadIdx.x, warp = threadIdx.y, row = blockIdx.x, e = blockIdx.y;
+    const int lane = threadIdx.x, warp = threadIdx.y, row = blockIdx.z*gridDim.x + blockIdx.x;
+    const int tok = blockIdx.y/a.n_used, e = blockIdx.y - tok*a.n_used;
+    if (row >= a.nrows) {
+        return;
+    }
     const typename C::lane L = C::mk_lane(lane);
     const int nb = a.K/C::qk;
-    const int id = __ldg(a.ids + blockIdx.z*a.ids_stride + e);
-    const char * act = a.act + blockIdx.z*a.act_t + e*a.act_e;
+    const int id = __ldg(a.ids + tok*a.ids_stride + e);
+    const char * act = a.act + tok*a.act_t + e*a.act_e;
     const char * x = a.x + id*a.nb2 + row*a.nb1;
     [[maybe_unused]] const char * g = glu != 0 ? a.gate + id*a.gb2 + row*a.gb1 : nullptr;
     float s = 0.0f;
@@ -71,15 +78,18 @@ static __global__ void amp_me_kernel(const amp_me_args a, const ggml_glu_op glu_
         sg = warp_reduce_sum<32>(sg);
     }
     if (lane == 0) {
-        a.dst[(blockIdx.z*a.n_used + e)*a.ld + row] = glu != 0 ? amp_mv_glu(glu == 1 ? GGML_GLU_OP_SWIGLU : glu_op, s, sg, glu_limit) : s;
+        a.dst[(size_t) blockIdx.y*a.ld + row] = glu != 0 ? amp_mv_glu(glu == 1 ? GGML_GLU_OP_SWIGLU : glu_op, s, sg, glu_limit) : s;
     }
 }
 
-// y = residual + sum over the selected experts of w_e (W_e h_e): R rows per block, the warps share the superblocks of all experts. blockIdx = { rows, token }
+// y = residual + sum over the selected experts of w_e (W_e h_e): R rows per block, the warps share the superblocks of all experts. blockIdx = { rows, token, group of rows }
 template <typename C, int P, int R>
 __launch_bounds__(32*P, 1)
 static __global__ void amp_me_sum_kernel(const amp_me_args a) {
-    const int lane = threadIdx.x, warp = threadIdx.y, row0 = R*blockIdx.x, nrows = a.nrows;
+    const int lane = threadIdx.x, warp = threadIdx.y, row0 = R*(blockIdx.z*gridDim.x + blockIdx.x), nrows = a.nrows;
+    if (row0 >= nrows) {
+        return;
+    }
     const typename C::lane L = C::mk_lane(lane);
     const int nb = a.K/C::qk, n = nb*a.n_used;
     const float res = a.res && warp == 0 && lane < R && row0 + lane < nrows ? a.res[blockIdx.y*a.ld + row0 + lane] : 0.0f;
