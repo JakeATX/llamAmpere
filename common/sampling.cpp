@@ -1133,7 +1133,7 @@ int32_t common_sampler_n_history(const struct common_sampler * gsmpl) {
     }
     const auto & params = gsmpl->params;
     const bool   dry    = params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0;
-    if (all || params.penalty_last_n < 0 || (dry && params.dry_penalty_last_n < 0)) {
+    if (all || params.penalty_last_n < 0 || (dry && params.dry_penalty_last_n < 0) || common_sampler_rtb_hash_enabled()) { // that one counts its tokens
         return -1;
     }
     return std::max({ (int32_t) gsmpl->prev.capacity, params.penalty_last_n, dry ? params.dry_penalty_last_n : 0 });
