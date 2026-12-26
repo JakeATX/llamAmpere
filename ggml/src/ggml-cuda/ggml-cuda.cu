@@ -12142,6 +12142,9 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     if (is_topk_moe && ggml_nrows(cgraph->nodes[node_idx]) <= TOPK_MOE_ROWS_PER_BLOCK) {
         logits_may_alias = cgraph->nodes[node_idx]->src[0];
     }
+    const auto may_alias = [&](const ggml_tensor * src) { // the reshape in front of the ARGSORT of a delayed softmax is the logits too
+        return logits_may_alias && (src == logits_may_alias || (src->op == GGML_OP_RESHAPE && src->src[0] == logits_may_alias));
+    };
 
     for (int i = 0; i < out_count; ++i) {
         const ggml_tensor * dst = cgraph->nodes[out_nodes[i]];
@@ -12154,7 +12157,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
+                if (!src || src->op == GGML_OP_NONE || may_alias(src)) {
                     continue;
                 }
                 // ggml_cast records its destination as src[1]; it is not a read dependency.
@@ -22522,6 +22525,79 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
     return last - i;
 }
 
+// MUL_MAT (F32 router) at node i, an optional ADD of a bias, then the selection on the logits with the softmax over the selected experts only
+// (ARGSORT, VIEW, GET_ROWS, RESHAPE, SOFT_MAX, RESHAPE): one launch with the norm h in front (amp-router.cuh). Returns the number of nodes from i on
+// that are done, 0 if nothing was launched
+static int ggml_cuda_try_amp_router_delayed(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cuda_amp_router_norm & h,
+                                            const ggml_tensor * x, const ggml_tensor * gamma) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    const ggml_tensor * w  = mm->src[0];
+    const ggml_tensor * y  = mm->src[1];
+    const int64_t n_experts = mm->ne[0];
+    if (mm->op != GGML_OP_MUL_MAT || w->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || w->ne[0] != h.K || y->ne[1] != h.n || ggml_nrows(mm) != h.n ||
+            ggml_nrows(w) != n_experts || !ggml_is_contiguous(w) || !ggml_is_contiguous(mm) || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE ||
+            !ggml_cuda_amp_router_fits(h.K, n_experts, h.n) || !ggml_cuda_topk_redux_on(ctx.device) || ctx.curr_stream_no != 0 || !ctx.router_f32_done ||
+            ctx.device != ggml_cuda_get_device() || !w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
+            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return 0;
+    }
+    std::vector<ggml_op> ops;
+    ops.reserve(16);
+    ops.push_back(GGML_OP_MUL_MAT);
+    int j = i + 1;
+    const ggml_tensor * logits = mm;
+    const ggml_tensor * bias   = nullptr;
+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_ADD && cgraph->nodes[j]->src[0] == mm) {
+        logits = cgraph->nodes[j++];
+        bias   = logits->src[1];
+        if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || !ggml_is_vector(bias) || bias->ne[0] != n_experts || logits->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(logits, mm) || !ggml_is_contiguous(logits) || !bias->buffer || !ggml_backend_buffer_is_cuda(bias->buffer)) {
+            return 0;
+        }
+        ops.push_back(GGML_OP_ADD);
+    }
+    // RESHAPE (the rows GET_ROWS reads), then what "//topk-moe" takes for a softmax behind the selection
+    if (j + 6 >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RESHAPE || cgraph->nodes[j]->src[0] != logits || cgraph->nodes[j]->view_offs != 0 ||
+            cgraph->nodes[j + 1]->op != GGML_OP_ARGSORT || cgraph->nodes[j + 1]->src[0] != logits) {
+        return 0;
+    }
+    const int sort = j + 1;
+    ggml_cuda_topk_moe_args args;
+    if (!ggml_cuda_topk_moe_fusion(cgraph, sort, args) || !args.delayed_softmax || args.norm || args.prob_bias || args.scale || args.n_groups != 0 ||
+            ggml_get_op_params_i32(cgraph->nodes[sort], 0) != GGML_SORT_ORDER_DESC) {
+        return 0;
+    }
+    ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_SOFT_MAX, GGML_OP_RESHAPE });
+    const ggml_tensor * ids     = cgraph->nodes[sort + 1];
+    const ggml_tensor * weights = cgraph->nodes[sort + 5];
+    const int out_nodes[2] = { sort + 1, sort + 5 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) || !ggml_cuda_should_use_topk_moe(cgraph->nodes[sort + 4], logits, weights, ids) ||
+            ids->type != GGML_TYPE_I32 || ids->view_offs != 0 || ids->ne[1] != h.n || ids->nb[1] != (size_t) n_experts*sizeof(int32_t) || ids->ne[0] > 32 ||
+            weights->type != GGML_TYPE_F32 || ggml_nelements(weights) != ids->ne[0]*h.n || weights->ne[0] != 1 || weights->ne[1] != ids->ne[0] ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2) || ink_overlap(ids, weights)) {
+        return 0;
+    }
+    // the blocks of the launch read x, gamma, w and the bias and write the normed row in no fixed order
+    for (int n = i; n < i + (int) ops.size(); ++n) {
+        const ggml_tensor * t = cgraph->nodes[n];
+        if (ink_overlap(t, x) || ink_overlap(t, gamma) || ink_overlap(t, y) || ink_overlap(t, w) || (bias && ink_overlap(t, bias))) {
+            return 0;
+        }
+    }
+    if ((uintptr_t) w->data % sizeof(float4) != 0) {
+        return 0;
+    }
+    ggml_cuda_amp_router(h, { (const float *) w->data, (float *) logits->data, (float *) weights->data, (int32_t *) ids->data, (int) ids->ne[0], -INFINITY, 1.0f,
+        nullptr, ctx.router_f32_done, bias ? (const float *) bias->data : nullptr }, (int) n_experts, ctx.stream());
+    ++ctx.fusion_stats.topk_redux;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_ME] norm, router%s and top-k in one launch (first: %s, %d experts, K %lld, top-%d, %d row(s)); GGML_CUDA_AMP_ROUTER=0 keeps them apart\n",
+                bias ? " with bias" : "", w->name, (int) n_experts, (long long) h.K, (int) ids->ne[0], (int) h.n);
+    }
+    return (int) ops.size();
+}
+
 // RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation, and does
 // the F32 router right behind it as well (amp-router.cuh). Returns the number of nodes after i that are done, 0 if nothing was launched
 static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
@@ -22616,6 +22692,13 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
                 return 2 + n_done;
             }
             GGML_ASSERT(n_done == 0);
+        }
+        if (n_router == 0) {
+            const ggml_cuda_amp_router_norm norm = { (const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, n };
+            const int n_done = ggml_cuda_try_amp_router_delayed(ctx, cgraph, i + 2, norm, x, gamma);
+            if (n_done > 0) {
+                return 1 + n_done;
+            }
         }
     }
     const ggml_cuda_amp_pf pf = ggml_cuda_amp_next_read(ctx, lg, i + 2, look_skip_begin, look_skip_end);
@@ -28745,6 +28828,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                                 ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
 
+                            add_alloc_deps(i, i + ops.size());
+                            i += ops.size() - 1;
+                            matched_topk = true;
+                        }
+                    } else if (!args.norm && !args.prob_bias) { // as the fusion: softmax over the selected experts
+                        ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_SOFT_MAX, GGML_OP_RESHAPE });
+                        const int out_nodes[2] = { i + 1, i + 5 };
+                        if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                                ggml_cuda_should_use_topk_moe(cgraph->nodes[i + 4], logits, cgraph->nodes[i + 5], cgraph->nodes[i + 1])) {
                             add_alloc_deps(i, i + ops.size());
                             i += ops.size() - 1;
                             matched_topk = true;

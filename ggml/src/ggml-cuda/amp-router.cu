@@ -88,7 +88,7 @@ static __global__ void __launch_bounds__(AMP_ROUTER_BLOCK) amp_router_kernel(con
             t.x += part[i][tid].x;
             t.y += part[i][tid].y;
         }
-        a.r.logits[tid*n_experts + row] = t.x*rsqrtf(t.y/K + a.h.eps);
+        a.r.logits[tid*n_experts + row] = t.x*rsqrtf(t.y/K + a.h.eps) + (a.r.logit_bias ? a.r.logit_bias[row] : 0.0f);
     }
     __syncthreads();
     if (tid == 0) {
@@ -116,7 +116,7 @@ static __global__ void __launch_bounds__(AMP_ROUTER_BLOCK) amp_router_kernel(con
 }
 
 bool ggml_cuda_amp_router_fits(const int64_t K, const int64_t n_experts, const int64_t n) {
-    return K % 128 == 0 && K >= 256 && K <= 16*AMP_ROUTER_BLOCK && (n_experts == 64 || n_experts == 128 || n_experts == 256) && n >= 1 && n <= 4;
+    return K % 32 == 0 && K >= 256 && K <= 16*AMP_ROUTER_BLOCK && (n_experts == 32 || n_experts == 64 || n_experts == 128 || n_experts == 256) && n >= 1 && n <= 4;
 }
 
 template <int n_experts, int ncols>
@@ -142,8 +142,11 @@ static void amp_router_launch_n(const amp_router_kargs & a, cudaStream_t stream)
 
 void ggml_cuda_amp_router(const ggml_cuda_amp_router_norm & h, const ggml_cuda_amp_router_args & r, const int n_experts, cudaStream_t stream) {
     GGML_ASSERT(ggml_cuda_amp_router_fits(h.K, n_experts, h.n));
-    const amp_router_kargs a = { h, r, *r.config, ggml_cuda_amp_act_bytes(h.fmt, h.K) };
+    topk_moe_config delayed = {};
+    delayed.delayed_softmax = true;
+    const amp_router_kargs a = { h, r, r.config ? *r.config : delayed, ggml_cuda_amp_act_bytes(h.fmt, h.K) };
     switch (n_experts) {
+        case 32:  amp_router_launch_n< 32>(a, stream); break;
         case 64:  amp_router_launch_n< 64>(a, stream); break;
         case 128: amp_router_launch_n<128>(a, stream); break;
         default:  amp_router_launch_n<256>(a, stream); break;

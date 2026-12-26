@@ -299,7 +299,7 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
                 a.stride_row != w->ne[0] || (uintptr_t) a.w % sizeof(float4) != 0) {
             return false;
         }
-        ggml_cuda_amp_router(*t_router_norm, { a.w, a.logits, a.weights, a.ids, a.n_expert_used, a.clamp_val, a.scale_val, &a.config, a.done }, n_experts, ctx.stream());
+        ggml_cuda_amp_router(*t_router_norm, { a.w, a.logits, a.weights, a.ids, a.n_expert_used, a.clamp_val, a.scale_val, &a.config, a.done, nullptr }, n_experts, ctx.stream());
         t_router_norm_done = true;
         ++ctx.fusion_stats.router_f32;
         ++ctx.fusion_stats.topk_redux;
