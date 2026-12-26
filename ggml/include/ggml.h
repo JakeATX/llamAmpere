@@ -611,6 +611,9 @@ extern "C" {
 
         GGML_OP_GUMBEL_SAMPLE, // [SAMPLER-SPLIT-GUMBEL] categorical sample per row via Gumbel-max, appended last (RPC ids do not move)
 
+        GGML_OP_MUL_MAT_HILO,    // [HILO] row-split weight (.hi/.lo tiers + row_perm scatter), appended last (RPC ids do not move)
+        GGML_OP_MUL_MAT_HILO_ID, // [HILO] routed-expert form of GGML_OP_MUL_MAT_HILO
+
         GGML_OP_COUNT,
     };
 
@@ -1696,6 +1699,35 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // [HILO] row-split matrix multiplication: the rows of one logical weight stored as two tiers in their own types,
+    // w_hi [K, M_hi, ne2, ne3] and w_lo [K, M_lo, ne2, ne3], plus row_perm I32 [M_hi + M_lo] mapping packed row p
+    // (tier rows laid end to end) to logical output row row_perm[p] (-1: padding row, never written).
+    // result: F32 [m_logical, x->ne[1], x->ne[2], x->ne[3]]; m_logical <= 0 means M_hi + M_lo
+    // flags: GGML_HILO_FLAG_* (hints only, the result does not depend on them)
+    #define GGML_HILO_FLAG_FP32_ACC 1
+    #define GGML_HILO_FLAG_SORTED   2
+    GGML_API struct ggml_tensor * ggml_mul_mat_hilo(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w_hi,
+            struct ggml_tensor  * w_lo,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * row_perm,
+            int32_t               m_logical,
+            int32_t               flags);
+
+    // [HILO] routed-expert form: w_hi [K, M_hi, E], w_lo [K, M_lo, E], x [K, ne1 (1 or n_used), T], ids I32 [n_used, T]
+    // (< 0: the slot is skipped and its result rows are 0), row_perm I32 [M_hi + M_lo] (shared by all experts) or
+    // [M_hi + M_lo, E] (one map per expert). result: F32 [m_logical, n_used, T]
+    GGML_API struct ggml_tensor * ggml_mul_mat_hilo_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w_hi,
+            struct ggml_tensor  * w_lo,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * row_perm,
+            int32_t               m_logical,
+            int32_t               flags);
 
     // indirect matrix multiplication with optional quantization scales
     // scale_weight: F32, [1], [n_as] or [n_out, n_as], selected by ids
@@ -3992,6 +4024,8 @@ extern "C" {
     GGML_API void                 ggml_graph_cpy       (struct ggml_cgraph * src, struct ggml_cgraph * dst);
     GGML_API void                 ggml_graph_reset     (struct ggml_cgraph * cgraph); // set regular grads + optimizer momenta to 0, set loss grad to 1
     GGML_API void                 ggml_graph_clear     (struct ggml_cgraph * cgraph);
+    // rebuild the leaf list, hash set and use counts from the current nodes (same order) after their sources were edited in place
+    GGML_API void                 ggml_graph_rebuild   (struct ggml_cgraph * cgraph);
 
     GGML_API int                   ggml_graph_size   (struct ggml_cgraph * cgraph);
     GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
