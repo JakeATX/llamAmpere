@@ -47,14 +47,16 @@
 #define DP_X86 1
 #include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__clang__)
-// MSVC accepts every intrinsic without a per-function target; the AVX-512 paths still run only after the CPUID check
+// MSVC accepts every intrinsic without a per-function target; noinline keeps the SIMD bodies behind the CPUID check in the dispatchers
 #include <intrin.h>
-#define DP_TGT_AVX2
-#define DP_TGT_AVX512
+#define DP_TGT_AVX2   __declspec(noinline)
+#define DP_TGT_AVX512 __declspec(noinline)
+#define DP_INL_AVX2
 #else
 #include <cpuid.h>
 #define DP_TGT_AVX2   __attribute__((target("avx2,fma")))
 #define DP_TGT_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
+#define DP_INL_AVX2   DP_TGT_AVX2
 #endif
 #else
 #define DP_X86 0
@@ -910,7 +912,7 @@ static inline void dp_aif25_extract_t(int t, const uint32_t rp[10], uint32_t f[4
 }
 
 #if DP_X86
-DP_TGT_AVX2
+DP_INL_AVX2
 static inline void dp_aif25_decode_128_avx2(const uint32_t rp[10], __m256i w_out[4]) {
     const __m256i v_mul    = _mm256_set1_epi32((int) AIF25_V3_IH3_MUL);
     const __m256i v_sh     = _mm256_setr_epi32(0, 5, 10, 15, 0, 5, 10, 15);
