@@ -5303,7 +5303,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 // 2 = on for every width it supports, PARW included; draft = mode 1 restricted to DFlash/DSpine draft and KV-inject
 // graphs (target model weights stay untouched so target logits remain bit-identical); draftx = bit-exact row-parallel
 // Q4_K/Q6_K MMQ restricted to DFlash/DSpine draft/inject graphs on widths baseline routes to MMQ (matches regular MMQ
-// to 0 ULP, leaving n<=4 on MMVQ); 0 or LLAMA_DEFAULTS=legacy = off (the pre-merge routes). Not set: Ampere, target and draft graphs, the K-quant,
+// to 0 ULP, leaving n<=4 on MMVQ), target graphs keep the not-set default; 0 or LLAMA_DEFAULTS=legacy = off (the pre-merge routes). Not set: Ampere, target and draft graphs, the K-quant,
 // IQ3_S and IQ4_NL widths of ggml_cuda_mmq_few_default, as in upstream; Q8_0 and IQ4_XS keep the fork's own kernels.
 // GGML_CUDA_MMQ_EXACT: 0 (default) = off; 1 = bit-exact row-parallel Q4_K/Q6_K MMQ on ROUTE_MMQ (e.g. target output.weight
 // at n=5..8); 2 = same plus on-GPU bit-exact self-check against regular MMQ (traps on any 1-bit mismatch).
@@ -5549,12 +5549,21 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
         // [G15 VERIFY-MMA] opt-in, target graphs only, 2..16 plain columns; explicit few-row / exact modes always win
         // [G15 DRAFT-MMA] opt-in, the same kernel and widths on draft-tagged graphs
         const bool take = g_cuda_graph_is_draft ? g15_draft_mma_applies(src0->type, cc) : g15_verify_mma_applies(src0->type, cc);
-        return take && ggml_cuda_mmq_exact_mode() == 0 &&
-            ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override());
+        if (take && ggml_cuda_mmq_exact_mode() == 0 && ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override())) {
+            return true;
+        }
+        // above the G15 16-column cap (LLAMA_G15_FEW_MAX not set) the not-set default still applies, up to its 24 columns
+        static const bool g15_few_max_set = [] {
+            const char * e = getenv("LLAMA_G15_FEW_MAX");
+            return e != nullptr && *e != '\0';
+        }();
+        return mode == -1 && g15_active && !g15_few_max_set && src1->ne[1] > 16 && ggml_cuda_mmq_few_default(src0, src1, cc);
     }
     if (mode == 4) {
-        return g_cuda_graph_is_draft &&
-            !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
+        if (!g_cuda_graph_is_draft) {
+            return ggml_cuda_mmq_few_default(src0, src1, cc);
+        }
+        return !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
             ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts =*/ 0) &&
             ggml_cuda_should_use_mmq_few_exact(src0, src1, dst, cc);
     }
