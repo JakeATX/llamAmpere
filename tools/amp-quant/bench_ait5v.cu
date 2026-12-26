@@ -27,6 +27,18 @@ extern void ggml_cuda_ait5v_mul_mat_raw(
         const uint8_t * W, const int8_t * Xq, const float * Xd, const float * Xs,
         float * Y, int64_t M, int64_t N, int64_t K, int64_t ldy,
         int mode, cudaStream_t stream);
+// ggml/src/ggml-cuda/ait5v-igemm.cu and ait5v-glu.cu
+extern void ggml_cuda_ait5v_igemm_raw(
+        const uint8_t * W, void * D, size_t D_bytes,
+        const int8_t * Xq, const float * Xd, const float * Xs,
+        float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
+        cudaStream_t stream);
+extern void ggml_cuda_ait5v_mm_small(
+        const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
+        int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, cudaStream_t stream);
+extern void ggml_cuda_ait5v_glu_small(
+        const uint8_t * Wg, const uint8_t * Wu, float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
+        const int8_t * Xq, const float * Xd, const float * Xs, int glu_op, float alpha, float limit, cudaStream_t stream);
 
 static inline float bf16_to_f32(uint16_t b) {
     uint32_t u = ((uint32_t) b) << 16;
@@ -425,6 +437,264 @@ static void run_glimmer_real_weights(const char * gguf_path) {
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// Exact-identity checks of the grouped / fused-GLU / IGEMM paths against the original kernels
+// -------------------------------------------------------------------------------------------------
+
+// random AIT5V bytes with finite fp16 row scales sized so outputs stay O(1) for N(0,1) activations
+static std::vector<uint8_t> random_ait5v(int64_t M, int64_t K, std::mt19937 & rng) {
+    const int64_t n_blk = K / AIT5V_BLOCK_K;
+    std::vector<uint8_t> W((size_t) (M / 16) * (size_t) n_blk * AIT5V_BLOCK_BYTES);
+    for (size_t i = 0; i + 4 <= W.size(); i += 4) {
+        const uint32_t v = rng();
+        std::memcpy(&W[i], &v, 4);
+    }
+    std::uniform_real_distribution<float> ud(0.75f, 1.25f);
+    const float base = 1.0f / (68.0f * std::sqrt((float) K));
+    for (int64_t b = 0; b < (M / 16) * n_blk; ++b) {
+        ggml_fp16_t * sc = reinterpret_cast<ggml_fp16_t *>(&W[(size_t) b * AIT5V_BLOCK_BYTES]);
+        for (int r = 0; r < 16; ++r) {
+            sc[r] = ggml_fp32_to_fp16(base * ud(rng));
+        }
+    }
+    return W;
+}
+
+struct dev_act {
+    float  * X  = nullptr;
+    int8_t * Xq = nullptr;
+    float  * Xd = nullptr;
+    float  * Xs = nullptr;
+    dev_act(const std::vector<float> & x, int64_t N, int64_t K) {
+        check_cuda(cudaMalloc(&X,  x.size() * sizeof(float)), "act X");
+        check_cuda(cudaMalloc(&Xq, (size_t) N * (size_t) K), "act Xq");
+        check_cuda(cudaMalloc(&Xd, (size_t) N * (size_t) (K / 256) * sizeof(float)), "act Xd");
+        check_cuda(cudaMalloc(&Xs, (size_t) N * (size_t) (K / 256) * sizeof(float)), "act Xs");
+        check_cuda(cudaMemcpy(X, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "act cpy");
+        ggml_cuda_ait5v_prep_q8(X, N, K, Xq, Xd, Xs, nullptr);
+    }
+    ~dev_act() { cudaFree(X); cudaFree(Xq); cudaFree(Xd); cudaFree(Xs); }
+};
+
+static std::vector<float> random_x(int64_t N, int64_t K, bool adversarial, std::mt19937 & rng) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> X((size_t) N * (size_t) K);
+    for (float & v : X) v = adversarial ? (2.5f + 0.02f * nd(rng)) : nd(rng);
+    return X;
+}
+
+static uint8_t * to_dev(const std::vector<uint8_t> & h) {
+    uint8_t * d = nullptr;
+    check_cuda(cudaMalloc(&d, h.size()), "to_dev malloc");
+    check_cuda(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice), "to_dev cpy");
+    return d;
+}
+
+static std::vector<float> from_dev(const float * d, size_t n) {
+    std::vector<float> h(n);
+    check_cuda(cudaDeviceSynchronize(), "sync");
+    check_cuda(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost), "from_dev cpy");
+    return h;
+}
+
+// number of bitwise-different floats
+static size_t count_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    size_t bad = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        bad += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
+    }
+    return bad;
+}
+
+static bool check_igemm_exact(int64_t M, int64_t K, int64_t N, bool adversarial, size_t d_bytes, std::mt19937 & rng) {
+    const std::vector<uint8_t> Wh = random_ait5v(M, K, rng);
+    uint8_t * W = to_dev(Wh);
+    dev_act x(random_x(N, K, adversarial, rng), N, K);
+    float * Y0 = nullptr, * Y1 = nullptr;
+    void * D = nullptr;
+    check_cuda(cudaMalloc(&Y0, (size_t) N * (size_t) M * sizeof(float)), "Y0");
+    check_cuda(cudaMalloc(&Y1, (size_t) N * (size_t) M * sizeof(float)), "Y1");
+    check_cuda(cudaMalloc(&D, d_bytes), "D");
+    ggml_cuda_ait5v_mul_mat_raw(W, x.Xq, x.Xd, x.Xs, Y0, M, N, K, M, 0, nullptr);
+    check_cuda(cudaMemset(Y1, 0xFF, (size_t) N * (size_t) M * sizeof(float)), "Y1 poison");
+    ggml_cuda_ait5v_igemm_raw(W, D, d_bytes, x.Xq, x.Xd, x.Xs, Y1, M, M, N, K, nullptr);
+    const std::vector<float> h0 = from_dev(Y0, (size_t) N * (size_t) M);
+    const std::vector<float> h1 = from_dev(Y1, (size_t) N * (size_t) M);
+    const size_t bad = count_diff(h0, h1);
+    printf("  IGEMM vs prefill_imma %5lldx%-5lld N=%-4lld %s strips<=%zu MiB | %zu / %zu differ %s\n",
+           (long long) M, (long long) K, (long long) N, adversarial ? "(adversarial)" : "(normal)     ",
+           d_bytes >> 20, bad, h0.size(), bad == 0 ? "PASS" : "FAIL");
+    cudaFree(W); cudaFree(Y0); cudaFree(Y1); cudaFree(D);
+    return bad == 0;
+}
+
+// grouped launch over members of one activation vs one original launch per member
+static bool check_group_exact(const std::vector<int64_t> & Ms, int64_t K, int64_t N, std::mt19937 & rng) {
+    const int n = (int) Ms.size();
+    std::vector<uint8_t *> W(n);
+    std::vector<float *> Y0(n), Y1(n);
+    std::vector<int64_t> ldy(Ms);
+    for (int i = 0; i < n; ++i) {
+        W[i] = to_dev(random_ait5v(Ms[i], K, rng));
+        check_cuda(cudaMalloc(&Y0[i], (size_t) N * (size_t) Ms[i] * sizeof(float)), "gY0");
+        check_cuda(cudaMalloc(&Y1[i], (size_t) N * (size_t) Ms[i] * sizeof(float)), "gY1");
+    }
+    dev_act x(random_x(N, K, false, rng), N, K);
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_ait5v_mul_mat_raw(W[i], x.Xq, x.Xd, x.Xs, Y0[i], Ms[i], N, K, Ms[i], 0, nullptr);
+    }
+    std::vector<const uint8_t *> Wc(W.begin(), W.end());
+    ggml_cuda_ait5v_mm_small(Wc.data(), Y1.data(), ldy.data(), Ms.data(), n, N, K, x.Xq, x.Xd, x.Xs, nullptr);
+    size_t bad = 0, tot = 0;
+    for (int i = 0; i < n; ++i) {
+        const std::vector<float> h0 = from_dev(Y0[i], (size_t) N * (size_t) Ms[i]);
+        const std::vector<float> h1 = from_dev(Y1[i], (size_t) N * (size_t) Ms[i]);
+        bad += count_diff(h0, h1);
+        tot += h0.size();
+        cudaFree(W[i]); cudaFree(Y0[i]); cudaFree(Y1[i]);
+    }
+    printf("  group(%d) vs separate  K=%-5lld N=%-2lld M0=%-5lld       | %zu / %zu differ %s\n",
+           n, (long long) K, (long long) N, (long long) Ms[0], bad, tot, bad == 0 ? "PASS" : "FAIL");
+    return bad == 0;
+}
+
+static float host_glu(int op, float g, float u) {
+    if (op == 0) {
+        return g / (1.0f + std::exp(-g)) * u;
+    }
+    const float c = 0.79788456080286535587989211986876f;
+    return 0.5f * g * (1.0f + std::tanh(c * g * (1.0f + 0.044715f * g * g))) * u;
+}
+
+// fused GLU vs the original gate / up launches + host GLU (host expf / tanhf differ by ulps)
+static bool check_glu_raw(int64_t M, int64_t K, int64_t N, int op, std::mt19937 & rng) {
+    uint8_t * Wg = to_dev(random_ait5v(M, K, rng));
+    uint8_t * Wu = to_dev(random_ait5v(M, K, rng));
+    dev_act x(random_x(N, K, false, rng), N, K);
+    float * Yg = nullptr, * Yu = nullptr, * Yf = nullptr;
+    const size_t ny = (size_t) N * (size_t) M;
+    check_cuda(cudaMalloc(&Yg, ny * sizeof(float)), "Yg");
+    check_cuda(cudaMalloc(&Yu, ny * sizeof(float)), "Yu");
+    check_cuda(cudaMalloc(&Yf, ny * sizeof(float)), "Yf");
+    ggml_cuda_ait5v_mul_mat_raw(Wg, x.Xq, x.Xd, x.Xs, Yg, M, N, K, M, 0, nullptr);
+    ggml_cuda_ait5v_mul_mat_raw(Wu, x.Xq, x.Xd, x.Xs, Yu, M, N, K, M, 0, nullptr);
+    ggml_cuda_ait5v_glu_small(Wg, Wu, Yf, M, M, N, K, x.Xq, x.Xd, x.Xs, op, 1.702f, 7.0f, nullptr);
+    const std::vector<float> g = from_dev(Yg, ny), u = from_dev(Yu, ny), f = from_dev(Yf, ny);
+    double max_rel = 0.0;
+    for (size_t i = 0; i < ny; ++i) {
+        const double ref = host_glu(op, g[i], u[i]);
+        max_rel = std::max(max_rel, std::fabs((double) f[i] - ref) / std::max(1e-3, std::fabs(ref)));
+    }
+    const bool ok = max_rel < 1e-5;
+    printf("  fused %s vs gate/up   %5lldx%-5lld N=%-2lld        | max_rel=%.3g %s\n",
+           op == 0 ? "SwiGLU" : "GeGLU ", (long long) M, (long long) K, (long long) N, max_rel, ok ? "PASS" : "FAIL");
+    cudaFree(Wg); cudaFree(Wu); cudaFree(Yg); cudaFree(Yu); cudaFree(Yf);
+    return ok;
+}
+
+// graph: {gate, up, GLU} fused (default) vs the same graph with gate marked as output (no fusion); bitwise
+static bool check_glu_graph(ggml_backend_t backend, int64_t M, int64_t K, int64_t N, bool geglu, std::mt19937 & rng) {
+    const std::vector<uint8_t> wg = random_ait5v(M, K, rng), wu = random_ait5v(M, K, rng);
+    const std::vector<float> X = random_x(N, K, false, rng);
+    std::vector<float> out[2];
+    for (int pass = 0; pass < 2; ++pass) {
+        struct ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * tWg = ggml_new_tensor_2d(ctx, GGML_TYPE_AIT5V_U2_512, K, M);
+        ggml_tensor * tWu = ggml_new_tensor_2d(ctx, GGML_TYPE_AIT5V_U2_512, K, M);
+        ggml_tensor * tX  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * tg  = ggml_mul_mat(ctx, tWg, tX);
+        ggml_tensor * tu  = ggml_mul_mat(ctx, tWu, tX);
+        ggml_tensor * tY  = geglu ? ggml_geglu_split(ctx, tg, tu) : ggml_swiglu_split(ctx, tg, tu);
+        if (pass == 1) {
+            ggml_set_output(tg);
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(tWg, wg.data(), 0, wg.size());
+        ggml_backend_tensor_set(tWu, wu.data(), 0, wu.size());
+        ggml_backend_tensor_set(tX, X.data(), 0, X.size() * sizeof(float));
+        struct ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, tY);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return false;
+        }
+        out[pass].resize((size_t) N * (size_t) M);
+        ggml_backend_tensor_get(tY, out[pass].data(), 0, out[pass].size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    const size_t bad = count_diff(out[0], out[1]);
+    printf("  graph %s fused vs unfused %5lldx%-5lld N=%-2lld    | %zu / %zu differ %s\n",
+           geglu ? "GeGLU " : "SwiGLU", (long long) M, (long long) K, (long long) N, bad, out[0].size(), bad == 0 ? "PASS" : "FAIL");
+    return bad == 0;
+}
+
+// graph: q / k / v MUL_MATs of one activation (grouped launch, shared prep) vs one original launch per member; bitwise
+static bool check_qkv_graph(ggml_backend_t backend, const int64_t (&Ms)[3], int64_t K, int64_t N, std::mt19937 & rng) {
+    std::vector<uint8_t> wh[3];
+    for (int i = 0; i < 3; ++i) wh[i] = random_ait5v(Ms[i], K, rng);
+    const std::vector<float> X = random_x(N, K, false, rng);
+
+    struct ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+    struct ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tX = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_tensor * tW[3], * tY[3];
+    for (int i = 0; i < 3; ++i) tW[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_AIT5V_U2_512, K, Ms[i]);
+    for (int i = 0; i < 3; ++i) tY[i] = ggml_mul_mat(ctx, tW[i], tX);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    for (int i = 0; i < 3; ++i) ggml_backend_tensor_set(tW[i], wh[i].data(), 0, wh[i].size());
+    ggml_backend_tensor_set(tX, X.data(), 0, X.size() * sizeof(float));
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    for (int i = 0; i < 3; ++i) ggml_build_forward_expand(gf, tY[i]);
+    const bool ran = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    std::vector<float> got[3];
+    for (int i = 0; i < 3 && ran; ++i) {
+        got[i].resize((size_t) N * (size_t) Ms[i]);
+        ggml_backend_tensor_get(tY[i], got[i].data(), 0, got[i].size() * sizeof(float));
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    if (!ran) {
+        return false;
+    }
+
+    dev_act x(X, N, K);
+    size_t bad = 0, tot = 0;
+    for (int i = 0; i < 3; ++i) {
+        uint8_t * W = to_dev(wh[i]);
+        float * Y = nullptr;
+        check_cuda(cudaMalloc(&Y, (size_t) N * (size_t) Ms[i] * sizeof(float)), "qkv Y");
+        ggml_cuda_ait5v_mul_mat_raw(W, x.Xq, x.Xd, x.Xs, Y, Ms[i], N, K, Ms[i], 0, nullptr);
+        const std::vector<float> ref = from_dev(Y, (size_t) N * (size_t) Ms[i]);
+        bad += count_diff(ref, got[i]);
+        tot += ref.size();
+        cudaFree(W); cudaFree(Y);
+    }
+    printf("  graph q/k/v %lld/%lld/%lld K=%-5lld N=%-4lld vs separate   | %zu / %zu differ %s\n",
+           (long long) Ms[0], (long long) Ms[1], (long long) Ms[2], (long long) K, (long long) N, bad, tot, bad == 0 ? "PASS" : "FAIL");
+    return bad == 0;
+}
+
+template <typename F>
+static double time_ms(F && f, int warmup, int iters) {
+    for (int i = 0; i < warmup; ++i) f();
+    check_cuda(cudaDeviceSynchronize(), "time sync");
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    cudaEventRecord(e0);
+    for (int i = 0; i < iters; ++i) f();
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, e0, e1);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    return (double) ms / (double) iters;
+}
+
 int main(int argc, char ** argv) {
     const char * glimmer_path = (argc > 1) ? argv[1] : "/mnt/data/glim15_factory_in/dflash-Muse-Glimmer-1.5-30B-BF16.gguf";
 
@@ -566,12 +836,56 @@ int main(int argc, char ** argv) {
     }
 
     // -------------------------------------------------------------------------
+    // [3b] Bit-exact identity of the IGEMM / grouped / fused-GLU paths vs the original kernels
+    // -------------------------------------------------------------------------
+    printf("\n[3b] Bit-exact identity vs the original kernels (Muse Glimmer 1.5 30B shapes):\n");
+    {
+        std::mt19937 xr(9090u);
+        bool ok = true;
+        const size_t big = (size_t) 48 << 20;
+        for (int64_t n : { 17LL, 32LL, 64LL, 128LL, 137LL, 256LL, 513LL, 2048LL }) {
+            ok &= check_igemm_exact(1040, 2048, n, false, big, xr);
+        }
+        ok &= check_igemm_exact(1040, 2048, 137, true, big, xr);
+        ok &= check_igemm_exact(1040, 2048, 513, true, big, xr);
+        ok &= check_igemm_exact(1040, 2048, 513, false, (size_t) 3 * 128 * 2048, xr);   // 3 strips
+        ok &= check_igemm_exact(4096, 6656, 2048, false, big, xr);
+        ok &= check_igemm_exact(6656, 19968, 256, false, big, xr);
+
+        const std::vector<int64_t> qkv = { 4096, 256, 256 };
+        for (int64_t n : { 1LL, 2LL, 4LL, 8LL, 9LL, 16LL }) {
+            ok &= check_group_exact(qkv, 6656, n, xr);
+        }
+        for (int64_t n : { 1LL, 8LL, 16LL }) {
+            ok &= check_group_exact({ 6656 }, 4096, n, xr);
+        }
+        for (int op : { 0, 1 }) {
+            for (int64_t n : { 1LL, 4LL, 8LL, 16LL }) {
+                ok &= check_glu_raw(2048, 6656, n, op, xr);
+            }
+        }
+        for (bool geglu : { false, true }) {
+            for (int64_t n : { 1LL, 8LL, 16LL }) {
+                ok &= check_glu_graph(backend, 2048, 6656, n, geglu, xr);
+            }
+        }
+        const int64_t qkv3[3] = { 4096, 256, 256 };
+        for (int64_t n : { 1LL, 8LL, 16LL, 64LL, 256LL }) {
+            ok &= check_qkv_graph(backend, qkv3, 6656, n, xr);
+        }
+        if (!ok) {
+            fprintf(stderr, "FAIL: [3b] bit-exact identity\n");
+            return 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // [4] Real RTX 3090 Kernel Throughput Benchmark
     // -------------------------------------------------------------------------
     printf("\n[4] Kernel Throughput Benchmark (mode=0 u8xs8 vs mode=1 s8xs8+XOR vs AIT5_U vs AIT4_U2_512):\n");
     struct Shape { int64_t M, K; };
-    const Shape shapes[] = { { 4096, 4096 }, { 12288, 4096 }, { 4096, 14336 } };
-    const int64_t bench_ns[] = { 1, 8, 256 };
+    const Shape shapes[] = { { 19968, 6656 }, { 6656, 19968 }, { 4096, 6656 }, { 256, 6656 }, { 6656, 4096 } };
+    const int64_t bench_ns[] = { 1, 8, 256, 2048 };
 
     for (const Shape & sh : shapes) {
         const size_t w5v_b = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, sh.M, sh.K);
@@ -583,14 +897,17 @@ int main(int argc, char ** argv) {
         float * d_Xd = nullptr, * d_Xs = nullptr, * d_Y = nullptr;
         check_cuda(cudaMalloc(&d_W, w5v_b), "b malloc W");
         check_cuda(cudaMemset(d_W, 0x3C, w5v_b), "b memset W");
-        check_cuda(cudaMalloc(&d_Xq, 256 * (size_t) sh.K), "b malloc Xq");
-        check_cuda(cudaMemset(d_Xq, 0x11, 256 * (size_t) sh.K), "b memset Xq");
-        check_cuda(cudaMalloc(&d_Xd, 256 * (size_t) (sh.K / 256) * sizeof(float)), "b malloc Xd");
-        check_cuda(cudaMalloc(&d_Xs, 256 * (size_t) (sh.K / 256) * sizeof(float)), "b malloc Xs");
-        check_cuda(cudaMalloc(&d_Y,  256 * (size_t) sh.M * sizeof(float)), "b malloc Y");
+        check_cuda(cudaMalloc(&d_Xq, 2048 * (size_t) sh.K), "b malloc Xq");
+        check_cuda(cudaMemset(d_Xq, 0x11, 2048 * (size_t) sh.K), "b memset Xq");
+        check_cuda(cudaMalloc(&d_Xd, 2048 * (size_t) (sh.K / 256) * sizeof(float)), "b malloc Xd");
+        check_cuda(cudaMalloc(&d_Xs, 2048 * (size_t) (sh.K / 256) * sizeof(float)), "b malloc Xs");
+        check_cuda(cudaMalloc(&d_Y,  2048 * (size_t) sh.M * sizeof(float)), "b malloc Y");
+        void * d_D = nullptr;
+        const size_t d_bytes = std::min((size_t) 48 << 20, (size_t) ((sh.M + 127) / 128) * 128 * (size_t) sh.K);
+        check_cuda(cudaMalloc(&d_D, d_bytes), "b malloc D");
 
         for (int64_t n : bench_ns) {
-            const int iters = (n == 256) ? 30 : 80;
+            const int iters = (n >= 2048) ? 10 : (n == 256) ? 30 : 80;
             const double raw0_ms = bench_raw_mode_ms(d_W, d_Xq, d_Xd, d_Xs, d_Y, sh.M, n, sh.K, 0, 10, iters);
             const double raw1_ms = bench_raw_mode_ms(d_W, d_Xq, d_Xd, d_Xs, d_Y, sh.M, n, sh.K, 1, 10, iters);
             const double e2e_5v  = bench_ggml_mul_mat_ms(backend, GGML_TYPE_AIT5V_U2_512, sh.M, sh.K, n, 10, iters);
@@ -609,8 +926,85 @@ int main(int argc, char ** argv) {
                    e2e_5v, gb_5v, tf_5v,
                    e2e_5u, gb_5u,
                    e2e_4u, gb_4u);
+
+            // new path, kernel only: evict-first single-member launch (N <= 16) or IGEMM (N > 16)
+            const uint8_t * Wc = d_W;
+            const int64_t M1 = sh.M;
+            const double new_ms = time_ms([&] {
+                if (n <= 16) {
+                    ggml_cuda_ait5v_mm_small(&Wc, &d_Y, &M1, &M1, 1, n, sh.K, d_Xq, d_Xd, d_Xs, nullptr);
+                } else {
+                    ggml_cuda_ait5v_igemm_raw(d_W, d_D, d_bytes, d_Xq, d_Xd, d_Xs, d_Y, sh.M, sh.M, n, sh.K, nullptr);
+                }
+            }, 10, iters);
+            printf("  %5lldx%-5lld N=%-4lld | %s=%.3f ms (%.0f GB/s, %.1f TF/s) vs original %.3f ms (%+.1f%%)\n",
+                   (long long) sh.M, (long long) sh.K, (long long) n, n <= 16 ? "ef-small" : "igemm   ",
+                   new_ms, (double) w5v_b / (new_ms * 1e6), (2.0 * (double) sh.M * (double) sh.K * (double) n) / (new_ms * 1e9),
+                   raw0_ms, 100.0 * (raw0_ms - new_ms) / raw0_ms);
         }
-        cudaFree(d_W); cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs); cudaFree(d_Y);
+        cudaFree(d_W); cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs); cudaFree(d_Y); cudaFree(d_D);
+    }
+
+    // -------------------------------------------------------------------------
+    // [5] Fused gate/up/GLU and grouped q/k/v vs separate launches (kernel only, shared prep)
+    // -------------------------------------------------------------------------
+    printf("\n[5] Fused dense GLU (19968x6656 gate+up) and grouped q/k/v (4096/256/256 x 6656):\n");
+    {
+        const int64_t K = 6656, MF = 19968;
+        const size_t wf_b = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, MF, K);
+        uint8_t * d_Wg = nullptr, * d_Wu = nullptr, * d_Wq = nullptr, * d_Wk = nullptr, * d_Wv = nullptr;
+        int8_t * d_Xq = nullptr;
+        float * d_Xd = nullptr, * d_Xs = nullptr, * d_Y0 = nullptr, * d_Y1 = nullptr, * d_Y2 = nullptr;
+        const int64_t Mq[3] = { 4096, 256, 256 };
+        check_cuda(cudaMalloc(&d_Wg, wf_b), "g5 Wg");
+        check_cuda(cudaMalloc(&d_Wu, wf_b), "g5 Wu");
+        check_cuda(cudaMemset(d_Wg, 0x3C, wf_b), "g5 Wg set");
+        check_cuda(cudaMemset(d_Wu, 0x3C, wf_b), "g5 Wu set");
+        uint8_t ** wq[3] = { &d_Wq, &d_Wk, &d_Wv };
+        size_t wq_b[3];
+        for (int i = 0; i < 3; ++i) {
+            wq_b[i] = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, Mq[i], K);
+            check_cuda(cudaMalloc(wq[i], wq_b[i]), "g5 Wqkv");
+            check_cuda(cudaMemset(*wq[i], 0x3C, wq_b[i]), "g5 Wqkv set");
+        }
+        check_cuda(cudaMalloc(&d_Xq, 16 * (size_t) K), "g5 Xq");
+        check_cuda(cudaMemset(d_Xq, 0x11, 16 * (size_t) K), "g5 Xq set");
+        check_cuda(cudaMalloc(&d_Xd, 16 * (size_t) (K / 256) * sizeof(float)), "g5 Xd");
+        check_cuda(cudaMalloc(&d_Xs, 16 * (size_t) (K / 256) * sizeof(float)), "g5 Xs");
+        check_cuda(cudaMemset(d_Xd, 0, 16 * (size_t) (K / 256) * sizeof(float)), "g5 Xd set");
+        check_cuda(cudaMemset(d_Xs, 0, 16 * (size_t) (K / 256) * sizeof(float)), "g5 Xs set");
+        check_cuda(cudaMalloc(&d_Y0, 16 * (size_t) MF * sizeof(float)), "g5 Y0");
+        check_cuda(cudaMalloc(&d_Y1, 16 * (size_t) MF * sizeof(float)), "g5 Y1");
+        check_cuda(cudaMalloc(&d_Y2, 16 * (size_t) MF * sizeof(float)), "g5 Y2");
+        for (int64_t n : { 1LL, 2LL, 4LL, 8LL, 16LL }) {
+            const int iters = 80;
+            const double sep = time_ms([&] {
+                ggml_cuda_ait5v_mul_mat_raw(d_Wg, d_Xq, d_Xd, d_Xs, d_Y0, MF, n, K, MF, 0, nullptr);
+                ggml_cuda_ait5v_mul_mat_raw(d_Wu, d_Xq, d_Xd, d_Xs, d_Y1, MF, n, K, MF, 0, nullptr);
+            }, 10, iters);
+            const double fus = time_ms([&] {
+                ggml_cuda_ait5v_glu_small(d_Wg, d_Wu, d_Y2, MF, MF, n, K, d_Xq, d_Xd, d_Xs, 0, 1.702f, 7.0f, nullptr);
+            }, 10, iters);
+            const double gb = 2.0 * (double) wf_b / (fus * 1e6);
+            printf("  GLU   N=%-2lld | separate gate+up %.3f ms | fused %.3f ms (%.0f GB/s) %+.1f%%\n",
+                   (long long) n, sep, fus, gb, 100.0 * (sep - fus) / sep);
+
+            const uint8_t * Wl[3] = { d_Wq, d_Wk, d_Wv };
+            float * Yl[3] = { d_Y0, d_Y1, d_Y2 };
+            const double qsep = time_ms([&] {
+                for (int i = 0; i < 3; ++i) {
+                    ggml_cuda_ait5v_mul_mat_raw(Wl[i], d_Xq, d_Xd, d_Xs, Yl[i], Mq[i], n, K, Mq[i], 0, nullptr);
+                }
+            }, 10, iters);
+            const double qgrp = time_ms([&] {
+                ggml_cuda_ait5v_mm_small(Wl, Yl, Mq, Mq, 3, n, K, d_Xq, d_Xd, d_Xs, nullptr);
+            }, 10, iters);
+            const double qgb = (double) (wq_b[0] + wq_b[1] + wq_b[2]) / (qgrp * 1e6);
+            printf("  QKV   N=%-2lld | separate q,k,v   %.3f ms | grouped %.3f ms (%.0f GB/s) %+.1f%%\n",
+                   (long long) n, qsep, qgrp, qgb, 100.0 * (qsep - qgrp) / qsep);
+        }
+        cudaFree(d_Wg); cudaFree(d_Wu); cudaFree(d_Wq); cudaFree(d_Wk); cudaFree(d_Wv);
+        cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs); cudaFree(d_Y0); cudaFree(d_Y1); cudaFree(d_Y2);
     }
 
     ggml_backend_free(backend);

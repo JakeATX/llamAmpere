@@ -155,6 +155,7 @@
 #include "ggml-cuda/aif25v3.cuh"
 #include "ggml-cuda/aif35v3.cuh"
 #include "ggml-cuda/ait5v.cuh"
+#include "ggml-cuda/ait5v-glu.cuh"
 #include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/moe-sparse-down.cuh"
 #include "ggml-cuda/moe-fused-relu2-q8.cuh"
@@ -15475,6 +15476,11 @@ static bool ggml_cuda_ai_mmv_group_member(const ggml_tensor * n) {
     }
     const ggml_tensor * w = n->src[0];
     const ggml_type t = w->type;
+    if (ggml_is_ait5v(t)) {
+        return ggml_cuda_ait5v_group_enabled() && w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 &&
+               w->ne[0] % 512 == 0 && w->ne[1] % 16 == 0 && n->src[1]->type == GGML_TYPE_F32 &&
+               n->type == GGML_TYPE_F32 && ggml_get_op_params_i32(n, 1) == 0;
+    }
     // [OPT9] GGML_CUDA_AI_MMV_GROUP_SPEC=1 groups all 11 AI+ unit layouts (the 9..32-token launch takes every layout;
     // at <= 8 tokens ggml_cuda_mul_mat_ai4_group still takes only these four)
     const bool is_ait = (t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT5_U || t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U ||
@@ -15571,7 +15577,8 @@ static int ggml_cuda_ai_mmv_group_optimize(
             // group type when the opt-in dense AI+ GLU fusion is on: GGML_CUDA_AI_FUSE_GLU=1 or GGML_CUDA_AI_AUTO=1, as main);
             // with those off the other group types reorder as in cand11
             const bool glu_fused_type = a->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(a->src[0]->type) ||
-                    (a->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) || ggml_cuda_ai_fuse_glu_enabled();
+                    (a->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) || ggml_cuda_ai_fuse_glu_enabled() ||
+                    (ggml_is_ait5v(a->src[0]->type) && ggml_cuda_ait5v_glu_enabled());
             if (!taken[j] && glu_fused_type && k->op == GGML_OP_GLU && (k->src[0] == a || k->src[1] == a)) {
                 break;
             }
@@ -15615,6 +15622,19 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
         if (!w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device)) {
             return 0;   // split / host / foreign weights keep their own path
         }
+    }
+    if (ggml_is_ait5v(a->src[0]->type)) {
+        // {gate, up, GLU} at N <= 16 belongs to the fused dense AIT5V GLU
+        const ggml_tensor * x = a->src[1];
+        if (n == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                ggml_cuda_ait5v_glu_enabled() && x->ne[1]*x->ne[2]*x->ne[3] <= 16) {
+            const ggml_tensor * glu = cgraph->nodes[i + 2];
+            if ((glu->src[0] == dsts[0] && glu->src[1] == dsts[1]) ||
+                (glu->src[0] == dsts[1] && glu->src[1] == dsts[0])) {
+                return 0;
+            }
+        }
+        return ggml_cuda_ait5v_group_try(ctx, dsts, n) ? n - 1 : 0;
     }
     if (is_ai65nl) {
         // Never steal {gate, up, GLU} from fused k_ai65nl_t1_dense_glu!
@@ -23231,6 +23251,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
+            if (ggml_is_ait5v(src0->type) && op == GGML_OP_MUL_MAT &&
+                    cuda_ctx->stream_context().concurrent_events.empty() &&
+                    ggml_cuda_ait5v_dense_glu_try(*cuda_ctx, gate, up, glu)) {
+                cuda_ctx->fusion_stats.mul_mat_glu++;
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (src0->type == GGML_TYPE_AIT5_U && op == GGML_OP_MUL_MAT &&
                     ggml_cuda_ai5_verify_glu_enabled() &&
                     cuda_ctx->stream_context().concurrent_events.empty() &&
@@ -27671,7 +27700,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                             ((ggml_cuda_ai_fuse_glu_enabled() && ggml_ai4_rate(gate->src[0]->type) != 0) ||
                                              (gate->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) ||
                                              ggml_is_aif25_v3(gate->src[0]->type))) ||
-                                           (glu_n == 1 && gate->src[0]->type == GGML_TYPE_AI65NL));
+                                           (glu_n == 1 && gate->src[0]->type == GGML_TYPE_AI65NL) ||
+                                           (glu_n <= 16 && ggml_is_ait5v(gate->src[0]->type) && ggml_cuda_ait5v_glu_enabled()));
                 if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || ai_dense_glu)) {
                     add_alloc_deps(i, i + 2);
                     i += 2;

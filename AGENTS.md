@@ -69,6 +69,12 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AI8H_SK_MINU`    | `3` (muse-glimmer row: `2`) | smallest number of 128-K units per split under SK_WIDE |
 | `GGML_CUDA_AI8H_ACT_SHARE`  | `1`     | AI8H readers of one activation (attn_k + attn_v) share one rot-quant output; bit-exact; `0` disables |
 | `GGML_CUDA_AI8H_KV_FUSE`    | `0` (muse-glimmer row: see arch-defaults) | `1`/`2` run consecutive AI8H matmuls that share one activation at N=2..8 (attn_k + attn_v, 32x16 tiles) as one segmented launch with each member's own split-K slices; `1` adds one reduce launch for all members, `2` reduces in the kernel (last CTA per tile); same sum order, bit-exact; `0` disables |
+| `GGML_CUDA_AIT5V_IGEMM`     | auto    | AIT5V_U2_512 prefill (N >= `_IGEMM_MIN_N`) decodes weights strip by strip into IMMA fragments, then runs a pure u8 x s8 IMMA GEMM; auto = on with >= 20 GiB VRAM, `1` forces on, `0` (or `LLAMA_DEFAULTS=legacy`) keeps the single-pass prefill kernel; bit-exact |
+| `GGML_CUDA_AIT5V_IGEMM_MIN_N` | `256` | smallest N that takes the AIT5V IGEMM path (minimum 17) |
+| `GGML_CUDA_AIT5V_IGEMM_STRIP_MB` | `48` | scratch cap in MiB for one decoded AIT5V weight strip |
+| `GGML_CUDA_AIT5V_GLU`       | `1`     | fuses dense AIT5V {ffn_gate, ffn_up, GLU} at N=1..16 into one launch (SWIGLU, GEGLU, SWIGLU_OAI, SWIGLU_CLAMP); `0` or legacy disables |
+| `GGML_CUDA_AIT5V_GROUP`     | `1`     | AIT5V matmuls that read one activation (q/k/v) share one prep and, at N<=16, one launch; bit-exact; `0` or legacy disables |
+| `GGML_CUDA_AIT5V_EF`        | `1`     | single AIT5V matmuls at N<=16 use the `L2::evict_first` weight-streaming launch; bit-exact; `0` or legacy disables |
 
 ### Test gates (all must pass before touching quant/backend code)
 
