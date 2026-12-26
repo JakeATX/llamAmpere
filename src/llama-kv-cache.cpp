@@ -5524,6 +5524,18 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
+// A window cache has room for the window and one ubatch. After a prompt in ubatches of 4096 rows the window of 1024 positions lies anywhere in 5120
+// cells, and as every graph reads the cells up to the last used one, each decoded token read five windows. So batches of a few rows take the lowest
+// cells that no position of the window needs; the cells behind it become empty, and the graphs of decode read little more than the window.
+// The margin keeps the positions a rollback of drafted tokens needs. LLAMA_SWA_LOW_CELLS=0: the ring over all cells, as before; else the margin.
+static uint32_t llama_kv_swa_low_margin() {
+    static const uint32_t margin = [] {
+        const char * e = getenv("LLAMA_SWA_LOW_CELLS");
+        return e && *e ? (uint32_t) std::max(0, atoi(e)) : 240u;
+    }();
+    return margin;
+}
+
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
 
@@ -5588,6 +5600,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     bool success = true;
     in_prepare = true;
 
+    // the dry run below purges what the last ubatch pushes out of the window before the first one runs: few enough tokens in all stay inside the margin
+    uint32_t n_tokens_all = 0;
+    for (const auto & ubatch : ubatches) {
+        n_tokens_all += ubatch.n_tokens;
+    }
+    swa_low = swa_type == LLAMA_SWA_TYPE_STANDARD && n_swa > 0 && n_swa_sink == 0 && !first_fit && !swa_dryrun_keep && !other && tree1.empty() &&
+        n_tokens_all <= std::min(128u, llama_kv_swa_low_margin()/2) && !ubatches.empty() && !ubatches[0].is_pos_2d();
+    if (swa_low) {
+        static std::atomic<bool> logged { false };
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_WARN("[SWA_LOW] decode keeps the window of %u positions in the lowest cells of %u; LLAMA_SWA_LOW_CELLS=0 turns it off\n", n_swa, get_size());
+        }
+    }
+
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
         g_kv_host_us.add(g_kv_host_us.apply);
@@ -5646,6 +5672,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         }
     }
     in_prepare = false;
+    swa_low    = false;
 
     // fork (ELASTICMEM): verify every record this batch will pop is mapped (outside graph capture); on OOM fail only
     // the chosen requester seq (server refines victim using --slot-ctx reservations and request age via oom_seq_delta).
@@ -6029,6 +6056,41 @@ inline bool llama_kv_cache::cell_swa_reusable(const llama_kv_cells & cells, uint
     return can_use;
 }
 
+bool llama_kv_cache::find_slot_swa_low(const llama_kv_cells & cells, uint32_t head, uint32_t n_tokens, std::vector<uint32_t> & idxs) const {
+    const llama_pos margin = (llama_pos) llama_kv_swa_low_margin();
+    const auto free = [&](const uint32_t i) {
+        if (cells.is_empty(i)) {
+            return true;
+        }
+        const llama_pos pos = cells.pos_get(i) + margin;
+        if (cells.seq_count(i) == 1) {
+            return llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(cells.seq_get(i)) + 1);
+        }
+        const auto & set = cells.seq_get_all(i);
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (set.test(s) && !llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(s) + 1)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // one sequence settles on a ring over the first n_swa + margin cells: the next one is behind the last one, no need to search
+    for (const uint32_t i0 : { head < n_swa + margin ? head : 0u, 0u }) {
+        idxs.clear();
+        for (uint32_t i = i0; i < cells.size() && idxs.size() < n_tokens; ++i) {
+            if (free(i)) {
+                idxs.push_back(i);
+            } else if (i0 > 0) {
+                break;
+            }
+        }
+        if (idxs.size() == n_tokens) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -6188,6 +6250,13 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 prev_embd = embd && ubatch.is_pos_2d();
             }
             continue;
+        }
+
+        if (swa_low && !cont && scratch.limits.empty()) {
+            if (find_slot_swa_low(cells, v_heads[seq_to_stream[seq_id]], n_tokens, res.idxs[s])) {
+                continue;
+            }
+            res.idxs[s].clear();
         }
 
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];

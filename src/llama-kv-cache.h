@@ -620,6 +620,9 @@ public:
     // find_slot() may reuse this occupied cell: every sequence holding it masks it
     bool cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const;
 
+    // the lowest cells of a window cache that are empty or masked for at least llama_kv_swa_low_margin() positions; false: not enough of them
+    bool find_slot_swa_low(const llama_kv_cells & cells, uint32_t head, uint32_t n_tokens, std::vector<uint32_t> & idxs) const;
+
     // TREE1SEQ (llama_tree1seq_set / llama_tree1seq_commit): tree verify in one sequence on a plain KV cache.
     // arm: the next ubatch that holds `seq` carries the tree as its last n_cols rows of that seq (parent[c] < c, depth-
     // first pre-order, positions = column 0's + depth); record (after the real apply_ubatch) maps the columns to their
@@ -1300,6 +1303,7 @@ private:
     std::vector<shared_mirror_sub>             shared_mirror_subs;       // target: one dirty list per drafter cache
     int                                        shared_mirror_slot = -1;  // drafter: its index in other->shared_mirror_subs
     bool                                       in_prepare = false;
+    bool                                       swa_low    = false; // prepare(): the batch is small, a window cache places it low (llama_kv_swa_low_margin)
     bool                                       shared_meta_unmirrored = false; // a shared layer still reads Meta KV
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
