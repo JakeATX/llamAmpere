@@ -3780,6 +3780,12 @@ public:
     int                        mmproj_dynamic_reuses        = 0;
     int                        mmproj_dynamic_evicts        = 0;
     int                        mmproj_dynamic_fallbacks     = 0;
+    // --mmproj-on-demand: strict VISDYN frees the GPU projector after every encode (never kept resident);
+    // host mode keeps the weights in pinned host RAM and mtmd releases its compute buffers after every encode
+    bool                       mmproj_on_demand_strict      = false;
+    bool                       mmproj_on_demand_host        = false;
+    int                        mmproj_dynamic_releases      = 0;
+    size_t                     mmproj_dynamic_released_bytes = 0;
 
     static bool mmproj_dynamic_cache_enabled() {
         const char * e = getenv("LLAMA_VISION_DYNAMIC_CACHE");
@@ -4062,7 +4068,7 @@ public:
             const size_t turn_floor   = mmproj_dynamic_keep_headroom_bytes();
             const size_t prompt_floor = std::min(turn_floor, std::max(mmproj_dynamic_margin_bytes(), size_t(256) << 20));
             const size_t keep_floor   = has_more_media ? prompt_floor : turn_floor;
-            const bool keep_resident  = encode_ok && !borrowed && mmproj_dynamic_cache_enabled() &&
+            const bool keep_resident  = !mmproj_on_demand_strict && encode_ok && !borrowed && mmproj_dynamic_cache_enabled() &&
                                         gpu != nullptr && gpu == mctx_gpu && free_pre >= keep_floor;
             if (keep_resident) {
                 if (tx->kv_tier_paused) {
@@ -4109,11 +4115,15 @@ public:
                 tx->dev_lock.unlock();
             }
             const size_t freed_vision = free_after_free > free_pre ? free_after_free - free_pre : 0;
-            SRV_INF("[VISDYN] returned GPU vision in %.0f ms: freed %.1f MiB vision VRAM (0 MiB idle), "
-                    "restored %.1f MiB LLM caches (GPU free %.1f -> %.1f -> %.1f MiB)\n",
+            mmproj_dynamic_releases++;
+            mmproj_dynamic_released_bytes += freed_vision;
+            SRV_INF("[VISDYN] returned GPU vision in %.0f ms: freed %.1f MiB vision VRAM (0 MiB idle%s), "
+                    "restored %.1f MiB LLM caches (GPU free %.1f -> %.1f -> %.1f MiB, releases %d)\n",
                     (ggml_time_us() - t_start) / 1000.0,
-                    freed_vision / 1048576.0, restored / 1048576.0,
-                    free_pre / 1048576.0, free_after_free / 1048576.0, free_post / 1048576.0);
+                    freed_vision / 1048576.0, mmproj_on_demand_strict ? ", --mmproj-on-demand" : "",
+                    restored / 1048576.0,
+                    free_pre / 1048576.0, free_after_free / 1048576.0, free_post / 1048576.0,
+                    mmproj_dynamic_releases);
         };
 
         return swap;
@@ -4837,6 +4847,14 @@ private:
             mtmd_free(mctx_gpu);
             mctx_gpu = nullptr;
         }
+        if (mmproj_on_demand_strict || mmproj_on_demand_host) {
+            SRV_INF("[VISOD] --mmproj-on-demand: %d releases, %.1f MiB vision VRAM returned in total\n",
+                    mmproj_dynamic_releases, mmproj_dynamic_released_bytes / 1048576.0);
+        }
+        mmproj_on_demand_strict         = false;
+        mmproj_on_demand_host           = false;
+        mmproj_dynamic_releases         = 0;
+        mmproj_dynamic_released_bytes   = 0;
         mmproj_rotate_on = false;
         mmproj_dynamic_on               = false;
         mmproj_dynamic_resident.store(false, std::memory_order_release);
@@ -5229,8 +5247,27 @@ private:
         mmproj_dynamic_max_tensor_bytes = 0;
         mmproj_dynamic_saved_bytes      = 0;
         mmproj_dynamic_flash_attn       = params_base.flash_attn_type;
+        mmproj_on_demand_strict         = false;
+        mmproj_on_demand_host           = false;
+        mmproj_dynamic_releases         = 0;
+        mmproj_dynamic_released_bytes   = 0;
+        const bool on_demand_want = has_mmproj && params_base.mmproj_on_demand;
+        const bool on_demand_eff  = has_mmproj && common_mmproj_on_demand_effective(params_base);
+        if (on_demand_want && !on_demand_eff) {
+            SRV_INF("%s", "[VISOD] --mmproj-on-demand needs the projector and the model on the GPU "
+                    "(not with --no-mmproj-offload / -ngl 0), disabled\n");
+        }
+        // weights in pinned host RAM, mtmd releases its compute buffers after every encode
+        auto use_on_demand_host = [&]() {
+            mmproj_on_demand_host = true;
+            mparams.host_weights  = true;
+            mparams.on_demand     = true;
+        };
+        if (on_demand_eff && params_base.mmproj_host_weights) {
+            use_on_demand_host();
+        }
         if (has_mmproj) {
-            bool want = params_base.mmproj_dynamic;
+            bool want = params_base.mmproj_dynamic || (on_demand_eff && !mmproj_on_demand_host);
             // common/arg.cpp binds LLAMA_VISION_DYNAMIC for normal enablement (preserving --no-mmproj-dynamic precedence);
             // LLAMA_VISION_DYNAMIC=0 additionally acts as an unconditional kill switch.
             const char * dyn_env = getenv("LLAMA_VISION_DYNAMIC");
@@ -5254,6 +5291,15 @@ private:
                 }
             }
             mmproj_dynamic_on = want;
+            if (on_demand_eff && !mmproj_on_demand_host) {
+                if (mmproj_dynamic_on) {
+                    mmproj_on_demand_strict = true;
+                } else {
+                    SRV_INF("%s", "[VISOD] --mmproj-on-demand: lazy GPU load is unavailable here, "
+                            "using host-resident weights instead\n");
+                    use_on_demand_host();
+                }
+            }
         }
 
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
@@ -5298,6 +5344,10 @@ private:
                     mmproj_dynamic_weights_bytes = 0;
                     mmproj_dynamic_compute_bytes = 0;
                     mmproj_dynamic_max_tensor_bytes = 0;
+                    if (mmproj_on_demand_strict) {
+                        mmproj_on_demand_strict = false;
+                        use_on_demand_host();
+                    }
                     // Repeat resident memory accounting against the original mparams.
                     t_start = ggml_time_us();
                     mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams, /* allocation_free */ false);
@@ -5309,7 +5359,20 @@ private:
         // fork (INKVIS): an auto-sized MoE expert cache (small-card presets) takes the free VRAM left after the target
         // context, and the mmproj loads after it: keep the mmproj's device memory (weights + warmup compute) out of it
         // (skipped under --mmproj-dynamic, where idle vision holds 0 MiB VRAM)
-        if (has_mmproj && mmproj_dynamic_on) {
+        if (has_mmproj && mmproj_on_demand_host) {
+            // mmproj_usage counts no weights on the device here, only the transient encode headroom
+            size_t mm_dev = 0;
+            for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    mm_dev += size;
+                }
+            }
+            if (params_base.moe_cache_size == 0) {
+                common_set_env("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB", std::to_string(mm_dev > 0 ? (mm_dev >> 20) + 1 : 0));
+            }
+            SRV_INF("[VISOD] fit accounting: 0 MiB projector weights on the GPU (pinned host RAM), %.1f MiB encode headroom\n",
+                    mm_dev / 1048576.0);
+        } else if (has_mmproj && mmproj_dynamic_on) {
             common_set_env("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB", "0");
             SRV_INF("[VISDYN] fit accounting: 0 MiB reserved for idle vision projector (saving %.1f MiB VRAM for context/KV/experts)\n",
                     mmproj_dynamic_saved_bytes / 1048576.0);
@@ -5634,12 +5697,20 @@ private:
                 } else if (rot_env && rot_env[0] == '1') {
                     want = true;
                 }
+                if (want && mmproj_on_demand_host) {
+                    SRV_WRN("%s", "[VISOD] --mmproj-on-demand supersedes --mmproj-rotate\n");
+                    want = false;
+                }
                 if (want && (!params_base.mmproj_use_gpu || params_base.mmproj_host_weights || params_base.n_gpu_layers == 0)) {
                     SRV_WRN("%s", "[VISROT] --mmproj-rotate needs the projector and the model on the GPU "
                             "(not with --no-mmproj-offload / --mmproj-host-weights / -ngl 0), it will be disabled\n");
                     want = false;
                 }
                 mmproj_rotate_on = want;
+                if (mmproj_on_demand_host && params_base.mmproj_vram_swap) {
+                    SRV_WRN("%s", "[VISOD] --mmproj-on-demand supersedes --mmproj-vram-swap\n");
+                    params_base.mmproj_vram_swap = false;
+                }
             }
 
             if (mmproj_dynamic_on) {
@@ -5730,9 +5801,20 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            if (mmproj_on_demand_strict) {
+                SRV_INF("%s", "[VISOD] --mmproj-on-demand: the GPU projector loads for each image encode and is freed right after "
+                        "(never kept resident, 0 B idle vision VRAM)\n");
+            } else if (mmproj_on_demand_host) {
+                const size_t idle = mtmd_get_active_vram_bytes(mctx);
+                SRV_INF("[VISOD] --mmproj-on-demand: projector weights in pinned host RAM, compute buffers released after every "
+                        "encode (idle device memory %zu B)\n", idle);
+                if (idle > 0) {
+                    SRV_WRN("%s", "[VISOD] the projector device has no host weights buffer type: weights stay in device memory\n");
+                }
+            }
             // [GH172] the projector's weights on the card come out of the free memory the dynamic ub ladder grows the
             // prompt chunk into; name the switches that give it back (log only, no behaviour change)
-            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on && !params_base.mmproj_rotate && !mmproj_dynamic_on) {
+            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_on_demand_host && !mmproj_rotate_on && !params_base.mmproj_rotate && !mmproj_dynamic_on) {
                 // same rule as llama_context (UBDEFAULT): ladder on unless LLAMA_DEEPCTX_LADDER=0; LLAMA_UBDEFAULT=0 makes it opt-in
                 const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
                 const char * ubdef  = getenv("LLAMA_UBDEFAULT");

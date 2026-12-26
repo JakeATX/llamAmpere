@@ -1002,6 +1002,10 @@ struct common_params {
     // to CPU with zero OOM). Default ON for vision-only GPU projectors; --no-mmproj-dynamic or
     // LLAMA_VISION_DYNAMIC=0 forces it off (pins vision in VRAM).
     bool mmproj_dynamic = true;
+    // --mmproj-on-demand: 0 B of projector device memory between media turns. With --mmproj-host-weights the
+    // weights stay in pinned host RAM and the compute buffers are released after every encode; otherwise the
+    // server loads the projector on the GPU only for an encode and frees it right after (VISDYN, never kept)
+    bool mmproj_on_demand = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1376,6 +1380,8 @@ struct common_fit_env_snapshot {
 // without evicting layers/experts to host memory or shrinking context below minimum
 bool common_fit_probe_single_gpu_replica(const common_params & params_in);
 bool common_mmproj_dynamic_effective(const common_params & params);
+// true when --mmproj-on-demand is set and both the projector and the model run on the GPU
+bool common_mmproj_on_demand_effective(const common_params & params);
 
 //
 // Filesystem utils

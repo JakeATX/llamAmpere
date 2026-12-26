@@ -137,6 +137,11 @@ struct mtmd_context_params {
 
     // keep projector weights in pinned host memory, compute stays on the device (default: false)
     bool host_weights;
+
+    // hold no device memory between encodes: weights go to host memory (as host_weights, falling back to the
+    // device's host buffer type) and the compute buffers are released after warmup and after every encode
+    // (default: false)
+    bool on_demand;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -429,6 +434,23 @@ static inline size_t mtmd_vision_dynamic_need_bytes(
     return need;
 }
 
+// Device headroom of an on-demand projector (weights in host memory) during one encode:
+//   compute_bytes (graph workspace incl. scheduler weight copies) + the largest weight tensor staged on the
+//   device, never more than the whole weights; saturating on overflow.
+static inline size_t mtmd_on_demand_copy_headroom_bytes(
+        size_t compute_bytes,
+        size_t max_weight_tensor_bytes,
+        size_t total_weight_bytes) {
+    const size_t staged = max_weight_tensor_bytes < total_weight_bytes ? max_weight_tensor_bytes : total_weight_bytes;
+    return compute_bytes > SIZE_MAX - staged ? SIZE_MAX : compute_bytes + staged;
+}
+
+// Bytes of device (non-host) memory ctx holds right now: projector weight buffers + scheduler compute buffers.
+// 0 for a NULL ctx, and for an on-demand ctx with host-resident weights between encodes.
+MTMD_API size_t mtmd_get_active_vram_bytes(const mtmd_context * ctx);
+
+// Release the scheduler's compute buffers; the next encode allocates them again. Thread-safe.
+MTMD_API void mtmd_release_ephemeral_buffers(mtmd_context * ctx);
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.

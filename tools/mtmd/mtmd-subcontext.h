@@ -50,12 +50,20 @@ struct mtmd_backends {
     // allocation-free probe sizes recorded when subcontexts run with no_alloc = true
     std::map<ggml_backend_dev_t, size_t> no_alloc_compute_mem;
 
+    int                              max_nodes         = 0;
+    ggml_backend_sched_eval_callback cb_eval           = nullptr;
+    void *                           cb_eval_user_data = nullptr;
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
+
+    // replaces sched with a fresh one that holds no compute buffers; the next graph allocates what it needs
+    // callers must refresh any copy of sched.get() they keep
+    void reset_sched();
 
     mtmd_backends(const mtmd_backends &) = delete;
     mtmd_backends & operator=(const mtmd_backends &) = delete;

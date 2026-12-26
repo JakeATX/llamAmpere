@@ -1,0 +1,158 @@
+// Host expert pin planner: strict env parsing, RAM floors and caps, layer ranking and rollback (pure, no model).
+
+#include "llama-moe-host-pin-plan.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+
+static const size_t GiB = (size_t) 1 << 30;
+
+static llama_moe_host_pin_config parse(const std::map<std::string, std::string> & env) {
+    return llama_moe_host_pin_config::parse([&](const char * name) -> const char * {
+        const auto it = env.find(name);
+        return it == env.end() ? nullptr : it->second.c_str();
+    });
+}
+
+static llama_moe_host_pin_config linux_cfg(const std::map<std::string, std::string> & env = {}) {
+    auto cfg = parse(env);
+    cfg.is_windows = false;
+    return cfg;
+}
+
+static void test_parse() {
+    const auto none = parse({});
+    CHECK(!none.explicitly_requested() && !none.any_invalid() && !none.windows_opt_in);
+    CHECK(none.order == llama_moe_pin_order::hot);
+
+    for (const char * bad : { "-1", "nan", "NaN", "inf", "Inf", "4x", "4 ", " 4", "0x10", "+4", "1e999", "abc", "." }) {
+        const auto cfg = parse({ { "LLAMA_MOE_HOST_PIN_BUDGET_GIB", bad } });
+        CHECK(cfg.budget_invalid && !cfg.has_budget && !cfg.explicitly_requested());
+    }
+    for (const char * bad : { "-1", "nan", "inf", "3.5", "12q", "99999999999999999999999" }) {
+        const auto cfg = parse({ { "LLAMA_MOE_HOST_PIN_LAYERS", bad }, { "LLAMA_MOE_HOST_PIN_RESERVE_MIB", bad } });
+        CHECK(cfg.layers_invalid && cfg.reserve_invalid && !cfg.explicitly_requested());
+    }
+    CHECK(parse({ { "LLAMA_MOE_HOST_PIN_ORDER", "middle" } }).order_invalid);
+    CHECK(parse({ { "LLAMA_MOE_HOST_PIN_WINDOWS", "yes" } }).windows_invalid);
+    CHECK(!parse({ { "LLAMA_MOE_HOST_PIN_WINDOWS", "yes" } }).windows_opt_in);
+
+    const auto ok = parse({ { "LLAMA_MOE_HOST_PIN_BUDGET_GIB", "2.5" }, { "LLAMA_MOE_HOST_PIN_LAYERS", "7" },
+            { "LLAMA_MOE_HOST_PIN_RESERVE_MIB", "100" }, { "LLAMA_MOE_HOST_PIN_ORDER", "back" },
+            { "LLAMA_MOE_HOST_PIN_WINDOWS", "1" } });
+    CHECK(ok.explicitly_requested() && !ok.any_invalid() && ok.windows_opt_in);
+    CHECK(ok.budget_gib == 2.5 && ok.max_layers == 7 && ok.reserve_mib == 100 && ok.order == llama_moe_pin_order::back);
+}
+
+static void test_budget() {
+    const auto cfg = linux_cfg();
+
+    CHECK(compute_safe_pin_budget_bytes(cfg, 32 * GiB, 5 * GiB, 0).budget == 0);
+    auto r = compute_safe_pin_budget_bytes(cfg, 32 * GiB, 30 * GiB, 0);
+    CHECK(r.effective_reserve >= 8 * GiB && r.budget == 16 * GiB);
+    r = compute_safe_pin_budget_bytes(cfg, 32 * GiB, 20 * GiB, 0);
+    CHECK(r.budget == 12 * GiB);
+
+    r = compute_safe_pin_budget_bytes(cfg, 64 * GiB, 60 * GiB, 0);
+    CHECK(r.effective_reserve >= 8 * GiB && r.effective_reserve > 11 * GiB && r.budget == 32 * GiB);
+
+    r = compute_safe_pin_budget_bytes(linux_cfg({ { "LLAMA_MOE_HOST_PIN_BUDGET_GIB", "4" } }), 128 * GiB, 120 * GiB, 0);
+    CHECK(r.budget == 4 * GiB);
+    r = compute_safe_pin_budget_bytes(linux_cfg({ { "LLAMA_MOE_HOST_PIN_BUDGET_GIB", "1000" } }), 128 * GiB, 20 * GiB, 0);
+    CHECK(r.budget == 20 * GiB - r.effective_reserve);
+    // a smaller user reserve cannot lower the floor, a larger one raises it
+    r = compute_safe_pin_budget_bytes(linux_cfg({ { "LLAMA_MOE_HOST_PIN_RESERVE_MIB", "1" } }), 128 * GiB, 20 * GiB, 0);
+    CHECK(r.effective_reserve >= 12 * GiB);
+    r = compute_safe_pin_budget_bytes(linux_cfg({ { "LLAMA_MOE_HOST_PIN_RESERVE_MIB", "18446744073709551615" } }),
+            128 * GiB, 120 * GiB, 0);
+    CHECK(r.budget == 0);
+
+    CHECK(compute_safe_pin_budget_bytes(cfg, 128 * GiB, 0, 0).budget == 0);
+    CHECK(compute_safe_pin_budget_bytes(cfg, 0, 100 * GiB, 0).budget == 0);
+    CHECK(compute_safe_pin_budget_bytes(cfg, 64 * GiB, 60 * GiB, 40 * GiB).budget == 0);
+
+    const size_t one = compute_safe_pin_budget_bytes(cfg, 128 * GiB, 120 * GiB, 0).budget;
+    for (size_t n : { 2, 4 }) {
+        auto multi = cfg;
+        multi.n_devices = n;
+        CHECK(compute_safe_pin_budget_bytes(multi, 128 * GiB, 120 * GiB, 0).budget == one / n);
+    }
+
+    auto off = cfg;
+    off.no_host = true;
+    CHECK(compute_safe_pin_budget_bytes(off, 128 * GiB, 120 * GiB, 0).budget == 0);
+
+    auto win = parse({});
+    win.is_windows = true;
+    r = compute_safe_pin_budget_bytes(win, 64 * GiB, 60 * GiB, 0);
+    CHECK(r.windows_blocked && r.budget == 0);
+    CHECK(plan_moe_host_pinning({ { 0, GiB, 1.0 } }, r.budget, SIZE_MAX, llama_moe_pin_order::hot).selected_layers.empty());
+
+    win.windows_opt_in = true;
+    r = compute_safe_pin_budget_bytes(win, 64 * GiB, 62 * GiB, 0);
+    CHECK(!r.windows_blocked && r.budget == 64 * GiB / 10 * 4);
+    r = compute_safe_pin_budget_bytes(win, 64 * GiB, 30 * GiB, 10 * GiB);
+    CHECK(r.budget == 30 * GiB - 10 * GiB - r.effective_reserve);
+}
+
+using layers_t = std::vector<int32_t>;
+
+static void test_plan() {
+    const auto hot = llama_moe_pin_order::hot;
+
+    // density: layer 1 has the same heat in half the bytes
+    CHECK(plan_moe_host_pinning({ { 0, 200, 1.0 }, { 1, 100, 1.0 }, { 2, 100, 0.5 } }, 1000, SIZE_MAX, hot)
+            .selected_layers == layers_t({ 1, 0, 2 }));
+    // looped layers visited twice come first; ties by layer
+    const std::vector<llama_moe_pin_layer_cand> loop = { { 0, 100, 1.0 }, { 1, 100, 2.0 }, { 2, 100, 2.0 }, { 3, 100, 1.0 } };
+    CHECK(plan_moe_host_pinning(loop, 200, SIZE_MAX, hot).selected_layers == layers_t({ 1, 2 }));
+    CHECK(plan_moe_host_pinning(loop, 400, SIZE_MAX, llama_moe_pin_order::front).selected_layers == layers_t({ 1, 2, 0, 3 }));
+    CHECK(plan_moe_host_pinning(loop, 400, SIZE_MAX, llama_moe_pin_order::back).selected_layers == layers_t({ 2, 1, 3, 0 }));
+
+    auto capped = plan_moe_host_pinning(loop, 400, 3, hot);
+    CHECK(capped.selected_layers == layers_t({ 1, 2, 0 }) && capped.skipped_layers == layers_t({ 3 }));
+    CHECK(plan_moe_host_pinning(loop, 400, 0, hot).selected_layers.empty());
+
+    auto packed = plan_moe_host_pinning({ { 0, 60, 3.0 }, { 1, 50, 2.0 }, { 2, 30, 1.0 }, { 3, 0, 9.0 }, { -1, 1, 9.0 },
+            { 4, 10, std::nan("") } }, 100, SIZE_MAX, llama_moe_pin_order::front);
+    CHECK(packed.selected_layers == layers_t({ 0, 2, 4 }) && packed.skipped_layers == layers_t({ 1 }));
+    CHECK(packed.planned_bytes == 100);
+}
+
+static void test_alloc() {
+    const std::vector<llama_moe_pin_layer_cand> cands = { { 0, 10, 4.0 }, { 1, 20, 3.0 }, { 2, 30, 2.0 }, { 3, 40, 1.0 } };
+    for (size_t fail_at = 0; fail_at <= cands.size(); ++fail_at) {
+        auto plan = plan_moe_host_pinning(cands, 1000, SIZE_MAX, llama_moe_pin_order::front);
+        const layers_t original = plan.selected_layers;
+        size_t calls = 0;
+        size_t sum = 0;
+        const size_t done = plan.execute_alloc([&](int32_t, size_t bytes) {
+            if (calls++ == fail_at) {
+                return false;
+            }
+            sum += bytes;
+            return true;
+        });
+        CHECK(calls == (std::min)(fail_at + 1, cands.size()));
+        CHECK(done == sum && plan.planned_bytes == sum);
+        CHECK(plan.fallback_triggered == (fail_at < cands.size()));
+        CHECK(plan.selected_layers.size() == fail_at && plan.selected_bytes.size() == fail_at);
+        layers_t joined = plan.selected_layers;
+        joined.insert(joined.end(), plan.reverted_layers.begin(), plan.reverted_layers.end());
+        CHECK(joined == original);
+    }
+}
+
+int main() {
+    test_parse();
+    test_budget();
+    test_plan();
+    test_alloc();
+    CHECK(llama_moe_host_total_ram_bytes() > 0);
+    printf("test-moe-host-pin-plan: OK\n");
+    return 0;
+}

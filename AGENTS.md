@@ -47,6 +47,7 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `TURBO_AUTO_ASYMMETRIC`     | `1`     | Auto-select asymmetric K/V types for large-GQA models |
 | `GGML_TQ_NATIVE`            | unset    | `1` opts out of load-time TQ->q8_0 conversion, uses fused native TQ kernels (saves ~1.7x VRAM on decode-heavy workloads) |
 | `GGML_CUDA_FUSE_CHAIN`      | unset    | `0` disables the elementwise chain fusion (SILU/GELU/ADD/MUL/SCALE/CLAMP runs into one kernel, `ggml_cuda_fuse_elem_chain`) |
+| `GGML_CUDA_TOPK_BITMAP_COMPACT` | `1`  | `0` disables the single-kernel bitmap builder for Top-K sparse attention index lists (used under `GGML_CUDA_TOPK_HIST_DIRECT=1`, n_kv <= 131072) and falls back to the sort/merge kernels |
 | `GGML_CUDA_Q8CACHE`         | unset    | `0` disables the per-graph shared-quantize cache in mmvq (gate and up projections reuse one q8_1 copy of the activation) |
 | `LLAMA_ATTN_ROT_K/V_OVERRIDE` | unset | `1`/`0` turn upstream attention rotation on/off per side (TurboQuant and SJ-KVaRN manage their own rotation) |
 | `LLAMA_ATTN_ROT_DEFAULT`    | unset    | `0` stops rotating plain block-quantized K/V by default (on as upstream; code default `kAttnRotDefaultOn`, true) |

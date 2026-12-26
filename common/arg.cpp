@@ -4087,6 +4087,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_HOST_WEIGHTS"));
     add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        {"--no-mmproj-on-demand"},
+        string_format("hold 0 B of projector GPU memory between media turns: with --mmproj-host-weights the weights stay "
+                      "in pinned host RAM and the GPU compute buffers are released after every encode; otherwise the "
+                      "projector is loaded on the GPU for each image encode and freed right after; the memory fit "
+                      "reserves no projector weights (default: %s)",
+                      params.mmproj_on_demand ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_on_demand = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"

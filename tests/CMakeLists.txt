@@ -280,6 +280,8 @@ llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
 llama_build_and_test(test-kv-dryrun-purge.cpp) # INKKV shared SWA staging: the prepare() dry run restores purged cells (pure, no model)
+llama_build_and_test(test-moe-host-pin-plan.cpp ../src/llama-moe-host-pin-plan.cpp) # [PINHOST-PARTIAL] RAM floor, WDDM guard, layer planner, rollback (pure, no model)
+target_include_directories(test-moe-host-pin-plan PRIVATE ${PROJECT_SOURCE_DIR}/src)
 # prompt-cache state round trip over every KV / drafter / recurrent-state type (needs an MTP model: -m)
 llama_build(test-prompt-cache-types.cpp)
 
@@ -959,6 +961,9 @@ if (NOT WIN32)
     # fork (MOE-RAM-TIER, issue #196): CPU-only bounded hot-expert RAM tier test
     llama_build_and_test(test-moe-ram-tier.cpp ../src/llama-moe-ram-tier.cpp)
     target_include_directories(test-moe-ram-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # [BELADY] lookahead victim ordering of the expert LRU (ClassLRU, ARC) and the RAM tier (pure, no model)
+    llama_build_and_test(test-moe-belady-eviction.cpp ../src/llama-moe-ram-tier.cpp)
+    target_include_directories(test-moe-belady-eviction PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # fork (NVMETIER): CPU-only NVMe expert tier test (O_DIRECT reads, eviction, bytes equal to the file)
     llama_build_and_test(test-moe-nvme-tier.cpp ../src/llama-moe-nvme.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_include_directories(test-moe-nvme-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1218,6 +1223,9 @@ llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 llama_build_and_test(test-vision-dyn-vram.cpp  LABEL behavior  LINK mtmd llama-common)
+
+# --mmproj-on-demand: flags, effective modes, mtmd API, 0 B release cycles (optional args: model.gguf mmproj.gguf image)
+llama_build_and_test(test-mmproj-ondemand.cpp  LABEL behavior  LINK mtmd llama-common)
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -1586,6 +1594,19 @@ target_link_libraries(test-topk-hist-direct-cpu PRIVATE ggml-base)
 target_include_directories(test-topk-hist-direct-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
 target_compile_features(test-topk-hist-direct-cpu PRIVATE cxx_std_17)
 llama_test(test-topk-hist-direct-cpu LABEL "main;cpu")
+
+# [TOPK_BITMAP_COMPACT] host model of the bitmap compaction vs a sort/unique oracle; GPU parity when ggml-cuda is linked
+add_executable(test-topk-bitmap-compact test-topk-bitmap-compact.cpp)
+target_include_directories(test-topk-bitmap-compact PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-topk-bitmap-compact PRIVATE cxx_std_17)
+if (GGML_CUDA AND NOT GGML_BACKEND_DL AND NOT (WIN32 AND BUILD_SHARED_LIBS)) # the launcher is not exported from a DLL
+    find_package(CUDAToolkit QUIET)
+    if (CUDAToolkit_FOUND)
+        target_compile_definitions(test-topk-bitmap-compact PRIVATE GGML_USE_CUDA)
+        target_link_libraries(test-topk-bitmap-compact PRIVATE ggml-base ggml-cuda CUDA::cudart)
+    endif()
+endif()
+llama_test(test-topk-bitmap-compact LABEL "main;cpu")
 
 # Pure-CPU & host-emulation verification harness for DSA prefill indexer (mrange + sub-tile + packed mask + radix top-2048)
 add_executable(test-nano-idx-prefill-cpu test-nano-idx-prefill-cpu.cpp)
