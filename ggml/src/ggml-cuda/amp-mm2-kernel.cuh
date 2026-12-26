@@ -77,6 +77,15 @@ AMP_MM_FN void mma_s8(int (&d)[4], const uint32_t (&a)[4], const uint32_t b0, co
 AMP_MM_FN void mma_s8(int (&)[4], const uint32_t (&)[4], uint32_t, uint32_t, const int (&)[4]) {}
 #endif
 
+// weights whose signed 8-bit values have a scale per 32 values and nothing else: the activation comes with F32 scales and without sums
+template <typename T> constexpr bool scaled = T::conv;
+
+AMP_MM_FN void copy8(const uint32_t dst, const uint64_t src) { // .cg takes 16 bytes only
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst), "l"(src));
+#endif
+}
+
 // 4 bytes from an even address: the blocks of Q6_K (210 bytes) and Q8_0 (34) begin anywhere
 AMP_MM_FN uint32_t word_at(const char * p) {
     const uint32_t   a = (uint32_t) (uint64_t) p & 3;
@@ -207,46 +216,22 @@ AMP_MM_FN void iq4_values(uint32_t & lo, uint32_t & hi, const uint32_t w) {
     hi = prmt(r0, r1, 0x7531u) | (n & 0x80808080u);
 }
 
-// IQ4_XS: 8 bytes with d and eight 6-bit scales, 128 bytes of indices; blocks begin at multiples of 8. raw: the word with the scales, then those with the indices
+// IQ4_XS: 8 bytes with d and eight 6-bit scales, 128 bytes of indices, byte l of block i of 16 holds those of values 32*i + l and 32*i + 16 + l. Blocks begin at
+// multiples of 8, so the copies are of 8 bytes; the fragments get their values from the table
 struct iq4_xs {
-    static constexpr bool conv  = true;
+    static constexpr bool conv  = false;
     static constexpr int  block = 136;
-    static constexpr int  hdr   = 0;
+    static constexpr int  hdr   = 8;
     struct state {};
-    AMP_MM_FN uint32_t start(const int kc) { return 136*(uint32_t) (kc >> 1); }
-    template <bool P> AMP_MM_FN void copy(const uint32_t raw, const char * wx, const uint64_t dx, const int m0, const uint32_t nbx, const int kc, const int gt) {
-        const uint64_t b = (uint64_t) wx + start(kc), v = b + 8 + 64*(kc & 1);
-        const int      r = gt >> 2, q = gt & 3;
-        const uint64_t p = (mad(m0 + r, nbx, v) & ~(uint64_t) 15) + 16*q;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            amp_mm_copy16_at<0>(raw + (r + 32*i)*RAW + 16 + 16*q, (const char *) down<P>(32*i, nbx, p, dx));
-        }
-        const int      r2 = gt >> 1;
-        const uint64_t s  = mad(m0 + r2, nbx, (gt & 1) ? v : b);
-        if ((gt & 1) == 0 || (s & 15) != 0) { // the indices end in a fifth word if they begin inside of one
-            const uint64_t p2 = (s & ~(uint64_t) 15) + 64*(gt & 1);
-            const uint32_t d2 = raw + r2*RAW + 80*(gt & 1);
-            amp_mm_copy16(d2, (const char *) p2);
-            amp_mm_copy16(d2 + 64*RAW, (const char *) down<P>(64, nbx, p2, dx));
-        }
-    }
-    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane) {
-        const int   c = lane & 3, ib = c + 4*(kc & 1);
-        const uint2 h = *(const uint2 *) (raw + m);
-        const int   s = (int) (((h.y >> (4*ib)) & 15) | (((h.x >> (16 + 2*ib)) & 3) << 4)) - 32;
-        ((float *) x)[c] = amp_mm_half0(h.x)*(float) s;
-        const uint2 * const q = (const uint2 *) (raw + 16 + (m ^ 8) + 16*c);
-        const uint2 w[2] = { q[0], q[1] };
-        uint32_t lo[4], hi[4];
-        iq4_values(lo[0], hi[0], w[0].x);
-        iq4_values(lo[1], hi[1], w[0].y);
-        iq4_values(lo[2], hi[2], w[1].x);
-        iq4_values(lo[3], hi[3], w[1].y);
-        *(uint4 *) (x + 16 + 32*c)      = make_uint4(lo[0], lo[1], lo[2], lo[3]);
-        *(uint4 *) (x + 16 + 32*c + 16) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    AMP_MM_FN void begin(state &, const char *, int, int) {}
+    AMP_MM_FN void frag(uint32_t (&f0)[4], uint32_t (&f1)[4], const uint32_t (&r)[4], const state &, const int) {
+        iq4_values(f0[0], f0[2], r[0]);
+        iq4_values(f0[1], f0[3], r[1]);
+        iq4_values(f1[0], f1[2], r[2]);
+        iq4_values(f1[1], f1[3], r[3]);
     }
 };
+template <> constexpr bool scaled<iq4_xs> = true;
 
 // IQ4_NL: 32 indices behind their scale, 18 bytes
 struct iq4_nl {
@@ -461,6 +446,19 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         if constexpr (T::conv) {
             T::template copy<P>((uint32_t) __cvta_generic_to_shared(S.raw[0]), wx, dx, m0, nbx, kc, gt);
             amp_mm_commit();
+        } else if constexpr (T::hdr == 8) { // IQ4_XS
+            const uint64_t b = mad(kc >> 1, T::block, (uint64_t) wx);
+            if (!(kc & 1)) { // one row per thread
+                copy8((uint32_t) __cvta_generic_to_shared(S.h[(kc >> 1) & 1][gt]), P && gt >= 64 ? mad(m0 + gt - 64, nbx, b + dx) : mad(m0 + gt, nbx, b));
+            }
+            const int      r = gt >> 3, q8 = gt & 7;
+            const uint32_t x = (uint32_t) __cvta_generic_to_shared(S.x[kc % ST][r]) + 8*q8;
+            const uint64_t p = mad(m0 + r, nbx, b) + (uint32_t) (8 + 64*(kc & 1) + 8*q8);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                copy8(x + 16*i*XP, down<P>(16*i, nbx, p, dx));
+            }
+            amp_mm_commit();
         } else {
         const int      half = kc & 1, sp = (kc >> 1) & 1;
         const uint64_t b    = mad(kc >> 1, T::block, (uint64_t) wx);
@@ -522,7 +520,17 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         amp_mm_commit();
     };
     auto scales_w = [&](const int kc) {
-        if constexpr (!T::conv) {
+        if constexpr (scaled<T> && !T::conv) { // IQ4_XS
+            const uint2 h = *(const uint2 *) S.h[(kc >> 1) & 1][gt];
+            const uint32_t lo = h.y >> (16*(kc & 1)), up = h.x >> (16 + 8*(kc & 1));
+            const float d = amp_mm_half0(h.x);
+            float s[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s[i] = d*(amp_mm_u8(((lo >> 4*i) & 15) | (((up >> 2*i) & 3) << 4)) - 32.0f);
+            }
+            *(float4 *) S.dx[kc % ST][gt] = make_float4(s[0], s[1], s[2], s[3]);
+        } else if constexpr (!T::conv) {
         const int half = kc & 1, sp = (kc >> 1) & 1;
         const uint4 h = *(const uint4 *) S.h[sp][gt];
         const uint32_t s = amp_mm_scales(h, half);
@@ -544,7 +552,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
     };
     auto scales_y = [&](const int kc) {
         const uint4 u = *(const uint4 *) S.y[kc % ST][gt];
-        if constexpr (T::conv) { // F32 scales, no sums
+        if constexpr (scaled<T>) { // F32 scales, no sums
             float * const d = S.dy[kc % ST][0][gt >> 1] + 2*(gt & 1);
             *(uint2 *) d            = make_uint2(u.x, u.y);
             *(uint2 *) (d + 2*COLS) = make_uint2(u.z, u.w);
@@ -595,7 +603,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
             amp_mm_ldmatrix(fb[j], ys + (8*j + (lane & 7))*AMP_MM_YCHUNK + 16 + 64*jj + 16*(lane >> 3));
         }
     };
-    constexpr bool ahead = T::conv || T::hdr == 16; // Q5_K has a third load per fragment, there the registers are worth more
+    constexpr bool ahead = scaled<T> || T::hdr == 16; // Q5_K has a third load per fragment, there the registers are worth more
 
     for (int turn = 0; turn < (E::glu ? 2 : 1); ++turn) { // the gate weights, then the up weights
         if constexpr (E::glu != 0) {
@@ -659,7 +667,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
                     for (int j = 0; j < 8; ++j) {
 #pragma unroll
                         for (int t = 0; t < 2; ++t) {
-                            if constexpr (T::conv) {
+                            if constexpr (scaled<T>) {
                                 mma_s8(c[t][j], fa[p][t], fb[j][2*p], fb[j][2*p + 1], bias);
                             } else {
                                 amp_mm_mma_i8(c[t][j], fa[p][t], fb[j][2*p], fb[j][2*p + 1], bias);
@@ -724,7 +732,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
                     convert(kc + 1);
                 }
             }
-            if constexpr (!T::conv) {
+            if constexpr (!scaled<T>) {
             if ((kc & 3) == 3 || kc == nk - 1) { // sum over the 32-value groups of (-dmin*m) * (d*sum): an F16 product
                 const bool two = (kc & 3) == 3;
                 uint32_t ma[2][4], b[8][2];
