@@ -42,16 +42,22 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
 
 bool ggml_cuda_amp_sjp_on(int device);
 bool ggml_cuda_amp_sj_many_pairs(); // amp-sj-many.cuh
-// Batches of T tokens that go this way: 128 and more, with GGML_CUDA_AMP_FA_FEW (amp-fa.cuh) also fewer if one read of the records (amp-sj-many.cuh) does not take them
-static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) {
-    return T >= 128 || (T > 8 && ggml_cuda_amp_fa_few_takes(T, gqa) && !(ggml_cuda_amp_sj_many_pairs() && T*gqa <= 128));
+int  ggml_cuda_amp_sjp_fuse();
+// Batches of T tokens that go this way, gqa query heads per KV head, pairs of KV heads: 128 and more, with GGML_CUDA_AMP_FA_FEW (amp-fa.cuh) also fewer if one read of the
+// records (amp-sj-many.cuh) does not take them. That one takes up to 128 query rows per KV head, but up to 64 only if the prompt attention gets its keys out of the
+// records as well (GGML_CUDA_AMP_FA_REC): from there on its tiles are 2 to 28% faster. With a single pair they would leave most of the card idle
+static inline bool ggml_cuda_amp_sjp_prompt(const int device, const int64_t T, const int64_t gqa, const int64_t pairs) {
+    if (T >= 128 || T <= 8 || !ggml_cuda_amp_fa_few_takes(T, gqa)) {
+        return T >= 128;
+    }
+    const int64_t one_read = !ggml_cuda_amp_sj_many_pairs() ? 0 : pairs > 1 && ggml_cuda_amp_sjp_fuse() > 0 && ggml_cuda_amp_fa_rec_on(device, T) ? 64 : 128;
+    return T*gqa > one_read;
 }
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
 
 // Prompts, both ends inside the attention launch (amp-fa.cuh) instead of launches of their own. GGML_CUDA_AMP_SJP_FUSE: 1 = the result is rotated back there,
 // 2 = the queries get their bias, norm and rotations there as well; default 0
 struct amp_sjp_row;
-int         ggml_cuda_amp_sjp_fuse();
 amp_sjp_row ggml_cuda_amp_sjp_queries(const ggml_cuda_amp_sjp_run & run, int h0); // of the heads from h0 on
 void ggml_cuda_amp_sjp_in (ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run, float * q);                          // q: [128, T, H]
 void ggml_cuda_amp_sjp_out(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run, const float * o, int h0, int n_h); // o: [128, n_h, T]
