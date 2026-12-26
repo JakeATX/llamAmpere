@@ -1248,7 +1248,7 @@ static bool pf_norm_mmq_only(const ggml_backend_cuda_context & ctx, const ggml_c
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY");
         const char * f = getenv("GGML_CUDA_MMQ_FUSION"); // the generic gate/up/GLU launch makes its own activation
-        return e != nullptr && atoi(e) != 0 && (f == nullptr || atoi(f) == 0);
+        return e != nullptr && atoi(e) != 0 && (f == nullptr || atoi(f) != 1);
     }();
     if (!on || tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_MMQ || out->ne[0] % MATRIX_ROW_PADDING != 0 || out->ne[1] <= 64 || out->ne[2] != 1 || out->ne[3] != 1) {
         return false;

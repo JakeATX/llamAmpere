@@ -26,7 +26,7 @@ bool ggml_cuda_vgemv_exp_try(
 int64_t ggml_cuda_vgemv_exp_count();
 
 // Wide multi-user (T = 9..32, routes <= 256) Ampere (sm_86+) routed-expert GEMV for IQ4_XS and Q4_K.
-// Default ON (GGML_CUDA_Q4_MU_WIDE=0 disables). Handles both standalone MUL_MAT_ID and fused GLU
+// Default ON (GGML_CUDA_Q4_MU_WIDE=0 disables, GGML_CUDA_VGEMV_WIDE_MAX=<n>: only batches of up to n tokens). Handles both standalone MUL_MAT_ID and fused GLU
 // without falling back to mmq across the 8-row MMVQ cliff.
 bool ggml_cuda_vgemv_exp_wide_supported(
         int cc,

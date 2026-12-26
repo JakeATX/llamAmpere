@@ -56,6 +56,16 @@ static bool vgemv_wide_enabled() {
     return enabled;
 }
 
+// Most tokens of a batch that the wide kernel takes, at most 32: it decodes the weights of an expert once per row pass of up to 8 routes, tiles as wide as an
+// expert's share of the batch (GGML_CUDA_MMQ_ID_JAVG) do more of them at once and need fewer tokens to be ahead
+static int vgemv_wide_max() {
+    static const int n = [] {
+        const char * env = getenv("GGML_CUDA_VGEMV_WIDE_MAX");
+        return env != nullptr && env[0] != '\0' ? atoi(env) : 32;
+    }();
+    return n;
+}
+
 // Non-linear 4-bit codebook bytes from ggml-common.h (kvalues_iq4nl) packed into 4 little-endian words:
 //   {-127, -104, -83, -65}, {-49, -35, -22, -10}, {1, 13, 25, 38}, {53, 69, 89, 113}
 static constexpr uint32_t VGEMV_IQ4NL_W0 = 0xBFAD9881u;
@@ -1450,7 +1460,7 @@ bool ggml_cuda_vgemv_exp_wide_supported(
             ne00 <= 0 || (ne00 % QK_K) != 0 || ne00 > INT_MAX || src1->ne[0] != ne00 ||
             ne01 <= 1 || ne01 > INT_MAX || dst->ne[0] != ne01 ||
             ne02 <= 0 || ne02 > INT_MAX ||
-            ne2 <= 8 || ne2 > 32 || src1->ne[2] != ne2 ||
+            ne2 <= 8 || ne2 > 32 || ne2 > vgemv_wide_max() || src1->ne[2] != ne2 ||
             ne1 < 1 || ne1 * ne2 > 256 || ids->ne[0] != ne1 || ids->ne[1] != ne2 ||
             ne11 < 1 || ne11 > ne1) {
         return false;

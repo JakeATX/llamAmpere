@@ -1136,11 +1136,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 }
 
 bool ggml_cuda_mmq_fusion_is_efficient(
-        const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
+        const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const bool is_id, const int device) {
     // fork: upstream's MMQ gate/up/GLU fusion is opt-in (GGML_CUDA_MMQ_FUSION=1). The fused kernel always tiles (one
     // block per tile) while the unfused MUL_MATs may split K over stream-k blocks, so results can differ from v0.6.3.
-    static const bool fusion_on = [] { const char * e = getenv("GGML_CUDA_MMQ_FUSION"); return e && atoi(e) != 0; }();
-    if (!fusion_on) {
+    // GGML_CUDA_MMQ_FUSION=n above 1: only the experts' MUL_MAT_ID, for batches of up to n tokens. Sums that stream-k split over blocks are then formed in one: rounding only.
+    static const int64_t fusion_on = [] { const char * e = getenv("GGML_CUDA_MMQ_FUSION"); return e && *e ? atoll(e) : 0; }();
+    if (fusion_on <= 0 || (fusion_on > 1 && (!is_id || ncols > fusion_on))) {
         return false;
     }
 
