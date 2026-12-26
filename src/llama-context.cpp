@@ -23488,6 +23488,17 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         }
     }
 
+    // TurboQuant K rows of a model whose K projection has a bias lose far more than the type loses elsewhere
+    if (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 || params.type_k == GGML_TYPE_TURBO4_0 ||
+            params.type_k == GGML_TYPE_TQ5_0 || params.type_k == GGML_TYPE_TQ6_0) {
+        const bool k_bias = std::any_of(model->layers.begin(), model->layers.end(), [](const llama_layer & l) { return l.wk_b != nullptr || l.bk != nullptr; });
+        if (k_bias) {
+            LLAMA_LOG_WARN("%s: K cache type %s on a model with a bias on K (attn_k.bias): expect a large loss of accuracy "
+                    "(measured on Qwen2.5-7B: KLD +0.22 with tq6_0 and more with fewer bits, +0.001 to +0.002 with q8_0). "
+                    "Use f16 or q8_0 for K; the V cache is not affected\n", __func__, ggml_type_name(params.type_k));
+        }
+    }
+
     // TurboQuant cache types require flash attention — auto-enable if disabled
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED &&
         (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 || params.type_k == GGML_TYPE_TURBO4_0 || params.type_k == GGML_TYPE_TQ6_0 || params.type_k == GGML_TYPE_TQ5_0 ||
