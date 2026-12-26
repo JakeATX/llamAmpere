@@ -1062,9 +1062,10 @@ int ait5v_cuda_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms,
-        int keep, int starts) {
+        int keep, int starts,
+        const std::vector<std::vector<float>> * u512_panels) {
     return ait5v_enc_gpu::aitv_cuda_encode_tensor_impl<3>(
-        W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
+        W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts, u512_panels);
 }
 
 int ait4v_cuda_encode_tensor_ex(
@@ -1076,7 +1077,7 @@ int ait4v_cuda_encode_tensor_ex(
         float * elapsed_ms,
         int keep, int starts) {
     return ait5v_enc_gpu::aitv_cuda_encode_tensor_impl<2>(
-        W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
+        W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts, nullptr);
 }
 
 #endif // GGML_USE_CUDA

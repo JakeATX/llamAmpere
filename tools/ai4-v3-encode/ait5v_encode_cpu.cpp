@@ -343,8 +343,9 @@ bool ait5v_cpu_encode_tensor_ex(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes,
-        int keep, int starts) {
-    return aitv_cpu_encode_tensor_impl(aitv_cpu_fmt_5v, W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+        int keep, int starts,
+        const std::vector<std::vector<float>> * u512_panels) {
+    return aitv_cpu_encode_tensor_impl(aitv_cpu_fmt_5v, W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts, u512_panels);
 }
 
 bool ait4v_cpu_encode_tensor_ex(
@@ -354,5 +355,5 @@ bool ait4v_cpu_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes,
         int keep, int starts) {
-    return aitv_cpu_encode_tensor_impl(aitv_cpu_fmt_4v, W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+    return aitv_cpu_encode_tensor_impl(aitv_cpu_fmt_4v, W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts, nullptr);
 }
