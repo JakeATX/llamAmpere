@@ -23,11 +23,18 @@ void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const voi
 // it), its data pointer, the row count, K and the layout all match an entry of this graph eval.
 bool ggml_cuda_prefill_ai4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int xsh, int variant, const int8_t * & q, const float * & s, int consume_uses = 1);
+// the kernels behind ggml_cuda_mul_mat_q, which look for the 8-bit activation of a prompt before they make one, take this mat-mul (ggml-cuda.cu)
+bool ggml_cuda_prefill_mm_reads_act(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 void ggml_cuda_prefill_assert_not_skipped(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int kf, const int8_t * & xq, const float * & xs);
 bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int64_t k_padded, int ds_layout, bool swizzle_iq4, const char * & q8);
+
+// An entry for the activation that the dense MMQ mat-mul mm reads. The caller fills act.y (the bytes of quantize_mmq_q8_1) before it runs mm, or drops the
+// entry with ggml_cuda_prefill_invalidate_ptr
+struct amp_fa_act;
+bool ggml_cuda_prefill_reserve_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, amp_fa_act & act);
 
 // Graph-level matchers & launchers called from ggml-cuda.cu
 bool ggml_cuda_prefill_situ_launch(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,

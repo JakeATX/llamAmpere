@@ -4,6 +4,7 @@
 // layout match exactly, so any consumer that does not take it reads the f32 tensor as before.
 
 #include "prefill-glue.cuh"
+#include "pf-q8-emit.cuh"
 #include "pf-wave1-cache.cuh"
 #include "prefill-glue-dev.cuh"
 #include "amp-mx.cuh"
@@ -212,72 +213,15 @@ static __global__ void __launch_bounds__(128) k_prefill_glu_nvfp4pf(
 // =================================================================================================
 // 3. Fused Prefill GLU/SITU -> MMQ block_q8_1_mmq (dense & MoE sorted ids_src1)
 // =================================================================================================
+static_assert(sizeof(pf_q8_block) == sizeof(block_q8_1_mmq) && offsetof(pf_q8_block, qs) == offsetof(block_q8_1_mmq, qs));
+static constexpr __host__ __device__ pf_q8_layout pf_q8_layout_of(const int l) {
+    return l == MMQ_Q8_1_DS_LAYOUT_D2S6 ? PF_Q8_D2S6 : l == MMQ_Q8_1_DS_LAYOUT_DS4 ? PF_Q8_DS4 : PF_Q8_D4;
+}
+
 template <mmq_q8_1_ds_layout DS_LAYOUT, bool SWIZZLE_IQ4>
-static __device__ __forceinline__ void pf_emit_mmq_q8_1(
-        const float (&xf)[4], block_q8_1_mmq * y, int64_t ib, int iqs, const bool qsum) {
-    constexpr int vals_per_scale = DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum   = DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
-
-    float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-#pragma unroll
-    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, WARP_SIZE));
-    }
-    float sum = 0.0f;
-    if constexpr (DS_LAYOUT != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xf[0] + xf[1] + xf[2] + xf[3];
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xffffffff, sum, offset, WARP_SIZE);
-        }
-    }
-    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
-    char4 q;
-    q.x = roundf(xf[0] * d_inv);
-    q.y = roundf(xf[1] * d_inv);
-    q.z = roundf(xf[2] * d_inv);
-    q.w = roundf(xf[3] * d_inv);
-    const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
-
-    // [MMQ_QSUM] same rule as quantize_mmq_q8_1: sum of the quantized values unless GGML_CUDA_MMQ_QSUM=0 (qsum is warp-uniform)
-    if constexpr (DS_LAYOUT != MMQ_Q8_1_DS_LAYOUT_D4) {
-        if (qsum) {
-            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
-#pragma unroll
-            for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-                sum_q += __shfl_xor_sync(0xffffffff, sum_q, offset, WARP_SIZE);
-            }
-            sum = d * float(sum_q);
-        }
-    }
-
-    if constexpr (SWIZZLE_IQ4) {
-        int packed;
-        std::memcpy(&packed, &q, sizeof(packed));
-        const int t = threadIdx.x & 7;
-        const int lo = __shfl_sync(0xffffffff, packed, t / 2, 8);
-        const int hi = __shfl_sync(0xffffffff, packed, t / 2 + 4, 8);
-        const int permuted = __byte_perm(lo, hi, (t & 1) ? 0x7362 : 0x5140);
-        std::memcpy(&q, &permuted, sizeof(q));
-    }
-
-    char4 * yqs4 = (char4 *) y[ib].qs;
-    yqs4[iqs / 4] = q;
-
-    if constexpr (DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = sum;
-            if (iqs % 64 == 0) {
-                y[ib].d2s6[iqs / 64] = d;
-            }
-        }
-    } else if (iqs % 32 == 0) {
-        if constexpr (DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = make_half2(d, sum);
-        } else {
-            y[ib].d4[iqs / 32] = d;
-        }
-    }
+static __device__ __forceinline__ void pf_emit_mmq_q8_1(const float (&xf)[4], block_q8_1_mmq * y, int64_t ib, int iqs, const bool qsum) {
+    static_assert(DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D4 || DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_DS4 || DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6);
+    pf_q8_emit<pf_q8_layout_of(DS_LAYOUT), SWIZZLE_IQ4>(xf, (pf_q8_block *) y, ib, iqs, qsum);
 }
 
 template <mmq_q8_1_ds_layout DS_LAYOUT, bool SWIZZLE_IQ4>
@@ -1225,6 +1169,26 @@ void ggml_cuda_prefill_launch_norm_mmq(
     if (K < 1024) pf_launch_norm_mmq_bs< 256>(x, r, add_dst, w, mul_dst, vy, ds_layout, swizzle_iq4, n_rows, K, K_padded, eps, grid, smem, stream);
     else          pf_launch_norm_mmq_bs<1024>(x, r, add_dst, w, mul_dst, vy, ds_layout, swizzle_iq4, n_rows, K, K_padded, eps, grid, smem, stream);
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_prefill_reserve_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, amp_fa_act & act) {
+    const ggml_tensor * x = mm->src[1];
+    if (!ggml_cuda_prefill_any_on() || !pf_producer_ok(ctx) || x->ne[0] % MATRIX_ROW_PADDING != 0) {
+        return false;
+    }
+    const pf_consumer_route tgt = pf_inspect_consumer(ctx, mm);
+    const int layout = tgt.param & 0xf;
+    if (!tgt.valid || tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_MMQ ||
+            (layout != MMQ_Q8_1_DS_LAYOUT_D4 && layout != MMQ_Q8_1_DS_LAYOUT_DS4 && layout != MMQ_Q8_1_DS_LAYOUT_D2S6) ||
+            (layout == MMQ_Q8_1_DS_LAYOUT_D2S6 && (tgt.param & 0x10) != 0) || (layout != MMQ_Q8_1_DS_LAYOUT_D4 && !ggml_cuda_mmq_qsum())) {
+        return false;
+    }
+    pf_buffers b;
+    if (!pf_reserve_for(ctx, x, tgt, 1, x->ne[1], (int) x->ne[0], b)) {
+        return false;
+    }
+    act = { (pf_q8_block *) b.q, x->ne[1], 0, 0, pf_q8_layout_of(layout), (tgt.param & 0x10) != 0 };
+    return true;
 }
 
 // Conservative graph + consumer-guarantee check for dead FP32 store elimination (GGML_CUDA_AI_PREFILL_FUSE=1).

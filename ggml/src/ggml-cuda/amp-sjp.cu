@@ -1,6 +1,7 @@
 // See amp-sjp.cuh. A warp holds a head of 128 in its lanes and takes eight heads of a token, so both launches are bound by the memory they read and write.
 #include "amp-sjp.cuh"
 #include "amp-rot.cuh"
+#include "amp-fa-act.cuh"
 #include "amp-sj.cuh"
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
@@ -21,6 +22,7 @@ struct amp_sjp_args {
     int             H, T, h0, n_h;
     int             mode; // 0 pairs (2i, 2i + 1), 1 pairs (i, i + 64), -1 no rope
     float           freq_scale, ext_factor, attn_factor, corr0, corr1, theta_scale;
+    amp_fa_act      act;  // y set: the result as 8-bit rows of the mat-mul that reads it, y above is not written
 };
 
 static constexpr int AMP_SJP_WARPS = 4;
@@ -116,7 +118,13 @@ static __global__ void amp_sjp_out_kernel(const amp_sjp_args a) {
     for (int64_t r = first; r < last; ++r) {
         const int tok = (int) (r/a.n_h);
         const int h   = a.h0 + (int) (r - (int64_t) tok*a.n_h);
-        *(float4 *) (a.y + ((size_t) tok*a.H + h)*128 + 4*lane) = amp_rotate<1>(*(const float4 *) (a.x + (size_t) r*128 + 4*lane), lane);
+        const float4 o = amp_rotate<1>(*(const float4 *) (a.x + (size_t) r*128 + 4*lane), lane);
+        if (a.act.y) {
+            const float v[4] = { o.x, o.y, o.z, o.w };
+            amp_fa_emit(a.act, tok, h - a.h0, v, lane);
+        } else {
+            *(float4 *) (a.y + ((size_t) tok*a.H + h)*128 + 4*lane) = o;
+        }
     }
 }
 
@@ -211,6 +219,7 @@ void ggml_cuda_amp_sjp_out(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_
     a.T   = run.T;
     a.h0  = h0;
     a.n_h = n_h;
+    a.act = ggml_cuda_fa_act_part(a.y + (size_t) h0*128, 128, n_h, run.T, 128*sizeof(float), (size_t) run.H*128*sizeof(float));
     ggml_cuda_kernel_launch(amp_sjp_out_kernel, amp_sjp_lp(((int64_t) run.T*n_h + AMP_SJP_HEADS - 1)/AMP_SJP_HEADS, ctx.stream()), a);
     CUDA_CHECK(cudaGetLastError());
 }

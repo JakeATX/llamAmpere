@@ -9,6 +9,7 @@
 #include "ggml-inksj.h"
 #include "amp-sj.cuh"
 #include "amp-fa.cuh"
+#include "amp-fa-act.cuh"
 #include "amp-sjp.cuh"
 #include "inksjd128.cuh"
 #include "q8p.cuh"
@@ -22248,6 +22249,104 @@ static bool ggml_cuda_amp_sj_shows(const ggml_tensor * t, const ggml_tensor * of
     return true;
 }
 
+// The kernels behind ggml_cuda_mul_mat_q, which look for the 8-bit activation of a prompt before they make one, take this mat-mul
+bool ggml_cuda_prefill_mm_reads_act(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(mm, 1) != 0) {
+        return false;
+    }
+    const ggml_tensor * w = mm->src[0];
+    switch (w->type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL: break;
+        default: return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    // not: weights that a switch has rewritten in place, or that a kernel for more than 64 rows takes before the MMQ route
+    return !g15_q4u_s4_enabled() && !ggml_cuda_q8p_active() && !ggml_cuda_bf16_det_takes(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+        ggml_cuda_mul_mat_route(w, mm->src[1], mm, dev.cc, dev.warp_size) == GGML_CUDA_MM_ROUTE_MMQ;
+}
+
+static void ggml_cuda_prefill_mm_with_act(ggml_backend_cuda_context & ctx, ggml_tensor * mm) {
+    const auto hits = ctx.fusion_stats.prefill_actq_hits;
+    GGML_CUDA_PATH_FAM("mmq", "mul_mat", mm->src[0], mm->src[1]->ne[1]);
+    ggml_cuda_mul_mat_q(ctx, mm->src[0], mm->src[1], nullptr, mm);
+    GGML_ASSERT(ctx.fusion_stats.prefill_actq_hits == hits + 1 && "the mat-mul did not read the activation made for it");
+}
+
+// Attention on plain F16 K and V: what the kernel writes is the result of the node, nothing rotates or adds it up afterwards
+static bool ggml_cuda_fa_is_plain_f16(const ggml_tensor * fa) {
+    if (fa->src[1]->type != GGML_TYPE_F16 || fa->src[2]->type != GGML_TYPE_F16) {
+        return false;
+    }
+    for (int i = 5; i < GGML_MAX_SRC; ++i) {
+        if (fa->src[i] != nullptr) {
+            return false;
+        }
+    }
+    for (int i = 4; i < GGML_MAX_OP_PARAMS/(int) sizeof(int32_t); ++i) {
+        const int32_t p = ggml_get_op_params_i32(fa, i);
+        if (p != 0 && !(i == GGML_FA_MASK_ARBITRARY_PARAM && p == GGML_FA_MASK_ARBITRARY_BIT)) {
+            return false;
+        }
+    }
+    return ggml_cuda_kv_stream_runtime_from_tensor(fa->src[1]) == nullptr && ggml_cuda_kv_stream_runtime_from_tensor(fa->src[2]) == nullptr;
+}
+
+// [AMP_FA_ACT] attention() writes the result of a prompt's attention, node `last`. If the only reader of that is the mat-mul behind it, the attention is asked
+// for the 8-bit activation of the mat-mul in place of the F32 rows (amp-fa-act.cuh), and the mat-mul runs here as well. ok: what attention() returned.
+// Returns how many nodes after `last` were run.
+template <typename F>
+static int ggml_cuda_fa_act_run(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int last, const bool allowed, bool & ok, F && attention) {
+    ggml_cuda_fa_act_want want;
+    ggml_tensor * mm = nullptr;
+    int at = last;
+    const ggml_tensor * y = cgraph->nodes[last];
+    if (allowed && ggml_cuda_fa_act_on() && y->type == GGML_TYPE_F32 && y->ne[0] % 128 == 0 && ggml_nelements(y) >= 96*y->ne[0] && ggml_is_contiguous(y) && ctx.curr_stream_no == 0 &&
+            !ggml_backend_sched_eval_cb_active()) {
+        const ggml_tensor * x = y;
+        int ix = last;
+        const auto one_reader = [&] { return ggml_node_get_use_count(cgraph, ix) == 1 && (x->flags & GGML_TENSOR_FLAG_OUTPUT) == 0; };
+        while (++at < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[at])) {
+            const ggml_tensor * v = cgraph->nodes[at];
+            if (v->src[0] == x && one_reader() && v->op == GGML_OP_RESHAPE && v->data == y->data) {
+                x  = v;
+                ix = at;
+            }
+        }
+        ggml_tensor * m = at < cgraph->n_nodes ? cgraph->nodes[at] : nullptr;
+        if (m != nullptr && m->op == GGML_OP_MUL_MAT && m->src[1] == x && x != y && one_reader() && x->ne[1] >= 96 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                !ink_overlap(m, x) && ggml_cuda_prefill_mm_reads_act(ctx, m) && ggml_cuda_prefill_reserve_mmq(ctx, m, want.act)) {
+            want.dst  = (const char *) x->data;
+            want.K    = x->ne[0];
+            want.rows = x->ne[1];
+            mm = m;
+        }
+    }
+    ggml_cuda_fa_act_ask(mm ? &want : nullptr);
+    ok = attention();
+    ggml_cuda_fa_act_ask(nullptr);
+    if (mm == nullptr) {
+        return 0;
+    }
+    if (ok && want.done == want.K*want.rows) {
+        ggml_cuda_prefill_mm_with_act(ctx, mm);
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_FA_ACT] the attention of a prompt writes the 8-bit activation of its output projection (first: %s, %lld rows, K %lld); GGML_CUDA_AMP_FA_ACT=0 turns it off\n",
+                    ggml_type_name(mm->src[0]->type), (long long) want.rows, (long long) want.K);
+        }
+        return at - last;
+    }
+    // another kernel took it (F32 is there), or took a part of it: then once more for all of it
+    ggml_cuda_prefill_invalidate_ptr(ctx, want.dst, (size_t) (want.K*want.rows)*sizeof(float));
+    if (ok && want.done > 0) {
+        ok = attention();
+    }
+    return 0;
+}
+
 static const ggml_tensor * ggml_cuda_amp_sj_root(const ggml_tensor * t) {
     return t != nullptr && t->view_src != nullptr ? t->view_src : t;
 }
@@ -22549,7 +22648,11 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
                 return 0;
             }
         }
-        return ggml_cuda_ink_sj_d128_try(ctx, const_cast<ggml_tensor *>(m.prompt.fa), &m.prompt) ? last - i : 0;
+        bool ok;
+        const int more = ggml_cuda_fa_act_run(ctx, cgraph, last, true, ok, [&] {
+            return ggml_cuda_ink_sj_d128_try(ctx, const_cast<ggml_tensor *>(m.prompt.fa), &m.prompt);
+        });
+        return ok ? last + more - i : 0;
     }
     const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
     int at = last;
@@ -22815,10 +22918,8 @@ static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const 
     return reads_ok(out) && ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], bias, match.weights, nullptr, out) ? k - 1 - i : 0;
 }
 
-// [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation
-// the MMQ kernels read, and nobody reads the F32 result, so it is not written. Both nodes run here, so the mat-mul finds that activation for
-// certain. GGML_CUDA_PREFILL_GLU_MM=0 = GLU with F32 output, then the mat-mul. Returns how many nodes after i were run.
-static int ggml_cuda_try_prefill_glu_mm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+// The mat-mul right after the GLU of a prompt, node i, if nobody else reads the GLU and it takes 8-bit rows made for it. 0: none
+static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_PREFILL_GLU_MM");
         return e == nullptr || atoi(e) != 0;
@@ -22832,34 +22933,25 @@ static int ggml_cuda_try_prefill_glu_mm(ggml_backend_cuda_context & ctx, ggml_cg
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
         ++j;
     }
-    if (j >= cgraph->n_nodes) {
+    return j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->src[1] == glu &&
+        ggml_cuda_prefill_mm_reads_act(ctx, cgraph->nodes[j]) ? j : 0;
+}
+
+// [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation
+// the MMQ kernels read, and nobody reads the F32 result, so it is not written. Both nodes run here, so the mat-mul finds that activation for
+// certain. GGML_CUDA_PREFILL_GLU_MM=0 = GLU with F32 output, then the mat-mul. Returns how many nodes after i were run.
+static int ggml_cuda_try_prefill_glu_mm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    const int j = ggml_cuda_prefill_glu_reader(ctx, cgraph, i);
+    if (j == 0) {
         return 0;
     }
-    ggml_tensor * mm = cgraph->nodes[j];
-    if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != glu || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(mm, 1) != 0) {
-        return 0;
-    }
-    const ggml_tensor * w = mm->src[0];
-    switch (w->type) {
-        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL: break;
-        default: return 0;
-    }
-    const auto & dev = ggml_cuda_info().devices[ctx.device];
-    // weights that a switch has rewritten in place, or that a kernel for more than 64 rows takes before the MMQ route
-    if (g15_q4u_s4_enabled() || ggml_cuda_q8p_active() || ggml_cuda_bf16_det_takes(w) || w->ne[2] != 1 || w->ne[3] != 1 ||
-            ggml_cuda_mul_mat_route(w, glu, mm, dev.cc, dev.warp_size) != GGML_CUDA_MM_ROUTE_MMQ) {
-        return 0;
-    }
+    const ggml_tensor * glu = cgraph->nodes[i];
+    ggml_tensor *       mm  = cgraph->nodes[j];
+    const ggml_tensor * w   = mm->src[0];
     if (!ggml_cuda_try_fuse_prefill_glu(&ctx, cgraph, i, /*q8_only =*/ true)) {
         return 0;
     }
-    const auto hits = ctx.fusion_stats.prefill_actq_hits;
-    GGML_CUDA_PATH_FAM("mmq", "mul_mat", w, glu->ne[1]);
-    ggml_cuda_mul_mat_q(ctx, w, glu, nullptr, mm);
-    GGML_ASSERT(ctx.fusion_stats.prefill_actq_hits == hits + 1 && "the mat-mul did not read the activation of its GLU");
+    ggml_cuda_prefill_mm_with_act(ctx, mm);
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[PREFILL_GLU_MM] GLU of a prompt writes only the 8-bit activation of the mat-mul after it (first: %s, %lld rows, K %lld); GGML_CUDA_PREFILL_GLU_MM=0 turns it off\n",
@@ -27452,9 +27544,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             autofuse == nullptr && !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0) {
                         qgf_scope.enter(*cuda_ctx, &fusion_graph, i);
                     }
-                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+                        const bool allowed = pf_on && !qgf_scope.active && !head2_nofuse && !ggml_cuda_fusion_disabled() && autofuse == nullptr &&
+                                !is_concurrent_event_active && shexp_runs.empty() && ggml_cuda_fa_is_plain_f16(node);
+                        qgf_skip = ggml_cuda_fa_act_run(*cuda_ctx, &fusion_graph, i, allowed, ok, [&] { return ggml_cuda_compute_forward(*cuda_ctx, node); });
+                    } else {
+                        ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                    }
                     if (ok) {
-                        qgf_skip = qgf_scope.finish();
+                        qgf_skip = std::max(qgf_skip, qgf_scope.finish());
                     }
                 }
                 host_block.end("node", node);
