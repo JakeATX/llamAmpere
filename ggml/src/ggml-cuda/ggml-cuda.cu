@@ -155,6 +155,7 @@
 #include "ggml-cuda/aif25v3.cuh"
 #include "ggml-cuda/aif35v3.cuh"
 #include "ggml-cuda/ait5v.cuh"
+#include "ggml-cuda/ampint-hilo.cuh"
 #include "ggml-cuda/ait5v-glu.cuh"
 #include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/moe-sparse-down.cuh"
@@ -7170,6 +7171,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT:
             ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+            break;
+        case GGML_OP_MUL_MAT_HILO:
+            ggml_cuda_op_mul_mat_hilo(ctx, dst);
+            break;
+        case GGML_OP_MUL_MAT_HILO_ID:
+            ggml_cuda_op_mul_mat_hilo_id(ctx, dst);
             break;
         case GGML_OP_MUL_MAT_ID:
             if (ggml_cuda_moe_cache_device_compute(ctx, dst)) {
@@ -28753,6 +28760,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 default:
                     return false;
             }
+        case GGML_OP_MUL_MAT_HILO:
+        case GGML_OP_MUL_MAT_HILO_ID:
+            {
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                return ggml_cuda_ampint_hilo_op_supported(op, cc);
+            }
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -29418,8 +29431,10 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
         case GGML_OP_GET_ROWS:
             return 0;
         case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_HILO:
             return op->ne[1];
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_HILO_ID:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return op->ne[2];

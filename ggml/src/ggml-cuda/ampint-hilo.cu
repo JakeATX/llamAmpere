@@ -1922,7 +1922,7 @@ bool ggml_cuda_ampint_hilo_op_supported(const ggml_tensor * dst, int cc) {
     if (dst == nullptr) {
         return false;
     }
-    if (dst->src[4] != nullptr) {
+    if (dst->op == GGML_OP_MUL_MAT_HILO_ID || dst->src[4] != nullptr) {
         return ggml_cuda_ampint_hilo_supported(dst->src[0], dst->src[1], dst->src[2], dst->src[4], dst->src[3], dst, cc);
     }
     return ggml_cuda_ampint_hilo_supported(dst->src[0], dst->src[1], dst->src[2], dst->src[3], nullptr, dst, cc);
