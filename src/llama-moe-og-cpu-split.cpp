@@ -1175,9 +1175,16 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     pimpl->threads        = std::min(max_cpus, env_int("GGML_MOE_CPU_SPLIT_THREADS", def_threads, 1, 64));
     pimpl->spin_us        = env_int("GGML_MOE_CPU_SPLIT_SPIN_US", 50000, 0, 60000000);
 
-    const int def_max_exp   = legacy ? 4  : GGML_MOE_OG_CS_MAX_EXPERTS;
-    const int def_max_route = legacy ? 16 : GGML_MOE_OG_CS_MAX_ROUTES;
-    const int def_max_r     = legacy ? 2  : GGML_MOE_OG_CS_MAX_TOKENS;
+    // GGML_MOE_CPU_SPLIT_AUTO=1: no fixed per-layer caps, plan_split's cost model (probed + adapted CPU us per expert against the
+    // PCIe time) decides how many experts to take; 0: the fixed caps 4 / 16 / 2. Unset: 1, with LLAMA_DEFAULTS=legacy 0.
+    // Explicit MAX_* settings still win.
+    const bool auto_caps    = env_int("GGML_MOE_CPU_SPLIT_AUTO", legacy ? 0 : 1, 0, 1) != 0;
+    const int def_max_exp   = auto_caps ? GGML_MOE_OG_CS_MAX_EXPERTS : 4;
+    const int def_max_route = auto_caps ? GGML_MOE_OG_CS_MAX_ROUTES  : 16;
+    const int def_max_r     = auto_caps ? GGML_MOE_OG_CS_MAX_TOKENS  : 2;
+    if (const char * v = std::getenv("GGML_MOE_CPU_SPLIT_AUTO"); v && *v) {
+        LLAMA_LOG_WARN("llama_moe_og_cpu_split: %s caps engaged (GGML_MOE_CPU_SPLIT_AUTO=%d)\n", auto_caps ? "auto" : "fixed", (int) auto_caps);
+    }
     pimpl->max_exp      = env_int("GGML_MOE_CPU_SPLIT_MAX_EXPERTS", def_max_exp, 1, GGML_MOE_OG_CS_MAX_EXPERTS);
     pimpl->max_route    = env_int("GGML_MOE_CPU_SPLIT_MAX_ROUTES", def_max_route, 1, GGML_MOE_OG_CS_MAX_ROUTES);
     pimpl->max_r_per_e  = env_int("GGML_MOE_CPU_SPLIT_MAX_R", def_max_r, 1, GGML_MOE_OG_CS_MAX_TOKENS);

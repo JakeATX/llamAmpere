@@ -540,6 +540,22 @@ static int test_pool_e2e_parity() {
         p_v2.plan_split(0, misses, chosen);
         CHECK(!chosen.empty()); // Modern mode accepts count=8 (previously rejected by max_r=2!)
 
+        // GGML_MOE_CPU_SPLIT_AUTO: 0 = the fixed caps (max_r = 2), 1 = no fixed caps, also with LLAMA_DEFAULTS=legacy
+        for (const char * legacy : { (const char *) nullptr, "legacy" }) {
+            for (const char * autocaps : { "0", "1" }) {
+                set_env_var("LLAMA_DEFAULTS", legacy);
+                set_env_var("GGML_MOE_CPU_SPLIT_AUTO", autocaps);
+                llama_moe_og_cpu_pool p_auto;
+                CHECK(p_auto.register_layer(0, L_hot.up, L_hot.dn, 16.0f));
+                CHECK(p_auto.register_layer(1, L_cold.up, L_cold.dn, 16.0f));
+                CHECK(p_auto.start_and_probe(true));
+                p_auto.plan_split(1, misses, chosen); // the cold layer, on in both modes
+                CHECK(chosen.empty() == (autocaps[0] == '0'));
+            }
+        }
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("GGML_MOE_CPU_SPLIT_AUTO", nullptr);
+
         set_env_var("GGML_MOE_CPU_SPLIT_FLOOR_US", nullptr);
         set_env_var("GGML_MOE_CPU_SPLIT_ROUTE_US", nullptr);
         set_env_var("GGML_MOE_CPU_SPLIT_ADMIT2", nullptr);
