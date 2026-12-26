@@ -21937,7 +21937,7 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
     return 2;
 }
 
-// Attention of one token whose result one of the next nodes, an amp-mv product, reads: the attention launch writes its activation
+// Attention of one token per stream whose result one of the next nodes, an amp-mv or amp-mt product, reads: the attention launch writes its activation
 static void ggml_cuda_amp_attn_hint(ggml_backend_cuda_context & ctx, const ggml_cgraph * lg, const int i, const int look_skip_begin, const int look_skip_end) {
     if (!ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_ATTN) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return;
@@ -21950,15 +21950,20 @@ static void ggml_cuda_amp_attn_hint(ggml_backend_cuda_context & ctx, const ggml_
         }
         const ggml_tensor * w = mm->src[0], * x = mm->src[1];
         if (x->view_src == attn && x->data == attn->data && ggml_nelements(x) == ggml_nelements(attn) && w->buffer != nullptr &&
-                ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) && ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE &&
-                ggml_cuda_amp_mv_can(ctx, w, x)) {
-            ggml_cuda_amp_attn_next(attn, x, ggml_cuda_amp_mv_fmt(w->type));
+                ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) && ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE) {
+            if (ggml_nrows(x) > 1) {
+                if (ggml_cuda_amp_mt_can(ctx.device, w, x) && !ggml_cuda_mmq_few_default(ctx, w, x)) {
+                    ggml_cuda_amp_attn_next(attn, x, GGML_CUDA_AMP_FMT_K64);
+                }
+            } else if (ggml_cuda_amp_mv_can(ctx, w, x)) {
+                ggml_cuda_amp_attn_next(attn, x, ggml_cuda_amp_mv_fmt(w->type));
+            }
         }
         return;
     }
 }
 
-// RMS_NORM + MUL of one row whose next reader is an amp-mv weight: one launch norms, scales and writes the activation
+// RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation
 static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                    const int look_skip_begin, const int look_skip_end) {
     if (!ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_NORM) || ctx.curr_stream_no != 0 ||
@@ -21969,9 +21974,10 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     const ggml_tensor * mul   = cgraph->nodes[i + 1];
     const ggml_tensor * x     = rms->src[0];
     const ggml_tensor * gamma = mul->src[0] == rms ? mul->src[1] : mul->src[0];
-    const int64_t K = mul->ne[0];
+    const int64_t K = mul->ne[0], n = mul->ne[1];
     if (x->type != GGML_TYPE_F32 || gamma == nullptr || gamma == rms || gamma->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
-            ggml_nrows(mul) != 1 || ggml_nrows(gamma) != 1 || gamma->ne[0] != K || x->ne[0] != K || ggml_nrows(x) != 1 ||
+            n < 1 || n > 8 || ggml_nrows(mul) != n || ggml_nrows(gamma) != 1 || gamma->ne[0] != K || !ggml_are_same_shape(x, mul) ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(mul) ||
             x->nb[0] != sizeof(float) || gamma->nb[0] != sizeof(float) || mul->nb[0] != sizeof(float) || !ggml_cuda_amp_norm_fits(K) ||
             ((uintptr_t) x->data | (uintptr_t) gamma->data | (uintptr_t) mul->data) % sizeof(float4) != 0 ||
             ink_overlap(mul, gamma) || (x->data != mul->data && ink_overlap(mul, x))) {
@@ -22001,8 +22007,15 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
             look_end = std::min(look_end, j + 32); // the router of a mixture-of-experts layer: the experts read the same row soon
             continue;
         }
-        if (w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) &&
-                ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE && ggml_cuda_amp_mv_can(ctx, w, mul)) {
+        const bool plain = w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) &&
+            ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE;
+        if (n > 1) {
+            if (plain && ggml_cuda_amp_mt_can(ctx.device, w, mul) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
+                fmt = GGML_CUDA_AMP_FMT_K64;
+            }
+            break;
+        }
+        if (plain && ggml_cuda_amp_mv_can(ctx, w, mul)) {
             // a plain Q8_0 product reads the F32 row itself
             const ggml_tensor * next = j + 1 < lg->n_nodes ? lg->nodes[j + 1] : nullptr;
             const bool fused = next && (((next->op == GGML_OP_ADD || next->op == GGML_OP_GLU) && (next->src[0] == node || next->src[1] == node)) ||
@@ -22023,10 +22036,10 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
     }
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
-    ggml_cuda_amp_norm_quantize((const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, 1, ctx.stream());
+    ggml_cuda_amp_norm_quantize((const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, n, ctx.stream());
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_MV] rms_norm writes the activation of the next mat-vec (first: %s)\n", mul->name);
+        GGML_LOG_WARN("[AMP_MV] rms_norm writes the activation of the next product (first: %s, %d row(s))\n", mul->name, (int) n);
     }
     return true;
 }

@@ -20,21 +20,24 @@
 #include <mutex>
 
 static constexpr int AMP_ATTN_WARPS  = 8;
-static constexpr int AMP_ATTN_BLOCKS = 20; // most blocks per KV head
+static constexpr int AMP_ATTN_BLOCKS = 20; // most blocks per KV head of a stream
 
 struct amp_attn_args {
     const char *  q;
     size_t        nbq;                 // bytes from query head to query head
+    size_t        nbqs, nbks, nbvs;    // stream
     const char *  k;
     size_t        nbk1, nbk2;          // cell, KV head
     const char *  v;
     size_t        nbv1, nbv2;
     const half *  mask;
-    float *       dst;                 // [D, H]
-    char *        act;                 // the same D*H values as the activation of the next mat-vec (amp-mv.cuh), layout fmt
-    float *       part;                // [Hkv][blocks][8][D]
-    float2 *      part_ms;             // [Hkv][blocks][8]: maximum, sum
-    uint32_t *    count;               // [Hkv]
+    size_t        mask_stride;         // values from stream to stream
+    float *       dst;                 // [streams][H][D]
+    char *        act;                 // the same D*H values per stream as the activation of the next product (amp-mv.cuh), layout fmt
+    size_t        act_stride;
+    float *       part;                // [streams*Hkv][blocks][8][D]
+    float2 *      part_ms;             // [streams*Hkv][blocks][8]: maximum, sum
+    uint32_t *    count;               // [streams*Hkv]
     int           n_kv, hkv, r, blocks;
     float         scale;
 };
@@ -94,6 +97,8 @@ __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_attn_kernel(const amp_attn_args a) {
     constexpr int W = AMP_ATTN_WARPS;
     const int hk   = blockIdx.y;
+    const int st   = blockIdx.z;
+    const int hs   = st*a.hkv + hk; // KV heads of all streams
     const int b    = blockIdx.x;
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
@@ -109,14 +114,15 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
     for (int s = 0; s < D/16; ++s) {
         float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (g < a.r) {
-            x = __ldg((const float4 *) ((const float *) (a.q + (size_t) (hk*a.r + g)*a.nbq) + 32*(s >> 1) + 8*q + 4*(s & 1)));
+            x = __ldg((const float4 *) ((const float *) (a.q + st*a.nbqs + (size_t) (hk*a.r + g)*a.nbq) + 32*(s >> 1) + 8*q + 4*(s & 1)));
         }
         qa[s][0] = amp_h2u(x.x*a.scale, x.y*a.scale);
         qa[s][1] = amp_h2u(x.z*a.scale, x.w*a.scale);
     }
 
-    const char * kh = a.k + (size_t) hk*a.nbk2;
-    const char * vh = a.v + (size_t) hk*a.nbv2;
+    const char * kh = a.k + st*a.nbks + (size_t) hk*a.nbk2;
+    const char * vh = a.v + st*a.nbvs + (size_t) hk*a.nbv2;
+    const half * mh = a.mask + st*a.mask_stride;
     float o[D/8][2] = {}; // query g, dims (2q + u)*D/8 + i
     float mx  = -INFINITY;
     float sum = 0.0f;
@@ -141,7 +147,7 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
             amp_attn_mma(s0, qa[s][0], qa[s][1], amp_word(c.k[0][j], 2*e), amp_word(c.k[0][j], 2*e + 1));
             amp_attn_mma(s1, qa[s][0], qa[s][1], amp_word(c.k[1][j], 2*e), amp_word(c.k[1][j], 2*e + 1));
         }
-        const half2 * mp = (const half2 *) (a.mask + (size_t) t*16);
+        const half2 * mp = (const half2 *) (mh + (size_t) t*16);
         const float2 m0 = __half22float2(mp[q]);
         const float2 m1 = __half22float2(mp[q + 4]);
         s0[0] += m0.x;
@@ -213,8 +219,8 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
     __syncthreads();
 
     // whole 32-byte sectors go out: two float4 in a row per lane
-    float *  po = a.part + (size_t) (hk*a.blocks + b)*8*D;
-    float2 * pm = a.part_ms + (size_t) (hk*a.blocks + b)*8;
+    float *  po = a.part + (size_t) (hs*a.blocks + b)*8*D;
+    float2 * pm = a.part_ms + (size_t) (hs*a.blocks + b)*8;
     for (int j = 2*warp; j < D/16; j += 2*W) {
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -246,9 +252,9 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
     __threadfence();
     __syncthreads();
     if (warp == 0 && lane == 0) {
-        last = atomicAdd(a.count + hk, 1u) == (uint32_t) a.blocks - 1;
+        last = atomicAdd(a.count + hs, 1u) == (uint32_t) a.blocks - 1;
         if (last) {
-            a.count[hk] = 0;
+            a.count[hs] = 0;
         }
     }
     __syncthreads();
@@ -257,8 +263,8 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
     }
     __threadfence();
     __shared__ float2 fm[8][AMP_ATTN_BLOCKS];
-    const float *  ph  = a.part + (size_t) hk*a.blocks*8*D;
-    const float2 * pmh = a.part_ms + (size_t) hk*a.blocks*8;
+    const float *  ph  = a.part + (size_t) hs*a.blocks*8*D;
+    const float2 * pmh = a.part_ms + (size_t) hs*a.blocks*8;
     const int tid = 32*warp + lane;
     static_assert(8*(D/4) <= 32*W, "one float4 of the result per thread");
     const int  qh   = tid/(D/4);
@@ -305,10 +311,10 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
                 x.w += f*v[i].w;
             }
         }
-        ((float4 *) (a.dst + (size_t) (hk*a.r + qh)*D))[d4] = x;
+        ((float4 *) (a.dst + (size_t) (hs*a.r + qh)*D))[d4] = x;
     }
     if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
-        amp_act_store<fmt>(x, (hk*a.r + qh)*(D/4) + d4, mine, a.act, a.hkv*a.r*D);
+        amp_act_store<fmt>(x, (hk*a.r + qh)*(D/4) + d4, mine, a.act + st*a.act_stride, a.hkv*a.r*D);
     }
 }
 
@@ -350,8 +356,8 @@ static bool amp_attn_on(const int cc) {
 }
 
 template <int D>
-static void amp_attn_launch(const amp_attn_args & a, const ggml_cuda_amp_fmt fmt, cudaStream_t stream) {
-    const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, a.hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), 0, stream);
+static void amp_attn_launch(const amp_attn_args & a, const int64_t streams, const ggml_cuda_amp_fmt fmt, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, a.hkv, streams), dim3(32, AMP_ATTN_WARPS, 1), 0, stream);
     if (fmt == GGML_CUDA_AMP_FMT_K64) {
         ggml_cuda_kernel_launch(amp_attn_kernel<D, GGML_CUDA_AMP_FMT_K64>,  lp, a);
     } else {
@@ -371,9 +377,11 @@ void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x
     t_amp_attn_next = { dst, next_x, fmt };
 }
 
-bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const amp_attn_next next = t_amp_attn_next;
-    t_amp_attn_next = {};
+static int amp_attn_blocks(const int64_t heads) {
+    return (int) std::min<int64_t>(std::max<int64_t>((40 + heads/2)/heads, 1), AMP_ATTN_BLOCKS);
+}
+
+bool ggml_cuda_amp_attn_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!amp_attn_on(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
@@ -402,21 +410,41 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             return false;
         }
     }
-    const int64_t D = Q->ne[0], H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1];
-    if ((D != 64 && D != 128) || K->ne[0] != D || V->ne[0] != D || Q->ne[1] != 1 || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || V->ne[2] != Hkv ||
-            V->ne[1] != n_kv || H % Hkv != 0 || H/Hkv < 2 || H/Hkv > 8 || Hkv > AMP_ATTN_MAX_HKV || n_kv % 16 != 0 || n_kv < 256 || n_kv > (1 << 24) ||
-            M->ne[0] < n_kv || M->ne[2] != 1 || M->ne[3] != 1 || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) ||
+    const int64_t D = Q->ne[0], H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1], S = Q->ne[3]; // S: users with a cache of their own, one query each
+    if ((D != 64 && D != 128) || K->ne[0] != D || V->ne[0] != D || Q->ne[1] != 1 || S < 1 || S > 16 || K->ne[3] != S || V->ne[3] != S || V->ne[2] != Hkv ||
+            V->ne[1] != n_kv || H % Hkv != 0 || H/Hkv < 2 || H/Hkv > 8 || S*Hkv > AMP_ATTN_MAX_HKV || n_kv % 16 != 0 || n_kv < 256 || n_kv > (1 << 24) ||
+            M->ne[0] < n_kv || M->ne[2] != 1 || M->ne[3] != S || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) ||
             V->nb[0] != sizeof(half) || !ggml_is_contiguous(dst)) {
         return false;
     }
-    const uintptr_t al = (uintptr_t) Q->data | Q->nb[2] | (uintptr_t) K->data | K->nb[1] | K->nb[2] | (uintptr_t) V->data | V->nb[1] | V->nb[2] | (uintptr_t) dst->data;
-    if (al % 16 != 0 || (uintptr_t) M->data % 4 != 0) {
+    const uintptr_t al = (uintptr_t) Q->data | Q->nb[2] | (uintptr_t) K->data | K->nb[1] | K->nb[2] | (uintptr_t) V->data | V->nb[1] | V->nb[2] | (uintptr_t) dst->data |
+        (S > 1 ? Q->nb[3] | K->nb[3] | V->nb[3] : 0);
+    if (al % 16 != 0 || ((uintptr_t) M->data | (S > 1 ? M->nb[3] : 0)) % 4 != 0) {
         return false;
     }
+    return true;
+}
+
+bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const amp_attn_next next = t_amp_attn_next;
+    t_amp_attn_next = {};
+    if (!ggml_cuda_amp_attn_fits(ctx, dst)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * M = dst->src[3];
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(float));
+    const int64_t D = Q->ne[0], H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1], S = Q->ne[3];
 
     amp_attn_args a{};
     a.q    = (const char *) Q->data;
     a.nbq  = Q->nb[2];
+    a.nbqs = Q->nb[3];
+    a.nbks = K->nb[3];
+    a.nbvs = V->nb[3];
     a.k    = (const char *) K->data;
     a.nbk1 = K->nb[1];
     a.nbk2 = K->nb[2];
@@ -424,30 +452,33 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.nbv1 = V->nb[1];
     a.nbv2 = V->nb[2];
     a.mask = (const half *) M->data;
+    a.mask_stride = M->nb[3]/sizeof(half);
     a.dst  = (float *) dst->data;
     a.n_kv = (int) n_kv;
     a.hkv  = (int) Hkv;
     a.r    = (int) (H/Hkv);
     a.scale = scale;
     // About 40 blocks of 8 warps keep the memory busy; fewer partial results make the merge short
-    a.blocks = (int) std::min<int64_t>(std::max<int64_t>((40 + Hkv/2)/Hkv, 1), AMP_ATTN_BLOCKS);
+    const int64_t heads = S*Hkv;
+    a.blocks = amp_attn_blocks(heads);
     a.count  = amp_attn_count(ctx);
-    ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) Hkv*a.blocks*8*(D*sizeof(float) + sizeof(float2)));
+    ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) heads*a.blocks*8*(D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();
-    a.part_ms = (float2 *) (part.get() + (size_t) Hkv*a.blocks*8*D*sizeof(float));
+    a.part_ms = (float2 *) (part.get() + (size_t) heads*a.blocks*8*D*sizeof(float));
 
-    if (next.dst == dst && next.fmt == GGML_CUDA_AMP_FMT_K64 && next.next_x->data == dst->data && next.next_x->ne[0] == D*H && ggml_nrows(next.next_x) == 1) {
-        a.act = ggml_cuda_amp_act_claim(ctx, next.next_x, next.fmt);
+    if (next.dst == dst && next.fmt == GGML_CUDA_AMP_FMT_K64 && next.next_x->data == dst->data && next.next_x->ne[0] == D*H && ggml_nrows(next.next_x) == S) {
+        a.act        = ggml_cuda_amp_act_claim(ctx, next.next_x, next.fmt);
+        a.act_stride = ggml_cuda_amp_act_bytes(next.fmt, D*H);
     }
     if (D == 64) {
-        amp_attn_launch<64>(a, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
+        amp_attn_launch<64>(a, S, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
     } else {
-        amp_attn_launch<128>(a, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
+        amp_attn_launch<128>(a, S, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_ATTN] one-launch tensor-core decode attention (head size %d, %d x %d query heads, %d cells); GGML_CUDA_AMP_ATTN=0 turns it off\n",
-                (int) D, (int) Hkv, a.r, (int) n_kv);
+        GGML_LOG_WARN("[AMP_ATTN] one-launch tensor-core decode attention (head size %d, %d x %d query heads, %d cells, %d stream(s)); GGML_CUDA_AMP_ATTN=0 turns it off\n",
+                (int) D, (int) Hkv, a.r, (int) n_kv, (int) S);
     }
     return true;
 }
