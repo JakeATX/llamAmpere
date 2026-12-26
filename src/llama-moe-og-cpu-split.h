@@ -71,6 +71,9 @@ public:
     // Drain any in-flight CPU jobs (called on quiesce / teardown).
     void drain();
 
+    // Sparse ReLU^2 down telemetry: plane views built, route chunks run sparse / dense on an expert with a view.
+    void sparse_down_stats(uint64_t & views, uint64_t & sparse_chunks, uint64_t & dense_chunks) const;
+
     // Log final host + GPU join telemetry summary.
     void log_summary(const ggml_moe_og_cs_ring * cs_ring) const;
 
