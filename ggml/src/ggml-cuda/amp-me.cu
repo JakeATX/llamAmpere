@@ -89,7 +89,8 @@ static void amp_me_launch(const amp_me_args & a, const int64_t rows, const int64
 
 template <typename C>
 static void amp_me_launch_sum(const amp_me_args & a, const int64_t tokens, cudaStream_t stream) {
-    constexpr int P = 4, R = 4;
+    // MXFP4, gpt-oss-20b, us per token with 4x4 / 4x2 / 2x4 / 8x2 warps x rows: 727 / 615 / 639 / 679; K-quants are best or within 2% at 4x4 (RTX 3090, 300 W)
+    constexpr int P = 4, R = C::type == GGML_TYPE_MXFP4 ? 2 : 4;
     const uint32_t blocks = (a.nrows + R - 1)/R, group = amp_me_group(blocks, tokens);
     const ggml_cuda_kernel_launch_params lp(dim3(group, tokens, (blocks + group - 1)/group), dim3(32, P, 1), 0, stream);
     ggml_cuda_kernel_launch(amp_me_sum_kernel<C, P, R>, lp, a);
