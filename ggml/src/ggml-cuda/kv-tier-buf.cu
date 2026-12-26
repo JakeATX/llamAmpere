@@ -1,4 +1,5 @@
 #include "kv-tier-buf.cuh"
+#include "kv-tier-meta-plan.h"
 #include "elastic-buf.cuh"
 #include "sjkvarn-seal-keep.cuh"
 #include "ggml-backend-impl.h"
@@ -89,6 +90,10 @@ struct kv_tier_tensor {
     uint32_t               total_units      = 0;
     uint32_t               head_pages       = 0;  // VMM pages [0, head_pages) kept mapped for hot slot pool
     bool                   use_device_map   = false;
+    // Per-record metadata (records * heads * meta_head_bytes), allocated for the records in use only and grown with
+    // the record high-water (kv_tier_meta_reserve), not for every record the context could ever hold.
+    char                 * meta_rec         = nullptr;
+    uint32_t               meta_cap         = 0;  // records covered by meta_rec
     // Host-side Stage 2 evacuation bookkeeping
     std::vector<uint8_t>   host_valid;          // [records] 1 once host_cpu holds authoritative record bytes
     std::vector<uint8_t>   vmm_table_live;      // [records] 1 while in-place device m.table[r] still points into tail VMM
@@ -1682,6 +1687,65 @@ static void kv_tier_memcpy_host_chunked_sync(
 }
 
 // Carve one layer's GPU residency metadata from `base` (nullptr = compute size only). 256-byte aligned.
+// Bytes of per-record metadata a layer needs for `records` records.
+static size_t kv_tier_meta_rec_bytes(const ggml_kv_tier_spec & spec, uint32_t records) {
+    return size_t(records) * spec.heads_local * spec.meta_head_bytes;
+}
+
+// The per-record metadata is read by record index only for records that have been written (the physical record
+// high-water), so it is sized to that high-water and grown with it, instead of being allocated for every record the
+// context could hold: on a 24 GB card with a 2 x 1M Qwen4 context that is 478 MiB the Stage 2 cutover could never
+// find, and the tier refused to spill to host RAM at all. Growth is geometric (x1.5, 256-record steps), so it is
+// rare; it waits for the device to go idle before the old buffer is freed, and refreshes the device-side map copy.
+static bool kv_tier_meta_reserve(kv_tier_buffer * b, uint32_t need_records) {
+    const ggml_kv_tier_spec & spec = b->type->spec;
+    if (spec.meta_head_bytes == 0) {
+        return true;
+    }
+    bool grow = false;
+    for (auto & e : b->tensors) {
+        if (std::min(need_records, e->records) > e->meta_cap) { grow = true; break; }
+    }
+    if (!grow) {
+        return true;
+    }
+    // TEST-ONLY (off unless set): GGML_KV_TIER_TEST_FAIL_META=1 makes every metadata growth fail, to check that a
+    // failed growth rolls a cutover back and refuses the batch instead of letting kernels read past the metadata.
+    if (const char * f = getenv("GGML_KV_TIER_TEST_FAIL_META"); f && atoi(f) != 0) {
+        return false;
+    }
+    ggml_cuda_set_device(b->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (auto & e : b->tensors) {
+        const uint32_t need = std::min(need_records, e->records);
+        if (need <= e->meta_cap) {
+            continue;
+        }
+        const uint32_t cap = ggml_kv_tier_meta_grow_cap(e->meta_cap, need, e->records);
+        char * nb = nullptr;
+        if (cudaMalloc(&nb, ggml_kv_tier_meta_buf_bytes(spec.heads_local, spec.meta_head_bytes, cap)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const size_t old_bytes = kv_tier_meta_rec_bytes(spec, e->meta_cap);
+        const size_t new_bytes = kv_tier_meta_rec_bytes(spec, cap);
+        if (e->meta_rec != nullptr && old_bytes > 0) {
+            CUDA_CHECK(cudaMemcpy(nb, e->meta_rec, old_bytes, cudaMemcpyDeviceToDevice));
+        }
+        CUDA_CHECK(cudaMemset(nb + old_bytes, 0, new_bytes - old_bytes));
+        if (e->meta_rec != nullptr) {
+            CUDA_CHECK(cudaFree(e->meta_rec));
+        }
+        e->meta_rec = nb;
+        e->meta_cap = cap;
+        e->map.base.meta = nb;
+        if (e->device_map != nullptr) {
+            CUDA_CHECK(cudaMemcpy(e->device_map, &e->map, sizeof(e->map), cudaMemcpyHostToDevice));
+        }
+    }
+    return true;
+}
+
 static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t stage_units,
         const ggml_kv_tier_spec & spec, char * base) {
     size_t off = 0;
@@ -1691,7 +1755,7 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
         return p;
     };
     const size_t total_units = e->total_units;
-    char * meta       = take(size_t(e->records) * spec.heads_local * spec.meta_head_bytes);
+    char * meta       = e->meta_rec; // separate, grown with the record high-water (kv_tier_meta_reserve)
     char * table      = take(total_units * sizeof(int32_t));
     char * tags       = take(size_t(slots) * sizeof(int32_t));
     char * stamp      = take(size_t(slots) * sizeof(uint32_t));
@@ -1815,6 +1879,11 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
     b->meta_pool_bytes = 0;
     kv_tier_free_host_master(b);
     for (auto & e : b->tensors) {
+        if (e->meta_rec != nullptr) {
+            CUDA_CHECK(cudaFree(e->meta_rec));
+            e->meta_rec = nullptr;
+        }
+        e->meta_cap = 0;
         e->map              = {};
         e->device_map       = nullptr;
         e->evac_rec_scratch = nullptr;
@@ -3708,6 +3777,11 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     // R4-M6: Report total pinned host RAM including unified OS-page-aligned ahead mirror/applied/ctl buffer!
     out->pinned_host_bytes = b->host_bytes + b->ahead_host_bytes;
     out->meta_vram_bytes   = b->meta_pool_bytes + b->stage_buf_bytes;
+    for (const auto & e : b->tensors) {
+        if (e->meta_rec != nullptr) {
+            out->meta_vram_bytes += ggml_kv_tier_meta_buf_bytes(b->type->spec.heads_local, b->type->spec.meta_head_bytes, e->meta_cap);
+        }
+    }
     out->evac_done_bytes   = b->evac_done_bytes;
     out->evac_total_bytes  = b->evac_total_bytes;
     out->graph_generation  = g_kv_tier_gen.load(std::memory_order_acquire);
@@ -3735,6 +3809,7 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
 
     size_t meta_for_slots = 0;
     size_t meta_zero_slots = 0;
+    size_t meta_rec_peak   = 0; // per-record metadata allocated during the plan (old + new coexist on growth)
     size_t growth_delta = 0;
     size_t hot_rounding = 0;
     size_t head_vmm_growth = 0;
@@ -3745,6 +3820,17 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
         const uint32_t layer_slots = std::max<uint32_t>(1u, std::min(eff_slots, e->total_units));
         meta_for_slots  += kv_tier_meta_layout(e.get(), layer_slots, eff_stage, spec, nullptr);
         meta_zero_slots += kv_tier_meta_layout(e.get(), 0u, eff_stage, spec, nullptr);
+        // Per-record metadata: the capacity kv_tier_meta_reserve will really allocate for the records needed (same
+        // rounding), as new memory in the steady budget and, with old and new buffers coexisting during a growth, in
+        // the transient peak; not one entry for every record the context could hold.
+        {
+            const bool in_s1 = (b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM);
+            const ggml_kv_tier_meta_plan mp = ggml_kv_tier_meta_plan_layer(spec.heads_local, spec.meta_head_bytes,
+                    e->records, in_s1, e->meta_cap, b->stage1_mapped_groups,
+                    std::max(grow_to_groups, b->stage1_mapped_groups));
+            meta_zero_slots += mp.new_bytes;
+            meta_rec_peak   += mp.peak_bytes;
+        }
 
         // R4-M1: Exact per-layer 2 MiB VMM page delta using ACTUAL mapped prefix coverage (including enlarged hot arena head_pages)!
         if ((b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM || (b->stage == GGML_KV_TIER_STAGE2_CUTOVER && !b->in_place_codec)) &&
@@ -3783,9 +3869,20 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
     out->fixed_meta_bytes         = meta_zero_slots;
     out->per_slot_meta_bytes      = b->tensors.size() * (6u * sizeof(uint32_t)); // tags, stamp, ref, imp16, miss_page, miss_slot
     out->vmm_hot_rounding_bytes   = hot_rounding;
-    out->cutover_peak_extra_bytes = meta_for_slots + stage_bytes + head_vmm_growth;
+    out->cutover_peak_extra_bytes = meta_for_slots + meta_rec_peak + stage_bytes + head_vmm_growth;
     out->pinned_host_total_bytes  = host_total + ahead_host_est;
     return true;
+}
+
+bool ggml_backend_cuda_kv_tier_ensure_meta(ggml_backend_buffer_t buf, uint32_t need_records) {
+    if (!buf || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
+        return false;
+    }
+    auto * b = static_cast<kv_tier_buffer *>(buf->context);
+    if (b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM) {
+        return true; // Stage 1 keeps the metadata inside each record in VRAM
+    }
+    return kv_tier_meta_reserve(b, need_records);
 }
 
 bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t buf, size_t reserve_bytes) {
@@ -4004,6 +4101,11 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
     }
     b->meta_pool_bytes = meta_total;
     CUDA_CHECK(cudaMemset(b->meta_pool, 0, meta_total));
+    // Per-record metadata for the records written so far (the Stage 1 high-water) and the ones this batch needs, so no
+    // kernel can index past it; if it cannot be allocated, the cutover is rolled back and Stage 1 is kept.
+    if (!kv_tier_meta_reserve(b, std::max<uint32_t>(1u, std::max(b->stage1_mapped_groups, params->meta_records)))) {
+        return rollback();
+    }
 
     // 4. Shared on-card staging buffer (shared sequentially across layers; optional double buffer).
     if (stage_units > 0) {
@@ -5990,6 +6092,7 @@ void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor *) {}
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context &, const ggml_tensor *) {}
 bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t, ggml_kv_tier_stats *) { return false; }
 bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t, size_t) { return false; }
+bool ggml_backend_cuda_kv_tier_ensure_meta(ggml_backend_buffer_t, uint32_t) { return false; }
 bool ggml_backend_cuda_kv_tier_estimate_bytes(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, ggml_kv_tier_budget_est *) { return false; }
 bool ggml_backend_cuda_kv_tier_map_groups(ggml_backend_buffer_t, uint32_t, ggml_backend_t) { return false; }
 bool ggml_backend_cuda_kv_tier_extend_stage2_vmm(ggml_backend_buffer_t, uint32_t, ggml_backend_t) { return false; }

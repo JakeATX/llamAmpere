@@ -33,6 +33,7 @@ using kv_tier_vmm_avail_fn      = bool (*)(ggml_backend_dev_t);
 using kv_tier_buft_fn           = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, const llama_kv_tier_spec *);
 using kv_tier_get_stats_fn      = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
 using kv_tier_set_reserve_fn    = bool (*)(ggml_backend_buffer_t, size_t);
+using kv_tier_ensure_meta_fn    = bool (*)(ggml_backend_buffer_t, uint32_t);
 using kv_tier_estimate_bytes_fn = bool (*)(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, llama_kv_tier_budget_est *);
 using kv_tier_map_groups_fn     = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
 using kv_tier_extend_s2_vmm_fn  = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
@@ -932,6 +933,17 @@ bool llama_kv_tier_runtime::evaluate(
         }
 
         const uint32_t clamped_need = std::min(std::max(groups_needed, e.mapped_groups), e.total_records);
+        // Stage 2/3: the per-record metadata covers the record high-water only, so grow it before this batch writes
+        // or reads records past it; if it cannot grow, this batch is refused (evaluate() returns false) and nothing
+        // runs on records the metadata does not cover.
+        if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
+            auto meta_fn = reinterpret_cast<kv_tier_ensure_meta_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_ensure_meta"));
+            if (meta_fn && !meta_fn(e.buf, std::max(clamped_need, groups_needed))) {
+                LLAMA_LOG_ERROR("%s: [KV-TIER] cannot grow the record metadata to %u records\n", __func__, clamped_need);
+                all_ok = false;
+                continue;
+            }
+        }
         const int64_t  now_us       = fast_path ? ggml_time_us() : 0;
         if (fast_path && host_avail_override_ == INT64_MIN && free_vram_override_ == INT64_MIN &&
                 e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM &&
@@ -1351,6 +1363,7 @@ bool llama_kv_tier_runtime::evaluate(
                 p.admit_2hit       = dec.enable_admit_2hit;
                 p.imp_lookahead    = 4;
                 p.owning_be        = be; // R5-M6: stream-scoped sync owner (no cudaDeviceSynchronize!)
+                p.meta_records     = clamped_need; // covered by begin_cutover itself, or it rolls back and stays in Stage 1
                 cutover_started = begin_fn(e.buf, &p);
             }
             if (reserved_host_bytes > 0) {

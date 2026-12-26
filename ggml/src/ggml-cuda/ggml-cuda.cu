@@ -30199,6 +30199,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_tier_set_hard_reserve") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_set_hard_reserve;
     }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_ensure_meta") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_ensure_meta;
+    }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_estimate_bytes") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_estimate_bytes;
     }

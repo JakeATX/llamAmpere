@@ -72,6 +72,7 @@ struct ggml_kv_tier_cutover_params {
     bool           admit_2hit       = false; // enable 2-hit admission filter
     uint32_t       imp_lookahead    = 4;     // K lookahead window for imp16 victim selection
     ggml_backend_t owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
+    uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
 };
 
 struct ggml_kv_tier_stats {
@@ -161,6 +162,8 @@ void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml
 // Host-side 3-stage lifecycle control (called from llama_kv_tier_runtime / unit tests).
 bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier_stats * out);
 bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t buf, size_t reserve_bytes);
+// Grow the Stage 2/3 per-record metadata to cover need_records (the physical record high-water); no-op in Stage 1.
+bool ggml_backend_cuda_kv_tier_ensure_meta(ggml_backend_buffer_t buf, uint32_t need_records);
 bool ggml_backend_cuda_kv_tier_estimate_bytes(ggml_backend_buffer_t buf,
         uint32_t target_hot_units, uint32_t stage_units, uint32_t grow_to_groups,
         ggml_kv_tier_budget_est * out);
