@@ -1904,6 +1904,9 @@ struct test_case {
 
         // randomize tensors
         tbo_begin_case(vars());
+        if (tbo_seeded()) {
+            ggml_backend_buffer_clear(buf.get(), 0); // some cases leave their sentinels as they are
+        }
         initialize_tensors(ctx.get());
         if (ctx_weights) {
             initialize_tensors(ctx_weights.get());

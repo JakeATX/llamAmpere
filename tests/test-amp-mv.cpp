@@ -66,7 +66,7 @@ struct test_def {
     int64_t     streams = 1; // attn: users with a cache of their own
     int         head = 0; // layer: size of a head whose Q and K get an RMS norm, with an attention at the end; 0 = heads of 128 without either
     ggml_type   cache = GGML_TYPE_COUNT; // layer: K and V rotated for an SJ-KVaRN cache, rows of this type
-    int         loud = 0; // attn, sj, sjw: 1 = logits of several hundred and one visible cell in 16, 2 (sj, sjw) = such logits on the first cells of a cache
+    int         loud = 0; // attn, sj, sjw: 1 = logits of several hundred and one visible cell in 16, 2 = such logits on the first cells of a cache (sj, sjw) or on the end and the beginning of a ring (attn)
 };
 
 // a prompt's attention whose output projection takes the 8-bit rows from the attention itself
@@ -444,8 +444,17 @@ static std::vector<test_def> all_cases() {
     }
     for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
         for (const auto & s : { std::array<int, 4>{ 128, 4, 7, 1 }, { 64, 4, 8, 1 }, { 256, 4, 6, 1 }, { 128, 2, 16, 8 }, { 128, 4, 7, 3 }, { 256, 4, 6, 5 }, { 128, 4, 7, 40 }, { 128, 4, 7, 300 }, { 256, 2, 8, 200 } }) {
-            out.push_back({ "attn", t, s[0], 4096, 0, false, GGML_TYPE_COUNT, s[1], s[2], 0, s[3], 1, 0, GGML_TYPE_COUNT, 1 });
+            for (int loud : { 1, 2 }) {
+                out.push_back({ "attn", t, s[0], 4096, 0, false, GGML_TYPE_COUNT, s[1], s[2], 0, s[3], 1, 0, GGML_TYPE_COUNT, loud });
+            }
         }
+        out.push_back({ "attn", t, 128, 2048, 0, false, GGML_TYPE_COUNT, 4, 7, 0, 1, 4, 0, GGML_TYPE_COUNT, 1 });
+        out.push_back({ "attn", t, 128, 2048, 0, false, GGML_TYPE_COUNT, 4, 7, 0, 20, 2, 0, GGML_TYPE_COUNT, 1 });
+    }
+    for (int loud : { 1, 2 }) { // several users
+        out.push_back({ "sj",  GGML_TYPE_Q8_0, loud == 1 ? 12 : 0, 200, 0, false, GGML_TYPE_COUNT, 4, 7, 0, 1, 4, 0,   GGML_TYPE_COUNT, loud });
+        out.push_back({ "sjw", GGML_TYPE_Q8_0, loud == 1 ? 12 : 0, 200, 0, false, GGML_TYPE_COUNT, 4, 6, 0, 1, 4, 0,   GGML_TYPE_COUNT, loud });
+        out.push_back({ "sjw", GGML_TYPE_Q8_0, loud == 1 ? 12 : 0, 200, 0, false, GGML_TYPE_COUNT, 4, 8, 0, 1, 3, 512, GGML_TYPE_COUNT, loud });
     }
     return out;
 }
@@ -669,7 +678,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         for (int64_t t = 0; t < T*S; ++t) { // 0: causal, 1: half of the cells and holes, 2: one cell, 3: all
             const int mask = (c.mask + t/T) % 4; // a pattern of its own for every stream
             for (int64_t i = 0; i < n; ++i) {
-                const bool hidden = c.loud ? (i + 5*t) % 16 != 3 : mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
+                const bool hidden = c.loud == 2 ? i >= n/8 + t && i < n - n/8 + t : c.loud ? (i + 5*t) % 16 != 3 : mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
                 mv[t*n + i] = hidden ? -INFINITY : 0.0f;
             }
         }
@@ -1129,6 +1138,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
             setenv("GGML_CUDA_AMP_NORM", "3", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
+            setenv("GGML_CUDA_FATTN_WINDOW", "1", 0);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
