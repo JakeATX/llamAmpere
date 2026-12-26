@@ -489,7 +489,7 @@ static __global__ void amp_mm_kernel(const amp_mm_args a, const E e) {
 #pragma unroll
                 for (int j = 0; j < NJ; ++j) {
                     const uint32_t * b  = S.s[8*NJ*cg + 8*j + g];
-                    const uint32_t   b1 = T::mins == 4 ? b[(2*T::mins - 4) + q] : 0;
+                    const uint32_t   b1 = two ? b[(2*T::mins - 4) + q] : 0; // K of one superblock: nobody has written that half
 #pragma unroll
                     for (int t = 0; t < 2; ++t) {
                         amp_mm_mma_f16(sum[t][j], ma[t], b[q], b1);
