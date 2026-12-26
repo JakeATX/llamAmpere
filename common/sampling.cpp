@@ -2926,18 +2926,54 @@ static common_sampler_mb_params common_sampler_mb_params_from(const common_param
 
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
         const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
-        const llama_token_data_array ** p_out) {
+        const llama_token_data_array ** p_out,
+        const std::vector<llama_token> * alt_children,
+        int mb_strict) {
     // with a grammar the p/q rule needs the upstream law in cur_p, as in the chain path ([GRAMPQ])
     const llama_token x = gsmpl->grmr != nullptr ? common_sampler_sample_grammar_law(gsmpl, ctx, idx)
                                                  : common_sampler_sample(gsmpl, ctx, idx, false);
     const auto & p = gsmpl->cur_p;
     const bool have_p = p.size > 0 && p.selected >= 0 && (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
     llama_token y = x;
-    // the tree column always takes the exact p/q rule (mb default {} = kappa 1), also when the chain path runs the
-    // mode-biased accept (spec_lossy): the tree is exact by contract, and a plain draw of p would only lower acceptance
+    // By default (mb_strict == 0) the tree column always takes the exact p/q rule (beat=false), even when the chain
+    // path runs mode-biased accept. Opt-in LLAMA_SPEC_XTREE_MB_STRICT=1/2 enables strict mode-biased rescue
+    // (kappa=1.0: p_child >= p_replacement, never rescuing EOG/stop; slightly different sampling distribution).
+    const bool do_mb = mb_strict >= 1;
     if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && have_p && common_sampler_pq_supported(gsmpl)) {
-        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
-        y = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, false, gsmpl->pq_stats, vocab, is_stop).id;
+        y = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, do_mb, gsmpl->pq_stats, vocab, is_stop).id;
+    }
+    if (mb_strict == 1 && y != d && alt_children != nullptr && !alt_children->empty() && have_p &&
+            common_sampler_pq_supported(gsmpl)) {
+        const auto ends = [&](llama_token id) {
+            return (vocab && llama_vocab_is_eog(vocab, id)) || (is_stop && is_stop(id));
+        };
+        bool already_child = false;
+        for (const llama_token c : *alt_children) {
+            if (c == y) {
+                already_child = true;
+                break;
+            }
+        }
+        if (!already_child && !ends(y)) {
+            const double p_y = prob_of(p.data, p.size, y);
+            llama_token best_c = LLAMA_TOKEN_NULL;
+            double best_p = 0.0;
+            for (const llama_token c : *alt_children) {
+                if (c == LLAMA_TOKEN_NULL || ends(c)) {
+                    continue;
+                }
+                const double p_c = prob_of(p.data, p.size, c);
+                if (p_c > 0.0 && p_c >= p_y && p_c > best_p) {
+                    best_p = p_c;
+                    best_c = c;
+                }
+            }
+            if (best_c != LLAMA_TOKEN_NULL) {
+                y = best_c;
+                gsmpl->pq_stats.n_lossy++;
+            }
+        }
     }
     if (p_out) {
         *p_out = have_p ? &p : nullptr;

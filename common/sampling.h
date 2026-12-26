@@ -237,9 +237,13 @@ bool common_sampler_q4s_dq_enabled();
 // XTREE (common/spec-xtree.h): one tree column. x ~ p at logits row idx; with a drafted child d and its proposal q
 // (sorted by id, as the draft walk drew it) the exact p/q rule (common_sampler_verify_pq) picks the emitted token, else
 // x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row.
+// Opt-in LLAMA_SPEC_XTREE_MB_STRICT (default 0 = exact): when mb_strict >= 1, applies strict mode-biased rescue
+// (p_candidate >= p_replacement, never EOG/stop; mode 1 = drawn + verified tree children in alt_children, mode 2 = drawn only).
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
         const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
-        const llama_token_data_array ** p_out = nullptr);
+        const llama_token_data_array ** p_out = nullptr,
+        const std::vector<llama_token> * alt_children = nullptr,
+        int mb_strict = 0);
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});

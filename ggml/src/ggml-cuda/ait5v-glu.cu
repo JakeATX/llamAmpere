@@ -298,7 +298,7 @@ static __global__ void __launch_bounds__(128, GLU ? 4 : 7) k_ait5v_t1_multi(
 
 // N = 2..16 (NTILES n8 token tiles), same member / GLU roles as k_ait5v_t1_multi
 template <int NTILES, bool GLU>
-static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTILES == 1 ? 8 : 7)) k_ait5v_verify_multi(
+static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : 8) k_ait5v_verify_multi(
         const grp_args args,
         const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
         int N, int K, int glu_op, float alpha, float limit) {
@@ -372,7 +372,9 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
-        // activation loads do not depend on the ring, issue them ahead of the wait
+        // activation loads do not depend on the ring, issue them ahead of the wait;
+        // for !GLU && NTILES == 2, load xhi right before j == 2 so live regs stay <= 64 (8 CTAs/SM, 0 B spills)
+        constexpr bool split_xhi = (!GLU && NTILES == 2);
         uint4 xlo[NTILES], xhi[NTILES];
 #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
@@ -382,7 +384,9 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
             if (tok < N) {
                 const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
                 xlo[nt] = __ldg(xp);
-                xhi[nt] = __ldg(xp + 1);
+                if constexpr (!split_xhi) {
+                    xhi[nt] = __ldg(xp + 1);
+                }
             }
         }
 
@@ -416,6 +420,18 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
 
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
+                if constexpr (split_xhi) {
+                    if (j == 2) {
+#pragma unroll
+                        for (int nt = 0; nt < NTILES; ++nt) {
+                            const int tok = nt*8 + g;
+                            if (tok < N) {
+                                const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
+                                xhi[nt] = __ldg(xp + 1);
+                            }
+                        }
+                    }
+                }
                 uint32_t a[4];
                 a[0] = decode_step(2*j,     wp0, w0.x, w0.y, p00, p01, p02);
                 a[1] = decode_step(2*j,     wp1, w1.x, w1.y, p10, p11, p12);

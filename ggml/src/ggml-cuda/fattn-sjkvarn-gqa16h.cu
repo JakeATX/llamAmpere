@@ -10,6 +10,7 @@
 
 #include "fattn-sjkvarn-gqa16h.cuh"
 #include "fattn-sjkvarn-gqa16h-imma.cuh"
+#include "fattn-sjkvarn-gqa16h-f16v.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "mma.cuh"
@@ -993,6 +994,9 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
     }();
     if (mode == 0) {
         return false;
+    }
+    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_f16v_try(ctx, dst, half)) {
+        return true;
     }
     if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_imma_try(ctx, dst, half)) {
         return true;

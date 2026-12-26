@@ -1760,6 +1760,14 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         GGML_CUDA_PATH_FAM_RAW("ai4-prefill-v2-ext", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
+    // Dense 9..16 verify for AIT4_U2_512 (e.g., 4-bit attention gates under tree verify): mmv_cg avoids the 64-wide GEMM cliff.
+    if (t == GGML_TYPE_AIT4_U2_512 && N >= 9 && N <= 16 && xsh && !tile && !narrow && !split_active &&
+            ai4_env_int("GGML_CUDA_AI4_U2_512_MMV_CG", nullptr, 1) != 0) {
+        ai4k::launch_mmv_cg<2, 2, 4, ai4k::LAY_AIT4_U2_512, 1>(W, xq_p, xs_p, Y, M, M, N, K, stream);
+        CUDA_CHECK(cudaGetLastError());
+        GGML_CUDA_PATH_FAM_RAW("ai4-mmv-cg-512", "mul_mat", t, N, K, M, 1, nullptr);
+        return;
+    }
     // FEWPORT ports 2 and 3 (both default off): dense 9..24 tokens, H256 activations, only where the default dense policy
     // holds (no rate-2/3 tile / narrow / split controls, no AMPERE_MMV / PARW route), so the activations are the plain
     // quantize_act layout that mmv reads

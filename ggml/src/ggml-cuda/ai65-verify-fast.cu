@@ -734,7 +734,7 @@ k_ai65nl_verify_dp4a(
 // KERNEL 2: Pre-Quantized IMMA.16832.S8 Dense Verify Kernel (T = 2..8, 4 KB SMEM LUT, S256, SK=2)
 //   Reuses ai_prep_cache (either AI65 S128 or cross-format AI4_PREP_PLAIN!), zero-memset SK=2!
 // =================================================================================================
-template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false>
+template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false, int CG = 1>
 static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 4 : 3)
 k_ai65nl_verify_imma(
         const uint8_t * __restrict__ W,
@@ -748,6 +748,7 @@ k_ai65nl_verify_imma(
         int K,
         bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(CG == 1 || (CG == 2 && !SPLIT_K), "CG=2 requires !SPLIT_K");
     extern __shared__ __align__(16) uint8_t smem[];
     uint16_t * const s_lut     = reinterpret_cast<uint16_t *>(smem);
     uint8_t  * const ring_base = smem + AI65_LUT_BYTES;
@@ -776,12 +777,20 @@ k_ai65nl_verify_imma(
         u_end = (blockIdx.y == 0) ? half_u : nk;
     }
 
-    const bool has_n  = (g < N);
-    const int8_t * xr = Xq + (has_n ? (int64_t) g : 0) * K + t * 32;
-    const int c0      = 2 * t;
-    const int c1      = c0 + 1;
-    const float * xs0 = (c0 < N) ? (Xs + (int64_t) c0 * nk_s) : nullptr;
-    const float * xs1 = (c1 < N) ? (Xs + (int64_t) c1 * nk_s) : nullptr;
+    bool has_n[CG];
+    const int8_t * xr[CG];
+    const float  * xs0[CG];
+    const float  * xs1[CG];
+#pragma unroll
+    for (int cg = 0; cg < CG; ++cg) {
+        const int tok = cg * 8 + g;
+        has_n[cg] = (tok < N);
+        xr[cg]    = Xq + (has_n[cg] ? (int64_t) tok : 0) * K + t * 32;
+        const int c0 = cg * 8 + 2 * t;
+        const int c1 = c0 + 1;
+        xs0[cg]   = (c0 < N) ? (Xs + (int64_t) c0 * nk_s) : nullptr;
+        xs1[cg]   = (c1 < N) ? (Xs + (int64_t) c1 * nk_s) : nullptr;
+    }
 
     const JOffs jo0 = make_j_offs(0, g, t);
     const JOffs jo1 = make_j_offs(1, g, t);
@@ -805,7 +814,11 @@ k_ai65nl_verify_imma(
         cp_async_commit();
     };
 
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[CG][4];
+#pragma unroll
+    for (int cg = 0; cg < CG; ++cg) {
+        acc[cg][0] = 0.0f; acc[cg][1] = 0.0f; acc[cg][2] = 0.0f; acc[cg][3] = 0.0f;
+    }
     constexpr int MAGIC_I2F = 0x4B400000;
     constexpr float MAGIC_SUB = 12582912.0f;
 
@@ -814,17 +827,20 @@ k_ai65nl_verify_imma(
         load_unit(u0, 0);
     }
 
-    auto ldx_u = [&](int u, uint4 & v0, uint4 & v1) {
-        if (has_n && u < u_end) {
-            const uint4 * src = reinterpret_cast<const uint4 *>(xr + (int64_t) u * 128);
-            v0 = __ldg(src);
-            v1 = __ldg(src + 1);
-        } else {
-            v0 = make_uint4(0u, 0u, 0u, 0u);
-            v1 = make_uint4(0u, 0u, 0u, 0u);
+    auto ldx_u = [&](int u, uint4 (&v0)[CG], uint4 (&v1)[CG]) {
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            if (has_n[cg] && u < u_end) {
+                const uint4 * src = reinterpret_cast<const uint4 *>(xr[cg] + (int64_t) u * 128);
+                v0[cg] = __ldg(src);
+                v1[cg] = __ldg(src + 1);
+            } else {
+                v0[cg] = make_uint4(0u, 0u, 0u, 0u);
+                v1[cg] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     };
-    uint4 nx0, nx1;
+    uint4 nx0[CG], nx1[CG];
     ldx_u(u0, nx0, nx1);
 
     int stage = 0;
@@ -847,28 +863,39 @@ k_ai65nl_verify_imma(
         const float d0 = __half2float(sd[g]);
         const float d1 = __half2float(sd[g + 8]);
 
-        const uint4 x0 = nx0;
-        const uint4 x1 = nx1;
+        uint4 x0[CG], x1[CG];
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            x0[cg] = nx0[cg];
+            x1[cg] = nx1[cg];
+        }
         ldx_u(u_next, nx0, nx1);
 
-        int p[4];
+        int p[CG][4];
         uint32_t a[4];
         decode_a_frag_smem(sw_h0, s_lut, jo0, a);
-        mma_s8_magic(p, a, x0.x, x0.y, MAGIC_I2F);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_magic(p[cg], a, x0[cg].x, x0[cg].y, MAGIC_I2F); }
         decode_a_frag_smem(sw_h0, s_lut, jo1, a);
-        mma_s8_acc(p, a, x0.z, x0.w);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_acc(p[cg], a, x0[cg].z, x0[cg].w); }
         decode_a_frag_smem(sw_h1, s_lut, jo0, a);
-        mma_s8_acc(p, a, x1.x, x1.y);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_acc(p[cg], a, x1[cg].x, x1[cg].y); }
         decode_a_frag_smem(sw_h1, s_lut, jo1, a);
-        mma_s8_acc(p, a, x1.z, x1.w);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_acc(p[cg], a, x1[cg].z, x1[cg].w); }
 
         const int us = S256 ? (u >> 1) : u;
-        const float dx0 = xs0 ? __ldg(xs0 + us) : 0.0f;
-        const float dx1 = xs1 ? __ldg(xs1 + us) : 0.0f;
-        acc[0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, d0 * dx0, acc[0]);
-        acc[1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, d0 * dx1, acc[1]);
-        acc[2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, d1 * dx0, acc[2]);
-        acc[3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, d1 * dx1, acc[3]);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            const float dx0 = xs0[cg] ? __ldg(xs0[cg] + us) : 0.0f;
+            const float dx1 = xs1[cg] ? __ldg(xs1[cg] + us) : 0.0f;
+            acc[cg][0] = __fmaf_rn(__int_as_float(p[cg][0]) - MAGIC_SUB, d0 * dx0, acc[cg][0]);
+            acc[cg][1] = __fmaf_rn(__int_as_float(p[cg][1]) - MAGIC_SUB, d0 * dx1, acc[cg][1]);
+            acc[cg][2] = __fmaf_rn(__int_as_float(p[cg][2]) - MAGIC_SUB, d1 * dx0, acc[cg][2]);
+            acc[cg][3] = __fmaf_rn(__int_as_float(p[cg][3]) - MAGIC_SUB, d1 * dx1, acc[cg][3]);
+        }
 
         stage ^= 1;
     }
@@ -879,8 +906,11 @@ k_ai65nl_verify_imma(
     float * const red = reinterpret_cast<float *>(ring_base);
     if (warp > 0) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            red[((warp - 1) * 4 + k) * 32 + lane] = acc[k];
+        for (int cg = 0; cg < CG; ++cg) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                red[(((warp - 1) * CG + cg) * 4 + k) * 32 + lane] = acc[cg][k];
+            }
         }
     }
     __syncthreads();
@@ -890,19 +920,27 @@ k_ai65nl_verify_imma(
 #pragma unroll
             for (int w = 0; w < WARPS - 1; ++w) {
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    acc[k] += red[(w * 4 + k) * 32 + lane];
+                for (int cg = 0; cg < CG; ++cg) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        acc[cg][k] += red[((w * CG + cg) * 4 + k) * 32 + lane];
+                    }
                 }
             }
             const int r0 = slab * 16 + g;
             const int r1 = r0 + 8;
-            if (c0 < N) {
-                Y[(int64_t) c0 * M + r0] = acc[0];
-                Y[(int64_t) c0 * M + r1] = acc[2];
-            }
-            if (c1 < N) {
-                Y[(int64_t) c1 * M + r0] = acc[1];
-                Y[(int64_t) c1 * M + r1] = acc[3];
+#pragma unroll
+            for (int cg = 0; cg < CG; ++cg) {
+                const int c0 = cg * 8 + 2 * t;
+                const int c1 = c0 + 1;
+                if (c0 < N) {
+                    Y[(int64_t) c0 * M + r0] = acc[cg][0];
+                    Y[(int64_t) c0 * M + r1] = acc[cg][2];
+                }
+                if (c1 < N) {
+                    Y[(int64_t) c1 * M + r0] = acc[cg][1];
+                    Y[(int64_t) c1 * M + r1] = acc[cg][3];
+                }
             }
         }
     } else {
@@ -913,16 +951,18 @@ k_ai65nl_verify_imma(
             for (int w = 0; w < WARPS - 1; ++w) {
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    acc[k] += red[(w * 4 + k) * 32 + lane];
+                    acc[0][k] += red[(w * 4 + k) * 32 + lane];
                 }
             }
+            const int c0 = 2 * t;
+            const int c1 = c0 + 1;
             if (c0 < N) {
-                st_cg_f32(&my_part[c0 * 16 + g],     acc[0]);
-                st_cg_f32(&my_part[c0 * 16 + g + 8], acc[2]);
+                st_cg_f32(&my_part[c0 * 16 + g],     acc[0][0]);
+                st_cg_f32(&my_part[c0 * 16 + g + 8], acc[0][2]);
             }
             if (c1 < N) {
-                st_cg_f32(&my_part[c1 * 16 + g],     acc[1]);
-                st_cg_f32(&my_part[c1 * 16 + g + 8], acc[3]);
+                st_cg_f32(&my_part[c1 * 16 + g],     acc[0][1]);
+                st_cg_f32(&my_part[c1 * 16 + g + 8], acc[0][3]);
             }
         }
         __threadfence();
@@ -956,7 +996,7 @@ k_ai65nl_verify_imma(
 // KERNEL 3: Single-Launch Grouped IMMA.16832.S8 Dense Verify (up to 6 projections sharing src1)
 //   Eliminates n-1 launches & SM underfill on Inkling L18..L23 (q + gate + k + v + rel = 536 slabs!)
 // =================================================================================================
-template <int WARPS, bool S256>
+template <int WARPS, bool S256, int CG = 1>
 static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 4 : 3)
 k_ai65nl_verify_imma_group(
         GrpDesc desc,
@@ -1003,12 +1043,20 @@ k_ai65nl_verify_imma_group(
     const int nk_s = S256 ? (K >> 8) : nk;
     const uint8_t * const W_slab = W + (int64_t) slab * nk * AI65_UNIT_BYTES;
 
-    const bool has_n  = (g < N);
-    const int8_t * xr = Xq + (has_n ? (int64_t) g : 0) * K + t * 32;
-    const int c0      = 2 * t;
-    const int c1      = c0 + 1;
-    const float * xs0 = (c0 < N) ? (Xs + (int64_t) c0 * nk_s) : nullptr;
-    const float * xs1 = (c1 < N) ? (Xs + (int64_t) c1 * nk_s) : nullptr;
+    bool has_n[CG];
+    const int8_t * xr[CG];
+    const float  * xs0[CG];
+    const float  * xs1[CG];
+#pragma unroll
+    for (int cg = 0; cg < CG; ++cg) {
+        const int tok = cg * 8 + g;
+        has_n[cg] = (tok < N);
+        xr[cg]    = Xq + (has_n[cg] ? (int64_t) tok : 0) * K + t * 32;
+        const int c0 = cg * 8 + 2 * t;
+        const int c1 = c0 + 1;
+        xs0[cg]   = (c0 < N) ? (Xs + (int64_t) c0 * nk_s) : nullptr;
+        xs1[cg]   = (c1 < N) ? (Xs + (int64_t) c1 * nk_s) : nullptr;
+    }
 
     const JOffs jo0 = make_j_offs(0, g, t);
     const JOffs jo1 = make_j_offs(1, g, t);
@@ -1032,7 +1080,11 @@ k_ai65nl_verify_imma_group(
         cp_async_commit();
     };
 
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[CG][4];
+#pragma unroll
+    for (int cg = 0; cg < CG; ++cg) {
+        acc[cg][0] = 0.0f; acc[cg][1] = 0.0f; acc[cg][2] = 0.0f; acc[cg][3] = 0.0f;
+    }
     constexpr int MAGIC_I2F = 0x4B400000;
     constexpr float MAGIC_SUB = 12582912.0f;
 
@@ -1041,17 +1093,20 @@ k_ai65nl_verify_imma_group(
         load_unit(u0, 0);
     }
 
-    auto ldx_u = [&](int u, uint4 & v0, uint4 & v1) {
-        if (has_n && u < nk) {
-            const uint4 * src = reinterpret_cast<const uint4 *>(xr + (int64_t) u * 128);
-            v0 = __ldg(src);
-            v1 = __ldg(src + 1);
-        } else {
-            v0 = make_uint4(0u, 0u, 0u, 0u);
-            v1 = make_uint4(0u, 0u, 0u, 0u);
+    auto ldx_u = [&](int u, uint4 (&v0)[CG], uint4 (&v1)[CG]) {
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            if (has_n[cg] && u < nk) {
+                const uint4 * src = reinterpret_cast<const uint4 *>(xr[cg] + (int64_t) u * 128);
+                v0[cg] = __ldg(src);
+                v1[cg] = __ldg(src + 1);
+            } else {
+                v0[cg] = make_uint4(0u, 0u, 0u, 0u);
+                v1[cg] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     };
-    uint4 nx0, nx1;
+    uint4 nx0[CG], nx1[CG];
     ldx_u(u0, nx0, nx1);
 
     int stage = 0;
@@ -1074,28 +1129,39 @@ k_ai65nl_verify_imma_group(
         const float d0 = __half2float(sd[g]);
         const float d1 = __half2float(sd[g + 8]);
 
-        const uint4 x0 = nx0;
-        const uint4 x1 = nx1;
+        uint4 x0[CG], x1[CG];
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            x0[cg] = nx0[cg];
+            x1[cg] = nx1[cg];
+        }
         ldx_u(u_next, nx0, nx1);
 
-        int p[4];
+        int p[CG][4];
         uint32_t a[4];
         decode_a_frag_smem(sw_h0, s_lut, jo0, a);
-        mma_s8_magic(p, a, x0.x, x0.y, MAGIC_I2F);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_magic(p[cg], a, x0[cg].x, x0[cg].y, MAGIC_I2F); }
         decode_a_frag_smem(sw_h0, s_lut, jo1, a);
-        mma_s8_acc(p, a, x0.z, x0.w);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_acc(p[cg], a, x0[cg].z, x0[cg].w); }
         decode_a_frag_smem(sw_h1, s_lut, jo0, a);
-        mma_s8_acc(p, a, x1.x, x1.y);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_acc(p[cg], a, x1[cg].x, x1[cg].y); }
         decode_a_frag_smem(sw_h1, s_lut, jo1, a);
-        mma_s8_acc(p, a, x1.z, x1.w);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) { mma_s8_acc(p[cg], a, x1[cg].z, x1[cg].w); }
 
         const int us = S256 ? (u >> 1) : u;
-        const float dx0 = xs0 ? __ldg(xs0 + us) : 0.0f;
-        const float dx1 = xs1 ? __ldg(xs1 + us) : 0.0f;
-        acc[0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, d0 * dx0, acc[0]);
-        acc[1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, d0 * dx1, acc[1]);
-        acc[2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, d1 * dx0, acc[2]);
-        acc[3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, d1 * dx1, acc[3]);
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            const float dx0 = xs0[cg] ? __ldg(xs0[cg] + us) : 0.0f;
+            const float dx1 = xs1[cg] ? __ldg(xs1[cg] + us) : 0.0f;
+            acc[cg][0] = __fmaf_rn(__int_as_float(p[cg][0]) - MAGIC_SUB, d0 * dx0, acc[cg][0]);
+            acc[cg][1] = __fmaf_rn(__int_as_float(p[cg][1]) - MAGIC_SUB, d0 * dx1, acc[cg][1]);
+            acc[cg][2] = __fmaf_rn(__int_as_float(p[cg][2]) - MAGIC_SUB, d1 * dx0, acc[cg][2]);
+            acc[cg][3] = __fmaf_rn(__int_as_float(p[cg][3]) - MAGIC_SUB, d1 * dx1, acc[cg][3]);
+        }
 
         stage ^= 1;
     }
@@ -1106,8 +1172,11 @@ k_ai65nl_verify_imma_group(
     float * const red = reinterpret_cast<float *>(ring_base);
     if (warp > 0) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            red[((warp - 1) * 4 + k) * 32 + lane] = acc[k];
+        for (int cg = 0; cg < CG; ++cg) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                red[(((warp - 1) * CG + cg) * 4 + k) * 32 + lane] = acc[cg][k];
+            }
         }
     }
     __syncthreads();
@@ -1116,19 +1185,27 @@ k_ai65nl_verify_imma_group(
 #pragma unroll
         for (int w = 0; w < WARPS - 1; ++w) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                acc[k] += red[(w * 4 + k) * 32 + lane];
+            for (int cg = 0; cg < CG; ++cg) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    acc[cg][k] += red[((w * CG + cg) * 4 + k) * 32 + lane];
+                }
             }
         }
         const int r0 = slab * 16 + g;
         const int r1 = r0 + 8;
-        if (c0 < N) {
-            Y[(int64_t) c0 * M_out + r0] = acc[0];
-            Y[(int64_t) c0 * M_out + r1] = acc[2];
-        }
-        if (c1 < N) {
-            Y[(int64_t) c1 * M_out + r0] = acc[1];
-            Y[(int64_t) c1 * M_out + r1] = acc[3];
+#pragma unroll
+        for (int cg = 0; cg < CG; ++cg) {
+            const int c0 = cg * 8 + 2 * t;
+            const int c1 = c0 + 1;
+            if (c0 < N) {
+                Y[(int64_t) c0 * M_out + r0] = acc[cg][0];
+                Y[(int64_t) c0 * M_out + r1] = acc[cg][2];
+            }
+            if (c1 < N) {
+                Y[(int64_t) c1 * M_out + r0] = acc[cg][1];
+                Y[(int64_t) c1 * M_out + r1] = acc[cg][3];
+            }
         }
     }
 #else
@@ -1460,7 +1537,7 @@ static void launch_dp4a_t(
     }
 }
 
-template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false>
+template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false, int CG = 1>
 static void launch_imma_impl(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         float * sk_part, int32_t * sk_cnt, int M, int N, int K, int device, cudaStream_t stream) {
@@ -1472,23 +1549,23 @@ static void launch_imma_impl(
     //     shapes (nslabs in (3*nsm, 5*nsm], e.g. 4096x14336 & 5120x17408) in a single wave!
     //   - MAX_SHM=false (50% = 64 KB SMEM + 64 KB L1) keeps Xq hot in L1 for 8192x8192 / 14k / 17k!
     constexpr int carveout = MAX_SHM ? (int) cudaSharedmemCarveoutMaxShared : 50;
-    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM>),
+    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM, CG>),
                       carveout);
     const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1);
-    k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM><<<grid, WARPS * 32, smem_bytes, stream>>>(
+    k_ai65nl_verify_imma<WARPS, S256, SPLIT_K, MAX_SHM, CG><<<grid, WARPS * 32, smem_bytes, stream>>>(
         W, Xq, Xs, Y, sk_part, sk_cnt, M, N, K, ef256);
 }
 
-template <int WARPS, bool S256>
+template <int WARPS, bool S256, int CG = 1>
 static void launch_imma_group_impl(
         const GrpDesc & desc, int total_slabs, const int8_t * Xq, const float * Xs,
         int N, int K, int device, cudaStream_t stream) {
     constexpr int smem_bytes = AI65_LUT_BYTES + WARPS * 2 * AI65_UNIT_BYTES;
     static std::atomic<uint32_t> done{0};
     const int carveout = ai65vf_group_maxshm_on() ? (int) cudaSharedmemCarveoutMaxShared : 50;
-    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_group<WARPS, S256>), carveout);
+    set_carveout_once(done, device, reinterpret_cast<const void *>(k_ai65nl_verify_imma_group<WARPS, S256, CG>), carveout);
     const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1);
-    k_ai65nl_verify_imma_group<WARPS, S256><<<total_slabs, WARPS * 32, smem_bytes, stream>>>(
+    k_ai65nl_verify_imma_group<WARPS, S256, CG><<<total_slabs, WARPS * 32, smem_bytes, stream>>>(
         desc, Xq, Xs, N, K, ef256);
 }
 
@@ -2100,7 +2177,11 @@ bool ggml_cuda_ai65nl_verify_fast_try(
         return false;
     }
     const int64_t T64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (T64 < 1 || T64 > 8) {
+    static const bool cg2_on = [] {
+        const char * e = std::getenv("GGML_CUDA_AI65NL_VF_CG2");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    if (T64 < 1 || T64 > (cg2_on ? 16 : 8)) {
         return false;
     }
     const int T = (int) T64;
@@ -2126,7 +2207,7 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     const int  sk_m_cap  = (sk_cfg >= 2) ? 4096 : (nsm * 16);
     const int  sk_min_nk = (sk_cfg >= 3) ? 12 : 16;
     const bool sk_long_k = (T == 1 && M <= 4096 && K >= 8192);
-    const bool can_sk    = (sk_cfg > 0) && (M <= sk_m_cap || sk_long_k) &&
+    const bool can_sk    = (T <= 8) && (sk_cfg > 0) && (M <= sk_m_cap || sk_long_k) &&
                            nslabs <= ai65vf::AI65_SK_MAX_SLABS &&
                            nk >= sk_min_nk && !ctx.scratch_borrowed && ctx.curr_stream_no == 0;
     cudaStream_t stream = ctx.stream();
@@ -2164,12 +2245,32 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     }
 
     auto dispatch_imma = [&](const int8_t * qp, const float * sp, bool s256) {
+        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
+        if (T > 8) {
+            if (use_max_shm) {
+                if (s256) {
+                    if (use3) ai65vf::launch_imma_impl<3, true,  false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                    else      ai65vf::launch_imma_impl<4, true,  false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                } else {
+                    if (use3) ai65vf::launch_imma_impl<3, false, false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                    else      ai65vf::launch_imma_impl<4, false, false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                }
+            } else {
+                if (s256) {
+                    if (use3) ai65vf::launch_imma_impl<3, true,  false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                    else      ai65vf::launch_imma_impl<4, true,  false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                } else {
+                    if (use3) ai65vf::launch_imma_impl<3, false, false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                    else      ai65vf::launch_imma_impl<4, false, false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                }
+            }
+            return;
+        }
         // GGML_CUDA_AI65NL_VLDG=1: LDG-streaming kernel (no SMEM weight ring); narrow split-K shapes keep SK=2
         if (!use_sk && ggml_cuda_ai65nl_vldg_enabled() &&
                 ggml_cuda_ai65nl_vldg_try(W, qp, sp, Y, M, K, T, s256, nsm, stream)) {
             return;
         }
-        const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
         if (use_sk) {
             const int eff_nk = nk >> 1;
             const bool use3_sk = ((eff_nk % 4) != 0 && (eff_nk % 3) == 0);
@@ -2230,7 +2331,7 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     const bool is_256    = (K & 255) == 0;
     const int  n_rot     = is_256 ? (K >> 8) : nk;
     const bool dp4a_sk   = use_sk && (n_rot >= 8);
-    const bool want_dp4a = aligned16 && (mode == 1);
+    const bool want_dp4a = (T <= 8) && aligned16 && (mode == 1);
 
     if (want_dp4a) {
         const int eff_rot = dp4a_sk ? (n_rot >> 1) : n_rot;
@@ -2282,7 +2383,11 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
         return false;
     }
     const int64_t T64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (T64 < 1 || T64 > 8) {
+    static const bool cg2_on = [] {
+        const char * e = std::getenv("GGML_CUDA_AI65NL_VF_CG2");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    if (T64 < 1 || T64 > (cg2_on ? 16 : 8)) {
         return false;
     }
     const int T = (int) T64;
@@ -2339,6 +2444,18 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
             if (use8)      ai65vf::launch_t1_prequant_group_impl<8, false>(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
             else if (use3) ai65vf::launch_t1_prequant_group_impl<3, false>(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
             else           ai65vf::launch_t1_prequant_group_impl<4, false>(desc, total_slabs, q_ptr, s_ptr, K, device, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    if (T > 8) {
+        if (is_s256) {
+            if (use3) ai65vf::launch_imma_group_impl<3, true,  2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
+            else      ai65vf::launch_imma_group_impl<4, true,  2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
+        } else {
+            if (use3) ai65vf::launch_imma_group_impl<3, false, 2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
+            else      ai65vf::launch_imma_group_impl<4, false, 2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
         }
         CUDA_CHECK(cudaGetLastError());
         return true;

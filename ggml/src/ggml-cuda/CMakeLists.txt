@@ -307,7 +307,7 @@ else()
 endif()
 
 # fork MOEGAP: moe-cpu-split.cpp calls the ggml-cpu dot kernels (the CPU backend is linked in when not loaded dynamically)
-# re-glob: inksjd128-i8qk.cu, fattn-sjkvarn-gqa16h-imma.cu
+# re-glob: inksjd128-i8qk.cu, fattn-sjkvarn-gqa16h-imma.cu, fattn-sjkvarn-gqa16h-f16v.cu
 if (TARGET ggml-cuda AND TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
     target_link_libraries(ggml-cuda PRIVATE ggml-cpu)
 endif()

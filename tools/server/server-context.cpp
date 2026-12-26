@@ -16306,18 +16306,39 @@ private:
                             !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
                             !llama_loopcd_is_active(slot.ctx_tgt) &&
                             llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) == LLAMA_TOKEN_NULL) {
-                        // XTREE: one exact walk from column 0 over the whole tree (drawn children by p/q rejection,
-                        // fixed children by equality with the emitted token)
+                        // XTREE: one walk from column 0 over the whole tree (exact by default; opt-in
+                        // LLAMA_SPEC_XTREE_MB_STRICT=1/2 enables strict mode-biased rescue p_child >= p_replacement)
+                        static const int xtree_mb_strict = [] {
+                            const char * e = std::getenv("LLAMA_SPEC_XTREE_MB_STRICT");
+                            const int v = (e && *e) ? std::atoi(e) : 0;
+                            if (v >= 1) {
+                                SRV_WRN("[XTREE-MB-STRICT] engaged (mode=%d): strict mode-biased tree verify (p_child >= p_replacement; not exact / slightly different sampling distribution)\n", v);
+                            }
+                            return (v >= 0 && v <= 2) ? v : 0;
+                        }();
                         const common_spec_xtree & xt = *slot.spec_xtree;
                         const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                         common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
                         llama_tokens pre;
+                        std::vector<llama_token> alt_children;
                         const auto w = common_spec_xtree_walk(xt,
                                 [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
                                     const llama_token_data_array * pa = nullptr;
+                                    const std::vector<llama_token> * alt_ptr = nullptr;
+                                    if (xtree_mb_strict == 1) {
+                                        alt_children.clear();
+                                        const int32_t n_xt = xt.size();
+                                        for (int32_t c = col + 1; c < n_xt; ++c) {
+                                            if (xt.tree.parent[c] == col) {
+                                                alt_children.push_back(xt.tree.tok[c]);
+                                            }
+                                        }
+                                        alt_ptr = &alt_children;
+                                    }
                                     const llama_token y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
                                             slot.spec_tree1_b0 - off + col, q, d,
-                                            [&](llama_token id) { return is_stop(id, pre); }, &pa);
+                                            [&](llama_token id) { return is_stop(id, pre); }, &pa,
+                                            alt_ptr, xtree_mb_strict);
                                     if (cal != nullptr && pa != nullptr) {
                                         common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);
                                         common_spec_xtree_observe_entropy(*cal, pa->data, pa->size);
