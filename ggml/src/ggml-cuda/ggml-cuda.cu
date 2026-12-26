@@ -27823,6 +27823,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             ggml_cuda_conv_ring_finish(cuda_ctx);
             g_ink_ring_skip = nullptr;
             ggml_cuda_ink_ai4_preq_release();
+            if (!graph_failed) {
+                ggml_cuda_prefill_graph_end(*cuda_ctx);
+            }
             ggml_cuda_prefill_glue_reset(cuda_ctx);
             host_block.end("conv_ring_finish", nullptr);
             host_block.begin();

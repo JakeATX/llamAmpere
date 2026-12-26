@@ -60,6 +60,7 @@ static inline bool ai_f32_ranges_overlap(const void * a, size_t na, const void *
 //      of `prod_out` or a matched consumer (zero intervening ops that can evict cache entries),
 //   6. `last_use_idx < cgraph->n_nodes - 1` (defense-in-depth against slices ending on a consumer), and
 //   7. Exact matched consumer count equals `expected_uses` (>= 1).
+// ops_between leaves rule 5 out, for producers whose entry cannot be evicted while it has readers left.
 template <typename ConsumerMatchesFn>
 static inline ai_f32_skip_result ai_analyze_skip_f32_store(
         const struct ggml_cgraph * cgraph,
@@ -67,7 +68,8 @@ static inline ai_f32_skip_result ai_analyze_skip_f32_store(
         const struct ggml_tensor * prod_out,
         int expected_uses,
         bool eval_cb_active,
-        ConsumerMatchesFn && consumer_matches) {
+        ConsumerMatchesFn && consumer_matches,
+        bool ops_between = false) {
     ai_f32_skip_result res;
     auto reject = [&](ai_f32_skip_reject_code code, const char * reason) -> ai_f32_skip_result {
         res.can_skip      = false;
@@ -250,7 +252,7 @@ static inline ai_f32_skip_result ai_analyze_skip_f32_store(
     // 4. Require EVERY node strictly between prod_idx and last_use_idx to be either a tracked
     //    trivial view of prod_out or a matched consumer of prod_out (zero intervening ops of any
     //    kind that could reserve/evict cache entries or trigger side-stream execution).
-    for (int k = prod_idx + 1; k < last_use_idx; ++k) {
+    for (int k = prod_idx + 1; !ops_between && k < last_use_idx; ++k) {
         const struct ggml_tensor * mid = cgraph->nodes[k];
         if (!mid) {
             return reject(AI_F32_SKIP_REJ_INTERVENING_OP, "intervening_op");

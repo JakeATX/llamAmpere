@@ -267,7 +267,7 @@ static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE_MMQ) k_prefill
 // 4. Fused Prefill RMSNorm (+ ADD) + MUL(gamma) -> Cached AI4 / NVFP4PF / MMQ via dynamic SMEM
 //    Exact scalar reduction order matching norm.cu rms_norm_f32 (0 ULP vs unfused).
 // =================================================================================================
-template <int BS, bool HAS_ADD>
+template <int BS, bool HAS_ADD, bool STORE = true>
 static __device__ __forceinline__ void pf_rms_norm_to_smem(
         const float * __restrict__ x_row, const float * __restrict__ r_row,
         float * __restrict__ add_row, const float * __restrict__ w, float * __restrict__ mul_row,
@@ -288,7 +288,9 @@ static __device__ __forceinline__ void pf_rms_norm_to_smem(
     for (int col = threadIdx.x; col < K; col += BS) {
         const float val = __fmul_rn(__fmul_rn(sc, s_norm[col]), w[col]);
         s_norm[col] = val;
-        mul_row[col] = val;
+        if constexpr (STORE) {
+            mul_row[col] = val;
+        }
     }
     __syncthreads();
 }
@@ -331,7 +333,8 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_nvfp4pf(
     }
 }
 
-template <int BS, mmq_q8_1_ds_layout DS_LAYOUT, bool SWIZZLE_IQ4, bool HAS_ADD>
+// STORE = false: nobody reads the F32 result (mul_dst is nullptr)
+template <int BS, mmq_q8_1_ds_layout DS_LAYOUT, bool SWIZZLE_IQ4, bool HAS_ADD, bool STORE>
 static __global__ void __launch_bounds__(BS) k_prefill_norm_mmq(
         const float * __restrict__ x, const float * __restrict__ r, float * __restrict__ add_dst,
         const float * __restrict__ w, float * __restrict__ mul_dst,
@@ -340,11 +343,11 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_mmq(
     extern __shared__ __align__(16) float s_norm[];
     block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
     for (int64_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
-        pf_rms_norm_to_smem<BS, HAS_ADD>(
+        pf_rms_norm_to_smem<BS, HAS_ADD, STORE>(
             x + row * x_s1,
             HAS_ADD ? (r + row * r_s1) : nullptr,
             HAS_ADD ? (add_dst + row * K) : nullptr,
-            w, mul_dst + row * K, s_norm, K, eps);
+            w, STORE ? mul_dst + row * K : nullptr, s_norm, K, eps);
         for (int i0 = threadIdx.x * 4; i0 < K_padded; i0 += BS * 4) {
             float xf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             if (i0 < K) {
@@ -806,7 +809,16 @@ void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const voi
         const char * d = (const char *) c.data;
         const size_t db = (size_t) c.n_rows * (size_t) c.k * sizeof(float);
         if (p < d + db && d < p + nbytes) {
+            GGML_ASSERT(!(c.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && pf_is_pinned_live(ctx, c)) && "a prompt's normed rows were given up ahead of their last reader");
             pf_clear(c);
+        }
+    }
+}
+
+void ggml_cuda_prefill_graph_end(ggml_backend_cuda_context & ctx) {
+    for (const auto & c : ctx.prefill_act_cache.entries) {
+        if (c.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && c.dev == ctx.device && pf_is_pinned_live(ctx, c)) {
+            GGML_ABORT("prefill-glue: %d reader(s) of '%s' did not take its 8-bit rows, and its F32 rows were not written", c.rem_uses, c.src1->name);
         }
     }
 }
@@ -889,10 +901,10 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         b.q = (int8_t *) (e->ptr + q_off);
         return true;
     }
-    if (pin_no_f32) {
-        return false; // dead FP32 store skip is strictly AI65NL S128 only
-    }
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_NVFP4PF) {
+        if (pin_no_f32) {
+            return false; // always written
+        }
         const size_t xq_bytes = GGML_PAD((size_t) n_rows * K, 256);
         const size_t xs_bytes = (size_t) n_rows * (size_t) (K / tgt.param) * sizeof(float);
         auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, K, xq_bytes + xs_bytes, xq_bytes, uses, false);
@@ -906,7 +918,7 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ) {
         b.k_padded = (int) GGML_PAD(K, MATRIX_ROW_PADDING);
         const size_t bytes = (size_t) (b.k_padded / QK8_1_MMQ) * (size_t) n_rows * sizeof(block_q8_1_mmq) + 32u * 1024u;
-        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, b.k_padded, bytes, 0, uses, false);
+        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, b.k_padded, bytes, 0, uses, pin_no_f32);
         if (!e) {
             return false;
         }
@@ -1133,7 +1145,7 @@ static void pf_launch_norm_mmq_one(
         const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
         void * vy, int64_t n_rows, int K, int K_padded, float eps,
         const dim3 grid, const size_t smem, cudaStream_t stream) {
-    const pf_norm_mmq_fn kfn = k_prefill_norm_mmq<BS, DS_LAYOUT, SWIZZLE_IQ4, HAS_ADD>;
+    const pf_norm_mmq_fn kfn = mul_dst != nullptr ? k_prefill_norm_mmq<BS, DS_LAYOUT, SWIZZLE_IQ4, HAS_ADD, true> : k_prefill_norm_mmq<BS, DS_LAYOUT, SWIZZLE_IQ4, HAS_ADD, false>;
     if (smem > 48u * 1024u) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
     }
@@ -1228,6 +1240,31 @@ static bool pf_can_skip_f32_for_target(
         ggml_cuda_ai_prefill_f32_reject_note(sr.reject_code);
     }
     return sr.can_skip;
+}
+
+// The normed rows of a prompt are read by dense MMQ mat-muls alone, all of them in this graph and in the layout the norm writes: their F32 values need no store.
+// The entry stays until its last reader has taken it, and ggml_cuda_prefill_graph_end makes sure that all of them did. GGML_CUDA_PREFILL_NORM_Q8_ONLY=1 turns it on
+static bool pf_norm_mmq_only(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int idx, const ggml_tensor * out, const pf_consumer_route & tgt, const int uses) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY");
+        const char * f = getenv("GGML_CUDA_MMQ_FUSION"); // the generic gate/up/GLU launch makes its own activation
+        return e != nullptr && atoi(e) != 0 && (f == nullptr || atoi(f) == 0);
+    }();
+    if (!on || tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_MMQ || out->ne[0] % MATRIX_ROW_PADDING != 0 || out->ne[1] <= 64 || out->ne[2] != 1 || out->ne[3] != 1) {
+        return false;
+    }
+    const ai_f32_skip_result r = ai_analyze_skip_f32_store(cgraph, idx, out, uses, ggml_backend_sched_eval_cb_active(), [&](const ggml_tensor * mm) {
+        const pf_consumer_route c = pf_inspect_consumer(ctx, mm, /*allow_wide_id =*/ false);
+        return mm->op == GGML_OP_MUL_MAT && c.valid && c.kind == tgt.kind && c.param == tgt.param && ggml_cuda_prefill_mm_reads_act(ctx, mm);
+    }, /*ops_between =*/ true);
+    if (r.can_skip) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[PREFILL_NORM_Q8] norm of a prompt writes only the 8-bit rows of the %d mat-mul(s) that read it (first: %lld rows, K %lld); GGML_CUDA_PREFILL_NORM_Q8_ONLY=0 turns it off\n",
+                    r.matched_uses, (long long) out->ne[1], (long long) out->ne[0]);
+        }
+    }
+    return r.can_skip;
 }
 
 // =================================================================================================
@@ -1431,7 +1468,7 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
             ggml_cuda_ai_prefill_f32_reject_note(AI_F32_SKIP_REJ_LOOKAHEAD);
         }
     } else {
-        want_skip = pf_can_skip_f32_for_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses);
+        want_skip = pf_can_skip_f32_for_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses) || pf_norm_mmq_only(*ctx, cgraph, mul_idx, mul_node, tgt, uses);
     }
     pf_buffers b;
     bool write_f32 = true;
@@ -1461,8 +1498,7 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
         GGML_ASSERT(write_f32);
         ggml_cuda_prefill_launch_norm_nvfp4pf(xd, rd, add_d, wd, mul_d, b.q, b.s, n_rows, K, eps, tgt.param, stream);
     } else {
-        GGML_ASSERT(write_f32);
-        ggml_cuda_prefill_launch_norm_mmq(xd, rd, add_d, wd, mul_d, b.q, tgt.param & 0xf, (tgt.param & 0x10) != 0,
+        ggml_cuda_prefill_launch_norm_mmq(xd, rd, add_d, wd, write_f32 ? mul_d : nullptr, b.q, tgt.param & 0xf, (tgt.param & 0x10) != 0,
             n_rows, K, b.k_padded, eps, stream);
     }
     ctx->fusion_stats.prefill_norm_actq++;

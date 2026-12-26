@@ -135,6 +135,7 @@ static const char * amp_mx_activation(ggml_backend_cuda_context & ctx, const ggm
     if (ggml_cuda_prefill_mmq_take(ctx, x, rows, (int) K, K, (int) mmq_get_q8_1_ds_layout(w->type), false, y)) {
         return y;
     }
+    ggml_cuda_prefill_assert_not_skipped(ctx, x);
     buf.alloc((size_t) (K/128)*rows*AMP_MM_YCHUNK);
     quantize_mmq_q8_1_cuda((const float *) x->data, nullptr, buf.get(), w->type, K, K, K*rows, K*rows, K, rows, 1, 1, ctx.stream());
     return buf.get();

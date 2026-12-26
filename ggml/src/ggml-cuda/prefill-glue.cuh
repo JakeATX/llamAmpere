@@ -25,6 +25,8 @@ bool ggml_cuda_prefill_ai4_take(ggml_backend_cuda_context & ctx, const ggml_tens
         int xsh, int variant, const int8_t * & q, const float * & s, int consume_uses = 1);
 // the kernels behind ggml_cuda_mul_mat_q, which look for the 8-bit activation of a prompt before they make one, take this mat-mul (ggml-cuda.cu)
 bool ggml_cuda_prefill_mm_reads_act(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
+// behind the last node of a graph: aborts if a norm left its F32 rows out and a reader did not take the 8-bit ones
+void ggml_cuda_prefill_graph_end(ggml_backend_cuda_context & ctx);
 void ggml_cuda_prefill_assert_not_skipped(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int kf, const int8_t * & xq, const float * & xs);

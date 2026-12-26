@@ -561,6 +561,9 @@ static void ggml_cuda_mul_mat_q_impl(
             ggml_cuda_prefill_mmq_take(ctx, src1, ne11, ne10, ne10_padded, (int) mmq_get_q8_1_ds_layout(src0->type),
                                        use_mmq_prefill, prequantized);
         }
+        if (prequantized == nullptr) {
+            ggml_cuda_prefill_assert_not_skipped(ctx, src1);
+        }
         // [PF-WAVE1] Per-tensor dense prefill q8_1 reuse cache across shared projections (Q/K/V, qkv/beta, shexp gate/up).
         char * pf_q8_dst = nullptr;
         if (prequantized == nullptr && !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 &&
