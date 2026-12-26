@@ -15,6 +15,7 @@
 // GGML_CUDA_INK_SJ_D128=0 = off (the generic route).
 
 #include "inksjd128.cuh"
+#include "amp-sjp.cuh"
 #include "amp-fa.cuh"
 #include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-common.cuh"
@@ -238,7 +239,7 @@ static __global__ void k_ink_sj_d128_out(const float * __restrict__ src, char * 
     }
 }
 
-bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_amp_sjp_run * raw) {
     if (!ink_sj_d128_enabled()) {
         return false;
     }
@@ -364,13 +365,19 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
         return false; // keep the VMM pool bounded: the generic route
     }
+    GGML_ASSERT(raw == nullptr || basis128);
+    // raw->dst may lie on what the attention node reads or on its scratch: with several groups all results wait in the pool for the last one
+    const bool late = raw != nullptr && G < P;
     const bool reserved = !direct && reserved_ref;
     const bool try_i8qk = !direct && try_i8qk_ref;
     const int Hg_max = 2*g*G;
-    const size_t ou_bytes = GGML_PAD((size_t) Hg_max*T*128*sizeof(float), 128);
+    const size_t ou_bytes = GGML_PAD((size_t) (late ? n_head : Hg_max)*T*128*sizeof(float), 128);
     const size_t lg_bytes = lse ? GGML_PAD((size_t) Hg_max*T*sizeof(float), 128) : 0;
     const size_t kv_bytes = reserved || direct ? 0 : GGML_PAD((size_t) G*kv_head_bytes, 128);
-    const size_t pool_need = pool_bytes_for(G, reserved || direct, try_i8qk);
+    const size_t pool_need = pool_bytes_for(G, reserved || direct, try_i8qk) + (ou_bytes - GGML_PAD((size_t) Hg_max*T*128*sizeof(float), 128));
+    if (late && pool_need > pool_cap) {
+        return false;
+    }
     ggml_cuda_pool_alloc<char> pool(ctx.pool(), pool_need);
     float * Qu    = (float *) pool.get();
     float * Ou    = (float *) (pool.get() + qu_bytes);
@@ -380,7 +387,9 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     half  * Ks    = direct ? nullptr : (half *) kvp;
     half  * Vs    = direct ? nullptr : Ks + (size_t) G*n_kv*256;
 
-    {
+    if (raw != nullptr) {
+        ggml_cuda_amp_sjp_in(ctx, *raw, Qu);
+    } else {
         const int64_t rows_q = (int64_t) T*n_head;
         const dim3 grid((unsigned) ((rows_q + 7)/8));
         if (qrot) {
@@ -462,7 +471,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         for (int d = 1; d < GGML_MAX_DIMS; ++d) {
             out.nb[d] = out.nb[d - 1]*out.ne[d - 1];
         }
-        out.data = Ou; out.buffer = nullptr; out.view_src = nullptr; out.view_offs = 0;
+        out.data = late ? Ou + (size_t) h0*T*128 : Ou; out.buffer = nullptr; out.view_src = nullptr; out.view_offs = 0;
         if (direct) { // [INKGQA-4] key tiles decoded from the 4/4 records inside the attention kernel
             ink_gqa_direct_job job;
             job.K = (const char *) K->data; job.V = (const char *) V->data;
@@ -474,7 +483,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             job.scale = ggml_get_op_params_f32(dst, 0);
             job.mask = mask;
             job.sinks = snk ? (const float *) ((const char *) snk->data + (size_t) h0*snk->nb[0]) : nullptr;
-            job.O = Ou; job.lse = Lg;
+            job.O = (float *) out.data; job.lse = Lg;
             ggml_cuda_inkgqa_direct_run(ctx, job);
             tile_share = -2;
         } else if (!ggml_cuda_inkgqa_fa_try(ctx, &out)) { // [INKGQA] GGML_CUDA_INKGQA_FAR=1: one K/V tile per 3 q heads
@@ -502,6 +511,12 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             tile_share = -1; // INKGQA
         }
 
+        if (raw != nullptr) {
+            for (int h = 0; h0 + Hg == n_head && h < n_head; h += Hg_max) {
+                ggml_cuda_amp_sjp_out(ctx, *raw, Ou + (size_t) h*T*128, h, std::min(Hg_max, n_head - h));
+            }
+            continue;
+        }
         const int64_t rows_o = (int64_t) T*Hg;
         const dim3 grid((unsigned) ((rows_o + 7)/8));
         float * lse_dst = lse ? (float *) lse->data : nullptr;
