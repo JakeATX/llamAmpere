@@ -1,0 +1,391 @@
+#pragma once
+// Kernel of amp-attn.cu (F16 cache) and amp-attn-q8.cu (Q8_0 cache). What differs is a cache class: how a tile is loaded, and the fragments it gives.
+//
+// One warp step takes 16 cells of one KV head (mma.sync m16n8k16, fragment layout: PTX ISA 9.7.13.4.8):
+//   S = Q K^T   A = the (up to 8) query rows, B = K^T of 8 cells: lane holds cell lane/4 and 8 consecutive head dims per 32
+//   O += P V    A = P, which is the C fragment of S as it stands, B = V: lane holds cells 2q, 2q+1, 2q+8, 2q+9 and D/8 consecutive dims
+// The order of dims inside a dot product and the column order of O are free, which is what lets every load be 16 bytes wide.
+// Each warp keeps its own softmax maximum and rescales its sums when it rises; warps meet in shared memory, blocks in a scratch
+// buffer. The block that finishes last for a KV head (one atomic counter per head, back to zero in the same launch) adds them up.
+#include "amp-attn.cuh"
+#include "amp-act-kernel.cuh"
+
+#include <cstring>
+
+static constexpr int AMP_ATTN_WARPS  = 8;
+static constexpr int AMP_ATTN_BLOCKS = 20; // most blocks per KV head of a stream
+
+struct amp_attn_args {
+    const char *  q;
+    size_t        nbq;                 // bytes from query head to query head
+    size_t        nbqs, nbks, nbvs;    // stream
+    const char *  k;
+    size_t        nbk1, nbk2;          // cell, KV head
+    const char *  v;
+    size_t        nbv1, nbv2;
+    const half *  mask;
+    size_t        mask_stride;         // values from stream to stream
+    float *       dst;                 // [streams][H][D]
+    char *        act;                 // the same D*H values per stream as the activation of the next product (amp-mv.cuh), layout fmt
+    size_t        act_stride;
+    float *       part;                // [streams*Hkv][blocks][8][D]
+    float2 *      part_ms;             // [streams*Hkv][blocks][8]: maximum, sum
+    uint32_t *    count;               // [streams*Hkv]
+    int           n_kv, hkv, r, blocks;
+    float         scale;
+    const float * q_sq;                // the queries still miss 1/rms: sums of squares, [H][D/2]; one stream. Or nullptr
+    float         q_eps;
+    ggml_cuda_amp_pf pf;               // a line per thread that is done
+};
+
+void ggml_cuda_amp_attn_launch_q8(const amp_attn_args & a, int64_t streams, ggml_cuda_amp_fmt fmt, cudaStream_t stream); // amp-attn-q8.cu, heads of 128
+
+static __device__ __forceinline__ uint32_t amp_h2u(const float a, const float b) {
+    const half2 h = make_half2(a, b);
+    uint32_t u;
+    memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+// rows 8..15 of A are zero: only the first eight rows of C exist
+static __device__ __forceinline__ void amp_attn_mma(float (&c)[2], const uint32_t a0, const uint32_t a2, const uint32_t b0, const uint32_t b1) {
+#if __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+    float c2 = 0.0f;
+    float c3 = 0.0f;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c2), "+f"(c3) : "r"(a0), "r"(0), "r"(a2), "r"(0), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED_VARS(c, a0, a2, b0, b1);
+#endif
+}
+
+static __device__ __forceinline__ uint32_t amp_word(const uint4 & u, const int i) {
+    return i == 0 ? u.x : i == 1 ? u.y : i == 2 ? u.z : u.w;
+}
+
+// the cells of one KV head as F16
+template <int D>
+struct amp_cache_f16 {
+    static constexpr int NQ = D/16; // products of a query fragment with 8 cells
+    static constexpr int NO = D/8;  // products of the weights with 8 values of 16 cells
+    struct tile {
+        uint4 k[2][D/32]; // cells g and g + 8, dims 32j + 8q .. +7
+        uint4 v[4][D/64]; // cells 2q, 2q + 1, 2q + 8, 2q + 9, dims g*D/8 ..
+    };
+    struct scales {};
+
+    // the values of a query head that go with the k_frag of product s
+    static __device__ __forceinline__ float4 query(const float * x, const int s, const int q) {
+        return __ldg((const float4 *) (x + 32*(s >> 1) + 8*q + 4*(s & 1)));
+    }
+
+    static __device__ __forceinline__ void load(tile & t, const char * k, const char * v, const size_t nbk1, const size_t nbv1, const int g, const int q) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const half * kc = (const half *) (k + (size_t) (g + 8*e)*nbk1) + 8*q;
+#pragma unroll
+            for (int j = 0; j < D/32; ++j) {
+                t.k[e][j] = __ldg((const uint4 *) (kc + 32*j));
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const half * vc = (const half *) (v + (size_t) (2*q + (e & 1) + 8*(e >> 1))*nbv1) + g*(D/8);
+#pragma unroll
+            for (int j = 0; j < D/64; ++j) {
+                t.v[e][j] = __ldg((const uint4 *) vc + j);
+            }
+        }
+    }
+
+    static __device__ __forceinline__ void prepare(scales &, const tile &, int, int) {}
+
+    // the two halves of cells g + 8e in product s
+    static __device__ __forceinline__ void k_frag(const tile & t, const scales &, const int e, const int s, int, uint32_t & b0, uint32_t & b1) {
+        b0 = amp_word(t.k[e][s >> 1], 2*(s & 1));
+        b1 = amp_word(t.k[e][s >> 1], 2*(s & 1) + 1);
+    }
+
+    // cells 2q, 2q + 1 and 2q + 8, 2q + 9 in product i
+    static __device__ __forceinline__ void v_frag(const tile & t, const scales &, const int i, int, uint32_t & b0, uint32_t & b1) {
+        const int      j   = i >> 3;
+        const int      w   = (i & 7) >> 1;
+        const uint32_t sel = (i & 1) ? 0x7632 : 0x5410;
+        b0 = __byte_perm(amp_word(t.v[0][j], w), amp_word(t.v[1][j], w), sel);
+        b1 = __byte_perm(amp_word(t.v[2][j], w), amp_word(t.v[3][j], w), sel);
+    }
+
+    // the sums of a warp as float4 [D/16][32]: entry [u*(D/32) + i][lane] holds dims (2q + u)*D/8 + 4i ..
+    static __device__ __forceinline__ void put(float4 (*so)[32], const float (&o)[NO][2], const float f, const int g, const int q) {
+        const int lane = 4*g + q;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+#pragma unroll
+            for (int i = 0; i < D/32; ++i) {
+                so[u*(D/32) + i][lane] = make_float4(o[4*i][u]*f, o[4*i + 1][u]*f, o[4*i + 2][u]*f, o[4*i + 3][u]*f);
+            }
+        }
+    }
+};
+
+template <template <int> class cache, int D, int fmt>
+static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
+    using C = cache<D>;
+    constexpr int W = AMP_ATTN_WARPS;
+    const int hk   = blockIdx.y;
+    const int st   = blockIdx.z;
+    const int hs   = st*a.hkv + hk; // KV heads of all streams
+    const int b    = blockIdx.x;
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int g    = lane >> 2; // query head of the group
+    const int q    = lane & 3;
+    const int nt   = a.n_kv/16;
+    const int t0   = nt*b/a.blocks;
+    const int t1   = nt*(b + 1)/a.blocks;
+
+    // query fragments: F16 of q*scale, as the generic tensor-core kernel
+    uint32_t qa[C::NQ][2];
+    float    scale = a.scale;
+    float4   sq[D/32];
+    if (a.q_sq) {
+#pragma unroll
+        for (int i = 0; i < D/32; ++i) {
+            sq[i] = g < a.r ? __ldg((const float4 *) (a.q_sq + (size_t) (hk*a.r + g)*(D/2)) + q*(D/32) + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    float4 qx[C::NQ];
+#pragma unroll
+    for (int s = 0; s < C::NQ; ++s) {
+        float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (g < a.r) {
+            x = C::query((const float *) (a.q + st*a.nbqs + (size_t) (hk*a.r + g)*a.nbq), s, q);
+        }
+        qx[s] = x;
+    }
+    if (a.q_sq) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < D/32; ++i) {
+            ss += (sq[i].x + sq[i].y) + (sq[i].z + sq[i].w);
+        }
+        ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+        scale *= rsqrtf(ss/D + a.q_eps);
+    }
+#pragma unroll
+    for (int s = 0; s < C::NQ; ++s) {
+        qa[s][0] = amp_h2u(qx[s].x*scale, qx[s].y*scale);
+        qa[s][1] = amp_h2u(qx[s].z*scale, qx[s].w*scale);
+    }
+
+    const char * kh = a.k + st*a.nbks + (size_t) hk*a.nbk2;
+    const char * vh = a.v + st*a.nbvs + (size_t) hk*a.nbv2;
+    const half * mh = a.mask + st*a.mask_stride;
+    float o[C::NO][2] = {}; // query g, columns 2q and 2q + 1 of product i
+    float mx  = -INFINITY;
+    float sum = 0.0f;
+
+    // the next tile is requested before the current one is computed
+    typename C::tile next;
+    int t = t0 + warp;
+    if (t < t1) {
+        C::load(next, kh + (size_t) t*16*a.nbk1, vh + (size_t) t*16*a.nbv1, a.nbk1, a.nbv1, g, q);
+    }
+    for (; t < t1; t += W) {
+        const typename C::tile c = next;
+        if (t + W < t1) {
+            C::load(next, kh + (size_t) (t + W)*16*a.nbk1, vh + (size_t) (t + W)*16*a.nbv1, a.nbk1, a.nbv1, g, q);
+        }
+        typename C::scales sc;
+        C::prepare(sc, c, g, q);
+        float s0[2] = {}; // cells 2q, 2q + 1
+        float s1[2] = {}; // cells 2q + 8, 2q + 9
+#pragma unroll
+        for (int s = 0; s < C::NQ; ++s) {
+            uint32_t b0, b1;
+            C::k_frag(c, sc, 0, s, q, b0, b1);
+            amp_attn_mma(s0, qa[s][0], qa[s][1], b0, b1);
+            C::k_frag(c, sc, 1, s, q, b0, b1);
+            amp_attn_mma(s1, qa[s][0], qa[s][1], b0, b1);
+        }
+        const half2 * mp = (const half2 *) (mh + (size_t) t*16);
+        const float2 m0 = __half22float2(mp[q]);
+        const float2 m1 = __half22float2(mp[q + 4]);
+        s0[0] += m0.x;
+        s0[1] += m0.y;
+        s1[0] += m1.x;
+        s1[1] += m1.y;
+
+        float nm = fmaxf(fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1])), mx);
+        nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 2));
+        nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 1));
+        if (nm > mx) {
+            const float f = mx == -INFINITY ? 0.0f : expf(mx - nm);
+            sum *= f;
+#pragma unroll
+            for (int i = 0; i < C::NO; ++i) {
+                o[i][0] *= f;
+                o[i][1] *= f;
+            }
+            mx = nm;
+        }
+        if (nm == -INFINITY) {
+            nm = 0.0f; // no visible cell yet: every weight is exp(-inf) = 0
+        }
+        s0[0] = expf(s0[0] - nm);
+        s0[1] = expf(s0[1] - nm);
+        s1[0] = expf(s1[0] - nm);
+        s1[1] = expf(s1[1] - nm);
+        sum += (s0[0] + s0[1]) + (s1[0] + s1[1]);
+        const uint32_t p0 = amp_h2u(s0[0], s0[1]);
+        const uint32_t p1 = amp_h2u(s1[0], s1[1]);
+#pragma unroll
+        for (int i = 0; i < C::NO; ++i) {
+            uint32_t b0, b1;
+            C::v_frag(c, sc, i, g, b0, b1);
+            amp_attn_mma(o[i], p0, p1, b0, b1);
+        }
+    }
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+
+    // ---- warps of the block
+    __shared__ float smax[W][8];
+    __shared__ float ssum[W][8];
+    __shared__ __align__(16) float4 so[W][D/16][32];
+    if (q == 0) {
+        smax[warp][g] = mx;
+    }
+    __syncthreads();
+    float bm = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < W; ++i) {
+        bm = fmaxf(bm, smax[i][g]);
+    }
+    {
+        const float f = mx == -INFINITY ? 0.0f : expf(mx - bm);
+        C::put(so[warp], o, f, g, q);
+        if (q == 0) {
+            ssum[warp][g] = sum*f;
+        }
+    }
+    __syncthreads();
+
+    // whole 32-byte sectors go out: two float4 in a row per lane
+    float *  po = a.part + (size_t) (hs*a.blocks + b)*8*D;
+    float2 * pm = a.part_ms + (size_t) (hs*a.blocks + b)*8;
+    for (int j = 2*warp; j < D/16; j += 2*W) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            float4 x = so[0][j + e][lane];
+#pragma unroll
+            for (int l = 1; l < W; ++l) {
+                const float4 y = so[l][j + e][lane];
+                x.x += y.x;
+                x.y += y.y;
+                x.z += y.z;
+                x.w += y.w;
+            }
+            const int u = (j + e)/(D/32);
+            const int i = (j + e)%(D/32);
+            *(float4 *) (po + g*D + (2*q + u)*(D/8) + 4*i) = x;
+        }
+    }
+    if (warp == 0 && q == 0) {
+        float s = 0.0f;
+#pragma unroll
+        for (int l = 0; l < W; ++l) {
+            s += ssum[l][g];
+        }
+        pm[g] = make_float2(bm, s);
+    }
+
+    // ---- blocks of the KV head
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        last = atomicAdd(a.count + hs, 1u) == (uint32_t) a.blocks - 1;
+        if (last) {
+            a.count[hs] = 0;
+        }
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    __threadfence();
+    __shared__ float2 fm[8][AMP_ATTN_BLOCKS];
+    const float *  ph  = a.part + (size_t) hs*a.blocks*8*D;
+    const float2 * pmh = a.part_ms + (size_t) hs*a.blocks*8;
+    const int tid = 32*warp + lane;
+    static_assert(8*(D/4) <= 32*W, "one float4 of the result per thread");
+    const int  qh   = tid/(D/4);
+    const int  d4   = tid%(D/4);
+    const bool mine = qh < a.r;
+    // every partial in one round of loads
+    float4 v[AMP_ATTN_BLOCKS];
+#pragma unroll
+    for (int i = 0; i < AMP_ATTN_BLOCKS; ++i) {
+        if (mine && i < a.blocks) {
+            v[i] = *(const float4 *) (ph + (size_t) (i*8 + qh)*D + 4*d4);
+        }
+    }
+    if (tid < 8*a.blocks) {
+        fm[tid & 7][tid >> 3] = pmh[tid];
+    }
+    __syncthreads();
+    if (tid < 8) {
+        float m = -INFINITY;
+        for (int i = 0; i < a.blocks; ++i) {
+            m = fmaxf(m, fm[tid][i].x);
+        }
+        float z = 0.0f;
+        for (int i = 0; i < a.blocks; ++i) {
+            const float f = fm[tid][i].x == -INFINITY ? 0.0f : expf(fm[tid][i].x - m);
+            z += f*fm[tid][i].y;
+            fm[tid][i].x = f;
+        }
+        z = 1.0f/z;
+        for (int i = 0; i < a.blocks; ++i) {
+            fm[tid][i].x *= z;
+        }
+    }
+    __syncthreads();
+    float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (mine) {
+#pragma unroll
+        for (int i = 0; i < AMP_ATTN_BLOCKS; ++i) {
+            if (i < a.blocks) {
+                const float f = fm[qh][i].x;
+                x.x += f*v[i].x;
+                x.y += f*v[i].y;
+                x.z += f*v[i].z;
+                x.w += f*v[i].w;
+            }
+        }
+        ((float4 *) (a.dst + (size_t) (hs*a.r + qh)*D))[d4] = x;
+    }
+    if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
+        amp_act_store<fmt>(x, (hk*a.r + qh)*(D/4) + d4, mine, a.act + st*a.act_stride, a.hkv*a.r*D);
+    }
+}
+
+template <template <int> class cache, int D, int fmt>
+__launch_bounds__(32*AMP_ATTN_WARPS, 1)
+static __global__ void amp_attn_kernel(const amp_attn_args a) {
+    amp_attn_body<cache, D, fmt>(a);
+    amp_pf_line(a.pf, ((blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x)*(32*AMP_ATTN_WARPS) + threadIdx.y*32 + threadIdx.x);
+}
+
+template <template <int> class cache, int D>
+static void amp_attn_launch(const amp_attn_args & a, const int64_t streams, const ggml_cuda_amp_fmt fmt, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, a.hkv, streams), dim3(32, AMP_ATTN_WARPS, 1), 0, stream);
+    if (fmt == GGML_CUDA_AMP_FMT_K64) {
+        ggml_cuda_kernel_launch(amp_attn_kernel<cache, D, GGML_CUDA_AMP_FMT_K64>,  lp, a);
+    } else {
+        ggml_cuda_kernel_launch(amp_attn_kernel<cache, D, GGML_CUDA_AMP_FMT_NONE>, lp, a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
