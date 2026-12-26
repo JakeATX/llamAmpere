@@ -27,23 +27,13 @@ int ggml_cuda_amp_mm_min_cols(const int device) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890 ? amp_mm_min_cols() : 0;
 }
 
-// One tile of 128 rows x 64 columns keeps an SM busy for all of K, so a launch of few tiles leaves SMs idle, or its last round is nearly empty: 64 columns on 4096
-// rows are 32 tiles. The generic kernels share out their work by keys as well. Times in us of both on an RTX 3090 Ti (84 SMs) within 6% of the measured ones for
-// 64 to 256 columns, 4096 or 12288 rows and columns of weights, Q4_K and Q5_K; both follow the clock and the number of SMs
-static bool amp_mm_pays(const int device, const int64_t m, const int64_t n, const int64_t K) {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_MM_PAYS"); // off until measured
-        return e && atoi(e) != 0;
-    }();
-    if (!on) {
-        return true;
-    }
+// Within 6% of the times of 64 to 256 columns, 4096 or 12288 rows and columns of weights, Q4_K and Q5_K, on an RTX 3090 Ti (84 SMs): one tile keeps an SM busy
+// for all of K, so a launch of few tiles leaves SMs idle, or its last round is nearly empty
+double ggml_cuda_amp_mm_us(const int device, const int64_t m, const int64_t n, const int64_t K) {
     const int64_t nsm   = std::max(1, ggml_cuda_info().devices[device].nsm);
     const int64_t tiles = ((m + AMP_MM_ROWS - 1)/AMP_MM_ROWS)*((n + AMP_MM_COLS - 1)/AMP_MM_COLS);
     const int64_t most  = (tiles + nsm - 1)/nsm; // tiles of the busiest SM
-    const double  here  = 6.0 + (double) K/4096*(most == 1 ? 57.0 : 44.0*(double) most);
-    const double  other = 36.0 + (double) m*(double) n*(double) K/53e6*84.0/(double) nsm;
-    return here < other;
+    return 6.0 + (double) K/4096*(most == 1 ? 57.0 : 44.0*(double) most);
 }
 
 template <typename T>
@@ -61,7 +51,7 @@ bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_m
     if (min_cols == 0) {
         return false;
     }
-    if (p.n < min_cols && ggml_cuda_amp_mtn_try(ctx, p, stream)) {
+    if (ggml_cuda_amp_mtn_try(ctx, p, stream)) {
         return true;
     }
     const bool conv = ggml_cuda_amp_mm_conv(p.type); // blocks of an even number of bytes, only the two-group kernel reads them
@@ -85,7 +75,7 @@ bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_m
     a.panel = 8;
     if (ggml_cuda_amp_mm2_launch(ctx.device, p.type, a, stream)) {
         // done
-    } else if (conv || !amp_mm_pays(ctx.device, p.m, p.n, p.K)) {
+    } else if (conv) {
         return false;
     } else if (p.type == GGML_TYPE_Q4_K) {
         amp_mm_launch<amp_mm_q4_k>(a, stream);

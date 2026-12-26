@@ -14,6 +14,9 @@ struct ggml_cuda_amp_mm {
 
 bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mm & p, cudaStream_t stream);
 
+// How long they take in us for m rows of K weights and n columns
+double ggml_cuda_amp_mm_us(int device, int64_t m, int64_t n, int64_t K);
+
 // The fewest columns these kernels take on this device, 0: none
 int ggml_cuda_amp_mm_min_cols(int device);
 

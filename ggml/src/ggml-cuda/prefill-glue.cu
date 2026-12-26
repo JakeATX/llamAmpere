@@ -568,7 +568,7 @@ struct pf_consumer_route {
     int  kind  = ggml_backend_cuda_context::PREFILL_ACT_NONE;
     int  param = 0;
     bool valid = false;
-    ggml_type type = GGML_TYPE_COUNT; // dense MMQ: the weights
+    const ggml_tensor * w = nullptr; // dense MMQ: the weights
 };
 
 static bool pf_amp_mx_on() { // GGML_CUDA_AMP_MX_NORM=0: the norm before experts with K-quant weights stays a launch of its own
@@ -692,7 +692,7 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             r.kind  = ggml_backend_cuda_context::PREFILL_ACT_MMQ;
             r.param = (int) mmq_get_q8_1_ds_layout(src0->type) | (swizzle_iq4 ? 0x10 : 0);
             r.valid = true;
-            r.type  = src0->type;
+            r.w     = src0;
         }
     }
 #endif
@@ -1462,7 +1462,8 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && mul_node->ne[2] != 1) {
         return 0;
     }
-    if (n_rows < 16 && !ggml_cuda_amp_mtn_takes(ctx->device, tgt.type, n_rows)) {
+    if (n_rows < 16 && (tgt.w == nullptr || !(ggml_cuda_amp_mtn_takes(ctx->device, tgt.w->type, tgt.w->ne[1], tgt.w->ne[0], n_rows) ||
+            ggml_cuda_amp_mtn_groups(ctx->device, tgt.w, mul_node)))) {
         return 0;
     }
     const bool has_lookahead = (look_graph != nullptr || look_skip_begin >= 0);

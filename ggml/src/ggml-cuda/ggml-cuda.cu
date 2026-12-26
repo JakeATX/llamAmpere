@@ -5522,7 +5522,7 @@ static bool ggml_cuda_mmq_few_default(const ggml_backend_cuda_context & ctx, con
     const int     cc = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t n  = src1->ne[1];
     if (on == 0 || (on == 2 && g_cuda_graph_is_draft) || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || ctx.scratch_borrowed || ggml_cuda_mmq_exact_mode() != 0 ||
-            n > (src0->ne[0] > 8192 ? 16 : 24) || !ggml_cuda_amp_plain_weight(src0) || ggml_cuda_amp_mtn_takes(ctx.device, src0->type, n)) {
+            n > (src0->ne[0] > 8192 ? 16 : 24) || !ggml_cuda_amp_plain_weight(src0) || ggml_cuda_amp_mtn_takes(ctx.device, src0->type, src0->ne[1], src0->ne[0], n)) {
         return false;
     }
     // [G15 VERIFY-MMA / DRAFT-MMA] on or switched off by hand: ggml_cuda_mmq_few_takes has decided, but above its cap of 16 columns
@@ -21812,7 +21812,7 @@ struct ggml_cuda_amp_group_item {
     int           n;    // nodes: 1 or 2
 };
 
-// MUL_MAT at node i that may join a group; x: required activation or nullptr; rows: also one with 2 to 8 (amp-mt.cuh) or 9 to 63 rows (amp-mtn.cuh)
+// MUL_MAT at node i that may join a group; x: required activation or nullptr; rows: also one with 2 to 8 (amp-mt.cuh) or more rows (amp-mtn.cuh)
 static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor * x,
                                         ggml_cuda_amp_group_item & it, const bool rows = false) {
     ggml_tensor * mm = cgraph->nodes[i];
@@ -21833,7 +21833,7 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
     for (int k = i + 1; k < std::min(i + 3, cgraph->n_nodes); ++k) {
         ggml_tensor * next = cgraph->nodes[k];
         const bool reads = next->src[0] == mm || next->src[1] == mm;
-        if (reads && next->op == GGML_OP_GLU) {
+        if (reads && next->op == GGML_OP_GLU && mm->ne[1] <= 8) {
             return false; // gate/up pair: the GLU fusion owns it
         }
         if (k == i + 1 && reads && next->op == GGML_OP_ADD && ggml_node_has_n_uses(cgraph, i, 1)) {
@@ -22288,10 +22288,10 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     return m.end - i - 1;
 }
 
-// The same for 2 to 8 rows (several users, draft checks) and 9 to 63 (the next turn of a chat): MUL_MATs and their biases only, without what follows them. Returns the nodes to skip after i
+// The same for 2 to 8 rows (several users, draft checks) and more (the next turn of a chat), then gate and up as well: MUL_MATs and their biases only, without what follows them. Returns the nodes to skip after i
 static int ggml_cuda_try_fuse_amp_mt_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * x = cgraph->nodes[i]->src[1];
-    if (x->ne[1] < 2 || x->ne[1] > 63 || ctx.scratch_borrowed || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+    if (x->ne[1] < 2 || ctx.scratch_borrowed || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
     ggml_cuda_amp_mt_member it[GGML_CUDA_AMP_MV_MAX];
@@ -22312,7 +22312,7 @@ static int ggml_cuda_try_fuse_amp_mt_group(ggml_backend_cuda_context & ctx, cons
         }
         ++n;
     }
-    n = x->ne[1] > 8 ? ggml_cuda_amp_mtn_group_fits(it, n) : ggml_cuda_amp_mt_group_fits(it, n, x);
+    n = x->ne[1] > 8 ? ggml_cuda_amp_mtn_group_fits(ctx.device, it, n, x->ne[1]) : ggml_cuda_amp_mt_group_fits(it, n, x);
     if (n < 2) {
         return 0;
     }
@@ -23811,9 +23811,11 @@ static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, c
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
         ++j;
     }
-    return j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->src[1] == glu &&
-        (glu->ne[1] > 64 || ggml_cuda_amp_mtn_takes(ctx.device, cgraph->nodes[j]->src[0]->type, glu->ne[1])) &&
-        ggml_cuda_prefill_mm_reads_act(ctx, cgraph->nodes[j]) ? j : 0;
+    if (j == cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || cgraph->nodes[j]->src[1] != glu) {
+        return 0;
+    }
+    const ggml_tensor * w = cgraph->nodes[j]->src[0];
+    return (glu->ne[1] > 64 || ggml_cuda_amp_mtn_takes(ctx.device, w->type, w->ne[1], w->ne[0], glu->ne[1])) && ggml_cuda_prefill_mm_reads_act(ctx, cgraph->nodes[j]) ? j : 0;
 }
 
 // [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation

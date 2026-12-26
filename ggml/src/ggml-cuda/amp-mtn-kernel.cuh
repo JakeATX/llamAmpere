@@ -1,12 +1,12 @@
 #pragma once
-// Mat-muls of Q4_K, Q5_K or Q6_K weights with 9 to 32 rows (the next turn of a chat, a tool result) on the int8 tensor cores of Ampere, see amp-mtn.cuh.
+// Mat-muls of Q4_K, Q5_K or Q6_K weights with 9 and more rows (the next turn of a chat, a tool result) on the int8 tensor cores of Ampere, see amp-mtn.cuh.
 // No ggml includes: microbenches use it as it is.
 //
 // One block per SM, 8 warps of 16 weight rows each. It walks K in steps of a superblock of 256 values; the weights and the activation of a step lie in shared
 // memory, so the activation comes once per 128 weight rows. (Read once per 16 rows it is three times the bytes of the weights at 24 columns, all through the
 // L2.) ST steps in flight: one is computed, the others are copied (cp.async, PTX ISA 9.7.9.25), so the card's memory sets the pace.
 //
-// Every SM gets the same number of steps, whatever the tiles of 128 rows are: a block walks on from tile to tile and from matrix to matrix, and a tile that
+// Every SM gets the same number of steps, whatever the tiles of 128 rows are: a block walks on from tile to tile and from item to item, and a tile that
 // several blocks have worked on is added up by the warp that comes last. One tile per block instead: 96 tiles on 82 SMs take the time of two.
 //
 // Products, scales and sums as in amp-mm-kernel.cuh; the activation is the one of the generic prompt kernels (block_q8_1_mmq, per 128 values and column
@@ -15,7 +15,7 @@
 
 namespace amp_mtn {
 
-constexpr int ROWS = 128, NW = 8, NT = 32*NW, ITEMS = 4;
+constexpr int ROWS = 128, NW = 8, NT = 32*NW, ITEMS = 12;
 
 #if __CUDA_ARCH__ >= 800
 template <int N> AMP_MM_FN void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
@@ -131,19 +131,22 @@ template <typename T, int NC, int ST> struct smem {
 // as many steps in shared memory as an SM has room for
 template <typename T, int NC> constexpr int STEPS = sizeof(smem<T, NC, 3>) <= 102400 ? 3 : 2;
 
-struct item { // one matrix
+struct item { // one matrix times n columns of the activation
     const char *  x;    // [m][K/256] weight blocks
     size_t        nbx;
     float *       dst;  // [n][ld]
     const float * bias; // [m] or null
     int64_t       ld;
     int           m;    // >= ROWS
-    int           end;  // tiles of this and the matrices before it
+    int           end;  // tiles of this and the items before it
+    int           col;  // the first of the columns
+    int           skip; // so many of them belong to the item before
 };
 struct args {
-    const char * y;     // [K/128][n] activation chunks
+    const char * y;     // [K/128][ny] activation chunks
+    int          ny;
     int          n, K;
-    int          tiles; // of all matrices
+    int          tiles; // of all items
     int          blocks;
     float *      part;  // [blocks][2][NW][4*NC][32] sums of the first and of the last tile of a block
     uint32_t *   count; // [blocks][NW], zero before and after a launch
@@ -184,21 +187,25 @@ static __global__ void kernel(const args a) {
 #pragma unroll
     for (int i = 0; i < YN; ++i) {
         const int p = tid + NT*i, c = p/(AMP_MM_YCHUNK/16);
-        yo[i] = (uint32_t) (((c >= 8*NC ? a.n : 0) + min(c % (8*NC), a.n - 1))*AMP_MM_YCHUNK + 16*(p % (AMP_MM_YCHUNK/16)));
+        yo[i] = (uint32_t) (((c >= 8*NC ? a.ny : 0) + min(c % (8*NC), a.n - 1))*AMP_MM_YCHUNK + 16*(p % (AMP_MM_YCHUNK/16)));
     }
     int ft = s0/nb, fk = s0 - ft*nb; // tile and superblock of the step that is copied next
     const char * fx;                 // that tile
     uint32_t     fn;                 // bytes from row to row
-    const auto rows = [&](const int tile, uint32_t & nbx) { // the weights of a tile; the last one of a matrix has moved up if it would not be full
+    int          fy = 0;             // its first column
+    const auto rows = [&](const int tile, uint32_t & nbx, int & col) { // the weights of a tile; the last one of a matrix has moved up if it would not be full
         int first;
         const item it = pick<N>(a, tile, first);
         nbx = (uint32_t) it.nbx;
+        if constexpr (N > 1) {
+            col = it.col;
+        }
         return it.x + (size_t) min((tile - first)*ROWS, it.m - ROWS)*it.nbx;
     };
-    fx = rows(ft, fn);
+    fx = rows(ft, fn, fy);
     const auto fetch = [&](const int slot) {
         const char *   px = fx + (size_t) fk*T::BLOCK;
-        const char *   py = a.y + (size_t) (2*fk)*a.n*AMP_MM_YCHUNK;
+        const char *   py = a.y + ((size_t) (2*fk)*a.ny + fy)*AMP_MM_YCHUNK;
         const uint32_t dx = (uint32_t) __cvta_generic_to_shared(S.x[0][0]) + slot*(uint32_t) sizeof(S.x[0]);
         const uint32_t dy = (uint32_t) __cvta_generic_to_shared(S.y[0][0][0]) + slot*(uint32_t) sizeof(S.y[0]) + 16*tid;
 #pragma unroll
@@ -218,7 +225,7 @@ static __global__ void kernel(const args a) {
         if (++fk == nb) {
             fk = 0;
             if (++ft < a.tiles) {
-                fx = rows(ft, fn);
+                fx = rows(ft, fn, fy);
             }
         }
     };
@@ -375,7 +382,7 @@ static __global__ void kernel(const args a) {
 #pragma unroll
                     for (int l = 0; l < 2; ++l) {
                         const int col = 8*c + 2*q + l;
-                        if (col < a.n) {
+                        if (col < a.n && (N == 1 || col >= it.skip)) {
                             it.dst[(size_t) col*it.ld + row] = acc[c][2*i + l] + y0;
                         }
                     }
@@ -390,7 +397,8 @@ static __global__ void kernel(const args a) {
             k = 0;
             ++tile;
             if constexpr (!T::ALIGNED) {
-                low = (uint32_t) (uintptr_t) rows(tile, nbx);
+                int col;
+                low = (uint32_t) (uintptr_t) rows(tile, nbx, col);
             }
         }
     }
