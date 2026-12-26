@@ -18,3 +18,6 @@ bool ggml_cuda_amp_norm_takes(ggml_cuda_amp_fmt fmt, int64_t K, int64_t n);
 // meet: an output lies on an input
 void ggml_cuda_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_norm_post & post, const float * x, const float * gamma, float eps, float * dst, char * act,
         ggml_cuda_amp_fmt fmt, int64_t K, int64_t n, bool meet);
+// 1 to 8 rows x = a + b, written to sum, and ggml_cuda_amp_norm_quantize of them (amp-act.cu). sum may lie on a or b, dst on a or b, row on row
+void ggml_cuda_amp_sum_norm_quantize(const float * a, const float * b, float * sum, const float * mul, float eps, float * dst, char * act, ggml_cuda_amp_fmt fmt,
+        int64_t K, int64_t n, cudaStream_t stream);
