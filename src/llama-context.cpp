@@ -4454,6 +4454,13 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         LLAMA_LOG_WARN("%s: DSpine drafter has no output head to shortlist (no target context), full head\n", __func__);
         return;
     }
+    // [HILO] a row-split head (output.weight.hi / .lo / .row_perm) is a two-tier [HEADTIERS] head whose gather map is
+    // its inverted row_perm
+    const llama_hilo_weight * hilo_head = head != nullptr && tiered == nullptr ? head_model->hilo_of(head) : nullptr;
+    const ggml_tensor * hilo_proxy = hilo_head != nullptr ? head : nullptr;
+    if (hilo_head != nullptr) {
+        head = hilo_head->hi;
+    }
     if (head == nullptr || head->buffer == nullptr) {
         throw std::runtime_error("draft vocabulary map: model has no allocated output head");
     }
@@ -4468,15 +4475,40 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     // [HEADTIERS] a tiered target head: the compact shortlist head is assembled from the tiers through the map (same-type
     // tiers: raw row copies, equal to the single head's rows); the DSpark graph scores it as a compact head.
     // LLAMA_DRAFT_VOCAB_COMPACT=0 keeps no shortlist (the drafter scores the full tiered head).
-    if (dry_bytes != nullptr && (tiered != nullptr || (model.arch == LLM_ARCH_DFLASH && model.dspine_codebook != nullptr))) {
+    if (dry_bytes != nullptr && (tiered != nullptr || hilo_head != nullptr || (model.arch == LLM_ARCH_DFLASH && model.dspine_codebook != nullptr))) {
         *dry_bytes = 0; // dry sizing covers the in-model MTP compact head only
         return;
     }
-    if (tiered != nullptr) {
+    if (tiered != nullptr || hilo_head != nullptr) {
+        const ggml_tensor * tier_w[3] = {};
+        int n_tiers = 0;
+        std::vector<int32_t> tmap;
+        if (hilo_head != nullptr) {
+            tier_w[0] = hilo_head->hi;
+            tier_w[1] = hilo_head->lo;
+            n_tiers   = 2;
+            std::vector<int32_t> perm((size_t) hilo_head->row_perm->ne[0]);
+            ggml_backend_tensor_get(hilo_head->row_perm, perm.data(), 0, perm.size() * sizeof(int32_t));
+            tmap.resize((size_t) hilo_head->m_logical);
+            if (!llama_hilo_invert_perm(perm.data(), (int64_t) perm.size(), hilo_head->m_logical, tmap.data())) {
+                throw std::runtime_error("draft vocabulary map: the HiLo head row_perm is not a valid map");
+            }
+        } else {
+            n_tiers = tiered->output_tier[2] ? 3 : tiered->output_tier[1] ? 2 : 1;
+            for (int t = 0; t < n_tiers; ++t) {
+                tier_w[t] = tiered->output_tier[t];
+            }
+            tmap.resize(ggml_nelements(tiered->output_tier_map));
+            ggml_backend_tensor_get(tiered->output_tier_map, tmap.data(), 0, tmap.size() * sizeof(int32_t));
+        }
+        bool slab_tier = false;
+        for (int t = 0; t < n_tiers; ++t) {
+            slab_tier = slab_tier || llama_hilo_is_slab_type(tier_w[t]->type);
+        }
         const char * cenv = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         ggml_backend_buffer_type_t hb = ggml_backend_buffer_get_type(head->buffer);
         ggml_backend_dev_t hd = ggml_backend_buft_get_device(hb);
-        if ((cenv && cenv[0] && atoi(cenv) == 0) || tiered->no_alloc() ||
+        if ((cenv && cenv[0] && atoi(cenv) == 0) || head_model->no_alloc() || slab_tier ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
             LLAMA_LOG_WARN("%s: draft vocabulary shortlist not applied over the frequency-tiered head, the drafter scores "
                     "the full head\n", __func__);
@@ -4486,12 +4518,11 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the tiered compact head (static map)\n", __func__, n_hot);
             n_hot = 0;
         }
-        const int n_tiers = tiered->output_tier[2] ? 3 : tiered->output_tier[1] ? 2 : 1;
         ggml_type types[3];
         int64_t   rows_t[3];
         for (int t = 0; t < n_tiers; ++t) {
-            types[t]  = tiered->output_tier[t]->type;
-            rows_t[t] = tiered->output_tier[t]->ne[1];
+            types[t]  = tier_w[t]->type;
+            rows_t[t] = tier_w[t]->ne[1];
         }
         const ggml_type orig_ct = llama_head_tiers_compact_type(types, n_tiers);
         const int64_t   K       = head->ne[0];
@@ -4502,8 +4533,6 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 (!ggml_type_is_exl3_nt(types[t]) && ggml_get_type_traits(types[t])->to_float != nullptr);
         }
         const ggml_type ct = use_q4 ? GGML_TYPE_Q4_0 : orig_ct;
-        std::vector<int32_t> tmap(ggml_nelements(tiered->output_tier_map));
-        ggml_backend_tensor_get(tiered->output_tier_map, tmap.data(), 0, tmap.size() * sizeof(int32_t));
         ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
         draft_vocab.ctx.reset(ggml_init(ip));
         draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
@@ -4529,7 +4558,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             const int64_t cn = std::min(chunk_max, n_sel - i0);
             const bool ok = llama_head_tiers_gather_rows(types, rows_t, n_tiers, tmap.data(), (int64_t) tmap.size(),
                     map.ids.data() + i0, cn, K, ct, rows.data(), [&](int t, int64_t r, void * out) {
-                        const ggml_tensor * w = tiered->output_tier[t];
+                        const ggml_tensor * w = tier_w[t];
                         ggml_backend_tensor_get(w, out, (size_t) r * w->nb[1], w->nb[1]);
                     });
             if (!ok) {
@@ -4543,7 +4572,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             llama_draft_head_q4_log(orig_ct, ct, ggml_row_size(orig_ct, K) * (size_t) n_sel,
                     ggml_nbytes(draft_vocab.compact), t0);
         }
-        draft_vocab.compact_src = head;   // output_tier[0]: the DSpark graph matches it as the target's head
+        draft_vocab.compact_src = hilo_proxy ? hilo_proxy : head; // output_tier[0] or the HiLo proxy: the graph matches it as the target's head
         bool all_same = true;
         for (int t = 0; t < n_tiers; ++t) {
             all_same = all_same && types[t] == ct;

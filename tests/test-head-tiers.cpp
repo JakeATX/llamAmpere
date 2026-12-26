@@ -7,10 +7,12 @@
 //  4. the draft vocabulary shortlist over tiers (llama_head_tiers_gather_rows): same-type tiers give the single head's
 //     shortlist rows byte for byte (compact type = the head's type); mixed Q8_0/Q4_0 tiers give a Q8_0 compact head with
 //     the hot rows copied and the cold rows requantized; a bad id or map entry is refused.
+//  5. a 2-tier head converted to a HiLo split (row_perm = inverse map, cold tier padded): GGML_OP_MUL_MAT_HILO == the tiers.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "../src/llama-head-tiers.h"
+#include "../src/llama-hilo.h"
 
 #include <algorithm>
 #include <cmath>
@@ -219,6 +221,51 @@ int main() {
             CHECK(!llama_head_tiers_gather_rows(types, rows_t, 3, badmap.data(), n_vocab, ids.data(), 1, n_embd, ct, got.data(), get_row), "bad map accepted");
             ggml_free(ctx);
         }
+    }
+
+    // 5. a 2-tier head as a HiLo split: row_perm[map[r]] = r, the cold tier padded to 16 rows, GGML_OP_MUL_MAT_HILO == the tiers
+    {
+        const int64_t n_hot = 320, n_packed = (n_vocab + 15) / 16 * 16, n_cold = n_packed - n_hot;
+        ggml_init_params ip = { 64u << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * hot  = quant_rows(ctx, GGML_TYPE_Q8_0, w, order, 0, n_hot);
+        ggml_tensor * cold = quant_rows(ctx, GGML_TYPE_Q4_0, w, order, n_hot, n_vocab);
+        ggml_tensor * lo   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, n_cold);
+        memset(lo->data, 0, ggml_nbytes(lo));
+        memcpy(lo->data, cold->data, ggml_nbytes(cold));
+        ggml_tensor * map  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_vocab);
+        ggml_tensor * perm = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_packed);
+        int32_t * pm = (int32_t *) perm->data;
+        std::fill(pm, pm + n_packed, -1);
+        for (int64_t r = 0; r < n_vocab; ++r) {
+            ((int32_t *) map->data)[r] = inv[r];
+            pm[inv[r]] = (int32_t) r;
+        }
+        bool sorted = true;
+        const std::string verr = llama_hilo_validate_perm(pm, n_hot, n_packed, 1, n_vocab, &sorted);
+        CHECK(verr.empty() && !sorted, "converted map: '%s' sorted=%d", verr.c_str(), (int) sorted);
+        std::vector<int32_t> back(n_vocab);
+        CHECK(llama_hilo_invert_perm(pm, n_packed, n_vocab, back.data()) && memcmp(back.data(), map->data, n_vocab * sizeof(int32_t)) == 0,
+              "inverting row_perm gives the legacy map back");
+        for (int n_tok : { 1, 5 }) {
+            ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+            for (int64_t i = 0; i < n_embd * n_tok; ++i) ((float *) h->data)[i] = nd(rng);
+            ggml_tensor * tiers[2] = { hot, cold };
+            ggml_tensor * ref = llama_head_tiers_logits(ctx, tiers, 2, map, h);
+            ggml_tensor * got = ggml_mul_mat_hilo(ctx, hot, lo, h, perm, (int32_t) n_vocab, GGML_HILO_FLAG_FP32_ACC);
+            compute(ctx, ref);
+            compute(ctx, got);
+            double max_ref = 0.0, max_diff = 0.0;
+            for (int64_t i = 0; i < n_vocab * n_tok; ++i) {
+                max_ref  = std::max(max_ref, (double) std::fabs(((float *) ref->data)[i]));
+                max_diff = std::max(max_diff, (double) std::fabs(((float *) ref->data)[i] - ((float *) got->data)[i]));
+            }
+            CHECK(got->ne[0] == n_vocab && got->ne[1] == n_tok && max_diff <= 1e-5 * max_ref,
+                  "HiLo head %d token(s): max diff %.3g of %.3g", n_tok, max_diff, max_ref);
+            printf("HiLo head (Q8_0 %lld + Q4_0 %lld rows, %lld padding) tokens=%d: max diff %.3g of %.3g\n",
+                   (long long) n_hot, (long long) n_cold, (long long) (n_packed - n_vocab), n_tok, max_diff, max_ref);
+        }
+        ggml_free(ctx);
     }
 
     printf("%s\n", n_fail == 0 ? "test-head-tiers: PASS" : "test-head-tiers: FAIL");

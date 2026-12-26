@@ -3439,6 +3439,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             res->src[2] = exl3->suh;
             res->src[3] = exl3->svh;
         }
+    } else if (const llama_hilo_weight * hw = model_ref ? model_ref->hilo_of(w) : nullptr) {
+        res = llama_hilo_mul_mat(ctx0, *hw, cur_mm->type == GGML_TYPE_F32 ? cur_mm : ggml_cast(ctx0, cur_mm, GGML_TYPE_F32));
     } else {
         res = ggml_mul_mat(ctx0, w, cur_mm);
     }
@@ -3571,13 +3573,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     }
     // the experts in the MoE cache are selected by their slots
     // [PEERX] an expert chain built for the peer card reads the peer copies (same type and shape)
+    // [HILO] a row-split expert bank is routed by its plain ids (no expert cache or peer copy holds its tiers)
+    const llama_hilo_weight * hilo = model_ref ? model_ref->hilo_of(w) : nullptr;
     ggml_tensor * w_mm = w;
-    if (moe_peer_on && !cached) {
+    if (moe_peer_on && !cached && hilo == nullptr) {
         ggml_tensor * wp = moe_peer->get(w);
         GGML_ASSERT(wp != nullptr);
         w_mm = wp;
     }
     ggml_tensor * res = nullptr;
+    if (hilo != nullptr) {
+        GGML_ASSERT((!cached || slots == nullptr) && "a HiLo expert bank cannot be served from the MoE cache");
+        // uncached slots are masked plain ids (EP2 pass map, peer misses): id=-1 rows come out as zero
+        res = llama_hilo_mul_mat_id(ctx0, *hilo, cur_mm->type == GGML_TYPE_F32 ? cur_mm : ggml_cast(ctx0, cur_mm, GGML_TYPE_F32), slots ? slots : ids);
+    } else
     if (ggml_type_is_exl3_mixed(w->type)) {
         ggml_tensor * svh = model.w_scales.get(w);
         ggml_tensor * suh = model.w_scales.get_input(w);
@@ -3633,6 +3642,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             a_ws = nullptr;
         }
     }
+    if (hilo != nullptr) {
+        // src[3] of HILO_ID holds the ids: skipped routes are computed (their weight is zero)
+    } else
     if (moe_route_skip && !ggml_exl3_bits(w->type) && !ggml_type_is_exl3_nt(w->type) && ggml_nelements(moe_route_skip) == res->ne[1]*res->ne[2]) {
         res->src[3] = moe_route_skip; // a backend that ignores it computes those routes (their weight is zero)
     }

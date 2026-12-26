@@ -3109,7 +3109,10 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
     }
 }
 
+static void llama_hilo_forget(const llama_model * model);
+
 llama_model::~llama_model() {
+    llama_hilo_forget(this);
     // Join any background PLE warm-up threads while tensor buffers and mappings are still intact.
     ple_warm.reset();
     llama_head2_release(output);        // release two-stage head CUDA/host state before tearing down model buffers
@@ -4572,7 +4575,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool private_embd = !private_dense && llama_model_loader::embd_host_enabled() &&
         ml.use_mmap && n_gpu_layers > 0 && !devices.empty() &&
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0 &&
-        (ml.get_weight("output.weight") != nullptr || ml.get_weight("output_tier_map") != nullptr);
+        (ml.get_weight("output.weight") != nullptr || ml.get_weight("output.weight.hi") != nullptr ||
+         ml.get_weight("output_tier_map") != nullptr);
 
     // Decide direct host expert placement before the loader maps or prefetches the file.
     auto ink_load = prepare_ink_host_load(*this, ml, n_gpu_layers, use_mlock);
@@ -4781,6 +4785,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.tensor_source != nullptr) {
         ml.tensor_source->validate_complete();
     }
+    hilo_check_loaded();
     init_moe_bucket_splits();
     load_arch_data_post();
     hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
@@ -6014,6 +6019,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 __func__, tn.str().c_str(), (long long) s->ne[0], (long long) s->ne[1], (long long) s->ne[2], (long long) s->ne[3]));
         }
     }
+    if (tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !ml.files.empty() && !(flags & TENSOR_DUPLICATED)) {
+        const ggml_op op = llm_tensor_info_for(tn.tensor).op;
+        if (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) {
+            if (ggml_tensor * proxy = create_hilo_tensor(ml, tn, ne, flags)) {
+                return proxy;
+            }
+        }
+    }
     // fork: Reuse only dense, byte-identical tensors. The donor retains their buffers and metadata.
     if (params.tensor_borrow_from && n_devices() <= 1 && params.tensor_borrow_from->n_devices() <= 1 &&
             dev_output() == params.tensor_borrow_from->dev_output() && split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
@@ -6115,6 +6128,154 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     }
 
     return t;
+}
+
+ggml_tensor * llama_model_base::create_hilo_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    const std::string base = tn.str();
+    ggml_type t_hi = GGML_TYPE_COUNT, t_lo = GGML_TYPE_COUNT, t_perm = GGML_TYPE_COUNT, t_base = GGML_TYPE_COUNT;
+    std::array<int64_t, GGML_MAX_DIMS> ne_hi = { 1, 1, 1, 1 }, ne_lo = { 1, 1, 1, 1 }, ne_perm = { 1, 1, 1, 1 }, ne_base = { 1, 1, 1, 1 };
+    const bool has_hi   = ml.get_tensor_info(llama_hilo_name(base, "hi").c_str(), t_hi, ne_hi);
+    const bool has_lo   = ml.get_tensor_info(llama_hilo_name(base, "lo").c_str(), t_lo, ne_lo);
+    const bool has_perm = ml.get_tensor_info(llama_hilo_name(base, "row_perm").c_str(), t_perm, ne_perm);
+    if (!has_hi && !has_lo && !has_perm) {
+        return nullptr;
+    }
+    if (!has_hi || !has_lo || !has_perm) {
+        throw std::runtime_error(format("HiLo tensor '%s': the file has only some of .hi / .lo / .row_perm", base.c_str()));
+    }
+    const bool base_present = ml.get_tensor_info(base.c_str(), t_base, ne_base);
+
+    const int64_t m_packed = ne_hi[1] + ne_lo[1];
+    int64_t m_logical = m_packed;
+    const std::string key = llama_hilo_logical_rows_key(base);
+    const int64_t kid = gguf_find_key(ml.metadata, key.c_str());
+    if (kid >= 0) {
+        if (gguf_get_kv_type(ml.metadata, kid) != GGUF_TYPE_UINT32) {
+            throw std::runtime_error(format("HiLo tensor '%s': %s must be a uint32", base.c_str(), key.c_str()));
+        }
+        m_logical = gguf_get_val_u32(ml.metadata, kid);
+    }
+    const std::string err = llama_hilo_validate_meta(base, base_present, t_hi, ne_hi.data(), t_lo, ne_lo.data(), t_perm, ne_perm.data(), m_logical);
+    if (!err.empty()) {
+        throw std::runtime_error(err);
+    }
+
+    const int64_t K = ne_hi[0];
+    const int64_t E = ne_hi[2];
+    std::array<int64_t, GGML_MAX_DIMS> want = { 1, 1, 1, 1 };
+    size_t nd = 0;
+    for (const int64_t d : ne) {
+        if (nd < GGML_MAX_DIMS) {
+            want[nd] = d;
+        }
+        ++nd;
+    }
+    if (nd > GGML_MAX_DIMS || want[0] != K || want[1] != m_logical || want[2] != E || want[3] != 1) {
+        throw std::runtime_error(format("HiLo tensor '%s' has logical shape [%lld, %lld, %lld], the model expects [%lld, %lld, %lld, %lld]",
+                base.c_str(), (long long) K, (long long) m_logical, (long long) E,
+                (long long) want[0], (long long) want[1], (long long) want[2], (long long) want[3]));
+    }
+
+    const buft_list_t * buft_list_layer = nullptr;
+    if (tn.bid != -1) {
+        const int bid = tn.bid == create_bid_from && create_bid_to >= 0 ? create_bid_to : tn.bid;
+        buft_list_layer = (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).buft_list : pimpl->dev_output.buft_list;
+    }
+    const int sflags = llama_model_loader::TENSOR_HILO | (flags & TENSOR_SKIP);
+    auto make = [&](const char * suffix, const std::array<int64_t, GGML_MAX_DIMS> & n) {
+        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                LLM_TN_IMPL(tn.arch, tn.tensor, suffix, tn.bid, tn.xid), { n[0], n[1], n[2] }, sflags);
+    };
+    ggml_tensor * hi = make("weight.hi", ne_hi);
+    ggml_tensor * lo = make("weight.lo", ne_lo);
+    if (flags & TENSOR_SKIP) {
+        make("weight.row_perm", ne_perm);
+        return nullptr;
+    }
+    if (hi == nullptr || lo == nullptr) {
+        throw std::runtime_error(format("HiLo tensor '%s': failed to create its tiers", base.c_str()));
+    }
+    ggml_tensor * perm = ml.create_tensor_beside(llama_hilo_name(base, "row_perm"), hi);
+
+    if (!hilo_ctx) {
+        ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (ml.n_tensors + 1), nullptr, true };
+        hilo_ctx.reset(ggml_init(ip));
+        if (!hilo_ctx) {
+            throw std::runtime_error("failed to create the HiLo proxy context");
+        }
+    }
+    ggml_tensor * proxy = ggml_new_tensor_3d(hilo_ctx.get(), t_hi, K, m_logical, E);
+    ggml_set_name(proxy, base.c_str());
+    llama_tag_weight_role(arch, tn, proxy);
+    hilo_weights[proxy] = { hi, lo, perm, m_logical, false };
+    LLAMA_LOG_DEBUG("%s: %s = HiLo %s x %lld + %s x %lld rows (%lld logical, %s map)\n", __func__, base.c_str(),
+            ggml_type_name(t_hi), (long long) ne_hi[1], ggml_type_name(t_lo), (long long) ne_lo[1], (long long) m_logical,
+            ne_perm[1] > 1 ? "per-expert" : "shared");
+    return proxy;
+}
+
+namespace {
+std::mutex                        g_hilo_models_mutex;
+std::vector<const llama_model *>  g_hilo_models; // live models with HiLo weights: a graph may read another model's weights
+}
+
+const llama_hilo_weight * llama_model::hilo_of(const ggml_tensor * w) const {
+    if (hilo_weights.empty() || w == nullptr) {
+        return nullptr;
+    }
+    const auto it = hilo_weights.find(w);
+    return it == hilo_weights.end() ? nullptr : &it->second;
+}
+
+void llama_model::hilo_check_loaded() {
+    if (hilo_weights.empty()) {
+        return;
+    }
+    size_t n_sorted = 0;
+    for (auto & [proxy, hw] : hilo_weights) {
+        if (hw.row_perm->buffer == nullptr) {
+            continue;
+        }
+        std::vector<int32_t> perm((size_t) ggml_nelements(hw.row_perm));
+        ggml_backend_tensor_get(hw.row_perm, perm.data(), 0, perm.size() * sizeof(int32_t));
+        bool sorted = false;
+        const std::string err = llama_hilo_validate_perm(perm.data(), hw.hi->ne[1], hw.row_perm->ne[0], hw.row_perm->ne[1], hw.m_logical, &sorted);
+        if (!err.empty()) {
+            throw std::runtime_error(std::string(ggml_get_name(proxy)) + ": " + err);
+        }
+        hw.sorted_within_tiers = sorted;
+        n_sorted += sorted;
+    }
+    LLAMA_LOG_INFO("%s: %zu HiLo row-split weights (%zu with sorted tiers)\n", __func__, hilo_weights.size(), n_sorted);
+    std::lock_guard<std::mutex> lock(g_hilo_models_mutex);
+    if (std::find(g_hilo_models.begin(), g_hilo_models.end(), this) == g_hilo_models.end()) {
+        g_hilo_models.push_back(this);
+    }
+}
+
+static void llama_hilo_forget(const llama_model * model) {
+    std::lock_guard<std::mutex> lock(g_hilo_models_mutex);
+    g_hilo_models.erase(std::remove(g_hilo_models.begin(), g_hilo_models.end(), model), g_hilo_models.end());
+}
+
+static void llama_hilo_rewrite(const llama_model & model, ggml_cgraph * gf) {
+    std::unique_lock<std::mutex> lock(g_hilo_models_mutex);
+    if (g_hilo_models.empty() && model.hilo_weights.empty()) {
+        return;
+    }
+    const std::vector<const llama_model *> models = g_hilo_models;
+    lock.unlock();
+    llama_hilo_rewrite_graph(gf, [&](const ggml_tensor * t) -> const llama_hilo_weight * {
+        if (const llama_hilo_weight * hw = model.hilo_of(t)) {
+            return hw;
+        }
+        for (const llama_model * m : models) {
+            if (const llama_hilo_weight * hw = m->hilo_of(t)) {
+                return hw;
+            }
+        }
+        return nullptr;
+    });
 }
 
 const llama_model::exl3_side * llama_model::exl3_side_of(const ggml_tensor * w) const {
@@ -7555,6 +7716,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     }
 
     llm->res->set_outputs(params);
+
+    llama_hilo_rewrite(*this, llm->res->get_gf());
 
     return llm->res->get_gf();
 }

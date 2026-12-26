@@ -2613,7 +2613,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
                 return false;
             };
-            const bool has_separate_output = has_tensor("output.weight") || has_tensor("output_tier_map");
+            const bool has_separate_output = has_tensor("output.weight") || has_tensor("output.weight.hi") || has_tensor("output_tier_map");
             if (has_separate_output) {
                 buft = ggml_backend_cpu_buffer_type();
                 static std::atomic<int> logged_host{-1};
@@ -2638,7 +2638,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        if (use_moe_arena && llama_moe_arena::is_trunk_expert(t_meta->name, moe_arena_layers)) {
+        if (flags & TENSOR_HILO) {
+            // the HiLo ops read the tiers in their file layout
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        } else if (use_moe_arena && llama_moe_arena::is_trunk_expert(t_meta->name, moe_arena_layers)) {
             buft = lazy_read::buft();
         }
 
@@ -2917,6 +2923,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+struct ggml_tensor * llama_model_loader::create_tensor_beside(const std::string & name, const struct ggml_tensor * anchor) {
+    const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
+    if (cur == nullptr) {
+        throw std::runtime_error(format("missing tensor '%s'", name.c_str()));
+    }
+    for (auto & [key, ctx] : ctx_map) {
+        if (ggml_get_tensor(ctx.get(), ggml_get_name(anchor)) != anchor) {
+            continue;
+        }
+        struct ggml_tensor * t = ggml_dup_tensor(ctx.get(), cur);
+        ggml_set_name(t, name.c_str());
+        n_created++;
+        return t;
+    }
+    throw std::runtime_error(format("tensor '%s': no loader context holds '%s'", name.c_str(), ggml_get_name(anchor)));
 }
 
 bool llama_model_loader::mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const {
