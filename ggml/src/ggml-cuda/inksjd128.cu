@@ -78,8 +78,8 @@ static __global__ void k_ink_sj_d128_expand(
     const size_t lane_offset = ((size_t) (2*blockIdx.y + half_l)*n_kv + o0)*64 + 4*(lane & 15); // half2 units
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(body, desc, head, 2*D2, 4, 4, k_head_stride, v_head_stride);
     const int p0 = rest && o0 >= kv.S ? o0 + max(kv.B - kv.S, 0) : o0;
-    if (rest && p0 >= desc[GGML_SJKVARN_DESC_N]) {
-        return; // no query sees these
+    if (rest && (p0 & ~63) >= desc[GGML_SJKVARN_DESC_N]) {
+        return; // a key tile (64 cells) that no query sees. The other cells behind the last one are written as zeros: the mask does not hide a NaN in K
     }
 
     // rotate rows 2w, 2w + 1 of the tile back (warp w) and store them to out (unrot = false: store as read)
