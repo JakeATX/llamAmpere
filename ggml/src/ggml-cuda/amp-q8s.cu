@@ -13,7 +13,7 @@ bool ggml_cuda_amp_q8s_on() {
         return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+    return mode != 0 && ampere_mma_available(cc) && cc >= 800 && cc < 890;
 }
 
 template <int T>
@@ -51,7 +51,7 @@ bool ggml_cuda_amp_q8s_launch(const int T, q8a16_args & a, const int nb, const i
 bool ggml_cuda_amp_q8s_gates_can(const int device, const ggml_tensor * w, const int64_t rows) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_Q8S_GATES"); return e == nullptr || !e[0] || atoi(e) != 0; }();
     const int cc = ggml_cuda_info().devices[device].cc;
-    return on && ggml_cuda_amp_q8s_on() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890 && rows <= 80 && w->ne[0] >= 64*QK8_0 &&
+    return on && ggml_cuda_amp_q8s_on() && ampere_mma_available(cc) && cc >= 800 && cc < 890 && rows <= 80 && w->ne[0] >= 64*QK8_0 &&
         w->ne[0] % (8*QK8_0) == 0 && ggml_cuda_q8p_is_planar(w);
 }
 

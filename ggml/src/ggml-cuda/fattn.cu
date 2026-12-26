@@ -5451,6 +5451,11 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    // the query still misses its norm (GGML_CUDA_AMP_QKN): only this launch knows, so it goes before all others. The matcher checked that it takes the node
+    if (ggml_cuda_amp_attn_q_pending()) {
+        GGML_ASSERT(ggml_cuda_amp_attn_try(ctx, dst));
+        return;
+    }
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
     if (ggml_flash_attn_ext_is_inkrel(dst)) {
         if (ggml_cuda_inkattn_ragrel_try(ctx, dst)) { // [INKRAGREL] ragged multi-stream INKREL (inkattn-ragrel.cu, GGML_CUDA_INKATTN_RAGREL=1)
@@ -5678,12 +5683,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         } else {
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
         }
-        return;
-    }
-
-    // the query still misses its norm (GGML_CUDA_AMP_QKN): only this launch knows. The matcher checked that it takes the node
-    if (ggml_cuda_amp_attn_q_pending()) {
-        GGML_ASSERT(ggml_cuda_amp_attn_try(ctx, dst));
         return;
     }
 

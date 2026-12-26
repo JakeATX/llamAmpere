@@ -296,7 +296,7 @@ static __device__ __forceinline__ void amp_attn_finish(const amp_attn_args & a, 
             z += f*fm[tid][i].y;
             fm[tid][i].x = f;
         }
-        z = 1.0f/z;
+        z = z > 0.0f ? 1.0f/z : 0.0f; // no visible cell: zeros
         for (int i = 0; i < a.blocks; ++i) {
             fm[tid][i].x *= z;
         }

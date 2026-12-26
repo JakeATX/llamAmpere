@@ -461,7 +461,7 @@ bool ggml_cuda_amp_sj_on(const int device) {
         return !e || !*e ? !ggml_defaults_legacy() : atoi(e) != 0;
     }();
     const int cc = ggml_cuda_info().devices[device].cc;
-    return on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+    return on && ampere_mma_available(cc) && cc >= 800 && cc < 890;
 }
 
 // one user's part of the run
