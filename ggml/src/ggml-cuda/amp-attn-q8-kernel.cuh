@@ -152,12 +152,13 @@ struct amp_cache_q8 {
         float x[AMP_ATTN_WARPS][8][136];
 
         // as amp_attn_sums::get
-        __device__ __forceinline__ float4 get(const int j, const int lane) const {
+        template <int SIDES = 1>
+        __device__ __forceinline__ float4 get(const int j, const int lane, const int side = 0) const {
             const int p = 34*(lane & 3) + 2 + 4*j; // j = 4u + i: dims 32q + 16u + 4i ..
             float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-            for (int l = 0; l < AMP_ATTN_WARPS; ++l) {
-                const float * at = x[l][lane >> 2] + p;
+            for (int l = 0; l < AMP_ATTN_WARPS; l += SIDES) {
+                const float * at = x[l + side][lane >> 2] + p;
                 const float2 y = *(const float2 *) at;
                 const float2 z = *(const float2 *) (at + 2);
                 r.x += y.x;
