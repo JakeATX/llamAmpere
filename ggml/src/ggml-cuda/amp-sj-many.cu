@@ -219,8 +219,8 @@ static __device__ __forceinline__ void amp_sjm_weights(const amp_sjm_warp & w, f
                 }
             }
             if (__any_sync(0xffffffffu, d[0] != 0.0f || d[1] != 0.0f)) {
-                const float f0 = exp2f(-d[0]);
-                const float f1 = exp2f(-d[1]);
+                const float f0 = exp2f(fminf(-d[0], 0.0f)); // the first maximum of a row may lie far below zero, its sums are zero then
+                const float f1 = exp2f(fminf(-d[1], 0.0f));
                 st.mx[j][0]  += d[0];
                 st.mx[j][1]  += d[1];
                 st.sum[j][0] *= f0;

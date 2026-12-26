@@ -66,6 +66,7 @@ struct test_def {
     int64_t     streams = 1; // attn: users with a cache of their own
     int         head = 0; // layer: size of a head whose Q and K get an RMS norm, with an attention at the end; 0 = heads of 128 without either
     ggml_type   cache = GGML_TYPE_COUNT; // layer: K and V rotated for an SJ-KVaRN cache, rows of this type
+    int         loud = 0; // attn, sj, sjw: 1 = logits of several hundred and one visible cell in 16, 2 (sj, sjw) = such logits on the first cells of a cache
 };
 
 // a prompt's attention whose output projection takes the 8-bit rows from the attention itself
@@ -429,6 +430,23 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "qkv", t, cols == 4 ? 12288 : 768, 1000, 0, true, t == GGML_TYPE_Q6_K ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1541, 0, 0, cols });
         }
     }
+    // attention with large logits: the largest one of the first cells a row sees may lie far below or above zero. Head size, KV heads, query heads per KV head, tokens
+    for (const auto & s : { std::array<int, 4>{ 128, 4, 7, 8 }, { 128, 2, 16, 8 }, { 128, 4, 7, 2 }, { 128, 4, 8, 5 }, { 128, 8, 4, 6 }, { 128, 4, 7, 1 }, { 128, 4, 2, 4 }, { 128, 4, 7, 60 }, { 128, 4, 8, 256 }, { 256, 4, 6, 1 }, { 256, 4, 6, 4 },
+            { 256, 2, 8, 8 }, { 512, 4, 8, 1 }, { 512, 4, 8, 4 } }) {
+        for (int loud : { 1, 2 }) {
+            const int64_t n = loud == 1 ? 300 : m % 2 ? s[3] : s[3] + 30;
+            if (s[0] == 128) {
+                out.push_back({ "sj", GGML_TYPE_Q8_0, loud == 1 ? 20 : 0, n, 0, false, GGML_TYPE_COUNT, s[1], s[2], (int) (m++ % 2), s[3], 1, 0, GGML_TYPE_COUNT, loud });
+            } else {
+                out.push_back({ "sjw", GGML_TYPE_Q8_0, loud == 1 ? 20 : 0, n, 0, false, GGML_TYPE_COUNT, s[1], s[2], (int) (m++ % 2), s[3], 1, s[0] == 512 ? 512 : 0, GGML_TYPE_COUNT, loud });
+            }
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (const auto & s : { std::array<int, 4>{ 128, 4, 7, 1 }, { 64, 4, 8, 1 }, { 256, 4, 6, 1 }, { 128, 2, 16, 8 }, { 128, 4, 7, 3 }, { 256, 4, 6, 5 }, { 128, 4, 7, 40 }, { 128, 4, 7, 300 }, { 256, 2, 8, 200 } }) {
+            out.push_back({ "attn", t, s[0], 4096, 0, false, GGML_TYPE_COUNT, s[1], s[2], 0, s[3], 1, 0, GGML_TYPE_COUNT, 1 });
+        }
+    }
     return out;
 }
 
@@ -644,14 +662,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             p[i] = ggml_permute(cg, t, 0, 2, 1, 3);
         }
         const int64_t T = c.cols;
-        const auto & qv = gen(l, "q", D*H*T*S, ++seed, 1.5f);
+        const auto & qv = gen(l, "q", D*H*T*S, ++seed, c.loud ? 600.0f : 1.5f);
         ggml_tensor * q = ggml_new_tensor_4d(cw, GGML_TYPE_F32, D, T, H, S);
         inits.push_back({ q, std::vector<char>((const char *) qv.data(), (const char *) (qv.data() + D*H*T*S)) });
         std::vector<float> mv(n*T*S);
         for (int64_t t = 0; t < T*S; ++t) { // 0: causal, 1: half of the cells and holes, 2: one cell, 3: all
             const int mask = (c.mask + t/T) % 4; // a pattern of its own for every stream
             for (int64_t i = 0; i < n; ++i) {
-                const bool hidden = mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
+                const bool hidden = c.loud ? (i + 5*t) % 16 != 3 : mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
                 mv[t*n + i] = hidden ? -INFINITY : 0.0f;
             }
         }
@@ -763,7 +781,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         const int64_t D = 128, P = one ? c.hkv : c.hkv/2, g = c.r, H = c.hkv*g, G = 128, S = c.mask == 2 ? 0 : 128;
         const int64_t W = one && c.head ? c.head : 2*D; // channels of a record
         const auto recs  = [&](int64_t u) { return std::max<int64_t>(c.K - u, 0); };
-        const auto cells = [&](int64_t u) { return S + recs(u)*G + std::max<int64_t>(c.rows - 16*u, nr); };
+        const auto cells = [&](int64_t u) { return (c.loud == 2 ? 0 : S + recs(u)*G) + std::max<int64_t>(c.rows - 16*u, nr); };
         const auto wide  = [&](int64_t u) { return (int64_t) GGML_PAD(cells(u), 256); };
         const int64_t cap = GGML_PAD(c.rows + 200, G);
         // a record: codes of K and V, scales and zero points of K's channels, K's of the cells, V's channels, scales and zero points of V's cells
@@ -822,7 +840,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             all_dd.insert(all_dd.end(), dd.begin(), dd.end());
             for (int64_t k = 0; k < nr; ++k) {
                 for (int64_t i = 0; i < n_kv; ++i) {
-                    const bool hidden = i > N - nr + k || (c.mask == 1 && nr > 1 && i < N - nr && (i/50 + k) % 5 == 0); // the tokens of a step see different cells
+                    const bool hidden = i > N - nr + k || (c.loud == 1 && i < N - nr && (i + 5*(u*nr + k)) % 16 != 3) || (c.mask == 1 && nr > 1 && i < N - nr && (i/50 + k) % 5 == 0); // the tokens of a step see different cells
                     mv[(u*nr + k)*n_kv + i] = ggml_fp32_to_fp16(hidden ? -INFINITY : 0.0f);
                 }
             }
@@ -830,7 +848,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * desc = raw(GGML_TYPE_I32, { n_dd, U, 1 }, cast(all_dd));
         ggml_tensor * mask = raw(GGML_TYPE_F16, { n_kv, T, 1 }, cast(mv));
         if (one) {
-            const auto & qw = gen(l, "q", W*H*T, ++seed, 2.0f);
+            const auto & qw = gen(l, "q", W*H*T, ++seed, c.loud ? 600.0f : 2.0f);
             ggml_tensor * qs = ggml_scale(cg, raw(GGML_TYPE_F32, { W*H, T, 1 }, cast(qw)), 1.0f); // in the graph's memory, which the results may want
             qs = ggml_permute(cg, ggml_reshape_4d(cg, qs, W, H, nr, U), 0, 2, 1, 3);
             ggml_tensor * y = nullptr;
@@ -854,7 +872,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
                 ggml_build_forward_expand(gf, outs.back());
             }
         } else {
-            const auto & qv = gen(l, "q", D*H*T, ++seed, 2.0f);
+            const auto & qv = gen(l, "q", D*H*T, ++seed, c.loud ? 600.0f : 2.0f);
             ggml_tensor * q = raw(GGML_TYPE_F32, { D*H, T, 1 }, cast(qv));
             if (c.bias) {
                 q = ggml_add(cg, q, vec("bq", D*H, 0.5f));
@@ -1182,7 +1200,7 @@ int main(int argc, char ** argv) {
     // of one case: the exact result, and the error of the CPU's own kernels on the quantized weights
     const auto reference = [&](const test_def & c, std::vector<std::vector<float>> & ref, std::vector<double> & ec) {
         const std::string id = c.kind + " " + std::to_string((int) c.type) + " " + std::to_string((int) c.gate) + " " + std::to_string(c.K) + " " + std::to_string(c.rows) + " " + std::to_string(c.cols) + " " +
-            std::to_string(c.head) + " " + std::to_string(c.rope) + " " + std::to_string(c.hkv) + " " + std::to_string(c.r) + " " + std::to_string(c.mask) + " " + std::to_string(c.streams) + " " + std::to_string((int) c.bias) + " " + std::to_string((int) c.cache);
+            std::to_string(c.head) + " " + std::to_string(c.rope) + " " + std::to_string(c.hkv) + " " + std::to_string(c.r) + " " + std::to_string(c.mask) + " " + std::to_string(c.streams) + " " + std::to_string((int) c.bias) + " " + std::to_string((int) c.cache) + (c.loud ? " loud " + std::to_string(c.loud) : "");
         if (from && !make) {
             int32_t h[2];
             if (fread(h, sizeof(h), 1, rf) != 1 || h[0] != (int32_t) id.size() || h[1] < 0 || h[1] > 64) {
@@ -1287,7 +1305,8 @@ int main(int argc, char ** argv) {
             static const bool q6 = [] { const char * e = getenv("GGML_CUDA_AMP_MM8"); return !e || !e[0] || (atoi(e) & 2); }();
             // prompts on F16 K and V where the tensor cores add in F16 (cards at half the F32 rate): 4.7e-7 whatever the length; the generic kernel grows from
             // 3e-7 at 256 cells to 7e-6 at 8192
-            const double slack = c.kind == "attn" && c.type == GGML_TYPE_F16 && c.cols > 64 ? 2.5e-7 : (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols*c.streams > 1 ? 1e-6 :
+            // loud: a query rounded to F16 moves logits of several hundred by about 0.02
+            const double slack = c.loud ? 1e-3 : c.kind == "attn" && c.type == GGML_TYPE_F16 && c.cols > 64 ? 2.5e-7 : (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols*c.streams > 1 ? 1e-6 :
                 q6 && c.kind == "mlp" && (c.type == GGML_TYPE_Q6_K || c.gate == GGML_TYPE_Q6_K) ? 4.8e-5 : // three products
                 q6 && c.type == GGML_TYPE_Q6_K && c.kind == "mv" && c.cols > 256 ? 1.6e-5 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
