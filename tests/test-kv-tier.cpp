@@ -3849,6 +3849,80 @@ static void test_gh237_eager_floor() {
     printf("    PASS: test_gh237_eager_floor\n");
 }
 
+static void test_gh237_auto_eager_qsa_and_reject_preservation() {
+    printf("[A11] GH #237 v0.9.3.2 retest: --kv-tier auto eager-QSA drift guard, reject reasons, and non-destructive slot preservation\n");
+
+    const int64_t cold_1m   = 5458 * MiB; // Qwen4-35B-A3B 10 QSA layers @ 1M ctx
+    const int64_t cold_256k = 1365 * MiB; // Qwen4-35B-A3B 10 QSA layers @ 256K ctx
+    const int64_t floor_32g = 2046 * MiB; // 32 GiB host scaled floor
+    const int64_t floor_64g = 5120 * MiB; // 64 GiB host floor
+
+    // 1. Clean 32 GB host + 1M ctx + --cpu-moe: avail ~8.8-10.6 GiB at KV init fits eager QSA CLOCK
+    //    (post-pin 3.4-5.1 GiB >= 2.05 GiB floor), but surplus (1.3-3.1 GiB) < drift margin (5.46 GiB),
+    //    so --kv-tier auto commits eagerly at boot instead of deferring into a guaranteed Stage 2 veto.
+    CHECK(llama_kv_tier_auto_defer_drift_margin_bytes(cold_1m)   == cold_1m);
+    CHECK(llama_kv_tier_auto_defer_drift_margin_bytes(cold_256k) == 4096 * MiB);
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  8842 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m, 10600 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  7504 * MiB + 256 * MiB, 0, floor_32g, /*eager_ok=*/true)); // exact floor + 256 MiB boot jitter guard
+
+    // 2. Dirty or razor-edge 32 GB boot: avail < cold (5,458) + floor (2,046) + 256 MiB jitter guard ->
+    //    eager QSA would fail or flake at startup, so --kv-tier auto MUST stay on deferred Stage 1 VMM!
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  6500 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  7504 * MiB + 255 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    // Concurrent in-flight reservation pushing post-pin below floor also keeps Stage 1:
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  8842 * MiB, 2000 * MiB, floor_32g, /*eager_ok=*/true));
+
+    // 3. Comfortable headroom stays on deferred Stage 1 VMM (0 MiB pinned RAM at boot):
+    //    - 32 GB + 256K ctx (avail 10 GiB -> surplus 6.6 GiB >= 4 GiB drift margin)
+    //    - 64 GB + 1M ctx (avail 36 GiB -> surplus 25.4 GiB >= 5.46 GiB drift margin)
+    //    - Exact boundary: avail == cold + floor + drift_margin -> stays deferred Stage 1
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_256k, 10000 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,   36000 * MiB, 0, floor_64g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,   cold_1m + floor_32g + cold_1m, 0, floor_32g, /*eager_ok=*/true));
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m,   cold_1m + floor_32g + cold_1m - 1, 0, floor_32g, /*eager_ok=*/true));
+
+    // 4. Non-QSA models / unknown RAM / zero cold bytes never trigger eager QSA fallback:
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  8842 * MiB, 0, floor_32g, /*eager_ok=*/false));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,          -1, 0, floor_32g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(0,        8842 * MiB, 0, floor_32g, /*eager_ok=*/true));
+
+    // 5. Reject reason messages distinguish KV-tier capacity from --ctx-size (never "Context size has been exceeded"):
+    for (int c = LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM; c <= LLAMA_KV_TIER_REJECT_CUTOVER_FAILED; ++c) {
+        const char * msg = llama_kv_tier_reject_default_message(static_cast<llama_kv_tier_reject_code>(c));
+        CHECK(msg != nullptr && std::strlen(msg) > 0);
+        CHECK(std::strstr(msg, "Context size has been exceeded") == nullptr);
+        CHECK(std::strstr(msg, "KV cache tier capacity exhausted") != nullptr);
+    }
+    CHECK(std::strlen(llama_kv_tier_reject_default_message(LLAMA_KV_TIER_REJECT_NONE)) == 0);
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_NONE);
+        CHECK(std::strlen(rt.last_reject_message()) == 0);
+        rt.clear_last_reject();
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_NONE);
+    }
+
+    // 6. Non-destructive slot preservation predicate (PVDgojko 601,709/601,744 wall + partial progress + generation):
+    //    - Prompt phase, off=0: KV has [0..601708], failed batch started at 601709, prompt has 601744 -> preserve 601709
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/false, -1, 601709, 601744));
+    //    - Prompt phase, off>0: earlier sub-batches advanced KV to 604095, failed batch started at 604096 -> preserve 604096
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 604096, 604095, /*has_draft=*/false, -1, 604096, 610000));
+    //    - Generation phase: KV has [0..601743], next token at 601744 -> preserve all 601744
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601744, 601743, /*has_draft=*/false, -1, 601744, 601744));
+    //    - With drafter in sync -> preserve; drafter out of sync -> fall back to prompt_clear
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/true,  601708, 601709, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/true,  601700, 601709, 601744));
+    //    - Mismatched KV pos_max, empty slot, ineligible slot (child/stateless/TTS), or invalid n_keep -> fall back to clear
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601710, /*has_draft=*/false, -1, 601709, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true,      0,     -1, /*has_draft=*/false, -1,      0,  10000));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/false,601709, 601708, /*has_draft=*/false, -1, 601709, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/false, -1,      0, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/false, -1, 601745, 601744));
+
+    printf("    PASS: test_gh237_auto_eager_qsa_and_reject_preservation\n");
+}
+
 static void test_gh233_win_ram_floor_and_soft_ceiling() {
     printf("[A9] GH #233: Windows mmap WorkingSet RAM avail, 32 GB scaled floor, auto-needed gate, and soft vs explicit ceiling\n");
 
@@ -4041,6 +4115,12 @@ static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) 
         CHECK(rt.ensure_groups(256));
         CHECK(rt.get_entries()[0].mapped_groups == 256);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 36000, 256, 256, 1, 2048, 128, 4864));
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_NONE);
+        // GH #237: When VRAM cap is hit under host-RAM veto, reject cleanly with HOST_RAM_VETO_VRAM code.
+        rt.set_test_overrides(27776, 8192, /*host_avail_override=*/1 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/0);
+        CHECK(!rt.evaluate(int64_t(n_records) * 128, 37000, 256, 280, 1, 2048, 128, 4864));
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM);
+        CHECK(std::strstr(rt.last_reject_message(), "host RAM safety floor") != nullptr);
         CHECK(rt.reset(128));
     }
 
@@ -4053,6 +4133,7 @@ static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) 
                 llama_kv_tier_ceiling_kind::user_explicit));
         rt.set_test_overrides(27776, 8192, /*host_avail_override=*/1 * GiB, /*ceiling_explicit=*/true);
         CHECK(!rt.evaluate(int64_t(n_records) * 128, 32322, 217, 219, 1, 2048, 128, 4864));
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_HOT_CEILING);
         CHECK(rt.reset(128));
     }
 
@@ -4710,6 +4791,7 @@ int main() {
     test_issue230_headless_and_explicit_full_gpu_kv();
     test_gh233_win_ram_floor_and_soft_ceiling();
     test_gh237_eager_floor();
+    test_gh237_auto_eager_qsa_and_reject_preservation();
     test_bugbash_auto_engage_windows_and_debounce();
     test_gh252_win_nvml_vram_clamp();
     test_gh252_swa_seq_n_cells();

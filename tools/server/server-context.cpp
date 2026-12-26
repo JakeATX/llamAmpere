@@ -15598,12 +15598,23 @@ private:
                 }
             }
             {
-                std::string err;
+                std::string     err;
+                enum error_type err_type        = ERROR_TYPE_SERVER;
+                bool            kv_tier_reject  = false;
 
                 if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
-                    err = "Context size has been exceeded.";
+                    const int32_t tier_code = llama_kv_tier_last_reject_code(ctx_tgt);
+                    if (tier_code != 0) {
+                        const char * tier_msg = llama_kv_tier_last_reject_message(ctx_tgt);
+                        err            = (tier_msg && tier_msg[0]) ? std::string(tier_msg)
+                                : std::string("KV cache tier capacity exhausted (context is below --ctx-size).");
+                        err_type       = ERROR_TYPE_UNAVAILABLE;
+                        kv_tier_reject = true;
+                    } else {
+                        // TODO: try to terminate only the largest active slot/sequence and continue with the rest
+                        //       need to remove the tokens from the current batch too
+                        err = "Context size has been exceeded.";
+                    }
                 }
 
                 if (ret == -1) {
@@ -15620,14 +15631,72 @@ private:
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
 
+                    const auto mem_tgt = llama_get_memory(ctx_tgt);
+                    const auto mem_dft = ctx_dft ? llama_get_memory(ctx_dft) : nullptr;
+
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
-                            send_error(slot, err);
+                            // GH #237: When Dynamic Tiered KV rejects growth before compute (prepare() rolled back
+                            // all cell/seal bookkeeping cleanly), preserve the slot's intact cached prefix instead of
+                            // calling prompt_clear() and forcing a full multi-minute reprocess from token 0.
+                            bool preserved = false;
+                            if (kv_tier_reject && mem_tgt != nullptr && slot.task != nullptr &&
+                                    !slot.task->is_child() && !slot.task->is_stateless() && !slot.audio_stream &&
+                                    slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                                    slot.task->type != SERVER_TASK_TYPE_TTS &&
+                                    slot.spec_tree.empty() && slot.spec_q4s_tree.n_leaves == 0) {
+                                llama_pos batch_pos0 = INT32_MAX;
+                                for (int32_t i = off; i < batch.size(); ++i) {
+                                    if (batch.tokens[i].id_slot == slot.id) {
+                                        batch_pos0 = std::min(batch_pos0, batch.tokens[i].pos[0]);
+                                    }
+                                }
+                                const llama_pos target_pos = (batch_pos0 < INT32_MAX)
+                                        ? batch_pos0
+                                        : slot.prompt.tokens.pos_next();
+                                const llama_pos pos_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+                                const bool dft_ok = (ctx_dft == nullptr) ||
+                                        (mem_dft != nullptr && llama_memory_seq_pos_max(mem_dft, slot.id) == pos_max);
+                                const size_t n_keep = (target_pos > 0)
+                                        ? slot.prompt.tokens.size_up_to_pos(target_pos)
+                                        : 0;
+                                if (target_pos > 0 && pos_max >= 0 && pos_max + 1 == target_pos && dft_ok &&
+                                        n_keep > 0 && n_keep <= (size_t) slot.prompt.n_tokens()) {
+                                    try {
+                                        slot.prompt.tokens.keep_first(n_keep);
+                                        if (slot.prompt.tokens.pos_next() == target_pos) {
+                                            for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
+                                                if (cit->pos_max >= target_pos || cit->n_tokens > (int64_t) n_keep) {
+                                                    slot.ckpt_recycle(*cit);
+                                                    cit = slot.prompt.checkpoints.erase(cit);
+                                                } else {
+                                                    ++cit;
+                                                }
+                                            }
+                                            // Avoid arming idle SJ-KVaRN seal on release while KV-tier is at capacity.
+                                            slot.sj_kvarn_keep_from    = -1;
+                                            slot.sj_kvarn_accepted_end = -1;
+                                            slot.bump_prompt_state();
+                                            preserved = true;
+                                        }
+                                    } catch (const std::exception &) {
+                                        preserved = false;
+                                    }
+                                }
+                            }
+
+                            if (preserved) {
+                                SLT_WRN(slot, "preserved %d cached prompt token(s) after KV-tier capacity rejection (skipping prompt_clear)\n",
+                                        slot.prompt.n_tokens());
+                            }
+                            send_error(slot, err, err_type);
                             slot.release();
 
-                            // note: it's complicated to keep track of how much of the current batch has been
-                            //       processed before the error occurred, so we simply clear the entire context
-                            slot.prompt_clear();
+                            if (!preserved) {
+                                // note: it's complicated to keep track of how much of the current batch has been
+                                //       processed before the error occurred, so we simply clear the entire context
+                                slot.prompt_clear();
+                            }
                         }
                     }
 

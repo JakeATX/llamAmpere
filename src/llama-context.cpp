@@ -7149,6 +7149,16 @@ llama_seq_id llama_elastic_kv_oom_seq(llama_context * ctx) {
     return kv && kv->elastic_paged() ? kv->elastic_oom_seq() : -1;
 }
 
+int32_t llama_kv_tier_last_reject_code(const llama_context * ctx) {
+    const auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->kv_tier_on() ? kv->kv_tier_last_reject_code() : 0;
+}
+
+const char * llama_kv_tier_last_reject_message(const llama_context * ctx) {
+    const auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->kv_tier_on() ? kv->kv_tier_last_reject_message() : "";
+}
+
 llama_seq_id llama_kv_cow_write_failure(llama_context * ctx) {
     const auto * memory = ctx ? dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory()) : nullptr;
     return memory ? memory->get_cow_write_failure() : -1;

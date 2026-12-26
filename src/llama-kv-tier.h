@@ -1737,6 +1737,109 @@ static inline bool llama_kv_tier_auto_needs_tier(
     return need > free_after_weights_bytes;
 }
 
+// GH #237: Drift margin above (cold_host_bytes + host_floor_bytes) required for --kv-tier auto to safely defer
+// pinning the cold tier until mid-session Stage 2 cutover when an eager QSA CLOCK pinned-body fallback exists.
+// Post-KV-init allocations (mmproj host weights, PLE warm cache, context checkpoints) plus OS/UI drift regularly
+// consume 3-5 GiB on desktop machines; if remaining surplus is below max(4 GiB, cold_host_bytes), deferring Stage 2
+// is highly likely to hit a host-RAM floor veto mid-session and dead-end at the Stage 1 VRAM cap.
+static inline int64_t llama_kv_tier_auto_defer_drift_margin_bytes(int64_t cold_host_bytes) {
+    constexpr int64_t kMinDriftMargin = 4096ll << 20; // 4 GiB
+    return std::max<int64_t>(kMinDriftMargin, std::max<int64_t>(0, cold_host_bytes));
+}
+
+// GH #237: Decide whether --kv-tier auto should decline deferred Stage 1 VMM and commit the eager QSA CLOCK
+// pinned host master at boot while host RAM is clean:
+//   - Requires eager_qsa_fallback_ok (every eligible tier layer has a valid eager QSA CLOCK fallback),
+//   - Requires known host_avail_bytes >= 0 and cold_host_bytes > 0,
+//   - Requires the eager pin to pass the host RAM floor right now (avail - inflight - cold >= eff_floor),
+//     so a dirty boot that cannot afford the eager pin stays on deferred Stage 1 instead of failing startup, AND
+//   - Triggers iff the remaining post-pin surplus above eff_floor is below the drift margin.
+static inline bool llama_kv_tier_auto_prefer_eager_qsa(
+        int64_t cold_host_bytes,
+        int64_t host_avail_bytes,
+        int64_t host_inflight_bytes,
+        int64_t host_floor_bytes,
+        bool    eager_qsa_fallback_ok) {
+    if (!eager_qsa_fallback_ok || cold_host_bytes <= 0 || host_avail_bytes < 0) {
+        return false;
+    }
+    constexpr int64_t kEagerBootJitterGuard = 256ll << 20; // keep 256 MiB cushion above floor during 10-layer init
+    const int64_t eff_floor = std::max<int64_t>(1ll << 30, host_floor_bytes);
+    const int64_t inflight  = std::max<int64_t>(0, host_inflight_bytes);
+    if (host_avail_bytes <= inflight) {
+        return false;
+    }
+    const int64_t avail_net = host_avail_bytes - inflight;
+    if (avail_net < cold_host_bytes) {
+        return false;
+    }
+    const int64_t post_pin = avail_net - cold_host_bytes;
+    if (post_pin < eff_floor + kEagerBootJitterGuard) {
+        return false;
+    }
+    const int64_t surplus = post_pin - eff_floor;
+    return surplus < llama_kv_tier_auto_defer_drift_margin_bytes(cold_host_bytes);
+}
+
+// GH #237: Structured refusal code when Dynamic Tiered KV rejects a batch (distinct from --ctx-size exhaustion).
+enum llama_kv_tier_reject_code : int32_t {
+    LLAMA_KV_TIER_REJECT_NONE               = 0,
+    LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM = 1, // Stage 2 vetoed by host RAM floor and Stage 1 hit VRAM cap
+    LLAMA_KV_TIER_REJECT_VRAM_CAP           = 2, // Stage 1 VMM growth hit VRAM cap / OOM
+    LLAMA_KV_TIER_REJECT_HOT_CEILING        = 3, // Explicit hot ceiling (--kv-gpu-tokens) reached and cutover unavailable
+    LLAMA_KV_TIER_REJECT_META_OOM           = 4, // Stage 2/3 per-record metadata growth failed
+    LLAMA_KV_TIER_REJECT_CUTOVER_FAILED     = 5, // Stage 2 cutover begin/step failed and Stage 1 fallback could not grow
+};
+
+static inline const char * llama_kv_tier_reject_default_message(llama_kv_tier_reject_code code) {
+    switch (code) {
+        case LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM:
+            return "KV cache tier capacity exhausted: GPU VRAM cap reached while host RAM spill is vetoed by the "
+                   "host RAM safety floor (context is below --ctx-size). Free host RAM or VRAM, lower "
+                   "LLAMA_KV_TIER_HOST_FLOOR_MIB, or restart with --kv-tier off.";
+        case LLAMA_KV_TIER_REJECT_VRAM_CAP:
+            return "KV cache tier capacity exhausted: GPU VRAM cap reached before --ctx-size. Free VRAM or "
+                   "reduce context depth.";
+        case LLAMA_KV_TIER_REJECT_HOT_CEILING:
+            return "KV cache tier capacity exhausted: --kv-gpu-tokens hot ceiling reached while host spillover is "
+                   "unavailable (context is below --ctx-size). Free host RAM, raise --kv-gpu-tokens, or restart "
+                   "with --kv-tier off.";
+        case LLAMA_KV_TIER_REJECT_META_OOM:
+            return "KV cache tier capacity exhausted: failed to grow Stage 2/3 record metadata in GPU VRAM "
+                   "(context is below --ctx-size).";
+        case LLAMA_KV_TIER_REJECT_CUTOVER_FAILED:
+            return "KV cache tier capacity exhausted: Stage 2 host-spill cutover failed and GPU VRAM cap was reached "
+                   "(context is below --ctx-size). Free host RAM or VRAM, or restart with --kv-tier off.";
+        case LLAMA_KV_TIER_REJECT_NONE:
+        default:
+            return "";
+    }
+}
+
+// GH #237: Pure consistency predicate for preserving a server slot's intact cached prefix when a batch is rejected
+// by Dynamic Tiered KV before compute (instead of calling prompt_clear() and destroying hundreds of thousands of
+// already-decoded tokens). Returns true iff the slot's target (and optional draft) KV state exactly matches
+// [0, target_pos) and keeping `n_keep` prompt tokens is safe.
+static inline bool llama_kv_tier_slot_preserve_ok(
+        bool    slot_eligible,
+        int64_t target_pos,
+        int64_t tgt_pos_max,
+        bool    has_draft,
+        int64_t dft_pos_max,
+        size_t  n_keep,
+        size_t  prompt_n_tokens) {
+    if (!slot_eligible || target_pos <= 0 || tgt_pos_max < 0) {
+        return false;
+    }
+    if (tgt_pos_max + 1 != target_pos) {
+        return false;
+    }
+    if (has_draft && dft_pos_max != tgt_pos_max) {
+        return false;
+    }
+    return n_keep > 0 && n_keep <= prompt_n_tokens;
+}
+
 // Stage 3 WDDM jitter debounce helper (pure helper for unit tests + llama_kv_tier_runtime::evaluate):
 // Returns true iff Stage 3 should proceed with permanent hot-slot shrinking on this evaluation.
 // Severe deficits (>= 256 MiB or free < eff_reserve/2) shrink immediately; small transient dips
@@ -1774,6 +1877,8 @@ bool llama_kv_tier_effective_force_on();
 int64_t llama_kv_tier_host_mem_available();
 // Query total physical host RAM in bytes (-1 if unavailable).
 int64_t llama_kv_tier_host_mem_total();
+// Query current process-wide in-flight host RAM reservations (bytes) under the admission mutex.
+int64_t llama_kv_tier_host_pinned_inflight();
 
     // Process-wide serialized host RAM reservation gate (H4): prevents concurrent contexts from
     // double-spending the configured host RAM floor (clamped to >= 1 GiB hard minimum).
@@ -1975,13 +2080,30 @@ public:
     void set_test_late_cutover(int v) { late_cutover_test_ = v; }
     bool late_cutover_on() const;
 
+    // GH #237: Last batch rejection reason recorded by evaluate() / ensure_groups() (cleared at each call).
+    void                      clear_last_reject() { last_reject_code_ = LLAMA_KV_TIER_REJECT_NONE; last_reject_msg_.clear(); }
+    llama_kv_tier_reject_code last_reject_code() const { return last_reject_code_; }
+    const char *              last_reject_message() const {
+        if (!last_reject_msg_.empty()) { return last_reject_msg_.c_str(); }
+        return llama_kv_tier_reject_default_message(last_reject_code_);
+    }
+
     static void pause_push();
     static void pause_pop();
     static bool is_paused();
 
 private:
-    std::vector<entry> entries;
-    int64_t            host_avail_override_ = INT64_MIN;
-    int64_t            free_vram_override_  = INT64_MIN;
-    int                late_cutover_test_   = -1;
+    void set_last_reject(llama_kv_tier_reject_code code, const std::string & msg = {}) {
+        if (last_reject_code_ == LLAMA_KV_TIER_REJECT_NONE && code != LLAMA_KV_TIER_REJECT_NONE) {
+            last_reject_code_ = code;
+            last_reject_msg_  = msg.empty() ? llama_kv_tier_reject_default_message(code) : msg;
+        }
+    }
+
+    std::vector<entry>        entries;
+    int64_t                   host_avail_override_ = INT64_MIN;
+    int64_t                   free_vram_override_  = INT64_MIN;
+    int                       late_cutover_test_   = -1;
+    llama_kv_tier_reject_code last_reject_code_    = LLAMA_KV_TIER_REJECT_NONE;
+    std::string               last_reject_msg_;
 };

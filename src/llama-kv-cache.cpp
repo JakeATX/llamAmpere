@@ -1124,8 +1124,13 @@ llama_kv_cache::llama_kv_cache(
         const auto & tc = llama_kv_tier_cfg();
         const uint64_t full_ctx_cells_pre = uint64_t(kv_size) * uint64_t(sj_kvarn_shared_pool ? 1u : n_stream);
         std::map<ggml_backend_dev_t, int64_t> full_kv_per_dev;
-        bool has_sub_ctx_ceiling = false;
-        bool any_eligible_gpu    = false;
+        bool    has_sub_ctx_ceiling       = false;
+        bool    any_eligible_gpu          = false;
+        bool    all_eligible_qsa_eager    = true;
+        int64_t eager_qsa_cold_host_bytes = 0;
+        const char * clock_env_pre        = std::getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
+        const bool   clock_pre            = !clock_env_pre || std::atoi(clock_env_pre) != 0;
+        const uint64_t exact_cells_pre    = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
 
         for (uint32_t il = 0; il < n_layer; ++il) {
             if (!hparams.has_kv(il) || (filter && !filter(il)) || (share && other && share(il) >= 0)) {
@@ -1165,6 +1170,7 @@ llama_kv_cache::llama_kv_cache(
                     ? (((body_raw_local + (size_t(2) << 20) - 1) / (size_t(2) << 20)) * (size_t(2) << 20))
                     : 0;
 
+            const size_t n_meta = ggml_backend_meta_dev_n_devs(body_dev);
             const bool is_qsa_layer = hparams.dsv4_compress_ratios[il] > 0;
             const bool scalar44 = (bits_k == 4 && bits_v == 4 && btype == GGML_TYPE_F32);
             const bool is_qsa = scalar44 && hparams.indexer_top_k > 0 && hparams.dsv4_compress_ratios[il] == 4;
@@ -1172,13 +1178,53 @@ llama_kv_cache::llama_kv_cache(
                 const bool lowbit = !scalar44 && btype != GGML_TYPE_TURBO4_0 && (bits_k < 4 || bits_v < 4) && (rb % 16 == 0);
                 if (is_qsa || (!is_qsa_layer && (scalar44 || lowbit))) {
                     any_eligible_gpu = true;
+                    // GH #237: verify whether every eligible tier layer has a valid eager QSA CLOCK fallback
+                    // (matching lines 2195-2262) and sum its exact pinned host master footprint.
+                    bool layer_eager_ok = is_qsa && sj_kvarn.resident_cells > 0 &&
+                            uint64_t(sj_kvarn.resident_cells) < full_ctx_cells_pre &&
+                            ggml_backend_dev_type(body_dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                            (clock_pre || n_stream == 1) &&
+                            uint64_t(sj_kvarn.resident_cells) >= exact_cells_pre + uint64_t(sj_kvarn.group);
+                    if (layer_eager_ok && clock_pre) {
+                        const uint64_t res_groups = (uint64_t(sj_kvarn.resident_cells) - exact_cells_pre) / uint64_t(sj_kvarn.group);
+                        const uint64_t have_pages = res_groups * uint64_t(sj_kvarn.group / 4);
+                        const uint64_t min_pages  = 8 * ((uint64_t(hparams.indexer_top_k) + 3) / 4 + 1);
+                        if (sj_kvarn.sink % 4 != 0 || have_pages < min_pages) {
+                            layer_eager_ok = false;
+                        }
+                    }
+                    if (layer_eager_ok) {
+                        if (n_meta > 0) {
+                            for (size_t d = 0; d < n_meta; ++d) {
+                                ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(body_dev, d);
+                                if (!sdev || !ggml_backend_reg_get_proc_address(
+                                        ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_buffer_type")) {
+                                    layer_eager_ok = false;
+                                    break;
+                                }
+                            }
+                        } else if (!ggml_backend_reg_get_proc_address(
+                                ggml_backend_dev_backend_reg(body_dev), "ggml_backend_cuda_qsa_resident_buffer_type")) {
+                            layer_eager_ok = false;
+                        }
+                    }
+                    if (layer_eager_ok) {
+                        const bool head_split = (n_meta > 0 && it_pre != sjkv_pre_hkv_local.end() && it_pre->second > 0);
+                        const uint64_t sum_card_hkv = (n_meta > 0 && !head_split)
+                                ? (uint64_t(full_hkv) * uint64_t(n_meta))
+                                : uint64_t(full_hkv);
+                        const int64_t layer_cold_b = int64_t(sj_kvarn_n_groups) * int64_t(rb) * int64_t(sum_card_hkv);
+                        eager_qsa_cold_host_bytes = (layer_cold_b > INT64_MAX - eager_qsa_cold_host_bytes)
+                                ? INT64_MAX : (eager_qsa_cold_host_bytes + layer_cold_b);
+                    } else {
+                        all_eligible_qsa_eager = false;
+                    }
                 }
                 if (is_qsa && sj_kvarn.resident_cells > 0 && uint64_t(sj_kvarn.resident_cells) < full_ctx_cells_pre) {
                     has_sub_ctx_ceiling = true;
                 }
             }
 
-            const size_t n_meta = ggml_backend_meta_dev_n_devs(body_dev);
             if (n_meta > 0) {
                 for (size_t d = 0; d < n_meta; ++d) {
                     ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(body_dev, d);
@@ -1260,6 +1306,32 @@ llama_kv_cache::llama_kv_cache(
                     tight_guard_bytes = hard_res + compute_slack;
                 }
             }
+            bool    kv_tier_auto_eager_qsa   = false;
+            int64_t eager_host_avail_checked = -1;
+            if (kv_tier_auto_engage && all_eligible_qsa_eager && has_sub_ctx_ceiling && eager_qsa_cold_host_bytes > 0) {
+                int64_t host_avail_pre = read_host_mem_avail();
+                if ((ctxs_bufs.no_alloc || model.no_alloc()) && host_avail_pre >= 0) {
+                    int64_t unalloc_host_w = 0;
+                    for (const auto & [wbuft, wbytes] : model.memory_breakdown()) {
+                        if (wbytes > 0 && wbuft && (ggml_backend_buft_is_host(wbuft) || llama_buft_is_meta_host(wbuft))) {
+                            unalloc_host_w += int64_t(wbytes);
+                        }
+                    }
+                    // Exclude lazy-read PLE n-gram table (mapped on demand from disk, not resident RAM at boot)
+                    if (model.per_layer_tok_embd != nullptr) {
+                        const int64_t ple_b = int64_t(ggml_nbytes(model.per_layer_tok_embd));
+                        unalloc_host_w = std::max<int64_t>(0, unalloc_host_w - ple_b);
+                    }
+                    host_avail_pre = std::max<int64_t>(0, host_avail_pre - unalloc_host_w);
+                }
+                if (llama_kv_tier_auto_prefer_eager_qsa(
+                        eager_qsa_cold_host_bytes, host_avail_pre, llama_kv_tier_host_pinned_inflight(),
+                        resident_host_floor, /*eager_qsa_fallback_ok=*/true)) {
+                    kv_tier_auto_engage      = false;
+                    kv_tier_auto_eager_qsa   = true;
+                    eager_host_avail_checked = host_avail_pre;
+                }
+            }
             if (!ctxs_bufs.no_alloc && tight_dev != nullptr) {
                 if (kv_tier_auto_engage) {
                     LLAMA_LOG_INFO("%s: [KV-TIER] auto-engaged on %s (%s: full KV %.1f MiB + reserve/compute %.1f MiB vs %.1f MiB free)\n",
@@ -1268,6 +1340,20 @@ llama_kv_cache::llama_kv_cache(
                             double(tight_kv_bytes) / (1024.0 * 1024.0),
                             double(tight_guard_bytes) / (1024.0 * 1024.0),
                             double(tight_free_bytes) / (1024.0 * 1024.0));
+                } else if (kv_tier_auto_eager_qsa) {
+                    const int64_t drift_b = llama_kv_tier_auto_defer_drift_margin_bytes(eager_qsa_cold_host_bytes);
+                    const int64_t surplus_b = std::max<int64_t>(0,
+                            eager_host_avail_checked - eager_qsa_cold_host_bytes - resident_host_floor);
+                    LLAMA_LOG_WARN("%s: [KV-TIER] auto-declined on %s: host RAM headroom after cold tier "
+                            "(avail %.0f MiB - cold %.0f MiB - floor %.0f MiB = %.0f MiB < %.0f MiB drift margin) "
+                            "is too tight for deferred Stage 2; committing eager QSA CLOCK pinned body at boot "
+                            "(use --kv-tier on to force deferred tiering)\n",
+                            __func__, ggml_backend_dev_name(tight_dev),
+                            double(eager_host_avail_checked) / (1024.0 * 1024.0),
+                            double(eager_qsa_cold_host_bytes) / (1024.0 * 1024.0),
+                            double(resident_host_floor) / (1024.0 * 1024.0),
+                            double(surplus_b) / (1024.0 * 1024.0),
+                            double(drift_b) / (1024.0 * 1024.0));
                 } else {
                     LLAMA_LOG_INFO("%s: [KV-TIER] inactive (--kv-tier auto): full requested KV (%.1f MiB + %.1f MiB reserve/compute) fits in %.1f MiB free on %s; using standard all-VRAM KV\n",
                             __func__,
@@ -5602,6 +5688,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // growth stops only the chosen requester slot.
     elastic_oom_seq_id = -1;
     elastic_oom_seq_deltas.clear();
+    kv_tier.clear_last_reject();
     int64_t elastic_mapped_free = 0;
     std::vector<int32_t> elastic_strm_delta;
     if (sj_kvarn_paged && elastic_buf != nullptr) {

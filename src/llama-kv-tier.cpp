@@ -354,6 +354,11 @@ void llama_kv_tier_release_host_ram(int64_t bytes) {
     g_host_pinned_inflight = std::max<int64_t>(0, g_host_pinned_inflight - bytes);
 }
 
+int64_t llama_kv_tier_host_pinned_inflight() {
+    std::lock_guard<std::mutex> lock(g_host_admit_mutex);
+    return g_host_pinned_inflight;
+}
+
 bool llama_kv_tier_dev_vmm_available(ggml_backend_device * dev) {
     auto fn = reinterpret_cast<kv_tier_vmm_avail_fn>(kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_vmm_available"));
     return fn != nullptr && fn(dev);
@@ -784,6 +789,7 @@ static bool kv_tier_exceeds_explicit_ceiling(const llama_kv_tier_runtime::entry 
 }
 
 bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be) {
+    clear_last_reject();
     if (entries.empty()) {
         return true;
     }
@@ -861,6 +867,7 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
                 e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                 continue;
             }
+            set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
             return false;
         }
         // R2-H1 + R5-H1 + M1-R4 + GH #233: Stage 1 growth MUST respect hard VRAM cap headroom always, and
@@ -878,9 +885,11 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
                             __func__, clamped, (long long) (int64_t(clamped) * int64_t(rec_cells)),
                             e.hot_ceiling_explicit ? "explicit" : "auto",
                             (long long) e.hot_ceiling_cells);
+                    set_last_reject(LLAMA_KV_TIER_REJECT_HOT_CEILING);
                 } else {
                     LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB)\n",
                             __func__, clamped, double(growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0));
+                    set_last_reject(LLAMA_KV_TIER_REJECT_VRAM_CAP);
                 }
                 return false;
             }
@@ -888,6 +897,7 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
             if (!map_fn || !map_fn(e.buf, clamped, be)) {
                 LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM map to %u groups failed (OOM)\n", __func__, clamped);
+                set_last_reject(LLAMA_KV_TIER_REJECT_VRAM_CAP);
                 return false;
             }
             e.mapped_groups = clamped;
@@ -921,6 +931,7 @@ bool llama_kv_tier_runtime::evaluate(
         uint32_t groups_needed, uint32_t n_active_streams,
         int64_t keep_cur_cells, int64_t sinks_cells, int64_t tail_window_cells,
         ggml_backend * fallback_be, int64_t lsa_window_cells) {
+    clear_last_reject();
     if (entries.empty() || is_paused()) {
         return true;
     }
@@ -957,6 +968,7 @@ bool llama_kv_tier_runtime::evaluate(
             auto meta_fn = reinterpret_cast<kv_tier_ensure_meta_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_ensure_meta"));
             if (meta_fn && !meta_fn(e.buf, std::max(clamped_need, groups_needed))) {
                 LLAMA_LOG_ERROR("%s: [KV-TIER] cannot grow the record metadata to %u records\n", __func__, clamped_need);
+                set_last_reject(LLAMA_KV_TIER_REJECT_META_OOM);
                 all_ok = false;
                 continue;
             }
@@ -1213,7 +1225,8 @@ bool llama_kv_tier_runtime::evaluate(
         // When Stage 2 host-RAM spill is vetoed/unavailable and the ceiling came only from an auto/default soft cap
         // (hot_ceiling_explicit == false), relax the soft ceiling so Stage 1 grows within hard VRAM cap headroom!
         const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
-        auto try_stage1_grow_capped = [&](const char * reason, bool allow_soft_ceiling_override = false) -> bool {
+        auto try_stage1_grow_capped = [&](const char * reason, bool allow_soft_ceiling_override = false,
+                llama_kv_tier_reject_code vram_reject_code = LLAMA_KV_TIER_REJECT_VRAM_CAP) -> bool {
             if (clamped_need <= e.mapped_groups) {
                 return true;
             }
@@ -1237,10 +1250,12 @@ bool llama_kv_tier_runtime::evaluate(
                             (long long) (int64_t(clamped_need) * int64_t(rec_cells)),
                             e.hot_ceiling_explicit ? "explicit" : "auto",
                             (long long) e.hot_ceiling_cells);
+                    set_last_reject(LLAMA_KV_TIER_REJECT_HOT_CEILING);
                 } else {
                     LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB); rejecting\n",
                             __func__, reason, clamped_need,
                             double(next_growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0));
+                    set_last_reject(vram_reject_code);
                 }
                 return false;
             }
@@ -1254,6 +1269,7 @@ bool llama_kv_tier_runtime::evaluate(
                 return true;
             }
             LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 VMM map to %u groups failed (OOM)\n", __func__, reason, clamped_need);
+            set_last_reject(vram_reject_code);
             return false;
         };
 
@@ -1275,6 +1291,7 @@ bool llama_kv_tier_runtime::evaluate(
                     if (ceiling_incompatible) {
                         LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
                                 __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
+                        set_last_reject(LLAMA_KV_TIER_REJECT_HOT_CEILING);
                         all_ok = false;
                     } else if (!e.hot_ceiling_explicit) {
                         if (clamped_need > e.mapped_groups) {
@@ -1288,6 +1305,7 @@ bool llama_kv_tier_runtime::evaluate(
                     } else if (clamped_need > e.mapped_groups || kv_tier_exceeds_explicit_ceiling(e, clamped_need)) {
                         LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
                                 __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
+                        set_last_reject(LLAMA_KV_TIER_REJECT_HOT_CEILING);
                         all_ok = false;
                     } else {
                         LLAMA_LOG_WARN("%s: [KV-TIER] %s (hot_ceiling_cells=%lld); keeping existing Stage 1 mapping (%u groups)\n",
@@ -1363,7 +1381,8 @@ bool llama_kv_tier_runtime::evaluate(
             }
             // R2-H1 + GH #233: Allow Stage 1 growth within the hard VRAM cap headroom
             // (relaxing an auto/default soft ceiling, while preserving explicit --kv-gpu-tokens caps)!
-            if (!try_stage1_grow_capped("host RAM floor veto", /*allow_soft_ceiling_override=*/true)) {
+            if (!try_stage1_grow_capped("host RAM floor veto", /*allow_soft_ceiling_override=*/true,
+                    LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM)) {
                 all_ok = false;
             }
             continue;
@@ -1431,13 +1450,15 @@ bool llama_kv_tier_runtime::evaluate(
                         e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                         kv_tier_log_cutover_complete(e.dev, eff_res_now, late_cutover_on());
                     } else if (!inplace && clamped_need > e.mapped_groups) {
+                        set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
                         all_ok = false;
                     }
                 }
             } else {
                 // R2-H1 + GH #233: Cutover failed — allow Stage 1 fallback growth within hard VRAM cap headroom!
                 LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 cutover begin failed; checking capped Stage 1 fallback\n", __func__);
-                if (!try_stage1_grow_capped("cutover begin failed", /*allow_soft_ceiling_override=*/true)) {
+                if (!try_stage1_grow_capped("cutover begin failed", /*allow_soft_ceiling_override=*/true,
+                        LLAMA_KV_TIER_REJECT_CUTOVER_FAILED)) {
                     all_ok = false;
                 }
             }
@@ -1466,6 +1487,7 @@ bool llama_kv_tier_runtime::evaluate(
                     e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                     kv_tier_log_cutover_complete(e.dev, eff_res_now, late_cutover_on());
                 } else if (!inplace && clamped_need > e.mapped_groups) {
+                    set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
                     all_ok = false;
                 }
             }

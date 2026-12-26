@@ -1172,6 +1172,13 @@ extern "C" {
     // sequence's next records (after give-backs), returns that sequence id; -1 otherwise.
     LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
 
+    // GH #237: when the last decode returned 1 because Dynamic Tiered KV rejected growth (e.g. Stage 1 hit
+    // the VRAM cap while Stage 2 was vetoed by the host RAM floor, or an explicit hot ceiling / metadata limit
+    // was reached), returns a non-zero rejection code (0 = none) and a human-readable message explaining the
+    // KV-tier capacity limit (distinct from --ctx-size).
+    LLAMA_API int32_t      llama_kv_tier_last_reject_code(const struct llama_context * ctx);
+    LLAMA_API const char * llama_kv_tier_last_reject_message(const struct llama_context * ctx);
+
     // fork (ELASTICMEM): new record groups seq_id needed in the last batch that failed elastic KV mapping (0 if none),
     // the current mapped record-pool capacity in positions (0 if paged elastic KV is off), the real record-pool
     // capacity under the keep line (mapped + still-mappable groups, 0 if unavailable), sealed record positions
