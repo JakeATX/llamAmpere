@@ -53172,6 +53172,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 1, 256));
     }
 
+    // prompt widths. The kernels read rows in pieces of 512 or 1024 values, so rows of 256, 768 and 1280 end inside one
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        for (int64_t k : {256, 512, 768, 1280, 2048}) {
+            for (int64_t n : {64, 129}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 512, n, k));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, 4*n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     for (ggml_type type_a : other_types) {
         for (ggml_type type_b : {GGML_TYPE_F32}) {
             if (ggml_blck_size(type_a) != 256) {
