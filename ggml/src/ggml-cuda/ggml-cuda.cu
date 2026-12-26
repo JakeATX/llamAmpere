@@ -21691,6 +21691,12 @@ static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, g
     }
 }
 
+// One reader and no output of the graph. The nodes of a chain are often reshapes, for which ggml_node_has_n_uses always says no: here the node
+// under the reshape was checked before, so nothing else reads its bytes.
+static bool ggml_cuda_amp_one_use(const ggml_cgraph * cgraph, const int i) {
+    return ggml_node_get_use_count(cgraph, i) == 1 && (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+}
+
 // What follows the group in node order may be done by its launch as well: reshapes, the rotation of Q and K, and the F16 cache
 // writes of K and V. Walks from node `end` while every node is one of these; fills it[].dst/idx/rope and the angle
 // parameters, returns the end of the region.
@@ -21719,7 +21725,7 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
         }
         if (ggml_cuda_is_view_or_noop(node)) {
             if (k < n) {
-                if (ggml_node_has_n_uses(cgraph, cur_i[k], 1) && node->data == cur[k]->data && ggml_is_contiguous(node) &&
+                if (ggml_cuda_amp_one_use(cgraph, cur_i[k]) && node->data == cur[k]->data && ggml_is_contiguous(node) &&
                         ggml_nelements(node) == ggml_nelements(cur[k])) {
                     cur[k]   = node;
                     cur_i[k] = j;
@@ -21729,7 +21735,7 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
             }
             continue;
         }
-        if (k == n || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_node_has_n_uses(cgraph, cur_i[k], 1)) {
+        if (k == n || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_amp_one_use(cgraph, cur_i[k])) {
             break;
         }
         if (node->op == GGML_OP_ROPE && it[k].rope == 0 && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_ROPE)) {
@@ -22043,7 +22049,7 @@ static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const 
     const int k = i + 6;
     ggml_tensor * add = k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
     if (add && add->op == GGML_OP_ADD && (add->src[0] == out || add->src[1] == out) && add->src[0] != add->src[1] &&
-            add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_node_has_n_uses(cgraph, k - 1, 1) && ggml_node_has_n_uses(cgraph, k - 2, 1) &&
+            add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_node_get_use_count(cgraph, k - 1) == 1 && ggml_node_has_n_uses(cgraph, k - 2, 1) &&
             !(out->flags & GGML_TENSOR_FLAG_OUTPUT) && !(match.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         const ggml_tensor * res = add->src[0] == out ? add->src[1] : add->src[0];
         if (res->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && ggml_are_same_shape(res, add) && ggml_are_same_shape(out, add) &&
