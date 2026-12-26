@@ -26,10 +26,16 @@ struct ggml_cuda_amp_sjp_rows {
     int                 H, T;
     const ggml_tensor * gamma = nullptr;
     float               eps   = 0.0f;
+    int                 D     = 128; // 256: a cache of 256-wide heads, H is the number of these
 };
 bool ggml_cuda_amp_sjp_rows_on(int device);
 bool ggml_cuda_amp_sjp_norm_on(int device); // both ends take the norms of Q and K as well; GGML_CUDA_AMP_SJP_NORM=0: they stay with amp-qkp.cuh
 bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows & run); // false: nothing launched
+
+// Caches of 256-wide heads (plain 256-point rotation), prompts and decode steps, a bias stays outside: keys and values together in one launch (amp-sjp-wide.cu).
+// GGML_CUDA_AMP_SJP_WIDE=1 turns it on, default 0.
+bool ggml_cuda_amp_sjp_wide_on(int device);
+bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, int n); // n = 1 or 2; false: nothing launched
 
 bool ggml_cuda_amp_sjp_on(int device);
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);

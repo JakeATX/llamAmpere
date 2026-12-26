@@ -1,6 +1,7 @@
 // See amp-gated.cuh. A warp holds a head of 128 values, four per lane.
 #include "amp-gated.cuh"
 #include "amp-act-kernel.cuh"
+#include "amp-head-norm.cuh"
 
 #include <atomic>
 #include <climits>
@@ -24,23 +25,6 @@ struct amp_gated_args {
 
 static constexpr int AMP_GATED_WARPS = 4;
 
-// Sum of the squares of a head in the order of rms_norm_rows_f32 (norm.cu): there lane j of part w holds value 32*w + j, the lanes are added first, highest bit
-// of j first, then the parts. Here lane l holds values 4*l .. 4*l + 3. Products by __fmul_rn: they must not melt into the sums
-static __device__ __forceinline__ float amp_gated_squares(const float4 & v) {
-    float s[4] = { __fmul_rn(v.x, v.x), __fmul_rn(v.y, v.y), __fmul_rn(v.z, v.z), __fmul_rn(v.w, v.w) };
-#pragma unroll
-    for (int m = 4; m > 0; m >>= 1) {
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            s[e] += __shfl_xor_sync(0xffffffffu, s[e], m);
-        }
-    }
-    float t = (s[0] + s[2]) + (s[1] + s[3]);
-    t += __shfl_xor_sync(0xffffffffu, t, 16);
-    t += __shfl_xor_sync(0xffffffffu, t, 8);
-    return t;
-}
-
 // HEADS: heads per warp, one after the other
 template <int fmt, int HEADS>
 __launch_bounds__(32*AMP_GATED_WARPS)
@@ -56,10 +40,11 @@ static __global__ void amp_gated_kernel(const amp_gated_args a) {
     for (int64_t r = first; r < last; ++r) {
         const int64_t tok = r/a.H;
         const int     h   = (int) (r - tok*a.H);
-        float4       v = ((const float4 *) (a.x    + tok*a.x_nb2 + h*a.x_nb1))[lane];
+        float4       u[1] = { ((const float4 *) (a.x + tok*a.x_nb2 + h*a.x_nb1))[lane] };
+        float4 &     v = u[0];
         const float4 g = ((const float4 *) (a.gate + tok*a.g_nb2 + h*a.g_nb1))[lane];
         if (a.gamma) {
-            const float s = rsqrtf(amp_gated_squares(v)/128 + a.eps);
+            const float s = rsqrtf(amp_head_squares(u)/128 + a.eps);
             v = make_float4(s*v.x*w.x, s*v.y*w.y, s*v.z*w.z, s*v.w*w.w);
         }
         const auto open = [&](const float t) { return (a.silu ? t : 1.0f)/(1.0f + expf(-t)); };
