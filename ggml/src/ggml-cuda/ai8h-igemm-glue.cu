@@ -3,6 +3,7 @@
 
 #include "ai8h-igemm-glue.cuh"
 #include "ai8h-igemm.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdint>
@@ -18,7 +19,7 @@ static void ai8hig_log_stats() {
 static int ai8hig_env() {
     static const int v = []() {
         const char * e = std::getenv("GGML_CUDA_AI8H_IGEMM");
-        const int on = (e == nullptr || e[0] == '\0') ? 1 : std::atoi(e);
+        const int on = (e == nullptr || e[0] == '\0') ? (ggml_defaults_legacy() ? 0 : 1) : std::atoi(e);
         if (on) {
             std::atexit(ai8hig_log_stats);
         }

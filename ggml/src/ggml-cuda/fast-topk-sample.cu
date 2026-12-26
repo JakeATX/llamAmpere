@@ -1,5 +1,6 @@
 #include "fast-topk-sample.cuh"
 #include "fast-topk-kernels.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -8,7 +9,7 @@
 bool ggml_cuda_fast_topk_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_FAST_TOPK");
-        return e == nullptr || *e == '\0' || atoi(e) != 0;
+        return (e == nullptr || *e == '\0') ? !ggml_defaults_legacy() : atoi(e) != 0;
     }();
     return on;
 }
