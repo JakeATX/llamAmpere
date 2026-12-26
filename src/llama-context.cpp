@@ -2259,18 +2259,21 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.fused_kv_rows && !cparams.auto_fkvr &&
                 llama_lsa_cfg().mode == llama_lsa_config::OFF;
             bool ok = all || prompt;
+            bool prompt_dev = false; // no CUDA device: F16
             for (auto & backend : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                 const char * name = reg ? ggml_backend_reg_name(reg) : "";
                 if (prompt && strcmp(name, "CUDA") == 0) {
                     auto bits = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_prompt_mask_bits");
-                    prompt = bits != nullptr && bits(dev);
+                    prompt     = bits != nullptr && bits(dev);
+                    prompt_dev = prompt;
                 }
                 if (strcmp(name, "CUDA") != 0 && strcmp(name, "CPU") != 0 && strcmp(name, "BLAS") != 0) {
                     ok = false;
                 }
             }
+            prompt = prompt && prompt_dev;
             switch (model.arch) {
                 case LLM_ARCH_QWEN4EXP:
                 case LLM_ARCH_NEMOCHONK: // the top-k selection builds its own mask from the F16/F32 one
