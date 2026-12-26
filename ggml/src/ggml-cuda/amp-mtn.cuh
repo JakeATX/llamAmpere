@@ -1,7 +1,8 @@
 #pragma once
-// Plain Q4_K, Q5_K and Q6_K weights times 9 to 32 F32 rows on the int8 tensor cores of Ampere (amp-mtn-kernel.cuh): the next turn of a chat, a tool result.
+// Plain Q4_K, Q5_K and Q6_K weights times 9 to 63 F32 rows on the int8 tensor cores of Ampere (amp-mtn-kernel.cuh): the next turn of a chat, a tool result.
 // One pass over the weights for all rows. It reads the activation of the generic path, which the norm or the GLU in front may have written.
-// GGML_CUDA_AMP_MTN: 1 one matrix a launch, 2 also Q, K and V in one launch, 0 (default) mmq-few.cu and the generic kernels.
+// GGML_CUDA_AMP_MTN, bits: 1 = 9 to 32 rows, 2 = with that also Q, K and V in one launch, 4 = with that up to 63 rows (Q6_K up to 48); 0 (default) = mmq-few.cu
+// and the generic kernels.
 #include "amp-mm.cuh"
 #include "amp-mt.cuh"
 

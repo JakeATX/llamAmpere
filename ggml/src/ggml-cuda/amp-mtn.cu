@@ -16,6 +16,7 @@
 
 static constexpr int AMP_MTN_MIN = 9; // fewer rows: amp-mt.cu
 static constexpr int AMP_MTN_MAX = 32;
+static constexpr int AMP_MTN_MAX_WIDE = 63; // from 64 on: amp-mm.cu
 
 static int amp_mtn_mode() {
     static const int value = [] {
@@ -27,7 +28,9 @@ static int amp_mtn_mode() {
 
 bool ggml_cuda_amp_mtn_takes(const int device, const ggml_type type, const int64_t n) {
     const int cc = ggml_cuda_info().devices[device].cc;
-    return amp_mtn_mode() != 0 && n >= AMP_MTN_MIN && n <= AMP_MTN_MAX && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+    // two steps of Q6_K with more than 48 rows are more than the shared memory of an SM
+    const int64_t most = !(amp_mtn_mode() & 4) ? AMP_MTN_MAX : type == GGML_TYPE_Q6_K ? 48 : AMP_MTN_MAX_WIDE;
+    return amp_mtn_mode() != 0 && n >= AMP_MTN_MIN && n <= most && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
         GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
@@ -57,22 +60,31 @@ static void amp_mtn_launch(ggml_backend_cuda_context & ctx, const ggml_type type
         switch (type) {
             case GGML_TYPE_Q4_K: amp_mtn_launch<amp_mtn::q4_k, NC, N>(ctx, a, stream); break;
             case GGML_TYPE_Q5_K: amp_mtn_launch<amp_mtn::q5_k, NC, N>(ctx, a, stream); break;
-            default:             amp_mtn_launch<amp_mtn::q6_k, NC, N>(ctx, a, stream); break;
+            default:
+                if constexpr (sizeof(amp_mtn::smem<amp_mtn::q6_k, NC, 2>) <= 102400) {
+                    amp_mtn_launch<amp_mtn::q6_k, NC, N>(ctx, a, stream);
+                    break;
+                }
+                GGML_ABORT("amp-mtn: %d rows of %s", a.n, ggml_type_name(type));
         }
     };
     switch ((a.n + 7)/8) { // groups of 8 columns
         case 2:  go(std::integral_constant<int, 2>{}); break;
         case 3:  go(std::integral_constant<int, 3>{}); break;
         case 4:  go(std::integral_constant<int, 4>{}); break;
+        case 5:  go(std::integral_constant<int, 5>{}); break;
+        case 6:  go(std::integral_constant<int, 6>{}); break;
+        case 7:  go(std::integral_constant<int, 7>{}); break;
+        case 8:  go(std::integral_constant<int, 8>{}); break;
         default: GGML_ABORT("amp-mtn: %d rows", a.n);
     }
 }
 
 static void amp_mtn_log(const ggml_type type, const amp_mtn::args & a, const int n) {
-    static std::atomic_flag one = ATOMIC_FLAG_INIT, many = ATOMIC_FLAG_INIT;
-    if (!(n > 1 ? many : one).test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_MTN] %d mat-mul%s of 9 to 32 rows in one launch (first: %s, %d rows, K %d, %d columns); GGML_CUDA_AMP_MTN=0 turns it off\n",
-                n, n > 1 ? "s" : "", ggml_type_name(type), a.it[0].m, a.K, a.n);
+    static std::atomic_flag one = ATOMIC_FLAG_INIT, many = ATOMIC_FLAG_INIT, wide = ATOMIC_FLAG_INIT;
+    if (!(a.n > AMP_MTN_MAX ? wide : n > 1 ? many : one).test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MTN] %d mat-mul%s of %s rows in one launch (first: %s, %d rows, K %d, %d columns); GGML_CUDA_AMP_MTN=0 turns it off\n",
+                n, n > 1 ? "s" : "", a.n > AMP_MTN_MAX ? "33 to 63" : "9 to 32", ggml_type_name(type), a.it[0].m, a.K, a.n);
     }
 }
 
@@ -92,7 +104,7 @@ bool ggml_cuda_amp_mtn_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_
 }
 
 bool ggml_cuda_amp_mtn_groups(const int device, const ggml_tensor * w, const ggml_tensor * x) {
-    return amp_mtn_mode() >= 2 && ggml_cuda_amp_mtn_takes(device, w->type, x->ne[1]) && amp_mtn_fits(w->type, w->data, w->nb[1], w->ne[1], w->ne[0]) &&
+    return (amp_mtn_mode() & 2) && ggml_cuda_amp_mtn_takes(device, w->type, x->ne[1]) && amp_mtn_fits(w->type, w->data, w->nb[1], w->ne[1], w->ne[0]) &&
         x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0];
 }
 

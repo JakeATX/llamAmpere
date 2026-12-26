@@ -21812,7 +21812,7 @@ struct ggml_cuda_amp_group_item {
     int           n;    // nodes: 1 or 2
 };
 
-// MUL_MAT at node i that may join a group; x: required activation or nullptr; rows: also one with 2 to 8 (amp-mt.cuh) or 9 to 32 rows (amp-mtn.cuh)
+// MUL_MAT at node i that may join a group; x: required activation or nullptr; rows: also one with 2 to 8 (amp-mt.cuh) or 9 to 63 rows (amp-mtn.cuh)
 static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor * x,
                                         ggml_cuda_amp_group_item & it, const bool rows = false) {
     ggml_tensor * mm = cgraph->nodes[i];
@@ -22288,10 +22288,10 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     return m.end - i - 1;
 }
 
-// The same for 2 to 8 rows (several users, draft checks) and 9 to 32 (the next turn of a chat): MUL_MATs and their biases only, without what follows them. Returns the nodes to skip after i
+// The same for 2 to 8 rows (several users, draft checks) and 9 to 63 (the next turn of a chat): MUL_MATs and their biases only, without what follows them. Returns the nodes to skip after i
 static int ggml_cuda_try_fuse_amp_mt_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * x = cgraph->nodes[i]->src[1];
-    if (x->ne[1] < 2 || x->ne[1] > 32 || ctx.scratch_borrowed || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+    if (x->ne[1] < 2 || x->ne[1] > 63 || ctx.scratch_borrowed || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
     ggml_cuda_amp_mt_member it[GGML_CUDA_AMP_MV_MAX];
