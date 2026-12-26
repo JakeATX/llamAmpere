@@ -3,14 +3,20 @@
 // --mode parity (default), per case:
 //   - the fused top-k equals an exact host top-k over the fused scorer's own scores (dumped into the indexer tensor)
 //   - forcing every row through the exact fallback (underflow, then overflow) gives the same indices
-//   - the indices agree with the unfused path (=0) up to swaps that the score difference of the two scorers explains
+//   - the indices agree with the unfused path (=0) up to swaps that the score difference of the two scorers explains;
+//     for 4-head Q8_0 / Q4_0 keys at D 128 (F16 or [lo, hi) mask, 8+ tokens) the scores must match the unfused int8 scorer
+//     bit for bit and the indices must match its hinted top-k exactly
+//   - the top-k is built with the radix hint as in the model graphs (=0 then takes the batched histogram top-k); the same
+//     case without the hint gives the same fused indices and is compared with the unhinted =0 top-k as well
 //   - =2 (runtime check) gives the same indices
 //   - the scheduler gives the score matrix no memory when fused, and that elided path gives the same indices
 //   - one fused run captured into a CUDA graph and replayed gives the same indices
 // Cases the fused path must decline (below the n_tokens floor, rotated pool outside D 128 with 4/16 heads, n_kv below the
 // floor) check that =1 leaves the unfused results unchanged and the scheduler still allocates the score matrix.
-// --mode bench: unfused vs fused time, compute buffer size, survivor ratio, fallback rows and agreement per shape, then
-// a reserve-only compute buffer comparison at n_kv 262144 x 2048 tokens.
+// --mode bench: causal prefill sweep (K 2048, [lo, hi) mask, hinted top-k) of unfused vs fused time, compute buffer,
+// survivor ratio, fallback rows and agreement, the n_kv where the fused path starts to win per shape, then a reserve-only
+// compute buffer comparison at n_kv 262144 x 2048 tokens.
+// The top-k env of the model presets (GGML_CUDA_TOPK_SELECT / _HIST_DIRECT / _TIE_KEY = 1) is set unless already set.
 //
 // Exits 77 when the CUDA backend or an sm_80..sm_89 device is not available.
 
@@ -18,6 +24,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
+#include "ggml-top-k-mr.h"
 #include "../ggml/src/ggml-cuda/topk-hist-direct-common.h"
 
 #include <algorithm>
@@ -40,6 +47,7 @@ typedef void (*spt_get_stats_t)(int, uint64_t *, int);
 typedef int  (*spt_capture_test_t)(ggml_backend_t, ggml_tensor *, int);
 typedef int  (*spt_device_ok_t)(int);
 typedef int  (*spt_min_tok_t)(int);
+typedef int  (*spt_min_kv_t)(int);
 
 struct spt_api {
     spt_set_test_t     set_test     = nullptr;
@@ -47,6 +55,7 @@ struct spt_api {
     spt_capture_test_t capture_test = nullptr;
     spt_device_ok_t    device_ok    = nullptr;
     spt_min_tok_t      min_tok      = nullptr;
+    spt_min_kv_t       min_kv       = nullptr;
 };
 
 enum dist_t { DIST_GAUSS, DIST_TIES, DIST_SPIKE, DIST_RAMP, DIST_FEW, DIST_LARGE };
@@ -75,12 +84,14 @@ struct test_case {
     int       mask;
     bool      rot;
     dist_t    dist;
+    bool      hint = true;
 };
 
 std::string case_name(const test_case & c) {
     char buf[256];
-    snprintf(buf, sizeof(buf), "D%d NH%d tok%d ns%d n_kv%lld K%d %s mask%s%s %s", c.D, c.NH, c.n_tok, c.ns, (long long) c.n_kv,
-            c.K, ggml_type_name(c.kt), c.mask == 0 ? "F16" : (c.mask == 2 ? "I32x2" : "I32x4"), c.rot ? " rot" : "", dist_name(c.dist));
+    snprintf(buf, sizeof(buf), "D%d NH%d tok%d ns%d n_kv%lld K%d %s mask%s%s %s%s", c.D, c.NH, c.n_tok, c.ns, (long long) c.n_kv,
+            c.K, ggml_type_name(c.kt), c.mask == 0 ? "F16" : (c.mask == 2 ? "I32x2" : "I32x4"), c.rot ? " rot" : "", dist_name(c.dist),
+            c.hint ? "" : " unhinted");
     return buf;
 }
 
@@ -150,6 +161,17 @@ void gen_data(const test_case & c, const uint64_t seed, host_data & d) {
         if (c.kt == GGML_TYPE_F32) {
             for (int64_t r = 0; r < n_rows; r += 97) {
                 kf[(size_t) r*c.D] = 2.0e5f;
+            }
+        }
+        if (c.kt == GGML_TYPE_Q8_0 || c.kt == GGML_TYPE_Q4_0) {
+            // an infinite block scale and an infinite query value take the int8 scorers' f32 loop
+            for (int64_t r = 0; r < n_rows; r += 4099) {
+                kf[(size_t) r*c.D + 40] = 1.0e7f;
+            }
+            for (int s = 0; s < c.ns; ++s) {
+                if (c.n_tok > 5) {
+                    d.q[((size_t) s*c.n_tok + 5)*c.NH*c.D + 2] = INFINITY;
+                }
             }
         }
     }
@@ -236,6 +258,9 @@ bool build_direct(ggml_backend_t be, const test_case & c, const host_data & d, d
     }
     g.L = build_indexer(g.ctx, c, g.q, g.k, g.w, g.m);
     g.T = ggml_top_k(g.ctx, g.L, c.K);
+    if (c.hint) {
+        ggml_top_k_radix_hint(g.T);
+    }
     g.gf = ggml_new_graph(g.ctx);
     ggml_build_forward_expand(g.gf, g.T);
     g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, be);
@@ -382,6 +407,9 @@ bool run_sched(ggml_backend_t be, ggml_backend_t cpu, const spt_api & api, const
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * L = build_indexer(ctx, c, in.q, in.k, in.w, in.m);
     ggml_tensor * T = ggml_top_k(ctx, L, c.K);
+    if (c.hint) {
+        ggml_top_k_radix_hint(T);
+    }
     ggml_set_output(T);
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 64, false);
     ggml_build_forward_expand(gf, T);
@@ -419,6 +447,12 @@ struct checker {
     }
 };
 
+// the unfused path scores these with the 4-head int8 tensor-core prefill scorer, whose arithmetic the fused one copies
+bool int8_bitwise(const test_case & c) {
+    return c.D == 128 && c.NH == 4 && (c.kt == GGML_TYPE_Q8_0 || c.kt == GGML_TYPE_Q4_0) && (c.mask == 0 || c.mask == 2) &&
+           c.n_tok >= 8;
+}
+
 bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api & api, const test_case & c, const uint64_t seed) {
     host_data d;
     gen_data(c, seed, d);
@@ -430,7 +464,7 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
     const int64_t n_rows  = (int64_t) c.n_tok*c.ns;
     const bool    tok_ok  = c.n_tok >= api.min_tok(c.NH);
     const bool    rot_ok  = !c.rot || (c.D == 128 && (c.NH == 4 || c.NH == 16));
-    const bool    kv_ok   = c.n_kv >= 4096 && c.K < c.n_kv;
+    const bool    kv_ok   = c.n_kv >= api.min_kv(c.K) && c.K < c.n_kv;
     const bool    fusable = tok_ok && rot_ok && kv_ok;
     checker       ck;
 
@@ -494,12 +528,41 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
     ck.expect(run_direct(be, dev, api, g, 2, 0, 0, false, checked), "=2 run failed");
     ck.expect(checked.idx == fused.idx, "=2 differs");
 
-    // 4. agreement with the unfused path
+    // 4. agreement with the unfused path, bit-exact scores where both use the int8 tensor-core scorer
+    const bool         bitwise    = int8_bitwise(c);
     const bool         check_base = c.dist != DIST_LARGE;
     const agree_result a          = compare_to_base(c, fused, base, check_base);
     if (check_base && a.base_scores) {
         ck.expect(a.unexplained == 0, "unexplained differences vs the unfused path");
         ck.expect(a.mask_diff == 0, "masked keys differ from the unfused path");
+    }
+    int64_t bit_diff = 0;
+    if (bitwise) {
+        for (size_t i = 0; i < fused.scores.size(); ++i) {
+            bit_diff += topk_hist_ord_key(fused.scores[i]) != topk_hist_ord_key(base.scores[i]) ? 1 : 0;
+        }
+        ck.expect(bit_diff == 0, "int8 scores differ from the unfused int8 scorer");
+        ck.expect(a.mismatched == 0, "indices differ from the unfused int8 path");
+    }
+
+    // 4b. the same case without the top-k hint: same fused indices; agreement with the unhinted =0 top-k
+    agree_result au;
+    {
+        test_case cu = c;
+        cu.hint = false;
+        direct_graph gu;
+        run_result   base_u, fused_u;
+        ck.expect(build_direct(be, cu, d, gu), "unhinted graph build failed");
+        ck.expect(run_direct(be, dev, api, gu, 0, 0, 0, false, base_u), "unhinted unfused compute failed");
+        ck.expect(run_direct(be, dev, api, gu, 1, 0, 0, false, fused_u), "unhinted fused compute failed");
+        ck.expect(fused_u.idx == fused.idx, "fused indices depend on the top-k hint");
+        if (check_base) {
+            base_u.scores = base.scores;
+        }
+        au = compare_to_base(c, fused_u, base_u, check_base);
+        if (check_base && au.base_scores) {
+            ck.expect(au.unexplained == 0, "unexplained differences vs the unhinted unfused path");
+        }
     }
 
     // 5. scheduler: no score matrix memory when fused, and the elided path gives the same indices
@@ -521,13 +584,18 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
     ck.expect(cap_idx == fused.idx, "captured replay differs");
 
     const double surv = fused.stats[0] > 0 ? (double) fused.stats[1]/(double) fused.stats[0] : 0.0;
+    char bits[64] = "";
+    if (bitwise) {
+        snprintf(bits, sizeof(bits), ", int8 score bit diffs %lld", (long long) bit_diff);
+    }
     printf("  %s %s: exact %lld/%lld rows, fallback rows %llu/%lld, kept/row %.0f (%.2fx K), vs =0 agree %.4f%% "
-            "(%lld swaps, %lld unexplained%s, max score diff %.3g), buf %.2f -> %.2f MiB, capture rc %d%s%s\n",
+            "(%lld swaps, %lld unexplained%s, max score diff %.3g%s), unhinted =0 %lld swaps, buf %.2f -> %.2f MiB, capture rc %d%s%s\n",
             ck.ok ? "PASS" : "FAIL", case_name(c).c_str(), (long long) (n_rows - bad_rows), (long long) n_rows,
             (unsigned long long) fused.stats[2], (long long) n_rows, surv, surv/c.K,
             a.total > 0 ? 100.0*(double) (a.total - a.mismatched)/(double) a.total : 100.0, (long long) a.mismatched,
             (long long) a.unexplained, check_base ? (a.base_scores ? "" : ", unfused scores unavailable") : ", not checked",
-            a.max_score_diff, s0.buf_size/1048576.0, s1.buf_size/1048576.0, cap, ck.ok ? "" : "\n    -> ", ck.why.c_str());
+            a.max_score_diff, bits, (long long) au.mismatched, s0.buf_size/1048576.0, s1.buf_size/1048576.0, cap,
+            ck.ok ? "" : "\n    -> ", ck.why.c_str());
     return ck.ok;
 }
 
@@ -551,8 +619,25 @@ std::vector<test_case> parity_cases(const bool quick) {
         { 128, 16,   8, 2,  16384, 2048,  F16,  2, true,  DIST_RAMP },
         { 128,  4,  64, 1,  65536, 2048,  Q8,   2, true,  DIST_SPIKE },
         { 128, 32,   4, 1,  65536, 2048,  F16,  2, false, DIST_GAUSS },
-        // declined: n_kv below the floor, rotated pool with 32/64 heads, decode and one token below the floor
+        // int8 tensor-core scorer: bit-exact against the unfused 4-head scorer, then the other head counts and masks
+        { 128,  4, 512, 1,  32768, 2048,  Q8,   2, false, DIST_GAUSS },
+        { 128,  4,  64, 1,  65536, 2048,  Q8,   0, false, DIST_RAMP },
+        { 128,  4,  48, 1,  16384, 2048,  Q8,   2, true,  DIST_TIES },
+        { 128,  4,  32, 1,  32768, 1024,  Q8,   2, false, DIST_FEW },
+        { 128,  4,  40, 1,  32768, 2048,  Q8,   2, false, DIST_LARGE },
+        { 128,  4,  24, 2,  16384,  512,  Q4,   2, true,  DIST_LARGE },
+        { 128,  4,  64, 1,  32768, 2048,  Q8,   4, false, DIST_GAUSS },
+        { 128,  4,  16, 1,  16384, 2048,  Q4,   2, false, DIST_SPIKE },
+        { 128, 16,  32, 1,  32768, 2048,  Q4,   4, true,  DIST_GAUSS },
+        { 128, 16,  64, 1,  65536, 2048,  Q8,   0, false, DIST_TIES },
+        { 128, 32,  16, 1,  32768, 2048,  Q8,   2, false, DIST_LARGE },
+        { 128, 32,   8, 2,  16384,  256,  Q4,   0, false, DIST_RAMP },
+        { 128, 64,  16, 1,  65536, 2048,  Q8,   4, false, DIST_SPIKE },
+        { 128, 64,   4, 1,  16384, 2048,  Q4,   2, false, DIST_GAUSS },
+        // declined: n_kv below the floor (16384), rotated pool with 32/64 heads, decode and one token below the floor
         { 128, 16,   8, 1,   3000,  512,  F16,  0, false, DIST_GAUSS },
+        { 128,  4,  64, 1,  12288,  512,  Q8,   2, false, DIST_GAUSS },
+        { 128, 64,  16, 1,  16000, 1024,  F16,  2, false, DIST_GAUSS },
         { 128, 32,   4, 1,  32768, 2048,  Q4,   0, true,  DIST_GAUSS },
         { 128, 64,   4, 2,  16384, 2048,  F16,  2, true,  DIST_RAMP },
         { 128, 64,   1, 1,  65536, 2048,  F16,  2, false, DIST_GAUSS },
@@ -611,61 +696,101 @@ bool bench_reserve(ggml_backend_t be, ggml_backend_t cpu, const spt_api & api, c
     return true;
 }
 
+struct bench_row {
+    int       D, NH;
+    ggml_type kt;
+    int64_t   n_kv;
+    int       n_tok;
+    bool      fused;
+    double    t0, t1;
+};
+
+bool bench_one(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api & api, const int iters, const test_case & c,
+        std::vector<bench_row> & rows) {
+    host_data d;
+    gen_data(c, 99, d);
+    direct_graph g;
+    if (!build_direct(be, c, d, g)) {
+        printf("%s: could not build the graph\n", case_name(c).c_str());
+        return false;
+    }
+    run_result base, fused;
+    if (!run_direct(be, dev, api, g, 0, 0, 0, false, base) || !run_direct(be, dev, api, g, 1, 0, 0, false, fused)) {
+        printf("%s: compute failed\n", case_name(c).c_str());
+        return false;
+    }
+    const agree_result a = compare_to_base(c, fused, base, false);
+
+    api.set_test(0, 0, 0);
+    const double t0 = time_ms(be, g.gf, iters);
+    api.set_test(1, 0, 0);
+    const double t1 = time_ms(be, g.gf, iters);
+
+    sched_result s0, s1;
+    run_sched(be, cpu, api, c, g, 0, SCHED_RESERVE, s0);
+    run_sched(be, cpu, api, c, g, 1, SCHED_RESERVE, s1);
+
+    char name[128];
+    snprintf(name, sizeof(name), "D%d NH%d %s n_kv %lld tok %d", c.D, c.NH, ggml_type_name(c.kt), (long long) c.n_kv, c.n_tok);
+    const double surv = fused.stats[0] > 0 ? (double) fused.stats[1]/(double) fused.stats[0]/c.K : 0.0;
+    printf("%-44s %5s %10.3f %10.3f %6.3fx %12.2f %12.2f %9.2f %5llu/%-5d %9.4f\n", name, fused.stats[3] > 0 ? "yes" : "no",
+            t0, t1, t1 > 0.0 ? t0/t1 : 0.0, s0.buf_size/1048576.0, s1.buf_size/1048576.0, surv,
+            (unsigned long long) fused.stats[2], c.n_tok*c.ns,
+            a.total > 0 ? 100.0*(double) (a.total - a.mismatched)/(double) a.total : 100.0);
+    fflush(stdout);
+    rows.push_back({ c.D, c.NH, c.kt, c.n_kv, c.n_tok, fused.stats[3] > 0, t0, t1 });
+    return true;
+}
+
+// causal prefill sweep: the batch is the last n_tok tokens of an n_kv context, K 2048, [lo, hi) mask, hinted top-k
 bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api & api, const int iters) {
-    struct shape { int D, NH; ggml_type kt; int64_t n_kv; int n_tok; };
-    std::vector<shape> shapes;
-    const auto add = [&](const int D, const int NH, const ggml_type kt, const std::vector<int64_t> & kvs, const std::vector<int> & toks) {
-        for (const int64_t n_kv : kvs) {
-            for (const int n_tok : toks) {
-                shapes.push_back({ D, NH, kt, n_kv, n_tok });
+    struct shape { int NH; ggml_type kt; };
+    const std::vector<shape>   sweep = { { 4, GGML_TYPE_Q8_0 }, { 4, GGML_TYPE_F16 }, { 32, GGML_TYPE_F16 }, { 64, GGML_TYPE_F16 } };
+    const std::vector<int64_t> kvs   = { 16384, 32768, 65536, 131072, 262144 };
+    const std::vector<int>     toks  = { 64, 256, 512 };
+
+    printf("min_kv(2048) = %d, top-k env: SELECT=%s HIST_DIRECT=%s TIE_KEY=%s\n", api.min_kv(2048), getenv("GGML_CUDA_TOPK_SELECT"),
+            getenv("GGML_CUDA_TOPK_HIST_DIRECT"), getenv("GGML_CUDA_TOPK_TIE_KEY"));
+    printf("%-44s %5s %10s %10s %7s %12s %12s %9s %11s %9s\n", "shape (K 2048, I32 mask, hinted)", "fused", "=0 ms", "=1 ms",
+            "speedup", "=0 buf MiB", "=1 buf MiB", "kept/K", "fb rows", "agree %");
+    std::vector<bench_row> rows;
+    bool ok = true;
+    for (const shape & sh : sweep) {
+        for (const int n_tok : toks) {
+            for (const int64_t n_kv : kvs) {
+                ok = bench_one(be, cpu, dev, api, iters, { 128, sh.NH, n_tok, 1, n_kv, 2048, sh.kt, 2, false, DIST_GAUSS }, rows) && ok;
             }
         }
-    };
-    add(128,  4, GGML_TYPE_Q8_0, { 65536, 131072, 262144 }, { 64, 256 });
-    add(128,  4, GGML_TYPE_F16,  { 65536, 131072, 262144 }, { 64, 256 });
-    add(128, 16, GGML_TYPE_Q8_0, { 65536, 131072, 262144 }, { 64, 256 });
-    add(128, 32, GGML_TYPE_F16,  { 65536, 131072, 262144 }, { 4, 64, 256 });
-    add(128, 64, GGML_TYPE_F16,  { 65536, 131072, 262144 }, { 4, 64, 256 });
-    add(256, 16, GGML_TYPE_F16,  { 65536, 131072 },         { 64 });
-
-    printf("%-44s %5s %10s %10s %7s %12s %12s %9s %9s %9s\n", "shape (K 2048, I32 mask)", "fused", "=0 ms", "=1 ms", "speedup",
-            "=0 buf MiB", "=1 buf MiB", "kept/K", "fb rows", "agree %");
-    for (const shape & sh : shapes) {
-        const test_case c = { sh.D, sh.NH, sh.n_tok, 1, sh.n_kv, 2048, sh.kt, 2, false, DIST_GAUSS };
-        host_data d;
-        gen_data(c, 99, d);
-        direct_graph g;
-        if (!build_direct(be, c, d, g)) {
-            printf("%s: could not build the graph\n", case_name(c).c_str());
-            return false;
-        }
-        run_result base, fused;
-        if (!run_direct(be, dev, api, g, 0, 0, 0, false, base) || !run_direct(be, dev, api, g, 1, 0, 0, false, fused)) {
-            printf("%s: compute failed\n", case_name(c).c_str());
-            return false;
-        }
-        const agree_result a = compare_to_base(c, fused, base, false);
-
-        api.set_test(0, 0, 0);
-        const double t0 = time_ms(be, g.gf, iters);
-        api.set_test(1, 0, 0);
-        const double t1 = time_ms(be, g.gf, iters);
-
-        sched_result s0, s1;
-        run_sched(be, cpu, api, c, g, 0, SCHED_RESERVE, s0);
-        run_sched(be, cpu, api, c, g, 1, SCHED_RESERVE, s1);
-
-        char name[128];
-        snprintf(name, sizeof(name), "D%d NH%d %s n_kv %lld tok %d", c.D, c.NH, ggml_type_name(c.kt), (long long) c.n_kv, c.n_tok);
-        const double surv = fused.stats[0] > 0 ? (double) fused.stats[1]/(double) fused.stats[0]/c.K : 0.0;
-        printf("%-44s %5s %10.3f %10.3f %6.2fx %12.2f %12.2f %9.2f %4llu/%-4d %9.4f\n", name, fused.stats[3] > 0 ? "yes" : "no",
-                t0, t1, t1 > 0.0 ? t0/t1 : 0.0, s0.buf_size/1048576.0, s1.buf_size/1048576.0, surv,
-                (unsigned long long) fused.stats[2], c.n_tok,
-                a.total > 0 ? 100.0*(double) (a.total - a.mismatched)/(double) a.total : 100.0);
-        fflush(stdout);
+    }
+    for (const int64_t n_kv : { (int64_t) 32768, (int64_t) 131072 }) {
+        ok = bench_one(be, cpu, dev, api, iters, { 128, 16, 256, 1, n_kv, 2048, GGML_TYPE_Q8_0, 2, false, DIST_GAUSS }, rows) && ok;
+        ok = bench_one(be, cpu, dev, api, iters, { 128,  4, 512, 1, n_kv, 2048, GGML_TYPE_Q4_0, 2, false, DIST_GAUSS }, rows) && ok;
+        ok = bench_one(be, cpu, dev, api, iters, { 128,  4, 512, 1, n_kv, 2048, GGML_TYPE_Q8_0, 2, true,  DIST_GAUSS }, rows) && ok;
     }
 
-    bool ok = true;
+    // per shape and batch: the smallest swept n_kv from which every larger swept n_kv is fused and at least as fast
+    printf("crossover (fused >= unfused from this n_kv up):\n");
+    for (const shape & sh : sweep) {
+        for (const int n_tok : toks) {
+            int64_t from = -1;
+            for (auto it = kvs.rbegin(); it != kvs.rend(); ++it) {
+                const bench_row * r = nullptr;
+                for (const bench_row & x : rows) {
+                    if (x.NH == sh.NH && x.kt == sh.kt && x.n_kv == *it && x.n_tok == n_tok) {
+                        r = &x;
+                    }
+                }
+                if (r == nullptr || !r->fused || r->t1 > r->t0) {
+                    break;
+                }
+                from = *it;
+            }
+            printf("  D128 NH%-2d %-4s tok %3d: %s%lld\n", sh.NH, ggml_type_name(sh.kt), n_tok, from < 0 ? "never (in the sweep) " : "",
+                    (long long) (from < 0 ? 0 : from));
+        }
+    }
+    fflush(stdout);
+
     ok = bench_reserve(be, cpu, api, { 128, 64, 2048, 1, 262144, 2048, GGML_TYPE_F16,  2, false, DIST_GAUSS }) && ok;
     ok = bench_reserve(be, cpu, api, { 128,  4, 2048, 1, 262144, 2048, GGML_TYPE_Q8_0, 2, false, DIST_GAUSS }) && ok;
     return ok;
@@ -704,6 +829,12 @@ int main(int argc, char ** argv) {
 
     // mode switches between runs of one graph must not replay a CUDA graph captured under the previous mode
     set_env("GGML_CUDA_DISABLE_GRAPHS", "1");
+    // the unfused top-k as the model presets run it (read once, at the first top-k)
+    for (const char * e : { "GGML_CUDA_TOPK_SELECT", "GGML_CUDA_TOPK_HIST_DIRECT", "GGML_CUDA_TOPK_TIE_KEY" }) {
+        if (getenv(e) == nullptr) {
+            set_env(e, "1");
+        }
+    }
 
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     if (reg == nullptr || ggml_backend_cuda_get_device_count() <= device) {
@@ -716,8 +847,9 @@ int main(int argc, char ** argv) {
     api.capture_test = (spt_capture_test_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_capture_test");
     api.device_ok    = (spt_device_ok_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_device_ok");
     api.min_tok      = (spt_min_tok_t)      ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_min_tok");
+    api.min_kv       = (spt_min_kv_t)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sparse_prethresh_min_kv");
     if (api.set_test == nullptr || api.get_stats == nullptr || api.capture_test == nullptr || api.device_ok == nullptr ||
-        api.min_tok == nullptr) {
+        api.min_tok == nullptr || api.min_kv == nullptr) {
         printf("SKIP: CUDA backend without the sparse pre-threshold test hooks\n");
         return 77;
     }

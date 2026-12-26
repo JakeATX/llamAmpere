@@ -226,7 +226,7 @@ R"ARCHJSON(
         {"env": "LLAMA_NANO_B1_PREFILL",          "off": "0", "legacy_off": true, "why": "Nano layer-major prefill (+190% 98K prefill, preserves decode MoE cache at ub 4096; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_B1_CKPT_IN_PASS",          "off": "0", "legacy_off": true, "why": "capture near-end prompt checkpoint (n_tokens - n_ubatch - 4) inside single B1 prefill pass (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "legacy_off": true, "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "GGML_CUDA_SPARSE_PRETHRESH",     "off": "0", "legacy_off": true, "why": "sm_80..sm_89 fused lightning indexer -> top-k: sampled pre-threshold + exact select, no n_kv x n_tok score matrix, n_tok >= 16/8/4 for 4/16/32+ heads (=2 checks every call; =0 or LLAMA_DEFAULTS=legacy off)"}
+        {"env": "GGML_CUDA_SPARSE_PRETHRESH",     "off": "0", "legacy_off": true, "why": "sm_80..sm_89 fused lightning indexer -> top-k: sampled pre-threshold + exact select, no n_kv x n_tok score matrix, int8 tensor-core scorer for q8_0/q4_0 keys, n_tok >= 16/8/4 for 4/16/32+ heads, n_kv >= max(16384, 8 k) (=2 checks every call; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "apply_env": [
         {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
@@ -314,7 +314,7 @@ R"ARCHJSON(
         {"env": "GGML_MOE_PF_YIELD",                  "off": "0",    "why": "yield prefetch copy stream cleanly between layer dispatches (default ON)"},
         {"env": "LLAMA_INK_STREAM_DIRECT",            "off": "0",    "why": "direct H2D streamed expert copies from page-locked host memory on small cards (default ON for qwen4exp)"},
         {"env": "LLAMA_MTP_KEEP_GPU",                 "off": "0",    "why": "keep MTP nextn layer on GPU under --cpu-moe / small-card fit (default ON)"},
-        {"env": "GGML_CUDA_SPARSE_PRETHRESH",         "off": "0",    "legacy_off": true, "why": "sm_80..sm_89 fused lightning indexer -> top-k: sampled pre-threshold + exact select, no n_kv x n_tok score matrix, n_tok >= 16/8/4 for 4/16/32+ heads (=2 checks every call; =0 or LLAMA_DEFAULTS=legacy off)"}
+        {"env": "GGML_CUDA_SPARSE_PRETHRESH",         "off": "0",    "legacy_off": true, "why": "sm_80..sm_89 fused lightning indexer -> top-k: sampled pre-threshold + exact select, no n_kv x n_tok score matrix, int8 tensor-core scorer for q8_0/q4_0 keys, n_tok >= 16/8/4 for 4/16/32+ heads, n_kv >= max(16384, 8 k) (=2 checks every call; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "env_exceptions": [
         {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "MTPSHORT",
