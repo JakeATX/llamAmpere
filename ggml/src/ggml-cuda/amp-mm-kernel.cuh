@@ -163,16 +163,23 @@ struct amp_mm_args {
 struct amp_mm_all {
     static constexpr bool ids = false;
     static constexpr int  glu = 0;
+    static constexpr bool f16 = false;
+    static constexpr bool chunks = false;
+    static constexpr bool pair = false; // amp-mm2-kernel.cuh, pair_args
 };
-enum { AMP_MX_PRODUCT = 0, AMP_MX_CHUNKS = 1, AMP_MX_GLU = 2, AMP_MX_CHUNKS_D4 = 3 };
+enum { AMP_MX_PRODUCT = 0, AMP_MX_CHUNKS = 1, AMP_MX_GLU = 2, AMP_MX_CHUNKS_D4 = 3, AMP_MX_PRODUCT_F16 = 4 };
 // OUT: AMP_MX_PRODUCT: the product with x. Else x and x2 are the gate and up weights and the launch computes silu(gate)*up; dst takes the gate product on
 // the way. AMP_MX_CHUNKS: the result goes to act as the 8-bit activation of the next mat-mul, AMP_MX_GLU: to act as F32.
+// AMP_MX_PRODUCT_F16: the product divided by AMP_MX_F16_DIV as F16, for the sum over the experts behind it (amp-mx.cu)
 // AMP_MX_CHUNKS_D4: as CHUNKS for a next mat-mul with Q6_K or Q8_0 weights, F32 scales without sums instead of F16 scales with d*sum
+static constexpr float AMP_MX_F16_DIV = 16.0f;
 template <int OUT> struct amp_mm_experts {
     static constexpr bool ids = true;
-    static constexpr int  glu = OUT;
+    static constexpr bool f16 = OUT == AMP_MX_PRODUCT_F16;
+    static constexpr int  glu = f16 ? 0 : OUT;
     static constexpr bool d4  = OUT == AMP_MX_CHUNKS_D4;
     static constexpr bool chunks = OUT == AMP_MX_CHUNKS || d4;
+    static constexpr bool pair = false;
     const int * n_tiles;
     const int * tiles;  // [n_tiles][2]: active expert, its first column
     const int * exps;   // number of an active expert
@@ -183,6 +190,7 @@ template <int OUT> struct amp_mm_experts {
     const char * x2;
     char *      act;    // chunks [m/128][n_act] or F32 [n_act][m]
     int         n_act;
+    bool        gate16; // chunks: the gate product lies in dst as F16
 };
 
 template <typename E>
@@ -191,6 +199,21 @@ AMP_MM_FN int amp_mm_result_row(const E & e, const int i, const int n) { // of e
         return e.cols[i];
     } else {
         return n;
+    }
+}
+
+template <typename E>
+AMP_MM_FN void amp_mm_store(const E & e, const amp_mm_args & a, const size_t at, const float v) {
+    if constexpr (E::chunks) {
+        if (e.gate16) { // silu takes the bound 65504 and anything above it for the same
+            reinterpret_cast<half *>(a.dst)[at] = __float2half(fminf(fmaxf(v, -65504.0f), 65504.0f));
+            return;
+        }
+    }
+    if constexpr (E::f16) {
+        reinterpret_cast<half *>(a.dst)[at] = __float2half(fminf(fmaxf(v*(1.0f/AMP_MX_F16_DIV), -65504.0f), 65504.0f)); // no inf
+    } else {
+        a.dst[at] = v;
     }
 }
 
@@ -206,10 +229,11 @@ AMP_MM_FN void amp_mx_glu(const float (&sum)[2][8][4], const amp_mm_args & a, co
             const int     cc   = c0 + 8*j + 2*q + l1;
             const size_t  row  = (size_t) co[cc]*a.ld + m0 + 32*w + g;
             const float * gate = a.dst + row;
+            const half  * gate16 = (const half *) a.dst + row;
             float v[4], am = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float x = gate[8*i];
+                const float x = E::chunks && e.gate16 ? __half2float(gate16[8*i]) : gate[8*i];
                 v[i] = (x/(1.0f + expf(-x)))*sum[i >> 1][j][2*(i & 1) + l1];
                 am = fmaxf(am, fabsf(v[i]));
             }
@@ -522,7 +546,7 @@ static __global__ void amp_mm_kernel(const amp_mm_args a, const E e) {
                     const int r = w*32 + 16*t + g + 8*(l >> 1);
                     const int c = 8*NJ*cg + 8*j + 2*q + (l & 1);
                     if (r < nrow && c < nc) {
-                        a.dst[(size_t) amp_mm_result_row(e, o + c, n0 + c)*a.ld + m0 + r] = sum[t][j][l];
+                        amp_mm_store(e, a, (size_t) amp_mm_result_row(e, o + c, n0 + c)*a.ld + m0 + r, sum[t][j][l]);
                     }
                 }
             }

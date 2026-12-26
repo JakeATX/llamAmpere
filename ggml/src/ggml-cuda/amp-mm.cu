@@ -20,6 +20,11 @@ static int amp_mm_min_cols() {
     return value;
 }
 
+int ggml_cuda_amp_mm_min_cols(const int device) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890 ? amp_mm_min_cols() : 0;
+}
+
 template <typename T>
 static void amp_mm_launch(const amp_mm_args & a, cudaStream_t stream) {
     const size_t smem = sizeof(amp_mm_shared<T>) + amp_mm_shared<T>::extra;
@@ -31,9 +36,8 @@ static void amp_mm_launch(const amp_mm_args & a, cudaStream_t stream) {
 }
 
 bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mm & p, cudaStream_t stream) {
-    const int min_cols = amp_mm_min_cols();
-    const int cc       = ggml_cuda_info().devices[ctx.device].cc;
-    if (min_cols == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890) {
+    const int min_cols = ggml_cuda_amp_mm_min_cols(ctx.device);
+    if (min_cols == 0) {
         return false;
     }
     const bool conv = p.type == GGML_TYPE_Q6_K || p.type == GGML_TYPE_Q8_0; // blocks of an even number of bytes, only the two-group kernel reads them

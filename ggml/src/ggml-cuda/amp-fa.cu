@@ -2,6 +2,7 @@
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
 #include "amp-fa8.cuh"
+#include "amp-fa-act.cuh"
 #include "mmvq.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
@@ -101,6 +102,38 @@ static bool amp_fa_i8() {
         return e && atoi(e) != 0;
     }();
     return on;
+}
+
+static thread_local ggml_cuda_fa_act_want * amp_fa_wanted = nullptr;
+
+bool ggml_cuda_fa_act_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_ACT"); // off until measured
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+void ggml_cuda_fa_act_ask(ggml_cuda_fa_act_want * want) {
+    amp_fa_wanted = want;
+}
+
+amp_fa_act ggml_cuda_fa_act_part(const void * dst, const int64_t D, const int64_t heads, const int64_t rows, const size_t nb_head, const size_t nb_row) {
+    ggml_cuda_fa_act_want * w = amp_fa_wanted;
+    const ptrdiff_t off = w ? (const char *) dst - w->dst : -1;
+    const ptrdiff_t nb  = w ? w->K*(ptrdiff_t) sizeof(float) : 0;
+    if (off < 0 || off >= nb*w->rows || D % 128 != 0 || nb_head != D*sizeof(float) || nb_row != (size_t) nb) {
+        return {};
+    }
+    const int64_t row = off/nb, at = off%nb/(ptrdiff_t) sizeof(float); // first row, first value of the row
+    if (at % 128 != 0 || off % (128*(ptrdiff_t) sizeof(float)) != 0 || at + heads*D > w->K || row + rows > w->rows) {
+        return {};
+    }
+    amp_fa_act a = w->act;
+    a.row0   = row;
+    a.chunk0 = (int) (at/128);
+    w->done += heads*D*rows;
+    return a;
 }
 
 struct amp_fa_mask {
@@ -297,6 +330,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.gqa   = (int) (H/Hkv);
         a.scale = scale;
         a.sinks = sinks ? (const float *) sinks->data : nullptr;
+        a.act   = i8 ? amp_fa_act{} : ggml_cuda_fa_act_part(a.dst, D, H, T, dst->nb[1], dst->nb[2]);
         const amp_fa_mask m = { M, s };
         if (i8) {
             D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);

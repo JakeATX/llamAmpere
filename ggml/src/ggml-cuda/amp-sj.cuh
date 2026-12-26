@@ -20,5 +20,14 @@ struct ggml_cuda_amp_sj_run {
 bool ggml_cuda_amp_sj_on(int device);
 // whether the kernel takes this run (shapes, types and layouts; the caller has checked how the nodes hang together)
 bool ggml_cuda_amp_sj_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_run & run);
+// Heads of 256 or 512 (a record holds one KV head, the attention node rotates by itself): the same launch for a node with one query per head, up to 8 query
+// heads per KV head; heads of 512 also with up to 8 tokens. GGML_CUDA_AMP_SJ_WIDE turns it on: 1 = heads of 256, 2 = heads of 512, 4 = 512 with several tokens,
+// 7 = all; false: not taken
+bool ggml_cuda_amp_sj_wide_on(int device);
+bool ggml_cuda_amp_sj_wide_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// The nodes of up to 8 users in one launch; out: the values of fa[0], those of fa[1] behind them and so on
+bool ggml_cuda_amp_sj_wide_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * const * fa, int users);
+void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * const * fa, int users, ggml_tensor * out, char * act, size_t act_stride,
+        const ggml_cuda_amp_pf & pf);
 // act: where the 8-bit activation of dst goes, one per token act_stride bytes apart, or nullptr
 void ggml_cuda_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_run & run, char * act, size_t act_stride, const ggml_cuda_amp_pf & pf);

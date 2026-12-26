@@ -28,6 +28,7 @@
 #include "kv-tier-buf.cuh"
 #include "inkattn.cuh"
 #include "amp-attn.cuh"
+#include "amp-sj.cuh"
 #include "amp-fa.cuh"
 #include "fattn-q8-tc.cuh"
 #include "fattn-q8-verify.cuh"
@@ -5513,6 +5514,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     } tilerot_guard;
     if (tilerot_guard.owner) {
         ggml_cuda_fa_tilerot_root = dst;
+    }
+    if (dst->src[6] != nullptr && ggml_cuda_amp_sj_wide_try(ctx, dst)) {
+        return;
     }
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them
     if (ggml_flash_attn_ext_is_inkrel(dst)) {

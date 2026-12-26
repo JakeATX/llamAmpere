@@ -1,6 +1,7 @@
 // See amp-mx.cuh
 #include "amp-mx.cuh"
 #include "amp-mm2-kernel.cuh"
+#include "amp-mm.cuh"
 #include "amp-mm2.cuh"
 #include "ggml-defaults.h"
 #include "moe-prefill-var.cuh"
@@ -17,6 +18,14 @@ static bool amp_mx_on(const int cc) {
         return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     return on && ggml_cuda_moe_prefill_var_enabled() && ampere_mma_available(cc) && cc >= 800 && cc < 890;
+}
+
+static int amp_mx_f16() { // see amp-mx.cuh
+    static const int bits = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MX_F16");
+        return e ? atoi(e) : 0; // off until measured
+    }();
+    return bits;
 }
 
 static bool amp_mx_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -63,7 +72,7 @@ static bool amp_mx_ready(const ggml_backend_cuda_context & ctx) {
 }
 
 template <typename T, int OUT>
-static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const ggml_cuda_moe_route & r, cudaStream_t stream) {
+static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const ggml_cuda_moe_route & r, cudaStream_t stream, const int from) { // from: first kind of tile
     typedef amp_mm_experts<OUT> E;
     const int mt = (a.m + 127)/128;
     e.exps = r.exps;
@@ -71,7 +80,7 @@ static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const gg
     e.rows = r.rows;
     e.cols = r.cols;
     static_assert(AMP_MM_ROWS == 128 && amp_mm2::ROWS == 128 && AMP_MM_COLS == 64 && amp_mm2::COLS == 128, "tiles of the map");
-    for (int b = 0; b < 3; ++b) {
+    for (int b = from; b < 3; ++b) {
         e.n_tiles = r.hdr + 1 + b;
         e.tiles   = r.tiles[b];
         const dim3 grid((uint32_t) mt*r.max_tiles[b], 1, 1); // blocks beyond the tiles of the map return at once
@@ -96,12 +105,12 @@ static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const gg
 }
 
 template <int OUT>
-static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const amp_mm_experts<OUT> & e, const ggml_cuda_moe_route & r, cudaStream_t stream) {
+static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const amp_mm_experts<OUT> & e, const ggml_cuda_moe_route & r, cudaStream_t stream, const int from = 0) {
     switch (type) {
-        case GGML_TYPE_Q4_K: amp_mx_launch<amp_mm_q4_k,   OUT>(a, e, r, stream); break;
-        case GGML_TYPE_Q5_K: amp_mx_launch<amp_mm_q5_k,   OUT>(a, e, r, stream); break;
-        case GGML_TYPE_Q6_K: amp_mx_launch<amp_mm2::q6_k, OUT>(a, e, r, stream); break;
-        default:             amp_mx_launch<amp_mm2::q8_0, OUT>(a, e, r, stream); break;
+        case GGML_TYPE_Q4_K: amp_mx_launch<amp_mm_q4_k,   OUT>(a, e, r, stream, from); break;
+        case GGML_TYPE_Q5_K: amp_mx_launch<amp_mm_q5_k,   OUT>(a, e, r, stream, from); break;
+        case GGML_TYPE_Q6_K: amp_mx_launch<amp_mm2::q6_k, OUT>(a, e, r, stream, from); break;
+        default:             amp_mx_launch<amp_mm2::q8_0, OUT>(a, e, r, stream, from); break;
     }
 }
 
@@ -126,17 +135,58 @@ static const char * amp_mx_activation(ggml_backend_cuda_context & ctx, const ggm
     if (ggml_cuda_prefill_mmq_take(ctx, x, rows, (int) K, K, (int) mmq_get_q8_1_ds_layout(w->type), false, y)) {
         return y;
     }
+    ggml_cuda_prefill_assert_not_skipped(ctx, x);
     buf.alloc((size_t) (K/128)*rows*AMP_MM_YCHUNK);
     quantize_mmq_q8_1_cuda((const float *) x->data, nullptr, buf.get(), w->type, K, K, K*rows, K*rows, K, rows, 1, 1, ctx.stream());
     return buf.get();
 }
 
-static void amp_mx_down(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const char * y, const ggml_cuda_moe_route & r) {
+bool ggml_cuda_amp_mx_sum_on() {
+    return (amp_mx_f16() & 1) != 0;
+}
+
+// Sum of the experts' products of a token, y = AMP_MX_F16_DIV*sum over e of w[e]*x[e], in the order of the F32 kernels. A thread owns 8 values
+static __global__ void amp_mx_sum_f16(const half * x, const float * weights, float * y, const int M, const int n_used) {
+    const int64_t t = blockIdx.x;
+    const int     m = 8*(blockIdx.y*blockDim.x + threadIdx.x);
+    if (m >= M) {
+        return;
+    }
+    float sum[8] = {};
+    const half *  p = x + t*n_used*M + m;
+    const float * w = weights + t*n_used;
+    for (int e = 0; e < n_used; ++e) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(p + (int64_t) e*M);
+        const float f = w[e]*AMP_MX_F16_DIV;
+        const uint32_t u[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sum[2*i]     += f*amp_mm_half0(u[i]);
+            sum[2*i + 1] += f*amp_mm_half1(u[i]);
+        }
+    }
+    float4 * const o = reinterpret_cast<float4 *>(y + t*M + m);
+    o[0] = make_float4(sum[0], sum[1], sum[2], sum[3]);
+    o[1] = make_float4(sum[4], sum[5], sum[6], sum[7]);
+}
+
+static void amp_mx_down(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const char * y, const ggml_cuda_moe_route & r, const ggml_cuda_amp_mx_sum * sum) {
     const ggml_tensor * w = dst->src[0];
-    ggml_cuda_moe_route_zero_skipped(r, dst->src[2], (int) w->ne[2], (int) w->ne[1], (float *) dst->data, ctx.stream());
+    const int M = (int) w->ne[1];
+    const amp_mm_args a = amp_mx_args(w, y, dst->src[1]->ne[1]*dst->src[1]->ne[2], (float *) dst->data);
+    ggml_cuda_moe_route_zero_skipped(r, dst->src[2], (int) w->ne[2], sum ? M/2 : M, (float *) dst->data, ctx.stream()); // F16: two values per float
+    if (sum) {
+        amp_mm_experts<AMP_MX_PRODUCT_F16> e{};
+        e.nb2 = w->nb[2];
+        amp_mx_run(w->type, a, e, r, ctx.stream());
+        amp_mx_sum_f16<<<dim3((uint32_t) dst->ne[2], (M + 2047)/2048, 1), 256, 0, ctx.stream()>>>((const half *) dst->data, (const float *) sum->weights->data,
+                (float *) sum->dst->data, M, (int) dst->ne[1]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     amp_mm_experts<AMP_MX_PRODUCT> e{};
     e.nb2 = w->nb[2];
-    amp_mx_run(w->type, amp_mx_args(w, y, dst->src[1]->ne[1]*dst->src[1]->ne[2], (float *) dst->data), e, r, ctx.stream());
+    amp_mx_run(w->type, a, e, r, ctx.stream());
 }
 
 static void amp_mx_log(const ggml_tensor * w, const int64_t n_tok, const int nodes) {
@@ -144,11 +194,11 @@ static void amp_mx_log(const ggml_tensor * w, const int64_t n_tok, const int nod
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MX] tensor-core prompt mat-muls by experts (first: %s, K %d, %d rows, %d experts, %d tokens, %s); GGML_CUDA_AMP_MX=0 turns them off\n",
                 ggml_type_name(w->type), (int) w->ne[0], (int) w->ne[1], (int) w->ne[2], (int) n_tok,
-                nodes == 4 ? "gate, up, SwiGLU, down" : nodes == 3 ? "gate, up, SwiGLU" : "one mat-mul");
+                nodes == 5 ? "gate, up, SwiGLU, down and sum with F16 between them" : nodes == 4 ? "gate, up, SwiGLU, down" : nodes == 3 ? "gate, up, SwiGLU" : "one mat-mul");
     }
 }
 
-int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, amp_mx_is_local_fn is_local) {
+int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cuda_amp_mx_sum & sum, amp_mx_is_local_fn is_local) {
     if (i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !amp_mx_type(cgraph->nodes[i]->src[0]->type) || !amp_mx_ready(ctx)) {
         return 0;
     }
@@ -182,6 +232,11 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
         down = nullptr;
     }
 
+    // the caller has checked that the sum is the only reader of the down projection
+    const bool with_sum = down && sum.dst && down->ne[0] % 128 == 0 && is_local(ctx, sum.weights) && is_local(ctx, sum.dst) &&
+        ((uintptr_t) down->data | (uintptr_t) sum.dst->data) % 16 == 0 && !amp_mx_overlap(down, sum.weights) && !amp_mx_overlap(down, sum.dst) &&
+        !amp_mx_overlap(gate, sum.weights) && !amp_mx_overlap(sum.dst, sum.weights);
+
     ggml_cuda_moe_route r{};
     if (!ggml_cuda_moe_route_get(ctx, ids, 1, (int) wg->ne[2], r)) {
         return 0;
@@ -192,12 +247,30 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
     const amp_mm_args a = amp_mx_args(wg, amp_mx_activation(ctx, wg, x, y), x->ne[2], (float *) gate->data);
     if (down) {
         act.alloc((size_t) (M/128)*n_act*AMP_MM_YCHUNK);
+        const bool pair = (ggml_cuda_amp_mm_pair() & 2) != 0; // the full tiles
+        if (pair) {
+            amp_mm2::pair_experts e{};
+            e.x2      = (const char *) wu->data;
+            e.act     = act.get();
+            e.op      = GGML_GLU_OP_SWIGLU;
+            e.d4      = mmq_get_q8_1_ds_layout(down->src[0]->type) == MMQ_Q8_1_DS_LAYOUT_D4;
+            e.n_tiles = r.hdr + 1;
+            e.tiles   = r.tiles[0];
+            e.exps    = r.exps;
+            e.off     = r.off;
+            e.rows    = r.rows;
+            e.cols    = r.cols;
+            e.nb2     = wg->nb[2];
+            e.n_act   = (int) n_act;
+            ggml_cuda_amp_mm_pair_experts(wg->type, a, e, (uint32_t) (M/64)*r.max_tiles[0], stream);
+        }
         const auto gate_up = [&](auto e) {
             e.nb2   = wg->nb[2];
             e.x2    = (const char *) wu->data;
             e.act   = act.get();
             e.n_act = (int) n_act;
-            amp_mx_run(wg->type, a, e, r, stream);
+            e.gate16 = (amp_mx_f16() & 2) != 0;
+            amp_mx_run(wg->type, a, e, r, stream, pair ? 1 : 0);
         };
         const ggml_type td = down->src[0]->type;
         if (td == GGML_TYPE_Q6_K || td == GGML_TYPE_Q8_0) {
@@ -206,7 +279,7 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
             gate_up(amp_mm_experts<AMP_MX_CHUNKS>{});
         }
         r.rows = r.cols;
-        amp_mx_down(ctx, down, act.get(), r);
+        amp_mx_down(ctx, down, act.get(), r, with_sum ? &sum : nullptr);
     } else {
         ggml_cuda_moe_route_zero_skipped(r, ids, (int) wg->ne[2], (int) M, (float *) glu->data, stream);
         amp_mm_experts<AMP_MX_GLU> e{};
@@ -216,8 +289,8 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
         e.n_act = (int) n_act;
         amp_mx_run(wg->type, a, e, r, stream);
     }
-    amp_mx_log(wg, ids->ne[1], down ? 4 : 3);
-    return down ? 3 : 2;
+    amp_mx_log(wg, ids->ne[1], with_sum ? 5 : down ? 4 : 3);
+    return with_sum ? 3 + sum.nodes : down ? 3 : 2;
 }
 
 bool ggml_cuda_amp_mx_reads_q8(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, amp_mx_is_local_fn is_local) {
@@ -234,7 +307,7 @@ bool ggml_cuda_amp_mx_try(ggml_backend_cuda_context & ctx, const ggml_tensor * d
         return false;
     }
     ggml_cuda_pool_alloc<char> y(ctx.pool());
-    amp_mx_down(ctx, dst, amp_mx_activation(ctx, dst->src[0], dst->src[1], y), r);
+    amp_mx_down(ctx, dst, amp_mx_activation(ctx, dst->src[0], dst->src[1], y), r, nullptr);
     amp_mx_log(dst->src[0], dst->src[2]->ne[1], 1);
     return true;
 }

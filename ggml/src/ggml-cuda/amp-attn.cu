@@ -80,6 +80,21 @@ void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x
     t_amp_attn_next = { dst, next_x, fmt };
 }
 
+void ggml_cuda_amp_attn_take(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, char *& act, size_t & act_stride, ggml_cuda_amp_pf & pf) {
+    const amp_attn_next     next = t_amp_attn_next;
+    const amp_attn_prefetch pre  = t_amp_attn_prefetch;
+    t_amp_attn_next     = {};
+    t_amp_attn_prefetch = {};
+    if (pre.dst == dst) {
+        pf = pre.pf;
+    }
+    const int64_t K = dst->ne[0]*dst->ne[1];
+    if (next.dst == dst && next.fmt == GGML_CUDA_AMP_FMT_K64 && next.next_x->data == dst->data && next.next_x->ne[0] == K && ggml_nelements(next.next_x) == ggml_nelements(dst)) {
+        act        = ggml_cuda_amp_act_claim(ctx, next.next_x, next.fmt);
+        act_stride = ggml_cuda_amp_act_bytes(next.fmt, K);
+    }
+}
+
 static int amp_attn_blocks(const int64_t heads) {
     return (int) std::min<int64_t>(std::max<int64_t>((40 + heads/2)/heads, 1), AMP_ATTN_BLOCKS);
 }

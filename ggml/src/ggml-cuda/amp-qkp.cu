@@ -14,42 +14,6 @@ struct amp_qkp_args {
 static constexpr int AMP_QKP_WARPS = 4;
 static constexpr int AMP_QKP_HEADS = 8; // of a warp, on one token
 
-static __device__ __forceinline__ void amp_qkp_angle(const ggml_cuda_amp_qkp_rows & a, const int tok, const int pair, float & c, float & s) {
-    int at = tok;
-    if (a.mode >= 2) { // as rope_multi
-        const int sector = pair % (a.sec[0] + a.sec[1] + a.sec[2] + a.sec[3]);
-        int axis = 3;
-        if (a.mode == 3) {
-            if (sector % 3 == 1 && sector < 3*a.sec[1]) {
-                axis = 1;
-            } else if (sector % 3 == 2 && sector < 3*a.sec[2]) {
-                axis = 2;
-            } else if (sector % 3 == 0 && sector < 3*a.sec[0]) {
-                axis = 0;
-            }
-        } else if (sector < a.sec[0]) {
-            axis = 0;
-        } else if (sector < a.sec[0] + a.sec[1]) {
-            axis = 1;
-        } else if (sector < a.sec[0] + a.sec[1] + a.sec[2]) {
-            axis = 2;
-        }
-        at += axis*a.n;
-    }
-    const float base   = a.pos[at]*powf(a.theta_scale, (float) pair);
-    const float extrap = a.freq_factors ? base/a.freq_factors[pair] : base;
-    const float interp = a.freq_scale*extrap;
-    float theta = interp, mscale = a.attn_factor;
-    if (a.ext_factor != 0.0f) {
-        const float y   = (pair - a.corr0)/max(0.001f, a.corr1 - a.corr0);
-        const float mix = (1.0f - min(1.0f, max(0.0f, y)))*a.ext_factor;
-        theta   = interp*(1 - mix) + extrap*mix;
-        mscale *= 1.0f + 0.1f*logf(1.0f/a.freq_scale);
-    }
-    c = cosf(theta)*mscale;
-    s = sinf(theta)*mscale;
-}
-
 // 2N values of a row per lane: v0 and v1 are the halves of N pairs. Whole vectors, so the 32 lanes read or write neighbouring bytes
 template <int N>
 static __device__ __forceinline__ void amp_qkp_load(const float * row, const bool apart, const int half_d, float (&v0)[N], float (&v1)[N]) {

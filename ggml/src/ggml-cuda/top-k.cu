@@ -10,6 +10,7 @@
 #include "qsa-prefill-tc.cuh"
 #include "topk-hist-direct.cuh"
 #include "topk-bisect.cuh"
+#include "amp-vtopk.cuh"
 #include "ggml-defaults.h"
 #include "fast-topk-sample.cuh"
 
@@ -1470,6 +1471,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     if (ggml_cuda_topk_bisect_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
+    if (ctx.curr_stream_no == 0 && ctx.router_f32_done && ctx.device == ggml_cuda_get_device() && ggml_cuda_amp_vtopk_takes(ctx.device, dst)) {
+        ggml_cuda_amp_vtopk_rows r = {};
+        r.n     = (int) nrows;
+        r.ncols = (int) ncols;
+        r.k     = (int) k;
+        for (int i = 0; i < r.n; ++i) {
+            r.x[i]   = src0_d + i*ncols;
+            r.ids[i] = dst_d + i*k;
+        }
+        ggml_cuda_amp_vtopk_run(ctx, r);
         return;
     }
 

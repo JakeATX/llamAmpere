@@ -11,6 +11,8 @@
 // exponent is one ex2 per value. P is stored times 2^15: that uses the range of F16 (largest 65504), values down to 2^-29 of the row maximum
 // stay normal numbers. GA10x cards as sold add in F32 at half the rate of F16: for them SUMS picks F16 sums over short ranges, see below.
 
+#include "pf-q8-emit.cuh"
+
 #include <cstdint>
 #include <type_traits>
 
@@ -35,6 +37,7 @@ struct amp_fa_args {
     const float   * q_scale; // amp-fa8-kernel.cuh, Q and K are rows of D 8-bit values: [n_q, heads], with scale log2(e)
     const float   * k_scale; // [n_kv, heads of K]
     const float   * k_bias;  // [n_kv, heads], added to the product
+    amp_fa_act      act;     // y set: the result as 8-bit rows of the mat-mul that reads it, dst is not written
 };
 
 namespace amp_fa {
@@ -437,6 +440,21 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             if (!whole && t == 0) {
                 a.part_ml[pr] = make_float2(u ? m1 : m0, u ? l1 : l0);
             }
+            if constexpr (D % 128 == 0) {
+                if (whole && a.act.y) {
+                    float v[D/8][2];
+#pragma unroll
+                    for (int i = 0; i < D/8; ++i) {
+                        v[i][0] = O[i][2*u + 0]*f;
+                        v[i][1] = O[i][2*u + 1]*f;
+                    }
+                    const int c = h*(D/128);
+                    a.act.layout == PF_Q8_D2S6 ? amp_fa_emit4<D, PF_Q8_D2S6>(a.act, q + 8*u, c, v, t) :
+                    a.act.layout == PF_Q8_DS4  ? amp_fa_emit4<D, PF_Q8_DS4> (a.act, q + 8*u, c, v, t) :
+                                                 amp_fa_emit4<D, PF_Q8_D4>  (a.act, q + 8*u, c, v, t);
+                    continue;
+                }
+            }
 #pragma unroll
             for (int i = 0; i < D/8; ++i) {
                 *(float2 *) (o + i*8) = make_float2(O[i][2*u + 0]*f, O[i][2*u + 1]*f);
@@ -475,6 +493,26 @@ static __global__ void amp_fa_merge(const amp_fa_args a, const int heads) {
         }
     }
     const float f = l > 0.0f ? 1.0f/(l + amp_fa::sink_p(a, (int) (row % heads), m)) : 0.0f;
+    if constexpr (D % 128 == 0) {
+        if (a.act.y) { // from value 32 i + lane to four neighbours per lane
+            const int lane = threadIdx.x;
+#pragma unroll
+            for (int b = 0; b < D/128; ++b) {
+                float v[4];
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float x = __shfl_sync(0xFFFFFFFFu, o[4*b + i], (4*lane + n) & 31);
+                        v[n] = i == 0 || lane/8 == i ? x : v[n];
+                    }
+                    v[n] *= f;
+                }
+                amp_fa_emit(a.act, row / heads, (int) (row % heads)*(D/128) + b, v, lane);
+            }
+            return;
+        }
+    }
     float * d = a.dst + (row / heads)*a.dst_q + (row % heads)*a.dst_h + threadIdx.x;
 #pragma unroll
     for (int i = 0; i < D/32; ++i) {

@@ -7,4 +7,6 @@ struct amp_mm_args;
 // Q8_0 and Q6_K weights as 8-bit values in shared memory: GGML_CUDA_AMP_MM8 = 0 off, 1 only Q8_0, 2 only Q6_K, 3 both (default). Q8_0 is exact. Q6_K gets
 // one scale per 32 values instead of 16, which adds about 4% to the noise of the format
 bool ggml_cuda_amp_mm8(ggml_type type);
+// Weights of this type, m rows and n columns in this many blocks: the kernel is on, has the type, and the launch fills the card
+bool ggml_cuda_amp_mm2_takes(int device, ggml_type type, int64_t m, int64_t n, size_t nbx, int64_t blocks);
 bool ggml_cuda_amp_mm2_launch(int device, ggml_type type, amp_mm_args a, cudaStream_t stream);

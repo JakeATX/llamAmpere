@@ -1,0 +1,64 @@
+// see amp-norm.cuh
+#include "amp-norm.cuh"
+#include "amp-attn.cuh"
+#include "amp-norm-kernel.cuh"
+#include "ggml-impl.h"
+
+#include <atomic>
+#include <cstdlib>
+
+int ggml_cuda_amp_norm_mode(const int device) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_AMP_NORM"); // off until measured
+        return e && e[0] ? atoi(e) : 0;
+    }();
+    return ggml_cuda_amp_mv_on(device) ? mode : 0;
+}
+
+bool ggml_cuda_amp_norm_takes(const ggml_cuda_amp_fmt fmt, const int64_t K, const int64_t n) {
+    return n >= 1 && n <= 8 && K >= 1024 && K <= 8*1024 && fmt != GGML_CUDA_AMP_FMT_NONE && fmt != GGML_CUDA_AMP_FMT_F16 && ggml_cuda_amp_norm_fits(K, fmt);
+}
+
+template <int fmt, bool POST>
+static void amp_norm_launch(const amp_norm_args & a, const int64_t n, cudaStream_t stream) {
+    constexpr int NT = AMP_NORM_NT;
+    const ggml_cuda_kernel_launch_params lp(dim3(a.nb + (uint32_t) ((a.pf.lines + NT*n - 1)/(NT*n)), n, 1), dim3(NT, 1, 1), 0, stream);
+    switch ((a.nb + 1)/2) {
+        case 1:  ggml_cuda_kernel_launch(amp_norm_kernel<2, fmt, POST>, lp, a); break;
+        case 2:  ggml_cuda_kernel_launch(amp_norm_kernel<4, fmt, POST>, lp, a); break;
+        case 3:  ggml_cuda_kernel_launch(amp_norm_kernel<6, fmt, POST>, lp, a); break;
+        default: ggml_cuda_kernel_launch(amp_norm_kernel<8, fmt, POST>, lp, a); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool POST>
+static void amp_norm_fmt(const ggml_cuda_amp_fmt fmt, const amp_norm_args & a, const int64_t n, cudaStream_t stream) {
+    switch (fmt) {
+        case GGML_CUDA_AMP_FMT_K64:    amp_norm_launch<GGML_CUDA_AMP_FMT_K64,    POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_B34:    amp_norm_launch<GGML_CUDA_AMP_FMT_B34,    POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_IQ32:   amp_norm_launch<GGML_CUDA_AMP_FMT_IQ32,   POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_N18_LH: amp_norm_launch<GGML_CUDA_AMP_FMT_N18_LH, POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_N18_IL: amp_norm_launch<GGML_CUDA_AMP_FMT_N18_IL, POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_K128:   amp_norm_launch<GGML_CUDA_AMP_FMT_K128,   POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_B32:    amp_norm_launch<GGML_CUDA_AMP_FMT_B32,    POST>(a, n, stream); break;
+        default: GGML_ABORT("amp-norm: no layout");
+    }
+}
+
+void ggml_cuda_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_norm_post & post, const float * x, const float * gamma, const float eps, float * dst, char * act,
+        const ggml_cuda_amp_fmt fmt, const int64_t K, const int64_t n, const bool meet) {
+    GGML_ASSERT(ggml_cuda_amp_norm_takes(fmt, K, n));
+    const amp_norm_args a = { post.o, post.gamma, post.eps, post.res, post.scale, post.h, x, gamma, eps, dst, act, ggml_cuda_amp_act_bytes(fmt, K),
+        meet ? ggml_cuda_amp_attn_counters(ctx) : nullptr, (int) K, (int) ((K/4 + AMP_NORM_NT - 1)/AMP_NORM_NT), ggml_cuda_amp_pf_take() };
+    if (post.o) {
+        amp_norm_fmt<true>(fmt, a, n, ctx.stream());
+    } else {
+        amp_norm_fmt<false>(fmt, a, n, ctx.stream());
+    }
+    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!logged[post.o != nullptr].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_NORM] %snorm and activation of a row spread over %d blocks (first: %d values, %d row(s)%s); GGML_CUDA_AMP_NORM=0 turns it off\n",
+                post.o ? "norm behind a layer, residual, " : "", a.nb, (int) K, (int) n, meet ? ", blocks meet before they store" : "");
+    }
+}

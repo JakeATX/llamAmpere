@@ -11,7 +11,7 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
-#include "ggml-sjkvarn.h"
+#include "ggml-sjkvarn-fp32.h"
 #include "ggml-quants.h"
 #include "ggml-backend.h"
 #include "llama.h"
@@ -798,7 +798,7 @@ static int run_tq6_seal() {
         for (int g = first; g < first + count; ++g) {
             const int row = dynamic ? S + (g*G)%cap : g*G;
             for (int h = 0; h < hkv; ++h) {
-                ggml_sj_kvarn::seal_group(kref.data() + row*width + h*D, vref.data() + row*width + h*D,
+                ggml_sj_kvarn::seal_group_op(kref.data() + row*width + h*D, vref.data() + row*width + h*D,
                     width, layout, 16, expected.data() + (g*hkv + h)*layout.bytes);
             }
         }

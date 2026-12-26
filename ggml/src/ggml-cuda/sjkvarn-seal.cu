@@ -1,4 +1,5 @@
 #include "sjkvarn-seal.cuh"
+#include "amp-sj-seal.cuh"
 #include "sjkvarn-seal-keep.cuh"
 #include "kv-tier-buf.cuh"
 #include "qsa-resident.cuh"
@@ -984,6 +985,15 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     const int n_rec = p.hkv * n_groups;
     if (n_rec == 0) {
+        return;
+    }
+    if (!p.trellis && !master && ggml_cuda_amp_sj_seal_fits(ctx.device, p.D, p.G, p.bits_k, p.bits_v)) {
+        ggml_cuda_amp_sj_seal_launch({ (const char *) k->data, (const char *) v->data, ggml_cuda_kv_tier_seal_output(dst), p.n_groups_max > 0 ? (const int32_t *) desc->data : nullptr,
+                p.k_nb1, p.v_nb1, p.type_k, p.type_v, p.D, p.hkv, n_groups, p.iters }, ctx.stream());
+        if (seal_keep_emu) {
+            ggml_cuda_sj_kvarn_seal_keep_on_seal(ctx, dst, k, p.n_groups_max > 0 ? desc : nullptr, p.D, p.G, p.hkv, n_groups, p.rec_bytes);
+        }
+        ggml_cuda_qsa_clock_refresh(ctx, dst);
         return;
     }
     ggml_cuda_pool_alloc<uint32_t> tr3_arg_alloc(ctx.pool());

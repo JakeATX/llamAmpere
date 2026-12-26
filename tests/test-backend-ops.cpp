@@ -33,6 +33,7 @@
 #include "ggml-nano-q8mv.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-nano-mmid2.h"
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
@@ -138,6 +139,131 @@ static void tbo_begin_case(const std::string & v) {
         g_tbo_case_counter = 0;
     }
 }
+
+// std::random_device, or the next number of the case's own sequence with GGML_TBO_SEED
+struct tbo_random_device {
+    using result_type = uint32_t;
+    static constexpr result_type min() { return 0; }
+    static constexpr result_type max() { return UINT32_MAX; }
+    result_type operator()() {
+        if (!tbo_seeded()) {
+            return rd();
+        }
+        uint64_t x = g_tbo_case_seed + 0x9E3779B97F4A7C15ull*++g_tbo_case_counter;
+        x = (x ^ (x >> 30))*0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27))*0x94D049BB133111EBull;
+        return (uint32_t) (x ^ (x >> 31));
+    }
+    std::random_device rd;
+};
+// rand(), or a number of the case's own sequence: cases that run side by side (-j) draw from rand() in any order
+static int tbo_rand() {
+    static thread_local tbo_random_device rd;
+    return tbo_seeded() ? (int) (rd() >> 1) : rand();
+}
+
+// The CPU reference takes most of the time of a run on a card. Two runs with the same arguments and GGML_TBO_SEED instead of one:
+//   GGML_TBO_RECORD=<file> test-backend-ops test -b CUDA0 ...   the outputs of the card go to the file, the CPU backend computes nothing, nothing is compared
+//   GGML_TBO_CHECK=<file>  test-backend-ops test -b CPU ...     needs no card: the CPU backend against these outputs, with the bounds of the card
+// Cases with more than GGML_TBO_RECORD_MIB (default 8) of outputs are left out and counted: run them in one go, without these variables.
+class tbo_outputs {
+public:
+    struct item { int node; std::vector<uint8_t> data; };
+    struct entry { double max_err = 0.0; std::vector<item> items; };
+
+    const bool recording = has("GGML_TBO_RECORD"), checking = !recording && has("GGML_TBO_CHECK");
+
+    static tbo_outputs & get() {
+        static tbo_outputs o;
+        return o;
+    }
+    static enum ggml_status idle(ggml_backend_t, struct ggml_cgraph *) { return GGML_STATUS_SUCCESS; }
+
+    bool known(const std::string & key) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return index.count(key) != 0;
+    }
+    entry read(const std::string & key) {
+        std::lock_guard<std::mutex> lock(mutex);
+        entry e;
+        file.clear();
+        file.seekg(index.at(key));
+        next(e);
+        return e;
+    }
+    void write(const std::string & key, const entry & e) {
+        size_t bytes = 0;
+        for (const auto & i : e.items) {
+            bytes += i.data.size();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (bytes > limit) {
+            ++n_large;
+            printf("GGML_TBO_RECORD: %zu MiB, left out: %s\n", bytes >> 20, key.c_str());
+            return;
+        }
+        if (index.count(key) != 0) { // same inputs, same outputs
+            return;
+        }
+        index[key] = 0;
+        put((uint64_t) key.size());
+        file.write(key.data(), key.size());
+        put(e.max_err);
+        put((uint64_t) e.items.size());
+        for (const auto & i : e.items) {
+            put((int64_t) i.node);
+            put((uint64_t) i.data.size());
+            file.write((const char *) i.data.data(), i.data.size());
+        }
+        file.flush();
+        GGML_ASSERT(file.good() && "GGML_TBO_RECORD: the file cannot be written");
+    }
+    size_t size() const { return index.size(); }
+    size_t large() const { return n_large; }
+
+private:
+    std::fstream file;
+    std::mutex   mutex;
+    std::unordered_map<std::string, std::streamoff> index;
+    const size_t limit   = (size_t) (has("GGML_TBO_RECORD_MIB") ? std::max(1, atoi(getenv("GGML_TBO_RECORD_MIB"))) : 8) << 20;
+    size_t       n_large = 0;
+
+    static bool has(const char * name) {
+        const char * e = getenv(name);
+        return e && e[0];
+    }
+    template <typename T> void put(const T v) { file.write((const char *) &v, sizeof(v)); }
+    template <typename T> T    take()         { T v{}; file.read((char *) &v, sizeof(v)); return v; }
+    void next(entry & e, const bool skip = false) {
+        e.max_err = take<double>();
+        for (uint64_t n = take<uint64_t>(); n > 0 && file.good(); --n) {
+            const int      node  = (int) take<int64_t>();
+            const uint64_t bytes = take<uint64_t>();
+            if (skip) {
+                file.seekg((std::streamoff) bytes, std::ios::cur);
+                continue;
+            }
+            e.items.push_back({ node, std::vector<uint8_t>(bytes) });
+            file.read((char *) e.items.back().data.data(), (std::streamsize) bytes);
+        }
+    }
+    tbo_outputs() {
+        if (recording) {
+            file.open(getenv("GGML_TBO_RECORD"), std::ios::binary | std::ios::out | std::ios::trunc);
+            GGML_ASSERT(file.good() && "GGML_TBO_RECORD: the file cannot be written");
+        } else if (checking) {
+            file.open(getenv("GGML_TBO_CHECK"), std::ios::binary | std::ios::in);
+            GGML_ASSERT(file.good() && "GGML_TBO_CHECK: the file cannot be read");
+            for (uint64_t n; (n = take<uint64_t>(), file.good());) {
+                std::string key(n, 0);
+                file.read(&key[0], (std::streamsize) n);
+                index[key] = file.tellg();
+                entry e;
+                next(e, true);
+            }
+        }
+    }
+};
 
 static int test_parallel_workers(int default_workers) {
     const char * env = std::getenv("TEST_ARG_PARALLEL_WORKERS");
@@ -413,7 +539,7 @@ static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max 
 
     std::vector<float> data_f32(ne0*ne1*ne2*ne3);
 
-    std::random_device rd;
+    tbo_random_device rd;
     std::mt19937 gen(rd());
     std::uniform_real_distribution<float> dis(min, max);
 
@@ -1691,6 +1817,24 @@ struct test_case {
             return test_status_t::SKIPPED;
         }
 
+        // see tbo_outputs: the backend whose part of the work is done elsewhere computes nothing
+        tbo_outputs &      outputs = tbo_outputs::get();
+        const std::string  outputs_key = outputs.recording || outputs.checking ? current_op_name + "(" + vars() + ")" : "";
+        tbo_outputs::entry outputs_entry;
+        struct ggml_backend idle;
+        if (outputs.checking) {
+            if (!outputs.known(outputs_key)) {
+                return test_status_t::SKIPPED;
+            }
+            outputs_entry = outputs.read(outputs_key);
+        }
+        if (outputs.recording || outputs.checking) {
+            ggml_backend_t & b = outputs.recording ? backend2 : backend1;
+            idle = *b;
+            idle.iface.graph_compute = tbo_outputs::idle;
+            b = &idle;
+        }
+
         // check if the backends support the ops
         bool supported = true;
         std::string unsupported_str;
@@ -1778,6 +1922,8 @@ struct test_case {
             test_case * tc;
             ggml_backend_t backend1;
             ggml_backend_t backend2;
+            tbo_outputs::entry * outputs;
+            size_t outputs_next;
         };
 
         callback_userdata ud {
@@ -1785,12 +1931,31 @@ struct test_case {
             this,
             backend1,
             backend2,
+            outputs.recording || outputs.checking ? &outputs_entry : nullptr,
+            0,
         };
 
         auto callback = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
             callback_userdata * ud = (callback_userdata *) user_data;
             const char * bn1 = ggml_backend_name(ud->backend1);
             const char * bn2 = ggml_backend_name(ud->backend2);
+
+            if (ud->outputs && tbo_outputs::get().recording) {
+                ud->outputs->items.push_back({ index, std::vector<uint8_t>(ggml_nbytes(t1)) });
+                ggml_backend_tensor_get(t1, ud->outputs->items.back().data.data(), 0, ggml_nbytes(t1));
+                return true;
+            }
+            if (ud->outputs) {
+                const auto & items = ud->outputs->items;
+                const size_t i = ud->outputs_next++;
+                if (i >= items.size() || items[i].node != index || items[i].data.size() != ggml_nbytes(t1)) {
+                    printf("[%s] output %zu is not the recorded one ", ggml_op_desc(t1), i);
+                    ud->ok = false;
+                    return false;
+                }
+                ggml_backend_tensor_set(t1, items[i].data.data(), 0, items[i].data.size());
+            }
+            const double max_err = ud->outputs ? ud->outputs->max_err : ud->tc->max_err(ud->backend1);
 
             if (t1->op == GGML_OP_NONE) {
                 // sentinels must be unchanged
@@ -1854,8 +2019,8 @@ struct test_case {
                 printf("TBOHASH\t%s\t%s\t%016" PRIx64 "\n", ggml_op_desc(t1), ud->tc->vars().c_str(), h);
             }
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
-            if (err > ud->tc->max_err(ud->backend1)) {
-                printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+            if (err > max_err) {
+                printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, max_err);
                 //for (int i = 0; i < (int) f1.size(); i++) {
                 //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
                 //}
@@ -1914,11 +2079,19 @@ struct test_case {
             if (round > 0) {
                 initialize_tensors(ctx.get());
             }
-            before_backend_eval(backend1);
+            if (!outputs.checking) {
+                before_backend_eval(backend1);
+            }
             cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                         run_whole_graph() || replay ? fused_nodes_to_verify.data() : nullptr,
                                                         fused_nodes_to_verify.size()) && cmp_ok;
-            cmp_ok = verify_backend_result(backend1) && cmp_ok;
+            cmp_ok = (outputs.checking || verify_backend_result(backend1)) && cmp_ok;
+        }
+        if (outputs.recording) {
+            outputs_entry.max_err = max_err(backend1);
+            outputs.write(outputs_key, outputs_entry);
+        } else if (outputs.checking && ud.outputs_next != outputs_entry.items.size()) {
+            cmp_ok = false; // fewer outputs than recorded
         }
         bool        fusion_ok = true;
         std::string fusion_err;
@@ -1944,7 +2117,7 @@ struct test_case {
         }
 
         // compare backend1 with itself: a second copy of the graph must give the same bytes
-        if (deterministic(backend1)) {
+        if (!outputs.checking && deterministic(backend1)) {
             auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
                 callback_userdata * ud = (callback_userdata *) user_data;
                 if (!ud->tc->same_output(t1, t2)) {
@@ -3530,7 +3703,7 @@ struct test_get_rows : public test_case {
                 // rows
                 std::vector<int> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = rand() % m;
+                    data[i] = tbo_rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
             } else {
@@ -3680,7 +3853,7 @@ struct test_get_rows_after_mul_mat : public test_case {
             if (t->type == GGML_TYPE_I32) {
                 std::vector<int> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = rand() % m;
+                    data[i] = tbo_rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
             } else {
@@ -3775,7 +3948,7 @@ struct test_get_rows_back : public test_case {
                 // rows
                 std::vector<int> data(r*b);
                 for (int i = 0; i < r*b; i++) {
-                    data[i] = rand() % m;
+                    data[i] = tbo_rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, r * b * sizeof(int));
             } else {
@@ -3786,7 +3959,7 @@ struct test_get_rows_back : public test_case {
 };
 
 static void init_set_rows_row_ids(ggml_tensor * t, int num_rows) {
-    std::random_device rd;
+    tbo_random_device rd;
     std::default_random_engine rng(rd());
     for (int i2 = 0; i2 < t->ne[2]; i2++) {
         for (int i1 = 0; i1 < t->ne[1]; i1++) {
@@ -4428,7 +4601,7 @@ struct test_rope_set_rows : public test_case {
                 const int num_pos_ids = (mode & GGML_ROPE_TYPE_MROPE) ? ne_a[2] * 4 : ne_a[2];
                 std::vector<int> data(num_pos_ids);
                 for (int i = 0; i < num_pos_ids; i++) {
-                    data[i] = yarn ? 4096 + i * 67 : rand() % n_ctx;
+                    data[i] = yarn ? 4096 + i * 67 : tbo_rand() % n_ctx;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, num_pos_ids * sizeof(int));
             } else {
@@ -4556,7 +4729,7 @@ struct test_rms_norm_mul_rope : public test_case {
             } else if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = yarn ? 127 + i * 67 : rand() % 512;
+                    data[i] = yarn ? 127 + i * 67 : tbo_rand() % 512;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else {
@@ -4678,7 +4851,7 @@ struct test_norm_mrope_fuse : public test_case {
             } else if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (int32_t & value : data) {
-                    value = rand() % 131072;
+                    value = tbo_rand() % 131072;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "freq_factors") == 0) {
@@ -4765,7 +4938,7 @@ struct test_argmax : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_F32) {
@@ -4827,7 +5000,7 @@ struct test_count_equal : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_F32) {
@@ -5385,7 +5558,7 @@ struct test_add_id : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 if (ggml_is_view_op(t->op)) { continue; }
-                std::random_device rd;
+                tbo_random_device rd;
                 std::default_random_engine rng(rd());
                 // ids
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
@@ -7680,7 +7853,7 @@ struct test_ssm_scan : public test_case {
 
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
@@ -7790,7 +7963,7 @@ struct test_ssm_scan_rollback : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
@@ -20060,7 +20233,7 @@ static bool is_s4g64(ggml_type t) {
 
 static void init_tensor_s4g64_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
     GGML_ASSERT(is_s4g64(t->type) && ggml_is_contiguous(t) && t->ne[0] % 64 == 0 && t->ne[1] % 16 == 0);
-    std::random_device rd;
+    tbo_random_device rd;
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
     const int64_t K = t->ne[0];
@@ -20160,7 +20333,7 @@ static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * us
     const bool is_ai65nl = (t->type == GGML_TYPE_AI65NL);
     const int v2 = is_ai65nl ? 0 : ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
     GGML_ASSERT(is_ai4_family(t->type) && ggml_is_contiguous(t) && t->ne[0] % (v2 ? 128*v2 : 128) == 0 && t->ne[1] % 16 == 0);
-    std::random_device rd;
+    tbo_random_device rd;
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
     std::vector<uint8_t> buf(ggml_nbytes(t));
@@ -20829,7 +21002,7 @@ struct test_mul_mat_cr : public test_mul_mat {
 // backends apply y = svh * H128(W . H128(suh * x)) (needs K, N % 128 == 0).
 static void init_tensor_exl3_random(ggml_tensor * t) {
     GGML_ASSERT(ggml_exl3_bits(t->type) != 0 && ggml_is_contiguous(t));
-    std::random_device rd;
+    tbo_random_device rd;
     std::mt19937 rng(rd());
     std::vector<uint32_t> words(ggml_nbytes(t) / sizeof(uint32_t));
     for (uint32_t & w : words) {
@@ -21241,7 +21414,7 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
 
 static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
 
-    std::random_device rd;
+    tbo_random_device rd;
     // With fixed inputs, redraw the same routes after each timed batch too.
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::default_random_engine rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
@@ -24239,7 +24412,7 @@ struct test_rope : public test_case {
                 const int num_pos_ids = (mode & GGML_ROPE_TYPE_MROPE) ? ne_a[2] * 4 : ne_a[2];
                 std::vector<int> data(num_pos_ids);
                 for (int i = 0; i < num_pos_ids; i++) {
-                    data[i] = rand() % n_ctx;
+                    data[i] = tbo_rand() % n_ctx;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, num_pos_ids * sizeof(int));
             } else {
@@ -24943,14 +25116,14 @@ struct test_argsort : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 // indices
                 std::vector<int> data(ggml_nelements(t));
                 for (int i = 0; i < ggml_nelements(t); i++) {
-                    data[i] = rand();
+                    data[i] = tbo_rand();
                 }
                 std::shuffle(data.begin(), data.end(), rng);
                 ggml_backend_tensor_set(t, data.data(), 0, ne[0]*ne[1]*ne[2]*ne[3] * sizeof(int));
@@ -24966,6 +25139,65 @@ struct test_argsort : public test_case {
                 }
             } else {
                 GGML_ABORT("fatal error");
+            }
+        }
+    }
+};
+
+// the candidates of several samplers: TOP_K over each one's logits and the GET_ROWS of their values, one after the other (ggml-cuda: amp-vtopk.cu)
+struct test_top_k_values : public test_case {
+    const int64_t n_vocab;
+    const int     n_rows; // per sampler
+    const int     n_smpl;
+    const int     k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TOP_K_VALUES";
+    }
+
+    std::string vars() override { return VARS_TO_STR4(n_vocab, n_rows, n_smpl, k); }
+
+    test_top_k_values(int64_t n_vocab, int n_rows, int n_smpl, int k) : n_vocab(n_vocab), n_rows(n_rows), n_smpl(n_smpl), k(k) {}
+
+    double max_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = nullptr;
+        for (int s = 0; s < n_smpl; ++s) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, n_rows);
+            ggml_tensor * i = ggml_top_k(ctx, x, k);
+            ggml_tensor * v = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, x, 1, n_vocab, n_rows), i), k, n_rows);
+            ggml_tensor * f = ggml_concat(ctx, v, ggml_cast(ctx, i, GGML_TYPE_F32), 1);
+            out = out ? ggml_concat(ctx, out, f, 1) : f;
+        }
+        return out;
+    }
+
+    // the order in a row is not specified
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> x(a, a + n), y(b, b + n);
+        for (size_t r = 0; r < n; r += k) {
+            std::sort(x.begin() + r, x.begin() + r + k);
+            std::sort(y.begin() + r, y.begin() + r + k);
+        }
+        return x == y ? 0.0 : 1.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(tbo_random_device{}());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->type != GGML_TYPE_F32) {
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); ++r) { // all different
+                std::vector<float> d(t->ne[0]);
+                for (size_t c = 0; c < d.size(); ++c) {
+                    d[c] = (float) c - 0.5f*d.size();
+                }
+                std::shuffle(d.begin(), d.end(), rng);
+                ggml_backend_tensor_set(t, d.data(), r*t->nb[1], t->nb[1]);
             }
         }
     }
@@ -25108,7 +25340,7 @@ struct test_top_k : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             int tie_denom = std::max(1, std::min(10, k / 2));
@@ -25290,7 +25522,7 @@ struct test_top_k_inf : public test_top_k {
     bool run_whole_graph() override { return true; }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             for (int64_t r = 0; r < ggml_nrows(t); r++) {
@@ -25366,7 +25598,7 @@ struct test_topk_qsa : public test_case {
             }
             if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
-                for (auto & v : data) { v = rand() % n_blocks; }
+                for (auto & v : data) { v = tbo_rand() % n_blocks; }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
             } else if (t->type == GGML_TYPE_F16) {
                 std::vector<ggml_fp16_t> data(ggml_nelements(t));
@@ -25460,7 +25692,7 @@ struct test_topk_moe : public test_case {
         const double step = softmax ? 1.0 / ((double) n_expert * n_expert) : 0.5 / n_expert;
         const double bmax = softmax ? 0.125 / n_expert : 0.2;
 
-        std::default_random_engine             rng(std::random_device{}());
+        std::default_random_engine             rng(tbo_random_device{}());
         std::uniform_real_distribution<double> dist(-bmax, bmax);
 
         std::vector<float> bias(n_expert, 0.0f);
@@ -28541,7 +28773,7 @@ struct test_moe_reduce_fusion : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
@@ -45750,7 +45982,7 @@ struct test_generic_op : public test_case {
             }
         }
 
-        std::random_device rd;
+        tbo_random_device rd;
         std::default_random_engine rng(rd());
 
         for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
@@ -45969,7 +46201,7 @@ public:
                 // pos
                 std::vector<int> data(hp.n_tokens);
                 for (int i = 0; i < hp.n_tokens; i++) {
-                    data[i] = rand() % hp.n_ctx;
+                    data[i] = tbo_rand() % hp.n_ctx;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, hp.n_tokens * sizeof(int));
             } else {
@@ -53669,6 +53901,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
+    }
+    for (int k : {1, 20, 40, 64}) {
+        test_cases.emplace_back(new test_top_k_values(151936, 1, 1, k));
+        test_cases.emplace_back(new test_top_k_values(248320, 1, 4, k));
+        test_cases.emplace_back(new test_top_k_values(128256, 3, 2, k));
     }
     // [HOSTGAP08] the split top-k (ggml-cuda top-k.cu, wide rows, k 34-64 by default): several rows, a short last tile, ties
     for (int k : {20, 34, 40, 64}) {
@@ -66851,6 +67088,15 @@ int main(int argc, char ** argv) {
         parallel_workers = 1;
     }
 
+    if (tbo_outputs::get().recording || tbo_outputs::get().checking) {
+        GGML_ASSERT(mode == MODE_TEST);
+#ifdef _WIN32
+        if (!getenv("GGML_TBO_SEED")) { _putenv_s("GGML_TBO_SEED", "1"); }
+#else
+        setenv("GGML_TBO_SEED", "1", 0);
+#endif
+    }
+
     // load and enumerate backends
     ggml_backend_load_all();
 
@@ -66918,6 +67164,10 @@ int main(int argc, char ** argv) {
 
     ggml_quantize_free();
 
+    if (tbo_outputs::get().recording) {
+        printf("GGML_TBO_RECORD: outputs of %zu cases written, NOT compared yet: run with GGML_TBO_CHECK and -b CPU; %zu cases left out for their size\n",
+               tbo_outputs::get().size(), tbo_outputs::get().large());
+    }
     if (output_printer) {
         output_printer->print_footer();
     }

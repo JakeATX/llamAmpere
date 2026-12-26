@@ -7,8 +7,18 @@
 
 using amp_mx_is_local_fn = bool (*)(const ggml_backend_cuda_context & ctx, const ggml_tensor * t);
 
-// MUL_MAT_ID gate, MUL_MAT_ID up (either order), SwiGLU and, if it fits, the MUL_MAT_ID after it: number of nodes run after node i, 0: not taken
-int  ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, amp_mx_is_local_fn is_local);
+// The weighted sum over the experts right behind the down projection, if nothing else reads that one: the products stay F16, half the bytes to write
+// and to read back. So does the gate product, which waits in memory for the up product of its tile.
+// GGML_CUDA_AMP_MX_F16: 1 the sum, 2 the gate product, 3 both, 0 (default) F32 in both places
+struct ggml_cuda_amp_mx_sum {
+    const ggml_tensor * weights = nullptr; // [1, experts, tokens]
+    ggml_tensor *       dst     = nullptr; // [M, tokens]; nullptr: no such sum
+    int                 nodes   = 0;
+};
+bool ggml_cuda_amp_mx_sum_on();
+
+// MUL_MAT_ID gate, MUL_MAT_ID up (either order), SwiGLU and, if it fits, the MUL_MAT_ID after it with that sum: number of nodes run after node i, 0: not taken
+int  ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const ggml_cuda_amp_mx_sum & sum, amp_mx_is_local_fn is_local);
 // Will a gate or up MUL_MAT_ID read the 8-bit activation an earlier launch left for its rows (prefill-glue.cu)
 bool ggml_cuda_amp_mx_reads_q8(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, amp_mx_is_local_fn is_local);
 // A single MUL_MAT_ID

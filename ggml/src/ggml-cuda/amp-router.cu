@@ -36,7 +36,67 @@ static __device__ __forceinline__ void amp_router_act(const amp_router_kargs & a
     }
 }
 
-template <int n_experts, int ncols, int VPT>
+// topk_moe_row without gating functions, groups, bias and norm: the `used` largest of the row's logits (ties: the lower expert) and their softmax, by one warp.
+// Every lane keeps its experts in descending order, so a round compares one value per lane, and all that is written goes out at the end
+template <int n_experts>
+static __device__ __forceinline__ void amp_router_select(const float (&logit)[n_experts/32], float * weights, int32_t * ids, const int used, const float scale) {
+    constexpr int P = n_experts/32;
+    constexpr uint32_t all = 0xffffffffu;
+    const uint32_t lane = threadIdx.x;
+    uint32_t key[P + 1], id[P + 1];
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        key[i] = topk_redux_key(__isnanf(logit[i]) ? -FLT_MAX : logit[i]);
+        id[i]  = lane + 32*i;
+    }
+    key[P] = 0; // below every key
+    id[P]  = all;
+    const auto order = [&](const int a, const int b) {
+        const bool swap = key[b] > key[a] || (key[b] == key[a] && id[b] < id[a]);
+        const uint32_t k0 = key[a], i0 = id[a];
+        key[a] = swap ? key[b] : k0;
+        id[a]  = swap ? id[b]  : i0;
+        key[b] = swap ? k0 : key[b];
+        id[b]  = swap ? i0 : id[b];
+    };
+    if constexpr (P == 2) {
+        order(0, 1);
+    } else if constexpr (P == 4) {
+        order(0, 1); order(2, 3); order(0, 2); order(1, 3); order(1, 2);
+    } else if constexpr (P == 8) {
+        order(0, 1); order(2, 3); order(4, 5); order(6, 7); order(0, 2); order(1, 3); order(4, 6); order(5, 7); order(1, 2); order(5, 6);
+        order(0, 4); order(1, 5); order(2, 6); order(3, 7); order(2, 4); order(3, 5); order(1, 2); order(3, 4); order(5, 6);
+    } else {
+        static_assert(P == 1);
+    }
+    uint32_t my_key = 0, my_id = 0;
+    for (uint32_t k = 0; k < (uint32_t) used; ++k) {
+        const uint32_t top = __reduce_max_sync(all, key[0]);
+        const uint32_t win = __reduce_min_sync(all, key[0] == top ? id[0] : all);
+        if (lane == k) {
+            my_key = top;
+            my_id  = win;
+        }
+        const bool pop = id[0] == win;
+#pragma unroll
+        for (int i = 0; i < P; ++i) {
+            key[i] = pop ? key[i + 1] : key[i];
+            id[i]  = pop ? id[i + 1]  : id[i];
+        }
+    }
+    // softmax_warp_inplace over the selected ones
+    const bool  mine = lane < (uint32_t) used;
+    const float v    = __uint_as_float((my_key & 0x80000000u) ? my_key ^ 0x80000000u : ~my_key);
+    const float m    = warp_reduce_max(mine ? v : -INFINITY);
+    const float e    = mine ? expf(v - m) : 0.0f;
+    const float inv  = 1.0f/warp_reduce_sum(e);
+    if (mine) {
+        ids[lane]     = (int32_t) my_id;
+        weights[lane] = e*inv*scale;
+    }
+}
+
+template <int n_experts, int ncols, int VPT, bool PLAIN>
 static __global__ void __launch_bounds__(AMP_ROUTER_BLOCK) amp_router_kernel(const amp_router_kargs a) {
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
@@ -111,8 +171,12 @@ static __global__ void __launch_bounds__(AMP_ROUTER_BLOCK) amp_router_kernel(con
     if (warp >= ncols) {
         return;
     }
-    topk_moe_row<n_experts, false, true>(wt, a.r.weights + warp*a.r.n_expert_used, a.r.ids + warp*n_experts, nullptr, a.r.n_expert_used, a.r.clamp_val,
-        a.r.scale_val, a.config);
+    if constexpr (PLAIN) {
+        amp_router_select<n_experts>(wt, a.r.weights + warp*a.r.n_expert_used, a.r.ids + warp*n_experts, a.r.n_expert_used, a.r.scale_val);
+    } else {
+        topk_moe_row<n_experts, false, true>(wt, a.r.weights + warp*a.r.n_expert_used, a.r.ids + warp*n_experts, nullptr, a.r.n_expert_used, a.r.clamp_val,
+            a.r.scale_val, a.config);
+    }
 }
 
 bool ggml_cuda_amp_router_fits(const int64_t K, const int64_t n_experts, const int64_t n) {
@@ -122,10 +186,12 @@ bool ggml_cuda_amp_router_fits(const int64_t K, const int64_t n_experts, const i
 template <int n_experts, int ncols>
 static void amp_router_launch(const amp_router_kargs & a, cudaStream_t stream) {
     const ggml_cuda_kernel_launch_params lp(dim3(ncols + n_experts, 1, 1), dim3(32, AMP_ROUTER_BLOCK/32, 1), 0, stream);
-    if (a.h.K <= 8*AMP_ROUTER_BLOCK) {
-        ggml_cuda_kernel_launch(amp_router_kernel<n_experts, ncols, 2>, lp, a);
+    const bool short_row = a.h.K <= 8*AMP_ROUTER_BLOCK;
+    const topk_moe_config & c = a.config;
+    if (c.delayed_softmax && !c.with_norm && !c.norm_eps && c.n_groups <= 0 && a.r.n_expert_used <= 32) {
+        short_row ? ggml_cuda_kernel_launch(amp_router_kernel<n_experts, ncols, 2, true>, lp, a) : ggml_cuda_kernel_launch(amp_router_kernel<n_experts, ncols, 4, true>, lp, a);
     } else {
-        ggml_cuda_kernel_launch(amp_router_kernel<n_experts, ncols, 4>, lp, a);
+        short_row ? ggml_cuda_kernel_launch(amp_router_kernel<n_experts, ncols, 2, false>, lp, a) : ggml_cuda_kernel_launch(amp_router_kernel<n_experts, ncols, 4, false>, lp, a);
     }
     CUDA_CHECK(cudaGetLastError());
 }

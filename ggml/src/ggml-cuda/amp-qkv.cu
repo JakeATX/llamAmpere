@@ -23,7 +23,7 @@ struct amp_qkv_member {
     float           eps;
     int             norm;
     int             had;      // 0 no Hadamard rotation, 1 into an F16 row, 2 into a Q8_0 row
-    int             raw0;     // had: first value of the member in raw, first counter
+    int             raw0;     // what is finished head by head: first value of the member in raw, first counter
     int             cnt0;
 };
 
@@ -62,24 +62,34 @@ static __device__ __forceinline__ uint32_t amp_h2_bits(const float a, const floa
     return *(const uint32_t *) &h;
 }
 
-// one warp of the block that finishes a head last: the whole head times 1/rms into the F16 cache row
-static __device__ __forceinline__ void amp_qkv_finish_head(const float * raw, const float * sq, const int D, const float eps, half * dst) {
-    const int lane = threadIdx.x;
+// 1/rms of a head, by one warp
+static __device__ __forceinline__ float amp_qkv_head_scale(const float * sq, const int D, const float eps) {
     float s = 0.0f;
-    for (int i = lane; i < D/2; i += 32) {
+    for (int i = threadIdx.x; i < D/2; i += 32) {
         s += sq[i];
     }
-    s = rsqrtf(warp_reduce_sum<32>(s)/D + eps);
-    for (int i = lane; i < D/2; i += 32) {
+    return rsqrtf(warp_reduce_sum<32>(s)/D + eps);
+}
+
+// one warp of the block that finishes a head last: the whole head times 1/rms into the F16 cache row, or Q into its F32 row
+template <typename V2>
+static __device__ __forceinline__ void amp_qkv_finish_head(const float * raw, const float * sq, const int D, const float eps, V2 * dst) {
+    const float s = amp_qkv_head_scale(sq, D, eps);
+    for (int i = threadIdx.x; i < D/2; i += 32) {
         const float2 v = ((const float2 *) raw)[i];
-        ((half2 *) dst)[i] = make_half2(v.x*s, v.y*s);
+        if constexpr (std::is_same_v<V2, half2>) {
+            dst[i] = make_half2(v.x*s, v.y*s);
+        } else {
+            dst[i] = make_float2(v.x*s, v.y*s);
+        }
     }
 }
 
-// one warp of the block that finishes a head of 128 last: rotation, and the head's part of the cache row in F16 or Q8_0 (as quantize_f32_q8_0_block)
-static __device__ __forceinline__ void amp_qkv_finish_rotated(const float * raw, const int had, char * dst) {
+// one warp of the block that finishes a head of 128 last: `scale` (1/rms), rotation, and the head's part of the cache row in F16 or Q8_0 (as quantize_f32_q8_0_block)
+static __device__ __forceinline__ void amp_qkv_finish_rotated(const float * raw, const float scale, const int had, char * dst) {
     const int lane = threadIdx.x;
-    const float4 v = amp_rotate<0>(((const float4 *) raw)[lane], lane);
+    float4 v = ((const float4 *) raw)[lane];
+    v = amp_rotate<0>(make_float4(v.x*scale, v.y*scale, v.z*scale, v.w*scale), lane);
     if (had == 1) {
         ((uint2 *) dst)[lane] = make_uint2(amp_h2_bits(v.x, v.y), amp_h2_bits(v.z, v.w));
         return;
@@ -209,10 +219,16 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
         const int  head = pair/64;
         float *    raw  = a.raw + a.m[im].raw0;
         uint32_t * cnt  = a.count + a.m[im].cnt0 + head;
+        float *    sq   = a.m[im].norm ? a.m[im].sq + (size_t) head*64 : nullptr;
         int        last = 0;
         if (mine) {
-            raw[row0] = mode == 0 ? x0 : x0*ct - x1*st;
-            raw[row1] = mode == 0 ? x1 : x0*st + x1*ct;
+            const float y0 = sq ? x0*gm0 : x0;
+            const float y1 = sq ? x1*gm1 : x1;
+            raw[row0] = mode == 0 ? y0 : y0*ct - y1*st;
+            raw[row1] = mode == 0 ? y1 : y0*st + y1*ct;
+            if (sq) {
+                sq[pair % 64] = x0*x0 + x1*x1;
+            }
             __threadfence();
             last = atomicAdd(cnt, 1u) == 63u;
             if (last) {
@@ -222,7 +238,8 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
         if (__any_sync(0xffffffffu, last)) {
             __threadfence();
             const int bytes = a.m[im].had == 1 ? 256 : 4*(2 + 32);
-            amp_qkv_finish_rotated(raw + (size_t) head*128, a.m[im].had, (char *) a.m[im].dst + off + (size_t) head*bytes);
+            const float scale = sq ? amp_qkv_head_scale(sq, 128, a.m[im].eps) : 1.0f;
+            amp_qkv_finish_rotated(raw + (size_t) head*128, scale, a.m[im].had, (char *) a.m[im].dst + off + (size_t) head*bytes);
         }
         return;
     }
@@ -231,23 +248,30 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
         const float y0   = x0*gm0;
         const float y1   = x1*gm1;
         float *     sq   = a.m[im].sq + (size_t) head*hd2;
-        float *     out  = a.m[im].norm == 1 ? a.raw : (float *) a.m[im].dst;
+        const bool  ends = a.m[im].norm != 2; // here, head by head
+        float *     raw  = a.raw + a.m[im].raw0;
+        uint32_t *  cnt  = a.count + a.m[im].cnt0 + head;
+        float *     out  = ends ? raw : (float *) a.m[im].dst;
         int         last = 0;
         if (mine) {
             out[row0]      = y0*ct - y1*st;
             out[row1]      = y0*st + y1*ct;
             sq[pair % hd2] = x0*x0 + x1*x1;
-            if (a.m[im].norm == 1) {
+            if (ends) {
                 __threadfence();
-                last = atomicAdd(a.count + head, 1u) == (uint32_t) hd2 - 1;
+                last = atomicAdd(cnt, 1u) == (uint32_t) hd2 - 1;
                 if (last) {
-                    a.count[head] = 0;
+                    *cnt = 0;
                 }
             }
         }
-        if (a.m[im].norm == 1 && __any_sync(0xffffffffu, last)) {
+        if (ends && __any_sync(0xffffffffu, last)) {
             __threadfence();
-            amp_qkv_finish_head(a.raw + (size_t) head*(2*hd2), sq, 2*hd2, a.m[im].eps, (half *) ((char *) a.m[im].dst + off) + (size_t) head*(2*hd2));
+            if (a.m[im].norm == 1) {
+                amp_qkv_finish_head(raw + (size_t) head*(2*hd2), sq, 2*hd2, a.m[im].eps, (half2 *) ((char *) a.m[im].dst + off) + (size_t) head*hd2);
+            } else {
+                amp_qkv_finish_head(raw + (size_t) head*(2*hd2), sq, 2*hd2, a.m[im].eps, (float2 *) a.m[im].dst + (size_t) head*hd2);
+            }
         }
         return;
     }
@@ -393,7 +417,7 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
     ggml_cuda_amp_qk_scratch qk{};
     float * sq[GGML_CUDA_AMP_MV_MAX] = {};
     size_t  n_sq = 0;
-    for (int norm = 2; norm >= 1; --norm) {
+    for (const int norm : { 2, 3, 1 }) {
         for (int k = 0; k < n; ++k) {
             if (it[k].norm == norm) {
                 qk    = ggml_cuda_amp_qk_buffers(ctx);
@@ -403,17 +427,20 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
         }
     }
     GGML_ASSERT(n_sq <= GGML_CUDA_AMP_QK_ROWS/2);
-    int raw0[GGML_CUDA_AMP_MV_MAX] = {};
-    int n_raw = 0;
+    int raw0[GGML_CUDA_AMP_MV_MAX] = {}, cnt0[GGML_CUDA_AMP_MV_MAX] = {};
+    int n_raw = 0, n_cnt = 0;
+    const auto by_head = [&](const int k) { return it[k].hadamard || it[k].norm == 1 || it[k].norm == 3; }; // its last block finishes a head
     for (int k = 0; k < n; ++k) {
-        if (it[k].hadamard) {
-            GGML_ASSERT(n_sq == 0 && it[k].idx && it[k].w->ne[1] % 128 == 0);
+        if (by_head(k)) {
+            GGML_ASSERT(!it[k].hadamard || (it[k].idx && it[k].w->ne[1] % 128 == 0 && (it[k].norm == 0 || (it[k].norm == 1 && rope.n_dims == 128))));
             qk      = ggml_cuda_amp_qk_buffers(ctx);
             raw0[k] = n_raw;
+            cnt0[k] = n_cnt;
             n_raw  += (int) it[k].w->ne[1];
+            n_cnt  += (int) it[k].w->ne[1]/(it[k].hadamard ? 128 : rope.n_dims);
         }
     }
-    GGML_ASSERT(n_raw <= GGML_CUDA_AMP_QK_ROWS && n_raw/128 <= GGML_CUDA_AMP_QK_HEADS);
+    GGML_ASSERT(n_raw <= GGML_CUDA_AMP_QK_ROWS && n_cnt <= GGML_CUDA_AMP_QK_HEADS);
     bool done[GGML_CUDA_AMP_MV_MAX] = {};
     for (int i = 0; i < n; ++i) {
         if (done[i]) {
@@ -430,7 +457,7 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             for (int kk = 0; kk < 2*n; ++kk) {
                 const int k = kk % n;
                 // what is finished head by head goes first: the last block of a head has more to do, while the others still read weights
-                if (k < i || done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes) || (kk < n && it[k].norm != 1 && !it[k].hadamard)) {
+                if (k < i || done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes) || (kk < n && !by_head(k))) {
                     continue;
                 }
                 row_bytes = it[k].w->nb[1];
@@ -448,19 +475,30 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
                 m.norm   = it[k].norm;
                 m.had    = it[k].hadamard ? (it[k].dst->type == GGML_TYPE_F16 ? 1 : 2) : 0;
                 m.raw0   = raw0[k];
-                m.cnt0   = raw0[k]/128;
+                m.cnt0   = cnt0[k];
                 done[k]  = true;
             }
             return row_bytes;
         };
         const int64_t K  = it[i].w->ne[0];
-        const size_t  rb = add(it[i].w->type);
         const char *  ac = act[ggml_cuda_amp_mv_fmt(it[i].w->type, it[i].w->ne[0])];
-        const ggml_type second = ggml_cuda_amp_group_second(it, done, i, n);
+        ggml_type first = it[i].w->type, second = ggml_cuda_amp_group_second(it, done, i, n);
+        const auto rows_only = [&](const ggml_type type) { // of this type: is there one whose blocks end with their rows?
+            for (int k = i; k < n; ++k) {
+                if (!done[k] && it[k].w->type == type && !by_head(k)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (second != GGML_TYPE_COUNT && rows_only(first) && !rows_only(second)) {
+            std::swap(first, second); // as inside add(): what is finished head by head must not be last
+        }
+        const size_t rb = add(first);
         if (second != GGML_TYPE_COUNT) {
             const int    n1  = a.n;
             const size_t rb2 = add(second);
-            switch (it[i].w->type) {
+            switch (first) {
                 case GGML_TYPE_Q4_K: amp_qkv_second<amp_q4_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
                 case GGML_TYPE_Q5_K: amp_qkv_second<amp_q5_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
                 case GGML_TYPE_Q6_K: amp_qkv_second<amp_q6_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;

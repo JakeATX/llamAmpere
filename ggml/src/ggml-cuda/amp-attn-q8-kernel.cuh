@@ -50,11 +50,20 @@ struct amp_cache_q8 {
         return make_float4(a.x, a.y, b.x, b.y);
     }
 
-    static __device__ __forceinline__ float4 query_shared(const float * x, const int s, const int q) {
-        const int p  = 32*(s >> 1) + 8*q + 4*(s & 1);
-        const int d0 = dim(p);
-        const int d1 = dim(p + 2);
-        return make_float4(d0 >= 0 ? x[d0] : 0.0f, d0 >= 0 ? x[d0 + 1] : 0.0f, d1 >= 0 ? x[d1] : 0.0f, d1 >= 0 ? x[d1 + 1] : 0.0f);
+    // the same by way of shared memory: values 4 lane .. of query row go in, product s of row g comes out. 80 pairs of F16 per row, in byte positions
+    static __device__ __forceinline__ void put_query(void * mem, const int row, const int lane, const float4 x) {
+        uint32_t * w = (uint32_t *) mem + row*80;
+        const int  p = 2*lane + (lane >> 3) + 1;
+        w[p]     = amp_h2u(x.x, x.y);
+        w[p + 1] = amp_h2u(x.z, x.w);
+        if (lane < 16) { // where a d lies, and behind the last block
+            w[lane < 4 ? 17*lane : 64 + lane] = 0;
+        }
+    }
+    static __device__ __forceinline__ void get_query(uint32_t (&a)[2], const void * mem, const int g, const int s, const int q) {
+        const uint2 w = *(const uint2 *) ((const uint32_t *) mem + g*80 + 16*(s >> 1) + 4*q + 2*(s & 1));
+        a[0] = w.x;
+        a[1] = w.y;
     }
 
     static __device__ __forceinline__ void load(tile & t, const char * k, const char * v, const size_t nbk1, const size_t nbv1, const int g, const int q) {
@@ -138,18 +147,39 @@ struct amp_cache_q8 {
         }
     }
 
-    static __device__ __forceinline__ void put(float4 (*so)[32], const float (&o)[NO][2], const float f, const int g, const int q) {
+    // sums of the warps, by query and byte position; what lies at the places of a d is never read
+    struct sums {
+        float x[AMP_ATTN_WARPS][8][136];
+
+        // as amp_attn_sums::get
+        template <int SIDES = 1>
+        __device__ __forceinline__ float4 get(const int j, const int lane, const int side = 0) const {
+            const int p = 34*(lane & 3) + 2 + 4*j; // j = 4u + i: dims 32q + 16u + 4i ..
+            float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-        for (int i = 0; i < NO; ++i) {
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                const int n = 2*q + u; // column of the product
-                const int c = dim(i == 16 ? 128 + n : 8*(8*(i >> 3) + n) + (i & 7));
-                if (c >= 0) { // entry [u*(D/32) + i][lane] of so holds dims (2q + u)*D/8 + 4i ..
-                    const int w = c/(D/8);
-                    ((float *) &so[(w & 1)*(D/32) + (c % (D/8))/4][4*g + (w >> 1)])[c & 3] = o[i][u]*f;
-                }
+            for (int l = 0; l < AMP_ATTN_WARPS; l += SIDES) {
+                const float * at = x[l + side][lane >> 2] + p;
+                const float2 y = *(const float2 *) at;
+                const float2 z = *(const float2 *) (at + 2);
+                r.x += y.x;
+                r.y += y.y;
+                r.z += z.x;
+                r.w += z.y;
             }
+            return r;
+        }
+    };
+
+    static __device__ __forceinline__ void put(sums & so, const int warp, const float (&o)[NO][2], const float f, const int g, const int q) {
+        float * to = so.x[warp][g];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int n = 2*q + u; // column of the product
+#pragma unroll
+            for (int i = 0; i < 16; i += 4) {
+                *(float4 *) (to + 64*(i >> 3) + 8*n + (i & 7)) = make_float4(o[i][u]*f, o[i + 1][u]*f, o[i + 2][u]*f, o[i + 3][u]*f);
+            }
+            to[128 + n] = o[16][u]*f;
         }
     }
 };
