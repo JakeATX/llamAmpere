@@ -1,5 +1,6 @@
 #include "moe-devsort.cuh"
 #include "common.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -175,7 +176,7 @@ void ggml_cuda_moe_build_sorted_ids(
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static const bool devsort_1l = [] {
         const char * e = getenv("GGML_CUDA_MOE_DEVSORT_1L");
-        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+        return (e == nullptr || e[0] == '\0') ? !ggml_defaults_legacy() : atoi(e) != 0;
     }();
     if (devsort_1l && ne02 <= MOE_DEVSORT_1L_MAX_EXP && n_slots <= MOE_DEVSORT_1L_MAX_SLOT) {
         static std::atomic<bool> logged{false};
