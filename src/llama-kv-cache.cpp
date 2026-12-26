@@ -9875,13 +9875,8 @@ static bool kq_mask_seq_prefix_counts(const llama_kv_cells & cells, const llama_
     }
     const llama_pos * pos = cells.pos_data();
     const int64_t n_prefix = std::min<int64_t>(n_kv, cells.used_max_p1());
-    if (n_prefix > 0 && pos[0] < 0) {
+    if (!cells.is_prefix_pos_ordered((uint32_t) n_prefix)) { // looks at new cells only
         return false;
-    }
-    for (int64_t j = 1; j < n_prefix; ++j) {
-        if (pos[j - 1] > pos[j]) {
-            return false;
-        }
     }
     const bool is_2d = ubatch->is_pos_2d();
     out.resize(ubatch->n_tokens);
@@ -10149,11 +10144,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                 }
                 // Recent queries need only clear future cells; their physical order does not matter.
                 if (ordered && !all_visible && !clear_tail) {
-                    uint32_t n_unordered = 0;
-                    for (int64_t j = 1; j < n_prefix; ++j) {
-                        n_unordered += uint32_t(pos[j - 1] > pos[j]);
-                    }
-                    ordered = n_unordered == 0;
+                    ordered = cells.is_prefix_pos_ordered((uint32_t) n_prefix); // looks at new cells only
                 }
                 if (ordered && allow_defer && n_tokens > 32 && kq_mask_defer_ok && llama_kq_mask_device_enabled() && dst->ne[1] == (int64_t) n_tokens) {
                     std::vector<int32_t> counts(n_tokens); // the card fills the rows of a prompt batch
