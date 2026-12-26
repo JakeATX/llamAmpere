@@ -167,7 +167,7 @@ static __device__ __forceinline__ int t1_dot(
 // N = 1. GLU: slab blockIdx.x of W[0] (gate) and W[1] (up), output Y[0] = glu. Otherwise: one slab of the member that
 // owns global slab blockIdx.x.
 template <bool GLU>
-static __global__ void __launch_bounds__(128, 2) k_ait5v_t1_multi(
+static __global__ void __launch_bounds__(128, GLU ? 4 : 6) k_ait5v_t1_multi(
         const grp_args args,
         const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
         int K, int glu_op, float alpha, float limit) {
@@ -225,14 +225,12 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_t1_multi(
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        cp_async_wait<0>();
+        __syncthreads();
         if (blk + 1 < n_blk) {
             stage(buf ^ 1, blk + 1);
             cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
         }
-        __syncthreads();
 
         const uint32_t * xq_h = xq_tok + (blk*512 + half*256)/4;
         uint4 xa[2], xb[2];
@@ -286,7 +284,7 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_t1_multi(
 
 // N = 2..16 (NTILES n8 token tiles), same member / GLU roles as k_ait5v_t1_multi
 template <int NTILES, bool GLU>
-static __global__ void __launch_bounds__(128, 2) k_ait5v_verify_multi(
+static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTILES == 1 ? 6 : 5)) k_ait5v_verify_multi(
         const grp_args args,
         const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
         int N, int K, int glu_op, float alpha, float limit) {
@@ -355,14 +353,12 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_verify_multi(
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        cp_async_wait<0>();
+        __syncthreads();
         if (blk + 1 < n_blk) {
             stage(buf ^ 1, blk + 1);
             cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
         }
-        __syncthreads();
 
         const uint32_t * cw0[NM];
         const uint32_t * fw0[NM];
@@ -511,10 +507,16 @@ static void launch_small(const grp_args & a, int n_slabs, int64_t N, int64_t K,
                          const int8_t * Xq, const float * Xd, const float * Xs,
                          int glu_op, float alpha, float limit, cudaStream_t stream) {
     if (N == 1) {
+        static std::atomic<uint32_t> c_t1{0};
+        set_l1_preserving_carveout(k_ait5v_t1_multi<GLU>, 128, c_t1);
         k_ait5v_t1_multi<GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) K, glu_op, alpha, limit);
     } else if (N <= 8) {
+        static std::atomic<uint32_t> c_v1{0};
+        set_l1_preserving_carveout(k_ait5v_verify_multi<1, GLU>, 128, c_v1);
         k_ait5v_verify_multi<1, GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) N, (int) K, glu_op, alpha, limit);
     } else {
+        static std::atomic<uint32_t> c_v2{0};
+        set_l1_preserving_carveout(k_ait5v_verify_multi<2, GLU>, 128, c_v2);
         k_ait5v_verify_multi<2, GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) N, (int) K, glu_op, alpha, limit);
     }
     CUDA_CHECK(cudaGetLastError());

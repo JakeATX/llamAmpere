@@ -5,10 +5,45 @@
 
 #include "ggml-ait5v.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 namespace ait5v_kern {
+
+// Smallest shared-memory carveout that preserves the kernel's maximum CTAs/SM (accounting for the
+// per-CTA driver SMEM reservation), keeping the remainder of the 128 KiB SRAM as L1 cache for __ldg.
+template <typename KernelT>
+static inline void set_l1_preserving_carveout(KernelT kern, int threads, std::atomic<uint32_t> & done_mask) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return;
+    }
+    const uint32_t bit = 1u << (unsigned) dev;
+    if ((done_mask.load(std::memory_order_acquire) & bit) != 0u) {
+        return;
+    }
+    const void * fn = reinterpret_cast<const void *>(kern);
+    (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+    cudaFuncAttributes attr{};
+    int ctas_max = 0, smem_sm = 0, reserved = 0;
+    if (cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas_max, kern, threads, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess) {
+        const int64_t need = (int64_t) ctas_max * ((int64_t) attr.sharedSizeBytes + (int64_t) reserved);
+        if (smem_sm > 0 && need < smem_sm) {
+            const int pct = (int) ((need * 100 + smem_sm - 1) / smem_sm);
+            (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+            int ctas = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kern, threads, 0) == cudaSuccess && ctas < ctas_max) {
+                (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+            }
+        }
+    }
+    done_mask.fetch_or(bit, std::memory_order_release);
+}
 
 __constant__ static const uint32_t c_sign_bits[8] = {
     0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced2a1bu,

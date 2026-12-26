@@ -158,7 +158,7 @@ static __global__ void __launch_bounds__(128) k_ait5v_prep_q8(
 // 2. T=1 Decode GEMV (Dense & Direct MoE MUL_MAT_ID) — dp4a.u32.s32 + cp.async.cg double-buffered
 // =================================================================================================
 template <bool USE_U8_MMA, bool IS_ID>
-static __global__ void __launch_bounds__(128, 2) k_ait5v_decode_t1(
+static __global__ void __launch_bounds__(128, 6) k_ait5v_decode_t1(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
         const float   * __restrict__ Xd,
@@ -232,14 +232,12 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_decode_t1(
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        cp_async_wait<0>();
+        __syncthreads();
         if (blk + 1 < n_blk) {
             stage_cta128(s_ring[stage ^ 1], slab_ptr + (int64_t) (blk + 1) * BLK_B);
             cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
         }
-        __syncthreads();
 
         const uint8_t  * cur  = s_ring[stage];
         const __half   * sd   = reinterpret_cast<const __half *>(cur + SC_OFF);
@@ -329,7 +327,7 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_decode_t1(
 // 3. Verify / Multi-User IMMA Kernel (N = 2..16) — mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32
 // =================================================================================================
 template <int NTILES, bool USE_U8_MMA>
-static __global__ void __launch_bounds__(128, 2) k_ait5v_verify_imma(
+static __global__ void __launch_bounds__(128, NTILES == 1 ? 6 : 5) k_ait5v_verify_imma(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
         const float   * __restrict__ Xd,
@@ -388,14 +386,12 @@ static __global__ void __launch_bounds__(128, 2) k_ait5v_verify_imma(
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        cp_async_wait<0>();
+        __syncthreads();
         if (blk + 1 < n_blk) {
             stage_cta128(s_ring[stage ^ 1], slab_ptr + (int64_t) (blk + 1) * BLK_B);
             cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
         }
-        __syncthreads();
 
         const uint8_t  * cur = s_ring[stage];
         const __half   * sd  = reinterpret_cast<const __half *>(cur + SC_OFF);
@@ -779,26 +775,35 @@ void ggml_cuda_ait5v_mul_mat_raw(
         int mode, cudaStream_t stream) {
     const int n_slabs = (int) (M / 16);
     if (N == 1) {
+        static std::atomic<uint32_t> c_t1_0{0}, c_t1_1{0};
         if (mode == 0) {
+            ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_decode_t1<true, false>, 128, c_t1_0);
             ait5v_kern::k_ait5v_decode_t1<true, false><<<n_slabs, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) K, 0, nullptr, 1, 1, 0, 0);
         } else {
+            ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_decode_t1<false, false>, 128, c_t1_1);
             ait5v_kern::k_ait5v_decode_t1<false, false><<<n_slabs, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) K, 0, nullptr, 1, 1, 0, 0);
         }
     } else if (N <= 8) {
+        static std::atomic<uint32_t> c_v1_0{0}, c_v1_1{0};
         if (mode == 0) {
+            ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_verify_imma<1, true>, 128, c_v1_0);
             ait5v_kern::k_ait5v_verify_imma<1, true><<<n_slabs, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) N, (int) K);
         } else {
+            ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_verify_imma<1, false>, 128, c_v1_1);
             ait5v_kern::k_ait5v_verify_imma<1, false><<<n_slabs, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) N, (int) K);
         }
     } else if (N <= 16) {
+        static std::atomic<uint32_t> c_v2_0{0}, c_v2_1{0};
         if (mode == 0) {
+            ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_verify_imma<2, true>, 128, c_v2_0);
             ait5v_kern::k_ait5v_verify_imma<2, true><<<n_slabs, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) N, (int) K);
         } else {
+            ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_verify_imma<2, false>, 128, c_v2_1);
             ait5v_kern::k_ait5v_verify_imma<2, false><<<n_slabs, 128, 0, stream>>>(
                 W, Xq, Xd, Xs, Y, ldy, (int) M, (int) N, (int) K);
         }
@@ -880,6 +885,8 @@ void ggml_cuda_op_mul_mat_id_ait5v(
 
     ggml_cuda_ait5v_prep_q8(static_cast<const float *>(src1->data), n_in, K, d_xq, d_xd, d_xs, stream);
 
+    static std::atomic<uint32_t> c_id{0};
+    ait5v_kern::set_l1_preserving_carveout(ait5v_kern::k_ait5v_decode_t1<true, true>, 128, c_id);
     const dim3 grid((int) (M / 16), (int) (n_used * n_tok));
     ait5v_kern::k_ait5v_decode_t1<true, true><<<grid, 128, 0, stream>>>(
         static_cast<const uint8_t *>(src0->data),
