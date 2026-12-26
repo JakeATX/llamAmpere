@@ -75,6 +75,7 @@ template <typename T, int NC, int N>
 static void amp_mtn_launch(ggml_backend_cuda_context & ctx, amp_mtn::args & a, cudaStream_t stream) {
     constexpr int ST = amp_mtn::STEPS<T, NC>;
     constexpr int smem = (int) sizeof(amp_mtn::smem<T, NC, ST>);
+    static_assert(smem <= (int) amp_mtn::SMEM_MAX, "shared memory of a block");
     static constexpr auto kernel = amp_mtn::kernel<T, NC, ST, N>;
     CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem); // per device
     a.blocks = std::min({ ggml_cuda_info().devices[ctx.device].nsm, a.tiles*(a.K/256), AMP_ATTN_COUNTERS/amp_mtn::NW });
@@ -93,7 +94,7 @@ static void amp_mtn_launch_type(ggml_backend_cuda_context & ctx, const ggml_type
             case GGML_TYPE_Q4_K: amp_mtn_launch<amp_mtn::q4_k, NC, N>(ctx, a, stream); break;
             case GGML_TYPE_Q5_K: amp_mtn_launch<amp_mtn::q5_k, NC, N>(ctx, a, stream); break;
             default:
-                if constexpr (sizeof(amp_mtn::smem<amp_mtn::q6_k, NC, 2>) <= 102400) {
+                if constexpr (sizeof(amp_mtn::smem<amp_mtn::q6_k, NC, 2>) <= amp_mtn::SMEM_MAX) {
                     amp_mtn_launch<amp_mtn::q6_k, NC, N>(ctx, a, stream);
                     break;
                 }

@@ -128,8 +128,10 @@ template <typename T, int NC, int ST> struct smem {
     float  dx[ROWS][2*T::H][4];           // of the step that is computed
     float4 dy[4][4*NC];                   // [64 values][column pair]: scales of the two halves of the even column, then of the odd one
 };
+// an SM has 100 KB of shared memory and keeps 1 KB of it per block
+constexpr size_t SMEM_MAX = 101376;
 // as many steps in shared memory as an SM has room for
-template <typename T, int NC> constexpr int STEPS = sizeof(smem<T, NC, 3>) <= 102400 ? 3 : 2;
+template <typename T, int NC> constexpr int STEPS = sizeof(smem<T, NC, 3>) <= SMEM_MAX ? 3 : 2;
 
 struct item { // one matrix times n columns of the activation
     const char *  x;    // [m][K/256] weight blocks

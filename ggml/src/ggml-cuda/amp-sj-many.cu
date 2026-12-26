@@ -46,7 +46,7 @@ struct amp_sjm {
     static constexpr int SUMS  = W*8*128*4;           // at the end the memory serves for the sums of 8 rows per warp
     static constexpr int MAX   = END > SUMS ? END : SUMS; // [W/SIDES][32] maximum, [W/SIDES][32] sum
     static constexpr int SMEM  = MAX + 2*(W/SIDES)*32*4;
-    static_assert(SMEM <= 102400, "shared memory of a block");
+    static_assert(SMEM <= 101376, "shared memory of a block"); // 100 KB less the 1 KB an SM keeps per block
 };
 
 static __device__ __forceinline__ void amp_sjm_ldm_x4(half2 & a, half2 & b, half2 & c, half2 & d, const uint32_t at) {
