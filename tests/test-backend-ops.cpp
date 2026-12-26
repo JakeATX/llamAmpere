@@ -55927,6 +55927,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         t->lse_out = true;
         test_cases.emplace_back(t);
     }
+    // 4/4 prefill at GQA 32 over one KV head (Muse Glimmer 1.5 paired layout), with and without sinks;
+    // GGML_SJKVARN_PREFILL_MIB=4 runs both through the KV-chunked plan (3 chunks)
+    for (bool attn_options : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(512, 32, 1, 24, 1100, true, attn_options, GGML_TYPE_F16, 128));
+    }
     // [TRPF] trellis prefill (n_q >= 128) takes the expand-once f16 path (fattn-sjkvarn-prefill.cu): bodies with tq6 /
     // f16 / q8 staging, f16 and staging sinks, GQA 6 and 8, a partial last ubatch; GGML_SJKVARN_PREFILL_MIB=1 runs the
     // same cases through the head-grouped scratch. rot=1 vs the CPU reference, rot=2 bit-exact vs the separate WHT graph.

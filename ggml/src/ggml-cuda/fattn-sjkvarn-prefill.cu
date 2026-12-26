@@ -325,7 +325,8 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
         return v >= 256 && v % 256 == 0 ? v : 0;
     }();
     // partial launch uses ncols2 = 8 (early_v = false); padded GQA heads read sinks past dst->src[4]. A GQA ratio that is a
-    // multiple of 8 (16, 24, 32) splits into whole 8-head tiles of one KV head: no padded head, sinks stay in range.
+    // multiple of 8 (16, 24, 32 — e.g. Muse Glimmer 1.5 paired 128-wide heads) splits into whole 8-head tiles of one KV head:
+    // no padded head, sinks stay in range.
     const bool chunk_ok = !lse && kv_chunks && dst->src[3] != nullptr && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1 &&
             Q->ne[2] % K->ne[2] == 0 && (gqa <= 8 || gqa % 8 == 0 || (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled())) &&
             (dst->src[4] == nullptr || gqa % 8 == 0) && ggml_is_contiguous(dst);
