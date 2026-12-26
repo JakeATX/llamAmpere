@@ -4,10 +4,11 @@
 // raw with cp.async into a ring of 3 half-strip slots (K and V of a strip are separate slots, two slots in flight
 // while one is read), and the MMA fragments decode q8_0 from shared memory. Decode is d*q in half, as
 // fattn_sj_kvarn_ring_pair_warp, so the output is bit-identical to the synchronous reader.
-// GGML_SJKVARN_RING_PIPE=0 restores the synchronous reader.
+// GGML_SJKVARN_RING_PIPE=0 restores the synchronous reader; LLAMA_DEFAULTS=legacy does too when the switch is not set.
 
 #include "common.cuh"
 #include "fattn-mma-f16.cuh" // cp-async.cuh (no include guard of its own)
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -22,7 +23,10 @@ static __device__ int fattn_sj_kvarn_ring_pipe_dev = 1;
 static bool ggml_cuda_fattn_sj_kvarn_ring_pipe_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_SJKVARN_RING_PIPE");
-        return e == nullptr || *e == '\0' || atoi(e) != 0;
+        if (e != nullptr && e[0] != '\0') {
+            return atoi(e) != 0;
+        }
+        return !ggml_defaults_legacy();
     }();
     return on;
 }
