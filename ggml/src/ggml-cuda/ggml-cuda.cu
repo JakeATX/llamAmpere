@@ -3491,8 +3491,7 @@ static void * ggml_cuda_host_malloc(size_t size) {
 static std::mutex g_host_reuse_mu;
 static void *     g_host_reuse_ptr  = nullptr; // kept block
 static size_t     g_host_reuse_size = 0;
-static void *     g_host_lent_ptr   = nullptr; // kept block on loan, with its true size
-static size_t     g_host_lent_size  = 0;
+static std::map<void *, size_t> g_host_lent;   // blocks on loan, with their true size
 
 static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffer) {
     static const bool on = [] { std::string v = getenv("GGML_CUDA_HOST_REUSE") ? getenv("GGML_CUDA_HOST_REUSE") : "";
@@ -3505,7 +3504,7 @@ static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffe
     });
     std::lock_guard<std::mutex> lock(g_host_reuse_mu);
     size_t size = buffer->size;
-    if (buffer->context == g_host_lent_ptr) { size = g_host_lent_size; g_host_lent_ptr = nullptr; g_host_lent_size = 0; }
+    if (const auto lent = g_host_lent.find(buffer->context); lent != g_host_lent.end()) { size = lent->second; g_host_lent.erase(lent); }
     if (!on || buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE || size <= g_host_reuse_size) {
         CUDA_CHECK(cudaFreeHost(buffer->context));
         return;
@@ -3521,12 +3520,11 @@ static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffe
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     {
         std::lock_guard<std::mutex> lock(g_host_reuse_mu);
-        if (g_host_reuse_ptr && size <= g_host_reuse_size && size >= g_host_reuse_size / 4 && !g_host_lent_ptr) {
+        if (g_host_reuse_ptr && size <= g_host_reuse_size && size >= g_host_reuse_size / 4) {
             ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(g_host_reuse_ptr, size);
             buffer->buft = buft;
             buffer->iface.free_buffer = ggml_backend_cuda_host_reuse_free_buffer;
-            g_host_lent_ptr  = g_host_reuse_ptr;
-            g_host_lent_size = g_host_reuse_size;
+            g_host_lent[g_host_reuse_ptr] = g_host_reuse_size;
             g_host_reuse_ptr  = nullptr;
             g_host_reuse_size = 0;
             return buffer;
