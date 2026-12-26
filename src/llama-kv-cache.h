@@ -1304,6 +1304,7 @@ private:
     int                                        shared_mirror_slot = -1;  // drafter: its index in other->shared_mirror_subs
     bool                                       in_prepare = false;
     bool                                       swa_low    = false; // prepare(): the batch is small, a window cache places it low (llama_kv_swa_low_margin)
+    bool                                       swa_reverse = false; // prepare(): a larger batch of a window cache takes the lowest free cells from its last token on
     bool                                       shared_meta_unmirrored = false; // a shared layer still reads Meta KV
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;

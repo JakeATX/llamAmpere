@@ -5529,6 +5529,8 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 // cells, and as every graph reads the cells up to the last used one, each decoded token read five windows. So batches of a few rows take the lowest
 // cells that no position of the window needs; the cells behind it become empty, and the graphs of decode read little more than the window.
 // The margin keeps the positions a rollback of drafted tokens needs. LLAMA_SWA_LOW_CELLS=0: the ring over all cells, as before; else the margin.
+// Larger batches put their last 256 tokens into the lowest free cells, the 256 before them into the next, and so on: the window ends up in the first
+// 1024 or 2048 cells, and the first small batch empties all cells behind it.
 static uint32_t llama_kv_swa_low_margin() {
     static const uint32_t margin = [] {
         const char * e = getenv("LLAMA_SWA_LOW_CELLS");
@@ -5606,8 +5608,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     for (const auto & ubatch : ubatches) {
         n_tokens_all += ubatch.n_tokens;
     }
-    swa_low = swa_type == LLAMA_SWA_TYPE_STANDARD && n_swa > 0 && n_swa_sink == 0 && !first_fit && !swa_dryrun_keep && !other && tree1.empty() &&
-        n_tokens_all <= std::min(128u, llama_kv_swa_low_margin()/2) && !ubatches.empty() && !ubatches[0].is_pos_2d();
+    const bool swa_place = swa_type == LLAMA_SWA_TYPE_STANDARD && n_swa > 0 && n_swa_sink == 0 && !first_fit && !swa_dryrun_keep && !other && tree1.empty() &&
+        llama_kv_swa_low_margin() > 0 && !ubatches.empty() && !ubatches[0].is_pos_2d();
+    swa_low     = swa_place && n_tokens_all <= std::min(128u, llama_kv_swa_low_margin()/2);
+    swa_reverse = swa_place && !swa_low;
     if (swa_low) {
         static std::atomic<bool> logged { false };
         if (!logged.exchange(true)) {
@@ -5672,8 +5676,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             break;
         }
     }
-    in_prepare = false;
-    swa_low    = false;
+    in_prepare  = false;
+    swa_low     = false;
+    swa_reverse = false;
 
     // fork (ELASTICMEM): verify every record this batch will pop is mapped (outside graph capture); on OOM fail only
     // the chosen requester seq (server refines victim using --slot-ctx reservations and request age via oom_seq_delta).
@@ -6264,7 +6269,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
-        if (first_fit || head_cur > cells.get_used() + 2*n_tokens) {
+        const bool reverse = swa_reverse && !cont && scratch.limits.empty();
+        if (first_fit || reverse || head_cur > cells.get_used() + 2*n_tokens) {
             head_cur = 0;
         }
 
@@ -6332,6 +6338,13 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         // we didn't find a suitable slot - return empty result
         if (res.idxs[s].size() < n_tokens) {
             return { };
+        }
+        if (reverse) { // block by block from the end, the tokens of a block in order: a sum in F16 takes the large weights of the newest tokens last
+            auto & idx = res.idxs[s];
+            std::reverse(idx.begin(), idx.end());
+            for (size_t i = 0; i < idx.size(); i += 256) {
+                std::reverse(idx.begin() + i, idx.begin() + std::min(i + 256, idx.size()));
+            }
         }
     }
 
@@ -6415,6 +6428,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
+            }
+        }
+    }
+
+    if (swa_low) { // empty the cells that no position from here on reads, see llama_kv_swa_low_margin
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_pos last = ubatch.pos[i] - (llama_pos) (n_swa + llama_kv_swa_low_margin() + ubatch.n_tokens);
+            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+                llama_pos & rm = seq_pos_max_rm[ubatch.seq_id[i][s]];
+                rm = std::max(rm, last);
             }
         }
     }
