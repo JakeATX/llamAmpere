@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -143,6 +144,14 @@ static int32_t common_sampler_topk_skip_avx2(const float * logits, int32_t i, in
     }
     return i;
 }
+
+static bool common_sampler_topk_use_avx2() {
+    static const bool avx2 = [] {
+        const char * enabled = std::getenv("LLAMA_BOOKKEEP_TOPK_AVX2");
+        return (!enabled || std::atoi(enabled) != 0) && __builtin_cpu_supports("avx2");  // default on (owner 2026-10-22); 0 turns it off
+    }();
+    return avx2;
+}
 #endif
 
 // The same result as llama_sampler_top_k (std::partial_sort with comp a.logit > b.logit over the full
@@ -194,10 +203,7 @@ static void common_sampler_topk_exact_impl(
     };
 
 #if COMMON_TOPK_AVX2
-    static const bool avx2 = [] {
-        const char * enabled = std::getenv("LLAMA_BOOKKEEP_TOPK_AVX2");
-        return (!enabled || std::atoi(enabled) != 0) && __builtin_cpu_supports("avx2");  // default on (owner 2026-10-22); 0 turns it off
-    }();
+    const bool avx2 = common_sampler_topk_use_avx2();
 #endif
     // A block is skipped only when none of its logits beats the current heap top.
     // Splitting at bans changes no heap operations: -inf never beats that top, even if it is NaN.
@@ -250,6 +256,34 @@ static void common_sampler_topk_exact_impl(
 
 void common_sampler_topk_exact(const float * logits, int32_t n, int32_t k, std::vector<llama_token_data> & cur) {
     common_sampler_topk_exact_impl(logits, n, k, cur, nullptr, 0);
+}
+
+float common_sampler_min_p_exact(const float * logits, int32_t n, float p, std::vector<llama_token_data> & cur) {
+    cur.clear();
+    const float log_p = logf(p);
+    float max_logit = -FLT_MAX;
+    float min_logit = max_logit + log_p;
+#if COMMON_TOPK_AVX2
+    const bool avx2 = common_sampler_topk_use_avx2();
+#endif
+    // The running threshold never falls, so a logit below it is also below the final one.
+    for (int32_t i = 0; i < n; ) {
+#if COMMON_TOPK_AVX2
+        if (avx2) {
+            // skips on >, and x > the float below min_logit is x >= min_logit
+            i = common_sampler_topk_skip_avx2(logits, i, n, std::nextafter(min_logit, -INFINITY));
+        }
+#endif
+        for (const int32_t end = std::min(i + 32, n); i < end; ++i) {
+            if (logits[i] >= min_logit) {
+                cur.push_back(llama_token_data{i, logits[i], 0.0f});
+                max_logit = std::max(max_logit, logits[i]);
+                min_logit = max_logit + log_p;
+            }
+        }
+    }
+    cur.erase(std::remove_if(cur.begin(), cur.end(), [&](const llama_token_data & c) { return c.logit < min_logit; }), cur.end());
+    return max_logit;
 }
 
 bool common_sampler_topk_biases_supported(const std::vector<llama_logit_bias> & biases) {
@@ -508,6 +542,38 @@ struct common_sampler {
 
         cur_p = { cur.data(), cur.size(), -1, false };
     }
+
+    // fork: loads only the candidates that a leading min-p sampler keeps, in id order, and applies the reasoning budget to them.
+    // The kept set follows from the largest logit alone, so it is exact while one candidate with that logit is not banned.
+    // Returns false if the full candidate array is needed.
+    bool set_logits_min_p(struct llama_context * ctx, int idx, const llama_sampler_output * output) {
+        if (!fused_min_p ||
+                (output ? output->probs  : llama_get_sampled_probs_ith (ctx, idx)) != nullptr ||
+                (output ? output->logits : llama_get_sampled_logits_ith(ctx, idx)) != nullptr) {
+            return false;
+        }
+        const float * logits = output ? output->raw_logits : llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        const bool timing = common_sampler_bookkeep_timing();
+        float max_logit;
+        {
+            const auto prepare_timer = common_time_meas(prep_perf.prepare_us, !timing);
+            max_logit = common_sampler_min_p_exact(logits, n_vocab, params.min_p, cur);
+        }
+        cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(rbudget, &cur_p);
+
+        const bool exact = std::any_of(cur.begin(), cur.end(), [&](const llama_token_data & c) {
+            return c.logit == max_logit && std::find(ban_tokens.begin(), ban_tokens.end(), c.id) == ban_tokens.end();
+        });
+        if (timing && exact) { ++prep_perf.prepare_calls; } // otherwise set_logits counts this call
+        return exact;
+    }
+
+    // fork: LLAMA_SAMPLER_MIN_P_FUSED (default on): the first live sampler of the chain is min-p
+    bool fused_min_p = false;
 
     // LLAMA_SAMPLER_TOPK_FUSED=1: exact leading top-k (0 = off). LLAMA_BOOKKEEP_SAMPLER=1 also permits logit bias.
     int32_t fused_top_k = 0;
@@ -882,6 +948,20 @@ struct common_sampler * common_sampler_init(
             const char * e = getenv("LLAMA_HOSTCPU_TOPK_SKIP_EMPTY");
             return e == nullptr || atoi(e) != 0;
         }();
+        static const bool min_p_fused_env = [] {
+            // default on (exact: same kept set and order as the full candidate array); LLAMA_SAMPLER_MIN_P_FUSED=0 turns it off
+            const char * e = getenv("LLAMA_SAMPLER_MIN_P_FUSED");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (min_p_fused_env && params.min_keep >= 0 && params.min_keep <= 1 && std::all_of(merged_bias.begin(), merged_bias.end(),
+                    [](const llama_logit_bias & b) { return b.bias == -INFINITY; })) {
+            int i = merged_bias.empty() ? 0 : 1; // the bans go through ban_tokens
+            while (i < llama_sampler_chain_n(chain) && llama_sampler_name(llama_sampler_chain_get(chain, i))[0] == '?') {
+                ++i;
+            }
+            result->fused_min_p = i < llama_sampler_chain_n(chain) &&
+                strcmp(llama_sampler_name(llama_sampler_chain_get(chain, i)), "min-p") == 0;
+        }
         if (topk_fused_env && params.top_k > 0 && params.top_k <= 128) {
             const int bias_idx = merged_bias.empty() ? 0 : 1;
             int top_k_idx = bias_idx;
@@ -1056,6 +1136,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     };
     result->cur_p.data = gsmpl->cur_p.data ? result->cur.data() + (gsmpl->cur_p.data - gsmpl->cur.data()) : nullptr;
     result->t_total_us = gsmpl->t_total_us;
+    result->fused_min_p = gsmpl->fused_min_p;
     result->fused_top_k = gsmpl->fused_top_k;
     result->fused_topk_bias = gsmpl->fused_topk_bias;
     result->gpu_top_k = gsmpl->gpu_top_k;
@@ -1111,6 +1192,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->grampq_pos    = src->grampq_pos;
     dst->grampq_full   = src->grampq_full;
     dst->t_total_us = src->t_total_us;
+    dst->fused_min_p = src->fused_min_p;
     dst->fused_top_k = src->fused_top_k;
     dst->fused_topk_bias = src->fused_topk_bias;
     dst->gpu_top_k = src->gpu_top_k;
@@ -1923,12 +2005,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         return common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/true, /*greedy=*/false);
     }
 
-    gsmpl->set_logits(ctx, idx, output);
+    const bool grammar_now = grammar_first && grammar_should_apply(gsmpl);
 
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
+    // fork: a leading min-p loads only the candidates it keeps
+    if (grammar_now || !gsmpl->set_logits_min_p(ctx, idx, output)) {
+        gsmpl->set_logits(ctx, idx, output);
 
-    if (grammar_first && grammar_should_apply(gsmpl)) {
+        // apply reasoning budget first
+        llama_sampler_apply(rbudget, &cur_p);
+    }
+
+    if (grammar_now) {
         llama_sampler_apply(grmr, &cur_p);
     }
 
