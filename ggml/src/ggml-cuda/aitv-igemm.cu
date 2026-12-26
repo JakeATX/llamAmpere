@@ -15,6 +15,7 @@
 
 #include "aitv-igemm.cuh"
 #include "ggml-ait5v.h"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
