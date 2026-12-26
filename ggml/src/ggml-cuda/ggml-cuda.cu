@@ -23328,7 +23328,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
             return bctx != nullptr && bctx->device == c.device;
         };
-        const int n_mx = ggml_cuda_try_fuse_amp_mx(*cuda_ctx, cgraph, i, is_local);
+        ggml_cuda_amp_mx_sum sum; // over the experts, behind gate, up, SwiGLU and down
+        ggml_cuda_moe_weighted_reduction_match red;
+        ggml_cuda_moe_combine_match cm;
+        if (ggml_cuda_amp_mx_sum_on() && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
+                (cgraph->nodes[i + 3]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 3) == 1 &&
+                ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, red) && red.experts == cgraph->nodes[i + 3] && red.expert_scale == nullptr &&
+                red.bank_ids == nullptr && !ggml_cuda_match_moe_combine(cgraph, i + 4 + red.node_count - 1, cm)) {
+            const int out = i + 4 + red.node_count - 1;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i + 4, red.node_count, &out, 1)) {
+                sum.weights = red.weights;
+                sum.dst     = red.dst;
+                sum.nodes   = red.node_count;
+            }
+        }
+        const int n_mx = ggml_cuda_try_fuse_amp_mx(*cuda_ctx, cgraph, i, sum, is_local);
         if (n_mx > 0) {
             return n_mx;
         }

@@ -555,7 +555,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
                     const int r = w*32 + 16*t + g + 8*(l >> 1);
                     const int cc = 64*grp + 8*j + 2*q + (l & 1);
                     if (!E::ids || cc < nc) {
-                        a.dst[(size_t) (E::ids ? I.co[cc] : n0 + cc)*a.ld + m0 + r] = sum[t][j][l];
+                        amp_mm_store(e, a, (size_t) (E::ids ? I.co[cc] : n0 + cc)*a.ld + m0 + r, sum[t][j][l]);
                     }
                 }
             }
