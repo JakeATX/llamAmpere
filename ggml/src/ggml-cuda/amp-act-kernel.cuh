@@ -124,6 +124,49 @@ static __device__ __forceinline__ void amp_act_store(const float4 & v, const int
     }
 }
 
+// The part of thread tid of a block of NT in the RMS norm of one row: it holds values 4(tid + r*NT)..+3 in v[r]. dst gets the normed row.
+template <int NT, int VPT>
+static __device__ __forceinline__ void amp_act_norm(const int tid, const float * x, const float * __restrict__ mul, const float eps, float * dst, const int K, float4 * v) {
+    const int n4  = K/4;
+    float4 m[VPT];
+    float  sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < VPT; ++r) {
+        const int i = tid + r*NT;
+        v[r] = m[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < n4) {
+            v[r] = ((const float4 *) x)[i];
+            m[r] = ((const float4 *) mul)[i]; // requested with x: one global latency, not two
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < VPT; ++r) {
+        sum += v[r].x*v[r].x + v[r].y*v[r].y + v[r].z*v[r].z + v[r].w*v[r].w;
+    }
+    sum = warp_reduce_sum<32>(sum);
+    __shared__ float s[NT/32];
+    const int warp = tid / 32;
+    if (tid % 32 == 0) {
+        s[warp] = sum;
+    }
+    __syncthreads();
+    // every warp adds up all warps' sums: NT/32 <= 32 values, one per lane
+    sum = tid % 32 < NT/32 ? s[tid % 32] : 0.0f;
+    sum = warp_reduce_sum<32>(sum);
+    const float scale = rsqrtf(sum / K + eps);
+#pragma unroll
+    for (int r = 0; r < VPT; ++r) {
+        v[r].x = scale*v[r].x*m[r].x;
+        v[r].y = scale*v[r].y*m[r].y;
+        v[r].z = scale*v[r].z*m[r].z;
+        v[r].w = scale*v[r].w*m[r].w;
+        const int i = tid + r*NT;
+        if (i < n4) {
+            ((float4 *) dst)[i] = v[r];
+        }
+    }
+}
+
 // Thread i holds values 4i..4i+3, eight neighbours hold one 32-value group. norm needs the sum over the row, so it runs as
 // one block; quantization alone is spread over blocks.
 template <int NT, int VPT, int fmt, bool norm>
@@ -139,45 +182,13 @@ static __global__ void amp_act_kernel(const float * x, const float * __restrict_
     dst += rc*K;
     act += rc*act_stride;
     float4 v[VPT];
-    float4 m[VPT];
-    float  sum = 0.0f;
-#pragma unroll
-    for (int r = 0; r < VPT; ++r) {
-        const int i = i0 + r*NT;
-        v[r] = m[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (i < n4) {
-            v[r] = ((const float4 *) x)[i];
-            if constexpr (norm) {
-                m[r] = ((const float4 *) mul)[i]; // requested with x: one global latency, not two
-            }
-        }
-    }
     if constexpr (norm) {
+        amp_act_norm<NT, VPT>(tid, x, mul, eps, dst, K, v);
+    } else {
 #pragma unroll
         for (int r = 0; r < VPT; ++r) {
-            sum += v[r].x*v[r].x + v[r].y*v[r].y + v[r].z*v[r].z + v[r].w*v[r].w;
-        }
-        sum = warp_reduce_sum<32>(sum);
-        __shared__ float s[NT/32];
-        const int warp = tid / 32;
-        if (tid % 32 == 0) {
-            s[warp] = sum;
-        }
-        __syncthreads();
-        // every warp adds up all warps' sums: NT/32 <= 32 values, one per lane
-        sum = tid % 32 < NT/32 ? s[tid % 32] : 0.0f;
-        sum = warp_reduce_sum<32>(sum);
-        const float scale = rsqrtf(sum / K + eps);
-#pragma unroll
-        for (int r = 0; r < VPT; ++r) {
-            v[r].x = scale*v[r].x*m[r].x;
-            v[r].y = scale*v[r].y*m[r].y;
-            v[r].z = scale*v[r].z*m[r].z;
-            v[r].w = scale*v[r].w*m[r].w;
             const int i = i0 + r*NT;
-            if (i < n4) {
-                ((float4 *) dst)[i] = v[r];
-            }
+            v[r] = i < n4 ? ((const float4 *) x)[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
     if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {

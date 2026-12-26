@@ -1,5 +1,6 @@
 #include "router-f32.cuh"
 #include "topk-moe-device.cuh"
+#include "amp-router.cuh"
 
 #include <climits>
 #include <atomic>
@@ -219,6 +220,20 @@ static void router_f32_launch_experts(const ggml_cuda_kernel_launch_params & lp,
     }
 }
 
+static thread_local const ggml_cuda_amp_router_norm * t_router_norm = nullptr;
+static thread_local bool t_router_norm_done = false;
+
+void ggml_cuda_router_f32_set_norm(const ggml_cuda_amp_router_norm * norm) {
+    t_router_norm      = norm;
+    t_router_norm_done = false;
+}
+
+bool ggml_cuda_router_f32_norm_done() {
+    const bool done = t_router_norm_done;
+    ggml_cuda_router_f32_set_norm(nullptr);
+    return done;
+}
+
 bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
                              const ggml_tensor *             w,
                              const ggml_tensor *             y,
@@ -279,6 +294,22 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
     const bool redux = ggml_cuda_topk_redux_on(ctx.device);
     const ggml_cuda_kernel_launch_params lp(dim3(n_experts, 1, 1), dim3(WARP_SIZE, ROUTER_F32_BLOCK/WARP_SIZE, 1), 0,
                                             ctx.stream());
+    if (t_router_norm) {
+        if (!redux || bias || !ggml_cuda_amp_router_fits(w->ne[0], n_experts, n_rows) || t_router_norm->n != n_rows || t_router_norm->K != w->ne[0] ||
+                a.stride_row != w->ne[0] || (uintptr_t) a.w % sizeof(float4) != 0) {
+            return false;
+        }
+        ggml_cuda_amp_router(*t_router_norm, { a.w, a.logits, a.weights, a.ids, a.n_expert_used, a.clamp_val, a.scale_val, &a.config, a.done }, n_experts, ctx.stream());
+        t_router_norm_done = true;
+        ++ctx.fusion_stats.router_f32;
+        ++ctx.fusion_stats.topk_redux;
+        static std::atomic_flag logged_norm = ATOMIC_FLAG_INIT;
+        if (!logged_norm.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_ME] norm, router and top-k in one launch (first: %s, %d experts, K %lld, top-%d, %d row(s)); GGML_CUDA_AMP_ROUTER=0 keeps the norm apart\n",
+                          w->name, n_experts, (long long) w->ne[0], a.n_expert_used, n_rows);
+        }
+        return true;
+    }
     ++ctx.fusion_stats.router_f32;
     if (redux) {
         ++ctx.fusion_stats.topk_redux;

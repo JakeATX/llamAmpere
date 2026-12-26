@@ -22,6 +22,11 @@ static inline bool ggml_cuda_router_f32_on() {
 bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y, int64_t n_expert_used, int64_t n_rows,
                                     int warp_size);
 
+// y is not computed yet (amp-router.cuh): the next ggml_cuda_op_router_f32 on this thread computes it with the router
+struct ggml_cuda_amp_router_norm;
+void ggml_cuda_router_f32_set_norm(const ggml_cuda_amp_router_norm * norm);
+bool ggml_cuda_router_f32_norm_done(); // it did; clears the state either way
+
 // as ggml_cuda_op_router_t (fuse-routert.cuh); returns false (launches nothing) without a counter on the main stream
 bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
                              const ggml_tensor *             w,

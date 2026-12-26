@@ -76,6 +76,7 @@
 #include "ggml-cuda/amp-attn.cuh"
 #include "ggml-cuda/amp-me.cuh"
 #include "ggml-cuda/amp-mt.cuh"
+#include "ggml-cuda/amp-router.cuh"
 #include "ggml-cuda/amp-mx.cuh"
 #include "ggml-cuda/amp-mq8.cuh"
 #include "ggml-defaults.h"
@@ -22074,12 +22075,13 @@ static void ggml_cuda_amp_attn_hint(ggml_backend_cuda_context & ctx, const ggml_
     }
 }
 
-// RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation
-static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
+// RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation, and does
+// the F32 router right behind it as well (amp-router.cuh). Returns the number of nodes after i that are done, 0 if nothing was launched
+static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                    const int look_skip_begin, const int look_skip_end) {
     if (!ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_NORM) || ctx.curr_stream_no != 0 ||
             !ctx.stream_context().concurrent_events.empty()) {
-        return false;
+        return 0;
     }
     const ggml_tensor * rms   = cgraph->nodes[i];
     const ggml_tensor * mul   = cgraph->nodes[i + 1];
@@ -22092,7 +22094,7 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
             x->nb[0] != sizeof(float) || gamma->nb[0] != sizeof(float) || mul->nb[0] != sizeof(float) || !ggml_cuda_amp_norm_fits(K) ||
             ((uintptr_t) x->data | (uintptr_t) gamma->data | (uintptr_t) mul->data) % sizeof(float4) != 0 ||
             ink_overlap(mul, gamma) || (x->data != mul->data && ink_overlap(mul, x))) {
-        return false;
+        return 0;
     }
     const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
     ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_NONE;
@@ -22139,20 +22141,42 @@ static bool ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, const ggml_c
         break;
     }
     if (fmt == GGML_CUDA_AMP_FMT_NONE) {
-        return false;
+        return 0;
     }
     char * act = ggml_cuda_amp_act_claim(ctx, reader, fmt);
     if (act == nullptr) {
-        return false;
+        return 0;
     }
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
+    static const bool with_router = [] {
+        const char * e = getenv("GGML_CUDA_AMP_ROUTER");
+        return !(e && *e) || atoi(e) != 0;
+    }();
+    if (with_router && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[1] == mul &&
+            cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32 && ggml_cuda_router_f32_on() && !ggml_cuda_q4_router_union_enabled() &&
+            !ink_overlap(mul, x)) {
+        const int n_router = ggml_cuda_try_fuse_ink_router(nullptr, cgraph, i + 2);
+        bool apart = n_router > 0;
+        for (int j = i + 2; j <= i + 2 + n_router && apart; ++j) { // the router's blocks read x and gamma while the last one writes
+            apart = !ink_overlap(cgraph->nodes[j], x) && !ink_overlap(cgraph->nodes[j], gamma);
+        }
+        if (apart) {
+            const ggml_cuda_amp_router_norm norm = { (const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, n };
+            ggml_cuda_router_f32_set_norm(&norm);
+            const int n_done = ggml_cuda_try_fuse_ink_router(&ctx, cgraph, i + 2);
+            if (ggml_cuda_router_f32_norm_done()) {
+                return 2 + n_done;
+            }
+            GGML_ASSERT(n_done == 0);
+        }
+    }
     ggml_cuda_amp_norm_quantize((const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, n, ctx.stream());
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MV] rms_norm writes the activation of the next product (first: %s, %d row(s))\n", mul->name, (int) n);
     }
-    return true;
+    return 1;
 }
 
 // [AMP_ME] MUL_MAT_ID (experts' down projection) whose only reader is the weighted sum behind it. Returns how many nodes after i were run.
@@ -24054,8 +24078,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n_prefill > 0) {
             return n_prefill;
         }
-        if (ggml_cuda_try_amp_norm(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end)) {
-            return 1;
+        if (const int n_amp = ggml_cuda_try_amp_norm(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end)) {
+            return n_amp;
         }
         if (!ggml_cuda_try_rms_norm_mul_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end) &&
                 !ggml_cuda_try_rms_norm_mmq(*cuda_ctx, cgraph, i) &&
