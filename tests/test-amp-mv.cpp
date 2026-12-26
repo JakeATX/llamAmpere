@@ -331,13 +331,6 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 0, 0, 0, r[3], 1, r[4], s });
         }
     }
-    // the same for a few tokens, both in one launch
-    for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
-        for (const auto & r : { std::array<int, 5>{ 2, GGML_ROPE_TYPE_NEOX, 0, 8, 128 }, { 4, GGML_ROPE_TYPE_NEOX, 1, 4, 0 }, { 4, GGML_ROPE_TYPE_NEOX, 0, 2, 128 }, { 10, GGML_ROPE_TYPE_NORMAL, 0, 33, 0 },
-                { 8, -1, 1, 127, 0 }, { 2, GGML_ROPE_TYPE_NORMAL, 1, 3, 128 } }) {
-            out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 0, 0, 0, r[3], 1, r[4], s });
-        }
-    }
     // the attention of such a prompt with a norm of Q
     for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         out.push_back({ "sj", s, 5, 300, GGML_ROPE_TYPE_NEOX, false, GGML_TYPE_COUNT, 4, 8, 0, 256, 1, 128 });
@@ -393,6 +386,13 @@ static std::vector<test_def> all_cases() {
     for (const auto & s : { std::array<int, 6>{ 4, 7, 4, 60, 300, 1 }, { 4, 7, 2, 180, 900, 1 }, { 2, 16, 8, 60, 400, 0 }, { 2, 16, 3, 7, 77, 1 }, { 4, 8, 5, 25, 640, 0 }, { 8, 4, 6, 12, 130, 1 }, { 2, 12, 8, 0, 200, 1 },
             { 4, 7, 7, 90, 1500, 0 }, { 24, 3, 5, 3, 300, 1 } }) {
         out.push_back({ "sj", GGML_TYPE_Q8_0, s[3], s[4], 0, false, s[5] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], m++ % 3, s[2] });
+    }
+    // K and V of a few tokens into an SJ-KVaRN cache, both in one launch: rows = KV heads, rope, bias, cols = tokens, head = with a norm of K, cache type
+    for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (const auto & r : { std::array<int, 5>{ 2, GGML_ROPE_TYPE_NEOX, 0, 8, 128 }, { 4, GGML_ROPE_TYPE_NEOX, 1, 4, 0 }, { 4, GGML_ROPE_TYPE_NEOX, 0, 2, 128 }, { 10, GGML_ROPE_TYPE_NORMAL, 0, 33, 0 },
+                { 8, -1, 1, 127, 0 }, { 2, GGML_ROPE_TYPE_NORMAL, 1, 3, 128 } }) {
+            out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 0, 0, 0, r[3], 1, r[4], s });
+        }
     }
     return out;
 }
