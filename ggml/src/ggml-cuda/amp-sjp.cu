@@ -79,14 +79,13 @@ static __device__ __forceinline__ float4 amp_sjp_get(const float * row, const bo
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
-template <bool ROWS>
-__launch_bounds__(32*AMP_SJP_WARPS)
-static __global__ void amp_sjp_in_kernel(const amp_sjp_args a) {
+// a warp takes HEADS heads of a token, `item` counts these groups
+template <bool ROWS, int HEADS>
+static __device__ __forceinline__ void amp_sjp_in(const amp_sjp_args & a, const int item) {
     const int lane = threadIdx.x;
-    const int g    = (a.H + AMP_SJP_HEADS - 1)/AMP_SJP_HEADS;
-    const int item = (int) blockIdx.x*AMP_SJP_WARPS + threadIdx.y;
+    const int g    = (a.H + HEADS - 1)/HEADS;
     const int tok  = item/g;
-    const int h0   = (item - tok*g)*AMP_SJP_HEADS;
+    const int h0   = (item - tok*g)*HEADS;
     if (tok >= a.T) {
         return;
     }
@@ -100,7 +99,7 @@ static __global__ void amp_sjp_in_kernel(const amp_sjp_args a) {
     const float4  g1  = a.gamma ? amp_sjp_get(a.gamma, apart, lane) : float4{};
     const float * x   = a.x + (size_t) tok*a.H*128;
     char *        row = ROWS ? a.cache + (size_t) a.idx[tok]*a.cache_nb : nullptr;
-    for (int h = h0; h < min(a.H, h0 + AMP_SJP_HEADS); ++h) {
+    for (int h = h0; h < min(a.H, h0 + HEADS); ++h) {
         float4 v = amp_sjp_get(x + h*128, apart, lane);
         if (a.bias) {
             const float4 b = amp_sjp_get(a.bias + h*128, apart, lane);
@@ -131,6 +130,28 @@ static __global__ void amp_sjp_in_kernel(const amp_sjp_args a) {
             }
             *(float4 *) (y + 4*lane) = v;
         }
+    }
+}
+
+template <bool ROWS>
+__launch_bounds__(32*AMP_SJP_WARPS)
+static __global__ void amp_sjp_in_kernel(const amp_sjp_args a) {
+    amp_sjp_in<ROWS, AMP_SJP_HEADS>(a, (int) blockIdx.x*AMP_SJP_WARPS + threadIdx.y);
+}
+
+// keys and values of a few tokens, a head per warp
+struct amp_sjp_few_args {
+    amp_sjp_args p[2];
+    int          n0; // heads x tokens of p[0]
+    int          n;  // of both
+};
+
+__launch_bounds__(32*AMP_SJP_WARPS)
+static __global__ void amp_sjp_few_kernel(const amp_sjp_few_args a) {
+    const int item = (int) blockIdx.x*AMP_SJP_WARPS + threadIdx.y;
+    if (item < a.n) {
+        const int second = item >= a.n0;
+        amp_sjp_in<true, 1>(a.p[second], second ? item - a.n0 : item);
     }
 }
 
@@ -235,26 +256,26 @@ static void amp_sjp_set_rope(amp_sjp_args & a, const ggml_tensor * rope) {
     a.theta_scale  = powf(f[0], -2.0f/128);
 }
 
-bool ggml_cuda_amp_sjp_rows_on(const int device) {
-    static const bool on = [] {
+bool ggml_cuda_amp_sjp_rows_on(const int device, const int64_t T) {
+    static const int bits = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS"); // off until measured
-        return e && atoi(e) != 0;
+        return e ? atoi(e) : 0;
     }();
-    return on && ggml_cuda_amp_sjp_on(device);
+    return (T >= 128 ? bits & 1 : T > 1 && (bits & 2)) && ggml_cuda_amp_sjp_on(device);
 }
 
-bool ggml_cuda_amp_sjp_norm_on(const int device) {
+bool ggml_cuda_amp_sjp_norm_on(const int device, const int64_t T) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_NORM");
         return !e || !e[0] || atoi(e) != 0;
     }();
-    return on && ggml_cuda_amp_sjp_rows_on(device);
+    return on && ggml_cuda_amp_sjp_rows_on(device, T);
 }
 
-bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows & run) {
+static bool amp_sjp_rows_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows & run) {
     const ggml_tensor * s = run.store;
     const ggml_tensor * x = run.x;
-    if (!ggml_cuda_amp_sjp_rows_on(ctx.device) || (s->type != GGML_TYPE_F16 && s->type != GGML_TYPE_Q8_0) || s->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(s->src[1]) ||
+    if ((s->type != GGML_TYPE_F16 && s->type != GGML_TYPE_Q8_0) || s->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(s->src[1]) ||
             ggml_nelements(s->src[1]) != run.T || s->nb[0] != ggml_type_size(s->type) || s->ne[0] != (int64_t) 128*run.H || s->ne[2]*s->ne[3] != 1 ||
             x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x) != (int64_t) 128*run.H*run.T || (run.rope && !amp_sjp_rope_fits(run.rope, run.T)) || (run.gamma && !amp_sjp_gamma_fits(run.gamma))) {
         return false;
@@ -272,9 +293,14 @@ bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda
             return false;
         }
     }
+    return true;
+}
+
+static amp_sjp_args amp_sjp_rows_args(const ggml_cuda_amp_sjp_rows & run) {
+    const ggml_tensor * s = run.store;
     amp_sjp_args a{};
-    a.x        = (const float *) x->data;
-    a.bias     = b ? (const float *) b->data : nullptr;
+    a.x        = (const float *) run.x->data;
+    a.bias     = run.bias ? (const float *) run.bias->data : nullptr;
     a.H        = run.H;
     a.T        = run.T;
     a.cache    = (char *) s->data;
@@ -284,12 +310,36 @@ bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda
     a.idx      = (const int64_t *) s->src[1]->data;
     a.q8       = s->type == GGML_TYPE_Q8_0;
     amp_sjp_set_rope(a, run.rope);
-    ggml_cuda_kernel_launch(amp_sjp_in_kernel<true>, amp_sjp_lp((int64_t) run.T*((run.H + AMP_SJP_HEADS - 1)/AMP_SJP_HEADS), ctx.stream()), a);
+    return a;
+}
+
+bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, const int n) {
+    const int T = run[0].T;
+    for (int i = 0; i < n; ++i) {
+        if (run[i].T != T || !amp_sjp_rows_fits(ctx, run[i])) {
+            return false;
+        }
+    }
+    if (T >= 128) {
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_kernel_launch(amp_sjp_in_kernel<true>, amp_sjp_lp((int64_t) T*((run[i].H + AMP_SJP_HEADS - 1)/AMP_SJP_HEADS), ctx.stream()), amp_sjp_rows_args(run[i]));
+        }
+    } else {
+        amp_sjp_few_args a{};
+        a.p[0] = amp_sjp_rows_args(run[0]);
+        a.n    = a.n0 = run[0].H*T;
+        if (n == 2) {
+            a.p[1] = amp_sjp_rows_args(run[1]);
+            a.n   += run[1].H*T;
+        }
+        ggml_cuda_kernel_launch(amp_sjp_few_kernel, amp_sjp_lp(a.n, ctx.stream()), a);
+    }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_SJP_ROWS] prompt: keys and values into an SJ-KVaRN 4/4 cache in one launch each (first: %d heads, %d tokens, bias %d, norm %d, rope %d, %s rows); "
-                "GGML_CUDA_AMP_SJP_ROWS=0 turns it off\n", run.H, run.T, b != nullptr, run.gamma != nullptr, run.rope != nullptr, ggml_type_name(s->type));
+    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!logged[T < 128].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_SJP_ROWS] %s into an SJ-KVaRN 4/4 cache in one launch%s (first: %d heads, %d tokens, bias %d, norm %d, rope %d, %s rows); "
+                "GGML_CUDA_AMP_SJP_ROWS=0 turns it off\n", n == 2 ? "keys and values" : "keys or values", T < 128 ? "" : ", a prompt", run[0].H, T, run[0].bias != nullptr,
+                run[0].gamma != nullptr, run[0].rope != nullptr, ggml_type_name(run[0].store->type));
     }
     return true;
 }

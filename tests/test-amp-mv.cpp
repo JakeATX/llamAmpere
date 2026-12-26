@@ -331,6 +331,13 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 0, 0, 0, r[3], 1, r[4], s });
         }
     }
+    // the same for a few tokens, both in one launch
+    for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (const auto & r : { std::array<int, 5>{ 2, GGML_ROPE_TYPE_NEOX, 0, 8, 128 }, { 4, GGML_ROPE_TYPE_NEOX, 1, 4, 0 }, { 4, GGML_ROPE_TYPE_NEOX, 0, 2, 128 }, { 10, GGML_ROPE_TYPE_NORMAL, 0, 33, 0 },
+                { 8, -1, 1, 127, 0 }, { 2, GGML_ROPE_TYPE_NORMAL, 1, 3, 128 } }) {
+            out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 0, 0, 0, r[3], 1, r[4], s });
+        }
+    }
     // the attention of such a prompt with a norm of Q
     for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         out.push_back({ "sj", s, 5, 300, GGML_ROPE_TYPE_NEOX, false, GGML_TYPE_COUNT, 4, 8, 0, 256, 1, 128 });
@@ -986,14 +993,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072 };
+enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144 };
 static int g_engaged = 0, g_seen = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? SEEN_SJ_ROWS : 0);
+                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -1039,7 +1046,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_MX_F16", "3", 0);
             setenv("GGML_CUDA_AMP_FA_ACT", "1", 0);
             setenv("GGML_CUDA_AMP_QKN", "1", 0);
-            setenv("GGML_CUDA_AMP_SJP_ROWS", "1", 0);
+            setenv("GGML_CUDA_AMP_SJP_ROWS", "3", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
@@ -1275,7 +1282,8 @@ int main(int argc, char ** argv) {
     must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
     must(SEEN_PAIR, "no prompt ran the gate and up weights in one launch", [](const test_def & c) { return c.kind == "mlp"; });
     must(SEEN_NORM_Q8, "no norm of a prompt wrote the 8-bit rows alone", [](const test_def & c) { return c.kind == "mlp" && c.bias; });
-    must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256; });
+    must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols >= 128; });
+    must(SEEN_SJ_ROWS_FEW, "keys and values of a few tokens did not go into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols < 128; });
     must(SEEN_NORM_POST, "the norm behind a layer did not share a launch with the next norm", [](const test_def & c) { return c.kind == "post"; });
     must(SEEN_SJ_ROWS_WIDE, "keys and values did not go into an SJ-KVaRN cache of 256-wide heads in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256; });
     must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });

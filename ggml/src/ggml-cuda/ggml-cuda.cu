@@ -22985,12 +22985,12 @@ static int ggml_cuda_try_amp_sj_wide_users(ggml_backend_cuda_context & ctx, cons
     return last - i;
 }
 
-// Node `last` writes a prompt batch's keys or values into an SJ-KVaRN cache of head pairs (D = 128), or any batch's into one of 256-wide heads (D = 256). Walks back over the rotation of the cache, the rotation by position
+// Node `last` writes keys or values into an SJ-KVaRN cache of head pairs (D = 128) or of 256-wide heads (D = 256), and the launch for that takes so many tokens. Walks back over the rotation of the cache, the rotation by position
 // and the bias as long as nothing else reads the values; idx: these nodes and the reshapes between them, descending, `last` first
-static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last, const bool with_norm, ggml_cuda_amp_sjp_rows & run, std::vector<int> & idx, const int64_t D) {
+static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last, const int device, ggml_cuda_amp_sjp_rows & run, std::vector<int> & idx, const int64_t D) {
     const ggml_tensor * store = cgraph->nodes[last];
     if (store->op != GGML_OP_SET_ROWS || (store->type != GGML_TYPE_F16 && store->type != GGML_TYPE_Q8_0) || (store->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-            store->src[0]->type != GGML_TYPE_F32 || store->src[0]->ne[0] % 256 != 0 || store->src[0]->ne[1] < (D == 128 ? 128 : 1) || store->src[0]->ne[2]*store->src[0]->ne[3] != 1 ||
+            store->src[0]->type != GGML_TYPE_F32 || store->src[0]->ne[0] % 256 != 0 || store->src[0]->ne[2]*store->src[0]->ne[3] != 1 ||
             ggml_cuda_set_rows_is_sj_kvarn_rot(store) || ggml_cuda_tensor_is_kv_stream(store)) {
         return false;
     }
@@ -23000,6 +23000,10 @@ static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last
         }
     }
     const int64_t H = store->src[0]->ne[0]/D, T = store->src[0]->ne[1];
+    if (D == 256 ? !ggml_cuda_amp_sjp_wide_on(device) : !ggml_cuda_amp_sjp_rows_on(device, T)) {
+        return false;
+    }
+    const bool with_norm = D == 256 || ggml_cuda_amp_sjp_norm_on(device, T);
     idx.assign(1, last);
     // the node behind the reshapes over t, their indices go to `over`; nullptr: something else reads these values
     std::vector<int> over;
@@ -23080,11 +23084,11 @@ static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last
 }
 
 // Before allocation: these nodes move down to their cache write
-static void ggml_cuda_amp_sjp_rows_reorder(ggml_cgraph * cgraph, const bool with_norm, const int64_t D) {
+static void ggml_cuda_amp_sjp_rows_reorder(ggml_cgraph * cgraph, const int device, const int64_t D) {
     std::vector<int> idx;
     for (int last = 0; last < cgraph->n_nodes; ++last) {
         ggml_cuda_amp_sjp_rows run;
-        if (cgraph->nodes[last]->op != GGML_OP_SET_ROWS || !ggml_cuda_amp_sjp_rows_at(cgraph, last, with_norm, run, idx, D)) {
+        if (cgraph->nodes[last]->op != GGML_OP_SET_ROWS || !ggml_cuda_amp_sjp_rows_at(cgraph, last, device, run, idx, D)) {
             continue;
         }
         std::vector<ggml_tensor *> a, b;
@@ -23096,27 +23100,10 @@ static void ggml_cuda_amp_sjp_rows_reorder(ggml_cgraph * cgraph, const bool with
     }
 }
 
-// Node i opens such a run: returns the nodes to skip after it
-static int ggml_cuda_try_amp_sjp_rows(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
-    if (!ggml_cuda_amp_sjp_rows_on(ctx.device) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
-        return 0;
-    }
-    int last = i;
-    while (last < cgraph->n_nodes && last < i + 14 && cgraph->nodes[last]->op != GGML_OP_SET_ROWS) {
-        ++last;
-    }
-    ggml_cuda_amp_sjp_rows run;
-    std::vector<int> idx;
-    if (last == cgraph->n_nodes || last == i + 14 || !ggml_cuda_amp_sjp_rows_at(cgraph, last, ggml_cuda_amp_sjp_norm_on(ctx.device), run, idx, 128) || idx.back() != i || (int) idx.size() != last - i + 1 ||
-            !ggml_cuda_amp_sjp_rows_try(ctx, run)) {
-        return 0;
-    }
-    return last - i;
-}
-
-// The same for 256-wide heads (amp-sjp-wide.cu); keys and values go together if one stands behind the other
-static int ggml_cuda_try_amp_sjp_wide(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
-    if (!ggml_cuda_amp_sjp_wide_on(ctx.device) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+// Node i opens such a run: returns the nodes to skip after it. Keys and values go together if one stands behind the other (D = 128: up to 127 tokens)
+static int ggml_cuda_try_amp_sjp_rows(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int64_t D) {
+    const bool on = D == 256 ? ggml_cuda_amp_sjp_wide_on(ctx.device) : ggml_cuda_amp_sjp_rows_on(ctx.device, 2) || ggml_cuda_amp_sjp_rows_on(ctx.device, 128);
+    if (!on || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
     ggml_cuda_amp_sjp_rows run[2];
@@ -23130,15 +23117,18 @@ static int ggml_cuda_try_amp_sjp_wide(ggml_backend_cuda_context & ctx, const ggm
             ++last;
         }
         std::vector<int> idx;
-        if (last == cgraph->n_nodes || last == first + 14 || !ggml_cuda_amp_sjp_rows_at(cgraph, last, true, run[n], idx, 256) || idx.back() != first || (int) idx.size() != last - first + 1 ||
+        if (last == cgraph->n_nodes || last == first + 14 || !ggml_cuda_amp_sjp_rows_at(cgraph, last, ctx.device, run[n], idx, D) || idx.back() != first || (int) idx.size() != last - first + 1 ||
                 (n > 0 && run[1].T != run[0].T)) {
             break;
         }
         end[n++] = last;
         first    = last + 1;
+        if (D == 128 && run[0].T >= 128) {
+            break;
+        }
     }
     for (; n > 0; --n) {
-        if (ggml_cuda_amp_sjp_wide_try(ctx, run, n)) {
+        if (D == 256 ? ggml_cuda_amp_sjp_wide_try(ctx, run, n) : ggml_cuda_amp_sjp_rows_try(ctx, run, n)) {
             return end[n - 1] - i;
         }
     }
@@ -23165,7 +23155,7 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
     for (const int end = std::min(cgraph->n_nodes, i + 48 + 32*GGML_CUDA_AMP_SJ_USERS); last < end; ++last) {
         if (cgraph->nodes[last]->op == GGML_OP_CONCAT) {
             m     = {};
-            found = ggml_cuda_amp_sj_at(cgraph, last, m, ggml_cuda_amp_sjp_norm_on(ctx.device));
+            found = ggml_cuda_amp_sj_at(cgraph, last, m, ggml_cuda_amp_sjp_norm_on(ctx.device, 128));
             if (found) {
                 break;
             }
@@ -23793,14 +23783,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n_sj;
         }
     }
-    if (node->op == GGML_OP_TURBO_WHT || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 128 && node->ne[2] >= 128) || (node->op == GGML_OP_ADD && ggml_nrows(node) >= 128 && ggml_nrows(node->src[1]) == 1)) {
-        const int n_rows = ggml_cuda_try_amp_sjp_rows(*cuda_ctx, cgraph, i);
+    if (node->op == GGML_OP_TURBO_WHT || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 128 && ggml_cuda_amp_sjp_rows_on(cuda_ctx->device, node->ne[2])) ||
+            (node->op == GGML_OP_ADD && ggml_nrows(node->src[1]) == 1 && ggml_cuda_amp_sjp_rows_on(cuda_ctx->device, ggml_nrows(node)))) {
+        const int n_rows = ggml_cuda_try_amp_sjp_rows(*cuda_ctx, cgraph, i, 128);
         if (n_rows > 0) {
             return n_rows;
         }
     }
     if (node->op == GGML_OP_TURBO_WHT || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 256)) {
-        const int n_wide = ggml_cuda_try_amp_sjp_wide(*cuda_ctx, cgraph, i);
+        const int n_wide = ggml_cuda_try_amp_sjp_rows(*cuda_ctx, cgraph, i, 256);
         if (n_wide > 0) {
             return n_wide;
         }
@@ -29241,15 +29232,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_amp_gated_reorder(cgraph);
     }
     if (!disable_fusion && ggml_cuda_amp_sj_on(cuda_ctx->device) && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
-        ggml_cuda_amp_sj_reorder(cgraph, params, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device));
+        ggml_cuda_amp_sj_reorder(cgraph, params, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device, 128));
         if (ggml_cuda_amp_sj_wide_on(cuda_ctx->device)) {
             ggml_cuda_amp_sj_wide_keep(cgraph, params);
         }
-        if (ggml_cuda_amp_sjp_rows_on(cuda_ctx->device)) {
-            ggml_cuda_amp_sjp_rows_reorder(cgraph, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device), 128);
+        if (ggml_cuda_amp_sjp_rows_on(cuda_ctx->device, 2) || ggml_cuda_amp_sjp_rows_on(cuda_ctx->device, 128)) {
+            ggml_cuda_amp_sjp_rows_reorder(cgraph, cuda_ctx->device, 128);
         }
         if (ggml_cuda_amp_sjp_wide_on(cuda_ctx->device)) {
-            ggml_cuda_amp_sjp_rows_reorder(cgraph, true, 256);
+            ggml_cuda_amp_sjp_rows_reorder(cgraph, cuda_ctx->device, 256);
         }
     }
 
