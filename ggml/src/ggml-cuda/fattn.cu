@@ -28,6 +28,7 @@
 #include "kv-tier-buf.cuh"
 #include "inkattn.cuh"
 #include "amp-attn.cuh"
+#include "amp-sj.cuh"
 #include "amp-fa.cuh"
 #include "fattn-q8-tc.cuh"
 #include "inkattn-rag.cuh"
@@ -5454,6 +5455,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // the query still misses its norm (GGML_CUDA_AMP_QKN): only this launch knows, so it goes before all others. The matcher checked that it takes the node
     if (ggml_cuda_amp_attn_q_pending()) {
         GGML_ASSERT(ggml_cuda_amp_attn_try(ctx, dst));
+        return;
+    }
+    if (dst->src[6] != nullptr && ggml_cuda_amp_sj_wide_try(ctx, dst)) {
         return;
     }
     // fork (INKATTN): relative bias table + gate inside the node (ggml-inkrel.h): no other route reads them

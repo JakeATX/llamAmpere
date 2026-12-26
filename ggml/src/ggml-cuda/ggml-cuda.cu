@@ -22640,6 +22640,104 @@ static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_op
     }
 }
 
+// Several users on an SJ-KVaRN cache of 256-wide heads: node i is the attention of the first, the others and the joins behind it follow. Fills fa, returns the
+// number of users and in last the node that holds all results; 0 if it is something else or a part of it is read elsewhere
+static int ggml_cuda_amp_sj_wide_match(const ggml_cgraph * cgraph, const int i, const ggml_tensor * (&fa)[GGML_CUDA_AMP_SJ_USERS], int & last) {
+    const auto attends = [](const ggml_tensor * t) { return t->op == GGML_OP_FLASH_ATTN_EXT && t->src[6] != nullptr && t->src[0]->ne[1] == 1 && t->ne[0] == 256; };
+    const auto alone   = [&](const int k) { return ggml_node_get_use_count(cgraph, k) == 1 && (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0; };
+    if (!attends(cgraph->nodes[i])) {
+        return 0;
+    }
+    int users = 1, at = -1; // at: an attention not joined yet
+    fa[0] = cgraph->nodes[i];
+    last  = i;
+    for (int k = i + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            break;
+        }
+        if (at < 0 && attends(t) && users < GGML_CUDA_AMP_SJ_USERS) {
+            at = k;
+        } else if (at >= 0 && t->op == GGML_OP_CONCAT && ggml_get_op_params_i32(t, 0) == 3 && t->src[0] == cgraph->nodes[last] && t->src[1] == cgraph->nodes[at] &&
+                t->type == GGML_TYPE_F32 && alone(last) && alone(at)) {
+            fa[users++] = cgraph->nodes[at];
+            last = k;
+            at   = -1;
+        } else {
+            break;
+        }
+    }
+    return users > 1 ? users : 0;
+}
+
+// Before allocation: the one launch of such users writes the joined results while it still reads what each attention reads
+static void ggml_cuda_amp_sj_wide_keep(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (params == nullptr || params->add_alloc_dep == nullptr) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * fa[GGML_CUDA_AMP_SJ_USERS];
+        int last;
+        const int users = ggml_cuda_amp_sj_wide_match(cgraph, i, fa, last);
+        for (int s = 0; s < users; ++s) {
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * t = ggml_cuda_amp_sj_root(fa[s]->src[k]);
+                if (t != nullptr && t->buffer == nullptr) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), cgraph->nodes[last]);
+                }
+            }
+        }
+        i = users > 0 ? last : i;
+    }
+}
+
+static int ggml_cuda_try_amp_sj_wide_users(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
+        const int look_skip_begin, const int look_skip_end) {
+    if (ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * fa[GGML_CUDA_AMP_SJ_USERS];
+    int last;
+    const int users = ggml_cuda_amp_sj_wide_match(cgraph, i, fa, last);
+    if (users == 0 || !ggml_cuda_amp_sj_wide_fits(ctx, fa, users)) {
+        return 0;
+    }
+    ggml_tensor * out = cgraph->nodes[last];
+    if (!ggml_is_contiguous(out) || ggml_cuda_q8p_buffer_device(out->buffer) != ctx.device || (uintptr_t) out->data % 16 != 0) {
+        return 0;
+    }
+    for (int s = 0; s < users; ++s) { // see ggml_cuda_amp_sj_wide_keep
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (fa[s]->src[k] != nullptr && ink_overlap(out, fa[s]->src[k])) {
+                return 0;
+            }
+        }
+    }
+    const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
+    int at = last;
+    if (look_graph != nullptr) {
+        for (at = 0; at < lg->n_nodes && lg->nodes[at] != out; ++at) {}
+        if (at == lg->n_nodes) {
+            lg = cgraph;
+            at = last;
+        }
+    }
+    const ggml_tensor * x;
+    ggml_cuda_amp_fmt   fmt;
+    char * act = nullptr;
+    size_t act_stride = 0;
+    const int64_t K = out->ne[0]*out->ne[1];
+    if (ggml_cuda_amp_attn_reader(ctx, lg, at, look_skip_begin, look_skip_end, x, fmt) && fmt == GGML_CUDA_AMP_FMT_K64 && x->ne[0] == K && ggml_nrows(x) == users) {
+        act        = ggml_cuda_amp_act_claim(ctx, x, fmt);
+        act_stride = ggml_cuda_amp_act_bytes(fmt, K);
+    }
+    ggml_cuda_amp_sj_wide(ctx, fa, users, out, act, act_stride, ggml_cuda_amp_next_read(ctx, lg, at + 1, look_skip_begin, look_skip_end));
+    return last - i;
+}
+
 // Node `last` writes a prompt batch's keys or values into an SJ-KVaRN cache of head pairs. Walks back over the rotation of the cache, the rotation by position
 // and the bias as long as nothing else reads the values; idx: these nodes and the reshapes between them, descending, `last` first
 static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last, const bool with_norm, ggml_cuda_amp_sjp_rows & run, std::vector<int> & idx) {
@@ -23348,6 +23446,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
     if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] == 1) {
+        if (node->src[6] != nullptr && ggml_cuda_amp_sj_wide_on(cuda_ctx->device)) {
+            const int n_sjw = ggml_cuda_try_amp_sj_wide_users(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
+            if (n_sjw > 0) {
+                return n_sjw;
+            }
+        }
         ggml_cuda_amp_attn_hint(*cuda_ctx, look_graph ? look_graph : cgraph, i, look_skip_begin, look_skip_end);
         ggml_cuda_amp_attn_prefetch(node, ggml_cuda_amp_next_read(*cuda_ctx, look_graph ? look_graph : cgraph, i + 1, look_skip_begin, look_skip_end));
     }
@@ -28747,6 +28851,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
     if (!disable_fusion && ggml_cuda_amp_sj_on(cuda_ctx->device) && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
         ggml_cuda_amp_sj_reorder(cgraph, params, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device));
+        if (ggml_cuda_amp_sj_wide_on(cuda_ctx->device)) {
+            ggml_cuda_amp_sj_wide_keep(cgraph, params);
+        }
         if (ggml_cuda_amp_sjp_rows_on(cuda_ctx->device)) {
             ggml_cuda_amp_sjp_rows_reorder(cgraph, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device));
         }
