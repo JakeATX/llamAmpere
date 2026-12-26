@@ -9004,6 +9004,46 @@ static void ggml_cuda_mm_prov_graph_record(ggml_cuda_graph * graph, const ggml_c
     graph->mm_prov_checked_nodes = cgraph->n_nodes;
 }
 
+static bool ggml_cuda_graph_seen_hash_on() { // GGML_CUDA_GRAPH_SEEN_HASH=0: all properties from the first call on
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_GRAPH_SEEN_HASH"); return e == nullptr || atoi(e) != 0; }();
+    return on;
+}
+
+// of the values that ggml_cuda_graph::node_properties holds
+static uint64_t ggml_cuda_graph_props_hash(const ggml_cgraph * cgraph) {
+    uint64_t h[4] = { 0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, (uint64_t) cgraph->n_nodes };
+    const auto mix = [&h](const void * p, const size_t n) { // n: a multiple of 8
+        uint64_t v;
+        for (size_t i = 0; i < n/8; ++i) {
+            memcpy(&v, (const char *) p + 8*i, 8);
+            uint64_t & x = h[i & 3];
+            x = (x ^ v)*0xff51afd7ed558ccdull;
+            x ^= x >> 32;
+        }
+    };
+    static_assert(sizeof(ggml_tensor) % 8 == 0, "whole words");
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        mix(node, sizeof(ggml_tensor));
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (const ggml_tensor * s = node->src[j]) {
+                const uint64_t w[2] = { (uint64_t) (uintptr_t) s->data, (uint64_t) j };
+                mix(w, sizeof(w));
+                mix(s->ne, sizeof(s->ne));
+                mix(s->nb, sizeof(s->nb));
+            }
+        }
+        const uint64_t w = ggml_cuda_mm_node_prov(node);
+        mix(&w, sizeof(w));
+    }
+    uint64_t r = 0;
+    for (const uint64_t x : h) {
+        r = (r ^ x)*0x9ddfea08eb382d69ull;
+        r ^= r >> 47;
+    }
+    return r | 1; // 0 = nothing seen
+}
+
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
@@ -9092,7 +9132,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && !kv_tier_changed &&
         !mm_prov_changed && !nano_hc_tail_changed && cgraph->uid != 0 &&
-        cgraph->uid == graph->uid &&
+        cgraph->uid == graph->uid && !graph->node_props.empty() &&
         kv_stream_generation == previous_kv_stream_generation) {
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
         GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
@@ -9101,13 +9141,44 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     graph->uid = cgraph->uid;
 
+    const bool has_kv_stream = g_kv_stream_runtime_count.load(std::memory_order_acquire) != 0;
+
+    // The first call of a shape keeps a hash of the properties only. They take 1.1 KB per node, megabytes of new memory for every length of a short prompt that
+    // never comes again. The second call records them, and captures the graph as it is then: a collision costs that capture and nothing else.
+    if (graph->node_props.empty() && !has_kv_stream && ggml_cuda_graph_seen_hash_on()) {
+        const uint64_t seen = ggml_cuda_graph_props_hash(cgraph);
+        const bool     same = seen == graph->seen_hash;
+        graph->seen_hash = seen;
+        if (!same) {
+            ggml_cuda_mm_prov_graph_record(graph, cgraph);
+            return true;
+        }
+        graph->node_props.resize(cgraph->n_nodes);
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            auto & prop = graph->node_props[i];
+            memcpy(&prop.node, node, sizeof(ggml_tensor));
+            prop.mm_prov = ggml_cuda_mm_node_prov(node);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (const ggml_tensor * s = node->src[j]) {
+                    prop.node_src_data_ptrs[j] = s->data;
+                    memcpy(prop.node_src_ne[j], s->ne, sizeof(prop.node_src_ne[j]));
+                    memcpy(prop.node_src_nb[j], s->nb, sizeof(prop.node_src_nb[j]));
+                }
+            }
+        }
+        if (res || mm_prov_changed) {
+            ggml_cuda_mm_prov_graph_record(graph, cgraph);
+        }
+        return res;
+    }
+
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
         res = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
 
-    const bool has_kv_stream = g_kv_stream_runtime_count.load(std::memory_order_acquire) != 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         auto & dst_prop = graph->node_props[i];
@@ -10064,6 +10135,7 @@ static void ggml_cuda_graph_invalidate_entry(ggml_cuda_graph * graph) {
     graph->recaptured_last = false;
     graph->uid             = 0;
     graph->node_props.clear();
+    graph->seen_hash       = 0;
     graph->chunk_cut_node.clear();
     graph->chunk_tried     = false;
     graph->nano_hc_tail_seen.reset();
@@ -12566,7 +12638,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                std::initializer_list<enum ggml_op>       ops,
                                std::initializer_list<enum ggml_unary_op> unary_ops) {
     for (size_t j = 0; j < ops.size() && node_idx + j < (size_t) cgraph->n_nodes; ++j) {
-        if (ggml_cuda_moe_cache_device_supports(cgraph->nodes[node_idx + j], ggml_cuda_get_device())) {
+        const ggml_tensor * node = cgraph->nodes[node_idx + j];
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_moe_cache_device_supports(node, ggml_cuda_get_device())) { // the op first: this runs many times for every node
             return false;
         }
     }
@@ -22867,8 +22940,11 @@ static bool ggml_cuda_amp_sj_nodes(const ggml_cgraph * cgraph, const int last, c
             continue;
         }
         for (const ggml_tensor * s : cgraph->nodes[i]->src) {
-            for (int k = first; s != nullptr && k < i; ++k) {
-                uses[k - lo] += cgraph->nodes[k] == s;
+            for (int k = i - 1; s != nullptr && s->op != GGML_OP_NONE && k >= first; --k) {
+                if (cgraph->nodes[k] == s) {
+                    ++uses[k - lo];
+                    break;
+                }
             }
         }
     }
@@ -26378,6 +26454,9 @@ static int ggml_cuda_qsa_sel_hoist(ggml_cgraph * g, int qkv_begin, int qkv_end, 
 
 // graph_optimize: move every Q/K/V group up to its insert point and extend its lifetime (see [QKVSIDE] above)
 static void ggml_cuda_qkv_side_optimize(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    if (std::none_of(g->nodes, g->nodes + g->n_nodes, [](const ggml_tensor * t) { return t->op != GGML_OP_NONE && strncmp(t->name, "indexer_score-", 14) == 0; })) {
+        return; // no group can begin, see ggml_cuda_qkv_side_groups
+    }
     std::unordered_map<const ggml_tensor *, int> idx, n_use;
     ggml_cuda_shexp_uses(g, idx, n_use);
     std::vector<ggml_cuda_shexp_chain> groups;
@@ -26531,6 +26610,9 @@ static void ggml_cuda_gdn_side_groups(const ggml_cgraph * g, const std::unordere
 // graph_optimize: move every GDN control group up to its insert point and keep it (and its outside inputs) allocated until
 // the first outside reader (the same move as [QKVSIDE]; the groups are per layer and never overlap)
 static void ggml_cuda_gdn_side_optimize(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    if (std::none_of(g->nodes, g->nodes + g->n_nodes, [](const ggml_tensor * t) { return t->op == GGML_OP_UNARY && strncmp(t->name, "beta_sigmoid-", 13) == 0; })) {
+        return; // no group can begin, see ggml_cuda_gdn_side_groups
+    }
     std::unordered_map<const ggml_tensor *, int> idx, n_use;
     ggml_cuda_shexp_uses(g, idx, n_use);
     std::vector<ggml_cuda_shexp_chain> groups;
@@ -26610,6 +26692,9 @@ static bool ggml_cuda_shexp_is_down(const ggml_tensor * t) {
 
 // graph_optimize: move every shared-expert chain up to its insert point and extend its lifetime (see [VSHX] above)
 static void ggml_cuda_shexp_side_optimize(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    if (std::none_of(g->nodes, g->nodes + g->n_nodes, ggml_cuda_shexp_is_down)) {
+        return; // before the maps over all nodes
+    }
     std::unordered_map<const ggml_tensor *, int> idx, n_use;
     ggml_cuda_shexp_uses(g, idx, n_use);
     for (int d = 0; d < g->n_nodes; ++d) {

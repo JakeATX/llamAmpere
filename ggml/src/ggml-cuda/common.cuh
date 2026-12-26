@@ -1536,6 +1536,7 @@ struct ggml_cuda_graph {
         uint16_t mm_prov;
     };
     std::vector<node_properties> node_props;
+    uint64_t seen_hash = 0; // node_props is empty until a shape comes a second time: a hash of the same values, see ggml_cuda_graph_update_required
     int mm_prov_checked_nodes = -1; // node count for mm_prov_watch (-1 = unset)
     std::vector<std::pair<int, uint16_t>> mm_prov_watch; // (node_idx, prov) for MUL_MAT / MUL_MAT_ID nodes
     uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
