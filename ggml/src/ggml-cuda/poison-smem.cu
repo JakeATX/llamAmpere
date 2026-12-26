@@ -79,3 +79,36 @@ double ggml_cuda_poison_smem_share(ggml_backend_cuda_context & ctx, const size_t
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     return n/((double) blocks*(bytes/4));
 }
+
+int ggml_cuda_poison_pool_on() {
+    static const int on = [] {
+        const char * e = getenv("GGML_CUDA_POISON_POOL");
+        return e ? atoi(e) : 0;
+    }();
+    return on;
+}
+
+void ggml_cuda_poison_pool(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    constexpr size_t bytes = (size_t) 512 << 20;
+    if (ggml_cuda_poison_pool_on() & 1) {
+        ggml_cuda_pool_alloc<char> all(ctx.pool(), bytes); // the allocations of the node begin at the same place
+        CUDA_CHECK(cudaMemsetAsync(all.get(), 0xFF, bytes, ctx.stream()));
+    }
+    if ((ggml_cuda_poison_pool_on() & 2) && node != nullptr && node->view_src == nullptr) {
+        const size_t used = ggml_nbytes(node), all = ggml_backend_buffer_get_alloc_size(node->buffer, node);
+        if (all > used) {
+            CUDA_CHECK(cudaMemsetAsync((char *) node->data + used, 0xFF, all - used, ctx.stream()));
+        }
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capturing));
+    if ((ggml_cuda_poison_pool_on() & 1) && capturing == cudaStreamCaptureStatusNone && !logged.test_and_set()) {
+        uint32_t w[2] = {};
+        ggml_cuda_pool_alloc<uint32_t> look(ctx.pool(), 1 << 20);
+        CUDA_CHECK(cudaMemcpyAsync(&w[0], look.get(), sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(&w[1], look.get() + (1 << 20) - 1, sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        GGML_LOG_WARN("[POISON_POOL] free pool memory is filled with 0xFF in front of every node; the next allocation of 4 MiB begins with %08x and ends with %08x\n", w[0], w[1]);
+    }
+}

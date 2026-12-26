@@ -27837,6 +27837,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (ggml_cuda_poison_smem_on() && !ggml_cuda_is_view_or_noop(node)) {
                     ggml_cuda_poison_smem(*cuda_ctx);
                 }
+                if (ggml_cuda_poison_pool_on() != 0 && !ggml_cuda_is_view_or_noop(node)) {
+                    ggml_cuda_poison_pool(*cuda_ctx, node->buffer != nullptr && ggml_backend_buffer_is_cuda(node->buffer) ? node : nullptr);
+                }
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
                         demand_join == INT_MAX && !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0 &&
