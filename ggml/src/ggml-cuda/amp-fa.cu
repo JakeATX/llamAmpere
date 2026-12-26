@@ -2,6 +2,7 @@
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
 #include "amp-fa8.cuh"
+#include "mmvq.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
 
@@ -102,6 +103,11 @@ static bool amp_fa_i8() {
     return on;
 }
 
+struct amp_fa_mask {
+    const ggml_tensor * t;
+    int64_t             stream;
+};
+
 template <int D, int SUMS>
 static void amp_fa_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
     using namespace amp_fa;
@@ -114,8 +120,26 @@ static void amp_fa_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The flags of a mask are the same for every layer that reads it: built once per graph, while the mask is a tensor of the graph and not a copy in the
+// pool. nullptr: no room for them (have = false: to be built)
+static uint8_t * amp_fa_shared_flags(ggml_backend_cuda_context & ctx, const amp_fa_mask & m, const int D, const int n_q, const int n_kv, const size_t bytes, bool & have) {
+    have = false;
+    const ggml_backend_buffer_t buf = m.t->view_src ? m.t->view_src->buffer : m.t->buffer;
+    if (buf == nullptr || !ggml_cuda_q8_cacheable(ctx, bytes)) {
+        return nullptr;
+    }
+    const char * base = (const char *) ggml_backend_buffer_get_base(buf);
+    if ((const char *) m.t->data < base || (const char *) m.t->data >= base + ggml_backend_buffer_get_size(buf)) {
+        return nullptr;
+    }
+    const int64_t tag = ((((m.stream*8 + D/64) << 23) | n_q) << 25) | n_kv;
+    uint8_t * f = (uint8_t *) ggml_cuda_q8_cache_lookup(ctx, m.t, GGML_TYPE_Q4_K, bytes, tag);
+    have = f != nullptr;
+    return have ? f : (uint8_t *) ggml_cuda_q8_cache_claim(ctx, m.t, GGML_TYPE_Q4_K, bytes, tag);
+}
+
 template <int D>
-static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int heads, const int sums) {
+static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int heads, const int sums, const amp_fa_mask & m) {
     using namespace amp_fa;
     constexpr int BN = KEYS<D>;
     const int nsm = std::max(1, ggml_cuda_info().devices[ctx.device].nsm);
@@ -130,15 +154,23 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
     }();
     a.segs = ggml_cuda_amp_fa_segs((int64_t) n_qt*heads, nsm, a.n_ktiles, row_bytes, part_limit);
     const size_t n_flags = GGML_PAD((size_t) n_qt*a.n_ktiles, 128);
-    ggml_cuda_pool_alloc<char> pool(ctx.pool(), n_flags + (a.segs > 1 ? a.segs*row_bytes : 0));
-    uint8_t * flags = (uint8_t *) pool.get();
+    bool have;
+    uint8_t * flags = amp_fa_shared_flags(ctx, m, D, a.n_q, a.n_kv, n_flags, have);
+    const size_t own = flags ? 0 : n_flags;
+    ggml_cuda_pool_alloc<char> pool(ctx.pool());
+    if (own > 0 || a.segs > 1) {
+        pool.alloc(own + (a.segs > 1 ? a.segs*row_bytes : 0));
+    }
+    flags     = flags ? flags : (uint8_t *) pool.get();
     a.flags   = flags;
-    a.part    = (float *) (pool.get() + n_flags);
+    a.part    = (float *) (pool.get() + own);
     a.part_ml = (float2 *) (a.part + (size_t) a.segs*a.n_q*heads*D);
 
     cudaStream_t stream = ctx.stream();
-    amp_fa_flags<BN><<<dim3(n_qt, (a.n_kv + 255)/256, 1), dim3(32, 8, 1), 256/BN*sizeof(uint32_t), stream>>>(a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
-    CUDA_CHECK(cudaGetLastError());
+    if (!have) {
+        amp_fa_flags<BN><<<dim3(n_qt, (a.n_kv + 255)/256, 1), dim3(32, 8, 1), 256/BN*sizeof(uint32_t), stream>>>(a.mask, a.mask_stride, flags, a.n_q, a.n_kv, a.n_ktiles);
+        CUDA_CHECK(cudaGetLastError());
+    }
     const dim3 grid(n_qt, heads, a.segs);
     if (a.q_scale != nullptr) {
         ggml_cuda_amp_fa8_launch(ctx, a, D, sums, grid);
@@ -159,7 +191,7 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
 
 // 8-bit rows of Q and K, then the attention, for as many heads of K at a time as fit into the pool memory it may take
 template <int D>
-static void amp_fa8_run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int heads, const int sums) {
+static void amp_fa8_run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int heads, const int sums, const amp_fa_mask & mask) {
     static const size_t limit = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_I8_MIB"); // pool memory for the 8-bit rows
         return (size_t) (e && atoi(e) > 0 ? atoi(e) : 64) << 20;
@@ -179,7 +211,7 @@ static void amp_fa8_run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, 
         b.Q   = a.Q + (int64_t) h*a.gqa*a.q_nb2;
         b.V   = a.V + h*a.v_nb2;
         b.dst = a.dst + (int64_t) h*a.gqa*a.dst_h;
-        amp_fa_run<D>(ctx, ggml_cuda_amp_fa8_prep(ctx, b, rows, D, m), m*a.gqa, sums);
+        amp_fa_run<D>(ctx, ggml_cuda_amp_fa8_prep(ctx, b, rows, D, m), m*a.gqa, sums, mask);
     }
 }
 
@@ -248,10 +280,11 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.n_kv  = (int) n_kv;
         a.gqa   = (int) (H/Hkv);
         a.scale = scale;
+        const amp_fa_mask m = { M, s };
         if (i8) {
-            D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums) : amp_fa8_run<256>(ctx, a, (int) H, sums);
+            D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);
         } else {
-            D == 64 ? amp_fa_run<64>(ctx, a, (int) H, sums) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H, sums) : amp_fa_run<256>(ctx, a, (int) H, sums);
+            D == 64 ? amp_fa_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H, sums, m) : amp_fa_run<256>(ctx, a, (int) H, sums, m);
         }
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
