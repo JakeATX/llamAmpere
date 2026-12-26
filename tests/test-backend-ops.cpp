@@ -25077,6 +25077,65 @@ struct test_argsort : public test_case {
     }
 };
 
+// the candidates of several samplers: TOP_K over each one's logits and the GET_ROWS of their values, one after the other (ggml-cuda: amp-vtopk.cu)
+struct test_top_k_values : public test_case {
+    const int64_t n_vocab;
+    const int     n_rows; // per sampler
+    const int     n_smpl;
+    const int     k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TOP_K_VALUES";
+    }
+
+    std::string vars() override { return VARS_TO_STR4(n_vocab, n_rows, n_smpl, k); }
+
+    test_top_k_values(int64_t n_vocab, int n_rows, int n_smpl, int k) : n_vocab(n_vocab), n_rows(n_rows), n_smpl(n_smpl), k(k) {}
+
+    double max_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = nullptr;
+        for (int s = 0; s < n_smpl; ++s) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, n_rows);
+            ggml_tensor * i = ggml_top_k(ctx, x, k);
+            ggml_tensor * v = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, x, 1, n_vocab, n_rows), i), k, n_rows);
+            ggml_tensor * f = ggml_concat(ctx, v, ggml_cast(ctx, i, GGML_TYPE_F32), 1);
+            out = out ? ggml_concat(ctx, out, f, 1) : f;
+        }
+        return out;
+    }
+
+    // the order in a row is not specified
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> x(a, a + n), y(b, b + n);
+        for (size_t r = 0; r < n; r += k) {
+            std::sort(x.begin() + r, x.begin() + r + k);
+            std::sort(y.begin() + r, y.begin() + r + k);
+        }
+        return x == y ? 0.0 : 1.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(tbo_random_device{}());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->type != GGML_TYPE_F32) {
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); ++r) { // all different
+                std::vector<float> d(t->ne[0]);
+                for (size_t c = 0; c < d.size(); ++c) {
+                    d[c] = (float) c - 0.5f*d.size();
+                }
+                std::shuffle(d.begin(), d.end(), rng);
+                ggml_backend_tensor_set(t, d.data(), r*t->nb[1], t->nb[1]);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K
 struct test_top_k : public test_case {
     const ggml_type type;
@@ -53688,6 +53747,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
+    }
+    for (int k : {1, 20, 40, 64}) {
+        test_cases.emplace_back(new test_top_k_values(151936, 1, 1, k));
+        test_cases.emplace_back(new test_top_k_values(248320, 1, 4, k));
+        test_cases.emplace_back(new test_top_k_values(128256, 3, 2, k));
     }
     // [HOSTGAP08] the split top-k (ggml-cuda top-k.cu, wide rows, k 34-64 by default): several rows, a short last tile, ties
     for (int k : {20, 34, 40, 64}) {

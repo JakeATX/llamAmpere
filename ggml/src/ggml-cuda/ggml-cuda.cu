@@ -12,6 +12,7 @@
 #include "amp-fa.cuh"
 #include "amp-fa-act.cuh"
 #include "amp-sjp.cuh"
+#include "amp-vtopk.cuh"
 #include "inksjd128.cuh"
 #include "q8p.cuh"
 #include "q8p-wide.cuh"
@@ -22912,6 +22913,77 @@ static int ggml_cuda_try_amp_router_delayed(ggml_backend_cuda_context & ctx, ggm
     return (int) ops.size();
 }
 
+// [AMP_VTOPK] the candidates of the samplers: TOP_K over logits and the GET_ROWS that gathers their values, for all samplers of the step that follow each other
+// (amp-vtopk.cuh). A TOP_K alone goes to ggml_cuda_op_top_k. Returns the number of nodes after i that are done
+static int ggml_cuda_try_amp_vtopk(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    if (ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty() || !ctx.router_f32_done || ctx.device != ggml_cuda_get_device()) {
+        return 0;
+    }
+    const auto next = [&](int j) {
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        return j;
+    };
+    const auto usable = [&](const ggml_tensor * t) {
+        return (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && t->buffer && ggml_backend_buffer_is_cuda(t->buffer) && ggml_is_contiguous(t);
+    };
+    ggml_cuda_amp_vtopk_rows r = {};
+    std::vector<const ggml_tensor *> in, out;
+    int end = i;
+    for (int j = i; j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_TOP_K; ) {
+        ggml_tensor *       tk   = cgraph->nodes[j];
+        const ggml_tensor * x    = tk->src[0];
+        const int64_t       rows = ggml_nrows(tk);
+        if (!usable(tk) || !ggml_cuda_amp_vtopk_takes(ctx.device, tk) || r.n + rows > AMP_VT_ROWS || (r.n > 0 && (x->ne[0] != r.ncols || tk->ne[0] != r.k))) {
+            break;
+        }
+        const int     v  = next(j + 1);
+        ggml_tensor * gr = v < cgraph->n_nodes ? cgraph->nodes[v] : nullptr;
+        const bool gather = gr && gr->op == GGML_OP_GET_ROWS && gr->src[1] == tk && gr->src[0]->type == GGML_TYPE_F32 && gr->src[0]->data == x->data && gr->src[0]->ne[0] == 1 &&
+            gr->src[0]->ne[1] == x->ne[0] && gr->src[0]->ne[2] == rows && gr->src[0]->ne[3] == 1 && ggml_is_contiguous(gr->src[0]) && tk->ne[2] == 1 && gr->type == GGML_TYPE_F32 && usable(gr);
+        if (!gather && j > i) {
+            break;
+        }
+        std::vector<const ggml_tensor *> o = { tk };
+        if (gather) {
+            o.push_back(gr);
+        }
+        bool clash = gather && ink_overlap(tk, gr);
+        for (const ggml_tensor * t : o) {
+            clash = clash || ink_overlap(t, x);
+            for (const ggml_tensor * u : in) {
+                clash = clash || ink_overlap(t, u);
+            }
+            for (const ggml_tensor * u : out) {
+                clash = clash || ink_overlap(t, u) || ink_overlap(u, x);
+            }
+        }
+        if (clash) {
+            break;
+        }
+        r.ncols = (int) x->ne[0];
+        r.k     = (int) tk->ne[0];
+        for (int64_t k = 0; k < rows; ++k, ++r.n) {
+            r.x[r.n]    = (const float *) x->data + k*x->ne[0];
+            r.ids[r.n]  = (int32_t *) tk->data + k*tk->ne[0];
+            r.vals[r.n] = gather ? (float *) gr->data + k*tk->ne[0] : nullptr;
+        }
+        in.push_back(x);
+        out.insert(out.end(), o.begin(), o.end());
+        end = gather ? v : j;
+        if (!gather) {
+            break;
+        }
+        j = next(v + 1);
+    }
+    if (end == i) {
+        return 0;
+    }
+    ggml_cuda_amp_vtopk_run(ctx, r);
+    return end - i;
+}
+
 // RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation, and does
 // the F32 router right behind it as well (amp-router.cuh). Returns the number of nodes after i that are done, 0 if nothing was launched
 static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
@@ -23215,6 +23287,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             (ggml_cuda_try_q4p_qsa_topk_rows_packed(*cuda_ctx, cgraph, i) ||
              ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i))) {
         return 1;
+    }
+    if (node->op == GGML_OP_TOP_K) {
+        const int n_vt = ggml_cuda_try_amp_vtopk(*cuda_ctx, cgraph, i);
+        if (n_vt > 0) {
+            return n_vt;
+        }
     }
     // [INKPREFILL] Inkling rel-bias mask chain (GET_ROWS .. CPY F16) as one kernel (inkmask.cu, GGML_CUDA_INK_MASK=0 off)
     if (node->op == GGML_OP_GET_ROWS && cuda_ctx->stream_context().concurrent_events.empty()) {
@@ -33104,8 +33182,8 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         std::unique_lock<std::mutex> lock(ggml_cuda_lock);
         ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaMalloc(&ctx->router_f32_done, sizeof(unsigned int)));
-        CUDA_CHECK(cudaMemsetAsync(ctx->router_f32_done, 0, sizeof(unsigned int), ctx->stream()));
+        CUDA_CHECK(cudaMalloc(&ctx->router_f32_done, (1 + AMP_VT_ROWS)*sizeof(unsigned int))); // the others: amp-vtopk.cu
+        CUDA_CHECK(cudaMemsetAsync(ctx->router_f32_done, 0, (1 + AMP_VT_ROWS)*sizeof(unsigned int), ctx->stream()));
     }
 #endif
 
