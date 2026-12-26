@@ -1197,6 +1197,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_QKP", amp, 1);
             setenv("GGML_CUDA_AMP_IDS", amp, 1);
             setenv("GGML_CUDA_AMP_SJ", amp, 1);
+            setenv("GGML_CUDA_AMP_MTN", "0", 1);
             setenv("GGML_CUDA_FATTN_Q8_TC", amp, 1);
         } else {
             setenv("GGML_CUDA_AMP_MM_PAIR", "3", 0); // not on by default
