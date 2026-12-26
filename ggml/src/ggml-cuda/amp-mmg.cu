@@ -28,6 +28,8 @@ static void amp_mm_pair_run(const ggml_type type, const amp_mm_args & a, const E
         case GGML_TYPE_Q5_K: amp_mm_pair_launch<amp_mm_q5_k>(a, e, blocks, stream); break;
         case GGML_TYPE_Q6_K: amp_mm_pair_launch<amp_mm2::q6_k>(a, e, blocks, stream); break;
         case GGML_TYPE_Q8_0: amp_mm_pair_launch<amp_mm2::q8_0>(a, e, blocks, stream); break;
+        case GGML_TYPE_IQ4_XS: amp_mm_pair_launch<amp_mm2::iq4_xs>(a, e, blocks, stream); break;
+        case GGML_TYPE_IQ4_NL: amp_mm_pair_launch<amp_mm2::iq4_nl>(a, e, blocks, stream); break;
         default: GGML_ABORT("amp-mmg: weight type"); // the callers have checked it
     }
 }
@@ -65,7 +67,7 @@ bool ggml_cuda_amp_mm_pair_try(ggml_backend_cuda_context & ctx, const ggml_tenso
         return false;
     }
     static_assert(GGML_GLU_OP_REGLU == 0 && GGML_GLU_OP_GEGLU == 1 && GGML_GLU_OP_SWIGLU == 2, "pair_act");
-    const bool conv = type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
+    const bool conv = ggml_cuda_amp_mm_conv(type);
     const auto want = conv ? MMQ_Q8_1_DS_LAYOUT_D4 : MMQ_Q8_1_DS_LAYOUT_DS4;
     if (xg->type != type || !ggml_are_same_shape(xg, xu) || xg->nb[1] != xu->nb[1] || mmq_get_q8_1_ds_layout(type) != want || K % 256 != 0 || m % 256 != 0 ||
             K > INT_MAX/2 || m > INT_MAX/2 || n > INT_MAX/2 || y->type != GGML_TYPE_F32 || !ggml_is_contiguous(y) || y->ne[2] != 1 || y->ne[3] != 1 ||
@@ -73,7 +75,7 @@ bool ggml_cuda_amp_mm_pair_try(ggml_backend_cuda_context & ctx, const ggml_tenso
         return false;
     }
     for (const ggml_tensor * w : { xg, xu }) {
-        if (w->ne[2] != 1 || w->ne[3] != 1 || (uintptr_t) w->data % (conv ? 2 : 16) != 0) {
+        if (w->ne[2] != 1 || w->ne[3] != 1 || (uintptr_t) w->data % (type == GGML_TYPE_IQ4_XS ? 8 : conv ? 2 : 16) != 0) {
             return false;
         }
     }

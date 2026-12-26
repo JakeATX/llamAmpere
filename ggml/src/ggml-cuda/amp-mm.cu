@@ -40,12 +40,12 @@ bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_m
     if (min_cols == 0) {
         return false;
     }
-    const bool conv = p.type == GGML_TYPE_Q6_K || p.type == GGML_TYPE_Q8_0; // blocks of an even number of bytes, only the two-group kernel reads them
+    const bool conv = ggml_cuda_amp_mm_conv(p.type); // blocks of an even number of bytes, only the two-group kernel reads them
     if (!conv && p.type != GGML_TYPE_Q4_K && p.type != GGML_TYPE_Q5_K) {
         return false;
     }
     if (p.n < min_cols || p.n > INT_MAX/2 || p.m < AMP_MM_ROWS || p.m > INT_MAX/2 || p.K > INT_MAX/2 || p.K % 256 != 0 ||
-            (uintptr_t) p.y % 16 != 0 || (uintptr_t) p.x % (conv ? 2 : 16) != 0) {
+            (uintptr_t) p.y % 16 != 0 || (uintptr_t) p.x % (p.type == GGML_TYPE_IQ4_XS ? 8 : conv ? 2 : 16) != 0) {
         return false;
     }
     static_assert(sizeof(block_q4_K) == amp_mm_q4_k::block && sizeof(block_q5_K) == amp_mm_q5_k::block, "weight blocks");

@@ -192,6 +192,106 @@ struct q6_k {
     }
 };
 
+// 4-bit indices into the value table of IQ4_NL, 8 to a word: lo gets the values of the low halves of the bytes, hi of the high ones. A prmt selects by the lower
+// three bits of a nibble and repeats the sign of the chosen byte where the fourth is set: zero in both tables, the one of the negative values is 128 higher
+AMP_MM_FN uint32_t prmt(const uint32_t a, const uint32_t b, const uint32_t s) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+    return r;
+}
+AMP_MM_FN void iq4_values(uint32_t & lo, uint32_t & hi, const uint32_t w) {
+    const uint32_t n  = w ^ 0x88888888u;
+    const uint32_t r0 = prmt(0x3F2D1801u, 0x766A5D4Fu, w)       | prmt(0x26190D01u, 0x71594535u, n);
+    const uint32_t r1 = prmt(0x3F2D1801u, 0x766A5D4Fu, w >> 16) | prmt(0x26190D01u, 0x71594535u, n >> 16);
+    lo = prmt(r0, r1, 0x6420u) | ((n << 4) & 0x80808080u);
+    hi = prmt(r0, r1, 0x7531u) | (n & 0x80808080u);
+}
+
+// IQ4_XS: 8 bytes with d and eight 6-bit scales, 128 bytes of indices; blocks begin at multiples of 8. raw: the word with the scales, then those with the indices
+struct iq4_xs {
+    static constexpr bool conv  = true;
+    static constexpr int  block = 136;
+    static constexpr int  hdr   = 0;
+    struct state {};
+    AMP_MM_FN uint32_t start(const int kc) { return 136*(uint32_t) (kc >> 1); }
+    template <bool P> AMP_MM_FN void copy(const uint32_t raw, const char * wx, const uint64_t dx, const int m0, const uint32_t nbx, const int kc, const int gt) {
+        const uint64_t b = (uint64_t) wx + start(kc), v = b + 8 + 64*(kc & 1);
+        const int      r = gt >> 2, q = gt & 3;
+        const uint64_t p = (mad(m0 + r, nbx, v) & ~(uint64_t) 15) + 16*q;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            amp_mm_copy16_at<0>(raw + (r + 32*i)*RAW + 16 + 16*q, (const char *) down<P>(32*i, nbx, p, dx));
+        }
+        const int      r2 = gt >> 1;
+        const uint64_t s  = mad(m0 + r2, nbx, (gt & 1) ? v : b);
+        if ((gt & 1) == 0 || (s & 15) != 0) { // the indices end in a fifth word if they begin inside of one
+            const uint64_t p2 = (s & ~(uint64_t) 15) + 64*(gt & 1);
+            const uint32_t d2 = raw + r2*RAW + 80*(gt & 1);
+            amp_mm_copy16(d2, (const char *) p2);
+            amp_mm_copy16(d2 + 64*RAW, (const char *) down<P>(64, nbx, p2, dx));
+        }
+    }
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane) {
+        const int   c = lane & 3, ib = c + 4*(kc & 1);
+        const uint2 h = *(const uint2 *) (raw + m);
+        const int   s = (int) (((h.y >> (4*ib)) & 15) | (((h.x >> (16 + 2*ib)) & 3) << 4)) - 32;
+        ((float *) x)[c] = amp_mm_half0(h.x)*(float) s;
+        const uint2 * const q = (const uint2 *) (raw + 16 + (m ^ 8) + 16*c);
+        const uint2 w[2] = { q[0], q[1] };
+        uint32_t lo[4], hi[4];
+        iq4_values(lo[0], hi[0], w[0].x);
+        iq4_values(lo[1], hi[1], w[0].y);
+        iq4_values(lo[2], hi[2], w[1].x);
+        iq4_values(lo[3], hi[3], w[1].y);
+        *(uint4 *) (x + 16 + 32*c)      = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        *(uint4 *) (x + 16 + 32*c + 16) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    }
+};
+
+// IQ4_NL: 32 indices behind their scale, 18 bytes
+struct iq4_nl {
+    static constexpr bool conv  = true;
+    static constexpr int  block = 8*18; // 256 values
+    static constexpr int  hdr   = 0;
+    struct state {};
+    AMP_MM_FN uint32_t start(const int kc) { return 72*(uint32_t) kc; }
+    template <bool P> AMP_MM_FN void copy(const uint32_t raw, const char * wx, const uint64_t dx, const int m0, const uint32_t nbx, const int kc, const int gt) {
+        const uint64_t b = (uint64_t) wx + start(kc);
+        const int      r = gt >> 2, q = gt & 3;
+        const uint64_t p = (mad(m0 + r, nbx, b) & ~(uint64_t) 15) + 16*q;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            amp_mm_copy16_at<0>(raw + (r + 32*i)*RAW + 16*q, (const char *) down<P>(32*i, nbx, p, dx));
+        }
+        const int      r2 = gt >> 1, q2 = gt & 1;
+        const uint64_t s  = mad(m0 + r2, nbx, b);
+        if (q2 == 0 || (s & 15) > 8) { // else the last word is not needed and may lie behind the weights
+            const uint64_t p2 = (s & ~(uint64_t) 15) + 64 + 16*q2;
+            const uint32_t d2 = raw + r2*RAW + 64 + 16*q2;
+            amp_mm_copy16(d2, (const char *) p2);
+            amp_mm_copy16(d2 + 64*RAW, (const char *) down<P>(64, nbx, p2, dx));
+        }
+    }
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane) {
+        const int    c = lane & 3;
+        const char * p = raw + m + 18*c;
+        ((float *) x)[c] = amp_mm_half0(*(const uint16_t *) p);
+        const uint32_t   a = ((uint32_t) (uint64_t) p + 2) & 3;
+        const uint32_t * q = (const uint32_t *) (p + 2 - a);
+        uint32_t v[5], lo[4], hi[4];
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            v[i] = q[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            iq4_values(lo[i], hi[i], __funnelshift_r(v[i], v[i + 1], 8*a));
+        }
+        *(uint4 *) (x + 16 + 32*c)      = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        *(uint4 *) (x + 16 + 32*c + 16) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    }
+};
+
 // The end of a tile of 64 gate rows (warps 0 and 1 of a group) and the same 64 up rows (2 and 3): act(gate)*up as the 8-bit activation of the next
 // product, the bytes of the activation launch (prefill-glue.cu). Warps w and w + 2 hold the two factors of 32 rows x 64 columns; each hands over half
 // of the columns and finishes the other half. y0, y1: the shared memory of the group's columns, free after its last product

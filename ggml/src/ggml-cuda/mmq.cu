@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "convrot.cuh"
 #include "amp-mm.cuh"
+#include "amp-mm2.cuh"
 #include "amp-mt.cuh"
 #include "mmq.cuh"
 #include "mmq-prefill.cuh"
@@ -43,7 +44,7 @@ static bool ggml_cuda_mul_mat_q_amp(ggml_backend_cuda_context & ctx, const mmq_a
     static_assert(sizeof(block_q8_1_mmq) == 144, "amp-mm-kernel.cuh reads this block");
     if (prec_src1 != GGML_PREC_Q8 || args.ids_dst || args.tile_spec || args.y_scale || args.fusion.gate || args.fusion.x_scale || args.planar_q8 ||
             args.nchannels_x != 1 || args.nchannels_y != 1 || args.nsamples_x != 1 || args.nsamples_y != 1 || args.ncols_dst != args.ncols_y ||
-            mmq_get_q8_1_ds_layout(args.type_x) != (args.type_x == GGML_TYPE_Q6_K || args.type_x == GGML_TYPE_Q8_0 ? MMQ_Q8_1_DS_LAYOUT_D4 : MMQ_Q8_1_DS_LAYOUT_DS4)) {
+            mmq_get_q8_1_ds_layout(args.type_x) != (ggml_cuda_amp_mm_conv(args.type_x) ? MMQ_Q8_1_DS_LAYOUT_D4 : MMQ_Q8_1_DS_LAYOUT_DS4)) {
         return false;
     }
     const ggml_cuda_amp_mm p = { args.type_x, args.x, args.stride_row_x*ggml_type_size(args.type_x), (const char *) args.y, args.dst,
