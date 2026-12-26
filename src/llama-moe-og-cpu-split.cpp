@@ -34,6 +34,16 @@
 #include <intrin.h>
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 using clk = std::chrono::steady_clock;
@@ -91,10 +101,24 @@ enum cs_layer_fmt {
     CS_FMT_COUNT  = 4,
 };
 
-// Discover physical core leaders within the process's Linux CPU affinity mask.
+// Number of lowest physical cores kept free of pool workers. By default 2 when >= 4 cores are available
+// (server/CUDA submit + ONEGRAPH doorbell), so spinning CPU-split workers never starve host dispatch or MTP drafting.
+static size_t reserved_leaders(size_t n_leaders, int reserve_cores) {
+    if (reserve_cores >= 0) {
+        return n_leaders > (size_t) reserve_cores ? (size_t) reserve_cores : 0;
+    }
+    return n_leaders >= 4 ? 2 : (n_leaders >= 3 ? 1 : 0);
+}
+
+static int reserve_cores_env() {
+    return std::getenv("GGML_MOE_CPU_SPLIT_RESERVE_CORES") ? env_int("GGML_MOE_CPU_SPLIT_RESERVE_CORES", 0, 0, 16) : -1;
+}
+
+// Discover physical core leaders within the process CPU affinity mask (Linux sysfs; Windows: the caller's processor group).
 // Ordered highest physical core ID first so low cores (OS/CUDA submit) are picked last when using fewer than all cores.
 static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve_cores = -1) {
     std::vector<int> avail;
+    (void) all_cores;
 #if defined(__linux__)
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
@@ -136,16 +160,7 @@ static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve
         leaders = allowed_list;
     }
 
-    size_t skip_n = 0;
-    if (reserve_cores >= 0) {
-        skip_n = (leaders.size() > (size_t) reserve_cores) ? (size_t) reserve_cores : 0;
-    } else {
-        // Reserve 2 physical cores when >= 4 cores are available (server/CUDA submit + ONEGRAPH doorbell),
-        // so spinning CPU-split workers never starve host dispatch or MTP drafting under pinned masks.
-        (void) all_cores;
-        skip_n = leaders.size() >= 4 ? 2 : (leaders.size() >= 3 ? 1 : 0);
-    }
-
+    const size_t skip_n = reserved_leaders(leaders.size(), reserve_cores);
     for (size_t i = leaders.size(); i-- > skip_n;) {
         avail.push_back(leaders[i]);
     }
@@ -172,9 +187,66 @@ static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve
             }
         }
     }
+#elif defined(_WIN32)
+    // Cores of the calling thread's processor group only; a cpu id is group*64 + bit (see pin_this_thread).
+    // A process affinity spanning several groups reports 0, then the thread's own group affinity is the filter.
+    GROUP_AFFINITY cur;
+    ZeroMemory(&cur, sizeof(cur));
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &cur)) {
+        cur.Group = 0;
+        cur.Mask  = 0;
+    }
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        proc_mask = 0;
+    }
+    const unsigned long long allow = proc_mask != 0 ? (unsigned long long) proc_mask : (unsigned long long) cur.Mask;
+    std::vector<unsigned long long> cores; // logical cpus of each physical core, ordered by lowest cpu
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<char> buf(len);
+    if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+        for (DWORD off = 0; off < len;) {
+            const auto * e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *) (buf.data() + off);
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupMask[0].Group == cur.Group) {
+                unsigned long long m = (unsigned long long) e->Processor.GroupMask[0].Mask;
+                if (allow != 0) {
+                    m &= allow;
+                }
+                if (m != 0) {
+                    cores.push_back(m);
+                }
+            }
+            off += e->Size;
+        }
+    }
+    const auto low_bit = [](unsigned long long m) { return m & (~m + 1ull); };
+    std::sort(cores.begin(), cores.end(), [&](unsigned long long a, unsigned long long b) { return low_bit(a) < low_bit(b); });
+    const auto bit_index = [&](unsigned long long b) {
+        int i = 0;
+        while (b > 1ull) {
+            b >>= 1;
+            ++i;
+        }
+        return 64 * (int) cur.Group + i;
+    };
+
+    const size_t skip_n = reserved_leaders(cores.size(), reserve_cores);
+    std::vector<unsigned long long> picked;
+    for (size_t i = cores.size(); i-- > skip_n;) {
+        avail.push_back(bit_index(low_bit(cores[i])));
+        picked.push_back(cores[i]);
+    }
+    if (smt) {
+        for (unsigned long long m : picked) {
+            for (unsigned long long rest = m & (m - 1ull); rest != 0; rest &= rest - 1ull) {
+                avail.push_back(bit_index(low_bit(rest)));
+            }
+        }
+    }
 #else
     (void) smt;
-    (void) all_cores;
     (void) reserve_cores;
 #endif
     return avail;
@@ -187,6 +259,13 @@ static void pin_this_thread(int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#elif defined(_WIN32)
+    if (cpu < 0 || cpu % 64 >= (int) (8 * sizeof(KAFFINITY))) { return; }
+    GROUP_AFFINITY ga;
+    ZeroMemory(&ga, sizeof(ga));
+    ga.Group = (WORD) (cpu / 64);
+    ga.Mask  = (KAFFINITY) 1 << (cpu % 64);
+    (void) SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
 #else
     (void) cpu;
 #endif
@@ -992,7 +1071,12 @@ std::vector<int> llama_moe_og_cpu_pool::discover_pool_cpus_for_test(bool smt) {
 }
 
 int llama_moe_og_cpu_pool::default_pool_threads(size_t n_cpus) {
-    const int raw_def = n_cpus > 0 ? (int) n_cpus : std::max(1, (int) std::thread::hardware_concurrency() / 2);
+    int raw_def = (int) n_cpus;
+    if (raw_def <= 0) {
+        // no core list (unknown topology): approximate physical cores and keep the same host reserve
+        raw_def = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+        raw_def = std::max(1, raw_def - (int) reserved_leaders((size_t) raw_def, reserve_cores_env()));
+    }
     const bool legacy_cap = legacy_defaults() || env_int("GGML_MOE_CPU_SPLIT_ALL_CORES", 1, 0, 1) == 0;
     if (legacy_cap) {
         return std::max(1, std::min(raw_def, 8));
@@ -1166,9 +1250,7 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
 
     const bool smt       = env_int("GGML_MOE_CPU_SPLIT_SMT", 0, 0, 1) != 0;
     const bool all_cores = !legacy && env_int("GGML_MOE_CPU_SPLIT_ALL_CORES", 1, 0, 1) != 0;
-    const int  reserve_c = std::getenv("GGML_MOE_CPU_SPLIT_RESERVE_CORES")
-                               ? env_int("GGML_MOE_CPU_SPLIT_RESERVE_CORES", 0, 0, 16)
-                               : -1;
+    const int  reserve_c = reserve_cores_env();
     std::vector<int> cpus = discover_pool_cpus(smt, all_cores, reserve_c);
     const int max_cpus    = !cpus.empty() ? (int) cpus.size() : std::max(1, (int) std::thread::hardware_concurrency());
     const int def_threads = llama_moe_og_cpu_pool::default_pool_threads(cpus.size());
