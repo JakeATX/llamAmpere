@@ -1770,7 +1770,6 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     }
 
     const int n_batch = params.n_batch;
-    const int num_batches = (static_cast<int>(n_ctx) + n_batch - 1) / n_batch;
     // Calculate n_seq based on the logits file's n_ctx, but cap it at what the context supports
     const int n_seq_max = llama_n_seq_max(ctx);
     int n_seq = std::max(1, n_batch / static_cast<int>(n_ctx));
@@ -1786,6 +1785,19 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     common_batch batch(ctx);
 
     const int first = ppl_first_scored(n_ctx);
+
+    // the batches of a chunk: [from, to). LLAMA_PPL_TAIL_STEP=<n>: from the first scored position on n tokens at a time, as in replies, draft checks and short turns
+    std::vector<std::pair<int, int>> parts;
+    {
+        const char * env  = getenv("LLAMA_PPL_TAIL_STEP");
+        const int    step = env ? std::min(atoi(env), n_batch) : 0;
+        for (int from = 0; from < (int) n_ctx; from = parts.back().second) {
+            const int most = step <= 0 ? n_batch : from < first ? std::min(n_batch, first - from) : step;
+            parts.emplace_back(from, std::min(from + most, (int) n_ctx));
+        }
+    }
+    const int num_batches = parts.size();
+
     std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - first) * nv);
     std::vector<float>    kld_values(size_t(n_ctx - 1 - first)*n_chunk);
     std::vector<float> p_diff_values(size_t(n_ctx - 1 - first)*n_chunk);
@@ -1822,7 +1834,6 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
-        const int end   = start + n_ctx;
 
         const int n_seq_batch = std::min(n_seq, n_chunk - i);
 
@@ -1832,8 +1843,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         llama_memory_clear(llama_get_memory(ctx), true);
 
         for (int j = 0; j < num_batches; ++j) {
-            const int batch_start = start + j * n_batch;
-            const int batch_size  = std::min(end - batch_start, n_batch);
+            const int batch_start = start + parts[j].first;
+            const int batch_size  = parts[j].second - parts[j].first;
 
             int n_outputs = 0;
 
@@ -1850,7 +1861,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
                 }
 
                 for (int k = 0; k < batch_size; ++k) {
-                    const int pos = j*n_batch + k;
+                    const int pos = parts[j].first + k;
                     const bool need_logits = pos >= first;
                     batch.add(tokens[seq_start + k], pos, seq, need_logits);
                     n_outputs += need_logits;
