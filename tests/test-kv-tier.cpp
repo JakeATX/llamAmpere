@@ -917,6 +917,14 @@ static void meta_test_buf_free(meta_test_buf & m) {
     m = {};
 }
 
+static void test_setenv(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
 // Point 1: begin_cutover must cover the batch's need (meta_records) when it is above the Stage 1 high-water, across
 // a capacity step (high-water 8 groups, need 300 records: 256 -> 512), and roll back when that reserve fails.
 // Point 2: a per-batch metadata growth failure in Stage 2/3 must make llama_kv_tier_runtime::evaluate() refuse the
@@ -949,9 +957,9 @@ static void test_cuda_meta_reserve_failure_rolls_back(const cuda_tier_procs & p)
     CHECK(p.get_stats(a.buf, &st));
     CHECK(st.mapped_groups < need);
     cp.meta_records = need;
-    setenv("GGML_KV_TIER_TEST_FAIL_META", "1", 1);
+    test_setenv("GGML_KV_TIER_TEST_FAIL_META", "1");
     CHECK(!p.begin(a.buf, &cp));
-    unsetenv("GGML_KV_TIER_TEST_FAIL_META");
+    test_setenv("GGML_KV_TIER_TEST_FAIL_META", "");
     CHECK(p.get_stats(a.buf, &st));
     CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
     CHECK(!st.use_device_map);
@@ -998,9 +1006,9 @@ static void test_cuda_meta_reserve_failure_rolls_back(const cuda_tier_procs & p)
         CHECK(st.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM);
         const size_t meta_before = st.meta_vram_bytes;
         // a batch needing 300 records needs a growth 256 -> 512; forced to fail -> evaluate() refuses it
-        setenv("GGML_KV_TIER_TEST_FAIL_META", "1", 1);
+        test_setenv("GGML_KV_TIER_TEST_FAIL_META", "1");
         CHECK(!rt.evaluate(kv_cells, int64_t(need) * spec.record_cells, g1, need, 1, 0, 0, 0, nullptr));
-        unsetenv("GGML_KV_TIER_TEST_FAIL_META");
+        test_setenv("GGML_KV_TIER_TEST_FAIL_META", "");
         CHECK(p.get_stats(c.buf, &st));
         CHECK(st.meta_vram_bytes == meta_before);
         // without the failure the same batch is accepted and the metadata covers it
@@ -3715,14 +3723,6 @@ static void test_issue230_headless_and_explicit_full_gpu_kv() {
     }
 
     printf("    PASS: test_issue230_headless_and_explicit_full_gpu_kv\n");
-}
-
-static void test_setenv(const char * k, const char * v) {
-#ifdef _WIN32
-    _putenv_s(k, v);
-#else
-    setenv(k, v, 1);
-#endif
 }
 
 static void test_gh237_eager_floor() {

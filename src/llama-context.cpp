@@ -6097,7 +6097,8 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     const uint32_t n_seqs   = cparams.n_seq_max;
     const uint32_t reserve_tokens = sched_reserve_tokens ? std::min(cparams.n_ubatch, sched_reserve_tokens) : cparams.n_ubatch;
     const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_tokens);
-    if (!sched && ub_boot_rows == 0) {
+    if (!sched && ub_boot_rows == 0 && sched_reserve_tokens > 0 &&
+            !nano_b1_cap && !(compute_peer && compute_peer->nano_b1_cap)) {
         ub_boot_rows = reserve_tokens; // the boot reserve (LLAMA_UB_FIT_ROWS on the ladder path, else as chosen above)
     }
 
