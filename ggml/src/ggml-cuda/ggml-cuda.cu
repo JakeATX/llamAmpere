@@ -22033,7 +22033,8 @@ static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, con
         rows    += m.it[k].hadamard && m.it[k].gamma == nullptr ? m.it[k].w->ne[1] : 0;
     }
     if (rotated) {
-        static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_QKN"); return e && atoi(e) == 1; }(); // off until measured
+        // off until measured. For one token of a model with norms of Q and K and heads of 128, which the cache holds in pairs, if Q has weights of its own (no gate in them)
+        static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_QKN"); return e && atoi(e) == 1; }();
         for (int k = 0; k < m.n && on; ++k) {
             if (&m.it[k] == q) {
                 m.it[k].norm = 3;
