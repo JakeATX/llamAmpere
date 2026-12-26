@@ -1210,7 +1210,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_MTN", "11", 0); // with 4 as well it takes the small prompts of amp-mm.cu and amp-mmg.cu
             setenv("GGML_CUDA_AMP_SJP_FUSE", "2", 0);
             setenv("GGML_CUDA_AMP_FA_FEW", "4", 0);
-            setenv("GGML_CUDA_AMP_FA_REC", "15", 0);
+            setenv("GGML_CUDA_AMP_FA_REC", "7", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);

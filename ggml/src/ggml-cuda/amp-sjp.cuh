@@ -47,14 +47,13 @@ bool ggml_cuda_amp_sjp_on(int device);
 bool ggml_cuda_amp_sj_many_pairs(); // amp-sj-many.cuh
 int  ggml_cuda_amp_sjp_fuse();
 // Batches of T tokens that go this way, gqa query heads per KV head, pairs of KV heads: 128 and more, with GGML_CUDA_AMP_FA_FEW (amp-fa.cuh) also fewer if one read of the
-// records (amp-sj-many.cuh) does not take them. That one takes up to 128 query rows per KV head, but up to 64 only if the prompt attention gets its keys out of the
-// records as well (GGML_CUDA_AMP_FA_REC): from there on its tiles are 2 to 28% faster. With a single pair they would leave most of the card idle
-static inline bool ggml_cuda_amp_sjp_prompt(const int device, const int64_t T, const int64_t gqa, const int64_t pairs) {
+// records (amp-sj-many.cuh) does not take them. That one takes up to 128 query rows per KV head: 128 rows, 8 KV heads, RTX 3090 Ti, 227 us at 31K cells against 245 of the
+// prompt attention that gets its keys out of the records (GGML_CUDA_AMP_FA_REC), 658 against 619 at 98K; with fewer rows it is ahead at both
+static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) {
     if (T >= 128 || T <= 8 || !ggml_cuda_amp_fa_few_takes(T, gqa)) {
         return T >= 128;
     }
-    const int64_t one_read = !ggml_cuda_amp_sj_many_pairs() ? 0 : pairs > 1 && ggml_cuda_amp_sjp_fuse() > 0 && ggml_cuda_amp_fa_rec_on(device, T) ? 64 : 128;
-    return T*gqa > one_read;
+    return !ggml_cuda_amp_sj_many_pairs() || T*gqa > 128;
 }
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
 

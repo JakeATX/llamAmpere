@@ -22880,7 +22880,7 @@ static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml
     m.run.T     = T/users;
     m.run.users = users;
     std::copy(std::begin(fa[0]), std::end(fa[0]), std::begin(m.run.fa));
-    if (users == 1 && !split && ggml_cuda_amp_sjp_prompt(device, T, g, P)) {
+    if (users == 1 && !split && ggml_cuda_amp_sjp_prompt(T, g)) {
         const bool with_norm = ggml_cuda_amp_sjp_norm_on(device, T);
         m.prompt = { fa[0][0], q, nullptr, nullptr, out, (int) H, (int) T };
         const ggml_tensor * rope = ggml_cuda_amp_sj_root(q);

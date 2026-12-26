@@ -430,7 +430,7 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
 // which never shrinks, so it stayed resident beside the compute buffer.
 size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(const int device, const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
-    if (Q->ne[1] < 128 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) && dst->src[1]->ne[2] > 0 && ggml_cuda_amp_sjp_prompt(device, Q->ne[1], Q->ne[2]/(2*dst->src[1]->ne[2]), dst->src[1]->ne[2])) {
+    if (Q->ne[1] < 128 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) && dst->src[1]->ne[2] > 0 && ggml_cuda_amp_sjp_prompt(Q->ne[1], Q->ne[2]/(2*dst->src[1]->ne[2]))) {
         ggml_tensor q = *Q, d = *dst; // inksjd128.cu expands the records for such a batch as for a prompt
         q.ne[1]  = d.ne[2] = 128;
         d.src[0] = &q;

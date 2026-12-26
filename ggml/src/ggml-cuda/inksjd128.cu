@@ -275,7 +275,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const bool bits = !mpk && mask && ggml_flash_attn_ext_mask_packed(mask) && ggml_cuda_amp_fa_mask_bits(ctx.device) && !snk && !lse &&
         mask->ne[0]*32 >= n_kv && mask->nb[1] % 16 == 0;
     const bool few = Q->ne[1] < 128 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) && !snk && !lse && K->ne[2] >= 1 && ggml_cuda_amp_fa_mask_bits(ctx.device) &&
-        ggml_cuda_amp_sjp_prompt(ctx.device, Q->ne[1], Q->ne[2]/(2*K->ne[2]), K->ne[2]);
+        ggml_cuda_amp_sjp_prompt(Q->ne[1], Q->ne[2]/(2*K->ne[2]));
     if (!ampere_mma_available(cc) || dst->src[5] == nullptr || dst->src[6] == nullptr ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16 ||
             ggml_get_op_params_i32(dst, 7) == GGML_TYPE_TURBO4_0 || ggml_get_op_params_i32(dst, 4) != 0 ||
