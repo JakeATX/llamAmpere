@@ -8,7 +8,7 @@
 // The outputs of a layer sit behind several quantizations whose roundings differ, so one case scatters by +-25%: they fail together,
 // if the geometric mean of new/old is above 1.03, or alone above 1.5.
 //   mv    y = W x + b                        glu   y = GLU(Wg x, Wu x)      x: `cols` rows
-//   layer o = Wo a + r, norm, GLU FFN + o, norm, Q / K / V with bias, rotation, F16 cache writes: every launch of the path
+//   layer o = Wo a (+ b) + r, norm, GLU FFN + o, norm, Q / K / V with bias, rotation, F16 cache writes: every launch of the path
 //   attn  `cols` query tokens against F16 K / V: head size K, rows cells, masks with holes; fails above 1.25 x the generic kernel.
 //         With a gate type: also o = Wo y, whose activation the attention launch writes
 //   moe   norm, F32 router with softmax and top 8 of hkv experts, GLU experts, weighted sum + residual; `gate` is the type of the down
@@ -105,6 +105,16 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "glu", t, 5120, 1024, 0, false });
         out.push_back({ "layer", t, 1024, 2816, GGML_ROPE_TYPE_NORMAL, false });
         out.push_back({ "layer", t, 3584, 4608, GGML_ROPE_TYPE_NEOX,   true  });
+    }
+    // rows of any number of 32-value blocks: 2880 columns are 1530 bytes (MXFP4, any byte offset) and 3060 bytes (Q8_0)
+    for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0 }) {
+        for (int64_t K : { 256, 288, 1024, 2880, 4096, 18944 }) {
+            if (t == GGML_TYPE_MXFP4 || K % 256 != 0) {
+                out.push_back({ "mv", t, K, K > 8192 ? 512 : 1024, 0, false });
+            }
+        }
+        out.push_back({ "mv",  t, 2880, 777,  0, true  });
+        out.push_back({ "glu", t, 2880, 2048, 0, false });
     }
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
         for (ggml_type g : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
@@ -212,6 +222,15 @@ static std::vector<test_def> all_cases() {
             }
         }
     }
+    for (int64_t D : { 64, 128, 256 }) { // attention sinks
+        for (int64_t cells : { 256, 5120 }) {
+            for (int64_t n : { 1, 1, 128, 333 }) {
+                const auto & h = heads[m % 8];
+                out.push_back({ "attn", GGML_TYPE_F16, D, cells, 0, true, GGML_TYPE_COUNT, h[0], h[1] > 1 ? h[1] : 2, m % 4, n });
+                ++m;
+            }
+        }
+    }
     for (int64_t cells : { 256, 5000 }) { // attention, then its output projection
         for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
             for (const auto & h : heads) {
@@ -226,6 +245,10 @@ static std::vector<test_def> all_cases() {
             const bool big = n == 1 || n == 3 || n == 4;
             out.push_back({ "moe", t, big ? 2048 : 1024, big ? 768 : 512, 0, false, n == 1 && t == GGML_TYPE_Q4_K ? GGML_TYPE_Q6_K : t, big ? 128 : 64, 0, 0, n });
         }
+        out.push_back({ "moe", GGML_TYPE_MXFP4, 2880, 1440, 0, true,  GGML_TYPE_COUNT, 16, 0, 0, n }); // biases on gate, up and down, softmax over the selected
+        out.push_back({ "moe", GGML_TYPE_MXFP4, 1056, 992,  0, false, GGML_TYPE_COUNT, 64, 0, 0, n });
+        out.push_back({ "moe", GGML_TYPE_MXFP4, 1056, 992,  0, true,  GGML_TYPE_COUNT, 32, 0, 0, n });
+        out.push_back({ "moe", GGML_TYPE_Q4_K,  1024, 512,  0, true,  GGML_TYPE_COUNT, 64, 0, 0, n });
     }
     // prompts: about 8, 25, 64 and 128 tokens per expert; the down projection in the same type, in one with its own kernel, in one without
     const ggml_type prompt[][2] = { { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K },
@@ -392,6 +415,9 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n*T*S)) });
         ggml_tensor * y = ggml_flash_attn_ext(cg, q, p[0], p[1], m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         ggml_prec_set_acc(y, GGML_PREC_F32);
+        if (c.bias) { // below, near and above the largest logit of a row
+            ggml_flash_attn_ext_set_sinks(y, vec("sinks", H, 4.0f, 3.0f));
+        }
         ggml_build_forward_expand(gf, y);
         outs = { y };
         if (c.gate != GGML_TYPE_COUNT) {
@@ -409,17 +435,22 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         const auto & rv = gen(l, "router", c.K*E, ++seed, 0.05f);
         ggml_tensor * router = ggml_new_tensor_2d(cw, GGML_TYPE_F32, c.K, E);
         inits.push_back({ router, std::vector<char>((const char *) rv.data(), (const char *) (rv.data() + c.K*E)) });
-        ggml_tensor * probs = ggml_soft_max(cg, ggml_mul_mat(cg, router, n1));
+        ggml_tensor * probs = ggml_mul_mat(cg, router, n1);
+        probs = c.bias ? ggml_add(cg, probs, vec("rb", E, 0.5f)) : ggml_soft_max(cg, probs); // bias: gpt-oss, softmax over the selected experts
         ggml_tensor * sel   = ggml_argsort_top_k(cg, probs, top);
         ggml_tensor * w     = ggml_get_rows(cg, ggml_reshape_3d(cg, probs, 1, E, T), sel);
         w = ggml_reshape_2d(cg, w, top, T);
-        w = ggml_div(cg, w, ggml_clamp(cg, ggml_sum_rows(cg, w), 6.103515625e-5f, INFINITY));
+        w = c.bias ? ggml_soft_max(cg, w) : ggml_div(cg, w, ggml_clamp(cg, ggml_sum_rows(cg, w), 6.103515625e-5f, INFINITY));
         w = ggml_reshape_3d(cg, w, 1, top, T);
         ggml_build_forward_expand(gf, w);
+        const auto product = [&](const char * name, ggml_tensor * m, ggml_tensor * y) {
+            ggml_tensor * r = ggml_mul_mat_id(cg, m, y, sel);
+            return c.bias ? ggml_add_id(cg, r, vec(name, m->ne[1], 0.5f, 0.0f, E), sel) : r;
+        };
         ggml_tensor * x  = ggml_reshape_3d(cg, n1, c.K, 1, T);
-        ggml_tensor * up = ggml_mul_mat_id(cg, weight("up", c.K, c.rows, E), x, sel);
-        ggml_tensor * gt = ggml_mul_mat_id(cg, weight("gate", c.K, c.rows, E), x, sel);
-        ggml_tensor * dn = ggml_mul_mat_id(cg, weight("down", c.rows, c.K, E), ggml_swiglu_split(cg, gt, up), sel);
+        ggml_tensor * up = product("up_b", weight("up", c.K, c.rows, E), x);
+        ggml_tensor * gt = product("gate_b", weight("gate", c.K, c.rows, E), x);
+        ggml_tensor * dn = product("down_b", weight("down", c.rows, c.K, E), c.bias ? ggml_swiglu_oai(cg, gt, up, 1.702f, 7.0f) : ggml_swiglu_split(cg, gt, up));
         ggml_tensor * ex = ggml_mul(cg, dn, w);
         ggml_build_forward_expand(gf, ex);
         ggml_tensor * sum;
@@ -609,7 +640,11 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
     } else {
         const int64_t D = c.head ? c.head : 128, H = c.K/D, G = H/4, ffn = c.rows, cells = c.head ? 512 : 16;
         ggml_tensor * r0 = vec("r0", c.K, 1.0f);
-        ggml_tensor * o  = ggml_add(cg, ggml_mul_mat(cg, weight("wo", c.K, c.K), vec("a", c.K, 1.0f)), r0);
+        ggml_tensor * o  = ggml_mul_mat(cg, weight("wo", c.K, c.K), vec("a", c.K, 1.0f));
+        if (c.bias) { // two ADDs behind the product
+            o = ggml_add(cg, o, vec("bo", c.K, 0.5f));
+        }
+        o = ggml_add(cg, o, r0);
         ggml_tensor * n1 = ggml_mul(cg, ggml_rms_norm(cg, o, 1e-6f), vec("g1", c.K, 0.2f, 1.0f));
         ggml_tensor * up = ggml_mul_mat(cg, weight("up", c.K, ffn), n1);
         ggml_tensor * gt = ggml_mul_mat(cg, weight("gate", c.K, ffn), n1);
@@ -839,7 +874,9 @@ int main(int argc, char ** argv) {
             // attention on a Q8_0 cache holds V in F16: where one cell alone is seen, the exact result is that cell, and what is left is its rounding, 4e-8
             // prompts on Q6_K weights: one scale per 32 values instead of 16 (amp-mm2-kernel.cuh) adds up to 1.5e-5, not with GGML_CUDA_AMP_MM8=0 or 1
             static const bool q6 = [] { const char * e = getenv("GGML_CUDA_AMP_MM8"); return !e || !e[0] || (atoi(e) & 2); }();
-            const double slack = (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 :
+            // prompts on F16 K and V where the tensor cores add in F16 (cards at half the F32 rate): 4.7e-7 whatever the length; the generic kernel grows from
+            // 3e-7 at 256 cells to 7e-6 at 8192
+            const double slack = c.kind == "attn" && c.type == GGML_TYPE_F16 && c.cols > 64 ? 2.5e-7 : (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 :
                 q6 && c.type == GGML_TYPE_Q6_K && c.kind == "mv" && c.cols > 256 ? 1.6e-5 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
             const bool cb = c.type == GGML_TYPE_IQ2_XXS || c.type == GGML_TYPE_IQ2_XS || c.type == GGML_TYPE_IQ2_S || c.type == GGML_TYPE_IQ3_XXS || c.type == GGML_TYPE_IQ3_S;
