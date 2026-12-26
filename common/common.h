@@ -778,6 +778,7 @@ struct common_params {
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
     bool    n_parallel_explicit   = false; // true if -np/--parallel was passed on the command line
+    bool    sj_kvarn_default       = false; // SJ-KVaRN was taken by default, not asked for: F16 if KV ends up on the CPU
     bool    kv_default_plain       = false; // this tool measures logits or has no decode loop: keep the plain F16 default
     bool    kv_cache_type_explicit = false; // true if -ctk/-ctv or --sjkvarn-bits-* was explicitly set
     int32_t n_sequences           =     1; // number of sequences to decode
@@ -1488,6 +1489,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 // Why the model in a GGUF file cannot take the SJ-KVaRN 4/4 KV cache, or "" when it can. Read from the metadata only and
 // mirrors the checks of llama_init_from_model and llama_model::create_memory: the default must never make a load fail.
 std::string common_sjkvarn_unfit_reason(const std::string & fname);
+// with that -ngl at least one layer's KV cache is in host memory
+bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {

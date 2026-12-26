@@ -1436,6 +1436,11 @@ std::string common_sjkvarn_unfit_reason(const std::string & fname) {
     return "";
 }
 
+bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer) {
+    // -ngl counts the output layer first: every layer that owns a KV cache is on a GPU from n_layer + 1 on (or -1 = all)
+    return n_gpu_layers >= 0 && n_layer > 0 && (uint32_t) n_gpu_layers <= n_layer;
+}
+
 common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 
@@ -3524,12 +3529,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const std::string pre_fd_res_dev_env = save_pre_fit ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
     const std::string pre_fd_res_g       = g_moe_cache_auto_reserve_mib;
     common_fit_outcome fd_first;
-    const common_params params_pre_df2 = params.speculative.auto_qwen4_dflash2 ? params : common_params{};
-    const std::string pre_df2_arena   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
-    const std::string pre_df2_mupct   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
-    const std::string pre_df2_keep    = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
-    const std::string pre_df2_res_env     = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
-    const std::string pre_df2_res_dev_env = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
+    const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default;
+    const common_params params_pre_df2 = snap ? params : common_params{};
+    const std::string pre_df2_arena   = snap ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
+    const std::string pre_df2_mupct   = snap ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
+    const std::string pre_df2_keep    = snap ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
+    const std::string pre_df2_res_env     = snap ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
+    const std::string pre_df2_res_dev_env = snap ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
     const std::string pre_df2_res_g       = g_moe_cache_auto_reserve_mib;
 
     auto mparams = common_model_params_to_llama(params);
@@ -3800,6 +3806,45 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 (void) fd_fit(COMMON_FIT_RUNG_DROP, /*redo_first=*/true);
                 LOG_INF("speculative: %s drafter kept: the model is not whole on the GPU without it either\n", drafter_name.c_str());
                 break;
+        }
+    }
+    // SJ-KVaRN by default only while every KV layer is on a GPU: the CPU attention of that cache is many times slower than
+    // F16's. A partial layout (asked for with -ngl, or left by the fit after the steps above) is fitted again with the F16
+    // cache; ubatch and drafter stay as these steps settled them.
+    if (params.sj_kvarn_default) {
+        const uint32_t n_layer = common_get_gguf_info(params.model.path).n_layer;
+        if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, n_layer)) {
+            LOG_INF("%s: F16 KV cache: SJ-KVaRN 4/4 does not fit (%d of %u layers on the GPU, KV on the CPU); -ctk sjkvarn4 -ctv sjkvarn4 keeps it\n",
+                    __func__, std::max(0, mparams.n_gpu_layers - 1), n_layer);
+            const common_params settled = params;
+            params = params_pre_df2;
+            params.sj_kvarn_default = false;
+            params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 0;
+            common_set_env("LLAMA_MOE_ARENA", pre_df2_arena);
+            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_df2_mupct);
+            common_fit_set_elastic_keep_mib(pre_df2_keep);
+            common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_df2_res_env);
+            common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_df2_res_dev_env);
+            g_moe_cache_auto_reserve_mib = pre_df2_res_g;
+
+            params.n_ubatch              = settled.n_ubatch;
+            params.n_batch               = settled.n_batch;
+            params.speculative           = settled.speculative;
+            params.draft_window_ladder   = settled.draft_window_ladder;
+            params.n_outputs_max         = settled.n_outputs_max;
+            params.n_outputs_max_per_seq = settled.n_outputs_max_per_seq;
+            mparams = common_model_params_to_llama(params);
+            cparams = common_context_params_to_llama(params);
+            rs_copy_want = compute_rs_copy_want();
+            fit_headroom = 0;
+            force_moe_arena_off = false;
+            try {
+                common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+                        (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr, nullptr, &force_moe_arena_off);
+            } catch (const std::exception & e) {
+                LOG_ERR("%s: %s\n", __func__, e.what());
+                return;
+            }
         }
     }
     if (params.speculative.auto_qwen4_dflash2 || params.speculative.draft.dflash2_tune) {

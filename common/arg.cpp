@@ -621,6 +621,7 @@ static void common_ink_kv44_default(common_params & params) {
         return;
     }
     params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+    params.sj_kvarn_default = !prior && info.arch != "nemochonk" && !kv44_explicit_on;
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && !inkling) {
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }

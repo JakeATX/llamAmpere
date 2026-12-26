@@ -56,6 +56,14 @@ static void test_sjkvarn_unfit() {
     assert(!reason("llama",    256, 4, { { "attention.key_length_mla", 512 } }).empty());
     std::filesystem::remove(path);
     assert(!common_sjkvarn_unfit_reason(path).empty()); // no file
+
+    // 28 blocks: all KV layers are on the GPU with -1 (all) or 29 (28 and the output); fewer leave KV on the CPU
+    assert(!common_sjkvarn_kv_on_cpu(-1, 28));
+    assert(!common_sjkvarn_kv_on_cpu(29, 28));
+    assert(!common_sjkvarn_kv_on_cpu(999, 28));
+    assert(common_sjkvarn_kv_on_cpu(28, 28));
+    assert(common_sjkvarn_kv_on_cpu(20, 28));
+    assert(common_sjkvarn_kv_on_cpu(0, 28));
 }
 
 static void test(void) {
