@@ -4,6 +4,7 @@
 #include "fattn-sjkvarn-qsa-fused.cuh"
 #include "qsa-topk-fattn.cuh"
 #include "common.cuh"
+#include "ggml-defaults.h"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-mma-turbo.cuh"
@@ -5419,6 +5420,35 @@ static void ggml_cuda_flash_attn_ext_mask_expanded(ggml_backend_cuda_context & c
     ggml_tensor m2;
     ggml_cuda_fattn_mask_f16_desc(mask, m2);
     GGML_ASSERT(m2.ne[1] <= 65535 && m2.ne[2]*m2.ne[3] <= 65535);
+    // The reserve does not know this table (0.8 GB at 100K cells and 4096 rows): a plain node goes through in strips of its rows, each with its own
+    // table of at most so many KiB. 0: all rows at once
+    static const int64_t limit = [] {
+        const char * e = getenv("GGML_CUDA_FATTN_MASK_KIB");
+        return 1024*(e && *e ? (int64_t) std::max(0, atoi(e)) : ggml_defaults_legacy() ? 0 : (int64_t) 65536);
+    }();
+    const int64_t T = dst->src[0]->ne[1];
+    const int64_t n = std::max<int64_t>(64, limit/(int64_t) (m2.ne[0]*sizeof(half))/64*64);
+    bool plain = limit > 0 && T > n && dst->src[0]->ne[3] == 1 && m2.ne[2]*m2.ne[3] == 1 && m2.ne[1] >= T;
+    for (int i = 5; i < GGML_MAX_SRC; ++i) {
+        plain = plain && dst->src[i] == nullptr;
+    }
+    if (plain) {
+        for (int64_t t = 0; t < T; t += n) {
+            ggml_tensor q = *dst->src[0], m = *mask, d = *dst;
+            q.ne[1] = d.ne[2] = m.ne[1] = std::min(n, T - t);
+            q.data  = (char *) q.data + t*q.nb[1];
+            m.data  = (char *) m.data + t*m.nb[1];
+            d.data  = (char *) d.data + t*d.nb[2];
+            for (int i = 2; i < GGML_MAX_DIMS; ++i) {
+                m.nb[i] = m.nb[i - 1]*m.ne[i - 1];
+            }
+            d.nb[3]  = d.nb[2]*d.ne[2];
+            d.src[0] = &q;
+            d.src[3] = &m;
+            ggml_cuda_flash_attn_ext_mask_expanded(ctx, &d, run);
+        }
+        return;
+    }
     ggml_cuda_pool_alloc<half> buf(ctx.pool(), ggml_nelements(&m2));
     m2.data = buf.ptr;
     const dim3 blocks((m2.ne[0] + 255)/256, m2.ne[1], m2.ne[2]*m2.ne[3]);
@@ -5463,6 +5493,11 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    // the query still misses its norm (GGML_CUDA_AMP_QKN): only this launch knows, so it goes before all others. The matcher checked that it takes the node
+    if (ggml_cuda_amp_attn_q_pending()) {
+        GGML_ASSERT(ggml_cuda_amp_attn_try(ctx, dst));
+        return;
+    }
     if (ggml_flash_attn_ext_is_kqpos(dst)) {
         ggml_cuda_flash_attn_ext_kqpos(ctx, dst);
         return;
@@ -5715,12 +5750,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         } else {
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
         }
-        return;
-    }
-
-    // the query still misses its norm (GGML_CUDA_AMP_QKN): only this launch knows. The matcher checked that it takes the node
-    if (ggml_cuda_amp_attn_q_pending()) {
-        GGML_ASSERT(ggml_cuda_amp_attn_try(ctx, dst));
         return;
     }
 

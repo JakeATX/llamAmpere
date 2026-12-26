@@ -20,7 +20,7 @@ static bool amp_fa_on(const int cc) {
         const char * e = getenv("GGML_CUDA_AMP_FA");
         return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
-    return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+    return mode != 0 && ampere_mma_available(cc) && cc >= 800 && cc < 890;
 }
 
 // Rate of the tensor cores with F32 sums over the rate with F16 sums: 0.5 on GA10x as sold, 1 on GA100 and on cards with the full rate. Measured

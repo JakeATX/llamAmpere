@@ -151,7 +151,7 @@ static bool amp_ids_on(const int cc) {
         const char * e = getenv("GGML_CUDA_AMP_IDS");
         return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
-    return on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+    return on && ampere_mma_available(cc) && cc >= 800 && cc < 890;
 }
 
 bool ggml_cuda_amp_ids(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_ids_args & a) {

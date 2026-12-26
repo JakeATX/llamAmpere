@@ -45,7 +45,7 @@ static bool amp_attn_on(const int cc) {
         const char * e = getenv("GGML_CUDA_AMP_ATTN");
         return e && e[0] ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
-    return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+    return mode != 0 && ampere_mma_available(cc) && cc >= 800 && cc < 890;
 }
 
 // Q8_0 cache: one step ahead of fattn-q8-tc.cu for a single query per head, whose results its launch merges and hands on. GGML_CUDA_FATTN_Q8_TC=0: the

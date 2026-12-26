@@ -11,6 +11,7 @@
 #include "ai-prefill-fuse-graph.h"
 #include "ai-act-outlier.cuh"
 #include "ggml-backend-impl.h"
+#include "ggml-defaults.h"
 #include "ai4-mm.cuh"
 #include "unary.cuh"
 #include "mmq.cuh"
@@ -624,7 +625,7 @@ struct pf_consumer_route {
 static bool pf_amp_mx_on() { // GGML_CUDA_AMP_MX_NORM=0: the norm before experts with K-quant weights stays a launch of its own
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_MX_NORM");
-        return !e || !e[0] || atoi(e) != 0;
+        return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }

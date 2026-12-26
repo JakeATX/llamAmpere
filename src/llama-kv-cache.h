@@ -355,6 +355,9 @@ public:
     // windowed qwen4exp MTP hybrid-idx rings mirrored by an indexer cache)
     void set_swa_dryrun_keep(bool on) { swa_dryrun_keep = on; }
 
+    // --swa-full: the cache keeps the positions behind the window, so no placement by the window (llama_kv_swa_low_margin)
+    void set_swa_full(bool on) { swa_full = on; }
+
     // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
     void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     void set_elastic_fit_keep_mib(uint32_t mib)    { elastic_fit_keep_mib = mib; }
@@ -1278,6 +1281,7 @@ private:
     void tree1seq_compact_rows(llama_context * lctx, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
     bool first_fit = false;
     bool swa_dryrun_keep = false;
+    bool swa_full        = false;
 
     // [INKB1] b1_undo_mark / b1_undo
     struct {

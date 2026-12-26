@@ -517,6 +517,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     if (swa_shared) {
         kv_swa->set_first_fit(true);
     }
+    kv_swa->set_swa_full(swa_full);
 
     if (has_swa_mid) {
         LLAMA_LOG_INFO("%s: creating SWA-mid KV cache (n_swa_mid = %u), size = %u cells, type %s/%s\n",

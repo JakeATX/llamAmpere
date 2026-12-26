@@ -16,7 +16,7 @@ static bool amp_mx_on(const int cc) {
         const char * e = getenv("GGML_CUDA_AMP_MX");
         return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
-    return on && ggml_cuda_moe_prefill_var_enabled() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+    return on && ggml_cuda_moe_prefill_var_enabled() && ampere_mma_available(cc) && cc >= 800 && cc < 890;
 }
 
 static bool amp_mx_overlap(const ggml_tensor * a, const ggml_tensor * b) {

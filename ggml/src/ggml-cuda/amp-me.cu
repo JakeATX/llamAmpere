@@ -66,7 +66,7 @@ static void amp_me_log(const ggml_tensor * w, const ggml_tensor * ids, const cha
 static uint32_t amp_me_group(const int64_t blocks, const int64_t tokens) {
     static const int group = [] {
         const char * e = getenv("GGML_CUDA_AMP_ME_GROUP"); // 0: one group
-        return e && *e ? atoi(e) : 16;
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 16;
     }();
     return (uint32_t) (tokens > 1 && group > 0 ? std::min<int64_t>(group, blocks) : blocks);
 }
