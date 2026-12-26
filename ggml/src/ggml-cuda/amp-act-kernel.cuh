@@ -1,6 +1,7 @@
 #pragma once
 // Kernel of amp-act.cu (also built by the lane's microbench).
 #include "amp-mv.cuh"
+#include "amp-pf.cuh"
 
 // Quantize four values and store them in layout fmt: i counts groups of four in the row of K values, eight neighbouring lanes hold one
 // 32-value group. ok: this lane has values; every lane of the warp calls this.
@@ -168,12 +169,16 @@ static __device__ __forceinline__ void amp_act_norm(const int tid, const float *
 }
 
 // Thread i holds values 4i..4i+3, eight neighbours hold one 32-value group. norm needs the sum over the row, so it runs as
-// one block; quantization alone is spread over blocks.
+// one block; quantization alone is spread over blocks. The nb blocks of a row are followed by blocks that only prefetch.
 template <int NT, int VPT, int fmt, bool norm>
 __launch_bounds__(NT, 1)
 static __global__ void amp_act_kernel(const float * x, const float * __restrict__ mul, const float eps, float * dst, char * act,
-                                      const int K, const size_t act_stride) {
+                                      const int K, const size_t act_stride, const int nb, const ggml_cuda_amp_pf pf) {
     const int tid = threadIdx.x;
+    if ((int) blockIdx.x >= nb) {
+        amp_pf_line(pf, ((blockIdx.x - nb)*gridDim.y + blockIdx.y)*NT + tid);
+        return;
+    }
     const int i0  = norm ? tid : (int) blockIdx.x*NT + tid;
     const int n4  = K/4;
     // one row per column of the mat-vec

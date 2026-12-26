@@ -86,7 +86,7 @@ char * ggml_cuda_amp_act_claim(ggml_backend_cuda_context & ctx, const ggml_tenso
 }
 
 char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt,
-                         ggml_cuda_pool_alloc<char> & local) {
+                         ggml_cuda_pool_alloc<char> & local, const ggml_cuda_amp_pf & pf) {
     const int64_t n = ggml_nrows(x);
     const size_t bytes = n*ggml_cuda_amp_act_bytes(fmt, x->ne[0]);
     char * act = nullptr;
@@ -99,6 +99,7 @@ char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
     } else {
         act = local.alloc(bytes);
     }
+    ggml_cuda_amp_pf_set(pf);
     ggml_cuda_amp_quantize((const float *) x->data, act, fmt, x->ne[0], n, ctx.stream());
     return act;
 }
@@ -237,7 +238,7 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         m.bias = fusion->x_bias ? (const float *) fusion->x_bias->data : nullptr;
     }
     ggml_cuda_pool_alloc<char> local(ctx.pool());
-    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local);
+    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local, ggml_cuda_amp_pf_rows(ctx.device, src0, fusion ? fusion->gate : nullptr));
     if (fusion && fusion->gate && fusion->gate->type != src0->type) {
         ggml_cuda_amp_mv_launch_mix(src0->type, fusion->gate->type, a, act, src0->ne[0], src0->nb[1], ctx.stream());
         return true;

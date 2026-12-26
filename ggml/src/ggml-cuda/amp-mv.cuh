@@ -7,6 +7,7 @@
 //  - MUL_MATs that read one activation run in one launch, with or without a bias
 // Dispatch is by weight type, shape and card (sm_8x). GGML_CUDA_AMP_MV=0 or LLAMA_DEFAULTS=legacy: the old path.
 #include "common.cuh"
+#include "amp-pf.cuh"
 
 #define GGML_CUDA_AMP_MV_MAX 8
 
@@ -50,9 +51,9 @@ void ggml_cuda_amp_norm_quantize(const float * x, const float * mul, float eps, 
                                  int64_t K, int64_t n, cudaStream_t stream);
 
 // the activation of x in layout fmt for this graph eval: from the shared-quantize cache, else quantized now
-// (local holds it when the cache cannot be used)
+// (local holds it when the cache cannot be used). pf: what the product behind it reads first
 char * ggml_cuda_amp_act(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt,
-                         ggml_cuda_pool_alloc<char> & local);
+                         ggml_cuda_pool_alloc<char> & local, const ggml_cuda_amp_pf & pf = {});
 // claim the cache buffer for x (the caller fills it), or nullptr when the cache cannot be used
 char * ggml_cuda_amp_act_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_cuda_amp_fmt fmt);
 

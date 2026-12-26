@@ -110,7 +110,7 @@ bool ggml_cuda_amp_mt_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         }
     }
     ggml_cuda_pool_alloc<char> local(ctx.pool());
-    a.act        = ggml_cuda_amp_act(ctx, src1, GGML_CUDA_AMP_FMT_K64, local);
+    a.act        = ggml_cuda_amp_act(ctx, src1, GGML_CUDA_AMP_FMT_K64, local, ggml_cuda_amp_pf_rows(ctx.device, src0, fusion ? fusion->gate : nullptr));
     a.act_stride = ggml_cuda_amp_act_bytes(GGML_CUDA_AMP_FMT_K64, a.K);
     switch (src0->type) {
         case GGML_TYPE_Q4_K: amp_mt_launch_k<amp_q4_k>(a, ctx.stream()); break;

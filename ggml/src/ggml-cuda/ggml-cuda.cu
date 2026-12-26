@@ -21931,6 +21931,53 @@ static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const 
     return true;
 }
 
+// What the first big reader among the nodes from j on reads first (amp-pf.cuh); nothing if the experts of a layer come first, their ids are not known yet
+static ggml_cuda_amp_pf ggml_cuda_amp_next_read(const ggml_backend_cuda_context & ctx, const ggml_cgraph * lg, int j, const int look_skip_begin, const int look_skip_end) {
+    const size_t bytes = ggml_cuda_amp_pf_bytes(ctx.device);
+    if (bytes == 0) {
+        return {};
+    }
+    const auto weight = [&](const ggml_tensor * w) {
+        return w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+            ggml_is_quantized(w->type) && ggml_is_contiguous(w) && w->ne[2] == 1;
+    };
+    for (const int end = std::min(lg->n_nodes, j + 24); j < end; ++j) {
+        const ggml_tensor * node = lg->nodes[j];
+        if ((j >= look_skip_begin && j <= look_skip_end) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            return {};
+        }
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            return ggml_cuda_amp_attn_reads(ctx, node, bytes);
+        }
+        if (node->op != GGML_OP_MUL_MAT || !ggml_is_quantized(node->src[0]->type)) {
+            continue;
+        }
+        const ggml_tensor * w = node->src[0];
+        if (!weight(w)) {
+            return {};
+        }
+        const ggml_tensor * next = j + 1 < lg->n_nodes ? lg->nodes[j + 1] : nullptr;
+        const ggml_tensor * glu  = j + 2 < lg->n_nodes ? lg->nodes[j + 2] : nullptr;
+        if (next && glu && next->op == GGML_OP_MUL_MAT && next->src[1] == node->src[1] && glu->op == GGML_OP_GLU && weight(next->src[0]) && ggml_are_same_shape(w, next->src[0])) {
+            return ggml_cuda_amp_pf_rows(ctx.device, w, next->src[0]);
+        }
+        ggml_cuda_amp_group_match m;
+        if (next && ggml_cuda_amp_group_at(ctx, lg, j, 2, m)) {
+            for (int k = 0; k < m.n; ++k) {
+                if (m.it[k].norm == 1 && m.it[k].w != w && weight(m.it[k].w)) { // runs first
+                    const ggml_cuda_amp_pf a = ggml_cuda_amp_pf_rows(ctx.device, m.it[k].w), b = ggml_cuda_amp_pf_rows(ctx.device, w);
+                    return { a.base0, b.base0, std::min((uint32_t) (bytes/128), a.lines + b.lines), a.lines, 0, 0 };
+                }
+            }
+        }
+        return ggml_cuda_amp_pf_rows(ctx.device, w);
+    }
+    return {};
+}
+
 static void ggml_cuda_amp_group_log(const ggml_cuda_amp_group_match & m) {
     static std::atomic_flag logged_norm = ATOMIC_FLAG_INIT;
     if (m.norm && !logged_norm.test_and_set(std::memory_order_relaxed)) {
@@ -21952,6 +21999,7 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
         return 0;
     }
     if (m.tail) {
+        ggml_cuda_amp_pf_set(ggml_cuda_amp_next_read(ctx, cgraph, m.end, -1, -1));
         ggml_cuda_amp_qkv(ctx, cgraph->nodes[i]->src[1], m.it, m.n, m.rope);
         for (int k = 0; k < m.n; ++k) {
             if (m.it[k].norm == 2) {
@@ -22170,6 +22218,13 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
             }
             GGML_ASSERT(n_done == 0);
         }
+    }
+    const ggml_cuda_amp_pf pf = ggml_cuda_amp_next_read(ctx, lg, i + 2, look_skip_begin, look_skip_end);
+    ggml_cuda_amp_pf_set(pf);
+    static std::atomic_flag logged_pf = ATOMIC_FLAG_INIT;
+    if (pf.lines && !logged_pf.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_PF] launches bring the first %u KiB of the next one's weights into the L2 cache (first: %s); GGML_CUDA_AMP_PF=0 turns it off\n",
+                (unsigned) (pf.lines/8), mul->name);
     }
     ggml_cuda_amp_norm_quantize((const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, n, ctx.stream());
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
@@ -22405,6 +22460,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
     if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] == 1) {
         ggml_cuda_amp_attn_hint(*cuda_ctx, look_graph ? look_graph : cgraph, i, look_skip_begin, look_skip_end);
+        ggml_cuda_amp_attn_prefetch(node, ggml_cuda_amp_next_read(*cuda_ctx, look_graph ? look_graph : cgraph, i + 1, look_skip_begin, look_skip_end));
     }
     if (node->op == GGML_OP_MUL) {
         const int n_fill = ggml_cuda_try_moe_onechain_fill(*cuda_ctx, cgraph, i);

@@ -4,12 +4,16 @@
 // K and V go from memory straight into the fragments of m16n8k16 products with 16-byte loads, the partial results of the blocks are
 // merged inside the same launch. GGML_CUDA_AMP_ATTN=0 or LLAMA_DEFAULTS=legacy: the generic kernel and its fixup launch.
 #include "amp-mv.cuh"
+#include "amp-pf.cuh"
 
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // before dst is computed on this thread: next_x is the view of dst that a mat-vec with activation layout fmt reads, so the launch writes that activation, too
 void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt);
+// what the launch of dst brings into the L2 cache for the next one, if it is ggml_cuda_amp_attn_try that runs dst
+void ggml_cuda_amp_attn_prefetch(const ggml_tensor * dst, const ggml_cuda_amp_pf & pf);
 // whether ggml_cuda_amp_attn_try takes this node
 bool ggml_cuda_amp_attn_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, size_t bytes);
 // The query whose first value is at q was left without its 1/rms (ggml_cuda_amp_qkv_item::norm == 2): the attention launch that reads it applies it
 void ggml_cuda_amp_attn_q_norm(const void * q, float eps);
 bool ggml_cuda_amp_attn_q_pending(); // a query still waits for its attention node

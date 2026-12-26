@@ -3,6 +3,7 @@
 // rope_neox with n_dims = head size), same expressions, same bits.
 #include "amp-iq-types.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -29,6 +30,8 @@ struct amp_qkv_args {
     float          theta_scale;
     float *        raw;
     uint32_t *     count;
+    ggml_cuda_amp_pf pf;      // from the blocks from pf_first on
+    uint32_t         pf_first;
 };
 
 static __device__ __forceinline__ void amp_rope_angle(const ggml_cuda_amp_rope & p, const float theta_scale, const int i, float & c, float & s) {
@@ -188,10 +191,18 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
     }
 }
 
+template <int P>
+static __device__ __forceinline__ void amp_qkv_prefetch(const amp_qkv_args & a) {
+    if (blockIdx.x >= a.pf_first) {
+        amp_pf_line(a.pf, (blockIdx.x - a.pf_first)*(32*P) + threadIdx.y*32 + threadIdx.x);
+    }
+}
+
 template <typename C, int P>
 __launch_bounds__(32*P, 1)
 static __global__ void amp_qkv_kernel(const amp_qkv_args a, const char * __restrict__ act, const int K, const size_t row_bytes) {
     amp_qkv<C, P>(a, act, K, row_bytes);
+    amp_qkv_prefetch<P>(a);
 }
 
 // the first n1 matrices are of type C, the others of type D, see amp_mv_rows_mix_kernel
@@ -203,6 +214,13 @@ static __global__ void amp_qkv_mix_kernel(const amp_qkv_args a, const char * __r
     } else {
         amp_qkv<D, P>(a, act, K, row_bytes2);
     }
+    amp_qkv_prefetch<P>(a);
+}
+
+// the last blocks prefetch, one line per thread
+static void amp_qkv_prefetch_from(amp_qkv_args & a, const uint32_t blk, const int threads) {
+    const uint32_t nb = (a.pf.lines + threads - 1)/threads;
+    a.pf_first = blk - std::min(blk, nb);
 }
 
 template <typename C, typename D>
@@ -214,6 +232,7 @@ static void amp_qkv_launch_mix(amp_qkv_args & a, const int n1, const char * act,
             a.m[i].blk_end = blk;
         }
         constexpr int P = 4;
+        amp_qkv_prefetch_from(a, blk, 32*P);
         const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
         ggml_cuda_kernel_launch(amp_qkv_mix_kernel<C, D, P>, lp, a, act, (int) K, n1, rb1, rb2);
         CUDA_CHECK(cudaGetLastError());
@@ -238,6 +257,7 @@ static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, 
         a.m[i].blk_end = blk;
     }
     constexpr int P = amp_mv_warps<C>();
+    amp_qkv_prefetch_from(a, blk, 32*P);
     const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
     ggml_cuda_kernel_launch(amp_qkv_kernel<C, P>, lp, a, act, (int) K, row_bytes);
     CUDA_CHECK(cudaGetLastError());
@@ -276,6 +296,7 @@ void ggml_cuda_amp_qk_free(const ggml_backend_cuda_context * ctx) {
 
 void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n, const ggml_cuda_amp_rope & rope) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
+    const ggml_cuda_amp_pf pf = ggml_cuda_amp_pf_take(); // before the activation's launch could take it
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
     ggml_cuda_pool_alloc<char> local1(ctx.pool()), local2(ctx.pool()), local3(ctx.pool()), local4(ctx.pool()), local5(ctx.pool()), local7(ctx.pool()), local8(ctx.pool());
     ggml_cuda_pool_alloc<char> * local[GGML_CUDA_AMP_FMT_COUNT] = { nullptr, &local1, &local2, &local3, &local4, &local5, nullptr, &local7, &local8 }; // no weight type takes FMT_F16 here
@@ -307,6 +328,7 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             continue;
         }
         amp_qkv_args a{};
+        a.pf          = pf;
         a.raw         = qk.raw;
         a.count       = qk.count;
         a.rope        = rope;

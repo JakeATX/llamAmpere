@@ -42,6 +42,7 @@ struct amp_attn_args {
     float         scale;
     const float * q_sq;                // the queries still miss 1/rms: sums of squares, [H][D/2]; one stream. Or nullptr
     float         q_eps;
+    ggml_cuda_amp_pf pf;               // a line per thread that is done
 };
 
 static __device__ __forceinline__ uint32_t amp_h2u(const float a, const float b) {
@@ -95,8 +96,7 @@ static __device__ __forceinline__ void amp_attn_load(amp_attn_tile<D> & t, const
 }
 
 template <int D, int fmt>
-__launch_bounds__(32*AMP_ATTN_WARPS, 1)
-static __global__ void amp_attn_kernel(const amp_attn_args a) {
+static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
     constexpr int W = AMP_ATTN_WARPS;
     const int hk   = blockIdx.y;
     const int st   = blockIdx.z;
@@ -343,6 +343,13 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
     }
 }
 
+template <int D, int fmt>
+__launch_bounds__(32*AMP_ATTN_WARPS, 1)
+static __global__ void amp_attn_kernel(const amp_attn_args a) {
+    amp_attn_body<D, fmt>(a);
+    amp_pf_line(a.pf, ((blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x)*(32*AMP_ATTN_WARPS) + threadIdx.y*32 + threadIdx.x);
+}
+
 // counters of one context: zero between launches, so cleared once. Captured CUDA graphs point at them: kept until the context goes.
 static std::mutex g_amp_attn_mutex;
 static std::map<const ggml_backend_cuda_context *, uint32_t *> g_amp_attn_count;
@@ -398,12 +405,40 @@ struct amp_attn_next {
 };
 static thread_local amp_attn_next t_amp_attn_next;
 
+struct amp_attn_prefetch {
+    const ggml_tensor * dst = nullptr;
+    ggml_cuda_amp_pf    pf  = {};
+};
+static thread_local amp_attn_prefetch t_amp_attn_prefetch;
+
+void ggml_cuda_amp_attn_prefetch(const ggml_tensor * dst, const ggml_cuda_amp_pf & pf) {
+    t_amp_attn_prefetch = { dst, pf };
+}
+
 void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt) {
     t_amp_attn_next = { dst, next_x, fmt };
 }
 
 static int amp_attn_blocks(const int64_t heads) {
     return (int) std::min<int64_t>(std::max<int64_t>((40 + heads/2)/heads, 1), AMP_ATTN_BLOCKS);
+}
+
+// what the blocks of the launch read first: the cells at the start of each block's part, K and V, if all KV heads of a cell lie side by side
+ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const size_t bytes) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const size_t cell = (size_t) K->ne[0]*K->ne[2]*sizeof(half);
+    if (bytes == 0 || !ggml_cuda_amp_attn_fits(ctx, dst) || K->ne[3] != 1 || K->nb[1] != cell || V->nb[1] != cell || K->nb[2] != K->ne[0]*sizeof(half) ||
+            V->nb[2] != K->ne[0]*sizeof(half)) {
+        return {};
+    }
+    const int     blocks = amp_attn_blocks(K->ne[2]);
+    const int64_t part   = K->ne[1]/16/blocks*16; // cells
+    const size_t  seg    = std::min<size_t>(bytes/2/blocks, part*cell)/128;
+    if (seg == 0) {
+        return {};
+    }
+    return { (const char *) K->data, (const char *) V->data, (uint32_t) (2*blocks*seg), 0, (uint32_t) seg, part*cell };
 }
 
 bool ggml_cuda_amp_attn_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
@@ -468,6 +503,8 @@ bool ggml_cuda_amp_attn_q_pending() {
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const amp_attn_next next = t_amp_attn_next;
     t_amp_attn_next = {};
+    const amp_attn_prefetch pre = t_amp_attn_prefetch;
+    t_amp_attn_prefetch = {};
     const amp_attn_q_norm qn = t_amp_attn_q_norm;
     t_amp_attn_q_norm = {};
     GGML_ASSERT(qn.q == nullptr || (qn.q == dst->src[0]->data && dst->src[0]->ne[3] == 1));
@@ -509,6 +546,9 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // About 40 blocks of 8 warps keep the memory busy; fewer partial results make the merge short
     const int64_t heads = S*Hkv;
     a.blocks = amp_attn_blocks(heads);
+    if (pre.dst == dst) {
+        a.pf = pre.pf;
+    }
     a.count  = amp_attn_count(ctx);
     ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) heads*a.blocks*8*(D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();
