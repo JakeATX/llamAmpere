@@ -2449,7 +2449,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // read a disk entry into a cache state (the file stays on disk: it is evicted, or superseded once a longer prompt with this prefix is written)
     const auto read_disk = [&](std::list<server_prompt_disk_entry>::iterator it, server_prompt_cache_state & state) {
         server_prompt_disk_record rec;
-        const size_t budget = disk_read_budget();
+        // the state goes to the slot and never joins the RAM entries: free host RAM bounds it, not the room under --cache-ram
+        const size_t budget = live_ram_budget();
         const int64_t t_read = ggml_time_us();
         bool read_ok = false;
         if (!(fit_ram && budget == 0)) {
