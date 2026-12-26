@@ -130,9 +130,8 @@ static __global__ void amp_mv_kernel(const amp_mv_args a, const char * __restric
 // R rows per block (blk_end in units of R rows), each with its GLU gate row when glu != 0 (as in amp_mv_kernel): the rows share the
 // activation loads and the block start, which counts for short rows and for the codebook types
 template <typename C, int P, int R, int glu, bool grouped>
-__launch_bounds__(32*P, 1)
-static __global__ void amp_mv_rows_kernel(const amp_mv_args a, const char * __restrict__ act, const int K, const size_t row_bytes,
-                                          const ggml_glu_op glu_op, const float glu_limit) {
+static __device__ __forceinline__ void amp_mv_rows(const amp_mv_args & a, const char * act, const int K, const size_t row_bytes,
+                                                   const ggml_glu_op glu_op, const float glu_limit) {
     constexpr int S = glu != 0 ? 2*R : R; // sums per block: rows, then gate rows
     uint32_t b0 = 0;
     int      im = 0;
@@ -208,5 +207,26 @@ static __global__ void amp_mv_rows_kernel(const amp_mv_args a, const char * __re
     a.m[im].dst[row0 + lane] = r;
 }
 
+template <typename C, int P, int R, int glu, bool grouped>
+__launch_bounds__(32*P, 1)
+static __global__ void amp_mv_rows_kernel(const amp_mv_args a, const char * __restrict__ act, const int K, const size_t row_bytes,
+                                          const ggml_glu_op glu_op, const float glu_limit) {
+    amp_mv_rows<C, P, R, glu, grouped>(a, act, K, row_bytes, glu_op, glu_limit);
+}
+
+// a group whose first n1 matrices are of type C and the others of type D, both with the activation layout of C
+template <typename C, typename D, int P, int R>
+__launch_bounds__(32*P, 1)
+static __global__ void amp_mv_rows_mix_kernel(const amp_mv_args a, const char * __restrict__ act, const int K, const int n1,
+                                              const size_t row_bytes1, const size_t row_bytes2) {
+    if (blockIdx.x < a.m[n1 - 1].blk_end) {
+        amp_mv_rows<C, P, R, 0, true>(a, act, K, row_bytes1, GGML_GLU_OP_SWIGLU, 0.0f);
+    } else {
+        amp_mv_rows<D, P, R, 0, true>(a, act, K, row_bytes2, GGML_GLU_OP_SWIGLU, 0.0f);
+    }
+}
+
 // amp-mv-mix.cu: SWIGLU, up and gate of two different K-quant types
 void ggml_cuda_amp_mv_launch_mix(ggml_type up, ggml_type gate, const amp_mv_args & a, const char * act, int64_t K, size_t row_bytes, cudaStream_t stream);
+// a group of two K-quant types: a.m[0..n1) of type t1, the others of type t2; sets blk_end
+void ggml_cuda_amp_mv_launch_group_mix(ggml_type t1, ggml_type t2, amp_mv_args & a, int n1, const char * act, int64_t K, size_t row_bytes1, size_t row_bytes2, cudaStream_t stream);

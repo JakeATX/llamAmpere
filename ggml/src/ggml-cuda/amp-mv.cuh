@@ -82,5 +82,9 @@ void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
 void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n, const ggml_cuda_amp_rope & rope);
 
+// The type of a second set of matrices that shares the launch of it[first]: two K-quants read the same activation layout (files that pick a type
+// per tensor, V of the K_M files). COUNT: none. done[k]: launched already. GGML_CUDA_AMP_GROUP_MIX=0: one launch per type
+ggml_type ggml_cuda_amp_group_second(const ggml_cuda_amp_qkv_item * it, const bool * done, int first, int n);
+
 // Whether one GLU launch takes this pair of weight types: equal types, or two K-quants (files that pick a type per tensor)
 bool ggml_cuda_amp_glu_types(ggml_type up, ggml_type gate, ggml_glu_op glu_op);

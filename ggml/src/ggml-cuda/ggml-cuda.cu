@@ -21905,7 +21905,13 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
     const ggml_tensor * up   = glu->src[1];
     if (!((gate == a && up == b) || (gate == b && up == a)) || a->src[1] != b->src[1] || gate->src[0]->type == up->src[0]->type ||
             !ggml_cuda_amp_glu_types(up->src[0]->type, gate->src[0]->type, ggml_get_glu_op(glu)) ||
-            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
+            !ggml_are_same_shape(gate->src[0], up->src[0])) {
+        return 0;
+    }
+    // not ggml_cuda_can_fuse: that one wants a single weight type
+    const int out_nodes[] = { i + 2 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 }) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
         return 0;
     }
     for (const ggml_tensor * mm : { gate, up }) {

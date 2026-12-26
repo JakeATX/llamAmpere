@@ -44,8 +44,7 @@ static __device__ __forceinline__ void amp_rope_angle(const ggml_cuda_amp_rope &
 
 // two rows per block, P warps take the steps of K in turn
 template <typename C, int P>
-__launch_bounds__(32*P, 1)
-static __global__ void amp_qkv_kernel(const amp_qkv_args a, const char * __restrict__ act, const int K, const size_t row_bytes) {
+static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const char * act, const int K, const size_t row_bytes) {
     int      im = 0;
     uint32_t b0 = 0;
     while (im < a.n - 1 && blockIdx.x >= a.m[im].blk_end) {
@@ -133,6 +132,48 @@ static __global__ void amp_qkv_kernel(const amp_qkv_args a, const char * __restr
     }
 }
 
+template <typename C, int P>
+__launch_bounds__(32*P, 1)
+static __global__ void amp_qkv_kernel(const amp_qkv_args a, const char * __restrict__ act, const int K, const size_t row_bytes) {
+    amp_qkv<C, P>(a, act, K, row_bytes);
+}
+
+// the first n1 matrices are of type C, the others of type D, see amp_mv_rows_mix_kernel
+template <typename C, typename D, int P>
+__launch_bounds__(32*P, 1)
+static __global__ void amp_qkv_mix_kernel(const amp_qkv_args a, const char * __restrict__ act, const int K, const int n1, const size_t row_bytes1, const size_t row_bytes2) {
+    if (blockIdx.x < a.m[n1 - 1].blk_end) {
+        amp_qkv<C, P>(a, act, K, row_bytes1);
+    } else {
+        amp_qkv<D, P>(a, act, K, row_bytes2);
+    }
+}
+
+template <typename C, typename D>
+static void amp_qkv_launch_mix(amp_qkv_args & a, const int n1, const char * act, const int64_t K, const size_t rb1, const size_t rb2, cudaStream_t stream) {
+    if constexpr (!std::is_same_v<C, D>) {
+        uint32_t blk = 0;
+        for (int i = 0; i < a.n; ++i) {
+            blk += (a.m[i].nrows + 1)/2;
+            a.m[i].blk_end = blk;
+        }
+        constexpr int P = 4;
+        const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
+        ggml_cuda_kernel_launch(amp_qkv_mix_kernel<C, D, P>, lp, a, act, (int) K, n1, rb1, rb2);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+template <typename C>
+static void amp_qkv_second(const ggml_type t2, amp_qkv_args & a, const int n1, const char * act, const int64_t K, const size_t rb1, const size_t rb2, cudaStream_t stream) {
+    switch (t2) {
+        case GGML_TYPE_Q4_K: amp_qkv_launch_mix<C, amp_q4_k>(a, n1, act, K, rb1, rb2, stream); break;
+        case GGML_TYPE_Q5_K: amp_qkv_launch_mix<C, amp_q5_k>(a, n1, act, K, rb1, rb2, stream); break;
+        case GGML_TYPE_Q6_K: amp_qkv_launch_mix<C, amp_q6_k>(a, n1, act, K, rb1, rb2, stream); break;
+        default: GGML_ABORT("amp-qkv: unsupported weight type");
+    }
+}
+
 template <typename C>
 static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, const size_t row_bytes, cudaStream_t stream) {
     uint32_t blk = 0;
@@ -167,23 +208,40 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
         amp_qkv_args a{};
         a.rope        = rope;
         a.theta_scale = rope.n_dims > 0 ? powf(rope.freq_base, -2.0f / rope.n_dims) : 0.0f;
-        for (int k = i; k < n; ++k) {
-            if (done[k] || it[k].w->type != it[i].w->type || it[k].w->nb[1] != it[i].w->nb[1]) {
-                continue;
+        const auto add = [&](const ggml_type type) {
+            size_t row_bytes = 0;
+            for (int k = i; k < n; ++k) {
+                if (done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes)) {
+                    continue;
+                }
+                row_bytes = it[k].w->nb[1];
+                amp_qkv_member & m = a.m[a.n++];
+                m.x      = (const char *) it[k].w->data;
+                m.bias   = it[k].bias ? (const float *) it[k].bias->data : nullptr;
+                m.dst    = it[k].dst->data;
+                m.idx    = it[k].idx ? (const int64_t *) it[k].idx->data : nullptr;
+                m.idx_nb = it[k].idx ? it[k].dst->nb[1] : 0;
+                m.nrows  = (uint32_t) it[k].w->ne[1];
+                m.rope   = it[k].rope;
+                done[k]  = true;
             }
-            amp_qkv_member & m = a.m[a.n++];
-            m.x      = (const char *) it[k].w->data;
-            m.bias   = it[k].bias ? (const float *) it[k].bias->data : nullptr;
-            m.dst    = it[k].dst->data;
-            m.idx    = it[k].idx ? (const int64_t *) it[k].idx->data : nullptr;
-            m.idx_nb = it[k].idx ? it[k].dst->nb[1] : 0;
-            m.nrows  = (uint32_t) it[k].w->ne[1];
-            m.rope   = it[k].rope;
-            done[k]  = true;
-        }
+            return row_bytes;
+        };
         const int64_t K  = it[i].w->ne[0];
-        const size_t  rb = it[i].w->nb[1];
+        const size_t  rb = add(it[i].w->type);
         const char *  ac = act[ggml_cuda_amp_mv_fmt(it[i].w->type)];
+        const ggml_type second = ggml_cuda_amp_group_second(it, done, i, n);
+        if (second != GGML_TYPE_COUNT) {
+            const int    n1  = a.n;
+            const size_t rb2 = add(second);
+            switch (it[i].w->type) {
+                case GGML_TYPE_Q4_K: amp_qkv_second<amp_q4_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
+                case GGML_TYPE_Q5_K: amp_qkv_second<amp_q5_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
+                case GGML_TYPE_Q6_K: amp_qkv_second<amp_q6_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
+                default: GGML_ABORT("amp-qkv: unsupported weight type");
+            }
+            continue;
+        }
         switch (it[i].w->type) {
             case GGML_TYPE_IQ2_XXS: amp_qkv_launch<amp_iq2_xxs>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_IQ2_XS: amp_qkv_launch<amp_iq2_xs>(a, ac, K, rb, ctx.stream()); break;

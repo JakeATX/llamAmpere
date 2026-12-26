@@ -246,6 +246,22 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     return true;
 }
 
+ggml_type ggml_cuda_amp_group_second(const ggml_cuda_amp_qkv_item * it, const bool * done, const int first, const int n) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_GROUP_MIX");
+        return !(e && *e) || atoi(e) != 0;
+    }();
+    const ggml_type t = it[first].w->type;
+    if (on && ggml_cuda_amp_mv_fmt(t) == GGML_CUDA_AMP_FMT_K64 && it[first].w->ne[0] <= 8192) {
+        for (int k = first + 1; k < n; ++k) {
+            if (!done[k] && it[k].w->type != t && ggml_cuda_amp_mv_fmt(it[k].w->type) == GGML_CUDA_AMP_FMT_K64) {
+                return it[k].w->type;
+            }
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
 void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
@@ -265,16 +281,29 @@ void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor *
             continue;
         }
         amp_mv_args a{};
-        for (int k = i; k < n; ++k) {
-            if (done[k] || it[k].w->type != it[i].w->type || it[k].w->nb[1] != it[i].w->nb[1]) {
-                continue;
+        const auto add = [&](const ggml_type type) {
+            size_t row_bytes = 0;
+            for (int k = i; k < n; ++k) {
+                if (done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes)) {
+                    continue;
+                }
+                row_bytes = it[k].w->nb[1];
+                amp_mv_member & m = a.m[a.n++];
+                m.x     = (const char *) it[k].w->data;
+                m.bias  = it[k].bias ? (const float *) it[k].bias->data : nullptr;
+                m.dst   = (float *) it[k].dst->data;
+                m.nrows = (uint32_t) it[k].w->ne[1];
+                done[k] = true;
             }
-            amp_mv_member & m = a.m[a.n++];
-            m.x     = (const char *) it[k].w->data;
-            m.bias  = it[k].bias ? (const float *) it[k].bias->data : nullptr;
-            m.dst   = (float *) it[k].dst->data;
-            m.nrows = (uint32_t) it[k].w->ne[1];
-            done[k] = true;
+            return row_bytes;
+        };
+        add(it[i].w->type);
+        const ggml_type second = ggml_cuda_amp_group_second(it, done, i, n);
+        if (second != GGML_TYPE_COUNT) {
+            const int    n1        = a.n;
+            const size_t row_bytes = add(second);
+            ggml_cuda_amp_mv_launch_group_mix(it[i].w->type, second, a, n1, act[GGML_CUDA_AMP_FMT_K64], it[i].w->ne[0], it[i].w->nb[1], row_bytes, ctx.stream());
+            continue;
         }
         amp_mv_launch_type(it[i].w->type, a, act[ggml_cuda_amp_mv_fmt(it[i].w->type)], it[i].w->ne[0], it[i].w->nb[1], GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
     }
