@@ -2251,10 +2251,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             const bool all = env && atoi(env) != 0;
             // prompt batches on by default where the card's prompt kernels read the bits: LLAMA_KQ_MASK_PROMPT_BITS=0 (or LLAMA_DEFAULTS=legacy) = F16
             const char * env_pb = getenv("LLAMA_KQ_MASK_PROMPT_BITS");
-            const bool kv_f16 = params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16 && params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0;
+            const bool kv_dense = params.type_k == params.type_v && (params.type_k == GGML_TYPE_F16 || params.type_k == GGML_TYPE_Q8_0) &&
+                params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0;
             const bool kv_sj4 = params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4;
-            // caches of other types go to kernels that would expand the bits
-            bool prompt = !env && (env_pb && env_pb[0] ? atoi(env_pb) != 0 : !ggml_defaults_legacy()) && (kv_f16 || kv_sj4) && cparams.causal_attn &&
+            // caches of other types were not measured (their kernels expand the bits first)
+            bool prompt = !env && (env_pb && env_pb[0] ? atoi(env_pb) != 0 : !ggml_defaults_legacy()) && (kv_dense || kv_sj4) && cparams.causal_attn &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.fused_kv_rows && !cparams.auto_fkvr &&
                 llama_lsa_cfg().mode == llama_lsa_config::OFF;
             bool ok = all || prompt;
@@ -2290,7 +2291,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // packed mask for the rest; otherwise the whole context uses the f16 mask while LSA is on
             ok = ok && (llama_lsa_cfg().mode == llama_lsa_config::OFF || llama_lsa_cfg().packed);
             cparams.kq_mask_packed        = ok && all;
-            cparams.kq_mask_packed_prompt = !ok || all || !prompt ? 0 : kv_f16 ? 2 : 1; // SJ-KVaRN: nodes of several streams read F16
+            cparams.kq_mask_packed_prompt = !ok || all || !prompt ? 0 : kv_dense ? 2 : 1; // SJ-KVaRN: nodes of several streams read F16
             if (env) {
                 LLAMA_LOG_INFO("%s: packed KQ mask       = %s\n", __func__, ok ? "on" : "off");
             }
