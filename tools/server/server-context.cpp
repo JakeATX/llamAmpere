@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-mmproj-lock.h"
 #include "host-prof.h"
 #include <atomic>
 #include <thread>
@@ -3583,6 +3584,9 @@ public:
     llama_token tok_think_open  = LLAMA_TOKEN_NULL;
     llama_token tok_think_close = LLAMA_TOKEN_NULL;
 
+    // LLAMA_MMPROJ_SWAP_LOCK (server-mmproj-lock.h): keeps the --mmproj-vram-swap projector file locked in RAM
+    server_mmproj_page_lock mmproj_swap_lock;
+
     // Hooks for --mmproj-vram-swap. The projector is kept on the host, where it
     // costs only RAM; for the duration of one encode we hand the LLM's
     // per-ubatch compute buffers back (idle at that moment, and gigabytes at a
@@ -5767,6 +5771,17 @@ private:
         if (!has_mmproj && params_base.mmproj_vram_swap) {
             params_base.mmproj_vram_swap = false;
             SRV_WRN("%s\n", "--mmproj-vram-swap needs a projector, it will be disabled");
+        }
+        if (params_base.mmproj_vram_swap && server_mmproj_swap_lock_requested(getenv("LLAMA_MMPROJ_SWAP_LOCK"))) {
+            const int64_t t0 = ggml_time_us();
+            if (mmproj_swap_lock.acquire(params_base.mmproj.path)) {
+                SRV_INF("mmproj swap lock: %zu MiB of %s locked in RAM in %.0f ms (LLAMA_MMPROJ_SWAP_LOCK)\n",
+                        mmproj_swap_lock.n >> 20, params_base.mmproj.path.c_str(), (ggml_time_us() - t0) / 1000.0);
+            } else {
+                SRV_WRN("mmproj swap lock: %s (LLAMA_MMPROJ_SWAP_LOCK)\n", mmproj_swap_lock.error.c_str());
+            }
+        } else {
+            mmproj_swap_lock.release();
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
