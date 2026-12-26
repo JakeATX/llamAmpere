@@ -39,15 +39,16 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
     __shared__ float smax[TEAMS][8];
     __shared__ float ssum[TEAMS][8];
     __shared__ __align__(16) typename amp_attn_team<SIDES>::slots slots;
-    using S_rec  = amp_attn_sums<AMP_SJ_D>;
-    using S_ring = typename R::sums;
-    __shared__ __align__(16) char mem[sizeof(S_rec) > sizeof(S_ring) ? sizeof(S_rec) : sizeof(S_ring)]; // first the queries, then the sums of the warps
-    static_assert(sizeof(mem) >= SIDES*QB);
+    using sums = amp_attn_sums<AMP_SJ_D>;
+    __shared__ __align__(16) char mem[sizeof(sums)]; // first the queries as each kind of run wants them, then the sums of the warps
+    static_assert(sizeof(mem) >= 2*SIDES*QB);
     const amp_sj_user u = amp_sj_pick<MS>(a, st);
-    const amp_sj_cut c(a, u);
+    // every team has a run of cells of its own: sealed ones or the others
+    const amp_sj_cut c(a, u, TEAMS*a.blocks);
+    const int run = TEAMS*b + pair;
     amp_attn_team<SIDES> team(slots);
 
-    { // the queries in the basis of the cache, times scale, as the block wants them
+    { // the queries in the basis of the cache, times scale
         float4 x[SIDES] = {};
         if (warp < a.r) {
             const float4 * at = (const float4 *) (a.q + (size_t) st*a.nbqt + (size_t) (hk*a.r + warp)*a.nbq) + lane;
@@ -60,80 +61,78 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
 #pragma unroll
         for (int e = 0; e < SIDES; ++e) {
             const float4 y = make_float4(x[e].x*a.scale, x[e].y*a.scale, x[e].z*a.scale, x[e].w*a.scale);
-            if (b < c.nb) {
+            if (TEAMS*b < c.nb) {
                 ((float4 *) mem)[warp*(D/4) + 32*e + lane] = y;
-            } else {
-                R::put_query(mem + e*QB, warp, lane, y);
+            }
+            if (TEAMS*(b + 1) > c.nb) {
+                R::put_query(mem + (SIDES + e)*QB, warp, lane, y);
             }
         }
     }
 
     float bm = -INFINITY;
+    sums & so = *(sums *) mem;
     __syncthreads();
-    if (b < c.nb) {
+    const auto maximum = [&] {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < TEAMS; ++i) {
+            bm = fmaxf(bm, smax[i][g]);
+        }
+    };
+    if (run < c.nb) {
         ggml_cuda_mma::tile<16, 8, float> acc[AMP_SJ_TILES];
         float mx[2]  = { -FLT_MAX/2, -FLT_MAX/2 };
         float sum[2] = {};
         const float (* sq)[D] = (const float (*)[D]) (mem + side*AMP_SJ_D*sizeof(float));
-        const int s0 = c.body*(TEAMS*b + pair    )/(TEAMS*c.nb);
-        const int s1 = c.body*(TEAMS*b + pair + 1)/(TEAMS*c.nb);
-        amp_sj_records<false, D>(a, u.mask, sq, a.body + (size_t) hk*c.size, c.table, (size_t) a.hkv*c.size, c.S, c.G, side, s0, s1, team, acc, mx, sum);
+        amp_sj_records<false, D>(a, u.mask, sq, a.body + (size_t) hk*c.size, c.table, (size_t) a.hkv*c.size, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum);
         if (lane < 4 && side == 0) {
             smax[pair][2*q]     = mx[0];
             smax[pair][2*q + 1] = mx[1];
         }
-        __syncthreads();
+        maximum();
         float m2[2] = { -INFINITY, -INFINITY };
 #pragma unroll
         for (int i = 0; i < TEAMS; ++i) {
-            bm    = fmaxf(bm,    smax[i][g]);
             m2[0] = fmaxf(m2[0], smax[i][2*q]);
             m2[1] = fmaxf(m2[1], smax[i][2*q + 1]);
         }
         const float f[2] = { __expf(mx[0] - m2[0]), __expf(mx[1] - m2[1]) };
-        S_rec & so = *(S_rec *) mem;
         amp_sj_put<AMP_SJ_D>(so, acc, f);
         if (lane < 4 && side == 0) {
             ssum[pair][2*q]     = sum[0]*f[0];
             ssum[pair][2*q + 1] = sum[1]*f[1];
         }
-        __syncthreads();
-        amp_attn_block_out<D, SIDES>(a, hs, b, bm, ssum, so);
     } else {
         const char * kh = u.k + (size_t) hk*a.nbk2 + side*R::ROW;
         const char * vh = u.v + (size_t) hk*a.nbv2 + side*R::ROW;
         uint32_t qa[R::NQ][2];
 #pragma unroll
         for (int s = 0; s < R::NQ; ++s) {
-            R::get_query(qa[s], mem + side*QB, g, s, q);
+            R::get_query(qa[s], mem + (SIDES + side)*QB, g, s, q);
         }
         float o[R::NO][2] = {};
         float mx  = -INFINITY;
         float sum = 0.0f;
-        const int t0 = c.rows*(b - c.nb)/c.nr;
-        const int t1 = c.rows*(b - c.nb + 1)/c.nr;
-        amp_attn_sum<R>(a, qa, t0 + pair, t1, [&](const int t) {
-            const int p   = c.cell(t);
+        const int t0 = c.rows*(run - c.nb)/c.nr;
+        const int t1 = c.rows*(run - c.nb + 1)/c.nr;
+        amp_attn_sum<R>(a, qa, 0, TEAMS*(t1 - t0), [&](const int t) { // it goes in steps of TEAMS
+            const int p   = c.cell(t0 + t/TEAMS);
             const int row = c.row(p);
             return amp_attn_strip{ kh + (size_t) row*a.nbk1, vh + (size_t) row*a.nbv1, u.mask + p };
         }, team, g, q, o, mx, sum);
         if (q == 0 && side == 0) {
             smax[pair][g] = mx;
         }
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < TEAMS; ++i) {
-            bm = fmaxf(bm, smax[i][g]);
-        }
+        maximum();
         const float f = mx == -INFINITY ? 0.0f : expf(mx - bm);
-        S_ring & so = *(S_ring *) mem;
-        R::put(so, warp, o, f, g, q);
+        R::put_plain(so, warp, o, f, g, q);
         if (q == 0 && side == 0) {
             ssum[pair][g] = sum*f;
         }
-        __syncthreads();
-        amp_attn_block_out<D, SIDES>(a, hs, b, bm, ssum, so);
     }
+    __syncthreads();
+    amp_attn_block_out<D, SIDES>(a, hs, b, bm, ssum, so);
 
     using most = amp_sjw_blocks<SIDES>;
     amp_attn_head_out<D, most::MOST, most::ROUND>(a, hs, [&](float4 (&x)[SIDES], const int qh, const int d4, const bool mine) { // one warp per query row

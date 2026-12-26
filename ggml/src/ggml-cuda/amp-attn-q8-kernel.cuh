@@ -182,4 +182,18 @@ struct amp_cache_q8 {
             to[128 + n] = o[16][u]*f;
         }
     }
+    // the same by channels
+    static __device__ __forceinline__ void put_plain(amp_attn_sums<D> & so, const int warp, const float (&o)[NO][2], const float f, const int g, const int q) {
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+#pragma unroll
+            for (int i = 0; i < NO; ++i) {
+                const int n = 2*q + u; // column of the product, as in put
+                const int d = dim(i < 16 ? 64*(i >> 3) + 8*n + (i & 7) : 128 + n);
+                if (d >= 0) {
+                    ((float *) &so.x[warp][((d >> 4) & 1)*(D/32) + ((d >> 2) & 3)][4*g + (d >> 5)])[d & 3] = o[i][u]*f;
+                }
+            }
+        }
+    }
 };

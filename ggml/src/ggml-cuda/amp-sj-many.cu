@@ -15,7 +15,7 @@
 // Heads of 128 lie in the cache as pairs of 256 channels: a block takes one of them, a team is one warp and has no scores to add up.
 // The scores are in units of log2, relative to st.mx, which may lag behind the maximum by a factor of AMP_SJM_LAG: so the sums are rarely scaled again. The masks are
 // looked through once and then loaded only for the strips in which one of them is not zero.
-// A block has sealed cells (records) or the others (rows of q8_0), as in amp-sj.cu. A second launch adds up the blocks and rotates the results back.
+// A run of cells has sealed ones (records) or the others (rows of q8_0). A second launch adds up the blocks and rotates the results back.
 
 static constexpr float AMP_SJM_LAG  = 6.0f;        // log2
 static constexpr float AMP_SJM_LOG2 = 1.44269504f; // of e
@@ -34,11 +34,15 @@ struct amp_sjm {
     static constexpr int QROW  = 2*D;                 // bytes of a query
     static constexpr int TURNS = SIDES*NJ*RT > 24 ? 1 : 2;
     static constexpr int SLOT  = ROWS*QROW;           // [TURNS][W][NJ][32] float4: scores on their way through the team
-    static constexpr int SCALE = SLOT + (PAIR ? 0 : TURNS*W*NJ*512); // records: [W] scales and zero points of K, twice the scales of V, for 128 channels
-    static constexpr int SCALE_BYTES = 9*256;
-    static constexpr int CROW  = 34*(D/32);           // bytes of a head of one q8_0 cell
-    static constexpr int RAW   = SCALE;               // rows: [CT] K and V of 16 cells
-    static constexpr int END   = SCALE + (W*SCALE_BYTES > CT*32*CROW ? W*SCALE_BYTES : CT*32*CROW);
+    static constexpr int AREAS = SLOT + (PAIR ? 0 : TURNS*W*NJ*512); // [CT] what a run keeps of its cells:
+    static constexpr int SCALE_BYTES = 9*256;         // records, per warp: scales and zero points of K, twice the scales of V, for 128 channels
+    static constexpr int CROW  = 34*(D/32);           // rows, no two warps with the same channels: K and V of 16 cells as they are, bytes of a head of one cell
+    static constexpr int RAW_HALVES = SIDES == 4 ? 2 : 1;
+    static constexpr int RAW_PART   = 4096/RAW_HALVES; // rows, RT > 1: K or V of 16 cells and 128/RAW_HALVES channels as F16, two parts per 128 channels
+    static constexpr int OF_RECORDS = SIDES*RT*SCALE_BYTES;
+    static constexpr int OF_ROWS    = RT == 1 ? 32*CROW : SIDES*2*RAW_PART;
+    static constexpr int AREA  = OF_RECORDS > OF_ROWS ? OF_RECORDS : OF_ROWS;
+    static constexpr int END   = AREAS + CT*AREA;
     static constexpr int SUMS  = W*8*128*4;           // at the end the memory serves for the sums of 8 rows per warp
     static constexpr int MAX   = END > SUMS ? END : SUMS; // [W/SIDES][32] maximum, [W/SIDES][32] sum
     static constexpr int SMEM  = MAX + 2*(W/SIDES)*32*4;
@@ -49,6 +53,20 @@ static __device__ __forceinline__ void amp_sjm_ldm_x4(half2 & a, half2 & b, half
 #ifdef AMPERE_MMA_AVAILABLE
     uint32_t r[4];
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
+    a = amp_sj_h2(r[0]);
+    b = amp_sj_h2(r[1]);
+    c = amp_sj_h2(r[2]);
+    d = amp_sj_h2(r[3]);
+#else
+    GGML_UNUSED_VARS(a, b, c, d, at);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __device__ __forceinline__ void amp_sjm_ldm_x4_trans(half2 & a, half2 & b, half2 & c, half2 & d, const uint32_t at) {
+#ifdef AMPERE_MMA_AVAILABLE
+    uint32_t r[4];
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
     a = amp_sj_h2(r[0]);
     b = amp_sj_h2(r[1]);
     c = amp_sj_h2(r[2]);
@@ -90,7 +108,8 @@ struct amp_sjm_warp { // where a warp stands
     int lane, r, q, warp, pair;
     int side; // which 128 channels of a record
     int part; // which 128 channels of the head
-    uint32_t sq; // the queries in shared memory, those channels
+    uint32_t sq;  // where the queries of product 0 for this lane lie in shared memory, see amp_sjm_queries
+    uint32_t one; // 16.0 as F16, twice
 };
 
 // The queries of product i as its right factors, from shared memory
@@ -98,11 +117,11 @@ template <typename L>
 static __device__ __forceinline__ void amp_sjm_queries(const amp_sjm_warp & w, const int i, ggml_cuda_mma::tile<8, 8, half2> (&x)[L::NJ]) {
 #pragma unroll
     for (int j = 0; j < L::NJ; j += 2) {
-        // lanes 0-7, 8-15: channels 16i .. and 16i + 8 .. of the rows 8j ..; 16-23, 24-31: of the rows behind them. Eight values lie at (unit ^ row & 7)
-        const int row = 8*(j + (j + 1 < L::NJ ? w.lane >> 4 : 0)) + (w.lane & 7);
-        const int u   = (2*i + ((w.lane >> 3) & 1)) ^ (w.lane & 7);
+        // lanes 0-7, 8-15: channels 16i .. and 16i + 8 .. of the rows 8j ..; 16-23, 24-31: of the rows behind them. Eight values lie at (unit ^ row & 7),
+        // so the address of product i is that of product 0 ^ 32i
+        const uint32_t sq = j + 1 < L::NJ ? w.sq : w.sq - (w.lane >> 4)*8*L::QROW;
         half2 b0, b1;
-        amp_sjm_ldm_x4(x[j].x[0], x[j].x[1], b0, b1, w.sq + (uint32_t) (row*L::QROW + 16*u));
+        amp_sjm_ldm_x4(x[j].x[0], x[j].x[1], b0, b1, (sq ^ (uint32_t) (32*i)) + (uint32_t) (8*j*L::QROW));
         if (j + 1 < L::NJ) {
             x[j + 1].x[0] = b0;
             x[j + 1].x[1] = b1;
@@ -140,8 +159,8 @@ static __device__ __forceinline__ uint32_t amp_sjm_bits(const half2 h) {
 }
 
 // four pairs of 4-bit values of a word as F16, 16 + x each
-static __device__ __forceinline__ void amp_sjm_raw(const uint32_t w, half2 (&r)[4]) {
-    constexpr uint32_t magic = 0x4C004C00u, nibble = 0x03C003C0u;
+static __device__ __forceinline__ void amp_sjm_raw(const uint32_t w, const uint32_t magic, half2 (&r)[4]) {
+    constexpr uint32_t nibble = 0x03C003C0u;
     r[0] = amp_sj_h2(((w << 6) & nibble) | magic);
     r[1] = amp_sj_h2(((w << 2) & nibble) | magic);
     r[2] = amp_sj_h2(((w >> 2) & nibble) | magic);
@@ -320,7 +339,7 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
     const amp_sj_layout<L::RD> at(c.G);
     const int G16 = c.G/16;
     float4 * const slots = (float4 *) (mem + L::SLOT);
-    char *   const own   = mem + L::SCALE + w.warp*L::SCALE_BYTES;
+    char *   const own   = mem + L::AREAS + w.pair/L::RT*L::AREA + w.warp%(L::SIDES*L::RT)*L::SCALE_BYTES;
     uint2 *  const ks    = (uint2 *) own;         // by pairs of channels: scales, zero points - 16 scales (the products get 16 + x)
     uint2 *  const vc    = (uint2 *) (own + 512); // by channel, twice each: scale, - 16 scales
     uint2 *  const cs    = (uint2 *) (own + 1536); // by cell of the record, of which there are 128: [32] scales of K, [32] scales of V, [32] zero points of V, four halves each
@@ -438,7 +457,7 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             half2 x[4];
-            amp_sjm_raw(k[i], x);
+            amp_sjm_raw(k[i], w.one, x);
             tile<16, 8, half2> f;
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
@@ -471,7 +490,7 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             half2 x[4];
-            amp_sjm_raw(v[i], x);
+            amp_sjm_raw(v[i], w.one, x);
             tile<16, 8, half2> f;
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
@@ -496,9 +515,9 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
     }
 }
 
-// The cells that are not sealed, rows of q8_0: strips t, t + 1, .. below t1
+// The cells that are not sealed, rows of q8_0: strips t, t + 1, .. below t1. For the shapes in which no two warps need the same 128 channels of a cell
 template <typename L>
-static __device__ __forceinline__ void amp_sjm_rows(const amp_sj_args & a, const amp_sj_user & u, const int hk, const int row0, const amp_sj_cut & c, int t, const int t1,
+static __device__ __forceinline__ void amp_sjm_rows_own(const amp_sj_args & a, const amp_sj_user & u, const int hk, const int row0, const amp_sj_cut & c, int t, const int t1,
         const amp_sjm_warp & w, char * mem, amp_sjm_state<L> & st) {
     using namespace ggml_cuda_mma;
     constexpr int GW    = L::SIDES*L::RT;       // warps that share the cells
@@ -508,7 +527,7 @@ static __device__ __forceinline__ void amp_sjm_rows(const amp_sj_args & a, const
     const int bar   = 5 + ct;
     const int unit0 = (w.warp - ct*GW)*32 + w.lane;
     float4 * const slots = (float4 *) (mem + L::SLOT);
-    char *   const kr    = mem + L::RAW + ct*32*L::CROW;
+    char *   const kr    = mem + L::AREAS + ct*L::AREA;
     char *   const vr    = kr + 16*L::CROW;
     const auto stage = [&](char * to, const char * from, const size_t nb1) {
         const uint32_t to_s = (uint32_t) __cvta_generic_to_shared(to);
@@ -624,14 +643,162 @@ static __device__ __forceinline__ void amp_sjm_rows(const amp_sj_args & a, const
     }
 }
 
+// The cells that are not sealed, rows of q8_0: strips t, t + 1, .. below t1. The RT warps that share 128 channels of a run unpack them once for all of them, into shared
+// memory as F16, and load the factors of both products from there. That goes by parts, K or V of 16 cells and 128/HALVES channels: while part c is used, the raw bytes of
+// part c + 2 or a later one are on their way, one block of 32 values per lane
+template <typename L>
+static __device__ __forceinline__ void amp_sjm_rows_shared(const amp_sj_args & a, const amp_sj_user & u, const int hk, const int row0, const amp_sj_cut & c, const int t0, const int t1,
+        const amp_sjm_warp & w, char * mem, amp_sjm_state<L> & st) {
+    using namespace ggml_cuda_mma;
+    constexpr int HALVES = L::RAW_HALVES;
+    constexpr int PARTS  = 2*HALVES;       // of a strip
+    constexpr int UNITS  = 16/HALVES;      // of 8 values, of a cell
+    constexpr int BLOCKS = 4/HALVES;       // of 32 values, of a cell
+    constexpr int WARPS  = 2/HALVES;       // that unpack a part
+    constexpr int SHIFTS = L::RT/WARPS;    // they take turns
+    static_assert(L::RT > 1, "more than one warp per 128 channels");
+    const int ct    = w.pair/L::RT;
+    const int me    = w.pair % L::RT;
+    const int bar   = 5 + ct*L::SIDES + w.part;
+    char * const buf = mem + L::AREAS + ct*L::AREA + w.part*2*L::RAW_PART;
+    const uint32_t buf_s = (uint32_t) __cvta_generic_to_shared(buf);
+    const int idx   = (me % WARPS)*32 + w.lane;
+    const int cell  = idx/BLOCKS;
+    const size_t side = (L::PAIR ? hk & 1 : w.part)*136;
+    const char * kh = u.k + (size_t) (L::PAIR ? hk >> 1 : hk)*a.nbk2 + side;
+    const char * vh = u.v + (size_t) (L::PAIR ? hk >> 1 : hk)*a.nbv2 + side;
+    const int parts = (t1 - t0)*PARTS;
+
+    const auto mine  = [&](const int n) { return n < parts && me/WARPS == n % SHIFTS; };
+    const auto block = [&](const int n) { return idx % BLOCKS + (n % HALVES)*BLOCKS; };
+    uint4 raw[3] = {};
+    const auto request = [&](const int n) {
+        if (!mine(n)) {
+            return;
+        }
+        const bool   of_v = n % PARTS >= HALVES;
+        const size_t row  = c.row(c.cell(t0 + n/PARTS) + cell);
+        const uint4 * at  = (const uint4 *) (((uintptr_t) ((of_v ? vh + row*a.nbv1 : kh + row*a.nbk1) + 34*block(n))) & ~(uintptr_t) 15);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            raw[i] = __ldg(at + i);
+        }
+    };
+    const auto unpack = [&](const int n) {
+        if (!mine(n)) {
+            return;
+        }
+        uint32_t x[12] = { raw[0].x, raw[0].y, raw[0].z, raw[0].w, raw[1].x, raw[1].y, raw[1].z, raw[1].w, raw[2].x, raw[2].y, raw[2].z, raw[2].w };
+        const int b = block(n);
+        if (w.side & 1) { // 136 = 8 mod 16
+#pragma unroll
+            for (int i = 0; i < 10; ++i) {
+                x[i] = x[i + 2];
+            }
+        }
+        // the block begins at byte 2b with its scale
+        const uint32_t d = __byte_perm(b & 2 ? x[1] : x[0], 0, b & 1 ? 0x3232 : 0x1010);
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            x[i] = b > 0 ? x[i + 1] : x[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            x[i] = b == 3 && i < 8 ? x[i + 1] : x[i];
+        }
+        char * const to = buf + (n & 1)*L::RAW_PART + cell*16*UNITS;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t y0 = __byte_perm(x[2*i],     x[2*i + 1], b & 1 ? 0x3210 : 0x5432) ^ 0x80808080u;
+            const uint32_t y1 = __byte_perm(x[2*i + 1], x[2*i + 2], b & 1 ? 0x3210 : 0x5432) ^ 0x80808080u;
+            ((uint4 *) to)[(4*(b % BLOCKS) + i) ^ (cell & 7)] = make_uint4(amp_q8_f16(y0, false, d), amp_q8_f16(y0, true, d), amp_q8_f16(y1, false, d), amp_q8_f16(y1, true, d));
+        }
+    };
+    // channel tile i of a part as a left factor: cells x channels, or channels x cells
+    const auto factor = [&](const int n, const int i, tile<16, 8, half2> & f) {
+        const int g = w.lane & 7, hi = (w.lane >> 3) & 1, up = w.lane >> 4;
+        const uint32_t from = buf_s + (n & 1)*L::RAW_PART;
+        if (n % PARTS < HALVES) {
+            amp_sjm_ldm_x4(f.x[0], f.x[1], f.x[2], f.x[3], from + (uint32_t) ((g + 8*hi)*16*UNITS + 16*((2*i + up) ^ g)));
+        } else {
+            amp_sjm_ldm_x4_trans(f.x[0], f.x[1], f.x[2], f.x[3], from + (uint32_t) ((g + 8*up)*16*UNITS + 16*((2*i + hi) ^ g)));
+        }
+    };
+
+    if (parts <= 0) {
+        return;
+    }
+    half2 m[L::NJ][2];
+    int lo, hi;
+    amp_sjm_masked<L>(a, row0, t1 - t0, w, [&](const int i) { return u.mask + c.cell(t0 + i); }, lo, hi);
+    request(0);
+    unpack(0);
+    request(1);
+    unpack(1);
+    amp_sjm_bar(bar, 32*L::RT);
+    for (int i = 2; i < 2 + SHIFTS; ++i) {
+        request(i);
+    }
+    int turn = 0;
+    int n    = 0;
+    const auto done = [&] { // with part n
+        amp_sjm_bar(bar, 32*L::RT); // everyone is done with it, and part n + 1 is there
+        if (mine(n + 2)) {
+            unpack(n + 2);
+            request(n + 2 + SHIFTS);
+        }
+        ++n;
+    };
+    for (int t = t0; t < t1; ++t) {
+        const bool masked = t - t0 >= lo && t - t0 < hi;
+        if (masked) {
+            amp_sjm_masks<L>(a, u.mask + c.cell(t), row0, w, m);
+        }
+        tile<16, 8, float> p[L::NJ];
+        tile<8, 8, half2> qn[L::NJ];
+        if (L::PAIR) {
+            amp_sjm_queries<L>(w, 0, qn);
+        }
+#pragma unroll
+        for (int i = 0; i < AMP_SJ_TILES; ++i) {
+            tile<16, 8, half2> f;
+            factor(n, i % (AMP_SJ_TILES/HALVES), f);
+            amp_sjm_scores<L>(w, i, f, qn, p);
+            if (i == AMP_SJ_TILES/HALVES - 1 && HALVES > 1) {
+                done();
+            }
+        }
+        amp_sjm_weights<L>(w, (float4 *) (mem + L::SLOT), turn, p, 1.0f, 1.0f, masked, m, st);
+        done();
+        tile<8, 8, half2> P[L::NJ];
+#pragma unroll
+        for (int j = 0; j < L::NJ; ++j) {
+            P[j] = amp_sjm_factor(p[j], 1.0f, 1.0f);
+        }
+#pragma unroll
+        for (int i = 0; i < AMP_SJ_TILES; ++i) {
+            tile<16, 8, half2> f;
+            factor(n, i % (AMP_SJ_TILES/HALVES), f);
+#pragma unroll
+            for (int j = 0; j < L::NJ; ++j) {
+                mma(st.acc[i][j], f, P[j]);
+            }
+            if (i == AMP_SJ_TILES/HALVES - 1 && HALVES > 1) {
+                done();
+            }
+        }
+        done();
+    }
+}
+
 template <typename L>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
-    extern __shared__ __align__(16) char mem[];
+    extern __shared__ __align__(256) char mem[];
     const int hk = blockIdx.y;
     const int b  = blockIdx.x;
     const amp_sj_user & u = a.user[0];
-    const amp_sj_cut c(a, u);
+    const amp_sj_cut c(a, u, L::CT*a.blocks);
     const int rows = a.r; // query heads per KV head x tokens
     amp_sjm_warp w;
     w.warp = threadIdx.y;
@@ -643,7 +810,8 @@ static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
     w.pair = w.warp/L::SIDES;
     const int ct   = w.pair/L::RT;
     const int row0 = 8*L::NJ*(w.pair % L::RT);
-    w.sq = (uint32_t) __cvta_generic_to_shared(mem) + (uint32_t) (row0*L::QROW + 256*w.part);
+    w.sq = (uint32_t) __cvta_generic_to_shared(mem) + (uint32_t) ((row0 + 8*(w.lane >> 4) + (w.lane & 7))*L::QROW + 256*w.part + 16*(((w.lane >> 3) & 1) ^ (w.lane & 7)));
+    w.one = amp_sj_magic(a, 0x4C004C00u);
 
     // the queries in the basis of the cache, times scale
     const float scale = a.scale*AMP_SJM_LOG2;
@@ -688,12 +856,14 @@ static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
         st.pz [j][0] = st.pz [j][1] = 0.0f;
     }
     __syncthreads();
-    if (b < c.nb) {
-        const int n = L::CT*c.nb, i = L::CT*b + ct;
-        amp_sjm_records<L>(a, u.mask, row0, a.body + (size_t) (L::PAIR ? hk >> 1 : hk)*c.size, c, (size_t) (L::PAIR ? a.hkv/2 : a.hkv)*c.size, c.body*i/n, c.body*(i + 1)/n, w, mem, st);
+    const int run = L::CT*b + ct;
+    if (run < c.nb) {
+        amp_sjm_records<L>(a, u.mask, row0, a.body + (size_t) (L::PAIR ? hk >> 1 : hk)*c.size, c, (size_t) (L::PAIR ? a.hkv/2 : a.hkv)*c.size,
+                c.body*run/c.nb, c.body*(run + 1)/c.nb, w, mem, st);
+    } else if constexpr (L::RT == 1) {
+        amp_sjm_rows_own<L>   (a, u, hk, row0, c, c.rows*(run - c.nb)/c.nr, c.rows*(run - c.nb + 1)/c.nr, w, mem, st);
     } else {
-        const int n = L::CT*c.nr, i = L::CT*(b - c.nb) + ct;
-        amp_sjm_rows<L>(a, u, hk, row0, c, c.rows*i/n, c.rows*(i + 1)/n, w, mem, st);
+        amp_sjm_rows_shared<L>(a, u, hk, row0, c, c.rows*(run - c.nb)/c.nr, c.rows*(run - c.nb + 1)/c.nr, w, mem, st);
     }
 
     // the teams of a block add up, 8 rows per warp at a time
@@ -922,9 +1092,9 @@ bool ggml_cuda_amp_sj_many_pairs() {
 
 void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, const int D) {
     static const int per_card = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_MANY_BLOCKS"); return e && *e ? std::max(atoi(e), 1) : 80; }();
-    static const int cost     = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_MANY_RING");   return e && *e ? std::max(atoi(e), 1) : 2;  }();
+    static const int cost     = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_MANY_RING");   return e && *e ? std::max(atoi(e), 1) : 0;  }();
     a.blocks    = std::min(std::max((per_card + a.hkv/2)/a.hkv, 2), AMP_SJM_BLOCKS);
-    a.ring_cost = cost;
+    a.ring_cost = cost ? cost : a.r <= 32 ? 3 : 2; // with more query rows the products take most of the time, and they cost the same in both runs
     switch (D) {
         case 512: amp_sjm_launch_rows<4>(ctx, a); break;
         case 256: amp_sjm_launch_rows<2>(ctx, a); break;

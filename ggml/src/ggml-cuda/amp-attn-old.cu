@@ -679,7 +679,7 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             tile<16, 8, half2> f;
-            amp_sj_raw(c.k[i], f.x);
+            amp_sj_raw(c.k[i], 0x64006400u, f.x);
             mma(kq, f, qp[i]);
         }
         const float t0 = 0.0625f*amp_sj_f(c.tok[0]);
@@ -743,7 +743,7 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             tile<16, 8, half2> f;
-            amp_sj_raw(c.v[i], f.x);
+            amp_sj_raw(c.v[i], 0x64006400u, f.x);
             mma(acc[i], f, P);
         }
     }

@@ -39,13 +39,19 @@ static __device__ __forceinline__ half2 amp_sj_h2(const uint32_t u) {
     return amp_u2h(u);
 }
 
-// four pairs of 4-bit values of a word as F16, 1024 + 16*x each. The 1024 are taken out of the F32 sums later: 16*x keeps them small against the rest
-static __device__ __forceinline__ void amp_sj_raw(const uint32_t w, half2 (&r)[4]) {
-    constexpr uint32_t magic = 0x64006400u, nibble = 0x00F000F0u;
+// four pairs of 4-bit values of a word as F16, 1024 + 16*x each. The 1024 are taken out of the F32 sums later: 16*x keeps them small against the rest.
+// magic: amp_sj_magic(0x64006400), 1024 twice
+static __device__ __forceinline__ void amp_sj_raw(const uint32_t w, const uint32_t magic, half2 (&r)[4]) {
+    constexpr uint32_t nibble = 0x00F000F0u;
     r[0] = amp_sj_h2(((w << 4) & nibble) | magic);
     r[1] = amp_sj_h2(( w       & nibble) | magic);
     r[2] = amp_sj_h2(((w >> 4) & nibble) | magic);
     r[3] = amp_sj_h2(((w >> 8) & nibble) | magic);
+}
+
+// The constant in a register: an instruction takes one constant, with two the masking and the or are two instructions
+static __device__ __forceinline__ uint32_t amp_sj_magic(const amp_sj_args & a, const uint32_t magic) {
+    return magic | (uint32_t) min(a.tokens, 0); // tokens > 0, which the compiler does not know
 }
 
 template <int RD>
@@ -97,7 +103,8 @@ struct amp_sj_cut {
     const int32_t * table;
     int             body, sink, rows, nr, nb;
 
-    __device__ __forceinline__ amp_sj_cut(const amp_sj_args & a, const amp_sj_user & u) {
+    // n: the runs that share the cells, nr of them take rows, nb records
+    __device__ __forceinline__ amp_sj_cut(const amp_sj_args & a, const amp_sj_user & u, const int n) {
         S     = __ldg(u.desc + GGML_SJKVARN_DESC_S);
         cap   = __ldg(u.desc + GGML_SJKVARN_DESC_CAP);
         B     = __ldg(u.desc + GGML_SJKVARN_DESC_B);
@@ -109,12 +116,14 @@ struct amp_sj_cut {
         body = (B - S)/16;
         sink = S/16;
         rows = sink + (end - B)/16;
-        nr   = a.blocks;
-        if (body > 0) {
+        nr   = n;
+        if (body > 0) { // the slowest run counts: of the two whole numbers around the even share the one whose slowest run has less to do
             const int all = rows*a.ring_cost + 2*body;
-            nr = rows == 0 ? 0 : min(max((rows*a.ring_cost*a.blocks + all/2)/all, 1), a.blocks - 1);
+            const int lo  = min(max(rows*a.ring_cost*n/all, 1), n - 1);
+            const int hi  = min(lo + 1, n - 1);
+            nr = rows == 0 ? 0 : rows*a.ring_cost*(n - hi) > 2*body*lo ? hi : lo;
         }
-        nb = a.blocks - nr;
+        nb = n - nr;
     }
     // strip t of `rows`: its first cell, and the row that holds it
     __device__ __forceinline__ int cell(const int t) const {
@@ -141,6 +150,7 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
     const amp_sj_layout<RD> at(G);
     const half * m0 = mask + (size_t) (MT ? min(2*q/a.gqa, a.tokens - 1) : 0)*a.mask_stride + S;
     const half * m1 = MT ? mask + (size_t) min((2*q + 1)/a.gqa, a.tokens - 1)*a.mask_stride + S : m0;
+    const uint32_t magic = amp_sj_magic(a, 0x64006400u);
 
     const auto record = [&](const int g) { return recs + (size_t) (table ? table[g] : g)*rec_stride; };
     const auto load = [&](amp_sj_tile & t, const char * rec, const int l, const int s) { // strip s, number l of its record
@@ -272,7 +282,7 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             tile<16, 8, half2> f;
-            amp_sj_raw(c.k[i], f.x);
+            amp_sj_raw(c.k[i], magic, f.x);
             mma(kq, f, qp[i]);
         }
         const float t0 = 0.0625f*amp_sj_f(c.tok[0]);
@@ -341,7 +351,7 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             tile<16, 8, half2> f;
-            amp_sj_raw(c.v[i], f.x);
+            amp_sj_raw(c.v[i], magic, f.x);
             mma(acc[i], f, P);
         }
     }
