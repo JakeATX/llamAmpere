@@ -21,7 +21,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(GGML_USE_HIP)
+#include "vendors/hip.h"
+#elif defined(GGML_USE_MUSA)
+#include "vendors/musa.h"
+#else
 #include <cuda_runtime.h>
+#endif
 
 enum ggml_cuda_msd_format {
     GGML_CUDA_MSD_MXFP4 = 0,
@@ -73,8 +79,9 @@ struct ggml_cuda_msd_args {
 // Shape and alignment check for ggml_cuda_msd_launch.
 bool ggml_cuda_msd_supported(const ggml_cuda_msd_args & a);
 
-// Sparse down for n_tokens in [1, 16]. Tokens run in chunks of 4; routes of one chunk that select
-// the same slot share each weight load (up to 4 per pass). Returns false if unsupported.
+// Sparse down for n_tokens in [1, 16]. One token runs on a single-route kernel; more tokens run in
+// chunks of 4, where routes of one chunk that select the same slot share each weight load (up to 4
+// per pass). Returns false if unsupported.
 bool ggml_cuda_msd_launch(const ggml_cuda_msd_args & a, cudaStream_t stream);
 
 // ggml integration (moe-sparse-down-bank.cu). Every function is a no-op unless
@@ -96,7 +103,48 @@ bool ggml_cuda_moe_sparse_down_try(ggml_backend_cuda_context & ctx, ggml_tensor 
 // layout all of its readers need.
 void ggml_cuda_moe_sparse_down_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 // Buffer coherence: true if tensor lies in a channel-major bank; ensure_rows puts such a bank back in
-// row-major layout for good before the tensor is read or written through the buffer interface.
+// row-major layout before the tensor is read or written through the buffer interface (for good, unless
+// the bank is managed: then the next prepare may switch it again).
 bool ggml_cuda_moe_sparse_down_is_cm(const ggml_tensor * tensor);
 void ggml_cuda_moe_sparse_down_ensure_rows(const ggml_tensor * tensor);
 void ggml_cuda_moe_sparse_down_on_buffer_free(ggml_backend_buffer * buffer);
+// Writes of row-major expert data into a tensor of a bank. A write of whole slots of a channel-major managed
+// bank is packed on the way in (through the one-slot scratch, on stream) and returns true; any other write
+// into a channel-major bank switches it to row-major and returns false, as does a write the bank is not part of.
+bool ggml_cuda_moe_sparse_down_write(const ggml_tensor * tensor, const void * data, size_t offset, size_t size, cudaStream_t stream);
+// Same-device copy of ggml_nbytes(src) bytes where src or dst lies in a channel-major bank: whole slots are
+// converted (or copied as they are between two channel-major banks of one shape) and true is returned; else
+// the channel-major side is switched to row-major and false is returned.
+bool ggml_cuda_moe_sparse_down_copy(const ggml_tensor * src, ggml_tensor * dst, cudaStream_t stream);
+
+// Managed banks (an expert cache registers its down banks, see ggml_backend_cuda_moe_sparse_down_manage):
+// device copy kernels that write expert slots from host memory find them in a per-device table and convert
+// each slot on the way in when the bank is channel-major (ggml_cuda_msd_cm_copy, moe-sparse-down-copy.cuh).
+static constexpr int GGML_CUDA_MSD_CM_TABLE_MAX = 64;
+
+struct ggml_cuda_msd_cm_entry {
+    unsigned long long lo;     // bank bytes [lo, hi)
+    unsigned long long hi;
+    unsigned long long stride; // slot bytes
+    const int *        layout; // the device layout flag of the bank
+    int                fmt;
+    int                M;
+    int                G;      // 32-input blocks per row
+    int                pad;
+};
+
+struct ggml_cuda_msd_cm_table {
+    int                    n;
+    int                    pad;
+    ggml_cuda_msd_cm_entry e[GGML_CUDA_MSD_CM_TABLE_MAX];
+};
+
+// Device table of the managed banks of a device; allocated on the first call and never freed, so a captured
+// graph may keep the pointer. nullptr when the feature is off or the allocation failed (then nothing is managed).
+const ggml_cuda_msd_cm_table * ggml_cuda_moe_sparse_down_cm_table(int device);
+// Register (on) or drop (off) a cache bank as managed: a whole CUDA tensor of MXFP4 / Q4_0 experts, one slot per
+// expert, that is row-major now. Every writer of a managed bank goes through the buffer interface or a kernel
+// that reads the table; prepare switches it either way. Exposed as proc "ggml_backend_cuda_moe_sparse_down_manage".
+bool ggml_cuda_moe_sparse_down_manage(const ggml_tensor * bank, bool on);
+// True if [p, p + n) overlaps a managed bank of the device (writers that cannot convert must not touch it).
+bool ggml_cuda_moe_sparse_down_managed_overlap(int device, const void * p, size_t n);

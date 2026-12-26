@@ -2667,6 +2667,9 @@ struct llama_moe_cache::impl {
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
             }
         }
+        if (!no_alloc) {
+            sd_manage();
+        }
         try {
             buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
         } catch (...) {
@@ -5497,6 +5500,43 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    // down banks of gate-less experts that the CUDA backend may hold channel-major for the exact-zero sparse
+    // ReLU^2 down (moe-sparse-down-bank.cu). Every writer of such a bank must convert what it writes: the buffer
+    // interface and the ONEGRAPH / exact-PF copy kernels do; the raw host-thread prefetch copies, the VMM banks
+    // (PLOAN, elastic, tail lending) and the split / expert-parallel banks do not, so those keep row-major banks.
+    std::vector<uint8_t> sd_group_on;
+
+    void sd_manage() {
+        sd_group_on.assign(groups.size(), 0);
+        if (is_suspended || is_partial || tsplit || ep2 || kvtail_ok || ploan_on || buft_elastic != nullptr || og_pf_k > 0 || og_idle_pf_on) {
+            return;
+        }
+        using manage_fn = bool (*)(const ggml_tensor *, bool);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots == 0 || g.banks.size() != 2 || g.ref.size() != 2 || devices[g.id].elastic ||
+                    strstr(g.ref[0]->name, "ffn_up_exps") == nullptr || strstr(g.ref[1]->name, "ffn_down_exps") == nullptr) {
+                continue;
+            }
+            ggml_backend_dev_t dev = devices[g.id].backend ? ggml_backend_get_device(devices[g.id].backend) : nullptr;
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto manage = reg ? (manage_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_sparse_down_manage") : nullptr;
+            sd_group_on[ig] = manage != nullptr && g.banks[1]->buffer != nullptr && manage(g.banks[1], true) ? 1 : 0;
+        }
+    }
+
+    bool bank_is_sparse_down(const ggml_tensor * w) const {
+        if (is_suspended || is_partial) {
+            return false;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end() || it->second.ip != 1 || it->second.il < 0 || (size_t) it->second.il >= layers.size()) {
+            return false;
+        }
+        const int32_t ig = layers[it->second.il].ig;
+        return ig >= 0 && (size_t) ig < sd_group_on.size() && sd_group_on[ig] != 0;
+    }
+
     bool owns(const ggml_tensor * w) const {
         return bindings.find(w) != bindings.end();
     }
@@ -6850,6 +6890,7 @@ struct llama_moe_cache::impl {
         }
         is_suspended = true;
         is_partial   = false;
+        sd_group_on.clear();
         return freed;
     }
 
@@ -7789,6 +7830,7 @@ struct llama_moe_cache::impl {
             }
             is_suspended = false;
             is_partial   = false;
+            sd_manage();
             og_pf_refresh(true);
             og_refresh_layer_geoms(/*lock_mu=*/false);
             return true;
@@ -7859,6 +7901,7 @@ struct llama_moe_cache::impl {
         }
         is_suspended = false;
         is_partial   = false;
+        sd_manage();
         if (prior_on) {
             cache_prior_refresh_all(true);
         }
@@ -8704,6 +8747,10 @@ bool llama_moe_cache::snapshot_vram_experts(const ggml_tensor * w_up, const ggml
 
 size_t llama_moe_cache::suspend() {
     return pimpl->suspend();
+}
+
+bool llama_moe_cache::bank_is_sparse_down(const ggml_tensor * w) const {
+    return pimpl->bank_is_sparse_down(w);
 }
 
 bool llama_moe_cache::resume(const uploader & up) {

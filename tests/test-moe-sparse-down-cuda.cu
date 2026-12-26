@@ -1,15 +1,17 @@
 // Exact-zero activation-sparse MoE down projection on CUDA (moe-sparse-down.cu): layout packing
-// (row-major <-> channel-major, indexed fills, in-place flip) and the sparse kernel, checked bit
-// for bit against a host model of the dense FMA sequence.
+// (row-major <-> channel-major, indexed fills, in-place flip), the slot copy of the expert cache
+// kernels into a managed bank (moe-sparse-down-copy.cuh) and the sparse kernel, checked bit for bit
+// against a host model of the layouts and of the dense FMA sequence.
 //
 // Build (standalone, no ggml library needed):
-//   nvcc -std=c++17 -O3 -arch=sm_86 --ptxas-options=-v -Iggml/include -Iggml/src -Iggml/src/ggml-cuda \
+//   nvcc -std=c++17 -O3 -arch=sm_86 -ccbin g++-13 --ptxas-options=-v -Iggml/include -Iggml/src -Iggml/src/ggml-cuda \
 //        tests/test-moe-sparse-down-cuda.cu ggml/src/ggml-cuda/moe-sparse-down.cu -o /tmp/test-moe-sparse-down-cuda
 // Usage:
 //   test-moe-sparse-down-cuda          -> correctness
 //   test-moe-sparse-down-cuda --bench  -> correctness + dense vs sparse timings
 
 #include "moe-sparse-down.cuh"
+#include "moe-sparse-down-copy.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -213,6 +215,99 @@ static void test_pack() {
                 EXPECT(d_bank6.down() == want, "fills fmt=%d M=%lld K=%lld", fmt, (long long) M, (long long) K);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------- slot copy into a managed bank
+
+struct copy_desc {
+    const uint8_t * src;
+    uint8_t *       dst;
+    size_t          bytes;
+};
+
+// the copy loop of the expert cache kernels: converted copy into a channel-major bank, else a plain copy
+__global__ void k_test_cm_copy(const ggml_cuda_msd_cm_table * tab, const copy_desc * descs, int n_desc) {
+    for (int c = 0; c < n_desc; ++c) {
+        const copy_desc d = descs[c];
+        if (ggml_cuda_msd_cm_copy(tab, d.src, d.dst, d.bytes, blockIdx.x, gridDim.x)) {
+            continue;
+        }
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < d.bytes; i += (size_t) gridDim.x * blockDim.x) {
+            d.dst[i] = d.src[i];
+        }
+    }
+}
+
+static void test_cm_copy() {
+    std::mt19937 rng(23);
+    for (int fmt : { GGML_CUDA_MSD_MXFP4, GGML_CUDA_MSD_Q4_0 }) {
+        for (int64_t M : { 768, 769, 40, 130 }) {
+            for (int64_t K : { 2048, 64, 96, 1856 }) {
+                const int    n_src  = 3;
+                const int    n_bank = 6;
+                const size_t nb     = ggml_cuda_msd_slot_bytes(fmt, M, K);
+                const auto   rows   = make_bank(fmt, n_src, M, K, rng, false);
+                std::vector<uint8_t> cm(rows.size());
+                for (int s = 0; s < n_src; ++s) { host_to_cm(fmt, rows.data() + s * nb, cm.data() + s * nb, M, K); }
+
+                // host-mapped source, one byte off alignment so the row spans need the edge loads
+                uint8_t * h_src = nullptr;
+                CK(cudaHostAlloc((void **) &h_src, rows.size() + 16, cudaHostAllocMapped));
+                std::memcpy(h_src + 1, rows.data(), rows.size());
+                uint8_t * d_src = nullptr;
+                CK(cudaHostGetDevicePointer((void **) &d_src, h_src, 0));
+
+                const std::vector<uint8_t> bank0(nb * n_bank, 0xA5);
+                dbuf<uint8_t> d_bank(bank0.size()), d_other(nb);
+                dbuf<int> d_flag(1);
+                dbuf<ggml_cuda_msd_cm_table> d_tab(1);
+                ggml_cuda_msd_cm_table tab = {};
+                tab.n = 2;
+                tab.e[0] = { 1, 4096, 4096, d_flag.p, GGML_CUDA_MSD_MXFP4, 1, 1, 0 }; // an unrelated bank first
+                tab.e[1] = { (uintptr_t) d_bank.p, (uintptr_t) d_bank.p + bank0.size(), nb, d_flag.p, fmt, (int) M, (int) (K / 32), 0 };
+                d_tab.up({ tab });
+
+                // one slot, a run of two slots, and a destination outside every bank
+                const std::vector<copy_desc> descs = {
+                    { d_src + 1 + 0 * nb, d_bank.p + 5 * nb, nb },
+                    { d_src + 1 + 1 * nb, d_bank.p + 1 * nb, 2 * nb },
+                    { d_src + 1 + 2 * nb, d_other.p,         nb },
+                };
+                dbuf<copy_desc> d_descs(descs.size());
+                d_descs.up(descs);
+
+                for (int layout : { GGML_CUDA_MSD_LAYOUT_CM, 0 }) {
+                    for (int n_blocks : { 1, 7, 64 }) {
+                        d_flag.up({ layout });
+                        d_bank.up(bank0);
+                        k_test_cm_copy<<<n_blocks, 128>>>(d_tab.p, d_descs.p, (int) descs.size());
+                        CK(cudaGetLastError());
+                        CK(cudaDeviceSynchronize());
+                        const std::vector<uint8_t> & img = layout == GGML_CUDA_MSD_LAYOUT_CM ? cm : rows;
+                        std::vector<uint8_t> want = bank0;
+                        std::memcpy(want.data() + 5 * nb, img.data(), nb);
+                        std::memcpy(want.data() + 1 * nb, img.data() + nb, 2 * nb);
+                        EXPECT(d_bank.down() == want, "slot copy fmt=%d M=%lld K=%lld layout=%d blocks=%d", fmt, (long long) M, (long long) K, layout, n_blocks);
+                        EXPECT(d_other.down() == std::vector<uint8_t>(rows.begin() + 2 * nb, rows.end()),
+                                "plain copy outside the banks fmt=%d M=%lld K=%lld layout=%d blocks=%d", fmt, (long long) M, (long long) K, layout, n_blocks);
+                    }
+                }
+                CK(cudaFreeHost(h_src));
+            }
+        }
+    }
+    // no table: every copy is plain
+    {
+        const std::vector<uint8_t> src = { 1, 2, 3, 4, 5, 6, 7 };
+        dbuf<uint8_t> d_s(src.size()), d_d(src.size());
+        d_s.up(src);
+        const std::vector<copy_desc> descs = { { d_s.p, d_d.p, src.size() } };
+        dbuf<copy_desc> d_descs(1);
+        d_descs.up(descs);
+        k_test_cm_copy<<<3, 128>>>(nullptr, d_descs.p, 1);
+        CK(cudaDeviceSynchronize());
+        EXPECT(d_d.down() == src, "plain copy without a table");
     }
 }
 
@@ -469,6 +564,7 @@ int main(int argc, char ** argv) {
         std::printf("  %-50s %s\n", name, g_fail == before ? "ok" : "FAIL");
     };
     section("pack / unpack / fills / in-place flip", test_pack);
+    section("cache slot copy into a managed bank", test_cm_copy);
     section("sparse kernel MXFP4 + Q4_0, FP32 + BF16", test_sparse);
     if (do_bench) {
         bench();

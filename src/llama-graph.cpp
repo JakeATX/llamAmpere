@@ -5266,8 +5266,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
             return !ggml_defaults_legacy();
         }();
-        if (sparse_down && type_op == LLM_FFN_RELU_SQR && !cached && down_exps_s == nullptr &&
-                experts->op == GGML_OP_MUL_MAT_ID && experts->src[0] == down_exps && experts->src[1] == cur &&
+        // a cached down reads a view of a cache bank; only banks the cache lets the backend convert may be tagged
+        const bool sparse_bank = !cached || (moe_stream_il < 0 && moe_cache != nullptr && moe_cache->bank_is_sparse_down(down_exps));
+        if (sparse_down && sparse_bank && type_op == LLM_FFN_RELU_SQR && down_exps_s == nullptr && experts->op == GGML_OP_MUL_MAT_ID &&
+                experts->src[0] == (cached ? moe_cache->get_experts(down_exps) : down_exps) && experts->src[1] == cur &&
                 (down_exps->type == GGML_TYPE_MXFP4 || down_exps->type == GGML_TYPE_Q4_0)) {
             experts->op_params[GGML_MMID_SPARSE_DOWN_PARAM] = GGML_MMID_SPARSE_DOWN_TAG;
         }

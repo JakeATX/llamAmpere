@@ -62,6 +62,7 @@
 //   6. Every miss is copied once into its permanent cache slot: copied_bytes == misses * expert_bytes.
 
 #include "moe-og-exact.cuh"
+#include "moe-sparse-down-copy.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-moe-onegraph.h"
 
@@ -958,7 +959,8 @@ static __global__ void k_moe_og_exact_copy(
         unsigned long long down_hi,
         int phase,
         int profile_on,
-        unsigned long long clock_khz) {
+        unsigned long long clock_khz,
+        const ggml_cuda_msd_cm_table * cm_tab) {
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
     __shared__ int s_n_copy;
 
@@ -1008,6 +1010,9 @@ static __global__ void k_moe_og_exact_copy(
         phase_bytes += (unsigned long long) bytes;
         phase_descs += 1ULL;
 
+        if (ggml_cuda_msd_cm_copy(cm_tab, (const uint8_t *) src, (uint8_t *) dst, bytes, blockIdx.x, gridDim.x)) {
+            continue;
+        }
         if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15u) == 0u) {
             const int4 * __restrict__ s4 = (const int4 *) src;
             int4       * __restrict__ d4 = (int4 *)       dst;
@@ -1671,7 +1676,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
 
         const int n_blocks = exact_copy_blocks();
         k_moe_og_exact_copy<<<n_blocks, 128, 0, ctx.stream()>>>(
-                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on, clock_khz);
+                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on, clock_khz, ggml_cuda_moe_sparse_down_cm_table(ctx.device));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1730,13 +1735,13 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
         const unsigned long long down_hi = down_lo + (unsigned long long) banks.max_slots[0] * banks.stride[0];
         // Phase 0: copy up/gate slices first and signal ev_up_done so up_exps starts while down_exps still copies.
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
-                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 0, profile_on, clock_khz);
+                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 0, profile_on, clock_khz, ggml_cuda_moe_sparse_down_cm_table(ctx.device));
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_up_done, st->stream));
 
         // Phase 1: copy down slices and signal ev_done before down_exps consumes them.
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
-                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 1, profile_on, clock_khz);
+                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 1, profile_on, clock_khz, ggml_cuda_moe_sparse_down_cm_table(ctx.device));
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
         st->pending       = true;
@@ -1746,7 +1751,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
         st->pending_begin = dst;
     } else {
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
-                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on, clock_khz);
+                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on, clock_khz, ggml_cuda_moe_sparse_down_cm_table(ctx.device));
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
         st->pending       = true;
@@ -2191,7 +2196,8 @@ static __global__ void k_moe_og_exact_verify_publish(
 __launch_bounds__(128, 4)
 static __global__ void k_moe_og_exact_verify_apply(
         const unsigned long long * __restrict__ ctrl,
-        const ggml_moe_og_ring * __restrict__ ring) {
+        const ggml_moe_og_ring * __restrict__ ring,
+        const ggml_cuda_msd_cm_table * cm_tab) {
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
     __shared__ int s_n_copy;
 
@@ -2221,6 +2227,9 @@ static __global__ void k_moe_og_exact_verify_apply(
         const char * src   = (const char *) (uintptr_t) s_copy[3 * c + 0];
         char       * dst   = (char *)       (uintptr_t) s_copy[3 * c + 1];
         const size_t bytes = (size_t)                   s_copy[3 * c + 2];
+        if (ggml_cuda_msd_cm_copy(cm_tab, (const uint8_t *) src, (uint8_t *) dst, bytes, blockIdx.x, gridDim.x)) {
+            continue;
+        }
         if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15u) == 0u) {
             const int4 * __restrict__ s4 = (const int4 *) src;
             int4       * __restrict__ d4 = (int4 *)       dst;
@@ -2313,6 +2322,7 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     k_moe_og_exact_verify_apply<<<32, 128, 0, ctx.stream()>>>(
             (const unsigned long long *) ctrl->data,
-            ring);
+            ring,
+            ggml_cuda_moe_sparse_down_cm_table(ctx.device));
     CUDA_CHECK(cudaGetLastError());
 }

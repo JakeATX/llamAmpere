@@ -2217,8 +2217,11 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
-    ggml_cuda_moe_sparse_down_ensure_rows(tensor);
     ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
+    if (ggml_cuda_moe_sparse_down_write(tensor, data, offset, size, cudaStreamPerThread)) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
     // [Q4U-COMPACT] LLAMA_G15_Q4U_S4_COMPACT=1: eligible Q4_K weights are packed into their 133 B/block allocation here
     if (g15_q4u_s4_compact_upload(buffer, ctx->device, tensor, data, offset, size, cudaStreamPerThread)) {
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2381,8 +2384,20 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     ggml_cuda_q8p_ensure_blocks(src);
     ggml_cuda_q8p_ensure_blocks(dst);
     ggml_cuda_nvfp4_planar_ensure_blocks(src);
-    ggml_cuda_moe_sparse_down_ensure_rows(src);
     ggml_cuda_nvfp4_planar_ensure_blocks(dst);
+    if (ggml_backend_buffer_is_cuda(src->buffer) && (ggml_cuda_moe_sparse_down_is_cm(src) || ggml_cuda_moe_sparse_down_is_cm(dst))) {
+        ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
+        ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        if (src_ctx->device == dst_ctx->device) {
+            ggml_cuda_set_device(dst_ctx->device);
+            ggml_backend_cuda_prepare_write(dst_ctx, dst, 0, ggml_nbytes(dst));
+            if (ggml_cuda_moe_sparse_down_copy(src, dst, cudaStreamPerThread)) {
+                CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+                return true;
+            }
+        }
+    }
+    ggml_cuda_moe_sparse_down_ensure_rows(src);
     ggml_cuda_moe_sparse_down_ensure_rows(dst);
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
@@ -7373,9 +7388,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
-    ggml_cuda_moe_sparse_down_ensure_rows(tensor);
 
     ggml_backend_cuda_prepare_write(static_cast<ggml_backend_cuda_buffer_context *>(buf->context), tensor, offset, size);
+    if (ggml_cuda_moe_sparse_down_write(tensor, data, offset, size, cuda_ctx->stream())) {
+        return;
+    }
     if (tensor->view_src == nullptr &&
             g15_q4u_s4_compact_upload(buf, cuda_ctx->device, tensor, data, offset, size, cuda_ctx->stream())) {
         return;
@@ -7439,11 +7456,23 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     if (ggml_cuda_nvfp4_planar_any(src) || ggml_cuda_nvfp4_planar_any(dst)) {
         return false;   // fall back to synchronous copy, which restores native block_nvfp4 first
     }
-    if (ggml_cuda_moe_sparse_down_is_cm(src) || ggml_cuda_moe_sparse_down_is_cm(dst)) {
-        return false;   // the synchronous copy restores the row-major bank first
-    }
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (ggml_cuda_moe_sparse_down_is_cm(src) || ggml_cuda_moe_sparse_down_is_cm(dst)) {
+        // whole slots of a managed bank convert on the stream; anything else takes the synchronous copy
+        if (backend_src != backend_dst || !ggml_backend_is_cuda(backend_dst) ||
+                !ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
+            return false;
+        }
+        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend_dst->context;
+        auto * dst_buf_ctx = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+        if (((ggml_backend_cuda_buffer_context *) buf_src->context)->device != cuda_ctx->device || dst_buf_ctx->device != cuda_ctx->device) {
+            return false;
+        }
+        ggml_cuda_set_device(cuda_ctx->device);
+        ggml_backend_cuda_prepare_write(dst_buf_ctx, dst, 0, ggml_nbytes(dst));
+        return ggml_cuda_moe_sparse_down_copy(src, dst, cuda_ctx->stream());
+    }
 
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
         return false;
@@ -30842,6 +30871,16 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_unpin") == 0) {
         return (void *)ggml_cuda_host_unpin;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_sparse_down_manage") == 0) {
+        return (void *) +[](const ggml_tensor * bank, bool on) -> bool {
+            return ggml_cuda_moe_sparse_down_manage(bank, on);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_sparse_down_is_cm") == 0) {
+        return (void *) +[](const ggml_tensor * t) -> bool {
+            return ggml_cuda_moe_sparse_down_is_cm(t);
+        };
     }
     // fork (SURGE-cache, elastic KV): buffer type of a device, then map/unmap pages of one of its buffers
     if (strcmp(name, "ggml_backend_cuda_elastic_buffer_type") == 0) {
