@@ -993,6 +993,11 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     }
     fill_s_copy_all(data);
 
+    if (rs_old_src != nullptr && rs_old_src->buffer) { // [TAG_RECURRENT_ROLLBACK_SHIFT] extra cells
+        GGML_ASSERT(ggml_backend_buffer_is_host(rs_old_src->buffer) && ggml_backend_buffer_is_host(rs_old_dst->buffer));
+        m->fill_rs_shift(data, (int32_t *) rs_old_src->data, (int32_t *) rs_old_dst->data);
+    }
+
     // [TAG_GDN_REPLAY_LANES] per-lane replay: lane i reads its own (r, S, stale) through lane_seq(i).
     // With replay_noprefix and the separate-replay form (LLAMA_GDN_REPLAY_FOLD=0) the graph drops replay_w (replay_w->buffer ==
     // nullptr) while still reading s_copy_conv and s_copy_pair. The folded form keeps it: the fill below writes all zeros
@@ -2473,7 +2478,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->conv_span || mctx->get_recr()->get_fast_ssm_verify()) { // [CONVSPAN] / [Q4-GDN-FAST-COMMIT]
+    if (inp_rs->conv_span || inp_rs->rs_old_src || mctx->get_recr()->get_fast_ssm_verify()) { // [CONVSPAN] / [TAG_RECURRENT_ROLLBACK_SHIFT] / [Q4-GDN-FAST-COMMIT]
         inp_rs->fill_s_copy(mctx->get_recr());
     } else if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
