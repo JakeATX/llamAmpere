@@ -10,6 +10,7 @@
 #include "qsa-prefill-tc.cuh"
 #include "topk-hist-direct.cuh"
 #include "topk-bisect.cuh"
+#include "ggml-defaults.h"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1280,7 +1281,7 @@ static __global__ void __launch_bounds__(BLOCK) topk_split_merge(const uint64_t 
 }
 
 
-// [TOPK-THR] GGML_CUDA_TOPK_THR=1 (default off): the same keys, tiles and result as the split path above, with a cheaper
+// [TOPK-THR] default on Ampere, GGML_CUDA_TOPK_THR=0 off: the same keys, tiles and result as the split path above, with a cheaper
 // per-block select. Each thread holds NPT keys in registers. The k-th largest of the BLOCK per-thread maxima is a key T
 // with at least k keys >= T in the block (k distinct threads reach it), so every key of the block's top k is >= T. Only
 // keys >= T are gathered (typically about k of NPT*BLOCK) and sorted; more than TOPK_THR_CAP of them (heavy ties at T,
@@ -1398,12 +1399,22 @@ static __global__ void __launch_bounds__(BLOCK) topk_thr_merge(const uint64_t * 
     }
 }
 
-static bool ggml_cuda_top_k_thr_enabled() {
-    static const bool on = [] {
+// -1 = not set: on for Ampere cards, also for the rows the tiled path takes (logits of a sampler that runs on the card)
+static int ggml_cuda_top_k_thr_mode() {
+    static const int mode = [] {
         const char * e = getenv("GGML_CUDA_TOPK_THR");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr && e[0] != '\0' ? (atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : -1);
     }();
-    return on;
+    return mode;
+}
+
+static bool ggml_cuda_top_k_thr_default() {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return ggml_cuda_top_k_thr_mode() < 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
+}
+
+static bool ggml_cuda_top_k_thr_enabled() {
+    return ggml_cuda_top_k_thr_mode() > 0 || ggml_cuda_top_k_thr_default();
 }
 
 static int ggml_cuda_top_k_split_mode() {
@@ -1516,7 +1527,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits
     if (select_mode != 2 && select_mode != 3 && split_mode > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&
             (ncols > 32768 || split_mode >= 2 || !can_ampere_topk) &&
-            (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k))) {
+            (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k) || (!can_ampere_topk && ggml_cuda_top_k_thr_default()))) {
+        if (ggml_cuda_top_k_thr_default()) {
+            static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+            if (!logged.test_and_set(std::memory_order_relaxed)) {
+                GGML_LOG_WARN("[TOPK_THR] threshold top-k (first: %lld of %lld values, %lld row(s)); GGML_CUDA_TOPK_THR=0 turns it off\n",
+                        (long long) k, (long long) ncols, (long long) nrows);
+            }
+        }
         ggml_cuda_top_k_split(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;
     }
