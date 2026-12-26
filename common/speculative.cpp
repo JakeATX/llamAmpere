@@ -1415,7 +1415,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<std::vector<float>>   lattice_conf;
     std::vector<uint64_t>             lattice_n_plan;
 
-    // [MUPLAN] multi-sequence verify-length planner (LLAMA_SPEC_MU_PLAN=1, default off; needs the lattice planner).
+    // [MUPLAN] multi-sequence verify-length planner (LLAMA_SPEC_MU_PLAN; default on for Muse Glimmer via the arch-defaults apply_env row, =0 off; needs the lattice planner).
     // The per-sequence planner prices a draft with a one-sequence verify curve learned from solo rounds. With two or
     // more sequences in one verify batch that curve is wrong twice: the rows of all sequences share one weight pass,
     // and a target that splits the batch by sequence (one KV stream per sequence) runs one more pass for every distinct
