@@ -9247,10 +9247,24 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // causal rows in order of position differ in a few cells, all others in up to n_tokens + n_swa. LLAMA_KQ_MASK_STEP=0: always look at all of them
+    struct mask_step {
+        std::vector<std::pair<llama_pos, uint32_t>> cells; // (position, column) of the cells that can change, in order
+        size_t    lo  = 0;  // first one that was not dropped by the window
+        size_t    hi  = 0;  // first one behind the row
+        llama_pos pos = -1; // of the row
+    };
+    static const bool step_on = [] {
+        const char * e = getenv("LLAMA_KQ_MASK_STEP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool stepped = step_on && causal && !is_2d && !alibi && (!swa || (swa_type == LLAMA_SWA_TYPE_STANDARD && args.n_swa_sink == 0));
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        std::unordered_map<llama_seq_id, mask_step>             seq_step;
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
@@ -9292,6 +9306,29 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
 
                     prev = true;
+
+                    if (stepped) { // the row of the token before: some cells become visible, some leave the window
+                        mask_step & st = seq_step[seq_id];
+                        if (st.cells.empty()) {
+                            for (const uint32_t c : idxs) {
+                                st.cells.push_back({ cells.pos_get(rows ? rows[c] : (int32_t) c), c });
+                            }
+                            std::sort(st.cells.begin(), st.cells.end());
+                            st.pos = ubatch->pos[srct];
+                            st.hi  = std::upper_bound(st.cells.begin(), st.cells.end(), std::make_pair(st.pos, UINT32_MAX)) - st.cells.begin();
+                        }
+                        if (p1 >= st.pos) {
+                            for (; st.hi < st.cells.size() && st.cells[st.hi].first <= p1; ++st.hi) {
+                                data[idst + st.cells[st.hi].second] = mask_keep;
+                            }
+                            for (; swa && st.lo < st.hi && llama_hparams::is_masked_swa(n_swa, swa_type, st.cells[st.lo].first, p1); ++st.lo) {
+                                data[idst + st.cells[st.lo].second] = mask_drop;
+                            }
+                            st.pos = p1;
+                            seq_srct[seq_id] = i;
+                            continue;
+                        }
+                    }
                 } else {
                     idxs.clear();
                     idxs.reserve(ubatch->n_tokens + n_swa + 32);
