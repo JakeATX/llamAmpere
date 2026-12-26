@@ -16,6 +16,10 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, si
 // intersect these n ranges (the rest of the buffer is reserved but holds no memory until set_ranges maps it).
 // n < 0 clears a pending request.
 void   ggml_cuda_elastic_first_ranges(const size_t * off, const size_t * len, int n);
+// one shot, per thread, for the next ggml_cuda_elastic_create(): pages wholly inside these ranges are never unmapped
+// alone while the buffer lives (e.g. the MoE cache floor under an armed KV tail), so runs of them are backed by large
+// physical allocations (faster create/map/unmap). set_ranges refuses to unmap part of one; alias is refused.
+void   ggml_cuda_elastic_solid_ranges(const size_t * off, const size_t * len, int n);
 void   ggml_cuda_elastic_destroy(ggml_cuda_elastic * e);
 // memset the mapped pages; pages mapped later are filled with `value` too
 void   ggml_cuda_elastic_clear(ggml_cuda_elastic * e, uint8_t value);
