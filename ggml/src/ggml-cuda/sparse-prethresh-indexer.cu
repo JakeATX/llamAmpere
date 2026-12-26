@@ -65,15 +65,33 @@ int ggml_backend_cuda_sparse_prethresh_min_tok(int n_head) {
     return spt_min_tok(n_head);
 }
 
-// Below max(16384, 8 k) keys the unfused indexer + hinted top-k is faster: the threshold pass and the select are a
-// fixed cost, and with fewer than 8 keys per kept key the candidate list is a large share of the keys
-static int64_t spt_min_kv(const int64_t K) {
-    const int v = spt_env_int("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV", 0);
-    return (std::max)((int64_t) (v > 0 ? v : 16384), 8*K);
+// 0 scores Q8_0 / Q4_0 keys with the generic f16-split scorer instead of the int8 tensor-core one
+static bool spt_int8() {
+    static const bool v = spt_env_int("GGML_CUDA_SPARSE_PRETHRESH_INT8", 1) != 0;
+    return v;
 }
 
-int ggml_backend_cuda_sparse_prethresh_min_kv(int k) {
-    return (int) spt_min_kv(k);
+// Below this n_kv the unfused indexer + hinted top-k is faster: the threshold pass and the select are a fixed cost, and
+// the 4-head unfused scorers (int8 / f16 tensor-core prefill) are hard to beat on wide batches. Crossovers measured on
+// an RTX 3090 (K 2048, causal): 4 heads int8 keys 32K / 64K / 128K at 64 / 256 / 512 tokens, 4 heads float keys 64K at
+// 64 tokens and never above, 64 heads 32K below 128 tokens, 16K otherwise. Never below 8 k.
+static int64_t spt_min_kv(const int64_t NH, const int64_t n_tok, const int64_t K, const int64_t D, const int ktype) {
+    const int v = spt_env_int("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV", 0);
+    int64_t m = 16384;
+    if (v > 0) {
+        m = v;
+    } else if (NH == 4 && D == 128 && (ktype == GGML_TYPE_Q8_0 || ktype == GGML_TYPE_Q4_0) && spt_int8()) {
+        m = n_tok <= 64 ? 32768 : (n_tok <= 256 ? 65536 : 131072);
+    } else if (NH == 4) {
+        m = n_tok <= 64 ? 65536 : INT_MAX;
+    } else if (NH >= 64 && n_tok < 128) {
+        m = 32768;
+    }
+    return (std::max)(m, 8*K);
+}
+
+int ggml_backend_cuda_sparse_prethresh_min_kv(int n_head, int n_tok, int k, int d, int type) {
+    return (int) (std::min)(spt_min_kv(n_head, n_tok, k, d, type), (int64_t) INT_MAX);
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -2009,12 +2027,6 @@ static int spt_row_cap(const int K) {
     return (std::min)((std::max)(c, 1024), 8192);
 }
 
-// 0 scores Q8_0 / Q4_0 keys with the generic f16-split scorer instead of the int8 tensor-core one
-static bool spt_int8() {
-    static const bool v = spt_env_int("GGML_CUDA_SPARSE_PRETHRESH_INT8", 1) != 0;
-    return v;
-}
-
 static bool spt_device_ok(const int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
     return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc <= GGML_CUDA_CC_ADA_LOVELACE &&
@@ -2070,7 +2082,7 @@ static bool spt_shape_ok(const ggml_tensor * L, const ggml_tensor * T) {
     if (m->ne[1] < n_tok || m->ne[3] < 1) {
         return false;
     }
-    if (n_kv < spt_min_kv(K) || n_kv > (1 << 26) || K < 1 || K > SPT_MAX_K || K >= n_kv) {
+    if (n_kv < spt_min_kv(NH, n_tok, K, D, k->type) || n_kv > (1 << 26) || K < 1 || K > SPT_MAX_K || K >= n_kv) {
         return false;
     }
     if (T->ne[1] != n_tok || T->ne[2] != 1 || T->ne[3] != ns || T->nb[0] != sizeof(int32_t)) {

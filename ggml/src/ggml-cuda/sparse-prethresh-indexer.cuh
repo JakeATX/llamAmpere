@@ -10,7 +10,9 @@
 // 2 = on and every fused call is checked against the exact path outside CUDA graph capture.
 // Only fuses at n_tokens >= 16 / 8 / 4 for 4 / 16 / 32+ heads (decode keeps the streaming scorers);
 // GGML_CUDA_SPARSE_PRETHRESH_MIN_TOK=<n> overrides that floor for every head count.
-// Only fuses at n_kv >= max(16384, 8 k); GGML_CUDA_SPARSE_PRETHRESH_MIN_KV=<n> replaces the 16384.
+// Only fuses at n_kv >= max(floor, 8 k). The floor is 16384, except 4 heads with int8-scored keys: 32768 / 65536 / 131072
+// at n_tokens <= 64 / <= 256 / above, 4 heads with other keys: 65536 at n_tokens <= 64 and never above, 64 heads below
+// 128 tokens: 32768. GGML_CUDA_SPARSE_PRETHRESH_MIN_KV=<n> replaces the floor for every shape.
 // Q8_0 / Q4_0 keys at head dim 128 are scored on the int8 tensor cores with the arithmetic of the unfused 4-head
 // int8 prefill scorer; GGML_CUDA_SPARSE_PRETHRESH_INT8=0 uses the f16-split scorer for them instead.
 
@@ -35,8 +37,9 @@ void ggml_cuda_sparse_prethresh_run_elided(ggml_backend_cuda_context & ctx, ggml
 void ggml_backend_cuda_sparse_prethresh_set_test(int mode, int bias, int dump);
 // the smallest n_tokens fused for this head count (GGML_CUDA_SPARSE_PRETHRESH_MIN_TOK or the per-head default)
 int ggml_backend_cuda_sparse_prethresh_min_tok(int n_head);
-// the smallest n_kv fused for this k (GGML_CUDA_SPARSE_PRETHRESH_MIN_KV or 16384, and at least 8 k)
-int ggml_backend_cuda_sparse_prethresh_min_kv(int k);
+// the smallest n_kv fused for this shape (GGML_CUDA_SPARSE_PRETHRESH_MIN_KV or the measured per-shape floor, at least 8 k;
+// INT_MAX = never); type is the key ggml_type
+int ggml_backend_cuda_sparse_prethresh_min_kv(int n_head, int n_tok, int k, int d, int type);
 // 1 when the fused pipeline can run on this device (NVIDIA sm_80..sm_89 with sm_80+ device code)
 int ggml_backend_cuda_sparse_prethresh_device_ok(int device);
 // stats[0] rows, [1] candidates kept, [2] rows that took the exact fallback, [3] fused calls; reset = 1 zeroes them after reading

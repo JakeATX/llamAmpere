@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -47,7 +48,7 @@ typedef void (*spt_get_stats_t)(int, uint64_t *, int);
 typedef int  (*spt_capture_test_t)(ggml_backend_t, ggml_tensor *, int);
 typedef int  (*spt_device_ok_t)(int);
 typedef int  (*spt_min_tok_t)(int);
-typedef int  (*spt_min_kv_t)(int);
+typedef int  (*spt_min_kv_t)(int, int, int, int, int);
 
 struct spt_api {
     spt_set_test_t     set_test     = nullptr;
@@ -464,7 +465,7 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
     const int64_t n_rows  = (int64_t) c.n_tok*c.ns;
     const bool    tok_ok  = c.n_tok >= api.min_tok(c.NH);
     const bool    rot_ok  = !c.rot || (c.D == 128 && (c.NH == 4 || c.NH == 16));
-    const bool    kv_ok   = c.n_kv >= api.min_kv(c.K) && c.K < c.n_kv;
+    const bool    kv_ok   = c.n_kv >= api.min_kv(c.NH, c.n_tok, c.K, c.D, c.kt) && c.K < c.n_kv;
     const bool    fusable = tok_ok && rot_ok && kv_ok;
     checker       ck;
 
@@ -556,8 +557,10 @@ bool test_parity_case(ggml_backend_t be, ggml_backend_t cpu, const int dev, cons
         ck.expect(run_direct(be, dev, api, gu, 0, 0, 0, false, base_u), "unhinted unfused compute failed");
         ck.expect(run_direct(be, dev, api, gu, 1, 0, 0, false, fused_u), "unhinted fused compute failed");
         ck.expect(fused_u.idx == fused.idx, "fused indices depend on the top-k hint");
+        // the indexer does not depend on the hint: reuse the scores of the hinted runs
         if (check_base) {
-            base_u.scores = base.scores;
+            base_u.scores  = base.scores;
+            fused_u.scores = fused.scores;
         }
         au = compare_to_base(c, fused_u, base_u, check_base);
         if (check_base && au.base_scores) {
@@ -742,6 +745,47 @@ bool bench_one(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_a
     return true;
 }
 
+void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// the n_kv floor without GGML_CUDA_SPARSE_PRETHRESH_MIN_KV (read on every call)
+int default_min_kv(const spt_api & api, const int NH, const int n_tok, const int K, const int D, const ggml_type kt) {
+    const char *      e    = getenv("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV");
+    const std::string prev = e != nullptr ? e : "";
+    set_env("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV", "");
+    const int v = api.min_kv(NH, n_tok, K, D, (int) kt);
+    set_env("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV", prev.c_str());
+    return v;
+}
+
+// the default floor follows the RTX 3090 crossovers of the bench sweep
+bool test_floor(const spt_api & api) {
+    struct row { int NH, n_tok, K, D; ggml_type kt; int want; };
+    const std::vector<row> rows = {
+        {  4,   16, 2048, 128, GGML_TYPE_Q8_0,  32768 }, {  4,  64, 2048, 128, GGML_TYPE_Q4_0,  32768 },
+        {  4,  256, 2048, 128, GGML_TYPE_Q8_0,  65536 }, {  4, 512, 2048, 128, GGML_TYPE_Q8_0, 131072 },
+        {  4,   64, 2048, 128, GGML_TYPE_F16,   65536 }, {  4,  65, 2048, 128, GGML_TYPE_F16,  INT_MAX },
+        {  4,   64, 2048, 256, GGML_TYPE_Q8_0,  65536 }, { 16, 512, 2048, 128, GGML_TYPE_Q8_0,  16384 },
+        { 32,   64, 2048, 128, GGML_TYPE_F16,   16384 }, { 64,  64, 2048, 128, GGML_TYPE_F16,   32768 },
+        { 64,  128, 2048, 128, GGML_TYPE_F16,   16384 }, { 32,  64, 4096, 128, GGML_TYPE_F16,   32768 },
+    };
+    bool ok = true;
+    for (const row & r : rows) {
+        const int got = default_min_kv(api, r.NH, r.n_tok, r.K, r.D, r.kt);
+        if (got != r.want) {
+            printf("  FAIL floor NH%d tok %d K %d D%d %s: %d, want %d\n", r.NH, r.n_tok, r.K, r.D, ggml_type_name(r.kt), got, r.want);
+            ok = false;
+        }
+    }
+    printf("floor: %s\n", ok ? "OK" : "FAILED");
+    return ok;
+}
+
 // causal prefill sweep: the batch is the last n_tok tokens of an n_kv context, K 2048, [lo, hi) mask, hinted top-k
 bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api & api, const int iters) {
     struct shape { int NH; ggml_type kt; };
@@ -749,7 +793,7 @@ bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api &
     const std::vector<int64_t> kvs   = { 16384, 32768, 65536, 131072, 262144 };
     const std::vector<int>     toks  = { 64, 256, 512 };
 
-    printf("min_kv(2048) = %d, top-k env: SELECT=%s HIST_DIRECT=%s TIE_KEY=%s\n", api.min_kv(2048), getenv("GGML_CUDA_TOPK_SELECT"),
+    printf("MIN_KV=%s, top-k env: SELECT=%s HIST_DIRECT=%s TIE_KEY=%s\n", getenv("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV"), getenv("GGML_CUDA_TOPK_SELECT"),
             getenv("GGML_CUDA_TOPK_HIST_DIRECT"), getenv("GGML_CUDA_TOPK_TIE_KEY"));
     printf("%-44s %5s %10s %10s %7s %12s %12s %9s %11s %9s\n", "shape (K 2048, I32 mask, hinted)", "fused", "=0 ms", "=1 ms",
             "speedup", "=0 buf MiB", "=1 buf MiB", "kept/K", "fb rows", "agree %");
@@ -769,7 +813,7 @@ bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api &
     }
 
     // per shape and batch: the smallest swept n_kv from which every larger swept n_kv is fused and at least as fast
-    printf("crossover (fused >= unfused from this n_kv up):\n");
+    printf("crossover (fused >= unfused from this n_kv up) vs the default floor:\n");
     for (const shape & sh : sweep) {
         for (const int n_tok : toks) {
             int64_t from = -1;
@@ -785,8 +829,10 @@ bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api &
                 }
                 from = *it;
             }
-            printf("  D128 NH%-2d %-4s tok %3d: %s%lld\n", sh.NH, ggml_type_name(sh.kt), n_tok, from < 0 ? "never (in the sweep) " : "",
-                    (long long) (from < 0 ? 0 : from));
+            const int floor = default_min_kv(api, sh.NH, n_tok, 2048, 128, sh.kt);
+            printf("  D128 NH%-2d %-4s tok %3d: %s%-8lld default floor %s%d\n", sh.NH, ggml_type_name(sh.kt), n_tok,
+                    from < 0 ? "never (in the sweep) " : "", (long long) (from < 0 ? 0 : from), floor == INT_MAX ? "never " : "",
+                    floor == INT_MAX ? 0 : floor);
         }
     }
     fflush(stdout);
@@ -794,14 +840,6 @@ bool bench(ggml_backend_t be, ggml_backend_t cpu, const int dev, const spt_api &
     ok = bench_reserve(be, cpu, api, { 128, 64, 2048, 1, 262144, 2048, GGML_TYPE_F16,  2, false, DIST_GAUSS }) && ok;
     ok = bench_reserve(be, cpu, api, { 128,  4, 2048, 1, 262144, 2048, GGML_TYPE_Q8_0, 2, false, DIST_GAUSS }) && ok;
     return ok;
-}
-
-void set_env(const char * name, const char * value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    setenv(name, value, 1);
-#endif
 }
 
 } // namespace
@@ -865,7 +903,12 @@ int main(int argc, char ** argv) {
         return 77;
     }
 
-    bool ok = true;
+    bool ok = test_floor(api);
+    // parity and the sweep run the fused kernels below the default floor; the 8 k minimum still applies
+    const char * min_kv_env = getenv("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV");
+    if (min_kv_env == nullptr || min_kv_env[0] == '\0') {
+        set_env("GGML_CUDA_SPARSE_PRETHRESH_MIN_KV", "16384");
+    }
     if (mode == "parity" || mode == "all") {
         const std::vector<test_case> cases = parity_cases(quick);
         int n_pass = 0;
