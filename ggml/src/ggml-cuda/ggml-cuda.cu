@@ -22722,7 +22722,7 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
     memcpy(&eps, rms->op_params, sizeof(float));
     static const bool with_router = [] {
         const char * e = getenv("GGML_CUDA_AMP_ROUTER");
-        return !(e && *e) || atoi(e) != 0;
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     if (with_router && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[1] == mul &&
             cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32 && ggml_cuda_router_f32_on() && !ggml_cuda_q4_router_union_enabled() &&

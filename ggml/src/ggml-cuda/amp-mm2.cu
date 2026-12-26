@@ -2,6 +2,7 @@
 #include "amp-mm2.cuh"
 #include "amp-mm2-kernel.cuh"
 #include "common.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -18,7 +19,7 @@ static void amp_mm2_run(amp_mm_args a, const uint32_t blocks, cudaStream_t strea
 bool ggml_cuda_amp_mm8(const ggml_type type) {
     static const int on = [] {
         const char * e = getenv("GGML_CUDA_AMP_MM8");
-        return e && e[0] ? atoi(e) : 3;
+        return e && e[0] ? atoi(e) : ggml_defaults_legacy() ? 0 : 3;
     }();
     return (type == GGML_TYPE_Q8_0 && (on & 1)) || (type == GGML_TYPE_Q6_K && (on & 2));
 }

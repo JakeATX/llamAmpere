@@ -13,6 +13,7 @@
 #include "llama-kv-moe-lend.h"
 #include "llama-moe-cache.h"
 #include "ggml-tree1seq.h"
+#include "ggml-defaults.h"
 #include "llama-kv-dryrun.h"
 
 #include "llama-impl.h"
@@ -5534,7 +5535,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 static uint32_t llama_kv_swa_low_margin() {
     static const uint32_t margin = [] {
         const char * e = getenv("LLAMA_SWA_LOW_CELLS");
-        return e && *e ? (uint32_t) std::max(0, atoi(e)) : 240u;
+        return e && *e ? (uint32_t) std::max(0, atoi(e)) : ggml_defaults_legacy() ? 0u : 240u;
     }();
     return margin;
 }
@@ -9265,7 +9266,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     };
     static const bool step_on = [] {
         const char * e = getenv("LLAMA_KQ_MASK_STEP");
-        return e == nullptr || atoi(e) != 0;
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     const bool stepped = step_on && causal && !is_2d && !alibi && (!swa || (swa_type == LLAMA_SWA_TYPE_STANDARD && args.n_swa_sink == 0));
 

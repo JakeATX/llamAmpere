@@ -261,7 +261,7 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 ggml_type ggml_cuda_amp_group_second(const ggml_cuda_amp_qkv_item * it, const bool * done, const int first, const int n) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_GROUP_MIX");
-        return !(e && *e) || atoi(e) != 0;
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     const ggml_type t = it[first].w->type;
     if (on && ggml_cuda_amp_mv_fmt(t, 256) == GGML_CUDA_AMP_FMT_K64 && it[first].w->ne[0] <= 8192) {
