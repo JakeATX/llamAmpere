@@ -220,6 +220,10 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
     return down ? 3 : 2;
 }
 
+bool ggml_cuda_amp_mx_reads_q8(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, amp_mx_is_local_fn is_local) {
+    return amp_mx_ready(ctx) && amp_mx_supported(ctx, dst, is_local) && dst->src[1]->ne[1] == 1;
+}
+
 bool ggml_cuda_amp_mx_try(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, amp_mx_is_local_fn is_local) {
     if (!amp_mx_type(dst->src[0]->type) || !amp_mx_ready(ctx) || !amp_mx_supported(ctx, dst, is_local) ||
             amp_mx_overlap(dst, dst->src[1]) || amp_mx_overlap(dst, dst->src[2])) {

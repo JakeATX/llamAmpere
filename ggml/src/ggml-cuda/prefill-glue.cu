@@ -6,6 +6,7 @@
 #include "prefill-glue.cuh"
 #include "pf-wave1-cache.cuh"
 #include "prefill-glue-dev.cuh"
+#include "amp-mx.cuh"
 #include "ai-prefill-fuse.cuh"
 #include "ai-prefill-fuse-graph.h"
 #include "ai-act-outlier.cuh"
@@ -620,6 +621,14 @@ struct pf_consumer_route {
     bool valid = false;
 };
 
+static bool pf_amp_mx_on() { // GGML_CUDA_AMP_MX_NORM=0: the norm before experts with K-quant weights stays a launch of its own
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MX_NORM");
+        return !e || !e[0] || atoi(e) != 0;
+    }();
+    return on;
+}
+
 static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
         bool allow_wide_id = false) {
     pf_consumer_route r;
@@ -706,7 +715,15 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
         }
         return r;
     }
-    // dense MMQ (quantized weights above the MMVQ width); MUL_MAT_ID reorders rows by expert, so it is never a target
+    // gate and up of experts with K-quant weights (amp-mx.cu): the kernels pick their expert's rows out of the activation, in the layout of the dense MMQ
+    if (is_id && K % MATRIX_ROW_PADDING == 0 && pf_amp_mx_on() &&
+            ggml_cuda_amp_mx_reads_q8(ctx, mm, [](const ggml_backend_cuda_context & c, const ggml_tensor * t) { return pf_cuda_buf(t, c.device); })) {
+        r.kind  = ggml_backend_cuda_context::PREFILL_ACT_MMQ;
+        r.param = (int) mmq_get_q8_1_ds_layout(src0->type);
+        r.valid = true;
+        return r;
+    }
+    // dense MMQ (quantized weights above the MMVQ width); the generic MUL_MAT_ID reorders rows by expert, so it is never a target
 #if !defined(BLACKWELL_MMA_AVAILABLE)
     if (!is_id && ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S &&
             src1->ne[2] == 1 && src1->ne[3] == 1) {
