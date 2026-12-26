@@ -368,6 +368,15 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 256, r[5], 0, r[3], 1, r[4] ? 256 : 0, s });
         }
     }
+    // the same with a norm over the values as well
+    for (int64_t T : { 1, 5, 200 }) {
+        out.push_back({ "rows", GGML_TYPE_IQ4_XS, 1024, 16, T == 5 ? GGML_ROPE_TYPE_NORMAL : GGML_ROPE_TYPE_NEOX, false, GGML_TYPE_COUNT, 256, 256, 1, T, 1, 256, T == 200 ? GGML_TYPE_F16 : GGML_TYPE_Q8_0 });
+    }
+    // decode steps on an SJ-KVaRN 4/4 cache of 512-wide heads: KV heads, query heads per KV head, records per head, cells behind them, output product, tokens, users
+    for (const auto & s : { std::array<int, 7>{ 4, 8, 60, 300, 1, 1, 1 }, { 4, 8, 0, 200, 0, 1, 1 }, { 1, 4, 7, 1000, 1, 1, 1 }, { 2, 6, 150, 1500, 0, 1, 1 }, { 1, 1, 1, 5, 0, 1, 1 }, { 4, 8, 25, 640, 0, 2, 1 },
+            { 4, 8, 90, 900, 0, 4, 1 }, { 2, 3, 12, 77, 0, 7, 1 }, { 4, 8, 12, 500, 1, 1, 3 } }) {
+        out.push_back({ "sjw", GGML_TYPE_Q8_0, s[2], s[3], 0, false, s[4] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], m++ % 3, s[5], s[6], 512 });
+    }
     return out;
 }
 
@@ -531,6 +540,8 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             r[i] = ggml_reshape_3d(cg, r[i], D, H, T);
             if (i == 0 && c.head) {
                 r[i] = ggml_mul(cg, ggml_rms_norm(cg, r[i], 1e-6f), vec("gk", D, 0.2f, 1.0f));
+            } else if (i == 1 && wide && c.mask) {
+                r[i] = ggml_rms_norm(cg, r[i], 1e-6f);
             }
             if (i == 0 && multi) {
                 int sec[4] = { 11, 11, 10, 0 };
@@ -686,10 +697,13 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         const int64_t U = c.streams, nr = c.cols, T = U*nr;
         const bool    one = c.kind == "sjw";
         const int64_t D = 128, P = one ? c.hkv : c.hkv/2, g = c.r, H = c.hkv*g, G = 128, S = c.mask == 2 ? 0 : 128;
+        const int64_t W = one && c.head ? c.head : 2*D; // channels of a record
         const auto recs  = [&](int64_t u) { return std::max<int64_t>(c.K - u, 0); };
         const auto cells = [&](int64_t u) { return S + recs(u)*G + std::max<int64_t>(c.rows - 16*u, nr); };
         const auto wide  = [&](int64_t u) { return (int64_t) GGML_PAD(cells(u), 256); };
-        const int64_t cap = GGML_PAD(c.rows + 200, G), rec = 35072;
+        const int64_t cap = GGML_PAD(c.rows + 200, G);
+        // a record: codes of K and V, scales and zero points of K's channels, K's of the cells, V's channels, scales and zero points of V's cells
+        const int64_t k_scale = W*G, k_zero = k_scale + 2*W, k_tok = k_zero + 2*W, v_ch = k_tok + 2*G, v_scale = v_ch + 2*W, v_zero = v_scale + 2*G, rec = v_zero + 2*G;
         const bool table = c.mask == 1 || U > 1; // records in any order
         std::mt19937 rng(++seed);
         const auto uni = [&](float lo, float hi) { return lo + (hi - lo)*(float) (rng()/4294967296.0); };
@@ -702,27 +716,27 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         const auto cast = [](const auto & v) { return std::vector<char>((const char *) v.data(), (const char *) (v.data() + v.size())); };
         ggml_tensor * p[2];
         for (int i = 0; i < 2; ++i) {
-            std::vector<float> v(2*D*P*(S + cap)*U);
+            std::vector<float> v(W*P*(S + cap)*U);
             for (float & x : v) { x = uni(-1.0f, 1.0f); }
             std::vector<char> h(ggml_row_size(c.type, v.size()));
-            ggml_quantize_chunk(c.type, v.data(), h.data(), 0, (S + cap)*P*U, 2*D, nullptr);
-            p[i] = ggml_permute(cg, ggml_reshape_4d(cg, raw(c.type, { 2*D, P, (S + cap)*U }, std::move(h)), 2*D, P, S + cap, U), 0, 2, 1, 3);
+            ggml_quantize_chunk(c.type, v.data(), h.data(), 0, (S + cap)*P*U, W, nullptr);
+            p[i] = ggml_permute(cg, ggml_reshape_4d(cg, raw(c.type, { W, P, (S + cap)*U }, std::move(h)), W, P, S + cap, U), 0, 2, 1, 3);
         }
         const int64_t pool = c.K + (table ? 3 : 0);
         std::vector<char> bytes(std::max<int64_t>(rec*P*pool*U, 16));
         for (int64_t i = 0; i < P*pool*U; ++i) {
             char * r = bytes.data() + i*rec;
             const auto put = [&](size_t off, float x) { const ggml_fp16_t h = ggml_fp32_to_fp16(x); memcpy(r + off, &h, 2); };
-            for (int64_t b = 0; b < 256*G; ++b) { r[b] = (char) (rng() & 0xFF); }
-            for (int64_t d = 0; d < 2*D; ++d) {
-                put(32768 + 2*d, uni(0.02f, 0.08f));
-                put(33280 + 2*d, uni(-0.6f, -0.2f));
-                put(34048 + 2*d, uni(0.5f, 1.5f));
+            for (int64_t b = 0; b < W*G; ++b) { r[b] = (char) (rng() & 0xFF); }
+            for (int64_t d = 0; d < W; ++d) {
+                put(k_scale + 2*d, uni(0.02f, 0.08f));
+                put(k_zero + 2*d, uni(-0.6f, -0.2f));
+                put(v_ch + 2*d, uni(0.5f, 1.5f));
             }
             for (int64_t t = 0; t < G; ++t) {
-                put(33792 + 2*t, uni(0.5f, 1.5f));
-                put(34560 + 2*t, uni(0.02f, 0.08f));
-                put(34816 + 2*t, uni(-0.6f, -0.2f));
+                put(k_tok + 2*t, uni(0.5f, 1.5f));
+                put(v_scale + 2*t, uni(0.02f, 0.08f));
+                put(v_zero + 2*t, uni(-0.6f, -0.2f));
             }
         }
         const int64_t nb = bytes.size();
@@ -735,7 +749,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             const int64_t N = cells(u), Ku = recs(u);
             std::vector<int32_t> dd(n_dd, 0);
             dd[GGML_SJKVARN_DESC_S] = S; dd[GGML_SJKVARN_DESC_CAP] = cap; dd[GGML_SJKVARN_DESC_B] = S + Ku*G; dd[GGML_SJKVARN_DESC_N] = N;
-            dd[GGML_SJKVARN_DESC_QPOS0] = N - nr; dd[GGML_SJKVARN_DESC_G] = G; dd[GGML_SJKVARN_DESC_D] = 2*D; dd[GGML_SJKVARN_DESC_RECBYTES] = rec;
+            dd[GGML_SJKVARN_DESC_QPOS0] = N - nr; dd[GGML_SJKVARN_DESC_G] = G; dd[GGML_SJKVARN_DESC_D] = W; dd[GGML_SJKVARN_DESC_RECBYTES] = rec;
             dd[GGML_SJKVARN_DESC_HKV] = P; dd[GGML_SJKVARN_DESC_BODY_TYPE] = GGML_TYPE_F32; dd[GGML_SJKVARN_DESC_TYPE_K] = dd[GGML_SJKVARN_DESC_TYPE_V] = c.type;
             dd[GGML_SJKVARN_DESC_TABLE] = table;
             for (int64_t i = 0; table && i < Ku; ++i) {
@@ -752,9 +766,9 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * desc = raw(GGML_TYPE_I32, { n_dd, U, 1 }, cast(all_dd));
         ggml_tensor * mask = raw(GGML_TYPE_F16, { n_kv, T, 1 }, cast(mv));
         if (one) {
-            const auto & qw = gen(l, "q", 2*D*H*U, ++seed, 2.0f);
-            ggml_tensor * qs = ggml_scale(cg, raw(GGML_TYPE_F32, { 2*D*H, U, 1 }, cast(qw)), 1.0f); // in the graph's memory, which the results may want
-            qs = ggml_permute(cg, ggml_reshape_4d(cg, qs, 2*D, H, 1, U), 0, 2, 1, 3);
+            const auto & qw = gen(l, "q", W*H*T, ++seed, 2.0f);
+            ggml_tensor * qs = ggml_scale(cg, raw(GGML_TYPE_F32, { W*H, T, 1 }, cast(qw)), 1.0f); // in the graph's memory, which the results may want
+            qs = ggml_permute(cg, ggml_reshape_4d(cg, qs, W, H, nr, U), 0, 2, 1, 3);
             ggml_tensor * y = nullptr;
             for (int64_t u = 0; u < U; ++u) {
                 const auto user = [&](ggml_tensor * x) {
@@ -768,11 +782,11 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
                 ggml_build_forward_expand(gf, f);
                 y = y ? ggml_concat(cg, y, f, 3) : f;
             }
-            y = ggml_reshape_2d(cg, y, 2*D*H, U);
+            y = ggml_reshape_2d(cg, y, W*H, T);
             ggml_build_forward_expand(gf, y);
             outs = { y };
             if (c.gate != GGML_TYPE_COUNT) {
-                outs.push_back(ggml_mul_mat(cg, weight("wo", 2*D*H, 1024), y));
+                outs.push_back(ggml_mul_mat(cg, weight("wo", W*H, 1024), y));
                 ggml_build_forward_expand(gf, outs.back());
             }
         } else {
@@ -1016,7 +1030,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_FA_ACT", "1", 0);
             setenv("GGML_CUDA_AMP_QKN", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_ROWS", "1", 0);
-            setenv("GGML_CUDA_AMP_SJ_WIDE", "1", 0);
+            setenv("GGML_CUDA_AMP_SJ_WIDE", "7", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
             setenv("GGML_CUDA_AMP_NORM", "3", 0);
