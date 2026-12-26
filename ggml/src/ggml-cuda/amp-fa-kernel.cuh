@@ -12,6 +12,7 @@
 // stay normal numbers. GA10x cards as sold add in F32 at half the rate of F16: for them SUMS picks F16 sums over short ranges, see below.
 
 #include "amp-sjp-row.cuh"
+#include "amp-fa-rec.cuh"
 #include "pf-q8-emit.cuh"
 
 #include <cstdint>
@@ -42,8 +43,11 @@ struct amp_fa_args {
     // K and V in the basis of an SJ-KVaRN 4/4 cache of paired heads (D = 128): the result is rotated back; in.x set: the queries come from there, not from Q
     bool            sj;
     amp_sjp_row     in;
-    // FEW: the 128 rows of a tile are 2^few_shift tokens (8, 16, 32 or 64) of each of several heads that read the same K and V, few_tiles tiles per head of K
-    int             few_shift, few_tiles, few_heads;
+    // FEW: the rows of the heads that read the same K and V follow each other, few_rows (a multiple of 8) for each head, in few_tiles tiles of 128
+    int             few_rows, few_tiles, few_heads;
+    // REC: the sealed cells of that cache are read from its records (amp-fa-rec.cuh), K and V hold the others
+    const char    * body;
+    const int32_t * desc;
 };
 
 namespace amp_fa {
@@ -114,14 +118,13 @@ constexpr int E2 = 6; // pairs of products issued after the token has gone
 
 // SUMS: 0 = F32 sums, 1 = P V in F16 within a key tile (F32 over the tiles), 2, 3, 4 = Q K^T in F16 too, in 1, 2 or 4 chains that are added in F32. On cards with the F32 sums at half rate the
 // F16 sums run at the full rate. SJ, FEW: see amp_fa_args
-struct amp_fa_place { int h, hkv, q0, n_q; }; // FEW, of 8 rows of a warp: the head, the token of row 0 of the tile, tokens of that head
+struct amp_fa_place { int h, hkv, q0, n_q; }; // FEW, of 8 rows of a warp: the head, the token row 0 of the tile would be, tokens of that head
 static __device__ __forceinline__ amp_fa_place place(const amp_fa_args & a, const int row) {
-    const int hkv = blockIdx.y/a.few_tiles, sub = row >> a.few_shift;
-    const int e   = ((blockIdx.y - hkv*a.few_tiles) << (7 - a.few_shift)) + sub;
-    return { hkv*a.gqa + e, hkv, -(sub << a.few_shift), e < a.gqa ? a.n_q : 0 };
+    const int hkv = blockIdx.y/a.few_tiles, at = (blockIdx.y - hkv*a.few_tiles)*ROWS + row, e = at/a.few_rows;
+    return { hkv*a.gqa + e, hkv, at - e*a.few_rows - row, e < a.gqa ? a.n_q : 0 };
 }
-// FEW: 0 = a head per tile, 1 = a head per warp or more, 2 = two heads per warp, 8 tokens
-template <int D, int SUMS, bool SJ = false, int FEW = 0>
+// FEW: 0 = a tile begins with a head, 1 = a warp has rows of one head, 2 = 8 rows of each of two places
+template <int D, int SUMS, bool SJ = false, int FEW = 0, bool REC = false>
 __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using M = smem<D>;
@@ -140,7 +143,15 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     }
     const int qt = blockIdx.x, h = FEW ? pl.h : (int) blockIdx.y, hkv = FEW ? pl.hkv : h/a.gqa, q0 = FEW ? pl.q0 : qt*ROWS;
     const int & n_q = FEW ? pl.n_q : a.n_q;
+    const auto token = [&](const int u) { return (FEW == 2 && u ? pl8.q0 : q0) + warp*16 + 8*u + g; }; // of rows g and g + 8 of the warp
     const uint8_t * fl = a.flags + (size_t) qt*a.n_ktiles;
+    const auto flag_of = [&](const int j) { // FEW: a tile has rows of all tokens
+        int f = fl[j];
+        for (int i = 1; FEW && i*ROWS < a.n_q; ++i) {
+            f = fl[(size_t) i*a.n_ktiles + j] == f ? f : 2;
+        }
+        return f;
+    };
 
     // K and V tiles in the order of use, K V K V ..: tile n of this list goes to slot n % S as soon as group 1 has read tile n - S.
     // One group copies one tile: thread and copy i take row r0 + i*(128/per_row), 16 bytes at piece
@@ -161,6 +172,25 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         cp16<6*rstep*M::k_row>(to, mad(6*rstep, nb[v], p));
         cp16<7*rstep*M::k_row>(to, mad(7*rstep, nb[v], p));
     };
+    static_assert(!REC || (D == 128 && S == 3));
+    [[maybe_unused]] rec_tile rk, rv; // the share of this thread in the tiles of K and V it writes next
+    [[maybe_unused]] rec_cache kc = REC ? rec_cache(a.body, a.desc, hkv) : rec_cache();
+    const auto fetch = [&](rec_tile & x, const int v, const int j) {
+        if constexpr (REC) {
+            if (j >= 0 && kc.has(j)) {
+                x.load(kc, v, j, warp, lane);
+            }
+        }
+    };
+    const auto put = [&](const rec_tile & x, const uint32_t slot, const int v, const int j, const bool copy) { // x: fetched for this v and j; copy: this group copies F16 tiles
+        if constexpr (REC) {
+            if (j >= 0 && kc.has(j)) {
+                x.put(v, mem + M::k + slot, M::k_row, warp, lane);
+            } else if (j >= 0 && copy) {
+                load(slot, v, kc.rest(j));
+            }
+        }
+    };
     auto after = [&](const uint32_t slot, const int n) { // slot of the tile n places later
         uint32_t x = slot + (n % S)*M::slot;
         return x >= (uint32_t) S*M::slot ? x - S*M::slot : x;
@@ -171,7 +201,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             return -1;
         }
         for (++j; j < k_end; ++j) {
-            f = fl[j];
+            f = flag_of(j);
             if (f) {
                 return j;
             }
@@ -181,7 +211,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
 
     int f0 = 0, f1 = 0, f2 = 0, j = -1, j1 = -1, j2 = -1; // this tile and the next two
     for (int i = (int) ((int64_t) blockIdx.z*a.n_ktiles/a.segs); i < k_end; ++i) {
-        f0 = fl[i];
+        f0 = flag_of(i);
         if (f0) {
             j = i;
             break;
@@ -189,7 +219,17 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     }
     j1 = next(j, f1);
     j2 = next(j1, f2);
-    for (int n = 0; n < S; ++n) {
+    if constexpr (REC) {
+        fetch(rk, 0, j);
+        fetch(rv, 1, j);
+        put(rk, 0,       0, j, grp == 0);
+        put(rv, M::slot, 1, j, grp == 1);
+        if (grp == 1) { // group 0 has its part of the second K behind its first P V
+            fetch(rk, 0, j1);
+            put(rk, 2*M::slot, 0, j1, true);
+        }
+    }
+    for (int n = 0; n < (REC ? 0 : S); ++n) {
         const int jj = n < 2 ? j : j1;
         if (n % 2 == grp && jj >= 0) {
             load(n*M::slot, n % 2, jj);
@@ -272,7 +312,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             }
         }
         if (grp == 1) {
-            cp_wait<S - 2>(); // V of this step, for group 0
+            cp_wait<REC ? 0 : S - 2>(); // V of this step, for group 0
         }
         take();
         uint32_t EA[E2][4], EB[E2][4];
@@ -327,7 +367,10 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                 }
             }
         }
-        if (grp == 1) {
+        if constexpr (REC) {
+            fetch(rv, 1, j1);
+            fetch(rk, 0, grp == 0 ? j1 : j2);
+        } else if (grp == 1) {
             const int jl = j1; // the tile S places after this K: K or V of the next step
             if (jl >= 0) {
                 bar_sync(READ, GT);
@@ -338,15 +381,14 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         const int flag = f0;
 
         if (flag == 2) {
-            const int q = q0 + warp*16 + g;
 #pragma unroll
             for (int i = 0; i < BN/8; ++i) {
                 const int k = j*BN + i*8 + 2*t;
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     float2 x = make_float2(0.0f, 0.0f);
-                    if (q + (FEW == 2 ? 0 : 8*u) < (FEW == 2 && u ? pl8.n_q : n_q)) {
-                        x = __half22float2(mask2(a, q + (FEW == 2 ? 0 : 8*u), k));
+                    if (token(u) < (FEW == 2 && u ? pl8.n_q : n_q)) {
+                        x = __half22float2(mask2(a, token(u), k));
                     }
                     C[i][2*u + 0] += x.x*L2E;
                     C[i][2*u + 1] += x.y*L2E;
@@ -442,7 +484,16 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                 O[i][3] += w.y;
             }
         }
-        if (grp == 1) {
+        if constexpr (REC) {
+            // The places of this K and, for group 1, of this V are free. The V goes over the K for both groups, the K of the next step over the V before this one (group 0) or
+            // that of the step after it over this V (group 1): each group has read what it writes over, or got the token from the other one after that had
+            if (grp == 1) {
+                bar_sync(READ, GT);
+            }
+            put(rv, slot, 1, j1, grp == 1);
+            put(rk, grp == 0 ? after(slot, 2) : vslot, 0, grp == 0 ? j1 : j2, grp == 1);
+            cp_commit();
+        } else if (grp == 1) {
             const int jl = S == 2 ? j1 : j2; // S places after this V: V of the next step or K of the one after
             if (jl >= 0) {
                 bar_sync(READ, GT);
@@ -468,11 +519,11 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
     const bool whole = a.segs == 1;
     const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/(l0 + sink_p(a, h, m0)) : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/(l1 + sink_p(a, FEW == 2 ? pl8.h : h, m1)) : 0.0f;
-    const int q = q0 + warp*16 + g, heads = FEW ? a.few_heads : (int) gridDim.y;
+    const int heads = FEW ? a.few_heads : (int) gridDim.y;
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
         const bool up = FEW == 2 && u;
-        const int  at = FEW == 2 ? q : q + 8*u, hd = up ? pl8.h : h;
+        const int  at = token(u), hd = up ? pl8.h : h;
         if (at < (up ? pl8.n_q : n_q)) {
             const int64_t pr = ((int64_t) blockIdx.z*a.n_q + at)*heads + hd; // row of the partial sums
             float * o = (whole ? a.dst + at*a.dst_q + hd*a.dst_h : a.part + pr*D) + 2*t;

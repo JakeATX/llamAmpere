@@ -137,6 +137,7 @@ amp_fa_act ggml_cuda_fa_act_part(const void * dst, const int64_t D, const int64_
 }
 
 void ggml_cuda_amp_fa_few_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, int D, int sums, dim3 grid); // amp-fa-few.cu
+void ggml_cuda_amp_fa_rec_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, int sums, dim3 grid);        // amp-fa-rec.cu
 
 struct amp_fa_mask {
     const ggml_tensor * t;
@@ -194,15 +195,15 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
         const char * e = getenv("GGML_CUDA_AMP_FA_PART_MIB"); // pool memory for the partial sums of rows that are split by keys
         return (int64_t) (e && atoi(e) > 0 ? atoi(e) : 32) << 20;
     }();
-    const int few = a.q_scale == nullptr && a.n_q < 96 ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
+    const int few = a.q_scale == nullptr && ggml_cuda_amp_fa_few() > 0 && (a.n_q < 96 || sums <= 1) ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
     int tiles = heads;
     if (few > 0) {
-        a.few_shift = few == 8 ? 3 : few == 16 ? 4 : few == 32 ? 5 : 6;
+        a.few_rows  = few;
         a.few_tiles = (a.gqa*few + ROWS - 1)/ROWS;
         a.few_heads = heads;
         tiles       = heads/a.gqa*a.few_tiles;
     }
-    a.segs = ggml_cuda_amp_fa_segs((int64_t) n_qt*tiles, nsm, a.n_ktiles, row_bytes, part_limit, few > 0);
+    a.segs = ggml_cuda_amp_fa_segs((int64_t) (few > 0 ? 1 : n_qt)*tiles, nsm, a.n_ktiles, row_bytes, part_limit, few > 0);
     const size_t n_flags = GGML_PAD((size_t) n_qt*a.n_ktiles, 128);
     bool have;
     uint8_t * flags = amp_fa_shared_flags(ctx, m, D, a.n_q, a.n_kv, n_flags, have);
@@ -225,8 +226,10 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    const dim3 grid(n_qt, tiles, a.segs);
-    if (few > 0) {
+    const dim3 grid(few > 0 ? 1 : n_qt, tiles, a.segs);
+    if (a.body != nullptr) {
+        ggml_cuda_amp_fa_rec_launch(ctx, a, sums, grid);
+    } else if (few > 0) {
         ggml_cuda_amp_fa_few_launch(ctx, a, D, sums, grid);
     } else if (a.q_scale != nullptr) {
         ggml_cuda_amp_fa8_launch(ctx, a, D, sums, grid);
@@ -276,7 +279,15 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
     return amp_fa_on(ggml_cuda_info().devices[device].cc);
 }
 
-bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj) {
+bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T) {
+    static const int which = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_REC"); // off until measured
+        return e && *e && !ggml_defaults_legacy() ? atoi(e) : 0;
+    }();
+    return (which & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
+}
+
+bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj, const ggml_cuda_amp_fa_records * rec) {
     if (!amp_fa_on(ggml_cuda_info().devices[ctx.device].cc) || (sj != nullptr && (dst->src[0]->ne[0] != 128 || amp_fa_i8()))) {
         return false;
     }
@@ -310,9 +321,9 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
             return false;
         }
     }
-    const int64_t D = Q->ne[0], T = Q->ne[1], H = Q->ne[2], ns = Q->ne[3], Hkv = K->ne[2], n_kv = K->ne[1];
+    const int64_t D = Q->ne[0], T = Q->ne[1], H = Q->ne[2], ns = Q->ne[3], Hkv = K->ne[2], n_kv = rec ? rec->n_kv : K->ne[1];
     if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || Hkv < 1 || H % Hkv != 0 || (T < 96 && !ggml_cuda_amp_fa_few_takes(T, H/Hkv)) || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
-            V->ne[1] != n_kv || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0]*(bits ? 32 : 1) < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
+            V->ne[1] != K->ne[1] || (rec && (sj == nullptr || ns != 1 || Hkv % 2 != 0)) || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0]*(bits ? 32 : 1) < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
             M->ne[3] != ns || M->nb[0] != (bits ? sizeof(uint32_t) : sizeof(half)) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
             dst->nb[0] != sizeof(float) || dst->ne[0] != D || dst->ne[1] != H || dst->ne[2] != T) {
         return false;
@@ -351,6 +362,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
         a.act   = i8 ? amp_fa_act{} : ggml_cuda_fa_act_part(a.dst, D, H, T, dst->nb[1], dst->nb[2]);
         a.sj    = sj != nullptr;
         a.in    = sj ? *sj : amp_sjp_row{};
+        a.body  = rec ? rec->body : nullptr;
+        a.desc  = rec ? rec->desc : nullptr;
         const amp_fa_mask m = { M, s };
         if (i8) {
             D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);
@@ -361,8 +374,8 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
     static std::atomic_flag logged = ATOMIC_FLAG_INIT, logged_few[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
     if (T < 96 && !logged_few[sj != nullptr].test_and_set(std::memory_order_relaxed)) {
         const int per = ggml_cuda_amp_fa_few_rows(T, H/Hkv);
-        GGML_LOG_WARN("[AMP_FA_FEW] prompt attention of a few tokens%s (head size %d, %d x %d query heads, %d tokens, %d cells, %d heads per tile); GGML_CUDA_AMP_FA_FEW=0 turns it off\n",
-                sj ? " on an SJ-KVaRN cache" : "", (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, per > 0 ? 128/per : 1);
+        GGML_LOG_WARN("[AMP_FA_FEW] prompt attention of a few tokens%s (head size %d, %d x %d query heads, %d tokens, %d cells, %d rows per head in tiles of 128); GGML_CUDA_AMP_FA_FEW=0 turns it off\n",
+                sj ? " on an SJ-KVaRN cache" : "", (int) D, (int) Hkv, (int) (H/Hkv), (int) T, (int) n_kv, per > 0 ? per : 128);
     }
     if (T >= 96 && !logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_FA] tensor-core prompt attention (head size %d, %d x %d query heads, %d queries, %d cells, sums %d%s%s); GGML_CUDA_AMP_FA=0 turns it off\n",

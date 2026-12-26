@@ -1,4 +1,4 @@
-// See amp-fa.cuh: prompt attention of a few tokens (up to 64), the tiles of amp-fa-kernel.cuh hold the rows of several heads
+// See amp-fa.cuh: prompt attention of a few tokens (up to 512), the tiles of amp-fa-kernel.cuh hold the rows of several heads
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
 #include "ggml-defaults.h"
@@ -28,7 +28,7 @@ static void launch_few(ggml_backend_cuda_context & ctx, const amp_fa_args & a, c
 
 template <int D, int SUMS, bool SJ>
 static void launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
-    a.few_shift == 3 ? launch_few<D, SUMS, SJ, 2>(ctx, a, grid) : launch_few<D, SUMS, SJ, 1>(ctx, a, grid);
+    a.few_rows % 16 != 0 ? launch_few<D, SUMS, SJ, 2>(ctx, a, grid) : launch_few<D, SUMS, SJ, 1>(ctx, a, grid);
 }
 
 void ggml_cuda_amp_fa_few_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int D, const int sums, const dim3 grid) {

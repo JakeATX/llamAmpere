@@ -8,21 +8,32 @@ struct amp_sjp_row;
 
 // sj: K and V are in the basis of an SJ-KVaRN 4/4 cache of paired heads, the launch rotates the result back; with sj->x also the queries are read from there, and
 // their norm and rotations done where they are loaded. Q only gives the shape then
-bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr);
+// rec: K and V only hold the cells of that cache that are not sealed, the kernel reads the others from the records (amp-fa-rec.cuh)
+struct ggml_cuda_amp_fa_records {
+    const char *    body; // of the first of these heads
+    const int32_t * desc;
+    int64_t         n_kv;
+};
+bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr, const ggml_cuda_amp_fa_records * rec = nullptr);
 
-// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, 0 = the default of 96. Up to 64 tokens
-// a tile of 128 rows then holds 2, 4, 8 or 16 query heads of the same KV head (amp-fa-few.cu), so that it is full and K and V are read as many times less.
+// Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more; default 0.
+// Needs GGML_CUDA_AMP_SJP_FUSE
+bool ggml_cuda_amp_fa_rec_on(int device, int64_t T);
+
+// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, 0 = the default of 96. The tiles of 128
+// rows then hold the tokens of all these heads one head after the other (amp-fa-few.cu), so that they are full and K and V are read as many times less.
+constexpr int64_t GGML_CUDA_AMP_FA_PACKED = 512; // tokens, more fill tiles of their own
 int ggml_cuda_amp_fa_few();
-// Tokens of one head per tile (8, 16, 32 or 64) for a batch of T tokens, 0: a tile holds one head
+// Rows of one head (tokens rounded up to 8 or 16) for a batch of T tokens, 0: every head begins a tile
 static inline int ggml_cuda_amp_fa_few_rows(const int64_t T, const int64_t gqa) {
-    if (T > 64 || gqa < 2) {
+    if (T > GGML_CUDA_AMP_FA_PACKED || gqa < 2) {
         return 0;
     }
-    const int per = T <= 8 && gqa > 8 ? 8 : T <= 16 ? 16 : T <= 32 ? 32 : 64; // 8 heads fill a tile with 16 rows each
-    const int64_t tiles = (gqa*per + 127)/128;
-    return 5*gqa*T >= 2*tiles*128 ? per : 0; // at least 40% of the rows are tokens
+    const auto tiles = [&](const int64_t per) { return (gqa*per + 127)/128; };
+    const int64_t p8 = (T + 7)/8*8, p16 = (T + 15)/16*16, per = tiles(p8) < tiles(p16) ? p8 : p16; // a warp has 16 rows, of two heads with 8 each
+    return tiles(per) < gqa*((T + 127)/128) && 5*gqa*T >= 2*tiles(per)*128 ? (int) per : 0; // at least 40% of the rows are tokens
 }
-// batches of 9 to 95 tokens that are worth it
+// batches of less than 96 tokens that are worth it
 static inline bool ggml_cuda_amp_fa_few_takes(const int64_t T, const int64_t gqa) {
     const int from = ggml_cuda_amp_fa_few();
     return from > 0 && T >= from && (T > 64 || ggml_cuda_amp_fa_few_rows(T, gqa) > 0);
