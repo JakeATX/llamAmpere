@@ -5546,13 +5546,15 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 // A window cache has room for the window and one ubatch. After a prompt in ubatches of 4096 rows the window of 1024 positions lies anywhere in 5120
 // cells, and as every graph reads the cells up to the last used one, each decoded token read five windows. So batches of a few rows take the lowest
 // cells that no position of the window needs; the cells behind it become empty, and the graphs of decode read little more than the window.
-// The margin keeps the positions a rollback of drafted tokens needs. LLAMA_SWA_LOW_CELLS=0: the ring over all cells, as before; else the margin.
+// The margin keeps the positions a rollback of drafted tokens needs. LLAMA_SWA_LOW_CELLS=<margin> (240 is enough for drafts) turns it on.
+// Off by default: a request that changes the last turn finds the window in front of it gone and starts from a checkpoint far back (Gemma 4 31B,
+// 8,000 tokens of raw text: 3,945 tokens read again instead of 331).
 // Larger batches put their last 256 tokens into the lowest free cells, the 256 before them into the next, and so on: the window ends up in the first
 // 1024 or 2048 cells, and the first small batch empties all cells behind it.
 static uint32_t llama_kv_swa_low_margin() {
     static const uint32_t margin = [] {
         const char * e = getenv("LLAMA_SWA_LOW_CELLS");
-        return e && *e ? (uint32_t) std::max(0, atoi(e)) : ggml_defaults_legacy() ? 0u : 240u;
+        return e && *e ? (uint32_t) std::max(0, atoi(e)) : 0u;
     }();
     return margin;
 }
