@@ -364,6 +364,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
+    # streaming parse benchmark, run manually from the source root: parse from scratch vs incremental over an 8K-token reply
+    llama_build(test-chat-stream-bench.cpp)
+    target_include_directories(test-chat-stream-bench PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-chat-stream-bench PRIVATE server-context)
     # UPSYNC-P2f: upstream chat request rules, once with our default and once with LLAMA_CHAT_UPSTREAM=1 (separate process)
     llama_build_and_test(test-chat-upstream-rules.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
@@ -773,6 +777,7 @@ llama_build_and_test(
     peg-parser/simple-tokenize.cpp
     peg-parser/test-basic.cpp
     peg-parser/test-gbnf-generation.cpp
+    peg-parser/test-incremental.cpp
     peg-parser/test-json-parser.cpp
     peg-parser/test-python-dict-parser.cpp
     peg-parser/test-unicode.cpp

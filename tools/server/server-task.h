@@ -193,7 +193,7 @@ struct task_result_state {
     task_result_state(common_chat_session session = {});
 
     // parse partial tool calls and update the internal state
-    common_chat_msg update_chat_msg(
+    const common_chat_msg & update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
