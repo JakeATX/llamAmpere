@@ -10,6 +10,7 @@
 // Sub-knobs:   GGML_CUDA_MOE_PREFILL_VAR_AI4=0, GGML_CUDA_MOE_PREFILL_VAR_MMQ=0.
 
 #include "moe-prefill-var.cuh"
+#include "amp-ids.cuh"
 #include "quantize.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-mm.cuh"
@@ -541,15 +542,18 @@ static bool build_or_reuse_route(
     }
 
     const int64_t need = var_routing_ints(n_expert, n_pairs, mt128, mt64, mt32);
-    if (!ensure_buf(ctx.device, st.retired, st.d_route, st.route_cap, (size_t) need, false, ctx.stream())) {
+    if (!ensure_buf(ctx.device, st.retired, st.d_route, st.route_cap, (size_t) (need + ggml_cuda_amp_ids_scratch(n_expert)), false, ctx.stream())) {
         st.route_valid = false;
         return false;
     }
 
-    k_moe_var_ids_helper<<<1, 512, 0, ctx.stream()>>>(
-        (const char *) ids->data, ids->nb[0], ids->nb[1],
-        n_used, n_tok, ne11, n_expert, mt128, mt64, mt32, st.d_route);
-    CUDA_CHECK(cudaGetLastError());
+    if (!ggml_cuda_amp_ids(ctx, { (const char *) ids->data, (int64_t) ids->nb[0], (int64_t) ids->nb[1], n_used, n_tok, ne11, n_expert, { mt128, mt64, mt32 },
+            st.d_route, st.d_route + need })) {
+        k_moe_var_ids_helper<<<1, 512, 0, ctx.stream()>>>(
+            (const char *) ids->data, ids->nb[0], ids->nb[1],
+            n_used, n_tok, ne11, n_expert, mt128, mt64, mt32, st.d_route);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     int * base = st.d_route;
     var_idmap m{};
