@@ -17,6 +17,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_mckp_alloc.cpp
     amp_global_alloc.cpp
     amp_floor_meter.cpp
+    amp_hilo.cpp
     amp_m5_tiers.cpp
     amp_m5_alloc.cpp
     amp_dkl_alloc.cpp

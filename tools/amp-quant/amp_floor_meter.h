@@ -56,7 +56,21 @@ struct AmpFloorTensor {
     double      bytes  = 0.0; // exact stored bytes (0: params * bpw / 8)
     ggml_type   type   = GGML_TYPE_COUNT;
     double      sens   = -1.0; // < 0: group prior (or sensitivity file)
+    // HiLo row split: type is the .hi type, type_lo the .lo type (COUNT or == type: not split).
+    ggml_type   type_lo       = GGML_TYPE_COUNT;
+    double      hi_frac       = 0.0;  // M_hi / M_logical
+    double      hi_sens_share = -1.0; // S_hi, share of the row sensitivity in .hi rows; < 0: hi_frac (uniform rows)
 };
+
+bool amp_floor_is_hilo(const AmpFloorTensor & t);
+// Normalized MSE of the tensor's format(s): S_hi * D(hi) + (1 - S_hi) * D(lo) for a HiLo split.
+double amp_floor_tensor_rel_mse(const AmpFloorTensor & t);
+// Stored bpw: 8 * bytes / params when bytes are known, else the formats' bpw (row-weighted for a HiLo split).
+double amp_floor_tensor_bpw(const AmpFloorTensor & t);
+// Percent of the Gaussian floor at the tensor's stored rate.
+double amp_floor_tensor_pct(const AmpFloorTensor & t);
+// "ai65nl" or "hilo(ai65nl:ait5v_u2_512@25%)".
+std::string amp_floor_type_str(const AmpFloorTensor & t);
 
 struct AmpFloorGroupRow {
     std::string group;

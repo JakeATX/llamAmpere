@@ -66,6 +66,15 @@ static uint64_t rung_exact_bytes(const AmpGlobalUnit & u, const AmpGlobalRung & 
     return (uint64_t) std::llround((double) u.n_params * r.bpw / 8.0);
 }
 
+struct UnitHilo {
+    ggml_type type_hi         = GGML_TYPE_COUNT;
+    ggml_type type_lo         = GGML_TYPE_COUNT;
+    int64_t   m_hi            = 0;
+    int64_t   m_lo            = 0;
+    bool      per_expert_perm = false;
+    double    sens_share      = 0.0;
+};
+
 struct GroupChoice {
     uint64_t               bytes      = 0;
     double                 distortion = 0.0;
@@ -73,6 +82,7 @@ struct GroupChoice {
     std::vector<uint64_t>  unit_bytes;
     std::vector<double>    unit_bpw;
     std::vector<double>    unit_dist;
+    std::vector<UnitHilo>  unit_hilo;  // empty: no HiLo split; else parallel to unit_types
 };
 
 struct AllocGroup {
@@ -105,7 +115,269 @@ static void prune_pareto(std::vector<GroupChoice> & ch) {
     ch = std::move(out);
 }
 
+// curve[m] = share of the total weight held by the m heaviest entries (m = 0..n); uniform m / n when unusable.
+static std::vector<double> share_curve(const double * w, int64_t n) {
+    std::vector<double> curve((size_t) n + 1u, 0.0);
+    std::vector<double> v;
+    double tot = 0.0;
+    if (w != nullptr) {
+        v.resize((size_t) n);
+        for (int64_t i = 0; i < n; ++i) {
+            const double x = (std::isfinite(w[i]) && w[i] > 0.0) ? w[i] : 0.0;
+            v[(size_t) i] = x;
+            tot += x;
+        }
+    }
+    if (!(tot > 0.0) || !std::isfinite(tot)) {
+        for (int64_t m = 0; m <= n; ++m) curve[(size_t) m] = (double) m / (double) std::max<int64_t>(1, n);
+        return curve;
+    }
+    std::sort(v.begin(), v.end(), std::greater<double>());
+    double acc = 0.0;
+    for (int64_t m = 1; m <= n; ++m) {
+        acc += v[(size_t) (m - 1)];
+        curve[(size_t) m] = std::min(1.0, acc / tot);
+    }
+    curve[(size_t) n] = 1.0;
+    return curve;
+}
+
+static double row_mass(const double * w, int64_t n) {
+    double tot = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (std::isfinite(w[i]) && w[i] > 0.0) tot += w[i];
+    }
+    return tot;
+}
+
+// Split sizes m_hi (multiples of 16, both tiers >= 16 rows) on the configured grid.
+static std::vector<int64_t> hilo_split_grid(int64_t M_logical, int32_t steps) {
+    std::vector<int64_t> out;
+    const int64_t Mp = amp_hilo_packed_rows(M_logical);
+    if (Mp < 32) return out;
+    if (steps <= 0) {
+        for (int64_t m = 16; m <= Mp - 16; m += 16) out.push_back(m);
+        return out;
+    }
+    for (int32_t s = 1; s < steps; ++s) {
+        int64_t m = (int64_t) std::llround((double) M_logical * (double) s / (double) steps / 16.0) * 16;
+        m = std::clamp<int64_t>(m, 16, Mp - 16);
+        if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// (lo, hi) rung index pairs with bpw(lo) < bpw(hi): neighbours in bpw order, or every pair when non_adjacent.
+static std::vector<std::pair<size_t, size_t>> hilo_rung_pairs(const std::vector<AmpGlobalRung> & rungs, bool non_adjacent) {
+    std::vector<size_t> ord(rungs.size());
+    std::iota(ord.begin(), ord.end(), (size_t) 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return rungs[a].bpw < rungs[b].bpw; });
+    std::vector<std::pair<size_t, size_t>> out;
+    for (size_t i = 0; i < ord.size(); ++i) {
+        for (size_t j = i + 1; j < ord.size(); ++j) {
+            if (!non_adjacent && j != i + 1) break;
+            const auto & lo = rungs[ord[i]];
+            const auto & hi = rungs[ord[j]];
+            if (!(lo.bpw < hi.bpw) || lo.type == hi.type) continue;
+            out.emplace_back(ord[i], ord[j]);
+        }
+    }
+    return out;
+}
+
+// HiLo candidates of a singleton group (dense unit or whole 3D tensor, expert_idx == -1).
+static void add_hilo_singleton(AllocGroup & g, const AmpGlobalUnit & u, const AmpGlobalAllocOptions & opts) {
+    if (!u.allow_hilo || u.K <= 0 || u.M <= 0 || u.M < std::max<int64_t>(32, opts.hilo_min_rows)) return;
+    const int64_t KM = u.K * u.M;
+    const int64_t E  = (u.n_params > 0 && KM > 0 && (int64_t) (u.n_params % (uint64_t) KM) == 0) ? (int64_t) (u.n_params / (uint64_t) KM) : 1;
+    const bool per_expert = opts.hilo_per_expert_perm && E > 1;
+    const int64_t M  = u.M;
+    const int64_t Mp = amp_hilo_packed_rows(M);
+
+    std::vector<double> curve;
+    if (u.row_sens.size() == (size_t) (M * E) && E > 1) {
+        if (per_expert) {
+            // each expert ranks its own rows: mass-weighted mean of the per-expert shares
+            curve.assign((size_t) M + 1u, 0.0);
+            double tot = 0.0;
+            for (int64_t e = 0; e < E; ++e) tot += row_mass(u.row_sens.data() + e * M, M);
+            for (int64_t e = 0; e < E; ++e) {
+                const double * w = u.row_sens.data() + e * M;
+                const double wt = (tot > 0.0) ? row_mass(w, M) / tot : 1.0 / (double) E;
+                const std::vector<double> ce = share_curve(w, M);
+                for (int64_t m = 0; m <= M; ++m) curve[(size_t) m] += wt * ce[(size_t) m];
+            }
+        } else {
+            std::vector<double> agg((size_t) M, 0.0);
+            for (int64_t e = 0; e < E; ++e) {
+                for (int64_t r = 0; r < M; ++r) {
+                    const double x = u.row_sens[(size_t) (e * M + r)];
+                    if (std::isfinite(x) && x > 0.0) agg[(size_t) r] += x;
+                }
+            }
+            curve = share_curve(agg.data(), M);
+        }
+    } else {
+        curve = share_curve(u.row_sens.size() == (size_t) M ? u.row_sens.data() : nullptr, M);
+    }
+
+    const double sens = std::max(0.0, u.sens);
+    const auto grid = hilo_split_grid(M, opts.hilo_grid_steps);
+    for (const auto & pr : hilo_rung_pairs(u.allowed_rungs, opts.hilo_non_adjacent_pairs)) {
+        const auto & rl = u.allowed_rungs[pr.first];
+        const auto & rh = u.allowed_rungs[pr.second];
+        for (int64_t m_hi : grid) {
+            const int64_t m_lo = Mp - m_hi;
+            if (!amp_is_type_compatible_for_shape(rh.type, u.K, m_hi, E) || !amp_is_type_compatible_for_shape(rl.type, u.K, m_lo, E)) continue;
+            const uint64_t nb = amp_hilo_exact_bytes(rh.type, rl.type, u.K, M, m_hi, E, per_expert);
+            if (nb == 0) continue;
+            const double S = curve[(size_t) std::min(m_hi, M)];
+            const double dist = sens * (S * rh.rel_mse + (1.0 - S) * rl.rel_mse);
+            GroupChoice gc;
+            gc.bytes      = nb;
+            gc.distortion = dist;
+            gc.unit_types = { rh.type };
+            gc.unit_bytes = { nb };
+            gc.unit_bpw   = { 8.0 * (double) nb / (double) std::max<uint64_t>(1u, u.n_params) };
+            gc.unit_dist  = { dist };
+            UnitHilo h;
+            h.type_hi = rh.type; h.type_lo = rl.type; h.m_hi = m_hi; h.m_lo = m_lo; h.per_expert_perm = per_expert; h.sens_share = S;
+            gc.unit_hilo  = { h };
+            g.choices.push_back(std::move(gc));
+        }
+    }
+}
+
+// HiLo candidates of a routed MoE group: one split (types, m_hi) for every expert of the [K, M, E] tensor.
+static void add_hilo_moe_group(AllocGroup & g, const std::vector<AmpGlobalUnit> & units, const AmpGlobalAllocOptions & opts) {
+    const auto & idxs = g.unit_indices;
+    if (idxs.empty()) return;
+    const AmpGlobalUnit & u0 = units[idxs[0]];
+    const int64_t K = u0.K, M = u0.M;
+    if (K <= 0 || M <= 0 || M < std::max<int64_t>(32, opts.hilo_min_rows)) return;
+    for (size_t i : idxs) {
+        if (!units[i].allow_hilo || units[i].K != K || units[i].M != M) return;
+    }
+    const int64_t E  = (int64_t) idxs.size();
+    const bool per_expert = opts.hilo_per_expert_perm && E > 1;
+    const int64_t Mp = amp_hilo_packed_rows(M);
+
+    // per-unit share curves (rows ranked per expert, or along one shared order)
+    std::vector<std::vector<double>> curves((size_t) E);
+    auto usable = [&](const AmpGlobalUnit & u) { return u.row_sens.size() == (size_t) M && row_mass(u.row_sens.data(), M) > 0.0; };
+    if (per_expert) {
+        for (int64_t e = 0; e < E; ++e) {
+            const auto & u = units[idxs[(size_t) e]];
+            curves[(size_t) e] = share_curve(usable(u) ? u.row_sens.data() : nullptr, M);
+        }
+    } else {
+        std::vector<std::vector<double>> wn((size_t) E, std::vector<double>((size_t) M, 1.0 / (double) M));
+        std::vector<double> agg((size_t) M, 0.0);
+        for (int64_t e = 0; e < E; ++e) {
+            const auto & u = units[idxs[(size_t) e]];
+            if (usable(u)) {
+                const double tot = row_mass(u.row_sens.data(), M);
+                for (int64_t r = 0; r < M; ++r) {
+                    const double x = u.row_sens[(size_t) r];
+                    wn[(size_t) e][(size_t) r] = (std::isfinite(x) && x > 0.0) ? x / tot : 0.0;
+                }
+            }
+            for (int64_t r = 0; r < M; ++r) agg[(size_t) r] += wn[(size_t) e][(size_t) r];
+        }
+        std::vector<int64_t> ord((size_t) M);
+        std::iota(ord.begin(), ord.end(), (int64_t) 0);
+        std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) { return agg[(size_t) a] > agg[(size_t) b]; });
+        for (int64_t e = 0; e < E; ++e) {
+            auto & c = curves[(size_t) e];
+            c.assign((size_t) M + 1u, 0.0);
+            double acc = 0.0;
+            for (int64_t m = 1; m <= M; ++m) {
+                acc += wn[(size_t) e][(size_t) ord[(size_t) (m - 1)]];
+                c[(size_t) m] = std::min(1.0, acc);
+            }
+            c[(size_t) M] = 1.0;
+        }
+    }
+
+    const uint64_t perm_total = (uint64_t) Mp * (uint64_t) (per_expert ? E : 1) * sizeof(int32_t);
+    const uint64_t perm_each  = perm_total / (uint64_t) E;
+    const uint64_t perm_rem   = perm_total - perm_each * (uint64_t) E;
+    const auto grid = hilo_split_grid(M, opts.hilo_grid_steps);
+    const auto & rungs = u0.allowed_rungs;
+    for (const auto & pr : hilo_rung_pairs(rungs, opts.hilo_non_adjacent_pairs)) {
+        const auto & rl = rungs[pr.first];
+        const auto & rh = rungs[pr.second];
+        for (int64_t m_hi : grid) {
+            const int64_t m_lo = Mp - m_hi;
+            if (!amp_is_type_compatible_for_shape(rh.type, K, m_hi, E) || !amp_is_type_compatible_for_shape(rl.type, K, m_lo, E)) continue;
+            const size_t bh = amp_exact_tensor_nbytes(rh.type, K, m_hi, 1);
+            const size_t bl = amp_exact_tensor_nbytes(rl.type, K, m_lo, 1);
+            if (bh == 0 || bl == 0) continue;
+            const uint64_t core = (uint64_t) bh + (uint64_t) bl;
+            GroupChoice gc;
+            gc.unit_types.assign((size_t) E, rh.type);
+            gc.unit_bytes.resize((size_t) E);
+            gc.unit_bpw.resize((size_t) E);
+            gc.unit_dist.resize((size_t) E);
+            gc.unit_hilo.resize((size_t) E);
+            for (int64_t e = 0; e < E; ++e) {
+                const auto & u = units[idxs[(size_t) e]];
+                const uint64_t nb = core + perm_each + (e == 0 ? perm_rem : 0u);
+                const double S = curves[(size_t) e][(size_t) std::min(m_hi, M)];
+                const double d = std::max(0.0, u.sens) * (S * rh.rel_mse + (1.0 - S) * rl.rel_mse);
+                gc.unit_bytes[(size_t) e] = nb;
+                gc.unit_bpw[(size_t) e]   = 8.0 * (double) nb / (double) std::max<uint64_t>(1u, u.n_params);
+                gc.unit_dist[(size_t) e]  = d;
+                UnitHilo h;
+                h.type_hi = rh.type; h.type_lo = rl.type; h.m_hi = m_hi; h.m_lo = m_lo; h.per_expert_perm = per_expert; h.sens_share = S;
+                gc.unit_hilo[(size_t) e] = h;
+                gc.bytes      += nb;
+                gc.distortion += d;
+            }
+            g.choices.push_back(std::move(gc));
+        }
+    }
+}
+
 } // namespace
+
+int64_t amp_hilo_packed_rows(int64_t M_logical) {
+    if (M_logical <= 0) return 0;
+    return ((M_logical + 15) / 16) * 16;
+}
+
+uint64_t amp_hilo_exact_bytes(ggml_type type_hi, ggml_type type_lo, int64_t K, int64_t M_logical, int64_t m_hi, int64_t E,
+                              bool per_expert_perm) {
+    const int64_t Mp = amp_hilo_packed_rows(M_logical);
+    if (K <= 0 || E <= 0 || Mp <= 0) return 0;
+    const int64_t m_lo = Mp - m_hi;
+    if (m_hi < 16 || m_lo < 16 || (m_hi % 16) != 0 || (m_lo % 16) != 0) return 0;
+    const size_t bh = amp_exact_tensor_nbytes(type_hi, K, m_hi, E);
+    const size_t bl = amp_exact_tensor_nbytes(type_lo, K, m_lo, E);
+    if (bh == 0 || bl == 0) return 0;
+    const uint64_t perm = (uint64_t) Mp * (uint64_t) (per_expert_perm ? E : 1) * sizeof(int32_t);
+    return (uint64_t) bh + (uint64_t) bl + perm;
+}
+
+double amp_hilo_sens_share(const std::vector<double> & row_sens, int64_t M, int64_t m_hi) {
+    if (M <= 0) return 0.0;
+    m_hi = std::clamp<int64_t>(m_hi, 0, M);
+    const std::vector<double> c = share_curve(row_sens.size() == (size_t) M ? row_sens.data() : nullptr, M);
+    return c[(size_t) m_hi];
+}
+
+std::string amp_hilo_choice_str(const AmpGlobalChoice & c) {
+    auto tname = [](ggml_type t) -> std::string {
+        if (t == GGML_TYPE_COUNT) return std::string("none");
+        const char * n = (t >= 0 && t < GGML_TYPE_COUNT) ? ggml_type_name(t) : nullptr;
+        return n ? std::string(n) : "type" + std::to_string((int) t);
+    };
+    if (!c.is_hilo) {
+        return tname(c.type);
+    }
+    return "hilo:" + tname(c.type_hi) + ":" + std::to_string(c.m_hi) + ":" + tname(c.type_lo);
+}
 
 std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow_sub4, bool allow_ai8h) {
     // Gaussian relative MSE anchored directly to measured 131K N(0,1) benchmarks (strictly monotonic in bpw).
@@ -345,6 +617,10 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
                 gc.unit_dist  = { dist };
                 g.choices.push_back(std::move(gc));
             }
+            // a per-expert unit (expert_idx >= 0) is a slice of a 3D tensor: its split must be shared, so no HiLo here
+            if (opts.enable_hilo && u.expert_idx < 0) {
+                add_hilo_singleton(g, u, opts);
+            }
             prune_pareto(g.choices);
             groups.push_back(std::move(g));
         }
@@ -428,6 +704,10 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
                     }
                 }
             }
+        }
+
+        if (opts.enable_hilo) {
+            add_hilo_moe_group(g, units, opts);
         }
 
         prune_pareto(g.choices);
@@ -606,6 +886,21 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
             c.bytes      = gc.unit_bytes[k];
             c.bpw        = gc.unit_bpw[k];
             c.distortion = gc.unit_dist[k];
+            if (k < gc.unit_hilo.size() && gc.unit_hilo[k].m_hi > 0) {
+                const UnitHilo & h = gc.unit_hilo[k];
+                c.is_hilo         = true;
+                c.type_hi         = h.type_hi;
+                c.type_lo         = h.type_lo;
+                c.m_hi            = h.m_hi;
+                c.m_lo            = h.m_lo;
+                c.per_expert_perm = h.per_expert_perm;
+                c.hi_sens_share   = h.sens_share;
+            } else {
+                c.type_hi = c.type;
+                c.type_lo = c.type;
+                c.m_hi    = units[ui].M;
+                c.m_lo    = 0;
+            }
             res.used_bytes       += c.bytes;
             res.total_distortion += c.distortion;
             res.choices[ui]       = std::move(c);

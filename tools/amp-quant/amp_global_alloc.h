@@ -44,6 +44,10 @@ struct AmpGlobalUnit {
     std::vector<AmpGlobalRung> allowed_rungs;
     // Optional exact byte counts parallel to allowed_rungs (if empty, computed from n_params * bpw / 8).
     std::vector<uint64_t>      rung_bytes;
+    // Optional per-row sensitivity for within-tensor HiLo splits: length M (2D / shared 3D map) or M * E expert-major
+    // ([e * M + r], whole-3D unit). Empty or any other length: uniform rows.
+    std::vector<double>        row_sens;
+    bool                       allow_hilo = true;
 };
 
 struct AmpGlobalAllocOptions {
@@ -56,6 +60,13 @@ struct AmpGlobalAllocOptions {
     bool     allow_ait5v                = true;  // Include GGML_TYPE_AIT5V_U2_512 (5.03125 bpw) rung
     bool     allow_sub4                 = true;  // Allow <4-bit rungs (AIT2/AIF25/AIT3/AIF35)
     bool     allow_ai8h                 = true;  // Allow AI8H (8.25 bpw) top rung
+    // Within-tensor HiLo row splits (<base>.hi / <base>.lo / <base>.row_perm): top rows in the higher rung, the rest in the
+    // lower one, so any fractional rate between two rungs is reachable.
+    bool     enable_hilo                = false;
+    int32_t  hilo_grid_steps            = 8;     // split fractions s / steps; <= 0: every 16-row boundary
+    int32_t  hilo_min_rows              = 32;    // smallest M eligible for a split
+    bool     hilo_per_expert_perm       = false; // 3D tensors: one row map per expert instead of one shared map
+    bool     hilo_non_adjacent_pairs    = false; // also pair rungs that are not neighbours in the ladder
 };
 
 struct AmpGlobalDomainAudit {
@@ -83,6 +94,14 @@ struct AmpGlobalChoice {
     uint64_t    bytes      = 0;
     double      bpw        = 0.0;
     double      distortion = 0.0;
+    // HiLo split (is_hilo): type == type_hi; otherwise type_hi == type_lo == type, m_hi = M, m_lo = 0.
+    bool        is_hilo         = false;
+    ggml_type   type_hi         = GGML_TYPE_COUNT;
+    ggml_type   type_lo         = GGML_TYPE_COUNT;
+    int64_t     m_hi            = 0;
+    int64_t     m_lo            = 0;     // packed rows of .lo (padding rows included)
+    bool        per_expert_perm = false;
+    double      hi_sens_share   = 0.0;   // S_hi: row-sensitivity share of the .hi rows
 };
 
 struct AmpGlobalAllocResult {
@@ -116,6 +135,17 @@ AmpDepthRebalAudit amp_apply_moe_depth_rebalance(
 AmpGlobalAllocResult amp_solve_global_lagrangian(
         const std::vector<AmpGlobalUnit> & units_in,
         const AmpGlobalAllocOptions & opts);
+
+// HiLo helpers. M_packed = M_logical rounded up to the 16-row slab.
+int64_t amp_hilo_packed_rows(int64_t M_logical);
+// Exact bytes of .hi + .lo + .row_perm (I32 [M_packed] or [M_packed, E]); 0 when a part is incompatible or the split
+// breaks the contract (m_hi, m_lo multiples of 16 and >= 16).
+uint64_t amp_hilo_exact_bytes(ggml_type type_hi, ggml_type type_lo, int64_t K, int64_t M_logical, int64_t m_hi, int64_t E,
+                              bool per_expert_perm);
+// Share of the total row sensitivity held by the top m_hi rows (uniform m_hi / M when row_sens is unusable).
+double amp_hilo_sens_share(const std::vector<double> & row_sens, int64_t M, int64_t m_hi);
+// "hilo:<type_hi>:<m_hi>:<type_lo>" for a HiLo choice, else the type name.
+std::string amp_hilo_choice_str(const AmpGlobalChoice & c);
 
 // 4. Sensitivity TSV I/O for Stage-1 / --scalar-sketch / fused Fisher workflow:
 //    Format per line: <tensor_name>\t<expert_idx>\t<domain_name>\t<sensitivity>

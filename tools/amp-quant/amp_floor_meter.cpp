@@ -66,6 +66,46 @@ double amp_floor_pct(ggml_type type) {
     return 100.0 * std::pow(10.0, -(6.0206 * f.bpw - f.sqnr_db) / 10.0);
 }
 
+bool amp_floor_is_hilo(const AmpFloorTensor & t) {
+    return t.type != GGML_TYPE_COUNT && t.type_lo != GGML_TYPE_COUNT && t.type_lo != t.type;
+}
+
+static double hilo_frac(const AmpFloorTensor & t) {
+    return std::isfinite(t.hi_frac) ? std::clamp(t.hi_frac, 0.0, 1.0) : 0.0;
+}
+
+double amp_floor_tensor_rel_mse(const AmpFloorTensor & t) {
+    if (!amp_floor_is_hilo(t)) return amp_floor_rel_mse(t.type);
+    const double S = (t.hi_sens_share >= 0.0 && std::isfinite(t.hi_sens_share)) ? std::min(1.0, t.hi_sens_share) : hilo_frac(t);
+    return S * amp_floor_rel_mse(t.type) + (1.0 - S) * amp_floor_rel_mse(t.type_lo);
+}
+
+double amp_floor_tensor_bpw(const AmpFloorTensor & t) {
+    if (t.bytes > 0.0 && t.params > 0.0) return 8.0 * t.bytes / t.params;
+    if (!amp_floor_is_hilo(t)) return amp_floor_fmt(t.type).bpw;
+    const double f = hilo_frac(t);
+    return f * amp_floor_fmt(t.type).bpw + (1.0 - f) * amp_floor_fmt(t.type_lo).bpw;
+}
+
+double amp_floor_tensor_pct(const AmpFloorTensor & t) {
+    if (!amp_floor_is_hilo(t)) return amp_floor_pct(t.type);
+    const double d = amp_floor_tensor_rel_mse(t);
+    return d > 0.0 ? 100.0 * std::pow(4.0, -amp_floor_tensor_bpw(t)) / d : 0.0;
+}
+
+static std::string floor_type_name(ggml_type t) {
+    if (t == GGML_TYPE_COUNT) return "none";
+    const char * n = (t >= 0 && t < GGML_TYPE_COUNT) ? ggml_type_name(t) : nullptr;
+    return n ? std::string(n) : "type" + std::to_string((int) t);
+}
+
+std::string amp_floor_type_str(const AmpFloorTensor & t) {
+    if (!amp_floor_is_hilo(t)) return floor_type_name(t.type);
+    char buf[160];
+    snprintf(buf, sizeof buf, "hilo(%s:%s@%d%%)", floor_type_name(t.type).c_str(), floor_type_name(t.type_lo).c_str(), (int) std::lround(100.0 * hilo_frac(t)));
+    return buf;
+}
+
 std::string amp_floor_group(const std::string & name) {
     if (name == "output.weight") return "output";
     if (name.rfind("token_embd", 0) == 0) return "token_embd";
@@ -184,7 +224,7 @@ AmpFloorReport amp_floor_meter(const std::vector<AmpFloorTensor> & tensors_in, c
             if (it == opts.sens_override.end()) it = opts.sens_override.find(t.group);
             t.sens = (it != opts.sens_override.end()) ? it->second : amp_floor_default_sens(t.group);
         }
-        if (t.bytes <= 0.0) t.bytes = t.params * amp_floor_fmt(t.type).bpw / 8.0;
+        if (t.bytes <= 0.0) t.bytes = t.params * amp_floor_tensor_bpw(t) / 8.0;
         rep.tensors.push_back(t);
     }
     const size_t n = rep.tensors.size();
@@ -193,7 +233,7 @@ AmpFloorReport amp_floor_meter(const std::vector<AmpFloorTensor> & tensors_in, c
     const double prac = std::pow(10.0, opts.practical_gap_db / 10.0);
     for (size_t i = 0; i < n; ++i) {
         const auto & t = rep.tensors[i];
-        rep.err[i] = t.sens * t.params * amp_floor_rel_mse(t.type);
+        rep.err[i] = t.sens * t.params * amp_floor_tensor_rel_mse(t);
         rep.total_err += rep.err[i];
         rep.params += t.params;
         rep.bytes += t.bytes;
@@ -230,9 +270,9 @@ AmpFloorReport amp_floor_meter(const std::vector<AmpFloorTensor> & tensors_in, c
         r.err    += rep.err[i];
         r.min_bpw = std::min(r.min_bpw, b);
         r.max_bpw = std::max(r.max_bpw, b);
-        g_pct_acc[t.group] += t.params * amp_floor_pct(t.type);
+        g_pct_acc[t.group] += t.params * amp_floor_tensor_pct(t);
         g_wf_acc[t.group]  += t.params * rep.wf_bpw[i];
-        gtypes[t.group][ggml_type_name(t.type)]++;
+        gtypes[t.group][amp_floor_type_str(t)]++;
     }
     for (auto & kv : g) {
         auto & r = kv.second;
@@ -336,8 +376,8 @@ void amp_floor_print(const AmpFloorReport & rep, FILE * out, bool per_tensor, co
         fprintf(out, "[%s] %-40s %-12s %7s %7s %8s %8s %7s\n", tag, "tensor", "type", "bpw", "%floor", "sens", "err%", "wf-bpw");
         for (size_t i = 0; i < rep.tensors.size(); ++i) {
             const auto & t = rep.tensors[i];
-            fprintf(out, "[%s] %-40s %-12s %7.3f %6.1f%% %8.3f %7.3f%% %7.2f\n", tag, t.name.c_str(), ggml_type_name(t.type),
-                    8.0 * t.bytes / t.params, amp_floor_pct(t.type), t.sens,
+            fprintf(out, "[%s] %-40s %-12s %7.3f %6.1f%% %8.3f %7.3f%% %7.2f\n", tag, t.name.c_str(), amp_floor_type_str(t).c_str(),
+                    8.0 * t.bytes / t.params, amp_floor_tensor_pct(t), t.sens,
                     rep.total_err > 0.0 ? 100.0 * rep.err[i] / rep.total_err : 0.0, rep.wf_bpw[i]);
         }
     }
