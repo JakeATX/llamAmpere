@@ -90,7 +90,7 @@ ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx,
     const ggml_tensor * V = dst->src[2];
     const size_t head = ggml_row_size(K->type, K->ne[0]);
     const size_t cell = head*K->ne[2];
-    if (bytes == 0 || !ggml_cuda_amp_attn_fits(ctx, dst) || K->ne[3] != 1 || K->nb[1] != cell || V->nb[1] != cell || K->nb[2] != head ||
+    if (bytes == 0 || !ggml_cuda_amp_attn_fits(ctx.device, dst) || K->ne[3] != 1 || K->nb[1] != cell || V->nb[1] != cell || K->nb[2] != head ||
             V->nb[2] != head) {
         return {};
     }
@@ -103,8 +103,8 @@ ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx,
     return { (const char *) K->data, (const char *) V->data, (uint32_t) (2*blocks*seg), 0, (uint32_t) seg, part*cell };
 }
 
-bool ggml_cuda_amp_attn_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
-    if (!amp_attn_on(ggml_cuda_info().devices[ctx.device].cc)) {
+bool ggml_cuda_amp_attn_fits(const int device, const ggml_tensor * dst) {
+    if (!amp_attn_on(ggml_cuda_info().devices[device].cc)) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
@@ -174,7 +174,7 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const amp_attn_q_norm qn = t_amp_attn_q_norm;
     t_amp_attn_q_norm = {};
     GGML_ASSERT(qn.q == nullptr || (qn.q == dst->src[0]->data && dst->src[0]->ne[3] == 1));
-    if (!ggml_cuda_amp_attn_fits(ctx, dst)) {
+    if (!ggml_cuda_amp_attn_fits(ctx.device, dst)) {
         GGML_ASSERT(qn.q == nullptr && "the query misses its norm");
         return false;
     }

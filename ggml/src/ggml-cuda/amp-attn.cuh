@@ -12,8 +12,8 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt);
 // what the launch of dst brings into the L2 cache for the next one, if it is ggml_cuda_amp_attn_try that runs dst
 void ggml_cuda_amp_attn_prefetch(const ggml_tensor * dst, const ggml_cuda_amp_pf & pf);
-// whether ggml_cuda_amp_attn_try takes this node
-bool ggml_cuda_amp_attn_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+// whether ggml_cuda_amp_attn_try takes this node (its mask may be a descriptor without data)
+bool ggml_cuda_amp_attn_fits(const int device, const ggml_tensor * dst);
 ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, size_t bytes);
 // The query whose first value is at q was left without its 1/rms (ggml_cuda_amp_qkv_item::norm == 2): the attention launch that reads it applies it
 void ggml_cuda_amp_attn_q_norm(const void * q, float eps);

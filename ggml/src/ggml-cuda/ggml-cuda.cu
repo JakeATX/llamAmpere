@@ -21917,7 +21917,7 @@ static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, con
             return false;
         }
     }
-    return readers == 1 && fa->src[0]->ne[3] == 1 && fa->src[0]->ne[2]*m.rope.n_dims == q->w->ne[1] && ggml_cuda_amp_attn_fits(ctx, fa);
+    return readers == 1 && fa->src[0]->ne[3] == 1 && fa->src[0]->ne[2]*m.rope.n_dims == q->w->ne[1] && ggml_cuda_amp_attn_fits(ctx.device, fa);
 }
 
 // at least min_n MUL_MATs on one activation from node i on, with what follows them
