@@ -54,6 +54,11 @@ common_sampler_prep_perf common_sampler_get_prep_perf(const struct common_sample
 // k <= 128 (std::partial_sort over the full array, equal logits included), without building the n-entry array.
 void common_sampler_topk_exact(const float * logits, int32_t n, int32_t k, std::vector<llama_token_data> & out);
 
+// fork: the candidates {id, logit, 0} that llama_sampler_min_p keeps of n logits, in id order, without building the n-entry array.
+// For 0 < p <= 1 it returns the largest logit, and keeps nothing only if every logit is -inf or NaN.
+// If nothing is kept, use the full candidate array.
+float common_sampler_min_p_exact(const float * logits, int32_t n, float p, std::vector<llama_token_data> & out);
+
 // Only repeated -INFINITY bans preserve full-vocabulary and compact-candidate semantics for duplicate ids.
 bool common_sampler_topk_biases_supported(const std::vector<llama_logit_bias> & biases);
 
