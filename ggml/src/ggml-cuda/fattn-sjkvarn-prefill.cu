@@ -12,7 +12,10 @@
 #include "qsa-resident-clock.cuh"
 #include "sjkvarn-lowbits.cuh"
 #include "sjkvarn-seal.cuh"
+#include "ggml-defaults.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 
 bool ggml_cuda_sj_kvarn_gqa12_enabled();
@@ -143,15 +146,37 @@ static size_t fattn_sj_kvarn_prefill_budget() {
     return budget;
 }
 
-// 4/4 past about 200K cells: one KV head's expanded K/V, int8 K and output no longer fit 256 MiB. The node then ran in chunks of the KV axis on
-// the F16 kernel. With the default budget the scratch may grow to what one head and its partial sums need, up to this limit (one head: about 290K
-// cells, 256 wide, 2048 queries); it lies in the compute buffer, so the fit counts it. GGML_SJKVARN_PREFILL_MIB set, or GGML_SJKVARN_PREFILL_ONE_HEAD=0: as before.
-static size_t fattn_sj_kvarn_prefill_one_head_limit() {
-    static const size_t limit = [] {
-        const char * e = getenv("GGML_SJKVARN_PREFILL_ONE_HEAD");
-        return getenv("GGML_SJKVARN_PREFILL_MIB") != nullptr || (e ? atoi(e) == 0 : ggml_defaults_legacy()) ? size_t(0) : size_t(384) << 20;
+// [#276] 4/4 past about 200K cells: one KV head's expanded K/V, int8 K and output no longer fit 256 MiB, and KV chunks run the F16 kernel. With the
+// default budget the scratch may grow to what one head and its partial sums need, up to this cap (one head: about 290K cells, 256 wide, 2048
+// queries). Deterministic per device (total VRAM, never free VRAM): on cards under 20 GiB, with GGML_SJKVARN_PREFILL_MIB set, or with
+// LLAMA_DEFAULTS=legacy the cap is 0 (off: KV chunks). GGML_SJKVARN_PREFILL_SOLO_MIB=<MiB> sets it on any card (0 = off).
+static size_t fattn_sj_kvarn_prefill_solo_cap(const int device) {
+    static const long env = [] {
+        const char * value = getenv("GGML_SJKVARN_PREFILL_SOLO_MIB");
+        if (value == nullptr || *value == '\0') {
+            return -1L;
+        }
+        char * end = nullptr;
+        const long mib = strtol(value, &end, 10);
+        return end == value || *end != '\0' || mib < 0 || mib > 16384 ? -1L : mib;
     }();
-    return limit;
+    if (env >= 0) {
+        return size_t(env) << 20;
+    }
+    static const bool auto_on = getenv("GGML_SJKVARN_PREFILL_MIB") == nullptr && !ggml_defaults_legacy();
+    static const std::array<size_t, GGML_CUDA_MAX_DEVICES> vram = [] {
+        std::array<size_t, GGML_CUDA_MAX_DEVICES> v = {};
+        const ggml_cuda_device_info & info = ggml_cuda_info();
+        for (int id = 0; id < info.device_count && id < GGML_CUDA_MAX_DEVICES; ++id) {
+            cudaDeviceProp prop;
+            if (cudaGetDeviceProperties(&prop, info.devices[id].physical_device) == cudaSuccess) {
+                v[id] = prop.totalGlobalMem/std::max(1, info.devices[id].physical_share_count);
+            }
+        }
+        return v;
+    }();
+    const bool big = device >= 0 && device < GGML_CUDA_MAX_DEVICES && vram[device] >= (size_t(20) << 30);
+    return auto_on && big ? size_t(384) << 20 : 0;
 }
 
 // [TRPF] 2/3-bit trellis bodies (3/3, 3/2, 2/2 with body type I16) take the same expand-once path: the body records are
@@ -232,8 +257,9 @@ struct fattn_sj_kvarn_prefill_plan {
     size_t reserve          = 0;     // 4/4: the most scratch any n_kv up to this one can ask for
 };
 
-static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc, const ggml_tensor * dst) {
+static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int device, const ggml_tensor * dst) {
     fattn_sj_kvarn_prefill_plan p;
+    const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -287,7 +313,7 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
     const size_t i8qk_bytes_per_head = i8qk ? kv_elements_per_head : 0; // int8 K
     if (!trellis && budget > 0) {
         // the reserve covers every shorter n_kv of the context too: past the limit it stays at the limit
-        const size_t one_head = kv_bytes_per_head + output_bytes_per_head + i8qk_bytes_per_head + 256, limit = fattn_sj_kvarn_prefill_one_head_limit();
+        const size_t one_head = kv_bytes_per_head + output_bytes_per_head + i8qk_bytes_per_head + 256, limit = fattn_sj_kvarn_prefill_solo_cap(device);
         // the query heads of one KV head fill the card poorly: with room for up to 5 sets of partial sums their rows are split by keys
         const size_t parts = i8qk ? 5*size_t(Q->ne[1])*gqa*(256*sizeof(float) + sizeof(float2)) + 128 : 0;
         p.reserve = std::max(budget, std::min(one_head + parts, limit));
@@ -310,10 +336,11 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
         const int v = value ? atoi(value) : 0;
         return v >= 256 && v % 256 == 0 ? v : 0;
     }();
-    // partial launch uses ncols2 = 8 (early_v = false); padded GQA heads read sinks past dst->src[4]
+    // partial launch uses ncols2 = 8 (early_v = false); padded GQA heads read sinks past dst->src[4]. A GQA ratio that is a
+    // multiple of 8 (16, 24, 32) splits into whole 8-head tiles of one KV head: no padded head, sinks stay in range.
     const bool chunk_ok = !lse && kv_chunks && dst->src[3] != nullptr && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1 &&
-            Q->ne[2] % K->ne[2] == 0 && (gqa <= 8 || (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled())) &&
-            (dst->src[4] == nullptr || gqa == 8) && ggml_is_contiguous(dst);
+            Q->ne[2] % K->ne[2] == 0 && (gqa <= 8 || gqa % 8 == 0 || (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled())) &&
+            (dst->src[4] == nullptr || gqa % 8 == 0) && ggml_is_contiguous(dst);
     // [TRPF] KV chunks: K/V chunk (all heads) + one launch's partials + metas + the running (max, sum) per row
     auto make_chunked = [&]() {
         const size_t n_head = Q->ne[2];
@@ -395,11 +422,12 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
 
 // Bytes to reserve behind dst in the compute buffer for the expand scratch: dst padded to 128, then an upper bound on
 // the scratch of every n_kv' <= this graph's n_kv (the allocator sizes each graph with its own dst). Ungrouped
-// scratch is n_head_kv * f16 K+V bytes <= budget; grouped scratch is heads_per_group * (f16 K+V + output) <= budget.
+// scratch is n_head_kv * f16 K+V bytes <= budget; grouped scratch is heads_per_group * (f16 K+V + output) <= budget,
+// where the budget of a 4/4 node goes up to the solo cap when one head needs it (reserve).
 // Returns 0 when the prefill expand does not apply. Before 2026-09-27 this scratch came from the CUDA VMM pool,
 // which never shrinks, so it stayed resident beside the compute buffer.
 size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(const int device, const ggml_tensor * dst) {
-    const fattn_sj_kvarn_prefill_plan p = fattn_sj_kvarn_prefill_make_plan(ggml_cuda_info().devices[device].cc, dst);
+    const fattn_sj_kvarn_prefill_plan p = fattn_sj_kvarn_prefill_make_plan(device, dst);
     if (!p.ok) {
         return 0;
     }
@@ -413,7 +441,7 @@ size_t ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(const int device, co
 // [TRPF] host predicate for the low-bit dispatch: true when the executor below will take this node (a fused-rotation
 // node is planned like its unflagged copy, so the caller can route it through the separate rotation passes first).
 bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill_applies(const int device, const ggml_tensor * dst) {
-    return fattn_sj_kvarn_prefill_make_plan(ggml_cuda_info().devices[device].cc, dst).ok;
+    return fattn_sj_kvarn_prefill_make_plan(device, dst).ok;
 }
 
 // K and V are plain F16 here: without the slots that describe the packed cache this is an ordinary attention node
@@ -429,7 +457,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     const int n_kv = ggml_get_op_params_i32(dst, 6);
-    const fattn_sj_kvarn_prefill_plan plan = fattn_sj_kvarn_prefill_make_plan(ggml_cuda_info().devices[ctx.device].cc, dst);
+    const fattn_sj_kvarn_prefill_plan plan = fattn_sj_kvarn_prefill_make_plan(ctx.device, dst);
     const auto * master = ggml_cuda_qsa_clock_strip_master_map(ctx, dst->src[5]);
     if (!plan.ok) {
         GGML_ASSERT(sj_kvarn_lowbits::strip_master_prefill_fallback_safe(master != nullptr, Q->ne[1]));
@@ -791,8 +819,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const fattn_sj_kvarn_prefill_plan plan = fattn_sj_kvarn_prefill_make_plan(cc, dst);
+    const fattn_sj_kvarn_prefill_plan plan = fattn_sj_kvarn_prefill_make_plan(ctx.device, dst);
     if (!plan.ok || plan.chunked || plan.master_bytes || fattn_sj_kvarn_prefill_trellis(dst) ||
             ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || Q->nb[0] != sizeof(float) ||
             mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[3] != 1 || (mask->ne[2] != 1 && mask->ne[2] != Q->ne[2]) ||
