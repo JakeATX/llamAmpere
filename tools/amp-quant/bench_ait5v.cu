@@ -506,6 +506,124 @@ static size_t count_diff(const std::vector<float> & a, const std::vector<float> 
     return bad;
 }
 
+// The pre-SMEM-staging k_ait5v_prep_q8 (flattened job index, lane*8 float4 pair loads), kept as the bit-exact
+// reference. __fdividef is the div.approx.ftz the -use_fast_math ggml-cuda build emits (they differ only for denormals).
+__constant__ static const uint32_t c_ref_sign_bits[8] = {
+    0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced2a1bu,
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au
+};
+
+static __global__ void __launch_bounds__(128) k_prep_q8_ref(
+        const float * __restrict__ X, int8_t * __restrict__ Xq, float * __restrict__ Xd, float * __restrict__ Xs,
+        int64_t N, int64_t K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t n_h256 = K >> 8;
+    const int64_t job = (int64_t) blockIdx.x * 4 + warp;
+    if (job >= N * n_h256) {
+        return;
+    }
+    const int64_t tok = job / n_h256;
+    const int64_t hb  = job % n_h256;
+
+    const float * xp = X + tok * K + (hb << 8) + (lane << 3);
+    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(xp));
+    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(xp + 4));
+
+    const uint32_t sw = c_ref_sign_bits[lane >> 2];
+    const int sb = (lane & 3) << 3;
+    constexpr float nrm = 0.0625f;
+    const float f[8] = { f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w };
+    float v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[k] = f[k] * (((sw >> (sb + k)) & 1u) ? -nrm : nrm);
+    }
+#pragma unroll
+    for (int h = 1; h <= 4; h <<= 1) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if ((k & h) == 0) {
+                const float t0 = v[k] + v[k + h];
+                const float t1 = v[k] - v[k + h];
+                v[k] = t0;
+                v[k + h] = t1;
+            }
+        }
+    }
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[k], mask);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+        fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+    }
+    const float d_x   = amax * (1.0f / 127.0f);
+    const float inv_s = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
+    uint32_t p[2] = { 0, 0 };
+    int sum_q = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int q = max(-127, min(127, __float2int_rn(v[k] * inv_s)));
+        sum_q += q;
+        p[k >> 2] |= ((uint32_t) (uint8_t) (int8_t) q) << ((k & 3) * 8);
+    }
+    *reinterpret_cast<uint2 *>(Xq + tok * K + (hb << 8) + (lane << 3)) = make_uint2(p[0], p[1]);
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, mask);
+    }
+    if (lane == 0) {
+        Xd[job] = d_x;
+        Xs[job] = (float) sum_q * d_x;
+    }
+}
+
+static void prep_q8_ref(const float * X, int64_t N, int64_t K, int8_t * Xq, float * Xd, float * Xs) {
+    const int64_t jobs = N * (K >> 8);
+    k_prep_q8_ref<<<(unsigned) ((jobs + 3) / 4), 128>>>(X, Xq, Xd, Xs, N, K);
+}
+
+// prep output vs the reference kernel, bit for bit; token 0 is all zeros (amax = 0) and the last token is scaled by 1e4
+static bool check_prep_exact(int64_t N, int64_t K, bool adversarial, std::mt19937 & rng) {
+    std::vector<float> xh = random_x(N, K, adversarial, rng);
+    std::fill(xh.begin(), xh.begin() + K, 0.0f);
+    if (N > 1) {
+        for (int64_t i = (N - 1) * K; i < N * K; ++i) xh[(size_t) i] *= 1e4f;
+    }
+    const size_t nq = (size_t) N * (size_t) K, nd = (size_t) N * (size_t) (K / 256);
+    dev_act a(xh, N, K);
+    int8_t * Xq = nullptr;
+    float * Xd = nullptr, * Xs = nullptr;
+    check_cuda(cudaMalloc(&Xq, nq), "prep ref Xq");
+    check_cuda(cudaMalloc(&Xd, nd * sizeof(float)), "prep ref Xd");
+    check_cuda(cudaMalloc(&Xs, nd * sizeof(float)), "prep ref Xs");
+    prep_q8_ref(a.X, N, K, Xq, Xd, Xs);
+    check_cuda(cudaGetLastError(), "prep ref launch");
+    std::vector<int8_t> q0(nq), q1(nq);
+    check_cuda(cudaDeviceSynchronize(), "prep sync");
+    check_cuda(cudaMemcpy(q0.data(), Xq, nq, cudaMemcpyDeviceToHost), "prep q0");
+    check_cuda(cudaMemcpy(q1.data(), a.Xq, nq, cudaMemcpyDeviceToHost), "prep q1");
+    size_t bad_q = 0;
+    for (size_t i = 0; i < nq; ++i) bad_q += q0[i] != q1[i];
+    const size_t bad_d = count_diff(from_dev(Xd, nd), from_dev(a.Xd, nd));
+    const size_t bad_s = count_diff(from_dev(Xs, nd), from_dev(a.Xs, nd));
+    const bool ok = bad_q == 0 && bad_d == 0 && bad_s == 0;
+    printf("  prep_q8 vs reference N=%-5lld K=%-5lld %s | Xq %zu, Xd %zu, Xs %zu differ %s\n",
+           (long long) N, (long long) K, adversarial ? "(adversarial)" : "(normal)     ", bad_q, bad_d, bad_s, ok ? "PASS" : "FAIL");
+    cudaFree(Xq); cudaFree(Xd); cudaFree(Xs);
+    return ok;
+}
+
 static bool check_igemm_exact(int64_t M, int64_t K, int64_t N, bool adversarial, size_t d_bytes, std::mt19937 & rng) {
     const std::vector<uint8_t> Wh = random_ait5v(M, K, rng);
     uint8_t * W = to_dev(Wh);
@@ -843,6 +961,12 @@ int main(int argc, char ** argv) {
         std::mt19937 xr(9090u);
         bool ok = true;
         const size_t big = (size_t) 48 << 20;
+        ok &= check_prep_exact(1, 256, false, xr);
+        ok &= check_prep_exact(3, 6656, false, xr);
+        ok &= check_prep_exact(17, 4096, true, xr);
+        ok &= check_prep_exact(2048, 6656, false, xr);
+        ok &= check_prep_exact(2048, 19968, false, xr);
+        ok &= check_prep_exact(70000, 256, false, xr);   // > 65535 tokens: chunked launch
         for (int64_t n : { 17LL, 32LL, 64LL, 128LL, 137LL, 256LL, 513LL, 2048LL }) {
             ok &= check_igemm_exact(1040, 2048, n, false, big, xr);
         }
@@ -946,7 +1070,7 @@ int main(int argc, char ** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // [4b] IGEMM vs k_ait5v_prefill_imma break-even sweep (tunes GGML_CUDA_AIT5V_IGEMM_MIN_N, default 256)
+    // [4b] IGEMM vs k_ait5v_prefill_imma break-even sweep (tunes GGML_CUDA_AIT5V_IGEMM_MIN_N, default 512)
     // -------------------------------------------------------------------------
     printf("\n[4b] IGEMM (strip decode + IMMA GEMM) vs prefill_imma, kernel only:\n");
     for (const Shape & sh : { Shape{ 19968, 6656 }, Shape{ 6656, 19968 }, Shape{ 4096, 6656 }, Shape{ 6656, 4096 } }) {
@@ -979,6 +1103,27 @@ int main(int argc, char ** argv) {
                    100.0 * (imma_ms - ig_ms) / imma_ms, ig_ms < imma_ms ? "<- igemm wins" : "");
         }
         cudaFree(d_W); cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs); cudaFree(d_Y); cudaFree(d_D);
+    }
+
+    // -------------------------------------------------------------------------
+    // [4c] Activation prep (H256 WHT + INT8) vs the reference kernel, N = 2048
+    // -------------------------------------------------------------------------
+    printf("\n[4c] prep_q8 (N=2048), kernel only:\n");
+    for (int64_t K : { 4096LL, 6656LL, 19968LL }) {
+        const int64_t N = 2048, nd = N * (K / 256);
+        float * d_X = nullptr, * d_Xd = nullptr, * d_Xs = nullptr;
+        int8_t * d_Xq = nullptr;
+        check_cuda(cudaMalloc(&d_X, (size_t) (N * K) * sizeof(float)), "4c X");
+        check_cuda(cudaMemset(d_X, 0, (size_t) (N * K) * sizeof(float)), "4c X set");
+        check_cuda(cudaMalloc(&d_Xq, (size_t) (N * K)), "4c Xq");
+        check_cuda(cudaMalloc(&d_Xd, (size_t) nd * sizeof(float)), "4c Xd");
+        check_cuda(cudaMalloc(&d_Xs, (size_t) nd * sizeof(float)), "4c Xs");
+        const double ref_ms = time_ms([&] { prep_q8_ref(d_X, N, K, d_Xq, d_Xd, d_Xs); }, 5, 50);
+        const double new_ms = time_ms([&] { ggml_cuda_ait5v_prep_q8(d_X, N, K, d_Xq, d_Xd, d_Xs, nullptr); }, 5, 50);
+        const double bytes = (double) (N * K) * 5.0 + (double) nd * 8.0;
+        printf("  K=%-5lld | reference %.3f ms (%.0f GB/s) | new %.3f ms (%.0f GB/s) %+.1f%%\n",
+               (long long) K, ref_ms, bytes / (ref_ms * 1e6), new_ms, bytes / (new_ms * 1e6), 100.0 * (ref_ms - new_ms) / ref_ms);
+        cudaFree(d_X); cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs);
     }
 
     // -------------------------------------------------------------------------

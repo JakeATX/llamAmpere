@@ -15,6 +15,7 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -49,26 +50,39 @@ namespace ait5v_kern {
 // =================================================================================================
 // 1. Exact FP32 Rotated Activation Prep Kernel (H256 WHT + INT8 + exact FP32 d_x and s_x = sum*d_x)
 // =================================================================================================
+constexpr int PREP_WARPS  = 4;
+constexpr int PREP_SMEM_W = 256 + 8*4; // one H256 per warp, 4 pad floats after every 32
+
+// grid (ceil(n_h256 / 4), tokens): warp w of block (x, y) preps H256 x*4 + w of token y. Lane l butterflies elements
+// 8l..8l+7 as before, but the H256 is read with coalesced float4 loads (4l, 128 + 4l) and re-laid out through SMEM;
+// the pad makes both the 16-B stores and the 16-B lane*8 loads bank-conflict-free.
 static __global__ void __launch_bounds__(128) k_ait5v_prep_q8(
         const float * __restrict__ X,
         int8_t * __restrict__ Xq,
         float * __restrict__ Xd,
         float * __restrict__ Xs,
-        int64_t N,
-        int64_t K) {
+        int K) {
+    __shared__ __align__(16) float sx[PREP_WARPS][PREP_SMEM_W];
+
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int64_t n_h256 = K >> 8;
-    const int64_t job = (int64_t) blockIdx.x * 4 + warp;
-    if (job >= N * n_h256) {
+    const int n_h256 = K >> 8;
+    const int hb = blockIdx.x * PREP_WARPS + warp;
+    if (hb >= n_h256) {
         return;
     }
-    const int64_t tok = job / n_h256;
-    const int64_t hb  = job % n_h256;
+    const int64_t row = (int64_t) blockIdx.y * K + (hb << 8);
+    const int64_t job = (int64_t) blockIdx.y * n_h256 + hb;
 
-    const float * xp = X + tok * K + (hb << 8) + (lane << 3);
-    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(xp));
-    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(xp + 4));
+    float * s = sx[warp];
+    const int s_st = (lane << 2) + ((lane >> 3) << 2);
+    const int s_ld = (lane << 3) + ((lane >> 2) << 2);
+    const float4 * xp = reinterpret_cast<const float4 *>(X + row);
+    *reinterpret_cast<float4 *>(s + s_st)              = __ldg(xp + lane);
+    *reinterpret_cast<float4 *>(s + (128 + 16) + s_st) = __ldg(xp + 32 + lane);
+    __syncwarp();
+    const float4 f0 = *reinterpret_cast<const float4 *>(s + s_ld);
+    const float4 f1 = *reinterpret_cast<const float4 *>(s + s_ld + 4);
 
     const uint32_t sw = c_sign_bits[lane >> 2];
     const int sb = (lane & 3) << 3;
@@ -142,7 +156,7 @@ static __global__ void __launch_bounds__(128) k_ait5v_prep_q8(
         | (((uint32_t)(uint8_t)(int8_t) q[6]) << 16)
         | (((uint32_t)(uint8_t)(int8_t) q[7]) << 24);
 
-    *reinterpret_cast<uint2 *>(Xq + tok * K + (hb << 8) + (lane << 3)) = make_uint2(p0, p1);
+    *reinterpret_cast<uint2 *>(Xq + row + (lane << 3)) = make_uint2(p0, p1);
 
 #pragma unroll
     for (int mask = 16; mask >= 1; mask >>= 1) {
@@ -764,9 +778,14 @@ void ggml_cuda_ait5v_prep_q8(
         const float * X, int64_t N, int64_t K,
         int8_t * Xq, float * Xd, float * Xs,
         cudaStream_t stream) {
-    const int64_t jobs = N * (K >> 8);
-    const int grid = (int) ((jobs + 3) / 4);
-    ait5v_kern::k_ait5v_prep_q8<<<grid, 128, 0, stream>>>(X, Xq, Xd, Xs, N, K);
+    using namespace ait5v_kern;
+    const int64_t n_h256 = K >> 8;
+    GGML_ASSERT(K <= INT_MAX);
+    const int64_t max_y = 65535;
+    for (int64_t t0 = 0; t0 < N && n_h256 > 0; t0 += max_y) {
+        const dim3 grid((unsigned) ((n_h256 + PREP_WARPS - 1) / PREP_WARPS), (unsigned) std::min(N - t0, max_y));
+        k_ait5v_prep_q8<<<grid, 32*PREP_WARPS, 0, stream>>>(X + t0*K, Xq + t0*K, Xd + t0*n_h256, Xs + t0*n_h256, (int) K);
+    }
 }
 
 void ggml_cuda_ait5v_mul_mat_raw(
