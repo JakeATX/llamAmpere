@@ -23116,8 +23116,8 @@ static int ggml_cuda_try_amp_sjp_rows(ggml_backend_cuda_context & ctx, const ggm
     ggml_cuda_amp_sjp_rows run[2];
     int end[2], n = 0;
     for (int first = i; n < 2; ) {
-        while (n > 0 && first < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[first]) && cgraph->nodes[first]->src[0] == run[0].store) {
-            ++first; // views of the row just written
+        while (n > 0 && first < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[first])) {
+            ++first; // views of the row just written; with several streams the other cache as one matrix
         }
         int last = first;
         while (last < cgraph->n_nodes && last < first + 14 && cgraph->nodes[last]->op != GGML_OP_SET_ROWS) {

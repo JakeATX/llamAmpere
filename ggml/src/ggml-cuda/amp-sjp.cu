@@ -260,8 +260,8 @@ bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda
         ggml_cuda_kernel_launch(amp_sjp_few_kernel, amp_sjp_lp(a.n, ctx.stream()), a);
     }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
-    if (!logged[T < 128].test_and_set(std::memory_order_relaxed)) {
+    static std::atomic_flag logged[3] = {}; // prompts, one of the two alone, both
+    if (!logged[T < 128 ? n : 0].test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_SJP_ROWS] %s into an SJ-KVaRN 4/4 cache in one launch%s (first: %d heads, %d tokens, bias %d, norm %d, rope %d, %s rows); "
                 "GGML_CUDA_AMP_SJP_ROWS=0 turns it off\n", n == 2 ? "keys and values" : "keys or values", T < 128 ? "" : ", a prompt", run[0].H, T, run[0].bias != nullptr,
                 run[0].gamma != nullptr, run[0].rope != nullptr, ggml_type_name(run[0].store->type));

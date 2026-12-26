@@ -416,6 +416,11 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "mlp", t, 1280, 6144, 0, false, t, 0, 0, 2, 1024 });
         out.push_back({ "mlp", t, 2048, 4864, 0, true, t == GGML_TYPE_IQ4_XS ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0, 0, 0, 0, 700 });
     }
+    // K and V of one token per stream: the cache of all streams as one matrix stands between the two writes
+    for (int hkv : { 0, 256 }) {
+        out.push_back({ "rows", GGML_TYPE_Q4_K, 1024, 4, GGML_ROPE_TYPE_NEOX, false, GGML_TYPE_COUNT, hkv, hkv ? 256 : 0, 0, 4, 4, 128, GGML_TYPE_Q8_0 });
+        out.push_back({ "rows", GGML_TYPE_Q6_K, 1024, 2, GGML_ROPE_TYPE_NORMAL, false, GGML_TYPE_COUNT, hkv, hkv ? 256 : 0, 0, 2, 2, 0, GGML_TYPE_F16 });
+    }
     return out;
 }
 
@@ -566,7 +571,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             pv[i] = (int32_t) (1000 + i % T - 7*(i/T)); // other positions on every axis
         }
         for (int64_t i = 0; i < T; ++i) {
-            iv[i] = (i <= 5 ? 5 : 5 + cells) - i; // from cell 5 down, then from the last one down
+            iv[i] = (i <= 5 ? 5 : 5 + cells) - i + (i % c.streams)*cells; // from cell 5 down, then from the last one down
         }
         inits.push_back({ pos, std::vector<char>((const char *) pv.data(), (const char *) (pv.data() + T*axes)) });
         inits.push_back({ idx, std::vector<char>((const char *) iv.data(), (const char *) (iv.data() + T)) });
@@ -592,10 +597,11 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             ggml_build_forward_expand(gf, r[i]);
         }
         for (int i = 0; i < 2; ++i) {
-            ggml_tensor * cache = ggml_new_tensor_2d(cw, exact ? GGML_TYPE_F32 : c.cache, D*H, cells);
+            ggml_tensor * cache = ggml_new_tensor_3d(cw, exact ? GGML_TYPE_F32 : c.cache, D*H, cells, c.streams);
             inits.push_back({ cache, std::vector<char>(ggml_nbytes(cache), 0) });
             kv.push_back(cache);
-            ggml_build_forward_expand(gf, ggml_set_rows(cg, cache, ggml_view_2d(cg, r[i], D*H, T, r[i]->nb[2], 0), idx));
+            ggml_tensor * all = c.streams > 1 ? ggml_reshape_2d(cg, cache, D*H, cells*c.streams) : cache;
+            ggml_build_forward_expand(gf, ggml_set_rows(cg, all, ggml_view_2d(cg, r[i], D*H, T, r[i]->nb[2], 0), idx));
         }
     } else if (c.kind == "attn" || c.kind == "kvq") {
         const int64_t D = c.K, H = (int64_t) c.hkv*c.r, n = c.rows, S = c.streams;
