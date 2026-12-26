@@ -7529,9 +7529,10 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 }
 
 bool llama_kv_cache::kv_rows_supported() const {
-    // the fork's KV paths have no kv_rows support: the SJ-KVaRN sealed body/ring layout, the block-streamed KV buffer
-    // and the TurboQuant/TQ K/V types (whose FA paths take n_kv contiguous cells); 0 rows keeps the dense mask
-    if (sj_kvarn.enabled() || get_sj_src() != nullptr || kv_stream_runtime.runtime != nullptr) {
+    // the fork's KV paths have no kv_rows support: indexer caches never attend via kv_rows, SWA caches with attention
+    // sinks cannot filter strictly by pos >= p_min without dropping [0, n_swa_sink), and SJ-KVaRN / block KV streaming /
+    // TurboQuant K/V paths take contiguous n_kv cells; 0 rows keeps the dense mask.
+    if (is_indexer || n_swa_sink > 0 || sj_kvarn.enabled() || get_sj_src() != nullptr || kv_stream_runtime.runtime != nullptr) {
         return false;
     }
     auto is_turbo = [](ggml_type t) {

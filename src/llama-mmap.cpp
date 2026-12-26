@@ -1052,6 +1052,26 @@ struct llama_mmap::impl {
         live_ranges = std::move(res);
         if (live_ranges.empty()) {
             release_view();
+        } else if (addr != nullptr && llama_mlock::total_locked_bytes() == 0) {
+            static const bool win_unlock_on = []() {
+                const char * e = getenv("LLAMA_MMAP_WIN_UNLOCK");
+                return !(e && e[0] != '\0' && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "off") == 0));
+            }();
+            if (win_unlock_on) {
+                // Trim unlocked clean file-backed pages from the process working set to the standby list
+                // (mirrors Linux munmap/MADV_DONTNEED when parts of the GGUF mapping remain live on CPU).
+                // Keep boundary pages intact so neighboring tensors sharing a page are unaffected.
+                SYSTEM_INFO si;
+                GetSystemInfo(&si);
+                const size_t page = si.dwPageSize > 0 ? (size_t) si.dwPageSize : 4096u;
+                const size_t f_clamped = std::min(first, size);
+                const size_t l_clamped = std::min(last, size);
+                const size_t lo = (f_clamped + page - 1) & ~(page - 1);
+                const size_t hi = l_clamped & ~(page - 1);
+                if (hi > lo) {
+                    (void) VirtualUnlock((uint8_t *) addr + lo, hi - lo);
+                }
+            }
         }
     }
 
