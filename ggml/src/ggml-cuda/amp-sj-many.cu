@@ -35,7 +35,7 @@ struct amp_sjm {
     static constexpr int TURNS = SIDES*NJ*RT > 24 ? 1 : 2;
     static constexpr int SLOT  = ROWS*QROW;           // [TURNS][W][NJ][32] float4: scores on their way through the team
     static constexpr int SCALE = SLOT + (PAIR ? 0 : TURNS*W*NJ*512); // records: [W] scales and zero points of K, twice the scales of V, for 128 channels
-    static constexpr int SCALE_BYTES = 6*256;
+    static constexpr int SCALE_BYTES = 9*256;
     static constexpr int CROW  = 34*(D/32);           // bytes of a head of one q8_0 cell
     static constexpr int RAW   = SCALE;               // rows: [CT] K and V of 16 cells
     static constexpr int END   = SCALE + (W*SCALE_BYTES > CT*32*CROW ? W*SCALE_BYTES : CT*32*CROW);
@@ -93,21 +93,43 @@ struct amp_sjm_warp { // where a warp stands
     uint32_t sq; // the queries in shared memory, those channels
 };
 
-// product i of the scores: the left factor K[cells][16 channels], the right one from shared memory
+// The queries of product i as its right factors, from shared memory
 template <typename L>
-static __device__ __forceinline__ void amp_sjm_scores(const amp_sjm_warp & w, const int i, const ggml_cuda_mma::tile<16, 8, half2> & f, ggml_cuda_mma::tile<16, 8, float> (&kq)[L::NJ]) {
-    using namespace ggml_cuda_mma;
+static __device__ __forceinline__ void amp_sjm_queries(const amp_sjm_warp & w, const int i, ggml_cuda_mma::tile<8, 8, half2> (&x)[L::NJ]) {
 #pragma unroll
     for (int j = 0; j < L::NJ; j += 2) {
         // lanes 0-7, 8-15: channels 16i .. and 16i + 8 .. of the rows 8j ..; 16-23, 24-31: of the rows behind them. Eight values lie at (unit ^ row & 7)
         const int row = 8*(j + (j + 1 < L::NJ ? w.lane >> 4 : 0)) + (w.lane & 7);
         const int u   = (2*i + ((w.lane >> 3) & 1)) ^ (w.lane & 7);
-        tile<8, 8, half2> a, b;
-        amp_sjm_ldm_x4(a.x[0], a.x[1], b.x[0], b.x[1], w.sq + (uint32_t) (row*L::QROW + 16*u));
-        mma(kq[j], f, a);
+        half2 b0, b1;
+        amp_sjm_ldm_x4(x[j].x[0], x[j].x[1], b0, b1, w.sq + (uint32_t) (row*L::QROW + 16*u));
         if (j + 1 < L::NJ) {
-            mma(kq[j + 1], f, b);
+            x[j + 1].x[0] = b0;
+            x[j + 1].x[1] = b1;
         }
+    }
+}
+
+// product i of the scores: the left factor K[cells][16 channels]. next (paired heads): its right factors, which make place for those of product i + 1, because
+// a product right behind the load of its factor waits for it. The other shapes have no registers left for that
+template <typename L>
+static __device__ __forceinline__ void amp_sjm_scores(const amp_sjm_warp & w, const int i, const ggml_cuda_mma::tile<16, 8, half2> & f, ggml_cuda_mma::tile<8, 8, half2> (&next)[L::NJ],
+        ggml_cuda_mma::tile<16, 8, float> (&kq)[L::NJ]) {
+    ggml_cuda_mma::tile<8, 8, half2> x[L::NJ];
+    if constexpr (L::PAIR) {
+#pragma unroll
+        for (int j = 0; j < L::NJ; ++j) {
+            x[j] = next[j];
+        }
+        if (i + 1 < AMP_SJ_TILES) {
+            amp_sjm_queries<L>(w, i + 1, next);
+        }
+    } else {
+        amp_sjm_queries<L>(w, i, x);
+    }
+#pragma unroll
+    for (int j = 0; j < L::NJ; ++j) {
+        ggml_cuda_mma::mma(kq[j], f, x[j]);
     }
 }
 
@@ -301,12 +323,11 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
     char *   const own   = mem + L::SCALE + w.warp*L::SCALE_BYTES;
     uint2 *  const ks    = (uint2 *) own;         // by pairs of channels: scales, zero points - 16 scales (the products get 16 + x)
     uint2 *  const vc    = (uint2 *) (own + 512); // by channel, twice each: scale, - 16 scales
+    uint2 *  const cs    = (uint2 *) (own + 1536); // by cell of the record, of which there are 128: [32] scales of K, [32] scales of V, [32] zero points of V, four halves each
 
     const auto record = [&](const int g) { return recs + (size_t) (c.table ? c.table[g] : g)*rec_stride; };
-    uint2    nks{}, nkz{}, nvc{}; // four channels per lane, of the record that comes next
+    uint2    nks{}, nkz{}, nvc{}, ncs[3] = {}; // four channels or cells per lane, of the record that comes next
     uint32_t k[AMP_SJ_TILES], v[AMP_SJ_TILES];
-    uint32_t tok[2] = {}, vs[2] = {}, vz[2] = {}; // cells r and r + 8. Joined in one word they would hold up the lane until they arrive
-    half2    m[L::NJ][2];
     const int s0 = s;
     int      lo, hi;
     const auto masked = [&](const int strip) { return strip - s0 >= lo && strip - s0 < hi; };
@@ -316,23 +337,16 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
         nks = __ldg((const uint2 *) (rec + at.k_scale + kq));
         nkz = __ldg((const uint2 *) (rec + at.k_zero  + kq));
         nvc = __ldg((const uint2 *) (rec + at.v_ch    + vr));
+        ncs[0] = __ldg((const uint2 *) (rec + at.k_tok)   + w.lane);
+        ncs[1] = __ldg((const uint2 *) (rec + at.v_scale) + w.lane);
+        ncs[2] = __ldg((const uint2 *) (rec + at.v_zero)  + w.lane);
     };
-    const auto pair_of = [&](uint32_t (&x)[2], const char * rec, const int from, const int l) {
-        const uint16_t * p = (const uint16_t *) (rec + from) + 16*l + w.r;
-        x[0] = __ldg(p);
-        x[1] = __ldg(p + 8);
-    };
+    const auto of_cell = [&](const int what, const int l, const int i) { return amp_sj_f(((const uint16_t *) (cs + 32*what))[16*l + w.r + 8*i]); };
     const auto load_k = [&](const char * rec, const int l) {
         const uint32_t * p = (const uint32_t *) (rec + l*STRIP + 1024*w.side) + w.lane;
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             k[i] = __ldg(p + 32*i);
-        }
-        pair_of(tok, rec, at.k_tok, l);
-    };
-    const auto load_masks = [&](const int strip) {
-        if (masked(strip)) {
-            amp_sjm_masks<L>(a, mask + c.S + 16*strip, row0, w, m);
         }
     };
     const auto load_v = [&](const char * rec, const int l) {
@@ -341,8 +355,6 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             v[i] = __ldg(p + 32*i);
         }
-        pair_of(vs, rec, at.v_scale, l);
-        pair_of(vz, rec, at.v_zero,  l);
     };
     const auto zeros = [&] { // the zero points of V, which the products leave out
 #pragma unroll
@@ -379,7 +391,6 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
         load_k(rec, l);
         load_v(rec, l);
         amp_sjm_masked<L>(a, row0, s_end - s, w, [&](const int i) { return mask + c.S + 16*(s0 + i); }, lo, hi);
-        load_masks(s);
     }
     for (; s < s_end; ++s) {
         if (fresh) {
@@ -403,19 +414,27 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
             vc[vn + 8]  = v_pair(nvc.x, 0x3232);
             vc[vn + 16] = v_pair(nvc.y, 0x1010);
             vc[vn + 24] = v_pair(nvc.y, 0x3232);
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                cs[32*i + w.lane] = ncs[i];
+            }
             __syncwarp();
         }
         const bool more = s + 1 < s_end;
+        const int  here = l;
         fresh = ++l == G16;
         if (fresh) {
             l = 0;
             if (more) {
                 rec = record(++g);
-                load_scales(rec);
             }
         }
 
         tile<16, 8, float> p[L::NJ];
+        tile<8, 8, half2> qn[L::NJ];
+        if (L::PAIR) {
+            amp_sjm_queries<L>(w, 0, qn);
+        }
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             half2 x[4];
@@ -427,16 +446,21 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
                 f.x[2*e]     = __hfma2(x[2*e],     amp_sj_h2(n.x), amp_sj_h2(n.y));
                 f.x[2*e + 1] = __hfma2(x[2*e + 1], amp_sj_h2(n.x), amp_sj_h2(n.y));
             }
-            amp_sjm_scores<L>(w, i, f, p);
+            amp_sjm_scores<L>(w, i, f, qn, p);
         }
-        amp_sjm_weights<L>(w, slots, turn, p, amp_sj_f((uint16_t) tok[0]), amp_sj_f((uint16_t) tok[1]), masked(s), m, st);
+        {
+            half2 m[L::NJ][2];
+            if (masked(s)) {
+                amp_sjm_masks<L>(a, mask + c.S + 16*s, row0, w, m);
+            }
+            amp_sjm_weights<L>(w, slots, turn, p, of_cell(0, here, 0), of_cell(0, here, 1), masked(s), m, st);
+        }
         if (more) {
             load_k(rec, l); // K of the next strip arrives while the values are added up, its V while its scores are computed
-            load_masks(s + 1);
         }
 
-        const float s0 = amp_sj_f((uint16_t) vs[0]), s1 = amp_sj_f((uint16_t) vs[1]);
-        const float z0 = amp_sj_f((uint16_t) vz[0]), z1 = amp_sj_f((uint16_t) vz[1]);
+        const float s0 = of_cell(1, here, 0), s1 = of_cell(1, here, 1);
+        const float z0 = of_cell(2, here, 0), z1 = of_cell(2, here, 1);
         tile<8, 8, half2> P[L::NJ];
 #pragma unroll
         for (int j = 0; j < L::NJ; ++j) {
@@ -461,6 +485,9 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
             }
         }
         if (more) {
+            if (fresh) {
+                load_scales(rec);
+            }
             load_v(rec, l);
         }
     }
@@ -528,6 +555,10 @@ static __device__ __forceinline__ void amp_sjm_rows(const amp_sj_args & a, const
         amp_sjm_bar(bar, 32*GW);
         const char * at = kr + w.r*L::CROW + 34*4*w.part; // cell r, this side
         tile<16, 8, float> p[L::NJ];
+        tile<8, 8, half2> qn[L::NJ];
+        if (L::PAIR) {
+            amp_sjm_queries<L>(w, 0, qn);
+        }
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const char *   x0 = at + 34*b;
@@ -542,7 +573,7 @@ static __device__ __forceinline__ void amp_sjm_rows(const amp_sj_args & a, const
                 f.x[1] = amp_u2h(amp_q8_f16(*(const uint16_t *) (x1 + n)     ^ 0x8080u, false, d1));
                 f.x[2] = amp_u2h(amp_q8_f16(*(const uint16_t *) (x0 + n + 8) ^ 0x8080u, false, d0));
                 f.x[3] = amp_u2h(amp_q8_f16(*(const uint16_t *) (x1 + n + 8) ^ 0x8080u, false, d1));
-                amp_sjm_scores<L>(w, 2*b + i, f, p);
+                amp_sjm_scores<L>(w, 2*b + i, f, qn, p);
             }
         }
         amp_sjm_weights<L>(w, slots, turn, p, 1.0f, 1.0f, masked(t), m, st);
