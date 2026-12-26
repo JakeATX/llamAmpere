@@ -2207,6 +2207,9 @@ struct llm_graph_context {
     mutable ggml_tensor * moe_onechain_cold = nullptr; // F32 [1, n_expert_used, n_tokens]: 1 = regular route, 0 = bank route
     mutable ggml_tensor * sj_kvarn_mask_src = nullptr;
     mutable std::vector<ggml_tensor *> sj_kvarn_mask_s;
+    // the same for the rows of the descriptor: a view of its own in every node would be an upload of its own (layers x halves x users per step)
+    mutable ggml_tensor * sj_kvarn_desc_src = nullptr;
+    mutable std::vector<ggml_tensor *> sj_kvarn_desc_s;
     mutable bool gdn_state_dst_counted = false; // count at most one engaged build per graph context
 
     llm_graph_context(const llm_graph_params & params);

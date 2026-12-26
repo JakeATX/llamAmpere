@@ -6314,7 +6314,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     }
                     sj_kvarn_mask_s[s] = m_s;
                 }
-                ggml_tensor * d_s = ggml_view_1d(ctx0, desc, desc->ne[0], s*desc->nb[1]);
+                if (sj_kvarn_desc_src != desc) {
+                    sj_kvarn_desc_src = desc;
+                    sj_kvarn_desc_s.assign(ns, nullptr);
+                }
+                if (sj_kvarn_desc_s[s] == nullptr) {
+                    sj_kvarn_desc_s[s] = ggml_view_1d(ctx0, desc, desc->ne[0], s*desc->nb[1]);
+                }
+                ggml_tensor * d_s = sj_kvarn_desc_s[s];
                 ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, k_s, v_s, m_s, kq_scale, hparams.f_max_alibi_bias,
                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
                 ggml_flash_attn_ext_set_sinks(c, sinks);
