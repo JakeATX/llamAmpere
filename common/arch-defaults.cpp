@@ -401,10 +401,11 @@ R"ARCHJSON(
                "ngl": 99, "min_gpu_mib": 23552, "single_slot": true, "kill_env": "LLAMA_NANBEIGE_DFLASH2",
                "why": "Jake 12-10 'make nanbiege draft on by default': DFlash 2 drafter beside the model at one slot (the hybrid 4-gram relay rides on it); same as -md <file> --spec-type draft-dflash -ngld 99 (NANBEIGE SPEED3 rental, q8_0 KV + Q8_TC, 100K, 2 seeds: tok/round 3.40 / 2.82, accept 0.651 / 0.592; f16-KV default config gated by ADGATE); 24 GB class only, like the qwen4exp companion (small cards not measured); LLAMA_NANBEIGE_DFLASH2=0 turns it off"},
       "parallel": 1,
-      "env_on": [],
+      "env_on": [
+        {"env": "GGML_CUDA_FATTN_Q8_TC", "off": "0", "legacy_off": true, "why": "q8_0/q4_0 KV decode tensor-core kernel, heads of 128 and 256 (=0 or LLAMA_DEFAULTS=legacy = the vector kernels)"}
+      ],
       "apply_env": [],
       "watch": [
-        {"env": "GGML_CUDA_FATTN_Q8_TC", "why": "head-128 q8_0/q4_0 KV decode tensor-core kernel: default-on decision with Jake (Q8TC_DEFAULT_DECISION)"},
         {"env": "LLAMA_ATTN_ROT_DEFAULT", "why": "upstream-style KV rotation for plain quantized KV: default decision with Jake (KV_ROTATION_DEFAULT_DECISION)"}
       ],
       "best": {"24g": null, "small": null},

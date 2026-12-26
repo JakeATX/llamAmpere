@@ -54234,7 +54234,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (const auto & types : {std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
                               std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
                               std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_TURBO4_0},
-                              std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TQ5_0}}) {
+                              std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TQ5_0},
+                              std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                              std::pair{GGML_TYPE_Q4_0,  GGML_TYPE_Q4_0}}) {
         for (int64_t nb = 1; nb <= 8; ++nb) {
             for (int64_t nh : {4, 13}) {
                 for (int64_t kv : {1024, 1057}) {
