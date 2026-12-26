@@ -6451,6 +6451,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type) && !is_tq_weight_id) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
+                    if (ggml_cuda_moe_coalesced_try(ctx, dst)) {
+                        GGML_CUDA_PATH_FAM("moe-coalesced-id", "mul_mat_id", src0, ne2);
+                        return;
+                    }
                     GGML_CUDA_PATH_FAM("mmvq-id", "mul_mat_id", src0, ne2);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
@@ -6506,12 +6510,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
-        if (ggml_cuda_moe_coalesced_try(ctx, dst)) {
+        const bool use_mmq_id = ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02);
+        if (!use_mmq_id && ggml_cuda_moe_coalesced_try(ctx, dst)) {
             GGML_CUDA_PATH_FAM("moe-coalesced-id", "mul_mat_id", src0, ne2);
             return;
         }
 
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        if (use_mmq_id) {
             GGML_CUDA_PATH_FAM("mmq-id", "mul_mat_id", src0, ne2);
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
@@ -22612,6 +22617,46 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // [FUSED_RELU2_Q8] [softcap ->] relu^2 feeding a MUL_MAT_ID: also writes the q8_1 activation the expert matvec reads.
+    // Must run before ggml_cuda_fuse_elem_chain(), which would otherwise swallow [softcap ->] relu -> sqr without quantizing.
+    if ((node->op == GGML_OP_UNARY || node->op == GGML_OP_SCALE) && cuda_ctx->curr_stream_no == 0 &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        const int n_rq = ggml_cuda_moe_fused_relu2_q8_match(cgraph, i);
+        bool ok_rq = false;
+        if (n_rq == 3) {
+            ok_rq = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU });
+        } else if (n_rq == 6) {
+            ok_rq = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH }) &&
+                    ggml_cuda_can_fuse(cgraph, i + 3, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU }) &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { i + 4 });
+        }
+        ggml_tensor * mmid = ok_rq ? cgraph->nodes[i + n_rq - 1] : nullptr;
+        if (ok_rq && !ggml_cuda_moe_cache_device_supports(mmid, cuda_ctx->device)) {
+            // the MUL_MAT_ID is the only reader of the relu^2 output: skip the f32 write and run the MUL_MAT_ID here,
+            // so a consumer that still reads the f32 activation is caught and run again
+            const bool elide_y = ggml_cuda_moe_fused_relu2_q8_elide_ok() && (n_rq == 3 ?
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID }, { i + 2 }) :
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR,
+                                                        GGML_OP_MUL_MAT_ID }, { i + 5 }));
+            if (ggml_cuda_moe_fused_relu2_q8_run(*cuda_ctx, cgraph, i, n_rq, !elide_y)) {
+                if (!elide_y) {
+                    return n_rq - 2;
+                }
+                if (!ggml_cuda_compute_forward(*cuda_ctx, mmid)) {
+                    GGML_ABORT("fused relu2 q8: %s failed", mmid->name);
+                }
+                if (ggml_cuda_moe_fused_act_unclaimed(*cuda_ctx, mmid)) {
+                    if (!ggml_cuda_moe_fused_relu2_q8_run(*cuda_ctx, cgraph, i, n_rq, true) ||
+                            !ggml_cuda_compute_forward(*cuda_ctx, mmid)) {
+                        GGML_ABORT("fused relu2 q8: f32 rerun of %s failed", mmid->name);
+                    }
+                    ggml_cuda_moe_fused_act_unclaimed(*cuda_ctx, mmid);
+                }
+                return n_rq - 1;
+            }
+        }
+    }
+
     // Elementwise chain ("midi-kernel"), see ggml_cuda_fuse_elem_chain(). It runs before the
     // tuned fusions below (multi-ADD/MUL, unary+MUL, RELU+SQR) and covers a superset of their
     // patterns; a pure same-layout ADD or MUL run is the one case it hands back to them, since
@@ -23524,45 +23569,6 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         }
         return 1;
-    }
-
-    // [FUSED_RELU2_Q8] [softcap ->] relu^2 feeding a MUL_MAT_ID: also writes the q8_1 activation the expert matvec reads
-    if ((node->op == GGML_OP_UNARY || node->op == GGML_OP_SCALE) && cuda_ctx->curr_stream_no == 0 &&
-            cuda_ctx->stream_context().concurrent_events.empty()) {
-        const int n_rq = ggml_cuda_moe_fused_relu2_q8_match(cgraph, i);
-        bool ok_rq = false;
-        if (n_rq == 3) {
-            ok_rq = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU });
-        } else if (n_rq == 6) {
-            ok_rq = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH }) &&
-                    ggml_cuda_can_fuse(cgraph, i + 3, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU }) &&
-                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { i + 4 });
-        }
-        ggml_tensor * mmid = ok_rq ? cgraph->nodes[i + n_rq - 1] : nullptr;
-        if (ok_rq && !ggml_cuda_moe_cache_device_supports(mmid, cuda_ctx->device)) {
-            // the MUL_MAT_ID is the only reader of the relu^2 output: skip the f32 write and run the MUL_MAT_ID here,
-            // so a consumer that still reads the f32 activation is caught and run again
-            const bool elide_y = ggml_cuda_moe_fused_relu2_q8_elide_ok() && (n_rq == 3 ?
-                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID }, { i + 2 }) :
-                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR,
-                                                        GGML_OP_MUL_MAT_ID }, { i + 5 }));
-            if (ggml_cuda_moe_fused_relu2_q8_run(*cuda_ctx, cgraph, i, n_rq, !elide_y)) {
-                if (!elide_y) {
-                    return n_rq - 2;
-                }
-                if (!ggml_cuda_compute_forward(*cuda_ctx, mmid)) {
-                    GGML_ABORT("fused relu2 q8: %s failed", mmid->name);
-                }
-                if (ggml_cuda_moe_fused_act_unclaimed(*cuda_ctx, mmid)) {
-                    if (!ggml_cuda_moe_fused_relu2_q8_run(*cuda_ctx, cgraph, i, n_rq, true) ||
-                            !ggml_cuda_compute_forward(*cuda_ctx, mmid)) {
-                        GGML_ABORT("fused relu2 q8: f32 rerun of %s failed", mmid->name);
-                    }
-                    ggml_cuda_moe_fused_act_unclaimed(*cuda_ctx, mmid);
-                }
-                return n_rq - 1;
-            }
-        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {

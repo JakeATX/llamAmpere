@@ -1,7 +1,7 @@
 #pragma once
 
 // Bench-only copy of the mmid-mxfp4-down GEMV kernels as of de00bc7d9 (6-PRMT decode, dp4a from 0 + I2F), so
-// test-nano-fused-relu2-mxfp4-cuda can time them against the current 4-PRMT + zero-I2F kernels. Not built into ggml.
+// test-nano-fused-relu2-mxfp4-cuda can time them against the current kernels. Not built into ggml.
 
 #include "mmid-mxfp4-down-kernels.cuh"
 

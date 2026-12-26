@@ -13,6 +13,10 @@
 // Every byte stays in [116, 140] before the final xor, so the subtract never borrows across bytes.
 // Per 4 nibbles: 2 PRMT + 1 IADD3 + 1 LOP3, one table pair shared by both lookups.
 //
+// 6-PRMT decode (the *_6prmt variants): __byte_perm on the positive and negative halves of the table held as register
+// constants, then a per-byte select on bit 3 of each nibble; no integer ALU on the looked-up bytes. The multi-token
+// matvecs use it with a plain I2F; the 4-PRMT form with zero-I2F stays on the single-token kernels.
+//
 // Zero-I2F: seed the dp4a accumulator with 0x4B400000 (1.5 * 2^23). For any integer s with
 // |s| < 2^22 the float with bits 0x4B400000 + s is exactly 12582912 + s (ulp 1), so
 // float_bits(acc) - 12582912.0f == (float) s exactly. An MXFP4 x Q8_1 block sum is bounded by
@@ -23,17 +27,24 @@
 
 #if defined(__CUDACC__)
 #define MXFP4_AMP_HD __host__ __device__ __forceinline__
-typedef int2 mxfp4_amp_i2;
+typedef int2  mxfp4_amp_i2;
+typedef uint2 mxfp4_amp_u2;
 #else
 #define MXFP4_AMP_HD inline
 struct mxfp4_amp_i2 {
     int x;
     int y;
 };
+struct mxfp4_amp_u2 {
+    uint32_t x;
+    uint32_t y;
+};
 #endif
 
 static constexpr uint32_t MXFP4_AMP_MAG_LO = 0x03020100u; // nibbles 0..3 -> 0 1 2 3
 static constexpr uint32_t MXFP4_AMP_MAG_HI = 0x0c080604u; // nibbles 4..7 -> 4 6 8 12
+static constexpr uint32_t MXFP4_AMP_NEG_LO = 0xfdfeff00u; // nibbles 8..11 -> 0 -1 -2 -3
+static constexpr uint32_t MXFP4_AMP_NEG_HI = 0xf4f8fafcu; // nibbles 12..15 -> -4 -6 -8 -12
 static constexpr uint32_t MXFP4_AMP_BYTE_MSB = 0x80808080u;
 
 static constexpr int32_t MXFP4_ZERO_I2F_BIAS_I32 = 0x4B400000;
@@ -57,6 +68,15 @@ MXFP4_AMP_HD uint32_t mxfp4_amp_prmt(uint32_t a, uint32_t b, uint32_t sel) {
         d |= byte << (8 * i);
     }
     return d;
+#endif
+}
+
+// __byte_perm: like prmt.b32 but with 3-bit byte selectors (bit 3 of each selector nibble is ignored).
+MXFP4_AMP_HD uint32_t mxfp4_amp_byte_perm(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __byte_perm(a, b, sel);
+#else
+    return mxfp4_amp_prmt(a, b, sel & 0x7777u);
 #endif
 }
 
@@ -84,6 +104,54 @@ MXFP4_AMP_HD mxfp4_amp_i2 mxfp4_decode_planar_pair(uint32_t q4) {
     mxfp4_amp_i2 r;
     r.x = (int) mxfp4_amp_prmt((uint32_t) s.x, (uint32_t) s.y, 0x6420u);
     r.y = (int) mxfp4_amp_prmt((uint32_t) s.x, (uint32_t) s.y, 0x7531u);
+    return r;
+}
+
+// Same result as mxfp4_decode_swizzled_pair, 6 PRMT.
+MXFP4_AMP_HD mxfp4_amp_i2 mxfp4_decode_swizzled_pair_6prmt(uint32_t q4) {
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t p0  = mxfp4_amp_byte_perm(MXFP4_AMP_MAG_LO, MXFP4_AMP_MAG_HI, q4);
+    const uint32_t n0  = mxfp4_amp_byte_perm(MXFP4_AMP_NEG_LO, MXFP4_AMP_NEG_HI, q4);
+    const uint32_t p1  = mxfp4_amp_byte_perm(MXFP4_AMP_MAG_LO, MXFP4_AMP_MAG_HI, q4 >> 16);
+    const uint32_t n1  = mxfp4_amp_byte_perm(MXFP4_AMP_NEG_LO, MXFP4_AMP_NEG_HI, q4 >> 16);
+    mxfp4_amp_i2 r;
+    r.x = (int) mxfp4_amp_byte_perm(p0, n0, sel);
+    r.y = (int) mxfp4_amp_byte_perm(p1, n1, sel >> 16);
+    return r;
+}
+
+// Same result as mxfp4_decode_planar_pair: the 6-PRMT decode plus the 2 PRMT that reorder it into planar form.
+MXFP4_AMP_HD mxfp4_amp_i2 mxfp4_decode_planar_pair_6prmt(uint32_t q4) {
+    const mxfp4_amp_i2 s = mxfp4_decode_swizzled_pair_6prmt(q4);
+    mxfp4_amp_i2 r;
+    r.x = (int) mxfp4_amp_byte_perm((uint32_t) s.x, (uint32_t) s.y, 0x6420u);
+    r.y = (int) mxfp4_amp_byte_perm((uint32_t) s.x, (uint32_t) s.y, 0x7531u);
+    return r;
+}
+
+// The 8 bytes at p (any alignment, e.g. block_mxfp4::qs) as two little-endian words, from three aligned 32-bit loads
+// and two funnel shifts instead of 8 byte loads. The last load is the word holding byte p + 7, so no load touches a
+// word without a byte of [p, p + 8). Device: read-only global memory only (__ldg).
+MXFP4_AMP_HD mxfp4_amp_u2 mxfp4_load_qs8(const uint8_t * p) {
+    const uintptr_t  a  = (uintptr_t) p;
+    const uint32_t * w  = (const uint32_t *) (a & ~(uintptr_t) 3);
+    const uint32_t * w2 = (const uint32_t *) ((a + 7) & ~(uintptr_t) 3);
+    const uint32_t   sh = (uint32_t) (a & 3) * 8;
+    mxfp4_amp_u2 r;
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t u0 = __ldg(w);
+    const uint32_t u1 = __ldg(w + 1);
+    const uint32_t u2 = __ldg(w2);
+    r.x = __funnelshift_r(u0, u1, sh);
+    r.y = __funnelshift_r(u1, u2, sh);
+#else
+    uint32_t u0, u1, u2;
+    std::memcpy(&u0, w,     4);
+    std::memcpy(&u1, w + 1, 4);
+    std::memcpy(&u2, w2,    4);
+    r.x = sh == 0 ? u0 : (u0 >> sh) | (u1 << (32 - sh));
+    r.y = sh == 0 ? u1 : (u1 >> sh) | (u2 << (32 - sh));
+#endif
     return r;
 }
 

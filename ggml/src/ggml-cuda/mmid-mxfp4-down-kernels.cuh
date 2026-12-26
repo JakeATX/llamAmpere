@@ -7,10 +7,10 @@
 //   - Launch 1 (k_quant_q8_1): active-only 1-shot swizzled SoA Q8_1 quantizer with sm_80
 //     redux.sync.max.u32 (NaN-safe fallback) and 32-lane coalesced swizzled stores (16 regs, 0 smem).
 //   - Launch 2a (k_gemv_t1, n_tok == 1): 4-warp cooperative-K with __ldcs streaming aligned 32-bit
-//     loads + 4-PRMT register LUT (37 regs, 384 B smem, 12 CTAs/SM). 0-ULP bit-exact to stock
+//     loads + 4-PRMT register LUT + zero-I2F (37 regs, 384 B smem, 12 CTAs/SM). 0-ULP bit-exact to stock
 //     mul_mat_vec_q<MXFP4, 1>.
 //   - Launch 2b (k_gemv<MAX_FC>, n_tok = 2..8): 0-SMEM, 0-__syncthreads, 1-row/warp branchless
-//     aligned 32-bit __ldg + 4-PRMT LUT + single-pass 4-word warp-ballot route deduplication
+//     aligned 32-bit __ldg + 6-PRMT LUT + I2F + single-pass 4-word warp-ballot route deduplication
 //     (MAX_FC = 2, 3, 4, 6; <= 64 regs, 0 spills, 8 CTAs/SM). 0-ULP bit-exact to stock
 //     mul_mat_vec_q_moe<MXFP4> for n_tok = 2..7.
 
@@ -80,8 +80,8 @@ static __device__ __forceinline__ void eval_row_group(
         const uint32_t u0 = __ldg(row_u32 + w_q + 0);
         const uint32_t u1 = __ldg(row_u32 + w_q + 1);
         const uint32_t u2 = __ldg(row_u32 + ((off_q + 7) >> 2));
-        const int2 v0 = decode_interleaved(__funnelshift_r(u0, u1, sh_q));
-        const int2 v1 = decode_interleaved(__funnelshift_r(u1, u2, sh_q));
+        const int2 v0 = mxfp4_decode_swizzled_pair_6prmt(__funnelshift_r(u0, u1, sh_q));
+        const int2 v1 = mxfp4_decode_swizzled_pair_6prmt(__funnelshift_r(u1, u2, sh_q));
         const float de = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
 
 #pragma unroll
@@ -89,11 +89,11 @@ static __device__ __forceinline__ void eval_row_group(
             const int   bidx = x_off[j] + kbx;
             const int4  x4   = __ldg(reinterpret_cast<const int4 *>(q8_qs + (int64_t) bidx * 32 + half_idx * 16));
             const float xd   = __half2float(__ldg(q8_d + bidx));
-            int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
+            int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
-            acc[j] = __fmaf_rn(de * xd, mxfp4_zero_i2f(sumi), acc[j]);
+            acc[j] = __fmaf_rn(de * xd, (float) sumi, acc[j]);
         }
     }
 

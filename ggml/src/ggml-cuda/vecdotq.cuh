@@ -325,18 +325,19 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // register-constant prmt decode and biased-float conversion, bit-identical to the table path below
-    int sumi = MXFP4_ZERO_I2F_BIAS_I32;
-#pragma unroll
-    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
-        const int2 v = mxfp4_decode_planar_pair((uint32_t) get_int_b1(bq4->qs, iqs + l));
+    // aligned word loads and the register-constant decode, bit-identical to the table path below
+    static_assert(VDR_MXFP4_Q8_1_MMVQ == 2, "mxfp4_load_qs8 covers 2 ints");
+    const uint2 q4 = mxfp4_load_qs8(bq4->qs + 4 * iqs);
+    const int2  v0 = mxfp4_decode_planar_pair_6prmt(q4.x);
+    const int2  v1 = mxfp4_decode_planar_pair_6prmt(q4.y);
 
-        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
-        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
-    }
+    int sumi = ggml_cuda_dp4a(v0.x, q8[0], 0);
+    sumi     = ggml_cuda_dp4a(v0.y, q8[4], sumi);
+    sumi     = ggml_cuda_dp4a(v1.x, q8[1], sumi);
+    sumi     = ggml_cuda_dp4a(v1.y, q8[5], sumi);
 
     const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
-    return d * mxfp4_zero_i2f(sumi);
+    return d * sumi;
 #else
     int sumi = 0;
 #pragma unroll

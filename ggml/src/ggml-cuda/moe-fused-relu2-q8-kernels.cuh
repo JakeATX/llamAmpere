@@ -50,21 +50,25 @@ static __device__ __forceinline__ float moe_fused_amax(float v) {
 #endif
 }
 
-// Grid: (ceil(ne0_q / 32 / MOE_FUSED_Q8_WARPS), n_rows), block: 32 * MOE_FUSED_Q8_WARPS.
-template <bool softcap, int layout, bool write_y>
+// Grid: (ceil(ne0_q / 32 / MOE_FUSED_Q8_WARPS), n_rows) or, with ids, (.., n_ids, n_tok); block: 32 * MOE_FUSED_Q8_WARPS.
+template <bool softcap, int layout, bool write_y, bool has_ids>
 static __global__ void __launch_bounds__(32 * MOE_FUSED_Q8_WARPS)
 k_moe_fused_relu2_q8(const moe_fused_q8_args a) {
     const int     lane = threadIdx.x & 31;
     const int64_t blk  = (int64_t) blockIdx.x * MOE_FUSED_Q8_WARPS + (threadIdx.x >> 5);
-    const int     row  = blockIdx.y;
     const int64_t i0   = blk * QK8_1 + lane;
     if (blk * QK8_1 >= a.ne0_q) {
         return;
     }
 
+    const int row = has_ids ? (int) blockIdx.z * a.n_ids + (int) blockIdx.y : (int) blockIdx.y;
+
+    // the input is loaded before the route check so the two loads overlap
+    const float xv = i0 < a.ne0 ? __ldg(a.x + row * a.ne0 + i0) : 0.0f;
+
     bool live = true;
-    if (a.ids != nullptr) {
-        const int32_t eid = __ldg(a.ids + (int64_t) (row / a.n_ids) * a.ids_stride + row % a.n_ids);
+    if constexpr (has_ids) {
+        const int32_t eid = __ldg(a.ids + (int64_t) blockIdx.z * a.ids_stride + blockIdx.y);
         live = eid >= 0 && eid < a.n_exp;
         if (!write_y && !live) {
             return;
@@ -73,7 +77,7 @@ k_moe_fused_relu2_q8(const moe_fused_q8_args a) {
 
     float v = 0.0f;
     if (i0 < a.ne0) {
-        v = moe_fused_relu2_value(__ldg(a.x + row * a.ne0 + i0), a.scale, a.cap, softcap);
+        v = moe_fused_relu2_value(xv, a.scale, a.cap, softcap);
         if constexpr (write_y) {
             a.y[row * a.ne0 + i0] = v;
         }
@@ -105,31 +109,47 @@ k_moe_fused_relu2_q8(const moe_fused_q8_args a) {
     }
 }
 
-template <bool softcap, bool write_y>
+static dim3 moe_fused_relu2_q8_grid(const moe_fused_q8_args & a, int64_t n_rows) {
+    const unsigned bx = (unsigned) ((a.ne0_q / QK8_1 + MOE_FUSED_Q8_WARPS - 1) / MOE_FUSED_Q8_WARPS);
+    if (a.ids != nullptr) {
+        return dim3(bx, (unsigned) a.n_ids, (unsigned) (n_rows / a.n_ids));
+    }
+    return dim3(bx, (unsigned) n_rows);
+}
+
+template <bool softcap, bool write_y, bool has_ids>
 static void moe_fused_relu2_q8_launch_y(const moe_fused_q8_args & a, int layout, const dim3 & grid, const dim3 & block, cudaStream_t stream) {
     switch (layout) {
         case MOE_FUSED_LAYOUT_SOA:
-            k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_SOA, write_y><<<grid, block, 0, stream>>>(a);
+            k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_SOA, write_y, has_ids><<<grid, block, 0, stream>>>(a);
             break;
         case MOE_FUSED_LAYOUT_AOS:
-            k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS, write_y><<<grid, block, 0, stream>>>(a);
+            k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS, write_y, has_ids><<<grid, block, 0, stream>>>(a);
             break;
         case MOE_FUSED_LAYOUT_AOS_IQ4:
-            k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS_IQ4, write_y><<<grid, block, 0, stream>>>(a);
+            k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS_IQ4, write_y, has_ids><<<grid, block, 0, stream>>>(a);
             break;
         default:
             GGML_ABORT("moe fused relu2 q8: bad layout %d", layout);
     }
 }
 
+// With a.ids set, n_rows must be a.n_ids * the token count (row r = token r / n_ids, rank r % n_ids).
 template <bool softcap>
 static void moe_fused_relu2_q8_launch(const moe_fused_q8_args & a, int layout, int64_t n_rows, cudaStream_t stream) {
-    const int64_t nblk = a.ne0_q / QK8_1;
-    const dim3 grid((unsigned) ((nblk + MOE_FUSED_Q8_WARPS - 1) / MOE_FUSED_Q8_WARPS), (unsigned) n_rows);
+    const dim3 grid = moe_fused_relu2_q8_grid(a, n_rows);
     const dim3 block(32 * MOE_FUSED_Q8_WARPS);
     if (a.y != nullptr) {
-        moe_fused_relu2_q8_launch_y<softcap, true>(a, layout, grid, block, stream);
+        if (a.ids != nullptr) {
+            moe_fused_relu2_q8_launch_y<softcap, true, true>(a, layout, grid, block, stream);
+        } else {
+            moe_fused_relu2_q8_launch_y<softcap, true, false>(a, layout, grid, block, stream);
+        }
     } else {
-        moe_fused_relu2_q8_launch_y<softcap, false>(a, layout, grid, block, stream);
+        if (a.ids != nullptr) {
+            moe_fused_relu2_q8_launch_y<softcap, false, true>(a, layout, grid, block, stream);
+        } else {
+            moe_fused_relu2_q8_launch_y<softcap, false, false>(a, layout, grid, block, stream);
+        }
     }
 }

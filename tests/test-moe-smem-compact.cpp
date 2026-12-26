@@ -1,9 +1,10 @@
 // Host checks for the sm_86 MoE helpers (no CUDA runtime needed):
 //   - moe-smem-compact.cuh: the replay of the device bitonic compaction network matches the std::sort definition,
 //     every (token, rank) pair lands in exactly one group, groups never exceed MOE_GROUP_MAX_ROUTES
-//   - mxfp4-ampere.cuh: the 4-PRMT E2M1 decode equals the table decode for all 65536 16-bit nibble patterns, in both
-//     the swizzled (MoE kernels) and planar (block_mxfp4 / vec_dot) orders, and the biased-float conversion is exact
-//     for every block sum in [-49152, 49152] plus the ends of its valid range
+//   - mxfp4-ampere.cuh: the 4-PRMT and 6-PRMT E2M1 decodes equal the table decode for all 65536 16-bit nibble patterns,
+//     in both the swizzled (MoE kernels) and planar (block_mxfp4 / vec_dot) orders, mxfp4_load_qs8 returns the 8 qs
+//     bytes at every address alignment, and the biased-float conversion is exact for every block sum in
+//     [-49152, 49152] plus the ends of its valid range
 
 #include "mmid-mxfp4-down-common.h"
 #include "moe-smem-compact.cuh"
@@ -157,9 +158,38 @@ void test_decode() {
         const mxfp4_amp_i2 pl = mxfp4_decode_planar_pair(q4);
         check((uint32_t) pl.x == pack4(e2m1(b[0]), e2m1(b[1]), e2m1(b[2]), e2m1(b[3])), "planar .x vs table");
         check((uint32_t) pl.y == pack4(e2m1(b[0] >> 4), e2m1(b[1] >> 4), e2m1(b[2] >> 4), e2m1(b[3] >> 4)), "planar .y vs table");
+
+        const mxfp4_amp_i2 sw6 = mxfp4_decode_swizzled_pair_6prmt(q4);
+        check(sw6.x == sw.x && sw6.y == sw.y, "swizzled 6-PRMT vs 4-PRMT");
+        const mxfp4_amp_i2 pl6 = mxfp4_decode_planar_pair_6prmt(q4);
+        check(pl6.x == pl.x && pl6.y == pl.y, "planar 6-PRMT vs 4-PRMT");
         ++n;
     }
     printf("decode: %d patterns\n", n);
+}
+
+void test_load_qs8() {
+    // 64 block_mxfp4 (17 bytes) in a word-aligned buffer; the tail pad covers the last word a load may touch
+    alignas(16) uint8_t buf[64 * MMID_MXFP4_DOWN_BLK_BYTES + 16];
+    for (auto & v : buf) {
+        v = (uint8_t) rnd();
+    }
+    int n = 0;
+    int seen[4] = { 0, 0, 0, 0 };
+    for (int blk = 0; blk < 64; ++blk) {
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t * p = buf + blk * MMID_MXFP4_DOWN_BLK_BYTES + 1 + 8 * half;
+            const mxfp4_amp_u2 r = mxfp4_load_qs8(p);
+            uint32_t x, y;
+            memcpy(&x, p,     4);
+            memcpy(&y, p + 4, 4);
+            check(r.x == x && r.y == y, "mxfp4_load_qs8 vs byte loads");
+            ++seen[(uintptr_t) p & 3];
+            ++n;
+        }
+    }
+    check(seen[0] > 0 && seen[1] > 0 && seen[2] > 0 && seen[3] > 0, "mxfp4_load_qs8 covers all 4 alignments");
+    printf("load_qs8: %d loads (alignment 0/1/2/3: %d/%d/%d/%d)\n", n, seen[0], seen[1], seen[2], seen[3]);
 }
 
 void test_zero_i2f() {
@@ -196,6 +226,7 @@ void test_zero_i2f() {
 int main() {
     test_compaction();
     test_decode();
+    test_load_qs8();
     test_zero_i2f();
     if (g_fail != 0) {
         fprintf(stderr, "test-moe-smem-compact: %d failures\n", g_fail);

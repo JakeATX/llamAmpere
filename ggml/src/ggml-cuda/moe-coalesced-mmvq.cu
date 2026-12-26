@@ -66,6 +66,15 @@ bool coal_route_reuse() {
     return on;
 }
 
+// Narrower rows leave lanes of the 32-lane row walk idle (K = 768 MXFP4: 24 blocks per row).
+int64_t coal_min_k() {
+    static const int64_t k = [] {
+        const char * e = std::getenv("GGML_CUDA_MOE_SMEM_MIN_K");
+        return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) 1024;
+    }();
+    return k;
+}
+
 bool coal_type_ok(ggml_type t) {
     switch (t) {
         case GGML_TYPE_MXFP4:
@@ -176,6 +185,9 @@ bool ggml_cuda_moe_coalesced_would_claim(ggml_backend_cuda_context & ctx, const 
         return false;
     }
     if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[0] < coal_min_k()) {
         return false;
     }
     if (src1->ne[0] != src0->ne[0] || src0->ne[0] % ggml_blck_size(src0->type) != 0 || src1->ne[2] != n_tok ||

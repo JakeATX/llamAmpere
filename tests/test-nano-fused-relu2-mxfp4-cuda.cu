@@ -1,5 +1,6 @@
 // Standalone sm_86 parity, CUDA-graph and microbenchmark harness for the routed-expert helpers:
-//   1. 4-PRMT MXFP4 decode (swizzled and planar) vs the previous 6-PRMT decode and the kvalues table, all 65536 patterns
+//   1. 4-PRMT and 6-PRMT MXFP4 decodes (swizzled and planar) vs the previous 6-PRMT decode and the kvalues table, all
+//      65536 patterns; mxfp4_load_qs8 vs byte loads at all 4 address alignments
 //   2. biased-float int -> float conversion over [-49152, 49152] on the device
 //   3. vec_dot_mxfp4_q8_1 (sm_80+ path) vs the table-decode version it replaces
 //   4. fused [softcap ->] relu^2 -> q8_1 vs the unfused chain (softcap, relu^2, then the stock q8_1 quantizers),
@@ -7,15 +8,17 @@
 //      masked routes skipped (f32 untouched, live rows identical, masked rows untouched)
 //   5. device expert-group compaction vs the host definition
 //   6. coalesced grouped matvec vs a per-route kernel in the stock mul_mat_vec_q_moe order (MXFP4, Q4_K, Q8_0),
-//      plus a cross-check against mmid-mxfp4-down k_gemv at 2..7 tokens
+//      plus a cross-check against mmid-mxfp4-down k_gemv at 2..7 tokens, and up (K=2048) -> down (K=4096) with one
+//      route map built for the up and reused by the down
 //   7. the producer + compaction + grouped matvec captured in one CUDA graph and replayed with new inputs
 //   8. before/after microbenchmarks for the four pillars (skip with --no-bench); every timed pair is also checked
 //      for bit-identical outputs:
-//      P1 vec_dot_mxfp4_q8_1 GEMV and mmid-mxfp4-down k_gemv_t1 / k_gemv: table or 6-PRMT decode + I2F vs 4-PRMT + zero-I2F
+//      P1 vec_dot_mxfp4_q8_1 GEMV and mmid-mxfp4-down k_gemv_t1 / k_gemv vs the de00bc7d9 kernels (table / 6-PRMT
+//         decode, byte loads in vec_dot); lines more than 3% slower than before are tagged SLOWER and counted
 //      P2 [softcap ->] relu^2 -> q8_1 alone and in front of the routed down projection: unfused vs fused without f32
 //      P3 per-route matvec vs compaction + grouped matvec, up -> down with the route map built twice or reused
 //      P4 routed up + down with the shared expert serialized on one stream vs overlapped on a second, eager and graph
-// Shapes: up K=768 M=4096, down K=4096 M=768, n_ids=10; shared expert K=2688 -> M=3584 and the reverse; N = 1, 8, 16, 32.
+// Shapes: up K=768 / K=2048 -> M=4096, down K=4096 M=768, n_ids=10; shared expert K=2688 -> M=3584 and the reverse.
 //
 // Build:
 //   nvcc -std=c++17 -O3 -arch=sm_86 -use_fast_math -DGGML_USE_CUDA -DGGML_CUDA_USE_GRAPHS -Xptxas=-v \
@@ -96,7 +99,7 @@ __device__ __forceinline__ int2 old_decode_interleaved(uint32_t q4) {
     return make_int2((int) __byte_perm(l0, h0, sel), (int) __byte_perm(l1, h1, sel >> 16));
 }
 
-__global__ void k_decode_all(int4 * out_new, int4 * out_old) {
+__global__ void k_decode_all(int4 * out_new, int4 * out_6p, int4 * out_old) {
     const uint32_t lo = blockIdx.x * blockDim.x + threadIdx.x;
     if (lo >= 65536u) {
         return;
@@ -104,10 +107,24 @@ __global__ void k_decode_all(int4 * out_new, int4 * out_old) {
     const uint32_t q4 = lo | (((lo * 40503u + 0x9e37u) & 0xFFFFu) << 16);
     const int2 sw = mxfp4_decode_swizzled_pair(q4);
     const int2 pl = mxfp4_decode_planar_pair(q4);
+    const int2 s6 = mxfp4_decode_swizzled_pair_6prmt(q4);
+    const int2 p6 = mxfp4_decode_planar_pair_6prmt(q4);
     const int2 os = old_decode_interleaved(q4);
     const int2 ot = get_int_from_table_16((int) q4, kvalues_mxfp4);
     out_new[lo] = make_int4(sw.x, sw.y, pl.x, pl.y);
+    out_6p[lo]  = make_int4(s6.x, s6.y, p6.x, p6.y);
     out_old[lo] = make_int4(os.x, os.y, ot.x, ot.y);
+}
+
+// mxfp4_load_qs8 at the two qs halves of n consecutive 17-byte blocks (every address alignment) vs byte loads
+__global__ void k_load_qs8(const uint8_t * w, uint4 * out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * n) {
+        return;
+    }
+    const uint8_t * p = w + (i / 2) * 17 + 1 + 8 * (i % 2);
+    const uint2 r = mxfp4_load_qs8(p);
+    out[i] = make_uint4(r.x, r.y, (uint32_t) get_int_b1(p, 0), (uint32_t) get_int_b1(p, 1));
 }
 
 __global__ void k_zero_i2f(uint32_t * a, uint32_t * b, int n) {
@@ -173,18 +190,44 @@ __global__ void k_fill_generic(uint8_t * w, int64_t n_blocks, int block_bytes, i
 
 void test_decode_and_conversion() {
     int4 * dn = dev_alloc<int4>(65536);
+    int4 * d6 = dev_alloc<int4>(65536);
     int4 * dold = dev_alloc<int4>(65536);
-    k_decode_all<<<256, 256>>>(dn, dold);
+    k_decode_all<<<256, 256>>>(dn, d6, dold);
     CHECK_CUDA(cudaGetLastError());
     const auto hn = to_host(dn, 65536);
+    const auto h6 = to_host(d6, 65536);
     const auto ho = to_host(dold, 65536);
-    int bad_sw = 0, bad_pl = 0;
+    int bad_sw = 0, bad_pl = 0, bad_sw6 = 0, bad_pl6 = 0;
     for (int i = 0; i < 65536; ++i) {
-        bad_sw += hn[i].x != ho[i].x || hn[i].y != ho[i].y;
-        bad_pl += hn[i].z != ho[i].z || hn[i].w != ho[i].w;
+        bad_sw  += hn[i].x != ho[i].x || hn[i].y != ho[i].y;
+        bad_pl  += hn[i].z != ho[i].z || hn[i].w != ho[i].w;
+        bad_sw6 += h6[i].x != ho[i].x || h6[i].y != ho[i].y;
+        bad_pl6 += h6[i].z != ho[i].z || h6[i].w != ho[i].w;
     }
-    printf("[decode] 65536 patterns: swizzled vs 6-PRMT mismatches %d, planar vs kvalues table mismatches %d\n", bad_sw, bad_pl);
-    expect(bad_sw == 0 && bad_pl == 0, "device MXFP4 decode");
+    printf("[decode] 65536 patterns vs previous 6-PRMT (swizzled) / kvalues table (planar): 4-PRMT mismatches %d / %d, "
+           "6-PRMT mismatches %d / %d\n", bad_sw, bad_pl, bad_sw6, bad_pl6);
+    expect(bad_sw == 0 && bad_pl == 0, "device MXFP4 4-PRMT decode");
+    expect(bad_sw6 == 0 && bad_pl6 == 0, "device MXFP4 6-PRMT decode");
+
+    {
+        const int nblk = 4096;
+        uint8_t * w = dev_alloc<uint8_t>((size_t) nblk * 17);
+        k_fill_mxfp4<<<64, 256>>>(w, nblk, 0x7777);
+        uint4 * lo = dev_alloc<uint4>(2 * nblk);
+        k_load_qs8<<<(2 * nblk + 255) / 256, 256>>>(w, lo, nblk);
+        CHECK_CUDA(cudaGetLastError());
+        const auto hl = to_host(lo, 2 * nblk);
+        int bad_ld = 0;
+        int seen[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < 2 * nblk; ++i) {
+            bad_ld += hl[i].x != hl[i].z || hl[i].y != hl[i].w;
+            ++seen[((i / 2) * 17 + 1 + 8 * (i % 2)) & 3];
+        }
+        printf("[load_qs8] %d loads (alignment 0/1/2/3: %d/%d/%d/%d): mismatches vs byte loads %d\n",
+               2 * nblk, seen[0], seen[1], seen[2], seen[3], bad_ld);
+        expect(bad_ld == 0 && seen[0] && seen[1] && seen[2] && seen[3], "device mxfp4_load_qs8");
+        cudaFree(w); cudaFree(lo);
+    }
 
     const int n = 2 * 49152 + 1;
     uint32_t * a = dev_alloc<uint32_t>(n);
@@ -224,7 +267,7 @@ void test_decode_and_conversion() {
     }
     printf("[vec_dot_mxfp4_q8_1] %d block dots: mismatches vs table decode %d\n", 2 * nb, bad);
     expect(bad == 0, "vec_dot_mxfp4_q8_1 parity");
-    cudaFree(dn); cudaFree(dold); cudaFree(a); cudaFree(b); cudaFree(w); cudaFree(dy); cudaFree(va); cudaFree(vb);
+    cudaFree(dn); cudaFree(d6); cudaFree(dold); cudaFree(a); cudaFree(b); cudaFree(w); cudaFree(dy); cudaFree(va); cudaFree(vb);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -288,25 +331,30 @@ struct relu2_case {
     bool routed;   // rows are (token, rank) pairs of n_ids = 10 routes
 };
 
-// moe_fused_relu2_q8_launch without its GGML_ABORT (this harness does not link ggml): write_y follows a.y
-template <bool softcap, bool write_y>
+// moe_fused_relu2_q8_launch without its GGML_ABORT (this harness does not link ggml): write_y follows a.y, has_ids a.ids
+template <bool softcap, bool write_y, bool has_ids>
 void launch_fused_t(const moe_fused_q8_args & a, int layout, const dim3 & grid, cudaStream_t st) {
     const dim3 block(32 * MOE_FUSED_Q8_WARPS);
     if (layout == MOE_FUSED_LAYOUT_SOA) {
-        k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_SOA, write_y><<<grid, block, 0, st>>>(a);
+        k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_SOA, write_y, has_ids><<<grid, block, 0, st>>>(a);
     } else if (layout == MOE_FUSED_LAYOUT_AOS) {
-        k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS, write_y><<<grid, block, 0, st>>>(a);
+        k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS, write_y, has_ids><<<grid, block, 0, st>>>(a);
     } else {
-        k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS_IQ4, write_y><<<grid, block, 0, st>>>(a);
+        k_moe_fused_relu2_q8<softcap, MOE_FUSED_LAYOUT_AOS_IQ4, write_y, has_ids><<<grid, block, 0, st>>>(a);
     }
 }
 
+template <bool softcap, bool write_y>
+void launch_fused_y(const moe_fused_q8_args & a, int layout, const dim3 & grid, cudaStream_t st) {
+    a.ids ? launch_fused_t<softcap, write_y, true>(a, layout, grid, st) : launch_fused_t<softcap, write_y, false>(a, layout, grid, st);
+}
+
 void launch_fused(const moe_fused_q8_args & a, int layout, bool softcap, int64_t rows, cudaStream_t st) {
-    const dim3 grid((unsigned) ((a.ne0_q / QK8_1 + MOE_FUSED_Q8_WARPS - 1) / MOE_FUSED_Q8_WARPS), (unsigned) rows);
+    const dim3 grid = moe_fused_relu2_q8_grid(a, rows);
     if (softcap) {
-        a.y ? launch_fused_t<true, true>(a, layout, grid, st) : launch_fused_t<true, false>(a, layout, grid, st);
+        a.y ? launch_fused_y<true, true>(a, layout, grid, st) : launch_fused_y<true, false>(a, layout, grid, st);
     } else {
-        a.y ? launch_fused_t<false, true>(a, layout, grid, st) : launch_fused_t<false, false>(a, layout, grid, st);
+        a.y ? launch_fused_y<false, true>(a, layout, grid, st) : launch_fused_y<false, false>(a, layout, grid, st);
     }
 }
 
@@ -797,6 +845,40 @@ void test_coalesced(int n_exp, mm_buffers & B) {
         cudaFree(soa);
         free_run(r);
     }
+
+    // up (K=2048, shared activation) -> down (K=4096): the route map is built once for the up and read again by the down
+    mm_buffers Bu;
+    for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        const int ne = t == GGML_TYPE_MXFP4 ? n_exp : std::min(n_exp, 64);
+        for (int T : { 2, 8, 16 }) {
+            const mm_problem pu = { t, 2048, 4096, ne, 10, T, true, 0 };
+            const mm_problem pd = { t, 4096, 768, ne, 10, T, false, T == 8 ? 10 : 0 };
+            mm_run ru = setup_problem(pu, Bu);
+            mm_run rd = setup_problem(pd, B);
+            CHECK_CUDA(cudaMemcpy(ru.ids, rd.ids, (size_t) pd.n_ids * T * sizeof(int32_t), cudaMemcpyDeviceToDevice));
+            moe_coal_args au = ru.a;
+            au.hdr    = rd.a.hdr;
+            au.groups = rd.a.groups;
+            compact_launch(rd.ids, pd.n_ids, T, ne, (int *) rd.map, (moe_route_group *) (rd.map + MOE_COMPACT_HDR_BYTES), 0);
+            launch_coal_any(t, au, pd.n_ids * T, 0);
+            launch_coal_any(t, rd.a, pd.n_ids * T, 0);
+            moe_coal_args fu = ru.a, fd = rd.a;
+            fu.dst = ru.dst_ref;
+            fd.dst = rd.dst_ref;
+            launch_ref_any(t, fu, ru.ids, pu.n_ids, T, ru.scx, pu.n_ids, 0);
+            launch_ref_any(t, fd, rd.ids, pd.n_ids, T, rd.scx, pd.n_ids, 0);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_CUDA(cudaDeviceSynchronize());
+            char what[128];
+            snprintf(what, sizeof(what), "%s up K=2048 M=4096 T=%d (map built)", type_name(t), T);
+            compare_dst(ru, what);
+            snprintf(what, sizeof(what), "%s down K=4096 M=768 T=%d (map reused)%s", type_name(t), T, pd.mask_pct ? " masked" : "");
+            compare_dst(rd, what);
+            free_run(ru);
+            free_run(rd);
+        }
+    }
+    cudaFree(Bu.w);
 }
 
 void test_graph(int n_exp, mm_buffers & B) {
@@ -808,12 +890,12 @@ void test_graph(int n_exp, mm_buffers & B) {
     moe_fused_q8_args fa = {};
     fa.x = pre; fa.y = r.x; fa.q = r.q8; fa.q_d = nullptr; fa.ne0 = p.K; fa.ne0_q = GGML_PAD(p.K, MATRIX_ROW_PADDING);
     fa.scale = 1.0f; fa.cap = 1.0f;
-    const dim3 fgrid((unsigned) ((fa.ne0_q / QK8_1 + MOE_FUSED_Q8_WARPS - 1) / MOE_FUSED_Q8_WARPS), (unsigned) rows);
+    const dim3 fgrid = moe_fused_relu2_q8_grid(fa, rows);
 
     cudaStream_t st;
     CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     auto enqueue = [&](float * dst) {
-        k_moe_fused_relu2_q8<false, MOE_FUSED_LAYOUT_AOS, true><<<fgrid, 32 * MOE_FUSED_Q8_WARPS, 0, st>>>(fa);
+        k_moe_fused_relu2_q8<false, MOE_FUSED_LAYOUT_AOS, true, false><<<fgrid, 32 * MOE_FUSED_Q8_WARPS, 0, st>>>(fa);
         compact_launch(r.ids, p.n_ids, p.n_tok, p.n_exp, (int *) r.map, (moe_route_group *) (r.map + MOE_COMPACT_HDR_BYTES), st);
         moe_coal_args a = r.a;
         a.dst = dst;
@@ -880,8 +962,57 @@ float time_us(F && f, int iters) {
     return time_us_on(0, f, iters);
 }
 
+// Interleaved ABBA timing (A, B, B, A after shared warmup) to eliminate 300 W boost-clock droop bias.
+template <typename FA, typename FB>
+void time_abba_us_on(cudaStream_t st, FA && fa, FB && fb, int iters, float & out_a, float & out_b) {
+    const int half = std::max(1, iters / 2);
+    for (int i = 0; i < 12; ++i) {
+        fa();
+        fb();
+    }
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    auto measure = [&](auto && fn) -> float {
+        cudaEvent_t t0, t1;
+        cudaEventCreate(&t0);
+        cudaEventCreate(&t1);
+        cudaEventRecord(t0, st);
+        for (int i = 0; i < half; ++i) {
+            fn();
+        }
+        cudaEventRecord(t1, st);
+        cudaEventSynchronize(t1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, t0, t1);
+        cudaEventDestroy(t0);
+        cudaEventDestroy(t1);
+        CHECK_CUDA(cudaGetLastError());
+        return 1000.0f * ms / half;
+    };
+    const float a1 = measure(fa);
+    const float b1 = measure(fb);
+    const float b2 = measure(fb);
+    const float a2 = measure(fa);
+    out_a = 0.5f * (a1 + a2);
+    out_b = 0.5f * (b1 + b2);
+}
+
+template <typename FA, typename FB>
+void time_abba_us(FA && fa, FB && fb, int iters, float & out_a, float & out_b) {
+    time_abba_us_on(0, fa, fb, iters, out_a, out_b);
+}
+
 float pct_faster(float t_old, float t_new) {
     return t_new > 0.0f ? 100.0f * (t_old / t_new - 1.0f) : 0.0f;
+}
+
+// timing is noisy, so a slower "after" is reported and counted, not failed
+int g_slower = 0;
+const char * perf_tag(float t_old, float t_new) {
+    if (t_new > 1.03f * t_old) {
+        ++g_slower;
+        return "  SLOWER";
+    }
+    return "";
 }
 
 template <typename T>
@@ -967,6 +1098,8 @@ void launch_gemv(const void * w, const block_q8_1 * y, float * dst, int M, int n
     const dim3 block(WARP_SIZE, 4);
     switch (N) {
         case 1:  k_bench_gemv_mxfp4<legacy, 1> <<<grid, block, 0, st>>>(w, y, dst, M, nb, y_stride); break;
+        case 2:  k_bench_gemv_mxfp4<legacy, 2> <<<grid, block, 0, st>>>(w, y, dst, M, nb, y_stride); break;
+        case 4:  k_bench_gemv_mxfp4<legacy, 4> <<<grid, block, 0, st>>>(w, y, dst, M, nb, y_stride); break;
         case 8:  k_bench_gemv_mxfp4<legacy, 8> <<<grid, block, 0, st>>>(w, y, dst, M, nb, y_stride); break;
         case 16: k_bench_gemv_mxfp4<legacy, 16><<<grid, block, 0, st>>>(w, y, dst, M, nb, y_stride); break;
         case 32: k_bench_gemv_mxfp4<legacy, 32><<<grid, block, 0, st>>>(w, y, dst, M, nb, y_stride); break;
@@ -1005,7 +1138,8 @@ int32_t * make_dev_ids(int n_ids, int T, int n_exp, int mask_pct) {
 
 // P1: MXFP4 decode + int -> float conversion
 void bench_p1(int n_exp) {
-    printf("\n[bench P1] MXFP4 decode: before = table / 6-PRMT decode + dp4a from 0 + I2F, after = 4-PRMT + zero-I2F\n");
+    printf("\n[bench P1] MXFP4 decode, before = de00bc7d9 kernels. vec_dot GEMV: byte loads + kvalues table -> aligned word loads +\n"
+           "           6-PRMT; mmid-mxfp4-down: N=1 6-PRMT + I2F -> 4-PRMT + zero-I2F, N=8 unchanged (6-PRMT + I2F on both sides)\n");
     const int K = 4096, M = 768, nb = K / QK8_1, n_ids = 10;
     {
         uint8_t * w = make_mxfp4((int64_t) M * nb, 0x9191);
@@ -1013,11 +1147,12 @@ void bench_p1(int n_exp) {
         float * d_old = dev_alloc<float>((size_t) 8 * M);
         float * d_new = dev_alloc<float>((size_t) 8 * M);
         for (int N : { 1, 8 }) {
-            const float t_old = time_us([&] { launch_gemv<true> (w, y, d_old, M, nb, nb, N, 0); }, 200);
-            const float t_new = time_us([&] { launch_gemv<false>(w, y, d_new, M, nb, nb, N, 0); }, 200);
+            float t_old = 0.0f, t_new = 0.0f;
+            time_abba_us([&] { launch_gemv<true> (w, y, d_old, M, nb, nb, N, 0); },
+                         [&] { launch_gemv<false>(w, y, d_new, M, nb, nb, N, 0); }, 200, t_old, t_new);
             const bool same = same_dev(d_old, d_new, (size_t) N * M);
-            printf("[bench P1] vec_dot_mxfp4_q8_1 GEMV   K=%d M=%d N=%-2d  before %7.2f us  after %7.2f us  (%+5.1f%%)  outputs %s\n",
-                   K, M, N, t_old, t_new, pct_faster(t_old, t_new), same ? "bit-identical" : "DIFFERENT");
+            printf("[bench P1] vec_dot_mxfp4_q8_1 GEMV   K=%d M=%d N=%-2d  before %7.2f us  after %7.2f us  (%+5.1f%%)  outputs %s%s\n",
+                   K, M, N, t_old, t_new, pct_faster(t_old, t_new), same ? "bit-identical" : "DIFFERENT", perf_tag(t_old, t_new));
             expect(same, "P1 vec_dot GEMV before/after");
         }
         cudaFree(w); cudaFree(y); cudaFree(d_old); cudaFree(d_new);
@@ -1034,11 +1169,13 @@ void bench_p1(int n_exp) {
             mmid_mxfp4_down::k_quant_q8_1<<<dim3((nb + 7) / 8, rows), 256>>>(x, ids, qs, qd, nb, n_exp, n_ids, n_ids, K, (int64_t) K * n_ids, n_ids);
             float * d_old = dev_alloc<float>((size_t) rows * M);
             float * d_new = dev_alloc<float>((size_t) rows * M);
-            const float t_old = time_us([&] { launch_down<true> (w, qs, qd, ids, d_old, M, nb, n_exp, n_ids, T, 0); }, 200);
-            const float t_new = time_us([&] { launch_down<false>(w, qs, qd, ids, d_new, M, nb, n_exp, n_ids, T, 0); }, 200);
+            float t_old = 0.0f, t_new = 0.0f;
+            time_abba_us([&] { launch_down<true> (w, qs, qd, ids, d_old, M, nb, n_exp, n_ids, T, 0); },
+                         [&] { launch_down<false>(w, qs, qd, ids, d_new, M, nb, n_exp, n_ids, T, 0); }, 200, t_old, t_new);
             const bool same = same_dev(d_old, d_new, (size_t) rows * M);
-            printf("[bench P1] mmid-mxfp4-down %-9s K=%d M=%d N=%-2d  before %7.2f us  after %7.2f us  (%+5.1f%%)  outputs %s\n",
-                   T == 1 ? "k_gemv_t1" : "k_gemv<6>", K, M, T, t_old, t_new, pct_faster(t_old, t_new), same ? "bit-identical" : "DIFFERENT");
+            printf("[bench P1] mmid-mxfp4-down %-9s K=%d M=%d N=%-2d  before %7.2f us  after %7.2f us  (%+5.1f%%)  outputs %s%s\n",
+                   T == 1 ? "k_gemv_t1" : "k_gemv<6>", K, M, T, t_old, t_new, pct_faster(t_old, t_new), same ? "bit-identical" : "DIFFERENT",
+                   perf_tag(t_old, t_new));
             expect(same, "P1 mmid-mxfp4-down before/after");
             cudaFree(x); cudaFree(ids); cudaFree(soa); cudaFree(d_old); cudaFree(d_new);
         }
@@ -1049,7 +1186,7 @@ void bench_p1(int n_exp) {
 // P2: fused [softcap ->] relu^2 -> q8_1 with the f32 output skipped
 void bench_p2(int n_exp) {
     printf("\n[bench P2] [softcap ->] relu^2 -> q8_1 (SoA): before = softcap / relu^2 / quantize launches with an f32 round trip,\n"
-           "           after = one fused launch without the f32 write\n");
+           "           after = one fused launch without the f32 write (routes on a (n_ids, tokens) grid, masked routes skipped)\n");
     const int64_t K = 4096;
     const int64_t nb = K / QK8_1;
     const int n_ids = 10;
@@ -1088,9 +1225,10 @@ void bench_p2(int n_exp) {
             const size_t qs_b = mmid_mxfp4_down_q8_qs_bytes(rows, nb);
             const bool same = same_dev(q_old, q_new, qs_b) && same_dev(q_old + d_off, q_new + d_off, (size_t) rows * nb * 2) &&
                               same_dev(q_old, q_y, qs_b);
-            printf("[bench P2] act+quant %-7s K=%lld N=%-2d rows=%-3lld  before (%d launches) %7.2f us  fused+f32 %7.2f us  fused %7.2f us  (%+5.1f%%)  q8 %s\n",
+            printf("[bench P2] act+quant %-7s K=%lld N=%-2d rows=%-3lld  before (%d launches) %7.2f us  fused+f32 %7.2f us  fused %7.2f us  "
+                   "(%+5.1f%% vs before, %+5.1f%% vs fused+f32)  q8 %s%s\n",
                    sc ? "softcap" : "plain", (long long) K, N, (long long) rows, sc ? 3 : 2, t_old, t_y, t_new, pct_faster(t_old, t_new),
-                   same ? "bit-identical" : "DIFFERENT");
+                   pct_faster(t_y, t_new), same ? "bit-identical" : "DIFFERENT", perf_tag(t_y, t_new));
             expect(same, "P2 act+quant before/after");
             cudaFree(x); cudaFree(t); cudaFree(y); cudaFree(ids); cudaFree(q_old); cudaFree(q_y); cudaFree(q_new);
         }
@@ -1130,8 +1268,8 @@ void bench_p2(int n_exp) {
                 launch_fused(a, MOE_FUSED_LAYOUT_SOA, sc, rows, 0);
                 launch_down<false>(w, (int8_t *) q_new, (half *) (q_new + d_off), ids, d_new, M, (int) nb, n_exp, n_ids, T, 0);
             };
-            const float t_old = time_us(before, 200);
-            const float t_new = time_us(after, 200);
+            float t_old = 0.0f, t_new = 0.0f;
+            time_abba_us(before, after, 200, t_old, t_new);
             const bool same = same_dev(d_old, d_new, (size_t) rows * M);
             printf("[bench P2] up_out -> %-7s relu^2 -> q8_1 -> down K=%lld M=%d N=%-2d  before %7.2f us  after %7.2f us  (%+5.1f%%)  outputs %s\n",
                    sc ? "softcap" : "plain", (long long) K, M, T, t_old, t_new, pct_faster(t_old, t_new), same ? "bit-identical" : "DIFFERENT");
@@ -1144,50 +1282,61 @@ void bench_p2(int n_exp) {
 
 // P3: per-route matvec vs compaction + grouped matvec, up -> down sharing one routing
 void bench_p3(int n_exp, mm_buffers & B, mm_buffers & B2) {
-    printf("\n[bench P3] routed MXFP4 matvec: before = per-route kernel (stock mul_mat_vec_q_moe shape/order), after = compact + grouped\n");
+    printf("\n[bench P3] routed MXFP4 matvec: before = per-route kernel (stock mul_mat_vec_q_moe shape/order), after = compact + grouped\n"
+           "           ggml_cuda_mul_mat_id runs grouped in place of the per-route MMVQ up to get_mmvq_mmid_max_batch tokens (7 for\n"
+           "           MXFP4) and only for K >= 1024; above that MMQ runs, which this harness does not time\n");
     for (int T : { 2, 8, 9, 16 }) {
-        const mm_problem pu = { GGML_TYPE_MXFP4, 768, 4096, n_exp, 10, T, true, 0 };
         const mm_problem pd = { GGML_TYPE_MXFP4, 4096, 768, n_exp, 10, T, false, 0 };
-        mm_run ru = setup_problem(pu, B2);
         mm_run rd = setup_problem(pd, B);
-        CHECK_CUDA(cudaMemcpy(ru.ids, rd.ids, (size_t) pd.n_ids * T * sizeof(int32_t), cudaMemcpyDeviceToDevice));
         const int max_groups = pd.n_ids * T;
-        moe_coal_args cu = ru.a, cd = rd.a;
-        cu.hdr = cd.hdr;
-        cu.groups = cd.groups;
-        moe_coal_args fu = ru.a, fd = rd.a;
-        fu.dst = ru.dst_ref;
+        moe_coal_args fd = rd.a;
         fd.dst = rd.dst_ref;
         auto compact = [&] { compact_launch(rd.ids, pd.n_ids, T, n_exp, (int *) rd.map, (moe_route_group *) (rd.map + MOE_COMPACT_HDR_BYTES), 0); };
-        const float t_ru = time_us([&] { launch_ref_any(pu.type, fu, ru.ids, pu.n_ids, T, ru.scx, pu.n_ids, 0); }, 200);
-        const float t_rd = time_us([&] { launch_ref_any(pd.type, fd, rd.ids, pd.n_ids, T, rd.scx, pd.n_ids, 0); }, 200);
+        compact();
+        float t_rd = 0.0f, t_cd = 0.0f;
+        time_abba_us([&] { launch_ref_any(pd.type, fd, rd.ids, pd.n_ids, T, rd.scx, pd.n_ids, 0); },
+                     [&] { launch_coal_any(pd.type, rd.a, max_groups, 0); }, 200, t_rd, t_cd);
         const float t_cmp = time_us(compact, 200);
-        const float t_cu = time_us([&] { launch_coal_any(pu.type, cu, max_groups, 0); }, 200);
-        const float t_cd = time_us([&] { launch_coal_any(pd.type, cd, max_groups, 0); }, 200);
-        const float t_ref_pair  = time_us([&] {
-            launch_ref_any(pu.type, fu, ru.ids, pu.n_ids, T, ru.scx, pu.n_ids, 0);
-            launch_ref_any(pd.type, fd, rd.ids, pd.n_ids, T, rd.scx, pd.n_ids, 0);
-        }, 200);
-        const float t_cold_pair = time_us([&] {
-            compact(); launch_coal_any(pu.type, cu, max_groups, 0);
-            compact(); launch_coal_any(pd.type, cd, max_groups, 0);
-        }, 200);
-        const float t_reuse_pair = time_us([&] {
-            compact(); launch_coal_any(pu.type, cu, max_groups, 0);
-            launch_coal_any(pd.type, cd, max_groups, 0);
-        }, 200);
         int n_groups = 0;
         CHECK_CUDA(cudaMemcpy(&n_groups, rd.map, sizeof(int), cudaMemcpyDeviceToHost));
-        const bool same = same_dev(ru.dst_ref, ru.dst_new, ru.dst_n) && same_dev(rd.dst_ref, rd.dst_new, rd.dst_n);
-        printf("[bench P3] T=%-2d groups=%-3d up   K=768  M=4096  per-route %7.2f us  grouped %7.2f us  (%+5.1f%%)\n",
-               T, n_groups, t_ru, t_cu, pct_faster(t_ru, t_cu));
-        printf("[bench P3] T=%-2d groups=%-3d down K=4096 M=768   per-route %7.2f us  grouped %7.2f us  (%+5.1f%%)  compact %5.2f us\n",
-               T, n_groups, t_rd, t_cd, pct_faster(t_rd, t_cd), t_cmp);
-        printf("[bench P3] T=%-2d up -> down: per-route %7.2f us  compact x2 + grouped %7.2f us (%+5.1f%%)  compact once (map reused) %7.2f us (%+5.1f%%)  outputs %s\n",
-               T, t_ref_pair, t_cold_pair, pct_faster(t_ref_pair, t_cold_pair), t_reuse_pair, pct_faster(t_ref_pair, t_reuse_pair),
-               same ? "bit-identical" : "DIFFERENT");
-        expect(same, "P3 per-route vs grouped");
-        free_run(ru);
+        const bool same_d = same_dev(rd.dst_ref, rd.dst_new, rd.dst_n);
+        printf("[bench P3] T=%-2d groups=%-3d down K=4096 M=768   per-route %7.2f us  grouped %7.2f us  (%+5.1f%%)  compact %5.2f us  outputs %s\n",
+               T, n_groups, t_rd, t_cd, pct_faster(t_rd, t_cd), t_cmp, same_d ? "bit-identical" : "DIFFERENT");
+        expect(same_d, "P3 per-route vs grouped (down)");
+
+        for (int Ku : { 768, 2048 }) {
+            const mm_problem pu = { GGML_TYPE_MXFP4, Ku, 4096, n_exp, 10, T, true, 0 };
+            mm_run ru = setup_problem(pu, B2);
+            CHECK_CUDA(cudaMemcpy(ru.ids, rd.ids, (size_t) pd.n_ids * T * sizeof(int32_t), cudaMemcpyDeviceToDevice));
+            moe_coal_args cu = ru.a;
+            cu.hdr    = rd.a.hdr;
+            cu.groups = rd.a.groups;
+            moe_coal_args fu = ru.a;
+            fu.dst = ru.dst_ref;
+            float t_ru = 0.0f, t_cu = 0.0f;
+            time_abba_us([&] { launch_ref_any(pu.type, fu, ru.ids, pu.n_ids, T, ru.scx, pu.n_ids, 0); },
+                         [&] { launch_coal_any(pu.type, cu, max_groups, 0); }, 200, t_ru, t_cu);
+            float t_ref_pair = 0.0f, t_reuse_pair = 0.0f;
+            time_abba_us([&] {
+                launch_ref_any(pu.type, fu, ru.ids, pu.n_ids, T, ru.scx, pu.n_ids, 0);
+                launch_ref_any(pd.type, fd, rd.ids, pd.n_ids, T, rd.scx, pd.n_ids, 0);
+            }, [&] {
+                compact(); launch_coal_any(pu.type, cu, max_groups, 0);
+                launch_coal_any(pd.type, rd.a, max_groups, 0);
+            }, 200, t_ref_pair, t_reuse_pair);
+            const float t_cold_pair = time_us([&] {
+                compact(); launch_coal_any(pu.type, cu, max_groups, 0);
+                compact(); launch_coal_any(pd.type, rd.a, max_groups, 0);
+            }, 200);
+            const bool same = same_dev(ru.dst_ref, ru.dst_new, ru.dst_n) && same_dev(rd.dst_ref, rd.dst_new, rd.dst_n);
+            printf("[bench P3] T=%-2d groups=%-3d up   K=%-4d M=4096  per-route %7.2f us  grouped %7.2f us  (%+5.1f%%)%s\n",
+                   T, n_groups, Ku, t_ru, t_cu, pct_faster(t_ru, t_cu), Ku < 1024 ? "  (declined by the dispatch: K < 1024)" : "");
+            printf("[bench P3] T=%-2d up K=%-4d -> down: per-route %7.2f us  compact x2 + grouped %7.2f us (%+5.1f%%)  compact once (map reused) %7.2f us (%+5.1f%%)  outputs %s\n",
+                   T, Ku, t_ref_pair, t_cold_pair, pct_faster(t_ref_pair, t_cold_pair), t_reuse_pair, pct_faster(t_ref_pair, t_reuse_pair),
+                   same ? "bit-identical" : "DIFFERENT");
+            expect(same, "P3 per-route vs grouped (up -> down)");
+            free_run(ru);
+        }
         free_run(rd);
     }
 }
@@ -1213,7 +1362,7 @@ void bench_p4(int n_exp) {
     CHECK_CUDA(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
     CHECK_CUDA(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
 
-    for (int T : { 1, 8, 16, 32 }) {
+    for (int T : { 1, 2, 4, 8, 16, 32 }) {
         const int rows = n_ids * T;
         block_q8_1 * xr = make_q8(Ku, T, -2.0f, 2.0f);
         block_q8_1 * xs = make_q8(Ks, T, -2.0f, 2.0f);
@@ -1302,10 +1451,10 @@ void bench_p4(int n_exp) {
         CHECK_CUDA(cudaGraphLaunch(g_serial, s0));
         same = matches(outputs(), ref) && same;
 
-        const float t_se = time_us_on(s0, serial, 100);
-        const float t_oe = time_us_on(s0, overlap, 100);
-        const float t_sg = time_us_on(s0, [&] { CHECK_CUDA(cudaGraphLaunch(g_serial, s0)); }, 100);
-        const float t_og = time_us_on(s0, [&] { CHECK_CUDA(cudaGraphLaunch(g_overlap, s0)); }, 100);
+        float t_se = 0.0f, t_oe = 0.0f, t_sg = 0.0f, t_og = 0.0f;
+        time_abba_us_on(s0, serial, overlap, 100, t_se, t_oe);
+        time_abba_us_on(s0, [&] { CHECK_CUDA(cudaGraphLaunch(g_serial, s0)); },
+                            [&] { CHECK_CUDA(cudaGraphLaunch(g_overlap, s0)); }, 100, t_sg, t_og);
         printf("[bench P4] T=%-2d  eager: serialized %7.2f us  overlapped %7.2f us (%+5.1f%%)  graph: serialized %7.2f us  overlapped %7.2f us (%+5.1f%%)  outputs %s\n",
                T, t_se, t_oe, pct_faster(t_se, t_oe), t_sg, t_og, pct_faster(t_sg, t_og), same ? "bit-identical" : "DIFFERENT");
         expect(same, "P4 serialized vs overlapped");
@@ -1362,7 +1511,7 @@ int main(int argc, char ** argv) {
         bench(n_exp, B);
     }
     cudaFree(B.w);
-    printf("\n%d checks, %d failures\n", g_checks, g_fail);
+    printf("\n%d checks, %d failures, %d bench lines more than 3%% slower than before\n", g_checks, g_fail, g_slower);
     printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
 }

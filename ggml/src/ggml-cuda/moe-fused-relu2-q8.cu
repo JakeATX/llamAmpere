@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <vector>
 
+// from mmq.cuh, which would also instantiate the mmq kernels in this unit
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+
 namespace {
 
 constexpr size_t RELU2_Q8_BUF_CAP   = size_t(8) << 20;
@@ -144,10 +147,11 @@ int relu2_consumer_layout(ggml_backend_cuda_context & ctx, const ggml_tensor * m
     const int layout = src0->type == GGML_TYPE_IQ4_XS ? MOE_FUSED_LAYOUT_AOS_IQ4 : MOE_FUSED_LAYOUT_AOS;
     const int cc     = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t ne2 = mmid->ne[2];
+    // per-route MMVQ, or the coalesced matvec in its place: both read the AoS copy
     if (ne2 <= MMVQ_MAX_BATCH_SIZE && ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
         return layout;
     }
-    if (ggml_cuda_moe_coalesced_would_claim(ctx, mmid)) {
+    if (!ggml_cuda_should_use_mmq(src0->type, cc, mmid->src[1]->ne[2], src0->ne[2]) && ggml_cuda_moe_coalesced_would_claim(ctx, mmid)) {
         return layout;
     }
     return MOE_FUSED_LAYOUT_NONE;

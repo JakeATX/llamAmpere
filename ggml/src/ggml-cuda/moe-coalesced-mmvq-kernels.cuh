@@ -75,17 +75,6 @@ static constexpr __host__ __device__ int moe_coal_vdr(ggml_type type) {
 #define MOE_COAL_HOIST 0
 #endif
 
-// The 8 qs bytes at p as two little-endian words, from three aligned 32-bit loads (the last one holds byte p + 7).
-static __device__ __forceinline__ uint2 moe_coal_load_qs8(const uint8_t * p) {
-    const uintptr_t  a  = (uintptr_t) p;
-    const uint32_t * w  = (const uint32_t *) (a & ~(uintptr_t) 3);
-    const uint32_t   sh = (uint32_t) (a & 3) * 8;
-    const uint32_t   u0 = __ldg(w);
-    const uint32_t   u1 = __ldg(w + 1);
-    const uint32_t   u2 = __ldg((const uint32_t *) ((a + 7) & ~(uintptr_t) 3));
-    return make_uint2(__funnelshift_r(u0, u1, sh), __funnelshift_r(u1, u2, sh));
-}
-
 // vec_dot_mxfp4_q8_1 (sm_80+ path) with the weight block loaded and decoded once for all NR routes.
 template <int NR>
 static __device__ __forceinline__ void moe_coal_dot_mxfp4(
@@ -101,7 +90,7 @@ static __device__ __forceinline__ void moe_coal_dot_mxfp4(
 
     for (int kbx = lane / (qi / vdr); kbx < blocks_per_row; kbx += vdr * WARP_SIZE / qi) {
         const block_mxfp4 * b  = bx + kbx;
-        const uint2         q4 = moe_coal_load_qs8(b->qs + 4 * kqs);
+        const uint2         q4 = mxfp4_load_qs8(b->qs + 4 * kqs);
         const int2          v0 = mxfp4_decode_planar_pair(q4.x);
         const int2          v1 = mxfp4_decode_planar_pair(q4.y);
         const float         de = ggml_cuda_e8m0_to_fp32(__ldg(&b->e)) * 0.5f;
