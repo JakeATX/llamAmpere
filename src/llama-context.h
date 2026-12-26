@@ -1252,6 +1252,8 @@ private:
     // is what the current reserve covers (0 = whole cache). A call that could address more cells re-reserves first.
     llama_kv_cache * ub_bound_cache = nullptr, * ub_bound_next_cache = nullptr;
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
+    // rows of the first (boot) compute reserve; prompt_buffers_resize starts from them (0 = not reserved yet)
+    uint32_t ub_boot_rows = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     uint64_t ub_memo_pp_direct_sig = 0; // [PP-DIRECT] cold<->warm signature invalidating stale 60s ub memo
     int64_t ub_memo_us = 0;

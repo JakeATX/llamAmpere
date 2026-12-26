@@ -251,6 +251,7 @@ endif()
 llama_build_and_test(test-meta-resident-buft.cpp LABEL "turbo")
 # Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto): 3-stage VMM cutover + unified LSA/QSA controller (CPU + CUDA VMM)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-ub-rows.cpp LABEL "behavior")
     llama_build_and_test(test-kv-tier.cpp LABEL "turbo")
     target_include_directories(test-kv-tier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 endif()

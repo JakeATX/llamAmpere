@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-ub-rows.h"
 #include "llama-hydra.h"
 #include "llama-head-tiers.h"
 #include "ggml-alloc.h"
@@ -6038,6 +6039,9 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     const uint32_t n_seqs   = cparams.n_seq_max;
     const uint32_t reserve_tokens = sched_reserve_tokens ? std::min(cparams.n_ubatch, sched_reserve_tokens) : cparams.n_ubatch;
     const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_tokens);
+    if (!sched && ub_boot_rows == 0) {
+        ub_boot_rows = reserve_tokens; // the boot reserve (LLAMA_UB_FIT_ROWS on the ladder path, else as chosen above)
+    }
 
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
     // fork: LLAMA_UB_LADDER_HOLD sizes a return to the prompt ceiling from the last prompt-sized reserve
@@ -13064,7 +13068,10 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         return true;
     };
     // fork: n_tokens contains only the incoming rows after prompt-cache reuse.
-    uint32_t rows = 512;
+    // start from the boot reserve's rows: a fixed 512 differed from a smaller boot reserve (LLAMA_UB_FIT_ROWS < 512),
+    // so every decode step failed the keep check below, cleared all graphs and re-planned (no graph reuse at all)
+    const uint32_t start_rows = llama_ub_resize_start_rows(ub_boot_rows);
+    uint32_t rows = start_rows;
     // fork VRAMFIT: writing-phase scratch is 16 rows instead of 512 (LLAMA_DECODE_SCRATCH_ROWS=N, 1..512;
     // 0 turns it off). Home set of three 2026-10-22: 80.43 / 86.53 / 80.26 tok/s with reserve 1024.
     // Only the explicit return to writing (n_tokens == 0, after every allocation exists) shrinks to N; writing
@@ -13238,15 +13245,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             // only ever raises rows (never below the rule above); no expert-cache borrow on small cards
             rows = std::max(rows, std::min({cparams.n_ubatch, ink_rows, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens)}));
         }
-    } else if (alone && dynamic_ubatch && rows == 512 && n_tokens > 512 && model.hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active && swa_full_rows_enabled(model.arch)) {
+    } else if (llama_ub_swa_full_rows_applies(rows, start_rows, n_tokens,
+                alone && dynamic_ubatch && model.hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active && swa_full_rows_enabled(model.arch))) {
         // fork INKPREFILL: the SWA cache is sized n_swa + n_ubatch, so 512-row pieces of a server batch still attend
         // over all n_swa + n_ubatch cells (Inkling 2 Mini at ub 2048: 3,072 cells, not 1,536) and pay that mask and
         // attention work twice. Run the batch at its own size up to n_ubatch; the dynamic ceiling below still caps it.
         // 32K cold prefill, 3090, fused mask: 1,763 tok/s at 512 rows vs 2,226 at 2,048. LLAMA_LADDER_SWA_ROWS=0 off.
         // Rounded up to 512 and never below the current reserve, so a batch tail or a follow-up does not re-reserve;
         // not while the expert cache is live (a bigger scratch would borrow from it: small cards with offload).
-        rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
+        rows = llama_ub_swa_full_rows(n_tokens, cparams.n_ubatch, sched_reserve_tokens);
     }
     rows = std::min(rows, cparams.n_ubatch);
     if (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
