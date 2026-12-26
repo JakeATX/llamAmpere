@@ -853,14 +853,14 @@ int main(int argc, char ** argv) {
         ok &= check_igemm_exact(6656, 19968, 256, false, big, xr);
 
         const std::vector<int64_t> qkv = { 4096, 256, 256 };
-        for (int64_t n : { 1LL, 2LL, 4LL, 8LL, 9LL, 16LL }) {
+        for (int64_t n : { 1LL, 2LL, 3LL, 4LL, 7LL, 8LL, 9LL, 13LL, 16LL }) {
             ok &= check_group_exact(qkv, 6656, n, xr);
         }
-        for (int64_t n : { 1LL, 8LL, 16LL }) {
+        for (int64_t n : { 1LL, 5LL, 8LL, 11LL, 16LL }) {
             ok &= check_group_exact({ 6656 }, 4096, n, xr);
         }
         for (int op : { 0, 1 }) {
-            for (int64_t n : { 1LL, 4LL, 8LL, 16LL }) {
+            for (int64_t n : { 1LL, 2LL, 4LL, 8LL, 11LL, 16LL }) {
                 ok &= check_glu_raw(2048, 6656, n, op, xr);
             }
         }
@@ -941,6 +941,42 @@ int main(int argc, char ** argv) {
                    (long long) sh.M, (long long) sh.K, (long long) n, n <= 16 ? "ef-small" : "igemm   ",
                    new_ms, (double) w5v_b / (new_ms * 1e6), (2.0 * (double) sh.M * (double) sh.K * (double) n) / (new_ms * 1e9),
                    raw0_ms, 100.0 * (raw0_ms - new_ms) / raw0_ms);
+        }
+        cudaFree(d_W); cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs); cudaFree(d_Y); cudaFree(d_D);
+    }
+
+    // -------------------------------------------------------------------------
+    // [4b] IGEMM vs k_ait5v_prefill_imma break-even sweep (tunes GGML_CUDA_AIT5V_IGEMM_MIN_N, default 256)
+    // -------------------------------------------------------------------------
+    printf("\n[4b] IGEMM (strip decode + IMMA GEMM) vs prefill_imma, kernel only:\n");
+    for (const Shape & sh : { Shape{ 19968, 6656 }, Shape{ 6656, 19968 }, Shape{ 4096, 6656 }, Shape{ 6656, 4096 } }) {
+        const int64_t n_max = 2048;
+        const size_t w_b = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, sh.M, sh.K);
+        const size_t d_bytes = std::min((size_t) 48 << 20, (size_t) ((sh.M + 127) / 128) * 128 * (size_t) sh.K);
+        uint8_t * d_W = nullptr;
+        int8_t * d_Xq = nullptr;
+        float * d_Xd = nullptr, * d_Xs = nullptr, * d_Y = nullptr;
+        void * d_D = nullptr;
+        check_cuda(cudaMalloc(&d_W, w_b), "4b W");
+        check_cuda(cudaMemset(d_W, 0x3C, w_b), "4b W set");
+        check_cuda(cudaMalloc(&d_Xq, n_max * (size_t) sh.K), "4b Xq");
+        check_cuda(cudaMemset(d_Xq, 0x11, n_max * (size_t) sh.K), "4b Xq set");
+        check_cuda(cudaMalloc(&d_Xd, n_max * (size_t) (sh.K / 256) * sizeof(float)), "4b Xd");
+        check_cuda(cudaMalloc(&d_Xs, n_max * (size_t) (sh.K / 256) * sizeof(float)), "4b Xs");
+        check_cuda(cudaMemset(d_Xd, 0, n_max * (size_t) (sh.K / 256) * sizeof(float)), "4b Xd set");
+        check_cuda(cudaMemset(d_Xs, 0, n_max * (size_t) (sh.K / 256) * sizeof(float)), "4b Xs set");
+        check_cuda(cudaMalloc(&d_Y, n_max * (size_t) sh.M * sizeof(float)), "4b Y");
+        check_cuda(cudaMalloc(&d_D, d_bytes), "4b D");
+        for (int64_t n : { 64LL, 128LL, 256LL, 512LL, 2048LL }) {
+            const int iters = n >= 2048 ? 10 : n >= 256 ? 30 : 60;
+            const double imma_ms = bench_raw_mode_ms(d_W, d_Xq, d_Xd, d_Xs, d_Y, sh.M, n, sh.K, 0, 5, iters);
+            const double ig_ms = time_ms([&] {
+                ggml_cuda_ait5v_igemm_raw(d_W, d_D, d_bytes, d_Xq, d_Xd, d_Xs, d_Y, sh.M, sh.M, n, sh.K, nullptr);
+            }, 5, iters);
+            const double fl = 2.0 * (double) sh.M * (double) sh.K * (double) n;
+            printf("  %5lldx%-5lld N=%-4lld | prefill_imma %.3f ms (%.1f TF/s) | igemm %.3f ms (%.1f TF/s) | igemm %+.1f%% %s\n",
+                   (long long) sh.M, (long long) sh.K, (long long) n, imma_ms, fl / (imma_ms * 1e9), ig_ms, fl / (ig_ms * 1e9),
+                   100.0 * (imma_ms - ig_ms) / imma_ms, ig_ms < imma_ms ? "<- igemm wins" : "");
         }
         cudaFree(d_W); cudaFree(d_Xq); cudaFree(d_Xd); cudaFree(d_Xs); cudaFree(d_Y); cudaFree(d_D);
     }

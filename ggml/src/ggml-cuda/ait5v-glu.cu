@@ -112,53 +112,69 @@ static __device__ __forceinline__ float glu_eval(int op, float gate, float up, f
     }
 }
 
-// k_ait5v_decode_t1 integer dot of one block for (row, half, warp): the two groups warp*2 + {0, 1} of this H256 half
+// step m (0..7) of one 8-step group from its coarse words (w_prev = last word of the previous group) and fine words;
+// call with a compile-time m so the multipliers and the permute fold to immediates
+static __device__ __forceinline__ uint32_t decode_step(
+        int m, uint32_t w_prev, uint32_t w0, uint32_t w1, uint32_t p0, uint32_t p1, uint32_t p2) {
+    const int ph = m & 3;
+    const uint32_t k0 = ph == 0 ? AIT5V_K0_0 : ph == 1 ? AIT5V_K0_1 : ph == 2 ? AIT5V_K0_2 : AIT5V_K0_3;
+    const uint32_t k1 = ph == 0 ? AIT5V_K1_0 : ph == 1 ? AIT5V_K1_1 : ph == 2 ? AIT5V_K1_2 : AIT5V_K1_3;
+    return decode_q4<3, true>(m < 4 ? w_prev : w0, m < 4 ? w0 : w1, 0x1234u + 0x1111u*(uint32_t) ph, k0, k1,
+                              fine_sh3(p0, p1, p2, m));
+}
+
+// k_ait5v_t1_multi lane (row, half) of warp w: groups g0 = half*8 + 2w and g0 + 1, i.e. coarse words 4u - 1 .. 4u + 3
+// (u = half*4 + w) and fine words 3*g0 .. 3*g0 + 5. The fine words start 16 B aligned on even warps and 8 B aligned on
+// odd ones, so they are read as one 16 B and one 8 B load in either order.
+struct t1_offs {
+    int  cw_prev;
+    int  cw_cur;
+    int  fw_v4;
+    int  fw_v2;
+    bool odd;
+};
+
+static __device__ __forceinline__ t1_offs t1_lane_offs(int row, int half, int warp) {
+    const int u = half*4 + warp;
+    const int s = half*24 + warp*6;
+    t1_offs o;
+    o.odd     = (warp & 1) != 0;
+    o.cw_prev = smem_cw_word(row, (4*u - 1) & 31);
+    o.cw_cur  = smem_cw_word(row, 4*u);
+    o.fw_v4   = smem_fw_word(row, o.odd ? s + 2 : s);
+    o.fw_v2   = smem_fw_word(row, o.odd ? s : s + 4);
+    return o;
+}
+
+static __device__ __forceinline__ void t1_group(
+        uint32_t w_prev, uint32_t w0, uint32_t w1, uint32_t p0, uint32_t p1, uint32_t p2,
+        const uint4 & xv0, const uint4 & xv1, int & dp0, int & dp1) {
+    dp0 = dp4a_u8s8(decode_step(0, w_prev, w0, w1, p0, p1, p2), xv0.x, dp0);
+    dp1 = dp4a_u8s8(decode_step(4, w_prev, w0, w1, p0, p1, p2), xv1.x, dp1);
+    dp0 = dp4a_u8s8(decode_step(1, w_prev, w0, w1, p0, p1, p2), xv0.y, dp0);
+    dp1 = dp4a_u8s8(decode_step(5, w_prev, w0, w1, p0, p1, p2), xv1.y, dp1);
+    dp0 = dp4a_u8s8(decode_step(2, w_prev, w0, w1, p0, p1, p2), xv0.z, dp0);
+    dp1 = dp4a_u8s8(decode_step(6, w_prev, w0, w1, p0, p1, p2), xv1.z, dp1);
+    dp0 = dp4a_u8s8(decode_step(3, w_prev, w0, w1, p0, p1, p2), xv0.w, dp0);
+    dp1 = dp4a_u8s8(decode_step(7, w_prev, w0, w1, p0, p1, p2), xv1.w, dp1);
+}
+
+// k_ait5v_decode_t1 integer dot of one block image for (row, half, warp): the two groups warp*2 + {0, 1} of this H256 half
 static __device__ __forceinline__ int t1_dot(
-        const uint8_t * cur, int row, int half, int warp, const uint4 (&xa)[2], const uint4 (&xb)[2],
-        const uint32_t (&k0)[4], const uint32_t (&k1)[4]) {
-    const uint32_t * cw = reinterpret_cast<const uint32_t *>(cur + CW_OFF) + row*32;
-    const uint32_t * fw = reinterpret_cast<const uint32_t *>(cur + FW_OFF) + row*48;
+        const uint32_t * img, const t1_offs & o, const uint4 (&xa)[2], const uint4 (&xb)[2]) {
+    const uint32_t w_prev = img[o.cw_prev];
+    const uint4 cw = *reinterpret_cast<const uint4 *>(img + o.cw_cur);
+    const uint4 fv = *reinterpret_cast<const uint4 *>(img + o.fw_v4);
+    const uint2 fe = *reinterpret_cast<const uint2 *>(img + o.fw_v2);
+    const uint32_t f0 = o.odd ? fe.x : fv.x;
+    const uint32_t f1 = o.odd ? fe.y : fv.y;
+    const uint32_t f2 = o.odd ? fv.x : fv.z;
+    const uint32_t f3 = o.odd ? fv.y : fv.w;
+    const uint32_t f4 = o.odd ? fv.z : fe.x;
+    const uint32_t f5 = o.odd ? fv.w : fe.y;
     int dp0 = 0, dp1 = 0;
-    const int g_base = half*8 + warp*2;
-    uint32_t w_prev = cw[(g_base*2 - 1) & 31];
-#pragma unroll
-    for (int j_loc = 0; j_loc < 2; ++j_loc) {
-        const int grp = g_base + j_loc;
-        const uint32_t w0 = cw[grp*2 + 0];
-        const uint32_t w1 = cw[grp*2 + 1];
-        const uint32_t p0 = fw[grp*3 + 0];
-        const uint32_t p1 = fw[grp*3 + 1];
-        const uint32_t p2 = fw[grp*3 + 2];
-        const uint4 xv0 = xa[j_loc];
-        const uint4 xv1 = xb[j_loc];
-        uint32_t fl, fh, q_lo, q_hi;
-
-        unpack_fine_pair_sh3(p0, p1, p2, 0, fl, fh);
-        q_lo = decode_q4<3, true>(w_prev, w0, 0x1234u, k0[0], k1[0], fl);
-        q_hi = decode_q4<3, true>(w0,     w1, 0x1234u, k0[0], k1[0], fh);
-        dp0 = dp4a_u8s8(q_lo, xv0.x, dp0);
-        dp1 = dp4a_u8s8(q_hi, xv1.x, dp1);
-
-        unpack_fine_pair_sh3(p0, p1, p2, 1, fl, fh);
-        q_lo = decode_q4<3, true>(w_prev, w0, 0x2345u, k0[1], k1[1], fl);
-        q_hi = decode_q4<3, true>(w0,     w1, 0x2345u, k0[1], k1[1], fh);
-        dp0 = dp4a_u8s8(q_lo, xv0.y, dp0);
-        dp1 = dp4a_u8s8(q_hi, xv1.y, dp1);
-
-        unpack_fine_pair_sh3(p0, p1, p2, 2, fl, fh);
-        q_lo = decode_q4<3, true>(w_prev, w0, 0x3456u, k0[2], k1[2], fl);
-        q_hi = decode_q4<3, true>(w0,     w1, 0x3456u, k0[2], k1[2], fh);
-        dp0 = dp4a_u8s8(q_lo, xv0.z, dp0);
-        dp1 = dp4a_u8s8(q_hi, xv1.z, dp1);
-
-        unpack_fine_pair_sh3(p0, p1, p2, 3, fl, fh);
-        q_lo = decode_q4<3, true>(w_prev, w0, 0x4567u, k0[3], k1[3], fl);
-        q_hi = decode_q4<3, true>(w0,     w1, 0x4567u, k0[3], k1[3], fh);
-        dp0 = dp4a_u8s8(q_lo, xv0.w, dp0);
-        dp1 = dp4a_u8s8(q_hi, xv1.w, dp1);
-
-        w_prev = w1;
-    }
+    t1_group(w_prev, cw.x, cw.y, f0, f1, f2, xa[0], xb[0], dp0, dp1);
+    t1_group(cw.y,   cw.z, cw.w, f3, f4, f5, xa[1], xb[1], dp0, dp1);
     return dp0 + dp1;
 }
 
@@ -167,7 +183,7 @@ static __device__ __forceinline__ int t1_dot(
 // N = 1. GLU: slab blockIdx.x of W[0] (gate) and W[1] (up), output Y[0] = glu. Otherwise: one slab of the member that
 // owns global slab blockIdx.x.
 template <bool GLU>
-static __global__ void __launch_bounds__(128, GLU ? 4 : 6) k_ait5v_t1_multi(
+static __global__ void __launch_bounds__(128, GLU ? 4 : 7) k_ait5v_t1_multi(
         const grp_args args,
         const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
         int K, int glu_op, float alpha, float limit) {
@@ -195,21 +211,17 @@ static __global__ void __launch_bounds__(128, GLU ? 4 : 6) k_ait5v_t1_multi(
     const int64_t slab_bytes = (int64_t) n_blk*BLK_B;
     const uint32_t * xq_tok = reinterpret_cast<const uint32_t *>(Xq);
 
-    __shared__ __align__(16) uint8_t s_ring[2][NM][BLK_B];
+    __shared__ __align__(16) uint8_t s_ring[2][NM][SMEM_BLK_B];
 
-    const uint32_t k0[4] = { c_k0[0], c_k0[1], c_k0[2], c_k0[3] };
-    const uint32_t k1[4] = { c_k1[0], c_k1[1], c_k1[2], c_k1[3] };
+    const t1_offs offs = t1_lane_offs(row, half, warp);
     constexpr float neg_c = neg_centre_eff<3, true>();
     const uint64_t pol = l2_evict_first_pol();
 
     auto stage = [&](int buf, int blk) {
 #pragma unroll
         for (int m = 0; m < NM; ++m) {
-            const uint32_t sm_base = (uint32_t) __cvta_generic_to_shared(s_ring[buf][m]);
-            const uint8_t * src = Wm[m] + (int64_t) slab*slab_bytes + (int64_t) blk*BLK_B;
-            for (int i = tid; i < BLK_B/16; i += 128) {
-                cp_async_cg16_ef(sm_base + (uint32_t) (i*16), src + (size_t) i*16u, pol);
-            }
+            stage_blk_smem((uint32_t) __cvta_generic_to_shared(s_ring[buf][m]),
+                           Wm[m] + (int64_t) slab*slab_bytes + (int64_t) blk*BLK_B, tid, pol);
         }
     };
 
@@ -225,13 +237,7 @@ static __global__ void __launch_bounds__(128, GLU ? 4 : 6) k_ait5v_t1_multi(
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
-        cp_async_wait<0>();
-        __syncthreads();
-        if (blk + 1 < n_blk) {
-            stage(buf ^ 1, blk + 1);
-            cp_async_commit();
-        }
-
+        // activation loads do not depend on the ring, issue them ahead of the wait
         const uint32_t * xq_h = xq_tok + (blk*512 + half*256)/4;
         uint4 xa[2], xb[2];
 #pragma unroll
@@ -243,10 +249,18 @@ static __global__ void __launch_bounds__(128, GLU ? 4 : 6) k_ait5v_t1_multi(
         const int h_idx = blk*2 + half;
         const float c_corr = (warp == 0) ? (__ldg(Xs + h_idx)*neg_c) : 0.0f;
         const float xd = __ldg(Xd + h_idx);
+
+        cp_async_wait<0>();
+        __syncthreads();
+        if (blk + 1 < n_blk) {
+            stage(buf ^ 1, blk + 1);
+            cp_async_commit();
+        }
+
 #pragma unroll
         for (int m = 0; m < NM; ++m) {
             const uint8_t * cur = s_ring[buf][m];
-            const int dp_tot = t1_dot(cur, row, half, warp, xa, xb, k0, k1);
+            const int dp_tot = t1_dot(reinterpret_cast<const uint32_t *>(cur), offs, xa, xb);
             const float part  = fmaf((float) dp_tot, xd, c_corr);
             const float other = __shfl_xor_sync(0xFFFFFFFFu, part, 16);
             if (half == 0) {
@@ -284,7 +298,7 @@ static __global__ void __launch_bounds__(128, GLU ? 4 : 6) k_ait5v_t1_multi(
 
 // N = 2..16 (NTILES n8 token tiles), same member / GLU roles as k_ait5v_t1_multi
 template <int NTILES, bool GLU>
-static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTILES == 1 ? 6 : 5)) k_ait5v_verify_multi(
+static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTILES == 1 ? 8 : 7)) k_ait5v_verify_multi(
         const grp_args args,
         const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
         int N, int K, int glu_op, float alpha, float limit) {
@@ -314,22 +328,28 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
     const int n_h256 = K >> 8;
     const int64_t slab_bytes = (int64_t) n_blk*BLK_B;
 
-    __shared__ __align__(16) uint8_t s_ring[2][NM][BLK_B];
+    __shared__ __align__(16) uint8_t s_ring[2][NM][SMEM_BLK_B];
 
-    const uint32_t k0_t   = c_k0[t];
-    const uint32_t k1_t   = c_k1[t];
-    const uint32_t perm_t = 0x1234u + 0x1111u*(uint32_t) t;
+    // Warp w owns groups 4w .. 4w + 3 (128 K of H256 half w >> 1). Lane (g, t) holds group gq = 4w + t for rows g and
+    // g + 8 and k32 step j puts its steps 2j / 2j + 1 in the MMA k slots 4t.. / 16 + 4t.., with the activation bytes of
+    // the same steps in b0 / b1. A and B share the k map, so the int32 sums are the plain dot products, and each lane
+    // reads its coarse / fine words once per block and 32 contiguous activation bytes per token.
+    const int gq     = warp*4 + t;
+    const int o_cwp  = smem_cw_word(g, (gq*2 - 1) & 31);
+    const int o_cw   = smem_cw_word(g, gq*2);
+    const int o_fw   = smem_fw_word(g, gq*3);
+    constexpr int CW_HI = 8*AIT5V_COARSE_ROW_WORDS;
+    constexpr int FW_HI = 8*SMEM_FW_ROW;
+    static_assert(smem_cw_word(8, 0) - smem_cw_word(0, 0) == CW_HI && smem_cw_word(15, 4) - smem_cw_word(7, 4) == CW_HI,
+                  "row g + 8 shares the CW swizzle of row g");
     constexpr float neg_c = neg_centre_eff<3, true>();
     const uint64_t pol = l2_evict_first_pol();
 
     auto stage = [&](int buf, int blk) {
 #pragma unroll
         for (int m = 0; m < NM; ++m) {
-            const uint32_t sm_base = (uint32_t) __cvta_generic_to_shared(s_ring[buf][m]);
-            const uint8_t * src = Wm[m] + (int64_t) slab*slab_bytes + (int64_t) blk*BLK_B;
-            for (int i = tid; i < BLK_B/16; i += 128) {
-                cp_async_cg16_ef(sm_base + (uint32_t) (i*16), src + (size_t) i*16u, pol);
-            }
+            stage_blk_smem((uint32_t) __cvta_generic_to_shared(s_ring[buf][m]),
+                           Wm[m] + (int64_t) slab*slab_bytes + (int64_t) blk*BLK_B, tid, pol);
         }
     };
 
@@ -342,9 +362,8 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
         }
     }
 
-    const int h256   = warp >> 1;
-    const int sub    = warp & 1;
-    const int g_base = h256*8 + sub*4;
+    const int h256 = warp >> 1;
+    const int sub  = warp & 1;
 
     int buf = 0;
     if (n_blk > 0) {
@@ -353,6 +372,20 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        // activation loads do not depend on the ring, issue them ahead of the wait
+        uint4 xlo[NTILES], xhi[NTILES];
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int tok = nt*8 + g;
+            xlo[nt] = make_uint4(0u, 0u, 0u, 0u);
+            xhi[nt] = make_uint4(0u, 0u, 0u, 0u);
+            if (tok < N) {
+                const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
+                xlo[nt] = __ldg(xp);
+                xhi[nt] = __ldg(xp + 1);
+            }
+        }
+
         cp_async_wait<0>();
         __syncthreads();
         if (blk + 1 < n_blk) {
@@ -360,63 +393,38 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : (NTI
             cp_async_commit();
         }
 
-        const uint32_t * cw0[NM];
-        const uint32_t * fw0[NM];
         float d_lo[NM], d_hi[NM];
-        uint32_t wp0[NM], wp1[NM];
         int c_int[NM][NTILES][4];
 #pragma unroll
         for (int m = 0; m < NM; ++m) {
-            const uint8_t * cur = s_ring[buf][m];
-            const __half * sd = reinterpret_cast<const __half *>(cur + SC_OFF);
-            cw0[m]  = reinterpret_cast<const uint32_t *>(cur + CW_OFF) + g*32;
-            fw0[m]  = reinterpret_cast<const uint32_t *>(cur + FW_OFF) + g*48;
+            const uint8_t  * cur = s_ring[buf][m];
+            const uint32_t * img = reinterpret_cast<const uint32_t *>(cur);
+            const __half   * sd  = reinterpret_cast<const __half *>(cur + SC_OFF);
             d_lo[m] = __half2float(sd[g]);
             d_hi[m] = __half2float(sd[g + 8]);
-            wp0[m]  = cw0[m][(g_base*2 - 1) & 31];
-            wp1[m]  = cw0[m][8*32 + ((g_base*2 - 1) & 31)];
+
+            const uint32_t wp0 = img[o_cwp];
+            const uint32_t wp1 = img[o_cwp + CW_HI];
+            const uint2    w0  = *reinterpret_cast<const uint2 *>(img + o_cw);
+            const uint2    w1  = *reinterpret_cast<const uint2 *>(img + o_cw + CW_HI);
+            const uint32_t p00 = img[o_fw + 0],         p01 = img[o_fw + 1],         p02 = img[o_fw + 2];
+            const uint32_t p10 = img[o_fw + FW_HI + 0], p11 = img[o_fw + FW_HI + 1], p12 = img[o_fw + FW_HI + 2];
 #pragma unroll
             for (int nt = 0; nt < NTILES; ++nt) {
                 c_int[m][nt][0] = 0; c_int[m][nt][1] = 0; c_int[m][nt][2] = 0; c_int[m][nt][3] = 0;
             }
-        }
 
-#pragma unroll 2
-        for (int j_loc = 0; j_loc < 4; ++j_loc) {
-            const int grp = g_base + j_loc;
-            const int k_off = blk*512 + grp*32;
-            uint32_t b0[NTILES], b1[NTILES];
 #pragma unroll
-            for (int nt = 0; nt < NTILES; ++nt) {
-                const int tok = nt*8 + g;
-                b0[nt] = 0u;
-                b1[nt] = 0u;
-                if (tok < N) {
-                    const uint32_t * xp = reinterpret_cast<const uint32_t *>(Xq + (int64_t) tok*K + k_off);
-                    b0[nt] = __ldg(xp + t);
-                    b1[nt] = __ldg(xp + 4 + t);
-                }
-            }
-#pragma unroll
-            for (int m = 0; m < NM; ++m) {
-                const uint32_t * cw1 = cw0[m] + 8*32;
-                const uint32_t * fw1 = fw0[m] + 8*48;
-                const uint32_t w0_a = cw0[m][grp*2 + 0], w0_b = cw0[m][grp*2 + 1];
-                const uint32_t w1_a = cw1[grp*2 + 0],    w1_b = cw1[grp*2 + 1];
-                uint32_t f0_lo, f0_hi, f1_lo, f1_hi;
-                unpack_fine_pair_sh3(fw0[m][grp*3 + 0], fw0[m][grp*3 + 1], fw0[m][grp*3 + 2], t, f0_lo, f0_hi);
-                unpack_fine_pair_sh3(fw1[grp*3 + 0], fw1[grp*3 + 1], fw1[grp*3 + 2], t, f1_lo, f1_hi);
-
+            for (int j = 0; j < 4; ++j) {
                 uint32_t a[4];
-                a[0] = decode_q4<3, true>(wp0[m], w0_a, perm_t, k0_t, k1_t, f0_lo);
-                a[1] = decode_q4<3, true>(wp1[m], w1_a, perm_t, k0_t, k1_t, f1_lo);
-                a[2] = decode_q4<3, true>(w0_a,   w0_b, perm_t, k0_t, k1_t, f0_hi);
-                a[3] = decode_q4<3, true>(w1_a,   w1_b, perm_t, k0_t, k1_t, f1_hi);
-                wp0[m] = w0_b;
-                wp1[m] = w1_b;
+                a[0] = decode_step(2*j,     wp0, w0.x, w0.y, p00, p01, p02);
+                a[1] = decode_step(2*j,     wp1, w1.x, w1.y, p10, p11, p12);
+                a[2] = decode_step(2*j + 1, wp0, w0.x, w0.y, p00, p01, p02);
+                a[3] = decode_step(2*j + 1, wp1, w1.x, w1.y, p10, p11, p12);
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
-                    mma_m16n8k32<true>(c_int[m][nt], a, b0[nt], b1[nt]);
+                    const uint4 & xv = j < 2 ? xlo[nt] : xhi[nt];
+                    mma_m16n8k32<true>(c_int[m][nt], a, (j & 1) ? xv.z : xv.x, (j & 1) ? xv.w : xv.y);
                 }
             }
         }

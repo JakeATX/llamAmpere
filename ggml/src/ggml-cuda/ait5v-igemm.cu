@@ -46,43 +46,36 @@ constexpr int SC_BYTES    = SC_D + 2*BN*4;     // + xd, xs of the current H256
 constexpr int SMEM_BYTES  = STAGES*STAGE_BYTES + 2*SC_BYTES;
 static_assert(SMEM_BYTES <= 101376, "SM 8.6 shared memory");
 
-// fine bits of step m (0..7) of an 8-step group, << 3
-static __device__ __forceinline__ uint32_t fine_sh3(uint32_t p0, uint32_t p1, uint32_t p2, int m) {
-    const uint32_t lo_w = (m < 4) ? p0 : p1;
-    return (((lo_w >> ((m & 3) << 1)) & 0x03030303u) << 3) | (((p2 >> m) & 0x01010101u) << 5);
-}
-
 // one CTA per 16 x 512 block (blockIdx.x = slab*n_blk + blk of this strip), warp w = chunk w of the block
 static __global__ void __launch_bounds__(128) k_ait5v_decode_frag(
         const uint8_t * __restrict__ W, uint4 * __restrict__ D) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) uint8_t s_blk[BLK_B];
+    __shared__ __align__(16) uint8_t s_blk[SMEM_BLK_B];
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g    = lane >> 2;
     const int t    = lane & 3;
 
-    const uint8_t * src = W + (int64_t) blockIdx.x*BLK_B;
-    const uint64_t pol = l2_evict_first_pol();
-    const uint32_t sb = (uint32_t) __cvta_generic_to_shared(s_blk);
-    for (int i = tid; i < BLK_B/16; i += 128) {
-        cp_async_cg16_ef(sb + (uint32_t) (i*16), src + (size_t) i*16u, pol);
-    }
+    stage_blk_smem((uint32_t) __cvta_generic_to_shared(s_blk), W + (int64_t) blockIdx.x*BLK_B, tid, l2_evict_first_pol());
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
 
     const int grp = warp*4 + t;
-    const uint32_t * cw_lo = reinterpret_cast<const uint32_t *>(s_blk + CW_OFF) + g*32;
-    const uint32_t * cw_hi = cw_lo + 8*32;
-    const uint32_t * fw_lo = reinterpret_cast<const uint32_t *>(s_blk + FW_OFF) + g*48 + grp*3;
-    const uint32_t * fw_hi = fw_lo + 8*48;
+    const uint32_t * img = reinterpret_cast<const uint32_t *>(s_blk);
+    const int o_cwp = smem_cw_word(g, (grp*2 - 1) & 31);
+    const int o_cw  = smem_cw_word(g, grp*2);
+    const int o_fw  = smem_fw_word(g, grp*3);
+    constexpr int CW_HI = 8*AIT5V_COARSE_ROW_WORDS;
+    constexpr int FW_HI = 8*SMEM_FW_ROW;
+    const uint2 cl = *reinterpret_cast<const uint2 *>(img + o_cw);
+    const uint2 ch = *reinterpret_cast<const uint2 *>(img + o_cw + CW_HI);
     // words of group grp: [0] = the last word of the previous group (ring wraps), [1] steps 0..3, [2] steps 4..7
-    const uint32_t wl[3] = { cw_lo[(grp*2 - 1) & 31], cw_lo[grp*2], cw_lo[grp*2 + 1] };
-    const uint32_t wh[3] = { cw_hi[(grp*2 - 1) & 31], cw_hi[grp*2], cw_hi[grp*2 + 1] };
-    const uint32_t fl0 = fw_lo[0], fl1 = fw_lo[1], fl2 = fw_lo[2];
-    const uint32_t fh0 = fw_hi[0], fh1 = fw_hi[1], fh2 = fw_hi[2];
+    const uint32_t wl[3] = { img[o_cwp],         cl.x, cl.y };
+    const uint32_t wh[3] = { img[o_cwp + CW_HI], ch.x, ch.y };
+    const uint32_t fl0 = img[o_fw],         fl1 = img[o_fw + 1],         fl2 = img[o_fw + 2];
+    const uint32_t fh0 = img[o_fw + FW_HI], fh1 = img[o_fw + FW_HI + 1], fh2 = img[o_fw + FW_HI + 2];
 
     uint4 * out = D + ((int64_t) blockIdx.x*4 + warp)*128;
 #pragma unroll

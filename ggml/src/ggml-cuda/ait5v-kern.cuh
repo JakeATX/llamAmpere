@@ -63,6 +63,34 @@ static constexpr int SC_OFF   = 0;
 static constexpr int CW_OFF   = AIT5V_SCALE_BYTES;      // 32
 static constexpr int FW_OFF   = AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES; // 2080
 
+// Bank-conflict-free shared-memory image of one block (SMEM_BLK_B bytes, staged by stage_blk_smem): SC as in global
+// memory, CW row r keeps its 8 16 B chunks with chunk u at position u ^ cw_swz(r), FW rows padded to 52 words (row r
+// starts at bank 20*r mod 32). cw_swz is a bijection on r & 7 whose values differ in bits 1..2 within each of the row
+// sets 0..3 and 4..7, so 16 B loads by 8 rows and 8 B loads by 4 rows x 2 adjacent chunks hit distinct banks.
+static constexpr int SMEM_FW_ROW = AIT5V_FINE_ROW_WORDS + 4;
+static constexpr int SMEM_BLK_B  = FW_OFF + AIT5V_SLAB_ROWS*SMEM_FW_ROW*4; // 5408
+
+static __host__ __device__ constexpr int cw_swz(int row) {
+    return ((row & 3) << 1) | ((row >> 2) & 1);
+}
+
+// u32 index of coarse word w (0..31) of row r, relative to the block image
+static __host__ __device__ constexpr int smem_cw_word(int row, int w) {
+    return CW_OFF/4 + row*AIT5V_COARSE_ROW_WORDS + ((((w >> 2) ^ cw_swz(row)) & 7) << 2) + (w & 3);
+}
+
+// u32 index of fine word w (0..47) of row r, relative to the block image
+static __host__ __device__ constexpr int smem_fw_word(int row, int w) {
+    return FW_OFF/4 + row*SMEM_FW_ROW + w;
+}
+
+// image byte offset of 16 B chunk i (0..321) of the global block
+static __host__ __device__ constexpr int smem_chunk_off(int i) {
+    return i < CW_OFF/16 ? i*16
+         : i < FW_OFF/16 ? smem_cw_word((i - CW_OFF/16) >> 3, ((i - CW_OFF/16) & 7) << 2)*4
+         :                 smem_fw_word((i - FW_OFF/16)/12, ((i - FW_OFF/16) % 12) << 2)*4;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 static __device__ __forceinline__ uint32_t ptx_prmt(uint32_t a, uint32_t b, uint32_t sel) {
@@ -186,6 +214,26 @@ static __device__ __forceinline__ void cp_async_cg16_z(uint32_t sm_addr, const v
 
 static __device__ __forceinline__ void cp_async_ca4_z(uint32_t sm_addr, const void * src, bool valid) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(sm_addr), "l"(src), "r"(valid ? 4 : 0) : "memory");
+}
+
+// cp.async one global block into its SMEM_BLK_B image at sm, 128 threads; tid < 64 copy one extra FW chunk, tid < 2 the scales
+static __device__ __forceinline__ void stage_blk_smem(uint32_t sm, const uint8_t * src, int tid, uint64_t pol) {
+    constexpr int CW_C = CW_OFF/16;
+    constexpr int FW_C = FW_OFF/16;
+    cp_async_cg16_ef(sm + (uint32_t) smem_chunk_off(CW_C + tid), src + CW_OFF + tid*16, pol);
+    cp_async_cg16_ef(sm + (uint32_t) smem_chunk_off(FW_C + tid), src + FW_OFF + tid*16, pol);
+    if (tid < AIT5V_FINE_BYTES/16 - 128) {
+        cp_async_cg16_ef(sm + (uint32_t) smem_chunk_off(FW_C + 128 + tid), src + FW_OFF + 2048 + tid*16, pol);
+    }
+    if (tid < CW_C) {
+        cp_async_cg16_ef(sm + (uint32_t) (tid*16), src + tid*16, pol);
+    }
+}
+
+// fine bits of step m (0..7) of an 8-step group, << 3
+static __device__ __forceinline__ uint32_t fine_sh3(uint32_t p0, uint32_t p1, uint32_t p2, int m) {
+    const uint32_t lo_w = (m < 4) ? p0 : p1;
+    return (((lo_w >> ((m & 3) << 1)) & 0x03030303u) << 3) | (((p2 >> m) & 0x01010101u) << 5);
 }
 #endif // __CUDA_ARCH__ >= 800
 
