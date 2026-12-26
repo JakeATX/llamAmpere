@@ -27,6 +27,7 @@ struct ggml_cuda_amp_sjp_rows {
     const ggml_tensor * gamma = nullptr;
     float               eps   = 0.0f;
     int                 D     = 128; // 256: a cache of 256-wide heads, H is the number of these
+    bool                normed = false; // an RMS norm over each head, with or without gamma
 };
 bool ggml_cuda_amp_sjp_rows_on(int device);
 bool ggml_cuda_amp_sjp_norm_on(int device); // both ends take the norms of Q and K as well; GGML_CUDA_AMP_SJP_NORM=0: they stay with amp-qkp.cuh

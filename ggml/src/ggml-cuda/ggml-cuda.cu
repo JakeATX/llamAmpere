@@ -22947,11 +22947,21 @@ static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last
             if (t != mul || !take(t) || (t = under(norm)) != norm || !take(t)) {
                 return false;
             }
-            run.gamma = gamma;
-            run.eps   = ggml_get_op_params_f32(norm, 0);
-            run.x     = norm->src[0];
-            t         = under(run.x);
+            run.gamma  = gamma;
+            run.normed = true;
+            run.eps    = ggml_get_op_params_f32(norm, 0);
+            run.x      = norm->src[0];
+            t          = under(run.x);
         }
+    } else if (D == 256 && with_norm && t != nullptr && t->op == GGML_OP_RMS_NORM && t->ne[0] == D && t->ne[1] == H && t->ne[2] == T && ggml_is_contiguous(t->src[0]) &&
+            t->src[0]->type == GGML_TYPE_F32) { // values with a norm and no weights
+        if (!take(t)) {
+            return false;
+        }
+        run.normed = true;
+        run.eps    = ggml_get_op_params_f32(t, 0);
+        run.x      = t->src[0];
+        t          = under(run.x);
     }
     if (D == 128 && t != nullptr && t->op == GGML_OP_ADD && t->ne[0] == D*H && t->ne[1] == T && ggml_are_same_shape(t->src[0], t) && ggml_is_contiguous(t->src[0]) &&
             t->src[1]->ne[0] == D*H && ggml_nrows(t->src[1]) == 1) {

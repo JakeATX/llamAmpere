@@ -1,4 +1,4 @@
-// Keys and values on their way into an SJ-KVaRN 4/4 cache of 256-wide heads, see amp-sjp.cuh: norm, rotation by position, rotation of the cache and the F16 or
+// Keys and values on their way into an SJ-KVaRN 4/4 cache (or a plain one that is rotated as well) of 256-wide heads, see amp-sjp.cuh: norm, rotation by position, rotation of the cache and the F16 or
 // Q8_0 row. A warp holds a head, eight values per lane: v[0] has values 4*lane .., v[1] values 128 + 4*lane ..
 #include "amp-sjp.cuh"
 #include "amp-head-norm.cuh"
@@ -15,7 +15,8 @@
 struct amp_sjpw_part {
     const float *   x;
     int64_t         sx1, sx2; // values from head to head, from token to token
-    const float *   gamma;    // or nullptr: no norm
+    const float *   gamma;    // or nullptr
+    bool            normed;
     float           eps;
     int             half;     // pairs of the rotation by position, 0 = none
     bool            apart;    // pairs (i, i + half), or (2i, 2i + 1) over the whole head
@@ -49,7 +50,7 @@ static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
     const int g   = (p.H + HEADS - 1)/HEADS;
     const int tok = item/g;
     const int h0  = (item - tok*g)*HEADS;
-    float4 w[2] = {};
+    float4 w[2] = { make_float4(1.0f, 1.0f, 1.0f, 1.0f), make_float4(1.0f, 1.0f, 1.0f, 1.0f) };
     if (p.gamma) {
         w[0] = ((const float4 *) p.gamma)[lane];
         w[1] = ((const float4 *) p.gamma)[32 + lane];
@@ -71,7 +72,7 @@ static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
     for (int h = h0; h < min(p.H, h0 + HEADS); ++h) {
         const float4 * x = (const float4 *) (p.x + tok*p.sx2 + h*p.sx1);
         float4 v[2] = { x[lane], x[32 + lane] };
-        if (p.gamma) {
+        if (p.normed) {
             const float f = rsqrtf(amp_head_squares(v)/256 + p.eps);
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
@@ -186,6 +187,7 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
         p.sx1      = 256;
         p.sx2      = (int64_t) 256*r.H;
         p.gamma    = g ? (const float *) g->data : nullptr;
+        p.normed   = r.normed;
         p.eps      = r.eps;
         p.cache    = (char *) s->data;
         p.cache_nb = s->nb[1];
@@ -208,8 +210,8 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
     CUDA_CHECK(cudaGetLastError());
     static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
     if (!logged[a.T >= 128].test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_SJP_WIDE] %s into an SJ-KVaRN 4/4 cache of 256-wide heads in one launch (first: %d heads, %d tokens, norm %d, %d values rotated by position, %s rows); "
-                "GGML_CUDA_AMP_SJP_WIDE=0 turns it off\n", n == 2 ? "keys and values" : "keys or values", run[0].H, a.T, run[0].gamma != nullptr || run[n - 1].gamma != nullptr,
+        GGML_LOG_WARN("[AMP_SJP_WIDE] %s into a rotated cache of 256-wide heads in one launch (first: %d heads, %d tokens, norm %d, %d values rotated by position, %s rows); "
+                "GGML_CUDA_AMP_SJP_WIDE=0 turns it off\n", n == 2 ? "keys and values" : "keys or values", run[0].H, a.T, run[0].normed || run[n - 1].normed,
                 2*std::max(a.p[0].half, a.p[1].half), ggml_type_name(run[0].store->type));
     }
     return true;
