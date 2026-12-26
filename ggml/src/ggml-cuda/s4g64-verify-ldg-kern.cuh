@@ -43,31 +43,22 @@ static __device__ __forceinline__ uint32_t s4g64_vldg_ld_w16(const void * p, uin
     return (uint32_t) v;
 }
 
+// K loop + cross-warp reduction shared by k_s4g64_vldg and k_s4g64_vldg_glu. wslab[m] = 16-row slab m of this CTA.
+// Returns true in the warp that holds the reduced sums (warp 0); the per-unit order depends only on NW.
 template <int NW, int NMT, int NT, int UNR, bool L2_EF>
-__global__ void __launch_bounds__(NW * 32)
-k_s4g64_vldg(
-        const uint8_t * __restrict__ w,
+static __device__ __forceinline__ bool s4g64_vldg_body(
+        const uint8_t * const (&wslab)[NMT],
         const int8_t *  __restrict__ x_q,
         const float *   __restrict__ xs,
-        float *         __restrict__ y,
-        int M, int K, int N, int xs_stride) {
+        int K, int N, int xs_stride,
+        float (&acc)[NMT][NT][4]) {
     const int nu      = K >> 6;
-    const int n_slabs = M >> 4;
-    const int slab0   = blockIdx.x * NMT;
     const int warp    = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int g       = lane >> 2;
     const int t       = lane & 3;
 
-    const size_t   slab_bytes = (size_t) nu * S4G64_UNIT_BYTES;
     const uint64_t pol        = L2_EF ? s4g64_l2_evict_first() : 0ull;
-
-    const uint8_t * wslab[NMT];
-#pragma unroll
-    for (int m = 0; m < NMT; ++m) {
-        const int s = min(slab0 + m, n_slabs - 1);
-        wslab[m] = w + (size_t) s * slab_bytes;
-    }
 
     // B-fragment source row (token nt*8+g) and C columns (nt*8+2t, +1) per 8-column tile.
     const int8_t * xrow[NT];
@@ -82,7 +73,6 @@ k_s4g64_vldg(
         cval1[nt] = (nt * 8 + 2 * t + 1) < N;
     }
 
-    float acc[NMT][NT][4];
 #pragma unroll
     for (int m = 0; m < NMT; ++m) {
 #pragma unroll
@@ -170,7 +160,7 @@ k_s4g64_vldg(
         }
         __syncthreads();
         if (warp != 0) {
-            return;
+            return false;
         }
 #pragma unroll
         for (int ww = 0; ww < NW - 1; ++ww) {
@@ -185,6 +175,45 @@ k_s4g64_vldg(
                 }
             }
         }
+    }
+
+    return true;
+}
+
+template <int NW, int NMT, int NT, int UNR, bool L2_EF>
+__global__ void __launch_bounds__(NW * 32)
+k_s4g64_vldg(
+        const uint8_t * __restrict__ w,
+        const int8_t *  __restrict__ x_q,
+        const float *   __restrict__ xs,
+        float *         __restrict__ y,
+        int M, int K, int N, int xs_stride) {
+    const int nu      = K >> 6;
+    const int n_slabs = M >> 4;
+    const int slab0   = blockIdx.x * NMT;
+    const int lane    = threadIdx.x & 31;
+    const int g       = lane >> 2;
+    const int t       = lane & 3;
+
+    const size_t slab_bytes = (size_t) nu * S4G64_UNIT_BYTES;
+
+    const uint8_t * wslab[NMT];
+#pragma unroll
+    for (int m = 0; m < NMT; ++m) {
+        const int s = min(slab0 + m, n_slabs - 1);
+        wslab[m] = w + (size_t) s * slab_bytes;
+    }
+
+    float acc[NMT][NT][4];
+    if (!s4g64_vldg_body<NW, NMT, NT, UNR, L2_EF>(wslab, x_q, xs, K, N, xs_stride, acc)) {
+        return;
+    }
+
+    bool cval0[NT], cval1[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        cval0[nt] = (nt * 8 + 2 * t + 0) < N;
+        cval1[nt] = (nt * 8 + 2 * t + 1) < N;
     }
 
 #pragma unroll
@@ -266,4 +295,91 @@ static inline bool s4g64_vldg_launch(
     // NT >= 3 needs 148..255 registers (one shape spills): wider products stay on the IMMA decode kernel.
     return nt == 1 ? s4g64_vldg_launch_nt<1, L2_EF>(nw, nmt, unr, w, x_q, xs, y, M, K, N, xs_stride, stream)
                    : s4g64_vldg_launch_nt<2, L2_EF>(nw, nmt, unr, w, x_q, xs, y, M, K, N, xs_stride, stream);
+}
+
+// [W3-S4GLU] gate + up + SWIGLU in one launch: CTA = one 16-row slab of gate (m = 0) and of up (m = 1), all N columns.
+// The per-unit order and the cross-warp reduction match k_s4g64_vldg with the same NW, so gate/up sums are bit-identical
+// to the unfused pair; the epilogue is ggml's swiglu (silu(gate) * up, unary.cuh ggml_cuda_op_silu_single).
+static __device__ __forceinline__ float s4g64_vldg_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+template <int NW, int NT, int UNR, bool L2_EF>
+__global__ void __launch_bounds__(NW * 32)
+k_s4g64_vldg_glu(
+        const uint8_t * __restrict__ w_gate,
+        const uint8_t * __restrict__ w_up,
+        const int8_t *  __restrict__ x_q,
+        const float *   __restrict__ xs,
+        float *         __restrict__ y,
+        int M, int K, int N, int xs_stride, int64_t y_stride) {
+    const int nu   = K >> 6;
+    const int slab = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    const size_t slab_off = (size_t) slab * ((size_t) nu * S4G64_UNIT_BYTES);
+    const uint8_t * wslab[2] = { w_gate + slab_off, w_up + slab_off };
+
+    float acc[2][NT][4];
+    if (!s4g64_vldg_body<NW, 2, NT, UNR, L2_EF>(wslab, x_q, xs, K, N, xs_stride, acc)) {
+        return;
+    }
+    (void) M;
+
+    const int r0 = slab * 16 + g;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int c0 = nt * 8 + 2 * t;
+        if (c0 < N) {
+            y[(size_t) c0 * y_stride + r0] = s4g64_vldg_silu(acc[0][nt][0]) * acc[1][nt][0];
+            y[(size_t) c0 * y_stride + r1] = s4g64_vldg_silu(acc[0][nt][2]) * acc[1][nt][2];
+        }
+        if (c0 + 1 < N) {
+            y[(size_t) (c0 + 1) * y_stride + r0] = s4g64_vldg_silu(acc[0][nt][1]) * acc[1][nt][1];
+            y[(size_t) (c0 + 1) * y_stride + r1] = s4g64_vldg_silu(acc[0][nt][3]) * acc[1][nt][3];
+        }
+    }
+}
+
+// NW/UNR of the unfused products (auto or cfg); true when the fused kernel has that shape instantiated
+static inline bool s4g64_vldg_glu_pick(int cfg, int nsm, int M, int N, int & nw, int & unr) {
+    int nmt;
+    if (cfg > 0) {
+        nw = cfg / 100; nmt = (cfg / 10) % 10; unr = cfg % 10;
+    } else {
+        s4g64_vldg_auto_cfg(M, N, nsm, nw, nmt, unr);
+    }
+    const int nt = (N + 7) / 8;
+    return (nw == 2 && unr == 4 && nt == 1) || (nw == 4 && unr == 4 && nt == 1) || (nw == 4 && unr == 2);
+}
+
+// Fused gate/up launch: same NW (and UNR) as s4g64_vldg_auto_cfg / cfg picks for the unfused products; false = not covered.
+template <bool L2_EF>
+static inline bool s4g64_vldg_glu_launch(
+        int cfg, int nsm,
+        const void * w_gate, const void * w_up, const int8_t * x_q, const float * xs, float * y, int64_t y_stride,
+        int M, int K, int N, int xs_stride, cudaStream_t stream) {
+    if (N < 1 || N > 16 || (M & 15) != 0 || (K & 63) != 0 || M <= 0 || K <= 0) {
+        return false;
+    }
+    int nw, unr;
+    if (!s4g64_vldg_glu_pick(cfg, nsm, M, N, nw, unr)) {
+        return false;
+    }
+    const int grid = M >> 4;
+#define S4G64_VLDG_GLU_CASE(NW_, NT_, UNR_)                                                                     \
+    if (nw == NW_ && unr == UNR_ && (N + 7) / 8 == NT_) {                                                       \
+        k_s4g64_vldg_glu<NW_, NT_, UNR_, L2_EF><<<grid, NW_ * 32, 0, stream>>>(                                 \
+            (const uint8_t *) w_gate, (const uint8_t *) w_up, x_q, xs, y, M, K, N, xs_stride, y_stride);       \
+        return true;                                                                                            \
+    }
+    S4G64_VLDG_GLU_CASE(2, 1, 4)
+    S4G64_VLDG_GLU_CASE(4, 1, 4)
+    S4G64_VLDG_GLU_CASE(4, 2, 2)
+    S4G64_VLDG_GLU_CASE(4, 1, 2)
+#undef S4G64_VLDG_GLU_CASE
+    return false;
 }

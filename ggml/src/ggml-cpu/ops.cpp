@@ -10,10 +10,14 @@
 #include "simd-gemm.h"
 #include "ggml.h"
 #include "ggml-tree1seq.h"
+#include "ggml-fa-kqpos.h"
+#include "ggml-pos-mask.h"
 #include "unary-ops.h"
 #include "vec.h"
 
 #include <algorithm>
+#include <cstring>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 
@@ -10942,6 +10946,32 @@ static void ggml_compute_forward_flash_attn_ext_sj_kvarn(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_kqpos(dst)) {
+        // KQPOS (ggml-fa-kqpos.h): each thread expands the position descriptor into its own one-bit mask and runs the
+        // packed path on a copy of the node (the reference for the CUDA kernels; no device keeps a table)
+        const ggml_tensor * mask = dst->src[3];
+        const int32_t * hdr = (const int32_t *) mask->data;
+        ggml_pos_mask_params p;
+        memcpy(&p, hdr, sizeof(p));
+        GGML_ASSERT(p.n_kv == dst->src[1]->ne[1] && p.n_rows == dst->src[0]->ne[1] && p.n_groups >= 1 &&
+                ggml_kqpos_ints(p.n_kv, p.n_rows, p.n_groups) <= mask->ne[0]);
+        const int64_t n_w = ((int64_t) p.n_kv + 31)/32;
+        static thread_local std::vector<uint32_t> bits;
+        bits.resize((size_t) (n_w*p.n_rows));
+        ggml_pos_mask_fill_host(p, hdr + GGML_KQPOS_HDR, bits.data(), 0, true);
+        ggml_tensor m = *mask;
+        m.ne[0] = n_w; m.ne[1] = p.n_rows; m.ne[2] = 1; m.ne[3] = 1;
+        m.nb[0] = sizeof(uint32_t); m.nb[1] = n_w*sizeof(uint32_t); m.nb[2] = m.nb[1]*p.n_rows; m.nb[3] = m.nb[2];
+        m.data = bits.data();
+        m.view_src = nullptr;
+        m.op_params[0] = p.n_kv;
+        m.op_params[1] = 0;
+        ggml_tensor d = *dst;
+        d.src[3] = &m;
+        ggml_flash_attn_ext_clear_kqpos(&d);
+        ggml_compute_forward_flash_attn_ext(params, &d);
+        return;
+    }
     const ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst);
     if (dst->src[3] && dst->src[3]->type == GGML_TYPE_I32) {
         const int64_t n_kv = kv_rows ? kv_rows->ne[0] : (dst->src[6] ? ggml_get_op_params_i32(dst, 6) : dst->src[1]->ne[1]);

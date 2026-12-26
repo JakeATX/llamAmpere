@@ -11,6 +11,8 @@ bool ggml_cuda_s4g64_supported(const ggml_tensor * op, int cc);
 void ggml_cuda_op_mul_mat_s4g64(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cuda_op_mul_mat_id_s4g64(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_s4g64_id_needs_sync(int cc, enum ggml_type type);
+// [W3-S4GLU] gate/up/glu dense S4G64 products as one fused verify launch (default on, GGML_CUDA_S4G64_GLU=0 off); false = caller runs the nodes
+bool ggml_cuda_s4g64_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu);
 #endif
 
 // Runtime tuning & diagnostics:

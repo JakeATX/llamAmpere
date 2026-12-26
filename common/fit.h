@@ -207,6 +207,27 @@ struct common_fit_moe_placement {
     void log() const;
 };
 
+// The ubatch ceiling for a model whose sliding-window cache spills layers at ub_max (layers_max on the GPU). layers_at(ub)
+// is the GPU layer count of a fit at ub (negative = failed). Returns ub_max when 512 rows gain no layer.
+uint32_t common_fit_swa_ubatch(uint32_t ub_max, int64_t layers_max, const std::function<int64_t(uint32_t)> & layers_at);
+
+// Which partial placements the fit measures. Experts without a fast CPU kernel are served by the expert cache instead of
+// a resident prefix (NONE with an explicit -c). Before a defaulted context would be cut, try every expert layer in host
+// RAM with the context kept (ALL_HOST).
+enum common_fit_moe_probe {
+    COMMON_FIT_MOE_PROBE_NONE,
+    COMMON_FIT_MOE_PROBE_PREFIX,
+    COMMON_FIT_MOE_PROBE_ALL_HOST,
+};
+common_fit_moe_probe common_fit_moe_partial_probe_mode(bool explicit_auto, bool slow_cpu_experts, bool cache_available, bool ctx_auto);
+// Partial expert placement moves whole expert layers to host RAM with the context kept. With some expert layer left on
+// the card the expert cache stays off; with none left (one physical expert block, e.g. a looped model) the same
+// placement runs with the expert cache on, so the free card memory holds experts. --n-cpu-moe auto: cache off.
+enum common_fit_moe_partial_choice {
+    COMMON_FIT_MOE_PARTIAL_CACHE_OFF, // resident expert layers, no expert cache
+    COMMON_FIT_MOE_PARTIAL_CACHE_ON,  // every expert in host RAM, context kept, expert cache from what is left
+};
+common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

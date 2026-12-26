@@ -8069,6 +8069,8 @@ size_t llama_model_get_moe_tensor_info(
         } else if (name.size() >= strlen("_chexps.weight") &&
                    name.compare(name.size() - strlen("_chexps.weight"), strlen("_chexps.weight"), "_chexps.weight") == 0) {
             suffix = "_chexps.weight";
+        } else if (name.find("_exps_hot.weight") != std::string::npos || name.find("_exps_cold.weight") != std::string::npos) {
+            suffix = "_exps.weight"; // experts split into a hot and a cold tensor are routed experts too
         }
         if (!suffix || name.find(".ffn_") == std::string::npos ||
             ggml_n_dims(tensor) != 3 || tensor->ne[0] <= 0 ||

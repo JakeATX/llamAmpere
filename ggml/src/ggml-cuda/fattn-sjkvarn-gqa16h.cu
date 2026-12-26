@@ -129,7 +129,7 @@ static __device__ __forceinline__ void cp_async_wait_group() {
 //    0 = split GQA-16 node for half 0 (channels 0..127)
 //    1 = split GQA-16 node for half 1 (channels 128..255)
 template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM>
-__launch_bounds__(WARP_SIZE * NT * KW, Q_SMEM ? 2 : 1)
+__launch_bounds__(WARP_SIZE * NT * KW, (Q_SMEM && NT <= 8) ? 2 : 1)
 static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -194,9 +194,11 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
     const int ex_end    = far_end > 0 ? min(n_kv_pad, max(kv.B, 16 * ((far_end + 15) / 16))) : n_kv_pad;
     const int n_ex      = n_ex_sink + (ex_end - kv.B) / 16;
 
-    const float * Qf0 = (const float *) (Q + (size_t) nt * nb01 + (size_t) (head0 + hcol) * nb02);
-    const float * Qf1 = (const float *) (Q + (size_t) nt * nb01 + (size_t) (head0 + 8 + hcol) * nb02);
-    const half  * mrow_h = (const half *) (mask + (size_t) nt * nb31);
+    const int n_q_real = (int) ne01.z;
+    const int q_row    = (nt < n_q_real) ? nt : (n_q_real - 1);
+    const float * Qf0 = (const float *) (Q + (size_t) q_row * nb01 + (size_t) (head0 + hcol) * nb02);
+    const float * Qf1 = (const float *) (Q + (size_t) q_row * nb01 + (size_t) (head0 + 8 + hcol) * nb02);
+    const half  * mrow_h = (const half *) (mask + (size_t) q_row * nb31);
     const char  * Kh = K + (size_t) z_KV * nb12;
     const char  * Vh = V + (size_t) z_KV * nb22;
 
@@ -835,6 +837,7 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
     }
 
     const bool single = (gridDim.y == 1);
+    if (nt < n_q_real) {
 #pragma unroll
     for (int g = 0; g < NG; ++g) {
 #pragma unroll
@@ -865,6 +868,7 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
                     make_float2(kq_max[g][e], kq_sum[g][e]);
             }
         }
+    }
     }
 #else
     GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -934,11 +938,50 @@ static bool dispatch_nt(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
         case 6: dispatch_half<6, 1, NSTAGE, fast_mode, Q_SMEM>(ctx, dst, half); return true;
         case 7: dispatch_half<7, 1, NSTAGE, fast_mode, Q_SMEM>(ctx, dst, half); return true;
         case 8: dispatch_half<8, 1, NSTAGE, fast_mode, Q_SMEM>(ctx, dst, half); return true;
-        default: return false;
+        default:
+            if constexpr (Q_SMEM) {
+                if (n_q >= 9 && n_q <= 16) {
+                    dispatch_half<16, 1, NSTAGE, fast_mode, true>(ctx, dst, half);
+                    return true;
+                }
+            }
+            return false;
     }
 }
 
 } // namespace fattn_sj_kvarn_gqa16h
+
+static bool gqa16h_try_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int half, const int mode, const bool q_smem_cfg, const bool use4) {
+    const int n_q = (int) dst->src[0]->ne[1];
+    const int gqa = (int) (dst->src[0]->ne[2] / dst->src[1]->ne[2]);
+    const bool packed32 = (half < 0 && gqa == 32 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst));
+    const int KW = (n_q <= 4) ? (4 / n_q) : 1;
+    const int nt_launch = (n_q > 8) ? 16 : n_q;
+    const bool q_smem = (n_q > 8) ? true : q_smem_cfg;
+    if (fattn_sj_kvarn_gqa16h::shared_bytes_h(nt_launch, KW, use4 ? 4 : 3, q_smem) >
+            ggml_cuda_info().devices[ctx.device].smpbo) {
+        return false;
+    }
+    const int h_arg = packed32 ? -1 : half;
+    if (q_smem) {
+        if (use4) {
+            if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 1, true>(ctx, dst, n_q, h_arg);
+            if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 2, true>(ctx, dst, n_q, h_arg);
+            return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 3, true>(ctx, dst, n_q, h_arg);
+        }
+        if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 1, true>(ctx, dst, n_q, h_arg);
+        if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 2, true>(ctx, dst, n_q, h_arg);
+        return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 3, true>(ctx, dst, n_q, h_arg);
+    }
+    if (use4) {
+        if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 1, false>(ctx, dst, n_q, h_arg);
+        if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 2, false>(ctx, dst, n_q, h_arg);
+        return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 3, false>(ctx, dst, n_q, h_arg);
+    }
+    if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 1, false>(ctx, dst, n_q, h_arg);
+    if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 2, false>(ctx, dst, n_q, h_arg);
+    return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 3, false>(ctx, dst, n_q, h_arg);
+}
 
 bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int half) {
     static const int mode = [] {
@@ -986,7 +1029,16 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
     const bool packed32 = (half < 0 && gqa == 32 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst));
     const bool split16  = (half >= 0 && gqa == 16);
-    if ((!packed32 && !split16) || n_q < 1 || n_q > 8) {
+    static const bool wide16_on = [] {
+        const char * e = getenv("GGML_SJKVARN_GQA16H_WIDE16");
+        return !e || !*e || atoi(e) != 0;
+    }();
+    const int max_nq = wide16_on ? 32 : 8;
+    if ((!packed32 && !split16) || n_q < 1 || n_q > max_nq) {
+        return false;
+    }
+    if (n_q > 8 && (dst->ne[3] != 1 || dst->ne[2] != n_q || mask->ne[1] < n_q ||
+            ggml_get_op_params_i32(dst, 6) % FATTN_KQ_STRIDE != 0 || Q->nb[1] % 16 != 0)) {
         return false;
     }
 
@@ -999,28 +1051,38 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
         return e && *e ? atoi(e) : 3;
     }();
     const bool use4 = nstage_env >= 4;
-    const int KW = (n_q <= 4) ? (4 / n_q) : 1;
-    if (fattn_sj_kvarn_gqa16h::shared_bytes_h(n_q, KW, use4 ? 4 : 3, q_smem) >
+
+    if (n_q <= 16) {
+        return gqa16h_try_single(ctx, dst, half, mode, q_smem, use4);
+    }
+
+    // n_q in 17..32: split into two <=16-row single-pass GQA16H launches (2x fast pass instead of slow generic tile).
+    if (fattn_sj_kvarn_gqa16h::shared_bytes_h(16, 1, use4 ? 4 : 3, true) >
             ggml_cuda_info().devices[ctx.device].smpbo) {
         return false;
     }
-    const int h_arg = packed32 ? -1 : half;
-    if (q_smem) {
-        if (use4) {
-            if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 1, true>(ctx, dst, n_q, h_arg);
-            if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 2, true>(ctx, dst, n_q, h_arg);
-            return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 3, true>(ctx, dst, n_q, h_arg);
+    for (int r0 = 0; r0 < n_q; r0 += 16) {
+        const int nr = std::min(16, n_q - r0);
+        ggml_tensor qv = *Q;
+        qv.ne[1] = nr;
+        qv.data  = Q->data ? (char *) Q->data + (size_t) r0 * Q->nb[1] : nullptr;
+        qv.view_src  = Q->view_src ? Q->view_src : const_cast<ggml_tensor *>(Q);
+        qv.view_offs = Q->view_offs + (size_t) r0 * Q->nb[1];
+        ggml_tensor mv = *mask;
+        mv.ne[1] = mask->ne[1] - r0;
+        mv.data  = mask->data ? (char *) mask->data + (size_t) r0 * mask->nb[1] : nullptr;
+        mv.view_src  = mask->view_src ? mask->view_src : const_cast<ggml_tensor *>(mask);
+        mv.view_offs = mask->view_offs + (size_t) r0 * mask->nb[1];
+        ggml_tensor dv = *dst;
+        dv.ne[2] = nr;
+        dv.data  = dst->data ? (char *) dst->data + (size_t) r0 * dst->nb[2] : nullptr;
+        dv.view_src  = dst->view_src ? dst->view_src : dst;
+        dv.view_offs = dst->view_offs + (size_t) r0 * dst->nb[2];
+        dv.src[0] = &qv;
+        dv.src[3] = &mv;
+        if (!gqa16h_try_single(ctx, &dv, half, mode, q_smem, use4)) {
+            return false;
         }
-        if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 1, true>(ctx, dst, n_q, h_arg);
-        if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 2, true>(ctx, dst, n_q, h_arg);
-        return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 3, true>(ctx, dst, n_q, h_arg);
     }
-    if (use4) {
-        if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 1, false>(ctx, dst, n_q, h_arg);
-        if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 2, false>(ctx, dst, n_q, h_arg);
-        return fattn_sj_kvarn_gqa16h::dispatch_nt<4, 3, false>(ctx, dst, n_q, h_arg);
-    }
-    if (mode == 1) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 1, false>(ctx, dst, n_q, h_arg);
-    if (mode == 2) return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 2, false>(ctx, dst, n_q, h_arg);
-    return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 3, false>(ctx, dst, n_q, h_arg);
+    return true;
 }

@@ -2073,8 +2073,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
             return p_raw(k)*p_norm;
         };
 
-        // q_x is never 0 for a token the draft produced, but guard the divide
-        const float q_x = prob_of(q.data(), q.size(), draft[i]);
+        // Empty draft distribution row signals point-mass id-match (q = delta_{draft[i]}):
+        // accept with probability p_x and resample residual norm(max(0, p - delta_{draft[i]})),
+        // preserving the exact target distribution p.
+        const bool point_mass = q.empty();
+        const float q_x = point_mass ? 1.0f : prob_of(q.data(), q.size(), draft[i]);
 
         float p_x = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
@@ -2094,7 +2097,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float q_k = point_mass
+                ? (cur_p->data[k].id == draft[i] ? 1.0f : 0.0f)
+                : prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float r = p_of(k) - q_k;
             if (r > 0.0f) {
                 residual.push_back({ cur_p->data[k].id, 0.0f, r });
                 sum += r;

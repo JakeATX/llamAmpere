@@ -753,7 +753,8 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         // LLAMA_VERIFY_RAGGED: no iswa-only graph takes a ragged ubatch yet (the Inkling 2 hybrid memory does): rows max 0
         balloc.set_split_ragged(0, 0);
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0, compat);
+            auto ubatch = embd_all ? (kv_base->nc_seq_group_on() ? balloc.split_seq_group(n_ubatch) : balloc.split_seq(n_ubatch))
+                                    : balloc.split_equal(n_ubatch, !unified, 0, compat);
 
             if (ubatch.n_tokens == 0) {
                 break;

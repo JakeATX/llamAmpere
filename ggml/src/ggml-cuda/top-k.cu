@@ -11,6 +11,7 @@
 #include "topk-hist-direct.cuh"
 #include "topk-bisect.cuh"
 #include "ggml-defaults.h"
+#include "fast-topk-sample.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1524,10 +1525,17 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 #endif
-    // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits
+    // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits.
+    // When GGML_CUDA_TOPK_AMPERE=1 (can_ampere_topk) is requested for strict ascending index order, defer to the
+    // Ampere exact path unless split_mode >= 2 explicitly forces the split path (fixes TOPK-TIES-STRICT on ne=202048 k=64).
     if (select_mode != 2 && select_mode != 3 && split_mode > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&
-            (ncols > 32768 || split_mode >= 2 || !can_ampere_topk) &&
-            (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k) || (!can_ampere_topk && ggml_cuda_top_k_thr_default()))) {
+            (!can_ampere_topk || split_mode >= 2) &&
+            (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k) || ggml_cuda_top_k_thr_default())) {
+        // [FTK] same list as the split path (same keys, descending), one register pass per tile instead of a tile sort
+        if (split_mode == 1 && !ggml_cuda_top_k_thr_enabled() &&
+                ggml_cuda_fast_topk_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+            return;
+        }
         if (ggml_cuda_top_k_thr_default()) {
             static std::atomic_flag logged = ATOMIC_FLAG_INIT;
             if (!logged.test_and_set(std::memory_order_relaxed)) {
@@ -1613,6 +1621,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     if (ggml_cuda_top_k_tiled(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
+
+    // [FTK] wide rows at 64 < k <= 128 (LLAMA_TOPK_K128 verify handoff): the k first of a stable descending sort without
+    // sorting the row (the fallback below keeps the same set up to ties at the k-th value, unsorted with CUB DeviceTopK)
+    if (select_mode == 0 && split_mode == 1 && !explicit_upstream && ncols > 32768 && k > 64 &&
+            ggml_cuda_fast_topk_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
 

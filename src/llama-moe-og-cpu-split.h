@@ -1,8 +1,9 @@
 #pragma once
 
-// ONEGRAPH CPU-split host execution pool for gate-less ReLU^2 MoE experts (e.g. Mistral 5 Nano MXFP4 + AIF25_V3).
-// Controlled by GGML_MOE_CPU_SPLIT=1 (default OFF). Runs missed experts on a pinned spinning CPU pool in parallel
-// with GPU attention, GPU hit compute, and remaining PCIe copies inside ONEGRAPH with zero graph splits.
+// ONEGRAPH CPU-split host execution pool for MoE experts
+// (MXFP4, AIF25_V3 / AIF25_V3_128, Q4_K, IQ4_XS; gate-less clamped ReLU^2 and gated SwiGLU).
+// Controlled by GGML_MOE_CPU_SPLIT=1. Runs missed experts on a pinned spinning all-core SIMD CPU pool
+// in parallel with GPU attention, GPU hit compute, and remaining PCIe copies inside ONEGRAPH with zero graph splits.
 
 #include "ggml.h"
 #include "ggml-moe-onegraph.h"
@@ -31,6 +32,7 @@ struct llama_moe_og_cs_job {
 class llama_moe_og_cpu_pool {
 public:
     static bool enabled();
+    static bool legacy_defaults();
 
     static std::vector<int> discover_pool_cpus_for_test(bool smt);
     static int default_pool_threads(size_t n_cpus);
@@ -38,9 +40,15 @@ public:
     llama_moe_og_cpu_pool();
     ~llama_moe_og_cpu_pool();
 
-    // Register a cached gate-less ReLU^2 MoE layer (up + down, MXFP4 or AIF25_V3/AIF25_V3_128).
+    // Register a cached gate-less ReLU^2 MoE layer (up + down: MXFP4, AIF25_V3/AIF25_V3_128, Q4_K, IQ4_XS).
     // Returns true if this layer can be executed on the host pool.
     bool register_layer(int32_t cache_il, const ggml_tensor * up, const ggml_tensor * down, float relu_clamp);
+
+    // Register a cached MoE layer with optional gate tensor:
+    //   gate == nullptr -> gate-less clamped ReLU^2 (up -> act -> down)
+    //   gate != nullptr -> fused gated SwiGLU (gate + up -> silu(gate)*up -> down)
+    bool register_layer(int32_t cache_il, const ggml_tensor * gate, const ggml_tensor * up,
+                        const ggml_tensor * down, float relu_clamp);
 
     // Start the pinned worker threads and run startup calibration probes on registered layers.
     bool start_and_probe(bool early_demand);

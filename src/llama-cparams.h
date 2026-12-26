@@ -86,6 +86,7 @@ struct llama_cparams {
 
     bool kq_mask_packed = false; // fork: opt-in binary attention masks
     int  kq_mask_packed_prompt = 0; // the same for prompt batches only (LLAMA_KQ_MASK_PROMPT_BITS): 1 = of one stream, 2 = of any number of streams
+    uint8_t kq_maskfree = 0;     // LLAMA_KQ_MASKFREE: max sequences of a position-descriptor mask (0 = dense masks)
     uint32_t kv_stream_arena_mib;
     size_t moe_cache_size;
     bool   moe_cache_auto; // fork (INKSMALL2): moe_cache_size 0 was passed (not SIZE_MAX = off), the context may size the cache

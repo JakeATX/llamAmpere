@@ -9,6 +9,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "ggml-inkrel.h"
+#include "ggml-fa-kqpos.h"
 #include "ggml-moe-onegraph.h"
 
 // FIXME: required here for quantization functions
@@ -6883,7 +6884,14 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         GGML_ASSERT(q->ne[3] == v->ne[3]);
     }
 
-    if (mask) {
+    // KQPOS (ggml-fa-kqpos.h): a position descriptor instead of a mask table; views of one are not allowed
+    const bool kqpos = ggml_kqpos_input_is(mask);
+    GGML_ASSERT(!(mask && mask->view_src && ggml_kqpos_input_is(mask->view_src)) && "KQPOS: no views of a position mask");
+    if (kqpos) {
+        GGML_ASSERT(!kv_rows && !ragged_planes && max_bias == 0.0f && ggml_is_contiguous(mask) &&
+                mask->op_params[0] == k->ne[1] && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                mask->ne[0] >= ggml_kqpos_ints(k->ne[1], q->ne[1], 1));
+    } else if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32 || mask->type == GGML_TYPE_I64);
         GGML_ASSERT(mask->type != GGML_TYPE_I64 || (mask->ne[0] == 1 && mask->ne[1] >= q->ne[1] && mask->ne[2] == 1 && max_bias == 0.0f));
         if (ggml_flash_attn_ext_mask_packed(mask)) {
@@ -6917,6 +6925,9 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     result->src[3] = mask;
     // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN)
     result->src[9] = kv_rows;
+    if (kqpos) {
+        result->op_params[GGML_FA_KQPOS_PARAM] |= GGML_FA_KQPOS_BIT;
+    }
 
     return result;
 }

@@ -12,6 +12,7 @@
 // (p2 + p3). The weight decode is magic2::fragment on the same unit bytes. So y is bit-identical to mmv (and to mmq).
 #include "aif-staged-gemm.cuh"
 #include "magic2-v2.cuh"
+#include "ggml-defaults.h"
 #include "../ggml-aif25.h"
 #include "../ggml-aif175.h"
 
@@ -270,7 +271,10 @@ static bool launch_cfg(ggml_type type, const uint8_t * w, const int8_t * q, cons
 bool ggml_cuda_aif_staged_gemm_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AIF_STAGED_GEMM");
-        return e != nullptr && atoi(e) != 0;
+        if (e != nullptr && e[0] != '\0') {
+            return atoi(e) != 0;
+        }
+        return !ggml_defaults_legacy();
     }();
     return on;
 }

@@ -95,6 +95,8 @@ public:
     bool upload_wait(const std::vector<upload> & list);
 
 private:
+    void elastic_buft_lookup(); // buft_elastic from the device (the CUDA VMM buffer type, else nullptr)
+
     struct visit {
         std::vector<const ggml_tensor *> host;   // host expert tensors
         std::vector<ggml_tensor *>       views;  // device views in the slot of this visit (same order)

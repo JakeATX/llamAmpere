@@ -36,6 +36,7 @@
 #include "ggml-cuda/ai8-verify-fuse.cuh"
 #include "ggml-cuda/s4g64.cuh"
 #include "ggml-cuda/s4g64-verify-ldg.cuh"
+#include "ggml-cuda/g15-q4u-igemm.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -72,7 +73,9 @@
 #include "ggml-cuda/nk-iq-moe-tc.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/g15-verify-mma.cuh"
+#include "ggml-cuda/g15-draft-mma.cuh"
 #include "ggml-cuda/g15-q4u-s4.cuh"
+#include "ggml-cuda/g15-u4v.cuh"
 #include "ggml-cuda/dense-tc.cuh"
 #include "ggml-cuda/mmq-prefill.cuh"
 #include "ggml-cuda/mmv-cr.cuh"
@@ -91,6 +94,7 @@
 #include "ggml-cuda/mmvq-kqrows.cuh"
 #include "ggml-cuda/mmvf-rows.cuh"
 #include "ggml-cuda/nano-fpmv.cuh"
+#include "ggml-cuda/nano-graph-sync.cuh"
 #include "ggml-cuda/small-gemv.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/nemotron-moe.cuh"
@@ -123,6 +127,7 @@
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/gumbel-sample.cuh"
+#include "ggml-cuda/compact-nucleus.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
 #include "ggml-cuda/pos-mask.cuh"
@@ -1976,6 +1981,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_moe_og_exact_free(this);
     ggml_cuda_exl3_ctx_free(this);
     ggml_cuda_routergate_ctx_free(this);
+    ggml_cuda_nano_fused_router_ctx_free(this);
     ggml_cuda_router_union_ctx_free(this);
     ggml_cuda_moe_distinct_stats_flush();
     ggml_cuda_ai5_sk_free_ctx(this);
@@ -5312,7 +5318,8 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 // 2 = on for every width it supports, PARW included; draft = mode 1 restricted to DFlash/DSpine draft and KV-inject
 // graphs (target model weights stay untouched so target logits remain bit-identical); draftx = bit-exact row-parallel
 // Q4_K/Q6_K MMQ restricted to DFlash/DSpine draft/inject graphs on widths baseline routes to MMQ (matches regular MMQ
-// to 0 ULP, leaving n<=4 on MMVQ); 0 = off (the pre-merge routes). Not set: ggml_cuda_mmq_few_default.
+// to 0 ULP, leaving n<=4 on MMVQ); 0 or LLAMA_DEFAULTS=legacy = off (the pre-merge routes). Not set: Ampere, target and draft graphs,
+// the types and widths of ggml_cuda_mmq_few_default, where neither the fork's own kernels nor amp-mt / amp-mq8 are faster.
 // GGML_CUDA_MMQ_EXACT: 0 (default) = off; 1 = bit-exact row-parallel Q4_K/Q6_K MMQ on ROUTE_MMQ (e.g. target output.weight
 // at n=5..8); 2 = same plus on-GPU bit-exact self-check against regular MMQ (traps on any 1-bit mismatch).
 static thread_local bool g_cuda_graph_is_draft = false;
@@ -5457,7 +5464,10 @@ static bool ggml_cuda_mu_groups_mul_mat(ggml_backend_cuda_context & ctx, const g
 static int ggml_cuda_mmq_few_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_MMQ_FEW");
-        if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+        if (e == nullptr || *e == '\0') {
+            return ggml_defaults_legacy() ? 0 : -1;
+        }
+        if (strcmp(e, "0") == 0) {
             return 0;
         }
         if (strcmp(e, "1") == 0) {
@@ -5472,7 +5482,7 @@ static int ggml_cuda_mmq_few_mode() {
         if (strcmp(e, "draftx") == 0) {
             return 4;
         }
-        GGML_LOG_WARN("%s: GGML_CUDA_MMQ_FEW=\"%s\" is not 0, 1, 2, draft or draftx: few-row MMQ falls back to 0 (the default)\n", __func__, e);
+        GGML_LOG_WARN("%s: GGML_CUDA_MMQ_FEW=\"%s\" is not 0, 1, 2, draft or draftx: few-row MMQ is off, as with 0\n", __func__, e);
         return 0;
     }();
     return mode;
@@ -5502,9 +5512,22 @@ static bool ggml_cuda_mmq_few_default(const ggml_backend_cuda_context & ctx, con
     }();
     const int     cc = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t n  = src1->ne[1];
-    if (!on || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || ctx.scratch_borrowed || g15_verify_mma_on() || ggml_cuda_mmq_exact_mode() != 0 ||
+    if (!on || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || ctx.scratch_borrowed || ggml_cuda_mmq_exact_mode() != 0 ||
             n > (src0->ne[0] > 8192 ? 16 : 24) || !ggml_cuda_amp_plain_weight(src0)) {
         return false;
+    }
+    // [G15 VERIFY-MMA / DRAFT-MMA] on or switched off by hand: ggml_cuda_mmq_few_takes has decided
+    if (g_cuda_graph_is_draft ? g15_draft_mma_on() : g15_verify_mma_on()) {
+        return false;
+    }
+    if (const char * e = getenv(g_cuda_graph_is_draft ? "LLAMA_G15_DRAFT_MMA" : "LLAMA_G15_VERIFY_MMA"); e != nullptr && strcmp(e, "0") == 0) {
+        return false;
+    }
+    if (ggml_cuda_q8p_touches(src0) || (g15_q4u_s4_active() && g15_q4u_s4_touches(src0))) {
+        return false; // weights with a second layout
+    }
+    if (src0->type == GGML_TYPE_Q6_K && ((n > 4 && src0->ne[1] > 32768) || ggml_cuda_nk_q6k_head_takes_rows(src0->ne[1]))) {
+        return false; // heads: no gain at 5 to 8 rows, slower than the generic kernel above
     }
     if (n > 16 && src0->ne[1] > 8192 && (src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0)) {
         return false; // 17408 x 5120, 24 rows: 4 to 9% slower than the generic kernel
@@ -5525,7 +5548,7 @@ static bool ggml_cuda_mmq_few_default(const ggml_backend_cuda_context & ctx, con
 
 static bool ggml_cuda_mmq_few_draft_scoped() {
     const int mode = ggml_cuda_mmq_few_mode();
-    return mode == 3 || mode == 4 || g15_verify_mma_on(); // [G15 VERIFY-MMA] needs the draft tag to stay off draft graphs
+    return mode == 3 || mode == 4 || g15_verify_mma_on() || g15_draft_mma_on(); // [G15 VERIFY-MMA / DRAFT-MMA] need the draft tag
 }
 
 static int ggml_cuda_mmq_exact_mode() {
@@ -5551,9 +5574,11 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
         return false;
     }
     const int mode = ggml_cuda_mmq_few_mode();
-    if (mode == 0) {
+    if (mode <= 0) { // -1, not set: ggml_cuda_mmq_few_default decides at the launch
         // [G15 VERIFY-MMA] opt-in, target graphs only, 2..16 plain columns; explicit few-row / exact modes always win
-        return g15_verify_mma_applies(src0->type, cc) && !g_cuda_graph_is_draft && ggml_cuda_mmq_exact_mode() == 0 &&
+        // [G15 DRAFT-MMA] opt-in, the same kernel and widths on draft-tagged graphs
+        const bool take = g_cuda_graph_is_draft ? g15_draft_mma_applies(src0->type, cc) : g15_verify_mma_applies(src0->type, cc);
+        return take && ggml_cuda_mmq_exact_mode() == 0 &&
             ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override());
     }
     if (mode == 4) {
@@ -5693,6 +5718,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             g_q4u_stock_bypass = false;
             return;
         }
+    }
+    if (src0_->type == GGML_TYPE_Q4_K && !g_q4u_stock_bypass &&
+            ggml_cuda_q4u_igemm_try_q4k(ctx, src0_, src1_, dst)) {
+        return;
     }
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
@@ -5991,15 +6020,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_kqrows_wants(src0->type, cc, src0->ne[0], src0->ne[1], src1->ne[1]);
     const bool few_default = (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ) && !kqrows_claims &&
         ggml_cuda_mmq_few_default(ctx, src0, src1);
+    // chosen by [G15 VERIFY-MMA / DRAFT-MMA] or by hand: amp-mt and amp-mq8 only where they are faster
+    const bool few_first = few_default || (route == GGML_CUDA_MM_ROUTE_MMQ_FEW && src1->ne[1] >= ggml_cuda_mmq_few_from(src0, false));
 
     // 2 to 8 rows of plain K-quant weights on Ampere tensor cores (amp-mt.cu, GGML_CUDA_AMP_MT=0 off)
-    if (!few_default && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
+    if (!few_first && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mt_try(ctx, src0, src1, dst, nullptr)) {
         GGML_CUDA_PATH_FAM("amp-mt", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // 3 to 8 rows of plain Q8_0 weights, F16 products (amp-mq8.cu, GGML_CUDA_AMP_MQ8=0 off)
-    if (!few_default && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
+    if (!few_first && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mq8_try(ctx, src0, src1, dst, nullptr)) {
         GGML_CUDA_PATH_FAM("amp-mq8", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
@@ -6057,23 +6088,37 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (route == GGML_CUDA_MM_ROUTE_MMQ_FEW) {
         ggml_cuda_mmq_few_count.fetch_add(1, std::memory_order_relaxed);
         const int few_mode = ggml_cuda_mmq_few_mode();
-        if (few_mode == 3 || few_mode == 4) {
+        const bool g15_few = (few_mode == 0) ||
+            (few_mode == -1 && (g_cuda_graph_is_draft ? g15_draft_mma_on() : g15_verify_mma_on()));
+        if (g15_few && g_cuda_graph_is_draft) {
+            static std::atomic_flag logged_g15_draft = ATOMIC_FLAG_INIT;
+            if (!logged_g15_draft.test_and_set(std::memory_order_relaxed)) {
+                GGML_LOG_WARN("[G15 DRAFT-MMA] engaged: draft-graph products on the few-row MMA kernel (first: type=%s, m=%lld, n=%lld, k=%lld; LLAMA_G15_DRAFT_MMA=0 disables)\n",
+                        ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
+            }
+        }
+        if (few_mode == 3 || few_mode == 4 || g15_few) {
             static std::atomic_flag logged_draft = ATOMIC_FLAG_INIT;
-            if (!logged_draft.test_and_set(std::memory_order_relaxed)) {
+            // mode 0/g15 on a draft graph is G15 DRAFT-MMA (logged above): keep this line for the target route
+            if (!(g15_few && g_cuda_graph_is_draft) && !logged_draft.test_and_set(std::memory_order_relaxed)) {
                 GGML_LOG_INFO("MMQ FEW: %s mode active (type=%s, m=%lld, n=%lld, k=%lld)\n",
-                        few_mode == 4 ? "draftx (bit-exact)" : "draft-only",
+                        few_mode == 4 ? "draftx (bit-exact)" : few_mode == 3 ? "draft-only" : "G15 verify-mma (target)",
                         ggml_type_name(src0->type), (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
             }
             // harness audit: one line per distinct weight (type, m, k) that takes MMQ_FEW in draft/draftx mode, so a gate can
-            // prove no target-only weight type/shape is routed here (scope-leak check).
+            // prove no target-only weight type/shape is routed here (scope-leak check). In G15 verify-mma mode (few_mode 0)
+            // the same lines list the target weights it takes, so a gate can prove it never engages on a file without
+            // verify-mma target types (e.g. the 5bpw S4G64 mix). ggml INFO is trace-level here: audit with -lv 4.
             {
                 static std::mutex audit_mu;
-                static std::vector<std::array<int64_t, 3>> audit_seen;
-                const std::array<int64_t, 3> key = { (int64_t) src0->type, src0->ne[1], src0->ne[0] };
+                static std::vector<std::array<int64_t, 4>> audit_seen;
+                const std::array<int64_t, 4> key = { (int64_t) src0->type, src0->ne[1], src0->ne[0], (int64_t) g_cuda_graph_is_draft };
                 std::lock_guard<std::mutex> lk(audit_mu);
                 if (audit_seen.size() < 256 && std::find(audit_seen.begin(), audit_seen.end(), key) == audit_seen.end()) {
                     audit_seen.push_back(key);
-                    GGML_LOG_INFO("MMQ FEW: draft weight (type=%s, m=%lld, k=%lld, name=%s)\n", ggml_type_name(src0->type),
+                    GGML_LOG_INFO("MMQ FEW: %s weight (type=%s, m=%lld, k=%lld, name=%s)\n",
+                            g15_few && !g_cuda_graph_is_draft ? "verify" : "draft",
+                            ggml_type_name(src0->type),
                             (long long) src0->ne[1], (long long) src0->ne[0], src0->name);
                 }
             }
@@ -15843,6 +15888,58 @@ static int ggml_cuda_try_ai_dense_glu(ggml_backend_cuda_context & ctx, ggml_cgra
     return ggml_cuda_mul_mat_ai4_dense_glu(ctx, gate, up, glu, down_next) ? 2 : 0;
 }
 
+// [W3-S4GLU] reason log for the matcher below; returns 0 (no fusion)
+static int ggml_cuda_s4g64_glu_reject(const ggml_cgraph * cgraph, int i, int why) {
+    // GGML_CUDA_S4G64_GLU_DEBUG=1: first 16 rejected S4G64 MUL_MAT nodes with the reason code
+    static const bool dbg = [] { const char * e = getenv("GGML_CUDA_S4G64_GLU_DEBUG"); return e && atoi(e) != 0; }();
+    static std::atomic<int> n{0};
+    if (dbg && n.fetch_add(1) < 16) {
+        const ggml_tensor * a = cgraph->nodes[i];
+        const ggml_tensor * b = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+        const ggml_tensor * c = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+        GGML_LOG_INFO("[W3-S4GLU] reject why=%d node %d/%d: %s(%s) -> %s(%s) -> %s(%s) N=%lld\n", why, i, cgraph->n_nodes,
+                      ggml_op_desc(a), a->name, b ? ggml_op_desc(b) : "-", b ? b->name : "-", c ? ggml_op_desc(c) : "-", c ? c->name : "-",
+                      (long long) (a->src[1] ? a->src[1]->ne[1] : 0));
+    }
+    return 0;
+}
+
+// [W3-S4GLU] GGML_CUDA_S4G64_GLU: dense S4G64 MUL_MAT(gate), MUL_MAT(up), GLU(SWIGLU split) as one VLDG launch; returns nodes to skip
+static int ggml_cuda_try_s4g64_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_s4g64_glu_enabled()) {
+        return 0;
+    }
+    if (i + 2 >= cgraph->n_nodes || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 1);
+    }
+    // ggml_cuda_should_fuse_mul_mat keeps S4G64 off the generic fused GLU kernels: check the subgraph here instead
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 2);
+    }
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 3);
+    }
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    if (!((gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]))) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 4);
+    }
+    if (gate->src[0] == nullptr || up->src[0] == nullptr || gate->src[1] == nullptr || gate->src[1] != up->src[1] ||
+            gate->src[0]->type != GGML_TYPE_S4G64 || up->src[0]->type != GGML_TYPE_S4G64) {
+        return ggml_cuda_s4g64_glu_reject(cgraph, i, 5);
+    }
+    for (const ggml_tensor * w : { gate->src[0], up->src[0] }) {
+        if (!w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device)) {
+            return ggml_cuda_s4g64_glu_reject(cgraph, i, 6);   // split / host / foreign weights keep their own path
+        }
+    }
+    // glu may reuse src1's memory (the allocator frees src1 after its last reader): safe here, since the fused kernel reads
+    // only the weights and the A8 copy of src1, which the writer finishes (same stream) before the launch that writes glu.
+    // gate/up are elided, so no range check against them either.
+    return ggml_cuda_s4g64_glu(ctx, gate, up, glu) ? 2 : ggml_cuda_s4g64_glu_reject(cgraph, i, 7);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // INKGLUE matchers (kernels in inkglue.cu). Each finds a run that starts at node i: the run's compute nodes are exactly
 // the nodes of the pattern (any order), plus view/no-op nodes, inside [i, last]; the pattern's internal nodes are read
@@ -22939,6 +23036,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n_mdf;
         }
     }
+    if ((node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGSORT) &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_compact_nucleus_enabled()) {
+        const int n_cn = ggml_cuda_try_fuse_compact_nucleus(*cuda_ctx, cgraph, i);
+        if (n_cn > 0) {
+            return n_cn;
+        }
+    }
     if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
             (ggml_cuda_try_q4p_qsa_topk_rows_packed(*cuda_ctx, cgraph, i) ||
              ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i))) {
@@ -22962,6 +23067,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_dglu = ggml_cuda_try_ai_dense_glu(*cuda_ctx, cgraph, i);   // [OPT9] 0 at once while off
         if (n_dglu > 0) {
             return n_dglu;
+        }
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_S4G64) {
+            const int n_sglu = ggml_cuda_try_s4g64_glu(*cuda_ctx, cgraph, i);   // [W3-S4GLU] 0 at once while off
+            if (n_sglu > 0) {
+                return n_sglu;
+            }
+        }
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K) {
+            const int n_uglu = g15_u4v_try_glu(*cuda_ctx, cgraph, i);   // [G15-U4V] packed Q4_K gate + up + SwiGLU
+            if (n_uglu > 0) {
+                return n_uglu;
+            }
         }
         if (node->src[0] && (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q5_K)) {
             const int n_q8g = ggml_cuda_try_q4f_q8p_glu(*cuda_ctx, cgraph, i);
@@ -27209,6 +27326,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     continue;
                 }
 
+                // [NANO-FUSED-ROUTER] paired router/latent_down MUL_MAT already computed in the fused launch
+                if (ggml_cuda_nano_fused_router_try_skip(*cuda_ctx, node)) {
+                    continue;
+                }
+
                 // [HCPN] the hc_pre whose xn the norm did not write (GGML_CUDA_HC_PRE_XN)
                 if (ggml_cuda_hc_pre_xn_launch(*cuda_ctx, node)) {
                     continue;
@@ -27380,6 +27502,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             lid_gather_skip, gdn_state_read_skip, gdn_direct_skip, conv_ring_skip,
                             ink_pfconv_plan, head_topk_plan, pf_on);
                 }
+                // [NANO-FUSED-ROUTER] fused router (512) + latent_down (768) dual projection for Nano decode (T=1..8)
+                if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
+                        autofuse == nullptr && !is_concurrent_event_active && shexp_state == 0) {
+                    ok = ggml_cuda_nano_fused_router_try_launch(*cuda_ctx, cgraph, i, pf_on);
+                }
                 // [NANO-HC-FUSE] fast custom 3x3 HC stream mix (GGML_CUDA_NANO_HC_FUSE=1, default off)
                 if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                         !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0 &&
@@ -27481,6 +27608,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 shexp_state = 0;
             }
             ggml_cuda_routergate_eval_end(*cuda_ctx, graph_failed);
+            ggml_cuda_nano_fused_router_eval_end(*cuda_ctx, graph_failed);
             if (op_times) {
                 op_times->finish(op_times_stream, cgraph);
             }
@@ -28003,6 +28131,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // tq_rot_cache and ai_prep_cache in common.cuh).
     cuda_ctx->graph_epoch++;
     ggml_cuda_routergate_eval_begin(*cuda_ctx);
+    ggml_cuda_nano_fused_router_eval_begin(*cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -31458,6 +31587,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_mtp_draft_fast_fire_count") == 0) {
         return (void *) ggml_cuda_mtp_draft_fast_fire_count;
     }
+    if (strcmp(name, "ggml_cuda_compact_nucleus_fire_count") == 0) {
+        return (void *) ggml_cuda_compact_nucleus_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_compact_nucleus_launch_direct") == 0) {
+        return (void *) ggml_cuda_compact_nucleus_launch_direct;
+    }
     if (strcmp(name, "ggml_cuda_dflash2_head_fire_count") == 0) {
         return (void *) ggml_cuda_dflash2_head_fire_count;
     }
@@ -31602,6 +31737,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_og_unpin_token") == 0) {
         return (void *) ggml_backend_cuda_moe_og_unpin_token;
+    }
+    if (strcmp(name, "ggml_nano_hs_alloc") == 0) {
+        return (void *) ggml_nano_hs_alloc;
+    }
+    if (strcmp(name, "ggml_nano_hs_free") == 0) {
+        return (void *) ggml_nano_hs_free;
+    }
+    if (strcmp(name, "ggml_nano_hs_launch_signal") == 0) {
+        return (void *) ggml_nano_hs_launch_signal;
+    }
+    if (strcmp(name, "ggml_nano_hs_launch_wait_combine") == 0) {
+        return (void *) ggml_nano_hs_launch_wait_combine;
     }
     if (strcmp(name, GGML_MOE_OG_HOST_ALIAS) == 0) {
         return (void *) ggml_backend_cuda_moe_og_host_alias;

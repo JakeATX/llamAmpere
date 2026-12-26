@@ -1,5 +1,6 @@
 #include "common.h"
 #include "log.h"
+#include "speculative.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "ggml-defaults.h"
@@ -2120,6 +2121,105 @@ static int test_nemochonk_mtp(const size_t seed, const float stdev) {
     return !ok;
 }
 
+// NemoChonk (plain RoPE) with an image in the prompt and the MTP driver: text, an embedding-only batch (the image), text. The
+// driver leaves the image out of the draft cache, so the text after it starts past the last position stored there; that batch must
+// be accepted (llama_set_pos_jump_ok) and the drafter must still draft.
+static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev) {
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    {
+        kv_writer ms(arch, gguf_ctx.get());
+        const std::vector<uint32_t> kv = { 0, 1, 1 }, ff = { 384, 0, 0 }, ff_exp = { 0, 384, 384 };
+        ms.add_kv(LLM_KV_BLOCK_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64; cp.n_rs_seq = 3;
+    llama_context_ptr tgt(llama_init_from_model(model.get(), cp));
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    llama_context_ptr dft(llama_init_from_model(model.get(), cp));
+    if (!tgt || !dft) {
+        throw std::runtime_error("failed to create the target or the MTP context");
+    }
+    common_params_speculative params;
+    params.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.draft.ctx_tgt = tgt.get();
+    params.draft.ctx_dft = dft.get();
+    params.draft.n_max   = 2;
+    params.draft.p_min   = 0.0f;
+    std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec(common_speculative_init(params, 1), common_speculative_free);
+    if (!spec) {
+        throw std::runtime_error("failed to create the MTP driver");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_embd  = llama_model_n_embd_inp(model.get());
+    const llama_pos n_text = 8, n_img = 5;
+    const llama_pos n_all  = 2*n_text + n_img;
+    llama_tokens prompt((size_t) n_all, 0);
+    std::vector<float> img((size_t) n_img*n_embd);
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> dis(0.0f, stdev);
+    for (float & v : img) { v = dis(gen); }
+
+    bool ok = true;
+    const char * at = "";
+    auto run = [&](const char * what, common_batch & batch) {
+        if (ok && (llama_process(tgt.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !common_speculative_process(spec.get(), batch))) {
+            ok = false;
+            at = what;
+        }
+    };
+    auto text = [&](llama_pos p0) {
+        common_batch batch(tgt.get());
+        for (llama_pos p = p0; p < p0 + n_text; ++p) {
+            prompt[p] = (llama_token) ((7*p + 3) % n_vocab);
+            batch.add(prompt[p], p, 0, true);
+        }
+        return batch;
+    };
+    {
+        common_batch batch = text(0);
+        run("the text before the image", batch);
+    }
+    {
+        common_batch batch(tgt.get());
+        for (llama_pos i = 0; i < n_img; ++i) {
+            const llama_pos pos[GGML_MROPE_SECTIONS] = { n_text + i, n_text + i, n_text + i, 0 };
+            batch.add_embd({ img.data() + (size_t) i*n_embd, 1, n_embd }, pos, 0, i == n_img - 1);
+        }
+        run("the image", batch);
+    }
+    {
+        common_batch batch = text(n_text + n_img);
+        run("the text after the image", batch);
+    }
+    llama_tokens draft;
+    if (ok) {
+        const float * l = llama_get_logits_ith(tgt.get(), n_text - 1);
+        common_params_sampling sampling;
+        sampling.temp = 0.0f;
+        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+        dp = {};
+        dp.drafting = true;
+        dp.pos0     = n_all;
+        dp.id_last  = (llama_token) (std::max_element(l, l + n_vocab) - l);
+        dp.prompt   = &prompt;
+        dp.result   = &draft;
+        dp.sampling = &sampling;
+        common_speculative_draft(spec.get());
+        if (draft.empty() || llama_memory_seq_pos_max(llama_get_memory(dft.get()), 0) < n_all - 1) {
+            ok = false;
+            at = "the draft after the image";
+        }
+    }
+    printf("nemochonk MTP driver, text + image + text: %s%s, %zu drafted %s\n", ok ? "accepted" : "failed at ", at, draft.size(), ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 // [SWP-DRAFTEXP] LLAMA_SPEC_DRAFT_TOPK=N: the MTP draft context routes its MoE block through the top N experts (weights
 // renormalised: to 1 with expert_weights_norm, to the full top-k sum without it); the trunk (verify) context is untouched.
 // Checks: unset / "0" / N >= k build the draft exactly as before (bit-identical logits); N < k changes the draft logits, the
@@ -3146,6 +3246,7 @@ int main(int argc, char ** argv) {
             rc |= test_nemochonk_multiseq(seed, stdev) != 0;
             rc |= test_nemochonk_rollback(seed, stdev) != 0;
             rc |= test_nemochonk_mtp(seed, stdev) != 0;
+            rc |= test_nemochonk_mtp_image_gap(seed, stdev) != 0;
             rc |= test_nemochonk_mtp_draft_topk(seed, stdev, true) != 0;
             rc |= test_nemochonk_mtp_draft_topk(seed, stdev, false) != 0;
             rc |= test_nemochonk_mtp_narrow(seed, stdev) != 0;

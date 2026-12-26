@@ -1,5 +1,7 @@
 #include "mmq-act-share.cuh"
+#include "ggml-defaults.h"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -37,11 +39,10 @@ std::map<const ggml_backend_cuda_context *, act_share_state> g_act_share;
 bool ggml_cuda_mmq_act_share_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_MMQ_ACT_SHARE");
-        const bool v = e != nullptr && atoi(e) != 0;
-        if (v) {
-            GGML_LOG_INFO("%s: MMQ products under 64 columns share one q8_1 copy of a common src1\n", __func__);
+        if (e != nullptr && e[0] != '\0') {
+            return atoi(e) != 0;
         }
-        return v;
+        return !ggml_defaults_legacy();
     }();
     return on;
 }
@@ -55,6 +56,20 @@ char * ggml_cuda_mmq_act_share(ggml_backend_cuda_context & ctx, const ggml_tenso
     hit = false;
     if (!ggml_cuda_mmq_act_share_enabled() || src1 != g_act_share_allowed || ctx.scratch_borrowed || ctx.curr_stream_no != 0 || src1->data == nullptr) {
         return nullptr;
+    }
+    static const bool explicit_on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_ACT_SHARE");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    if (!explicit_on) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+            return nullptr;
+        }
+    }
+    static std::atomic<bool> logged_once{false};
+    if (!logged_once.exchange(true)) {
+        GGML_LOG_INFO("%s: MMQ products under 64 columns share one q8_1 copy of a common src1 (GGML_CUDA_MMQ_ACT_SHARE=0 disables)\n", __func__);
     }
     cudaStream_t stream = ctx.stream();
     std::lock_guard<std::mutex> lock(g_act_share_mu);

@@ -1,7 +1,8 @@
 #pragma once
 // Upstream llama.cpp #30517 ("CUDA: faster MMVQ for low-bit types") Q2_K / Q3_K / Q6_K vec dots with VDR 2, verbatim
-// except for the _vdr2 / VDR2_ names. The fork keeps VDR 1 (vecdotq.cuh) as the default: the two-int sums change the
-// float accumulation order, so results differ in the last bits. mmvq.cu takes these with GGML_CUDA_MMVQ_LOWBIT_VDR2=1.
+// except for the _vdr2 / VDR2_ names. The default of mmvq.cu on Ampere; elsewhere, and with GGML_CUDA_MMVQ_LOWBIT_VDR2=0 or
+// LLAMA_DEFAULTS=legacy, the VDR 1 dots of vecdotq.cuh. The two-int sums change the float accumulation order, so the
+// last bits of the results differ between the two.
 
 #include "vecdotq.cuh"
 

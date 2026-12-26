@@ -2,6 +2,7 @@
 #include "spec-pipestop.h"
 #include "speculative-copy.h"
 #include "speculative-copy-snap.h"
+#include "speculative-chain.h"
 #include "speculative-lookconf.h"
 #include "speculative-inkdepth.h"
 #include "speculative-inkdepth-mu.h"
@@ -110,6 +111,9 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     int32_t n_max = user_n_max ? spec.draft.n_max : row->n_max;
     if (!user_n_max && common_q4s_pipestop::cfg().on && (arch == "qwen4exp" || arch == "qwen35")) {
         n_max = common_q4s_pipestop::cfg().n_max_default;
+    }
+    if (!user_n_max && arch == "nemochonk" && common_spec_chain_config::default_enabled_for_arch(arch)) {
+        n_max = std::max(n_max, common_spec_chain_config::from_env(/*default_on=*/true).max_total_drafts);
     }
     if (!user_n_max && user_n_min_adaptive) {
         n_max = std::max(n_max, spec.draft.n_min_adaptive);
@@ -359,6 +363,7 @@ static void common_speculative_apply_file_default(common_params & params, const 
     spec.draft.mparams.path    = file;
     spec.draft.mparams.hf_file = file;
     spec.types.push_back(type);
+    spec.auto_file_default = true;
     if (row.ngl != -1 && spec.draft.n_gpu_layers == -1) {
         spec.draft.n_gpu_layers = row.ngl;
     }

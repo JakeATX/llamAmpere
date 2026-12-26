@@ -331,7 +331,11 @@ void llama_ink_stream::set_cache(const llama_moe_cache * c) {
         ggml_init_params params = { n*ggml_tensor_overhead(), nullptr, true };
         ctx_d2d = ggml_init(params);
     }
-    if (!buft_elastic) {
+    elastic_buft_lookup();
+}
+
+void llama_ink_stream::elastic_buft_lookup() {
+    if (!buft_elastic && dev) {
         using buft_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
         auto fn = (buft_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_elastic_buffer_type");
         buft_elastic = fn ? fn(dev) : nullptr;
@@ -1078,9 +1082,12 @@ bool llama_ink_stream::upload_wait(const std::vector<upload> & list) {
     if (is_armed || !prepare() || wst.empty()) {
         return false;
     }
+    // the VMM buffer type was looked up only in set_cache() (LLAMA_INK_PLOAN=1), but the MoE cache banks are VMM
+    // buffers whenever the KV tail is armed (KV-MoE lending, on by default), so the refill needs it without PLOAN too
+    elastic_buft_lookup();
     for (const upload & u : list) {
         // the copy stream's async set takes the device's own buffer type only (like the slots)
-        // fork (PLOAN): or the device's VMM buffer type (the banks with LLAMA_INK_PLOAN=1)
+        // fork (PLOAN): or the device's VMM buffer type (the banks with LLAMA_INK_PLOAN=1 or an armed KV tail)
         if (!u.dst || !u.dst->buffer || (!u.src && u.len > 0) ||
                 (ggml_backend_buffer_get_type(u.dst->buffer) != buft_dev &&
                     (!buft_elastic || ggml_backend_buffer_get_type(u.dst->buffer) != buft_elastic)) ||

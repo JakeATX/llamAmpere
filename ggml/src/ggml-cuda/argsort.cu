@@ -1,5 +1,7 @@
 #include "argsort.cuh"
 
+#include <cstdlib>
+
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
     // strided_iterator was added in CCCL 3.1
@@ -167,28 +169,66 @@ static inline __device__ void ggml_cuda_swap(T & a, T & b) {
     b = tmp;
 }
 
-// One compare-exchange of the bitonic network at (k, j) for column col.
+// Order-preserving float-to-uint32 key for bitonic sort:
+//   - NaN (either sign) ranks strictly last (above +inf in ASC, below -inf in DESC), matching CPU/CUB top_k.
+//   - -0.0f normalizes to +0.0f so signed zeros tie equally.
+//   - Ties break strictly by lower column index, making the bitonic comparator a strict total order.
+static inline __device__ uint32_t bitonic_f32_key(const float v, const bool asc) {
+    uint32_t b = __float_as_uint(v);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return asc ? 0xffffffffu : 0u;
+    }
+    b = (b == 0x80000000u) ? 0u : b;
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
 template<ggml_sort_order order>
+static inline __device__ bool bitonic_idx_after(const float * x_row, const int idx_a, const int idx_b) {
+    constexpr bool asc = (order == GGML_SORT_ORDER_ASC);
+    const uint32_t ka  = bitonic_f32_key(x_row[idx_a], asc);
+    const uint32_t kb  = bitonic_f32_key(x_row[idx_b], asc);
+    if (ka != kb) {
+        return asc ? (ka > kb) : (ka < kb);
+    }
+    return idx_a > idx_b;
+}
+
+// One compare-exchange of the bitonic network at (k, j) for column col.
+template<ggml_sort_order order, bool total_order = true>
 static inline __device__ void bitonic_step(const float * x_row, int * dst_row, const int ncols, const int col, const int k, const int j) {
     const int ixj = col ^ j;
     if (ixj <= col) {
         return;
     }
-    if ((col & k) == 0) {
-        if (dst_row[col] >= ncols ||
-            (dst_row[ixj] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                x_row[dst_row[col]] > x_row[dst_row[ixj]] :
-                x_row[dst_row[col]] < x_row[dst_row[ixj]]))
-        ) {
-            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+    const int idx_a = dst_row[col];
+    const int idx_b = dst_row[ixj];
+    if constexpr (total_order) {
+        if ((col & k) == 0) {
+            if (idx_a >= ncols || (idx_b < ncols && bitonic_idx_after<order>(x_row, idx_a, idx_b))) {
+                ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+            }
+        } else {
+            if (idx_b >= ncols || (idx_a < ncols && bitonic_idx_after<order>(x_row, idx_b, idx_a))) {
+                ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+            }
         }
     } else {
-        if (dst_row[ixj] >= ncols ||
-            (dst_row[col] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                x_row[dst_row[col]] < x_row[dst_row[ixj]] :
-                x_row[dst_row[col]] > x_row[dst_row[ixj]]))
-        ) {
-            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+        if ((col & k) == 0) {
+            if (idx_a >= ncols ||
+                (idx_b < ncols && (order == GGML_SORT_ORDER_ASC ?
+                    x_row[idx_a] > x_row[idx_b] :
+                    x_row[idx_a] < x_row[idx_b]))
+            ) {
+                ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+            }
+        } else {
+            if (idx_b >= ncols ||
+                (idx_a < ncols && (order == GGML_SORT_ORDER_ASC ?
+                    x_row[idx_a] < x_row[idx_b] :
+                    x_row[idx_a] > x_row[idx_b]))
+            ) {
+                ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+            }
         }
     }
 }
@@ -198,7 +238,7 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
 // shared memory limit) sort with several columns per thread. Every
 // (k, j) stage runs all owned columns before the barrier; a pair
 // (col, col ^ j) is exchanged by the owner of its lower index only.
-template<ggml_sort_order order>
+template<ggml_sort_order order, bool total_order = true>
 static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad) {
     const int row = blockIdx.x;
 
@@ -215,7 +255,7 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
     for (int k = 2; k <= ncols_pad; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
             for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
-                bitonic_step<order>(x_row, dst_row, ncols, col, k, j);
+                bitonic_step<order, total_order>(x_row, dst_row, ncols, col, k, j);
             }
             __syncthreads();
         }
@@ -253,12 +293,28 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     // FIXME: this limit could be raised by ~2-4x on Ampere or newer
     GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
 
+    // Kill switch: GGML_CUDA_BITONIC_NAN_FIX=0 restores legacy raw-float comparisons.
+    static const bool nan_fix = [] {
+        const char * e = getenv("GGML_CUDA_BITONIC_NAN_FIX");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+
     if (order == GGML_SORT_ORDER_ASC) {
-        k_argsort_f32_i32<GGML_SORT_ORDER_ASC>
-            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        if (nan_fix) {
+            k_argsort_f32_i32<GGML_SORT_ORDER_ASC, true>
+                <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        } else {
+            k_argsort_f32_i32<GGML_SORT_ORDER_ASC, false>
+                <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        }
     } else if (order == GGML_SORT_ORDER_DESC) {
-        k_argsort_f32_i32<GGML_SORT_ORDER_DESC>
-            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        if (nan_fix) {
+            k_argsort_f32_i32<GGML_SORT_ORDER_DESC, true>
+                <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        } else {
+            k_argsort_f32_i32<GGML_SORT_ORDER_DESC, false>
+                <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        }
     } else {
         GGML_ABORT("fatal error");
     }

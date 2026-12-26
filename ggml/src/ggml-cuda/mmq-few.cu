@@ -15,7 +15,8 @@ using namespace ggml_cuda_mma;
 // Few-row MMQ: int8 MMA mat-mul for 2-24 src1 columns. A CUDA block has 16 src0 rows (32 for 2 column groups on large matrices).
 // Its warps split K in units of 256 values and copy raw src0 rows into their own cp.async ring, src1 is quantized to the MMA fragment layout.
 
-static constexpr int MMQ_FEW_MAX_NCG = 3;  // max. number of column groups
+static constexpr int MMQ_FEW_MAX_NCG = 4;  // max. number of column groups ([G15 WIDE] 4 = 32 columns, G15 gate only)
+static constexpr int MMQ_FEW_GENERIC_MAX_NCG = 3; // the generic few-row route keeps its 24 columns
 static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
 static constexpr int MMQ_FEW_NWARPS  = 4;
 
@@ -756,6 +757,9 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
         case 3:
             launch_mul_mat_q_few<type, 3, 1>(src0, src1, dst, src1_q, stream);
             break;
+        case 4:
+            launch_mul_mat_q_few<type, 4, 1>(src0, src1, dst, src1_q, stream);
+            break;
         default:
             GGML_ABORT("fatal error");
     }
@@ -869,16 +873,32 @@ static bool mmq_few_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1,
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
-    return mmq_few_shape_ok(src0, src1, ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]), MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
+    return mmq_few_shape_ok(src0, src1, ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]), MMQ_FEW_GENERIC_MAX_NCG*MMQ_FEW_NCOLS);
 }
 
-// [G15 VERIFY-MMA] own eligibility: 2..16 columns, plain 2D, own minimum (type table unless overridden), nothing else shared
+// [G15 WIDE] the widest batch the G15 gate sends to the few-row kernel: LLAMA_G15_FEW_MAX=16 (default), 24 or 32.
+// Several slots verifying at once (2u/4u spec decode) bring 17..32 rows; above the cap they take the tiled MMQ.
+static int g15_few_max_ncols() {
+    static const int v = [] {
+        const char * e = getenv("LLAMA_G15_FEW_MAX");
+        const int x = (e == nullptr || *e == '\0') ? 16 : atoi(e);
+        const int c = x <= 16 ? 16 : x <= 24 ? 24 : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS;
+        if (c != 16) {
+            GGML_LOG_INFO("%s: [G15 WIDE] few-row G15 route up to %d columns (LLAMA_G15_FEW_MAX=%s)\n", __func__, c, e);
+        }
+        return c;
+    }();
+    return v;
+}
+
+// [G15 VERIFY-MMA] own eligibility: 2..16 columns (G15 WIDE: up to 32), plain 2D, own minimum (type table unless overridden), nothing else shared
 bool ggml_cuda_should_use_mmq_few_g15(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int min_override) {
-    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[1] > 16) {
+    const int max_ncols = g15_few_max_ncols();
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[1] > max_ncols) {
         return false;
     }
     const int min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]);
-    return mmq_few_shape_ok(src0, src1, min_ncols == 0 ? 0 : (min_override != 0 ? min_override : min_ncols), 16);
+    return mmq_few_shape_ok(src0, src1, min_ncols == 0 ? 0 : (min_override != 0 ? min_override : min_ncols), max_ncols);
 }
 
 #else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

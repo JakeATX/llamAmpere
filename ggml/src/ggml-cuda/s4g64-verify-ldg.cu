@@ -46,6 +46,52 @@ bool ggml_cuda_s4g64_vldg_try(
 #endif
 }
 
+bool ggml_cuda_s4g64_glu_enabled() {
+    static const bool on = s4g64_vldg_env_int("GGML_CUDA_S4G64_GLU", 1) != 0;
+    return on;
+}
+
+bool ggml_cuda_s4g64_vldg_glu_covered(int M, int K, int N, int nsm) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) M; (void) K; (void) N; (void) nsm;
+    return false;
+#else
+    static const int cfg = s4g64_vldg_env_int("GGML_CUDA_S4G64_VLDG_CFG", 0);
+    int nw, unr;
+    return N >= 1 && N <= 16 && M > 0 && K > 0 && (M & 15) == 0 && (K & 63) == 0 && s4g64_vldg_glu_pick(cfg, nsm, M, N, nw, unr);
+#endif
+}
+
+bool ggml_cuda_s4g64_vldg_glu_try(
+        const void *   w_gate,
+        const void *   w_up,
+        const int8_t * x_q,
+        const float *  xs,
+        float *        y,
+        int64_t        y_stride,
+        int            M,
+        int            K,
+        int            N,
+        int            xs_stride,
+        int            nsm,
+        cudaStream_t   stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) w_gate; (void) w_up; (void) x_q; (void) xs; (void) y; (void) y_stride; (void) M; (void) K; (void) N; (void) xs_stride; (void) nsm; (void) stream;
+    return false;
+#else
+    static const int  cfg    = s4g64_vldg_env_int("GGML_CUDA_S4G64_VLDG_CFG", 0);
+    static const bool l2_ef  = s4g64_vldg_env_int("GGML_CUDA_S4G64_EVICT_FIRST", 1) != 0;
+    static std::atomic<bool> logged{false};
+    const bool ok = l2_ef
+        ? s4g64_vldg_glu_launch<true >(cfg, nsm, w_gate, w_up, x_q, xs, y, y_stride, M, K, N, xs_stride, stream)
+        : s4g64_vldg_glu_launch<false>(cfg, nsm, w_gate, w_up, x_q, xs, y, y_stride, M, K, N, xs_stride, stream);
+    if (ok && !logged.exchange(true)) {
+        GGML_LOG_INFO("s4g64: fused gate+up+SWIGLU verify ENGAGED (default on, GGML_CUDA_S4G64_GLU=0 disables; first M=%d K=%d N=%d)\n", M, K, N);
+    }
+    return ok;
+#endif
+}
+
 // ---- S4G64 activation share (writer output reused by consecutive readers of one src1) ----
 #include <map>
 #include <mutex>
