@@ -6726,12 +6726,12 @@ void llama_context::prime_prompt_host_buffer(ggml_backend_buffer_type_t buft, si
     if (!dev || !cpu || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return;
     }
-    // all inputs have one row per token
+    // all inputs have one row per token. Hosts with 16 GB of RAM or less do not get the block for long contexts: they keep the memory until a long prompt comes
     const size_t bytes = (size_t) ((double) boot_bytes/boot_rows*cparams.n_ubatch*1.02) + (1u << 20);
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(cpu, &free, &total);
     auto prime = (bool (*)(size_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_host_reuse_prime");
-    if (!prime || bytes < (64u << 20) || bytes > std::min(free, total)/16) {
+    if (!prime || bytes < (64u << 20) || bytes > std::min(free, total)/32) {
         return;
     }
     const int64_t t0 = ggml_time_us();
