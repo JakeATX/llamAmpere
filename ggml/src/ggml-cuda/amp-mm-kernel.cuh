@@ -94,6 +94,7 @@ AMP_MM_FN uint32_t amp_mm_mins(const uint4 & h, const int half) {
 // group i of 64 values holds values 64*i + l (low nibble) and 64*i + 32 + l (high nibble). frag() makes the A fragments (rows g and g + 8 of 16)
 // of the first (lo) and second (hi) 32 values of group jj of a step; hi_scale: the factor missing in hi
 struct amp_mm_q4_k {
+    static constexpr bool  conv     = false; // amp-mm2-kernel.cuh
     static constexpr int   block    = 144;
     static constexpr int   hdr      = 16;
     static constexpr int   mins     = 4; // steps per min product
@@ -110,6 +111,7 @@ struct amp_mm_q4_k {
 };
 
 struct amp_mm_q5_k { // qh[32]: bits 2*i and 2*i + 1 of qh[l] are bit 4 of values 64*i + l and 64*i + 32 + l
+    static constexpr bool  conv     = false; // amp-mm2-kernel.cuh
     static constexpr int   block    = 176;
     static constexpr int   hdr      = 48;
     static constexpr int   mins     = 2; // 4 would need 1 KB more shared memory: then a second block no longer fits on the SM

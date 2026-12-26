@@ -33,11 +33,15 @@ static void amp_mm_launch(const amp_mm_args & a, cudaStream_t stream) {
 bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mm & p, cudaStream_t stream) {
     const int min_cols = amp_mm_min_cols();
     const int cc       = ggml_cuda_info().devices[ctx.device].cc;
-    if (min_cols == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || (p.type != GGML_TYPE_Q4_K && p.type != GGML_TYPE_Q5_K)) {
+    if (min_cols == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890) {
+        return false;
+    }
+    const bool conv = p.type == GGML_TYPE_Q6_K || p.type == GGML_TYPE_Q8_0; // blocks of an even number of bytes, only the two-group kernel reads them
+    if (!conv && p.type != GGML_TYPE_Q4_K && p.type != GGML_TYPE_Q5_K) {
         return false;
     }
     if (p.n < min_cols || p.n > INT_MAX/2 || p.m < AMP_MM_ROWS || p.m > INT_MAX/2 || p.K > INT_MAX/2 || p.K % 256 != 0 ||
-            ((uintptr_t) p.x | (uintptr_t) p.y) % 16 != 0) {
+            (uintptr_t) p.y % 16 != 0 || (uintptr_t) p.x % (conv ? 2 : 16) != 0) {
         return false;
     }
     static_assert(sizeof(block_q4_K) == amp_mm_q4_k::block && sizeof(block_q5_K) == amp_mm_q5_k::block, "weight blocks");
@@ -53,6 +57,8 @@ bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_m
     a.panel = 8;
     if (ggml_cuda_amp_mm2_launch(ctx.device, p.type, a, stream)) {
         // done
+    } else if (conv) {
+        return false;
     } else if (p.type == GGML_TYPE_Q4_K) {
         amp_mm_launch<amp_mm_q4_k>(a, stream);
     } else {
