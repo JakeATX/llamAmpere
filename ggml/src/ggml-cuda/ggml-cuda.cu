@@ -9,6 +9,7 @@
 #include "amp-q8s.cuh"
 #include "ggml-inksj.h"
 #include "amp-sj.cuh"
+#include "amp-gated.cuh"
 #include "amp-fa.cuh"
 #include "amp-fa-act.cuh"
 #include "amp-sjp.cuh"
@@ -22221,7 +22222,7 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
 // The amp-mv or amp-mt product among the next nodes that reads what node i leaves, with nothing but reshapes in between: x is its activation, fmt the
 // 8-bit form it wants. The launch of node i may write that as well
 static bool ggml_cuda_amp_attn_reader(ggml_backend_cuda_context & ctx, const ggml_cgraph * lg, const int i, const int look_skip_begin, const int look_skip_end,
-        const ggml_tensor *& x, ggml_cuda_amp_fmt & fmt) {
+        const ggml_tensor *& x, ggml_cuda_amp_fmt & fmt, const bool itself = false) {
     if (!ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_ATTN) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return false;
     }
@@ -22233,7 +22234,7 @@ static bool ggml_cuda_amp_attn_reader(ggml_backend_cuda_context & ctx, const ggm
         }
         const ggml_tensor * w = mm->src[0];
         x = mm->src[1];
-        if (x->view_src != attn || x->data != attn->data || ggml_nelements(x) != ggml_nelements(attn) || w->buffer == nullptr ||
+        if ((x->view_src != attn && !(itself && x == attn)) || x->data != attn->data || ggml_nelements(x) != ggml_nelements(attn) || w->buffer == nullptr ||
                 !ggml_backend_buffer_is_cuda(w->buffer) || !ggml_cuda_amp_plain_weight(w) || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
             return false;
         }
@@ -22253,6 +22254,146 @@ static void ggml_cuda_amp_attn_hint(ggml_backend_cuda_context & ctx, const ggml_
     if (ggml_cuda_amp_attn_reader(ctx, lg, i, look_skip_begin, look_skip_end, x, fmt)) {
         ggml_cuda_amp_attn_next(lg->nodes[i], x, fmt);
     }
+}
+
+// [AMP_GATED] (amp-gated.cuh) RMS norm over heads of 128 values and its weights, times silu or sigmoid of a gate: norm, MUL, UNARY, MUL. Without the first
+// two: a gate on a row of values, UNARY, MUL. Node i opens the run, only reshapes stand between its nodes
+struct ggml_cuda_amp_gated_match {
+    ggml_cuda_amp_gated_run run;
+    int last;
+};
+
+static bool ggml_cuda_amp_gated_at(const ggml_cgraph * cgraph, const int i, ggml_cuda_amp_gated_match & m) {
+    const auto next = [&](int j) {
+        for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
+        return j;
+    };
+    const auto done = [&](const int j) { return (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0; };
+    int j = i;
+    const ggml_tensor * mul = nullptr;
+    m.run = {};
+    if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+        const ggml_tensor * norm = cgraph->nodes[i];
+        j   = i + 1;
+        mul = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+        if (mul == nullptr || mul->op != GGML_OP_MUL || norm->ne[0] != 128 || !ggml_are_same_shape(norm, mul) || !done(i) || !done(j) ||
+                (mul->src[0] != norm && mul->src[1] != norm) || !ggml_cuda_amp_one_use(cgraph, i) || !ggml_cuda_amp_one_use(cgraph, j)) {
+            return false;
+        }
+        m.run.x     = norm->src[0];
+        m.run.gamma = mul->src[mul->src[0] == norm ? 1 : 0];
+        m.run.eps   = ggml_get_op_params_f32(norm, 0);
+        if (ggml_nelements(m.run.gamma) != 128) {
+            return false;
+        }
+        j = next(j);
+    }
+    const ggml_tensor * open = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    if (open == nullptr || open->op != GGML_OP_UNARY || !done(j) || !ggml_cuda_amp_one_use(cgraph, j) ||
+            (ggml_get_unary_op(open) != GGML_UNARY_OP_SILU && ggml_get_unary_op(open) != GGML_UNARY_OP_SIGMOID)) {
+        return false;
+    }
+    m.last = next(j);
+    ggml_tensor * out = m.last < cgraph->n_nodes ? cgraph->nodes[m.last] : nullptr;
+    if (out == nullptr || out->op != GGML_OP_MUL || !done(m.last) || (out->src[0] != open && out->src[1] != open)) {
+        return false;
+    }
+    const ggml_tensor * other = out->src[out->src[0] == open ? 1 : 0];
+    if (mul == nullptr) {
+        if (other == open || out->ne[0] % 128 != 0 || out->ne[2]*out->ne[3] != 1) {
+            return false;
+        }
+        m.run.x = other;
+        m.run.H = out->ne[0]/128;
+        m.run.T = out->ne[1];
+    } else {
+        if (other != mul) {
+            return false;
+        }
+        m.run.H = out->ne[1];
+        m.run.T = out->ne[2]*out->ne[3]; // tokens of a sequence, sequences
+    }
+    m.run.gate = open->src[0];
+    m.run.silu = ggml_get_unary_op(open) == GGML_UNARY_OP_SILU;
+    m.run.dst  = out;
+    return ggml_are_same_shape(out, m.run.x) && ggml_are_same_shape(out, m.run.gate) && ggml_are_same_shape(out, open) && ggml_cuda_amp_gated_fits(m.run);
+}
+
+// Before allocation: a norm and its weights move down to the gate if the product that makes the gate stands between them
+static void ggml_cuda_amp_gated_reorder(ggml_cgraph * cgraph) {
+    const auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {
+        const ggml_tensor * norm = cgraph->nodes[i];
+        const ggml_tensor * mul  = cgraph->nodes[i + 1];
+        if (norm->op != GGML_OP_RMS_NORM || norm->ne[0] != 128 || mul->op != GGML_OP_MUL || (mul->src[0] != norm && mul->src[1] != norm) || !ggml_cuda_amp_one_use(cgraph, i) ||
+                !ggml_cuda_amp_one_use(cgraph, i + 1)) {
+            continue;
+        }
+        const ggml_tensor * gamma = mul->src[mul->src[0] == norm ? 1 : 0];
+        for (int j = i + 2; j + 1 < std::min(cgraph->n_nodes, i + 24); ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            const ggml_tensor * u = cgraph->nodes[j + 1];
+            if (t->op == GGML_OP_UNARY && u->op == GGML_OP_MUL && ((u->src[0] == mul && u->src[1] == t) || (u->src[0] == t && u->src[1] == mul))) {
+                std::rotate(cgraph->nodes + i, cgraph->nodes + i + 2, cgraph->nodes + j);
+                i = j + 1;
+                break;
+            }
+            bool apart = t->op != GGML_OP_CUSTOM && (ggml_op_is_empty(t->op) || t->view_src == nullptr || (t->view_src != root(norm->src[0]) && t->view_src != root(gamma)));
+            for (const ggml_tensor * r : t->src) {
+                apart = apart && (r == nullptr || (root(r) != norm && root(r) != mul));
+            }
+            if (!apart) {
+                break;
+            }
+        }
+    }
+}
+
+// Returns the nodes to skip after i
+static int ggml_cuda_try_amp_gated(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph, const int look_skip_begin,
+        const int look_skip_end) {
+    ggml_cuda_amp_gated_match m;
+    if (!ggml_cuda_amp_gated_on(ctx.device) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_gated_at(cgraph, i, m)) {
+        return 0;
+    }
+    ggml_tensor * out = m.run.dst;
+    for (const ggml_tensor * t : { m.run.x, m.run.gate, m.run.gamma, (const ggml_tensor *) out }) {
+        if (t != nullptr && ggml_cuda_q8p_buffer_device((t->view_src ? t->view_src : t)->buffer) != ctx.device) {
+            return 0;
+        }
+    }
+    // a warp reads all of its head before it writes it: the result may take exactly the place of x or of the gate
+    for (const ggml_tensor * t : { m.run.x, m.run.gate }) {
+        if (ink_overlap(out, t) && !(out->data == t->data && ggml_is_contiguous(t))) {
+            return 0;
+        }
+    }
+    if (m.run.gamma != nullptr && ink_overlap(out, m.run.gamma)) {
+        return 0;
+    }
+    const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
+    int at = m.last;
+    if (look_graph != nullptr) {
+        for (at = 0; at < lg->n_nodes && lg->nodes[at] != out; ++at) {}
+        if (at == lg->n_nodes) {
+            lg = cgraph;
+            at = m.last;
+        }
+    }
+    const ggml_tensor * x;
+    ggml_cuda_amp_fmt   fmt = GGML_CUDA_AMP_FMT_NONE;
+    char * act = nullptr;
+    const int64_t K = 128*m.run.H;
+    if (m.run.T <= 8 && ggml_cuda_amp_attn_reader(ctx, lg, at, look_skip_begin, look_skip_end, x, fmt, true) && x->ne[0] == K && ggml_nrows(x) == m.run.T &&
+            ggml_cuda_amp_gated_act_fits(m.run, fmt)) {
+        act = ggml_cuda_amp_act_claim(ctx, x, fmt);
+    }
+    if (m.run.gamma == nullptr && act == nullptr) {
+        return 0; // nothing to win against the element chain
+    }
+    ggml_cuda_amp_gated(ctx, m.run, act, fmt, act ? ggml_cuda_amp_act_bytes(fmt, K) : 0,
+            m.run.T <= 8 ? ggml_cuda_amp_next_read(ctx, lg, at + 1, look_skip_begin, look_skip_end) : ggml_cuda_amp_pf{});
+    return m.last - i;
 }
 
 // t is a node or the view of a node: shows [ne0, ne1, ne2, ne3] values of `of` from byte offs on with these strides
@@ -23443,6 +23584,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_rows = ggml_cuda_try_amp_sjp_rows(*cuda_ctx, cgraph, i);
         if (n_rows > 0) {
             return n_rows;
+        }
+    }
+    if ((node->op == GGML_OP_RMS_NORM && node->ne[0] == 128) || node->op == GGML_OP_UNARY) {
+        const int n_gated = ggml_cuda_try_amp_gated(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
+        if (n_gated > 0) {
+            return n_gated;
         }
     }
     if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] == 1) {
@@ -28848,6 +28995,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion && ggml_cuda_amp_mv_on(cuda_ctx->device) && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_GROUP) &&
             !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
         ggml_cuda_amp_group_reorder(*cuda_ctx, cgraph);
+    }
+    if (!disable_fusion && ggml_cuda_amp_gated_on(cuda_ctx->device) && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
+        ggml_cuda_amp_gated_reorder(cgraph);
     }
     if (!disable_fusion && ggml_cuda_amp_sj_on(cuda_ctx->device) && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
         ggml_cuda_amp_sj_reorder(cgraph, params, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device));
