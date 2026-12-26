@@ -1,6 +1,7 @@
 // See amp-mx.cuh
 #include "amp-mx.cuh"
 #include "amp-mm2-kernel.cuh"
+#include "amp-mm2.cuh"
 #include "ggml-defaults.h"
 #include "moe-prefill-var.cuh"
 #include "prefill-glue.cuh"
@@ -25,7 +26,7 @@ static bool amp_mx_overlap(const ggml_tensor * a, const ggml_tensor * b) {
 }
 
 static bool amp_mx_type(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || ggml_cuda_amp_mm8(type);
 }
 
 // The shapes the kernels take
@@ -45,6 +46,10 @@ static bool amp_mx_supported(const ggml_backend_cuda_context & ctx, const ggml_t
             x->ne[0] != K || (x->ne[1] != 1 && x->ne[1] != n_used) || x->ne[2] != n_tok || x->ne[3] != 1 ||
             dst->ne[0] != M || dst->ne[1] != n_used || dst->ne[2] != n_tok || dst->ne[3] != 1 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || w->nb[1] != ggml_row_size(w->type, K) || w->nb[2] != w->nb[1]*M) {
+        return false;
+    }
+    // Q6_K and Q8_0 have a kernel for tiles of 128 rows only: worth it from tiles that are half full
+    if ((w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0) && n_used*n_tok < 64*w->ne[2]) {
         return false;
     }
     if (!is_local(ctx, w) || !is_local(ctx, x) || !is_local(ctx, ids) || !is_local(ctx, dst)) {
@@ -70,7 +75,12 @@ static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const gg
         e.n_tiles = r.hdr + 1 + b;
         e.tiles   = r.tiles[b];
         const dim3 grid((uint32_t) mt*r.max_tiles[b], 1, 1); // blocks beyond the tiles of the map return at once
-        if (b == 0) {
+        if constexpr (T::conv) {
+            static constexpr auto kernel = amp_mm2::kernel<T, E>;
+            constexpr int smem = amp_mm2::smem_bytes<T, E>;
+            CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem);
+            amp_mm2::kernel<T, E><<<grid, dim3(amp_mm2::NT, 1, 1), smem, stream>>>(a, e);
+        } else if (b == 0) {
             static constexpr auto kernel = amp_mm2::kernel<T, E>;
             constexpr int smem = amp_mm2::smem_bytes<T, E>;
             CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem); // per device
@@ -87,10 +97,11 @@ static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const gg
 
 template <int OUT>
 static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const amp_mm_experts<OUT> & e, const ggml_cuda_moe_route & r, cudaStream_t stream) {
-    if (type == GGML_TYPE_Q4_K) {
-        amp_mx_launch<amp_mm_q4_k, OUT>(a, e, r, stream);
-    } else {
-        amp_mx_launch<amp_mm_q5_k, OUT>(a, e, r, stream);
+    switch (type) {
+        case GGML_TYPE_Q4_K: amp_mx_launch<amp_mm_q4_k,   OUT>(a, e, r, stream); break;
+        case GGML_TYPE_Q5_K: amp_mx_launch<amp_mm_q5_k,   OUT>(a, e, r, stream); break;
+        case GGML_TYPE_Q6_K: amp_mx_launch<amp_mm2::q6_k, OUT>(a, e, r, stream); break;
+        default:             amp_mx_launch<amp_mm2::q8_0, OUT>(a, e, r, stream); break;
     }
 }
 
@@ -181,12 +192,19 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
     const amp_mm_args a = amp_mx_args(wg, amp_mx_activation(ctx, wg, x, y), x->ne[2], (float *) gate->data);
     if (down) {
         act.alloc((size_t) (M/128)*n_act*AMP_MM_YCHUNK);
-        amp_mm_experts<AMP_MX_CHUNKS> e{};
-        e.nb2   = wg->nb[2];
-        e.x2    = (const char *) wu->data;
-        e.act   = act.get();
-        e.n_act = (int) n_act;
-        amp_mx_run(wg->type, a, e, r, stream);
+        const auto gate_up = [&](auto e) {
+            e.nb2   = wg->nb[2];
+            e.x2    = (const char *) wu->data;
+            e.act   = act.get();
+            e.n_act = (int) n_act;
+            amp_mx_run(wg->type, a, e, r, stream);
+        };
+        const ggml_type td = down->src[0]->type;
+        if (td == GGML_TYPE_Q6_K || td == GGML_TYPE_Q8_0) {
+            gate_up(amp_mm_experts<AMP_MX_CHUNKS_D4>{});
+        } else {
+            gate_up(amp_mm_experts<AMP_MX_CHUNKS>{});
+        }
         r.rows = r.cols;
         amp_mx_down(ctx, down, act.get(), r);
     } else {

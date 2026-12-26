@@ -1,7 +1,7 @@
 #pragma once
 #include "common.cuh"
 
-// Prompt mat-muls of mixture-of-experts layers with Q4_K and Q5_K weights on Ampere, with the tensor-core kernels of the dense prompt (amp-mm-kernel.cuh,
+// Prompt mat-muls of mixture-of-experts layers with Q4_K, Q5_K, Q6_K and Q8_0 weights on Ampere, with the tensor-core kernels of the dense prompt (amp-mm-kernel.cuh,
 // amp-mm2-kernel.cuh) on the columns of one expert per block. Gate, up and SwiGLU run in one launch, which writes the 8-bit activation of the down
 // projection where that follows here too. GGML_CUDA_AMP_MX=0 (or LLAMA_DEFAULTS=legacy): off, the paths before it.
 

@@ -164,12 +164,15 @@ struct amp_mm_all {
     static constexpr bool ids = false;
     static constexpr int  glu = 0;
 };
-enum { AMP_MX_PRODUCT = 0, AMP_MX_CHUNKS = 1, AMP_MX_GLU = 2 };
+enum { AMP_MX_PRODUCT = 0, AMP_MX_CHUNKS = 1, AMP_MX_GLU = 2, AMP_MX_CHUNKS_D4 = 3 };
 // OUT: AMP_MX_PRODUCT: the product with x. Else x and x2 are the gate and up weights and the launch computes silu(gate)*up; dst takes the gate product on
-// the way. AMP_MX_CHUNKS: the result goes to act as the 8-bit activation of the next mat-mul, AMP_MX_GLU: to act as F32
+// the way. AMP_MX_CHUNKS: the result goes to act as the 8-bit activation of the next mat-mul, AMP_MX_GLU: to act as F32.
+// AMP_MX_CHUNKS_D4: as CHUNKS for a next mat-mul with Q6_K or Q8_0 weights, F32 scales without sums instead of F16 scales with d*sum
 template <int OUT> struct amp_mm_experts {
     static constexpr bool ids = true;
     static constexpr int  glu = OUT;
+    static constexpr bool d4  = OUT == AMP_MX_CHUNKS_D4;
+    static constexpr bool chunks = OUT == AMP_MX_CHUNKS || d4;
     const int * n_tiles;
     const int * tiles;  // [n_tiles][2]: active expert, its first column
     const int * exps;   // number of an active expert
@@ -235,7 +238,7 @@ AMP_MM_FN void amp_mx_glu(const float (&sum)[2][8][4], const amp_mm_args & a, co
             n += __shfl_xor_sync(0xffffffffu, n, 8);
             n += __shfl_xor_sync(0xffffffffu, n, 4);
             if (g == 0) {
-                *(uint32_t *) (y + cc*AMP_MM_YCHUNK + 4*w) = amp_mm_h2u(d, d*(float) n);
+                *(uint32_t *) (y + cc*AMP_MM_YCHUNK + 4*w) = E::d4 ? __float_as_uint(d) : amp_mm_h2u(d, d*(float) n);
             }
         }
     }
@@ -504,7 +507,7 @@ static __global__ void amp_mm_kernel(const amp_mm_args a, const E e) {
                 }
                 __syncthreads();
                 amp_mx_glu(sum, a, e, co, nc, 0, m0, w, S.y[0][0]);
-                if constexpr (E::glu == AMP_MX_CHUNKS) {
+                if constexpr (E::chunks) {
                     __syncthreads();
                     amp_mx_chunks<AMP_MM_THREADS>(e, co, nc, m0, S.y[0][0]);
                 }

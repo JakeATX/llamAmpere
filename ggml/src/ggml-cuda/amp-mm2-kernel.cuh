@@ -540,7 +540,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
             if (turn == 1) {
                 __syncthreads();
                 amp_mx_glu(sum, a, e, I.co, nc, 64*grp, m0, w, S.y[0][0]);
-                if constexpr (E::glu == AMP_MX_CHUNKS) {
+                if constexpr (E::chunks) {
                     __syncthreads();
                     amp_mx_chunks<NT>(e, I.co, nc, m0, S.y[0][0]);
                 }
