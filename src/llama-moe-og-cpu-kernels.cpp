@@ -959,6 +959,9 @@ CSK_TGT_AVX512 static void dot_mxfp4_avx512(
 
 // ------------------------------------------------------------------------- AIF25_V3 (AVX2 + AVX-512 VBMI+VNNI, NT = 1..8)
 
+// Spans stream contiguously; an up pass (K = 768) has only three per slab, so look ahead in bytes, across slabs.
+constexpr size_t AIF25_PREFETCH_AHEAD = 2048;
+
 CSK_INL_AVX2 __m256i aif25_dec32_avx2(__m128i lo5, __m128i hi5) {
     const __m256i raw  = _mm256_inserti128_si256(_mm256_castsi128_si256(lo5), hi5, 1);
     const __m256i sel0 = _mm256_setr_epi8(
@@ -1011,9 +1014,7 @@ CSK_TGT_AVX2 static void dot_aif25_avx2(
             if (!nz) { continue; }
         }
         const uint8_t * blk = slab + (size_t) sp * blk_b;
-        if (sp + 2 < n_span) {
-            prefetch_bytes_t0(slab + (size_t) (sp + 2) * blk_b, blk_b);
-        }
+        prefetch_bytes_t0(blk + AIF25_PREFETCH_AHEAD, blk_b); // may point past the tensor: a hint, never a fault
         float d[AIF25_V3_SLAB_ROWS];
         load_slab_f16_scales(blk, d);
         for (int ch = 0; ch < sc_n; ++ch) {
@@ -1150,9 +1151,7 @@ CSK_TGT_AVX512 static void dot_aif25_avx512(
             if (!nz) { continue; }
         }
         const uint8_t * blk = slab + (size_t) sp * blk_b;
-        if (sp + 2 < n_span) {
-            prefetch_bytes_t0(slab + (size_t) (sp + 2) * blk_b, blk_b);
-        }
+        prefetch_bytes_t0(blk + AIF25_PREFETCH_AHEAD, blk_b); // may point past the tensor: a hint, never a fault
         float d[AIF25_V3_SLAB_ROWS];
         load_slab_f16_scales(blk, d);
         for (int ch = 0; ch < sc_n; ++ch) {
