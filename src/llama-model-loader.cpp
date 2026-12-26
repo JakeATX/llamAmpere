@@ -160,6 +160,7 @@ static const char * llama_fp8_reconvert_hint() {
 static int32_t llama_file_type_from_upstream(int32_t file_type) {
     switch (file_type) {
         case 42: return (int32_t) LLAMA_FTYPE_MOSTLY_F8_E4M3; // upstream MOSTLY_F8_E4M3; ours 42 = MOSTLY_Q8_CR
+        case 43: case 44: case 45: case 46: case 47: case 48: return -1; // upstream PRQ ftypes: none of ours
         default: return file_type;
     }
 }
@@ -169,6 +170,13 @@ void llama_model_loader_check_type_ids(const std::vector<std::pair<std::string, 
     bool has_q8_cr = false;
 
     for (const auto & [name, type] : tensors) {
+        if (ggml_type_is_prq(type)) {
+            std::string prq = ggml_type_name(type);
+            for (char & c : prq) {
+                c = (char) std::toupper((unsigned char) c);
+            }
+            throw std::runtime_error("this file uses NVIDIA PRQ weights (" + prq + "), which this build cannot run yet");
+        }
         if (type == GGML_TYPE_TURBO2_0) {
             throw std::runtime_error(format(
                 "tensor '%s' has GGML type %d, which in this build is TURBO2_0 (a KV-cache-only type, never stored in model files)%s. "
@@ -1717,7 +1725,8 @@ llama_model_loader::llama_model_loader(
             if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
                 ftype = (llama_ftype) ftype_val;
                 if (n_type_remapped > 0) {
-                    ftype = (llama_ftype) llama_file_type_from_upstream((int32_t) ftype_val);
+                    const int32_t local_ftype = llama_file_type_from_upstream((int32_t) ftype_val);
+                    ftype = local_ftype < 0 ? LLAMA_FTYPE_GUESSED : (llama_ftype) local_ftype;
                 }
             }
         }

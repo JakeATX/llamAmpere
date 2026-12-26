@@ -127,9 +127,9 @@ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
         if (ggml_type_size(type) == 0) {
             continue;
         }
-        if ((int) type == 43) {
-            // [UPSYNC] the handcrafted files carry no general.ggml_type_space stamp, and an unstamped on-disk 43 is read as
-            // upstream F8_E4M3 (or refused when the size fits neither); the remap itself is covered by test-gguf-typemap
+        if ((int) type >= 43 && (int) type <= 49) {
+            // [UPSYNC] the handcrafted files carry no general.ggml_type_space stamp, and an unstamped on-disk 43..49 is read
+            // as the upstream type (or refused); the remap itself is covered by test-gguf-typemap
             continue;
         }
         if (((int) type >= 70 && (int) type <= 75) || (int) type == 86 || (int) type == 87 || ((int) type >= 96 && (int) type <= 100)) {

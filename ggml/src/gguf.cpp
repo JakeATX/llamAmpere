@@ -57,7 +57,14 @@ struct gguf_type_remap_entry {
 };
 
 static const gguf_type_remap_entry gguf_type_remap_table[] = {
-    { 43, GGML_TYPE_F8_E4M3, true, "F8_E4M3" }, // local 43 = TURBO2_0 (KV-cache only); local F8_E4M3 = 60
+    { 43, GGML_TYPE_F8_E4M3,  true,  "F8_E4M3"  }, // local 43 = TURBO2_0 (KV-cache only); local F8_E4M3 = 60
+    // NVIDIA PRQ (upstream PR 34992). Bytes per 128 weights, ours vs PRQ; ours is always larger, so only padding can tie
+    { 44, GGML_TYPE_PRQ2,     true,  "PRQ2"     }, // local 44 = TURBO3_0 (KV-cache only)
+    { 45, GGML_TYPE_PRQ2_G32, false, "PRQ2_G32" }, // local 45 = TQ3_1S  64 vs 36: tie at 128 weights (both pad to 64)
+    { 46, GGML_TYPE_PRQ2_G16, false, "PRQ2_G16" }, // local 46 = TQ4_1S  80 vs 40: no tie at alignment <= 32
+    { 47, GGML_TYPE_PRQ1,     true,  "PRQ1"     }, // local 47 = TURBO4_0 (KV-cache only)
+    { 48, GGML_TYPE_PRQ3,     false, "PRQ3"     }, // local 48 = Q8_CR  136 vs 49: no tie at alignment <= 32
+    { 49, GGML_TYPE_PRQ3_G16, false, "PRQ3_G16" }, // local 49 = Q5_CR   88 vs 56: no tie at alignment <= 32
 };
 
 static const gguf_type_remap_entry * gguf_type_remap_find(int64_t disk_id) {
@@ -304,6 +311,11 @@ struct gguf_reader {
           data_offset(data_offset),
           nbytes_remain(nbytes_remain) {
         GGML_ASSERT(max_chunk_read > 0);
+    }
+
+    // bytes left to read after tell() (the file size bound given at construction)
+    uint64_t remain() const {
+        return nbytes_remain;
     }
 
     // helper for remaining bytes in a file
@@ -914,6 +926,22 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 up_ok    = up_ok    && fits(ti, e->upstream_as);
                 local_ok = local_ok && fits(ti, local_t);
                 n++;
+            }
+            // both fit and the last tensor is one of them: its span runs to the end of the file, when that is known
+            const int64_t last = (int64_t) ctx->info.size() - 1;
+            if (up_ok && local_ok && (int64_t) ctx->info[last].t.type == disk_id) {
+                const uint64_t end  = gr.tell() + gr.remain();
+                const uint64_t data = gr.start() + GGML_PAD(gr.tell() - gr.start(), ctx->alignment) + ctx->info[last].offset;
+                auto ends_at = [&](enum ggml_type t) {
+                    const size_t nbytes = (size_t) (ggml_nelements(&ctx->info[last].t) / ggml_blck_size(t)) * ggml_type_size(t);
+                    return end > data && (end - data == nbytes || end - data == GGML_PAD(nbytes, ctx->alignment));
+                };
+                const bool up_end    = ends_at(e->upstream_as);
+                const bool local_end = ends_at(local_t);
+                if (up_end != local_end) {
+                    up_ok    = up_end;
+                    local_ok = local_end;
+                }
             }
             enum ggml_type chosen;
             if (up_ok && !local_ok) {

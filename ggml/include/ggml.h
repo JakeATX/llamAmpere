@@ -397,7 +397,15 @@ extern "C" {
         // AIF35_V3 (IH4-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 3.5-bit, 7 bits/pair):
         GGML_TYPE_AIF35_V3     = 157, // SPAN=256 (H256), 1,824 B per 16x256 slab (114 B/row, 3.5625 bpw), K % 256 == 0
         GGML_TYPE_AIF35_V3_128 = 158, // SPAN=128 (H128),   928 B per 16x128 slab ( 58 B/row, 3.6250 bpw), K % 128 == 0
-        GGML_TYPE_COUNT        = 159,
+        // [TYPEMAP] NVIDIA PRQ weights: upstream (proposed) IDs 44..49, which are ours here. Recognised only, so that a
+        // PRQ file is refused by name: no to_float, from_float, vec_dot or backend support.
+        GGML_TYPE_PRQ2     = 160,
+        GGML_TYPE_PRQ2_G32 = 161,
+        GGML_TYPE_PRQ2_G16 = 162,
+        GGML_TYPE_PRQ1     = 163,
+        GGML_TYPE_PRQ3     = 164,
+        GGML_TYPE_PRQ3_G16 = 165,
+        GGML_TYPE_COUNT        = 166,
     };
 
     // [TAG_GGML_PREC]
@@ -865,6 +873,10 @@ extern "C" {
     // (row-major, y[col*K + k]); the rows stay in the trellis domain (suh/svh and both Hadamards not applied)
     GGML_API void    ggml_exl3_dequantize_row_group(const void * data, int64_t K, int64_t N, int bits, int64_t g, float * y);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+
+    static inline bool ggml_type_is_prq(enum ggml_type type) {
+        return type >= GGML_TYPE_PRQ2 && type <= GGML_TYPE_PRQ3_G16;
+    }
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
