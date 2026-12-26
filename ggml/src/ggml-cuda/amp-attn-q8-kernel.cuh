@@ -24,6 +24,7 @@ struct amp_cache_q8 {
     static_assert(D == 128, "17 words per head");
     static constexpr int NQ = 10; // positions 0..159, the last 24 are empty
     static constexpr int NO = 17;
+    static constexpr int ROW = 136; // bytes of a head of one cell
     struct tile {
         uint2 k[2][5]; // cells g and g + 8, words 4j + q; word 16 only for q = 0
         uint2 v[4][3]; // cells 2q, 2q + 1, 2q + 8, 2q + 9, words 8j + g; word 16
@@ -47,6 +48,13 @@ struct amp_cache_q8 {
         const float2 a = d0 >= 0 ? __ldg((const float2 *) (x + d0)) : make_float2(0.0f, 0.0f);
         const float2 b = d1 >= 0 ? __ldg((const float2 *) (x + d1)) : make_float2(0.0f, 0.0f);
         return make_float4(a.x, a.y, b.x, b.y);
+    }
+
+    static __device__ __forceinline__ float4 query_shared(const float * x, const int s, const int q) {
+        const int p  = 32*(s >> 1) + 8*q + 4*(s & 1);
+        const int d0 = dim(p);
+        const int d1 = dim(p + 2);
+        return make_float4(d0 >= 0 ? x[d0] : 0.0f, d0 >= 0 ? x[d0 + 1] : 0.0f, d1 >= 0 ? x[d1] : 0.0f, d1 >= 0 ? x[d1 + 1] : 0.0f);
     }
 
     static __device__ __forceinline__ void load(tile & t, const char * k, const char * v, const size_t nbk1, const size_t nbv1, const int g, const int q) {

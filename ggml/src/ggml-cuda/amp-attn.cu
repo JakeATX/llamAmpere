@@ -16,7 +16,7 @@ static std::mutex g_amp_attn_mutex;
 static std::map<const ggml_backend_cuda_context *, uint32_t *> g_amp_attn_count;
 static constexpr int AMP_ATTN_MAX_HKV = 256;
 
-static uint32_t * amp_attn_count(ggml_backend_cuda_context & ctx) {
+uint32_t * ggml_cuda_amp_attn_counters(ggml_backend_cuda_context & ctx) {
     std::lock_guard<std::mutex> lock(g_amp_attn_mutex);
     uint32_t *& c = g_amp_attn_count[&ctx];
     if (c == nullptr) {
@@ -215,7 +215,7 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (pre.dst == dst) {
         a.pf = pre.pf;
     }
-    a.count  = amp_attn_count(ctx);
+    a.count  = ggml_cuda_amp_attn_counters(ctx);
     ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) heads*a.blocks*8*(D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();
     a.part_ms = (float2 *) (part.get() + (size_t) heads*a.blocks*8*D*sizeof(float));

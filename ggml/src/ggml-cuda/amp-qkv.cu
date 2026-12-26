@@ -1,7 +1,8 @@
-// Q, K and V of one decode token in one launch (see amp-mv.cuh): mat-vec, bias, rotary embedding and the F16 write into the
-// KV cache. A block computes the two rows of a rotated pair, P warps share them. The angles are those of rope.cu (rope_norm /
+// Q, K and V of one decode token in one launch (see amp-mv.cuh): mat-vec, bias, rotary embedding and the write into the KV
+// cache, F16 or, with its 128-point rotation in between, SJ-KVaRN rows in F16 or Q8_0. A block computes the two rows of a rotated pair, P warps share them. The angles are those of rope.cu (rope_norm /
 // rope_neox with n_dims = head size), same expressions, same bits.
 #include "amp-iq-types.cuh"
+#include "amp-rot.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +22,9 @@ struct amp_qkv_member {
     float *         sq;       // [heads][D/2]
     float           eps;
     int             norm;
+    int             had;      // 0 no Hadamard rotation, 1 into an F16 row, 2 into a Q8_0 row
+    int             raw0;     // had: first value of the member in raw, first counter
+    int             cnt0;
 };
 
 struct amp_qkv_args {
@@ -53,6 +57,11 @@ static __device__ __forceinline__ void amp_rope_angle(const ggml_cuda_amp_rope &
     s = sinf(theta) * mscale;
 }
 
+static __device__ __forceinline__ uint32_t amp_h2_bits(const float a, const float b) {
+    const half2 h = make_half2(a, b);
+    return *(const uint32_t *) &h;
+}
+
 // one warp of the block that finishes a head last: the whole head times 1/rms into the F16 cache row
 static __device__ __forceinline__ void amp_qkv_finish_head(const float * raw, const float * sq, const int D, const float eps, half * dst) {
     const int lane = threadIdx.x;
@@ -65,6 +74,32 @@ static __device__ __forceinline__ void amp_qkv_finish_head(const float * raw, co
         const float2 v = ((const float2 *) raw)[i];
         ((half2 *) dst)[i] = make_half2(v.x*s, v.y*s);
     }
+}
+
+// one warp of the block that finishes a head of 128 last: rotation, and the head's part of the cache row in F16 or Q8_0 (as quantize_f32_q8_0_block)
+static __device__ __forceinline__ void amp_qkv_finish_rotated(const float * raw, const int had, char * dst) {
+    const int lane = threadIdx.x;
+    const float4 v = amp_rotate<0>(((const float4 *) raw)[lane], lane);
+    if (had == 1) {
+        ((uint2 *) dst)[lane] = make_uint2(amp_h2_bits(v.x, v.y), amp_h2_bits(v.z, v.w));
+        return;
+    }
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int k = 4; k > 0; k >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, k));
+    }
+    const float  d  = m/((1 << 7) - 1);
+    const float  id = d ? 1.0f/d : 0.0f;
+    char *       b  = dst + (lane >> 3)*(2 + 32);
+    if ((lane & 7) == 0) {
+        *(half *) b = __float2half(d);
+    }
+    int8_t * q = (int8_t *) b + 2 + 4*(lane & 7);
+    q[0] = (int8_t) roundf(v.x*id);
+    q[1] = (int8_t) roundf(v.y*id);
+    q[2] = (int8_t) roundf(v.z*id);
+    q[3] = (int8_t) roundf(v.w*id);
 }
 
 // two rows per block, P warps take the steps of K in turn
@@ -96,7 +131,7 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
     float   gm[2] = { 1.0f, 1.0f };
     float   ct = 1.0f, st = 0.0f;
     int64_t off = 0;
-    if (warp == 0 && a.m[im].norm == 1) {
+    if (warp == 0 && (a.m[im].norm == 1 || a.m[im].had)) {
         off = *a.m[im].idx * (int64_t) a.m[im].idx_nb; // every lane of the block that finishes a head needs it
     }
     if (warp == 0 && lane < 2) {
@@ -154,6 +189,27 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
     }
     const float x0 = warp_reduce_sum<32>(s[0]) + b[0];
     const float x1 = warp_reduce_sum<32>(s[1]) + b[1];
+    if (a.m[im].had) {
+        const int  head = pair/64;
+        float *    raw  = a.raw + a.m[im].raw0;
+        uint32_t * cnt  = a.count + a.m[im].cnt0 + head;
+        int        last = 0;
+        if (lane == 0) {
+            raw[row[0]] = mode == 0 ? x0 : x0*ct - x1*st;
+            raw[row[1]] = mode == 0 ? x1 : x0*st + x1*ct;
+            __threadfence();
+            last = atomicAdd(cnt, 1u) == 63u;
+            if (last) {
+                *cnt = 0;
+            }
+        }
+        if (__shfl_sync(0xffffffffu, last, 0)) {
+            __threadfence();
+            const int bytes = a.m[im].had == 1 ? 256 : 4*(2 + 32);
+            amp_qkv_finish_rotated(raw + (size_t) head*128, a.m[im].had, (char *) a.m[im].dst + off + (size_t) head*bytes);
+        }
+        return;
+    }
     if (a.m[im].norm) {
         const int   head = pair/hd2;
         const float y0   = x0*gm[0];
@@ -322,6 +378,17 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
         }
     }
     GGML_ASSERT(n_sq <= GGML_CUDA_AMP_QK_ROWS/2);
+    int raw0[GGML_CUDA_AMP_MV_MAX] = {};
+    int n_raw = 0;
+    for (int k = 0; k < n; ++k) {
+        if (it[k].hadamard) {
+            GGML_ASSERT(n_sq == 0 && it[k].idx && it[k].w->ne[1] % 128 == 0);
+            qk      = ggml_cuda_amp_qk_buffers(ctx);
+            raw0[k] = n_raw;
+            n_raw  += (int) it[k].w->ne[1];
+        }
+    }
+    GGML_ASSERT(n_raw <= GGML_CUDA_AMP_QK_ROWS && n_raw/128 <= GGML_CUDA_AMP_QK_HEADS);
     bool done[GGML_CUDA_AMP_MV_MAX] = {};
     for (int i = 0; i < n; ++i) {
         if (done[i]) {
@@ -337,8 +404,8 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             size_t row_bytes = 0;
             for (int kk = 0; kk < 2*n; ++kk) {
                 const int k = kk % n;
-                // a K whose norm ends in this launch goes first: its last blocks wait for a counter while the others still read weights
-                if (k < i || done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes) || (kk < n && it[k].norm != 1)) {
+                // what is finished head by head goes first: the last block of a head has more to do, while the others still read weights
+                if (k < i || done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes) || (kk < n && it[k].norm != 1 && !it[k].hadamard)) {
                     continue;
                 }
                 row_bytes = it[k].w->nb[1];
@@ -354,6 +421,9 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
                 m.sq     = sq[k];
                 m.eps    = it[k].eps;
                 m.norm   = it[k].norm;
+                m.had    = it[k].hadamard ? (it[k].dst->type == GGML_TYPE_F16 ? 1 : 2) : 0;
+                m.raw0   = raw0[k];
+                m.cnt0   = raw0[k]/128;
                 done[k]  = true;
             }
             return row_bytes;

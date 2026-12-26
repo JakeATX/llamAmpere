@@ -18,4 +18,5 @@ ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx,
 // The query whose first value is at q was left without its 1/rms (ggml_cuda_amp_qkv_item::norm == 2): the attention launch that reads it applies it
 void ggml_cuda_amp_attn_q_norm(const void * q, float eps);
 bool ggml_cuda_amp_attn_q_pending(); // a query still waits for its attention node
+uint32_t * ggml_cuda_amp_attn_counters(ggml_backend_cuda_context & ctx); // 256 counters of finished blocks per CUDA stream, zero between launches
 void ggml_cuda_amp_attn_free(const ggml_backend_cuda_context * ctx);
