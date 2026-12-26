@@ -78,6 +78,10 @@ void common_sampler_free(struct common_sampler * gsmpl);
 // if is_generated is true, the token is accepted by the sampling chain, the reasoning budget sampler, and the grammar sampler
 void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
 void                    common_sampler_reset (struct common_sampler * gsmpl);
+
+// Number of tokens, the last accepted ones, that decide the state of a sampler fed with prompt tokens only (is_generated == false): the longest window of the
+// penalties, DRY and the list of previous tokens. Negative: all of them. A long conversation needs no more than these after a reset.
+int32_t                 common_sampler_n_history(const struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
 

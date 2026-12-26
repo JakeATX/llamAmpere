@@ -1123,6 +1123,22 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     gsmpl->first_rescue = -1;
 }
 
+int32_t common_sampler_n_history(const struct common_sampler * gsmpl) {
+    static const bool all = [] {
+        const char * e = getenv("LLAMA_SAMPLER_FULL_HISTORY");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (gsmpl == nullptr) {
+        return 0;
+    }
+    const auto & params = gsmpl->params;
+    const bool   dry    = params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0;
+    if (all || params.penalty_last_n < 0 || (dry && params.dry_penalty_last_n < 0)) {
+        return -1;
+    }
+    return std::max({ (int32_t) gsmpl->prev.capacity, params.penalty_last_n, dry ? params.dry_penalty_last_n : 0 });
+}
+
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,

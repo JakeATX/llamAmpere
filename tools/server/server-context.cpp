@@ -2574,7 +2574,16 @@ struct server_slot {
 
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        // the samplers look back over a bounded number of tokens: no need to walk through a long conversation for every new turn
+        int i0 = 0;
+        if (const int32_t n_hist = common_sampler_n_history(smpl.get()); n_hist >= 0) {
+            i0 = (int) prompt.tokens.size();
+            for (int32_t n = 0; i0 > 0 && n < n_hist; --i0) {
+                n += prompt.tokens[i0 - 1] != LLAMA_TOKEN_NULL ? 1 : 0;
+            }
+        }
+
+        for (int i = i0; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
