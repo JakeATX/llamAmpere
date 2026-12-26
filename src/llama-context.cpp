@@ -11001,8 +11001,8 @@ bool llama_context::get_causal_attn() const {
 // chain), with the same composition as before, so every follow-up turn paid that reserve. A change now only marks
 // the set; the reserve runs when the composition differs from the one the last reserve measured. Any shape
 // difference the signature misses (a larger top-k) is caught by the allocator's own re-plan, as for any graph.
-// Off in code (port): LLAMA_SAMPLER_RESERVE_KEEP=1; unset or 0 = a reserve on every change (the base behaviour). The qwen4exp row in
-// common/arch-defaults.cpp sets it (and LLAMA_P35_SAMPSIG) to 1 when unset; =0 is the kill switch.
+// On by default; LLAMA_SAMPLER_RESERVE_KEEP=0 (or LLAMA_DEFAULTS=legacy) = a reserve on every change, the base behaviour.
+// LLAMA_P35_SAMPSIG is set to 1 by common/arch-defaults.cpp for the archs that need it.
 // [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (off in code, needs LLAMA_SAMPLER_RESERVE_KEEP=1): when every backend sampler is removed (the
 // server drops the GPU top-K sampler for the forced tokens of the reasoning-budget think close), skip the reserve: the graph only
 // loses its sampler nodes, so the buffers the last reserve measured (with the sampler) still fit, and the reserved signature
@@ -11015,7 +11015,7 @@ static bool llama_p35_sampsig_enabled() {
 }
 
 void llama_context::sampler_changed() {
-    static const bool keep = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP"); return e && e[0] && atoi(e) != 0; }();
+    static const bool keep = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP"); return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     if (keep) {
         sampler_set_dirty = true;
         // the allocated graph holds the old chain's nodes and inputs; a new chain can reuse the old one's address, so the
