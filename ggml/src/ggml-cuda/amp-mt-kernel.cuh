@@ -8,6 +8,7 @@
 // the one-column path (FMT_K64) gives column g of the B fragment in the same order.
 #include "amp-mv-types.cuh"
 #include "unary.cuh"
+#include <type_traits>
 
 static constexpr int AMP_MT_COLS = 8;
 
@@ -239,6 +240,11 @@ struct amp_mt_args {
     int           m, n, K;
     ggml_glu_op   glu_op;
 };
+struct amp_mt_out {
+    const float * bias;
+    float *       dst;
+    int64_t       ld;
+};
 
 // The activation as a thread needs it: 8 bytes of column g for the B fragment, the scales of columns 2q and 2q + 1 for the results.
 // halves: columns 4 to 7 are 0 to 3 again, and a column has only the bytes of its half (threads q = 0, 1 or 2, 3)
@@ -309,14 +315,14 @@ static __device__ __forceinline__ void amp_mt_sum(float (&acc)[2*RP][2], const a
     }
 }
 
-template <typename T, int P, bool glu, int RP = 2, int MB = 1>
-__launch_bounds__(32*P, MB)
-static __global__ void amp_mt_kernel(const amp_mt_args a) {
+// Rows row0 .. row0 + 16*RP - 1 of the product, by one block. out(): the bias, the result and its row length, asked for when the sums are done (the loop has
+// no registers left for them)
+template <typename T, int P, bool glu, int RP, typename O>
+static __device__ __forceinline__ void amp_mt_block(const amp_mt_args & a, const int row0, const O & out) {
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int g    = lane >> 2;
     const int q    = lane & 3;
-    const int row0 = blockIdx.x*16*RP;
     constexpr int NM = glu ? 2 : 1;
     float acc[NM][2*RP][2];
     constexpr int NV = NM*4*RP;
@@ -354,13 +360,14 @@ static __global__ void amp_mt_kernel(const amp_mt_args a) {
             return;
         }
     }
+    const amp_mt_out o = out();
 #pragma unroll
     for (int r = 0; r < 2*RP; ++r) {
         const int row = row0 + g + 8*r;
         if (row >= a.m) {
             continue;
         }
-        const float b0 = a.bias ? a.bias[row] : 0.0f;
+        const float b0 = o.bias ? o.bias[row] : 0.0f;
         const float b1 = glu && a.gate_bias ? a.gate_bias[row] : 0.0f;
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
@@ -375,8 +382,67 @@ static __global__ void amp_mt_kernel(const amp_mt_args a) {
                         default: break;
                     }
                 }
-                a.dst[(size_t) col*a.ld + row] = y;
+                o.dst[(size_t) col*o.ld + row] = y;
             }
         }
+    }
+}
+
+template <typename T, int P, bool glu, int RP = 2, int MB = 1>
+__launch_bounds__(32*P, MB)
+static __global__ void amp_mt_kernel(const amp_mt_args a) {
+    amp_mt_block<T, P, glu, RP>(a, blockIdx.x*16*RP, [&] { return amp_mt_out{ a.bias, a.dst, a.ld }; });
+}
+
+// Several matrices times the same rows in one launch (Q, K and V of a layer): the blocks of matrix i are [it[i - 1].end, it[i].end)
+struct amp_mt_item {
+    const char *  x;
+    size_t        nbx;
+    const float * bias;   // or null
+    float *       dst;
+    int           m, end;
+    bool          second; // weights of type T2
+};
+static constexpr int AMP_MT_ITEMS = 4;
+struct amp_mt_group_args {
+    amp_mt_args a; // what the matrices share
+    amp_mt_item it[AMP_MT_ITEMS];
+};
+
+// (the arguments lie in constant memory, which a thread cannot index)
+static __device__ __forceinline__ amp_mt_item amp_mt_pick(const amp_mt_group_args & s, int & first) {
+    amp_mt_item it = s.it[0];
+    first = 0;
+#pragma unroll
+    for (int i = 1; i < AMP_MT_ITEMS; ++i) {
+        if ((int) blockIdx.x >= s.it[i - 1].end) {
+            it    = s.it[i];
+            first = s.it[i - 1].end;
+        }
+    }
+    return it;
+}
+
+template <typename T, typename T2, int P, int MB>
+__launch_bounds__(32*P, MB)
+static __global__ void amp_mt_group_kernel(const amp_mt_group_args s) {
+    int first;
+    const amp_mt_item it = amp_mt_pick(s, first);
+    amp_mt_args a = s.a;
+    a.x   = it.x;
+    a.nbx = it.nbx;
+    a.m   = it.m;
+    const int  row0 = (blockIdx.x - first)*16;
+    const auto out  = [&] {
+        int i;
+        const amp_mt_item o = amp_mt_pick(s, i);
+        return amp_mt_out{ o.bias, o.dst, (int64_t) o.m };
+    };
+    if constexpr (std::is_same_v<T, T2>) {
+        amp_mt_block<T, P, false, 1>(a, row0, out);
+    } else if (it.second) {
+        amp_mt_block<T2, P, false, 1>(a, row0, out);
+    } else {
+        amp_mt_block<T, P, false, 1>(a, row0, out);
     }
 }

@@ -3,6 +3,7 @@
 #include "amp-mt-kernel.cuh"
 #include "ggml-defaults.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 
@@ -130,4 +131,81 @@ bool ggml_cuda_amp_mt_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                 ggml_type_name(src0->type), a.m, a.K, a.n);
     }
     return true;
+}
+
+bool ggml_cuda_amp_mt_group_on() {
+    static const bool value = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GROUP"); return e && atoi(e) != 0; }();
+    return value;
+}
+
+int ggml_cuda_amp_mt_group_fits(const ggml_cuda_amp_mt_member * it, const int n, const ggml_tensor * x) {
+    if (x->ne[0] > AMP_MT_K_LONG) {
+        return 0;
+    }
+    ggml_type second = GGML_TYPE_COUNT;
+    int k = 0;
+    for (; k < std::min(n, AMP_MT_ITEMS); ++k) { // one type, or Q6_K beside Q4_K or Q5_K (V in the K_M files)
+        const ggml_type t = it[k].w->type, t0 = it[0].w->type;
+        if (t != t0 && t != second) {
+            if (second != GGML_TYPE_COUNT || (t == GGML_TYPE_Q6_K) == (t0 == GGML_TYPE_Q6_K)) {
+                break;
+            }
+            second = t;
+        }
+    }
+    return k;
+}
+
+template <typename T, typename T2>
+static void amp_mt_group_launch(const amp_mt_group_args & s, const int blocks, cudaStream_t stream) {
+    ggml_cuda_kernel_launch(amp_mt_group_kernel<T, T2, 8, 2>, ggml_cuda_kernel_launch_params(dim3(blocks, 1, 1), dim3(32, 8, 1), 0, stream), s);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename Q6>
+static void amp_mt_group_launch_types(const amp_mt_group_args & s, const ggml_type t, const bool mixed, const int blocks, cudaStream_t stream) {
+    using Q4 = amp_mt_k<amp_q4_k>;
+    using Q5 = amp_mt_k<amp_q5_k>;
+    switch (t) {
+        case GGML_TYPE_Q4_K: mixed ? amp_mt_group_launch<Q4, Q6>(s, blocks, stream) : amp_mt_group_launch<Q4, Q4>(s, blocks, stream); break;
+        case GGML_TYPE_Q5_K: mixed ? amp_mt_group_launch<Q5, Q6>(s, blocks, stream) : amp_mt_group_launch<Q5, Q5>(s, blocks, stream); break;
+        case GGML_TYPE_Q6_K: amp_mt_group_launch<Q6, Q6>(s, blocks, stream); break;
+        default: GGML_ABORT("amp-mt: unsupported weight type");
+    }
+}
+
+void ggml_cuda_amp_mt_group(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mt_member * it, const int n, const ggml_tensor * x) {
+    ggml_type type = it[0].w->type; // of the two, the one that is not Q6_K
+    bool mixed = false;
+    for (int k = 1; k < n; ++k) {
+        mixed |= it[k].w->type != it[0].w->type;
+        type   = type == GGML_TYPE_Q6_K ? it[k].w->type : type;
+    }
+    amp_mt_group_args s{};
+    s.a.K = (int) x->ne[0];
+    s.a.n = (int) x->ne[1];
+    int blocks = 0;
+    for (int k = 0; k < AMP_MT_ITEMS; ++k) {
+        if (k < n) {
+            const ggml_tensor * w = it[k].w;
+            const int m = (int) w->ne[1];
+            blocks += (m + 15)/16;
+            s.it[k] = { (const char *) w->data, w->nb[1], it[k].bias ? (const float *) it[k].bias->data : nullptr, (float *) it[k].dst->data, m, blocks, w->type != type };
+        } else {
+            s.it[k].end = blocks;
+        }
+    }
+    ggml_cuda_pool_alloc<char> local(ctx.pool());
+    s.a.act        = ggml_cuda_amp_act(ctx, x, GGML_CUDA_AMP_FMT_K64, local, ggml_cuda_amp_pf_rows(ctx.device, it[0].w));
+    s.a.act_stride = ggml_cuda_amp_act_bytes(GGML_CUDA_AMP_FMT_K64, s.a.K);
+    if (s.a.n <= 4) {
+        amp_mt_group_launch_types<amp_mt_q6_k<true>>(s, type, mixed, blocks, ctx.stream());
+    } else {
+        amp_mt_group_launch_types<amp_mt_q6_k<false>>(s, type, mixed, blocks, ctx.stream());
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MT_GROUP] %d mat-muls on the same %d rows in one launch (first: %s%s, %d rows, K %d); GGML_CUDA_AMP_MT_GROUP=0 keeps them apart\n",
+                n, s.a.n, ggml_type_name(type), mixed ? " and q6_K" : "", (int) it[0].w->ne[1], s.a.K);
+    }
 }

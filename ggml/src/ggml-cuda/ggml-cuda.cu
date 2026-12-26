@@ -21738,18 +21738,19 @@ struct ggml_cuda_amp_group_item {
     int           n;    // nodes: 1 or 2
 };
 
-// MUL_MAT at node i that may join a group; x: required activation or nullptr
+// MUL_MAT at node i that may join a group; x: required activation or nullptr; rows: also one with 2 to 8 rows (amp-mt.cuh)
 static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor * x,
-                                        ggml_cuda_amp_group_item & it) {
+                                        ggml_cuda_amp_group_item & it, const bool rows = false) {
     ggml_tensor * mm = cgraph->nodes[i];
-    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[2] != nullptr || (x && mm->src[1] != x) || mm->ne[1] != 1 ||
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[2] != nullptr || (x && mm->src[1] != x) || (mm->ne[1] != 1 && !rows) ||
             mm->ne[2] != 1 || mm->ne[3] != 1 || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
         return false;
     }
     const ggml_tensor * w    = mm->src[0];
     const ggml_tensor * base = w->view_src ? w->view_src : w;
     if (base->buffer == nullptr || ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-            !ggml_backend_buffer_is_cuda(base->buffer) || !ggml_cuda_amp_plain_weight(w) || !ggml_cuda_amp_mv_can(ctx, w, mm->src[1])) {
+            !ggml_backend_buffer_is_cuda(base->buffer) || !ggml_cuda_amp_plain_weight(w) ||
+            !(mm->ne[1] == 1 ? ggml_cuda_amp_mv_can(ctx, w, mm->src[1]) : ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1]) && !ggml_cuda_mmq_few_default(ctx, w, mm->src[1]))) {
         return false;
     }
     it = { mm, nullptr, nullptr, mm, 1 };
@@ -21761,7 +21762,7 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
         }
         if (k == i + 1 && reads && next->op == GGML_OP_ADD && ggml_node_has_n_uses(cgraph, i, 1)) {
             ggml_tensor * b = next->src[0] == mm ? next->src[1] : next->src[0];
-            if (b == nullptr || b == mm || b->type != GGML_TYPE_F32 || next->type != GGML_TYPE_F32 || !ggml_are_same_shape(b, mm) || !ggml_is_contiguous(b)) {
+            if (b == nullptr || b == mm || b->type != GGML_TYPE_F32 || next->type != GGML_TYPE_F32 || b->ne[0] != mm->ne[0] || ggml_nrows(b) != 1 || !ggml_is_contiguous(b)) {
                 return false;
             }
             it.add  = next;
@@ -21798,9 +21799,10 @@ static bool ggml_cuda_amp_can_move(const ggml_cgraph * cgraph, const int first, 
 }
 
 static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+    const bool rows = ggml_cuda_amp_mt_group_on();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_amp_group_item it;
-        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !ggml_cuda_amp_group_item_at(ctx, cgraph, i, nullptr, it)) {
+        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !ggml_cuda_amp_group_item_at(ctx, cgraph, i, nullptr, it, rows)) {
             continue;
         }
         const ggml_tensor * x = cgraph->nodes[i]->src[1];
@@ -21812,7 +21814,7 @@ static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, g
                 break; // outputs moved up would stay allocated across large intermediates
             }
             ggml_cuda_amp_group_item c;
-            if (cand->op != GGML_OP_MUL_MAT || cand->src[1] != x || !ggml_cuda_amp_group_item_at(ctx, cgraph, j, x, c) ||
+            if (cand->op != GGML_OP_MUL_MAT || cand->src[1] != x || !ggml_cuda_amp_group_item_at(ctx, cgraph, j, x, c, rows) ||
                     !ggml_cuda_amp_can_move(cgraph, end, j, nullptr) || (c.n == 2 && !ggml_cuda_amp_can_move(cgraph, end, j + 1, c.mm))) {
                 continue;
             }
@@ -22208,6 +22210,38 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     }
     ggml_cuda_amp_group_log(m);
     return m.end - i - 1;
+}
+
+// The same for 2 to 8 rows (several users, draft checks): MUL_MATs and their biases only, without what follows them. Returns the nodes to skip after i
+static int ggml_cuda_try_fuse_amp_mt_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const ggml_tensor * x = cgraph->nodes[i]->src[1];
+    if (!ggml_cuda_amp_mt_group_on() || x->ne[1] < 2 || x->ne[1] > 8 || ctx.scratch_borrowed || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    ggml_cuda_amp_mt_member it[GGML_CUDA_AMP_MV_MAX];
+    int ends[GGML_CUDA_AMP_MV_MAX];
+    int n = 0;
+    for (int j = i; n < GGML_CUDA_AMP_MV_MAX && j < cgraph->n_nodes; ) {
+        ggml_cuda_amp_group_item g;
+        if (!ggml_cuda_amp_group_item_at(ctx, cgraph, j, x, g, true) || (g.mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_is_contiguous(g.out)) {
+            break;
+        }
+        j      += g.n;
+        it[n]   = { g.mm->src[0], g.bias, g.out };
+        ends[n] = j;
+        for (int k = 0; k < n; ++k) { // the launch reads weights, biases and its own copy of x
+            if (ink_overlap(it[k].dst, g.out) || (g.bias && ink_overlap(it[k].dst, g.bias)) || (it[k].bias && ink_overlap(it[k].bias, g.out))) {
+                return 0;
+            }
+        }
+        ++n;
+    }
+    n = ggml_cuda_amp_mt_group_fits(it, n, x);
+    if (n < 2) {
+        return 0;
+    }
+    ggml_cuda_amp_mt_group(ctx, it, n, x);
+    return ends[n - 1] - i - 1;
 }
 
 // gate + up + GLU of 2 to 8 rows in one launch of amp-mt or amp-mq8: the generic fusion of several rows is off by default. GGML_CUDA_AMP_MT_GLU=0: two
@@ -24755,6 +24789,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_amp = ggml_cuda_try_fuse_amp_group(*cuda_ctx, cgraph, i);
         if (n_amp > 0) {
             return n_amp;
+        }
+        const int n_mt = ggml_cuda_try_fuse_amp_mt_group(*cuda_ctx, cgraph, i);
+        if (n_mt > 0) {
+            return n_mt;
         }
     }
 
