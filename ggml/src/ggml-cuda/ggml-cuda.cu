@@ -21837,7 +21837,7 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
             continue;
         }
         if (node->op == GGML_OP_TURBO_WHT) { // K and V of an SJ-KVaRN cache, in groups of 128
-            if (it[k].gamma != nullptr || it[k].hadamard || node->type != GGML_TYPE_F32 || node->src[1] != nullptr || ggml_get_op_params_i32(node, 0) != 0 ||
+            if ((it[k].gamma != nullptr && (it[k].rope == 0 || rope.n_dims != 128)) || it[k].hadamard || node->type != GGML_TYPE_F32 || node->src[1] != nullptr || ggml_get_op_params_i32(node, 0) != 0 ||
                     ggml_get_op_params_i32(node, 4) != 128 || node->ne[0] % 128 != 0 || node->ne[2] != 1 || node->ne[3] != 1 || !ggml_is_contiguous(node) ||
                     (rope_node != nullptr && (rope.n_dims > 128 || 128 % rope.n_dims != 0)) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_KVW) ||
                     rotated + ggml_nelements(node) > std::min<int64_t>(GGML_CUDA_AMP_QK_ROWS, 128*GGML_CUDA_AMP_QK_HEADS)) {
@@ -21883,7 +21883,7 @@ struct ggml_cuda_amp_group_match {
 
 // The norms of the region in one launch each less: K ends in its launch (one counter per head), Q keeps rotated gamma*x and the attention launch that
 // follows applies 1/rms. So the region must hold the rotation of both and the cache write of K, and the next node must be an attention of amp-attn.cu
-// that is the only reader of Q.
+// that is the only reader of Q. On an SJ-KVaRN cache other launches read Q: there its heads end in the launch too, with GGML_CUDA_AMP_QKN=1 only.
 static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int start, ggml_cuda_amp_group_match & m) {
     const ggml_cuda_amp_qkv_item * q = nullptr;
     bool    with_k = false;
@@ -21915,6 +21915,20 @@ static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, con
     }
     if (q == nullptr || rows > GGML_CUDA_AMP_QK_ROWS) {
         return false;
+    }
+    bool rotated = false;
+    for (int k = 0; k < m.n; ++k) {
+        rotated |= m.it[k].hadamard;
+        rows    += m.it[k].hadamard && m.it[k].gamma == nullptr ? m.it[k].w->ne[1] : 0;
+    }
+    if (rotated) {
+        static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_QKN"); return e && atoi(e) == 1; }(); // off until measured
+        for (int k = 0; k < m.n && on; ++k) {
+            if (&m.it[k] == q) {
+                m.it[k].norm = 3;
+            }
+        }
+        return on && m.rope.n_dims == 128 && rows <= std::min(GGML_CUDA_AMP_QK_ROWS, 128*GGML_CUDA_AMP_QK_HEADS);
     }
     int j = m.end;
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
@@ -22037,8 +22051,11 @@ static ggml_cuda_amp_pf ggml_cuda_amp_next_read(const ggml_backend_cuda_context 
         }
         ggml_cuda_amp_group_match m;
         if (next && ggml_cuda_amp_group_at(ctx, lg, j, 2, m)) {
-            for (int k = 0; k < m.n; ++k) {
-                if (m.it[k].norm == 1 && m.it[k].w != w && weight(m.it[k].w)) { // runs first
+            for (int k = 0; k < m.n; ++k) { // what is finished head by head runs first (ggml_cuda_amp_qkv)
+                if (m.it[k].norm == 1 || m.it[k].norm == 3 || m.it[k].hadamard) {
+                    if (m.it[k].w == w || !weight(m.it[k].w)) {
+                        break;
+                    }
                     const ggml_cuda_amp_pf a = ggml_cuda_amp_pf_rows(ctx.device, m.it[k].w), b = ggml_cuda_amp_pf_rows(ctx.device, w);
                     return { a.base0, b.base0, std::min((uint32_t) (bytes/128), a.lines + b.lines), a.lines, 0, 0 };
                 }
@@ -22052,8 +22069,8 @@ static ggml_cuda_amp_pf ggml_cuda_amp_next_read(const ggml_backend_cuda_context 
 static void ggml_cuda_amp_group_log(const ggml_cuda_amp_group_match & m) {
     static std::atomic_flag logged_norm = ATOMIC_FLAG_INIT;
     if (m.norm && !logged_norm.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_MV] the norms of Q and K run in the launch of Q, K, V and in the attention behind it (first: %s, heads of %d); GGML_CUDA_AMP_QKN=0 keeps them apart\n",
-                m.g[0].mm->name, m.rope.n_dims);
+        GGML_LOG_WARN("[AMP_MV] the norms of Q and K run in the launch of Q, K, V%s (first: %s, heads of %d); GGML_CUDA_AMP_QKN=0 keeps them apart\n",
+                std::any_of(m.it, m.it + m.n, [](const ggml_cuda_amp_qkv_item & it) { return it.norm == 2; }) ? " and in the attention behind it" : "", m.g[0].mm->name, m.rope.n_dims);
     }
     static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
     if (!logged[m.tail].test_and_set(std::memory_order_relaxed)) {
