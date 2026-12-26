@@ -22530,7 +22530,7 @@ bool ggml_cuda_prefill_mm_reads_act(const ggml_backend_cuda_context & ctx, const
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
     // not: weights that a switch has rewritten in place, or that a kernel for more than 64 rows takes before the MMQ route
-    return !g15_q4u_s4_enabled() && !ggml_cuda_q8p_active() && !ggml_cuda_bf16_det_takes(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+    return !g15_q4u_s4_enabled() && !ggml_cuda_q8p_touches(w) && !ggml_cuda_bf16_det_takes(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
         ggml_cuda_mul_mat_route(w, mm->src[1], mm, dev.cc, dev.warp_size) == GGML_CUDA_MM_ROUTE_MMQ;
 }
 
