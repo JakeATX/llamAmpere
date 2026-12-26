@@ -570,12 +570,13 @@ static void fq8_run(ggml_backend_cuda_context & ctx, const fq8_params & p, const
     }
 }
 
-static bool fq8_enabled() {
-    static const bool on = [] {
+// measured on Ampere only: newer cards take it with an explicit GGML_CUDA_FATTN_Q8_TC=1
+static bool fq8_enabled(const int cc) {
+    static const int mode = [] {
         const char * e = getenv("GGML_CUDA_FATTN_Q8_TC");
-        return !e || !*e ? !ggml_defaults_legacy() : atoi(e) != 0;
+        return !e || !*e ? (ggml_defaults_legacy() ? 0 : -1) : (atoi(e) != 0 ? 1 : 0);
     }();
-    return on;
+    return mode > 0 || (mode < 0 && cc >= 800 && cc < 890);
 }
 
 static bool fq8_al(const void * ptr, const int64_t a, const int64_t b, const int64_t c, const int64_t n) {
@@ -585,12 +586,10 @@ static bool fq8_al(const void * ptr, const int64_t a, const int64_t b, const int
 } // namespace
 
 bool ggml_cuda_fattn_q8_tc_takes(const int device, const ggml_tensor * dst) {
-    if (!fq8_enabled()) {
-        return false;
-    }
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc) ||
-            (size_t) fq8_layout<256, 4, false>::SMEM > ggml_cuda_info().devices[device].smpbo) {
+    constexpr int smem = std::max(fq8_layout<128, 4, false>::SMEM, fq8_layout<256, 4, false>::SMEM);
+    if (!fq8_enabled(cc) || !GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc) ||
+            (size_t) smem > ggml_cuda_info().devices[device].smpbo) {
         return false;
     }
     if (ggml_flash_attn_ext_get_lse(dst) != nullptr || ggml_flash_attn_ext_is_inkrel(dst)) {
