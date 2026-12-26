@@ -5886,6 +5886,7 @@ int main(int argc, char ** argv) {
             ai4_v3_row_hess_plan row_plan_none;
             const ai4_v3_row_hess_plan * row_ptr_none = nullptr;
             double row_damp_none = -1.0;
+            double row_rho_none  = -1.0;
             double sum_sqnr = 0.0, min_cos_all = 1.0;
             uint64_t tensor_escalated = 0, tensor_rare_adapted = 0;
             size_t tensor_max_rung = 0;
@@ -5904,7 +5905,7 @@ int main(int argc, char ** argv) {
                             is_hi ? part.m_hi : part.m_lo, K, is_hi ? hp.type_hi : hp.type_lo,
                             (is_hi ? enc_hi.data() : enc_lo.data()) + (size_t) e * sl_bytes, sl_bytes,
                             has_group_h, true, has_col_div, false, nullptr,
-                            false, yf_none, yaqa_A_none, row_plan_none, row_ptr_none, row_damp_none,
+                            false, yf_none, yaqa_A_none, yaqa_A_none, -1.0, row_plan_none, row_ptr_none, row_damp_none, row_rho_none,
                             sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, a_dropped,
                             nullptr, serr, &hl_timers)) {
                         if (has_row_mul) fold_plan.row_mul_by_tensor[info.name] = std::move(row_mul_saved);
