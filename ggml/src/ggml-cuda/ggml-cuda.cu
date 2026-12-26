@@ -22375,7 +22375,7 @@ static const ggml_tensor * ggml_cuda_amp_sj_root(const ggml_tensor * t) {
 struct ggml_cuda_amp_sj_match {
     ggml_cuda_amp_sj_run  run;
     ggml_cuda_amp_sjp_run prompt;
-    const ggml_tensor *   in[2*(2 + 2*GGML_CUDA_AMP_SJ_USERS) + 7];
+    const ggml_tensor *   in[2*(2 + 2*GGML_CUDA_AMP_SJ_USERS) + 9];
 };
 
 // The attention nodes behind t = [256, n, T, users], user by user: t itself or a chain of joins. Returns the number of users, 0 if it is something else;
@@ -22405,7 +22405,23 @@ static int ggml_cuda_amp_sj_users(const ggml_tensor * t, const ggml_tensor * (&f
     return users;
 }
 
-static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml_cuda_amp_sj_match & m) {
+// mul = the RMS norm over heads of 128 values, times gamma [128]: the norm node, or nullptr
+static const ggml_tensor * ggml_cuda_amp_sjp_norm(const ggml_tensor * mul, const int64_t H, const int64_t T, const ggml_tensor *& gamma) {
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    const int k = mul->src[0]->op == GGML_OP_RMS_NORM ? 0 : 1;
+    const ggml_tensor * norm = mul->src[k];
+    gamma = mul->src[1 - k];
+    if (norm->op != GGML_OP_RMS_NORM || norm->ne[0] != 128 || norm->ne[1] != H || norm->ne[2] != T || norm->ne[3] != 1 || !ggml_are_same_shape(norm, mul) ||
+            !ggml_is_contiguous(norm) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(norm->src[0]) || norm->src[0]->type != GGML_TYPE_F32 ||
+            gamma->type != GGML_TYPE_F32 || ggml_nelements(gamma) != 128 || gamma->ne[0] != 128 || gamma->op != GGML_OP_NONE) {
+        return nullptr;
+    }
+    return norm;
+}
+
+static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml_cuda_amp_sj_match & m, const bool with_norm) {
     constexpr int64_t D = 128;
     constexpr size_t  F = sizeof(float);
     ggml_tensor * out = cgraph->nodes[last];
@@ -22513,6 +22529,15 @@ static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml
                 ggml_cuda_amp_sj_root(mul->src[1])->op == GGML_OP_RMS_NORM); // norm and rotation share a launch with those of K (amp-qkp.cuh)
         if (q->view_offs != 0 || !ggml_is_contiguous(rope) || ggml_nelements(rope) != D*H*T) {
             m.prompt.fa = nullptr;
+        } else if (const ggml_tensor * gamma = nullptr, * norm = normed && with_norm ? ggml_cuda_amp_sjp_norm(mul, H, T, gamma) : nullptr;
+                norm != nullptr && rope->ne[0] == D && rope->ne[1] == H && rope->ne[2] == T && rope->src[0] == mul) {
+            m.in[n++]      = rope;
+            m.in[n++]      = mul;
+            m.in[n++]      = norm;
+            m.prompt.rope  = rope;
+            m.prompt.gamma = gamma;
+            m.prompt.eps   = ggml_get_op_params_f32(norm, 0);
+            m.prompt.x     = norm->src[0];
         } else if (rope->op == GGML_OP_ROPE && !normed && rope->ne[0] == D && rope->ne[1] == H && rope->ne[2] == T && ggml_is_contiguous(rope->src[0])) {
             m.in[n++]     = rope;
             m.prompt.rope = rope;
@@ -22573,12 +22598,12 @@ static bool ggml_cuda_amp_sj_nodes(const ggml_cgraph * cgraph, const int last, c
 
 // Before allocation: the queries of an SJ-KVaRN decode step are packed and rotated in front of the cache writes, the attention stands behind them. The
 // packing moves down to the attention, so that one launch can do all of it, and the raw queries keep their memory until that launch is over
-static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params, const bool with_norm) {
     for (int last = 0; last < cgraph->n_nodes; ++last) {
         ggml_cuda_amp_sj_match m{};
         int first;
         std::vector<bool> mine;
-        if (cgraph->nodes[last]->op != GGML_OP_CONCAT || !ggml_cuda_amp_sj_at(cgraph, last, m) || !ggml_cuda_amp_sj_nodes(cgraph, last, m, first, mine)) {
+        if (cgraph->nodes[last]->op != GGML_OP_CONCAT || !ggml_cuda_amp_sj_at(cgraph, last, m, with_norm) || !ggml_cuda_amp_sj_nodes(cgraph, last, m, first, mine)) {
             continue;
         }
         const ggml_tensor * q = ggml_cuda_amp_sj_root(m.prompt.fa ? m.prompt.x : m.run.q);
@@ -22613,6 +22638,126 @@ static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_op
     }
 }
 
+// Node `last` writes a prompt batch's keys or values into an SJ-KVaRN cache of head pairs. Walks back over the rotation of the cache, the rotation by position
+// and the bias as long as nothing else reads the values; idx: these nodes and the reshapes between them, descending, `last` first
+static bool ggml_cuda_amp_sjp_rows_at(const ggml_cgraph * cgraph, const int last, const bool with_norm, ggml_cuda_amp_sjp_rows & run, std::vector<int> & idx) {
+    constexpr int64_t D = 128;
+    const ggml_tensor * store = cgraph->nodes[last];
+    if (store->op != GGML_OP_SET_ROWS || (store->type != GGML_TYPE_F16 && store->type != GGML_TYPE_Q8_0) || (store->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            store->src[0]->type != GGML_TYPE_F32 || store->src[0]->ne[0] % (2*D) != 0 || store->src[0]->ne[1] < 128 || store->src[0]->ne[2]*store->src[0]->ne[3] != 1 ||
+            ggml_cuda_set_rows_is_sj_kvarn_rot(store) || ggml_cuda_tensor_is_kv_stream(store)) {
+        return false;
+    }
+    for (int p = 0; p < GGML_MAX_OP_PARAMS/(int) sizeof(int32_t); ++p) {
+        if (ggml_get_op_params_i32(store, p) != 0) {
+            return false; // rows of two types
+        }
+    }
+    const int64_t H = store->src[0]->ne[0]/D, T = store->src[0]->ne[1];
+    idx.assign(1, last);
+    // the node behind the reshapes over t, their indices go to `over`; nullptr: something else reads these values
+    std::vector<int> over;
+    const auto under = [&](const ggml_tensor * t) -> const ggml_tensor * {
+        over.clear();
+        for (int j = idx.back() - 1, end = std::max(0, last - 48); j >= end; --j) {
+            if (cgraph->nodes[j] != t) {
+                continue;
+            }
+            if (!ggml_is_contiguous(t) || ggml_nelements(t) != D*H*T || t->type != GGML_TYPE_F32 || !ggml_cuda_amp_one_use(cgraph, j)) {
+                return nullptr;
+            }
+            over.push_back(j);
+            if (!ggml_cuda_is_view_or_noop(t)) {
+                return t;
+            }
+            if (t->src[0] == nullptr || (t->view_src != nullptr && t->view_offs != (t->src[0]->view_src ? t->src[0]->view_offs : 0))) {
+                return nullptr;
+            }
+            t = t->src[0];
+        }
+        return nullptr;
+    };
+    const auto take = [&](const ggml_tensor * t) {
+        idx.insert(idx.end(), over.begin(), over.end());
+        return (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    };
+    const ggml_tensor * t = under(store->src[0]);
+    if (t == nullptr || t->op != GGML_OP_TURBO_WHT || ggml_get_op_params_i32(t, 0) != 0 || ggml_get_op_params_i32(t, 4) != D || t->src[1] != nullptr ||
+            !ggml_is_contiguous(t->src[0]) || !take(t)) {
+        return false;
+    }
+    run = { t->src[0], nullptr, nullptr, store, (int) H, (int) T };
+    t = under(run.x);
+    if (t != nullptr && t->op == GGML_OP_ROPE && t->ne[0] == D && t->ne[1] == H && t->ne[2] == T && ggml_is_contiguous(t->src[0])) {
+        const ggml_tensor * mul = ggml_cuda_amp_sj_root(t->src[0]);
+        const bool normed = mul->op == GGML_OP_MUL || mul->op == GGML_OP_RMS_NORM;
+        const ggml_tensor * gamma = nullptr;
+        const ggml_tensor * norm  = normed && with_norm && mul == t->src[0] ? ggml_cuda_amp_sjp_norm(mul, H, T, gamma) : nullptr;
+        if (normed && norm == nullptr) {
+            return true; // norm and rotation share a launch with those of Q (amp-qkp.cuh)
+        }
+        if (!take(t)) {
+            return false;
+        }
+        run.rope = t;
+        run.x    = t->src[0];
+        t        = under(run.x);
+        if (norm != nullptr) {
+            if (t != mul || !take(t) || (t = under(norm)) != norm || !take(t)) {
+                return false;
+            }
+            run.gamma = gamma;
+            run.eps   = ggml_get_op_params_f32(norm, 0);
+            run.x     = norm->src[0];
+            t         = under(run.x);
+        }
+    }
+    if (t != nullptr && t->op == GGML_OP_ADD && t->ne[0] == D*H && t->ne[1] == T && ggml_are_same_shape(t->src[0], t) && ggml_is_contiguous(t->src[0]) &&
+            t->src[1]->ne[0] == D*H && ggml_nrows(t->src[1]) == 1) {
+        if (!take(t)) {
+            return false;
+        }
+        run.bias = t->src[1];
+        run.x    = t->src[0];
+    }
+    return true;
+}
+
+// Before allocation: these nodes move down to their cache write
+static void ggml_cuda_amp_sjp_rows_reorder(ggml_cgraph * cgraph, const bool with_norm) {
+    std::vector<int> idx;
+    for (int last = 0; last < cgraph->n_nodes; ++last) {
+        ggml_cuda_amp_sjp_rows run;
+        if (cgraph->nodes[last]->op != GGML_OP_SET_ROWS || !ggml_cuda_amp_sjp_rows_at(cgraph, last, with_norm, run, idx)) {
+            continue;
+        }
+        std::vector<ggml_tensor *> a, b;
+        for (int i = idx.back(); i <= last; ++i) {
+            (std::find(idx.begin(), idx.end(), i) != idx.end() ? b : a).push_back(cgraph->nodes[i]);
+        }
+        a.insert(a.end(), b.begin(), b.end());
+        std::copy(a.begin(), a.end(), cgraph->nodes + idx.back());
+    }
+}
+
+// Node i opens such a run: returns the nodes to skip after it
+static int ggml_cuda_try_amp_sjp_rows(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_cuda_amp_sjp_rows_on(ctx.device) || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    int last = i;
+    while (last < cgraph->n_nodes && last < i + 14 && cgraph->nodes[last]->op != GGML_OP_SET_ROWS) {
+        ++last;
+    }
+    ggml_cuda_amp_sjp_rows run;
+    std::vector<int> idx;
+    if (last == cgraph->n_nodes || last == i + 14 || !ggml_cuda_amp_sjp_rows_at(cgraph, last, ggml_cuda_amp_sjp_norm_on(ctx.device), run, idx) || idx.back() != i || (int) idx.size() != last - i + 1 ||
+            !ggml_cuda_amp_sjp_rows_try(ctx, run)) {
+        return 0;
+    }
+    return last - i;
+}
+
 // Node i opens such a run and nothing stands between its nodes: one launch (amp-sj.cuh), or for a prompt one on either side of the attention
 // (amp-sjp.cuh). Returns the nodes to skip after i
 static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
@@ -22621,7 +22766,7 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
         return 0;
     }
     int pad = i; // a prompt's run may start with ADD or ROPE
-    while (pad < std::min(cgraph->n_nodes - 1, i + 6) && cgraph->nodes[pad]->op != GGML_OP_PAD) {
+    while (pad < std::min(cgraph->n_nodes - 1, i + 8) && cgraph->nodes[pad]->op != GGML_OP_PAD) {
         ++pad;
     }
     if (cgraph->nodes[pad]->op != GGML_OP_PAD || cgraph->nodes[pad]->ne[0] != 128 || cgraph->nodes[pad]->ne[1] != 3) {
@@ -22633,7 +22778,7 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
     for (const int end = std::min(cgraph->n_nodes, i + 48 + 32*GGML_CUDA_AMP_SJ_USERS); last < end; ++last) {
         if (cgraph->nodes[last]->op == GGML_OP_CONCAT) {
             m     = {};
-            found = ggml_cuda_amp_sj_at(cgraph, last, m);
+            found = ggml_cuda_amp_sj_at(cgraph, last, m, ggml_cuda_amp_sjp_norm_on(ctx.device));
             if (found) {
                 break;
             }
@@ -23111,10 +23256,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n_grp;
         }
     }
-    if (node->op == GGML_OP_PAD || (node->op == GGML_OP_ROPE && node->ne[2] >= 128) || (node->op == GGML_OP_ADD && ggml_nrows(node) >= 128 && ggml_nrows(node->src[1]) == 1)) {
+    if (node->op == GGML_OP_PAD || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 128 && node->ne[2] >= 128) || (node->op == GGML_OP_ADD && ggml_nrows(node) >= 128 && ggml_nrows(node->src[1]) == 1)) {
         const int n_sj = ggml_cuda_try_amp_sj(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_sj > 0) {
             return n_sj;
+        }
+    }
+    if (node->op == GGML_OP_TURBO_WHT || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 128 && node->ne[2] >= 128) || (node->op == GGML_OP_ADD && ggml_nrows(node) >= 128 && ggml_nrows(node->src[1]) == 1)) {
+        const int n_rows = ggml_cuda_try_amp_sjp_rows(*cuda_ctx, cgraph, i);
+        if (n_rows > 0) {
+            return n_rows;
         }
     }
     if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] == 1) {
@@ -28499,7 +28650,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_amp_group_reorder(*cuda_ctx, cgraph);
     }
     if (!disable_fusion && ggml_cuda_amp_sj_on(cuda_ctx->device) && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
-        ggml_cuda_amp_sj_reorder(cgraph, params);
+        ggml_cuda_amp_sj_reorder(cgraph, params, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device));
+        if (ggml_cuda_amp_sjp_rows_on(cuda_ctx->device)) {
+            ggml_cuda_amp_sjp_rows_reorder(cgraph, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device));
+        }
     }
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {

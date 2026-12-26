@@ -12,7 +12,24 @@ struct ggml_cuda_amp_sjp_run {
     const ggml_tensor * rope; // ROPE node (its input is not read), or nullptr
     ggml_tensor *       dst;  // [128, H, T] F32
     int                 H, T;
+    const ggml_tensor * gamma = nullptr; // [128] F32: RMS norm over each head and its weights, between bias and rope
+    float               eps   = 0.0f;
 };
+
+// Keys or values of a prompt batch on their way into such a cache: bias, rotation by position, rotation of the cache and the write of the rows in one launch.
+// GGML_CUDA_AMP_SJP_ROWS=1 turns it on, default 0: the nodes one by one.
+struct ggml_cuda_amp_sjp_rows {
+    const ggml_tensor * x;     // as above
+    const ggml_tensor * bias;
+    const ggml_tensor * rope;
+    const ggml_tensor * store; // SET_ROWS of [128*H, T], F16 or Q8_0 rows
+    int                 H, T;
+    const ggml_tensor * gamma = nullptr;
+    float               eps   = 0.0f;
+};
+bool ggml_cuda_amp_sjp_rows_on(int device);
+bool ggml_cuda_amp_sjp_norm_on(int device); // both ends take the norms of Q and K as well; GGML_CUDA_AMP_SJP_NORM=0: they stay with amp-qkp.cuh
+bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows & run); // false: nothing launched
 
 bool ggml_cuda_amp_sjp_on(int device);
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
