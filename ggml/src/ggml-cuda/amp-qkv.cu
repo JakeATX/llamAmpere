@@ -102,8 +102,8 @@ static __device__ __forceinline__ void amp_qkv_finish_rotated(const float * raw,
     q[3] = (int8_t) roundf(v.w*id);
 }
 
-// two rows per block, P warps take the steps of K in turn
-template <typename C, int P>
+// NP pairs of rows per block, P warps take the steps of K in turn; lane q of the first warp finishes pair q
+template <typename C, int P, int NP>
 static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const char * act, const int K, const size_t row_bytes) {
     int      im = 0;
     uint32_t b0 = 0;
@@ -112,98 +112,114 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
         ++im;
     }
     const int nrows = a.m[im].nrows;
-    const int pair  = blockIdx.x - b0;
+    const int pair0 = (blockIdx.x - b0)*NP;
     const int lane  = threadIdx.x;
     const int warp  = threadIdx.y;
     const int mode  = a.m[im].rope;
     const int hd2   = a.rope.n_dims/2;
-    int row[2] = { 2*pair, 2*pair + 1 };
-    int i_rot  = pair;
-    if (mode != 0) {
-        i_rot = pair % hd2;
+    const auto rows_of = [&](const int pr, int & r0, int & r1) {
+        r0 = 2*pr;
+        r1 = 2*pr + 1;
         if (mode == 2) {
-            row[0] = (pair/hd2)*(2*hd2) + i_rot;
-            row[1] = row[0] + hd2;
+            r0 = (pr/hd2)*(2*hd2) + pr % hd2;
+            r1 = r0 + hd2;
         }
-    }
+    };
+    const bool mine = warp == 0 && lane < NP;
+    const int  pair = pair0 + (lane < NP ? lane : 0);
+    int row0, row1;
+    rows_of(pair, row0, row1);
     // the epilogue's own inputs, requested first
-    float   b[2] = { 0.0f, 0.0f };
-    float   gm[2] = { 1.0f, 1.0f };
-    float   ct = 1.0f, st = 0.0f;
+    float   b0r = 0.0f, b1r = 0.0f;
+    float   gm0 = 1.0f, gm1 = 1.0f;
+    float   ct  = 1.0f, st  = 0.0f;
     int64_t off = 0;
     if (warp == 0 && (a.m[im].norm == 1 || a.m[im].had)) {
         off = *a.m[im].idx * (int64_t) a.m[im].idx_nb; // every lane of the block that finishes a head needs it
     }
-    if (warp == 0 && lane < 2) {
+    if (mine) {
         if (a.m[im].norm) {
-            gm[0] = a.m[im].gamma[row[0] % (2*hd2)];
-            gm[1] = a.m[im].gamma[row[1] % (2*hd2)];
+            gm0 = a.m[im].gamma[row0 % (2*hd2)];
+            gm1 = a.m[im].gamma[row1 % (2*hd2)];
         }
         if (a.m[im].bias) {
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                b[i] = row[i] < nrows ? a.m[im].bias[row[i]] : 0.0f;
-            }
+            b0r = row0 < nrows ? a.m[im].bias[row0] : 0.0f;
+            b1r = row1 < nrows ? a.m[im].bias[row1] : 0.0f;
         }
         if (a.m[im].idx) {
             off = *a.m[im].idx * (int64_t) a.m[im].idx_nb;
         }
         if (mode != 0) {
-            amp_rope_angle(a.rope, a.theta_scale, i_rot, ct, st);
+            amp_rope_angle(a.rope, a.theta_scale, pair % hd2, ct, st);
         }
     }
 
     const typename C::lane L = C::mk_lane(lane);
     const int nb = K / C::qk;
-    const char * p[2];
+    constexpr int NR = 2*NP;
+    const char * p[NR];
+    float        s[NR];
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        p[r] = a.m[im].x + (size_t) min(row[r], nrows - 1)*row_bytes;
+    for (int q = 0; q < NP; ++q) {
+        int r0, r1;
+        rows_of(pair0 + q, r0, r1);
+        p[2*q]     = a.m[im].x + (size_t) min(r0, nrows - 1)*row_bytes;
+        p[2*q + 1] = a.m[im].x + (size_t) min(r1, nrows - 1)*row_bytes;
+        s[2*q] = s[2*q + 1] = 0.0f;
     }
-    float s[2] = { 0.0f, 0.0f };
     for (int k = C::step*warp + C::blk(lane); k < nb; k += C::step*P) {
         const typename C::act y = C::load_act(act, K, k, L);
-        typename C::hot w[2];
+        typename C::hot w[NR];
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < NR; ++r) {
             C::load(w[r], p[r] + (size_t) k*C::bs, L);
         }
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < NR; ++r) {
             s[r] += C::dot(w[r], y, L, p[r] + (size_t) k*C::bs);
         }
     }
-    __shared__ float part[P - 1][2][32];
+    __shared__ float part[P - 1][NR][32];
     if (warp > 0) {
-        part[warp - 1][0][lane] = s[0];
-        part[warp - 1][1][lane] = s[1];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            part[warp - 1][r][lane] = s[r];
+        }
     }
     __syncthreads();
     if (warp > 0) {
         return;
     }
+    float x0 = 0.0f, x1 = 0.0f; // of this lane's pair
 #pragma unroll
-    for (int l = 0; l < P - 1; ++l) {
-        s[0] += part[l][0][lane];
-        s[1] += part[l][1][lane];
+    for (int q = 0; q < NP; ++q) {
+#pragma unroll
+        for (int l = 0; l < P - 1; ++l) {
+            s[2*q]     += part[l][2*q][lane];
+            s[2*q + 1] += part[l][2*q + 1][lane];
+        }
+        const float t0 = warp_reduce_sum<32>(s[2*q]);
+        const float t1 = warp_reduce_sum<32>(s[2*q + 1]);
+        if (lane == q) {
+            x0 = t0 + b0r;
+            x1 = t1 + b1r;
+        }
     }
-    const float x0 = warp_reduce_sum<32>(s[0]) + b[0];
-    const float x1 = warp_reduce_sum<32>(s[1]) + b[1];
     if (a.m[im].had) {
         const int  head = pair/64;
         float *    raw  = a.raw + a.m[im].raw0;
         uint32_t * cnt  = a.count + a.m[im].cnt0 + head;
         int        last = 0;
-        if (lane == 0) {
-            raw[row[0]] = mode == 0 ? x0 : x0*ct - x1*st;
-            raw[row[1]] = mode == 0 ? x1 : x0*st + x1*ct;
+        if (mine) {
+            raw[row0] = mode == 0 ? x0 : x0*ct - x1*st;
+            raw[row1] = mode == 0 ? x1 : x0*st + x1*ct;
             __threadfence();
             last = atomicAdd(cnt, 1u) == 63u;
             if (last) {
                 *cnt = 0;
             }
         }
-        if (__shfl_sync(0xffffffffu, last, 0)) {
+        if (__any_sync(0xffffffffu, last)) {
             __threadfence();
             const int bytes = a.m[im].had == 1 ? 256 : 4*(2 + 32);
             amp_qkv_finish_rotated(raw + (size_t) head*128, a.m[im].had, (char *) a.m[im].dst + off + (size_t) head*bytes);
@@ -212,15 +228,15 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
     }
     if (a.m[im].norm) {
         const int   head = pair/hd2;
-        const float y0   = x0*gm[0];
-        const float y1   = x1*gm[1];
+        const float y0   = x0*gm0;
+        const float y1   = x1*gm1;
         float *     sq   = a.m[im].sq + (size_t) head*hd2;
         float *     out  = a.m[im].norm == 1 ? a.raw : (float *) a.m[im].dst;
         int         last = 0;
-        if (lane == 0) {
-            out[row[0]] = y0*ct - y1*st;
-            out[row[1]] = y0*st + y1*ct;
-            sq[i_rot]   = x0*x0 + x1*x1;
+        if (mine) {
+            out[row0]      = y0*ct - y1*st;
+            out[row1]      = y0*st + y1*ct;
+            sq[pair % hd2] = x0*x0 + x1*x1;
             if (a.m[im].norm == 1) {
                 __threadfence();
                 last = atomicAdd(a.count + head, 1u) == (uint32_t) hd2 - 1;
@@ -229,21 +245,25 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
                 }
             }
         }
-        if (a.m[im].norm == 1 && __shfl_sync(0xffffffffu, last, 0)) {
+        if (a.m[im].norm == 1 && __any_sync(0xffffffffu, last)) {
             __threadfence();
             amp_qkv_finish_head(a.raw + (size_t) head*(2*hd2), sq, 2*hd2, a.m[im].eps, (half *) ((char *) a.m[im].dst + off) + (size_t) head*(2*hd2));
         }
         return;
     }
-    const int rw = lane == 0 ? row[0] : row[1];
-    if (lane >= 2 || rw >= nrows) {
+    if (!mine) {
         return;
     }
-    const float v = mode == 0 ? (lane == 0 ? x0 : x1) : (lane == 0 ? x0*ct - x1*st : x0*st + x1*ct);
+    const float v0 = mode == 0 ? x0 : x0*ct - x1*st;
+    const float v1 = mode == 0 ? x1 : x0*st + x1*ct;
     if (a.m[im].idx) {
-        ((half *) ((char *) a.m[im].dst + off))[rw] = __float2half(v);
+        half * d = (half *) ((char *) a.m[im].dst + off);
+        if (row0 < nrows) { d[row0] = __float2half(v0); }
+        if (row1 < nrows) { d[row1] = __float2half(v1); }
     } else {
-        ((float *) a.m[im].dst)[rw] = v;
+        float * d = (float *) a.m[im].dst;
+        if (row0 < nrows) { d[row0] = v0; }
+        if (row1 < nrows) { d[row1] = v1; }
     }
 }
 
@@ -254,21 +274,21 @@ static __device__ __forceinline__ void amp_qkv_prefetch(const amp_qkv_args & a) 
     }
 }
 
-template <typename C, int P>
+template <typename C, int P, int NP>
 __launch_bounds__(32*P, 1)
 static __global__ void amp_qkv_kernel(const amp_qkv_args a, const char * __restrict__ act, const int K, const size_t row_bytes) {
-    amp_qkv<C, P>(a, act, K, row_bytes);
+    amp_qkv<C, P, NP>(a, act, K, row_bytes);
     amp_qkv_prefetch<P>(a);
 }
 
 // the first n1 matrices are of type C, the others of type D, see amp_mv_rows_mix_kernel
-template <typename C, typename D, int P>
+template <typename C, typename D, int P, int NP>
 __launch_bounds__(32*P, 1)
 static __global__ void amp_qkv_mix_kernel(const amp_qkv_args a, const char * __restrict__ act, const int K, const int n1, const size_t row_bytes1, const size_t row_bytes2) {
     if (blockIdx.x < a.m[n1 - 1].blk_end) {
-        amp_qkv<C, P>(a, act, K, row_bytes1);
+        amp_qkv<C, P, NP>(a, act, K, row_bytes1);
     } else {
-        amp_qkv<D, P>(a, act, K, row_bytes2);
+        amp_qkv<D, P, NP>(a, act, K, row_bytes2);
     }
     amp_qkv_prefetch<P>(a);
 }
@@ -279,18 +299,24 @@ static void amp_qkv_prefetch_from(amp_qkv_args & a, const uint32_t blk, const in
     a.pf_first = blk - std::min(blk, nb);
 }
 
+// blocks of NP pairs of rows for every matrix
+static uint32_t amp_qkv_blocks(amp_qkv_args & a, const int NP) {
+    uint32_t blk = 0;
+    for (int i = 0; i < a.n; ++i) {
+        blk += (a.m[i].nrows + 2*NP - 1)/(2*NP);
+        a.m[i].blk_end = blk;
+    }
+    return blk;
+}
+
 template <typename C, typename D>
 static void amp_qkv_launch_mix(amp_qkv_args & a, const int n1, const char * act, const int64_t K, const size_t rb1, const size_t rb2, cudaStream_t stream) {
     if constexpr (!std::is_same_v<C, D>) {
-        uint32_t blk = 0;
-        for (int i = 0; i < a.n; ++i) {
-            blk += (a.m[i].nrows + 1)/2;
-            a.m[i].blk_end = blk;
-        }
-        constexpr int P = 4;
+        constexpr int P = 2, NP = 2; // K-quants, see amp_qkv_launch
+        const uint32_t blk = amp_qkv_blocks(a, NP);
         amp_qkv_prefetch_from(a, blk, 32*P);
         const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
-        ggml_cuda_kernel_launch(amp_qkv_mix_kernel<C, D, P>, lp, a, act, (int) K, n1, rb1, rb2);
+        ggml_cuda_kernel_launch(amp_qkv_mix_kernel<C, D, P, NP>, lp, a, act, (int) K, n1, rb1, rb2);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -307,15 +333,14 @@ static void amp_qkv_second(const ggml_type t2, amp_qkv_args & a, const int n1, c
 
 template <typename C>
 static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, const size_t row_bytes, cudaStream_t stream) {
-    uint32_t blk = 0;
-    for (int i = 0; i < a.n; ++i) {
-        blk += (a.m[i].nrows + 1)/2;
-        a.m[i].blk_end = blk;
-    }
-    constexpr int P = amp_mv_warps<C>();
+    // K-quants, us per token with one pair and four warps / two pairs and two warps per block (RTX 3090, 300 W): Qwen3-30B-A3B 683 / 546, Qwen2.5-7B 505 / 462;
+    // Q8_0: gpt-oss-20b 525 / 600, Qwen2.5-7B 603 / 619
+    constexpr bool kq = C::fmt == GGML_CUDA_AMP_FMT_K64;
+    constexpr int  P  = kq ? 2 : amp_mv_warps<C>(), NP = kq ? 2 : 1;
+    const uint32_t blk = amp_qkv_blocks(a, NP);
     amp_qkv_prefetch_from(a, blk, 32*P);
     const ggml_cuda_kernel_launch_params lp(dim3(blk, 1, 1), dim3(32, P, 1), 0, stream);
-    ggml_cuda_kernel_launch(amp_qkv_kernel<C, P>, lp, a, act, (int) K, row_bytes);
+    ggml_cuda_kernel_launch(amp_qkv_kernel<C, P, NP>, lp, a, act, (int) K, row_bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 
