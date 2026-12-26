@@ -1656,6 +1656,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT3_U2_512:
             case GGML_TYPE_AIT4_U2_512:
             case GGML_TYPE_AIT5V_U2_512:
+            case GGML_TYPE_AIT4V_U2_512:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:

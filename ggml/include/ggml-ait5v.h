@@ -13,6 +13,16 @@
 //       y[r] = sum_blk d[r,blk] * sum_{h=0..1} fmaf(x_s[2*blk+h], -118.0f, (float)dp_u8_s8 * x_d[2*blk+h])
 // =================================================================================================
 
+// =================================================================================================
+// GGML_TYPE_AIT4V_U2_512 (type 133): 4.0-Bit Coarse+Fine Vernier Trellis (same coarse ring as AIT5V_U2_512)
+//   - 16 rows x 512 K-columns per block = 4,128 bytes (258 B/row, 4.03125 bpw), K % 512 == 0, M % 16 == 0
+//   - Offset 0: 32 B FP16 row scales d[16] (same header as AIT4_U2_512 / AIT5V_U2_512)
+//   - Offset 32: 2,048 B coarse 2-bit trellis (16 rows x 32 u32, identical to AIT5V_U2_512)
+//   - Offset 2,080: 2,048 B planar 2-bit fine (16 rows x 16 groups x 2 u32: p0 = steps 0..3, p1 = steps 4..7)
+//       q[v] = 3 * c[v] + 16 * f[v]   in [0..228]  (unsigned u8, gcd(3,16)=1, centre = 114.0 exact)
+//       w_rot = fp32(d[r]) * (fp32(q[v]) - 114.0f)
+// =================================================================================================
+
 #include "ggml.h"
 
 #include <stdbool.h>
@@ -38,6 +48,25 @@
 #define AIT5V_CENTRE           118.0f
 #define AIT5V_DEFAULT_UNIT     0.03320f // optimal Gaussian unit for r512 N(0,1)
 
+#define AIT4V_SLAB_ROWS        16
+#define AIT4V_BLOCK_K          512
+#define AIT4V_STEPS_PER_BLOCK  128   // same single circular 512-weight ring as AIT5V_U2_512
+#define AIT4V_GROUPS_PER_BLOCK 16
+#define AIT4V_SCALE_BYTES      32
+#define AIT4V_COARSE_ROW_WORDS 32
+#define AIT4V_FINE_ROW_WORDS   32    // 16 groups x 2 u32 planar words (p0=f[0..3], p1=f[4..7])
+#define AIT4V_COARSE_BYTES     2048  // 16 rows x 32 u32
+#define AIT4V_FINE_BYTES       2048  // 16 rows x 32 u32
+#define AIT4V_BLOCK_BYTES      4128  // 32 + 2048 + 2048 (258 x 16 B, 16-B aligned)
+#define AIT4V_ROW_BLOCK_BYTES  258   // 4128 / 16 (4.03125 bpw)
+
+#define AIT4V_SC               3
+#define AIT4V_DELTA            16    // 1 << 4 (coprime with 3; shift-only fine scale)
+#define AIT4V_MAX_C            60
+#define AIT4V_MAX_Q            228   // 3*60 + 16*3 = 228 <= 255
+#define AIT4V_CENTRE           114.0f
+#define AIT4V_DEFAULT_UNIT     0.03246f
+
 // Independent odd 32-bit mixing multipliers for the 4 ring step phases (ph = step & 3)
 #define AIT5V_K0_0 0x84C93B9Bu
 #define AIT5V_K0_1 0xDF0F4D51u
@@ -58,6 +87,15 @@ static const uint32_t ait5v_k1[4] = { AIT5V_K1_0, AIT5V_K1_1, AIT5V_K1_2, AIT5V_
 
 static inline bool ggml_is_ait5v(enum ggml_type type) {
     return type == GGML_TYPE_AIT5V_U2_512;
+}
+
+static inline bool ggml_is_ait4v(enum ggml_type type) {
+    return type == GGML_TYPE_AIT4V_U2_512;
+}
+
+// Both coarse+fine vernier trellis types (shared coarse ring, header layout and kernels).
+static inline bool ggml_is_aitv(enum ggml_type type) {
+    return type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AIT5V_U2_512;
 }
 
 // Packed 4-byte IH4 coarse evaluator: returns 4 unsigned bytes in [0..60] packed in u32.
@@ -114,6 +152,28 @@ static inline uint32_t ait5v_unpack_fine_sh3(const uint32_t w[3], int m) {
     return (lo2 << 3) | (hi1 << 5);
 }
 
+// AIT4V: combine packed coarse c (bytes in 0..60) and packed fine f (bytes in 0..3) into q = 3*c + 16*f in [0..228].
+static inline uint32_t ait4v_combine_u32(uint32_t c_u32, uint32_t f_u32) {
+    return c_u32 * 3u + ((f_u32 & 0x03030303u) << 4);
+}
+
+// AIT4V planar fine packing for 8 steps (f_steps[0..7], each u32 with 4 bytes in 0..3):
+//   - p0: 2 bits of steps 0..3, p1: 2 bits of steps 4..7 (same lane layout as AIT5V p0/p1, no p2 word)
+static inline void ait4v_pack_fine8(const uint32_t f_steps[8], uint32_t out_w[2]) {
+    uint32_t p0 = 0u, p1 = 0u;
+    for (int m = 0; m < 4; ++m) {
+        p0 |= ((f_steps[m]     & 0x03030303u) << (2 * m));
+        p1 |= ((f_steps[m + 4] & 0x03030303u) << (2 * m));
+    }
+    out_w[0] = p0;
+    out_w[1] = p1;
+}
+
+// AIT4V: unpack fine values already shifted left by 4 (f << 4 in bits 4..5, mask 0x30303030) for step m in [0..7].
+static inline uint32_t ait4v_unpack_fine_sh4(const uint32_t w[2], int m) {
+    return (((m < 4 ? w[0] : w[1]) >> (2 * (m & 3))) & 0x03030303u) << 4;
+}
+
 // Bytes of one 16-row slab with row length K (K % 512 == 0), or 0 if invalid.
 GGML_API size_t ggml_ait5v_slab_nbytes(int64_t K);
 
@@ -151,6 +211,32 @@ GGML_API bool ggml_ait5v_rotate_quantize_x_q8(
 
 // Chunk quantizer registered in ggml_quantize_chunk (nrows % 16 == 0, n_per_row % 512 == 0).
 GGML_API size_t quantize_ait5v_u2_512(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+
+// ---- GGML_TYPE_AIT4V_U2_512 (same semantics as the AIT5V entry points above, 4,128 B blocks) ----
+
+GGML_API size_t ggml_ait4v_slab_nbytes(int64_t K);
+
+GGML_API bool ggml_ait4v_validate_data(const void * data, size_t nbytes);
+
+GGML_API bool ggml_ait4v_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot);
+
+GGML_API bool ggml_ait4v_dequantize_slab(const void * data, int64_t K, int64_t g, float * y);
+
+GGML_API bool ggml_ait4v_quantize_slab_ex(
+        const float * x, int64_t K, void * dst_slab, size_t nbytes, int keep, int starts);
+
+GGML_API bool ggml_ait4v_quantize_slab(const float * x, int64_t K, void * dst_slab, size_t nbytes);
+
+// out_fine32 receives 16 groups x 2 u32 (p0, p1).
+GGML_API float ggml_ait4v_encode_ring512_rotated(
+        const float * x_rot512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine32, float * out_q512);
+
+GGML_API float ggml_ait4v_encode_ring512_rotated_w(
+        const float * x_rot512, const float * col_w512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine32, float * out_q512);
+
+GGML_API size_t quantize_ait4v_u2_512(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 
 #ifdef __cplusplus
 }

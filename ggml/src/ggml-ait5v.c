@@ -22,21 +22,55 @@ static inline void ait5v_rotate256(const float * src, float * dst) {
     ai4_fwht256(dst);
 }
 
-size_t ggml_ait5v_slab_nbytes(int64_t K) {
+// Shared coarse ring, header and search for both vernier formats; only the fine field differs.
+typedef struct {
+    int   f_bits;         // 3 = AIT5V_U2_512, 2 = AIT4V_U2_512
+    int   n_fine;         // 1 << f_bits
+    int   delta;          // fine step in q units (8 or 16)
+    int   fine_grp_words; // planar u32 words per 8-step group (3 or 2)
+    int   fine_row_words; // 16 * fine_grp_words
+    int   block_bytes;    // 5152 or 4128
+    float centre;
+    float default_unit;
+} aitv_fmt_t;
+
+static const aitv_fmt_t aitv_fmt_5v = {
+    3, 8, AIT5V_DELTA, 3, AIT5V_FINE_ROW_WORDS, AIT5V_BLOCK_BYTES, AIT5V_CENTRE, AIT5V_DEFAULT_UNIT,
+};
+
+static const aitv_fmt_t aitv_fmt_4v = {
+    2, 4, AIT4V_DELTA, 2, AIT4V_FINE_ROW_WORDS, AIT4V_BLOCK_BYTES, AIT4V_CENTRE, AIT4V_DEFAULT_UNIT,
+};
+
+// Returns delta * f for the 4 byte lanes of step m in [0..7] of one 8-step group.
+static inline uint32_t aitv_unpack_fine(const aitv_fmt_t * fmt, const uint32_t * grp_w, int m) {
+    return fmt->f_bits == 3 ? ait5v_unpack_fine_sh3(grp_w, m) : ait4v_unpack_fine_sh4(grp_w, m);
+}
+
+static inline void aitv_pack_fine8(const aitv_fmt_t * fmt, const uint32_t f_steps[8], uint32_t * grp_w) {
+    if (fmt->f_bits == 3) {
+        ait5v_pack_fine8(f_steps, grp_w);
+    } else {
+        ait4v_pack_fine8(f_steps, grp_w);
+    }
+}
+
+static size_t aitv_slab_nbytes(const aitv_fmt_t * fmt, int64_t K) {
     if (K <= 0 || (K % AIT5V_BLOCK_K) != 0) {
         return 0;
     }
-    return (size_t) (K / AIT5V_BLOCK_K) * (size_t) AIT5V_BLOCK_BYTES;
+    return (size_t) (K / AIT5V_BLOCK_K) * (size_t) fmt->block_bytes;
 }
 
-bool ggml_ait5v_validate_data(const void * data, size_t nbytes) {
-    if (!data || nbytes == 0 || (nbytes % AIT5V_BLOCK_BYTES) != 0) {
+static bool aitv_validate_data(const aitv_fmt_t * fmt, const void * data, size_t nbytes) {
+    const size_t blk_b = (size_t) fmt->block_bytes;
+    if (!data || nbytes == 0 || (nbytes % blk_b) != 0) {
         return false;
     }
-    const size_t n_blk = nbytes / AIT5V_BLOCK_BYTES;
+    const size_t n_blk = nbytes / blk_b;
     const uint8_t * p  = (const uint8_t *) data;
     for (size_t b = 0; b < n_blk; ++b) {
-        const uint16_t * dh = (const uint16_t *) (p + b * AIT5V_BLOCK_BYTES);
+        const uint16_t * dh = (const uint16_t *) (p + b * blk_b);
         for (int r = 0; r < AIT5V_SLAB_ROWS; ++r) {
             if ((dh[r] & 0x7C00u) == 0x7C00u) {
                 return false; // NaN or Inf scale
@@ -46,41 +80,42 @@ bool ggml_ait5v_validate_data(const void * data, size_t nbytes) {
     return true;
 }
 
-bool ggml_ait5v_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot) {
+static bool aitv_dequantize_slab_rotated(const aitv_fmt_t * fmt, const void * data, int64_t K, int64_t g, float * y_rot) {
     if (!data || !y_rot || g < 0 || K <= 0 || (K % AIT5V_BLOCK_K) != 0) {
         return false;
     }
-    const size_t slab_b  = ggml_ait5v_slab_nbytes(K);
+    const size_t slab_b  = aitv_slab_nbytes(fmt, K);
     const uint8_t * base = (const uint8_t *) data + (size_t) g * slab_b;
     const int64_t n_blk  = K / AIT5V_BLOCK_K;
+    const float centre   = fmt->centre;
 
     for (int64_t bi = 0; bi < n_blk; ++bi) {
-        const uint8_t * blk = base + (size_t) bi * AIT5V_BLOCK_BYTES;
+        const uint8_t * blk = base + (size_t) bi * (size_t) fmt->block_bytes;
         const uint16_t * dh = (const uint16_t *) blk;
         const uint32_t * coarse_base = (const uint32_t *) (blk + AIT5V_SCALE_BYTES);
         const uint32_t * fine_base   = (const uint32_t *) (blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES);
         for (int r = 0; r < AIT5V_SLAB_ROWS; ++r) {
             const float d = ait5v_f16_to_f32(dh[r]);
             const uint32_t * cw_row = coarse_base + (size_t) r * AIT5V_COARSE_ROW_WORDS;
-            const uint32_t * fw_row = fine_base   + (size_t) r * AIT5V_FINE_ROW_WORDS;
+            const uint32_t * fw_row = fine_base   + (size_t) r * (size_t) fmt->fine_row_words;
             float * out = y_rot + (size_t) r * (size_t) K + (size_t) bi * AIT5V_BLOCK_K;
             for (int s = 0; s < AIT5V_STEPS_PER_BLOCK; ++s) {
                 const uint32_t st    = ait5v_get_state(cw_row, s);
                 const uint32_t c_u32 = ait5v_coarse_u32(st, s & 3);
-                const uint32_t f_sh3 = ait5v_unpack_fine_sh3(fw_row + (size_t) (s >> 3) * 3u, s & 7);
-                const uint32_t q_u32 = c_u32 * 3u + f_sh3;
-                out[4 * s + 0] = d * ((float) ( q_u32        & 0xFFu) - AIT5V_CENTRE);
-                out[4 * s + 1] = d * ((float) ((q_u32 >>  8) & 0xFFu) - AIT5V_CENTRE);
-                out[4 * s + 2] = d * ((float) ((q_u32 >> 16) & 0xFFu) - AIT5V_CENTRE);
-                out[4 * s + 3] = d * ((float) ((q_u32 >> 24) & 0xFFu) - AIT5V_CENTRE);
+                const uint32_t f_sh  = aitv_unpack_fine(fmt, fw_row + (size_t) (s >> 3) * (size_t) fmt->fine_grp_words, s & 7);
+                const uint32_t q_u32 = c_u32 * 3u + f_sh;
+                out[4 * s + 0] = d * ((float) ( q_u32        & 0xFFu) - centre);
+                out[4 * s + 1] = d * ((float) ((q_u32 >>  8) & 0xFFu) - centre);
+                out[4 * s + 2] = d * ((float) ((q_u32 >> 16) & 0xFFu) - centre);
+                out[4 * s + 3] = d * ((float) ((q_u32 >> 24) & 0xFFu) - centre);
             }
         }
     }
     return true;
 }
 
-bool ggml_ait5v_dequantize_slab(const void * data, int64_t K, int64_t g, float * y) {
-    if (!ggml_ait5v_dequantize_slab_rotated(data, K, g, y)) {
+static bool aitv_dequantize_slab(const aitv_fmt_t * fmt, const void * data, int64_t K, int64_t g, float * y) {
+    if (!aitv_dequantize_slab_rotated(fmt, data, K, g, y)) {
         return false;
     }
     for (int r = 0; r < AIT5V_SLAB_ROWS; ++r) {
@@ -89,6 +124,38 @@ bool ggml_ait5v_dequantize_slab(const void * data, int64_t K, int64_t g, float *
         }
     }
     return true;
+}
+
+size_t ggml_ait5v_slab_nbytes(int64_t K) {
+    return aitv_slab_nbytes(&aitv_fmt_5v, K);
+}
+
+size_t ggml_ait4v_slab_nbytes(int64_t K) {
+    return aitv_slab_nbytes(&aitv_fmt_4v, K);
+}
+
+bool ggml_ait5v_validate_data(const void * data, size_t nbytes) {
+    return aitv_validate_data(&aitv_fmt_5v, data, nbytes);
+}
+
+bool ggml_ait4v_validate_data(const void * data, size_t nbytes) {
+    return aitv_validate_data(&aitv_fmt_4v, data, nbytes);
+}
+
+bool ggml_ait5v_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot) {
+    return aitv_dequantize_slab_rotated(&aitv_fmt_5v, data, K, g, y_rot);
+}
+
+bool ggml_ait4v_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot) {
+    return aitv_dequantize_slab_rotated(&aitv_fmt_4v, data, K, g, y_rot);
+}
+
+bool ggml_ait5v_dequantize_slab(const void * data, int64_t K, int64_t g, float * y) {
+    return aitv_dequantize_slab(&aitv_fmt_5v, data, K, g, y);
+}
+
+bool ggml_ait4v_dequantize_slab(const void * data, int64_t K, int64_t g, float * y) {
+    return aitv_dequantize_slab(&aitv_fmt_4v, data, K, g, y);
 }
 
 bool ggml_ait5v_rotate_quantize_x_q8(
@@ -123,7 +190,7 @@ bool ggml_ait5v_rotate_quantize_x_q8(
 }
 
 // =================================================================================================
-// Pure-C Reference Midpoint-Rolled 2-Pass Tail-Biting Beam Viterbi Encoder (r512, L=32, V=4, f=3)
+// Pure-C Reference Midpoint-Rolled 2-Pass Tail-Biting Beam Viterbi Encoder (r512, L=32, V=4, f in {2,3})
 // =================================================================================================
 
 typedef struct {
@@ -156,7 +223,8 @@ static int ait5v_cmp_g_cost(const void * pa, const void * pb) {
     return (a->s < b->s) ? -1 : (a->s > b->s ? 1 : 0);
 }
 
-static float ait5v_run_beam_pass512(
+static float aitv_run_beam_pass512(
+        const aitv_fmt_t * fmt,
         const float * x_rot512, const float * col_w512, float d_f32, int roll_steps,
         uint32_t start_g, bool has_end, uint32_t end_g, int keep,
         uint32_t * out_mid_g, uint8_t out_syms[AIT5V_STEPS_PER_BLOCK]) {
@@ -187,8 +255,8 @@ static float ait5v_run_beam_pass512(
             for (int c = 0; c <= AIT5V_MAX_C; ++c) {
                 float best = 1e30f;
                 const int bq = AIT5V_SC * c;
-                for (int f = 0; f < 8; ++f) {
-                    const float qv = ((float) (bq + AIT5V_DELTA * f) - AIT5V_CENTRE) * d_f32;
+                for (int f = 0; f < fmt->n_fine; ++f) {
+                    const float qv = ((float) (bq + fmt->delta * f) - fmt->centre) * d_f32;
                     const float df = xv - qv;
                     const float e  = wv * df * df;
                     if (e < best) best = e;
@@ -277,9 +345,10 @@ static float ait5v_run_beam_pass512(
     return final_cost;
 }
 
-float ggml_ait5v_encode_ring512_rotated_w(
+static float aitv_encode_ring512_rotated_w(
+        const aitv_fmt_t * fmt,
         const float * x_rot512, const float * col_w512, float d_f32, int keep, int starts,
-        uint32_t * out_coarse32, uint32_t * out_fine48, float * out_q512) {
+        uint32_t * out_coarse32, uint32_t * out_fine, float * out_q512) {
     if (keep <= 0) keep = 1024;
     if (starts <= 0) starts = 1;
     if (starts > 4) starts = 4;
@@ -293,8 +362,8 @@ float ggml_ait5v_encode_ring512_rotated_w(
         const int roll1 = (roll0 + AIT5V_STEPS_PER_BLOCK / 2) & 127;
         uint32_t mid_g = 0u;
         uint8_t cand_syms[AIT5V_STEPS_PER_BLOCK];
-        (void) ait5v_run_beam_pass512(x_rot512, col_w512, d_f32, roll1, 0u, false, 0u, keep, &mid_g, NULL);
-        const float c = ait5v_run_beam_pass512(x_rot512, col_w512, d_f32, roll0, mid_g, true, mid_g, keep, NULL, cand_syms);
+        (void) aitv_run_beam_pass512(fmt, x_rot512, col_w512, d_f32, roll1, 0u, false, 0u, keep, &mid_g, NULL);
+        const float c = aitv_run_beam_pass512(fmt, x_rot512, col_w512, d_f32, roll0, mid_g, true, mid_g, keep, NULL, cand_syms);
         if (c < best_cost) {
             best_cost = c;
             memcpy(best_syms, cand_syms, sizeof(best_syms));
@@ -318,8 +387,8 @@ float ggml_ait5v_encode_ring512_rotated_w(
                 int best_f = 0;
                 float best_e = 1e30f;
                 float best_q = 0.0f;
-                for (int f = 0; f < 8; ++f) {
-                    const float qf = (float) (AIT5V_SC * c + AIT5V_DELTA * f) - AIT5V_CENTRE;
+                for (int f = 0; f < fmt->n_fine; ++f) {
+                    const float qf = (float) (AIT5V_SC * c + fmt->delta * f) - fmt->centre;
                     const float df = xv - qf * d_f32;
                     const float er = df * df;
                     if (er < best_e) {
@@ -336,9 +405,21 @@ float ggml_ait5v_encode_ring512_rotated_w(
             }
             f_steps[m] = f_pack;
         }
-        ait5v_pack_fine8(f_steps, out_fine48 + grp * 3);
+        aitv_pack_fine8(fmt, f_steps, out_fine + grp * fmt->fine_grp_words);
     }
     return exact_err;
+}
+
+float ggml_ait5v_encode_ring512_rotated_w(
+        const float * x_rot512, const float * col_w512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine48, float * out_q512) {
+    return aitv_encode_ring512_rotated_w(&aitv_fmt_5v, x_rot512, col_w512, d_f32, keep, starts, out_coarse32, out_fine48, out_q512);
+}
+
+float ggml_ait4v_encode_ring512_rotated_w(
+        const float * x_rot512, const float * col_w512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine32, float * out_q512) {
+    return aitv_encode_ring512_rotated_w(&aitv_fmt_4v, x_rot512, col_w512, d_f32, keep, starts, out_coarse32, out_fine32, out_q512);
 }
 
 float ggml_ait5v_encode_ring512_rotated(
@@ -347,9 +428,16 @@ float ggml_ait5v_encode_ring512_rotated(
     return ggml_ait5v_encode_ring512_rotated_w(x_rot512, NULL, d_f32, keep, starts, out_coarse32, out_fine48, out_q512);
 }
 
-bool ggml_ait5v_quantize_slab_ex(
+float ggml_ait4v_encode_ring512_rotated(
+        const float * x_rot512, float d_f32, int keep, int starts,
+        uint32_t * out_coarse32, uint32_t * out_fine32, float * out_q512) {
+    return ggml_ait4v_encode_ring512_rotated_w(x_rot512, NULL, d_f32, keep, starts, out_coarse32, out_fine32, out_q512);
+}
+
+static bool aitv_quantize_slab_ex(
+        const aitv_fmt_t * fmt,
         const float * x, int64_t K, void * dst_slab, size_t nbytes, int keep, int starts) {
-    const size_t want = ggml_ait5v_slab_nbytes(K);
+    const size_t want = aitv_slab_nbytes(fmt, K);
     if (!x || !dst_slab || want == 0 || nbytes < want) {
         return false;
     }
@@ -364,7 +452,7 @@ bool ggml_ait5v_quantize_slab_ex(
     float q512[AIT5V_BLOCK_K];
 
     for (int64_t bi = 0; bi < n_blk; ++bi) {
-        uint8_t * blk = out + (size_t) bi * AIT5V_BLOCK_BYTES;
+        uint8_t * blk = out + (size_t) bi * (size_t) fmt->block_bytes;
         uint16_t * dh = (uint16_t *) blk;
         uint32_t * coarse_base = (uint32_t *) (blk + AIT5V_SCALE_BYTES);
         uint32_t * fine_base   = (uint32_t *) (blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES);
@@ -383,7 +471,7 @@ bool ggml_ait5v_quantize_slab_ex(
                 dh[r] = ait5v_f32_to_f16(0.0f);
                 continue;
             }
-            uint16_t d_u16 = ait5v_f32_to_f16((float) (rms * (double) AIT5V_DEFAULT_UNIT));
+            uint16_t d_u16 = ait5v_f32_to_f16((float) (rms * (double) fmt->default_unit));
             float d_cur    = ait5v_f16_to_f32(d_u16);
             if (d_cur <= 0.0f) {
                 d_u16 = 0x0001u;
@@ -391,8 +479,8 @@ bool ggml_ait5v_quantize_slab_ex(
             }
 
             uint32_t * cw = coarse_base + (size_t) r * AIT5V_COARSE_ROW_WORDS;
-            uint32_t * fw = fine_base   + (size_t) r * AIT5V_FINE_ROW_WORDS;
-            (void) ggml_ait5v_encode_ring512_rotated(rot512, d_cur, keep, starts, cw, fw, q512);
+            uint32_t * fw = fine_base   + (size_t) r * (size_t) fmt->fine_row_words;
+            (void) aitv_encode_ring512_rotated_w(fmt, rot512, NULL, d_cur, keep, starts, cw, fw, q512);
 
             // Exact optimal FP16 row-scale refit minimizing ||rot512 - d*q512||_2^2
             double num = 0.0, den = 0.0;
@@ -412,25 +500,50 @@ bool ggml_ait5v_quantize_slab_ex(
     return true;
 }
 
+bool ggml_ait5v_quantize_slab_ex(
+        const float * x, int64_t K, void * dst_slab, size_t nbytes, int keep, int starts) {
+    return aitv_quantize_slab_ex(&aitv_fmt_5v, x, K, dst_slab, nbytes, keep, starts);
+}
+
+bool ggml_ait4v_quantize_slab_ex(
+        const float * x, int64_t K, void * dst_slab, size_t nbytes, int keep, int starts) {
+    return aitv_quantize_slab_ex(&aitv_fmt_4v, x, K, dst_slab, nbytes, keep, starts);
+}
+
 bool ggml_ait5v_quantize_slab(const float * x, int64_t K, void * dst_slab, size_t nbytes) {
     return ggml_ait5v_quantize_slab_ex(x, K, dst_slab, nbytes, 1024, 1);
 }
 
-size_t quantize_ait5v_u2_512(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
-    (void) imatrix;
-    const size_t slab_b = ggml_ait5v_slab_nbytes(n_per_row);
+bool ggml_ait4v_quantize_slab(const float * x, int64_t K, void * dst_slab, size_t nbytes) {
+    return ggml_ait4v_quantize_slab_ex(x, K, dst_slab, nbytes, 1024, 1);
+}
+
+static size_t aitv_quantize_chunk(
+        const aitv_fmt_t * fmt, const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
+    const size_t slab_b = aitv_slab_nbytes(fmt, n_per_row);
     if (slab_b == 0 || nrows <= 0 || (nrows % AIT5V_SLAB_ROWS) != 0 || !src || !dst) {
         return 0;
     }
     const int64_t n_slabs = nrows / AIT5V_SLAB_ROWS;
     for (int64_t g = 0; g < n_slabs; ++g) {
-        if (!ggml_ait5v_quantize_slab(
+        if (!aitv_quantize_slab_ex(
+                fmt,
                 src + (size_t) g * AIT5V_SLAB_ROWS * (size_t) n_per_row,
                 n_per_row,
                 (uint8_t *) dst + (size_t) g * slab_b,
-                slab_b)) {
+                slab_b, 1024, 1)) {
             return 0;
         }
     }
     return (size_t) n_slabs * slab_b;
+}
+
+size_t quantize_ait5v_u2_512(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    (void) imatrix;
+    return aitv_quantize_chunk(&aitv_fmt_5v, src, dst, nrows, n_per_row);
+}
+
+size_t quantize_ait4v_u2_512(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    (void) imatrix;
+    return aitv_quantize_chunk(&aitv_fmt_4v, src, dst, nrows, n_per_row);
 }

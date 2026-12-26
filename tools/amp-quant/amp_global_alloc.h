@@ -26,7 +26,7 @@ struct AmpGlobalRung {
 };
 
 // Default Ampere-native qualified ladder (strictly increasing bpw, strictly decreasing rel_mse).
-std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v = true, bool allow_sub4 = true, bool allow_ai8h = true);
+std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v = true, bool allow_sub4 = true, bool allow_ai8h = true, bool allow_ait4v = false);
 
 // Single allocatable dense unit (e.g. attn_q, ffn_down, output.weight) or one routed expert inside a MoE layer.
 struct AmpGlobalUnit {
@@ -67,6 +67,7 @@ struct AmpGlobalAllocOptions {
     int32_t  hilo_min_rows              = 32;    // smallest M eligible for a split
     bool     hilo_per_expert_perm       = false; // 3D tensors: one row map per expert instead of one shared map
     bool     hilo_non_adjacent_pairs    = false; // also pair rungs that are not neighbours in the ladder
+    bool     allow_ait4v                = false; // Add GGML_TYPE_AIT4V_U2_512 (4.03125 bpw); wins over AIT4_U2_512 at equal bytes
 };
 
 struct AmpGlobalDomainAudit {

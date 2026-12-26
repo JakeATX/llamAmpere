@@ -1,6 +1,7 @@
 // =================================================================================================
-// Ampere CUDA + CPU Encoder for GGML_TYPE_AIT5V_U2_512 (type 132, 5.03125 bpw, 16x512 slabs)
-//   - Midpoint-rolled 2-pass tail-biting beam Viterbi (L=32, V=4, k_c=8, f_bits=3, r512=128 steps)
+// Ampere CUDA Encoder for GGML_TYPE_AIT5V_U2_512 (type 132, 5.03125 bpw) and
+// GGML_TYPE_AIT4V_U2_512 (type 133, 4.03125 bpw), 16x512 slabs
+//   - Midpoint-rolled 2-pass tail-biting beam Viterbi (L=32, V=4, k_c=8, f_bits in {2,3}, r512=128 steps)
 //   - Fits strictly inside <= 48 KiB static SMEM (zero opt-in SMEM, 0 B spills, 2 CTAs/SM on sm_86)
 //   - Integrates with ai4_v3_hess_plan inter-block LDLQ and exact FP16 row-scale refit
 // =================================================================================================
@@ -56,6 +57,38 @@ static constexpr int ENC_MAX_K    = 1024;
 static constexpr int ENC_MAX_CAND = 2048; // power-of-2 bitonic sort strictly inside <= 48 KiB SMEM!
 static constexpr int ENC_NSTEPS   = AIT5V_STEPS_PER_BLOCK; // 128
 
+// F_BITS = 3 -> AIT5V_U2_512, F_BITS = 2 -> AIT4V_U2_512 (same coarse ring, sc = 3)
+template <int F_BITS>
+static constexpr __host__ __device__ int enc_n_fine() {
+    static_assert(F_BITS == 2 || F_BITS == 3, "F_BITS in {2,3}");
+    return 1 << F_BITS;
+}
+
+template <int F_BITS>
+static constexpr __host__ __device__ int enc_delta() {
+    return F_BITS == 2 ? AIT4V_DELTA : AIT5V_DELTA;
+}
+
+template <int F_BITS>
+static constexpr __host__ __device__ float enc_centre() {
+    return F_BITS == 2 ? AIT4V_CENTRE : AIT5V_CENTRE;
+}
+
+template <int F_BITS>
+static constexpr __host__ __device__ float enc_def_unit() {
+    return F_BITS == 2 ? AIT4V_DEFAULT_UNIT : AIT5V_DEFAULT_UNIT;
+}
+
+template <int F_BITS>
+static constexpr __host__ __device__ int enc_fw_words() {
+    return F_BITS == 2 ? AIT4V_FINE_ROW_WORDS : AIT5V_FINE_ROW_WORDS; // 32 or 48
+}
+
+template <int F_BITS>
+static constexpr __host__ __device__ int enc_blk_bytes() {
+    return F_BITS == 2 ? AIT4V_BLOCK_BYTES : AIT5V_BLOCK_BYTES; // 4128 or 5152
+}
+
 __constant__ static const uint32_t d_k0[4] = { AIT5V_K0_0, AIT5V_K0_1, AIT5V_K0_2, AIT5V_K0_3 };
 __constant__ static const uint32_t d_k1[4] = { AIT5V_K1_0, AIT5V_K1_1, AIT5V_K1_2, AIT5V_K1_3 };
 
@@ -96,7 +129,8 @@ static __device__ __forceinline__ void bitonic_sort_u64(uint64_t * keys, int n) 
 
 // Single midpoint-rolled beam Viterbi pass per CTA (1 CTA = 1 row of 512 rotated weights).
 // Uses strictly <= 44 KiB static SMEM (2 CTAs/SM on RTX 3090, 0 B spills!).
-static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
+template <int F_BITS>
+static __global__ void __launch_bounds__(ENC_NT, 2) k_aitv_enc_beam_pass(
         const float    * __restrict__ Y_rows,   // [B, 512]
         const float    * __restrict__ col_w,    // [512] or nullptr (uniform 1.0)
         const float    * __restrict__ d_scales, // [B]
@@ -166,8 +200,8 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_ait5v_enc_beam_pass(
             const int bq   = AIT5V_SC * c;
             float best_e   = 1e30f;
 #pragma unroll
-            for (int f = 0; f < 8; ++f) {
-                const float qf = (float) (bq + AIT5V_DELTA * f) - AIT5V_CENTRE;
+            for (int f = 0; f < enc_n_fine<F_BITS>(); ++f) {
+                const float qf = (float) (bq + enc_delta<F_BITS>() * f) - enc_centre<F_BITS>();
                 const float df = xv - qf * d_sc;
                 const float er = wv * df * df;
                 if (er < best_e) best_e = er;
@@ -542,7 +576,8 @@ static __global__ void k_ait5v_ldlq_accum(
 }
 
 // Weighted RMS FP16 initial scale per row (1 CTA = 1 row, 128 threads x 4 coords)
-static __global__ void k_ait5v_init_scales(
+template <int F_BITS>
+static __global__ void k_aitv_init_scales(
         const float * __restrict__ Y_rows, // [B, 512]
         const float * __restrict__ col_w,  // [512] or nullptr
         int B,
@@ -576,7 +611,7 @@ static __global__ void k_ait5v_init_scales(
         if (rms <= 1e-12) {
             d_scales[b] = 0.0f;
         } else {
-            const __half h = __float2half_rn((float) (rms * (double) AIT5V_DEFAULT_UNIT));
+            const __half h = __float2half_rn((float) (rms * (double) enc_def_unit<F_BITS>()));
             float dc = __half2float(h);
             if (!(dc > 0.0f) || (__half_as_ushort(h) & 0x7C00u) == 0x7C00u) {
                 dc = __half2float(__ushort_as_half(0x0001u));
@@ -586,9 +621,10 @@ static __global__ void k_ait5v_init_scales(
     }
 }
 
-// Pack coarse bytes + compute optimal 3-bit planar fine + exact weighted FP16 row-scale refit + output raw error W_raw - d*Q!
+// Pack coarse bytes + compute optimal planar fine (F_BITS bits) + exact weighted FP16 row-scale refit + output raw error W_raw - d*Q!
 // 1 CTA (128 threads = 1 thread per step s in 0..127) per row!
-static __global__ void __launch_bounds__(128) k_ait5v_pack_and_refit(
+template <int F_BITS>
+static __global__ void __launch_bounds__(128) k_aitv_pack_and_refit(
         const float   * __restrict__ Y_rows,       // [B, 512] LDLQ-compensated targets
         const float   * __restrict__ W_raw_rows,   // [B, 512] original rotated weights (nullable -> Y_rows)
         const float   * __restrict__ col_w,        // [512] or nullptr
@@ -597,7 +633,7 @@ static __global__ void __launch_bounds__(128) k_ait5v_pack_and_refit(
         int B,
         uint16_t * __restrict__ d_refit_u16,       // [B]
         uint32_t * __restrict__ coarse_out,        // [B, 32]
-        uint32_t * __restrict__ fine_out,          // [B, 48]
+        uint32_t * __restrict__ fine_out,          // [B, enc_fw_words<F_BITS>()] (48 or 32)
         float    * __restrict__ E_out,             // [B, E_ld] (nullable, writes raw error W_raw - d*Q at col E_col0)
         int64_t E_ld, int64_t E_col0) {
     const int b = blockIdx.x;
@@ -641,8 +677,8 @@ static __global__ void __launch_bounds__(128) k_ait5v_pack_and_refit(
         float best_e = 1e30f;
         float best_q = 0.0f;
 #pragma unroll
-        for (int f = 0; f < 8; ++f) {
-            const float qf = (float) (AIT5V_SC * c + AIT5V_DELTA * f) - AIT5V_CENTRE;
+        for (int f = 0; f < enc_n_fine<F_BITS>(); ++f) {
+            const float qf = (float) (AIT5V_SC * c + enc_delta<F_BITS>() * f) - enc_centre<F_BITS>();
             const float df = xv - qf * d_sc;
             const float er = df * df;
             if (er < best_e) {
@@ -661,22 +697,29 @@ static __global__ void __launch_bounds__(128) k_ait5v_pack_and_refit(
     s_den[s]   = loc_den;
     __syncthreads();
 
-    // 16 threads pack the 16 uniform 2+1 planar fine groups (3 u32 words each)
+    // 16 threads pack the 16 planar fine groups (p0, p1 [, p2 for F_BITS == 3])
     if (s < 16) {
-        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+        constexpr int FW = enc_fw_words<F_BITS>();
+        uint32_t p0 = 0u, p1 = 0u;
         const int base = s * 8;
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
             p0 |= ((s_fstep[base + m]     & 0x03030303u) << (2 * m));
             p1 |= ((s_fstep[base + m + 4] & 0x03030303u) << (2 * m));
         }
+        if constexpr (F_BITS == 3) {
+            uint32_t p2 = 0u;
 #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            p2 |= (((s_fstep[base + m] >> 2) & 0x01010101u) << m);
+            for (int m = 0; m < 8; ++m) {
+                p2 |= (((s_fstep[base + m] >> 2) & 0x01010101u) << m);
+            }
+            fine_out[(size_t) b * FW + (size_t) s * 3u + 0u] = p0;
+            fine_out[(size_t) b * FW + (size_t) s * 3u + 1u] = p1;
+            fine_out[(size_t) b * FW + (size_t) s * 3u + 2u] = p2;
+        } else {
+            fine_out[(size_t) b * FW + (size_t) s * 2u + 0u] = p0;
+            fine_out[(size_t) b * FW + (size_t) s * 2u + 1u] = p1;
         }
-        fine_out[(size_t) b * 48u + (size_t) s * 3u + 0u] = p0;
-        fine_out[(size_t) b * 48u + (size_t) s * 3u + 1u] = p1;
-        fine_out[(size_t) b * 48u + (size_t) s * 3u + 2u] = p2;
     }
 
     // Reduce optimal weighted FP16 scale refit across all 128 steps
@@ -735,9 +778,8 @@ static __global__ void k_ait5v_merge_starts(
     }
 }
 
-} // namespace ait5v_enc_gpu
-
-int ait5v_cuda_encode_tensor_ex(
+template <int F_BITS>
+static int aitv_cuda_encode_tensor_impl(
         const float * W_host, int64_t M, int64_t K,
         const ai4_v3_hess_plan * plan,
         const float * pis_host,
@@ -748,13 +790,15 @@ int ait5v_cuda_encode_tensor_ex(
     if (!W_host || !dst_host || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) {
         return -1;
     }
-    const size_t slab_b   = ggml_ait5v_slab_nbytes(K);
+    constexpr int FW_WORDS = enc_fw_words<F_BITS>();
+    constexpr int BLK_B    = enc_blk_bytes<F_BITS>();
+    const size_t slab_b   = (size_t) (K / AIT5V_BLOCK_K) * (size_t) BLK_B;
     const int64_t n_slabs = M / AIT5V_SLAB_ROWS;
     if (dst_nbytes < (size_t) n_slabs * slab_b) {
         return -2;
     }
     if (keep <= 0) keep = 1024;
-    if (keep > ait5v_enc_gpu::ENC_MAX_K) keep = ait5v_enc_gpu::ENC_MAX_K;
+    if (keep > ENC_MAX_K) keep = ENC_MAX_K;
     if (starts <= 0) starts = 1;
     if (starts > 4) starts = 4;
 
@@ -830,23 +874,23 @@ int ait5v_cuda_encode_tensor_ex(
         (e_bytes > 0 && cudaMalloc(&d_E, e_bytes) != cudaSuccess) ||
         cudaMalloc(&d_gcost,  (size_t) chunk_max * max_tr * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_gtag,   (size_t) chunk_max * max_tr * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(&d_hs,     (size_t) chunk_max * ait5v_enc_gpu::ENC_NSTEPS * (size_t) keep * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(&d_hp,     (size_t) chunk_max * ait5v_enc_gpu::ENC_NSTEPS * (size_t) keep * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_hs,     (size_t) chunk_max * ENC_NSTEPS * (size_t) keep * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_hp,     (size_t) chunk_max * ENC_NSTEPS * (size_t) keep * sizeof(uint16_t)) != cudaSuccess ||
         cudaMalloc(&d_midg,   (size_t) chunk_max * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(&d_syms,   (size_t) chunk_max * ait5v_enc_gpu::ENC_NSTEPS) != cudaSuccess ||
-        cudaMalloc(&d_bsyms,  (size_t) chunk_max * ait5v_enc_gpu::ENC_NSTEPS) != cudaSuccess ||
+        cudaMalloc(&d_syms,   (size_t) chunk_max * ENC_NSTEPS) != cudaSuccess ||
+        cudaMalloc(&d_bsyms,  (size_t) chunk_max * ENC_NSTEPS) != cudaSuccess ||
         cudaMalloc(&d_cost,   (size_t) chunk_max * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_bcost,  (size_t) chunk_max * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_drefit, (size_t) chunk_max * sizeof(uint16_t)) != cudaSuccess ||
         cudaMalloc(&d_cw,     (size_t) chunk_max * AIT5V_COARSE_ROW_WORDS * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(&d_fw,     (size_t) chunk_max * AIT5V_FINE_ROW_WORDS * sizeof(uint32_t)) != cudaSuccess) {
+        cudaMalloc(&d_fw,     (size_t) chunk_max * FW_WORDS * sizeof(uint32_t)) != cudaSuccess) {
         cleanup();
         return -3;
     }
 
     std::vector<uint16_t> h_drefit((size_t) chunk_max);
     std::vector<uint32_t> h_cw((size_t) chunk_max * AIT5V_COARSE_ROW_WORDS);
-    std::vector<uint32_t> h_fw((size_t) chunk_max * AIT5V_FINE_ROW_WORDS);
+    std::vector<uint32_t> h_fw((size_t) chunk_max * FW_WORDS);
     std::vector<float>    h_E((do_ldlq && !gpu_ldlq_resident) ? (size_t) chunk_max * AIT5V_BLOCK_K : 0u);
     std::vector<float>    Y_host_fb((do_ldlq && !gpu_ldlq_resident) ? (size_t) M * AIT5V_BLOCK_K : 0u);
     std::vector<float>    U_panel;
@@ -913,24 +957,24 @@ int ait5v_cuda_encode_tensor_ex(
                 if (bi > 0 && gpu_ldlq_resident && d_Upanel) {
                     const dim3 ggrid(AIT5V_BLOCK_K / 16, (bc + 15) / 16);
                     const dim3 gblk(16, 16);
-                    ait5v_enc_gpu::k_ait5v_ldlq_accum<<<ggrid, gblk>>>(
+                    k_ait5v_ldlq_accum<<<ggrid, gblk>>>(
                         d_E + (size_t) r0 * (size_t) K, d_Upanel, d_Y, bc, (int) (bi * AIT5V_BLOCK_K), K);
                 }
             }
 
-            ait5v_enc_gpu::k_ait5v_init_scales<<<bc, 128>>>(d_Y, col_w_dev, bc, d_sc);
+            k_aitv_init_scales<F_BITS><<<bc, 128>>>(d_Y, col_w_dev, bc, d_sc);
 
             for (int st = 0; st < starts; ++st) {
-                const int roll0 = ((st * ait5v_enc_gpu::ENC_NSTEPS) / starts) & ~3;
-                const int roll1 = (roll0 + ait5v_enc_gpu::ENC_NSTEPS / 2) & 127;
+                const int roll0 = ((st * ENC_NSTEPS) / starts) & ~3;
+                const int roll1 = (roll0 + ENC_NSTEPS / 2) & 127;
 
                 // Pass 1: midpoint-rolled unconstrained
-                ait5v_enc_gpu::k_ait5v_enc_beam_pass<<<bc, ait5v_enc_gpu::ENC_NT>>>(
+                k_aitv_enc_beam_pass<F_BITS><<<bc, ENC_NT>>>(
                     d_Y, col_w_dev, d_sc, nullptr, nullptr, bc, keep, roll1,
                     d_gcost, d_gtag, d_hs, d_hp, d_midg, nullptr, nullptr);
 
                 // Pass 2: constrained start=end=mid_g
-                ait5v_enc_gpu::k_ait5v_enc_beam_pass<<<bc, ait5v_enc_gpu::ENC_NT>>>(
+                k_aitv_enc_beam_pass<F_BITS><<<bc, ENC_NT>>>(
                     d_Y, col_w_dev, d_sc, d_midg, d_midg, bc, keep, roll0,
                     d_gcost, d_gtag, d_hs, d_hp, nullptr, d_syms, d_cost);
 
@@ -938,7 +982,7 @@ int ait5v_cuda_encode_tensor_ex(
                     std::swap(d_syms, d_bsyms);
                 } else {
                     const int mg = (bc + 255) / 256;
-                    ait5v_enc_gpu::k_ait5v_merge_starts<<<mg, 256>>>(d_syms, d_cost, bc, st == 0, d_bsyms, d_bcost);
+                    k_ait5v_merge_starts<<<mg, 256>>>(d_syms, d_cost, bc, st == 0, d_bsyms, d_bcost);
                 }
             }
 
@@ -955,7 +999,7 @@ int ait5v_cuda_encode_tensor_ex(
                 }
             }
 
-            ait5v_enc_gpu::k_ait5v_pack_and_refit<<<bc, 128>>>(
+            k_aitv_pack_and_refit<F_BITS><<<bc, 128>>>(
                 d_Y, do_ldlq ? d_W_raw : nullptr, col_w_dev, d_sc, d_bsyms, bc,
                 d_drefit, d_cw, d_fw, e_ptr, e_ld, e_c0);
 
@@ -966,7 +1010,7 @@ int ait5v_cuda_encode_tensor_ex(
 
             if (cudaMemcpy(h_drefit.data(), d_drefit, (size_t) bc * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
                 cudaMemcpy(h_cw.data(), d_cw, (size_t) bc * AIT5V_COARSE_ROW_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
-                cudaMemcpy(h_fw.data(), d_fw, (size_t) bc * AIT5V_FINE_ROW_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(h_fw.data(), d_fw, (size_t) bc * FW_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
                 (do_ldlq && !gpu_ldlq_resident && cudaMemcpy(h_E.data(), d_E, (size_t) bc * AIT5V_BLOCK_K * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)) {
                 cleanup();
                 return -6;
@@ -976,14 +1020,14 @@ int ait5v_cuda_encode_tensor_ex(
                 const int64_t r    = r0 + i;
                 const int64_t slab = r / AIT5V_SLAB_ROWS;
                 const int64_t sr   = r % AIT5V_SLAB_ROWS;
-                uint8_t * blk = dst_host + (size_t) slab * slab_b + (size_t) bi * AIT5V_BLOCK_BYTES;
+                uint8_t * blk = dst_host + (size_t) slab * slab_b + (size_t) bi * BLK_B;
                 reinterpret_cast<uint16_t *>(blk)[sr] = h_drefit[(size_t) i];
                 std::memcpy(reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES) + (size_t) sr * AIT5V_COARSE_ROW_WORDS,
                             h_cw.data() + (size_t) i * AIT5V_COARSE_ROW_WORDS,
                             AIT5V_COARSE_ROW_WORDS * sizeof(uint32_t));
-                std::memcpy(reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES) + (size_t) sr * AIT5V_FINE_ROW_WORDS,
-                            h_fw.data() + (size_t) i * AIT5V_FINE_ROW_WORDS,
-                            AIT5V_FINE_ROW_WORDS * sizeof(uint32_t));
+                std::memcpy(reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES) + (size_t) sr * FW_WORDS,
+                            h_fw.data() + (size_t) i * FW_WORDS,
+                            FW_WORDS * sizeof(uint32_t));
                 if (do_ldlq && !gpu_ldlq_resident) {
                     std::memcpy(E_all.data() + (size_t) r * (size_t) K + (size_t) bi * AIT5V_BLOCK_K,
                                 h_E.data() + (size_t) i * AIT5V_BLOCK_K,
@@ -998,6 +1042,32 @@ int ait5v_cuda_encode_tensor_ex(
         *elapsed_ms = (float) std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     return 0;
+}
+
+} // namespace ait5v_enc_gpu
+
+int ait5v_cuda_encode_tensor_ex(
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms,
+        int keep, int starts) {
+    return ait5v_enc_gpu::aitv_cuda_encode_tensor_impl<3>(
+        W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
+}
+
+int ait4v_cuda_encode_tensor_ex(
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms,
+        int keep, int starts) {
+    return ait5v_enc_gpu::aitv_cuda_encode_tensor_impl<2>(
+        W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
 }
 
 #endif // GGML_USE_CUDA

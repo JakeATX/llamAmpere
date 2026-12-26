@@ -935,6 +935,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // 16-row blocks, not row-addressable
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_AIT4V_U2_512] = {
+        .type_name                = "ait4v_u2_512",
+        .blck_size                = 512,
+        .type_size                = 258,
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row blocks, not row-addressable
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AIT4_U2] = {
         .type_name                = "ait4_u2",
         .blck_size                = 640,
@@ -11613,6 +11621,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_AIF35_V3:     result = quantize_aif35_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF35_V3_128: result = quantize_aif35_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT5V_U2_512: result = quantize_ait5v_u2_512(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT4V_U2_512: result = quantize_ait4v_u2_512(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);

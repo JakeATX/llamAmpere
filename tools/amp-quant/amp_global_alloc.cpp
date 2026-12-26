@@ -379,7 +379,7 @@ std::string amp_hilo_choice_str(const AmpGlobalChoice & c) {
     return "hilo:" + tname(c.type_hi) + ":" + std::to_string(c.m_hi) + ":" + tname(c.type_lo);
 }
 
-std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow_sub4, bool allow_ai8h) {
+std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow_sub4, bool allow_ai8h, bool allow_ait4v) {
     // Gaussian relative MSE anchored directly to measured 131K N(0,1) benchmarks (strictly monotonic in bpw).
     std::vector<AmpGlobalRung> out;
     if (allow_sub4) {
@@ -389,6 +389,10 @@ std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow
         out.push_back({ GGML_TYPE_AIF35_V3,    3.56250, 0.009078 });
     }
     out.push_back({ GGML_TYPE_AIT4_U2_512,  4.03125, 0.004560 });
+    if (allow_ait4v) {
+        // same bytes as AIT4_U2_512 at lower error: prune_pareto keeps AIT4V at that byte count
+        out.push_back({ GGML_TYPE_AIT4V_U2_512, 4.03125, 0.00430 });
+    }
     if (allow_ait5v) {
         out.push_back({ GGML_TYPE_AIT5V_U2_512, 5.03125, 0.0010883 });
     }
@@ -564,7 +568,7 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
     }
 
     std::vector<AmpGlobalUnit> units = units_in;
-    const auto def_rungs = amp_global_default_rungs(opts.allow_ait5v, opts.allow_sub4, opts.allow_ai8h);
+    const auto def_rungs = amp_global_default_rungs(opts.allow_ait5v, opts.allow_sub4, opts.allow_ai8h, opts.allow_ait4v);
 
     // Stage 1: Multi-domain outlier capping (2.5x median)
     res.domain_audit = amp_winsorize_domain_sensitivities(units, opts.domain_outlier_cap);

@@ -182,7 +182,27 @@ void ait5v_apply_ldlq_feedback_cpu(
     }
 }
 
-bool ait5v_cpu_encode_tensor_ex(
+namespace {
+
+// Per-format constants for the shared coarse+fine vernier CPU encoder (AIT5V_U2_512 / AIT4V_U2_512).
+struct aitv_cpu_fmt {
+    size_t (*slab_nbytes)(int64_t K);
+    float  (*encode_ring_w)(const float *, const float *, float, int, int, uint32_t *, uint32_t *, float *);
+    int    block_bytes;
+    int    fine_row_words;
+    float  default_unit;
+};
+
+const aitv_cpu_fmt aitv_cpu_fmt_5v = {
+    ggml_ait5v_slab_nbytes, ggml_ait5v_encode_ring512_rotated_w, AIT5V_BLOCK_BYTES, AIT5V_FINE_ROW_WORDS, AIT5V_DEFAULT_UNIT,
+};
+
+const aitv_cpu_fmt aitv_cpu_fmt_4v = {
+    ggml_ait4v_slab_nbytes, ggml_ait4v_encode_ring512_rotated_w, AIT4V_BLOCK_BYTES, AIT4V_FINE_ROW_WORDS, AIT4V_DEFAULT_UNIT,
+};
+
+bool aitv_cpu_encode_tensor_impl(
+        const aitv_cpu_fmt & fmt,
         const float * W, int64_t M, int64_t K,
         const ai4_v3_hess_plan * plan,
         const float * pis,
@@ -192,7 +212,7 @@ bool ait5v_cpu_encode_tensor_ex(
     if (!W || !dst || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) {
         return false;
     }
-    const size_t slab_b = ggml_ait5v_slab_nbytes(K);
+    const size_t slab_b = fmt.slab_nbytes(K);
     const int64_t n_slabs = M / AIT5V_SLAB_ROWS;
     if (dst_nbytes < (size_t) n_slabs * slab_b) {
         return false;
@@ -234,10 +254,10 @@ bool ait5v_cpu_encode_tensor_ex(
         for (int64_t r = 0; r < M; ++r) {
             const int64_t slab = r / AIT5V_SLAB_ROWS;
             const int64_t sr   = r % AIT5V_SLAB_ROWS;
-            uint8_t * blk = dst + (size_t) slab * slab_b + (size_t) bi * AIT5V_BLOCK_BYTES;
+            uint8_t * blk = dst + (size_t) slab * slab_b + (size_t) bi * (size_t) fmt.block_bytes;
             uint16_t * dh = reinterpret_cast<uint16_t *>(blk);
             uint32_t * cw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES) + (size_t) sr * AIT5V_COARSE_ROW_WORDS;
-            uint32_t * fw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES) + (size_t) sr * AIT5V_FINE_ROW_WORDS;
+            uint32_t * fw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES) + (size_t) sr * (size_t) fmt.fine_row_words;
 
             const float * yr = Y_blk.data() + (size_t) r * AIT5V_BLOCK_K;
             double ssq = 0.0;
@@ -255,12 +275,12 @@ bool ait5v_cpu_encode_tensor_ex(
                 }
                 continue;
             }
-            uint16_t d_u16 = ait5v_cpu_f32_to_f16((float) (rms * (double) AIT5V_DEFAULT_UNIT));
+            uint16_t d_u16 = ait5v_cpu_f32_to_f16((float) (rms * (double) fmt.default_unit));
             float d_cur    = ai4_fp16_to_fp32(d_u16);
             if (d_cur <= 0.0f) { d_u16 = 0x0001u; d_cur = ai4_fp16_to_fp32(d_u16); }
 
             float q512[AIT5V_BLOCK_K];
-            (void) ggml_ait5v_encode_ring512_rotated_w(yr, use_col_w ? col_w : nullptr, d_cur, keep, starts, cw, fw, q512);
+            (void) fmt.encode_ring_w(yr, use_col_w ? col_w : nullptr, d_cur, keep, starts, cw, fw, q512);
 
             double num = 0.0, den = 0.0;
             for (int i = 0; i < AIT5V_BLOCK_K; ++i) {
@@ -286,4 +306,26 @@ bool ait5v_cpu_encode_tensor_ex(
         }
     }
     return true;
+}
+
+} // namespace
+
+bool ait5v_cpu_encode_tensor_ex(
+        const float * W, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * plan,
+        const float * pis,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst, size_t dst_nbytes,
+        int keep, int starts) {
+    return aitv_cpu_encode_tensor_impl(aitv_cpu_fmt_5v, W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+}
+
+bool ait4v_cpu_encode_tensor_ex(
+        const float * W, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * plan,
+        const float * pis,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst, size_t dst_nbytes,
+        int keep, int starts) {
+    return aitv_cpu_encode_tensor_impl(aitv_cpu_fmt_4v, W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
 }

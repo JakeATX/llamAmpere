@@ -70,14 +70,15 @@ bool amp_scale_v3_tensor_rows_inplace(
 
     const int64_t n_slabs = E * (M / 16);
 
-    if (type == GGML_TYPE_AIT5V_U2_512) {
+    if (ggml_is_aitv(type)) {
         if ((K % AIT5V_BLOCK_K) != 0) return false;
-        const int64_t n_sp = K / AIT5V_BLOCK_K;
-        if ((size_t) n_sp * AIT5V_BLOCK_BYTES != slab_b) return false;
+        const int64_t n_sp  = K / AIT5V_BLOCK_K;
+        const size_t  blk_b = ggml_is_ait4v(type) ? AIT4V_BLOCK_BYTES : AIT5V_BLOCK_BYTES;
+        if ((size_t) n_sp * blk_b != slab_b) return false;
         for (int64_t g = 0; g < n_slabs; ++g) {
             uint8_t * slab = raw_bytes + (size_t) g * slab_b;
             for (int64_t sp = 0; sp < n_sp; ++sp) {
-                uint16_t * dh = reinterpret_cast<uint16_t *>(slab + (size_t) sp * AIT5V_BLOCK_BYTES);
+                uint16_t * dh = reinterpret_cast<uint16_t *>(slab + (size_t) sp * blk_b);
                 for (int r = 0; r < 16; ++r) {
                     dh[r] = scale_fp16_u16(dh[r], row_mul[(size_t) (g * 16 + r)]);
                 }
@@ -1139,10 +1140,10 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
     if (M / 16 > INT64_MAX / E) return lay;
     lay.n_slabs = E * (M / 16);
     if ((size_t) lay.n_slabs > SIZE_MAX / lay.slab_b) return lay;
-    if (type == GGML_TYPE_AIT5V_U2_512) {
+    if (ggml_is_aitv(type)) {
         if ((K % AIT5V_BLOCK_K) != 0) return lay;
         lay.n_sp     = K / AIT5V_BLOCK_K;
-        lay.blk_b    = AIT5V_BLOCK_BYTES;
+        lay.blk_b    = ggml_is_ait4v(type) ? AIT4V_BLOCK_BYTES : AIT5V_BLOCK_BYTES;
         lay.hdr_kind = 0;
         if ((size_t) lay.n_sp * lay.blk_b != lay.slab_b) return lay;
         lay.valid    = true;

@@ -10321,7 +10321,81 @@ static void test_nextgen_v5_alloc_and_guards() {
             printf("  [nextgen_v5] AIT5V full-H LDLQ quad_err: unwt=%.6g -> fullH=%.6g (%.1f%% reduction)\n",
                    qe_u, qe_h, 100.0 * (1.0 - qe_h / std::max(1e-30, qe_u)));
             CHECK_TRUE(qe_h < qe_u * 0.70);
+
+            // Same correlated Hessian through the AIT4V_U2_512 encoder (shared full-H inter-512 LDLQ path)
+            ai4_v3_hess_plan hplan4;
+            CHECK_TRUE(ai4_v3_build_hess_plan_fp64(H.data(), LK, 256, GGML_TYPE_AIT4V_U2_512, 0.05, nullptr, hplan4));
+            const size_t nb_l4 = ai4_v3_tensor_nbytes(GGML_TYPE_AIT4V_U2_512, LM, LK);
+            CHECK_TRUE(nb_l4 == 2u * AIT4V_BLOCK_BYTES);
+            std::vector<uint8_t> enc4_unwt(nb_l4, 0u), enc4_ldlq(nb_l4, 0u);
+            CHECK_TRUE(ait4v_cpu_encode_tensor_ex(WL.data(), LM, LK, nullptr, nullptr, o_u, enc4_unwt.data(), nb_l4, 128, 1));
+            CHECK_TRUE(ait4v_cpu_encode_tensor_ex(WL.data(), LM, LK, &hplan4, nullptr, o_h, enc4_ldlq.data(), nb_l4, 128, 1));
+            const auto vs4 = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIT4V_U2_512, WL.data(), enc4_ldlq.data(), nb_l4, LM, LK, 0.96, true);
+            CHECK_TRUE(vs4.ok && vs4.nan_count == 0);
+            std::vector<float> dq4_u((size_t) LM * (size_t) LK), dq4_h((size_t) LM * (size_t) LK);
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc4_unwt.data(), LK, 0, dq4_u.data()));
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc4_ldlq.data(), LK, 0, dq4_h.data()));
+            const double qe4_u = quad_err(dq4_u);
+            const double qe4_h = quad_err(dq4_h);
+            printf("  [nextgen_v5] AIT4V full-H LDLQ quad_err: unwt=%.6g -> fullH=%.6g (%.1f%% reduction)\n",
+                   qe4_u, qe4_h, 100.0 * (1.0 - qe4_h / std::max(1e-30, qe4_u)));
+            CHECK_TRUE(qe4_h < qe4_u * 0.70);
         }
+    }
+
+    // 1c. AIT4V_U2_512 CPU encode -> validate -> dequant -> tied-row FP16 scale patch
+    {
+        const int64_t M = 16, K = 512;
+        std::mt19937 rng(20261226u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT4V_U2_512, M, K);
+        CHECK_TRUE(nb == AIT4V_BLOCK_BYTES);
+        CHECK_TRUE(ggml_ai4_slab_nbytes(GGML_TYPE_AIT4V_U2_512, K) == AIT4V_BLOCK_BYTES);
+        CHECK_TRUE(ggml_type_size(GGML_TYPE_AIT4V_U2_512) == AIT4V_ROW_BLOCK_BYTES && ggml_blck_size(GGML_TYPE_AIT4V_U2_512) == AIT4V_BLOCK_K);
+        std::vector<uint8_t> enc(nb, 0u);
+        ai4_v3_encode_opts eopts;
+        eopts.use_ldlq = false;
+        CHECK_TRUE(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT4V_U2_512, W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb));
+        CHECK_TRUE(ggml_validate_row_data(GGML_TYPE_AIT4V_U2_512, enc.data(), nb));
+        std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc.data(), K, 0, deq.data()));
+        double mse = 0.0, pow_w = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            const double d = (double) W[i] - (double) deq[i];
+            mse   += d * d;
+            pow_w += (double) W[i] * (double) W[i];
+        }
+        const double rel_mse = mse / pow_w;
+        printf("  [nextgen_v5] AIT4V CPU 16x512 N(0,1) rel_mse=%.6f\n", rel_mse);
+        CHECK_TRUE(rel_mse < 0.00500); // 4-bit rung, Gaussian screen ~0.0043
+
+        // A NaN FP16 row scale must fail validation
+        std::vector<uint8_t> bad = enc;
+        reinterpret_cast<uint16_t *>(bad.data())[3] = 0x7E00u;
+        CHECK_TRUE(!ggml_validate_row_data(GGML_TYPE_AIT4V_U2_512, bad.data(), nb));
+
+        std::vector<float> mul((size_t) M, 1.0f);
+        for (int64_t r = 0; r < M; ++r) mul[(size_t) r] = 0.85f + 0.02f * (float) r;
+        CHECK_TRUE(amp::amp_scale_v3_tensor_rows_inplace(GGML_TYPE_AIT4V_U2_512, M, K, enc.data(), nb, mul.data(), 1));
+        std::vector<float> deq2((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc.data(), K, 0, deq2.data()));
+        double max_rel_err = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const double expect = (double) deq[(size_t) r * (size_t) K + (size_t) c] * (double) mul[(size_t) r];
+                const double got    = (double) deq2[(size_t) r * (size_t) K + (size_t) c];
+                const double rel    = std::fabs(got - expect) / std::max(1.0, std::fabs(expect));
+                if (rel > max_rel_err) max_rel_err = rel;
+            }
+        }
+        CHECK_TRUE(max_rel_err < 3e-3);
+        CHECK_TRUE(ai4_v3_parse_type("ait4v_u2_512") == GGML_TYPE_AIT4V_U2_512);
+        CHECK_TRUE(ai4_v3_parse_type("ait4v") == GGML_TYPE_AIT4V_U2_512);
+        CHECK_TRUE(ai4_v3_is_v3_type(GGML_TYPE_AIT4V_U2_512) && ai4_v3_is_slab16_decode_type(GGML_TYPE_AIT4V_U2_512));
+        CHECK_TRUE(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT4V_U2_512, 512) == GGML_TYPE_Q4_K);
+        CHECK_TRUE(std::fabs(amp::amp_format_eff_bpw(GGML_TYPE_AIT4V_U2_512) - 4.03125) < 1e-9);
     }
 
     // 2. Deliverable 2: Multi-domain 2.5x outlier capping + 52-layer Glimmer depth rebalancing + Global Lagrangian
@@ -10398,6 +10472,31 @@ static void test_nextgen_v5_alloc_and_guards() {
         }
         CHECK_TRUE(n_ait5v > 0);
         CHECK_TRUE((late_bpw / n_late) > (early_bpw / n_early) + 0.3);
+
+        // AIT4V_U2_512 is opt-in: absent by default, and with allow_ait4v it displaces AIT4_U2_512 at equal bytes
+        int n_ait4v_def = 0;
+        for (const auto & c : res_b2.choices) if (c.type == GGML_TYPE_AIT4V_U2_512) ++n_ait4v_def;
+        CHECK_TRUE(n_ait4v_def == 0);
+        {
+            bool rung_ok = false;
+            for (const auto & rg : amp::amp_global_default_rungs(true, true, true, true)) {
+                if (rg.type == GGML_TYPE_AIT4V_U2_512) rung_ok = std::fabs(rg.bpw - 4.03125) < 1e-9;
+            }
+            CHECK_TRUE(rung_ok);
+            amp::AmpGlobalAllocOptions g4 = gopts;
+            g4.allow_ait4v = true;
+            const auto res_4v = amp::amp_solve_global_lagrangian(units, g4);
+            CHECK_TRUE(res_4v.ok);
+            CHECK_TRUE(res_4v.used_bytes <= g4.budget_bytes);
+            int n_ait4v = 0, n_ait4 = 0;
+            for (const auto & c : res_4v.choices) {
+                if (c.type == GGML_TYPE_AIT4V_U2_512) ++n_ait4v;
+                if (c.type == GGML_TYPE_AIT4_U2_512)  ++n_ait4;
+            }
+            printf("  [nextgen_v5] global alloc allow_ait4v: %d AIT4V_U2_512, %d AIT4_U2_512, distortion %.6g (default %.6g)\n",
+                   n_ait4v, n_ait4, res_4v.total_distortion, res_b2.total_distortion);
+            CHECK_TRUE(n_ait4v > 0 && n_ait4 == 0);
+        }
 
         // Verify max_expert_codes_per_layer == 1 enforces strictly 1 code per MoE layer
         gopts.max_expert_codes_per_layer = 1;
@@ -10488,7 +10587,7 @@ static void test_nextgen_v5_alloc_and_guards() {
         CHECK_TRUE(sp.est_vram_gib <= 20.0 + 1e-6);
         CHECK_TRUE(sp.vocab_chunk_tokens >= 8 && sp.vocab_chunk_tokens <= 512);
     }
-    printf("  PASS: nextgen_v5 (AIT5V CPU+scale, Global Allocator, 25x Spike Cap, Sqrt Shrink, True Full-Vocab Guard)\n");
+    printf("  PASS: nextgen_v5 (AIT5V+AIT4V CPU+scale, Global Allocator, 25x Spike Cap, Sqrt Shrink, True Full-Vocab Guard)\n");
 #undef CHECK_TRUE
 }
 

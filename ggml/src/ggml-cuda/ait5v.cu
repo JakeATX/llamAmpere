@@ -9,6 +9,7 @@
 // =================================================================================================
 
 #include "ait5v.cuh"
+#include "ait4v.cuh"
 #include "ait5v-glu.cuh"
 #include "ait5v-igemm.cuh"
 #include "ggml-ait5v.h"
@@ -753,7 +754,7 @@ bool ggml_cuda_ait5v_supported(const ggml_tensor * op, int cc) {
     }
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
-    if (src0->type != GGML_TYPE_AIT5V_U2_512 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+    if (!ggml_is_aitv(src0->type) || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
     if ((src0->ne[0] % AIT5V_BLOCK_K) != 0 || (src0->ne[1] % AIT5V_SLAB_ROWS) != 0) {
@@ -843,6 +844,10 @@ void ggml_cuda_op_mul_mat_ait5v(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
+    if (src0->type == GGML_TYPE_AIT4V_U2_512) {
+        ggml_cuda_op_mul_mat_ait4v(ctx, src0, src1, dst);
+        return;
+    }
     GGML_ASSERT(src0->type == GGML_TYPE_AIT5V_U2_512);
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     const int64_t K = src0->ne[0];
@@ -879,6 +884,10 @@ void ggml_cuda_op_mul_mat_id_ait5v(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_AIT4V_U2_512) {
+        ggml_cuda_op_mul_mat_id_ait4v(ctx, dst);
+        return;
+    }
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
     GGML_ASSERT(src0->type == GGML_TYPE_AIT5V_U2_512);

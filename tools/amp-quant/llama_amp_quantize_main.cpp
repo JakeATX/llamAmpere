@@ -99,6 +99,7 @@ static void print_usage(const char * prog) {
            "  --no-always-on-ai8h        Opt out of --always-on-ai8h (useful to override a preset)\n"
            "  --experts-ai8h             Allow AI8H (8.25 bpw) as a surplus top rung on the MoE expert MCKP ladder (never downgrades experts below AI65NL to fund AI8H)\n"
            "  --no-ait3                  Disallow <4-bit rungs (AIT3_U2_512/AIT2_U2_512/AIF25_V3) so all tensors bottom out at 4-bit or higher\n"
+           "  --allow-ait4v              Add AIT4V_U2_512 (4.03125 bpw, K %% 512 == 0) to the MCKP and global ladders; it replaces AIT4_U2_512 at equal bytes\n"
            "  --latent-fmt <m>           Target format for detected shared MoE bottlenecks (e.g. ffn_latent_up/down): auto|ai65nl|ai8h|bf16|off (default: auto, >=6.5 bpw floor reserved before experts)\n"
            "  --expert-cache-target      Target uses runtime MoE expert caching (auto-on for <=16 GB VRAM / M5; excludes AIF35 from routed experts)\n"
            "  --quant-unobserved         Quantize unobserved non-lookup 2D/3D weights (e.g. MTP blk.40/64) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16\n"
@@ -338,7 +339,8 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT5_U:       return 0.9850;
             case GGML_TYPE_AIT4_U:
             case GGML_TYPE_AIT4_U2:
-            case GGML_TYPE_AIT4_U2_512:  return 0.9600;
+            case GGML_TYPE_AIT4_U2_512:
+            case GGML_TYPE_AIT4V_U2_512: return 0.9600;
             case GGML_TYPE_AIF35_V3:
             case GGML_TYPE_AIF35_V3_128: return 0.9450;
             case GGML_TYPE_AIT3_U:
@@ -360,7 +362,8 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIT5_U:       return 0.9920;
         case GGML_TYPE_AIT4_U:
         case GGML_TYPE_AIT4_U2:
-        case GGML_TYPE_AIT4_U2_512:  return 0.9850;
+        case GGML_TYPE_AIT4_U2_512:
+        case GGML_TYPE_AIT4V_U2_512: return 0.9850;
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128: return 0.9780;
         case GGML_TYPE_AIT3_U:
@@ -1226,6 +1229,7 @@ int main(int argc, char ** argv) {
     bool        always_on_ai8h   = false; // --always-on-ai8h
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
+    bool        allow_ait4v      = false; // --allow-ait4v
     amp::AmpLatentFormat latent_fmt = amp::AMP_LATENT_FMT_AUTO; // --latent-fmt auto|ai65nl|ai8h|bf16|off
     std::string latent_fmt_str   = "auto";
     bool        allow_exp_formats = false; // --allow-exp-formats
@@ -1423,6 +1427,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-always-on-ai8h")                        { always_on_ai8h   = false; has_always_on_ai8h   = true; }
         else if (a == "--experts-ai8h")                             experts_ai8h     = true;
         else if (a == "--no-ait3")                                  allow_ait3       = false;
+        else if (a == "--allow-ait4v")                              allow_ait4v      = true;
         else if (a == "--latent-fmt" && i + 1 < argc) {
             latent_fmt_str = argv[++i];
             if      (latent_fmt_str == "auto")   latent_fmt = amp::AMP_LATENT_FMT_AUTO;
@@ -3088,6 +3093,7 @@ int main(int argc, char ** argv) {
     aopts.always_on_ai8h       = always_on_ai8h;
     aopts.experts_ai8h         = experts_ai8h;
     aopts.allow_ait3           = allow_ait3;
+    aopts.allow_ait4v          = allow_ait4v;
     aopts.quant_unobserved     = quant_unobserved;
     aopts.protect_agentic      = protect_agentic;
     aopts.keep_routers_f32     = keep_routers_f32;
@@ -3607,7 +3613,7 @@ int main(int argc, char ** argv) {
             } else {
                 u.sens = amp::amp_floor_default_sens(amp::amp_floor_group(info.name)) * (double) u.n_params;
             }
-            const auto rungs = amp::amp_global_default_rungs(/*allow_ait5v=*/true, aopts.allow_ait3, /*allow_ai8h=*/true);
+            const auto rungs = amp::amp_global_default_rungs(/*allow_ait5v=*/true, aopts.allow_ait3, /*allow_ai8h=*/true, aopts.allow_ait4v);
             for (const auto & rg : rungs) {
                 if (amp::amp_is_type_compatible_for_shape(rg.type, K, M, E)) {
                     u.allowed_rungs.push_back(rg);
@@ -3642,6 +3648,7 @@ int main(int argc, char ** argv) {
             gopts.hilo_grid_steps            = hilo_grid_steps;
             gopts.hilo_per_expert_perm       = hilo_per_expert_perm;
             gopts.hilo_non_adjacent_pairs    = hilo_non_adjacent;
+            gopts.allow_ait4v                = aopts.allow_ait4v;
             const amp::AmpGlobalAllocResult gres = amp::amp_solve_global_lagrangian(gunits, gopts);
             if (gres.ok) {
                 for (size_t gi = 0; gi < gunits.size(); ++gi) {
@@ -4079,6 +4086,7 @@ int main(int argc, char ** argv) {
                 case GGML_TYPE_AIF35_V3_128: return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AI65NL })
                                                          : pick({ GGML_TYPE_AI65NL });
                 case GGML_TYPE_AIT4_U2_512:
+                case GGML_TYPE_AIT4V_U2_512:
                 case GGML_TYPE_AIT4_U:       return k512 ? pick({ GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL })
                                                          : pick({ GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL });
                 case GGML_TYPE_AIT5V_U2_512: return GGML_TYPE_AI65NL;
@@ -4104,6 +4112,7 @@ int main(int argc, char ** argv) {
                 case GGML_TYPE_AIT5_U:       return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
                 case GGML_TYPE_AIT4_U2_512:
+                case GGML_TYPE_AIT4V_U2_512:
                 case GGML_TYPE_AIT4_U:       return k512 ? pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
                 case GGML_TYPE_AIF35_V3:

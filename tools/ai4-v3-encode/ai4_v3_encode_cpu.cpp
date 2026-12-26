@@ -45,6 +45,8 @@ ggml_type ai4_v3_parse_type(const char * name) {
     if (strcasecmp(name, "ait5_u") == 0 || strcasecmp(name, "ait5u") == 0)             return GGML_TYPE_AIT5_U;
     if (strcasecmp(name, "ait5v_u2_512") == 0 || strcasecmp(name, "ait5vu2_512") == 0 ||
         strcasecmp(name, "ait5v") == 0)                                              return GGML_TYPE_AIT5V_U2_512;
+    if (strcasecmp(name, "ait4v_u2_512") == 0 || strcasecmp(name, "ait4vu2_512") == 0 ||
+        strcasecmp(name, "ait4v") == 0)                                              return GGML_TYPE_AIT4V_U2_512;
     if (strcasecmp(name, "ai65nl") == 0 || strcasecmp(name, "ai6.5nl") == 0)          return GGML_TYPE_AI65NL;
     if (strcasecmp(name, "ai8h") == 0)                                                return GGML_TYPE_AI8H;
     if (strcasecmp(name, "q8_0") == 0)                                                return GGML_TYPE_Q8_0;
@@ -89,6 +91,7 @@ bool ai4_v3_is_v3_type(ggml_type type) {
            type == GGML_TYPE_AIF35_V3_128 ||
            ai4_v3_is_aitk_type(type) ||
            type == GGML_TYPE_AIT5V_U2_512 ||
+           type == GGML_TYPE_AIT4V_U2_512 ||
            type == GGML_TYPE_AI65NL ||
            type == GGML_TYPE_AI8H;
 }
@@ -3461,6 +3464,13 @@ bool ai4_v3_cpu_encode_tensor_ex(
         if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
     }
+    if (type == GGML_TYPE_AIT4V_U2_512) {
+        int keep   = 1024;
+        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        if (const char * ek = std::getenv("AMP_AIT4V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+        if (const char * es = std::getenv("AMP_AIT4V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
+        return ait4v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+    }
 
     if (!ai4_v3_is_v3_type(type)) {
         const struct ggml_type_traits * tt = ggml_get_type_traits(type);
@@ -3697,7 +3707,7 @@ bool ai4_v3_cpu_encode_tensor_twosided(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type) || type == GGML_TYPE_AIT5V_U2_512) {
+    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type) || ggml_is_aitv(type)) {
         return ai4_v3_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
     }
     if (!W || !dst || M <= 0 || K <= 0 || (M % 16) != 0) return false;

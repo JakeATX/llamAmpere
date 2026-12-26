@@ -71,6 +71,7 @@ struct AmpAllocOptions {
     bool        allow_aif25        = true; // Allow 2.56 bpw AIF25_V3 on low-budget (<3.5 bpw) allocations
     bool        allow_aif35        = true; // Allow 3.56 bpw AIF35_V3 to bridge the 3.0 -> 4.0 bpw cliff
     bool        allow_ait3         = true; // Allow <4-bit rungs (AIT3_U/AIT2_U2/AIF25_V3) on the MCKP ladder (--no-ait3 sets false)
+    bool        allow_ait4v        = false; // Add AIT4V_U2_512 (4.03125 bpw) to the MCKP ladder (--allow-ait4v)
     bool        preserve_native_fp4 = false; // Keep native NVFP4/MXFP4 source tensors verbatim when true
     bool        mckp_allow_passthrough_fp4 = false; // Score native NVFP4/MXFP4 pass-through at 0.0 quantization error on the MCKP ladder
     double      expert_kld_weight  = 1000.0; // with always_on_ai8h (and !experts_ai8h): routed-expert sensitivity multiplier so always-on tensors trim AI8H->AI65NL before calibrated experts drop below AI65NL
