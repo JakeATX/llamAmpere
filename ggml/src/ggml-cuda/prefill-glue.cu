@@ -854,9 +854,9 @@ bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_te
 }
 
 bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
-        int64_t k_padded, int ds_layout, bool swizzle_iq4, const char * & q8) {
+        int64_t k_padded, int ds_layout, bool swizzle_iq4, const char * & q8, int consume_uses) {
     const auto * c = pf_find(ctx, src1, ggml_backend_cuda_context::PREFILL_ACT_MMQ, ds_layout | (swizzle_iq4 ? 0x10 : 0),
-                             n_rows, K, k_padded);
+                             n_rows, K, k_padded, consume_uses);
     if (!c) {
         return false;
     }

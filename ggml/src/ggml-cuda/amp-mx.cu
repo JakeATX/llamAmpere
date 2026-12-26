@@ -1,6 +1,7 @@
 // See amp-mx.cuh
 #include "amp-mx.cuh"
 #include "amp-mm2-kernel.cuh"
+#include "amp-mm.cuh"
 #include "amp-mm2.cuh"
 #include "ggml-defaults.h"
 #include "moe-prefill-var.cuh"
@@ -71,7 +72,7 @@ static bool amp_mx_ready(const ggml_backend_cuda_context & ctx) {
 }
 
 template <typename T, int OUT>
-static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const ggml_cuda_moe_route & r, cudaStream_t stream) {
+static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const ggml_cuda_moe_route & r, cudaStream_t stream, const int from) { // from: first kind of tile
     typedef amp_mm_experts<OUT> E;
     const int mt = (a.m + 127)/128;
     e.exps = r.exps;
@@ -79,7 +80,7 @@ static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const gg
     e.rows = r.rows;
     e.cols = r.cols;
     static_assert(AMP_MM_ROWS == 128 && amp_mm2::ROWS == 128 && AMP_MM_COLS == 64 && amp_mm2::COLS == 128, "tiles of the map");
-    for (int b = 0; b < 3; ++b) {
+    for (int b = from; b < 3; ++b) {
         e.n_tiles = r.hdr + 1 + b;
         e.tiles   = r.tiles[b];
         const dim3 grid((uint32_t) mt*r.max_tiles[b], 1, 1); // blocks beyond the tiles of the map return at once
@@ -104,12 +105,12 @@ static void amp_mx_launch(const amp_mm_args & a, amp_mm_experts<OUT> e, const gg
 }
 
 template <int OUT>
-static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const amp_mm_experts<OUT> & e, const ggml_cuda_moe_route & r, cudaStream_t stream) {
+static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const amp_mm_experts<OUT> & e, const ggml_cuda_moe_route & r, cudaStream_t stream, const int from = 0) {
     switch (type) {
-        case GGML_TYPE_Q4_K: amp_mx_launch<amp_mm_q4_k,   OUT>(a, e, r, stream); break;
-        case GGML_TYPE_Q5_K: amp_mx_launch<amp_mm_q5_k,   OUT>(a, e, r, stream); break;
-        case GGML_TYPE_Q6_K: amp_mx_launch<amp_mm2::q6_k, OUT>(a, e, r, stream); break;
-        default:             amp_mx_launch<amp_mm2::q8_0, OUT>(a, e, r, stream); break;
+        case GGML_TYPE_Q4_K: amp_mx_launch<amp_mm_q4_k,   OUT>(a, e, r, stream, from); break;
+        case GGML_TYPE_Q5_K: amp_mx_launch<amp_mm_q5_k,   OUT>(a, e, r, stream, from); break;
+        case GGML_TYPE_Q6_K: amp_mx_launch<amp_mm2::q6_k, OUT>(a, e, r, stream, from); break;
+        default:             amp_mx_launch<amp_mm2::q8_0, OUT>(a, e, r, stream, from); break;
     }
 }
 
@@ -245,13 +246,30 @@ int ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph
     const amp_mm_args a = amp_mx_args(wg, amp_mx_activation(ctx, wg, x, y), x->ne[2], (float *) gate->data);
     if (down) {
         act.alloc((size_t) (M/128)*n_act*AMP_MM_YCHUNK);
+        const bool pair = (ggml_cuda_amp_mm_pair() & 2) != 0; // the full tiles
+        if (pair) {
+            amp_mm2::pair_experts e{};
+            e.x2      = (const char *) wu->data;
+            e.act     = act.get();
+            e.op      = GGML_GLU_OP_SWIGLU;
+            e.d4      = mmq_get_q8_1_ds_layout(down->src[0]->type) == MMQ_Q8_1_DS_LAYOUT_D4;
+            e.n_tiles = r.hdr + 1;
+            e.tiles   = r.tiles[0];
+            e.exps    = r.exps;
+            e.off     = r.off;
+            e.rows    = r.rows;
+            e.cols    = r.cols;
+            e.nb2     = wg->nb[2];
+            e.n_act   = (int) n_act;
+            ggml_cuda_amp_mm_pair_experts(wg->type, a, e, (uint32_t) (M/64)*r.max_tiles[0], stream);
+        }
         const auto gate_up = [&](auto e) {
             e.nb2   = wg->nb[2];
             e.x2    = (const char *) wu->data;
             e.act   = act.get();
             e.n_act = (int) n_act;
             e.gate16 = (amp_mx_f16() & 2) != 0;
-            amp_mx_run(wg->type, a, e, r, stream);
+            amp_mx_run(wg->type, a, e, r, stream, pair ? 1 : 0);
         };
         const ggml_type td = down->src[0]->type;
         if (td == GGML_TYPE_Q6_K || td == GGML_TYPE_Q8_0) {

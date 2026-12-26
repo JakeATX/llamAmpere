@@ -179,6 +179,7 @@ template <int OUT> struct amp_mm_experts {
     static constexpr int  glu = f16 ? 0 : OUT;
     static constexpr bool d4  = OUT == AMP_MX_CHUNKS_D4;
     static constexpr bool chunks = OUT == AMP_MX_CHUNKS || d4;
+    static constexpr bool pair = false;
     const int * n_tiles;
     const int * tiles;  // [n_tiles][2]: active expert, its first column
     const int * exps;   // number of an active expert

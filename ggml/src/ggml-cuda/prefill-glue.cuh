@@ -29,7 +29,7 @@ void ggml_cuda_prefill_assert_not_skipped(const ggml_backend_cuda_context & ctx,
 bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int kf, const int8_t * & xq, const float * & xs);
 bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
-        int64_t k_padded, int ds_layout, bool swizzle_iq4, const char * & q8);
+        int64_t k_padded, int ds_layout, bool swizzle_iq4, const char * & q8, int consume_uses = 1);
 
 // An entry for the activation that the dense MMQ mat-mul mm reads. The caller fills act.y (the bytes of quantize_mmq_q8_1) before it runs mm, or drops the
 // entry with ggml_cuda_prefill_invalidate_ptr

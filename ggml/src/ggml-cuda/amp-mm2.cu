@@ -24,17 +24,21 @@ bool ggml_cuda_amp_mm8(const ggml_type type) {
     return (type == GGML_TYPE_Q8_0 && (on & 1)) || (type == GGML_TYPE_Q6_K && (on & 2));
 }
 
-bool ggml_cuda_amp_mm2_launch(const int device, const ggml_type type, amp_mm_args a, cudaStream_t stream) {
+bool ggml_cuda_amp_mm2_takes(const int device, const ggml_type type, const int64_t m, const int64_t n, const size_t nbx, const int64_t blocks) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_MM2");
         return e == nullptr || atoi(e) != 0;
     }();
-    if ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && !ggml_cuda_amp_mm8(type)) {
+    if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && !ggml_cuda_amp_mm8(type)) {
         return false;
     }
     // one block per SM: with less than four rounds over the card the last, partly filled one costs more than the larger block saves
+    return on && m >= amp_mm2::ROWS && n >= amp_mm2::COLS && nbx <= UINT32_MAX && blocks >= 4*(int64_t) ggml_cuda_info().devices[device].nsm && blocks <= INT32_MAX;
+}
+
+bool ggml_cuda_amp_mm2_launch(const int device, const ggml_type type, amp_mm_args a, cudaStream_t stream) {
     const int64_t blocks = (int64_t) ((a.m + amp_mm2::ROWS - 1)/amp_mm2::ROWS)*((a.n + amp_mm2::COLS - 1)/amp_mm2::COLS);
-    if (!on || a.m < amp_mm2::ROWS || a.n < amp_mm2::COLS || a.nbx > UINT32_MAX || blocks < 4*(int64_t) ggml_cuda_info().devices[device].nsm) {
+    if (!ggml_cuda_amp_mm2_takes(device, type, a.m, a.n, a.nbx, blocks)) {
         return false;
     }
     switch (type) {

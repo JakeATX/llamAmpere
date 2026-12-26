@@ -11,6 +11,10 @@
 //   both, after turn 3: load the first fragments of the next step (turns 2 and 3 have made them visible), so the token is not held for loads (Q4_K)
 // A group's time per step is what limits the kernel (a scheduler has two warps), so every instruction outside the products and sums counts:
 // tiles are always full (the last ones move up and compute some rows or columns twice), the copies need no conditions and few additions.
+//
+// E = pair_args: gate and up weights of a feed-forward net in one launch. A tile is 64 rows of the gate weights (warps 0 and 1 of a group) and the same 64
+// of the up weights (warps 2 and 3), so both factors of a result are ready at the same time and in the same block: nothing has to wait anywhere, no F32
+// product is written, and what goes out is act(gate)*up as the 8-bit activation of the next product. Only the addresses of rows 64 .. 127 differ in the loop.
 #include "amp-mm-kernel.cuh"
 
 namespace amp_mm2 {
@@ -56,7 +60,12 @@ AMP_MM_FN uint64_t mad(const uint32_t a, const uint32_t b, const uint64_t c) {
     return r;
 }
 
-enum { TOK = 1 /* + group */ };
+enum { TOK = 1 /* + group */, PAIR = 3 /* + group */ };
+
+// `rows` rows behind p, a row below row 64 of the tile. P: rows 64 .. 127 of the tile are rows 0 .. 63 of the second weights, dx bytes behind the first
+template <bool P> AMP_MM_FN uint64_t down(const uint32_t rows, const uint32_t nbx, const uint64_t p, const uint64_t dx) {
+    return P && rows >= 64 ? mad(rows - 64, nbx, p + dx) : mad(rows, nbx, p);
+}
 
 #if __CUDA_ARCH__ >= 800
 AMP_MM_FN void mma_s8(int (&d)[4], const uint32_t (&a)[4], const uint32_t b0, const uint32_t b1, const int (&c)[4]) {
@@ -84,20 +93,20 @@ struct q8_0 {
     static constexpr int  hdr   = 0;
     struct state {};
     AMP_MM_FN uint32_t start(const int kc) { return 136*(uint32_t) kc; }
-    AMP_MM_FN void copy(const uint32_t raw, const char * wx, const int m0, const uint32_t nbx, const int kc, const int gt) {
+    template <bool P> AMP_MM_FN void copy(const uint32_t raw, const char * wx, const uint64_t dx, const int m0, const uint32_t nbx, const int kc, const int gt) {
         const uint64_t b = (uint64_t) wx + start(kc);
         const int      r = gt >> 3, q = gt & 7;
         const uint64_t p = (mad(m0 + r, nbx, b) & ~(uint64_t) 15) + 16*q;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            amp_mm_copy16(raw + (r + 16*i)*RAW + 16*q, (const char *) mad(16*i, nbx, p));
+            amp_mm_copy16(raw + (r + 16*i)*RAW + 16*q, (const char *) down<P>(16*i, nbx, p, dx));
         }
         const int      r2 = gt >> 1, q2 = gt & 1;
         const uint64_t s  = mad(m0 + r2, nbx, b);
         if (q2 == 0 || (s & 15) > 8) { // else the last word is not needed and may lie behind the weights
             const uint64_t p2 = (s & ~(uint64_t) 15) + 128 + 16*q2;
             amp_mm_copy16(raw + r2*RAW + 128 + 16*q2, (const char *) p2);
-            amp_mm_copy16(raw + (r2 + 64)*RAW + 128 + 16*q2, (const char *) mad(64, nbx, p2));
+            amp_mm_copy16(raw + (r2 + 64)*RAW + 128 + 16*q2, (const char *) down<P>(64, nbx, p2, dx));
         }
     }
     AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane) {
@@ -128,7 +137,7 @@ struct q6_k {
     static constexpr int  hdr   = 0;
     struct state {};
     AMP_MM_FN uint32_t start(const int kc) { return 210*(uint32_t) (kc >> 1); } // the parts begin at multiples of 16 from here
-    AMP_MM_FN void copy(const uint32_t raw, const char * wx, const int m0, const uint32_t nbx, const int kc, const int gt) {
+    template <bool P> AMP_MM_FN void copy(const uint32_t raw, const char * wx, const uint64_t dx, const int m0, const uint32_t nbx, const int kc, const int gt) {
         const int      half = kc & 1;
         const uint64_t b = (uint64_t) wx + start(kc);
         const int      r = gt >> 2, q = gt & 3;
@@ -138,13 +147,13 @@ struct q6_k {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t d = raw + (r + 32*i)*RAW + 16*q;
-            amp_mm_copy16_at<0>(d,       (const char *) mad(32*i, nbx, p0));
-            amp_mm_copy16_at<0>(d + 64,  (const char *) mad(32*i, nbx, p1));
+            amp_mm_copy16_at<0>(d,       (const char *) down<P>(32*i, nbx, p0, dx));
+            amp_mm_copy16_at<0>(d + 64,  (const char *) down<P>(32*i, nbx, p1, dx));
         }
         const int      r2 = gt >> 1, q2 = gt & 1; // scales and d
         const uint64_t p2 = (mad(m0 + r2, nbx, b) & ~(uint64_t) 15) + 192 + 16*q2;
         amp_mm_copy16(raw + r2*RAW + 128 + 16*q2, (const char *) p2);
-        amp_mm_copy16(raw + (r2 + 64)*RAW + 128 + 16*q2, (const char *) mad(64, nbx, p2));
+        amp_mm_copy16(raw + (r2 + 64)*RAW + 128 + 16*q2, (const char *) down<P>(64, nbx, p2, dx));
     }
     AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane) {
         const int c = lane & 3, half = kc & 1;
@@ -183,6 +192,121 @@ struct q6_k {
     }
 };
 
+// The end of a tile of 64 gate rows (warps 0 and 1 of a group) and the same 64 up rows (2 and 3): act(gate)*up as the 8-bit activation of the next
+// product, the bytes of the activation launch (prefill-glue.cu). Warps w and w + 2 hold the two factors of 32 rows x 64 columns; each hands over half
+// of the columns and finishes the other half. y0, y1: the shared memory of the group's columns, free after its last product
+struct pair_args {
+    static constexpr bool ids = false, f16 = false, chunks = false, pair = true;
+    static constexpr int  glu = 0;
+    const char * x2;  // the up weights, a.x: the gate weights
+    char *       act; // [K/128][n] chunks
+    int          op;
+    bool         d4;  // F32 scales without sums instead of F16 scales with d*sum
+};
+struct pair_experts : pair_args { // the same for the columns of an expert, see amp_mm_experts; act: chunks [m/128][n_act]
+    static constexpr bool ids = true;
+    const int * n_tiles;
+    const int * tiles;
+    const int * exps;
+    const int * off;
+    const int * rows;
+    const int * cols;
+    int64_t     nb2;
+    int         n_act;
+};
+AMP_MM_FN float pair_act(const int op, const float g) {
+    if (op == 2) {
+        return g/(1.0f + expf(-g));
+    }
+    if (op == 1) {
+        return 0.5f*g*(1.0f + tanhf(0.79788456080286535587989211986876f*g*(1.0f + 0.044715f*g*g)));
+    }
+    return fmaxf(g, 0.0f);
+}
+template <typename E>
+AMP_MM_FN void pair_out(const float (&sum)[2][8][4], const amp_mm_args & a, const E & e, char * const y0, char * const y1, const int bar, const int w,
+                        const int c0, const int m0, const int n0, const int * const co, const int nc) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+    const int up = w >> 1, r = m0 + 32*(w & 1);
+    float4 * const out = (float4 *) (up ? y1 : y0) + 256*(w & 1) + lane;
+    const float4 * const in = (const float4 *) (up ? y0 : y1) + 256*(w & 1) + lane;
+    float o[4][2][4]; // mine
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const float (&s0)[4] = sum[t][j], (&s1)[4] = sum[t][4 + j];
+            out[32*(2*j + t)] = up ? make_float4(s0[0], s0[1], s0[2], s0[3]) : make_float4(s1[0], s1[1], s1[2], s1[3]);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                o[j][t][l] = up ? s1[l] : s0[l];
+            }
+        }
+    }
+    bar_sync(bar, 128);
+    float4 f[4][2];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        f[i >> 1][i & 1] = in[32*i];
+    }
+    bar_sync(bar, 128);
+    char * const buf = y0 + 1024*w; // [column][32]
+    const int    c1  = c0 + 32*up; // my first column
+    size_t chunk;
+    if constexpr (E::ids) {
+        chunk = (size_t) (r >> 7)*e.n_act;
+    } else {
+        chunk = (size_t) (r >> 7)*a.n + n0 + c1;
+    }
+    char * const dst = e.act + chunk*AMP_MM_YCHUNK;
+    const auto   at  = [&](const int c) { // chunk of column c1 + c
+        if constexpr (E::ids) {
+            return dst + (size_t) co[min(c1 + c, nc - 1)]*AMP_MM_YCHUNK; // columns behind the last one hold the same as it
+        } else {
+            return dst + c*AMP_MM_YCHUNK;
+        }
+    };
+    const int part = (r >> 5) & 3;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int l1 = 0; l1 < 2; ++l1) {
+            const float p[4] = { l1 ? f[j][0].y : f[j][0].x, l1 ? f[j][0].w : f[j][0].z, l1 ? f[j][1].y : f[j][1].x, l1 ? f[j][1].w : f[j][1].z };
+            float v[4], am = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float m = o[j][i >> 1][2*(i & 1) + l1];
+                v[i] = pair_act(e.op, up ? p[i] : m)*(up ? m : p[i]);
+                am = fmaxf(am, fabsf(v[i]));
+            }
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+            const float id = am > 0.0f ? 127.0f/am : 0.0f;
+            const float d  = am > 0.0f ? 1.0f/id : 0.0f;
+            const int   cc = 8*j + 2*q + l1;
+            int n = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = (int) roundf(v[i]*id);
+                n += k;
+                buf[32*cc + g + 8*i] = (char) k;
+            }
+            n += __shfl_xor_sync(0xffffffffu, n, 16);
+            n += __shfl_xor_sync(0xffffffffu, n, 8);
+            n += __shfl_xor_sync(0xffffffffu, n, 4);
+            if (g == 0) {
+                *(uint32_t *) (at(cc) + 4*part) = e.d4 ? __float_as_uint(d) : amp_mm_h2u(d, d*(float) n);
+            }
+        }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int p = lane + 32*i;
+        *(uint4 *) (at(p >> 1) + 16 + 32*part + 16*(p & 1)) = *(const uint4 *) (buf + 16*p);
+    }
+}
 template <typename T, typename E>
 __launch_bounds__(NT, 1)
 static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, a.n >= COLS or E::ids
@@ -190,7 +314,9 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
     smem<T> & S = *reinterpret_cast<smem<T> *>(mem);
     smem_ids<T> & I = *reinterpret_cast<smem_ids<T> *>(mem); // E::ids only
     const int nk   = a.K/128;
-    const int mt   = (a.m + ROWS - 1)/ROWS;
+    constexpr bool P = E::pair;
+    constexpr int  RT = P ? ROWS/2 : ROWS; // rows of the result per tile
+    const int mt   = (a.m + RT - 1)/RT;
     int m0, n0 = 0;
     int nc = COLS;           // E::ids: columns of the tile, the others repeat the last one
     const char * wx = a.x;
@@ -201,7 +327,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         }
         const int ex = e.tiles[2*ti];
         const int o  = e.off[ex] + e.tiles[2*ti + 1];
-        m0  = min((int) (blockIdx.x % mt)*ROWS, a.m - ROWS);
+        m0  = min((int) (blockIdx.x % mt)*RT, a.m - RT);
         nc  = min(e.off[ex + 1] - o, COLS);
         wx += (size_t) e.exps[ex]*e.nb2;
         if (threadIdx.x < COLS) {
@@ -216,7 +342,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         const int pan = bid/(mt*a.panel);
         const int pw  = min(a.panel, nt - pan*a.panel);
         const int in  = bid - pan*mt*a.panel;
-        m0 = min((in/pw)*ROWS, a.m - ROWS);
+        m0 = min((in/pw)*RT, a.m - RT);
         n0 = min((pan*a.panel + in%pw)*COLS, a.n - COLS);
     }
     const int tid  = threadIdx.x;
@@ -224,12 +350,16 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
     const int grp  = tid >> 7, w = (tid >> 5) & 3, gt = tid & 127;
     const int g    = lane >> 2, q = lane & 3; // fragment layout of m16n8k*: rows g and g + 8, columns 2q and 2q + 1
     const uint32_t nbx = (uint32_t) a.nbx;
+    uint64_t dx = 0;
+    if constexpr (P) {
+        dx = (uint64_t) (e.x2 - a.x);
+    }
 
     // neighbouring threads copy neighbouring bytes
     const int r0 = gt >> 2, piece = 16*(gt & 3);
     auto copy_w = [&](const int kc) { // rows r0 + 32 i, group 0
         if constexpr (T::conv) {
-            T::copy((uint32_t) __cvta_generic_to_shared(S.raw[0]), wx, m0, nbx, kc, gt);
+            T::template copy<P>((uint32_t) __cvta_generic_to_shared(S.raw[0]), wx, dx, m0, nbx, kc, gt);
             amp_mm_commit();
         } else {
         const int      half = kc & 1, sp = (kc >> 1) & 1;
@@ -238,12 +368,12 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         if (!half) {
             const uint32_t h = (uint32_t) __cvta_generic_to_shared(S.h[sp][0]);
             if constexpr (T::hdr == 16) { // one row per thread
-                amp_mm_copy16(h + 16*gt, (const char *) mad(m0 + gt, nbx, b));
+                amp_mm_copy16(h + 16*gt, (const char *) (P && gt >= 64 ? mad(m0 + gt - 64, nbx, b + dx) : mad(m0 + gt, nbx, b)));
             } else {
                 if ((gt & 3) < T::hdr/16) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        amp_mm_copy16(h + (r0 + 32*i)*T::hdr + piece, (const char *) mad(32*i, nbx, p + piece));
+                        amp_mm_copy16(h + (r0 + 32*i)*T::hdr + piece, (const char *) down<P>(32*i, nbx, p + piece, dx));
                     }
                 }
             }
@@ -251,9 +381,9 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         const uint32_t x = (uint32_t) __cvta_generic_to_shared(S.x[kc % ST][0]) + r0*XP + piece;
         const uint64_t s = p + (uint32_t) (piece + 64*half);
         amp_mm_copy16_at<T::hdr>(x - T::hdr, (const char *) s);
-        amp_mm_copy16_at<T::hdr>(x - T::hdr + 32*XP, (const char *) mad(32, nbx, s));
-        amp_mm_copy16_at<T::hdr>(x - T::hdr + 64*XP, (const char *) mad(64, nbx, s));
-        amp_mm_copy16_at<T::hdr>(x - T::hdr + 96*XP, (const char *) mad(96, nbx, s));
+        amp_mm_copy16_at<T::hdr>(x - T::hdr + 32*XP, (const char *) down<P>(32, nbx, s, dx));
+        amp_mm_copy16_at<T::hdr>(x - T::hdr + 64*XP, (const char *) down<P>(64, nbx, s, dx));
+        amp_mm_copy16_at<T::hdr>(x - T::hdr + 96*XP, (const char *) down<P>(96, nbx, s, dx));
         amp_mm_commit();
         }
     };
@@ -262,7 +392,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int r = (tid >> 2) + 64*i;
-                T::convert(S.x[kc % ST][r], S.raw[r], ((uint32_t) (uint64_t) wx + (uint32_t) (m0 + r)*nbx + T::start(kc)) & 15, kc, lane);
+                T::convert(S.x[kc % ST][r], S.raw[r], ((uint32_t) (uint64_t) wx + (P && i ? (uint32_t) dx + (uint32_t) (m0 + r - 64)*nbx : (uint32_t) (m0 + r)*nbx) + T::start(kc)) & 15, kc, lane);
             }
         }
     };
@@ -547,6 +677,10 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
                 return;
             }
         }
+        if constexpr (P) {
+            pair_out(sum, a, e, S.y[0][64*grp], S.y[1][64*grp], PAIR + grp, w, 64*grp, m0, n0, I.co, nc);
+            return;
+        }
         const auto put = [&](const int t) { // twice by hand: as a loop the compiler moves the sums to local memory
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -566,3 +700,6 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
 }
 
 } // namespace amp_mm2
+
+// amp-mmg.cu: gate and up weights of the experts, tiles of 64 + 64 rows by 128 columns of an expert
+void ggml_cuda_amp_mm_pair_experts(ggml_type type, const amp_mm_args & a, const amp_mm2::pair_experts & e, uint32_t blocks, cudaStream_t stream);

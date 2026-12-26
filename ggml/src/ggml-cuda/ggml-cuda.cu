@@ -5,6 +5,7 @@
 #include "qsa-resident.cuh"
 #include "ggml-cuda-kv-stream-testing.h"
 #include "moe-devsort.cuh"
+#include "amp-mm.cuh"
 #include "amp-q8s.cuh"
 #include "ggml-inksj.h"
 #include "amp-sj.cuh"
@@ -24645,6 +24646,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            // [AMP_MM_PAIR] prompt: gate, up and the GLU in one launch that writes the 8-bit activation of the mat-mul behind them, which runs here as well
+            if (op == GGML_OP_MUL_MAT && glu->ne[1] > 64 && cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                    ggml_cuda_prefill_mm_reads_act(*cuda_ctx, up) && ggml_cuda_prefill_mm_reads_act(*cuda_ctx, gate) &&
+                    ggml_cuda_amp_plain_weight(up->src[0]) && ggml_cuda_amp_plain_weight(gate->src[0])) {
+                const int j = ggml_cuda_prefill_glu_reader(*cuda_ctx, cgraph, i + 2);
+                if (j != 0 && ggml_cuda_amp_mm_pair_try(*cuda_ctx, gate, up, glu, cgraph->nodes[j])) {
+                    ggml_cuda_prefill_mm_with_act(*cuda_ctx, cgraph->nodes[j]);
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = j - i + 1;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
