@@ -13,17 +13,12 @@ struct ggml_cuda_amp_fa_records {
     const char *    body; // of the first of these heads
     const int32_t * desc;
     int64_t         n_kv;
-    // set: the kernel takes the other cells from the q8_0 rows of the cache (two heads each), K and V only give the shape
-    const char *    k, * v;
-    size_t          k_row, k_head, v_row, v_head; // bytes from cell to cell, from pair to pair
 };
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr, const ggml_cuda_amp_fa_records * rec = nullptr);
 
-// Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more; default 0. 8 = the cells that
-// are not sealed are not written out either, if the cache has them in q8_0.
+// Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more; default 0.
 // Needs GGML_CUDA_AMP_SJP_FUSE
 bool ggml_cuda_amp_fa_rec_on(int device, int64_t T);
-bool ggml_cuda_amp_fa_raw_on();
 
 // Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, 0 = the default of 96. The tiles of 128
 // rows then hold the tokens of all these heads one head after the other (amp-fa-few.cu), so that they are full and K and V are read as many times less.

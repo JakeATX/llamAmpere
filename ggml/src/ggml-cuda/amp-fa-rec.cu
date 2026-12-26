@@ -6,20 +6,15 @@
 
 using namespace amp_fa;
 
-template <int SUMS, int FEW, int REC>
-static void launch_as(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
-    static bool raised[GGML_CUDA_MAX_DEVICES] = {};
-    if (!raised[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<128, SUMS, true, FEW, REC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<128>::bytes));
-        raised[ctx.device] = true;
-    }
-    amp_fa_prompt<128, SUMS, true, FEW, REC><<<grid, NT, smem<128>::bytes, ctx.stream()>>>(a);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 template <int SUMS, int FEW>
 static void launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
-    a.raw ? launch_as<SUMS, FEW, 2>(ctx, a, grid) : launch_as<SUMS, FEW, 1>(ctx, a, grid);
+    static bool raised[GGML_CUDA_MAX_DEVICES] = {};
+    if (!raised[ctx.device]) {
+        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<128, SUMS, true, FEW, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<128>::bytes));
+        raised[ctx.device] = true;
+    }
+    amp_fa_prompt<128, SUMS, true, FEW, true><<<grid, NT, smem<128>::bytes, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_amp_fa_rec_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int sums, const dim3 grid) {
@@ -34,6 +29,6 @@ void ggml_cuda_amp_fa_rec_launch(ggml_backend_cuda_context & ctx, const amp_fa_a
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_FA_REC] prompt attention reads the records%s of an SJ-KVaRN 4/4 cache itself (%d tokens, %d cells); GGML_CUDA_AMP_FA_REC=0 turns it off\n", a.raw ? " and rows" : "", a.n_q, a.n_kv);
+        GGML_LOG_WARN("[AMP_FA_REC] prompt attention reads the records of an SJ-KVaRN 4/4 cache itself (%d tokens, %d cells); GGML_CUDA_AMP_FA_REC=0 turns it off\n", a.n_q, a.n_kv);
     }
 }

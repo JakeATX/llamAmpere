@@ -45,10 +45,9 @@ struct amp_fa_args {
     amp_sjp_row     in;
     // FEW: the rows of the heads that read the same K and V follow each other, few_rows (a multiple of 8) for each head, in few_tiles tiles of 128
     int             few_rows, few_tiles, few_heads;
-    // REC: the sealed cells of that cache are read from its records (amp-fa-rec.cuh), K and V hold the others. raw: K and V are the q8_0 rows of the cache itself
+    // REC: the sealed cells of that cache are read from its records (amp-fa-rec.cuh), K and V hold the others
     const char    * body;
     const int32_t * desc;
-    bool            raw;
 };
 
 namespace amp_fa {
@@ -125,8 +124,7 @@ static __device__ __forceinline__ amp_fa_place place(const amp_fa_args & a, cons
     return { hkv*a.gqa + e, hkv, at - e*a.few_rows - row, e < a.gqa ? a.n_q : 0 };
 }
 // FEW: 0 = a tile begins with a head, 1 = a warp has rows of one head, 2 = 8 rows of each of two places
-// REC: 1 = K and V are F16 rows of the cells that are not sealed, 2 = the q8_0 rows of the cache, a pair of heads each
-template <int D, int SUMS, bool SJ = false, int FEW = 0, int REC = 0>
+template <int D, int SUMS, bool SJ = false, int FEW = 0, bool REC = false>
 __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using M = smem<D>;
@@ -181,9 +179,6 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if constexpr (REC) {
             if (j >= 0 && kc.has(j)) {
                 x.load(kc, v, j, warp, lane);
-            } else if (REC == 2 && j >= 0) {
-                const size_t nb1 = v ? a.v_nb1 : a.k_nb1;
-                x.load_rows((v ? a.V : a.K) + (size_t) (hkv >> 1)*(v ? a.v_nb2 : a.k_nb2) + kc.row(j)*nb1, nb1, kc.side, warp, lane);
             }
         }
     };
@@ -191,10 +186,6 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
         if constexpr (REC) {
             if (j >= 0 && kc.has(j)) {
                 x.put(v, mem + M::k + slot, M::k_row, warp, lane);
-            } else if (REC == 2) {
-                if (j >= 0) {
-                    x.put_rows(mem + M::k + slot, M::k_row, kc.end - j*BN, warp, lane);
-                }
             } else if (j >= 0 && copy) {
                 load(slot, v, kc.rest(j));
             }

@@ -336,9 +336,6 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         apart(dst->src[6]->data, ggml_nbytes(dst->src[6])) && apart(raw->x->data, ggml_nbytes(raw->x));
     // it may take the sealed cells from the records: then only the others are written out, into the pool
     const bool rec = one && basis128 && ggml_cuda_amp_fa_rec_on(ctx.device, T) && (uintptr_t) body % 16 == 0;
-    // or not even those (the first cells and the ring are whole key tiles, llama_kv_cache::ubloan_geom_cap)
-    const bool rows = rec && ggml_cuda_amp_fa_raw_on() && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
-        ((uintptr_t) K->data | K->nb[1] | K->nb[2] | (uintptr_t) V->data | V->nb[1] | V->nb[2]) % 4 == 0;
     const int  n_rows = rec ? (int) std::min<int64_t>(n_kv, GGML_PAD(K->ne[1], 64)) : n_kv;
 
     // K/V of G packed heads at a time (2G 128-wide planes, n_kv KiB per packed head for K + V): the generic route's
@@ -448,7 +445,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const int Gc = std::min(G, P - hp0);
         const int h0 = 2*g*hp0;
         const int Hg = 2*g*Gc;
-        const auto expand = [&] {
+        if (!direct) {
             const ggml_cuda_kernel_launch_params lp(dim3(n_rows/16, Gc, 1), dim3(32, 8, 1), 2*16*128*sizeof(half2), stream);
             ggml_cuda_kernel_launch(rec ? k_ink_sj_d128_expand<true, false, true> : basis128 ? k_ink_sj_d128_expand<true, false> :
                 kunrot ? k_ink_sj_d128_expand<true, true> : k_ink_sj_d128_expand<false, true>, lp,
@@ -456,9 +453,6 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2], (half2 *) Ks, (half2 *) Vs, n_rows, hp0,
                 (const char *) mask->data, mask->nb[1], T);
             CUDA_CHECK(cudaGetLastError());
-        };
-        if (!direct && !rows) {
-            expand();
         }
 
         // D = 128 attention over the group's q heads: q head h0 + 2g*i + half*g + c reads KV plane 2i + half (GQA g)
@@ -521,8 +515,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             if (fuse < 2) {
                 in.x = nullptr;
             }
-            const ggml_cuda_amp_fa_records records = { body + (size_t) hp0*ggml_sj_kvarn_rec_bytes(256, 128, 4, 4), (const int32_t *) dst->src[6]->data, n_kv,
-                rows ? (const char *) K->data + (size_t) hp0*K->nb[2] : nullptr, rows ? (const char *) V->data + (size_t) hp0*V->nb[2] : nullptr, K->nb[1], K->nb[2], V->nb[1], V->nb[2] };
+            const ggml_cuda_amp_fa_records records = { body + (size_t) hp0*ggml_sj_kvarn_rec_bytes(256, 128, 4, 4), (const int32_t *) dst->src[6]->data, n_kv };
             fused = ggml_cuda_amp_fa_try(ctx, &o, &in, rec ? &records : nullptr);
             if (!fused && rec) {
                 GGML_ASSERT(hp0 == 0);

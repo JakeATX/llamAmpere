@@ -16,7 +16,6 @@ struct rec_cache { // one head of a cache
     const int32_t * table;
     size_t          stride;
     int             side, first, last; // half of the pair, key tiles [first, last) lie in records
-    int             cap, end;          // rows of the ring behind the first cells, cells of the cache
     __device__ __forceinline__ rec_cache() {}
     __device__ __forceinline__ rec_cache(const char * body, const int32_t * desc, const int hkv) {
         const int size = __ldg(desc + GGML_SJKVARN_DESC_RECBYTES);
@@ -26,14 +25,10 @@ struct rec_cache { // one head of a cache
         side   = hkv & 1;
         first  = __ldg(desc + GGML_SJKVARN_DESC_S)/64;
         last   = __ldg(desc + GGML_SJKVARN_DESC_B)/64;
-        cap    = __ldg(desc + GGML_SJKVARN_DESC_CAP);
-        end    = __ldg(desc + GGML_SJKVARN_DESC_N);
     }
     __device__ __forceinline__ bool has(const int j) const { return j >= first && j < last; }
     // the other tiles come as F16 rows without the gap between them (k_ink_sj_d128_rest)
     __device__ __forceinline__ int rest(const int j) const { return j < first ? j : j - (last - first); }
-    // or from the q8_0 rows of the cache: row of the first cell of tile j. S and the ring are whole tiles
-    __device__ __forceinline__ int row(const int j) const { return j < first ? 64*j : 64*first + (64*(j - first))%cap; }
 };
 
 // a thread's share of a tile of K or V: channels 16c to 16c + 15, c = warp
@@ -72,42 +67,6 @@ struct rec_tile {
             if (v) {
                 z[n] = __ldg((const uint16_t *) (rec + vz) + at + 8*n);
             }
-        }
-    }
-
-    // The same for a tile that is not sealed: `rows` = its first q8_0 row (256 channels, 8 blocks of 32), nb bytes from row to row. w, a, b: words of the cells 8 n + r,
-    // from a multiple of 4 on, 2 bytes early in every other block; s: scales and z: the last two channels then missing, of the cells 8 (2 q + n) + r
-    __device__ __forceinline__ uint32_t & word(const int n) { return n < 4 ? w[n] : n < 6 ? a[n - 4] : b[n - 6]; }
-    __device__ __forceinline__ void load_rows(const char * rows, const size_t nb, const int side, const int warp, const int lane) {
-        const int r = lane >> 2, q = lane & 3;
-        const char * block = rows + r*nb + 34*(4*side + (warp >> 1)), * at = block + 2 + 16*(warp & 1);
-        const char * p = at + 4*q - ((warp & 2) ? 0 : 2);
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            word(n) = __ldg((const uint32_t *) (p + 8*n*nb));
-        }
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            s[n] = __ldg((const uint16_t *) (block + 8*(2*q + n)*nb));
-            z[n] = __ldg((const uint16_t *) (at + 14 + 8*(2*q + n)*nb));
-        }
-    }
-    // visible: cells of the tile in front of the end of the cache, the others become zeros (the mask does not hide a NaN in K)
-    __device__ __forceinline__ void put_rows(char * to, const int k_row, const int visible, const int warp, const int lane) const {
-        const int  r = lane >> 2, q = lane & 3;
-        const bool early = (warp & 2) == 0;
-        const half2 m1152 = make_half2(1152.0f, 1152.0f);
-        const int c0 = early ? (q ? 2*q - 1 : 7) : 2*q, c1 = early ? 2*q : 2*q + 1; // pairs of channels
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            const int from = 4*r + (n >> 1), cell = 8*n + r;
-            uint32_t x = const_cast<rec_tile *>(this)->word(n);
-            const uint32_t o = __shfl_sync(0xFFFFFFFFu, (uint32_t) z[n & 1], from), d = __shfl_sync(0xFFFFFFFFu, (uint32_t) s[n & 1], from);
-            x = (early && q == 0 ? (x & 0xFFFF0000u) | o : x) ^ 0x80808080u;
-            const half2 f = u2h(cell < visible ? d*0x00010001u : 0u);
-            uint32_t * row = (uint32_t *) (to + cell*k_row) + 8*warp;
-            row[c0] = h2u(__hmul2(__hsub2(u2h((x & 0xFFu) | ((x & 0xFF00u) << 8)  | 0x64006400u), m1152), f)); // 1024 + 128 + v is exact
-            row[c1] = h2u(__hmul2(__hsub2(u2h(((x >> 16) & 0xFFu) | ((x >> 8) & 0xFF0000u) | 0x64006400u), m1152), f));
         }
     }
 
