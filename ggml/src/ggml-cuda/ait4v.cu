@@ -1,9 +1,5 @@
 // =================================================================================================
 // GGML_TYPE_AIT4V_U2_512 (type 133, 4.03125 bpw) — Standalone NVIDIA Ampere (SM >= 8.0) Kernels
-//   - 16 x 512 blocks (4,128 B = 32 B FP16 scales + 2,048 B coarse + 2,048 B 2-bit planar fine)
-//   - Shares ggml_cuda_ait5v_prep_q8 activations and ggml_cuda_aitv_igemm_try prefill
-//   - Native mixed-sign Ampere mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 & dp4a.u32.s32
-//   - Zero register spills (0 B stack, 0 B local) across all kernels
 // =================================================================================================
 
 #include "ait4v.cuh"
@@ -36,10 +32,6 @@ void ggml_cuda_op_mul_mat_id_ait4v(ggml_backend_cuda_context &, ggml_tensor *) {
 
 namespace ait4v_kern {
 
-__constant__ static const uint32_t c_sign_bits[8] = {
-    0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced2a1bu,
-    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au
-};
 
 __constant__ static const uint32_t c_k0[4] = {
     AIT5V_K0_0, AIT5V_K0_1, AIT5V_K0_2, AIT5V_K0_3
@@ -213,114 +205,6 @@ static __device__ __forceinline__ void load_fine_grp(
 }
 
 #endif // __CUDA_ARCH__ >= 800
-
-// =================================================================================================
-// 1. Exact FP32 Rotated Activation Prep Kernel (H256 WHT + INT8 + exact FP32 d_x and s_x = sum*d_x)
-// =================================================================================================
-static __global__ void __launch_bounds__(128) k_ait5v_prep_q8(
-        const float * __restrict__ X,
-        int8_t * __restrict__ Xq,
-        float * __restrict__ Xd,
-        float * __restrict__ Xs,
-        int64_t N,
-        int64_t K) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t n_h256 = K >> 8;
-    const int64_t job = (int64_t) blockIdx.x * 4 + warp;
-    if (job >= N * n_h256) {
-        return;
-    }
-    const int64_t tok = job / n_h256;
-    const int64_t hb  = job % n_h256;
-
-    const float * xp = X + tok * K + (hb << 8) + (lane << 3);
-    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(xp));
-    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(xp + 4));
-
-    const uint32_t sw = c_sign_bits[lane >> 2];
-    const int sb = (lane & 3) << 3;
-    constexpr float nrm = 0.0625f;
-
-    float v[8];
-    v[0] = f0.x * (((sw >> (sb + 0)) & 1u) ? -nrm : nrm);
-    v[1] = f0.y * (((sw >> (sb + 1)) & 1u) ? -nrm : nrm);
-    v[2] = f0.z * (((sw >> (sb + 2)) & 1u) ? -nrm : nrm);
-    v[3] = f0.w * (((sw >> (sb + 3)) & 1u) ? -nrm : nrm);
-    v[4] = f1.x * (((sw >> (sb + 4)) & 1u) ? -nrm : nrm);
-    v[5] = f1.y * (((sw >> (sb + 5)) & 1u) ? -nrm : nrm);
-    v[6] = f1.z * (((sw >> (sb + 6)) & 1u) ? -nrm : nrm);
-    v[7] = f1.w * (((sw >> (sb + 7)) & 1u) ? -nrm : nrm);
-
-    // 256-point FWHT: 3 in-register stages + 5 warp-shuffle stages
-    float t0, t1;
-    // h = 1
-    t0 = v[0] + v[1]; t1 = v[0] - v[1]; v[0] = t0; v[1] = t1;
-    t0 = v[2] + v[3]; t1 = v[2] - v[3]; v[2] = t0; v[3] = t1;
-    t0 = v[4] + v[5]; t1 = v[4] - v[5]; v[4] = t0; v[5] = t1;
-    t0 = v[6] + v[7]; t1 = v[6] - v[7]; v[6] = t0; v[7] = t1;
-    // h = 2
-    t0 = v[0] + v[2]; t1 = v[0] - v[2]; v[0] = t0; v[2] = t1;
-    t0 = v[1] + v[3]; t1 = v[1] - v[3]; v[1] = t0; v[3] = t1;
-    t0 = v[4] + v[6]; t1 = v[4] - v[6]; v[4] = t0; v[6] = t1;
-    t0 = v[5] + v[7]; t1 = v[5] - v[7]; v[5] = t0; v[7] = t1;
-    // h = 4
-    t0 = v[0] + v[4]; t1 = v[0] - v[4]; v[0] = t0; v[4] = t1;
-    t0 = v[1] + v[5]; t1 = v[1] - v[5]; v[1] = t0; v[5] = t1;
-    t0 = v[2] + v[6]; t1 = v[2] - v[6]; v[2] = t0; v[6] = t1;
-    t0 = v[3] + v[7]; t1 = v[3] - v[7]; v[3] = t0; v[7] = t1;
-
-#pragma unroll
-    for (int mask = 1; mask <= 16; mask <<= 1) {
-        const bool hi = (lane & mask) != 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[k], mask);
-            v[k] = hi ? (o - v[k]) : (v[k] + o);
-        }
-    }
-
-    float amax = fmaxf(
-        fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
-        fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
-#pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
-    }
-
-    const float d_x   = amax * (1.0f / 127.0f);
-    const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-
-    int q[8];
-    int sum_q = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        q[k] = max(-127, min(127, __float2int_rn(v[k] * inv_s)));
-        sum_q += q[k];
-    }
-
-    const uint32_t p0 =
-          ((uint32_t)(uint8_t)(int8_t) q[0])
-        | (((uint32_t)(uint8_t)(int8_t) q[1]) << 8)
-        | (((uint32_t)(uint8_t)(int8_t) q[2]) << 16)
-        | (((uint32_t)(uint8_t)(int8_t) q[3]) << 24);
-    const uint32_t p1 =
-          ((uint32_t)(uint8_t)(int8_t) q[4])
-        | (((uint32_t)(uint8_t)(int8_t) q[5]) << 8)
-        | (((uint32_t)(uint8_t)(int8_t) q[6]) << 16)
-        | (((uint32_t)(uint8_t)(int8_t) q[7]) << 24);
-
-    *reinterpret_cast<uint2 *>(Xq + tok * K + (hb << 8) + (lane << 3)) = make_uint2(p0, p1);
-
-#pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, mask);
-    }
-    if (lane == 0) {
-        Xd[job] = d_x;
-        Xs[job] = (float) sum_q * d_x; // exact FP32 weighted sum using the exact same FP32 d_x
-    }
-}
 
 // =================================================================================================
 // 2. T=1 Decode GEMV (Dense & Direct MoE MUL_MAT_ID) - dp4a.u32.s32 + cp.async.cg double-buffered
@@ -916,9 +800,6 @@ static __global__ void __launch_bounds__(256, 2) k_aitv_prefill_imma(
 #endif
 }
 
-} // namespace ait4v_kern
-
-namespace ait4v_kern {
 
 // Smallest shared memory carveout that keeps the kernel's maximum CTAs/SM, set once per kernel and device. The rest of
 // the 128 KiB stays L1 for the __ldg activation / scale reads. The driver rounds the percentage up to the next supported
