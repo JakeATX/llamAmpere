@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
+#include "ggml-fa-mask.h"
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
 #include "ggml-backend-bookkeep.h"
@@ -3355,8 +3356,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
-                            if (src->op == GGML_OP_NONE) { // hints on an input (ggml_kq_mask_set_window) are for the backend that reads the copy
-                                memcpy(tensor_copy->op_params, src->op_params, sizeof(tensor_copy->op_params));
+                            if (ggml_kq_mask_is_window(src)) { // a copy has no op_params, and this mark is for the backend that reads it
+                                ggml_kq_mask_set_window(tensor_copy);
                             }
                             // fork: arena expert planes use a host stride; device copies are packed.
                             if (sched->callback_copy && is_exps_weight &&
