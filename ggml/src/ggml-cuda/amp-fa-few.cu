@@ -1,0 +1,41 @@
+// See amp-fa.cuh: prompt attention of 9 to 64 tokens, the tiles of amp-fa-kernel.cuh hold the rows of several heads
+#include "amp-fa.cuh"
+#include "amp-fa-kernel.cuh"
+#include "ggml-defaults.h"
+
+#include <cstdlib>
+
+using namespace amp_fa;
+
+int ggml_cuda_amp_fa_few() {
+    static const int from = [] {
+        const char * e = getenv("GGML_CUDA_AMP_FA_FEW"); // off until measured
+        return e && atoi(e) > 0 && !ggml_defaults_legacy() ? (atoi(e) < 9 ? 9 : atoi(e)) : 0;
+    }();
+    return from;
+}
+
+template <int D, int SUMS, bool SJ>
+static void launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
+    static bool raised[GGML_CUDA_MAX_DEVICES] = {};
+    if (!raised[ctx.device]) {
+        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D, SUMS, SJ, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
+        raised[ctx.device] = true;
+    }
+    amp_fa_prompt<D, SUMS, SJ, true><<<grid, NT, smem<D>::bytes, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_amp_fa_few_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int D, const int sums, const dim3 grid) {
+    switch (D + (sums != 0) + 2*a.sj) {
+        case 64:  launch<64,  0, false>(ctx, a, grid); break;
+        case 65:  launch<64,  1, false>(ctx, a, grid); break;
+        case 128: launch<128, 0, false>(ctx, a, grid); break;
+        case 129: launch<128, 1, false>(ctx, a, grid); break;
+        case 130: launch<128, 0, true >(ctx, a, grid); break;
+        case 131: launch<128, 1, true >(ctx, a, grid); break;
+        case 256: launch<256, 0, false>(ctx, a, grid); break;
+        case 257: launch<256, 1, false>(ctx, a, grid); break;
+        default:  GGML_ABORT("amp-fa-few: head size %d", D);
+    }
+}

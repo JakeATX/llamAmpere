@@ -4,6 +4,7 @@
 // the padding again; behind it the padding comes back, then the rotation back and the join of the halves. One launch for each end instead.
 // GGML_CUDA_AMP_SJP=0 (or GGML_CUDA_AMP_SJ=0, LLAMA_DEFAULTS=legacy): the nodes one by one.
 #include "common.cuh"
+#include "amp-fa.cuh"
 
 struct ggml_cuda_amp_sjp_run {
     const ggml_tensor * fa;   // the attention node of the 256-wide pairs; its queries and its result are never written
@@ -40,6 +41,11 @@ bool ggml_cuda_amp_sjp_wide_on(int device);
 bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, int n); // n = 1 or 2; false: nothing launched
 
 bool ggml_cuda_amp_sjp_on(int device);
+bool ggml_cuda_amp_sj_many_pairs(); // amp-sj-many.cuh
+// Batches of T tokens that go this way: 128 and more, with GGML_CUDA_AMP_FA_FEW (amp-fa.cuh) also fewer if one read of the records (amp-sj-many.cuh) does not take them
+static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) {
+    return T >= 128 || (ggml_cuda_amp_fa_few_takes(T, gqa) && !(ggml_cuda_amp_sj_many_pairs() && T*gqa <= 128));
+}
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
 
 // Prompts, both ends inside the attention launch (amp-fa.cuh) instead of launches of their own. GGML_CUDA_AMP_SJP_FUSE: 1 = the result is rotated back there,

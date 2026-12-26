@@ -22670,7 +22670,7 @@ static const ggml_tensor * ggml_cuda_amp_sjp_norm(const ggml_tensor * mul, const
     return norm;
 }
 
-static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml_cuda_amp_sj_match & m, const bool with_norm) {
+static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml_cuda_amp_sj_match & m, const int device) {
     constexpr int64_t D = 128;
     constexpr size_t  F = sizeof(float);
     ggml_tensor * out = cgraph->nodes[last];
@@ -22770,7 +22770,8 @@ static bool ggml_cuda_amp_sj_at(const ggml_cgraph * cgraph, const int last, ggml
     m.run.T     = T/users;
     m.run.users = users;
     std::copy(std::begin(fa[0]), std::end(fa[0]), std::begin(m.run.fa));
-    if (T >= 128 && users == 1 && !split) {
+    if (users == 1 && !split && ggml_cuda_amp_sjp_prompt(T, g)) {
+        const bool with_norm = ggml_cuda_amp_sjp_norm_on(device, T);
         m.prompt = { fa[0][0], q, nullptr, nullptr, out, (int) H, (int) T };
         const ggml_tensor * rope = ggml_cuda_amp_sj_root(q);
         const ggml_tensor * mul  = rope->op == GGML_OP_ROPE ? ggml_cuda_amp_sj_root(rope->src[0]) : nullptr;
@@ -22847,12 +22848,12 @@ static bool ggml_cuda_amp_sj_nodes(const ggml_cgraph * cgraph, const int last, c
 
 // Before allocation: the queries of an SJ-KVaRN decode step are packed and rotated in front of the cache writes, the attention stands behind them. The
 // packing moves down to the attention, so that one launch can do all of it, and the raw queries keep their memory until that launch is over
-static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params, const bool with_norm) {
+static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params, const int device) {
     for (int last = 0; last < cgraph->n_nodes; ++last) {
         ggml_cuda_amp_sj_match m{};
         int first;
         std::vector<bool> mine;
-        if (cgraph->nodes[last]->op != GGML_OP_CONCAT || !ggml_cuda_amp_sj_at(cgraph, last, m, with_norm) || !ggml_cuda_amp_sj_nodes(cgraph, last, m, first, mine)) {
+        if (cgraph->nodes[last]->op != GGML_OP_CONCAT || !ggml_cuda_amp_sj_at(cgraph, last, m, device) || !ggml_cuda_amp_sj_nodes(cgraph, last, m, first, mine)) {
             continue;
         }
         const ggml_tensor * q = ggml_cuda_amp_sj_root(m.prompt.fa ? m.prompt.x : m.run.q);
@@ -23161,7 +23162,7 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
     for (const int end = std::min(cgraph->n_nodes, i + 48 + 32*GGML_CUDA_AMP_SJ_USERS); last < end; ++last) {
         if (cgraph->nodes[last]->op == GGML_OP_CONCAT) {
             m     = {};
-            found = ggml_cuda_amp_sj_at(cgraph, last, m, ggml_cuda_amp_sjp_norm_on(ctx.device, 128));
+            found = ggml_cuda_amp_sj_at(cgraph, last, m, ctx.device);
             if (found) {
                 break;
             }
@@ -29238,7 +29239,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_amp_gated_reorder(cgraph);
     }
     if (!disable_fusion && ggml_cuda_amp_sj_on(cuda_ctx->device) && !(getenv("GGML_CUDA_GRAPH_OPT") && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1)) {
-        ggml_cuda_amp_sj_reorder(cgraph, params, ggml_cuda_amp_sjp_norm_on(cuda_ctx->device, 128));
+        ggml_cuda_amp_sj_reorder(cgraph, params, cuda_ctx->device);
         if (ggml_cuda_amp_sj_wide_on(cuda_ctx->device)) {
             ggml_cuda_amp_sj_wide_keep(cgraph, params);
         }

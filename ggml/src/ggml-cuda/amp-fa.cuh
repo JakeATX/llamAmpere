@@ -10,6 +10,24 @@ struct amp_sjp_row;
 // their norm and rotations done where they are loaded. Q only gives the shape then
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr);
 
+// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, 0 = the default of 96. Up to 64 tokens
+// a tile of 128 rows then holds 2, 4 or 8 query heads of the same KV head (amp-fa-few.cu), so that it is full and K and V are read as many times less.
+int ggml_cuda_amp_fa_few();
+// Tokens of one head per tile (16, 32 or 64) for a batch of T tokens, 0: a tile holds one head
+static inline int ggml_cuda_amp_fa_few_rows(const int64_t T, const int64_t gqa) {
+    if (T > 64 || gqa < 2) {
+        return 0;
+    }
+    const int per = T <= 16 ? 16 : T <= 32 ? 32 : 64;
+    const int64_t tiles = (gqa*per + 127)/128;
+    return 5*gqa*T >= 2*tiles*128 ? per : 0; // at least 40% of the rows are tokens
+}
+// batches of 9 to 95 tokens that are worth it
+static inline bool ggml_cuda_amp_fa_few_takes(const int64_t T, const int64_t gqa) {
+    const int from = ggml_cuda_amp_fa_few();
+    return from > 0 && T >= from && (T > 64 || ggml_cuda_amp_fa_few_rows(T, gqa) > 0);
+}
+
 // prompt batches on this card may come with a mask of one bit per cell (I32) instead of F16
 bool ggml_cuda_amp_fa_mask_bits(int device);
 
