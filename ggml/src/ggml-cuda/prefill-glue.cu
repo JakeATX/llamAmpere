@@ -12,6 +12,7 @@
 #include "ai-prefill-fuse-graph.h"
 #include "ai-act-outlier.cuh"
 #include "ggml-backend-impl.h"
+#include "amp-mtn.cuh"
 #include "ggml-defaults.h"
 #include "ai4-mm.cuh"
 #include "unary.cuh"
@@ -567,6 +568,7 @@ struct pf_consumer_route {
     int  kind  = ggml_backend_cuda_context::PREFILL_ACT_NONE;
     int  param = 0;
     bool valid = false;
+    ggml_type type = GGML_TYPE_COUNT; // dense MMQ: the weights
 };
 
 static bool pf_amp_mx_on() { // GGML_CUDA_AMP_MX_NORM=0: the norm before experts with K-quant weights stays a launch of its own
@@ -690,6 +692,7 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             r.kind  = ggml_backend_cuda_context::PREFILL_ACT_MMQ;
             r.param = (int) mmq_get_q8_1_ds_layout(src0->type) | (swizzle_iq4 ? 0x10 : 0);
             r.valid = true;
+            r.type  = src0->type;
         }
     }
 #endif
@@ -1438,8 +1441,8 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
     }
     const int K = (int) mul_node->ne[0];
     const int64_t n_rows = ggml_nrows(mul_node);
-    // shared memory holds one row of float[K] (<= 96 KiB on SM 8.6); prompt rows only
-    if (K < 128 || K % 128 != 0 || K > 24576 || n_rows < 16 || ((uintptr_t) mul_node->data & 15) != 0 ||
+    // shared memory holds one row of float[K] (<= 96 KiB on SM 8.6); prompt rows only, 9 to 15 below
+    if (K < 128 || K % 128 != 0 || K > 24576 || n_rows < 9 || ((uintptr_t) mul_node->data & 15) != 0 ||
             !pf_cuda_buf(mul_node, ctx->device) || !pf_cuda_buf(x, ctx->device) || !pf_cuda_buf(w, ctx->device)) {
         return 0;
     }
@@ -1457,6 +1460,9 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
         return 0;
     }
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && mul_node->ne[2] != 1) {
+        return 0;
+    }
+    if (n_rows < 16 && !ggml_cuda_amp_mtn_takes(ctx->device, tgt.type, n_rows)) {
         return 0;
     }
     const bool has_lookahead = (look_graph != nullptr || look_skip_begin >= 0);
