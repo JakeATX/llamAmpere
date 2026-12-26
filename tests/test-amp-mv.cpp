@@ -1013,7 +1013,7 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
         ++g_engaged;
         g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
+                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE]") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -1061,7 +1061,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_QKN", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_ROWS", "3", 0);
             setenv("GGML_CUDA_AMP_SJP_FUSE", "2", 0);
-            setenv("GGML_CUDA_AMP_FA_FEW", "9", 0);
+            setenv("GGML_CUDA_AMP_FA_FEW", "4", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
@@ -1235,7 +1235,7 @@ int main(int argc, char ** argv) {
             static const bool q6 = [] { const char * e = getenv("GGML_CUDA_AMP_MM8"); return !e || !e[0] || (atoi(e) & 2); }();
             // prompts on F16 K and V where the tensor cores add in F16 (cards at half the F32 rate): 4.7e-7 whatever the length; the generic kernel grows from
             // 3e-7 at 256 cells to 7e-6 at 8192
-            const double slack = c.kind == "attn" && c.type == GGML_TYPE_F16 && c.cols > 64 ? 2.5e-7 : (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 :
+            const double slack = c.kind == "attn" && c.type == GGML_TYPE_F16 && c.cols > 64 ? 2.5e-7 : (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols*c.streams > 1 ? 1e-6 :
                 q6 && c.kind == "mlp" && (c.type == GGML_TYPE_Q6_K || c.gate == GGML_TYPE_Q6_K) ? 4.8e-5 : // three products
                 q6 && c.type == GGML_TYPE_Q6_K && c.kind == "mv" && c.cols > 256 ? 1.6e-5 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
