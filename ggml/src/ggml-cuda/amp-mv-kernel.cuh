@@ -9,7 +9,7 @@ struct amp_mv_member {
     const char *  x;         // weights
     const char *  gate;      // GLU gate weights of the same type and shape, or nullptr
     const float * bias;      // or nullptr
-    const float * gate_bias; // or nullptr
+    const float * gate_bias; // or nullptr; without a gate a second row to add
     float *       dst;
     uint32_t      nrows;
     uint32_t      blk_end;   // first block of the next member
@@ -65,7 +65,8 @@ static __global__ void amp_mv_kernel(const amp_mv_args a, const char * __restric
     if (warp == 0 && lane == 0) {
         // requested here so that the epilogue does not wait for them
         if (a.m[im].bias)             { b_up = a.m[im].bias[row]; }
-        if (glu != 0 && a.m[im].gate_bias) { b_gt = a.m[im].gate_bias[row]; }
+        if (a.m[im].gate_bias)        { b_gt = a.m[im].gate_bias[row]; }
+        if (glu == 0)                 { b_up += b_gt; }
     }
 
     const typename C::lane L = C::mk_lane(lane);
@@ -147,7 +148,8 @@ static __device__ __forceinline__ void amp_mv_rows(const amp_mv_args & a, const 
     float b_gt = 0.0f;
     if (warp == 0 && lane < R && row0 + lane < nrows) {
         if (a.m[im].bias)                  { b_up = a.m[im].bias[row0 + lane]; }
-        if (glu != 0 && a.m[im].gate_bias) { b_gt = a.m[im].gate_bias[row0 + lane]; }
+        if (a.m[im].gate_bias)             { b_gt = a.m[im].gate_bias[row0 + lane]; }
+        if (glu == 0)                      { b_up += b_gt; }
     }
 
     const typename C::lane L = C::mk_lane(lane);

@@ -22121,6 +22121,37 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
     return 2;
 }
 
+// mat-vec of one row with a bias and the residual behind it (attention output): MUL_MAT, ADD, ADD in one launch. Returns the nodes to skip after i.
+static int ggml_cuda_try_fuse_amp_mv_add2(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 1]->op != GGML_OP_ADD || cgraph->nodes[i + 2]->op != GGML_OP_ADD ||
+            !ggml_cuda_amp_mv_on(ctx.device) || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[i];
+    const ggml_tensor * sum = cgraph->nodes[i + 1];
+    ggml_tensor *       out = cgraph->nodes[i + 2];
+    const ggml_tensor * w   = mm->src[0];
+    if (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || mm->ne[1] != 1 || mm->type != GGML_TYPE_F32 || (sum->src[0] == mm) == (sum->src[1] == mm) ||
+            (out->src[0] == sum) == (out->src[1] == sum) || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) ||
+            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_cuda_amp_plain_weight(w) || !ggml_cuda_amp_mv_can(ctx, w, mm->src[1]) ||
+            !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD }, { i + 2 })) {
+        return 0;
+    }
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.x_bias    = sum->src[0] == mm ? sum->src[1] : sum->src[0];
+    fusion.gate_bias = out->src[0] == sum ? out->src[1] : out->src[0];
+    for (const ggml_tensor * t : { fusion.x_bias, fusion.gate_bias, (const ggml_tensor *) out }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, mm) || !ggml_is_contiguous(t) || !t->buffer || !ggml_backend_buffer_is_cuda(t->buffer) ||
+                (t != out && t->data != out->data && ink_overlap(t, out))) { // in place is fine: a block reads its own rows, then writes them
+            return 0;
+        }
+    }
+    if (ink_overlap(out, w) || !ggml_cuda_amp_mv_try(ctx, w, mm->src[1], out, &fusion)) {
+        return 0;
+    }
+    return 2;
+}
+
 // gate + up + SWIGLU of one row whose weights are two different K-quant types: the generic GLU fusion wants one type.
 // Returns the nodes to skip after i.
 static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -23871,6 +23902,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT) {
+        const int n_add2 = ggml_cuda_try_fuse_amp_mv_add2(*cuda_ctx, cgraph, i);
+        if (n_add2 > 0) {
+            return n_add2;
+        }
         const int n_glu = ggml_cuda_try_fuse_amp_glu(*cuda_ctx, cgraph, i);
         if (n_glu > 0) {
             return n_glu;

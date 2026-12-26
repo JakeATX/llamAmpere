@@ -244,6 +244,9 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             glu_limit   = fusion->glu_limit;
         }
         m.bias = fusion->x_bias ? (const float *) fusion->x_bias->data : nullptr;
+        if (!fusion->gate && fusion->gate_bias) {
+            m.gate_bias = (const float *) fusion->gate_bias->data;
+        }
     }
     ggml_cuda_pool_alloc<char> local(ctx.pool());
     const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type, src0->ne[0]), local, ggml_cuda_amp_pf_rows(ctx.device, src0, fusion ? fusion->gate : nullptr));
