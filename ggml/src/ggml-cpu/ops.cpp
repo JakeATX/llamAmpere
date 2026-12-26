@@ -1,7 +1,7 @@
 #include "ops.h"
 #include "ggml-inksj.h" // INKKV candidate A K-domain flag
 #include "ggml-inkrel.h"
-#include "../ggml-sjkvarn.h"
+#include "../ggml-sjkvarn-fp32.h"
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
@@ -13826,7 +13826,7 @@ void ggml_compute_forward_sj_kvarn_seal(
             return;
         }
         if (k->type == GGML_TYPE_F16) {
-            ggml_sj_kvarn::seal_group((const ggml_fp16_t *) kp, (const ggml_fp16_t *) vp, row_stride, l, iters, record, trellis_body);
+            ggml_sj_kvarn::seal_group_op((const ggml_fp16_t *) kp, (const ggml_fp16_t *) vp, row_stride, l, iters, record, trellis_body);
             return;
         }
         for (int t = 0; t < G; ++t) {
@@ -13835,7 +13835,7 @@ void ggml_compute_forward_sj_kvarn_seal(
             ggml_get_type_traits(v->type)->to_float(vp + t*v->nb[1], row.data(), D);
             ggml_fp32_to_fp16_row(row.data(), vstage.data() + t*D, D);
         }
-        ggml_sj_kvarn::seal_group(kstage.data(), vstage.data(), D, l, iters, record, trellis_body);
+        ggml_sj_kvarn::seal_group_op(kstage.data(), vstage.data(), D, l, iters, record, trellis_body);
     };
 
     if (desc == nullptr) {

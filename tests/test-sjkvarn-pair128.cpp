@@ -18,7 +18,7 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
-#include "ggml-sjkvarn.h"
+#include "ggml-sjkvarn-fp32.h"
 #include "ggml-quants.h"
 
 #include <algorithm>
@@ -117,7 +117,7 @@ int run_codec(int hkv, int n_groups, uint32_t seed) {
     for (int g = 0; g < n_groups; ++g) {
         for (int i = 0; i < P; ++i) {
             const size_t base = ((size_t) g*G*P + i)*DP;
-            ggml_sj_kvarn::seal_group(Kp.data() + base, Vp.data() + base, (size_t) P*DP, lp, 16, ref.data() + ((size_t) g*P + i)*lp.bytes);
+            ggml_sj_kvarn::seal_group_op(Kp.data() + base, Vp.data() + base, (size_t) P*DP, lp, 16, ref.data() + ((size_t) g*P + i)*lp.bytes);
         }
     }
     // the ggml op on the CPU backend
@@ -167,7 +167,7 @@ int run_codec(int hkv, int n_groups, uint32_t seed) {
                 }
             }
             std::vector<uint8_t> rec(ln.bytes);
-            ggml_sj_kvarn::seal_group(kh.data(), vh.data(), DH, ln, 16, rec.data());
+            ggml_sj_kvarn::seal_group_op(kh.data(), vh.data(), DH, ln, 16, rec.data());
             for (int t = 0; t < G; ++t) {
                 const int p = g*G + t;
                 ggml_sj_kvarn::decode_k_row(rec.data(), ln, t, row);
@@ -225,7 +225,7 @@ int run_attn(int nh, int hkv, int n_q, int n_groups, int cap, ggml_type staging,
         for (int gi = 0; gi < n_groups; ++gi) {
             for (int i = 0; i < P; ++i) {
                 const size_t base = ((size_t) (S + gi*G)*P + i)*DP;
-                ggml_sj_kvarn::seal_group(Kp.data() + base, Vp.data() + base, (size_t) P*DP, l, 16,
+                ggml_sj_kvarn::seal_group_op(Kp.data() + base, Vp.data() + base, (size_t) P*DP, l, 16,
                         body.data() + ((size_t) gi*P + i)*l.bytes);
             }
         }
@@ -428,7 +428,7 @@ void study(int hkv, float spread, uint32_t seed) {
                     }
                 }
                 std::vector<uint8_t> rec(lp.bytes);
-                ggml_sj_kvarn::seal_group(kh.data(), vh.data(), DP, lp, 16, rec.data());
+                ggml_sj_kvarn::seal_group_op(kh.data(), vh.data(), DP, lp, 16, rec.data());
                 for (int side = 0; side < 2; ++side) {
                     for (int half = 0; half < 2; ++half) {
                         const int h = 2*i + half;
@@ -456,7 +456,7 @@ void study(int hkv, float spread, uint32_t seed) {
                 for (int c = 0; c < DH; ++c) { kh[(size_t) t*DH + c] = ggml_fp32_to_fp16(a[c]); vh[(size_t) t*DH + c] = ggml_fp32_to_fp16(b[c]); }
             }
             std::vector<uint8_t> rec(ln.bytes);
-            ggml_sj_kvarn::seal_group(kh.data(), vh.data(), DH, ln, 16, rec.data());
+            ggml_sj_kvarn::seal_group_op(kh.data(), vh.data(), DH, ln, 16, rec.data());
             for (int side = 0; side < 2; ++side) {
                 double se = 0, sb = 0;
                 for (int t = 0; t < G; ++t) {

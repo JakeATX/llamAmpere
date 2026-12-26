@@ -6,7 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-quants.h"
-#include "ggml-sjkvarn.h"
+#include "ggml-sjkvarn-fp32.h"
 #include "ggml-sjkvarn-seal-keep.h"
 #include "gguf.h"
 #include "llama.h"
@@ -546,7 +546,7 @@ static int run_cuda_dump(const synth_case & sc, const char * out_path, ref_mode 
             }
             for (int g = 0; g < sc.n_groups; ++g) {
                 const int p0 = sc.S + g * sc.G;
-                ggml_sj_kvarn::seal_group(
+                ggml_sj_kvarn::seal_group_op(
                     skv.k_dec_f16.data() + (size_t) p0 * width + h * sc.D,
                     skv.v_dec_f16.data() + (size_t) p0 * width + h * sc.D,
                     width, layout, 16, rec.data(), false);
