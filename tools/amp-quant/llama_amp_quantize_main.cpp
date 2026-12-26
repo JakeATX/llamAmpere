@@ -204,7 +204,8 @@ static void print_usage(const char * prog) {
            "  --yaqa-sens-out <tsv>      Export fused single-pass sensitivity TSV alongside .ampyaqa\n"
            "  --yaqa-moe-diag / --no-yaqa-moe-diag  Collect [E,M] per-expert diag(H_out) for 3D MoE experts (default: ON)\n"
            "  --yaqa-damp-out <float>    Output-factor damping for two-sided LDLQ (default: 0.05)\n"
-           "  --yaqa-row-block <N>       Row block size (multiple of 16) for two-sided wavefront LDLQ (default: 128)\n"
+           "  --yaqa-row-block <N>       Row block size (multiple of 16) for two-sided wavefront LDLQ (default: 16; env AMP_YAQA_ROW_BLK)\n"
+           "  --diag-h-only              Use only the diagonal of the .ampcal input Hessian when encoding (ablation)\n"
            "  --yaqa-target <t>          YAQA Fisher target: full (default), ear50, sampler20\n"
            "  --yaqa-keep-cal-b[=0|1]    Keep 1M-token .ampcal input Hessian B instead of YAQA B (default: 1; =0 disables)\n"
            "  --yaqa-gdn-grad[=0|1]      Exact recurrent GDN + SSM_CONV backward in YAQA & KL polish (default: 1; =0 disables)\n"
@@ -458,6 +459,46 @@ static std::string g_expert_map_canon;   // canonical --expert-id-map text, mixe
 
 static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.1-cdb9e9d4";
 
+static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) only
+
+// Encode-time switches that change shard bytes without changing the inputs hashed below.
+static std::string shard_env_tag() {
+    std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
+    if (g_diag_h_only) t += ";diag-h-only";
+    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK" }) {
+        const char * v = std::getenv(k);
+        t += ";";
+        t += k;
+        t += "=";
+        t += v ? v : "";
+    }
+    return t;
+}
+
+// A_rho = (1 - rho) I + rho A_norm (A_norm: symmetric, mean diagonal 1), then the SwiGLU fold P^-1 A_rho P^-1
+// (W_r <- p_r W_r makes H_O[i, j] <- H_O[i, j] / (p_i p_j)). rho >= 1 leaves A_norm unmixed.
+static void make_shrunk_folded_output_factor(
+        const std::vector<double> & A_norm, int64_t M, double rho, const std::vector<float> * row_mul,
+        std::vector<double> & out) {
+    out = A_norm;
+    if (rho < 1.0) {
+        for (int64_t i = 0; i < M; ++i) {
+            double * oi = out.data() + (size_t) i * (size_t) M;
+            for (int64_t j = 0; j < M; ++j) oi[j] *= rho;
+            oi[i] += 1.0 - rho;
+        }
+    }
+    if (row_mul && (int64_t) row_mul->size() >= M) {
+        for (int64_t r = 0; r < M; ++r) {
+            const double inv_pr = ((*row_mul)[(size_t) r] != 0.0f) ? (1.0 / (double) (*row_mul)[(size_t) r]) : 1.0;
+            for (int64_t c = 0; c < M; ++c) {
+                const double inv_pc = ((*row_mul)[(size_t) c] != 0.0f) ? (1.0 / (double) (*row_mul)[(size_t) c]) : 1.0;
+                out[(size_t) r * (size_t) M + (size_t) c] *= inv_pr * inv_pc;
+            }
+        }
+    }
+}
+
 static std::array<uint8_t, 32> compute_shard_config_sha256(
         const std::array<uint8_t, 32> & model_sha,
         bool have_cal,
@@ -490,6 +531,7 @@ static std::array<uint8_t, 32> compute_shard_config_sha256(
         s.update_pod(yaqa_damp_out);
         s.update_pod(yaqa_row_block);
     }
+    s.update_str(shard_env_tag());
     const uint64_t cd_n = col_div ? (uint64_t) col_div->size() : 0u;
     const uint64_t rm_n = row_mul ? (uint64_t) row_mul->size() : 0u;
     s.update_pod(cd_n);
@@ -544,6 +586,7 @@ static std::array<uint8_t, 32> compute_bucket_shard_config_sha256(
         s.update_pod(yaqa_damp_out);
         s.update_pod(yaqa_row_block);
     }
+    s.update_str(shard_env_tag());
     const uint64_t cd_n = col_div ? (uint64_t) col_div->size() : 0u;
     const uint64_t rm_n = row_mul ? (uint64_t) row_mul->size() : 0u;
     s.update_pod(cd_n);
@@ -1325,7 +1368,8 @@ int main(int argc, char ** argv) {
     bool        has_yaqa_tokens = false;
     int32_t     yaqa_draws    = 2;
     double      yaqa_damp_out = 0.05;
-    int32_t     yaqa_row_blk  = 128;
+    int32_t     yaqa_row_blk  = 16;
+    bool        yaqa_row_blk_set = false;
     bool        enable_kl_pol = false;
     amp::AmpPolishLoss polish_loss = amp::AMP_POLISH_KL;
     int32_t     kl_steps      = 96;
@@ -1358,6 +1402,7 @@ int main(int argc, char ** argv) {
     int64_t     kl_guard_tokens = 2048;
     double      kl_vram_cap_gib = 20.0;
     double      yaqa_spike_cap  = 25.0;
+    bool        yaqa_spike_cap_set = false; // explicit --yaqa-spike-cap also sets the per-token winsorizer cap
     std::string yaqa_sens_out;
     bool        use_global_alloc = false;
     std::string global_sens_file;
@@ -1397,6 +1442,7 @@ int main(int argc, char ** argv) {
     std::string row_sens_file;
     bool        allow_cross_prec_cal = false;
     bool        no_yaqa_flag  = false;
+    std::string yaqa_only_out;
     std::string check_release_path;
     int32_t     ngl           = -1;
     int32_t     n_threads     = 0;
@@ -1621,6 +1667,7 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-cross-precision-cal")                allow_cross_prec_cal = true;
         else if (a == "--check-release" && i + 1 < argc)            check_release_path = argv[++i];
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
+        else if (a == "--yaqa-only" && i + 1 < argc)                { yaqa_only_out = argv[++i]; enable_yaqa = true; }
         else if (a == "--yaqa-level" && i + 1 < argc) {
             const std::string lv = argv[++i];
             if (lv == "token") yaqa_level = amp::AMP_YAQA_TOKEN;
@@ -1638,12 +1685,13 @@ int main(int argc, char ** argv) {
             }
             yaqa_draws = (int32_t) v;
         }
-        else if (a == "--yaqa-spike-cap" && i + 1 < argc)            yaqa_spike_cap = std::atof(argv[++i]);
+        else if (a == "--yaqa-spike-cap" && i + 1 < argc)            { yaqa_spike_cap = std::atof(argv[++i]); yaqa_spike_cap_set = true; }
         else if (a == "--yaqa-sens-out" && i + 1 < argc)             yaqa_sens_out  = argv[++i];
         else if (a == "--yaqa-moe-diag")                            yaqa_moe_diag = true;
         else if (a == "--no-yaqa-moe-diag")                         yaqa_moe_diag = false;
         else if (a == "--yaqa-damp-out" && i + 1 < argc)            yaqa_damp_out = std::atof(argv[++i]);
-        else if (a == "--yaqa-row-block" && i + 1 < argc)           yaqa_row_blk  = std::atoi(argv[++i]);
+        else if (a == "--yaqa-row-block" && i + 1 < argc)           { yaqa_row_blk = std::atoi(argv[++i]); yaqa_row_blk_set = true; }
+        else if (a == "--diag-h-only")                              g_diag_h_only = true;
         else if (a == "--yaqa-target" && i + 1 < argc) {
             const std::string yt = argv[++i];
             if (yt == "full") yaqa_target = amp::AMP_YAQA_TARGET_FULL;
@@ -1842,6 +1890,16 @@ int main(int argc, char ** argv) {
             print_usage(argv[0]);
             return 1;
         }
+    }
+    if (!yaqa_row_blk_set) {
+        if (const char * e = std::getenv("AMP_YAQA_ROW_BLK")) {
+            if (e[0]) yaqa_row_blk = std::atoi(e);
+        }
+    }
+    if (yaqa_row_blk < 16 || (yaqa_row_blk % 16) != 0) {
+        const int32_t fixed = std::max<int32_t>(16, (yaqa_row_blk / 16) * 16);
+        fprintf(stderr, "[llama-amp-quantize] WARNING: YAQA row block %d is not a positive multiple of 16; using %d\n", yaqa_row_blk, fixed);
+        yaqa_row_blk = fixed;
     }
 
     if (!check_release_path.empty()) {
@@ -2205,8 +2263,8 @@ int main(int argc, char ** argv) {
             inputs);
         if (!clash.empty()) { fprintf(stderr, "ERROR: %s\n", clash.c_str()); return 2; }
     }
-    if (model_path.empty() || (!dry_run && out_path.empty())) {
-        fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run) are required\n");
+    if (model_path.empty() || (!dry_run && yaqa_only_out.empty() && out_path.empty())) {
+        fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run / --yaqa-only) are required\n");
         print_usage(argv[0]);
         return 1;
     }
@@ -2724,11 +2782,15 @@ int main(int argc, char ** argv) {
                 cleanup_in();
                 return 2;
             }
-            if (yaqa_reader.model_sha256() != model_sha || yaqa_reader.model_file_size() != model_file_size) {
+            if (!allow_partial_cal && (yaqa_reader.model_sha256() != model_sha || yaqa_reader.model_file_size() != model_file_size)) {
                 fprintf(stderr, "ERROR: --yaqa-file '%s' was built for a different GGUF model (fingerprint mismatch)\n",
                         yaqa_path.c_str());
                 cleanup_in();
                 return 2;
+            }
+            if (allow_partial_cal && (yaqa_reader.model_sha256() != model_sha || yaqa_reader.model_file_size() != model_file_size)) {
+                printf("[llama-amp-quantize] --allow-partial-cal: matching --yaqa-file '%s' by tensor name & shape on partial GGUF\n",
+                       yaqa_path.c_str());
             }
             if ((!ple_path.empty() || yaqa_reader.version() >= amp::AMPYAQ_VERSION) &&
                 (yaqa_reader.ple_sha256() != ple_sha || yaqa_reader.ple_file_size() != ple_file_size)) {
@@ -2741,8 +2803,8 @@ int main(int argc, char ** argv) {
                    yaqa_path.c_str(), yaqa_keep_cal_b ? "ON" : "OFF");
             have_yaqa = true;
         } else {
-            const fs::path auto_yaqa_p     = model_work_dir / "auto.ampyaqa";
-            const fs::path auto_yaqa_cfg_p = model_work_dir / "auto.ampyaqa.cfg";
+            const fs::path auto_yaqa_p     = yaqa_only_out.empty() ? (model_work_dir / "auto.ampyaqa") : fs::path(yaqa_only_out);
+            const fs::path auto_yaqa_cfg_p = yaqa_only_out.empty() ? (model_work_dir / "auto.ampyaqa.cfg") : fs::path(yaqa_only_out + ".cfg");
             amp::AmpYaqaOptions yopts;
             yopts.model_path      = model_path;
             yopts.ple_path        = ple_path;
@@ -2771,6 +2833,7 @@ int main(int argc, char ** argv) {
             yopts.enable_gdn_grad = yaqa_gdn_grad;
             yopts.strict_tape     = strict_tape;
             yopts.spike_cap_mult  = yaqa_spike_cap;
+            if (yaqa_spike_cap_set) yopts.tok_cap_mult = yaqa_spike_cap;
             yopts.sens_out_path   = yaqa_sens_out;
             yopts.verbose         = verbose;
             yopts.progress_cb     = progress_cb;
@@ -2826,6 +2889,10 @@ int main(int argc, char ** argv) {
                 printf("[llama-amp-quantize] YAQA Kronecker Fisher ready: %u tensors (%u full-A, %u diag-A, %u moe-diag-A, %u zero-grad, draws=%d, keep_cal_b=%s, gdn_grad=%s) in %.1f s\n",
                        ysum.n_tensors, ysum.n_full_a, ysum.n_diag_a, ysum.n_moe_diag_a, ysum.n_zero_grad,
                        yaqa_draws, yaqa_keep_cal_b ? "ON" : "OFF", yaqa_gdn_grad ? "ON" : "OFF", ysum.elapsed_sec);
+            }
+            if (!yaqa_only_out.empty()) {
+                cleanup_in();
+                return 0;
             }
         }
     }
@@ -5191,9 +5258,12 @@ int main(int argc, char ** argv) {
             bool have_yf,
             const amp::AmpYaqaFactor & yf,
             const std::vector<double> & yaqa_A_full,
+            const std::vector<double> & yaqa_A_raw_norm,
+            double yaqa_rho,
             ai4_v3_row_hess_plan & yaqa_row_plan,
             const ai4_v3_row_hess_plan * & yaqa_row_ptr,
             double & built_row_damp,
+            double & built_row_rho,
             double & sum_sqnr_acc,
             double & min_cos_acc,
             uint64_t & tensor_esc_acc,
@@ -5210,6 +5280,13 @@ int main(int argc, char ** argv) {
         const bool slice_is_v3 = ai4_v3_is_v3_type(slice_dst_type);
         const int64_t he = cur_expert_map ? (*cur_expert_map)[(size_t) e] : e; // original expert id for every calibration lookup
         std::vector<double> H_full, h_diag;
+        // --diag-h-only replaces a full input Hessian by its diagonal right after it is read (below).
+        auto apply_diag_h_only = [&]() {
+            if (!g_diag_h_only || H_full.empty()) return;
+            h_diag.resize((size_t) K_dim);
+            for (int64_t c = 0; c < K_dim; ++c) h_diag[(size_t) c] = H_full[(size_t) c * (size_t) K_dim + (size_t) c];
+            std::vector<double>().swap(H_full);
+        };
         if (has_group_h) {
             const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(
                 cached_hess, ((E_total > 1 || cur_expert_map) ? he : -1), H_full, h_diag);
@@ -5279,13 +5356,28 @@ int main(int argc, char ** argv) {
             }
         }
 
+        apply_diag_h_only();
         if (!H_full.empty())      ++n_slices_full_h;
         else if (!h_diag.empty()) ++n_slices_diag_h;
         else                      ++n_slices_unwt;
         if (has_group_h && (!H_full.empty() || !h_diag.empty())) ++n_slice_prov[amp::AmpCalReader::slice_provenance(cached_hess, (E_total > 1 || cur_expert_map) ? he : -1)];
 
+        // SwiGLU fold row multiplier slice for this expert (W_r <- p_r W_r), if any.
+        const float * rm_slice = nullptr;
+        if (row_mul_p) {
+            const size_t rm_off = (E_total > 1 && row_mul_p->size() >= (size_t) (e + 1) * (size_t) M_dim)
+                ? ((size_t) e * (size_t) M_dim) : 0u;
+            if (rm_off + (size_t) M_dim <= row_mul_p->size()) rm_slice = row_mul_p->data() + rm_off;
+        }
+        // Fold-only row weights 1 / p_r^2, independent of YAQA, so a rung without YAQA weights keeps the fold metric.
+        // Kill switch: AMP_FOLD_ROW_W=0.
+        static const bool fold_row_w_on = [] { const char * v = getenv("AMP_FOLD_ROW_W"); return !(v && v[0] == '0'); }();
+        std::vector<float> fold_row_w;
+        if (fold_row_w_on && has_row_mul_f && rm_slice) fold_row_w = amp::amp_fold_row_weights(rm_slice, M_dim);
+
         // Build per-row diag(H_out) weights for 3D MoE experts (indexed by original expert `e`) and wide 2D diag-A tensors.
         std::vector<float> yaqa_row_w;
+        const amp::AmpOutputShrinkCfg shrink_cfg = amp::amp_output_shrink_cfg_from_env();
         if (have_yf && !yaqa_row_ptr) {
             const float * diag_src = nullptr;
             if (yf.a_is_moe_diag && (int64_t) yf.A_triu_f32.size() >= (e + 1) * M_dim) {
@@ -5293,13 +5385,15 @@ int main(int argc, char ** argv) {
             } else if (E_total == 1 && yf.a_is_diag && (int64_t) yf.A_triu_f32.size() >= M_dim) {
                 diag_src = yf.A_triu_f32.data();
             }
-            if (diag_src) {
-                const float * rm_slice = nullptr;
-                if (row_mul_p) {
-                    const size_t rm_off = (E_total > 1 && row_mul_p->size() >= (size_t) (e + 1) * (size_t) M_dim)
-                        ? ((size_t) e * (size_t) M_dim) : 0u;
-                    if (rm_off + (size_t) M_dim <= row_mul_p->size()) rm_slice = row_mul_p->data() + rm_off;
+            if (diag_src && shrink_cfg.on) {
+                // Convex shrink toward 1 (diag cap first), then the fold factor 1 / p_r^2, mean 1.
+                std::vector<double> fis((size_t) M_dim);
+                for (int64_t r = 0; r < M_dim; ++r) fis[(size_t) r] = (double) diag_src[r];
+                if (amp::amp_shrink_output_diag_weights(fis.data(), M_dim, rm_slice, shrink_cfg)) {
+                    yaqa_row_w.resize((size_t) M_dim);
+                    for (int64_t r = 0; r < M_dim; ++r) yaqa_row_w[(size_t) r] = (float) fis[(size_t) r];
                 }
+            } else if (diag_src) {
                 std::vector<double> rw_raw((size_t) M_dim, 1.0);
                 double rw_sum = 0.0;
                 for (int64_t r = 0; r < M_dim; ++r) {
@@ -5356,14 +5450,23 @@ int main(int argc, char ** argv) {
 
         struct DampStep {
             double col_damp = -1.0;
-            double row_damp = -1.0;
+            double row_damp = -1.0;  // < 0: no row plan
             bool   use_rw   = true;
+            double row_rho  = -1.0;  // convex shrink of the output factor for this rung's row plan (< 0: unshrunk A)
         };
         std::vector<DampStep> damp_ladder;
         bool is_rare_adapted = false;
         const bool have_rw = !yaqa_row_w.empty();
+        // Shrunk A_rho already has min eigenvalue >= 1 - rho, so its row plan only needs a numerical floor.
+        const bool shrink_rows = shrink_cfg.on && yaqa_rho >= 0.0 && yaqa_rho < 1.0 && !yaqa_A_raw_norm.empty();
+        auto row_damp_for = [&](double rho) { return (shrink_rows && rho < 1.0) ? 1e-3 : yaqa_damp_out; };
+        const double row0_rho  = shrink_rows ? yaqa_rho : -1.0;
+        const double row0_damp = row_damp_for(row0_rho);
         if (!has_any_h) {
-            damp_ladder.push_back({ -1.0, yaqa_row_ptr ? yaqa_damp_out : -1.0, have_rw });
+            damp_ladder.push_back({ -1.0, yaqa_row_ptr ? row0_damp : -1.0, have_rw, row0_rho });
+            if (yaqa_row_ptr && shrink_rows && yaqa_rho > 0.0) {
+                damp_ladder.push_back({ -1.0, row_damp_for(0.5 * yaqa_rho), have_rw, 0.5 * yaqa_rho });
+            }
             if (yaqa_row_ptr || have_rw) damp_ladder.push_back({ -1.0, -1.0, false });
         } else {
             double init_d = amp::amp_initial_damp(h_diag);
@@ -5379,7 +5482,15 @@ int main(int argc, char ** argv) {
                     ++tensor_rare_acc;
                 }
             }
-            if (yaqa_row_ptr) {
+            if (yaqa_row_ptr && shrink_rows) {
+                // Output regularization falls monotonically (rho, rho/2, one-sided) at the same input damping; only a
+                // failed one-sided rung raises the input damping.
+                damp_ladder.push_back({ init_d, row0_damp, false, yaqa_rho });
+                if (yaqa_rho > 0.0) damp_ladder.push_back({ init_d, row_damp_for(0.5 * yaqa_rho), false, 0.5 * yaqa_rho });
+                damp_ladder.push_back({ init_d, -1.0, false });
+                if (init_d < 0.099) damp_ladder.push_back({ 0.10, -1.0, false });
+                if (init_d < 0.249) damp_ladder.push_back({ 0.25, -1.0, false });
+            } else if (yaqa_row_ptr) {
                 damp_ladder.push_back({ init_d, yaqa_damp_out, false });
                 if (init_d < 0.099) damp_ladder.push_back({ 0.10, std::max(0.15, yaqa_damp_out * 3.0), false });
                 if (init_d < 0.249) damp_ladder.push_back({ 0.25, 0.50, false });
@@ -5433,19 +5544,27 @@ int main(int argc, char ** argv) {
             }
 
             const ai4_v3_row_hess_plan * cur_row_ptr = nullptr;
+            const double cur_row_rho = damp_ladder[di].row_rho;
             if (cur_row_damp >= 0.0 && !yaqa_A_full.empty()) {
-                if (yaqa_row_ptr && std::abs(cur_row_damp - built_row_damp) < 1e-12) {
+                if (yaqa_row_ptr && std::abs(cur_row_damp - built_row_damp) < 1e-12 && std::abs(cur_row_rho - built_row_rho) < 1e-12) {
                     cur_row_ptr = yaqa_row_ptr;
                 } else {
                     const auto trp0 = std::chrono::steady_clock::now();
+                    // A different shrink weight rebuilds A_rho from the unshrunk pre-fold copy, then folds it.
+                    std::vector<double> A_rung;
+                    const std::vector<double> * A_src = &yaqa_A_full;
+                    if (cur_row_rho >= 0.0 && !yaqa_A_raw_norm.empty() && std::abs(cur_row_rho - yaqa_rho) > 1e-12) {
+                        make_shrunk_folded_output_factor(yaqa_A_raw_norm, M_dim, cur_row_rho, row_mul_p, A_rung);
+                        A_src = &A_rung;
+                    }
                     bool rp_ok = false;
 #ifdef GGML_USE_CUDA
                     if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(yaqa_A_full.data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
                     } else
 #endif
                     {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(yaqa_A_full.data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
                     }
                     const double rp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - trp0).count();
                     timer_totals.plan_sec += rp_s;
@@ -5457,6 +5576,7 @@ int main(int argc, char ** argv) {
                     }
                     yaqa_row_ptr   = &yaqa_row_plan;
                     built_row_damp = cur_row_damp;
+                    built_row_rho  = cur_row_rho;
                     cur_row_ptr    = yaqa_row_ptr;
                 }
             }
@@ -5474,12 +5594,14 @@ int main(int argc, char ** argv) {
             if (cur_row_ptr && row_plan_w_on && ai4_v3_is_aitk_type(slice_dst_type)) {
                 (void) ai4_v3_row_plan_row_weights(*cur_row_ptr, row_plan_w);
             }
-            if (!row_plan_w.empty())  o.row_w = row_plan_w.data();
-            else if (use_yaqa_rw)     o.row_w = yaqa_row_w.data();
-            else                      o.row_w = nullptr;
+            if (!row_plan_w.empty())     o.row_w = row_plan_w.data();
+            else if (use_yaqa_rw)        o.row_w = yaqa_row_w.data();
+            else if (!fold_row_w.empty()) o.row_w = fold_row_w.data();
+            else                         o.row_w = nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
-            // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats) or two-sided row plans.
-            const bool rw_effective = (o.row_w != nullptr) && ai4_v3_is_aitk_type(slice_dst_type);
+            // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats); fold-only
+            // weights are not YAQA. Two-sided row plans count through cur_row_ptr.
+            const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_is_aitk_type(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
 
             const auto te0 = std::chrono::steady_clock::now();
@@ -6003,8 +6125,10 @@ int main(int argc, char ** argv) {
             bool have_yf = false;
             ai4_v3_row_hess_plan yaqa_row_plan;
             std::vector<double>  yaqa_A_full;
+            const std::vector<double> yaqa_A_raw_norm; // MoE buckets have no full output factor
             const ai4_v3_row_hess_plan * yaqa_row_ptr = nullptr;
             double built_row_damp = -1.0;
+            double built_row_rho  = -1.0;
             if (b2_use_yaqa) {
                 std::string yerr;
                 if (cur_expert_map) return fail_write("--expert-id-map cannot be combined with YAQA factors (they are indexed by local expert): '" + info.name + "'");
@@ -6096,7 +6220,7 @@ int main(int argc, char ** argv) {
                         info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                         etype, edst, ebyt,
                         has_group_h, is_cld, has_col_div, has_row_mul, row_mul_b2,
-                        have_yf, yf, yaqa_A_full, yaqa_row_plan, yaqa_row_ptr, built_row_damp,
+                        have_yf, yf, yaqa_A_full, yaqa_A_raw_norm, -1.0, yaqa_row_plan, yaqa_row_ptr, built_row_damp, built_row_rho,
                         b2_sum_sqnr, b2_min_cos, b2_esc, b2_rare, b2_max_rung, b2_yaqa_a_dropped,
                         b2_need_hd ? &b2_hd_applied_ids : nullptr, serr, &b2_timers)) {
                     return fail_write("B2 " + serr);
@@ -6237,6 +6361,9 @@ int main(int argc, char ** argv) {
         bool have_yf = false;
         ai4_v3_row_hess_plan yaqa_row_plan;
         std::vector<double>  yaqa_A_full;
+        std::vector<double>  yaqa_A_raw_norm;   // unshrunk, pre-fold, mean diagonal 1 (convex shrink on)
+        double               yaqa_rho      = -1.0;
+        double               yaqa_row_damp = yaqa_damp_out;
         const ai4_v3_row_hess_plan * yaqa_row_ptr = nullptr;
         if (use_yaqa_tensor) {
             std::string yerr;
@@ -6255,7 +6382,27 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "[llama-amp-quantize] WARNING: --yaqa-keep-cal-b=0 requested, but YAQA file contains A-only factors (no B); keeping .ampcal B\n");
             }
             if (E == 1 && !yf.a_is_diag && !yf.a_is_moe_diag && !yf.A_triu_f32.empty()) {
-                if (amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yaqa_A_full)) {
+                const amp::AmpOutputShrinkCfg shrink_cfg = amp::amp_output_shrink_cfg_from_env();
+                bool a_ok = amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yaqa_A_full);
+                if (a_ok && shrink_cfg.on) {
+                    // A_rho = (1 - rho) I + rho A_hat from the normalized unshrunk copy, then the SwiGLU fold.
+                    yaqa_A_raw_norm = std::move(yaqa_A_full);
+                    amp::AmpOutputShrinkCfg norm_only = shrink_cfg;
+                    norm_only.on = false;
+                    double pr_raw = 0.0;
+                    a_ok = amp::amp_shrink_output_hessian_full(yaqa_A_raw_norm.data(), M, norm_only, &pr_raw) > 0.0;
+                    if (a_ok) {
+                        yaqa_rho = amp::amp_compute_convex_rho(pr_raw, M, shrink_cfg);
+                        yaqa_row_damp = (yaqa_rho < 1.0) ? 1e-3 : yaqa_damp_out;
+                        make_shrunk_folded_output_factor(yaqa_A_raw_norm, M, yaqa_rho, row_mul_ptr, yaqa_A_full);
+                        const double inv_m = 1.0 / (double) M;
+                        const double pr_shr = 1.0 / (inv_m + yaqa_rho * yaqa_rho * (1.0 / pr_raw - inv_m));
+                        printf("[yaqa-shrink] %s M=%lld PR=%.1f->%.1f rho=%.3f br=%lld\n",
+                               info.name.c_str(), (long long) M, pr_raw, std::min(pr_shr, (double) M), yaqa_rho, (long long) yaqa_row_blk);
+                    } else {
+                        yaqa_A_raw_norm.clear();
+                    }
+                } else if (a_ok) {
                     // Consistent with SwiGLU row_mul folding: if W_r <- p_r * W_r, then H_O[i,j] <- H_O[i,j] / (p_i * p_j)!
                     if (row_mul_ptr && (int64_t) row_mul_ptr->size() >= M) {
                         for (int64_t r = 0; r < M; ++r) {
@@ -6266,27 +6413,29 @@ int main(int argc, char ** argv) {
                             }
                         }
                     }
+                }
+                if (a_ok) {
                     bool rp_ok = false;
 #ifdef GGML_USE_CUDA
                     if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_damp_out, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_row_damp, yaqa_row_plan);
                     } else
 #endif
                     {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_damp_out, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_row_damp, yaqa_row_plan);
                     }
                     if (rp_ok) {
                         yaqa_row_ptr = &yaqa_row_plan;
                     } else {
                         if (!allow_yaqa_a_drop) {
                             return fail_write("YAQA A-factor row Hessian plan failed on '" + info.name + "' (M=" +
-                                              std::to_string((long long) M) + ", damp=" + std::to_string(yaqa_damp_out) +
+                                              std::to_string((long long) M) + ", damp=" + std::to_string(yaqa_row_damp) +
                                               "); refusing silent A-factor drop (pass --allow-yaqa-a-drop to override)");
                         }
                         ++fb_cnt.yaqa_row_plan_drops;
                         tensor_yaqa_a_dropped = true;
                         fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-yaqa-a-drop: YAQA A-factor row Hessian plan failed on '%s' (M=%lld, damp=%.4g); dropping A factor (output marked non-release)\n",
-                                info.name.c_str(), (long long) M, yaqa_damp_out);
+                                info.name.c_str(), (long long) M, yaqa_row_damp);
                     }
                 } else {
                     if (!allow_yaqa_a_drop) {
@@ -6301,7 +6450,8 @@ int main(int argc, char ** argv) {
             }
         }
 
-        double built_row_damp = yaqa_row_ptr ? yaqa_damp_out : -1.0;
+        double built_row_damp = yaqa_row_ptr ? yaqa_row_damp : -1.0;
+        double built_row_rho  = (yaqa_row_ptr && !yaqa_A_raw_norm.empty() && yaqa_rho < 1.0) ? yaqa_rho : -1.0;
         TensorTimerTotals std_timers;
         const auto t_std_0 = std::chrono::steady_clock::now();
         expert_progress progress{info.name, E, E};
@@ -6312,7 +6462,7 @@ int main(int argc, char ** argv) {
                     info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                     dst_type, dst_slice, slice_out_bytes,
                     has_group_h, true, has_col_div, has_row_mul, row_mul_ptr,
-                    have_yf, yf, yaqa_A_full, yaqa_row_plan, yaqa_row_ptr, built_row_damp,
+                    have_yf, yf, yaqa_A_full, yaqa_A_raw_norm, yaqa_rho, yaqa_row_plan, yaqa_row_ptr, built_row_damp, built_row_rho,
                     sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, tensor_yaqa_a_dropped,
                     std_need_hd ? &std_hd_applied_ids : nullptr, serr, &std_timers)) {
                 return fail_write(serr);

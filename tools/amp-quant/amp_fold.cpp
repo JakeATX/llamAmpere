@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -103,6 +104,9 @@ static bool load_yaqa_row_weights_for_tensor(
         std::vector<double> & row_w_out) {
     row_w_out.clear();
     if (!yaqa_reader || M <= 0 || !yaqa_reader->has_tensor(tensor_name)) return false;
+    if (const char * e = std::getenv("AMP_YAQA_FOLD")) {
+        if (std::atoi(e) == 0) return false; // fold planning ignores YAQA
+    }
 
     if (s_fold_yaqa_cache.reader != yaqa_reader || s_fold_yaqa_cache.name != tensor_name) {
         AmpYaqaFactor yf;
@@ -161,15 +165,11 @@ static bool load_yaqa_row_weights_for_tensor(
         }
     }
 
-    double sum = 0.0;
-    for (int64_t r = 0; r < M; ++r) sum += row_w_out[(size_t) r];
-    const double mean = sum / (double) M;
-    if (!(mean > 1e-30) || !std::isfinite(mean)) {
+    // Fold planning uses the same convex-shrunk output weights as the encoder (mean 1 when the shrink is off).
+    if (!amp_shrink_output_diag_weights(row_w_out.data(), M, nullptr, amp_output_shrink_cfg_from_env())) {
         row_w_out.clear();
         return false;
     }
-    const double inv_m = 1.0 / mean;
-    for (double & w : row_w_out) w *= inv_m;
     return true;
 }
 
@@ -208,6 +208,176 @@ static bool load_cal_diag_for_tensor(
 }
 
 } // namespace
+
+static bool shrink_env_double(const char * name, double lo, double hi, double & out) {
+    const char * e = std::getenv(name);
+    if (!e || !e[0]) return false;
+    char * end = nullptr;
+    const double v = std::strtod(e, &end);
+    if (end == e || !std::isfinite(v)) return false;
+    out = std::clamp(v, lo, hi);
+    return true;
+}
+
+AmpOutputShrinkCfg amp_output_shrink_cfg_from_env() {
+    AmpOutputShrinkCfg cfg;
+    if (const char * e = std::getenv("AMP_YAQA_CONVEX_SHRINK")) {
+        if (e[0]) cfg.on = std::atoi(e) != 0;
+    }
+    (void) shrink_env_double("AMP_YAQA_RHO_MAX", 0.0, 1.0, cfg.rho_max);
+    (void) shrink_env_double("AMP_YAQA_RHO", 0.0, 1.0, cfg.rho_override);
+    (void) shrink_env_double("AMP_YAQA_PR_TARGET", 0.01, 0.95, cfg.pr_target);
+    (void) shrink_env_double("AMP_YAQA_DIAG_CAP", 1.5, 1000.0, cfg.diag_cap);
+    return cfg;
+}
+
+std::string amp_output_shrink_tag() {
+    const AmpOutputShrinkCfg cfg = amp_output_shrink_cfg_from_env();
+    if (!cfg.on) return "oshrink-v1:off";
+    char buf[192];
+    snprintf(buf, sizeof(buf), "oshrink-v1:rho_max=%.17g;rho=%.17g;pr=%.17g;cap=%.17g",
+             cfg.rho_max, cfg.rho_override, cfg.pr_target, cfg.diag_cap);
+    return std::string(buf);
+}
+
+double amp_matrix_participation_ratio(const double * A, int64_t D) {
+    if (!A || D <= 0) return 1.0;
+    double tr = 0.0, fro = 0.0;
+    for (int64_t i = 0; i < D; ++i) {
+        const double * ai = A + (size_t) i * (size_t) D;
+        tr += ai[i];
+        for (int64_t j = 0; j < D; ++j) fro += ai[j] * ai[j];
+    }
+    if (!(fro > 0.0) || !std::isfinite(fro) || !std::isfinite(tr)) return 1.0;
+    return std::clamp(tr * tr / fro, 1.0, (double) D);
+}
+
+double amp_compute_convex_rho(double pr, int64_t M, const AmpOutputShrinkCfg & cfg) {
+    if (!cfg.on) return 1.0;
+    if (cfg.rho_override >= 0.0) return std::clamp(cfg.rho_override, 0.0, 1.0);
+    if (M <= 1) return std::clamp(cfg.rho_max, 0.0, 1.0);
+    const double inv_m = 1.0 / (double) M;
+    const double num = std::max(0.0, 1.0 / (cfg.pr_target * (double) M) - inv_m);
+    const double den = std::max(1e-12, 1.0 / std::max(pr, 1.0) - inv_m);
+    const double rho = std::sqrt(num / den);
+    return std::clamp(std::isfinite(rho) ? rho : cfg.rho_max, 0.0, std::clamp(cfg.rho_max, 0.0, 1.0));
+}
+
+double amp_shrink_output_hessian_full(
+        double * A,
+        int64_t M,
+        const AmpOutputShrinkCfg & cfg,
+        double * pr_raw_out,
+        double * pr_shrunk_out) {
+    if (!A || M <= 0) return -1.0;
+    double tr = 0.0;
+    for (int64_t i = 0; i < M; ++i) tr += A[(size_t) i * (size_t) M + (size_t) i];
+    const double mean_d = tr / (double) M;
+    if (!(mean_d > 1e-30) || !std::isfinite(mean_d)) return -1.0;
+    const double inv = 1.0 / mean_d;
+    for (int64_t i = 0; i < M; ++i) {
+        for (int64_t j = i; j < M; ++j) {
+            const double v = 0.5 * (A[(size_t) i * (size_t) M + (size_t) j] + A[(size_t) j * (size_t) M + (size_t) i]) * inv;
+            A[(size_t) i * (size_t) M + (size_t) j] = v;
+            A[(size_t) j * (size_t) M + (size_t) i] = v;
+        }
+    }
+    const double pr_raw = amp_matrix_participation_ratio(A, M);
+    const double rho = amp_compute_convex_rho(pr_raw, M, cfg);
+    if (rho < 1.0) {
+        for (int64_t i = 0; i < M; ++i) {
+            double * ai = A + (size_t) i * (size_t) M;
+            for (int64_t j = 0; j < M; ++j) ai[j] *= rho;
+            ai[i] += 1.0 - rho;
+        }
+    }
+    if (pr_raw_out) *pr_raw_out = pr_raw;
+    if (pr_shrunk_out) *pr_shrunk_out = (rho < 1.0) ? amp_matrix_participation_ratio(A, M) : pr_raw;
+    return rho;
+}
+
+bool amp_shrink_output_diag_weights(
+        double * fis,
+        int64_t M,
+        const float * row_mul_opt,
+        const AmpOutputShrinkCfg & cfg,
+        double * rho_out,
+        double * pr_out) {
+    if (!fis || M <= 0) return false;
+    auto renorm = [&](std::vector<double> & v) -> bool {
+        double sum = 0.0;
+        for (double x : v) sum += x;
+        const double mean = sum / (double) M;
+        if (!(mean > 1e-30) || !std::isfinite(mean)) return false;
+        const double inv = 1.0 / mean;
+        for (double & x : v) x *= inv;
+        return true;
+    };
+    std::vector<double> a((size_t) M);
+    for (int64_t r = 0; r < M; ++r) a[(size_t) r] = std::isfinite(fis[r]) ? std::max(0.0, fis[r]) : 0.0;
+    if (!renorm(a)) return false;
+    double rho = 1.0;
+    double pr  = (double) M;
+    if (cfg.on) {
+        // Water-fill cap at mean 1: capped rows sit at diag_cap, the rest are rescaled to keep the mean, repeated until
+        // no rescaled row crosses the cap (diag_cap > 1, so at least one row stays uncapped).
+        std::vector<char> at_cap((size_t) M, 0);
+        for (int64_t it = 0; it < M && cfg.diag_cap > 1.0; ++it) {
+            bool grew = false;
+            for (int64_t r = 0; r < M; ++r) {
+                if (!at_cap[(size_t) r] && a[(size_t) r] > cfg.diag_cap) { at_cap[(size_t) r] = 1; grew = true; }
+            }
+            if (!grew) break;
+            int64_t n_cap = 0;
+            double free_sum = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                if (at_cap[(size_t) r]) ++n_cap; else free_sum += a[(size_t) r];
+            }
+            const double free_mass = (double) M - cfg.diag_cap * (double) n_cap;
+            const int64_t n_free = M - n_cap;
+            for (int64_t r = 0; r < M; ++r) {
+                double & x = a[(size_t) r];
+                if (at_cap[(size_t) r]) x = cfg.diag_cap;
+                else x = (free_sum > 0.0) ? x * (free_mass / free_sum) : free_mass / (double) n_free;
+            }
+        }
+        double sq = 0.0;
+        for (double x : a) sq += x * x;
+        pr  = (sq > 0.0) ? std::clamp((double) M * (double) M / sq, 1.0, (double) M) : (double) M;
+        rho = amp_compute_convex_rho(pr, M, cfg);
+        for (double & x : a) x = (1.0 - rho) + rho * x;
+    }
+    if (row_mul_opt) {
+        for (int64_t r = 0; r < M; ++r) {
+            const double p = (double) row_mul_opt[r];
+            double f = (std::isfinite(p) && p != 0.0) ? 1.0 / (p * p) : 1.0;
+            if (!(f >= 1e-3 && f <= 1000.0)) f = std::isfinite(f) ? std::clamp(f, 1e-3, 1000.0) : 1.0;
+            a[(size_t) r] *= f;
+        }
+    }
+    if (!renorm(a)) return false;
+    for (int64_t r = 0; r < M; ++r) fis[r] = a[(size_t) r];
+    if (rho_out) *rho_out = rho;
+    if (pr_out) *pr_out = pr;
+    return true;
+}
+
+std::vector<float> amp_fold_row_weights(const float * row_mul, int64_t M) {
+    std::vector<float> w((size_t) std::max<int64_t>(0, M), 1.0f);
+    if (!row_mul || M <= 0) return w;
+    double sum = 0.0;
+    std::vector<double> f((size_t) M);
+    for (int64_t r = 0; r < M; ++r) {
+        const double p = (double) row_mul[r];
+        f[(size_t) r] = (std::isfinite(p) && p != 0.0) ? 1.0 / (p * p) : 1.0;
+        if (!std::isfinite(f[(size_t) r])) f[(size_t) r] = 1.0;
+        sum += f[(size_t) r];
+    }
+    const double mean = sum / (double) M;
+    if (!(mean > 1e-30) || !std::isfinite(mean)) return w;
+    for (int64_t r = 0; r < M; ++r) w[(size_t) r] = (float) (f[(size_t) r] / mean);
+    return w;
+}
 
 std::vector<float> amp_compute_balanced_pis(
         const std::vector<double> & col_sq,

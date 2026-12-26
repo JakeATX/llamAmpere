@@ -430,8 +430,11 @@ static __global__ void __launch_bounds__(ENC_NT, 2) k_aitv_enc_beam_pass(
                         }
                     }
                 }
+                // Every thread reads the count before any tie pass can increment it again.
                 __syncthreads();
-                if (s_meta[7] < (uint32_t) K_over) {
+                const bool need_ties = (s_meta[7] < (uint32_t) K_over);
+                __syncthreads();
+                if (need_ties) {
                     for (int i = tid; i < n_filt; i += ENC_NT) {
                         const uint32_t u = g_cost[i];
                         if (u == u_th) {
@@ -786,7 +789,8 @@ static int aitv_cuda_encode_tensor_impl(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms,
-        int keep, int starts) {
+        int keep, int starts,
+        const std::vector<std::vector<float>> * u512_panels) {
     if (!W_host || !dst_host || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) {
         return -1;
     }
@@ -917,8 +921,12 @@ static int aitv_cuda_encode_tensor_impl(
 
         if (do_ldlq && bi > 0) {
             if (gpu_ldlq_resident) {
-                if (ait5v_build_u512_panel(plan, bi, K, U_panel)) {
-                    const size_t need_u = U_panel.size() * sizeof(float);
+                const std::vector<float> * up = (u512_panels && (int64_t) u512_panels->size() > bi &&
+                                                 (int64_t) (*u512_panels)[(size_t) bi].size() == bi * AIT5V_BLOCK_K * AIT5V_BLOCK_K)
+                    ? &(*u512_panels)[(size_t) bi] : nullptr;
+                if (up || ait5v_build_u512_panel(plan, bi, K, U_panel)) {
+                    const std::vector<float> & U_src = up ? *up : U_panel;
+                    const size_t need_u = U_src.size() * sizeof(float);
                     if (need_u > d_Upanel_cap) {
                         if (d_Upanel) cudaFree(d_Upanel);
                         d_Upanel = nullptr;
@@ -928,14 +936,15 @@ static int aitv_cuda_encode_tensor_impl(
                         }
                         d_Upanel_cap = need_u;
                     }
-                    if (cudaMemcpy(d_Upanel, U_panel.data(), need_u, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (cudaMemcpy(d_Upanel, U_src.data(), need_u, cudaMemcpyHostToDevice) != cudaSuccess) {
                         cleanup();
                         return -4;
                     }
                 }
             } else {
                 std::memcpy(Y_host_fb.data(), W_blk.data(), W_blk.size() * sizeof(float));
-                ait5v_apply_ldlq_feedback_cpu(plan, bi, M, K, E_all.data(), Y_host_fb.data());
+                const std::vector<float> * up = (u512_panels && (int64_t) u512_panels->size() > bi) ? &(*u512_panels)[(size_t) bi] : nullptr;
+                ait5v_apply_ldlq_feedback_cpu(plan, bi, M, K, E_all.data(), Y_host_fb.data(), up);
             }
         }
 

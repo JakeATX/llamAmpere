@@ -287,7 +287,7 @@ struct AmpYaqaOptions {
     int32_t       seq_len         = 256;    // Sequence length per backward pass
     int32_t       yaqa_draws      = 2;      // Stochastic softmax label draws per token [1..4] (2 halves variance at zero bias)
     bool          include_moe_diag = true;  // Collect [E, M] per-expert diag(H_out) for 3D MoE experts
-    int64_t       max_yaqa_m      = 4096;  // Above this M (e.g. wide MLP up/gate 9216+, lm_head), store diagonal A
+    int64_t       max_yaqa_m      = 8192;  // Above this M (e.g. wide MLP up/gate 14336+, lm_head), store diagonal A (env AMP_YAQA_MAX_M)
     int32_t       layers_per_pass = 8;     // Max layers per slice (auto-shrunk to fit host RAM budget!)
     double        max_acc_ram_gib = 0.0;   // Host RAM budget for YAQA accumulators (0 = auto: min(avail/3, 8 GiB))
     int32_t       n_gpu_layers    = -1;
@@ -298,7 +298,8 @@ struct AmpYaqaOptions {
     bool          keep_cal_b      = true;  // Keep .ampcal B fixed -> exact 1-pass closed-form A* (A-only .ampyaqa)
     bool          enable_gdn_grad = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape     = true;  // Fail cleanly on dropped non-zero grads or missing active-layer coverage
-    double        spike_cap_mult  = 25.0;  // Microbatch gradient-energy spike cap (multiple of running median after 4 warmup samples; <= 0 disables)
+    double        spike_cap_mult  = 25.0;  // Legacy whole-microbatch gradient-energy spike cap; used only when the per-token cap is off
+    double        tok_cap_mult    = 16.0;  // Per-token weighted-energy winsorization (multiple of the running median; <= 0 disables)
     std::string   sens_out_path;           // Optional fused single-pass sensitivity TSV export (per-tensor + EB-shrunk per-expert)
     uint64_t      seed            = 20261208ULL;
     bool          verbose         = false;
@@ -306,6 +307,31 @@ struct AmpYaqaOptions {
     bool          tmask           = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); output
                                            // Fisher seeded only at model-written positions, normalized per target token
 };
+
+// Score estimator for the sampled output Fisher E[s s^T] = diag(p) - p p^T.
+enum AmpYaqaScoreMode : uint32_t {
+    AMP_YAQA_SCORE_RAD = 0, // s = sqrt(p) .* r - (sqrt(p) . r) p with i.i.d. Rademacher r (bounded, no 1/p rare-label spikes)
+    AMP_YAQA_SCORE_CAT = 1, // legacy categorical label draw s = p - e_y
+};
+
+// Per-token input contraction w_t in A = sum_t w_t g_t g_t^T against the fixed input factor B (mean diag 1).
+enum AmpYaqaWeightMode : uint32_t {
+    AMP_YAQA_WEIGHT_INV  = 0, // w_t = x_t^T (B + lambda I)^-1 x_t / K: matches the input-LDLQ residual covariance
+    AMP_YAQA_WEIGHT_KFAC = 1, // w_t = 1
+    AMP_YAQA_WEIGHT_FROB = 2, // legacy w_t = x_t^T B x_t (Frobenius-optimal Kronecker step)
+};
+
+struct AmpYaqaCollectCfg {
+    AmpYaqaScoreMode  score   = AMP_YAQA_SCORE_RAD;
+    AmpYaqaWeightMode weight  = AMP_YAQA_WEIGHT_KFAC; // Default: unit-weight K-FAC (best KLD across dense & MoE, zero O(K^3) inverse overhead)
+    double            b_damp  = 0.10; // lambda for AMP_YAQA_WEIGHT_INV, relative to mean diag(B) = 1
+    double            tok_cap = 16.0; // <= 0: per-token winsorization off, legacy whole-microbatch spike cap instead
+};
+
+// opts.tok_cap_mult overridden by AMP_YAQA_SCORE=rad|cat, AMP_YAQA_WEIGHT_MODE=inv|kfac|frob, AMP_YAQA_B_DAMP=<f>,
+// AMP_YAQA_TOK_CAP=<f>. Unknown values keep the defaults.
+AmpYaqaCollectCfg amp_yaqa_collect_cfg(const AmpYaqaOptions & opts);
+std::string       amp_yaqa_collect_tag(const AmpYaqaCollectCfg & cfg);
 
 struct AmpYaqaSummary {
     bool        ok              = false;
@@ -316,6 +342,10 @@ struct AmpYaqaSummary {
     uint32_t    n_zero_grad     = 0;
     uint64_t    n_spike_clamped = 0;
     double      max_spike_ratio = 1.0;
+    uint64_t    n_tok_capped    = 0;   // tokens whose weight the per-token winsorizer reduced
+    double      min_n_eff       = 0.0; // smallest per-tensor effective token count (sum h)^2 / sum h^2
+    double      median_n_eff    = 0.0;
+    double      max_top1_share  = 0.0; // largest single-token share of a tensor's weighted Fisher trace
     double      max_rel_change  = 0.0;
     double      elapsed_sec     = 0.0;
     std::string error_msg;
@@ -331,7 +361,19 @@ struct AmpGradSpikeCap {
     uint64_t            n_clamped   = 0;
     double              max_ratio   = 1.0;
 
+    // Per-token winsorizer state (amp_yaqa_winsorize_tok_weights): bounded FIFO of recent token energies and
+    // running diagnostics of the capped energies h_t.
+    size_t              tok_window   = 2048;
+    size_t              tok_min_hist = 64; // below this many recorded tokens the current call's energies join the median
+    std::vector<double> tok_ring;
+    size_t              tok_ring_pos = 0;
+    double              tok_h_sum    = 0.0;
+    double              tok_h_sq_sum = 0.0;
+    double              tok_h_max    = 0.0;
+
     double compute_scale(double energy_per_tok);
+    double tok_n_eff() const { return tok_h_sq_sum > 0.0 ? (tok_h_sum * tok_h_sum) / tok_h_sq_sum : 0.0; }
+    double tok_top1_share() const { return tok_h_sum > 0.0 ? tok_h_max / tok_h_sum : 0.0; }
 };
 
 // Returns G untouched (zero-copy) when no spike is triggered; otherwise fills G_buf with scaled G and returns G_buf.data().
@@ -341,6 +383,39 @@ const float * amp_apply_grad_spike_cap(
         int64_t T,
         int64_t M,
         std::vector<float> & G_buf);
+
+// Per-token weighted-energy winsorization of token weights w_io [T] for G [T, M]: h_t = w_t * ||g_t||^2 is capped at
+// cap.cap_mult * median(h) (median over the running history, joined by this call's tokens while the history is short),
+// by scaling w_t alone; other tokens keep their weight. cap.cap_mult <= 1 leaves the weights unchanged but still
+// records diagnostics. Returns the number of tokens capped in this call.
+uint64_t amp_yaqa_winsorize_tok_weights(
+        AmpGradSpikeCap & cap,
+        const float * G,
+        int64_t T,
+        int64_t M,
+        float * w_io,
+        uint64_t * n_tok_capped_out = nullptr,
+        double * max_tok_ratio_out = nullptr);
+
+// Inverse Cholesky factor of the damped input factor: with B_n = sym(B) / mean(diag(B)) and B_d = B_n + damp * I,
+// writes lower-triangular row-major Y = L^-1 [K, K] (FP32) where B_d = L L^T, so Y^T Y = B_d^-1 and ||Y x||^2 = x^T B_d^-1 x.
+// FP64 Cholesky; a growing ridge is added only if B_d is not numerically SPD.
+// Uses the GPU when use_gpu is set and CUDA is available, else a multi-threaded blocked CPU factorization.
+bool amp_damped_spd_inv_chol_f64_to_f32(
+        const double * B,
+        int64_t K,
+        double damp,
+        std::vector<float> & Y_f32,
+        int n_threads = 1,
+        bool use_gpu = false);
+
+// Explicit inverse B_d^-1 = Y^T Y of the same damped matrix, FP32 row-major [K, K].
+bool amp_invert_damped_spd_f64_to_f32(
+        const double * B_norm,
+        int64_t K,
+        double damp,
+        std::vector<float> & B_inv_f32,
+        int n_threads = 1);
 
 // Bounded square-root row-weight shrinkage: w_r = clamp(0.5 + 0.5 * sqrt(a_r / mean), lo, hi), renormalized to mean 1.0.
 // Prevents extreme dynamic-range row-weight overfitting (e.g. 1e6:1 raw diag(H_out)) while preserving gentle row emphasis.
@@ -365,6 +440,28 @@ double amp_yaqa_sample_fisher_grad_full(
         float * gz_out);
 
 double amp_yaqa_sample_fisher_grad_sparse(
+        const float * logits,
+        int32_t n_vocab,
+        AmpYaqaTarget target,
+        int32_t sampler_top_k,
+        double sampler_temp,
+        double sampler_top_p,
+        double sampler_min_p,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out);
+
+// Rademacher-sqrt-Fisher score draws (same layout/contract as the categorical samplers above): for each draw
+// s = sqrt(p) .* r - (sqrt(p) . r) p, so E[s] = 0 and E[s s^T] = diag(p) - p p^T exactly. Returns the token entropy
+// -sum p log p (>= 0), or < 0 on invalid input. The sparse variant uses the EAR50/SAMPLER20 support and temperature.
+double amp_yaqa_sample_rademacher_grad_full(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out);
+
+double amp_yaqa_sample_rademacher_grad_sparse(
         const float * logits,
         int32_t n_vocab,
         AmpYaqaTarget target,
@@ -453,6 +550,10 @@ private:
 };
 
 #ifdef GGML_USE_CUDA
+// GPU FP64 blocked Cholesky of the SPD matrix A [K, K] (row-major, symmetric) and its inverse factor:
+// writes Y = L^-1 (row-major lower, FP64) where A = L L^T. Returns 1 on success, 0 if A is not SPD, -1 on CUDA error.
+int amp_yaqa_cuda_chol_inverse_f64(const double * A_host, int64_t K, double * Y_host);
+
 // Fast CUDA helpers for YAQA Kronecker accumulation & reverse-mode linear VJP (in amp_yaqa_cuda.cu).
 bool amp_yaqa_cuda_gemm_nt(
         const float * A_host, int64_t M, int64_t K, // [M, K] row-major

@@ -10591,6 +10591,265 @@ static void test_nextgen_v5_alloc_and_guards() {
 #undef CHECK_TRUE
 }
 
+static void amp_test_setenv(const char * k, const char * v) { // v == nullptr: unset
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+}
+
+// Two-sided Kronecker-Fisher collection and output-factor shrink: score estimator, per-token winsorizer, damped inverse
+// input factor, convex shrink toward I and SwiGLU fold row weights.
+static void test_twosided_collect_and_shrink() {
+    // 1. Rademacher-sqrt-Fisher scores are unbiased for diag(p) - p p^T and far less noisy than categorical on rare classes.
+    {
+        const int32_t V = 64, calls = 1000, draws = 4;
+        std::vector<float> logits((size_t) V);
+        for (int32_t v = 0; v < V; ++v) logits[(size_t) v] = 3.0f - 1.6f * std::log((float) v + 1.0f) - 0.04f * (float) v;
+        double mx = -1e30, se = 0.0;
+        for (float l : logits) mx = std::max(mx, (double) l);
+        std::vector<double> p((size_t) V);
+        for (int32_t v = 0; v < V; ++v) { p[(size_t) v] = std::exp((double) logits[(size_t) v] - mx); se += p[(size_t) v]; }
+        for (double & x : p) x /= se;
+
+        std::vector<double> F_rad((size_t) V * (size_t) V, 0.0), d_cat((size_t) V, 0.0);
+        std::vector<float> gz((size_t) draws * (size_t) V);
+        bool finite = true, ent_ok = true;
+        for (int32_t c = 0; c < calls; ++c) {
+            const double ent = amp::amp_yaqa_sample_rademacher_grad_full(logits.data(), V, draws, 0x9e3779b97f4a7c15ULL + (uint64_t) c, gz.data());
+            ent_ok = ent_ok && ent > 0.0;
+            for (int32_t d = 0; d < draws; ++d) {
+                const float * s = gz.data() + (size_t) d * (size_t) V;
+                for (int32_t i = 0; i < V; ++i) {
+                    finite = finite && std::isfinite(s[i]);
+                    for (int32_t j = 0; j < V; ++j) F_rad[(size_t) i * (size_t) V + (size_t) j] += (double) s[i] * (double) s[j];
+                }
+            }
+            (void) amp::amp_yaqa_sample_fisher_grad_full(logits.data(), V, draws, 0x9e3779b97f4a7c15ULL + (uint64_t) c, gz.data());
+            for (int32_t d = 0; d < draws; ++d)
+                for (int32_t i = 0; i < V; ++i) d_cat[(size_t) i] += (double) gz[(size_t) d * (size_t) V + (size_t) i] * (double) gz[(size_t) d * (size_t) V + (size_t) i];
+        }
+        const double n = (double) calls * (double) draws;
+        double max_err = 0.0, mse_rad = 0.0, mse_cat = 0.0;
+        int n_rare = 0;
+        for (int32_t i = 0; i < V; ++i) {
+            for (int32_t j = 0; j < V; ++j) {
+                const double ref = (i == j ? p[(size_t) i] : 0.0) - p[(size_t) i] * p[(size_t) j];
+                max_err = std::max(max_err, std::abs(F_rad[(size_t) i * (size_t) V + (size_t) j] / n - ref));
+            }
+            if (p[(size_t) i] < 1.0 / (double) V) { // rare classes: relative error of the diagonal
+                const double ref = p[(size_t) i] - p[(size_t) i] * p[(size_t) i];
+                const double er = (F_rad[(size_t) i * (size_t) V + (size_t) i] / n - ref) / ref;
+                const double ec = (d_cat[(size_t) i] / n - ref) / ref;
+                mse_rad += er * er;
+                mse_cat += ec * ec;
+                ++n_rare;
+            }
+        }
+        AMP_CHECK(finite && ent_ok, "rademacher scores finite, entropy > 0");
+        AMP_CHECK(max_err < 0.02, "rademacher E[s s^T] matches diag(p) - p p^T (max abs err < 0.02)");
+        AMP_CHECK(n_rare >= 16 && mse_rad < 0.25 * mse_cat, "rademacher rare-class diagonal error well below categorical");
+        printf("  [twosided] rademacher: max|E[ss^T]-F| = %.5f; rare-class rel MSE rad %.3g vs cat %.3g (%d classes)\n",
+               max_err, mse_rad / std::max(1, n_rare), mse_cat / std::max(1, n_rare), n_rare);
+    }
+
+    // 2. Per-token winsorizer: one 1000x spike among 64 tokens is capped to cap * median, every other weight stays exactly 1.
+    {
+        const int64_t T = 64, M = 16;
+        std::mt19937 rng(91u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> G((size_t) T * (size_t) M);
+        for (float & v : G) v = nd(rng);
+        const int64_t spike = 37;
+        for (int64_t r = 0; r < M; ++r) G[(size_t) spike * (size_t) M + (size_t) r] *= std::sqrt(1000.0f);
+        std::vector<double> h((size_t) T);
+        for (int64_t t = 0; t < T; ++t) {
+            double g2 = 0.0;
+            for (int64_t r = 0; r < M; ++r) g2 += (double) G[(size_t) t * (size_t) M + (size_t) r] * (double) G[(size_t) t * (size_t) M + (size_t) r];
+            h[(size_t) t] = g2;
+        }
+        std::vector<double> hs = h;
+        std::nth_element(hs.begin(), hs.begin() + T / 2, hs.end());
+        const double hi = hs[(size_t) (T / 2)];
+        std::nth_element(hs.begin(), hs.begin() + T / 2 - 1, hs.end());
+        const double med = 0.5 * (hi + hs[(size_t) (T / 2 - 1)]);
+
+        amp::AmpGradSpikeCap cap;
+        cap.cap_mult = 16.0;
+        std::vector<float> w((size_t) T, 1.0f);
+        uint64_t n_capped = 0;
+        double ratio = 0.0;
+        amp::amp_yaqa_winsorize_tok_weights(cap, G.data(), T, M, w.data(), &n_capped, &ratio);
+        bool others_one = true;
+        for (int64_t t = 0; t < T; ++t) if (t != spike && w[(size_t) t] != 1.0f) others_one = false;
+        const double h_cap = (double) w[(size_t) spike] * h[(size_t) spike];
+        AMP_CHECK(n_capped == 1 && cap.n_clamped == 1 && others_one, "winsorizer caps only the spiked token");
+        AMP_CHECK(std::abs(h_cap / (16.0 * med) - 1.0) < 1e-5, "spiked token capped to cap * median energy");
+        AMP_CHECK(ratio > 100.0 && cap.tok_top1_share() < 0.3 && cap.tok_n_eff() > 10.0, "winsorizer diagnostics");
+
+        amp::AmpGradSpikeCap off;
+        off.cap_mult = 0.0;
+        std::vector<float> w_off((size_t) T, 1.0f);
+        AMP_CHECK(amp::amp_yaqa_winsorize_tok_weights(off, G.data(), T, M, w_off.data()) == 0 &&
+                  std::all_of(w_off.begin(), w_off.end(), [](float v) { return v == 1.0f; }) && off.tok_top1_share() > 0.5,
+                  "winsorizer off leaves weights unchanged and still records the spike share");
+    }
+
+    // 3. Damped inverse Cholesky factor of the input factor: Y^T Y (B_n + damp I) = I on the blocked multi-threaded path.
+    {
+        const int64_t K = 300, R = 40;
+        std::mt19937 rng(5u);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::vector<double> Z((size_t) R * (size_t) K);
+        for (double & v : Z) v = nd(rng);
+        std::vector<double> B((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j) {
+                double s = 0.0;
+                for (int64_t r = 0; r < R; ++r) s += Z[(size_t) r * (size_t) K + (size_t) i] * Z[(size_t) r * (size_t) K + (size_t) j];
+                B[(size_t) i * (size_t) K + (size_t) j] = 7.0 * s; // rank 40 < K: only the damping keeps it SPD
+            }
+        const double damp = 0.10;
+        std::vector<float> Y;
+        AMP_CHECK(amp::amp_damped_spd_inv_chol_f64_to_f32(B.data(), K, damp, Y, 4, false) && (int64_t) Y.size() == K * K,
+                  "damped inverse Cholesky ok");
+        if ((int64_t) Y.size() == K * K) {
+            double tr = 0.0;
+            for (int64_t i = 0; i < K; ++i) tr += B[(size_t) i * (size_t) K + (size_t) i];
+            const double inv_b = (double) K / tr;
+            std::vector<double> YB((size_t) K * (size_t) K, 0.0); // Y * B_d
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t k = 0; k <= i; ++k) {
+                    const double y = (double) Y[(size_t) i * (size_t) K + (size_t) k];
+                    for (int64_t j = 0; j < K; ++j) YB[(size_t) i * (size_t) K + (size_t) j] += y * (B[(size_t) k * (size_t) K + (size_t) j] * inv_b + (k == j ? damp : 0.0));
+                }
+            double max_dev = 0.0, max_upper = 0.0;
+            for (int64_t i = 0; i < K; ++i) {
+                for (int64_t j = i + 1; j < K; ++j) max_upper = std::max(max_upper, std::abs((double) Y[(size_t) i * (size_t) K + (size_t) j]));
+                for (int64_t j = 0; j < K; ++j) {
+                    double s = 0.0; // (Y^T (Y B_d))[i, j]
+                    for (int64_t k = i; k < K; ++k) s += (double) Y[(size_t) k * (size_t) K + (size_t) i] * YB[(size_t) k * (size_t) K + (size_t) j];
+                    max_dev = std::max(max_dev, std::abs(s - (i == j ? 1.0 : 0.0)));
+                }
+            }
+            AMP_CHECK(max_upper == 0.0 && max_dev < 1e-3, "Y lower triangular and Y^T Y = (B_n + damp I)^-1");
+        }
+    }
+
+    // 4. Convex shrink of a low-rank output factor toward I.
+    {
+        const int64_t M = 64, R = 5;
+        std::mt19937 rng(12u);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::vector<double> V((size_t) R * (size_t) M);
+        for (double & v : V) v = nd(rng);
+        std::vector<double> A((size_t) M * (size_t) M, 0.0);
+        for (int64_t k = 0; k < R; ++k)
+            for (int64_t i = 0; i < M; ++i)
+                for (int64_t j = 0; j < M; ++j) A[(size_t) i * (size_t) M + (size_t) j] += 3.0 * V[(size_t) k * (size_t) M + (size_t) i] * V[(size_t) k * (size_t) M + (size_t) j];
+        const double pr_raw = amp::amp_matrix_participation_ratio(A.data(), M);
+        amp::AmpOutputShrinkCfg cfg; // defaults: rho_max 0.5, PR target 0.15 M
+        std::vector<double> A_s = A;
+        double pr0 = 0.0, pr1 = 0.0;
+        const double rho = amp::amp_shrink_output_hessian_full(A_s.data(), M, cfg, &pr0, &pr1);
+        const double rho_need = std::sqrt((1.0 / (cfg.pr_target * (double) M) - 1.0 / (double) M) / (1.0 / pr_raw - 1.0 / (double) M));
+        const double rho_want = std::min(cfg.rho_max, rho_need);
+        const double pr_pred = 1.0 / (1.0 / (double) M + rho_want * rho_want * (1.0 / pr_raw - 1.0 / (double) M));
+        const double pr_meas = amp::amp_matrix_participation_ratio(A_s.data(), M);
+        AMP_CHECK(pr_raw > 3.0 && pr_raw < (double) R + 0.5 && std::abs(pr0 - pr_raw) < 1e-9 * pr_raw, "low-rank factor PR ~ rank");
+        AMP_CHECK(std::abs(rho - rho_want) < 1e-12 && std::abs(pr_meas / pr_pred - 1.0) < 1e-9 && std::abs(pr1 / pr_meas - 1.0) < 1e-9,
+                  "convex shrink rho and PR follow 1/PR' = 1/M + rho^2 (1/PR - 1/M)");
+        AMP_CHECK(pr_meas >= cfg.pr_target * (double) M, "shrunk PR reaches the target fraction of M");
+        bool sym = true;
+        double tr = 0.0;
+        for (int64_t i = 0; i < M; ++i) {
+            tr += A_s[(size_t) i * (size_t) M + (size_t) i];
+            for (int64_t j = 0; j < M; ++j) if (A_s[(size_t) i * (size_t) M + (size_t) j] != A_s[(size_t) j * (size_t) M + (size_t) i]) sym = false;
+        }
+        std::vector<double> L = A_s; // Cholesky probe: (1 - rho) I + rho A_hat is SPD for rho < 1
+        bool spd = true;
+        for (int64_t j = 0; j < M && spd; ++j) {
+            double d = L[(size_t) j * (size_t) M + (size_t) j];
+            for (int64_t k = 0; k < j; ++k) d -= L[(size_t) j * (size_t) M + (size_t) k] * L[(size_t) j * (size_t) M + (size_t) k];
+            if (!(d > 0.0)) { spd = false; break; }
+            d = std::sqrt(d);
+            L[(size_t) j * (size_t) M + (size_t) j] = d;
+            for (int64_t i = j + 1; i < M; ++i) {
+                double s = L[(size_t) i * (size_t) M + (size_t) j];
+                for (int64_t k = 0; k < j; ++k) s -= L[(size_t) i * (size_t) M + (size_t) k] * L[(size_t) j * (size_t) M + (size_t) k];
+                L[(size_t) i * (size_t) M + (size_t) j] = s / d;
+            }
+        }
+        AMP_CHECK(sym && spd && std::abs(tr / (double) M - 1.0) < 1e-12, "shrunk factor symmetric, SPD, mean diag 1");
+
+        amp::AmpOutputShrinkCfg c0 = cfg;
+        c0.rho_override = 0.0;
+        std::vector<double> A0 = A;
+        AMP_CHECK(amp::amp_shrink_output_hessian_full(A0.data(), M, c0, nullptr, nullptr) == 0.0, "rho override 0 returns 0");
+        bool ident = true;
+        for (int64_t i = 0; i < M; ++i)
+            for (int64_t j = 0; j < M; ++j) if (A0[(size_t) i * (size_t) M + (size_t) j] != (i == j ? 1.0 : 0.0)) ident = false;
+        AMP_CHECK(ident, "rho = 0 shrinks the factor to exactly I");
+        AMP_CHECK(amp::amp_compute_convex_rho(0.5 * (double) M, M, cfg) == cfg.rho_max, "PR above target: rho = rho_max");
+        amp::AmpOutputShrinkCfg coff = cfg;
+        coff.on = false;
+        AMP_CHECK(amp::amp_compute_convex_rho(pr_raw, M, coff) == 1.0, "shrink off: rho = 1");
+        printf("  [twosided] convex shrink: PR %.2f -> %.2f (target %.1f, rho %.3f)\n", pr_raw, pr_meas, cfg.pr_target * (double) M, rho);
+    }
+
+    // 5. Fold row weights and the diagonal shrink keep the SwiGLU fold's 1 / p^2 ratios; the diagonal cap bounds one hot row.
+    {
+        const int64_t M = 48;
+        std::vector<float> p((size_t) M);
+        for (int64_t r = 0; r < M; ++r) p[(size_t) r] = 0.5f + 1.5f * (float) r / (float) (M - 1);
+        const std::vector<float> fw = amp::amp_fold_row_weights(p.data(), M);
+        std::vector<double> fis((size_t) M, 3.0);
+        amp::AmpOutputShrinkCfg cfg;
+        AMP_CHECK(amp::amp_shrink_output_diag_weights(fis.data(), M, p.data(), cfg), "diag shrink ok");
+        double max_rel = 0.0, mean_fw = 0.0, mean_fis = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            const double want = ((double) p[0] * (double) p[0]) / ((double) p[(size_t) r] * (double) p[(size_t) r]);
+            max_rel = std::max(max_rel, std::abs(((double) fw[(size_t) r] / (double) fw[0]) / want - 1.0));
+            max_rel = std::max(max_rel, std::abs((fis[(size_t) r] / fis[0]) / want - 1.0));
+            mean_fw += fw[(size_t) r];
+            mean_fis += fis[(size_t) r];
+        }
+        AMP_CHECK((int64_t) fw.size() == M && max_rel < 1e-5 && std::abs(mean_fw / (double) M - 1.0) < 1e-5 &&
+                  std::abs(mean_fis / (double) M - 1.0) < 1e-9, "fold row weights keep 1/p^2 ratios at mean 1");
+        const std::vector<float> ones = amp::amp_fold_row_weights(nullptr, M);
+        AMP_CHECK(std::all_of(ones.begin(), ones.end(), [](float v) { return v == 1.0f; }), "no row multiplier: unit weights");
+
+        std::vector<double> hot((size_t) M, 1.0);
+        hot[5] = 1e4;
+        double rho = -1.0, pr = 0.0;
+        AMP_CHECK(amp::amp_shrink_output_diag_weights(hot.data(), M, nullptr, cfg, &rho, &pr), "diag shrink (hot row) ok");
+        const double mx = *std::max_element(hot.begin(), hot.end());
+        AMP_CHECK(mx <= cfg.diag_cap && rho > 0.0 && rho <= cfg.rho_max, "hot row bounded by the diagonal cap");
+    }
+
+    // 6. Collection config: defaults, env overrides and a tag that changes with them.
+    {
+        const char * keys[] = { "AMP_YAQA_SCORE", "AMP_YAQA_WEIGHT_MODE", "AMP_YAQA_B_DAMP", "AMP_YAQA_TOK_CAP" };
+        std::vector<std::string> saved;
+        std::vector<bool> had;
+        for (const char * k : keys) { const char * v = std::getenv(k); had.push_back(v != nullptr); saved.emplace_back(v ? v : ""); amp_test_setenv(k, nullptr); }
+        amp::AmpYaqaOptions yo;
+        const amp::AmpYaqaCollectCfg d = amp::amp_yaqa_collect_cfg(yo);
+        AMP_CHECK(d.score == amp::AMP_YAQA_SCORE_RAD && d.weight == amp::AMP_YAQA_WEIGHT_KFAC && d.b_damp == 0.10 && d.tok_cap == 16.0,
+                  "collect defaults: rad / inv / 0.10 / 16");
+        const std::string tag_def = amp::amp_yaqa_collect_tag(d);
+        amp_test_setenv("AMP_YAQA_SCORE", "cat");
+        amp_test_setenv("AMP_YAQA_WEIGHT_MODE", "frob");
+        amp_test_setenv("AMP_YAQA_TOK_CAP", "0");
+        const amp::AmpYaqaCollectCfg l = amp::amp_yaqa_collect_cfg(yo);
+        AMP_CHECK(l.score == amp::AMP_YAQA_SCORE_CAT && l.weight == amp::AMP_YAQA_WEIGHT_FROB && l.tok_cap == 0.0 &&
+                  amp::amp_yaqa_collect_tag(l) != tag_def, "legacy env recipe resolves and changes the tag");
+        for (size_t i = 0; i < saved.size(); ++i) amp_test_setenv(keys[i], had[i] ? saved[i].c_str() : nullptr);
+    }
+    printf("  [PASS] test_twosided_collect_and_shrink\n");
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false, only_m5_cli = false;
     for (int i = 1; i < argc; ++i) {
@@ -10629,6 +10888,13 @@ int main(int argc, char ** argv) {
             test_scalar_sketch_cli(argv[0], cpu_only);
             if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
             printf("=== ENCUPG TESTS PASSED ===\n");
+            return 0;
+        }
+        if (std::string(only) == "twosided") {
+            test_twosided_collect_and_shrink();
+            test_yaqa_kronecker_and_twosided_wavefront(cpu_only);
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== TWOSIDED TESTS PASSED ===\n");
             return 0;
         }
         if (std::string(only) == "splitorder") { test_moe_split_order_source(); return g_failures != 0 ? 1 : 0; }
@@ -10680,6 +10946,7 @@ int main(int argc, char ** argv) {
     test_mixed_nvfp4_q8_bf16_calibration_and_quant(argv[0], cpu_only);
     test_calib_mix_v2_and_deep100k();
     test_yaqa_kronecker_and_twosided_wavefront(cpu_only);
+    test_twosided_collect_and_shrink();
     test_kl_polish_inplace_scale_patch();
     test_tui_non_interactive_smoke();
     test_ear_polish_objectives_and_gradients();

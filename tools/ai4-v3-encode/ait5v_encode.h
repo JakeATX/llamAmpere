@@ -18,6 +18,13 @@ bool ait5v_build_u512_panel(
         int64_t bi, int64_t K,
         std::vector<float> & U_panel_out);
 
+// Build every inter-512 panel once (panels_out[bi], entry 0 empty) for callers that encode one tensor in several row
+// blocks; returns false (panels_out cleared) if the plan has no full-H factor.
+bool ait5v_build_all_u512_panels(
+        const ai4_v3_hess_plan * plan,
+        int64_t K,
+        std::vector<std::vector<float>> & panels_out);
+
 // Compute normalized per-column diagonal curvature weights diag(S_512, bi) for block bi (mean 1.0).
 // Returns true if non-uniform weights were computed from plan->S_ch (works for both full-H and diag-only plans).
 bool ait5v_compute_block_col_weights(
@@ -30,7 +37,8 @@ void ait5v_apply_ldlq_feedback_cpu(
         const ai4_v3_hess_plan * plan,
         int64_t bi, int64_t M, int64_t K,
         const float * E_all,
-        float * Y_blk);
+        float * Y_blk,
+        const std::vector<float> * U_panel_opt = nullptr);
 
 bool ait5v_cpu_encode_tensor_ex(
         const float * W, int64_t M, int64_t K,
@@ -38,7 +46,8 @@ bool ait5v_cpu_encode_tensor_ex(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes,
-        int keep = 1024, int starts = 1);
+        int keep = 1024, int starts = 1,
+        const std::vector<std::vector<float>> * u512_panels = nullptr);
 
 bool ait4v_cpu_encode_tensor_ex(
         const float * W, int64_t M, int64_t K,
@@ -56,7 +65,8 @@ int ait5v_cuda_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms = nullptr,
-        int keep = 1024, int starts = 1);
+        int keep = 1024, int starts = 1,
+        const std::vector<std::vector<float>> * u512_panels = nullptr);
 
 int ait4v_cuda_encode_tensor_ex(
         const float * W_host, int64_t M, int64_t K,

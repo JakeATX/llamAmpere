@@ -154,19 +154,44 @@ bool ait5v_compute_block_col_weights(
     return true;
 }
 
+bool ait5v_build_all_u512_panels(
+        const ai4_v3_hess_plan * plan,
+        int64_t K,
+        std::vector<std::vector<float>> & panels_out) {
+    panels_out.clear();
+    if (!plan || plan->is_diag_only || plan->U_rot.empty() || plan->K != K || K <= 0 || (K % AIT5V_BLOCK_K) != 0) {
+        return false;
+    }
+    const int64_t n_blk = K / AIT5V_BLOCK_K;
+    panels_out.resize((size_t) n_blk);
+    for (int64_t bi = 1; bi < n_blk; ++bi) {
+        if (!ait5v_build_u512_panel(plan, bi, K, panels_out[(size_t) bi])) {
+            panels_out.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
 void ait5v_apply_ldlq_feedback_cpu(
         const ai4_v3_hess_plan * plan,
         int64_t bi, int64_t M, int64_t K,
         const float * E_all,
-        float * Y_blk) {
+        float * Y_blk,
+        const std::vector<float> * U_panel_opt) {
     if (!plan || plan->is_diag_only || plan->U_rot.empty() || plan->K != K || bi <= 0 || !E_all || !Y_blk) {
         return;
     }
-    std::vector<float> U_panel;
-    if (!ait5v_build_u512_panel(plan, bi, K, U_panel)) {
-        return;
-    }
     const int64_t prev_K = bi * AIT5V_BLOCK_K;
+    std::vector<float> U_local;
+    const std::vector<float> * U_src = U_panel_opt;
+    if (!U_src || (int64_t) U_src->size() != prev_K * AIT5V_BLOCK_K) {
+        if (!ait5v_build_u512_panel(plan, bi, K, U_local)) {
+            return;
+        }
+        U_src = &U_local;
+    }
+    const std::vector<float> & U_panel = *U_src;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < M; ++r) {
         const float * er = E_all + (size_t) r * (size_t) K;
@@ -208,7 +233,8 @@ bool aitv_cpu_encode_tensor_impl(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes,
-        int keep, int starts) {
+        int keep, int starts,
+        const std::vector<std::vector<float>> * u512_panels) {
     if (!W || !dst || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) {
         return false;
     }
@@ -242,7 +268,8 @@ bool aitv_cpu_encode_tensor_impl(
                         AIT5V_BLOCK_K * sizeof(float));
         }
         if (do_ldlq && bi > 0) {
-            ait5v_apply_ldlq_feedback_cpu(plan, bi, M, K, E_all.data(), Y_blk.data());
+            const std::vector<float> * up = (u512_panels && (int64_t) u512_panels->size() > bi) ? &(*u512_panels)[(size_t) bi] : nullptr;
+            ait5v_apply_ldlq_feedback_cpu(plan, bi, M, K, E_all.data(), Y_blk.data(), up);
         }
 
         float col_w[AIT5V_BLOCK_K];

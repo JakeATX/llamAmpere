@@ -5,12 +5,14 @@
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 static int g_failures = 0;
@@ -2093,6 +2095,145 @@ static void test_w1c_walsh_and_opts() {
     }
 }
 
+static void test_setenv(const char * k, const char * v) { // v == nullptr: unset
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+}
+
+// Two-sided wavefront for AIT5V_U2_512 and the row plan's dense S_O blocks.
+static void test_ait5v_twosided_and_row_plan_s_o() {
+    const ggml_type qt = GGML_TYPE_AIT5V_U2_512;
+    // A narrow trellis keeps the single-threaded encodes short; both sides of every comparison use the same setting.
+    const char * keep_env = std::getenv("AMP_AIT5V_KEEP");
+    const std::string keep_saved = keep_env ? keep_env : "";
+    test_setenv("AMP_AIT5V_KEEP", "64");
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::uniform_real_distribution<float> ud(0.5f, 2.0f);
+
+    auto ar1 = [](int64_t n, double rho) {
+        std::vector<double> H((size_t) n * (size_t) n);
+        for (int64_t i = 0; i < n; ++i)
+            for (int64_t j = 0; j < n; ++j) H[(size_t) i * (size_t) n + (size_t) j] = std::pow(rho, (double) std::abs(i - j));
+        return H;
+    };
+    auto deq_all = [&](const std::vector<uint8_t> & enc, int64_t M, int64_t K) {
+        std::vector<float> out((size_t) M * (size_t) K);
+        for (int64_t g = 0; g < M / 16; ++g) ggml_ai4_dequantize_slab(qt, enc.data(), K, g, out.data() + (size_t) g * 16u * (size_t) K);
+        return out;
+    };
+
+    // 1. H_O = I at br = 16: bit-identical to one-sided, with and without pis, K = 1024 so the cached inter-512 panels are used.
+    {
+        const int64_t M = 32, K = 1024;
+        std::vector<float> W((size_t) M * (size_t) K), pis((size_t) K);
+        for (float & v : W) v = nd(rng);
+        for (float & v : pis) v = ud(rng);
+        const std::vector<double> H_I = ar1(K, 0.85);
+        ai4_v3_hess_plan cp;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_I.data(), K, 256, qt, 0.05, nullptr, cp), "AIT5V col plan");
+        std::vector<double> H_id((size_t) M * (size_t) M, 0.0);
+        for (int64_t i = 0; i < M; ++i) H_id[(size_t) i * (size_t) M + (size_t) i] = 1.0;
+        ai4_v3_row_hess_plan rp;
+        CHECK(ai4_v3_build_row_hess_plan_fp64(H_id.data(), M, 16, 0.05, rp), "identity row plan");
+        ai4_v3_encode_opts o;
+        o.use_ldlq = true;
+        o.refine_passes = 1;
+        const size_t nb = ai4_v3_tensor_nbytes(qt, M, K);
+        for (int with_pis = 0; with_pis < 2; ++with_pis) {
+            const float * pp = with_pis ? pis.data() : nullptr;
+            std::vector<uint8_t> e_os(nb, 0u), e_ts(nb, 0u);
+            CHECK(ai4_v3_cpu_encode_tensor_ex(qt, W.data(), M, K, &cp, pp, o, e_os.data(), nb), "AIT5V one-sided");
+            CHECK(ai4_v3_cpu_encode_tensor_twosided(qt, W.data(), M, K, &cp, &rp, pp, o, e_ts.data(), nb), "AIT5V two-sided id");
+            CHECK(e_os == e_ts, "AIT5V two-sided with H_O = I bit-identical to one-sided (pis=%d)", with_pis);
+        }
+    }
+
+    // 2. Correlated PSD H_O: the two-sided wavefront strictly lowers tr(E^T H_O E H_I).
+    double err_os = 0.0, err_ts = 0.0;
+    {
+        const int64_t M = 32, K = 512;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const std::vector<double> H_I = ar1(K, 0.85), H_O = ar1(M, 0.92);
+        ai4_v3_hess_plan cp;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_I.data(), K, 256, qt, 0.05, nullptr, cp), "AIT5V col plan (corr)");
+        ai4_v3_row_hess_plan rp;
+        CHECK(ai4_v3_build_row_hess_plan_fp64(H_O.data(), M, 16, 0.05, rp), "correlated row plan");
+        ai4_v3_encode_opts o;
+        o.use_ldlq = true;
+        o.refine_passes = 1;
+        const size_t nb = ai4_v3_tensor_nbytes(qt, M, K);
+        std::vector<uint8_t> e_os(nb, 0u), e_ts(nb, 0u);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(qt, W.data(), M, K, &cp, nullptr, o, e_os.data(), nb), "AIT5V one-sided (corr)");
+        CHECK(ai4_v3_cpu_encode_tensor_twosided(qt, W.data(), M, K, &cp, &rp, nullptr, o, e_ts.data(), nb), "AIT5V two-sided (corr)");
+        err_os = ai4_v3_eval_twosided_werr_cpu(W.data(), deq_all(e_os, M, K).data(), H_I.data(), H_O.data(), M, K);
+        err_ts = ai4_v3_eval_twosided_werr_cpu(W.data(), deq_all(e_ts, M, K).data(), H_I.data(), H_O.data(), M, K);
+        CHECK(err_os > 0.0 && err_ts > 0.0 && err_ts < err_os, "AIT5V two-sided error %.6g not below one-sided %.6g", err_ts, err_os);
+    }
+
+    // 3. S_O and S_O_diag are recorded after the retry ridge. damp 0.05, mean diag 31/32 -> lambda = 0.05 * 31 / 32; a
+    // diagonal entry of -1.5 lambda is -0.5 lambda after the regular ridge (Cholesky fails) and +0.5 lambda after the retry.
+    {
+        const int64_t M = 32;
+        const double lam = 0.05 * 31.0 / 32.0;
+        for (int64_t bad : { (int64_t) 0, (int64_t) 31 }) {
+            std::vector<double> H((size_t) M * (size_t) M, 0.0);
+            for (int64_t i = 0; i < M; ++i) H[(size_t) i * (size_t) M + (size_t) i] = 1.0;
+            H[(size_t) bad * (size_t) M + (size_t) bad] = -1.5 * lam;
+            ai4_v3_row_hess_plan rp;
+            CHECK(ai4_v3_build_row_hess_plan_fp64(H.data(), M, 16, 0.05, rp), "row plan with retry ridge (row %lld)", (long long) bad);
+            CHECK(rp.S_O.size() == (size_t) M * 16u && rp.S_O_diag.size() == (size_t) M, "S_O sizes");
+            if (rp.S_O.size() != (size_t) M * 16u || rp.S_O_diag.size() != (size_t) M) continue;
+            const float sd = rp.S_O_diag[(size_t) bad];
+            CHECK(std::fabs((double) sd - 0.5 * lam) < 1e-6, "S_O_diag[%lld] = %.8f, want post-retry %.8f", (long long) bad, sd, 0.5 * lam);
+            bool diag_match = true;
+            for (int64_t r = 0; r < M; ++r) {
+                const int64_t b = r / 16, i = r % 16;
+                if (rp.S_O[(size_t) b * 256u + (size_t) i * 16u + (size_t) i] != rp.S_O_diag[(size_t) r]) diag_match = false;
+            }
+            CHECK(diag_match, "S_O block diagonals equal S_O_diag");
+        }
+        // Not SPD even after the retry ridge: rejected.
+        std::vector<double> H((size_t) M * (size_t) M, 0.0);
+        for (int64_t i = 0; i < M; ++i) H[(size_t) i * (size_t) M + (size_t) i] = 1.0;
+        H[0] = -1.0;
+        ai4_v3_row_hess_plan rp;
+        CHECK(!ai4_v3_build_row_hess_plan_fp64(H.data(), M, 16, 0.05, rp), "indefinite block 0 rejected");
+    }
+
+    // 4. Smaller row blocks discard less within-block coupling: off-diagonal S_O mass relative to its diagonal.
+    double rel16 = 0.0, rel128 = 0.0;
+    {
+        const int64_t M = 128;
+        const std::vector<double> H_O = ar1(M, 0.92);
+        auto offdiag_rel = [&](int64_t br, double & rel) {
+            ai4_v3_row_hess_plan rp;
+            CHECK(ai4_v3_build_row_hess_plan_fp64(H_O.data(), M, br, 0.05, rp), "row plan br=%lld", (long long) br);
+            double off = 0.0, dg = 0.0;
+            for (int64_t r0 = 0; r0 < M; r0 += br) {
+                const int64_t nr = std::min<int64_t>(br, M - r0);
+                const float * S = rp.S_O.data() + (size_t) (r0 / br) * (size_t) br * (size_t) br;
+                for (int64_t i = 0; i < nr; ++i)
+                    for (int64_t j = 0; j < nr; ++j) {
+                        const double v = (double) S[(size_t) i * (size_t) nr + (size_t) j];
+                        (i == j ? dg : off) += v * v;
+                    }
+            }
+            rel = dg > 0.0 ? off / dg : 1e30;
+        };
+        offdiag_rel(16, rel16);
+        offdiag_rel(128, rel128);
+        CHECK(rel16 < rel128, "br=16 discarded S_O off-diagonal mass %.4f not below br=128 %.4f", rel16, rel128);
+    }
+    test_setenv("AMP_AIT5V_KEEP", keep_env ? keep_saved.c_str() : nullptr);
+    printf("[PASS] test_ait5v_twosided_and_row_plan_s_o (err %.5f -> %.5f; S_O offdiag/diag br16 %.3f vs br128 %.3f)\n",
+           err_os, err_ts, rel16, rel128);
+}
+
 int main() {
     test_aif25_survivors();
     test_all_4_formats_roundtrip();
@@ -2111,6 +2252,7 @@ int main() {
     test_slab_verify_ultra_and_schur_retry();
     test_h256_refine_fixes();
     test_w1c_walsh_and_opts();
+    test_ait5v_twosided_and_row_plan_s_o();
     if (g_failures == 0) {
         printf("\n[test-v3-encoder-cpu] ALL CPU TESTS PASSED (failures=0)\n");
         return 0;

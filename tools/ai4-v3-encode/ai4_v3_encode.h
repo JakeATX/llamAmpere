@@ -142,6 +142,10 @@ struct ai4_v3_row_hess_plan {
     // later blocks are eliminated; block 0 included), damped exactly like U_O. U_O alone cannot tell rows apart
     // inside a block (diag(100, 1) and diag(1, 1) both give U_O = I), so the AITk row weights come from here.
     std::vector<float> S_O_diag;        // [M]
+    // Dense conditional blocks S_O, recorded after any retry ridge: block b (rows b*br ..) is row-major [nr_b, nr_b]
+    // at offset b*br*br (only the last block can be short). The encoder keeps only their diagonals (row weights), so
+    // the off-diagonal mass here is what a block size discards.
+    std::vector<float> S_O;
 };
 
 // Per-row AITk weights from a row plan's S_O_diag: mean-normalized, clamped to [1e-3, 1000] x mean and renormalized,
