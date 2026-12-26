@@ -145,6 +145,7 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
     const int nsm = std::max(1, ggml_cuda_info().devices[ctx.device].nsm);
     const int n_qt = (a.n_q + ROWS - 1)/ROWS;
     a.n_ktiles = a.n_kv/BN;
+    a.p_exp    = p_exp(sums);
 
     // One block runs per SM, so the blocks finish in waves: split the rows by keys where that fills the last wave better
     const int64_t row_bytes = (int64_t) a.n_q*heads*(D*sizeof(float) + sizeof(float2));
@@ -215,6 +216,7 @@ static void amp_fa8_run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, 
         b.Q   = a.Q + (int64_t) h*a.gqa*a.q_nb2;
         b.V   = a.V + h*a.v_nb2;
         b.dst = a.dst + (int64_t) h*a.gqa*a.dst_h;
+        b.sinks = a.sinks ? a.sinks + h*a.gqa : nullptr;
         amp_fa_run<D>(ctx, ggml_cuda_amp_fa8_prep(ctx, b, rows, D, m), m*a.gqa, sums, mask);
     }
 }
@@ -235,9 +237,13 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return false;
     }
     const bool bits = M->type == GGML_TYPE_I32; // one bit per cell
-    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+    const ggml_tensor * sinks = dst->src[4];
+    if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2] || !ggml_is_vector(sinks))) {
+        return false;
+    }
+    for (int i = 5; i < GGML_MAX_SRC; ++i) {
         if (dst->src[i] != nullptr) {
-            return false; // sinks and the fork's extra inputs
+            return false; // the fork's extra inputs
         }
     }
     float scale, max_bias, softcap;
@@ -290,6 +296,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.n_kv  = (int) n_kv;
         a.gqa   = (int) (H/Hkv);
         a.scale = scale;
+        a.sinks = sinks ? (const float *) sinks->data : nullptr;
         const amp_fa_mask m = { M, s };
         if (i8) {
             D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);

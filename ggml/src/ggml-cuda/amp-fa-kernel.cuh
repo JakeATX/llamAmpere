@@ -30,6 +30,8 @@ struct amp_fa_args {
     int             segs;    // the key tiles of a row are split into this many blocks (blockIdx.z); above 1 the blocks write partial sums
     float         * part;    // [D, heads, n_q, segs]: sums of P V, not divided
     float2        * part_ml; // [heads, n_q, segs]: exponent of the row maximum, sum of P
+    const float   * sinks;   // [heads]: the logit of a cell whose value is zero, or nullptr
+    float           p_exp;   // P is stored times 2^p_exp (amp_fa::p_exp)
     const float   * q_scale; // amp-fa8-kernel.cuh, Q and K are rows of D 8-bit values: [n_q, heads], with scale log2(e)
     const float   * k_scale; // [n_kv, heads of K]
     const float   * k_bias;  // [n_kv, heads], added to the product
@@ -48,6 +50,9 @@ static __device__ __forceinline__ half2 mask2(const amp_fa_args & a, const int64
     const uint32_t w = *(const uint32_t *) (a.mask + q*a.mask_stride + k);
     return *(const half2 *) &w;
 }
+
+// P is stored times 2^15 where P V is summed in F32. F16 sums take it as it is: those of a tile stay finite for |V| up to 65504/KEYS
+__host__ __device__ constexpr float p_exp(const int sums) { return sums ? 0.0f : 15.0f; }
 
 template <int D> constexpr int KEYS  = 8192/D;           // per tile: 128 x 64, 64 x 128, 32 x 256
 template <int D> constexpr int SLOTS = D == 256 ? 2 : 3; // key tiles (K or V) in shared memory; three of 256 do not fit next to F16 queries
@@ -89,6 +94,10 @@ static __device__ __forceinline__ float2 unpack(const uint32_t x) { return __hal
 template <bool HALF> struct acc { float x[4]; };
 template <> struct acc<true> { uint32_t x[2]; };
 static __device__ __forceinline__ float ex2(const float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+// what the sink of head h adds to the sum of P of a row whose largest exponent is m
+static __device__ __forceinline__ float sink_p(const amp_fa_args & a, const int h, const float m) {
+    return a.sinks ? ex2(a.p_exp + __ldg(a.sinks + h)*1.4426950408889634f - m) : 0.0f;
+}
 static __device__ __forceinline__ uint32_t pack(const float a, const float b) { const half2 h = __floats2half2_rn(a, b); return *(const uint32_t *) &h; }
 
 enum { TOK = 1 /* + group */, READ = 3 /* the 4 warps of group 1 have read a tile */ };
@@ -102,7 +111,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     using M = smem<D>;
     constexpr int BN = KEYS<D>, S = SLOTS<D>;
     constexpr float L2E = 1.4426950408889634f;
-    constexpr float PS  = SUMS ? 0.0f : 15.0f; // P is stored times 2^PS; F16 sums of a tile stay finite for |V| up to 65504/KEYS
+    constexpr float PS  = p_exp(SUMS);
     extern __shared__ __align__(16) char mem[];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2), gtid = tid % GT;
     const int g = lane/4, t = lane%4, r8 = lane%8, m4 = lane/8;
@@ -417,7 +426,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
     const bool whole = a.segs == 1;
-    const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/l0 : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/l1 : 0.0f;
+    const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/(l0 + sink_p(a, h, m0)) : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/(l1 + sink_p(a, h, m1)) : 0.0f;
     const int q = q0 + warp*16 + g, heads = gridDim.y;
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
@@ -465,7 +474,7 @@ static __global__ void amp_fa_merge(const amp_fa_args a, const int heads) {
             o[i] += f*a.part[pr*D + i*32 + threadIdx.x];
         }
     }
-    const float f = l > 0.0f ? 1.0f/l : 0.0f;
+    const float f = l > 0.0f ? 1.0f/(l + amp_fa::sink_p(a, (int) (row % heads), m)) : 0.0f;
     float * d = a.dst + (row / heads)*a.dst_q + (row % heads)*a.dst_h + threadIdx.x;
 #pragma unroll
     for (int i = 0; i < D/32; ++i) {

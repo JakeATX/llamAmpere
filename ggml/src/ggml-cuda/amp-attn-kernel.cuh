@@ -35,6 +35,7 @@ struct amp_attn_args {
     float         scale;
     const float * q_sq;                // the queries still miss 1/rms: sums of squares, [H][D/2]; one stream. Or nullptr
     float         q_eps;
+    const float * sinks;               // [H]: the logit of a cell whose value is zero, or nullptr
     ggml_cuda_amp_pf pf;               // a line per thread that is done
 };
 
@@ -284,11 +285,12 @@ static __device__ __forceinline__ void amp_attn_finish(const amp_attn_args & a, 
     }
     __syncthreads();
     if (tid < 8) {
-        float m = -INFINITY;
+        const float sink = a.sinks && tid < a.r ? __ldg(a.sinks + (hs%a.hkv)*a.r + tid) : -INFINITY;
+        float m = sink;
         for (int i = 0; i < a.blocks; ++i) {
             m = fmaxf(m, fm[tid][i].x);
         }
-        float z = 0.0f;
+        float z = sink == -INFINITY ? 0.0f : expf(sink - m);
         for (int i = 0; i < a.blocks; ++i) {
             const float f = fm[tid][i].x == -INFINITY ? 0.0f : expf(fm[tid][i].x - m);
             z += f*fm[tid][i].y;

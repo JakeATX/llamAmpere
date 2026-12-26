@@ -35,7 +35,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa8_prompt(const amp_fa_args
     using M = smem8<D>;
     constexpr int   BN = KEYS<D>, NS = D/32;
     constexpr float L2E = 1.4426950408889634f;
-    constexpr float PS  = SUMS ? 0.0f : 15.0f; // P is stored times 2^PS; F16 sums of a tile stay finite for |V| up to 65504/KEYS
+    constexpr float PS  = p_exp(SUMS);
     extern __shared__ __align__(16) char mem[];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2), gtid = tid % GT;
     const int g = lane/4, t = lane%4, r8 = lane%8, m4 = lane/8;
@@ -320,7 +320,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa8_prompt(const amp_fa_args
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
     const bool whole = a.segs == 1;
-    const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/l0 : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/l1 : 0.0f;
+    const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/(l0 + sink_p(a, h, m0)) : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/(l1 + sink_p(a, h, m1)) : 0.0f;
     const int heads = gridDim.y;
 #pragma unroll
     for (int u = 0; u < 2; ++u) {

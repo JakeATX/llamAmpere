@@ -114,9 +114,13 @@ bool ggml_cuda_amp_attn_fits(const int device, const ggml_tensor * dst) {
     if (dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) || V->type != K->type || M == nullptr || M->type != GGML_TYPE_F16) {
         return false;
     }
-    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+    const ggml_tensor * sinks = dst->src[4];
+    if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2] || !ggml_is_vector(sinks))) {
+        return false;
+    }
+    for (int i = 5; i < GGML_MAX_SRC; ++i) {
         if (dst->src[i] != nullptr) {
-            return false; // sinks and the fork's extra inputs
+            return false; // the fork's extra inputs
         }
     }
     float scale, max_bias, softcap;
@@ -205,6 +209,7 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.hkv  = (int) Hkv;
     a.r    = (int) (H/Hkv);
     a.scale = scale;
+    a.sinks = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
     if (qn.q) {
         a.q_sq  = ggml_cuda_amp_qk_buffers(ctx).sq;
         a.q_eps = qn.eps;
