@@ -1118,8 +1118,16 @@ int main(int argc, char ** argv) {
     const char * from = getenv("TEST_AMP_MV_REF");
     FILE * rf = make ? fopen(make, "wb") : from ? fopen(from, "rb") : nullptr;
     if ((make || from) && !rf) {
-        printf("cannot open the reference file\n");
+        printf("FAIL: cannot open the reference file %s\n", make ? make : from);
         return 1;
+    }
+    if (from && !make) { // before the GPU has work: a pipe from a command that failed is empty
+        const int first = fgetc(rf);
+        if (first == EOF) {
+            printf("FAIL: the reference file %s is empty\n", from);
+            return 1;
+        }
+        ungetc(first, rf);
     }
     cpu_set_t cores;
     const int n_cores = sched_getaffinity(0, sizeof(cores), &cores) == 0 ? CPU_COUNT(&cores) : (int) std::thread::hardware_concurrency();
@@ -1181,7 +1189,7 @@ int main(int argc, char ** argv) {
             std::vector<std::vector<float>> ref;
             std::vector<double> ec;
             if (!reference(c, ref, ec)) {
-                printf("cannot write the reference file\n");
+                printf("FAIL: cannot write the reference file\n");
                 return 1;
             }
             ++n;
@@ -1209,7 +1217,7 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<float>> ref;
         std::vector<double> err;
         if (!reference(c, ref, err)) {
-            printf("the reference file does not belong to these cases\n");
+            printf("FAIL: the reference file does not belong to these cases (case %d, %s)\n", n, c.kind.c_str());
             return 1;
         }
         const bool heads = c.kind == "heads";
@@ -1218,7 +1226,7 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < ref.size(); ++i) {
             std::vector<float> o(ref[i].size()), w(ref[i].size());
             if (fread(o.data(), sizeof(float), o.size(), a) != o.size() || fread(w.data(), sizeof(float), w.size(), b) != w.size()) {
-                printf("short result file\n");
+                printf("FAIL: short result file\n");
                 return 1;
             }
             double nr = 0, eo = 0, en = 0;
@@ -1270,6 +1278,10 @@ int main(int argc, char ** argv) {
         ggml_backend_free(cpu);
     }
     if (rf) {
+        if (from && fgetc(rf) != EOF) {
+            printf("FAIL: the reference file holds more cases than were run\n");
+            ++bad;
+        }
         fclose(rf);
     }
     const double gm = std::exp(lsum/std::max(nl, 1));
