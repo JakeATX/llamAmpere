@@ -1,6 +1,7 @@
 #include "moe-fused-relu2-q8.cuh"
 #include "moe-fused-relu2-q8-kernels.cuh"
 #include "moe-coalesced-mmvq.cuh"
+#include "moe-sparse-down.cuh"
 #include "mmid-mxfp4-down.cuh"
 #include "mmid-mxfp4-down-common.h"
 #include "nano-mmid2.cuh"
@@ -134,6 +135,10 @@ bool aos_type_ok(ggml_type t) {
 // Which activation layout the MUL_MAT_ID dispatch is going to read; mirrors the order in ggml_cuda_mul_mat_id.
 // A wrong guess only costs the extra quantized writes: the consumer misses the lookup and quantizes the f32 output.
 int relu2_consumer_layout(ggml_backend_cuda_context & ctx, const ggml_tensor * mmid) {
+    // Lossless channel-major sparse down-projection reads FP32 directly and never consumes Q8_1.
+    if (ggml_cuda_moe_sparse_down_owns(mmid)) {
+        return MOE_FUSED_LAYOUT_NONE;
+    }
     if (ctx.nano_mmid2_force == 0 && ggml_cuda_mmid_mxfp4_down_would_claim(ctx, mmid)) {
         return MOE_FUSED_LAYOUT_SOA;
     }

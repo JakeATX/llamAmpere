@@ -28,16 +28,17 @@ static int hilo_fmt(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_AI65NL:       return 0;
         case GGML_TYPE_AIT5V_U2_512: return 1;
-        case GGML_TYPE_AIT4_U2_512:  return 2;
-        case GGML_TYPE_AIT3_U2_512:  return 3;
-        case GGML_TYPE_AIT2_U2_512:  return 4;
+        case GGML_TYPE_AIT4V_U2_512: return 2;
+        case GGML_TYPE_AIT4_U2_512:  return 3;
+        case GGML_TYPE_AIT3_U2_512:  return 4;
+        case GGML_TYPE_AIT2_U2_512:  return 5;
         default:                     return -1;
     }
 }
 
 static int64_t hilo_blk_bytes(int fmt) {
-    static const int64_t b[5] = { 6784, 5152, 4128, 3104, 2080 };
-    return fmt >= 0 && fmt < 5 ? b[fmt] : 0;
+    static const int64_t b[6] = { 6784, 5152, 4128, 4128, 3104, 2080 };
+    return fmt >= 0 && fmt < 6 ? b[fmt] : 0;
 }
 
 bool ggml_cuda_ampint_hilo_format_supported(enum ggml_type type) {
@@ -147,21 +148,27 @@ namespace amp_hilo {
 
 constexpr int F_AI65NL = 0;
 constexpr int F_AIT5V  = 1;
-constexpr int F_AIT4   = 2;
-constexpr int F_AIT3   = 3;
-constexpr int F_AIT2   = 4;
+constexpr int F_AIT4V  = 2;
+constexpr int F_AIT4   = 3;
+constexpr int F_AIT3   = 4;
+constexpr int F_AIT2   = 5;
 
 constexpr int AI65_UNIT   = 1696;
 constexpr int AI65_D_EVEN = 1664; // even unit: [208 words | d[16]], odd unit: [d[16] | 208 words]
 constexpr int AI65_W_ODD  = 32;
 constexpr int LUT_BYTES   = 4096;
 
-constexpr int V5_CW_OFF   = 32;   // AIT5V: d[16] | coarse 16 x 32 u32 | fine 16 x 48 u32
+constexpr int V5_CW_OFF   = 32;   // AIT5V: d[16] | coarse 16 x 32 u32 | fine 16 x 48 u32 (AIT4V: 16 x 32 u32)
 constexpr int V5_FW_OFF   = 2080;
-constexpr float V5_NEG_C  = -AIT5V_CENTRE;
 
+template <int F> constexpr __host__ __device__ bool is_aitv() {
+    return F == F_AIT5V || F == F_AIT4V;
+}
+template <int F> constexpr __host__ __device__ float aitv_neg_c() {
+    return F == F_AIT5V ? -AIT5V_CENTRE : -AIT4V_CENTRE;
+}
 template <int F> constexpr __host__ __device__ int blk_bytes() {
-    return F == F_AI65NL ? 6784 : F == F_AIT5V ? 5152 : F == F_AIT4 ? 4128 : F == F_AIT3 ? 3104 : 2080;
+    return F == F_AI65NL ? 6784 : F == F_AIT5V ? 5152 : (F == F_AIT4V || F == F_AIT4) ? 4128 : F == F_AIT3 ? 3104 : 2080;
 }
 template <int F> constexpr __host__ __device__ int ait_kr() {
     return F == F_AIT4 ? 4 : F == F_AIT3 ? 3 : 2;
@@ -364,6 +371,13 @@ static __device__ __forceinline__ void v5_fine_pair(
     f_hi_sh3 = (((p1 >> sh2) & 0x03030303u) << 3) | (((p2 >> (t + 4)) & 0x01010101u) << 5);
 }
 
+static __device__ __forceinline__ void v4_fine_pair(
+        uint32_t p0, uint32_t p1, int t, uint32_t & f_lo_sh4, uint32_t & f_hi_sh4) {
+    const int sh2 = t << 1;
+    f_lo_sh4 = ((p0 >> sh2) & 0x03030303u) << 4;
+    f_hi_sh4 = ((p1 >> sh2) & 0x03030303u) << 4;
+}
+
 // ---- AIT k (1MAD trellis) levels: ((bytesum(state * MULT) + 2) >> 2) - 128 as s8 ----
 
 template <int KR, uint32_t MULT>
@@ -485,8 +499,10 @@ static __device__ __forceinline__ float t1_body(
     const int lane = tid & 31;
     float acc = 0.0f;
 
-    if constexpr (F == F_AIT5V) {
+    if constexpr (is_aitv<F>()) {
         constexpr int S = t1_stages<F, SMEM>();
+        constexpr int FW_STRIDE = F == F_AIT5V ? 48 : 32;
+        constexpr int FW_GRP    = F == F_AIT5V ? 3 : 2;
         const int row  = lane & 15;
         const int half = lane >> 4;
         uint8_t * ring = smem;
@@ -499,7 +515,7 @@ static __device__ __forceinline__ float t1_body(
         for (int blk = 0; blk < n_blk; ++blk) {
             const uint8_t  * cur  = ring_next<BLK, S>(ring, slab, n_blk, blk, slot, tid);
             const uint32_t * cw   = reinterpret_cast<const uint32_t *>(cur + V5_CW_OFF) + row * 32;
-            const uint32_t * fw   = reinterpret_cast<const uint32_t *>(cur + V5_FW_OFF) + row * 48;
+            const uint32_t * fw   = reinterpret_cast<const uint32_t *>(cur + V5_FW_OFF) + row * FW_STRIDE;
             const uint32_t * xq_h = reinterpret_cast<const uint32_t *>(xq + blk * 512 + half * 256);
 
             int dp0 = 0, dp1 = 0;
@@ -510,28 +526,28 @@ static __device__ __forceinline__ float t1_body(
                 const int grp = g_base + j_loc;
                 const uint32_t w0 = cw[grp * 2 + 0];
                 const uint32_t w1 = cw[grp * 2 + 1];
-                const uint32_t p0 = fw[grp * 3 + 0];
-                const uint32_t p1 = fw[grp * 3 + 1];
-                const uint32_t p2 = fw[grp * 3 + 2];
+                const uint32_t p0 = fw[grp * FW_GRP + 0];
+                const uint32_t p1 = fw[grp * FW_GRP + 1];
+                const uint32_t p2 = F == F_AIT5V ? fw[grp * FW_GRP + 2] : 0u;
                 const uint4 xv0 = __ldg(reinterpret_cast<const uint4 *>(xq_h + j * 8 + 0));
                 const uint4 xv1 = __ldg(reinterpret_cast<const uint4 *>(xq_h + j * 8 + 4));
                 uint32_t fl, fh;
-                v5_fine_pair(p0, p1, p2, 0, fl, fh);
+                if constexpr (F == F_AIT5V) { v5_fine_pair(p0, p1, p2, 0, fl, fh); } else { v4_fine_pair(p0, p1, 0, fl, fh); }
                 dp0 = dp4a_u8s8(v5_q4(w_prev, w0, 0x1234u, k0_0, k1_0, fl), xv0.x, dp0);
                 dp1 = dp4a_u8s8(v5_q4(w0,     w1, 0x1234u, k0_0, k1_0, fh), xv1.x, dp1);
-                v5_fine_pair(p0, p1, p2, 1, fl, fh);
+                if constexpr (F == F_AIT5V) { v5_fine_pair(p0, p1, p2, 1, fl, fh); } else { v4_fine_pair(p0, p1, 1, fl, fh); }
                 dp0 = dp4a_u8s8(v5_q4(w_prev, w0, 0x2345u, k0_1, k1_1, fl), xv0.y, dp0);
                 dp1 = dp4a_u8s8(v5_q4(w0,     w1, 0x2345u, k0_1, k1_1, fh), xv1.y, dp1);
-                v5_fine_pair(p0, p1, p2, 2, fl, fh);
+                if constexpr (F == F_AIT5V) { v5_fine_pair(p0, p1, p2, 2, fl, fh); } else { v4_fine_pair(p0, p1, 2, fl, fh); }
                 dp0 = dp4a_u8s8(v5_q4(w_prev, w0, 0x3456u, k0_2, k1_2, fl), xv0.z, dp0);
                 dp1 = dp4a_u8s8(v5_q4(w0,     w1, 0x3456u, k0_2, k1_2, fh), xv1.z, dp1);
-                v5_fine_pair(p0, p1, p2, 3, fl, fh);
+                if constexpr (F == F_AIT5V) { v5_fine_pair(p0, p1, p2, 3, fl, fh); } else { v4_fine_pair(p0, p1, 3, fl, fh); }
                 dp0 = dp4a_u8s8(v5_q4(w_prev, w0, 0x4567u, k0_3, k1_3, fl), xv0.w, dp0);
                 dp1 = dp4a_u8s8(v5_q4(w0,     w1, 0x4567u, k0_3, k1_3, fh), xv1.w, dp1);
                 w_prev = w1;
             }
             const int h_idx    = blk * 2 + half;
-            const float c_corr = (warp == 0) ? (__ldg(xs + h_idx) * V5_NEG_C) : 0.0f;
+            const float c_corr = (warp == 0) ? (__ldg(xs + h_idx) * aitv_neg_c<F>()) : 0.0f;
             const float part   = fmaf((float) (dp0 + dp1), __ldg(xd + h_idx), c_corr);
             const float other  = __shfl_xor_sync(0xFFFFFFFFu, part, 16);
             if (half == 0) {
@@ -670,7 +686,7 @@ static __device__ __forceinline__ void vf_body(
     const int h256 = warp >> 1;
     const int sub  = warp & 1;
     uint32_t k0_t = 0, k1_t = 0, perm_t = 0;
-    if constexpr (F == F_AIT5V) {
+    if constexpr (is_aitv<F>()) {
         k0_t   = c_k0[t];
         k1_t   = c_k1[t];
         perm_t = 0x1234u + 0x1111u * (uint32_t) t;
@@ -699,12 +715,14 @@ static __device__ __forceinline__ void vf_body(
         }
         float d_lo, d_hi;
 
-        if constexpr (F == F_AIT5V) {
+        if constexpr (is_aitv<F>()) {
+            constexpr int FW_STRIDE = F == F_AIT5V ? 48 : 32;
+            constexpr int FW_GRP    = F == F_AIT5V ? 3 : 2;
             const __half   * sd  = reinterpret_cast<const __half *>(cur);
             const uint32_t * cw0 = reinterpret_cast<const uint32_t *>(cur + V5_CW_OFF) + g * 32;
             const uint32_t * cw1 = cw0 + 8 * 32;
-            const uint32_t * fw0 = reinterpret_cast<const uint32_t *>(cur + V5_FW_OFF) + g * 48;
-            const uint32_t * fw1 = fw0 + 8 * 48;
+            const uint32_t * fw0 = reinterpret_cast<const uint32_t *>(cur + V5_FW_OFF) + g * FW_STRIDE;
+            const uint32_t * fw1 = fw0 + 8 * FW_STRIDE;
             d_lo = __half2float(sd[g]);
             d_hi = __half2float(sd[g + 8]);
             const int g_base = h256 * 8 + sub * 4;
@@ -716,8 +734,13 @@ static __device__ __forceinline__ void vf_body(
                 const uint32_t w0_a = cw0[grp * 2 + 0], w0_b = cw0[grp * 2 + 1];
                 const uint32_t w1_a = cw1[grp * 2 + 0], w1_b = cw1[grp * 2 + 1];
                 uint32_t f0_lo, f0_hi, f1_lo, f1_hi;
-                v5_fine_pair(fw0[grp * 3 + 0], fw0[grp * 3 + 1], fw0[grp * 3 + 2], t, f0_lo, f0_hi);
-                v5_fine_pair(fw1[grp * 3 + 0], fw1[grp * 3 + 1], fw1[grp * 3 + 2], t, f1_lo, f1_hi);
+                if constexpr (F == F_AIT5V) {
+                    v5_fine_pair(fw0[grp * 3 + 0], fw0[grp * 3 + 1], fw0[grp * 3 + 2], t, f0_lo, f0_hi);
+                    v5_fine_pair(fw1[grp * 3 + 0], fw1[grp * 3 + 1], fw1[grp * 3 + 2], t, f1_lo, f1_hi);
+                } else {
+                    v4_fine_pair(fw0[grp * FW_GRP + 0], fw0[grp * FW_GRP + 1], t, f0_lo, f0_hi);
+                    v4_fine_pair(fw1[grp * FW_GRP + 0], fw1[grp * FW_GRP + 1], t, f1_lo, f1_hi);
+                }
                 uint32_t a[4];
                 a[0] = v5_q4(wp0,  w0_a, perm_t, k0_t, k1_t, f0_lo);
                 a[1] = v5_q4(wp1,  w1_a, perm_t, k0_t, k1_t, f1_lo);
@@ -798,8 +821,8 @@ static __device__ __forceinline__ void vf_body(
                 const int xr = xr_c[nt][i];
                 if (xr >= 0) {
                     const float xdv = __ldg(Xd + (int64_t) xr * n_h256 + h_idx);
-                    if constexpr (F == F_AIT5V) {
-                        const float cc = (sub == 0) ? (__ldg(Xs + (int64_t) xr * n_h256 + h_idx) * V5_NEG_C) : 0.0f;
+                    if constexpr (is_aitv<F>()) {
+                        const float cc = (sub == 0) ? (__ldg(Xs + (int64_t) xr * n_h256 + h_idx) * aitv_neg_c<F>()) : 0.0f;
                         acc[nt][i]     = fmaf(d_lo, fmaf((float) c_int[nt][i],     xdv, cc), acc[nt][i]);
                         acc[nt][i + 2] = fmaf(d_hi, fmaf((float) c_int[nt][i + 2], xdv, cc), acc[nt][i + 2]);
                     } else {
@@ -822,7 +845,9 @@ static __device__ __forceinline__ void pf_decode_w(
         const uint8_t * __restrict__ W, int64_t slab_bytes, int slab0, int slabs, int blk, int ck, int tid,
         uint32_t (*s_A)[20], const uint16_t * __restrict__ s_lut) {
     constexpr int BLK = blk_bytes<F>();
-    if constexpr (F == F_AIT5V) {
+    if constexpr (is_aitv<F>()) {
+        constexpr int FW_STRIDE = F == F_AIT5V ? 48 : 32;
+        constexpr int FW_GRP    = F == F_AIT5V ? 3 : 2;
         const int step_loc = tid & 15;
         const int j_sub    = step_loc >> 3;
         const int m8       = step_loc & 7;
@@ -840,13 +865,18 @@ static __device__ __forceinline__ void pf_decode_w(
             const int sc = min(slab0 + s_idx, slabs - 1);
             const uint8_t  * bp = W + (int64_t) sc * slab_bytes + (int64_t) blk * BLK;
             const uint32_t * cw = reinterpret_cast<const uint32_t *>(bp + V5_CW_OFF) + sr * 32;
-            const uint32_t * fw = reinterpret_cast<const uint32_t *>(bp + V5_FW_OFF) + sr * 48 + grp * 3;
+            const uint32_t * fw = reinterpret_cast<const uint32_t *>(bp + V5_FW_OFF) + sr * FW_STRIDE + grp * FW_GRP;
             const uint32_t w_cur = __ldg(cw + w_idx);
             const uint32_t w_prv = __ldg(cw + wp_idx);
             const uint32_t lo_w  = __ldg(fw + hi_half);
-            const uint32_t p2    = __ldg(fw + 2);
-            const uint32_t f_sh3 = (((lo_w >> (t4 << 1)) & 0x03030303u) << 3) | (((p2 >> m8) & 0x01010101u) << 5);
-            s_A[s_idx * 16 + sr][step_loc] = v5_q4(w_prv, w_cur, prm, k0, k1, f_sh3);
+            uint32_t f_term;
+            if constexpr (F == F_AIT5V) {
+                const uint32_t p2 = __ldg(fw + 2);
+                f_term = (((lo_w >> (t4 << 1)) & 0x03030303u) << 3) | (((p2 >> m8) & 0x01010101u) << 5);
+            } else {
+                f_term = ((lo_w >> (t4 << 1)) & 0x03030303u) << 4;
+            }
+            s_A[s_idx * 16 + sr][step_loc] = v5_q4(w_prv, w_cur, prm, k0, k1, f_term);
         }
     } else if constexpr (F == F_AI65NL) {
         const int sr  = tid & 15;
@@ -898,7 +928,7 @@ static __device__ __forceinline__ void pf_body(
     constexpr int BLK    = blk_bytes<F>();
     constexpr int NU     = F == F_AI65NL ? 4 : 2;   // units per 512-K block
     constexpr int CKU    = 8 / NU;                  // BK = 64 steps per unit
-    constexpr bool U8    = F == F_AIT5V;
+    constexpr bool U8    = is_aitv<F>();
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1050,7 +1080,7 @@ static __device__ __forceinline__ void pf_body(
                     if (xr >= 0) {
                         const float xdv = __ldg(p.Xd + (int64_t) xr * n_h256 + h_idx);
                         if constexpr (U8) {
-                            const float xsv = __ldg(p.Xs + (int64_t) xr * n_h256 + h_idx) * V5_NEG_C;
+                            const float xsv = __ldg(p.Xs + (int64_t) xr * n_h256 + h_idx) * aitv_neg_c<F>();
                             acc[0][nt][i]     = fmaf(d0_lo, fmaf((float) c_int[0][nt][i],     xdv, xsv), acc[0][nt][i]);
                             acc[0][nt][i + 2] = fmaf(d0_hi, fmaf((float) c_int[0][nt][i + 2], xdv, xsv), acc[0][nt][i + 2]);
                             acc[1][nt][i]     = fmaf(d1_lo, fmaf((float) c_int[1][nt][i],     xdv, xsv), acc[1][nt][i]);
@@ -1596,15 +1626,16 @@ static hilo_kern_t pair_kernel(int kind) {
     }
 }
 
-// canonical pairs fa <= fb: 5 single-format + 10 mixed instantiations cover all 25 ordered pairs
+// canonical pairs fa <= fb: 6 single-format + 15 mixed instantiations cover all 36 ordered pairs
 static hilo_kern_t select_kernel(int fa, int fb, int kind) {
-#define HILO_PAIR(A, B) case (A) * 5 + (B): return pair_kernel<A, B>(kind);
-    switch (fa * 5 + fb) {
-        HILO_PAIR(0, 0) HILO_PAIR(0, 1) HILO_PAIR(0, 2) HILO_PAIR(0, 3) HILO_PAIR(0, 4)
-        HILO_PAIR(1, 1) HILO_PAIR(1, 2) HILO_PAIR(1, 3) HILO_PAIR(1, 4)
-        HILO_PAIR(2, 2) HILO_PAIR(2, 3) HILO_PAIR(2, 4)
-        HILO_PAIR(3, 3) HILO_PAIR(3, 4)
-        HILO_PAIR(4, 4)
+#define HILO_PAIR(A, B) case (A) * 6 + (B): return pair_kernel<A, B>(kind);
+    switch (fa * 6 + fb) {
+        HILO_PAIR(0, 0) HILO_PAIR(0, 1) HILO_PAIR(0, 2) HILO_PAIR(0, 3) HILO_PAIR(0, 4) HILO_PAIR(0, 5)
+        HILO_PAIR(1, 1) HILO_PAIR(1, 2) HILO_PAIR(1, 3) HILO_PAIR(1, 4) HILO_PAIR(1, 5)
+        HILO_PAIR(2, 2) HILO_PAIR(2, 3) HILO_PAIR(2, 4) HILO_PAIR(2, 5)
+        HILO_PAIR(3, 3) HILO_PAIR(3, 4) HILO_PAIR(3, 5)
+        HILO_PAIR(4, 4) HILO_PAIR(4, 5)
+        HILO_PAIR(5, 5)
         default: break;
     }
 #undef HILO_PAIR
@@ -1619,10 +1650,10 @@ static int kind_threads(int kind) {
 // the 128 KiB stays L1 for the __ldg weight / activation reads: a max-shared split leaves sm_86 only 28 KiB of L1, a
 // default split can fit fewer CTAs. The driver rounds the percentage up to the next supported capacity.
 static void hilo_set_carveout(int fa, int fb, int kind, hilo_kern_t kern) {
-    static std::atomic<uint32_t> done[25 * KIND_COUNT];
+    static std::atomic<uint32_t> done[36 * KIND_COUNT];
     const int dev = ggml_cuda_get_device();
     const uint32_t bit = 1u << ((unsigned) dev & 31u);
-    std::atomic<uint32_t> & d = done[(fa * 5 + fb) * KIND_COUNT + kind];
+    std::atomic<uint32_t> & d = done[(fa * 6 + fb) * KIND_COUNT + kind];
     if ((d.load(std::memory_order_acquire) & bit) != 0u) {
         return;
     }

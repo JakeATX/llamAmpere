@@ -439,7 +439,11 @@ static void run_glimmer_real_weights(const char * gguf_path) {
 
     FILE * fp = std::fopen(gguf_path, "rb");
     if (!fp) return;
+#ifdef _WIN32
+    if (_fseeki64(fp, (long long) data_off, SEEK_SET) != 0) { std::fclose(fp); return; }
+#else
     if (fseeko(fp, (off_t) data_off, SEEK_SET) != 0) { std::fclose(fp); return; }
+#endif
     std::vector<float> W((size_t) pM * (size_t) pK);
     if (src_type == GGML_TYPE_BF16 || src_type == GGML_TYPE_F16) {
         std::vector<uint16_t> raw((size_t) pM * (size_t) pK);
@@ -568,8 +572,12 @@ static bool run_gpu_ldlq_check(std::mt19937 & rng) {
 int main(int argc, char ** argv) {
     const char * glimmer_path = (argc > 1) ? argv[1] : "/mnt/data/glim10v3/Muse-Glimmer-1.5-30B-BF16.gguf";
 
-    // Force the AITV IGEMM on for N >= 512 (still SM 8.0 / 8.6 only) unless the caller chose a mode
+    // Force the AITV IGEMM on for N >= 512 (still SM 8.0+ only) unless the caller chose a mode
+#ifdef _WIN32
+    if (!std::getenv("GGML_CUDA_AITV_IGEMM")) { _putenv_s("GGML_CUDA_AITV_IGEMM", "1"); }
+#else
     setenv("GGML_CUDA_AITV_IGEMM", "1", 0);
+#endif
 
     cudaDeviceProp prop;
     check_cuda(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");

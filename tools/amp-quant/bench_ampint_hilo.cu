@@ -57,7 +57,9 @@ static int64_t slab_bytes(int f, int64_t K) {
 static int g_fail = 0;
 static int g_cases = 0;
 
+#if defined(__GNUC__) || defined(__clang__)
 static void verdict(bool ok, const char * fmt, ...) __attribute__((format(printf, 2, 3)));
+#endif
 static void verdict(bool ok, const char * fmt, ...) {
     ++g_cases;
     if (!ok) {

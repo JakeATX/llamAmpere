@@ -168,10 +168,30 @@ static std::vector<int64_t> hilo_split_grid(int64_t M_logical, int32_t steps) {
     return out;
 }
 
+// Formats with fused Ampere CUDA HiLo kernels in ggml/src/ggml-cuda/ampint-hilo.cu (avoid silent CPU fallback).
+static bool hilo_cuda_type_ok(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_AI65NL:
+        case GGML_TYPE_AIT5V_U2_512:
+        case GGML_TYPE_AIT4V_U2_512:
+        case GGML_TYPE_AIT4_U2_512:
+        case GGML_TYPE_AIT3_U2_512:
+        case GGML_TYPE_AIT2_U2_512:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // (lo, hi) rung index pairs with bpw(lo) < bpw(hi): neighbours in bpw order, or every pair when non_adjacent.
 static std::vector<std::pair<size_t, size_t>> hilo_rung_pairs(const std::vector<AmpGlobalRung> & rungs, bool non_adjacent) {
-    std::vector<size_t> ord(rungs.size());
-    std::iota(ord.begin(), ord.end(), (size_t) 0);
+    std::vector<size_t> ord;
+    ord.reserve(rungs.size());
+    for (size_t i = 0; i < rungs.size(); ++i) {
+        if (hilo_cuda_type_ok(rungs[i].type)) {
+            ord.push_back(i);
+        }
+    }
     std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return rungs[a].bpw < rungs[b].bpw; });
     std::vector<std::pair<size_t, size_t>> out;
     for (size_t i = 0; i < ord.size(); ++i) {

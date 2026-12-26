@@ -149,7 +149,11 @@ static bool same_bits(const std::vector<float> & a, const std::vector<float> & b
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("LLAMA_CUDA_MOE_SPARSE_DOWN_HYST", "2");
+#else
     setenv("LLAMA_CUDA_MOE_SPARSE_DOWN_HYST", "2", 1);
+#endif
     ggml_backend_load_all();
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     if (reg == nullptr || ggml_backend_reg_dev_count(reg) == 0) {

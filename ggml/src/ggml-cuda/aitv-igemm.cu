@@ -462,20 +462,23 @@ static std::atomic<uint64_t> g_fires{ 0 };
 static std::atomic<uint64_t> g_strips{ 0 };
 
 static void log_stats() {
-    fprintf(stderr, "[aitv-igemm] GGML_CUDA_AITV_IGEMM fires=%llu strips=%llu\n",
-            (unsigned long long) g_fires.load(std::memory_order_relaxed),
-            (unsigned long long) g_strips.load(std::memory_order_relaxed));
+    const unsigned long long f = (unsigned long long) g_fires.load(std::memory_order_relaxed);
+    if (f > 0) {
+        fprintf(stderr, "[aitv-igemm] GGML_CUDA_AITV_IGEMM fires=%llu strips=%llu\n",
+                f, (unsigned long long) g_strips.load(std::memory_order_relaxed));
+    }
 }
 
 static int env_mode() {
     static const int v = []() {
         const char * e = std::getenv("GGML_CUDA_AITV_IGEMM");
-        int on = 2;
+        int on = ggml_defaults_legacy() ? 0 : 2;
         if (e != nullptr && e[0] != '\0') {
             const int x = std::atoi(e);
             on = x == 0 ? 0 : (x == 1 ? 1 : 2);
         }
-        if (on) {
+        const char * lg = std::getenv("GGML_CUDA_AITV_IGEMM_LOG");
+        if (on && lg != nullptr && lg[0] != '\0' && std::atoi(lg) != 0) {
             std::atexit(log_stats);
         }
         return on;
@@ -523,16 +526,16 @@ bool ggml_cuda_aitv_igemm_try(
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc != 800 && cc != 860) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
         return false;
     }
-    if (mode == 2 && !aitv_ig::vram_ok(ctx.device)) {
+    if (mode == 2 && (cc >= GGML_CUDA_CC_ADA_LOVELACE || !aitv_ig::vram_ok(ctx.device))) {
         return false;
     }
     static const size_t cap = []() {
         const char * e = std::getenv("GGML_CUDA_AITV_IGEMM_STRIP_MB");
-        const long mb = e ? std::atol(e) : 48;
-        return (size_t) std::max(8L, mb) << 20;
+        const long long mb = (e && e[0]) ? std::strtoll(e, nullptr, 10) : 48LL;
+        return (size_t) std::max<long long>(8LL, std::min<long long>(16384LL, mb)) << 20;
     }();
     const int m_strip = aitv_ig::strip_rows((int) M, (int) K, cap);
 

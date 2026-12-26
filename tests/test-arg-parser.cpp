@@ -191,10 +191,17 @@ static void test(void) {
 
     // DFUB: an auto DFlash draft ub is capped on small cards; an explicit -ubd, a 24 GB card and DSpark keep theirs
     {
+        auto set_env = [](const char * k, const char * v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
         const char * saved_env = std::getenv("LLAMA_DFLASH_DRAFT_UB");
         const bool had_env = saved_env != nullptr;
         const std::string saved = saved_env ? saved_env : "";
-        unsetenv("LLAMA_DFLASH_DRAFT_UB");
+        set_env("LLAMA_DFLASH_DRAFT_UB", nullptr);
         common_params base;
         base.n_parallel  = 1;
         base.n_batch     = 2048;
@@ -220,16 +227,16 @@ static void test(void) {
         base.speculative.draft.n_ubatch = -1;
         base.card_preset = "24gb";
         assert(common_base_params_to_speculative(base).n_ubatch == 512);
-        setenv("LLAMA_DFLASH_DRAFT_UB", "128", 1);
+        set_env("LLAMA_DFLASH_DRAFT_UB", "128");
         assert(common_base_params_to_speculative(base).n_ubatch == 128);
         base.card_preset = "10gb";
-        setenv("LLAMA_DFLASH_DRAFT_UB", "0", 1);
+        set_env("LLAMA_DFLASH_DRAFT_UB", "0");
         assert(common_base_params_to_speculative(base).n_ubatch == 512);
-        unsetenv("LLAMA_DFLASH_DRAFT_UB");
+        set_env("LLAMA_DFLASH_DRAFT_UB", nullptr);
         base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
         assert(common_base_params_to_speculative(base).n_ubatch == 512);
         if (had_env) {
-            setenv("LLAMA_DFLASH_DRAFT_UB", saved.c_str(), 1);
+            set_env("LLAMA_DFLASH_DRAFT_UB", saved.c_str());
         }
     }
 
