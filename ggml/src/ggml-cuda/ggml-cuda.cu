@@ -5561,7 +5561,7 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
     }
     if (mode == 4) {
         if (!g_cuda_graph_is_draft) {
-            return ggml_cuda_mmq_few_default(src0, src1, cc);
+            return !ggml_defaults_legacy() && ggml_cuda_mmq_few_default(src0, src1, cc);
         }
         return !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
             ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts =*/ 0) &&
