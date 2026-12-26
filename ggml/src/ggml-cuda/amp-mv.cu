@@ -19,7 +19,7 @@ bool ggml_cuda_amp_mv_on(int device) {
     return mode > 0 || (cc >= 800 && cc < 890);
 }
 
-ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type) {
+ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type, int64_t K) {
     static const bool low_bit = [] {
         const char * e = getenv("GGML_CUDA_AMP_MV_LB");
         return e == nullptr || atoi(e) != 0;
@@ -39,8 +39,9 @@ ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K: return GGML_CUDA_AMP_FMT_K64;
-        case GGML_TYPE_Q8_0: return GGML_CUDA_AMP_FMT_B34;
-        case GGML_TYPE_IQ4_XS: return GGML_CUDA_AMP_FMT_IQ32;
+        case GGML_TYPE_Q8_0: return K % 256 == 0 ? GGML_CUDA_AMP_FMT_B34 : GGML_CUDA_AMP_FMT_B32;
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4: return GGML_CUDA_AMP_FMT_IQ32;
         case GGML_TYPE_Q4_0: return GGML_CUDA_AMP_FMT_N18_LH;
         case GGML_TYPE_IQ4_NL: return GGML_CUDA_AMP_FMT_N18_IL;
         default:             return GGML_CUDA_AMP_FMT_NONE;
@@ -51,11 +52,11 @@ size_t ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K) {
     switch (fmt) {
         case GGML_CUDA_AMP_FMT_K64: return (size_t) K + (size_t) K/64*sizeof(float4);
         case GGML_CUDA_AMP_FMT_B34: return (size_t) K/32*(40 + sizeof(float));
-        case GGML_CUDA_AMP_FMT_IQ32: return (size_t) K + (size_t) K/32*sizeof(float);
+        case GGML_CUDA_AMP_FMT_IQ32: return GGML_PAD((size_t) K + (size_t) K/32*sizeof(float), 16);
         case GGML_CUDA_AMP_FMT_N18_LH: return (size_t) K/32*(48 + sizeof(float2));
         case GGML_CUDA_AMP_FMT_N18_IL: return (size_t) K/32*(48 + sizeof(float));
         case GGML_CUDA_AMP_FMT_K128: return (size_t) K + (size_t) K/256*96;
-        case GGML_CUDA_AMP_FMT_B32: return (size_t) K + (size_t) K/32*sizeof(float2);
+        case GGML_CUDA_AMP_FMT_B32: return GGML_PAD((size_t) K + (size_t) K/32*sizeof(float2), 16);
         case GGML_CUDA_AMP_FMT_F16: return GGML_PAD((size_t) K*sizeof(uint16_t) + (size_t) K/256*sizeof(float), 16);
         default:                    return 0;
     }
@@ -63,13 +64,13 @@ size_t ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K) {
 
 bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x) {
     // borrowed scratch holds what the generic kernels need, not these activations
-    if (ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_NONE) {
+    if (ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) == GGML_CUDA_AMP_FMT_NONE) {
         return false;
     }
-    // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes, 4 for Q2_K; Q3_K, Q6_K and the codebook types take any row
-    const size_t align = w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q3_K || ggml_cuda_amp_mv_fmt(w->type) == GGML_CUDA_AMP_FMT_B32 ? 2 : w->type == GGML_TYPE_Q2_K ? 4 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
+    // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes, 4 for Q2_K; Q3_K, Q6_K, the codebook types and Q8_0 rows of any length take any row, MXFP4 any byte
+    const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q3_K || ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) == GGML_CUDA_AMP_FMT_B32 ? 2 : w->type == GGML_TYPE_Q2_K ? 4 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
     return x->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
-        w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) &&
+        w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_Q8_0 ? 32 : 256) == 0 && w->ne[0] <= (1 << 20) &&
         w->ne[1] > 0 && w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 &&
         (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
 }
@@ -108,7 +109,7 @@ template <typename C>
 static void amp_mv_launch(amp_mv_args & a, const char * act, const int64_t K, const size_t row_bytes, const ggml_glu_op glu_op,
                           const float glu_limit, cudaStream_t stream) {
     constexpr int  P  = amp_mv_warps<C>();
-    constexpr bool cb = C::fmt == GGML_CUDA_AMP_FMT_B32; // codebook types: four rows, or two with their gate rows, share one copy of the table
+    constexpr bool cb = C::fmt == GGML_CUDA_AMP_FMT_B32 && C::type != GGML_TYPE_Q8_0; // codebook types: four rows, or two with their gate rows, share one copy of the table
     // plain products: two rows per block pay up to about 8K columns; longer rows are limited by the reads alone (RTX 3090, 300 W, under load)
     static const bool pair_on = [] {
         const char * e = getenv("GGML_CUDA_AMP_MV_PAIR");
@@ -185,7 +186,14 @@ static void amp_mv_launch_type(const ggml_type type, amp_mv_args & a, const char
         case GGML_TYPE_Q5_K: amp_mv_launch<amp_q5_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_Q6_K: amp_mv_launch<amp_q6_k>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_IQ4_XS: amp_mv_launch<amp_iq4_xs>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
-        case GGML_TYPE_Q8_0: amp_mv_launch<amp_q8_0>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_Q8_0:
+            if (K % 256 == 0) {
+                amp_mv_launch<amp_q8_0>(a, act, K, row_bytes, glu_op, glu_limit, stream);
+            } else {
+                amp_mv_launch<amp_q8_0u>(a, act, K, row_bytes, glu_op, glu_limit, stream);
+            }
+            break;
+        case GGML_TYPE_MXFP4: amp_mv_launch<amp_mxfp4>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_Q4_0: amp_mv_launch<amp_q4_0>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         case GGML_TYPE_IQ4_NL: amp_mv_launch<amp_iq4_nl>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         default: GGML_ABORT("amp-mv: unsupported weight type");
@@ -198,7 +206,7 @@ static void amp_mv_launch_type(const ggml_type type, amp_mv_args & a, const char
 }
 
 bool ggml_cuda_amp_glu_types(ggml_type up, ggml_type gate, ggml_glu_op glu_op) {
-    return up == gate || (glu_op == GGML_GLU_OP_SWIGLU && ggml_cuda_amp_mv_fmt(up) == GGML_CUDA_AMP_FMT_K64 && ggml_cuda_amp_mv_fmt(gate) == GGML_CUDA_AMP_FMT_K64);
+    return up == gate || (glu_op == GGML_GLU_OP_SWIGLU && ggml_cuda_amp_mv_fmt(up, 256) == GGML_CUDA_AMP_FMT_K64 && ggml_cuda_amp_mv_fmt(gate, 256) == GGML_CUDA_AMP_FMT_K64);
 }
 
 bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
@@ -238,7 +246,7 @@ bool ggml_cuda_amp_mv_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         m.bias = fusion->x_bias ? (const float *) fusion->x_bias->data : nullptr;
     }
     ggml_cuda_pool_alloc<char> local(ctx.pool());
-    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local, ggml_cuda_amp_pf_rows(ctx.device, src0, fusion ? fusion->gate : nullptr));
+    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type, src0->ne[0]), local, ggml_cuda_amp_pf_rows(ctx.device, src0, fusion ? fusion->gate : nullptr));
     if (fusion && fusion->gate && fusion->gate->type != src0->type) {
         ggml_cuda_amp_mv_launch_mix(src0->type, fusion->gate->type, a, act, src0->ne[0], src0->nb[1], ctx.stream());
         return true;
@@ -253,9 +261,9 @@ ggml_type ggml_cuda_amp_group_second(const ggml_cuda_amp_qkv_item * it, const bo
         return !(e && *e) || atoi(e) != 0;
     }();
     const ggml_type t = it[first].w->type;
-    if (on && ggml_cuda_amp_mv_fmt(t) == GGML_CUDA_AMP_FMT_K64 && it[first].w->ne[0] <= 8192) {
+    if (on && ggml_cuda_amp_mv_fmt(t, 256) == GGML_CUDA_AMP_FMT_K64 && it[first].w->ne[0] <= 8192) {
         for (int k = first + 1; k < n; ++k) {
-            if (!done[k] && it[k].w->type != t && ggml_cuda_amp_mv_fmt(it[k].w->type) == GGML_CUDA_AMP_FMT_K64) {
+            if (!done[k] && it[k].w->type != t && ggml_cuda_amp_mv_fmt(it[k].w->type, it[k].w->ne[0]) == GGML_CUDA_AMP_FMT_K64) {
                 return it[k].w->type;
             }
         }
@@ -271,7 +279,7 @@ void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const char * act[GGML_CUDA_AMP_FMT_COUNT] = {};
     for (int f = 1; f < GGML_CUDA_AMP_FMT_COUNT; ++f) {
         for (int i = 0; i < n && act[f] == nullptr; ++i) {
-            if (ggml_cuda_amp_mv_fmt(it[i].w->type) == f) {
+            if (ggml_cuda_amp_mv_fmt(it[i].w->type, it[i].w->ne[0]) == f) {
                 act[f] = ggml_cuda_amp_act(ctx, x, (ggml_cuda_amp_fmt) f, *local[f]);
             }
         }
@@ -306,6 +314,6 @@ void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor *
             ggml_cuda_amp_mv_launch_group_mix(it[i].w->type, second, a, n1, act[GGML_CUDA_AMP_FMT_K64], it[i].w->ne[0], it[i].w->nb[1], row_bytes, ctx.stream());
             continue;
         }
-        amp_mv_launch_type(it[i].w->type, a, act[ggml_cuda_amp_mv_fmt(it[i].w->type)], it[i].w->ne[0], it[i].w->nb[1], GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
+        amp_mv_launch_type(it[i].w->type, a, act[ggml_cuda_amp_mv_fmt(it[i].w->type, it[i].w->ne[0])], it[i].w->ne[0], it[i].w->nb[1], GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
     }
 }

@@ -68,7 +68,7 @@ static void amp_act_launch_norm(const float * x, const float * mul, float eps, f
 }
 
 void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, int64_t K, int64_t n, cudaStream_t stream) {
-    GGML_ASSERT(K % 128 == 0);
+    GGML_ASSERT(K % (fmt == GGML_CUDA_AMP_FMT_IQ32 || fmt == GGML_CUDA_AMP_FMT_B32 ? 32 : 128) == 0);
     switch (fmt) {
         case GGML_CUDA_AMP_FMT_K64: amp_act_launch_quant<GGML_CUDA_AMP_FMT_K64>(x, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_B34: amp_act_launch_quant<GGML_CUDA_AMP_FMT_B34>(x, act, K, n, stream); break;
@@ -82,13 +82,13 @@ void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, 
     }
 }
 
-bool ggml_cuda_amp_norm_fits(int64_t K) {
-    return K % 128 == 0 && K <= 8*1024;
+bool ggml_cuda_amp_norm_fits(int64_t K, ggml_cuda_amp_fmt fmt) {
+    return K % (fmt == GGML_CUDA_AMP_FMT_IQ32 || fmt == GGML_CUDA_AMP_FMT_B32 ? 32 : 128) == 0 && K <= 8*1024;
 }
 
 void ggml_cuda_amp_norm_quantize(const float * x, const float * mul, float eps, float * dst, char * act, ggml_cuda_amp_fmt fmt,
                                  int64_t K, int64_t n, cudaStream_t stream) {
-    GGML_ASSERT(ggml_cuda_amp_norm_fits(K));
+    GGML_ASSERT(ggml_cuda_amp_norm_fits(K, fmt));
     switch (fmt) {
         case GGML_CUDA_AMP_FMT_NONE: amp_act_launch_norm<GGML_CUDA_AMP_FMT_NONE>(x, mul, eps, dst, act, K, n, stream); break;
         case GGML_CUDA_AMP_FMT_K64:  amp_act_launch_norm<GGML_CUDA_AMP_FMT_K64 >(x, mul, eps, dst, act, K, n, stream); break;

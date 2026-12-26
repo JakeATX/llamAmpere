@@ -14,6 +14,9 @@ struct amp_me_args {
     size_t          act_t;      // bytes between two tokens
     const float *   w;          // routing weights [n_used, tokens] (amp_me_sum_kernel)
     const float *   res;        // residual added to the sum [ld, tokens], or nullptr
+    const float *   bias;       // [rows, experts], or nullptr: added to the products with x
+    const float *   gate_bias;  // the same for the gate
+    size_t          bias_n, gate_bias_n; // floats between two experts
     float *         dst;
     size_t          ld;         // floats between the results of two selected experts, or of two tokens for the sum
     int             K, n_used, nrows;
@@ -40,6 +43,12 @@ static __global__ void amp_me_kernel(const amp_me_args a, const ggml_glu_op glu_
     [[maybe_unused]] const char * g = glu != 0 ? a.gate + id*a.gb2 + row*a.gb1 : nullptr;
     float s = 0.0f;
     [[maybe_unused]] float sg = 0.0f;
+    if (warp == 0 && lane == 0 && id >= 0) { // requested here so that the end does not wait for them
+        s = a.bias ? __ldg(a.bias + id*a.bias_n + row) : 0.0f;
+        if constexpr (glu != 0) {
+            sg = a.gate_bias ? __ldg(a.gate_bias + id*a.gate_bias_n + row) : 0.0f;
+        }
+    }
     for (int k = C::step*warp + C::blk(lane); k < (id < 0 ? 0 : nb); k += C::step*P) {
         const typename C::act y = C::load_act(act, a.K, k, L);
         const char * xk = x + (size_t) k*C::bs;
@@ -92,7 +101,14 @@ static __global__ void amp_me_sum_kernel(const amp_me_args a) {
     }
     const typename C::lane L = C::mk_lane(lane);
     const int nb = a.K/C::qk, n = nb*a.n_used;
-    const float res = a.res && warp == 0 && lane < R && row0 + lane < nrows ? a.res[blockIdx.y*a.ld + row0 + lane] : 0.0f;
+    float res = 0.0f; // residual and weighted biases of row0 + lane
+    if (warp == 0 && lane < R && row0 + lane < nrows) {
+        res = a.res ? a.res[blockIdx.y*a.ld + row0 + lane] : 0.0f;
+        for (int e = 0; a.bias && e < a.n_used; ++e) {
+            const int id = __ldg(a.ids + blockIdx.y*a.ids_stride + e);
+            res += id < 0 ? 0.0f : __ldg(a.w + blockIdx.y*a.n_used + e)*__ldg(a.bias + id*a.bias_n + row0 + lane);
+        }
+    }
     float s[R] = {};
     for (int i = C::step*warp + C::blk(lane); i < n; i += C::step*P) {
         const int e = i/nb, k = i - e*nb;

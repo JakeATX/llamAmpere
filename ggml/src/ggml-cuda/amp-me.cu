@@ -23,19 +23,20 @@ bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q8_0: break;
-        default:             return false;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4: break;
+        default:              return false;
     }
-    const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q8_0 ? 8 : 16;
+    const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q8_0 ? 8 : 16;
     return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
         ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[1] <= GGML_CUDA_AMP_ME_TOKENS && ids->ne[2] == 1 && ids->ne[3] == 1 &&
         (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
-        w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
+        w->ne[0] % (w->type == GGML_TYPE_MXFP4 ? 32 : 256) == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
         w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
 }
 
 static amp_me_args amp_me_mk(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const char * act) {
-    const size_t stride = ggml_cuda_amp_act_bytes(ggml_cuda_amp_mv_fmt(w->type), w->ne[0]);
+    const size_t stride = ggml_cuda_amp_act_bytes(ggml_cuda_amp_mv_fmt(w->type, w->ne[0]), w->ne[0]);
     amp_me_args a{};
     a.x          = (const char *) w->data;
     a.nb1        = w->nb[1];
@@ -49,6 +50,11 @@ static amp_me_args amp_me_mk(const ggml_tensor * w, const ggml_tensor * x, const
     a.n_used     = (int) ids->ne[0];
     a.nrows      = (int) w->ne[1];
     return a;
+}
+
+// the bias of ADD_ID behind the products with w: one row per expert
+static bool amp_me_bias_ok(const ggml_tensor * b, const ggml_tensor * w) {
+    return b == nullptr || (b->type == GGML_TYPE_F32 && b->nb[0] == sizeof(float) && b->ne[0] == w->ne[1] && b->ne[1] == w->ne[2] && b->ne[2] == 1 && b->ne[3] == 1);
 }
 
 static void amp_me_log(const ggml_tensor * w, const ggml_tensor * ids, const char * what) {
@@ -97,7 +103,8 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         return false;
     }
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
-    if (fusion && (fusion->x_scale || fusion->gate_scale || fusion->shared_up || fusion->shared_gate || fusion->x_bias || fusion->gate_bias)) {
+    if (fusion && (fusion->x_scale || fusion->gate_scale || fusion->shared_up || fusion->shared_gate || !amp_me_bias_ok(fusion->x_bias, src0) ||
+            !amp_me_bias_ok(fusion->gate_bias, src0) || (fusion->gate_bias && !gate))) {
         return false;
     }
     if (!gate && src0->ne[0] < 2048) {
@@ -107,12 +114,20 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         return false;
     }
     ggml_cuda_pool_alloc<char> local(ctx.pool());
-    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local);
+    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type, src0->ne[0]), local);
     amp_me_args a = amp_me_mk(src0, src1, ids, act);
     a.dst = (float *) dst->data;
     a.ld  = dst->ne[0];
     ggml_glu_op glu_op    = GGML_GLU_OP_SWIGLU;
     float       glu_limit = 0.0f;
+    if (fusion && fusion->x_bias) {
+        a.bias   = (const float *) fusion->x_bias->data;
+        a.bias_n = fusion->x_bias->nb[1]/sizeof(float);
+    }
+    if (fusion && fusion->gate_bias) {
+        a.gate_bias   = (const float *) fusion->gate_bias->data;
+        a.gate_bias_n = fusion->gate_bias->nb[1]/sizeof(float);
+    }
     if (gate) {
         a.gate    = (const char *) gate->data;
         a.gb1     = gate->nb[1];
@@ -126,6 +141,7 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         case GGML_TYPE_Q5_K: amp_me_launch<amp_q5_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
         case GGML_TYPE_Q6_K: amp_me_launch<amp_q6_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
         case GGML_TYPE_Q8_0: amp_me_launch<amp_q8_0>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        case GGML_TYPE_MXFP4: amp_me_launch<amp_mxfp4>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
         default: GGML_ABORT("amp-me: unsupported weight type");
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
@@ -136,16 +152,20 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 }
 
 bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-                              const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst) {
+                              const ggml_tensor * bias, const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst) {
     static const bool on = amp_me_flag("GGML_CUDA_AMP_ME_SUM");
     if (!on || !ggml_cuda_amp_me_can(ctx, src0, src1, ids) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != src0->ne[1] ||
-            ggml_nrows(dst) != ids->ne[1] || weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) || ggml_nelements(weights) != ids->ne[0]*ids->ne[1]) {
+            !amp_me_bias_ok(bias, src0) || ggml_nrows(dst) != ids->ne[1] || weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) || ggml_nelements(weights) != ids->ne[0]*ids->ne[1]) {
         return false;
     }
     ggml_cuda_pool_alloc<char> local(ctx.pool());
-    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type), local);
+    const char * act = ggml_cuda_amp_act(ctx, src1, ggml_cuda_amp_mv_fmt(src0->type, src0->ne[0]), local);
     amp_me_args a = amp_me_mk(src0, src1, ids, act);
     a.w   = (const float *) weights->data;
+    if (bias) {
+        a.bias   = (const float *) bias->data;
+        a.bias_n = bias->nb[1]/sizeof(float);
+    }
     a.res = residual ? (const float *) residual->data : nullptr;
     a.dst = (float *) dst->data;
     a.ld  = dst->ne[0];
@@ -154,6 +174,7 @@ bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor
         case GGML_TYPE_Q5_K: amp_me_launch_sum<amp_q5_k>(a, ids->ne[1], ctx.stream()); break;
         case GGML_TYPE_Q6_K: amp_me_launch_sum<amp_q6_k>(a, ids->ne[1], ctx.stream()); break;
         case GGML_TYPE_Q8_0: amp_me_launch_sum<amp_q8_0>(a, ids->ne[1], ctx.stream()); break;
+        case GGML_TYPE_MXFP4: amp_me_launch_sum<amp_mxfp4>(a, ids->ne[1], ctx.stream()); break;
         default: GGML_ABORT("amp-me: unsupported weight type");
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;

@@ -1,5 +1,5 @@
 #pragma once
-// One-user decode path for Ampere: one-column mat-vecs of plain GGUF weights (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q8_0, Q4_0).
+// One-user decode path for Ampere: one-column mat-vecs of plain GGUF weights (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q8_0, Q4_0, MXFP4).
 //  - weights and activation are read with aligned 8 and 16-byte loads (the table kernel uses 2 and 4-byte ones)
 //  - the activation is quantized into a layout that matches the weight lanes (amp-act.cu): the values and the per-32
 //    scales of q8_1, with the scale kept as F32
@@ -40,12 +40,12 @@ enum ggml_cuda_amp_fmt {
 #define GGML_CUDA_AMP_I2F_BIAS 0x4B400000 // the bits of 1.5*2^23, see amp-mv-types.cuh
 
 bool              ggml_cuda_amp_mv_on(int device);
-ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type);
+ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type, int64_t K);
 size_t            ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K);
 
 // amp-act.cu: quantize n consecutive F32 rows, one activation of amp_act_bytes(fmt, K) per row; with norm: dst = x * rsqrt(mean(x^2) + eps) * mul
 // is computed, stored and quantized in the same launch (fmt NONE: norm only)
-bool ggml_cuda_amp_norm_fits(int64_t K); // row length the norm launch takes
+bool ggml_cuda_amp_norm_fits(int64_t K, ggml_cuda_amp_fmt fmt); // row length the norm launch takes for this layout
 void ggml_cuda_amp_quantize(const float * x, char * act, ggml_cuda_amp_fmt fmt, int64_t K, int64_t n, cudaStream_t stream);
 void ggml_cuda_amp_norm_quantize(const float * x, const float * mul, float eps, float * dst, char * act, ggml_cuda_amp_fmt fmt,
                                  int64_t K, int64_t n, cudaStream_t stream);

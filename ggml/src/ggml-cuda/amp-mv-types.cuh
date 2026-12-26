@@ -383,6 +383,95 @@ struct amp_q8_0 {
     }
 };
 
+// Q8_0 with rows on 2 bytes (K a multiple of 32 only: 2880 columns are rows of 3060 bytes): the values of a block are shifted into place, the
+// activation is read as plain int8
+struct amp_q8_0u {
+    static constexpr ggml_type type = GGML_TYPE_Q8_0;
+    static constexpr ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_B32;
+    static constexpr int qk = 32, step = 32, bs = sizeof(block_q8_0);
+    struct lane {};
+    struct act { int4 a, b; float d; };
+    typedef amp_q8_0::hot hot;
+
+    static __device__ __forceinline__ lane mk_lane(const int) { return {}; }
+    static __device__ __forceinline__ int  blk(const int i) { return i; }
+    static __device__ __forceinline__ void load(hot & w, const char * b, const lane &) { amp_q8_0::load(w, b, {}); }
+    static __device__ __forceinline__ act load_act(const char * a, const int K, const int k, const lane &) {
+        const int4 * p = (const int4 *) a + 2*k;
+        return { __ldg(p), __ldg(p + 1), __ldg((const float2 *) (a + K) + k).x };
+    }
+    static __device__ __forceinline__ float dot(const hot & w, const act & y, const lane &, const char * b) {
+        const uint32_t W[10] = { w.w[0].x, w.w[0].y, w.w[1].x, w.w[1].y, w.w[2].x, w.w[2].y, w.w[3].x, w.w[3].y, w.w[4].x, w.w[4].y };
+        const int      v[8]  = { y.a.x, y.a.y, y.a.z, y.a.w, y.b.x, y.b.y, y.b.z, y.b.w };
+        const int      r     = (int) ((uintptr_t) b & 7); // 0, 2, 4 or 6: the values start at byte r + 2 of the words
+        const bool     one   = r == 2 || r == 4, two = r == 6;
+        const int      sh    = 16*(((r + 2) >> 1) & 1);
+        const auto     at    = [&](const int j) { return two ? W[min(j + 2, 9)] : one ? W[min(j + 1, 9)] : W[j]; };
+        int s = AMP_I2F_BIAS;
+        uint32_t lo = at(0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t hi = at(j + 1);
+            s  = __dp4a((int) __funnelshift_r(lo, hi, sh), v[j], s);
+            lo = hi;
+        }
+        return amp_lo((r & 4 ? w.w[0].y : w.w[0].x) >> (8*(r & 2))) * (y.d * amp_i2f(s));
+    }
+};
+
+// MXFP4: 17-byte blocks { exponent, 32 nibbles } on any byte. Byte j holds values j and j + 16, the activation comes interleaved the same way (fmt IQ32).
+struct amp_mxfp4 {
+    static constexpr ggml_type type = GGML_TYPE_MXFP4;
+    static constexpr ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_IQ32;
+    static constexpr int qk = 32, step = 32, bs = sizeof(block_mxfp4);
+    struct lane {};
+    struct act { int4 a, b; float d; };
+    struct hot { uint2 w[3]; }; // the aligned 8-byte words around the block
+
+    static __device__ __forceinline__ lane mk_lane(const int) { return {}; }
+    static __device__ __forceinline__ int  blk(const int i) { return i; }
+    static __device__ __forceinline__ void load(hot & w, const char * b, const lane &) {
+        const uint2 * p = (const uint2 *) ((uintptr_t) b & ~(uintptr_t) 7);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            w.w[i] = __ldg(p + i);
+        }
+    }
+    static __device__ __forceinline__ act load_act(const char * a, const int K, const int k, const lane &) {
+        const int4 * p = (const int4 *) a + 2*k;
+        return { __ldg(p), __ldg(p + 1), __ldg((const float *) (a + K) + k) };
+    }
+    // Twice the magnitudes of four nibbles. A selector nibble with its high bit set gives copies of the top bit of the byte it picks: zero here, so
+    // one permute keeps the positive values and, with the high bits flipped, another one the negative ones.
+    static __device__ __forceinline__ uint32_t pick(const uint32_t sel) {
+        uint32_t r;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(0x03020100u), "r"(0x0C080604u), "r"(sel));
+        return r;
+    }
+    static __device__ __forceinline__ float dot(const hot & w, const act & y, const lane &, const char * b) {
+        const uint32_t W[6] = { w.w[0].x, w.w[0].y, w.w[1].x, w.w[1].y, w.w[2].x, w.w[2].y };
+        const int      v[8] = { y.a.x, y.a.y, y.a.z, y.a.w, y.b.x, y.b.y, y.b.z, y.b.w };
+        const int      r    = (int) ((uintptr_t) b & 7); // the exponent is byte r of the words, the nibbles start behind it
+        const bool     one  = r >= 3 && r < 7, two = r == 7;
+        const auto     at   = [&](const int j) { return two ? W[min(j + 2, 5)] : one ? W[min(j + 1, 5)] : W[j]; };
+        int pos = AMP_I2F_BIAS, neg = 0;
+        uint32_t lo = at(0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t hi = at(j + 1);
+            const uint32_t q  = __funnelshift_r(lo, hi, 8*(r + 1)); // modulo 32
+            const uint32_t f  = q ^ 0x88888888u;
+            lo  = hi;
+            pos = __dp4a((int) pick(q),       v[2*j],     pos);
+            neg = __dp4a((int) pick(f),       v[2*j],     neg);
+            pos = __dp4a((int) pick(q >> 16), v[2*j + 1], pos);
+            neg = __dp4a((int) pick(f >> 16), v[2*j + 1], neg);
+        }
+        const uint32_t e = ((r & 4 ? W[1] : W[0]) >> (8*(r & 3))) & 255u;
+        return __uint_as_float(e == 0 ? 0x00400000u : e << 23) * ((0.5f*y.d) * amp_i2f(pos - neg));
+    }
+};
+
 // the F16 scale of an 18-byte block at address b, from the first of the aligned 8-byte words around it
 static __device__ __forceinline__ float amp_n18_d(const uint2 & w0, const char * b) {
     const uintptr_t r = (uintptr_t) b;

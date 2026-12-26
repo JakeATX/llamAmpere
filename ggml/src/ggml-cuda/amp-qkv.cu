@@ -359,7 +359,7 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
     const char * act[GGML_CUDA_AMP_FMT_COUNT] = {};
     for (int f = 1; f < GGML_CUDA_AMP_FMT_COUNT; ++f) {
         for (int i = 0; i < n && act[f] == nullptr; ++i) {
-            if (ggml_cuda_amp_mv_fmt(it[i].w->type) == f) {
+            if (ggml_cuda_amp_mv_fmt(it[i].w->type, it[i].w->ne[0]) == f) {
                 act[f] = ggml_cuda_amp_act(ctx, x, (ggml_cuda_amp_fmt) f, *local[f]);
             }
         }
@@ -430,7 +430,7 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
         };
         const int64_t K  = it[i].w->ne[0];
         const size_t  rb = add(it[i].w->type);
-        const char *  ac = act[ggml_cuda_amp_mv_fmt(it[i].w->type)];
+        const char *  ac = act[ggml_cuda_amp_mv_fmt(it[i].w->type, it[i].w->ne[0])];
         const ggml_type second = ggml_cuda_amp_group_second(it, done, i, n);
         if (second != GGML_TYPE_COUNT) {
             const int    n1  = a.n;
@@ -454,7 +454,14 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             case GGML_TYPE_Q4_K: amp_qkv_launch<amp_q4_k>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q5_K: amp_qkv_launch<amp_q5_k>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q6_K: amp_qkv_launch<amp_q6_k>(a, ac, K, rb, ctx.stream()); break;
-            case GGML_TYPE_Q8_0: amp_qkv_launch<amp_q8_0>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_Q8_0:
+                if (K % 256 == 0) {
+                    amp_qkv_launch<amp_q8_0>(a, ac, K, rb, ctx.stream());
+                } else {
+                    amp_qkv_launch<amp_q8_0u>(a, ac, K, rb, ctx.stream());
+                }
+                break;
+            case GGML_TYPE_MXFP4: amp_qkv_launch<amp_mxfp4>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_IQ4_XS: amp_qkv_launch<amp_iq4_xs>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_Q4_0: amp_qkv_launch<amp_q4_0>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_IQ4_NL: amp_qkv_launch<amp_iq4_nl>(a, ac, K, rb, ctx.stream()); break;

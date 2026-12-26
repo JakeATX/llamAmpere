@@ -13,6 +13,7 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 // whether the products of weight w take this path
 bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids);
 
-// dst[rows, tokens] = residual (or 0) + sum over the selected experts e of weights[e, token] * (src0[id] h), h = src1[:, e, token]
+// dst[rows, tokens] = residual (or 0) + sum over the selected experts e of weights[e, token] * (src0[id] h + bias[:, id]), h = src1[:, e, token],
+// bias [rows, experts] or nullptr
 bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-                              const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst);
+                              const ggml_tensor * bias, const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst);
