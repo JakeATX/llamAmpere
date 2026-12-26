@@ -40,6 +40,9 @@ struct amp_attn_args {
 };
 
 void ggml_cuda_amp_attn_launch_q8(const amp_attn_args & a, int64_t streams, ggml_cuda_amp_fmt fmt, cudaStream_t stream); // amp-attn-q8.cu, heads of 128
+// amp-attn-old.cu: GGML_CUDA_AMP_DEC=0 asks for the kernels from before the partial sums of a block went through shared memory
+bool ggml_cuda_amp_dec_old();
+void ggml_cuda_amp_attn_launch_old(const amp_attn_args & a, bool q8, int D, int64_t streams, ggml_cuda_amp_fmt fmt, cudaStream_t stream);
 
 static __device__ __forceinline__ uint32_t amp_h2u(const float a, const float b) {
     const half2 h = make_half2(a, b);

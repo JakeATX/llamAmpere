@@ -33,6 +33,8 @@ struct amp_sj_args : amp_attn_args { // nbk2, nbv2: pair head; mask_stride: from
     int             ring_cost;  // of a strip of cells that are not sealed, in half strips of a record
 };
 
+void ggml_cuda_amp_sj_launch_old(const amp_sj_args & a, bool q8, bool mt, bool ms, const ggml_cuda_kernel_launch_params & lp); // as ggml_cuda_amp_attn_launch_old
+
 static __device__ __forceinline__ half2 amp_sj_h2(const uint32_t u) {
     return amp_u2h(u);
 }

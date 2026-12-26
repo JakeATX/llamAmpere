@@ -5,7 +5,7 @@
 // read from memory besides the cache. Up to 8 query rows per KV head (query heads per KV head x tokens). Several users, each with a cache, records and a
 // descriptor of his own, share the launch.
 // Sealed records keep the arithmetic of fattn-sjkvarn-fast.cu (mode 1), cells that are not sealed yet that of amp-attn-kernel.cuh.
-// GGML_CUDA_AMP_SJ=0 or LLAMA_DEFAULTS=legacy: node order and launches as before.
+// GGML_CUDA_AMP_SJ=0 or LLAMA_DEFAULTS=legacy: node order and launches as before. GGML_CUDA_AMP_DEC=0: the earlier kernels (amp-attn-old.cu).
 #include "amp-mv.cuh"
 
 static constexpr int GGML_CUDA_AMP_SJ_USERS = 8;

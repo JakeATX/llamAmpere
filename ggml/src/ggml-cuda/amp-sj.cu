@@ -288,7 +288,9 @@ void ggml_cuda_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_ru
     a.part    = (float *) part.get();
     a.part_ms = (float2 *) (part.get() + (size_t) heads*a.blocks*8*AMP_SJ_D*sizeof(float));
     const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, a.hkv, run.users), dim3(32, AMP_ATTN_WARPS, 1), 0, ctx.stream());
-    if (q8) {
+    if (ggml_cuda_amp_dec_old()) {
+        ggml_cuda_amp_sj_launch_old(a, q8, run.T > 1, run.users > 1, lp);
+    } else if (q8) {
         amp_sj_launch<amp_cache_q8>(a, run.T > 1, run.users > 1, lp);
     } else {
         amp_sj_launch<amp_cache_f16>(a, run.T > 1, run.users > 1, lp);

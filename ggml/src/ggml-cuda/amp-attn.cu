@@ -244,7 +244,9 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         a.act        = ggml_cuda_amp_act_claim(ctx, next.next_x, next.fmt);
         a.act_stride = ggml_cuda_amp_act_bytes(next.fmt, D*H);
     }
-    if (K->type == GGML_TYPE_Q8_0) {
+    if (ggml_cuda_amp_dec_old()) {
+        ggml_cuda_amp_attn_launch_old(a, K->type == GGML_TYPE_Q8_0, (int) D, S, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
+    } else if (K->type == GGML_TYPE_Q8_0) {
         ggml_cuda_amp_attn_launch_q8(a, S, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
     } else if (D == 64) {
         amp_attn_launch<amp_cache_f16, 64>(a, S, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
