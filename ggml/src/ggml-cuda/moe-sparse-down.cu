@@ -1,5 +1,8 @@
 #include "moe-sparse-down.cuh"
 
+// CUDA only: the HIP and MUSA builds run the dense MUL_MAT_ID (moe-sparse-down-bank.cu never calls in here)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -90,117 +93,100 @@ __device__ __forceinline__ uint32_t msd_ld_rows(const uint8_t * p) {
     }
 }
 
-// One active block of one warp: RPL rows per lane, planes and scales already in registers.
-template <int RPL>
-struct msd_stage {
-    uint32_t w[16];
-    uint32_t sc[RPL]; // e (MXFP4) or d bits (Q4_0) per row
-};
-
-template <int FMT, int RPL, int NT, typename TI>
-__device__ __forceinline__ void msd_load_stage(
-        msd_stage<RPL> & st, float (&hv)[NT], const uint8_t * slot, int64_t M, size_t rb, int g, uint32_t m,
-        int r, bool row_ok, bool cm, const TI * const (&hp)[NT], int lane) {
+// RPL bytes of plane p of block g for rows r..r+RPL-1 (byte j = row r + j); offsets within a slot are 32-bit
+template <int FMT, int RPL>
+__device__ __forceinline__ uint32_t msd_ld_plane(const uint8_t * slot, uint32_t M, uint32_t rb, int g, int p, uint32_t r, bool cm) {
     constexpr int BLK = msd_fmt<FMT>::BLK;
     constexpr int SB  = msd_fmt<FMT>::SB;
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        hv[t] = msd_to_f32<TI>(hp[t][32 * g + lane]);
-    }
     if (cm) {
-        const uint8_t * gb = slot + (size_t) g * BLK * (size_t) M;
+        return msd_ld_rows<RPL>(slot + ((uint32_t) (g * BLK + SB + p) * M + r));
+    }
+    // row-major slot: the same bytes, gathered per row
+    const uint8_t * q = slot + (r * rb + (uint32_t) (g * BLK + SB + p));
+    uint32_t v = 0;
 #pragma unroll
-        for (int p = 0; p < 16; ++p) {
-            st.w[p] = (row_ok && ((m >> p) & 1u)) ? msd_ld_rows<RPL>(gb + (size_t) (SB + p) * (size_t) M + r) : 0u;
-        }
-        if constexpr (SB == 1) {
-            const uint32_t e = row_ok ? msd_ld_rows<RPL>(gb + r) : 0u;
-#pragma unroll
-            for (int j = 0; j < RPL; ++j) { st.sc[j] = (e >> (8 * j)) & 0xffu; }
+    for (int j = 0; j < RPL; ++j) {
+        v |= (uint32_t) __ldg(q + j * rb) << (8 * j);
+    }
+    return v;
+}
+
+// raw scale bits of block g for rows r..r+RPL-1, packed little-endian (E8M0 bytes or FP16 halves)
+template <int FMT, int RPL>
+struct msd_scales {
+    static constexpr int NW = (RPL * msd_fmt<FMT>::SB + 3) / 4;
+    uint32_t w[NW];
+
+    __device__ __forceinline__ float get(int j) const {
+        if constexpr (msd_fmt<FMT>::SB == 1) {
+            return msd_e8m0_half((w[0] >> (8 * j)) & 0xffu);
         } else {
-            const uint8_t * sp = gb + 2 * (size_t) r;
-            if constexpr (RPL == 4) {
-                const uint2 d = row_ok ? __ldg(reinterpret_cast<const uint2 *>(sp)) : make_uint2(0, 0);
-                st.sc[0] = d.x & 0xffffu; st.sc[1] = d.x >> 16; st.sc[2] = d.y & 0xffffu; st.sc[3] = d.y >> 16;
-            } else if constexpr (RPL == 2) {
-                const uint32_t d = row_ok ? __ldg(reinterpret_cast<const uint32_t *>(sp)) : 0u;
-                st.sc[0] = d & 0xffffu; st.sc[1] = d >> 16;
-            } else {
-                st.sc[0] = row_ok ? __ldg(reinterpret_cast<const uint16_t *>(sp)) : 0u;
-            }
+            return __half2float(__ushort_as_half((unsigned short) ((w[j >> 1] >> (16 * (j & 1))) & 0xffffu)));
         }
-    } else {
-        // row-major slot: the same bytes, gathered per row
-#pragma unroll
-        for (int p = 0; p < 16; ++p) {
-            uint32_t v = 0;
-            if (row_ok && ((m >> p) & 1u)) {
-#pragma unroll
-                for (int j = 0; j < RPL; ++j) {
-                    v |= (uint32_t) __ldg(slot + (size_t) (r + j) * rb + (size_t) g * BLK + SB + p) << (8 * j);
-                }
-            }
-            st.w[p] = v;
+    }
+};
+
+template <int FMT, int RPL>
+__device__ __forceinline__ void msd_ld_scales(const uint8_t * slot, uint32_t M, uint32_t rb, int g, uint32_t r, bool cm, msd_scales<FMT, RPL> & sc) {
+    constexpr int BLK = msd_fmt<FMT>::BLK;
+    constexpr int SB  = msd_fmt<FMT>::SB;
+    if (cm) {
+        const uint8_t * sp = slot + ((uint32_t) (g * BLK) * M + SB * r);
+        if constexpr (SB == 1) {
+            sc.w[0] = msd_ld_rows<RPL>(sp);
+        } else if constexpr (RPL == 4) {
+            const uint2 d = __ldg(reinterpret_cast<const uint2 *>(sp));
+            sc.w[0] = d.x;
+            sc.w[1] = d.y;
+        } else if constexpr (RPL == 2) {
+            sc.w[0] = __ldg(reinterpret_cast<const uint32_t *>(sp));
+        } else {
+            sc.w[0] = __ldg(reinterpret_cast<const uint16_t *>(sp));
         }
+        return;
+    }
+    const uint8_t * q = slot + (r * rb + (uint32_t) (g * BLK));
 #pragma unroll
-        for (int j = 0; j < RPL; ++j) {
-            const uint8_t * bp = slot + (size_t) (r + j) * rb + (size_t) g * BLK;
-            if constexpr (SB == 1) {
-                st.sc[j] = row_ok ? __ldg(bp) : 0u;
-            } else {
-                st.sc[j] = row_ok ? __ldg(reinterpret_cast<const uint16_t *>(bp)) : 0u;
-            }
+    for (int i = 0; i < msd_scales<FMT, RPL>::NW; ++i) { sc.w[i] = 0; }
+#pragma unroll
+    for (int j = 0; j < RPL; ++j) {
+        if constexpr (SB == 1) {
+            sc.w[0] |= (uint32_t) __ldg(q + j * rb) << (8 * j);
+        } else {
+            sc.w[j >> 1] |= (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(q + j * rb)) << (16 * (j & 1));
         }
     }
 }
 
-template <int FMT, int RPL, int NT>
-__device__ __forceinline__ void msd_compute_stage(
-        const msd_stage<RPL> & st, const float (&hv)[NT], uint32_t m, const float * lut, float (&acc)[NT][RPL]) {
-    float s[NT][RPL];
+// both nibbles of plane p: s = fma(w_lo, h[32g+p], s), then fma(w_hi, h[32g+p+16], s)
+template <int RPL, int NT>
+__device__ __forceinline__ void msd_plane_fma(uint32_t w, int p, const float (&hv)[NT], const float * lut, float (&s)[NT][RPL]) {
+    float hl[NT], hh[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-#pragma unroll
-        for (int j = 0; j < RPL; ++j) { s[t][j] = 0.0f; }
-    }
-#pragma unroll
-    for (int p = 0; p < 16; ++p) {
-        if ((m >> p) & 1u) { // warp-uniform
-            float hl[NT], hh[NT];
-#pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                hl[t] = __shfl_sync(0xffffffffu, hv[t], p);
-                hh[t] = __shfl_sync(0xffffffffu, hv[t], p + 16);
-            }
-#pragma unroll
-            for (int j = 0; j < RPL; ++j) {
-                const uint32_t b = (st.w[p] >> (8 * j)) & 0xffu;
-                const float wl = lut[b & 15u];
-                const float wh = lut[b >> 4];
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    s[t][j] = __fmaf_ieee_rn(wl, hl[t], s[t][j]);
-                    s[t][j] = __fmaf_ieee_rn(wh, hh[t], s[t][j]);
-                }
-            }
-        }
+        hl[t] = __shfl_sync(0xffffffffu, hv[t], p);
+        hh[t] = __shfl_sync(0xffffffffu, hv[t], p + 16);
     }
 #pragma unroll
     for (int j = 0; j < RPL; ++j) {
-        float sc;
-        if constexpr (msd_fmt<FMT>::SB == 1) {
-            sc = msd_e8m0_half(st.sc[j]);
-        } else {
-            sc = __half2float(__ushort_as_half((unsigned short) st.sc[j]));
-        }
+        const uint32_t b = (w >> (8 * j)) & 0xffu;
+        const float wl = lut[b & 15u];
+        const float wh = lut[b >> 4];
 #pragma unroll
-        for (int t = 0; t < NT; ++t) { acc[t][j] = __fmaf_ieee_rn(sc, s[t][j], acc[t][j]); }
+        for (int t = 0; t < NT; ++t) {
+            s[t][j] = __fmaf_ieee_rn(wl, hl[t], s[t][j]);
+            s[t][j] = __fmaf_ieee_rn(wh, hh[t], s[t][j]);
+        }
     }
 }
 
-template <int FMT, int RPL, int NT, typename TI>
+// One warp: RPL rows per lane over the active blocks of its slice of the K range. Inside a block the
+// set bits of the pair mask are popped two at a time, lowest first, and both plane loads are issued
+// before either is decoded, so the FMA order is the ascending pair order of the dense sequence.
+// Member t reads its activation at hb + ho[t]; partial sums go to s_part[(warp * PS + t) * RT + row].
+template <int FMT, int RPL, int NT, int PS, typename TI>
 __device__ __forceinline__ void msd_warp_slice(
-        const ggml_cuda_msd_args & a, const uint8_t * slot, bool cm, const TI * const (&hp)[NT],
+        const ggml_cuda_msd_args & a, const uint8_t * slot, bool cm, const TI * hb, const int (&ho)[NT],
         const uint16_t * s_mask, const float * s_lut, float * s_part, int r_tile) {
     constexpr int RT = 32 * RPL;
     const int lane = threadIdx.x & 31;
@@ -209,9 +195,10 @@ __device__ __forceinline__ void msd_warp_slice(
     const int gps  = (G + MSD_WARPS - 1) / MSD_WARPS;
     const int g_lo = min(G, warp * gps);
     const int g_hi = min(G, g_lo + gps);
-    const size_t rb   = (size_t) G * msd_fmt<FMT>::BLK;
-    const int r       = r_tile + lane * RPL;
-    const bool row_ok = r < a.M; // M % RPL == 0, so a lane's rows are all in range or all out
+    const uint32_t M  = (uint32_t) a.M;
+    const uint32_t rb = (uint32_t) G * msd_fmt<FMT>::BLK;
+    const uint32_t r  = (uint32_t) (r_tile + lane * RPL);
+    const bool row_ok = r < M; // M % RPL == 0, so a lane's rows are all in range or all out
 
     float acc[NT][RPL];
 #pragma unroll
@@ -220,45 +207,135 @@ __device__ __forceinline__ void msd_warp_slice(
         for (int j = 0; j < RPL; ++j) { acc[t][j] = 0.0f; }
     }
 
-    // two-stage pipeline over active blocks: the next block's loads are in flight while this one computes
-    int gc = g_lo;
-    while (gc < g_hi && s_mask[gc] == 0) { ++gc; }
-    msd_stage<RPL> cur;
-    float hc[NT];
-    uint32_t mc = 0;
-    if (gc < g_hi) {
-        mc = s_mask[gc];
-        msd_load_stage<FMT, RPL, NT, TI>(cur, hc, slot, a.M, rb, gc, mc, r, row_ok, cm, hp, lane);
-    }
-    while (gc < g_hi) {
-        int gn = gc + 1;
-        while (gn < g_hi && s_mask[gn] == 0) { ++gn; }
-        msd_stage<RPL> nxt;
-        float hn[NT];
-        uint32_t mn = 0;
-        if (gn < g_hi) {
-            mn = s_mask[gn];
-            msd_load_stage<FMT, RPL, NT, TI>(nxt, hn, slot, a.M, rb, gn, mn, r, row_ok, cm, hp, lane);
+    for (int g = g_lo; g < g_hi; ++g) {
+        uint32_t m = s_mask[g]; // warp-uniform
+        if (m == 0) {
+            continue;
         }
-        msd_compute_stage<FMT, RPL, NT>(cur, hc, mc, s_lut, acc);
-        cur = nxt;
+        float hv[NT];
 #pragma unroll
-        for (int t = 0; t < NT; ++t) { hc[t] = hn[t]; }
-        mc = mn;
-        gc = gn;
+        for (int t = 0; t < NT; ++t) {
+            hv[t] = msd_to_f32<TI>(hb[ho[t] + 32 * g + lane]);
+        }
+        msd_scales<FMT, RPL> sc;
+        if (row_ok) {
+            msd_ld_scales<FMT, RPL>(slot, M, rb, g, r, cm, sc);
+        } else {
+#pragma unroll
+            for (int i = 0; i < msd_scales<FMT, RPL>::NW; ++i) { sc.w[i] = 0; }
+        }
+        float s[NT][RPL];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+            for (int j = 0; j < RPL; ++j) { s[t][j] = 0.0f; }
+        }
+        do {
+            const int  p0     = __ffs(m) - 1;
+            m &= m - 1;
+            const bool has_p1 = m != 0;
+            const int  p1     = has_p1 ? __ffs(m) - 1 : p0;
+            m &= m - 1;
+            const uint32_t w0 = row_ok ? msd_ld_plane<FMT, RPL>(slot, M, rb, g, p0, r, cm) : 0u;
+            const uint32_t w1 = row_ok && has_p1 ? msd_ld_plane<FMT, RPL>(slot, M, rb, g, p1, r, cm) : 0u;
+            msd_plane_fma<RPL, NT>(w0, p0, hv, s_lut, s);
+            if (has_p1) {
+                msd_plane_fma<RPL, NT>(w1, p1, hv, s_lut, s);
+            }
+        } while (m != 0);
+#pragma unroll
+        for (int j = 0; j < RPL; ++j) {
+            const float scj = sc.get(j);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) { acc[t][j] = __fmaf_ieee_rn(scj, s[t][j], acc[t][j]); }
+        }
     }
 
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
 #pragma unroll
         for (int j = 0; j < RPL; ++j) {
-            s_part[(warp * MSD_CHUNK + t) * RT + lane * RPL + j] = acc[t][j];
+            s_part[(warp * PS + t) * RT + lane * RPL + j] = acc[t][j];
         }
     }
 }
 
+template <int FMT>
+__device__ __forceinline__ void msd_init_lut(float * s_lut) {
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        float v;
+        if constexpr (FMT == GGML_CUDA_MSD_MXFP4) {
+            v = (float) ((0x0c08060403020100ull >> (8 * (tid & 7))) & 0xffu); // 0 1 2 3 4 6 8 12
+            v = (tid & 8) ? -v : v;
+            v = (tid == 8) ? 0.0f : v;
+        } else {
+            v = (float) (tid - 8);
+        }
+        s_lut[tid] = v;
+    }
+}
+
+// sum of the warp partials of output row rr of member t, in warp order, then + 0.0f (-0 -> +0)
+template <int PS, int RT>
+__device__ __forceinline__ float msd_reduce_row(const float * s_part, int t, int rr) {
+    float sum = s_part[t * RT + rr];
+#pragma unroll
+    for (int w = 1; w < MSD_WARPS; ++w) {
+        sum = __fmaf_ieee_rn(s_part[(w * PS + t) * RT + rr], 1.0f, sum);
+    }
+    return __fmaf_ieee_rn(sum, 1.0f, 0.0f);
+}
+
+template <typename TI>
+__device__ __forceinline__ void msd_zero_rows(const ggml_cuda_msd_args & a, int r_tile, int rt, int k, int t) {
+    TI * dst = static_cast<TI *>(a.dst);
+    for (int i = threadIdx.x; i < rt && r_tile + i < a.M; i += MSD_THREADS) {
+        dst[r_tile + i + k * a.d_s1 + t * a.d_s2] = msd_from_f32<TI>(0.0f);
+    }
+}
+
+// one token: one CTA per (row tile, route), one activation row per CTA
 template <int FMT, int RPL, typename TI>
-__global__ void __launch_bounds__(MSD_THREADS, 1) k_msd_down(const ggml_cuda_msd_args a, const bool vec_h) {
+__global__ void __launch_bounds__(MSD_THREADS, 5) k_msd_down_t1(const ggml_cuda_msd_args a, const bool vec_h) {
+    constexpr int RT = 32 * RPL;
+    __shared__ uint16_t s_mask[MSD_MAX_G];
+    __shared__ float    s_lut[16];
+    __shared__ float    s_part[MSD_WARPS * RT];
+
+    const int r_tile = blockIdx.x * RT;
+    const int k      = blockIdx.y;
+    const int id     = a.ids[k];
+    if (id < 0 || id >= a.n_slots) {
+        msd_zero_rows<TI>(a, r_tile, RT, k, 0);
+        return;
+    }
+    const TI * hb = static_cast<const TI *>(a.h);
+    const int  ho[1] = { (int) (k * a.h_s1) };
+
+    msd_init_lut<FMT>(s_lut);
+    const int G = (int) (a.K / 32);
+    for (int g = threadIdx.x; g < G; g += MSD_THREADS) {
+        const uint32_t nz = a.dense ? 0xffffffffu : msd_nonzero_bits<TI>(hb + ho[0] + 32 * g, vec_h);
+        s_mask[g] = (uint16_t) ((nz | (nz >> 16)) & 0xffffu);
+    }
+    __syncthreads();
+
+    const uint8_t * slot = static_cast<const uint8_t *>(a.bank) + (size_t) id * a.slot_stride;
+    const bool cm = a.layout == nullptr || *(volatile const int *) a.layout == GGML_CUDA_MSD_LAYOUT_CM;
+    msd_warp_slice<FMT, RPL, 1, 1, TI>(a, slot, cm, hb, ho, s_mask, s_lut, s_part, r_tile);
+    __syncthreads();
+
+    TI * dst = static_cast<TI *>(a.dst);
+    for (int rr = threadIdx.x; rr < RT && r_tile + rr < a.M; rr += MSD_THREADS) {
+        dst[r_tile + rr + k * a.d_s1] = msd_from_f32<TI>(msd_reduce_row<1, RT>(s_part, 0, rr));
+    }
+}
+
+// several tokens: the routes of a chunk of 4 tokens that select the same slot are served in passes of up
+// to 4 members; the first route of each pass computes all of them and the others exit
+template <int FMT, int RPL, typename TI>
+__global__ void __launch_bounds__(MSD_THREADS, 3) k_msd_down_multi(const ggml_cuda_msd_args a, const bool vec_h) {
     constexpr int RT = 32 * RPL;
     __shared__ uint16_t s_mask[MSD_MAX_G];
     __shared__ float    s_lut[16];
@@ -270,17 +347,12 @@ __global__ void __launch_bounds__(MSD_THREADS, 1) k_msd_down(const ggml_cuda_msd
     const int t_self = route / a.n_used;
     const int k_self = route - t_self * a.n_used;
     const int id     = a.ids[k_self + (int64_t) t_self * a.ids_s1];
-    TI * dst = static_cast<TI *>(a.dst);
 
     if (id < 0 || id >= a.n_slots) {
-        for (int i = tid; i < RT && r_tile + i < a.M; i += MSD_THREADS) {
-            dst[r_tile + i + k_self * a.d_s1 + t_self * a.d_s2] = msd_from_f32<TI>(0.0f);
-        }
+        msd_zero_rows<TI>(a, r_tile, RT, k_self, t_self);
         return;
     }
 
-    // routes of this token chunk that read the same slot, in (token, k) order, are served in passes of
-    // up to 4; the first route of each pass computes all of them and the others exit
     const int t0   = t_self - t_self % MSD_CHUNK;
     const int t1   = min(t0 + MSD_CHUNK, a.n_tokens);
     int rank = 0;
@@ -315,30 +387,20 @@ __global__ void __launch_bounds__(MSD_THREADS, 1) k_msd_down(const ggml_cuda_msd
     m3 = nm > 3 ? m3 : m0;
 
     const TI * hb = static_cast<const TI *>(a.h);
-    auto h_of = [&](int v) { return hb + (v & 0xffff) * a.h_s1 + (v >> 16) * a.h_s2; };
-    const TI * hm[MSD_CHUNK] = { h_of(m0), h_of(m1), h_of(m2), h_of(m3) };
+    auto h_of = [&](int v) { return (int) ((v & 0xffff) * a.h_s1 + (v >> 16) * a.h_s2); };
+    const int ho0 = h_of(m0), ho1 = h_of(m1), ho2 = h_of(m2), ho3 = h_of(m3);
 
-    if (tid < 16) {
-        float v;
-        if constexpr (FMT == GGML_CUDA_MSD_MXFP4) {
-            v = (float) ((0x0c08060403020100ull >> (8 * (tid & 7))) & 0xffu); // 0 1 2 3 4 6 8 12
-            v = (tid & 8) ? -v : v;
-            v = (tid == 8) ? 0.0f : v;
-        } else {
-            v = (float) (tid - 8);
-        }
-        s_lut[tid] = v;
-    }
+    msd_init_lut<FMT>(s_lut);
     const int G = (int) (a.K / 32);
     for (int g = tid; g < G; g += MSD_THREADS) {
         uint32_t nz = 0;
         if (a.dense) {
             nz = 0xffffffffu;
         } else {
-#pragma unroll
-            for (int i = 0; i < MSD_CHUNK; ++i) {
-                if (i < nm) { nz |= msd_nonzero_bits<TI>(hm[i] + 32 * g, vec_h); }
-            }
+            nz |= msd_nonzero_bits<TI>(hb + ho0 + 32 * g, vec_h);
+            if (nm > 1) { nz |= msd_nonzero_bits<TI>(hb + ho1 + 32 * g, vec_h); }
+            if (nm > 2) { nz |= msd_nonzero_bits<TI>(hb + ho2 + 32 * g, vec_h); }
+            if (nm > 3) { nz |= msd_nonzero_bits<TI>(hb + ho3 + 32 * g, vec_h); }
         }
         s_mask[g] = (uint16_t) ((nz | (nz >> 16)) & 0xffffu);
     }
@@ -347,29 +409,24 @@ __global__ void __launch_bounds__(MSD_THREADS, 1) k_msd_down(const ggml_cuda_msd
     const uint8_t * slot = static_cast<const uint8_t *>(a.bank) + (size_t) id * a.slot_stride;
     const bool cm = a.layout == nullptr || *(volatile const int *) a.layout == GGML_CUDA_MSD_LAYOUT_CM;
     switch (nm) {
-        case 1: { const TI * const h1[1] = { hm[0] };
-                  msd_warp_slice<FMT, RPL, 1, TI>(a, slot, cm, h1, s_mask, s_lut, s_part, r_tile); } break;
-        case 2: { const TI * const h2[2] = { hm[0], hm[1] };
-                  msd_warp_slice<FMT, RPL, 2, TI>(a, slot, cm, h2, s_mask, s_lut, s_part, r_tile); } break;
-        case 3: { const TI * const h3[3] = { hm[0], hm[1], hm[2] };
-                  msd_warp_slice<FMT, RPL, 3, TI>(a, slot, cm, h3, s_mask, s_lut, s_part, r_tile); } break;
-        default: { const TI * const h4[4] = { hm[0], hm[1], hm[2], hm[3] };
-                   msd_warp_slice<FMT, RPL, 4, TI>(a, slot, cm, h4, s_mask, s_lut, s_part, r_tile); } break;
+        case 1: { const int o[1] = { ho0 };
+                  msd_warp_slice<FMT, RPL, 1, MSD_CHUNK, TI>(a, slot, cm, hb, o, s_mask, s_lut, s_part, r_tile); } break;
+        case 2: { const int o[2] = { ho0, ho1 };
+                  msd_warp_slice<FMT, RPL, 2, MSD_CHUNK, TI>(a, slot, cm, hb, o, s_mask, s_lut, s_part, r_tile); } break;
+        case 3: { const int o[3] = { ho0, ho1, ho2 };
+                  msd_warp_slice<FMT, RPL, 3, MSD_CHUNK, TI>(a, slot, cm, hb, o, s_mask, s_lut, s_part, r_tile); } break;
+        default: { const int o[4] = { ho0, ho1, ho2, ho3 };
+                   msd_warp_slice<FMT, RPL, 4, MSD_CHUNK, TI>(a, slot, cm, hb, o, s_mask, s_lut, s_part, r_tile); } break;
     }
     __syncthreads();
 
+    TI * dst = static_cast<TI *>(a.dst);
     for (int i = tid; i < nm * RT; i += MSD_THREADS) {
         const int t = i / RT;
         const int rr = i - t * RT;
         if (r_tile + rr >= a.M) { continue; }
-        float sum = s_part[t * RT + rr];
-#pragma unroll
-        for (int w = 1; w < MSD_WARPS; ++w) {
-            sum = __fmaf_ieee_rn(s_part[(w * MSD_CHUNK + t) * RT + rr], 1.0f, sum);
-        }
-        sum = __fmaf_ieee_rn(sum, 1.0f, 0.0f); // -0 -> +0
         const int v = t == 0 ? m0 : t == 1 ? m1 : t == 2 ? m2 : m3;
-        dst[r_tile + rr + (v & 0xffff) * a.d_s1 + (v >> 16) * a.d_s2] = msd_from_f32<TI>(sum);
+        dst[r_tile + rr + (v & 0xffff) * a.d_s1 + (v >> 16) * a.d_s2] = msd_from_f32<TI>(msd_reduce_row<MSD_CHUNK, RT>(s_part, t, rr));
     }
 }
 
@@ -452,10 +509,18 @@ template <int FMT, typename TI>
 void msd_down_launch(const ggml_cuda_msd_args & a, int rpl, bool vec_h, cudaStream_t stream) {
     const int rt = 32 * rpl;
     const dim3 grid((unsigned) ((a.M + rt - 1) / rt), (unsigned) (a.n_tokens * a.n_used));
+    if (a.n_tokens == 1) {
+        switch (rpl) {
+            case 4:  k_msd_down_t1<FMT, 4, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
+            case 2:  k_msd_down_t1<FMT, 2, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
+            default: k_msd_down_t1<FMT, 1, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
+        }
+        return;
+    }
     switch (rpl) {
-        case 4:  k_msd_down<FMT, 4, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
-        case 2:  k_msd_down<FMT, 2, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
-        default: k_msd_down<FMT, 1, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
+        case 4:  k_msd_down_multi<FMT, 4, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
+        case 2:  k_msd_down_multi<FMT, 2, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
+        default: k_msd_down_multi<FMT, 1, TI><<<grid, MSD_THREADS, 0, stream>>>(a, vec_h); break;
     }
 }
 
@@ -517,6 +582,11 @@ bool ggml_cuda_msd_supported(const ggml_cuda_msd_args & a) {
     if (!a.bank || !a.h || !a.ids || !a.dst || a.n_slots < 1 || a.slot_stride < ggml_cuda_msd_slot_bytes(a.fmt, a.M, a.K)) {
         return false;
     }
+    // the kernels address a slot and the activations with 32-bit offsets
+    const int64_t h_end = (int64_t) (a.n_used - 1) * a.h_s1 + (int64_t) (a.n_tokens - 1) * a.h_s2 + a.K;
+    if (ggml_cuda_msd_slot_bytes(a.fmt, a.M, a.K) > UINT32_MAX || a.h_s1 < 0 || a.h_s2 < 0 || h_end > INT32_MAX) {
+        return false;
+    }
     // the Q4_0 scale is read as 16-bit words
     if (a.fmt == GGML_CUDA_MSD_Q4_0 && (((uintptr_t) a.bank & 1) != 0 || (a.slot_stride & 1) != 0)) {
         return false;
@@ -540,3 +610,5 @@ bool ggml_cuda_msd_launch(const ggml_cuda_msd_args & a, cudaStream_t stream) {
     }
     return true;
 }
+
+#endif
