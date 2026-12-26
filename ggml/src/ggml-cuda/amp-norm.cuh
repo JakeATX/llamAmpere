@@ -1,7 +1,7 @@
 #pragma once
 // RMS norm of rows of K values, times a weight row, and their activation in the layouts of amp-mv.cuh, spread over blocks (amp-act.cu does all of a row in one block).
 // Together with it the end of the layer before in models that norm the output of a layer as well: h = (o normed * post_gamma + res) * scale, x = h.
-// The same bits as the launches it replaces. GGML_CUDA_AMP_NORM: bit 0 = the norm, bit 1 = with the end of the layer before; default 0.
+// The same results as the launches it replaces but for the order of one sum (mb138: 2 of 234 rows end one last bit apart). GGML_CUDA_AMP_NORM: bit 0 = the norm, bit 1 = with the end of the layer before; default 0.
 #include "amp-mv.cuh"
 
 struct ggml_cuda_amp_norm_post {

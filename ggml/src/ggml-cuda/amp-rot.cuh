@@ -46,6 +46,15 @@ static __device__ __forceinline__ void amp_rotate256(float4 (&v)[2], const int l
     v[1] = make_float4(0.0625f*(a.x - b.x), 0.0625f*(a.y - b.y), 0.0625f*(a.z - b.z), 0.0625f*(a.w - b.w));
 }
 
+// every 256 channels by themselves
+template <int SIDES>
+static __device__ __forceinline__ void amp_rotate_sides(float4 (&x)[SIDES], const int lane) {
+#pragma unroll
+    for (int e = 0; e < SIDES; e += 2) {
+        amp_rotate256(*(float4 (*)[2]) &x[e], lane);
+    }
+}
+
 // One warp holds a head of 128, lane i of four values: v[0], v[1] and v[2], v[3] of the 32-value blocks b0 and b1 (the same one if the four lie together).
 // As quantize_f32_q8_0_block
 template <bool APART>

@@ -1,5 +1,5 @@
 // See amp-sj.cuh: heads of 256 or 512, whose records hold one KV head
-#include "amp-sj-kernel.cuh"
+#include "amp-sj-many.cuh"
 #include "amp-attn.cuh"
 #include "amp-rot.cuh"
 #include "fattn-sjkvarn-rot.cuh"
@@ -17,14 +17,6 @@
 // most blocks per KV head of a user (with two KV heads of 256 or four of 512 that is still a block per SM), and how many the last one reads in one go
 template <int SIDES> struct amp_sjw_blocks    { static constexpr int MOST = 40, ROUND = 20; };
 template <>          struct amp_sjw_blocks<4> { static constexpr int MOST = 24, ROUND = 8;  };
-
-template <int SIDES>
-static __device__ __forceinline__ void amp_sjw_rotate(float4 (&x)[SIDES], const int lane) { // every 256 channels by themselves
-#pragma unroll
-    for (int e = 0; e < SIDES; e += 2) {
-        amp_rotate256(*(float4 (*)[2]) &x[e], lane);
-    }
-}
 
 template <int SIDES, int fmt, bool MS>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
@@ -64,7 +56,7 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
                 x[e] = __ldg(at + 32*e);
             }
         }
-        amp_sjw_rotate(x, lane);
+        amp_rotate_sides(x, lane);
 #pragma unroll
         for (int e = 0; e < SIDES; ++e) {
             const float4 y = make_float4(x[e].x*a.scale, x[e].y*a.scale, x[e].z*a.scale, x[e].w*a.scale);
@@ -145,7 +137,7 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
 
     using most = amp_sjw_blocks<SIDES>;
     amp_attn_head_out<D, most::MOST, most::ROUND>(a, hs, [&](float4 (&x)[SIDES], const int qh, const int d4, const bool mine) { // one warp per query row
-        amp_sjw_rotate(x, d4);
+        amp_rotate_sides(x, d4);
         const int h = hk*a.r + qh;
 #pragma unroll
         for (int e = 0; e < SIDES; ++e) {
@@ -160,7 +152,7 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
     amp_pf_line(a.pf, ((st*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x)*(32*W) + warp*32 + lane);
 }
 
-static int amp_sj_wide_mode() { // bit 1: heads of 256, 2: heads of 512, 4: 512 with several tokens
+static int amp_sj_wide_mode() { // 1: heads of 256, 2: heads of 512, 4: 512 with several tokens, a read each; 8 and 16: 512 and 256 with several tokens, one read (amp-sj-many.cu)
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJ_WIDE");
         return e && *e ? atoi(e) : 0;
@@ -168,11 +160,23 @@ static int amp_sj_wide_mode() { // bit 1: heads of 256, 2: heads of 512, 4: 512 
     return mode;
 }
 
+// several tokens with one read of the cache for all
+static bool amp_sj_wide_many(const ggml_tensor * fa) {
+    const ggml_tensor * q = fa->src[0];
+    const ggml_tensor * k = fa->src[1];
+    const ggml_tensor * v = fa->src[2];
+    const int64_t   rows = q->ne[1]*q->ne[2]/k->ne[2];
+    const uintptr_t al   = (uintptr_t) k->data | k->nb[1] | k->nb[2] | (uintptr_t) v->data | v->nb[1] | v->nb[2];
+    // heads of 256: from about 160K cells read by tokens on the generic kernel is level or better (measured on an RTX 3090 at 300 W, 1,400 to 98,304 cells, 2 to 8 tokens)
+    const bool wide = q->ne[0] == 4*AMP_SJ_D;
+    return q->ne[1] > 1 && (amp_sj_wide_mode() & (wide ? 8 : 16)) && (wide || k->ne[1]*q->ne[1] <= 160*1024) && rows > 8 && rows <= 64 && al % 16 == 0;
+}
+
 bool ggml_cuda_amp_sj_wide_on(const int device) {
     return amp_sj_wide_mode() != 0 && ggml_cuda_amp_sj_on(device);
 }
 
-// One query per head (512: up to 8, each with its row of the mask) on an SJ-KVaRN 4/4 cache of 256- or 512-wide heads, whose node rotates queries and results itself
+// One query per head (or up to 8, each with its row of the mask) on an SJ-KVaRN 4/4 cache of 256- or 512-wide heads, whose node rotates queries and results itself
 static bool amp_sj_wide_fits(const ggml_backend_cuda_context & ctx, const ggml_tensor * fa) {
     const ggml_tensor * q    = fa->src[0];
     const ggml_tensor * k    = fa->src[1];
@@ -204,8 +208,11 @@ static bool amp_sj_wide_fits(const ggml_backend_cuda_context & ctx, const ggml_t
         }
     }
     const int64_t D = q->ne[0], T = q->ne[1], H = q->ne[2], Hkv = k->ne[2];
-    const int mode = amp_sj_wide_mode();
-    if (D == 2*AMP_SJ_D ? T != 1 || (mode & 1) == 0 : D != 4*AMP_SJ_D || (mode & 2) == 0 || T > (mode & 4 ? GGML_CUDA_AMP_SJ_USERS : 1)) {
+    if ((D != 2*AMP_SJ_D && D != 4*AMP_SJ_D) || T > GGML_CUDA_AMP_SJ_USERS) {
+        return false;
+    }
+    const bool wide = D == 4*AMP_SJ_D;
+    if (T == 1 ? (amp_sj_wide_mode() & (wide ? 2 : 1)) == 0 : !amp_sj_wide_many(fa) && !(wide && (amp_sj_wide_mode() & 4))) {
         return false;
     }
     if (k->type != GGML_TYPE_Q8_0 /* F16: the generic kernel is faster */ || v->type != k->type || k->ne[0] != D || v->ne[0] != D || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
@@ -291,11 +298,25 @@ void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     a.gqa   = a.r;
     a.tokens = 1;
     memcpy(&a.scale, dst->op_params, sizeof(float));
-    static const int per_card = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_BLOCKS"); return e && *e ? std::max(atoi(e), 1) : 64; }();
+    if (n_fa == 1 && amp_sj_wide_many(dst)) {
+        amp_sj_args m = a;
+        m.tokens      = tokens;
+        m.r           = a.r*tokens;
+        m.mask_stride = dst->src[3]->nb[1]/sizeof(half);
+        m.act         = act;
+        m.act_stride  = act_stride;
+        m.pf          = pf;
+        ggml_cuda_amp_sj_many(ctx, m, D);
+        return;
+    }
+    // blocks and the price of a strip that is not sealed, measured (RTX 3090, 300 W) at 4,524, 7,600, 31,500 and 98,304 cells
+    const bool deep = a.user[0].n_kv > 48*1024;
+    static const int blocks   = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_BLOCKS"); return e && *e ? std::max(atoi(e), 1) : 0;  }();
     static const int ring     = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_RING");   return e && *e ? std::max(atoi(e), 1) : 0;  }();
     const int heads = a.hkv*users;
+    const int per_card = blocks ? blocks : deep || D == 512 ? 80 : 64;
     a.blocks    = std::min(std::max((per_card + heads/2)/heads, 2), D == 512 ? amp_sjw_blocks<4>::MOST : amp_sjw_blocks<2>::MOST);
-    a.ring_cost = ring ? ring : 5;
+    a.ring_cost = ring ? ring : deep ? 5 : 3;
     a.act        = act;
     a.act_stride = act_stride;
     a.pf         = pf;
