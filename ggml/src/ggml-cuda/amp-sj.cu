@@ -133,13 +133,24 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
     amp_pf_line(a.pf, ((st*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x)*(32*W) + warp*32 + lane);
 }
 
+bool ggml_cuda_amp_sj_balanced() {
+    if ((ggml_sj_kvarn_vcenter_flags() & 1) == 0) {
+        return true;
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_SJ] SJ-KVaRN records with a centred V: the one-launch kernels do not know them and stay off\n");
+    }
+    return false;
+}
+
 bool ggml_cuda_amp_sj_on(const int device) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJ");
         return !e || !*e ? !ggml_defaults_legacy() : atoi(e) != 0;
     }();
     const int cc = ggml_cuda_info().devices[device].cc;
-    return on && ampere_mma_available(cc) && cc >= 800 && cc < 890;
+    return on && ampere_mma_available(cc) && cc >= 800 && cc < 890 && ggml_cuda_amp_sj_balanced();
 }
 
 // one user's part of the run

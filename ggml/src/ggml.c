@@ -7273,6 +7273,15 @@ int32_t ggml_flash_attn_ext_get_sj_kvarn_rot(const struct ggml_tensor * a) {
 #define GGML_SJKVARN_FUSED_ROT_DEFAULT 1
 #endif
 
+int ggml_sj_kvarn_vcenter_flags(void) {
+    static int flags = -1;
+    if (flags < 0) {
+        const char * e = getenv("GGML_SJKVARN_VCENTER");
+        flags = e != NULL && atoi(e) != 0 ? 1 : 0;
+    }
+    return flags;
+}
+
 bool ggml_sj_kvarn_fused_rot_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) {

@@ -1,5 +1,6 @@
 // See amp-sj-seal.cuh
 #include "amp-sj-seal.cuh"
+#include "amp-sj.cuh"
 #include "ggml-sjkvarn.h"
 #include "turbo-quant.cuh"
 #include "../ggml-sjkvarn-fp32.h"
@@ -346,7 +347,7 @@ static __global__ void __launch_bounds__(32*SEAL_WARPS, 1) amp_sj_seal_kernel(co
 bool ggml_cuda_amp_sj_seal_fits(const int device, const int D, const int G, const int bits_k, const int bits_v) {
     const int cc = ggml_cuda_info().devices[device].cc;
     static_assert(sizeof(amp_seal_smem) <= 100*1024, "more shared memory than a block of an Ampere card can have");
-    return fp::fits(D, G, bits_k, bits_v) && cc >= 800;
+    return fp::fits(D, G, bits_k, bits_v) && cc >= 800 && ggml_cuda_amp_sj_balanced();
 }
 
 void ggml_cuda_amp_sj_seal_launch(const ggml_cuda_amp_sj_seal & s, cudaStream_t stream) {

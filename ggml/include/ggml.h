@@ -3012,6 +3012,9 @@ extern "C" {
     GGML_API int32_t ggml_flash_attn_ext_get_sj_kvarn_rot(const struct ggml_tensor * a);
     // compile default GGML_SJKVARN_FUSED_ROT_DEFAULT (CMake GGML_SJKVARN_FUSED_ROT, ON), env GGML_SJKVARN_FUSED_ROT=0|1 overrides
     GGML_API bool ggml_sj_kvarn_fused_rot_enabled(void);
+    // bit 0: the v_ch slot of sealed 4/4 scalar SJ-KVaRN records holds a mean per V channel to add instead of a factor. Nothing here writes
+    // such records; GGML_SJKVARN_VCENTER=1 sets the bit to test that readers without support for them step aside
+    GGML_API int ggml_sj_kvarn_vcenter_flags(void);
     GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks),

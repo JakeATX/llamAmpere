@@ -17,6 +17,7 @@ struct ggml_cuda_amp_sj_run {
     int64_t             H, T, users;
 };
 
+bool ggml_cuda_amp_sj_balanced(); // v_ch of the records is a factor (see ggml_sj_kvarn_vcenter_flags), the only form that the readers and the sealer of these files know
 bool ggml_cuda_amp_sj_on(int device);
 // whether the kernel takes this run (shapes, types and layouts; the caller has checked how the nodes hang together)
 bool ggml_cuda_amp_sj_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_run & run);
