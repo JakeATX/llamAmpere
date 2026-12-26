@@ -37,3 +37,20 @@ static inline void ggml_flash_attn_ext_set_union_contig_seq(struct ggml_tensor *
     GGML_ASSERT(a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] == NULL);
     a->op_params[GGML_FA_UNION_CONTIG_SEQ_PARAM] |= GGML_FA_UNION_CONTIG_SEQ_BIT;
 }
+
+// The F16 KQ mask of a cache for a sliding window: most of its cells may be hidden from every row (a ring of window plus ubatch). Decode kernels
+// then look for the tiles with visible cells first and share out only those. A hint: without it, or ignored, the result is the same.
+#define GGML_KQ_MASK_WINDOW_PARAM  3
+#define GGML_KQ_MASK_WINDOW_MAGIC  0x574e4457
+
+static inline void ggml_kq_mask_set_window(struct ggml_tensor * mask) {
+    mask->op_params[GGML_KQ_MASK_WINDOW_PARAM] = GGML_KQ_MASK_WINDOW_MAGIC;
+}
+
+static inline bool ggml_kq_mask_is_window(const struct ggml_tensor * mask) {
+    if (mask != NULL && mask->view_src != NULL) {
+        mask = mask->view_src;
+    }
+    return mask != NULL && mask->op == GGML_OP_NONE && mask->type == GGML_TYPE_F16 &&
+        mask->op_params[GGML_KQ_MASK_WINDOW_PARAM] == GGML_KQ_MASK_WINDOW_MAGIC;
+}

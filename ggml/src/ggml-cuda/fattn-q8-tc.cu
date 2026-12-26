@@ -4,10 +4,12 @@
 // heads x tokens), so each cell leaves the memory once per launch. Four warps stand for groups of 16 rows; with fewer than four groups the warps of a
 // group share its work: the cells of the tile for S = Q K^T, the columns for O += P V, with the weights P handed over in shared memory. That halves or
 // quarters the sums a thread has to hold, and no partial result has to be merged inside the block.
+// On the ring of a sliding window (ggml_kq_mask_is_window) a block looks at the masks first and the blocks share the tiles that hold a visible cell.
 // Staging and products overlap: V of a tile arrives while S is computed, K of the next tile while O is.
 
 #include "fattn-q8-tc.cuh"
 #include "ggml-defaults.h"
+#include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 
 #include <algorithm>
@@ -27,6 +29,7 @@ struct fq8_params {
     const char * M; int64_t nbm1, nbm2, nbm3;
     int ne32, ne33;
     int mask_al4;
+    int window; // share out the tiles with a visible cell only
     int n_kv, T, g, H, Hkv, n_cta, R_pad;
     float scale;
     float logit_softcap;
@@ -98,6 +101,7 @@ static __device__ __forceinline__ void fq8_i8x4_h2(const uint32_t q, half2 & h0,
 
 constexpr int FQ8_WARPS   = 4;
 constexpr int FQ8_MAX_CTA = 128; // per KV head
+constexpr int FQ8_VIS     = 16;  // words of the list of visible tiles, a bit per tile
 
 template <int D, int NG, bool Q4>
 struct fq8_layout {
@@ -112,7 +116,8 @@ struct fq8_layout {
     static constexpr int RAW   = KT*ROW_F;         // offsets in shared memory: tile as F16, tile as it is, weights, a value per row and warp
     static constexpr int P     = RAW + KT*ROW;
     static constexpr int MX    = P + NG*16*KT*2;
-    static constexpr int SMEM  = MX + FQ8_WARPS*16*4;
+    static constexpr int VIS   = MX + FQ8_WARPS*16*4;
+    static constexpr int SMEM  = VIS + FQ8_VIS*4;
     static constexpr int PER_SM = NG == 4 ? 2 : 3; // blocks per SM: 64K registers
 };
 
@@ -205,6 +210,59 @@ static __device__ __forceinline__ void fq8_unpack(char * __restrict__ kv, const 
     }
 }
 
+// The tiles of a KV head a block works on, in order
+struct fq8_tiles {
+    const uint32_t * vis; // null: every tile
+    uint32_t bits;
+    int      next, word;
+
+    __device__ __forceinline__ int take() {
+        if (!vis) {
+            return next++;
+        }
+        while (bits == 0) {
+            bits = vis[++word];
+        }
+        const int t = 32*word + __ffs(bits) - 1;
+        bits &= bits - 1;
+        return t;
+    }
+};
+
+// Finds the tiles with a cell that one of the T query tokens sees (rows of the mask nb1 apart, aligned to 16 bytes, n_kv a multiple of KT) and leaves a
+// bit per tile in vis. Returns their number
+template <int KT>
+static __device__ __forceinline__ int fq8_visible(uint32_t * __restrict__ vis, const char * __restrict__ m, const int64_t nb1, const int T, const int NT, const int tid) {
+    for (int w = tid >> 5; 32*w < NT; w += FQ8_WARPS) {
+        const int t = 32*w + (tid & 31);
+        uint32_t  x = 0;
+        if (t < NT) {
+            for (int j = 0; j < T; ++j) {
+                const uint4 * c = (const uint4 *) (m + j*nb1) + t*(KT/8);
+                uint4 v[KT/8];
+#pragma unroll
+                for (int i = 0; i < KT/8; ++i) {
+                    v[i] = c[i];
+                }
+#pragma unroll
+                for (int i = 0; i < KT/8; ++i) { // -infinity is 0xfc00
+                    x |= (v[i].x ^ 0xfc00fc00u) | (v[i].y ^ 0xfc00fc00u) | (v[i].z ^ 0xfc00fc00u) | (v[i].w ^ 0xfc00fc00u);
+                }
+            }
+        }
+        const uint32_t b = __ballot_sync(0xffffffffu, x != 0);
+        if ((tid & 31) == 0) {
+            vis[w] = b;
+        }
+    }
+    __syncthreads();
+    int n = 0;
+    for (int w = 0; 32*w < NT; ++w) {
+        n += __popc(vis[w]);
+    }
+    return n;
+}
+
 template <int D, int NG, bool Q4>
 static __global__ void __launch_bounds__(FQ8_WARPS*32, (fq8_layout<D, NG, Q4>::PER_SM))
 k_fattn_q8_tc_decode(const fq8_params p) {
@@ -258,9 +316,25 @@ k_fattn_q8_tc_decode(const fq8_params p) {
     half2 *        pw    = (half2 *) (smem + L::P + qg*16*L::KT*2);
     float *        mw    = (float *) (smem + L::MX); // [warp][16]
 
-    const int NT      = (p.n_kv + L::KT - 1)/L::KT;
+    int       NT  = (p.n_kv + L::KT - 1)/L::KT;
+    uint32_t * vis = p.window ? (uint32_t *) (smem + L::VIS) : nullptr;
+    if (vis) {
+        NT = fq8_visible<L::KT>(vis, Mseq, p.nbm1, p.T, NT, tid);
+    }
     const int t_start = (int) ((int64_t) blockIdx.x*NT/p.n_cta);
     const int t_end   = (int) ((int64_t) (blockIdx.x + 1)*NT/p.n_cta);
+    fq8_tiles tiles = { vis, 0u, t_start, 0 };
+    if (vis && t_start < t_end) {
+        int skip = t_start;
+        tiles.bits = vis[0];
+        for (int n; skip >= (n = __popc(tiles.bits)); skip -= n) {
+            tiles.bits = vis[++tiles.word];
+        }
+        for (; skip > 0; --skip) {
+            tiles.bits &= tiles.bits - 1;
+        }
+    }
+    int k0_next = t_start < t_end ? L::KT*tiles.take() : 0;
 
     float O[L::NO][4] = {};
     float mx[2] = { -INFINITY, -INFINITY };
@@ -268,7 +342,8 @@ k_fattn_q8_tc_decode(const fq8_params p) {
 
     bool staged = false; // K of tile t is on its way
     for (int t = t_start; t < t_end; ++t) {
-        const int k0  = L::KT*t;
+        const int k0  = k0_next;
+        k0_next = t + 1 < t_end ? L::KT*tiles.take() : 0;
         const int kw0 = k0 + 8*L::NB*part;
 
         float2 mk[L::NB][2];
@@ -378,7 +453,7 @@ k_fattn_q8_tc_decode(const fq8_params p) {
         }
         __syncthreads();
         if (t + 1 < t_end) {
-            fq8_stage<L>(raw_s, Kh, p.nbk1, k0 + L::KT, p.n_kv, tid);
+            fq8_stage<L>(raw_s, Kh, p.nbk1, k0_next, p.n_kv, tid);
             staged = true;
         }
 
@@ -548,6 +623,7 @@ static void fq8_launch(ggml_backend_cuda_context & ctx, fq8_params p, const int 
     const int NT  = (p.n_kv + L::KT - 1)/L::KT;
     p.n_cta = std::min({ std::max(1, nsm*L::PER_SM/std::max(1, S*p.Hkv)), std::max(1, NT/2), FQ8_MAX_CTA });
     p.R_pad = std::min(16*NG, (p.g*p.T + 7)/8*8);
+    p.window = p.window && p.n_kv % L::KT == 0 && NT >= 32 && NT <= 32*FQ8_VIS;
     ggml_cuda_pool_alloc<float>  Op(ctx.pool(), (size_t) S*p.Hkv*p.n_cta*p.R_pad*D);
     ggml_cuda_pool_alloc<float2> Mp(ctx.pool(), (size_t) S*p.Hkv*p.n_cta*p.R_pad);
     p.Op = Op.get();
@@ -577,6 +653,14 @@ static bool fq8_enabled(const int cc) {
         return !e || !*e ? (ggml_defaults_legacy() ? 0 : -1) : (atoi(e) != 0 ? 1 : 0);
     }();
     return mode > 0 || (mode < 0 && cc >= 800 && cc < 890);
+}
+
+static bool fq8_window() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_FATTN_WINDOW");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
 }
 
 static bool fq8_al(const void * ptr, const int64_t a, const int64_t b, const int64_t c, const int64_t n) {
@@ -693,6 +777,7 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     p.ne32 = (int) mask->ne[2];
     p.ne33 = (int) mask->ne[3];
     p.mask_al4 = fq8_al(mask->data, mask->nb[1], mask->nb[2], mask->nb[3], 4);
+    p.window = fq8_window() && ggml_kq_mask_is_window(mask) && mask->ne[2] == 1 && fq8_al(mask->data, mask->nb[1], mask->nb[2], mask->nb[3], 16);
     p.n_kv = n_kv;
     p.T    = T;
     p.g    = g;
@@ -706,6 +791,11 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         is_q4 ? fq8_run<256, true>(ctx, p, S, sinks, out, dst->nb) : fq8_run<256, false>(ctx, p, S, sinks, out, dst->nb);
     } else {
         is_q4 ? fq8_run<128, true>(ctx, p, S, sinks, out, dst->nb) : fq8_run<128, false>(ctx, p, S, sinks, out, dst->nb);
+    }
+    static std::atomic_flag logged_window = ATOMIC_FLAG_INIT;
+    if (p.window && !logged_window.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[FATTN_WINDOW] decode attention on the ring of a sliding window reads the tiles with visible cells only (first: heads of %d, %d cells, %d queries); GGML_CUDA_FATTN_WINDOW=0 turns it off\n",
+                (int) D, n_kv, T);
     }
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {

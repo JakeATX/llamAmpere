@@ -237,6 +237,9 @@ static ggml_tensor * build_attn_inp_kq_mask(
     const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
+    if (mctx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+        ggml_kq_mask_set_window(res);
+    }
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");
 
