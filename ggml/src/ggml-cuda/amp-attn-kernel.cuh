@@ -173,15 +173,22 @@ static __device__ __forceinline__ void amp_attn_sum(const amp_attn_args & a, con
         const int g, const int q, float (&o)[C::NO][2], float & mx, float & sum) {
     // the next tile is requested before the current one is computed
     typename C::tile next;
+    half2 nm0{}, nm1{}; // its mask
     if (t < t1) {
         const auto at = strip(t);
         C::load(next, at.k, at.v, a.nbk1, a.nbv1, g, q);
+        nm0 = ((const half2 *) at.m)[q];
+        nm1 = ((const half2 *) at.m)[q + 4];
     }
     for (; t < t1; t += AMP_ATTN_WARPS) {
         const typename C::tile c = next;
+        const float2 m0 = __half22float2(nm0);
+        const float2 m1 = __half22float2(nm1);
         if (t + AMP_ATTN_WARPS < t1) {
             const auto at = strip(t + AMP_ATTN_WARPS);
             C::load(next, at.k, at.v, a.nbk1, a.nbv1, g, q);
+            nm0 = ((const half2 *) at.m)[q];
+            nm1 = ((const half2 *) at.m)[q + 4];
         }
         typename C::scales sc;
         C::prepare(sc, c, g, q);
@@ -195,9 +202,6 @@ static __device__ __forceinline__ void amp_attn_sum(const amp_attn_args & a, con
             C::k_frag(c, sc, 1, s, q, b0, b1);
             amp_attn_mma(s1, qa[s][0], qa[s][1], b0, b1);
         }
-        const half2 * mp = (const half2 *) strip(t).m;
-        const float2 m0 = __half22float2(mp[q]);
-        const float2 m1 = __half22float2(mp[q + 4]);
         s0[0] += m0.x;
         s0[1] += m0.y;
         s1[0] += m1.x;

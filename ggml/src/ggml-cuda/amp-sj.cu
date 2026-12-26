@@ -71,6 +71,7 @@ struct amp_sj_tile {
     uint32_t k[AMP_SJ_TILES];
     uint32_t v[AMP_SJ_TILES];
     uint16_t tok[2], vs[2], vz[2]; // of cells r and r + 8
+    half     m[2][2];              // their mask values, for the two query rows of a lane
 };
 
 static __device__ __forceinline__ float amp_sj_f(const uint16_t u) {
@@ -110,7 +111,12 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
     const half * m1 = MT ? mask + (size_t) min((2*q + 1)/a.gqa, a.tokens - 1)*a.mask_stride + S : m0;
 
     const auto record = [&](const int g) { return recs + (size_t) (table ? table[g] : g)*rec_stride; };
-    const auto load = [&](amp_sj_tile & t, const char * rec, const int l) {
+    const auto load = [&](amp_sj_tile & t, const char * rec, const int l, const int s) { // strip s, number l of its record
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            t.m[0][e] = m0[16*s + r + 8*e];
+            t.m[1][e] = MT ? m1[16*s + r + 8*e] : t.m[0][e];
+        }
         const uint32_t * k = (const uint32_t *) (rec + l*AMP_SJ_STRIP + side*(AMP_SJ_STRIP/2)) + lane;
         const uint32_t * v = (const uint32_t *) ((const char *) k + at.v);
 #pragma unroll
@@ -134,34 +140,44 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
     float ps[2] = {}, pz[2] = {};       // sums over this lane's cells of weight*scale and weight*zero of V since the record began
     uint32_t vch[AMP_SJ_TILES];         // channel scales of V of the current record
 
+    uint4 n4[2] = {}, ks4[4] = {}, kz4[4] = {}; // channel scales of V, scales and zero points of K, of the record that begins with `next`
+    const auto scales = [&](const char * rec) {
+        const uint4 * vn  = (const uint4 *) (rec + at.v_ch    + 64*r  + 32*side);
+        const uint4 * ksp = (const uint4 *) (rec + at.k_scale + 128*q + 64*side);
+        const uint4 * kzp = (const uint4 *) (rec + at.k_zero  + 128*q + 64*side);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ks4[i] = __ldg(ksp + i);
+            kz4[i] = __ldg(kzp + i);
+        }
+        n4[0] = __ldg(vn);
+        n4[1] = __ldg(vn + 1);
+    };
     amp_sj_tile next;
     int g = s/G16;  // record and strip of `next`
     int l = s - g*G16;
     const char * rec_next = nullptr;
     if (s < s_end) {
         rec_next = record(g);
-        load(next, rec_next, l);
+        scales(rec_next);
+        load(next, rec_next, l, s);
     }
     bool fresh = true; // `next` starts a record
     bool first = true;
     for (; s < s_end; ++s) {
         const amp_sj_tile c = next;
-        const char *      rec = rec_next;
         const bool        change = fresh;
-        const half *      mp0 = m0 + 16*s;
-        const half *      mp1 = m1 + 16*s;
         if (s + 1 < s_end) {
             fresh = ++l == G16;
             if (fresh) {
                 l = 0;
                 rec_next = record(++g);
             }
-            load(next, rec_next, l);
+            load(next, rec_next, l, s + 1);
         }
+        const bool ahead = fresh && s + 1 < s_end;
 
         if (change) {
-            const uint4 * vn = (const uint4 *) (rec + at.v_ch + 64*r + 32*side);
-            uint4 n4[2] = { __ldg(vn), __ldg(vn + 1) };
             if (!first) {
                 float z0 = pz[0], z1 = pz[1], p0 = ps[0], p1 = ps[1];
 #pragma unroll
@@ -191,14 +207,6 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
             for (int i = 0; i < AMP_SJ_TILES; ++i) {
                 vch[i] = amp_word(n4[i >> 2], i & 3);
             }
-            const uint4 * ksp = (const uint4 *) (rec + at.k_scale + 128*q + 64*side);
-            const uint4 * kzp = (const uint4 *) (rec + at.k_zero  + 128*q + 64*side);
-            uint4 ks4[4], kz4[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                ks4[i] = __ldg(ksp + i);
-                kz4[i] = __ldg(kzp + i);
-            }
             float cr = 0.0f, qs = 0.0f;
 #pragma unroll
             for (int i = 0; i < AMP_SJ_TILES; ++i) {
@@ -225,6 +233,9 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
             }
         }
 
+        if (ahead) { // a record's scales are requested one strip early, as its first strip
+            scales(rec_next);
+        }
         tile<16, 8, float> kq;
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
@@ -234,12 +245,12 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
         }
         const float t0 = 0.0625f*amp_sj_f(c.tok[0]);
         const float t1 = 0.0625f*amp_sj_f(c.tok[1]);
-        const float ma = __half2float(mp0[r]);
-        const float mb = __half2float(mp0[r + 8]);
+        const float ma = __half2float(c.m[0][0]);
+        const float mb = __half2float(c.m[0][1]);
         kq.x[0] = t0*(kq.x[0] + c_r[0]) + ma;
-        kq.x[1] = t0*(kq.x[1] + c_r[1]) + (MT ? __half2float(mp1[r]) : ma);
+        kq.x[1] = t0*(kq.x[1] + c_r[1]) + (MT ? __half2float(c.m[1][0]) : ma);
         kq.x[2] = t1*(kq.x[2] + c_r[0]) + mb;
-        kq.x[3] = t1*(kq.x[3] + c_r[1]) + (MT ? __half2float(mp1[r + 8]) : mb);
+        kq.x[3] = t1*(kq.x[3] + c_r[1]) + (MT ? __half2float(c.m[1][1]) : mb);
 
         float n0 = fmaxf(fmaxf(kq.x[0], kq.x[2]), mx[0]);
         float n1 = fmaxf(fmaxf(kq.x[1], kq.x[3]), mx[1]);
