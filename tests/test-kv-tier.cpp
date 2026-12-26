@@ -3278,6 +3278,11 @@ static void test_ub_headroom_and_stage1_priority() {
         CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_NONE);
         sin.free_vram_bytes = int64_t(avail_tight - comp_prom);
         CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        {   // LLAMA_KV_TIER_LATE_CUTOVER: at 1,800 MiB free the next 16 MiB Stage 1 step still fits -> no spill
+            auto sl = sin;
+            sl.late_cutover = true;
+            CHECK(llama_kv_tier_step(sl).action == LLAMA_KV_TIER_ACT_NONE);
+        }
 
         // 4.4 bpw (~8,100 MiB avail): ub 2048 STILL fits full Stage 1 -> zero regression!
         constexpr size_t avail_44 = size_t(8100) << 20;
@@ -4120,9 +4125,321 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.reset(128));
     }
 
+    // Case (b) with LLAMA_KV_TIER_LATE_CUTOVER: the same freeze, and at 1150 MiB free (above the 1024 MiB reserve, the
+    // whole 320-record cache fits above it, no growth step can fail) the late policy keeps Stage 1
+    // and never ratchet downward during further Stage 1 growth or VRAM pressure.
+    {
+        llama_kv_tier_runtime rt;
+        rt.set_test_late_cutover(1);
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::auto_soft));
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        CHECK(rt.ensure_groups(192));
+        CHECK(rt.get_entries()[0].mapped_groups == 192);
+        CHECK(rt.get_entries()[0].boot_groups == 0);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1600 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1150 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.reset(128));
+    }
+
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     printf("    PASS: test_cuda_boot_baseline_reconcile\n");
+}
+
+// LLAMA_KV_TIER_LATE_CUTOVER=1 (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
+// with the late policy. Each check states the decision the late policy takes.
+static void test_late_cutover_policy() {
+    printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step fits, cutover peak borrow, Stage 3 debounce\n");
+    auto late = [](int64_t total_mib, int64_t free_mib, int64_t kv_tokens, bool headless = false) {
+        auto in = make_base_in(total_mib, free_mib, kv_tokens, headless);
+        in.late_cutover = true;
+        return in;
+    };
+    // the switch is off by default: the early trigger (between reserve and trigger line -> cutover)
+    {
+        auto in = make_base_in(24576, 1200, 131072);
+        CHECK(!in.late_cutover);
+        CHECK(llama_kv_tier_step(in).action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+    }
+    // between the trigger line and the reserve (1200 < 1280, reserve 1024), no growth pending: Stage 1 stays
+    {
+        auto out = llama_kv_tier_step(late(24576, 1200, 131072));
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // same free VRAM, a 64 MiB step pending that fits the 176 MiB headroom: Stage 1 stays
+    {
+        auto in = late(24576, 1200, 131072);
+        in.next_vmm_growth_bytes = 64 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // under the hard reserve (1000 < 1024), no growth pending: the cutover starts, bounded (Stage 1 never stays below
+    // the reserve); enough Stage 1 KV is mapped to hold the hot floor once it is repacked
+    {
+        auto in = late(24576, 1000, 131072);
+        in.vmm_mapped_bytes = 1200 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.target_hot_units > 0);
+        CHECK(!out.urgent_evac);
+        CHECK(out.evac_quantum_bytes == 32 * MiB);
+    }
+    // host RAM veto and admission: a pending 128 MiB step that does not fit the 76 MiB headroom starts the attempt;
+    // the veto and admission decisions are the same as with the early trigger
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes = 128 * MiB;
+        in.host_avail_bytes = int64_t(6.5 * double(GiB));
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes       = 128 * MiB;
+        in.host_avail_bytes            = int64_t(8.5 * double(GiB));
+        in.host_pinned_committed_bytes = 2 * GiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes       = 128 * MiB;
+        in.host_avail_bytes            = 12 * GiB;
+        in.host_pinned_committed_bytes = 2 * GiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.host_ram_vetoed);
+    }
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes = 128 * MiB;
+        in.host_avail_bytes = -1;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    // floor, 2-hit admission and staging at the reserve: a pending 2 MiB step that does not fit the 0 MiB headroom
+    // plans the cutover; the budget decisions are the same as with the early trigger
+    {
+        auto in = late(24576, 1024, 262144);
+        in.vmm_mapped_bytes = 1056 * MiB;
+        in.next_vmm_growth_bytes = 2 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.budget_infeasible);
+        CHECK(out.target_hot_cells >= 51072 + 128 + 8192);
+        CHECK(out.floor_clamped);
+    }
+    {
+        auto in = late(8192, 1024, 204800, false);
+        in.keep_floor_cells = 16384;
+        in.keep_cur_cells   = 32768;
+        in.vmm_mapped_bytes = 640 * MiB;
+        in.next_vmm_growth_bytes = 2 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.budget_infeasible);
+        CHECK(out.target_hot_cells >= 16384 + 128 + 8192);
+        CHECK(out.stage_units > 0);
+        CHECK(out.enable_admit_2hit);
+    }
+    {
+        auto in = late(8192, 1024, 204800, false);
+        in.keep_floor_cells = 16384;
+        in.keep_cur_cells   = 32768;
+        in.vmm_mapped_bytes = 640 * MiB;
+        in.stage_unit_bytes = 0;
+        in.next_vmm_growth_bytes = 2 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.stage_units == 0);
+        CHECK(!out.enable_admit_2hit);
+    }
+    // a cutover peak larger than the headroom no longer starts Stage 2 on its own while the next step fits
+    {
+        auto in = late(24576, 1400, 131072);
+        in.cutover_peak_extra_bytes = 512 * MiB;
+        in.in_place_codec           = true;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // the same peak with a step that does not fit (400 > 376 MiB): cutover, bounded (in-place codec)
+    {
+        auto in = late(24576, 1400, 131072);
+        in.cutover_peak_extra_bytes = 512 * MiB;
+        in.next_vmm_growth_bytes    = 400 * MiB;
+        in.in_place_codec           = true;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.urgent_evac);
+    }
+    // repacked codec: Stage 1 stays while its step fits; the 6 GiB ramp starts late, urgent, one drain
+    {
+        // new policy: the 64 MiB step still fits the 320 MiB headroom, so Stage 1 stays (the old policy started
+        // the cutover here, early, to keep a runway for bounded repacked quanta)
+        auto in = make_base_in(24576, 1344, 131072);
+        in.late_cutover = true;
+        in.in_place_codec           = false;
+        in.next_vmm_growth_bytes    = 64 * MiB;
+        in.cutover_peak_extra_bytes = 32 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+
+        // Sustained 6 GiB sealed + 16 MiB/step growth ramp simulation!
+        auto ramp = make_base_in(24576, 3072, 131072);
+        ramp.late_cutover = true;
+        ramp.in_place_codec           = false;
+        ramp.record_bytes_total       = 4 * MiB;
+        ramp.n_sealed_records         = 1536; // 6 GiB sealed!
+        ramp.total_records            = 2048;
+        ramp.next_vmm_growth_bytes    = 16 * MiB; // 16 MiB/step sustained growth!
+        ramp.cutover_peak_extra_bytes = 64 * MiB;
+        ramp.quantum_bytes            = 32 * MiB;
+        ramp.baseline_free_bytes      = 12288 * MiB;
+        ramp.vmm_mapped_bytes         = ramp.n_sealed_records * ramp.record_bytes_total; // the 6 GiB sealed are mapped
+        // Start with 2 GiB headroom (3 GiB free vs 1 GiB reserve) and step growth down 16 MiB/step until cutover triggers.
+        // New policy (behaviour change for repacked codecs): Stage 1 keeps growing until its next 16 MiB step no longer
+        // fits above the reserve, so the cutover starts late and URGENT, and Stage 2 drains the whole sealed backlog in
+        // one larger step instead of the old early start with bounded <= 128 MiB quanta.
+        bool entered_s2 = false;
+        bool reached_s3 = false;
+        int64_t evac_rem = 0;
+        int     s2_steps = 0;
+        for (int step = 0; step < 256; ++step) {
+            auto r = llama_kv_tier_step(ramp);
+            if (!entered_s2) {
+                if (r.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
+                    // entered only once the next step no longer fits above the reserve, and urgent (repacked shortfall)
+                    CHECK(ramp.free_vram_bytes - ramp.reserve_bytes < ramp.next_vmm_growth_bytes);
+                    CHECK(r.urgent_evac);
+                    entered_s2 = true;
+                    ramp.stage = LLAMA_KV_TIER_STAGE2_CUTOVER;
+                    evac_rem   = ramp.n_sealed_records * ramp.record_bytes_total;
+                    ramp.free_vram_bytes -= ramp.cutover_peak_extra_bytes;
+                    ramp.evac_remaining_bytes = evac_rem;
+                } else {
+                    ramp.free_vram_bytes -= ramp.next_vmm_growth_bytes;
+                    ramp.vmm_mapped_bytes += ramp.next_vmm_growth_bytes;
+                    ramp.n_sealed_records += 4;
+                }
+            } else {
+                if (r.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER) {
+                    reached_s3 = true;
+                    break;
+                }
+                CHECK(r.action == LLAMA_KV_TIER_ACT_STEP_CUTOVER);
+                // the late cutover drains the whole backlog in one urgent step (the old policy: bounded <= 128 MiB steps)
+                CHECK(r.urgent_evac);
+                CHECK(r.evac_quantum_bytes == evac_rem);
+                ++s2_steps;
+                // Advance sustained growth (new sealed records + VMM growth) minus evacuated quantum!
+                evac_rem = std::max<int64_t>(0, evac_rem - r.evac_quantum_bytes);
+                if (evac_rem > 0) {
+                    evac_rem += ramp.next_vmm_growth_bytes;
+                    ramp.free_vram_bytes -= ramp.next_vmm_growth_bytes;
+                }
+                ramp.evac_remaining_bytes = evac_rem;
+            }
+        }
+        CHECK(entered_s2);
+        CHECK(reached_s3);
+        CHECK(s2_steps == 1); // one larger step at cutover
+
+    }
+    // the 256 MiB non-urgent cap at the Stage 1 start (start under the reserve)
+    {
+        auto in = late(24576, 1000, 131072);
+        in.vmm_mapped_bytes = 1200 * MiB;
+        in.quantum_bytes    = 512 * MiB;
+        auto r = llama_kv_tier_step(in);
+        CHECK(r.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!r.urgent_evac);
+        CHECK(r.evac_quantum_bytes == 256 * MiB);
+    }
+    // Stage 3 shrinks only on a real shortage (free below an eighth of the reserve)
+    {
+        uint32_t streak = 0;
+        const int64_t res = 1024 * MiB;
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 64 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 300 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res / 8, res, streak, true));
+        CHECK(llama_kv_tier_stage3_should_shrink(res / 8 - 1 * MiB, res, streak, true));
+        CHECK(streak == 0u);
+        // off: the debounced rule (the second 80 MiB dip shrinks)
+        streak = 0;
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+        CHECK(llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+    }
+    // the cutover peak may borrow half of the reserve in the final admission when the caller allows it
+    {
+        auto in = make_base_in(24576, 1600, 131072, false);
+        in.next_vmm_growth_bytes = 700 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        llama_kv_tier_budget_est est{};
+        est.pinned_host_total_bytes = 256 * size_t(MiB);
+        llama_kv_tier_step_in tight = in;
+        tight.free_vram_bytes = 1080 * MiB;
+        // The cutover peak may borrow part of the reserve when the caller allows it: the same tight case is admitted
+        // when the peak fits above (reserve - borrow), and still rejected when it does not.
+        {
+            auto dec_borrow = llama_kv_tier_step(tight);
+            dec_borrow.action     = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+            dec_borrow.next_stage = LLAMA_KV_TIER_STAGE2_CUTOVER;
+            dec_borrow.budget_infeasible = false;
+            const int64_t res    = dec_borrow.eff_reserve_bytes;
+            const int64_t borrow = llama_kv_tier_cutover_peak_borrow(res);
+            CHECK(borrow == res / 2);
+            llama_kv_tier_budget_est est_b = est;
+            est_b.cutover_peak_extra_bytes = size_t(std::max<int64_t>(0, tight.free_vram_bytes - (res - borrow)));
+            auto dec_in = dec_borrow;
+            llama_kv_tier_finalize_peak_admission(dec_in, est_b, tight.free_vram_bytes,
+                    16384 * MiB, 0, 5120 * MiB, [&](llama_kv_tier_budget_est *) {}, borrow);
+            CHECK(dec_in.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+            CHECK(!dec_in.budget_infeasible);
+            auto dec_nob = dec_borrow;   // without the allowance the same peak is over the headroom
+            llama_kv_tier_finalize_peak_admission(dec_nob, est_b, tight.free_vram_bytes,
+                    16384 * MiB, 0, 5120 * MiB, [&](llama_kv_tier_budget_est *) {});
+            CHECK(est_b.cutover_peak_extra_bytes == 0 || dec_nob.action == LLAMA_KV_TIER_ACT_NONE);
+            llama_kv_tier_budget_est est_over = est_b;
+            est_over.cutover_peak_extra_bytes += size_t(MiB);
+            auto dec_over = dec_borrow;
+            llama_kv_tier_finalize_peak_admission(dec_over, est_over, tight.free_vram_bytes,
+                    16384 * MiB, 0, 5120 * MiB, [&](llama_kv_tier_budget_est *) {}, borrow);
+            CHECK(dec_over.action == LLAMA_KV_TIER_ACT_NONE);
+            CHECK(dec_over.budget_infeasible);
+        }
+    }
 }
 
 int main() {
@@ -4134,6 +4451,7 @@ int main() {
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();
     test_ub_headroom_and_stage1_priority();
+    test_late_cutover_policy();
     test_issue230_headless_and_explicit_full_gpu_kv();
     test_gh233_win_ram_floor_and_soft_ceiling();
     test_gh237_eager_floor();
