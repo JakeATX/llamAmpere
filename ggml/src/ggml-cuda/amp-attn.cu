@@ -14,21 +14,21 @@
 // counters of one context: zero between launches, so cleared once. Captured CUDA graphs point at them: kept until the context goes.
 static std::mutex g_amp_attn_mutex;
 static std::map<const ggml_backend_cuda_context *, uint32_t *> g_amp_attn_count;
-static constexpr int AMP_ATTN_MAX_HKV = 256;
+static constexpr int AMP_ATTN_MAX_HKV = 256; // <= AMP_ATTN_COUNTERS
 
 uint32_t * ggml_cuda_amp_attn_counters(ggml_backend_cuda_context & ctx) {
     std::lock_guard<std::mutex> lock(g_amp_attn_mutex);
     uint32_t *& c = g_amp_attn_count[&ctx];
     if (c == nullptr) {
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &c, GGML_CUDA_MAX_STREAMS*AMP_ATTN_MAX_HKV*sizeof(uint32_t), ctx.device));
+        CUDA_CHECK(ggml_cuda_device_malloc((void **) &c, GGML_CUDA_MAX_STREAMS*AMP_ATTN_COUNTERS*sizeof(uint32_t), ctx.device));
         // on a stream of its own: this must not become a node of a graph that is being captured
         cudaStream_t once;
         CUDA_CHECK(cudaStreamCreate(&once));
-        CUDA_CHECK(cudaMemsetAsync(c, 0, GGML_CUDA_MAX_STREAMS*AMP_ATTN_MAX_HKV*sizeof(uint32_t), once));
+        CUDA_CHECK(cudaMemsetAsync(c, 0, GGML_CUDA_MAX_STREAMS*AMP_ATTN_COUNTERS*sizeof(uint32_t), once));
         CUDA_CHECK(cudaStreamSynchronize(once));
         CUDA_CHECK(cudaStreamDestroy(once));
     }
-    return c + ctx.curr_stream_no*AMP_ATTN_MAX_HKV; // nodes on two streams may overlap in time
+    return c + ctx.curr_stream_no*AMP_ATTN_COUNTERS; // nodes on two streams may overlap in time
 }
 
 void ggml_cuda_amp_attn_free(const ggml_backend_cuda_context * ctx) {

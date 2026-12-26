@@ -2,6 +2,7 @@
 #include "amp-mm.cuh"
 #include "amp-mm-kernel.cuh"
 #include "amp-mm2.cuh"
+#include "amp-mtn.cuh"
 #include "ggml-defaults.h"
 
 #include <atomic>
@@ -39,6 +40,9 @@ bool ggml_cuda_amp_mm_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_m
     const int min_cols = ggml_cuda_amp_mm_min_cols(ctx.device);
     if (min_cols == 0) {
         return false;
+    }
+    if (p.n < min_cols && ggml_cuda_amp_mtn_try(ctx, p, stream)) {
+        return true;
     }
     const bool conv = ggml_cuda_amp_mm_conv(p.type); // blocks of an even number of bytes, only the two-group kernel reads them
     if (!conv && p.type != GGML_TYPE_Q4_K && p.type != GGML_TYPE_Q5_K) {
