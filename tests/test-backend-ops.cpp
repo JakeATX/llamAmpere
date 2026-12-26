@@ -154,6 +154,11 @@ struct tbo_random_device {
     }
     std::random_device rd;
 };
+// rand(), or a number of the case's own sequence: cases that run side by side (-j) draw from rand() in any order
+static int tbo_rand() {
+    static thread_local tbo_random_device rd;
+    return tbo_seeded() ? (int) (rd() >> 1) : rand();
+}
 
 // The CPU reference takes most of the time of a run on a card. Two runs with the same arguments and GGML_TBO_SEED instead of one:
 //   GGML_TBO_RECORD=<file> test-backend-ops test -b CUDA0 ...   the outputs of the card go to the file, the CPU backend computes nothing, nothing is compared
@@ -3639,7 +3644,7 @@ struct test_get_rows : public test_case {
                 // rows
                 std::vector<int> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = rand() % m;
+                    data[i] = tbo_rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
             } else {
@@ -3789,7 +3794,7 @@ struct test_get_rows_after_mul_mat : public test_case {
             if (t->type == GGML_TYPE_I32) {
                 std::vector<int> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = rand() % m;
+                    data[i] = tbo_rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
             } else {
@@ -3884,7 +3889,7 @@ struct test_get_rows_back : public test_case {
                 // rows
                 std::vector<int> data(r*b);
                 for (int i = 0; i < r*b; i++) {
-                    data[i] = rand() % m;
+                    data[i] = tbo_rand() % m;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, r * b * sizeof(int));
             } else {
@@ -4537,7 +4542,7 @@ struct test_rope_set_rows : public test_case {
                 const int num_pos_ids = (mode & GGML_ROPE_TYPE_MROPE) ? ne_a[2] * 4 : ne_a[2];
                 std::vector<int> data(num_pos_ids);
                 for (int i = 0; i < num_pos_ids; i++) {
-                    data[i] = yarn ? 4096 + i * 67 : rand() % n_ctx;
+                    data[i] = yarn ? 4096 + i * 67 : tbo_rand() % n_ctx;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, num_pos_ids * sizeof(int));
             } else {
@@ -4665,7 +4670,7 @@ struct test_rms_norm_mul_rope : public test_case {
             } else if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    data[i] = yarn ? 127 + i * 67 : rand() % 512;
+                    data[i] = yarn ? 127 + i * 67 : tbo_rand() % 512;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else {
@@ -4787,7 +4792,7 @@ struct test_norm_mrope_fuse : public test_case {
             } else if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (int32_t & value : data) {
-                    value = rand() % 131072;
+                    value = tbo_rand() % 131072;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "freq_factors") == 0) {
@@ -24345,7 +24350,7 @@ struct test_rope : public test_case {
                 const int num_pos_ids = (mode & GGML_ROPE_TYPE_MROPE) ? ne_a[2] * 4 : ne_a[2];
                 std::vector<int> data(num_pos_ids);
                 for (int i = 0; i < num_pos_ids; i++) {
-                    data[i] = rand() % n_ctx;
+                    data[i] = tbo_rand() % n_ctx;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, num_pos_ids * sizeof(int));
             } else {
@@ -25056,7 +25061,7 @@ struct test_argsort : public test_case {
                 // indices
                 std::vector<int> data(ggml_nelements(t));
                 for (int i = 0; i < ggml_nelements(t); i++) {
-                    data[i] = rand();
+                    data[i] = tbo_rand();
                 }
                 std::shuffle(data.begin(), data.end(), rng);
                 ggml_backend_tensor_set(t, data.data(), 0, ne[0]*ne[1]*ne[2]*ne[3] * sizeof(int));
@@ -25531,7 +25536,7 @@ struct test_topk_qsa : public test_case {
             }
             if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
-                for (auto & v : data) { v = rand() % n_blocks; }
+                for (auto & v : data) { v = tbo_rand() % n_blocks; }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
             } else if (t->type == GGML_TYPE_F16) {
                 std::vector<ggml_fp16_t> data(ggml_nelements(t));
@@ -46047,7 +46052,7 @@ public:
                 // pos
                 std::vector<int> data(hp.n_tokens);
                 for (int i = 0; i < hp.n_tokens; i++) {
-                    data[i] = rand() % hp.n_ctx;
+                    data[i] = tbo_rand() % hp.n_ctx;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, hp.n_tokens * sizeof(int));
             } else {
