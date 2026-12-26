@@ -42,7 +42,7 @@ struct amp_fa_args {
     // K and V in the basis of an SJ-KVaRN 4/4 cache of paired heads (D = 128): the result is rotated back; in.x set: the queries come from there, not from Q
     bool            sj;
     amp_sjp_row     in;
-    // FEW: the 128 rows of a tile are 2^few_shift tokens (16, 32 or 64) of each of several heads that read the same K and V, few_tiles tiles per head of K
+    // FEW: the 128 rows of a tile are 2^few_shift tokens (8, 16, 32 or 64) of each of several heads that read the same K and V, few_tiles tiles per head of K
     int             few_shift, few_tiles, few_heads;
 };
 
@@ -114,13 +114,14 @@ constexpr int E2 = 6; // pairs of products issued after the token has gone
 
 // SUMS: 0 = F32 sums, 1 = P V in F16 within a key tile (F32 over the tiles), 2, 3, 4 = Q K^T in F16 too, in 1, 2 or 4 chains that are added in F32. On cards with the F32 sums at half rate the
 // F16 sums run at the full rate. SJ, FEW: see amp_fa_args
-struct amp_fa_place { int h, hkv, q0, n_q; }; // FEW, of a warp's 16 rows: the head, the token of row 0 of the tile, tokens of that head
-static __device__ __forceinline__ amp_fa_place place(const amp_fa_args & a, const int warp) {
-    const int hkv = blockIdx.y/a.few_tiles, sub = warp*16 >> a.few_shift;
+struct amp_fa_place { int h, hkv, q0, n_q; }; // FEW, of 8 rows of a warp: the head, the token of row 0 of the tile, tokens of that head
+static __device__ __forceinline__ amp_fa_place place(const amp_fa_args & a, const int row) {
+    const int hkv = blockIdx.y/a.few_tiles, sub = row >> a.few_shift;
     const int e   = ((blockIdx.y - hkv*a.few_tiles) << (7 - a.few_shift)) + sub;
     return { hkv*a.gqa + e, hkv, -(sub << a.few_shift), e < a.gqa ? a.n_q : 0 };
 }
-template <int D, int SUMS, bool SJ = false, bool FEW = false>
+// FEW: 0 = a head per tile, 1 = a head per warp or more, 2 = two heads per warp, 8 tokens
+template <int D, int SUMS, bool SJ = false, int FEW = 0>
 __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using M = smem<D>;
@@ -130,9 +131,12 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     extern __shared__ __align__(16) char mem[];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2), gtid = tid % GT;
     const int g = lane/4, t = lane%4, r8 = lane%8, m4 = lane/8;
-    [[maybe_unused]] amp_fa_place pl;
-    if constexpr (FEW) {
-        pl = place(a, warp);
+    [[maybe_unused]] amp_fa_place pl, pl8; // pl8: rows 8 to 15 of the warp
+    if constexpr (FEW != 0) {
+        pl = place(a, warp*16);
+    }
+    if constexpr (FEW == 2) {
+        pl8 = place(a, warp*16 + 8);
     }
     const int qt = blockIdx.x, h = FEW ? pl.h : (int) blockIdx.y, hkv = FEW ? pl.hkv : h/a.gqa, q0 = FEW ? pl.q0 : qt*ROWS;
     const int & n_q = FEW ? pl.n_q : a.n_q;
@@ -198,10 +202,11 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             if (a.in.x) {
                 const amp_sjp_lane l(a.in, lane);
                 for (int r = 0; r < 16; ++r) {
-                    const int row = warp*16 + r, q = q0 + row;
+                    const bool up = FEW == 2 && r >= 8;
+                    const int row = warp*16 + r, q = (up ? pl8.q0 : q0) + row;
                     float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if (q < n_q) {
-                        x = amp_sjp_head(a.in, l, amp_sjp_angles(a.in, l, q, lane), a.in.x + (size_t) q*a.in.H*128, h, lane);
+                    if (q < (up ? pl8.n_q : n_q)) {
+                        x = amp_sjp_head(a.in, l, amp_sjp_angles(a.in, l, q, lane), a.in.x + (size_t) q*a.in.H*128, up ? pl8.h : h, lane);
                     }
                     uint32_t * to = (uint32_t *) (mem + row*M::q_row);
                     to[l.apart ? lane : 2*lane]          = pack(x.x*s, x.y*s);
@@ -210,11 +215,12 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
             }
         }
         for (int r = 0; r < (SJ && a.in.x ? 0 : 16); ++r) {
-            const int row = warp*16 + r, q = q0 + row;
-            const float * qr = (const float *) (a.Q + q*a.q_nb1 + h*a.q_nb2);
+            const bool up = FEW == 2 && r >= 8;
+            const int row = warp*16 + r, q = (up ? pl8.q0 : q0) + row;
+            const float * qr = (const float *) (a.Q + q*a.q_nb1 + (up ? pl8.h : h)*a.q_nb2);
             if constexpr (D == 64) {
                 float2 x = make_float2(0.0f, 0.0f);
-                if (q < n_q) {
+                if (q < (up ? pl8.n_q : n_q)) {
                     x = ((const float2 *) qr)[lane];
                 }
                 ((uint32_t *) (mem + row*M::q_row))[lane] = pack(x.x*s, x.y*s);
@@ -222,7 +228,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
 #pragma unroll
                 for (int i = 0; i < D/128; ++i) {
                     float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if (q < n_q) {
+                    if (q < (up ? pl8.n_q : n_q)) {
                         x = ((const float4 *) qr)[i*32 + lane];
                     }
                     ((uint2 *) (mem + row*M::q_row))[i*32 + lane] = make_uint2(pack(x.x*s, x.y*s), pack(x.z*s, x.w*s));
@@ -339,8 +345,8 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     float2 x = make_float2(0.0f, 0.0f);
-                    if (q + 8*u < n_q) {
-                        x = __half22float2(mask2(a, q + 8*u, k));
+                    if (q + (FEW == 2 ? 0 : 8*u) < (FEW == 2 && u ? pl8.n_q : n_q)) {
+                        x = __half22float2(mask2(a, q + (FEW == 2 ? 0 : 8*u), k));
                     }
                     C[i][2*u + 0] += x.x*L2E;
                     C[i][2*u + 1] += x.y*L2E;
@@ -461,13 +467,15 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
     const bool whole = a.segs == 1;
-    const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/(l0 + sink_p(a, h, m0)) : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/(l1 + sink_p(a, h, m1)) : 0.0f;
+    const float i0 = !whole ? 1.0f : l0 > 0.0f ? 1.0f/(l0 + sink_p(a, h, m0)) : 0.0f, i1 = !whole ? 1.0f : l1 > 0.0f ? 1.0f/(l1 + sink_p(a, FEW == 2 ? pl8.h : h, m1)) : 0.0f;
     const int q = q0 + warp*16 + g, heads = FEW ? a.few_heads : (int) gridDim.y;
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
-        if (q + 8*u < n_q) {
-            const int64_t pr = ((int64_t) blockIdx.z*a.n_q + q + 8*u)*heads + h; // row of the partial sums
-            float * o = (whole ? a.dst + (q + 8*u)*a.dst_q + h*a.dst_h : a.part + pr*D) + 2*t;
+        const bool up = FEW == 2 && u;
+        const int  at = FEW == 2 ? q : q + 8*u, hd = up ? pl8.h : h;
+        if (at < (up ? pl8.n_q : n_q)) {
+            const int64_t pr = ((int64_t) blockIdx.z*a.n_q + at)*heads + hd; // row of the partial sums
+            float * o = (whole ? a.dst + at*a.dst_q + hd*a.dst_h : a.part + pr*D) + 2*t;
             const float f = u ? i1 : i0;
             if (!whole && t == 0) {
                 a.part_ml[pr] = make_float2(u ? m1 : m0, u ? l1 : l0);
@@ -490,10 +498,10 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_prompt(const amp_fa_args 
                             continue;
                         }
                     }
-                    const int c = h*(D/128);
-                    a.act.layout == PF_Q8_D2S6 ? amp_fa_emit4<D, PF_Q8_D2S6>(a.act, q + 8*u, c, v, t) :
-                    a.act.layout == PF_Q8_DS4  ? amp_fa_emit4<D, PF_Q8_DS4> (a.act, q + 8*u, c, v, t) :
-                                                 amp_fa_emit4<D, PF_Q8_D4>  (a.act, q + 8*u, c, v, t);
+                    const int c = hd*(D/128);
+                    a.act.layout == PF_Q8_D2S6 ? amp_fa_emit4<D, PF_Q8_D2S6>(a.act, at, c, v, t) :
+                    a.act.layout == PF_Q8_DS4  ? amp_fa_emit4<D, PF_Q8_DS4> (a.act, at, c, v, t) :
+                                                 amp_fa_emit4<D, PF_Q8_D4>  (a.act, at, c, v, t);
                     continue;
                 }
             }

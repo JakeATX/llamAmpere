@@ -44,7 +44,7 @@ bool ggml_cuda_amp_sjp_on(int device);
 bool ggml_cuda_amp_sj_many_pairs(); // amp-sj-many.cuh
 // Batches of T tokens that go this way: 128 and more, with GGML_CUDA_AMP_FA_FEW (amp-fa.cuh) also fewer if one read of the records (amp-sj-many.cuh) does not take them
 static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) {
-    return T >= 128 || (ggml_cuda_amp_fa_few_takes(T, gqa) && !(ggml_cuda_amp_sj_many_pairs() && T*gqa <= 128));
+    return T >= 128 || (T > 8 && ggml_cuda_amp_fa_few_takes(T, gqa) && !(ggml_cuda_amp_sj_many_pairs() && T*gqa <= 128));
 }
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
 

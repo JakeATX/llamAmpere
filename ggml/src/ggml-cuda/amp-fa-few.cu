@@ -1,4 +1,4 @@
-// See amp-fa.cuh: prompt attention of 9 to 64 tokens, the tiles of amp-fa-kernel.cuh hold the rows of several heads
+// See amp-fa.cuh: prompt attention of a few tokens (up to 64), the tiles of amp-fa-kernel.cuh hold the rows of several heads
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
 #include "ggml-defaults.h"
@@ -10,20 +10,25 @@ using namespace amp_fa;
 int ggml_cuda_amp_fa_few() {
     static const int from = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_FEW"); // off until measured
-        return e && atoi(e) > 0 && !ggml_defaults_legacy() ? (atoi(e) < 9 ? 9 : atoi(e)) : 0;
+        return e && atoi(e) > 0 && !ggml_defaults_legacy() ? (atoi(e) < 4 ? 4 : atoi(e)) : 0;
     }();
     return from;
 }
 
-template <int D, int SUMS, bool SJ>
-static void launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
+template <int D, int SUMS, bool SJ, int FEW>
+static void launch_few(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
     static bool raised[GGML_CUDA_MAX_DEVICES] = {};
     if (!raised[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D, SUMS, SJ, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
+        CUDA_CHECK(cudaFuncSetAttribute(amp_fa_prompt<D, SUMS, SJ, FEW>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem<D>::bytes));
         raised[ctx.device] = true;
     }
-    amp_fa_prompt<D, SUMS, SJ, true><<<grid, NT, smem<D>::bytes, ctx.stream()>>>(a);
+    amp_fa_prompt<D, SUMS, SJ, FEW><<<grid, NT, smem<D>::bytes, ctx.stream()>>>(a);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int D, int SUMS, bool SJ>
+static void launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const dim3 grid) {
+    a.few_shift == 3 ? launch_few<D, SUMS, SJ, 2>(ctx, a, grid) : launch_few<D, SUMS, SJ, 1>(ctx, a, grid);
 }
 
 void ggml_cuda_amp_fa_few_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const int D, const int sums, const dim3 grid) {

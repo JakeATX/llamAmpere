@@ -197,12 +197,12 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
     const int few = a.q_scale == nullptr && a.n_q < 96 ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
     int tiles = heads;
     if (few > 0) {
-        a.few_shift = few == 16 ? 4 : few == 32 ? 5 : 6;
+        a.few_shift = few == 8 ? 3 : few == 16 ? 4 : few == 32 ? 5 : 6;
         a.few_tiles = (a.gqa*few + ROWS - 1)/ROWS;
         a.few_heads = heads;
         tiles       = heads/a.gqa*a.few_tiles;
     }
-    a.segs = ggml_cuda_amp_fa_segs((int64_t) n_qt*tiles, nsm, a.n_ktiles, row_bytes, part_limit);
+    a.segs = ggml_cuda_amp_fa_segs((int64_t) n_qt*tiles, nsm, a.n_ktiles, row_bytes, part_limit, few > 0);
     const size_t n_flags = GGML_PAD((size_t) n_qt*a.n_ktiles, 128);
     bool have;
     uint8_t * flags = amp_fa_shared_flags(ctx, m, D, a.n_q, a.n_kv, n_flags, have);
