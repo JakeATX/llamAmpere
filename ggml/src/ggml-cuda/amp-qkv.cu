@@ -481,13 +481,24 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             return row_bytes;
         };
         const int64_t K  = it[i].w->ne[0];
-        const size_t  rb = add(it[i].w->type);
         const char *  ac = act[ggml_cuda_amp_mv_fmt(it[i].w->type, it[i].w->ne[0])];
-        const ggml_type second = ggml_cuda_amp_group_second(it, done, i, n);
+        ggml_type first = it[i].w->type, second = ggml_cuda_amp_group_second(it, done, i, n);
+        const auto rows_only = [&](const ggml_type type) { // of this type: is there one whose blocks end with their rows?
+            for (int k = i; k < n; ++k) {
+                if (!done[k] && it[k].w->type == type && !by_head(k)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (second != GGML_TYPE_COUNT && rows_only(first) && !rows_only(second)) {
+            std::swap(first, second); // as inside add(): what is finished head by head must not be last
+        }
+        const size_t rb = add(first);
         if (second != GGML_TYPE_COUNT) {
             const int    n1  = a.n;
             const size_t rb2 = add(second);
-            switch (it[i].w->type) {
+            switch (first) {
                 case GGML_TYPE_Q4_K: amp_qkv_second<amp_q4_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
                 case GGML_TYPE_Q5_K: amp_qkv_second<amp_q5_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
                 case GGML_TYPE_Q6_K: amp_qkv_second<amp_q6_k>(second, a, n1, ac, K, rb, rb2, ctx.stream()); break;
