@@ -13742,6 +13742,49 @@ private:
                         }
                     }
 
+                    // [CKSTORM] SJ-KVaRN grid checkpoints of a prompt read that skips the message checkpoints ([CKMSG1]
+                    // cold prompt) still live under the LLAMA_CKPT_MSG_MAX_MIB cap, and their size grows with position:
+                    // a cold 250K prompt took 27 (up to 950 MiB each) and the cap evicted most of them again within the
+                    // same read. The step stretches so that the remaining ones and the two end spots fit the cap, on a
+                    // size line through this task's first and newest checkpoints.
+                    auto sj_periodic_step = [&]() -> int64_t {
+                        const size_t cap = ckpt_msg_max_bytes();
+                        if (ckpt_msg || !ckpt_msg_on() || cap == 0 || ckpt_step <= 0) {
+                            return ckpt_step;
+                        }
+                        const common_prompt_checkpoint * first = nullptr;
+                        const common_prompt_checkpoint * last  = nullptr;
+                        double held = 0.0;
+                        for (const auto & cp : slot.prompt.checkpoints) {
+                            held += (double) cp.size();
+                            if (cp.id_task != slot.task->id) {
+                                continue;
+                            }
+                            if (first == nullptr || cp.n_tokens < first->n_tokens) {
+                                first = &cp;
+                            }
+                            if (last == nullptr || cp.n_tokens > last->n_tokens) {
+                                last = &cp;
+                            }
+                        }
+                        if (first == nullptr || last->n_tokens <= first->n_tokens || last->n_tokens >= n_task) {
+                            return ckpt_step;
+                        }
+                        const double slope    = std::max(0.0, ((double) last->size() - (double) first->size())/(double) (last->n_tokens - first->n_tokens));
+                        const double left     = (double) (n_task - last->n_tokens);
+                        const double size_end = (double) last->size() + slope*left;
+                        const double avail    = (double) cap - held - 2.0*size_end;
+                        const double size_avg = std::max(1.0, (double) last->size() + slope*left/2.0);
+                        const int64_t n_fit   = avail > 0.0 ? (int64_t) (avail/size_avg) : 0;
+                        return std::max<int64_t>(ckpt_step, (int64_t) (left/(double) (n_fit + 1)));
+                    };
+                    // a grid checkpoint less than one min step below the end spots is skipped: they follow right after it
+                    auto sj_periodic_ok = [&](int64_t pos) {
+                        const int64_t end_lo = ckpt_target_floor(n_task - std::min<int64_t>(n_batch, 4 + n_ubatch));
+                        return (slot.prompt.checkpoints.empty() || pos > slot.prompt.checkpoints.back().n_tokens + sj_periodic_step()) &&
+                            !(ckpt_step > 0 && end_lo > pos && end_lo - pos <= ckpt_step);
+                    };
+
                     const int64_t ckpt_msg_min_gap  = ckpt_msg ? ckpt_msg_min()  : 0;
                     const int64_t ckpt_msg_step_gap = ckpt_msg ? ckpt_msg_step() : 0;
                     const bool ckpt_msg_sj_exact    = ckpt_msg && sj_align;
@@ -14172,8 +14215,7 @@ private:
                                 const int64_t pos = slot.prompt.n_tokens();
                                 const bool periodic_unaligned = (ckpt_call0 % n_ubatch) != 0 &&
                                         pos > 0 && pos < n_task &&
-                                        sj_kvarn_ckpt_floor((llama_pos) pos) == pos &&
-                                        (slot.prompt.checkpoints.empty() || pos > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
+                                        sj_kvarn_ckpt_floor((llama_pos) pos) == pos && sj_periodic_ok(pos);
                                 if (sj_ckpt_target(pos) || periodic_unaligned) {
                                     if (!ckpt_in_call(pos)) {
                                         break;
@@ -14377,9 +14419,7 @@ private:
                         // boundary checkpoints: the targeted spots, plus one per min step along a long prompt
                         do_checkpoint = do_checkpoint && n_tokens_start > 0 &&
                             sj_kvarn_ckpt_floor((llama_pos) n_tokens_start) == n_tokens_start && (
-                                sj_ckpt_target(n_tokens_start) ||
-                                slot.prompt.checkpoints.empty() ||
-                                n_tokens_start > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
+                                sj_ckpt_target(n_tokens_start) || sj_periodic_ok(n_tokens_start));
                         ckpt_exact = false;
                     } else {
                         // no need to create checkpoints that are too close together, unless it's the last user message
