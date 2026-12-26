@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-arena.h"
+#include "llama-moe-host-pin-plan.h"
 #include "llama-moe-ram-tier.h"
 
 #include <algorithm>
@@ -427,12 +428,30 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
                 LLAMA_LOG_WARN("%s: [PINHOST] auto off: the model is mlocked; experts stay unpinned (LLAMA_PINHOST=1 forces)\n", __func__);
                 return;
             }
-            const double avail = (double) llama_moe_arena::available_memory();
-            const double need = llama_ink_host_headroom();
-            if (avail < need) {
-                LLAMA_LOG_WARN("%s: [PINHOST] auto off (post-load free RAM below headroom): %.2f GiB of host experts stay in "
-                        "unpinned anonymous RAM (may swap), free RAM %.1f GiB, need %.1f GiB; LLAMA_PINHOST=0 turns it off\n", __func__,
-                        ink_buf->size / 1073741824.0, avail / 1073741824.0, need / 1073741824.0);
+            const size_t avail_ram = llama_moe_arena::available_memory();
+            size_t ram_total = llama_moe_arena::total_memory();
+            if (ram_total == 0) {
+                ram_total = llama_moe_host_total_ram_bytes();
+            }
+#ifdef _WIN32
+            constexpr bool is_windows = true;
+#else
+            constexpr bool is_windows = false;
+#endif
+            const auto fit = llama_ink_host_auto_fit(
+                    ink_buf->size, avail_ram, ram_total, llama_ink_host_headroom(), /*check_avail_with_bytes=*/ false, is_windows);
+            if (!fit.ok) {
+                if (fit.wddm_capped) {
+                    LLAMA_LOG_WARN("%s: [PINHOST] auto off (WDDM cap): %.2f GiB of host experts exceeds %.2f GiB "
+                            "Windows WDDM pinned-RAM cap (%.1f GiB total RAM, free RAM %.1f GiB); experts stay in "
+                            "unpinned anonymous RAM (LLAMA_PINHOST=1 forces, LLAMA_PINHOST=0 turns it off)\n", __func__,
+                            ink_buf->size / 1073741824.0, fit.wddm_cap / 1073741824.0,
+                            ram_total / 1073741824.0, avail_ram / 1073741824.0);
+                } else {
+                    LLAMA_LOG_WARN("%s: [PINHOST] auto off (post-load free RAM below headroom): %.2f GiB of host experts stay in "
+                            "unpinned anonymous RAM (may swap), free RAM %.1f GiB, need %.1f GiB; LLAMA_PINHOST=0 turns it off\n", __func__,
+                            ink_buf->size / 1073741824.0, avail_ram / 1073741824.0, fit.need_bytes / 1073741824.0);
+                }
                 return;
             }
         }

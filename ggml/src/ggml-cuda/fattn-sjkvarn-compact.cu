@@ -84,7 +84,9 @@ static __global__ void fattn_sj_compact_indices(
     __syncthreads();
     if (total > capacity) {
         if (tid == 0 && blockIdx.x == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
             printf("SJ compact: mask union %d exceeds n_kv_max bound %d\n", total, capacity);
+#endif
             __trap();
         }
         return;
@@ -199,7 +201,9 @@ static __global__ void __launch_bounds__(256) fattn_sj_compact_indices_packed(
     __syncthreads();
     if (total > capacity) {
         if (tid == 0 && blockIdx.x == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
             printf("SJ compact packed: mask union %d exceeds n_kv_max bound %d\n", total, capacity);
+#endif
             __trap();
         }
         return;
@@ -492,7 +496,9 @@ static __global__ void __launch_bounds__(256, 1) fattn_sj_compact_direct_sel(
         total_unique = s_total;
         if (total_unique > capacity) {
             if (tid == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
                 printf("SJ compact direct_sel: union %d exceeds n_kv_max bound %d\n", total_unique, capacity);
+#endif
                 __trap();
             }
             return;
@@ -600,14 +606,18 @@ static __device__ __forceinline__ void fattn_sj_compact_clock_row(
     const auto & m = *kv.resident_map;
     if (m.cells != GGML_QSA_PAGE_CELLS || m.group != 128u) {
         if (lane == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
             printf("SJ compact clock: expected 4-cell G128 CLOCK map (cells=%u group=%u)\n", m.cells, m.group);
+#endif
             __trap();
         }
         return;
     }
     if (record < 0 || (uint32_t) record >= m.records) {
         if (lane == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
             printf("SJ compact clock: record %d out of bounds (records=%u)\n", record, m.records);
+#endif
             __trap();
         }
         return;
@@ -765,7 +775,9 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(body, desc, head, 256, 4, 4, k_head_stride, v_head_stride);
     if (kv.G != 128 || kv.body_type != GGML_TYPE_F32) {
         if (lane == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
             printf("SJ compact: expected scalar4/4 D256/G128 descriptor\n");
+#endif
             __trap();
         }
         return;
@@ -1055,7 +1067,9 @@ static __global__ void fattn_sj_compact_gather(
     const size_t out = (size_t(head)*capacity + row_out)*128;
     if (kv.G != 128 || kv.body_type != GGML_TYPE_F32) {
         if (threadIdx.x == 0) {
+#ifdef GGML_CUDA_SJKVARN_DEBUG
             printf("SJ compact: expected scalar4/4 D256/G128 descriptor\n");
+#endif
             __trap();
         }
         return;

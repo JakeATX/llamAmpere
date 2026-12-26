@@ -3619,12 +3619,25 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     load.state = std::make_unique<llama_ink_host_buffer>();
     bool partial = plan_explicit;
     if (ml.use_mmap && pin_mode == llama_pinhost_mode::automatic) {
-        const double avail = (double) llama_moe_arena::available_memory();
-        const double need = (double) total + llama_ink_host_headroom();
-        LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB, need %.1f GiB\n",
-                __func__, partial ? "defers to the host pin planner" : avail >= need ? "uses the final direct buffer" : "keeps mmap", total / 1073741824.0,
-                avail / 1073741824.0, need / 1073741824.0);
-        if (avail < need && !partial) {
+        const size_t avail_ram = llama_moe_arena::available_memory();
+        size_t ram_total = llama_moe_arena::total_memory();
+        if (ram_total == 0) {
+            ram_total = llama_moe_host_total_ram_bytes();
+        }
+        const auto fit = llama_ink_host_auto_fit(
+                total, avail_ram, ram_total, llama_ink_host_headroom(), /*check_avail_with_bytes=*/ true, pin_cfg.is_windows);
+        if (!partial && fit.wddm_capped) {
+            LLAMA_LOG_WARN("%s: [PINHOST] auto %s (WDDM cap): %.2f GiB of host experts exceeds %.2f GiB "
+                    "Windows WDDM pinned-RAM cap (%.1f GiB total RAM, free RAM %.1f GiB, need %.1f GiB); LLAMA_PINHOST=1 forces\n",
+                    __func__, pin_cfg.windows_opt_in ? "defers to the host pin planner" : "keeps mmap",
+                    total / 1073741824.0, fit.wddm_cap / 1073741824.0,
+                    ram_total / 1073741824.0, avail_ram / 1073741824.0, fit.need_bytes / 1073741824.0);
+        } else {
+            LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB, need %.1f GiB\n",
+                    __func__, partial ? "defers to the host pin planner" : fit.ok ? "uses the final direct buffer" : "keeps mmap",
+                    total / 1073741824.0, avail_ram / 1073741824.0, fit.need_bytes / 1073741824.0);
+        }
+        if (!fit.ok && !partial) {
             if (pin_cfg.is_windows && !pin_cfg.windows_opt_in) {
                 log_wddm_guard();
                 return load;

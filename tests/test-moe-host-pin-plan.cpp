@@ -147,11 +147,108 @@ static void test_alloc() {
     }
 }
 
+static void test_wddm_auto_pin_cap() {
+    const size_t MiB = (size_t) 1 << 20;
+
+    // Unknown or <= 3 GiB physical RAM -> cap is 0
+    CHECK(llama_ink_host_wddm_pin_cap(0) == 0);
+    CHECK(llama_ink_host_wddm_pin_cap(2 * GiB) == 0);
+    CHECK(llama_ink_host_wddm_pin_cap(3 * GiB) == 0);
+
+    // 8 / 16 / 24 / 32 GiB: fixed 1.5 GiB floor below 50% dominates 4%
+    CHECK(llama_ink_host_wddm_pin_cap(8 * GiB)  == 2560 * MiB);   // 2.50 GiB
+    CHECK(llama_ink_host_wddm_pin_cap(16 * GiB) == 6656 * MiB);   // 6.50 GiB
+    CHECK(llama_ink_host_wddm_pin_cap(24 * GiB) == 10752 * MiB);  // 10.50 GiB
+    CHECK(llama_ink_host_wddm_pin_cap(32 * GiB) == 14848 * MiB);  // 14.50 GiB
+
+    // Realistic 32 GB Windows 10 host (32,696 MiB = 31.93 GiB)
+    const size_t win32_real = 32696 * MiB;
+    const size_t win32_cap  = llama_ink_host_wddm_pin_cap(win32_real);
+    CHECK(win32_cap == 14812 * MiB); // 16,348 MiB - 1,536 MiB = 14,812 MiB (~14.465 GiB)
+
+    // 48 / 64 / 128 GiB: 4% margin below 50% (= 46% of physical RAM)
+    CHECK(llama_ink_host_wddm_pin_cap(48 * GiB)  == 24 * GiB - (48 * GiB * 4) / 100);
+    CHECK(llama_ink_host_wddm_pin_cap(64 * GiB)  == 32 * GiB - (64 * GiB * 4) / 100);
+    CHECK(llama_ink_host_wddm_pin_cap(128 * GiB) == 64 * GiB - (128 * GiB * 4) / 100);
+
+    // Overflow safety at SIZE_MAX
+    const size_t max_cap = llama_ink_host_wddm_pin_cap(SIZE_MAX);
+    CHECK(max_cap > 0 && max_cap < SIZE_MAX / 2);
+
+    // Issue #289 scenario on 32,696 MiB Windows WDDM host with 27.0 GiB free and 4.0 GiB headroom:
+    // nc37 = 15.09 GiB (15,452 MiB) -> capped on Windows (both mmap and post-load prepare), allowed on Linux.
+    const size_t nc37_bytes = 15452 * MiB;
+    const size_t nc36_bytes = 15053 * MiB; // 14.70 GiB (still within 1.5 GiB of 50% WDDM cliff)
+    const size_t nc35_bytes = 14643 * MiB; // 14.30 GiB (safely below 14.465 GiB cap)
+    const size_t avail_27g  = 27 * GiB;
+    const double hr_4g      = (double) (4 * GiB);
+
+    auto f = llama_ink_host_auto_fit(nc37_bytes, avail_27g, win32_real, hr_4g, true, true);
+    CHECK(!f.ok && f.avail_ok && f.wddm_capped && f.wddm_cap == win32_cap);
+
+    // Post-load (--no-mmap) prepare path also enforces WDDM cap on Windows
+    f = llama_ink_host_auto_fit(nc37_bytes, 12 * GiB, win32_real, hr_4g, false, true);
+    CHECK(!f.ok && f.avail_ok && f.wddm_capped && f.wddm_cap == win32_cap);
+
+    // nc36 (14.70 GiB) is also blocked on 32,696 MiB Windows to preserve >= 1.5 GiB WDDM headroom
+    f = llama_ink_host_auto_fit(nc36_bytes, avail_27g, win32_real, hr_4g, true, true);
+    CHECK(!f.ok && f.avail_ok && f.wddm_capped);
+
+    // nc35 (14.30 GiB) fits cleanly on Windows
+    f = llama_ink_host_auto_fit(nc35_bytes, avail_27g, win32_real, hr_4g, true, true);
+    CHECK(f.ok && f.avail_ok && !f.wddm_capped && f.wddm_cap == win32_cap);
+
+    // Exact boundary check on Windows
+    f = llama_ink_host_auto_fit(win32_cap, avail_27g, win32_real, hr_4g, true, true);
+    CHECK(f.ok && !f.wddm_capped);
+    f = llama_ink_host_auto_fit(win32_cap + 1, avail_27g, win32_real, hr_4g, true, true);
+    CHECK(!f.ok && f.wddm_capped);
+
+    // Linux behavior is untouched for the exact same 32 GB / 15.09 GiB scenario
+    f = llama_ink_host_auto_fit(nc37_bytes, avail_27g, win32_real, hr_4g, true, false);
+    CHECK(f.ok && f.avail_ok && !f.wddm_capped && f.wddm_cap == 0);
+    f = llama_ink_host_auto_fit(nc37_bytes, 12 * GiB, win32_real, hr_4g, false, false);
+    CHECK(f.ok && f.avail_ok && !f.wddm_capped && f.wddm_cap == 0);
+
+    // Windows 16 GB / 64 GB / 128 GB checks
+    f = llama_ink_host_auto_fit(7 * GiB, 13 * GiB, 16 * GiB, hr_4g, true, true);
+    CHECK(!f.ok && f.avail_ok && f.wddm_capped && f.wddm_cap == 6656 * MiB);
+    f = llama_ink_host_auto_fit(6656 * MiB, 13 * GiB, 16 * GiB, hr_4g, true, true);
+    CHECK(f.ok && f.avail_ok && !f.wddm_capped);
+
+    f = llama_ink_host_auto_fit(30 * GiB, 55 * GiB, 64 * GiB, 6.4 * (double) GiB, true, true);
+    CHECK(!f.ok && f.avail_ok && f.wddm_capped);
+    f = llama_ink_host_auto_fit(29 * GiB, 55 * GiB, 64 * GiB, 6.4 * (double) GiB, true, true);
+    CHECK(f.ok && f.avail_ok && !f.wddm_capped);
+
+    f = llama_ink_host_auto_fit(60 * GiB, 115 * GiB, 128 * GiB, 12.8 * (double) GiB, true, true);
+    CHECK(!f.ok && f.avail_ok && f.wddm_capped);
+    f = llama_ink_host_auto_fit(58 * GiB, 115 * GiB, 128 * GiB, 12.8 * (double) GiB, true, true);
+    CHECK(f.ok && f.avail_ok && !f.wddm_capped);
+
+    // Unknown total_ram (0) on Windows does not falsely trigger wddm_capped
+    f = llama_ink_host_auto_fit(nc37_bytes, avail_27g, 0, hr_4g, true, true);
+    CHECK(f.ok && !f.wddm_capped && f.wddm_cap == 0);
+
+    // Tiny Windows host (2 GiB): cap is 0 -> any positive bytes triggers wddm_capped
+    f = llama_ink_host_auto_fit(1 * MiB, 2 * GiB, 2 * GiB, 0.0, true, true);
+    CHECK(!f.ok && f.wddm_capped && f.wddm_cap == 0);
+
+    // Both low free RAM and WDDM cap exceeded
+    f = llama_ink_host_auto_fit(nc37_bytes, 16 * GiB, win32_real, hr_4g, true, true);
+    CHECK(!f.ok && !f.avail_ok && f.wddm_capped);
+
+    // Only low free RAM (within WDDM cap)
+    f = llama_ink_host_auto_fit(10 * GiB, 12 * GiB, win32_real, hr_4g, true, true);
+    CHECK(!f.ok && !f.avail_ok && !f.wddm_capped);
+}
+
 int main() {
     test_parse();
     test_budget();
     test_plan();
     test_alloc();
+    test_wddm_auto_pin_cap();
     CHECK(llama_moe_host_total_ram_bytes() > 0);
     printf("test-moe-host-pin-plan: OK\n");
     return 0;

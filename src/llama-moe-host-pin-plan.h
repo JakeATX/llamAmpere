@@ -136,6 +136,45 @@ struct llama_moe_host_pin_config {
 // installed physical RAM, 0 if unknown (llama-moe-host-pin-plan.cpp)
 size_t llama_moe_host_total_ram_bytes();
 
+// Windows WDDM caps total page-locked memory near ~50% of physical RAM, shared across DWM, the CUDA driver,
+// output/sampling/prompt host buffers, and CUDA graph descriptors. Keep [PINHOST] auto below 50% by at least
+// max(1.5 GiB, 4% of physical RAM): 2.50 GiB on 8 GiB, 6.50 GiB on 16 GiB, 14.50 GiB on 32 GiB (14.46 GiB on
+// 32,696 MiB), 29.44 GiB on 64 GiB, 58.88 GiB on 128 GiB. Returns 0 when total_ram is 0 (unknown) or <= 3 GiB.
+inline size_t llama_ink_host_wddm_pin_cap(size_t total_ram) {
+    if (total_ram == 0) {
+        return 0;
+    }
+    const uint64_t total      = (uint64_t) total_ram;
+    const uint64_t half       = total / 2;
+    const uint64_t min_margin = 1536ull << 20; // 1.5 GiB
+    const uint64_t pct_margin = (total / 100) * 4 + ((total % 100) * 4) / 100;
+    const uint64_t margin     = (std::max)(min_margin, pct_margin);
+    return half > margin ? (size_t) (half - margin) : 0;
+}
+
+struct llama_ink_host_auto_check {
+    bool   ok          = false;
+    bool   avail_ok    = false;
+    bool   wddm_capped = false;
+    size_t wddm_cap    = 0;
+    double need_bytes  = 0.0;
+};
+
+// Pure decision helper for [PINHOST] auto sizing (shared by mmap load and post-load prepare).
+// check_avail_with_bytes = true before allocating the direct buffer (mmap path: need = bytes + headroom),
+// false after the direct buffer is already resident in RAM (post-load prepare: need = headroom).
+inline llama_ink_host_auto_check llama_ink_host_auto_fit(
+        size_t bytes, size_t avail_ram, size_t total_ram, double headroom_bytes,
+        bool check_avail_with_bytes, bool is_windows) {
+    llama_ink_host_auto_check res;
+    res.need_bytes  = (check_avail_with_bytes ? (double) bytes : 0.0) + headroom_bytes;
+    res.avail_ok    = (double) avail_ram >= res.need_bytes;
+    res.wddm_cap    = is_windows ? llama_ink_host_wddm_pin_cap(total_ram) : 0;
+    res.wddm_capped = is_windows && total_ram > 0 && bytes > res.wddm_cap;
+    res.ok          = res.avail_ok && !res.wddm_capped;
+    return res;
+}
+
 struct llama_moe_pin_budget {
     size_t budget            = 0;
     size_t effective_reserve = 0;
