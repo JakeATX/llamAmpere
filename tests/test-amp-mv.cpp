@@ -472,6 +472,30 @@ static std::vector<test_def> all_cases() {
             }
         }
     }
+    // SJ-KVaRN caches as a server leaves them, 4,100 to 4,864 cells behind the records: blocks and warps end the records and go on with the rows. Head size, KV heads, query heads per KV head,
+    // tokens, records per head, cells behind them, users
+    for (const auto & s : { std::array<int, 7>{ 128, 8, 4, 1, 30, 4100, 1 }, { 128, 4, 7, 1, 61, 4488, 1 }, { 128, 2, 16, 1, 12, 4864, 1 }, { 128, 8, 4, 1, 0, 4300, 1 }, { 128, 4, 2, 1, 5, 4721, 1 }, { 128, 4, 8, 1, 20, 4224, 4 },
+            { 128, 8, 4, 5, 30, 4224, 1 }, { 128, 8, 4, 7, 17, 4544, 1 }, { 128, 8, 4, 12, 33, 4224, 1 }, { 128, 8, 4, 21, 24, 4864, 1 }, { 128, 8, 4, 32, 9, 4100, 1 }, { 128, 4, 7, 7, 40, 4361, 1 }, { 128, 4, 7, 16, 21, 4700, 1 },
+            { 128, 2, 16, 8, 50, 4232, 1 }, { 128, 2, 16, 4, 3, 4800, 1 }, { 256, 4, 6, 1, 30, 4224, 1 }, { 256, 2, 8, 1, 7, 4864, 1 }, { 256, 4, 6, 4, 25, 4488, 1 }, { 256, 4, 6, 1, 12, 4300, 3 }, { 512, 4, 8, 1, 14, 4224, 1 },
+            { 512, 4, 8, 4, 10, 4864, 1 } }) {
+        for (int loud : { 0, 1 }) {
+            out.push_back({ s[0] == 128 ? "sj" : "sjw", GGML_TYPE_Q8_0, s[4], s[5], 0, false, m % 3 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m % 3), s[3], s[6], s[0] == 512 ? 512 : 0, GGML_TYPE_COUNT, loud });
+            ++m;
+        }
+    }
+    // mat-muls of 9 to 32 rows: the last group of columns full or not, weight rows that do not fill the last block, K with an odd number of superblocks
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (int64_t cols : { 9, 16, 17, 21, 24, 25, 31, 32 }) {
+            out.push_back({ "mv", t, cols % 2 ? 1280 : 4096, 1000, 0, cols % 3 == 0, GGML_TYPE_COUNT, 0, 0, 0, cols });
+            out.push_back({ "mv", t, cols == 21 ? 18944 : 256, 512, 0, false, GGML_TYPE_COUNT, 0, 0, 0, cols });
+        }
+        out.push_back({ "mlp", t, 2048, 5120, 0, true,  t, 0, 0, 0, 21 });
+        out.push_back({ "mlp", t, 1280, 3584, 0, false, t, 0, 0, 1, 30 });
+        for (int64_t cols : { 9, 24, 32 }) { // Q, K and V in one launch
+            out.push_back({ "qkv", t, 2048, 4096, 0, false, GGML_TYPE_COUNT, 512, 0, 0, cols });
+            out.push_back({ "qkv", t, 768, 1000, 0, true, t == GGML_TYPE_Q6_K ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1541, 0, 0, cols });
+        }
+    }
     return out;
 }
 
@@ -1390,7 +1414,7 @@ int main(int argc, char ** argv) {
     };
     must(SEEN_EXPERT_SUM, "the experts' down projection and their weighted sum did not run in one launch", [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; });
     must(SEEN_ROTATION, "Q, K and V did not run in one launch with the rotation and the cache write", [](const test_def & c) { return c.kind == "layer"; });
-    must(SEEN_MT_GROUP, "Q, K and V of a few rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv"; });
+    must(SEEN_MT_GROUP, "Q, K and V of a few rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv" && c.cols <= 8; });
     must(SEEN_MM_IQ4, "no prompt mat-mul of IQ4_XS or IQ4_NL ran on the two-group kernel", [](const test_def & c) { return c.kind == "mv" && c.cols > 256 && (c.type == GGML_TYPE_IQ4_XS || c.type == GGML_TYPE_IQ4_NL); });
     must(SEEN_HEADS, "a prompt's Q and K did not run in one launch", [](const test_def & c) { return c.kind == "heads"; });
     must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8; });
@@ -1408,8 +1432,8 @@ int main(int argc, char ** argv) {
     must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
     must(SEEN_FA_ACT, "no attention of a prompt wrote the 8-bit rows of its output projection", prompt_act);
     must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
-    must(SEEN_PAIR, "no prompt ran the gate and up weights in one launch", [](const test_def & c) { return c.kind == "mlp"; });
-    must(SEEN_NORM_Q8, "no norm of a prompt wrote the 8-bit rows alone", [](const test_def & c) { return c.kind == "mlp" && c.bias; });
+    must(SEEN_PAIR, "no prompt ran the gate and up weights in one launch", [](const test_def & c) { return c.kind == "mlp" && c.cols > 64; });
+    must(SEEN_NORM_Q8, "no norm of a prompt wrote the 8-bit rows alone", [](const test_def & c) { return c.kind == "mlp" && c.bias && c.cols > 64; });
     must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols >= 128; });
     must(SEEN_SJ_ROWS_FEW, "keys and values of a few tokens did not go into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols < 128; });
     must(SEEN_NORM_POST, "the norm behind a layer did not share a launch with the next norm", [](const test_def & c) { return c.kind == "post"; });
