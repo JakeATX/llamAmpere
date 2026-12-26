@@ -87,7 +87,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends software-properties-common gpg-agent && \
     add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
     apt-get update && \
-    apt-get install -y --no-install-recommends libgomp1 libstdc++6 libssl3 curl ca-certificates && \
+    # ffmpeg provides ffprobe, which mtmd needs to probe video/WebP inputs (and as a
+    # fallback when stb_image rejects a still image); without it those requests fail
+    # with "failed to launch ffprobe".
+    apt-get install -y --no-install-recommends libgomp1 libstdc++6 libssl3 curl ca-certificates ffmpeg && \
     apt-get purge -y software-properties-common gpg-agent && apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
