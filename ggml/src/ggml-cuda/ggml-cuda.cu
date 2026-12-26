@@ -156,6 +156,8 @@
 #include "ggml-cuda/aif35v3.cuh"
 #include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/moe-sparse-down.cuh"
+#include "ggml-cuda/moe-fused-relu2-q8.cuh"
+#include "ggml-cuda/moe-coalesced-mmvq.cuh"
 #include "ggml-cuda/ai5-verify-fast.cuh"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
@@ -6504,6 +6506,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
+        if (ggml_cuda_moe_coalesced_try(ctx, dst)) {
+            GGML_CUDA_PATH_FAM("moe-coalesced-id", "mul_mat_id", src0, ne2);
+            return;
+        }
+
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             GGML_CUDA_PATH_FAM("mmq-id", "mul_mat_id", src0, ne2);
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
@@ -7401,6 +7408,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_cuda_nvfp4_planar_on_ctx_free(cuda_ctx);
     ggml_cuda_kv_tier_on_ctx_destroy(cuda_ctx);
     ggml_cuda_b1_shexp_set_rows(cuda_ctx, 0);
+    ggml_cuda_moe_fused_on_ctx_free(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -23518,6 +23526,45 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // [FUSED_RELU2_Q8] [softcap ->] relu^2 feeding a MUL_MAT_ID: also writes the q8_1 activation the expert matvec reads
+    if ((node->op == GGML_OP_UNARY || node->op == GGML_OP_SCALE) && cuda_ctx->curr_stream_no == 0 &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        const int n_rq = ggml_cuda_moe_fused_relu2_q8_match(cgraph, i);
+        bool ok_rq = false;
+        if (n_rq == 3) {
+            ok_rq = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU });
+        } else if (n_rq == 6) {
+            ok_rq = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH }) &&
+                    ggml_cuda_can_fuse(cgraph, i + 3, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU }) &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { i + 4 });
+        }
+        ggml_tensor * mmid = ok_rq ? cgraph->nodes[i + n_rq - 1] : nullptr;
+        if (ok_rq && !ggml_cuda_moe_cache_device_supports(mmid, cuda_ctx->device)) {
+            // the MUL_MAT_ID is the only reader of the relu^2 output: skip the f32 write and run the MUL_MAT_ID here,
+            // so a consumer that still reads the f32 activation is caught and run again
+            const bool elide_y = ggml_cuda_moe_fused_relu2_q8_elide_ok() && (n_rq == 3 ?
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID }, { i + 2 }) :
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR,
+                                                        GGML_OP_MUL_MAT_ID }, { i + 5 }));
+            if (ggml_cuda_moe_fused_relu2_q8_run(*cuda_ctx, cgraph, i, n_rq, !elide_y)) {
+                if (!elide_y) {
+                    return n_rq - 2;
+                }
+                if (!ggml_cuda_compute_forward(*cuda_ctx, mmid)) {
+                    GGML_ABORT("fused relu2 q8: %s failed", mmid->name);
+                }
+                if (ggml_cuda_moe_fused_act_unclaimed(*cuda_ctx, mmid)) {
+                    if (!ggml_cuda_moe_fused_relu2_q8_run(*cuda_ctx, cgraph, i, n_rq, true) ||
+                            !ggml_cuda_compute_forward(*cuda_ctx, mmid)) {
+                        GGML_ABORT("fused relu2 q8: f32 rerun of %s failed", mmid->name);
+                    }
+                    ggml_cuda_moe_fused_act_unclaimed(*cuda_ctx, mmid);
+                }
+                return n_rq - 1;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
@@ -23581,7 +23628,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 //    to just after their input, and keeps them allocated until their first outside reader, so nothing the main
 //    stream allocates while they run can be placed over them.
 //  - graph_compute forks the second stream at the first moved node and joins it right after the layer's
-//    "ffn_moe_out-<il>" (or at the first outside reader). Only for small batches (<= 16 rows, or up to
+//    "ffn_moe_out-<il>" (or at the first outside reader). Only for small batches (<= 32 rows, or up to
 //    GGML_CUDA_SHEXP_SIDE_ROWS when that is set: BC-252); larger ones run the moved nodes in order on the main stream.
 //    Above 16 rows stream-0-only fusions decline on the side stream, so that range is not claimed bit-identical.
 // Same kernels on the same inputs in the same order within each stream: the output is bit-identical.
@@ -23760,21 +23807,42 @@ static bool ggml_cuda_shexp_side_enabled() {
     return on;
 }
 
-// [BC-252] GGML_CUDA_SHEXP_SIDE_ROWS=<n> (unset = 16, the base bound): largest batch whose shared-expert chain runs on
+// [BC-252] GGML_CUDA_SHEXP_SIDE_ROWS=<n> (unset = 32, the base bound): largest batch whose shared-expert chain runs on
 // the side stream. A prompt value (e.g. 8192) overlaps the shared expert with the routed experts and their host-RAM
 // uploads on prompt ubatches. On the side stream the stream-0-only paths (prefill glue, act caches) decline for the
-// chain, so flag-on is checked by identity / KLD, not assumed bit-equal.
+// chain, so flag-on is checked by identity / KLD, not assumed bit-equal. Chains with a node that would create a
+// cuBLAS handle on Stream 1 are rejected per batch size by ggml_cuda_side_run_capture_safe.
 static int64_t ggml_cuda_shexp_side_max_rows() {
     static const int64_t rows = [] {
         const char * e = getenv("GGML_CUDA_SHEXP_SIDE_ROWS");
         const long long v = e ? atoll(e) : 0;
-        if (v > 16) {
+        if (v >= 1) {
             GGML_LOG_INFO("%s: [BC-252] ENGAGED shared expert on the side stream up to %lld rows\n", __func__, v);
             return (int64_t) v;
         }
-        return (int64_t) 16;
+        return (int64_t) 32;
     }();
     return rows;
+}
+
+// [SHEXP_LATE_JOIN] a projection between ffn_moe_out and the ADD that reads the shared expert (nemotron-h latent MoE:
+// ffn_latent_up) keeps overlapping the side stream: join at that ADD instead of right after ffn_moe_out.
+// Only for T >= 2 (at T = 1 the ADD is a bias the matvec fuses) and when [MOECOMBINE] does not take ffn_moe_out.
+// GGML_CUDA_SHEXP_LATE_JOIN=0 or LLAMA_DEFAULTS=legacy disables.
+static bool ggml_cuda_shexp_late_join_ok(const ggml_cgraph * g, int k, int first_use) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_SHEXP_LATE_JOIN");
+        return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
+    }();
+    if (!on || first_use <= k + 1 || first_use - k - 1 > 4 || first_use >= g->n_nodes || g->nodes[first_use]->op != GGML_OP_ADD) {
+        return false;
+    }
+    bool has_mm = false;
+    for (int j = k + 1; j < first_use; ++j) {
+        has_mm |= g->nodes[j]->op == GGML_OP_MUL_MAT;
+    }
+    ggml_cuda_moe_combine_match cm;
+    return has_mm && !ggml_cuda_match_moe_combine(g, k, cm);
 }
 
 struct ggml_cuda_shexp_chain {
@@ -24572,7 +24640,7 @@ struct ggml_cuda_shexp_side_run {
     int join_at;      // the main stream waits for the side stream before node join_at
     int first_use;
     int  comb_end = -1;  // [BC-252] fusion-aware join: the last node of the [MOECOMBINE] pattern (ffn_moe_out + 4)
-    bool prompt = false; // [BC-252] a prompt-sized run (> 16 rows, GGML_CUDA_SHEXP_SIDE_ROWS): fusion-aware join + lookahead
+    bool prompt = false; // [BC-252] a prompt-sized run (> 32 rows, GGML_CUDA_SHEXP_SIDE_ROWS): fusion-aware join + lookahead
     bool b1     = false; // [B1-SHX] admitted only by the B1 prefix row bound: scratch allocated lazily, not pre-warmed
 };
 
@@ -24774,6 +24842,9 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
                         }
                     }
                 }
+                if (r.comb_end < 0 && D->ne[1] >= 2 && ggml_cuda_shexp_late_join_ok(g, k, c.first_use)) {
+                    r.join_at = c.first_use;
+                }
                 break;
             }
         }
@@ -24783,8 +24854,8 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
             r.join_at = r.first_use;
         }
         r.b1     = b1_run;
-        r.prompt = D->ne[1] > 16;
-        if (D->ne[1] > 16) {
+        r.prompt = D->ne[1] > 32;
+        if (D->ne[1] > 32) {
             static bool logged_prompt = false;
             if (!logged_prompt) {
                 logged_prompt = true;
@@ -27093,6 +27164,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     std::vector<ggml_cuda_shexp_side_run> aux_runs;
     ggml_cuda_aux_stream_prepare(*cuda_ctx, cgraph, !use_cuda_graph || cuda_graph_update_required,
             use_cuda_graph && cuda_graph_update_required, aux_runs);
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        ggml_cuda_moe_fused_prepare(*cuda_ctx, cgraph);
+    }
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Pre-allocate and zero persistent EXL3 int8 counters and per-context exact-PF stream/events outside capture.

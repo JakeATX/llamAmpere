@@ -1,5 +1,6 @@
 #include "nano-mxfp4-fast.cuh"
 #include "nano-mmid2-common.h"
+#include "mxfp4-ampere.cuh"
 
 #include <atomic>
 #include <cstdint>
@@ -84,12 +85,7 @@ static __device__ __forceinline__ void cp_async_wait() {
 }
 
 static __device__ __forceinline__ int2 decode_interleaved(uint32_t q4) {
-    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
-    const uint32_t l0  = __byte_perm(LUT_W0, LUT_W1, q4);
-    const uint32_t h0  = __byte_perm(LUT_W2, LUT_W3, q4);
-    const uint32_t l1  = __byte_perm(LUT_W0, LUT_W1, q4 >> 16);
-    const uint32_t h1  = __byte_perm(LUT_W2, LUT_W3, q4 >> 16);
-    return make_int2((int) __byte_perm(l0, h0, sel), (int) __byte_perm(l1, h1, sel >> 16));
+    return mxfp4_decode_swizzled_pair(q4);
 }
 
 static __device__ __forceinline__ void extract_half(
@@ -323,12 +319,12 @@ k_nano_mxfp4_up_preq_tn(
                         if (j < nc) {
                             const int rt_tok = s_tok[j];
                             const int4 x4 = __ldg(reinterpret_cast<const int4 *>(Xq + (int64_t) rt_tok * (NB_768 * QK) + q_lo_off));
-                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                             const float d = de * __half2float(__ldg(Xd + (int64_t) rt_tok * NB_768 + b_lo));
-                            tA0[j] = __fmaf_rn(d, (float) sumi, 0.0f);
+                            tA0[j] = __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f);
                         }
                     }
                 }
@@ -345,12 +341,12 @@ k_nano_mxfp4_up_preq_tn(
                         if (j < nc) {
                             const int rt_tok = s_tok[j];
                             const int4 x4 = __ldg(reinterpret_cast<const int4 *>(Xq + (int64_t) rt_tok * (NB_768 * QK) + q_lo_off));
-                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                             const float d = de * __half2float(__ldg(Xd + (int64_t) rt_tok * NB_768 + b_lo));
-                            tB0[j] = __fmaf_rn(d, (float) sumi, 0.0f);
+                            tB0[j] = __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f);
                         }
                     }
                 }
@@ -369,13 +365,13 @@ k_nano_mxfp4_up_preq_tn(
                         if (j < nc) {
                             const int rt_tok = s_tok[j];
                             const int4 x4 = __ldg(reinterpret_cast<const int4 *>(Xq + (int64_t) rt_tok * (NB_768 * QK) + q_hi_off));
-                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                             const float d = de * __half2float(__ldg(Xd + (int64_t) rt_tok * NB_768 + b_hi));
                             if constexpr (MULTI_TOK) {
-                                const float fsumi = (float) sumi;
+                                const float fsumi = mxfp4_zero_i2f(sumi);
                                 const float dB1   = __shfl_xor_sync(0xffffffffu, d,     16);
                                 const float fB1   = __shfl_xor_sync(0xffffffffu, fsumi, 16);
                                 if (lane < 16) {
@@ -383,7 +379,7 @@ k_nano_mxfp4_up_preq_tn(
                                     tB0[j] = __fmaf_rn(dB1, fB1,   tB0[j]);
                                 }
                             } else {
-                                const float prod = __fmaf_rn(d, (float) sumi, 0.0f);
+                                const float prod = __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f);
                                 const float pB1  = __shfl_xor_sync(0xffffffffu, prod, 16);
                                 if (lane < 16) {
                                     tA0[j] = __fadd_rn(tA0[j], prod);

@@ -11,6 +11,8 @@
 // Default-ON sm_86 UP-only routed-expert MUL_MAT_ID kernels for MXFP4 and AIF25_V3 / AIF25_V3_128.
 // Kill switches: LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy.
 bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// Same routing decision as ggml_cuda_nano_mmid2_try (including the large-K MXFP4 down path) without launching.
+bool ggml_cuda_nano_mmid2_would_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 // One-shot diagnostic when GGML_MOE_CACHE_DEVICE=1 intercepts an eligible UP-only MUL_MAT_ID before nano-mmid2.
 void ggml_cuda_nano_mmid2_warn_device_cache_bypass(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 #endif

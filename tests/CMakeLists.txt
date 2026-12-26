@@ -1516,6 +1516,12 @@ target_include_directories(test-mmid-mxfp4-down-cpu PRIVATE ${PROJECT_SOURCE_DIR
 target_compile_features(test-mmid-mxfp4-down-cpu PRIVATE cxx_std_17)
 llama_test(test-mmid-mxfp4-down-cpu LABEL "main;cpu")
 
+add_executable(test-moe-smem-compact test-moe-smem-compact.cpp)
+target_link_libraries(test-moe-smem-compact PRIVATE ggml-base)
+target_include_directories(test-moe-smem-compact PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-moe-smem-compact PRIVATE cxx_std_17)
+llama_test(test-moe-smem-compact LABEL "main;cpu")
+
 # Pure-CPU verification harness for NANO-CLIMB Unit B helpers (flag parsing, view-chain provenance, edge guards, cache key)
 add_executable(test-nano-hc-tail-cpu test-nano-hc-tail-cpu.cpp)
 target_link_libraries(test-nano-hc-tail-cpu PRIVATE ggml-base)

@@ -18,6 +18,7 @@
 #include "nk-dense-tc.cuh"
 #include "q8a16moe.cuh"
 #include "moeg-q4p.cuh"
+#include "moe-fused-relu2-q8.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmvq-iq4xs-k4.cuh"
 #include "mmvq-iq4xs-wide.cuh"
@@ -4177,7 +4178,13 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
     char * src1_q8_1 = nullptr;
 
-    if (q8_hit) {
+    // [FUSED_RELU2_Q8] the relu^2 producer right before this MUL_MAT_ID already wrote this exact layout
+    char * fused_q8 = ids != nullptr && !convrot ? ggml_cuda_moe_fused_act_lookup(ctx, dst,
+            src0->type == GGML_TYPE_IQ4_XS ? MOE_FUSED_LAYOUT_AOS_IQ4 : MOE_FUSED_LAYOUT_AOS, q8_bytes) : nullptr;
+
+    if (fused_q8 != nullptr) {
+        src1_q8_1 = fused_q8;
+    } else if (q8_hit) {
         if (qe != nullptr) {
             ctx.fusion_stats.q8_cache_hits++;
             src1_q8_1 = qe->ptr;

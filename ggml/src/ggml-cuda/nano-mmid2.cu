@@ -11,6 +11,7 @@
 #include "nano-aif25-fast.cuh"
 #include "nano-mxfp4-fast.cuh"
 #include "nano-mmid2-common.h"
+#include "mxfp4-ampere.cuh"
 #include "mmid-mxfp4-down.cuh"
 #include "ggml-defaults.h"
 #include "mmvq.cuh"
@@ -183,16 +184,11 @@ static __device__ __forceinline__ void nano_warpsync_all() {
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
 }
 
-// 6-PRMT register-constant MXFP4 E2M1 decoder matching swizzled Q8_1 activations:
+// MXFP4 E2M1 decoder (4 PRMT, mxfp4-ampere.cuh) matching swizzled Q8_1 activations:
 //   .x = [lut(lo0), lut(hi0), lut(lo1), lut(hi1)]
 //   .y = [lut(lo2), lut(hi2), lut(lo3), lut(hi3)]
 static __device__ __forceinline__ int2 nano_mxfp4_decode_interleaved(uint32_t q4) {
-    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
-    const uint32_t l0  = __byte_perm(NANO_MXFP4_LUT_W0, NANO_MXFP4_LUT_W1, q4);
-    const uint32_t h0  = __byte_perm(NANO_MXFP4_LUT_W2, NANO_MXFP4_LUT_W3, q4);
-    const uint32_t l1  = __byte_perm(NANO_MXFP4_LUT_W0, NANO_MXFP4_LUT_W1, q4 >> 16);
-    const uint32_t h1  = __byte_perm(NANO_MXFP4_LUT_W2, NANO_MXFP4_LUT_W3, q4 >> 16);
-    return make_int2((int) __byte_perm(l0, h0, sel), (int) __byte_perm(l1, h1, sel >> 16));
+    return mxfp4_decode_swizzled_pair(q4);
 }
 
 // Branchless 4-byte-aligned SMEM extraction for half of a 17-byte block_mxfp4.
@@ -532,7 +528,7 @@ static __device__ __forceinline__ void nano_aif_inline_wht_q8(
 //   - Specializes NB_CONST == 24 (K=768 UP): 100%-active paired-row warp compute, 32 rows/CTA
 //     (4 double-buffered 8-row cp.async.cg.16 strips = 3,264 B/strip)
 //   - General NB_CONST == 0 (nb in {8,16,32,40,48,56}): 16 rows/CTA (4 x 4-row strips)
-//   - Single launch (inline swizzled Q8_1 quantization), 6-PRMT register-constant E2M1 LUT
+//   - Single launch (inline swizzled Q8_1 quantization), 4-PRMT register-constant E2M1 LUT
 //   - Matches mul_mat_vec_q (N=1) and mul_mat_vec_q_moe (N=2..7)
 // =================================================================================================
 template <int NB_CONST, bool MULTI_TOK>
@@ -686,12 +682,12 @@ k_nano_mxfp4_small(
                         for (int j = 0; j < FC; ++j) {
                             if (j < nc) {
                                 const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_lo] + half_idx * 16);
-                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                                 sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                 const float d = de * __half2float(s_xd[j][b_lo]);
-                                tA0[j] = __fmaf_rn(d, (float) sumi, 0.0f);
+                                tA0[j] = __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f);
                             }
                         }
                     }
@@ -707,12 +703,12 @@ k_nano_mxfp4_small(
                         for (int j = 0; j < FC; ++j) {
                             if (j < nc) {
                                 const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_lo] + half_idx * 16);
-                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                                 sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                 const float d = de * __half2float(s_xd[j][b_lo]);
-                                tB0[j] = __fmaf_rn(d, (float) sumi, 0.0f);
+                                tB0[j] = __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f);
                             }
                         }
                     }
@@ -732,13 +728,13 @@ k_nano_mxfp4_small(
                         for (int j = 0; j < FC; ++j) {
                             if (j < nc) {
                                 const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_hi] + half_idx * 16);
-                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                                 sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                 const float d = de * __half2float(s_xd[j][b_hi]);
                                 if constexpr (MULTI_TOK) {
-                                    const float fsumi = (float) sumi;
+                                    const float fsumi = mxfp4_zero_i2f(sumi);
                                     const float dB1   = __shfl_xor_sync(0xffffffffu, d,     16);
                                     const float fB1   = __shfl_xor_sync(0xffffffffu, fsumi, 16);
                                     if (lane < 16) {
@@ -746,7 +742,7 @@ k_nano_mxfp4_small(
                                         tB0[j] = __fmaf_rn(dB1, fB1,   tB0[j]);
                                     }
                                 } else {
-                                    const float prod = __fmaf_rn(d, (float) sumi, 0.0f);
+                                    const float prod = __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f);
                                     const float pB1  = __shfl_xor_sync(0xffffffffu, prod, 16);
                                     if (lane < 16) {
                                         tA0[j] = __fadd_rn(tA0[j], prod);
@@ -793,15 +789,15 @@ k_nano_mxfp4_small(
                             for (int j = 0; j < FC; ++j) {
                                 if (j < nc) {
                                     const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][blk] + half_idx * 16);
-                                    int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                    int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                                     sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                                     sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                     sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                     const float d = de * __half2float(s_xd[j][blk]);
                                     if constexpr (MULTI_TOK) {
-                                        acc[j] = __fmaf_rn(d, (float) sumi, acc[j]);
+                                        acc[j] = __fmaf_rn(d, mxfp4_zero_i2f(sumi), acc[j]);
                                     } else {
-                                        acc[j] = __fadd_rn(acc[j], __fmaf_rn(d, (float) sumi, 0.0f));
+                                        acc[j] = __fadd_rn(acc[j], __fmaf_rn(d, mxfp4_zero_i2f(sumi), 0.0f));
                                     }
                                 }
                             }
@@ -1037,12 +1033,12 @@ k_nano_mxfp4_large_t1(
                     const int2 v1 = nano_mxfp4_decode_interleaved(q1);
                     const int x_idx = ks_i * 64 + w_blk_off;
                     const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[x_idx] + half_idx * 16);
-                    int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                    int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                     sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                     sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                     sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                     const float d = (ggml_cuda_e8m0_to_fp32(e) * 0.5f) * __half2float(s_xd[x_idx]);
-                    const float fsumi = (float) sumi;
+                    const float fsumi = mxfp4_zero_i2f(sumi);
                     switch (r_i) {
                         case 0: a0 = __fmaf_rn(d, fsumi, a0); break;
                         case 1: a1 = __fmaf_rn(d, fsumi, a1); break;
@@ -1241,11 +1237,11 @@ k_nano_mxfp4_large_tn(
                     for (int j = 0; j < FC; ++j) {
                         if (j < nc) {
                             const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_lo] + half_idx * 16);
-                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
-                            acc[j] = __fmaf_rn(de * __half2float(s_xd[j][b_lo]), (float) sumi, acc[j]);
+                            acc[j] = __fmaf_rn(de * __half2float(s_xd[j][b_lo]), mxfp4_zero_i2f(sumi), acc[j]);
                         }
                     }
                 }
@@ -1261,11 +1257,11 @@ k_nano_mxfp4_large_tn(
                     for (int j = 0; j < FC; ++j) {
                         if (j < nc) {
                             const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_hi] + half_idx * 16);
-                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                            int sumi = ggml_cuda_dp4a(v0.x, x4.x, MXFP4_ZERO_I2F_BIAS_I32);
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
-                            acc[j] = __fmaf_rn(de * __half2float(s_xd[j][b_hi]), (float) sumi, acc[j]);
+                            acc[j] = __fmaf_rn(de * __half2float(s_xd[j][b_hi]), mxfp4_zero_i2f(sumi), acc[j]);
                         }
                     }
                 }
@@ -2739,6 +2735,28 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         nano_mmid2_log_once(ctx.device, src0, (int) ids->ne[0], (int) ids->ne[1]);
     }
     return launched;
+#endif
+}
+
+bool ggml_cuda_nano_mmid2_would_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) ctx;
+    (void) dst;
+    return false;
+#else
+    const int force = ctx.nano_mmid2_force;
+    if (force == 0 && ggml_cuda_mmid_mxfp4_down_would_claim(ctx, dst)) {
+        return true;
+    }
+    if (force < 0 || (force == 0 && !nano_mmid2_env_master())) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!nano_mmid2_device_supported(cc)) {
+        return false;
+    }
+    const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
+    return nano_mmid2_classify(d, nano_mmid2_current_policy(cc, force), /*require_nonnull_data=*/true) != NANO_MMID2_ROUTE_NONE;
 #endif
 }
 
