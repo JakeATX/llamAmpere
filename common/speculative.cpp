@@ -9671,6 +9671,23 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_ubatch = params_spec.n_ubatch;
     }
 
+    // fork (DFUB): a DFlash context takes n_outputs_max = n_batch (encoder arch), so its boot reserve sizes logits for
+    // every ub row over the full vocab: 512 x 202048 x 4 B = 395 of 410 MiB on Muse Glimmer 1.5 (RTX 3080 10 GB). Its
+    // prompt pass (target feature injection, no outputs) is split into ub pieces, so an auto draft ub keeps 64 rows
+    // (32 per slot from 3 slots up, a full 32-row block each) on small cards. -ubd N sets it, -ubd 0 = the main -ub;
+    // LLAMA_DFLASH_DRAFT_UB=N caps any card at N, =0 turns the cap off.
+    const bool spec_dflash = has_draft && !spec_mtp && (params_spec.dflash || std::any_of(params.speculative.types.begin(),
+            params.speculative.types.end(), [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH; }));
+    if (spec_dflash && params_spec.n_ubatch < 0) {
+        const int32_t ub_auto = std::max(64, 32*std::max(1, params.n_parallel));
+        const char *  ub_env  = std::getenv("LLAMA_DFLASH_DRAFT_UB");
+        const int32_t ub_cap  = ub_env && *ub_env ? std::max(0, std::atoi(ub_env)) :
+                                common_is_small_card_preset_or_gpu(params) ? ub_auto : 0;
+        if (ub_cap > 0) {
+            result.n_ubatch = std::min(result.n_ubatch == 0 ? params.n_batch : result.n_ubatch, ub_cap);
+        }
+    }
+
     // the MoE cache is only used by the target context (SIZE_MAX = off, no auto-size; fork INKSMALL2)
     result.moe_cache_size = SIZE_MAX;
     result.moe_cache.user_off = params.moe_cache.user_off_draft; // the draft cache is judged on its own layers (--moe-cache-draft-mib)

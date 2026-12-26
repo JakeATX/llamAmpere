@@ -189,6 +189,50 @@ static void test(void) {
     }
 #endif
 
+    // DFUB: an auto DFlash draft ub is capped on small cards; an explicit -ubd, a 24 GB card and DSpark keep theirs
+    {
+        const char * saved_env = std::getenv("LLAMA_DFLASH_DRAFT_UB");
+        const bool had_env = saved_env != nullptr;
+        const std::string saved = saved_env ? saved_env : "";
+        unsetenv("LLAMA_DFLASH_DRAFT_UB");
+        common_params base;
+        base.n_parallel  = 1;
+        base.n_batch     = 2048;
+        base.n_ubatch    = 512;
+        base.card_preset = "10gb";
+        base.speculative.draft.mparams.path = "dflash.gguf";
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+        const auto draft = common_base_params_to_speculative(base);
+        assert(draft.n_ubatch == 64 && draft.n_batch == 2048);
+        assert(common_context_params_to_llama(draft).n_ubatch == 64);
+        base.n_parallel = 2;
+        assert(common_base_params_to_speculative(base).n_ubatch == 64);
+        base.n_parallel = 4;
+        assert(common_base_params_to_speculative(base).n_ubatch == 128);
+        base.n_parallel = 1;
+        base.n_ubatch = 32; // a smaller main ub stays
+        assert(common_base_params_to_speculative(base).n_ubatch == 32);
+        base.n_ubatch = 512;
+        base.speculative.draft.n_ubatch = 256; // explicit -ubd wins
+        assert(common_base_params_to_speculative(base).n_ubatch == 256);
+        base.speculative.draft.n_ubatch = 0; // -ubd 0 = the main -ub
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        base.speculative.draft.n_ubatch = -1;
+        base.card_preset = "24gb";
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        setenv("LLAMA_DFLASH_DRAFT_UB", "128", 1);
+        assert(common_base_params_to_speculative(base).n_ubatch == 128);
+        base.card_preset = "10gb";
+        setenv("LLAMA_DFLASH_DRAFT_UB", "0", 1);
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        unsetenv("LLAMA_DFLASH_DRAFT_UB");
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        if (had_env) {
+            setenv("LLAMA_DFLASH_DRAFT_UB", saved.c_str(), 1);
+        }
+    }
+
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     {
         const auto ctx = common_params_parser_init(params, LLAMA_EXAMPLE_SERVER);
