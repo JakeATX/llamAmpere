@@ -356,6 +356,13 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "gated", t[0], 6144, 1280, 0, false, t[1], 0, 0, a[0], a[1], a[2] });
         }
     }
+    // keys and values into an SJ-KVaRN cache of 256-wide heads: heads, rotation, bias, tokens, norm, values rotated by position
+    for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (const auto & r : { std::array<int, 6>{ 4, GGML_ROPE_TYPE_IMROPE, 0, 1, 1, 64 }, { 4, GGML_ROPE_TYPE_IMROPE, 0, 4, 1, 64 }, { 4, GGML_ROPE_TYPE_IMROPE, 0, 600, 1, 64 }, { 2, GGML_ROPE_TYPE_NEOX, 1, 1, 1, 256 }, { 2, GGML_ROPE_TYPE_NEOX, 0, 8, 1, 128 },
+                { 5, GGML_ROPE_TYPE_NORMAL, 0, 1, 0, 256 }, { 16, GGML_ROPE_TYPE_NEOX, 0, 300, 1, 256 }, { 3, -1, 1, 1, 0, 0 }, { 2, GGML_ROPE_TYPE_MROPE, 0, 33, 1, 32 }, { 6, GGML_ROPE_TYPE_NORMAL, 0, 140, 1, 256 } }) {
+            out.push_back({ "rows", s == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 256, r[5], 0, r[3], 1, r[4] ? 256 : 0, s });
+        }
+    }
     return out;
 }
 
@@ -484,17 +491,20 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_build_forward_expand(gf, y);
         outs = { y };
     } else if (c.kind == "rows") { // a prompt's keys and values on their way into an SJ-KVaRN cache, as llm_graph_context::build_attn
-        const int64_t D = 128, H = c.rows, T = c.cols, cells = T + 17;
+        const bool    wide = c.hkv == 256, multi = c.rope == GGML_ROPE_TYPE_MROPE || c.rope == GGML_ROPE_TYPE_IMROPE;
+        const int64_t D = wide ? 256 : 128, H = c.rows, T = c.cols, cells = T + 17, axes = multi ? 4 : 1;
         ggml_tensor * x   = vec("x", c.K, 1.0f, 0.0f, T);
-        ggml_tensor * pos = ggml_new_tensor_1d(cw, GGML_TYPE_I32, T);
+        ggml_tensor * pos = ggml_new_tensor_1d(cw, GGML_TYPE_I32, T*axes);
         ggml_tensor * idx = ggml_new_tensor_1d(cw, GGML_TYPE_I64, T);
-        std::vector<int32_t> pv(T);
+        std::vector<int32_t> pv(T*axes);
         std::vector<int64_t> iv(T);
+        for (int64_t i = 0; i < T*axes; ++i) {
+            pv[i] = (int32_t) (1000 + i % T - 7*(i/T)); // other positions on every axis
+        }
         for (int64_t i = 0; i < T; ++i) {
-            pv[i] = (int32_t) (1000 + i);
             iv[i] = (i <= 5 ? 5 : 5 + cells) - i; // from cell 5 down, then from the last one down
         }
-        inits.push_back({ pos, std::vector<char>((const char *) pv.data(), (const char *) (pv.data() + T)) });
+        inits.push_back({ pos, std::vector<char>((const char *) pv.data(), (const char *) (pv.data() + T*axes)) });
         inits.push_back({ idx, std::vector<char>((const char *) iv.data(), (const char *) (iv.data() + T)) });
         ggml_tensor * r[2];
         for (int i = 1; i >= 0; --i) { // V ahead of K
@@ -506,10 +516,13 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             if (i == 0 && c.head) {
                 r[i] = ggml_mul(cg, ggml_rms_norm(cg, r[i], 1e-6f), vec("gk", D, 0.2f, 1.0f));
             }
-            if (i == 0 && c.rope >= 0) {
-                r[i] = ggml_rope_ext(cg, r[i], pos, nullptr, D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            if (i == 0 && multi) {
+                int sec[4] = { 11, 11, 10, 0 };
+                r[i] = ggml_rope_multi(cg, r[i], pos, nullptr, c.r, sec, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            } else if (i == 0 && c.rope >= 0) {
+                r[i] = ggml_rope_ext(cg, r[i], pos, nullptr, wide ? c.r : D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
             }
-            r[i] = ggml_turbo_wht(cg, ggml_reshape_3d(cg, r[i], 2*D, H/2, T), 0, 128, nullptr);
+            r[i] = ggml_turbo_wht(cg, wide ? r[i] : ggml_reshape_3d(cg, r[i], 2*D, H/2, T), 0, wide ? 256 : 128, nullptr);
             ggml_build_forward_expand(gf, r[i]);
         }
         for (int i = 0; i < 2; ++i) {
@@ -933,14 +946,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192 };
+enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384 };
 static int g_engaged = 0, g_seen = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? SEEN_SJ_ROWS : 0);
+                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? SEEN_SJ_ROWS : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -989,6 +1002,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJP_ROWS", "1", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "1", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
+            setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
         }
         ggml_log_set(log_cb, nullptr);
@@ -1216,7 +1230,8 @@ int main(int argc, char ** argv) {
     must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
     must(SEEN_PAIR, "no prompt ran the gate and up weights in one launch", [](const test_def & c) { return c.kind == "mlp"; });
     must(SEEN_NORM_Q8, "no norm of a prompt wrote the 8-bit rows alone", [](const test_def & c) { return c.kind == "mlp" && c.bias; });
-    must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows"; });
+    must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256; });
+    must(SEEN_SJ_ROWS_WIDE, "keys and values did not go into an SJ-KVaRN cache of 256-wide heads in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256; });
     must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
     if (e1 == 0) {
         printf("note: the path did not engage (not an Ampere card, or LLAMA_DEFAULTS=legacy)\n");
