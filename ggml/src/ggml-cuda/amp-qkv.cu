@@ -4,6 +4,8 @@
 #include "amp-iq-types.cuh"
 
 #include <atomic>
+#include <map>
+#include <mutex>
 
 struct amp_qkv_member {
     const char *    x;
@@ -14,6 +16,10 @@ struct amp_qkv_member {
     uint32_t        nrows;
     uint32_t        blk_end;
     int             rope;     // 0 none, 1 pairs (2i, 2i+1), 2 pairs (i, i + D/2) within a head of D rows
+    const float *   gamma;    // see ggml_cuda_amp_qkv_item
+    float *         sq;       // [heads][D/2]
+    float           eps;
+    int             norm;
 };
 
 struct amp_qkv_args {
@@ -21,6 +27,8 @@ struct amp_qkv_args {
     int            n;
     ggml_cuda_amp_rope rope;
     float          theta_scale;
+    float *        raw;
+    uint32_t *     count;
 };
 
 static __device__ __forceinline__ void amp_rope_angle(const ggml_cuda_amp_rope & p, const float theta_scale, const int i, float & c, float & s) {
@@ -40,6 +48,20 @@ static __device__ __forceinline__ void amp_rope_angle(const ggml_cuda_amp_rope &
     }
     c = cosf(theta) * mscale;
     s = sinf(theta) * mscale;
+}
+
+// one warp of the block that finishes a head last: the whole head times 1/rms into the F16 cache row
+static __device__ __forceinline__ void amp_qkv_finish_head(const float * raw, const float * sq, const int D, const float eps, half * dst) {
+    const int lane = threadIdx.x;
+    float s = 0.0f;
+    for (int i = lane; i < D/2; i += 32) {
+        s += sq[i];
+    }
+    s = rsqrtf(warp_reduce_sum<32>(s)/D + eps);
+    for (int i = lane; i < D/2; i += 32) {
+        const float2 v = ((const float2 *) raw)[i];
+        ((half2 *) dst)[i] = make_half2(v.x*s, v.y*s);
+    }
 }
 
 // two rows per block, P warps take the steps of K in turn
@@ -68,9 +90,17 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
     }
     // the epilogue's own inputs, requested first
     float   b[2] = { 0.0f, 0.0f };
+    float   gm[2] = { 1.0f, 1.0f };
     float   ct = 1.0f, st = 0.0f;
     int64_t off = 0;
+    if (warp == 0 && a.m[im].norm == 1) {
+        off = *a.m[im].idx * (int64_t) a.m[im].idx_nb; // every lane of the block that finishes a head needs it
+    }
     if (warp == 0 && lane < 2) {
+        if (a.m[im].norm) {
+            gm[0] = a.m[im].gamma[row[0] % (2*hd2)];
+            gm[1] = a.m[im].gamma[row[1] % (2*hd2)];
+        }
         if (a.m[im].bias) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -121,14 +151,40 @@ static __device__ __forceinline__ void amp_qkv(const amp_qkv_args & a, const cha
     }
     const float x0 = warp_reduce_sum<32>(s[0]) + b[0];
     const float x1 = warp_reduce_sum<32>(s[1]) + b[1];
-    if (lane >= 2 || row[lane] >= nrows) {
+    if (a.m[im].norm) {
+        const int   head = pair/hd2;
+        const float y0   = x0*gm[0];
+        const float y1   = x1*gm[1];
+        float *     sq   = a.m[im].sq + (size_t) head*hd2;
+        float *     out  = a.m[im].norm == 1 ? a.raw : (float *) a.m[im].dst;
+        int         last = 0;
+        if (lane == 0) {
+            out[row[0]] = y0*ct - y1*st;
+            out[row[1]] = y0*st + y1*ct;
+            sq[i_rot]   = x0*x0 + x1*x1;
+            if (a.m[im].norm == 1) {
+                __threadfence();
+                last = atomicAdd(a.count + head, 1u) == (uint32_t) hd2 - 1;
+                if (last) {
+                    a.count[head] = 0;
+                }
+            }
+        }
+        if (a.m[im].norm == 1 && __shfl_sync(0xffffffffu, last, 0)) {
+            __threadfence();
+            amp_qkv_finish_head(a.raw + (size_t) head*(2*hd2), sq, 2*hd2, a.m[im].eps, (half *) ((char *) a.m[im].dst + off) + (size_t) head*(2*hd2));
+        }
+        return;
+    }
+    const int rw = lane == 0 ? row[0] : row[1];
+    if (lane >= 2 || rw >= nrows) {
         return;
     }
     const float v = mode == 0 ? (lane == 0 ? x0 : x1) : (lane == 0 ? x0*ct - x1*st : x0*st + x1*ct);
     if (a.m[im].idx) {
-        ((half *) ((char *) a.m[im].dst + off))[row[lane]] = __float2half(v);
+        ((half *) ((char *) a.m[im].dst + off))[rw] = __float2half(v);
     } else {
-        ((float *) a.m[im].dst)[row[lane]] = v;
+        ((float *) a.m[im].dst)[rw] = v;
     }
 }
 
@@ -187,6 +243,37 @@ static void amp_qkv_launch(amp_qkv_args & a, const char * act, const int64_t K, 
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Captured CUDA graphs point at these: kept until the context goes
+static std::mutex g_amp_qk_mutex;
+static std::map<const ggml_backend_cuda_context *, ggml_cuda_amp_qk_scratch> g_amp_qk;
+
+ggml_cuda_amp_qk_scratch ggml_cuda_amp_qk_buffers(ggml_backend_cuda_context & ctx) {
+    std::lock_guard<std::mutex> lock(g_amp_qk_mutex);
+    ggml_cuda_amp_qk_scratch & s = g_amp_qk[&ctx];
+    if (s.sq == nullptr) {
+        const size_t nf = (GGML_CUDA_AMP_QK_ROWS/2 + GGML_CUDA_AMP_QK_ROWS)*sizeof(float), nb = nf + GGML_CUDA_AMP_QK_HEADS*sizeof(uint32_t);
+        char * p;
+        CUDA_CHECK(ggml_cuda_device_malloc((void **) &p, nb, ctx.device));
+        // on a stream of its own: this must not become a node of a graph that is being captured
+        cudaStream_t once;
+        CUDA_CHECK(cudaStreamCreate(&once));
+        CUDA_CHECK(cudaMemsetAsync(p, 0, nb, once));
+        CUDA_CHECK(cudaStreamSynchronize(once));
+        CUDA_CHECK(cudaStreamDestroy(once));
+        s = { (float *) p, (float *) p + GGML_CUDA_AMP_QK_ROWS/2, (uint32_t *) (p + nf) };
+    }
+    return s;
+}
+
+void ggml_cuda_amp_qk_free(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_amp_qk_mutex);
+    const auto it = g_amp_qk.find(ctx);
+    if (it != g_amp_qk.end()) {
+        cudaFree(it->second.sq);
+        g_amp_qk.erase(it);
+    }
+}
+
 void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n, const ggml_cuda_amp_rope & rope) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_AMP_MV_MAX);
     // every layout first: an output may take the bytes of x. Ascending layouts keep the pool's allocations LIFO.
@@ -200,18 +287,36 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
             }
         }
     }
+    // Q first in the squares, so amp-attn finds them at the start of the buffer
+    ggml_cuda_amp_qk_scratch qk{};
+    float * sq[GGML_CUDA_AMP_MV_MAX] = {};
+    size_t  n_sq = 0;
+    for (int norm = 2; norm >= 1; --norm) {
+        for (int k = 0; k < n; ++k) {
+            if (it[k].norm == norm) {
+                qk    = ggml_cuda_amp_qk_buffers(ctx);
+                sq[k] = qk.sq + n_sq;
+                n_sq += it[k].w->ne[1]/2;
+            }
+        }
+    }
+    GGML_ASSERT(n_sq <= GGML_CUDA_AMP_QK_ROWS/2);
     bool done[GGML_CUDA_AMP_MV_MAX] = {};
     for (int i = 0; i < n; ++i) {
         if (done[i]) {
             continue;
         }
         amp_qkv_args a{};
+        a.raw         = qk.raw;
+        a.count       = qk.count;
         a.rope        = rope;
         a.theta_scale = rope.n_dims > 0 ? powf(rope.freq_base, -2.0f / rope.n_dims) : 0.0f;
         const auto add = [&](const ggml_type type) {
             size_t row_bytes = 0;
-            for (int k = i; k < n; ++k) {
-                if (done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes)) {
+            for (int kk = 0; kk < 2*n; ++kk) {
+                const int k = kk % n;
+                // a K whose norm ends in this launch goes first: its last blocks wait for a counter while the others still read weights
+                if (k < i || done[k] || it[k].w->type != type || (row_bytes != 0 && it[k].w->nb[1] != row_bytes) || (kk < n && it[k].norm != 1)) {
                     continue;
                 }
                 row_bytes = it[k].w->nb[1];
@@ -223,6 +328,10 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
                 m.idx_nb = it[k].idx ? it[k].dst->nb[1] : 0;
                 m.nrows  = (uint32_t) it[k].w->ne[1];
                 m.rope   = it[k].rope;
+                m.gamma  = it[k].gamma ? (const float *) it[k].gamma->data : nullptr;
+                m.sq     = sq[k];
+                m.eps    = it[k].eps;
+                m.norm   = it[k].norm;
                 done[k]  = true;
             }
             return row_bytes;

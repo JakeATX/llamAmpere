@@ -40,6 +40,8 @@ struct amp_attn_args {
     uint32_t *    count;               // [streams*Hkv]
     int           n_kv, hkv, r, blocks;
     float         scale;
+    const float * q_sq;                // the queries still miss 1/rms: sums of squares, [H][D/2]; one stream. Or nullptr
+    float         q_eps;
 };
 
 static __device__ __forceinline__ uint32_t amp_h2u(const float a, const float b) {
@@ -110,14 +112,37 @@ static __global__ void amp_attn_kernel(const amp_attn_args a) {
 
     // query fragments: F16 of q*scale, as the generic tensor-core kernel
     uint32_t qa[D/16][2];
+    float    scale = a.scale;
+    float4   sq[D/32];
+    if (a.q_sq) {
+#pragma unroll
+        for (int i = 0; i < D/32; ++i) {
+            sq[i] = g < a.r ? __ldg((const float4 *) (a.q_sq + (size_t) (hk*a.r + g)*(D/2)) + q*(D/32) + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    float4 qx[D/16];
 #pragma unroll
     for (int s = 0; s < D/16; ++s) {
         float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (g < a.r) {
             x = __ldg((const float4 *) ((const float *) (a.q + st*a.nbqs + (size_t) (hk*a.r + g)*a.nbq) + 32*(s >> 1) + 8*q + 4*(s & 1)));
         }
-        qa[s][0] = amp_h2u(x.x*a.scale, x.y*a.scale);
-        qa[s][1] = amp_h2u(x.z*a.scale, x.w*a.scale);
+        qx[s] = x;
+    }
+    if (a.q_sq) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < D/32; ++i) {
+            ss += (sq[i].x + sq[i].y) + (sq[i].z + sq[i].w);
+        }
+        ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+        scale *= rsqrtf(ss/D + a.q_eps);
+    }
+#pragma unroll
+    for (int s = 0; s < D/16; ++s) {
+        qa[s][0] = amp_h2u(qx[s].x*scale, qx[s].y*scale);
+        qa[s][1] = amp_h2u(qx[s].z*scale, qx[s].w*scale);
     }
 
     const char * kh = a.k + st*a.nbks + (size_t) hk*a.nbk2;
@@ -425,10 +450,29 @@ bool ggml_cuda_amp_attn_fits(const ggml_backend_cuda_context & ctx, const ggml_t
     return true;
 }
 
+struct amp_attn_q_norm {
+    const void * q   = nullptr;
+    float        eps = 0.0f;
+};
+static thread_local amp_attn_q_norm t_amp_attn_q_norm;
+
+void ggml_cuda_amp_attn_q_norm(const void * q, const float eps) {
+    GGML_ASSERT(t_amp_attn_q_norm.q == nullptr && "a query without its norm was never read");
+    t_amp_attn_q_norm = { q, eps };
+}
+
+bool ggml_cuda_amp_attn_q_pending() {
+    return t_amp_attn_q_norm.q != nullptr;
+}
+
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const amp_attn_next next = t_amp_attn_next;
     t_amp_attn_next = {};
+    const amp_attn_q_norm qn = t_amp_attn_q_norm;
+    t_amp_attn_q_norm = {};
+    GGML_ASSERT(qn.q == nullptr || (qn.q == dst->src[0]->data && dst->src[0]->ne[3] == 1));
     if (!ggml_cuda_amp_attn_fits(ctx, dst)) {
+        GGML_ASSERT(qn.q == nullptr && "the query misses its norm");
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
@@ -458,6 +502,10 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.hkv  = (int) Hkv;
     a.r    = (int) (H/Hkv);
     a.scale = scale;
+    if (qn.q) {
+        a.q_sq  = ggml_cuda_amp_qk_buffers(ctx).sq;
+        a.q_eps = qn.eps;
+    }
     // About 40 blocks of 8 warps keep the memory busy; fewer partial results make the merge short
     const int64_t heads = S*Hkv;
     a.blocks = amp_attn_blocks(heads);

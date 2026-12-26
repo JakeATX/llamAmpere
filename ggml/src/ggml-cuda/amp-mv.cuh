@@ -76,7 +76,21 @@ struct ggml_cuda_amp_qkv_item {
     const ggml_tensor * dst;  // F32 result row, or the SET_ROWS node (F16) when idx is set
     const ggml_tensor * idx;  // I64 row index of the SET_ROWS, or nullptr
     int                 rope; // 0 none, 1 GGML_ROPE_TYPE_NORMAL, 2 GGML_ROPE_TYPE_NEOX
+    const ggml_tensor * gamma; // weights of an RMS norm over each head ahead of the rotation (needs one), or nullptr
+    float               eps;
+    int                 norm; // with gamma: 1 the launch applies the norm (cache rows), 2 dst holds rotated gamma*x and amp-attn, the only reader, applies 1/rms
 };
+// scratch of the norms of one context, kept: a later launch reads it. sq: sums of the squares of each pair of rows (Q, then K), raw: K ahead of 1/rms,
+// count: finished pairs per K head, zero between launches
+struct ggml_cuda_amp_qk_scratch {
+    float *    sq;
+    float *    raw;
+    uint32_t * count;
+};
+static constexpr int GGML_CUDA_AMP_QK_ROWS  = 16384; // most rows of Q and K together
+static constexpr int GGML_CUDA_AMP_QK_HEADS = 256;
+ggml_cuda_amp_qk_scratch ggml_cuda_amp_qk_buffers(ggml_backend_cuda_context & ctx);
+void ggml_cuda_amp_qk_free(const ggml_backend_cuda_context * ctx);
 // amp-mv.cu: plain F32 results; amp-qkv.cu: also rotation and the F16 cache write
 void ggml_cuda_amp_mv_group(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_cuda_amp_qkv_item * it, int n);
 

@@ -5648,6 +5648,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
 
+    // the query still misses its norm (GGML_CUDA_AMP_QKN): only this launch knows. The matcher checked that it takes the node
+    if (ggml_cuda_amp_attn_q_pending()) {
+        GGML_ASSERT(ggml_cuda_amp_attn_try(ctx, dst));
+        return;
+    }
+
     if (ggml_cuda_flash_attn_ext_fused(&ctx, dst, ggml_cuda_get_device())) {
         return;
     }

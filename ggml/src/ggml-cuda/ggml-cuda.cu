@@ -1975,6 +1975,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ai5_sk_free_ctx(this);
     ggml_cuda_ai65_sk_free_ctx(this);
     ggml_cuda_amp_attn_free(this);
+    ggml_cuda_amp_qk_free(this);
     ggml_cuda_graph_mem_clear(this, true);
 
     // [OPT9] which AI+ drop-in fusions ran (graph builds/captures, not replays); only with one of the switches on
@@ -21571,10 +21572,10 @@ static constexpr int GGML_CUDA_AMP_GROUP_LOOKAHEAD = 80;
 //   GGML_CUDA_AMP_KVW=0    the grouped launch stops before the F16 cache writes
 //   GGML_CUDA_AMP_ATTN_ACT=0  the attention does not write the activation of the output product (own quantize launch)
 static bool ggml_cuda_amp_part_on(const int part) {
-    static const std::array<bool, 5> on = [] {
-        std::array<bool, 5> r;
-        const char * names[5] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP", "GGML_CUDA_AMP_ROPE", "GGML_CUDA_AMP_KVW", "GGML_CUDA_AMP_ATTN_ACT" };
-        for (int i = 0; i < 5; ++i) {
+    static const std::array<bool, 6> on = [] {
+        std::array<bool, 6> r;
+        const char * names[6] = { "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_GROUP", "GGML_CUDA_AMP_ROPE", "GGML_CUDA_AMP_KVW", "GGML_CUDA_AMP_ATTN_ACT", "GGML_CUDA_AMP_QKN" };
+        for (int i = 0; i < 6; ++i) {
             const char * e = getenv(names[i]);
             r[i] = !(e && *e) || atoi(e) != 0;
         }
@@ -21582,7 +21583,7 @@ static bool ggml_cuda_amp_part_on(const int part) {
     }();
     return on[part];
 }
-enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP, GGML_CUDA_AMP_PART_ROPE, GGML_CUDA_AMP_PART_KVW, GGML_CUDA_AMP_PART_ATTN };
+enum { GGML_CUDA_AMP_PART_NORM, GGML_CUDA_AMP_PART_GROUP, GGML_CUDA_AMP_PART_ROPE, GGML_CUDA_AMP_PART_KVW, GGML_CUDA_AMP_PART_ATTN, GGML_CUDA_AMP_PART_QKN };
 
 // the weight bytes are the GGUF ones (not repacked in place by q8p or the Q4_K compact layout)
 static bool ggml_cuda_amp_plain_weight(const ggml_tensor * w) {
@@ -21697,11 +21698,11 @@ static bool ggml_cuda_amp_one_use(const ggml_cgraph * cgraph, const int i) {
     return ggml_node_get_use_count(cgraph, i) == 1 && (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
 }
 
-// What follows the group in node order may be done by its launch as well: reshapes, the rotation of Q and K, and the F16 cache
-// writes of K and V. Walks from node `end` while every node is one of these; fills it[].dst/idx/rope and the angle
-// parameters, returns the end of the region.
+// What follows the group in node order may be done by its launch as well: reshapes, an RMS norm over each head of Q and K (with_norm), the rotation
+// of Q and K, and the F16 cache writes of K and V. Walks from node `end` while every node is one of these; fills it[].dst/idx/rope/gamma and the
+// angle parameters, returns the end of the region.
 static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const ggml_cuda_amp_group_item * g, ggml_cuda_amp_qkv_item * it, const int n,
-                                    ggml_cuda_amp_rope & rope) {
+                                    ggml_cuda_amp_rope & rope, const bool with_norm) {
     const ggml_tensor * cur[GGML_CUDA_AMP_MV_MAX];   // the member's value so far
     int                 cur_i[GGML_CUDA_AMP_MV_MAX]; // its node index
     bool                closed[GGML_CUDA_AMP_MV_MAX] = {};
@@ -21737,6 +21738,24 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
         }
         if (k == n || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_amp_one_use(cgraph, cur_i[k])) {
             break;
+        }
+        if (with_norm && node->op == GGML_OP_RMS_NORM && it[k].gamma == nullptr && it[k].rope == 0 && j + 1 < cgraph->n_nodes) {
+            ggml_tensor * mul = cgraph->nodes[j + 1];
+            const ggml_tensor * gamma = mul->op == GGML_OP_MUL ? mul->src[mul->src[0] == node ? 1 : 0] : nullptr;
+            const int64_t D = node->ne[0];
+            if (gamma == nullptr || (mul->src[0] != node && mul->src[1] != node) || !ggml_node_has_n_uses(cgraph, j, 1) || (mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    node->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(node, mul) || !ggml_is_contiguous(node) || !ggml_is_contiguous(mul) ||
+                    (D != 64 && D != 128) || D*node->ne[1] != it[k].w->ne[1] || ggml_nelements(gamma) != D || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) ||
+                    gamma->buffer == nullptr || !ggml_backend_buffer_is_cuda(gamma->buffer) || ggml_backend_buffer_get_usage(gamma->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                break;
+            }
+            it[k].gamma = gamma;
+            it[k].eps   = ggml_get_op_params_f32(node, 0);
+            it[k].dst   = mul;
+            cur[k]      = mul;
+            cur_i[k]    = ++j;
+            last        = j + 1;
+            continue;
         }
         if (node->op == GGML_OP_ROPE && it[k].rope == 0 && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_ROPE)) {
             const int32_t * op = (const int32_t *) node->op_params;
@@ -21793,7 +21812,70 @@ struct ggml_cuda_amp_group_match {
     int  n;     // members
     int  end;   // first node behind the region
     bool tail;  // the region holds more than the MUL_MATs and their biases
+    bool norm;  // with the norms of Q and K
 };
+
+// The norms of the region in one launch each less: K ends in its launch (one counter per head), Q keeps rotated gamma*x and the attention launch that
+// follows applies 1/rms. So the region must hold the rotation of both and the cache write of K, and the next node must be an attention of amp-attn.cu
+// that is the only reader of Q.
+static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int start, ggml_cuda_amp_group_match & m) {
+    const ggml_cuda_amp_qkv_item * q = nullptr;
+    bool    with_k = false;
+    int64_t rows   = 0;
+    for (int k = 0; k < m.n; ++k) {
+        ggml_cuda_amp_qkv_item & it = m.it[k];
+        if (it.gamma == nullptr) {
+            if (it.rope != 0) {
+                return false;
+            }
+            continue;
+        }
+        if (it.rope == 0 || it.gamma->ne[0] != m.rope.n_dims || it.w->ne[1] > GGML_CUDA_AMP_QK_HEADS*(int64_t) m.rope.n_dims) {
+            return false;
+        }
+        rows += it.w->ne[1];
+        if (it.idx) {
+            if (with_k) {
+                return false; // the launch has one buffer and one set of counters for K
+            }
+            with_k  = true;
+            it.norm = 1;
+        } else if (q == nullptr) {
+            it.norm = 2;
+            q = &it;
+        } else {
+            return false;
+        }
+    }
+    if (q == nullptr || rows > GGML_CUDA_AMP_QK_ROWS) {
+        return false;
+    }
+    int j = m.end;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j == cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_FLASH_ATTN_EXT || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    const ggml_tensor * fa = cgraph->nodes[j];
+    int readers = 0;
+    for (const ggml_tensor * t = fa->src[0]; t != nullptr; t = t->src[0]) {
+        if (t == q->dst) {
+            readers = 1;
+            break;
+        }
+        if (!ggml_cuda_is_view_or_noop(t) || t->data != q->dst->data) {
+            return false;
+        }
+    }
+    for (int i = start; i < j && readers == 1; ++i) { // the rotation and every view of it up to the attention have one reader
+        const ggml_tensor * t = cgraph->nodes[i];
+        if ((t == q->dst || (i >= m.end && t->src[0] != nullptr && t->data == q->dst->data)) && !ggml_cuda_amp_one_use(cgraph, i)) {
+            return false;
+        }
+    }
+    return readers == 1 && fa->src[0]->ne[3] == 1 && fa->src[0]->ne[2]*m.rope.n_dims == q->w->ne[1] && ggml_cuda_amp_attn_fits(ctx, fa);
+}
 
 // at least min_n MUL_MATs on one activation from node i on, with what follows them
 static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int min_n, ggml_cuda_amp_group_match & m) {
@@ -21809,10 +21891,29 @@ static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const 
     if (m.n < min_n) {
         return false;
     }
-    for (int k = 0; k < m.n; ++k) {
-        m.it[k] = { m.g[k].mm->src[0], m.g[k].bias, m.g[k].out, nullptr, 0 };
+    const int first = m.end;
+    m.norm = ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_QKN);
+    for (;;) {
+        for (int k = 0; k < m.n; ++k) {
+            m.it[k] = { m.g[k].mm->src[0], m.g[k].bias, m.g[k].out, nullptr, 0, nullptr, 0.0f, 0 };
+        }
+        m.end = ggml_cuda_amp_group_tail(cgraph, first, m.g, m.it, m.n, m.rope, m.norm);
+        if (!m.norm) {
+            break;
+        }
+        bool any = false;
+        for (int k = 0; k < m.n; ++k) {
+            any |= m.it[k].gamma != nullptr;
+        }
+        if (!any) {
+            m.norm = false;
+            break;
+        }
+        if (ggml_cuda_amp_group_norms(ctx, cgraph, i, m)) {
+            break;
+        }
+        m.norm = false; // again, up to the norms
     }
-    m.end = ggml_cuda_amp_group_tail(cgraph, m.end, m.g, m.it, m.n, m.rope);
     // the launch reads weights, biases and its own copy of x, and writes the last value of every member
     for (int k = 0; k < m.n; ++k) {
         m.tail |= m.it[k].dst != m.g[k].out;
@@ -21830,6 +21931,11 @@ static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const 
 }
 
 static void ggml_cuda_amp_group_log(const ggml_cuda_amp_group_match & m) {
+    static std::atomic_flag logged_norm = ATOMIC_FLAG_INIT;
+    if (m.norm && !logged_norm.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MV] the norms of Q and K run in the launch of Q, K, V and in the attention behind it (first: %s, heads of %d); GGML_CUDA_AMP_QKN=0 keeps them apart\n",
+                m.g[0].mm->name, m.rope.n_dims);
+    }
     static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
     if (!logged[m.tail].test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MV] %d mat-vecs on one activation in one launch%s (first: %s)%s\n", m.n, m.tail ? ", with rotation and cache write" : "",
@@ -21846,6 +21952,11 @@ static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cg
     }
     if (m.tail) {
         ggml_cuda_amp_qkv(ctx, cgraph->nodes[i]->src[1], m.it, m.n, m.rope);
+        for (int k = 0; k < m.n; ++k) {
+            if (m.it[k].norm == 2) {
+                ggml_cuda_amp_attn_q_norm(m.it[k].dst->data, m.it[k].eps);
+            }
+        }
     } else {
         ggml_cuda_amp_mv_group(ctx, cgraph->nodes[i]->src[1], m.it, m.n);
     }
