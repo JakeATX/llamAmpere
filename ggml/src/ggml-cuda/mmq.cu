@@ -358,15 +358,19 @@ static bool ggml_cuda_mmq_J_valid(
     return true;
 }
 
-// The column count ggml_cuda_mul_mat_q optimizes J_best against: ne11 dense; with ids ne12 (v0.6.3), or the average
-// tokens per expert on RDNA3/RDNA4 and with GGML_CUDA_MMQ_ID_JAVG=1 (upstream averages everywhere). J_best sets the
-// tile width and with it the stream-k partition, so the NVIDIA default stays v0.6.3's.
+// The column count ggml_cuda_mul_mat_q optimizes J_best against: ne11 dense; with ids the tokens each expert sees on average (as upstream) or ne12, all tokens of
+// the batch (v0.6.3). A tile costs its full width, so with few tokens per expert tiles as wide as the batch are mostly empty. J_best also sets the stream-k partition.
+// GGML_CUDA_MMQ_ID_JAVG on NVIDIA: 0 = always ne12 (default), 1 = always the average, n > 1 = the average for batches of up to n tokens.
 static int64_t ggml_cuda_mmq_ncols_opt(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
     if (!ids) {
         return src1->ne[1];
     }
-    static const bool javg = [] { const char * e = getenv("GGML_CUDA_MMQ_ID_JAVG"); return e && atoi(e) > 0; }();
-    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc) || javg)) {
+    static const int64_t limit = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_ID_JAVG");
+        const int64_t n = e && *e ? atoll(e) : 0;
+        return n == 1 ? INT64_MAX : n;
+    }();
+    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && src1->ne[2] > limit) {
         return src1->ne[2];
     }
     const int64_t n_expert_used = ids->ne[0];
