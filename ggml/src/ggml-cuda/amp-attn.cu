@@ -48,13 +48,13 @@ static bool amp_attn_on(const int cc) {
     return mode != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
-// Q8_0 cache: opt-in, its sums round otherwise than those of the vector kernel, which takes the query in 8 bits. GGML_CUDA_FATTN_Q8_TC=1 asks for the
-// other tensor-core kernel (fattn-q8-tc.cu), so it keeps the node
+// Q8_0 cache: one step ahead of fattn-q8-tc.cu for a single query per head, whose results its launch merges and hands on. GGML_CUDA_FATTN_Q8_TC=0: the
+// vector kernels for both
 static bool amp_attn_q8_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_ATTN_Q8");
         const char * o = getenv("GGML_CUDA_FATTN_Q8_TC");
-        return e && atoi(e) != 0 && !(o && atoi(o) != 0);
+        return (!e || !*e || atoi(e) != 0) && (!o || !*o || atoi(o) != 0);
     }();
     return on;
 }

@@ -1,6 +1,6 @@
 #pragma once
 // Decode attention for one query token per stream (users with a KV cache of their own) on Ampere tensor cores: K and V in F16 with heads of
-// 64 or 128, or (GGML_CUDA_AMP_ATTN_Q8=1, off by default) in Q8_0 with heads of 128, 2 to 8 query heads per KV head (with one
+// 64 or 128, or (GGML_CUDA_AMP_ATTN_Q8=0 turns that off) in Q8_0 with heads of 128, 2 to 8 query heads per KV head (with one
 // the generic vector kernel sums in FP32 and stays).
 // K and V go from memory straight into the fragments of m16n8k16 products with 16-byte (Q8_0: 8-byte) loads, the partial results of the blocks are
 // merged inside the same launch. GGML_CUDA_AMP_ATTN=0 or LLAMA_DEFAULTS=legacy: the generic kernel and its fixup launch.
