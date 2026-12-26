@@ -62,6 +62,7 @@ struct llama_kv_tier_cutover_params {
     bool           admit_2hit       = false;
     uint32_t       imp_lookahead    = 4;
     ggml_backend * owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
+    uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
 };
 
 // ABI-compatible with ggml_kv_tier_stats in ggml/src/ggml-cuda/kv-tier-buf.cuh.
