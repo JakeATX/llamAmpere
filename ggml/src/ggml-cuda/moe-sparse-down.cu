@@ -460,7 +460,7 @@ void msd_down_launch(const ggml_cuda_msd_args & a, int rpl, bool vec_h, cudaStre
 }
 
 // widest row vector (4, 2 or 1 rows per lane) the slot alignment allows
-int msd_rows_per_lane(const ggml_cuda_msd_args & a) {
+static int msd_rows_per_lane(const ggml_cuda_msd_args & a) {
     const uintptr_t base = (uintptr_t) a.bank;
     const size_t    sb   = a.fmt == GGML_CUDA_MSD_Q4_0 ? 2 : 1; // scale bytes per row
     for (int rpl : { 4, 2 }) {

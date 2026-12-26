@@ -85,17 +85,18 @@ struct ggml_backend_buffer;
 struct ggml_backend_cuda_context;
 
 bool ggml_cuda_moe_sparse_down_enabled();
-// True if dst is a tagged MUL_MAT_ID that ggml_cuda_moe_sparse_down_try will run (fused matchers skip it).
+// True once some bank is registered (cheap gate for the per-graph hooks).
+bool ggml_cuda_moe_sparse_down_active();
+// True if dst is a tagged MUL_MAT_ID that ggml_cuda_moe_sparse_down_try will run; no fused launch may include it.
 bool ggml_cuda_moe_sparse_down_owns(const ggml_tensor * dst);
+// Index of the first node >= i that ggml_cuda_moe_sparse_down_owns, or cgraph->n_nodes.
+int  ggml_cuda_moe_sparse_down_next_owned(const ggml_cgraph * cgraph, int i);
 bool ggml_cuda_moe_sparse_down_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
-// Before a graph runs (outside capture): register tagged banks and switch each one to the layout
-// every reader of it in this graph needs.
+// Before a graph runs (outside capture): register tagged banks and switch each bank the graph reads to the
+// layout all of its readers need.
 void ggml_cuda_moe_sparse_down_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
-// Buffer coherence: a tensor about to be read or partially written through the buffer interface
-// gets its bank back in row-major layout first.
+// Buffer coherence: true if tensor lies in a channel-major bank; ensure_rows puts such a bank back in
+// row-major layout for good before the tensor is read or written through the buffer interface.
+bool ggml_cuda_moe_sparse_down_is_cm(const ggml_tensor * tensor);
 void ggml_cuda_moe_sparse_down_ensure_rows(const ggml_tensor * tensor);
-// A write of [offset, offset + size) of tensor from host memory. Returns true if it was performed
-// (whole slots of a channel-major bank, packed on the way in); false means the caller writes normally.
-bool ggml_cuda_moe_sparse_down_write(const ggml_tensor * tensor, const void * data, size_t offset, size_t size,
-                                     cudaStream_t stream, bool sync);
 void ggml_cuda_moe_sparse_down_on_buffer_free(ggml_backend_buffer * buffer);

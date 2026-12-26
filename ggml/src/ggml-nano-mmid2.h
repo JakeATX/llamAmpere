@@ -14,6 +14,11 @@ static constexpr int32_t GGML_MMID_NANO_TAG = 0x4e4d3201;
 // Kill switch: LLAMA_MOE_CACHE_PP_DIRECT_HEUR=0.
 static constexpr int GGML_MMID_HEUR_NEXP_PARAM = 7;
 
+// word 8 marks the down projection of gate-less ReLU^2 experts, whose input is exactly zero wherever the
+// up projection was <= 0; the CUDA backend may then skip those inputs (moe-sparse-down.cu)
+static constexpr int GGML_MMID_SPARSE_DOWN_PARAM = 8;
+static constexpr int32_t GGML_MMID_SPARSE_DOWN_TAG = 0x53504430;
+
 static inline bool ggml_mmid_heur_n_exp_enabled() {
     const char * e = std::getenv("LLAMA_MOE_CACHE_PP_DIRECT_HEUR");
     return !(e && e[0] && std::atoi(e) == 0);

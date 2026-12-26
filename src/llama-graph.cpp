@@ -5258,6 +5258,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
         }
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
+        // the input of a gate-less ReLU^2 down projection is exactly zero wherever up was <= 0 (moe-sparse-down.cu)
+        static const bool sparse_down = [] {
+            const char * value = std::getenv("LLAMA_CUDA_MOE_SPARSE_DOWN");
+            if (value != nullptr && value[0] != '\0') {
+                return std::atoi(value) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
+        if (sparse_down && type_op == LLM_FFN_RELU_SQR && !cached && down_exps_s == nullptr &&
+                experts->op == GGML_OP_MUL_MAT_ID && experts->src[0] == down_exps && experts->src[1] == cur &&
+                (down_exps->type == GGML_TYPE_MXFP4 || down_exps->type == GGML_TYPE_Q4_0)) {
+            experts->op_params[GGML_MMID_SPARSE_DOWN_PARAM] = GGML_MMID_SPARSE_DOWN_TAG;
+        }
         cb(experts, "ffn_moe_down", il);
         if (cached && cache.og_cs_emitted && moe_cache != nullptr && down_exps != nullptr) {
             const int32_t cs_cache_il = moe_cache->layer_for_experts(down_exps, il);
