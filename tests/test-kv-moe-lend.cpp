@@ -1158,6 +1158,56 @@ static void test_kvmu27_keep_line_and_ub_promise() {
     CHECK(pick_for(1024) < pick_for(869));
 }
 
+// ---- Regression Test 16 (GH #282): M-RoPE physical KV cell sizing for Elastic KV VMM steps ----
+
+static void test_reg_gh282_mrope_elastic_body_cells() {
+    constexpr uint32_t sink       = 128;
+    constexpr uint32_t group      = 128;
+    constexpr uint32_t step_g     = 128;  // 16,384 cells/step
+    constexpr uint32_t max_groups = 3072; // 393,216 cells
+
+    // 1. Multi-image 2D M-RoPE crossing the first 16,384-token VMM step boundary (Step 1 ceiling = 128 + 128*128 = 16,512)
+    //    while 1D temporal pos[0] is still < 16,384 (e.g., 30 images * 576 cells + text = 17,520 cells, pos[0] = 959).
+    const uint32_t cells_16k = llama_kv_moe_lend_body_cells_end({ 16936u }, { 584u });
+    CHECK(cells_16k == 17520u);
+    CHECK(llama_kv_moe_lend_elastic_groups_for(960u, sink, group, step_g, max_groups) == 128u);        // 1D pos under-maps Step 1
+    CHECK(llama_kv_moe_lend_elastic_groups_for(cells_16k, sink, group, step_g, max_groups) == 256u);   // physical cells map Step 2
+
+    // Exact boundary check at 16,512 vs 16,513 cells.
+    CHECK(llama_kv_moe_lend_elastic_groups_for(16512u, sink, group, step_g, max_groups) == 128u);
+    CHECK(llama_kv_moe_lend_elastic_groups_for(16513u, sink, group, step_g, max_groups) == 256u);
+
+    // 2. Exact GH #282 crash boundary: 16 images -> physical cells = 216,110 + 1,592 = 217,702
+    //    (crossing Step 13 seal ceiling 1,664*128 + 128 + 4,096 = 217,216) while 1D pos = 209,216 (< 213,120).
+    const uint32_t cells_gh282 = llama_kv_moe_lend_body_cells_end({ 216110u }, { 1592u });
+    CHECK(cells_gh282 == 217702u);
+    CHECK(llama_kv_moe_lend_elastic_groups_for(209216u, sink, group, step_g, max_groups) == 1664u);    // old 1D pos stayed at Step 13
+    CHECK(llama_kv_moe_lend_elastic_groups_for(cells_gh282, sink, group, step_g, max_groups) == 1792u); // physical cells map Step 14
+
+    // 3. Multi-stream non-paged sizing takes the maximum per-stream physical cell end.
+    const uint32_t multi_end = llama_kv_moe_lend_body_cells_end({ 4000u, 16200u, 500u }, { 128u, 576u, 64u });
+    CHECK(multi_end == 16776u);
+    CHECK(llama_kv_moe_lend_elastic_groups_for(multi_end, sink, group, step_g, max_groups) == 256u);
+
+    // 4. Anti-false-shrink: when 3D/video M-RoPE leaves 1D pos > 2 steps behind physical cells,
+    //    sizing from physical cells keeps want == have and never triggers lender shrink on live records.
+    llama_kv_moe_lender lender;
+    lender.init(1024ull << 20, 4096ull << 20, 3072ull << 20, 100, 100, 75, /*hyst_steps=*/2, /*cooldown=*/8);
+    const uint32_t step_4k_g = 32u; // 4,096 cells/step
+    const uint32_t have_g    = llama_kv_moe_lend_elastic_groups_for(17340u, sink, group, step_4k_g, max_groups);
+    CHECK(have_g == 160u); // 5 steps
+    const uint32_t want_pos_bug = llama_kv_moe_lend_elastic_groups_for(90u, sink, group, step_4k_g, max_groups);
+    CHECK(want_pos_bug == 32u);
+    CHECK(lender.should_shrink(have_g, want_pos_bug, step_4k_g, step_4k_g, false));   // old 1D pos WOULD falsely shrink live records!
+    CHECK(!lender.should_shrink(have_g, have_g, step_4k_g, step_4k_g, false));        // physical cells keep want == have (no shrink)
+
+    // 5. Reset after seq_rm (0 physical cells) cleanly returns to Step 1 and saturates safely near UINT32_MAX.
+    CHECK(llama_kv_moe_lend_body_cells_end({ 0u }, { 64u }) == 64u);
+    CHECK(llama_kv_moe_lend_elastic_groups_for(64u, sink, group, step_g, max_groups) == 128u);
+    CHECK(llama_kv_moe_lend_body_cells_end({ UINT32_MAX - 10u }, { 100u }) == UINT32_MAX);
+    CHECK(llama_kv_moe_lend_elastic_groups_for(UINT32_MAX, sink, group, step_g, max_groups) == max_groups);
+}
+
 int main() {
     test_kill_switch_and_defaults();
     test_kvmu27_dense_pool_ctx();
@@ -1176,11 +1226,12 @@ int main() {
     test_reg_p1_6_b1_resize_rearm();
     test_reg_p1_7_live_cap_and_graph_reset();
     test_reg_idx_shared_batch_no_thrash();
+    test_reg_gh282_mrope_elastic_body_cells();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test-kv-moe-lend: %d FAILED\n", g_fail);
         return 1;
     }
-    std::fprintf(stderr, "test-kv-moe-lend: ALL 15 SUITES OK\n");
+    std::fprintf(stderr, "test-kv-moe-lend: ALL 16 SUITES OK\n");
     return 0;
 }

@@ -14193,7 +14193,10 @@ size_t llama_context::ink_ploan_b1_bytes(uint32_t rows, uint32_t n_tokens, llama
     const size_t  align  = ggml_backend_buft_get_alignment(buft);
     const int64_t T_max  = std::min(rows, n_tokens);
     const size_t  carry  = GGML_PAD((size_t) model.hparams.n_embd*T_max*n_rows*sizeof(float), align);
-    const int64_t depth  = (seq >= 0 ? (int64_t) memory->seq_pos_max(seq) + 1 : 0) + (int64_t) n_tokens;
+    auto * sj_b1 = llama_sj_kvarn_cache(memory.get());
+    const int64_t pos_depth  = seq >= 0 ? (int64_t) memory->seq_pos_max(seq) + 1 : 0;
+    const int64_t cell_depth = (seq >= 0 && sj_b1 != nullptr) ? (int64_t) sj_b1->elastic_seq_used_cells(seq) : 0;
+    const int64_t depth      = std::max(pos_depth, cell_depth) + (int64_t) n_tokens;
     const int64_t n_swa_cells = mem->get_mem_attn()->get_swa()->get_size();
     const int64_t extent = model.hparams.n_relative_extent;
     const int64_t depth_pad = GGML_PAD(depth, 256);
@@ -14259,10 +14262,10 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
             src = "scaled";
         }
         // LLAMA_ELASTIC_KV: this call's KV records are mapped before the take (elastic_kv_prepare); the next call of
-        // this size maps up to depth + n_tokens more positions (+ page rounding and the 128 MiB default margin)
+        // this size maps up to depth + n_tokens more physical cells (+ page rounding and the 128 MiB default margin)
         size_t kv_more = 0;
-        if (elastic_kv && elastic_kv->elastic_on() && !elastic_kv->elastic_paged()) { // WIN0LOAN: position-based, one stream
-            const uint64_t depth = seq >= 0 ? (uint64_t) std::max<llama_pos>(0, memory->seq_pos_max(seq) + 1) : 0;
+        if (elastic_kv && elastic_kv->elastic_on() && !elastic_kv->elastic_paged()) { // WIN0LOAN: physical cell-based, one stream
+            const uint64_t depth = seq >= 0 ? (uint64_t) elastic_kv->elastic_seq_used_cells(seq) : 0;
             const uint32_t want  = elastic_kv->elastic_groups_for((uint32_t) std::min<uint64_t>(UINT32_MAX, depth + 3ull*n_tokens));
             const uint32_t have  = elastic_kv->elastic_groups();
             kv_more = want > have ? elastic_kv->elastic_bytes(want - have) + (size_t(192) << 20) : 0;
@@ -14456,7 +14459,8 @@ int llama_context::ink_b1_prepare(llama_memory_context_i * mctx, const llama_bat
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(gpu);
     const size_t align = ggml_backend_buft_get_alignment(buft);
     const size_t carry_slot = GGML_PAD((size_t) n_embd*T_max*n_rows*sizeof(float), align);
-    const int64_t depth  = (int64_t) memory->seq_pos_max(seq) + 1 + (int64_t) batch_inp.tokens.size();
+    const int64_t depth  = std::max<int64_t>((int64_t) memory->seq_pos_max(seq) + 1, (int64_t) sj->elastic_seq_used_cells(seq)) +
+            (int64_t) batch_inp.tokens.size();
     const int64_t n_swa_cells = mem->get_mem_attn()->get_swa()->get_size();
     const int64_t extent = model.hparams.n_relative_extent;
     const int64_t depth_pad = GGML_PAD(depth, 256);

@@ -733,9 +733,13 @@ public:
     // elastic_fit() unmaps the record pages past the live context so the MoE expert cache can take that VRAM, and maps
     // them again (filled with zeros) before the context reaches them. Implemented in llama-kv-elastic.cpp.
     bool   elastic_on() const { return elastic_buf != nullptr; }
-    // record groups that hold positions [0, n_pos), rounded up to the mapping step
-    uint32_t elastic_groups_for(uint32_t n_pos) const;
+    // record groups that hold physical cells [0, n_cells), rounded up to the mapping step
+    uint32_t elastic_groups_for(uint32_t n_cells) const;
     uint32_t elastic_groups() const { return elastic_n_groups; }
+    // physical KV cell count in use on a stream / sequence (including SJ-KVaRN live frontier and pending seals)
+    uint32_t elastic_stream_used_cells(uint32_t strm) const;
+    uint32_t elastic_seq_used_cells(llama_seq_id seq_id) const;
+    uint32_t elastic_used_cells_max() const;
     // bytes the record pools take with g groups mapped (before page rounding)
     size_t elastic_bytes(uint32_t g) const;
     size_t elastic_mapped() const;
@@ -745,8 +749,8 @@ public:
     size_t elastic_reserved() const;
     size_t elastic_live_bytes() const;
     std::vector<elastic_dev_need> elastic_need_per_device(uint32_t target_groups) const;
-    // map exactly the groups for positions [0, n_pos) (shrink only if `shrink`); false: no VRAM for it, nothing changed
-    bool   elastic_fit(uint32_t n_pos, bool shrink);
+    // map exactly the groups for physical cells [0, n_cells) (shrink only if `shrink`); false: no VRAM for it, nothing changed
+    bool   elastic_fit(uint32_t n_cells, bool shrink);
     // set by the context: make `bytes` of VRAM free on `dev`; called when a fit inside the cache
     // (a ubatch past the mapping, a state read) is short of VRAM
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room;
@@ -930,7 +934,7 @@ private:
     size_t           elastic_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
     elastic_first_fn elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft);
     // the body pages needed for positions up to n_pos are mapped (asks elastic_make_room if short); throws if impossible
-    void elastic_require(uint32_t n_pos);
+    void elastic_require(uint32_t n_cells);
     ggml_backend_buffer_t elastic_buf = nullptr;
     uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
     uint32_t elastic_fit_keep_mib = 0;

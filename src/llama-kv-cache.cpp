@@ -6294,12 +6294,17 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     if (elastic_buf != nullptr && !sj_kvarn_paged && ubatch.n_tokens > 0) {
-        // fork (SURGE-cache): the context maps ahead of each decode call; this catches calls it did not see
-        llama_pos p_max = 0;
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            p_max = std::max(p_max, ubatch.pos[i]);
+        // fork (SURGE-cache): the context maps ahead of each decode call; this catches calls it did not see.
+        // Size by physical KV cell end (not 1D temporal ubatch.pos[i], which lags on 2D/3D M-RoPE).
+        uint32_t cell_end = 0;
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const uint32_t strm = sinfo.strm[s];
+            cell_end = std::max(cell_end, elastic_stream_used_cells(strm));
+            for (const uint32_t idx : sinfo.idxs[s]) {
+                cell_end = std::max(cell_end, idx + 1u);
+            }
         }
-        elastic_require((uint32_t) p_max + 1);
+        elastic_require(cell_end);
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
@@ -7093,8 +7098,8 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
             }
             const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
             record_bytes += stride;
-            // fork (WIN0LOAN): an elastic shared pool lends only its mapped pages
-            const uint32_t g_end = elastic_buf != nullptr && sj_kvarn_paged ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
+            // fork (WIN0LOAN): an elastic pool lends only its mapped pages
+            const uint32_t g_end = elastic_buf != nullptr ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
             const size_t size = g_end > group_first ? (g_end - group_first) * stride : 0;
             regions.push_back({tensor, group_first * stride, size, 0, group_first});
             free_bytes += size;
@@ -7235,7 +7240,7 @@ std::vector<size_t> llama_kv_cache::scratch_tails(ggml_backend_buffer_type_t buf
                 continue;
             }
             const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
-            const uint32_t g_end = elastic_buf != nullptr && sj_kvarn_paged ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
+            const uint32_t g_end = elastic_buf != nullptr ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
             add(tensor, group_first * stride, g_end > group_first ? (g_end - group_first) * stride : 0);
         }
     } else {
@@ -8428,6 +8433,9 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         st.B_pending = st.B;
         return false;
     }
+    if (elastic_buf != nullptr && !sj_kvarn_paged && target > sj_kvarn.sink) {
+        elastic_require(target);
+    }
     if (kv_tier.active()) {
         uint32_t req_g = 0;
         if (sj_kvarn_paged) {
@@ -8696,6 +8704,9 @@ bool llama_kv_cache::b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1) 
         for (uint32_t g = 0; g < sj_kvarn_n_groups_seq; ++g) {
             d[GGML_SJKVARN_DESC_N_ENTRIES + g] = std::max<int32_t>(0, st.table[g]);
         }
+    }
+    if (elastic_buf != nullptr && !sj_kvarn_paged && v.B > sj_kvarn.sink) {
+        elastic_require(v.B);
     }
     if (kv_tier.active()) {
         uint32_t req_g = 0;
