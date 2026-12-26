@@ -85,6 +85,16 @@ int64_t llama_nano_b1_tail_tokens() {
     return llama_b1::nano_tail_tokens();
 }
 
+bool llama_nano_b1_full_tail_enabled() {
+    return llama_b1::full_tail_enabled();
+}
+
+bool llama_nano_b1_full_tail_sweep(bool b1_eligible, bool ckpt_reply, bool need_embd, bool warm,
+        int64_t eval_cache_end, int64_t call_tokens) {
+    return llama_b1::should_sweep_full_tail(b1_eligible, llama_b1::full_tail_enabled(), ckpt_reply, need_embd, warm,
+            eval_cache_end, call_tokens, llama_b1::nano_min_tokens());
+}
+
 bool llama_nano_b1_mu_yield_writers() {
     return llama_b1::nano_mu_yield_writers();
 }
@@ -189,6 +199,11 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
     n_embd  = hp.n_embd;
     n_hc    = hp.dsv4_hc_mult > 0 ? hp.dsv4_hc_mult : 1;
     layers.resize(n_layer);
+    for (int il = 0; il < n_layer && il < (int) model.layers.size(); ++il) {
+        if (const ggml_tensor * up = model.layers[il].ffn_up_shexp) {
+            shexp_width = std::max<int64_t>(shexp_width, up->ne[1]);
+        }
+    }
 
     for (const auto & [name, t] : model.tensors_by_name) {
         int il = -1;
@@ -735,7 +750,25 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     const size_t keep_default = ffn_requested ? phase_scratch >> 20 : (size_t) std::max<int64_t>(0, default_keep_free_mib(nano_prefill));
     const size_t keep = std::max(phase_scratch, (size_t) std::max<int64_t>(0,
             keep_override_mib >= 0 ? keep_override_mib : (ffn_requested ? b1_env_int("LLAMA_B1_KEEP_FREE_MIB", keep_default) : (int64_t) keep_default)) << 20);
-    const size_t fresh_avail = std::min(fresh_cap, free_mem > keep + extra_keep ? free_mem - keep - extra_keep : 0);
+
+    // [B1-SHX] Stream-1 scratch of one ubatch's shared expert (its input converted for the GEMM, the cuBLAS workspace),
+    // reserved out of the free VRAM before the plan takes it; without that headroom the shared expert stays in order.
+    shared_overlap_on = false;
+    size_t overlap_need = 0;
+    if (shared_overlap_enabled() && shexp_width > 0) {
+        overlap_need = (size_t) max_tok * (size_t) std::max<int64_t>(n_embd, shexp_width) * sizeof(float) + ((size_t) 8 << 20);
+        if (free_mem >= keep + extra_keep + 2 * overlap_need) {
+            shared_overlap_on   = true;
+            shared_overlap_rows = max_tok;
+        }
+        LLAMA_LOG_INFO("%s: [B1-SHX] shared-expert side-stream overlap %s (rows %u, scratch %.1f MiB, free %.1f MiB, keep %.1f MiB; LLAMA_B1_SHARED_OVERLAP=0 disables)\n",
+                __func__, shared_overlap_on ? "enabled" : "declined: not enough free VRAM", max_tok,
+                overlap_need / 1048576.0, free_mem / 1048576.0, (keep + extra_keep) / 1048576.0);
+        if (!shared_overlap_on) {
+            overlap_need = 0;
+        }
+    }
+    const size_t fresh_avail = std::min(fresh_cap, free_mem > keep + extra_keep + overlap_need ? free_mem - keep - extra_keep - overlap_need : 0);
 
     // page-cache budget: every pass reads the streamed experts in the same fixed order, the experts kept in RAM from
     // the mmap and the lent layers from the file. When that loop is larger than the RAM free for the page cache,
@@ -2069,7 +2102,34 @@ void llama_b1::pass_end(size_t ub) {
     pass_wall_us[ub / g_ub] = ggml_time_us() - pass_start_us[ub / g_ub];
 }
 
+void llama_b1::shared_overlap_begin() {
+    if (!shared_overlap_on || shared_overlap_set) {
+        return;
+    }
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto set_rows = (void (*)(ggml_backend_t, int64_t)) (reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_b1_shexp_max_rows") : nullptr);
+    if (set_rows == nullptr) {
+        shared_overlap_on = false;
+        return;
+    }
+    set_rows(backend_gpu, shared_overlap_rows);
+    shared_overlap_set = true;
+}
+
+void llama_b1::shared_overlap_end() {
+    if (!shared_overlap_set) {
+        return;
+    }
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto set_rows = (void (*)(ggml_backend_t, int64_t)) (reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_b1_shexp_max_rows") : nullptr);
+    if (set_rows != nullptr) {
+        set_rows(backend_gpu, 0);
+    }
+    shared_overlap_set = false;
+}
+
 void llama_b1::end(bool failed) {
+    shared_overlap_end();
     if (cur_step >= 0) {
         restore_step(cur_step);
         cur_step = -1;

@@ -573,6 +573,10 @@ LLAMA_API bool   llama_nano_b1_mu_enabled(void);
 LLAMA_API int64_t llama_nano_b1_mu_min_tokens(void);
 LLAMA_API bool   llama_nano_b1_mu_yield_writers(void);
 LLAMA_API int64_t llama_nano_b1_tail_tokens(void); // default tail checkpoint rung of the layer-major path, 0 = off
+LLAMA_API bool   llama_nano_b1_full_tail_enabled(void); // LLAMA_B1_FULL_TAIL: the layer-major call may run to the prompt end
+// true = skip the end checkpoint 4 tokens before the prompt end and let this call run to the end (see llama_b1::should_sweep_full_tail)
+LLAMA_API bool   llama_nano_b1_full_tail_sweep(bool b1_eligible, bool ckpt_reply, bool need_embd, bool warm,
+                                               int64_t eval_cache_end, int64_t call_tokens);
 LLAMA_API int64_t llama_nano_b1_mu_writer_min_tokens(void);
 LLAMA_API int64_t llama_nano_b1_mu_pass_tokens(int64_t remaining); // rows of the next pass, 0 = no cap
 LLAMA_API bool   llama_model_nano_anon_loaded(const struct llama_model * model);   // the Nano auto default loaded the experts into anonymous (pinnable) memory

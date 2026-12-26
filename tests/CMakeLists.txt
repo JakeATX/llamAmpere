@@ -1414,6 +1414,11 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
         set_target_properties(bench-nano-fpmv PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
     endif()
 
+    # GDP_NET prefill parity (split-BF16 / TF32 WY vs the sequential kernel) and timing; GPU only, not a ctest
+    add_executable(bench-gdp-wy-bf16 bench-gdp-wy-bf16.cpp)
+    target_link_libraries(bench-gdp-wy-bf16 PRIVATE ggml ggml-base ggml-cuda)
+    target_compile_features(bench-gdp-wy-bf16 PRIVATE cxx_std_17)
+
     add_executable(test-nano-graph-sync test-nano-graph-sync.cu)
     target_link_libraries(test-nano-graph-sync PRIVATE llama ggml ggml-base ggml-cuda)
     target_include_directories(test-nano-graph-sync PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/include)

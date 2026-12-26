@@ -10400,6 +10400,12 @@ static void add_gdp_net_cases(std::vector<std::unique_ptr<test_case>> & cases, b
         }
         cases.emplace_back(new test_gdp_net(8, 129, 2, 3));
         cases.emplace_back(new test_gdp_net(2, 4096, 1, 2));
+        // one snapshot: the chunked prefill paths run to the end, including a partial last chunk
+        for (int64_t T : {16, 17, 63, 515}) {
+            cases.emplace_back(new test_gdp_net(4, T, 1, 1));
+        }
+        cases.emplace_back(new test_gdp_net(8, 63, 2, 1));
+        cases.emplace_back(new test_gdp_net(3, 40, 2, 1, {}, {}, true));
         // several sequences of different lengths (a length of 0 leaves the state unchanged)
         cases.emplace_back(new test_gdp_net(6, 8, 4, 4, {8, 3, 5, 0}));
         cases.emplace_back(new test_gdp_net(4, 19, 3, 5, {19, 1, 7}));

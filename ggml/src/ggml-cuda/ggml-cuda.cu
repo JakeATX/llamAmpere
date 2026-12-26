@@ -116,6 +116,7 @@
 #include "ggml-cuda/gumbel-sample.cuh"
 #include "ggml-cuda/compact-nucleus.cuh"
 #include "ggml-cuda/gdp-net.cuh"
+#include "ggml-cuda/gdp-prefill-wy.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
 #include "ggml-cuda/pos-mask.cuh"
 #include "ggml-cuda/mmq-act-share.cuh"
@@ -7368,12 +7369,38 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
     return cuda_ctx->name.c_str();
 }
 
+// [B1-SHX] per-context side-stream row bound for the layer-major (B1) prompt prefix, set through the
+// ggml_backend_cuda_set_b1_shexp_max_rows proc for the duration of the prefix; 0 = none. Only uncaptured graphs use it.
+static std::mutex g_b1_shexp_mtx;
+static std::unordered_map<const ggml_backend_cuda_context *, int64_t> g_b1_shexp_rows;
+static std::atomic<int> g_b1_shexp_n{0};
+
+static int64_t ggml_cuda_b1_shexp_rows(const ggml_backend_cuda_context * ctx) {
+    if (ctx == nullptr || g_b1_shexp_n.load(std::memory_order_acquire) == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_b1_shexp_mtx);
+    const auto it = g_b1_shexp_rows.find(ctx);
+    return it == g_b1_shexp_rows.end() ? 0 : it->second;
+}
+
+static void ggml_cuda_b1_shexp_set_rows(const ggml_backend_cuda_context * ctx, int64_t rows) {
+    std::lock_guard<std::mutex> lock(g_b1_shexp_mtx);
+    if (rows > 0) {
+        g_b1_shexp_rows[ctx] = rows;
+    } else {
+        g_b1_shexp_rows.erase(ctx);
+    }
+    g_b1_shexp_n.store((int) g_b1_shexp_rows.size(), std::memory_order_release);
+}
+
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_keep_warm_on_backend_free(cuda_ctx->device);
     ggml_cuda_nvfp4_planar_on_ctx_free(cuda_ctx);
     ggml_cuda_kv_tier_on_ctx_destroy(cuda_ctx);
+    ggml_cuda_b1_shexp_set_rows(cuda_ctx, 0);
     delete cuda_ctx;
     delete backend;
 }
@@ -24546,6 +24573,7 @@ struct ggml_cuda_shexp_side_run {
     int first_use;
     int  comb_end = -1;  // [BC-252] fusion-aware join: the last node of the [MOECOMBINE] pattern (ffn_moe_out + 4)
     bool prompt = false; // [BC-252] a prompt-sized run (> 16 rows, GGML_CUDA_SHEXP_SIDE_ROWS): fusion-aware join + lookahead
+    bool b1     = false; // [B1-SHX] admitted only by the B1 prefix row bound: scratch allocated lazily, not pre-warmed
 };
 
 // Keep Stream 1 free of lazy cuBLAS handle/workspace creation (4 MiB VRAM + cudaMalloc invalid under cudaStreamCaptureModeGlobal).
@@ -24691,7 +24719,7 @@ static bool ggml_cuda_side_run_capture_safe(const ggml_backend_cuda_context * ct
 // graph_compute: the chains in their final (moved) place, for batches the side stream applies to
 static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cuda_shexp_side_run> & runs,
                                       const bool gdn_side = false, const bool scratch_borrowed = false,
-                                      const ggml_backend_cuda_context * ctx = nullptr) {
+                                      const ggml_backend_cuda_context * ctx = nullptr, const int64_t b1_rows = 0) {
     runs.clear();
     if (scratch_borrowed || !ggml_cuda_q4_aux_stream_enabled()) {
         // Borrowed scratch only covers Stream 0's arena; never touch a Stream 1 pool outside it.
@@ -24714,7 +24742,8 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
             continue;
         }
         ggml_cuda_shexp_chain c;
-        if (D->ne[1] > max_rows || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
+        const bool b1_run = D->ne[1] > max_rows;
+        if (D->ne[1] > std::max(max_rows, b1_rows) || !ggml_cuda_shexp_chain_find(g, d, idx, n_use, c) ||
                 c.nodes.back() - c.nodes.front() + 1 != (int) c.nodes.size() || c.insert_at != c.nodes.front() ||
                 (!runs.empty() && runs.back().first_use >= c.nodes.front()) ||
                 !ggml_cuda_side_run_capture_safe(ctx, g, c.nodes.front(), d)) {
@@ -24748,6 +24777,12 @@ static void ggml_cuda_shexp_side_plan(const ggml_cgraph * g, std::vector<ggml_cu
                 break;
             }
         }
+        if (b1_run && r.comb_end < 0) {
+            // no fused reduction reads the shared expert: join at its first reader, so everything after the routed
+            // experts (routed norm, latent up projection) overlaps too
+            r.join_at = r.first_use;
+        }
+        r.b1     = b1_run;
         r.prompt = D->ne[1] > 16;
         if (D->ne[1] > 16) {
             static bool logged_prompt = false;
@@ -24841,12 +24876,19 @@ static thread_local bool g_cuda_test_aux_global_capture = false;
 static size_t ggml_cuda_aux_stream_peak_scratch(const ggml_cgraph * g, const std::vector<ggml_cuda_shexp_side_run> & runs) {
     size_t peak = 256u << 10;
     for (const auto & r : runs) {
+        if (r.b1) {
+            continue;
+        }
         for (int k = r.begin; k <= r.end && k < g->n_nodes; ++k) {
             const ggml_tensor * node = g->nodes[k];
-            if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[1] == nullptr) {
+            if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr || node->src[1] == nullptr) {
                 continue;
             }
+            const ggml_tensor * src0 = node->src[0];
             const ggml_tensor * src1 = node->src[1];
+            if (src0->type == GGML_TYPE_F32 && src0->ne[0] < 32) {
+                continue; // tiny F32 stream-read reduction (e.g. hc_ffn_read [3, 1]): no Q8_1 scratch
+            }
             const size_t k_pad = (size_t) GGML_PAD(src1->ne[0], 512);
             const size_t rows  = (size_t) std::max<int64_t>(1, ggml_nrows(src1));
             // Upper bound covering q8_1 + float rotation + ai4 qa/sa + mmq temporary workspace for a single Stream-1 op.
@@ -24888,7 +24930,8 @@ static bool ggml_cuda_aux_stream_pool_has_headroom(const ggml_backend_cuda_conte
 static void ggml_cuda_aux_stream_plan(
         const ggml_backend_cuda_context & ctx,
         const ggml_cgraph * cgraph,
-        std::vector<ggml_cuda_shexp_side_run> & runs) {
+        std::vector<ggml_cuda_shexp_side_run> & runs,
+        const int64_t b1_rows = 0) {
     runs.clear();
     static const bool graph_opt_on = getenv("GGML_CUDA_GRAPH_OPT") != nullptr && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1;
     if (graph_opt_on || ggml_cuda_pool_debug_enabled() || ctx.scratch_borrowed || ctx.curr_stream_no != 0 ||
@@ -24900,7 +24943,7 @@ static void ggml_cuda_aux_stream_plan(
     if (!gdn_side_on && !shexp_side_on) {
         return;
     }
-    ggml_cuda_shexp_side_plan(cgraph, runs, gdn_side_on, ctx.scratch_borrowed, &ctx);
+    ggml_cuda_shexp_side_plan(cgraph, runs, gdn_side_on, ctx.scratch_borrowed, &ctx, b1_rows);
 }
 
 // Plan aux-stream runs and initialize per-context Stream 1, events, and dedicated Stream-1 pool headroom BEFORE
@@ -24909,15 +24952,10 @@ static void ggml_cuda_aux_stream_prepare(
         ggml_backend_cuda_context & ctx,
         const ggml_cgraph * cgraph,
         bool will_eval_or_capture,
+        bool will_capture,
         std::vector<ggml_cuda_shexp_side_run> & runs_out) {
     runs_out.clear();
     if (!will_eval_or_capture || ggml_cuda_pool_debug_enabled()) {
-        return;
-    }
-    ggml_cuda_aux_stream_plan(ctx, cgraph, runs_out);
-    const bool gdn_rec_needed = ggml_cuda_gdn_rec_side_enabled() && ggml_cuda_gdn_side_enabled() &&
-            !ctx.scratch_borrowed && ctx.curr_stream_no == 0 && ctx.concurrent_stream_context.concurrent_events.empty();
-    if (runs_out.empty() && !gdn_rec_needed) {
         return;
     }
     const int dev = ctx.device;
@@ -24933,6 +24971,62 @@ static void ggml_cuda_aux_stream_prepare(
         }
     }
 #endif
+    // [B1-SHX] eager graphs only. The shared expert of a prompt ubatch needs cuBLAS (BF16 weights) on Stream 1, so
+    // create the Stream-1 handle and its workspace here, outside any capture (a shared handle is never used there).
+    int64_t b1_rows = 0;
+    if (!will_capture && !capture_active && ggml_cuda_shexp_side_enabled() && !ctx.scratch_borrowed) {
+        b1_rows = ggml_cuda_b1_shexp_rows(&ctx);
+        if (b1_rows > 0 && ctx.cublas_handles[dev][1] == nullptr && ctx.shared_blas[dev][1] == nullptr) {
+            const int saved_stream = ctx.curr_stream_no;
+            ctx.curr_stream_no = 1;
+            (void) ctx.cublas_handle();
+            ctx.curr_stream_no = saved_stream;
+        }
+    }
+    ggml_cuda_aux_stream_plan(ctx, cgraph, runs_out, b1_rows);
+    if (b1_rows > 0 && !runs_out.empty()) {
+        // the B1 runs allocate their Stream-1 scratch lazily; keep them only while that fits in free VRAM
+        size_t b1_need = 0;
+        for (const auto & r : runs_out) {
+            for (int k = r.begin; r.b1 && k <= r.end && k < cgraph->n_nodes; ++k) {
+                const ggml_tensor * node = cgraph->nodes[k];
+                if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr || node->src[1] == nullptr) {
+                    continue;
+                }
+                const ggml_tensor * src0 = node->src[0];
+                const ggml_tensor * src1 = node->src[1];
+                size_t est = 0;
+                if (ggml_is_quantized(src0->type)) {
+                    est = (size_t) GGML_PAD(src1->ne[0], 512) * (size_t) ggml_nrows(src1) * sizeof(float);
+                } else if (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+                    est = (size_t) src1->ne[0] * (size_t) ggml_nrows(src1) * sizeof(uint16_t);
+                }
+                b1_need = std::max(b1_need, est);
+            }
+        }
+        size_t free_b = 0, total_b = 0;
+        if (b1_need > 0 && (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < b1_need + ((size_t) 64 << 20))) {
+            (void) cudaGetLastError();
+            runs_out.erase(std::remove_if(runs_out.begin(), runs_out.end(),
+                    [](const ggml_cuda_shexp_side_run & r) { return r.b1; }), runs_out.end());
+            static std::atomic<bool> declined_logged{false};
+            if (!declined_logged.exchange(true)) {
+                GGML_LOG_WARN("%s: [B1-SHX] shared expert kept on the main stream: %.1f MiB free, %.1f MiB side-stream scratch needed\n",
+                        __func__, free_b / 1048576.0, b1_need / 1048576.0);
+            }
+        } else if (b1_need > 0) {
+            static std::atomic<bool> engaged_logged{false};
+            if (!engaged_logged.exchange(true)) {
+                GGML_LOG_INFO("%s: [B1-SHX] ENGAGED shared expert on the side stream for B1 prompt ubatches (up to %lld rows)\n",
+                        __func__, (long long) b1_rows);
+            }
+        }
+    }
+    const bool gdn_rec_needed = ggml_cuda_gdn_rec_side_enabled() && ggml_cuda_gdn_side_enabled() &&
+            !ctx.scratch_borrowed && ctx.curr_stream_no == 0 && ctx.concurrent_stream_context.concurrent_events.empty();
+    if (runs_out.empty() && !gdn_rec_needed) {
+        return;
+    }
     const size_t peak_scratch = runs_out.empty() ? 0 : ggml_cuda_aux_stream_peak_scratch(cgraph, runs_out);
     if (!capture_active) {
         (void) ctx.stream(dev, 1);
@@ -26603,7 +26697,9 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
     bool fusion_ok = !why_fusion_off && !why_scratch && !why_concurrent;
     if (fusion_ok && ggml_cuda_shexp_side_enabled() && ctx.curr_stream_no == 0) {
         std::vector<ggml_cuda_shexp_side_run> shexp_runs;
-        ggml_cuda_shexp_side_plan(cgraph, shexp_runs, ggml_cuda_gdn_side_enabled(), ctx.scratch_borrowed, &ctx);
+        // counts [B1-SHX] runs too: the graph may still run eagerly with them on the side stream
+        ggml_cuda_shexp_side_plan(cgraph, shexp_runs, ggml_cuda_gdn_side_enabled(), ctx.scratch_borrowed, &ctx,
+                ggml_cuda_b1_shexp_rows(&ctx));
         if (!shexp_runs.empty()) {
             fusion_ok = false;
             why_shexp = true;
@@ -26995,7 +27091,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     std::vector<ggml_cuda_shexp_side_run> aux_runs;
-    ggml_cuda_aux_stream_prepare(*cuda_ctx, cgraph, !use_cuda_graph || cuda_graph_update_required, aux_runs);
+    ggml_cuda_aux_stream_prepare(*cuda_ctx, cgraph, !use_cuda_graph || cuda_graph_update_required,
+            use_cuda_graph && cuda_graph_update_required, aux_runs);
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Pre-allocate and zero persistent EXL3 int8 counters and per-context exact-PF stream/events outside capture.
@@ -29311,6 +29408,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "cuda_graph_captures") == 0) {
         return ctx->fusion_stats.cuda_graph_captures;
     }
+    if (strcmp(name, "gdp_wy") == 0) {           // all contexts: TF32/FP32 WY prefill launches
+        return ggml_cuda_gdp_wy_launches(0);
+    }
+    if (strcmp(name, "gdp_wy_bf16") == 0) {      // all contexts: split-BF16 WY prefill launches
+        return ggml_cuda_gdp_wy_launches(1);
+    }
     if (strcmp(name, "cuda_graph_share_attaches") == 0) {
         return ctx->fusion_stats.cuda_graph_share_attaches;
     }
@@ -31341,6 +31444,16 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         };
     }
     if (strcmp(name, "ggml_backend_cuda_gdn_record") == 0) { return (void *) ggml_backend_cuda_gdn_record; }
+    if (strcmp(name, "ggml_backend_cuda_set_b1_shexp_max_rows") == 0) { // (backend, rows): [B1-SHX] row bound, 0 = reset
+        return (void *) +[](ggml_backend_t backend, int64_t rows) {
+            if (ggml_backend_is_cuda(backend)) {
+                ggml_cuda_b1_shexp_set_rows((const ggml_backend_cuda_context *) backend->context, rows);
+            }
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdp_wy_set_override") == 0) { // (prefill, tf32, bf16), -1 = environment value
+        return (void *) ggml_cuda_gdp_wy_set_override;
+    }
     if (strcmp(name, "ggml_backend_cuda_gdp_dispatch_count") == 0) { // (backend, rank3) -> launches enqueued on its device
         return (void *) +[](ggml_backend_t backend, int rank3) -> int64_t {
             if (!ggml_backend_is_cuda(backend)) {

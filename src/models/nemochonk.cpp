@@ -682,6 +682,7 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x
                 l.ffn_down_shexp, nullptr, nullptr,
                 nullptr,
                 LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+        cb(shared, "ffn_shexp", il);
         ggml_build_forward_expand(gf, shared);
 
         auto * latent = build_lora_mm(l.ffn_latent_down, routed);
@@ -746,6 +747,7 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x
             l.ffn_down_shexp, nullptr, nullptr,
             nullptr,
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    cb(shared, "ffn_shexp", il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 

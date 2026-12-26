@@ -195,6 +195,31 @@ public:
         if (value && *value) { return 0; }
         return ggml_defaults_legacy() ? 0 : 64;
     }
+    // [B1-SHX] optional opt-in: run each layer's shared expert on the CUDA side stream during the layer-major prefix
+    // (the side-stream row bound is raised to the ubatch size for the prefix only).
+    // Default OFF: on Ampere sm_86 B1 prefill at ub=2048, wait_layer() completes before the layer graph launches, so
+    // concurrent 2048-row shared+routed GEMMs contend for SMs/L2 (-3% vs serial) rather than hiding H2D latency.
+    // Set LLAMA_B1_SHARED_OVERLAP=1 to opt in explicitly.
+    static bool shared_overlap_enabled() {
+        const char * value = std::getenv("LLAMA_B1_SHARED_OVERLAP");
+        if (value && *value) { return std::atoll(value) != 0; }
+        return false;
+    }
+    // [B1-TAIL] the layer-major call runs to the prompt end instead of stopping 4 tokens short for the end checkpoint
+    // when nothing reads that checkpoint. Default on; LLAMA_B1_FULL_TAIL=0 or LLAMA_DEFAULTS=legacy turns it off.
+    static bool full_tail_enabled() {
+        const char * value = std::getenv("LLAMA_B1_FULL_TAIL");
+        if (value && *value) { return std::atoll(value) != 0; }
+        return !ggml_defaults_legacy();
+    }
+    // call_tokens: prompt tokens from the start of this call to the prompt end. The end checkpoint is kept for reply
+    // checkpoints (they resume from it), embeddings, warm prefills and eval-cache stops, and for calls too short to
+    // run layer-major, where splitting off 4 tokens costs no extra pass over the streamed experts.
+    static bool should_sweep_full_tail(bool b1_eligible, bool full_tail, bool ckpt_reply, bool need_embd, bool warm,
+            int64_t eval_cache_end, int64_t call_tokens, int64_t min_tokens) {
+        return b1_eligible && full_tail && !ckpt_reply && !need_embd && !warm && eval_cache_end == 0 &&
+               call_tokens >= min_tokens;
+    }
     static int64_t nano_group_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_GROUP");
         const int64_t v = value && *value ? std::atoll(value) : 0;
@@ -373,6 +398,12 @@ public:
     // stay there (its FFN sees only the output rows, which the normal path computes on the CPU when they are few).
     // Returns false when even one ubatch per group does not fit.
     bool begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub, size_t lend_cap, bool final_home = false, size_t * borrow_bytes = nullptr, bool defer_streaming = false);
+
+    // [B1-SHX] decided by begin(): shared experts present, overlap enabled and VRAM headroom for the side-stream scratch
+    bool shared_overlap_active() const { return shared_overlap_on; }
+    // raise / reset the CUDA side-stream row bound of backend_gpu; end() is safe to call when begin() did nothing
+    void shared_overlap_begin();
+    void shared_overlap_end();
     // A deferred plan owns real carry/slot storage but has no workers or transfers.
     // Bind one layer only for graph-size measurement, then restore it before starting.
     void reserve_layer_bind(int il);
@@ -490,6 +521,10 @@ private:
     int n_layer = 0;
     int64_t n_embd = 0;
     int64_t n_hc   = 0;
+    int64_t shexp_width = 0;          // widest shared-expert hidden size, 0 = no shared experts
+    bool    shared_overlap_on = false;
+    int64_t shared_overlap_rows = 0;  // row bound handed to the backend by shared_overlap_begin()
+    bool    shared_overlap_set = false;
 
     std::vector<std::string> roles;
     std::vector<size_t>      role_max; // max alloc size per role

@@ -14121,6 +14121,14 @@ private:
                     const int64_t end_tail_spot = n_task - std::min<int64_t>(n_batch, 4);
                     const bool b1_ckpt_in_pass  = !sj_align && ckpt_in_pass_enabled() && ckpt_min_tail >= 0 &&
                             !slot.task->params.warm && eval_cache_end == 0;
+                    // [B1-TAIL] a layer-major call that reaches the prompt end runs the last 4 tokens too instead of
+                    // ending at the end checkpoint, which would stream every offloaded expert once more for them
+                    const bool b1_full_tail = do_checkpoint && !sj_align && n_tokens_prev == 0 && end_tail_spot != end_ub_spot &&
+                            llama_nano_b1_full_tail_sweep(ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt),
+                                    ckpt_reply_on(), slot.need_embd(), slot.task->params.warm, eval_cache_end, n_task - ckpt_call0);
+                    auto full_tail_skip = [&](int64_t pos) {
+                        return b1_full_tail && pos == end_tail_spot && !ckpt_tail_spot(pos);
+                    };
                     if (do_checkpoint && ckpt_in_call_enabled()) {
                         SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d, in_pass %d\n",
                                 ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft(),
@@ -14265,7 +14273,7 @@ private:
                                     batch.ckpt_branch.push_back(hit_kind <= 3);
                                     batch.ckpt_pinned.push_back(hit_kind == 0);
                                     batch.ckpt_reason.push_back(ckpt_plan_names[hit_kind]);
-                                } else if (hit_kind >= 0 || end_or_tail) {
+                                } else if ((hit_kind >= 0 || end_or_tail) && !(hit_kind < 0 && !is_tail && full_tail_skip(pos))) {
                                     break;
                                 }
                             }
@@ -14288,7 +14296,7 @@ private:
                                     if (spot_branch || spot_pinned) {
                                         ckpt_msg_last_msg_loop = std::max(ckpt_msg_last_msg_loop, pos);
                                     }
-                                } else {
+                                } else if (!(std::strcmp(spot_reason, "end") == 0 && full_tail_skip(pos))) {
                                     break;
                                 }
                             }
@@ -14334,7 +14342,7 @@ private:
                                             batch.ckpt_branch.push_back(false);
                                             batch.ckpt_pinned.push_back(false);
                                             batch.ckpt_reason.push_back("end");
-                                        } else {
+                                        } else if (!full_tail_skip(pos)) {
                                             should_break = true;
                                         }
                                         break;

@@ -16484,7 +16484,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (b1->is_group_first(b1_i)) {
                 b1->pass_begin(b1_i);
                 ggml_status st_pre = GGML_STATUS_SUCCESS;
-                if (!b1_run_prefix(mctx.get(), b1_i, st_pre)) {
+                bool prefix_ok = false;
+                {
+                    // [B1-SHX] the side-stream row bound is raised for the prefix graphs only, and reset on every exit
+                    struct shared_overlap_scope {
+                        llama_b1 * b1;
+                        explicit shared_overlap_scope(llama_b1 * b) : b1(b) { b1->shared_overlap_begin(); }
+                        ~shared_overlap_scope() { b1->shared_overlap_end(); }
+                    } shared_overlap_guard(b1.get());
+                    prefix_ok = b1_run_prefix(mctx.get(), b1_i, st_pre);
+                }
+                if (!prefix_ok) {
                     return b1_fail(st_pre);
                 }
             }
