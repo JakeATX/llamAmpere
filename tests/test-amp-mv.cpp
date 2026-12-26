@@ -496,6 +496,12 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "qkv", t, 768, 1000, 0, true, t == GGML_TYPE_Q6_K ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1541, 0, 0, cols });
         }
     }
+    // queries on their way to the attention in the launch of keys and values
+    for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (const auto & r : std::initializer_list<std::array<int, 5>>{ { 8, GGML_ROPE_TYPE_NORMAL, 0, 5, 128 }, { 4, GGML_ROPE_TYPE_NEOX, 1, 17, 0 }, { 16, GGML_ROPE_TYPE_NEOX, 0, 2, 128 }, { 8, GGML_ROPE_TYPE_NORMAL, 0, 100, 0 } }) {
+            out.push_back({ "rows", GGML_TYPE_Q4_K, 1024, r[0], r[1], r[2] != 0, GGML_TYPE_COUNT, 0, 0, 3, r[3], 1, r[4], s });
+        }
+    }
     // the sum with the residual in the launch of the norm behind it, 1 to 8 rows, and 9 to 15 rows on the prompt's norm
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_XS }) {
         for (int64_t cols : { 1, 3, 8, 12 }) {
@@ -687,6 +693,19 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             }
             r[i] = ggml_turbo_wht(cg, wide ? r[i] : ggml_reshape_3d(cg, r[i], 2*D, H/2, T), 0, wide ? 256 : 128, nullptr);
             ggml_build_forward_expand(gf, r[i]);
+        }
+        if (c.mask == 3 && !wide) { // the queries of these tokens, between the products and the cache writes
+            ggml_tensor * q = ggml_mul_mat(cg, weight("wq", c.K, 2*D*H), x);
+            if (c.bias) {
+                q = ggml_add(cg, q, vec("bq", 2*D*H, 0.5f));
+            }
+            q = ggml_reshape_3d(cg, q, D, 2*H, T);
+            if (c.head) {
+                q = ggml_mul(cg, ggml_rms_norm(cg, q, 1e-6f), vec("gq", D, 0.2f, 1.0f));
+            }
+            q = ggml_rope_ext(cg, q, pos, nullptr, D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_build_forward_expand(gf, q);
+            outs = { q };
         }
         for (int i = 0; i < 2; ++i) {
             ggml_tensor * cache = ggml_new_tensor_3d(cw, exact ? GGML_TYPE_F32 : c.cache, D*H, cells, c.streams);
@@ -1121,12 +1140,12 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728 };
+enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456 };
 static int g_engaged = 0, g_seen = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
-        g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+        g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
@@ -1176,7 +1195,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_MT_GROUP", "1", 0);
             setenv("GGML_CUDA_AMP_FA_ACT", "1", 0);
             setenv("GGML_CUDA_AMP_QKN", "1", 0);
-            setenv("GGML_CUDA_AMP_SJP_ROWS", "3", 0);
+            setenv("GGML_CUDA_AMP_SJP_ROWS", "7", 0);
             setenv("GGML_CUDA_AMP_SJP_FUSE", "2", 0);
             setenv("GGML_CUDA_AMP_FA_FEW", "4", 0);
             setenv("GGML_CUDA_AMP_FA_REC", "7", 0);
@@ -1341,6 +1360,11 @@ int main(int argc, char ** argv) {
         const bool heads = c.kind == "heads";
         const bool attention = c.kind == "attn" || c.kind == "kvq" || c.kind == "sj" || c.kind == "sjw";
         const char * names[5] = { c.kind == "rows" ? "k" : c.kind == "layer" ? "o" : heads ? "q" : "y", c.kind == "rows" ? "v" : attention ? "wo" : heads || c.kind == "qkv" ? "k" : "down", heads || c.kind == "qkv" ? "v" : c.head && c.cache == GGML_TYPE_COUNT ? "attn" : "q", "k", "v" };
+        if (c.kind == "rows" && c.mask == 3 && c.hkv != 256) {
+            names[0] = "q";
+            names[1] = "k";
+            names[2] = "v";
+        }
         for (size_t i = 0; i < ref.size(); ++i) {
             std::vector<float> o(ref[i].size()), w(ref[i].size());
             if (fread(o.data(), sizeof(float), o.size(), a) != o.size() || fread(w.data(), sizeof(float), w.size(), b) != w.size()) {
@@ -1422,6 +1446,7 @@ int main(int argc, char ** argv) {
     must(SEEN_ROTATION, "Q, K and V did not run in one launch with the rotation and the cache write", [](const test_def & c) { return c.kind == "layer"; });
     must(SEEN_MT_GROUP, "Q, K and V of a few rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv" && c.cols <= 8; });
     must(SEEN_MTN_GROUP, "Q, K and V of 9 to 32 rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv" && c.cols > 8 && c.gate == GGML_TYPE_COUNT; });
+    must(SEEN_SJ_ROWS_Q, "queries of a few tokens did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.mask == 3; });
     must(SEEN_SUM_NORM, "the sum with the residual did not run in the launch of the norm behind it", [](const test_def & c) { return c.kind == "mlp" && c.bias && c.cols <= 8; });
     must(SEEN_MTN, "no mat-mul of 9 to 32 rows ran on the kernel for them", [](const test_def & c) { return (c.kind == "mv" || c.kind == "mlp") && c.cols > 8 && c.cols <= 32 && (c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_Q5_K || c.type == GGML_TYPE_Q6_K); });
     must(SEEN_MM_IQ4, "no prompt mat-mul of IQ4_XS or IQ4_NL ran on the two-group kernel", [](const test_def & c) { return c.kind == "mv" && c.cols > 256 && (c.type == GGML_TYPE_IQ4_XS || c.type == GGML_TYPE_IQ4_NL); });

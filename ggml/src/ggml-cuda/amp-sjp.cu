@@ -64,19 +64,32 @@ static __global__ void amp_sjp_in_kernel(const amp_sjp_args a) {
     amp_sjp_in<ROWS, AMP_SJP_HEADS>(a, (int) blockIdx.x*AMP_SJP_WARPS + threadIdx.y);
 }
 
-// keys and values of a few tokens, a head per warp
+// keys and values of a few tokens and their queries, a head per warp
 struct amp_sjp_few_args {
-    amp_sjp_args p[2];
-    int          n0; // heads x tokens of p[0]
-    int          n;  // of both
+    amp_sjp_args p[3];
+    int          n0, n1; // heads x tokens of p[0], of p[0] and p[1]
+    int          n;      // of all
 };
 
 __launch_bounds__(32*AMP_SJP_WARPS)
 static __global__ void amp_sjp_few_kernel(const amp_sjp_few_args a) {
     const int item = (int) blockIdx.x*AMP_SJP_WARPS + threadIdx.y;
-    if (item < a.n) {
+    if (item < a.n1) {
         const int second = item >= a.n0;
         amp_sjp_in<true, 1>(a.p[second], second ? item - a.n0 : item);
+    } else if (item < a.n) { // a query stays in the order of its input, the launch that reads the cache applies the rotation of the cache
+        const amp_sjp_args & q = a.p[2];
+        const int lane = threadIdx.x, tok = (item - a.n1)/q.H, h = (item - a.n1) - tok*q.H;
+        const size_t at = (size_t) tok*q.H*128;
+        const amp_sjp_lane l(q, lane);
+        const float4 v = amp_sjp_head<false>(q, l, amp_sjp_angles(q, l, tok, lane), q.x + at, h, lane);
+        float * y = q.y + at + h*128;
+        if (l.apart) {
+            *(float2 *) (y + 2*lane)      = make_float2(v.x, v.y);
+            *(float2 *) (y + 64 + 2*lane) = make_float2(v.z, v.w);
+        } else {
+            *(float4 *) (y + 4*lane) = v;
+        }
     }
 }
 
@@ -189,6 +202,14 @@ bool ggml_cuda_amp_sjp_rows_on(const int device, const int64_t T) {
     return (T >= 128 ? bits & 1 : T > 1 && (bits & 2)) && ggml_cuda_amp_sjp_on(device);
 }
 
+bool ggml_cuda_amp_sjp_rows_query() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS");
+        return e && (atoi(e) & 4);
+    }();
+    return on;
+}
+
 bool ggml_cuda_amp_sjp_norm_on(const int device, const int64_t T) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_NORM");
@@ -221,9 +242,37 @@ static bool amp_sjp_rows_fits(const ggml_backend_cuda_context & ctx, const ggml_
     return true;
 }
 
+// the queries of the same tokens: run.store is their ROPE node, its result may lie on its input
+static bool amp_sjp_query_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows & run) {
+    const ggml_tensor * y = run.store, * x = run.x, * b = run.bias;
+    if (run.rope != y || y->type != GGML_TYPE_F32 || !ggml_is_contiguous(y) || ggml_nelements(y) != (int64_t) 128*run.H*run.T || !amp_sjp_rope_fits(y, run.T) ||
+            x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x) != ggml_nelements(y) || (run.gamma && !amp_sjp_gamma_fits(run.gamma)) ||
+            (b && (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || b->ne[0] != 128*run.H || ggml_nrows(b) != 1)) ||
+            ((uintptr_t) x->data | (uintptr_t) y->data | (uintptr_t) (b ? b->data : nullptr) | (uintptr_t) (run.gamma ? run.gamma->data : nullptr)) % 16 != 0) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, b, run.gamma, (const ggml_tensor *) y->src[1], (const ggml_tensor *) y->src[2], y }) {
+        if (t != nullptr && ggml_cuda_q8p_buffer_device((t->view_src ? t->view_src : t)->buffer) != ctx.device) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static amp_sjp_args amp_sjp_rows_args(const ggml_cuda_amp_sjp_rows & run) {
     const ggml_tensor * s = run.store;
     amp_sjp_args a{};
+    if (s->op == GGML_OP_ROPE) {
+        a.y     = (float *) s->data;
+        a.x     = (const float *) run.x->data;
+        a.bias  = run.bias ? (const float *) run.bias->data : nullptr;
+        a.H     = run.H;
+        a.T     = run.T;
+        a.gamma = run.gamma ? (const float *) run.gamma->data : nullptr;
+        a.eps   = run.eps;
+        amp_sjp_set_rope(a, run.rope);
+        return a;
+    }
     a.x        = (const float *) run.x->data;
     a.bias     = run.bias ? (const float *) run.bias->data : nullptr;
     a.H        = run.H;
@@ -238,8 +287,11 @@ static amp_sjp_args amp_sjp_rows_args(const ggml_cuda_amp_sjp_rows & run) {
     return a;
 }
 
-bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, const int n) {
+bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, const int n, const ggml_cuda_amp_sjp_rows * query) {
     const int T = run[0].T;
+    if (query && (T >= 128 || query->T != T || !amp_sjp_query_fits(ctx, *query))) {
+        return false;
+    }
     for (int i = 0; i < n; ++i) {
         if (run[i].T != T || !amp_sjp_rows_fits(ctx, run[i])) {
             return false;
@@ -252,14 +304,23 @@ bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda
     } else {
         amp_sjp_few_args a{};
         a.p[0] = amp_sjp_rows_args(run[0]);
-        a.n    = a.n0 = run[0].H*T;
+        a.n1   = a.n0 = run[0].H*T;
         if (n == 2) {
             a.p[1] = amp_sjp_rows_args(run[1]);
-            a.n   += run[1].H*T;
+            a.n1  += run[1].H*T;
+        }
+        a.n = a.n1;
+        if (query) {
+            a.p[2] = amp_sjp_rows_args(*query);
+            a.n   += query->H*T;
         }
         ggml_cuda_kernel_launch(amp_sjp_few_kernel, amp_sjp_lp(a.n, ctx.stream()), a);
     }
     CUDA_CHECK(cudaGetLastError());
+    static std::atomic_flag logged_q = ATOMIC_FLAG_INIT;
+    if (query && !logged_q.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_SJP_ROWS_Q] the launch of keys and values also takes the norm and the rotation of the queries (first: %d heads, %d tokens)\n", query->H, T);
+    }
     static std::atomic_flag logged[3] = {}; // prompts, one of the two alone, both
     if (!logged[T < 128 ? n : 0].test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_SJP_ROWS] %s into an SJ-KVaRN 4/4 cache in one launch%s (first: %d heads, %d tokens, bias %d, norm %d, rope %d, %s rows); "

@@ -78,7 +78,8 @@ static __device__ __forceinline__ amp_sjp_angle amp_sjp_angles(const amp_sjp_row
     return r;
 }
 
-// head h of a token whose heads start at x. The lane gets values 2l, 2l + 1, 64 + 2l, 65 + 2l if l.apart, else 4l to 4l + 3
+// head h of a token whose heads start at x. The lane gets values 2l, 2l + 1, 64 + 2l, 65 + 2l if l.apart, else 4l to 4l + 3. CACHE = false: without the rotation of the cache
+template <bool CACHE = true>
 static __device__ __forceinline__ float4 amp_sjp_head(const amp_sjp_row & a, const amp_sjp_lane & l, const amp_sjp_angle & r, const float * x, const int h, const int lane) {
     float4 v = amp_sjp_get(x + h*128, l.apart, lane);
     if (a.bias) {
@@ -91,10 +92,10 @@ static __device__ __forceinline__ float4 amp_sjp_head(const amp_sjp_row & a, con
     }
     if (l.apart) { // pairs (x, z) and (y, w)
         v = make_float4(v.x*r.c[0] - v.z*r.s[0], v.y*r.c[1] - v.w*r.s[1], v.x*r.s[0] + v.z*r.c[0], v.y*r.s[1] + v.w*r.c[1]);
-        return amp_sjp_rotate_apart(v, lane);
+        return CACHE ? amp_sjp_rotate_apart(v, lane) : v;
     }
     if (a.mode == 0) { // pairs (x, y) and (z, w)
         v = make_float4(v.x*r.c[0] - v.y*r.s[0], v.x*r.s[0] + v.y*r.c[0], v.z*r.c[1] - v.w*r.s[1], v.z*r.s[1] + v.w*r.c[1]);
     }
-    return amp_rotate<0>(v, lane);
+    return CACHE ? amp_rotate<0>(v, lane) : v;
 }
