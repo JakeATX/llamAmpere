@@ -565,6 +565,7 @@ struct llama_kv_tier_step_in {
     uint32_t n_layers                    = 1; // tiered layers on this physical card (for R4-H4 page-aligned shrink)
     int64_t  vmm_page_bytes              = 2ll << 20; // physical VMM page granularity (2 MiB)
     bool     in_place_codec              = false; // true for 128-cell low-bit (seals go directly to host_dev in Stage 2)
+    bool     late_cutover                = false; // LLAMA_KV_TIER_LATE_CUTOVER: leave Stage 1 only when its next step no longer fits
 
     // Sparsity / floor / multi-user policy
     int64_t  sinks_cells                 = 128;
@@ -1440,9 +1441,18 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const bool ceiling_exceeded = ceiling_active && (in.hot_ceiling_cells > 0) &&
                                       (proj_records > 0) &&
                                       (proj_records > in.hot_ceiling_cells / int64_t(record_cells));
-        const bool proactive = proactive_growth || proactive_peak || ceiling_exceeded;
+        // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in, default off): Stage 1 keeps every cell on the card at full speed, so
+        // leave it only when its next growth step no longer fits (or an explicit hot ceiling is crossed), not as soon
+        // as a full cutover plan stops fitting the headroom (its peak may borrow half of the reserve, see the cutover
+        // admission in llama-kv-tier.cpp), and never stay below the hard reserve itself: external pressure that takes
+        // free VRAM under the reserve still starts the cutover even with no growth pending. Off: the early trigger.
+        const bool stage1_step_fits = in.late_cutover && (in.free_vram_bytes >= eff_reserve) &&
+                                      (in.next_vmm_growth_bytes <= headroom);
+        const bool proactive = ceiling_exceeded || ((proactive_growth || proactive_peak) && !stage1_step_fits);
 
-        if (!reactive && !proactive) {
+        // With the late cutover a transient dip below the trigger (prompt reading) does not end Stage 1 while no growth
+        // is needed or the next growth step still fits. Off: stage1_step_fits is false and this is the old rule.
+        if ((!reactive || stage1_step_fits) && !proactive) {
             out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
             out.action     = LLAMA_KV_TIER_ACT_NONE;
             out.why        = "Stage 1 full-VRAM: headroom above cutover hysteresis";
@@ -1561,6 +1571,14 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
 // Final Pass-2 cutover admission check (M3-R3): verifies transient cutover peak fits inside live VRAM headroom
 // (trimming staging first via reest_no_stage if possible), then re-validates final mirror-inclusive pinned host RAM
 // against the 5 GiB host floor.
+// The part of the hard reserve the one-time cutover peak may borrow. The peak (pooled metadata, record metadata,
+// staging, head VMM growth) is allocated while Stage 1 still holds its pages, and the Stage 1 pages it overlaps are
+// released when they are repacked; the steady-state hot pool is still sized against the whole reserve
+// (compute_target_pool), so after the cutover free VRAM is back above the reserve.
+static inline int64_t llama_kv_tier_cutover_peak_borrow(int64_t eff_reserve_bytes) {
+    return std::max<int64_t>(0, eff_reserve_bytes) / 2;
+}
+
 template <typename ReestFn>
 static inline void llama_kv_tier_finalize_peak_admission(
         llama_kv_tier_step_out & dec,
@@ -1569,11 +1587,14 @@ static inline void llama_kv_tier_finalize_peak_admission(
         int64_t host_avail_bytes,
         int64_t host_pinned_inflight_bytes,
         int64_t host_floor_bytes,
-        ReestFn && reest_no_stage) {
+        ReestFn && reest_no_stage,
+        int64_t peak_reserve_borrow_bytes = 0) {
     if (dec.action != LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
         return;
     }
-    const int64_t raw_free_headroom = std::max<int64_t>(0, free_vram_bytes - dec.eff_reserve_bytes);
+    const int64_t borrow = std::min<int64_t>(std::max<int64_t>(0, peak_reserve_borrow_bytes),
+                                             std::max<int64_t>(0, dec.eff_reserve_bytes));
+    const int64_t raw_free_headroom = std::max<int64_t>(0, free_vram_bytes - (dec.eff_reserve_bytes - borrow));
     if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
         // Trim staging buffer so transient cutover peak fits cleanly within headroom!
         dec.stage_units = 0;
@@ -1615,6 +1636,7 @@ struct llama_kv_tier_config {
     int64_t  host_floor_mib   = 5120;  // LLAMA_KV_TIER_HOST_FLOOR_MIB (default 5 GiB)
     bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
+    bool     late_cutover     = false; // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in): leave Stage 1 late, see llama_kv_tier_step
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
 
@@ -1722,14 +1744,21 @@ static inline bool llama_kv_tier_auto_needs_tier(
 static inline bool llama_kv_tier_stage3_should_shrink(
         int64_t  free_vram_bytes,
         int64_t  eff_reserve_bytes,
-        uint32_t & pressure_streak) {
+        uint32_t & pressure_streak,
+        bool     late_cutover = false) {
     if (free_vram_bytes < 0 || eff_reserve_bytes <= 0 || free_vram_bytes >= eff_reserve_bytes) {
         pressure_streak = 0;
         return false;
     }
     const int64_t deficit = eff_reserve_bytes - free_vram_bytes;
     ++pressure_streak;
-    if (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u) {
+    // LLAMA_KV_TIER_LATE_CUTOVER: shrink only on a real shortage (prompt reading takes VRAM for a while and gives it
+    // back, and the late Stage 1 rides those dips without dropping cells, so Stage 3 does the same unless free VRAM
+    // falls below an eighth of the reserve). Off: the debounced rule.
+    const bool shrink = late_cutover
+            ? (free_vram_bytes < eff_reserve_bytes / 8)
+            : (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u);
+    if (shrink) {
         pressure_streak = 0;
         return true;
     }
@@ -1942,6 +1971,9 @@ public:
     // Test hook: configure per-entry ceiling/floor and optional host/VRAM overrides (INT64_MIN = live probe).
     void set_test_overrides(int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override = INT64_MIN,
             bool ceiling_explicit = true, int64_t free_vram_override = INT64_MIN);
+    // TEST-ONLY: -1 = LLAMA_KV_TIER_LATE_CUTOVER from the environment, 0/1 = off/on for this runtime
+    void set_test_late_cutover(int v) { late_cutover_test_ = v; }
+    bool late_cutover_on() const;
 
     static void pause_push();
     static void pause_pop();
@@ -1951,4 +1983,5 @@ private:
     std::vector<entry> entries;
     int64_t            host_avail_override_ = INT64_MIN;
     int64_t            free_vram_override_  = INT64_MIN;
+    int                late_cutover_test_   = -1;
 };
