@@ -22466,6 +22466,12 @@ static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_op
             continue;
         }
         const ggml_tensor * q = ggml_cuda_amp_sj_root(m.prompt.fa ? m.prompt.x : m.run.q);
+        const auto keep = [&](const ggml_tensor * t) {
+            t = ggml_cuda_amp_sj_root(t);
+            if (params != nullptr && params->add_alloc_dep != nullptr && t != nullptr && t->buffer == nullptr) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), cgraph->nodes[last]);
+            }
+        };
         bool ok = true, attended = false;
         std::vector<ggml_tensor *> a, b;
         for (int i = first; i <= last; ++i) {
@@ -22482,8 +22488,11 @@ static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_op
         }
         a.insert(a.end(), b.begin(), b.end());
         std::copy(a.begin(), a.end(), cgraph->nodes + first);
-        if (params != nullptr && params->add_alloc_dep != nullptr) {
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(q), cgraph->nodes[last]);
+        keep(q);
+        for (int64_t s = 0; m.prompt.fa == nullptr && s < m.run.users; ++s) { // the launch still reads mask and descriptor while its first blocks write the result
+            for (int k = 1; k < GGML_MAX_SRC; ++k) {
+                keep(m.run.fa[s]->src[k]);
+            }
         }
     }
 }
@@ -22520,6 +22529,14 @@ static int ggml_cuda_try_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cgra
             !(m.prompt.fa ? ggml_cuda_amp_sjp_fits(ctx, m.prompt) : ggml_cuda_amp_sj_fits(ctx, m.run)) ||
             ink_overlap(m.run.dst, m.prompt.fa ? m.prompt.x : m.run.q)) {
         return 0;
+    }
+    for (int64_t s = 0; m.prompt.fa == nullptr && s < m.run.users; ++s) { // see keep() in ggml_cuda_amp_sj_reorder
+        for (int k = 1; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * r = m.run.fa[s]->src[k];
+            if (r != nullptr && ink_overlap(m.run.dst, r)) {
+                return 0;
+            }
+        }
     }
     for (int k = i; k <= last; ++k) {
         if ((!mine[k - i] && !ggml_cuda_is_view_or_noop(cgraph->nodes[k])) || (mine[k - i] && (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
