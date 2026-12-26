@@ -1545,10 +1545,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             (!can_ampere_topk || split_mode >= 2) &&
             (split_mode >= 2 || !ggml_cuda_top_k_tiled_fits(ncols, k) || ggml_cuda_top_k_thr_default())) {
         // [FTK] same list as the split path (same keys, descending), one register pass per tile instead of a tile sort
-        // Against the threshold path below (RTX 3090, 151,936 to 248,320 columns): k 64 18 against 36 us for one row, 79 against 189 for 32
+        // Against the threshold path below (RTX 3090): k 64, 151,936 to 248,320 columns, 18 against 36 us for one row, 79 against 189 for 32; k 1 to 40, 200,000 columns,
+        // 11.5 to 13.0 against 22.5 to 24.7 for one row, 33 to 35 against 75 to 79 for 16
         static const int fast_min_k = [] {
             const char * e = getenv("GGML_CUDA_FAST_TOPK_MIN_K"); // from which k on, where both can run
-            return e && *e ? atoi(e) : 41;
+            return e && *e ? atoi(e) : 1;
         }();
         if (split_mode == 1 && (!ggml_cuda_top_k_thr_enabled() || (ggml_cuda_top_k_thr_default() && k >= fast_min_k)) &&
                 ggml_cuda_fast_topk_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
