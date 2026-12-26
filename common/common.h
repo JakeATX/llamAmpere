@@ -778,6 +778,7 @@ struct common_params {
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
     bool    n_parallel_explicit   = false; // true if -np/--parallel was passed on the command line
+    std::string sj_kvarn_logged;             // the model the SJ-KVaRN default was last logged for
     bool    sj_kvarn_default       = false; // SJ-KVaRN was taken by default, not asked for: F16 if KV ends up on the CPU
     bool    kv_default_plain       = false; // this tool measures logits or has no decode loop: keep the plain F16 default
     bool    kv_cache_type_explicit = false; // true if -ctk/-ctv or --sjkvarn-bits-* was explicitly set

@@ -598,7 +598,9 @@ static void common_ink_kv44_default(common_params & params) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             cuda = cuda || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "CUDA";
         }
-        if (ggml_defaults_legacy()) {
+        // legacy = what this engine did before SJ-KVaRN became general: Gemma 4 31B at one slot already had it
+        if (ggml_defaults_legacy() && !(info.arch == "gemma4" && info.head_k == 512 && info.head_v == 512 &&
+                common_gemma4_one_slot_default(params))) {
             return;
         } else if (params.kv_default_plain || params.embedding) {
             return;
@@ -611,9 +613,8 @@ static void common_ink_kv44_default(common_params & params) {
     if (why.empty() && !inkling) {
         why = common_sjkvarn_unfit_reason(params.model.path);
     }
-    static std::string logged; // the default is applied from two places
-    const bool say = logged != params.model.path;
-    logged = params.model.path;
+    const bool say = params.sj_kvarn_logged != params.model.path; // the default is applied from two places
+    params.sj_kvarn_logged = params.model.path;
     if (!why.empty()) {
         if (say) {
             LOG_INF("%s: F16 KV cache: SJ-KVaRN 4/4 does not fit (%s)\n", __func__, why.c_str());
@@ -621,7 +622,7 @@ static void common_ink_kv44_default(common_params & params) {
         return;
     }
     params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
-    params.sj_kvarn_default = !prior && info.arch != "nemochonk" && !kv44_explicit_on;
+    params.sj_kvarn_default = !prior && info.arch != "nemochonk" && !kv44_explicit_on && !ggml_defaults_legacy();
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && !inkling) {
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }

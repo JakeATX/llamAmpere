@@ -3811,6 +3811,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // SJ-KVaRN by default only while every KV layer is on a GPU: the CPU attention of that cache is many times slower than
     // F16's. A partial layout (asked for with -ngl, or left by the fit after the steps above) is fitted again with the F16
     // cache; ubatch and drafter stay as these steps settled them.
+    // No layer-count comparison: per CPU layer SJ cost 20x F16 on replies (73 vs 3.6 ms) and 5x on prompts, growing with depth.
     if (params.sj_kvarn_default) {
         const uint32_t n_layer = common_get_gguf_info(params.model.path).n_layer;
         if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, n_layer)) {
