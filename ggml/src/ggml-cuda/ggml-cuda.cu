@@ -5320,7 +5320,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 // 2 = on for every width it supports, PARW included; draft = mode 1 restricted to DFlash/DSpine draft and KV-inject
 // graphs (target model weights stay untouched so target logits remain bit-identical); draftx = bit-exact row-parallel
 // Q4_K/Q6_K MMQ restricted to DFlash/DSpine draft/inject graphs on widths baseline routes to MMQ (matches regular MMQ
-// to 0 ULP, leaving n<=4 on MMVQ); 0 or LLAMA_DEFAULTS=legacy = off (the pre-merge routes). Not set: Ampere, target and draft graphs,
+// to 0 ULP, leaving n<=4 on MMVQ), target graphs keep the not-set default; 0 or LLAMA_DEFAULTS=legacy = off (the pre-merge routes). Not set: Ampere, target and draft graphs,
 // the types and widths of ggml_cuda_mmq_few_default, where neither the fork's own kernels nor amp-mt / amp-mq8 are faster.
 // GGML_CUDA_MMQ_EXACT: 0 (default) = off; 1 = bit-exact row-parallel Q4_K/Q6_K MMQ on ROUTE_MMQ (e.g. target output.weight
 // at n=5..8); 2 = same plus on-GPU bit-exact self-check against regular MMQ (traps on any 1-bit mismatch).
@@ -5508,18 +5508,23 @@ static int64_t ggml_cuda_mmq_few_from(const ggml_tensor * w, const bool glu) {
 // GGML_CUDA_MMQ_FEW not set: few-row MMQ for the types and widths where it is faster than the route below (RTX 3090 Ti, 18944 x 3584,
 // 3584 x 18944 and 3584 x 3584, widths 3 to 32). Decided at the launch: planners that ask for the route see no change.
 static bool ggml_cuda_mmq_few_default(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const bool glu = false) {
-    static const bool on = [] {
+    static const int on = [] { // 2: draftx, which is about draft graphs only
         const char * e = getenv("GGML_CUDA_MMQ_FEW");
-        return (e == nullptr || *e == '\0') && !ggml_defaults_legacy();
+        return ggml_defaults_legacy() ? 0 : e == nullptr || *e == '\0' ? 1 : strcmp(e, "draftx") == 0 ? 2 : 0;
     }();
     const int     cc = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t n  = src1->ne[1];
-    if (!on || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || ctx.scratch_borrowed || ggml_cuda_mmq_exact_mode() != 0 ||
+    if (on == 0 || (on == 2 && g_cuda_graph_is_draft) || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 800 || cc >= 890 || ctx.scratch_borrowed || ggml_cuda_mmq_exact_mode() != 0 ||
             n > (src0->ne[0] > 8192 ? 16 : 24) || !ggml_cuda_amp_plain_weight(src0)) {
         return false;
     }
-    // [G15 VERIFY-MMA / DRAFT-MMA] on or switched off by hand: ggml_cuda_mmq_few_takes has decided
-    if (g_cuda_graph_is_draft ? g15_draft_mma_on() : g15_verify_mma_on()) {
+    // [G15 VERIFY-MMA / DRAFT-MMA] on or switched off by hand: ggml_cuda_mmq_few_takes has decided, but above its cap of 16 columns
+    // (LLAMA_G15_FEW_MAX not set) this default still applies
+    static const bool g15_few_max_set = [] {
+        const char * e = getenv("LLAMA_G15_FEW_MAX");
+        return e != nullptr && *e != '\0';
+    }();
+    if ((g_cuda_graph_is_draft ? g15_draft_mma_on() : g15_verify_mma_on()) && (n <= 16 || g15_few_max_set)) {
         return false;
     }
     if (const char * e = getenv(g_cuda_graph_is_draft ? "LLAMA_G15_DRAFT_MMA" : "LLAMA_G15_VERIFY_MMA"); e != nullptr && strcmp(e, "0") == 0) {
@@ -5584,7 +5589,7 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
             ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override());
     }
     if (mode == 4) {
-        return g_cuda_graph_is_draft &&
+        return g_cuda_graph_is_draft && // target graphs: ggml_cuda_mmq_few_default
             !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
             ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts =*/ 0) &&
             ggml_cuda_should_use_mmq_few_exact(src0, src1, dst, cc);

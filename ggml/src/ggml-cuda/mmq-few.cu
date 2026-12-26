@@ -877,7 +877,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
 }
 
 // [G15 WIDE] the widest batch the G15 gate sends to the few-row kernel: LLAMA_G15_FEW_MAX=16 (default), 24 or 32.
-// Several slots verifying at once (2u/4u spec decode) bring 17..32 rows; above the cap they take the tiled MMQ.
+// Several slots verifying at once (2u/4u spec decode) bring 17..32 rows; above the cap they take the not-set default (ggml_cuda_mmq_few_default, up to 24) when LLAMA_G15_FEW_MAX is not set, else the tiled MMQ.
 static int g15_few_max_ncols() {
     static const int v = [] {
         const char * e = getenv("LLAMA_G15_FEW_MAX");
