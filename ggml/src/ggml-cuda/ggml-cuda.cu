@@ -10,6 +10,7 @@
 #include "amp-q8s.cuh"
 #include "ggml-inksj.h"
 #include "amp-sj.cuh"
+#include "poison-smem.cuh"
 #include "amp-gated.cuh"
 #include "amp-norm.cuh"
 #include "amp-fa.cuh"
@@ -27796,6 +27797,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 ggml_tensor * node = cgraph->nodes[i];
                 if (i >= demand_join) {
                     finish_demand();
+                }
+                if (ggml_cuda_poison_smem_on() && !ggml_cuda_is_view_or_noop(node)) {
+                    ggml_cuda_poison_smem(*cuda_ctx);
                 }
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
