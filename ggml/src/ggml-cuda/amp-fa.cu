@@ -279,12 +279,20 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
     return amp_fa_on(ggml_cuda_info().devices[device].cc);
 }
 
-bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T) {
-    static const int which = [] {
+static int amp_fa_rec_mode() {
+    static const int value = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_REC"); // off until measured
         return e && *e && !ggml_defaults_legacy() ? atoi(e) : 0;
     }();
-    return (which & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
+    return value;
+}
+
+bool ggml_cuda_amp_fa_raw_on() {
+    return (amp_fa_rec_mode() & 8) != 0;
+}
+
+bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T) {
+    return (amp_fa_rec_mode() & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
 }
 
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj, const ggml_cuda_amp_fa_records * rec) {
@@ -364,6 +372,15 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
         a.in    = sj ? *sj : amp_sjp_row{};
         a.body  = rec ? rec->body : nullptr;
         a.desc  = rec ? rec->desc : nullptr;
+        if (rec && rec->k) {
+            a.raw   = true;
+            a.K     = rec->k;
+            a.V     = rec->v;
+            a.k_nb1 = rec->k_row;
+            a.k_nb2 = rec->k_head;
+            a.v_nb1 = rec->v_row;
+            a.v_nb2 = rec->v_head;
+        }
         const amp_fa_mask m = { M, s };
         if (i8) {
             D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);
