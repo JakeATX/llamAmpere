@@ -584,13 +584,13 @@ static bool fq8_al(const void * ptr, const int64_t a, const int64_t b, const int
 
 } // namespace
 
-bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool ggml_cuda_fattn_q8_tc_takes(const int device, const ggml_tensor * dst) {
     if (!fq8_enabled()) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int cc = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc) ||
-            (size_t) fq8_layout<256, 4, false>::SMEM > ggml_cuda_info().devices[ctx.device].smpbo) {
+            (size_t) fq8_layout<256, 4, false>::SMEM > ggml_cuda_info().devices[device].smpbo) {
         return false;
     }
     if (ggml_flash_attn_ext_get_lse(dst) != nullptr || ggml_flash_attn_ext_is_inkrel(dst)) {
@@ -638,10 +638,8 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (dst->ne[0] != D || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] || dst->ne[3] != Q->ne[3]) {
         return false;
     }
-    float scale, max_bias, softcap;
-    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
+    float max_bias;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
     if (max_bias != 0.0f) {
         return false;
     }
@@ -652,14 +650,8 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (D == 256 && Q->ne[1] > 2 && Q->ne[1] <= 4 && g64*Q->ne[1] > 16 && K->ne[1] > 4096) {
         return false; // the vector kernel takes four tokens in one pass and wins here, 410 against 504 us at 98K cells and 4 KV heads x 6 on a stock RTX 3090
     }
-    const int T    = (int) Q->ne[1];
-    const int H    = (int) Q->ne[2];
-    const int Hkv  = (int) K->ne[2];
-    const int S    = (int) Q->ne[3];
-    const int g    = (int) g64;
-    const int n_kv = (int) K->ne[1];
-    if (mask->ne[0] < n_kv || mask->ne[1] < T || mask->ne[2] < 1 || mask->ne[3] < 1 ||
-            H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
+    if (mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] || mask->ne[2] < 1 || mask->ne[3] < 1 ||
+            Q->ne[2] % mask->ne[2] != 0 || Q->ne[3] % mask->ne[3] != 0) {
         return false;
     }
     const uintptr_t kv_al = D == 256 ? 16 : 8; // the rows of a head of 256 leave the memory 16 bytes at a time
@@ -670,6 +662,29 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             mask->nb[0] != sizeof(half)) {
         return false;
     }
+    return true;
+}
+
+bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!ggml_cuda_fattn_q8_tc_takes(ctx.device, dst)) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * snk  = dst->src[4];
+    float scale, softcap;
+    memcpy(&scale,   (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const bool    is_q4 = K->type == GGML_TYPE_Q4_0;
+    const int64_t D     = Q->ne[0];
+    const int T    = (int) Q->ne[1];
+    const int H    = (int) Q->ne[2];
+    const int Hkv  = (int) K->ne[2];
+    const int S    = (int) Q->ne[3];
+    const int g    = H/Hkv;
+    const int n_kv = (int) K->ne[1];
 
     fq8_params p{};
     p.Q = (const char *) Q->data;    p.nbq1 = Q->nb[1];    p.nbq2 = Q->nb[2];    p.nbq3 = Q->nb[3];
