@@ -173,7 +173,7 @@ static bool amp_sj_wide_many(const ggml_tensor * fa) {
 }
 
 bool ggml_cuda_amp_sj_wide_on(const int device) {
-    return amp_sj_wide_mode() != 0 && ggml_cuda_amp_sj_on(device);
+    return (amp_sj_wide_mode() & 31) != 0 && ggml_cuda_amp_sj_on(device);
 }
 
 // One query per head (or up to 8, each with its row of the mask) on an SJ-KVaRN 4/4 cache of 256- or 512-wide heads, whose node rotates queries and results itself

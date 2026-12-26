@@ -1,5 +1,6 @@
 // See amp-sj.cuh
 #include "amp-sj-kernel.cuh"
+#include "amp-sj-many.cuh"
 #include "amp-rot.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
@@ -183,8 +184,9 @@ static bool amp_sj_user_fits(const ggml_backend_cuda_context & ctx, const ggml_c
     }
     const int64_t H = run.H, T = run.T, P = k->ne[2], Hkv = 2*P;
     const bool    q8 = k->type == GGML_TYPE_Q8_0;
+    const int64_t rows = run.users == 1 && q8 && ggml_cuda_amp_sj_many_pairs() ? 128 : 8; // that one KV head may have
     if ((!q8 && k->type != GGML_TYPE_F16) || v->type != k->type || k->ne[0] != 2*AMP_SJ_D || v->ne[0] != 2*AMP_SJ_D || k->ne[3] != 1 || v->ne[3] != 1 ||
-            v->ne[2] != P || v->ne[1] != k->ne[1] || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != k->nb[0] || H % Hkv != 0 || H/Hkv*T > 8 ||
+            v->ne[2] != P || v->ne[1] != k->ne[1] || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != k->nb[0] || H % Hkv != 0 || H/Hkv*T > rows ||
             run.users*Hkv > AMP_SJ_MAX_HKV || m->type != GGML_TYPE_F16 || m->ne[0] < n_kv || m->ne[1] < T || m->ne[2] != 1 || m->ne[3] != 1 || m->nb[0] != sizeof(half) ||
             q->type != GGML_TYPE_F32 || q->nb[0] != sizeof(float) || run.dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(run.dst) ||
             body->type != GGML_TYPE_I8 || !ggml_is_contiguous(body) || desc->type != GGML_TYPE_I32 || desc->ne[1] != 1) {
@@ -269,14 +271,18 @@ void ggml_cuda_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_ru
     a.r    = (int) (a.gqa*run.T);
     a.heads = (int) run.H;
     memcpy(&a.scale, fa->op_params, sizeof(float));
+    a.act        = act;
+    a.act_stride = act_stride;
+    a.pf         = pf;
+    if (a.r > 8) {
+        ggml_cuda_amp_sj_many(ctx, a, AMP_SJ_D);
+        return;
+    }
     static const int per_card = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_BLOCKS"); return e && *e ? std::max(atoi(e), 1) : 64; }();
     static const int ring     = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_RING");   return e && *e ? std::max(atoi(e), 1) : 0;  }();
     const int heads = a.hkv*(int) run.users;
     a.blocks    = std::min(std::max((per_card + heads/2)/heads, 2), AMP_ATTN_BLOCKS);
     a.ring_cost = ring ? ring : (q8 ? 5 : 8);
-    a.act        = act;
-    a.act_stride = act_stride;
-    a.pf         = pf;
     a.count      = ggml_cuda_amp_attn_counters(ctx);
     ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) heads*a.blocks*8*(AMP_SJ_D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();

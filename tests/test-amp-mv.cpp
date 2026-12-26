@@ -382,6 +382,11 @@ static std::vector<test_def> all_cases() {
             { 4, 8, 60, 300, 1, 2, 512 }, { 4, 8, 25, 640, 0, 3, 512 }, { 1, 4, 90, 900, 1, 5, 512 }, { 2, 6, 12, 77, 0, 6, 512 }, { 4, 8, 180, 1500, 1, 8, 512 }, { 4, 8, 0, 200, 0, 8, 512 }, { 4, 6, 240, 640, 0, 4, 256 }, { 4, 8, 12, 500, 1, 7, 512 } }) {
         out.push_back({ "sjw", GGML_TYPE_Q8_0, s[2], s[3], 0, false, s[4] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], m++ % 3, s[5], 1, s[6] == 512 ? 512 : 0 });
     }
+    // and with pairs of 128-wide heads, 9 to 128 query rows per KV head
+    for (const auto & s : { std::array<int, 6>{ 4, 7, 4, 60, 300, 1 }, { 4, 7, 2, 180, 900, 1 }, { 2, 16, 8, 60, 400, 0 }, { 2, 16, 3, 7, 77, 1 }, { 4, 8, 5, 25, 640, 0 }, { 8, 4, 6, 12, 130, 1 }, { 2, 12, 8, 0, 200, 1 },
+            { 4, 7, 7, 90, 1500, 0 }, { 24, 3, 5, 3, 300, 1 } }) {
+        out.push_back({ "sj", GGML_TYPE_Q8_0, s[3], s[4], 0, false, s[5] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], m++ % 3, s[2] });
+    }
     return out;
 }
 
@@ -981,14 +986,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536 };
+enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072 };
 static int g_engaged = 0, g_seen = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? SEEN_SJ_ROWS : 0);
+                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? SEEN_SJ_ROWS : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -1035,7 +1040,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_FA_ACT", "1", 0);
             setenv("GGML_CUDA_AMP_QKN", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_ROWS", "1", 0);
-            setenv("GGML_CUDA_AMP_SJ_WIDE", "31", 0);
+            setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
             setenv("GGML_CUDA_AMP_NORM", "3", 0);
@@ -1260,6 +1265,9 @@ int main(int argc, char ** argv) {
     must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8; });
     must(SEEN_SJ_WIDE, "a decode step on an SJ-KVaRN cache of 256-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "sjw" && c.cols == 1; });
     must(SEEN_SJ_MANY, "a decode step of several tokens on an SJ-KVaRN cache of 256- or 512-wide heads did not run with one read of the cache", [](const test_def & c) { return c.kind == "sjw" && c.cols > 1; });
+    must(SEEN_SJ_PAIRS, "a decode step of several tokens on an SJ-KVaRN cache of paired heads did not run with one read of the cache", [](const test_def & c) {
+        return c.kind == "sj" && c.type == GGML_TYPE_Q8_0 && c.cols <= 8 && c.streams == 1 && c.r*c.cols > 8;
+    });
     must(SEEN_GATED, "norm, gate and the 8-bit rows of the output projection did not run in one launch", [](const test_def & c) { return c.kind == "gated" && c.cols <= 8; });
     must(SEEN_SJ_PROMPT, "a prompt on an SJ-KVaRN cache did not run with one launch on either side of the attention", [](const test_def & c) { return c.kind == "sj" && c.cols >= 128; });
     must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
