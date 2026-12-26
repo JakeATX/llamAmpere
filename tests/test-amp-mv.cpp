@@ -13,14 +13,21 @@
 //         With a gate type: also o = Wo y, whose activation the attention launch writes
 //   moe   norm, F32 router with softmax and top 8 of hkv experts, GLU experts, weighted sum + residual; `gate` is the type of the down
 //         projection. Judged like layer: the activation is quantized twice
+//   heads a prompt's Q and K: RMS norm over heads of `head` values, rotation (mask 1: YaRN, 2: frequency factors), cache writes of K and V (amp-qkp.cuh)
+//   sj    a decode step of `cols` tokens on an SJ-KVaRN 4/4 cache of 128-wide head pairs: K records and `rows` cells of `type` behind them (amp-sj.cuh),
+//         queries packed, rotated, two half attentions, rotated back and joined; judged like attn
 // Needs a CUDA device, skips without one.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-inksj.h"
+#include "ggml-inksjd128.h"
+#include "../ggml/src/ggml-sjkvarn.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -45,13 +52,16 @@ struct test_def {
     ggml_type   type;
     int64_t     K;
     int64_t     rows;
-    int         rope; // GGML_ROPE_TYPE_NORMAL / NEOX
+    int         rope; // GGML_ROPE_TYPE_NORMAL / NEOX, -1: none
     bool        bias;
     ggml_type   gate = GGML_TYPE_COUNT; // weight type of the GLU gate, COUNT = type
     int         hkv = 0; // attn: KV heads, query heads per KV head, mask pattern
     int         r   = 0;
     int         mask = 0;
     int64_t     cols = 1; // mv, glu: rows of x, attn: query tokens
+    int64_t     streams = 1; // attn: users with a cache of their own
+    int         head = 0; // layer: size of a head whose Q and K get an RMS norm, with an attention at the end; 0 = heads of 128 without either
+    ggml_type   cache = GGML_TYPE_COUNT; // layer: K and V rotated for an SJ-KVaRN cache, rows of this type
 };
 
 // command line: only cases of these kinds and weight types, e.g. "test-amp-mv layer q4_0 iq4_nl"
@@ -60,7 +70,7 @@ static std::vector<std::string> only;
 static bool wanted(const test_def & c) {
     bool kind = true, type = true, has_kind = false, has_type = false;
     for (const std::string & o : only) {
-        if (o == "mv" || o == "glu" || o == "layer" || o == "attn" || o == "moe") {
+        if (o == "mv" || o == "glu" || o == "layer" || o == "attn" || o == "moe" || o == "heads" || o == "sj" || o == "kvq") {
             has_kind = has_kind || o == c.kind;
             kind = false;
         } else {
@@ -104,6 +114,20 @@ static std::vector<test_def> all_cases() {
             }
         }
     }
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS }) { // SJ-KVaRN rows
+        for (ggml_type s : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+            const bool neox = s == GGML_TYPE_Q8_0;
+            out.push_back({ "layer", t, neox ? 4096 : 2048, 2816, neox ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL, neox, t == GGML_TYPE_Q4_K ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT, 0, 0, 0, 1, 1, 0, s });
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_0 }) {
+        for (int head : { 64, 128 }) {
+            for (int rope : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {
+                out.push_back({ "layer", t, 2048, 2816, rope, rope == GGML_ROPE_TYPE_NORMAL, t == GGML_TYPE_Q4_K && head == 128 ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT, 0, 0, 0, 1, 1, head });
+            }
+        }
+    }
+    out.push_back({ "layer", GGML_TYPE_Q4_K, 2048, 2816, -1, false, GGML_TYPE_COUNT, 0, 0, 0, 1, 1, 128 }); // norms without a rotation
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
         for (int64_t n : { 2, 3, 4, 5, 8 }) {
             out.push_back({ "mv",  t, 3584, 1000, 0, n % 2 == 0, GGML_TYPE_COUNT, 0, 0, 0, n });
@@ -120,7 +144,7 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "mv",  GGML_TYPE_Q8_0, n == 3 ? 18944 : 1280, n == 4 ? 4608 : n == 5 ? 6000 : 1500, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
         out.push_back({ "glu", GGML_TYPE_Q8_0, 3072, 1024, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
     }
-    for (ggml_type t : { GGML_TYPE_Q6_K, GGML_TYPE_Q3_K }) { // weights with a scale per 16 values
+    for (ggml_type t : { GGML_TYPE_Q6_K, GGML_TYPE_Q3_K, GGML_TYPE_Q8_0 }) { // weights with a scale per 16 values, 8-bit weights
         out.push_back({ "mv", t, 1280,  6100, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 1000 });
         out.push_back({ "mv", t, 2048,  6144, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 512  });
         out.push_back({ "mv", t, 18944, 1537, 0, false, GGML_TYPE_COUNT, 0, 0, 0, 897  });
@@ -141,6 +165,41 @@ static std::vector<test_def> all_cases() {
         for (int64_t cells : { 256, 1024, 7424, 20480 }) {
             for (const auto & h : heads) {
                 out.push_back({ "attn", GGML_TYPE_F16, D, cells, 0, false, GGML_TYPE_COUNT, h[0], h[1], m++ % 4 });
+            }
+        }
+    }
+    for (int64_t S : { 2, 3, 4, 8 }) { // one query per stream
+        for (int64_t cells : { 256, 4000, 7424 }) {
+            for (const auto & h : heads) {
+                if (h[1] > 1 && h[0]*h[1] % 4 == 0) {
+                    const ggml_type t = m % 3 == 0 ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
+                    out.push_back({ "attn", GGML_TYPE_F16, m % 2 ? 64 : 128, cells, 0, false, m % 4 == 3 ? GGML_TYPE_COUNT : t, h[0], h[1], m % 4, 1, S });
+                    ++m;
+                }
+            }
+        }
+    }
+    for (int64_t cells : { 256, 1024, 5000, 7424, 20480 }) { // the cache in Q8_0
+        for (const auto & h : heads) {
+            if (h[1] > 1) {
+                const int64_t   S = cells == 5000 ? 1 + m % 4 : 1;
+                const ggml_type t = h[0]*h[1] % 4 == 0 && m % 2 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT;
+                out.push_back({ "attn", GGML_TYPE_Q8_0, 128, cells, 0, false, t, h[0], h[1], m % 4, 1, S });
+                ++m;
+            }
+        }
+    }
+    { // decode on a quantized cache: a few tokens, so 1 to 100 query rows share a KV head; any number of cells
+        const int shape[][2] = { { 4, 6 }, { 2, 8 }, { 8, 3 }, { 1, 7 }, { 4, 1 } };
+        const int64_t tokens[] = { 1, 2, 3, 5, 8, 11 }, cells[] = { 40, 300, 1000, 5000, 5 };
+        int i = 0;
+        for (int64_t D : { 256, 128 }) {
+            for (const auto & h : shape) {
+                for (int64_t n : tokens) {
+                    const ggml_type o = i % 5 == 4 && h[0]*h[1] % 4 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT;
+                    out.push_back({ "kvq", i % 4 == 3 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0, D, cells[i % 5], 0, false, o, h[0], h[1], (i/2) % 4, n, i % 7 == 6 ? 2 : 1 });
+                    ++i;
+                }
             }
         }
     }
@@ -169,10 +228,37 @@ static std::vector<test_def> all_cases() {
         }
     }
     // prompts: about 8, 25, 64 and 128 tokens per expert; the down projection in the same type, in one with its own kernel, in one without
-    const ggml_type prompt[][2] = { { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K } };
+    const ggml_type prompt[][2] = { { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K },
+                                    { GGML_TYPE_Q6_K, GGML_TYPE_Q6_K }, { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q6_K, GGML_TYPE_Q4_K } };
     for (int64_t n : { 64, 200, 512, 1024 }) {
         for (const auto & t : prompt) {
             out.push_back({ "moe", t[0], 1024, 512, 0, false, t[1], 64, 0, 0, n });
+        }
+    }
+    for (int head : { 64, 128, 256 }) { // Q and K of a prompt: heads that fill a warp's share and heads that do not
+        for (int rope : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE }) {
+            for (int64_t n : { 16, 33, 512 }) {
+                const int scaling = rope & GGML_ROPE_TYPE_MROPE ? 0 : m % 3;
+                out.push_back({ "heads", GGML_TYPE_F16, 0, 0, rope, false, GGML_TYPE_COUNT, n == 33 ? 3 : 8, n == 33 ? 3 : 4, scaling, n, 1, head });
+                ++m;
+            }
+        }
+    }
+    // SJ-KVaRN 4/4 cache of 128-wide head pairs, decode step: KV heads, query heads per KV head, tokens, records per head, cells behind them (rows), type of those
+    const int sj[][5] = { { 4, 7, 1, 60, 300 }, { 8, 6, 1, 7, 1000 }, { 2, 8, 1, 0, 200 }, { 4, 2, 4, 25, 130 }, { 8, 4, 2, 180, 640 }, { 4, 1, 8, 3, 77 }, { 2, 1, 1, 1, 5 }, { 24, 3, 1, 12, 400 } };
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (const auto & s : sj) {
+            const ggml_type o = s[2] == 1 || s[2] == 4 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT; // an output product that reads the 8-bit activation
+            out.push_back({ "sj", t, s[3], s[4], 0, false, o, s[0], s[1], m++ % 3, s[2] });
+        }
+        for (const auto & s : { std::array<int, 6>{ 4, 7, 1, 20, 300, 4 }, { 8, 4, 1, 3, 90, 2 }, { 4, 6, 1, 1, 700, 8 }, { 4, 2, 3, 9, 200, 3 }, { 8, 1, 2, 0, 130, 4 } }) {
+            const ggml_type o = s[5] != 3 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT;
+            out.push_back({ "sj", t, s[3], s[4], 0, false, o, s[0], s[1], m++ % 3, s[2], s[5] });
+        }
+        // prompts: KV heads, query heads per KV head, tokens, records per head, cells behind them, rope, bias
+        for (const auto & s : { std::array<int, 7>{ 4, 7, 256, 5, 300, GGML_ROPE_TYPE_NEOX, 1 }, { 4, 6, 160, 5, 300, GGML_ROPE_TYPE_NORMAL, 0 }, { 8, 4, 300, 0, 400, GGML_ROPE_TYPE_NEOX, 0 },
+                { 2, 3, 130, 3, 131, -1, 1 }, { 4, 1, 200, 2, 300, GGML_ROPE_TYPE_NORMAL, 1 }, { 6, 2, 128, 10, 200, -1, 0 } }) {
+            out.push_back({ "sj", t, s[3], s[4], s[5], s[6] != 0, GGML_TYPE_COUNT, s[0], s[1], m++ % 3, s[2] });
         }
     }
     return out;
@@ -207,7 +293,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
     std::vector<init> inits;
     unsigned seed = 100;
     auto weight = [&](const char * name, int64_t K, int64_t rows_one, int64_t n_expert = 1) {
-        const bool other = strcmp(name, c.kind == "moe" ? "down" : c.kind == "attn" ? "wo" : "gate") == 0;
+        const bool other = strcmp(name, c.kind == "moe" ? "down" : c.kind == "attn" || c.kind == "kvq" || c.kind == "sj" ? "wo" : "gate") == 0 || strcmp(name, "wv") == 0;
         const ggml_type type = other && c.gate != GGML_TYPE_COUNT ? c.gate : c.type;
         const int64_t rows = rows_one*n_expert;
         std::vector<char> q(ggml_row_size(type, K)*rows);
@@ -267,50 +353,55 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * y  = ggml_swiglu_split(cg, gt, up);
         ggml_build_forward_expand(gf, y);
         outs = { y };
-    } else if (c.kind == "attn") {
-        const int64_t D = c.K, H = (int64_t) c.hkv*c.r, n = c.rows;
+    } else if (c.kind == "attn" || c.kind == "kvq") {
+        const int64_t D = c.K, H = (int64_t) c.hkv*c.r, n = c.rows, S = c.streams;
         ggml_tensor * p[2];
-        for (int i = 0; i < 2; ++i) { // [D, KV heads, cells], as the KV cache lies in memory
-            const auto & v = gen(l, i == 0 ? "k" : "v", D*c.hkv*n, ++seed, 1.0f);
-            std::vector<ggml_fp16_t> h(v.size());
-            ggml_fp32_to_fp16_row(v.data(), h.data(), v.size());
-            ggml_tensor * t = ggml_new_tensor_3d(cw, exact ? GGML_TYPE_F32 : GGML_TYPE_F16, D, c.hkv, n);
+        for (int i = 0; i < 2; ++i) { // [D, KV heads, cells, streams], as the KV cache lies in memory
+            const auto & v = gen(l, i == 0 ? "k" : "v", D*c.hkv*n*S, ++seed, 1.0f);
+            std::vector<char> h(ggml_row_size(c.type, D)*c.hkv*n*S);
+            if (c.type == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(v.data(), (ggml_fp16_t *) h.data(), v.size());
+            } else {
+                ggml_quantize_chunk(c.type, v.data(), h.data(), 0, c.hkv*n*S, D, nullptr);
+            }
+            ggml_tensor * t = ggml_new_tensor_4d(cw, exact ? GGML_TYPE_F32 : c.type, D, c.hkv, n, S);
             if (exact) {
                 std::vector<char> f(v.size()*sizeof(float));
-                ggml_fp16_to_fp32_row(h.data(), (float *) f.data(), h.size());
+                ggml_get_type_traits(c.type)->to_float(h.data(), (float *) f.data(), v.size());
                 inits.push_back({ t, std::move(f) });
             } else {
-                inits.push_back({ t, std::vector<char>((const char *) h.data(), (const char *) (h.data() + h.size())) });
+                inits.push_back({ t, std::move(h) });
             }
             p[i] = ggml_permute(cg, t, 0, 2, 1, 3);
         }
         const int64_t T = c.cols;
-        const auto & qv = gen(l, "q", D*H*T, ++seed, 1.5f);
-        ggml_tensor * q = ggml_new_tensor_3d(cw, GGML_TYPE_F32, D, T, H);
-        inits.push_back({ q, std::vector<char>((const char *) qv.data(), (const char *) (qv.data() + D*H*T)) });
-        std::vector<float> mv(n*T);
-        for (int64_t t = 0; t < T; ++t) { // 0: causal, 1: half of the cells and holes, 2: one cell, 3: all
+        const auto & qv = gen(l, "q", D*H*T*S, ++seed, 1.5f);
+        ggml_tensor * q = ggml_new_tensor_4d(cw, GGML_TYPE_F32, D, T, H, S);
+        inits.push_back({ q, std::vector<char>((const char *) qv.data(), (const char *) (qv.data() + D*H*T*S)) });
+        std::vector<float> mv(n*T*S);
+        for (int64_t t = 0; t < T*S; ++t) { // 0: causal, 1: half of the cells and holes, 2: one cell, 3: all
+            const int mask = (c.mask + t/T) % 4; // a pattern of its own for every stream
             for (int64_t i = 0; i < n; ++i) {
-                const bool hidden = c.mask == 0 ? i >= n - n/40 - (T - 1 - t) && i > 0 : c.mask == 1 ? i < n/2 || i % 7 == 3 : c.mask == 2 ? i != (n/3 + t) % n : false;
+                const bool hidden = mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
                 mv[t*n + i] = hidden ? -INFINITY : 0.0f;
             }
         }
-        std::vector<ggml_fp16_t> mh(n*T);
-        ggml_fp32_to_fp16_row(mv.data(), mh.data(), n*T);
-        ggml_tensor * m = ggml_new_tensor_2d(cw, GGML_TYPE_F16, n, T);
-        inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n*T)) });
+        std::vector<ggml_fp16_t> mh(n*T*S);
+        ggml_fp32_to_fp16_row(mv.data(), mh.data(), n*T*S);
+        ggml_tensor * m = ggml_new_tensor_4d(cw, GGML_TYPE_F16, n, T, 1, S);
+        inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n*T*S)) });
         ggml_tensor * y = ggml_flash_attn_ext(cg, q, p[0], p[1], m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         ggml_prec_set_acc(y, GGML_PREC_F32);
         ggml_build_forward_expand(gf, y);
         outs = { y };
         if (c.gate != GGML_TYPE_COUNT) {
-            ggml_tensor * o = ggml_mul_mat(cg, weight("wo", D*H, 1024), ggml_reshape_2d(cg, y, D*H, T));
+            ggml_tensor * o = ggml_mul_mat(cg, weight("wo", D*H, 1024), ggml_reshape_2d(cg, y, D*H, T*S));
             ggml_build_forward_expand(gf, o);
             outs.push_back(o);
         }
     } else if (c.kind == "moe") {
         const int64_t E = c.hkv, T = c.cols, top = 8;
-        ggml_tensor * h  = vec("h", c.K, 1.0f, 0.0f, T);
+        ggml_tensor * h  = ggml_add(cg, vec("h", c.K, 1.0f, 0.0f, T), vec("h0", c.K, 0.5f, 0.0f, T));
         ggml_tensor * n1 = ggml_mul(cg, ggml_rms_norm(cg, h, 1e-6f), vec("g1", c.K, 0.2f, 1.0f));
         ggml_tensor * rs = ggml_scale(cg, h, 0.01f); // a small residual, so that the experts' error shows
         ggml_build_forward_expand(gf, rs);
@@ -349,8 +440,174 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * y = ggml_add(cg, sum, rs);
         ggml_build_forward_expand(gf, y);
         outs = { y };
+    } else if (c.kind == "heads") {
+        const int64_t D = c.head, G = c.hkv, H = G*c.r, T = c.cols, cells = 2*T + 7;
+        const bool sections = (c.rope & GGML_ROPE_TYPE_MROPE) != 0;
+        const std::vector<int32_t> pv = [&] {
+            std::vector<int32_t> v(T*(sections ? 4 : 1));
+            for (int64_t i = 0; i < (int64_t) v.size(); ++i) { v[i] = (int32_t) (i < T ? 7*i + 30000 : (i*13) % 997); }
+            return v;
+        }();
+        ggml_tensor * pos = ggml_new_tensor_1d(cw, GGML_TYPE_I32, pv.size());
+        inits.push_back({ pos, std::vector<char>((const char *) pv.data(), (const char *) (pv.data() + pv.size())) });
+        std::vector<int64_t> iv(T);
+        for (int64_t i = 0; i < T; ++i) { iv[i] = (i*2 + 3) % cells; } // rows apart from each other, not in order
+        ggml_tensor * idx = ggml_new_tensor_1d(cw, GGML_TYPE_I64, T);
+        inits.push_back({ idx, std::vector<char>((const char *) iv.data(), (const char *) (iv.data() + T)) });
+        int sec[4] = { (int) D/8, (int) D/8 + (int) D/16, (int) D/8 + (int) D/16, 0 };
+        ggml_tensor * ff = c.mask == 2 ? vec("ff", D/2, 0.5f, 4.0f) : nullptr; // LongRoPE factors
+        const float fs = c.mask ? 0.25f : 1.0f, ext = c.mask == 1 ? 1.0f : 0.0f; // 1: YaRN
+        ggml_tensor * s[3] = { vec("q", D*H, 1.5f, 0.0f, T), vec("k", D*G, 1.5f, 0.0f, T), vec("v", D*G, 1.5f, 0.0f, T) };
+        ggml_tensor * h[2];
+        for (int i = 0; i < 2; ++i) {
+            ggml_tensor * x = ggml_reshape_3d(cg, s[i], D, i == 0 ? H : G, T);
+            x = ggml_mul(cg, ggml_rms_norm(cg, x, 1e-6f), vec(i == 0 ? "gq" : "gk", D, 0.2f, 1.0f));
+            h[i] = sections ? ggml_rope_multi(cg, x, pos, ff, D, sec, c.rope, 32768, 1e6f, fs, ext, 1.0f, 32.0f, 1.0f) :
+                              ggml_rope_ext(cg, x, pos, ff, D, c.rope, 32768, 1e6f, fs, ext, 1.0f, 32.0f, 1.0f);
+            ggml_build_forward_expand(gf, h[i]);
+        }
+        for (int i = 0; i < 2; ++i) {
+            ggml_tensor * cache = ggml_new_tensor_2d(cw, GGML_TYPE_F16, D*G, cells);
+            inits.push_back({ cache, std::vector<char>(ggml_nbytes(cache), 0) });
+            kv.push_back(cache);
+            ggml_build_forward_expand(gf, ggml_set_rows(cg, cache, ggml_reshape_2d(cg, i == 0 ? h[1] : s[2], D*G, T), idx));
+        }
+        outs = { h[0] };
+    } else if (c.kind == "sj") {
+        // as llama-graph.cpp builds it: llm_graph_sj_pair_pack_q, SJKV128 decode split, llm_graph_sj_pair_unpack
+        // several users: a cache each, u records less and 16*u cells less for user u, the queries of one user behind those of the other
+        const int64_t U = c.streams, nr = c.cols, T = U*nr;
+        const int64_t D = 128, P = c.hkv/2, g = c.r, H = c.hkv*g, G = 128, S = c.mask == 2 ? 0 : 128;
+        const auto recs  = [&](int64_t u) { return std::max<int64_t>(c.K - u, 0); };
+        const auto cells = [&](int64_t u) { return S + recs(u)*G + std::max<int64_t>(c.rows - 16*u, nr); };
+        const auto wide  = [&](int64_t u) { return (int64_t) GGML_PAD(cells(u), 256); };
+        const int64_t cap = GGML_PAD(c.rows + 200, G), rec = 35072;
+        const bool table = c.mask == 1 || U > 1; // records in any order
+        std::mt19937 rng(++seed);
+        const auto uni = [&](float lo, float hi) { return lo + (hi - lo)*(float) (rng()/4294967296.0); };
+        const auto raw = [&](ggml_type type, std::array<int64_t, 3> ne, std::vector<char> data) {
+            ggml_tensor * t = ggml_new_tensor_3d(cw, type, ne[0], ne[1], ne[2]);
+            GGML_ASSERT(ggml_nbytes(t) == data.size());
+            inits.push_back({ t, std::move(data) });
+            return t;
+        };
+        const auto cast = [](const auto & v) { return std::vector<char>((const char *) v.data(), (const char *) (v.data() + v.size())); };
+        ggml_tensor * p[2];
+        for (int i = 0; i < 2; ++i) {
+            std::vector<float> v(2*D*P*(S + cap)*U);
+            for (float & x : v) { x = uni(-1.0f, 1.0f); }
+            std::vector<char> h(ggml_row_size(c.type, v.size()));
+            ggml_quantize_chunk(c.type, v.data(), h.data(), 0, (S + cap)*P*U, 2*D, nullptr);
+            p[i] = ggml_permute(cg, ggml_reshape_4d(cg, raw(c.type, { 2*D, P, (S + cap)*U }, std::move(h)), 2*D, P, S + cap, U), 0, 2, 1, 3);
+        }
+        const int64_t pool = c.K + (table ? 3 : 0);
+        std::vector<char> bytes(std::max<int64_t>(rec*P*pool*U, 16));
+        for (int64_t i = 0; i < P*pool*U; ++i) {
+            char * r = bytes.data() + i*rec;
+            const auto put = [&](size_t off, float x) { const ggml_fp16_t h = ggml_fp32_to_fp16(x); memcpy(r + off, &h, 2); };
+            for (int64_t b = 0; b < 256*G; ++b) { r[b] = (char) (rng() & 0xFF); }
+            for (int64_t d = 0; d < 2*D; ++d) {
+                put(32768 + 2*d, uni(0.02f, 0.08f));
+                put(33280 + 2*d, uni(-0.6f, -0.2f));
+                put(34048 + 2*d, uni(0.5f, 1.5f));
+            }
+            for (int64_t t = 0; t < G; ++t) {
+                put(33792 + 2*t, uni(0.5f, 1.5f));
+                put(34560 + 2*t, uni(0.02f, 0.08f));
+                put(34816 + 2*t, uni(-0.6f, -0.2f));
+            }
+        }
+        const int64_t nb = bytes.size();
+        ggml_tensor * body = raw(GGML_TYPE_I8, { nb, 1, 1 }, std::move(bytes));
+        body->op_params[7] = GGML_TYPE_F32;
+        const int64_t n_dd = GGML_SJKVARN_DESC_N_ENTRIES + (table ? c.K : 0), n_kv = wide(0);
+        std::vector<int32_t> all_dd;
+        std::vector<ggml_fp16_t> mv(n_kv*T);
+        for (int64_t u = 0; u < U; ++u) {
+            const int64_t N = cells(u), Ku = recs(u);
+            std::vector<int32_t> dd(n_dd, 0);
+            dd[GGML_SJKVARN_DESC_S] = S; dd[GGML_SJKVARN_DESC_CAP] = cap; dd[GGML_SJKVARN_DESC_B] = S + Ku*G; dd[GGML_SJKVARN_DESC_N] = N;
+            dd[GGML_SJKVARN_DESC_QPOS0] = N - nr; dd[GGML_SJKVARN_DESC_G] = G; dd[GGML_SJKVARN_DESC_D] = 2*D; dd[GGML_SJKVARN_DESC_RECBYTES] = rec;
+            dd[GGML_SJKVARN_DESC_HKV] = P; dd[GGML_SJKVARN_DESC_BODY_TYPE] = GGML_TYPE_F32; dd[GGML_SJKVARN_DESC_TYPE_K] = dd[GGML_SJKVARN_DESC_TYPE_V] = c.type;
+            dd[GGML_SJKVARN_DESC_TABLE] = table;
+            for (int64_t i = 0; table && i < Ku; ++i) {
+                dd[GGML_SJKVARN_DESC_N_ENTRIES + i] = (int32_t) (u*pool + ((i*2 + 1) % pool == pool - 1 && Ku > 1 ? pool - 1 : Ku - 1 - i));
+            }
+            all_dd.insert(all_dd.end(), dd.begin(), dd.end());
+            for (int64_t k = 0; k < nr; ++k) {
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    const bool hidden = i > N - nr + k || (c.mask == 1 && nr > 1 && i < N - nr && (i/50 + k) % 5 == 0); // the tokens of a step see different cells
+                    mv[(u*nr + k)*n_kv + i] = ggml_fp32_to_fp16(hidden ? -INFINITY : 0.0f);
+                }
+            }
+        }
+        ggml_tensor * desc = raw(GGML_TYPE_I32, { n_dd, U, 1 }, cast(all_dd));
+        ggml_tensor * mask = raw(GGML_TYPE_F16, { n_kv, T, 1 }, cast(mv));
+        const auto & qv = gen(l, "q", D*H*T, ++seed, 2.0f);
+        ggml_tensor * q = raw(GGML_TYPE_F32, { D*H, T, 1 }, cast(qv));
+        if (c.bias) {
+            q = ggml_add(cg, q, vec("bq", D*H, 0.5f));
+        }
+        q = ggml_reshape_3d(cg, q, D, H, T);
+        if (nr >= 128 && c.rope >= 0) {
+            std::vector<int32_t> at(T);
+            for (int64_t i = 0; i < T; ++i) { at[i] = (int32_t) (1000 + 3*i); }
+            q = ggml_rope_ext(cg, q, raw(GGML_TYPE_I32, { T, 1, 1 }, cast(at)), nullptr, D, c.rope, 32768, 1e6f, c.mask == 1 ? 0.25f : 1.0f, c.mask == 1 ? 1.0f : 0.0f, 1.0f, 32.0f, 1.0f);
+        }
+        const size_t F = sizeof(float);
+        ggml_tensor * w  = ggml_pad_ext(cg, ggml_view_4d(cg, q, D, 1, H, T, q->nb[1], q->nb[1], q->nb[2], 0), 0, 0, 1, 1, 0, 0, 0, 0);
+        ggml_tensor * pk = ggml_reshape_3d(cg, ggml_cont(cg, ggml_view_4d(cg, w, 2*D, g, 2, P*T, 3*D*F, (3*D*g - D)*F, 6*D*g*F, D*F)), 2*D, H, T);
+        ggml_tensor * q4 = ggml_reshape_4d(cg, ggml_turbo_wht(cg, pk, 0, 128, nullptr), 2*D, 2*g, P, T);
+        ggml_tensor * cat = nullptr;
+        const bool packed = g <= 4 || nr >= 128; // llm_graph_sj_pair_split_chunks: one node for both halves
+        for (int side = 0; side < (packed ? 1 : 2); ++side) {
+            ggml_tensor * qs = packed ? q4 : ggml_cont(cg, ggml_view_4d(cg, q4, 2*D, g, P, T, q4->nb[1], q4->nb[2], q4->nb[3], side*g*q4->nb[1]));
+            const int64_t n  = qs->ne[1]*P;
+            qs = ggml_permute(cg, ggml_reshape_4d(cg, qs, 2*D, n, nr, U), 0, 2, 1, 3);
+            const auto user = [&](ggml_tensor * x, int64_t ne0, int64_t u) {
+                return U == 1 ? x : ggml_view_4d(cg, x, ne0, x->ne[1], x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], u*x->nb[3]);
+            };
+            ggml_tensor * y = nullptr;
+            for (int64_t u = 0; u < U; ++u) {
+                ggml_tensor * m = U == 1 ? mask : ggml_view_2d(cg, mask, wide(u), nr, mask->nb[1], u*nr*mask->nb[1]);
+                if (!ggml_is_contiguous(m)) {
+                    m = ggml_cont(cg, m);
+                }
+                ggml_tensor * f = ggml_flash_attn_ext(cg, user(qs, 2*D, u), user(p[0], 2*D, u), user(p[1], 2*D, u), m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
+                ggml_prec_set_acc(f, GGML_PREC_F32);
+                ggml_flash_attn_ext_set_sj_kvarn(f, body, U == 1 ? desc : ggml_view_1d(cg, desc, n_dd, u*desc->nb[1]), 4, 4, (int32_t) wide(u));
+                if (packed) {
+                    ggml_flash_attn_ext_set_inksj(f);
+                    if (U == 1) {
+                        ggml_flash_attn_ext_set_ink_sj_d128(f);
+                        ggml_flash_attn_ext_set_ink_sj_d128_basis128(f);
+                    }
+                } else {
+                    ggml_flash_attn_ext_set_sj_half(f, side);
+                    if (side) {
+                        ggml_flash_attn_ext_set_sj_half_follower(f);
+                    }
+                }
+                ggml_build_forward_expand(gf, f);
+                y = y ? ggml_concat(cg, y, f, 3) : f;
+            }
+            y = ggml_reshape_2d(cg, ggml_turbo_wht(cg, y, 1, 128, nullptr), 2*D*n, T);
+            y = ggml_reshape_4d(cg, y, 2*D, n/P, P, T);
+            cat = cat ? ggml_concat(cg, cat, y, 1) : y;
+        }
+        ggml_tensor * out = ggml_reshape_2d(cg, cat, 2*D*H, T);
+        ggml_tensor * oe  = ggml_view_4d(cg, out, D, g, P, T, 2*D*F, 4*g*D*F, 2*H*D*F, 0);
+        ggml_tensor * oo  = ggml_view_4d(cg, out, D, g, P, T, 2*D*F, 4*g*D*F, 2*H*D*F, (2*g*D + D)*F);
+        ggml_tensor * y   = ggml_reshape_2d(cg, ggml_concat(cg, oe, oo, 1), D*H, T);
+        ggml_build_forward_expand(gf, y);
+        outs = { y };
+        if (c.gate != GGML_TYPE_COUNT) {
+            ggml_tensor * o = ggml_mul_mat(cg, weight("wo", D*H, 1024), y);
+            ggml_build_forward_expand(gf, o);
+            outs.push_back(o);
+        }
     } else {
-        const int64_t D = 128, H = c.K/D, G = H/4, ffn = c.rows, cells = 16;
+        const int64_t D = c.head ? c.head : 128, H = c.K/D, G = H/4, ffn = c.rows, cells = c.head ? 512 : 16;
         ggml_tensor * r0 = vec("r0", c.K, 1.0f);
         ggml_tensor * o  = ggml_add(cg, ggml_mul_mat(cg, weight("wo", c.K, c.K), vec("a", c.K, 1.0f)), r0);
         ggml_tensor * n1 = ggml_mul(cg, ggml_rms_norm(cg, o, 1e-6f), vec("g1", c.K, 0.2f, 1.0f));
@@ -377,16 +634,47 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * idx = ggml_new_tensor_1d(cw, GGML_TYPE_I64, 1);
         const int64_t iv = 5;
         inits.push_back({ idx, std::vector<char>((const char *) &iv, (const char *) (&iv + 1)) });
-        ggml_tensor * q = ggml_rope_ext(cg, ggml_reshape_3d(cg, p[0], D, H, 1), pos, nullptr, D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
-        ggml_tensor * k = ggml_rope_ext(cg, ggml_reshape_3d(cg, p[1], D, G, 1), pos, nullptr, D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * h[2] = { ggml_reshape_3d(cg, p[0], D, H, 1), ggml_reshape_3d(cg, p[1], D, G, 1) };
+        for (int i = 0; i < 2 && c.head; ++i) {
+            h[i] = ggml_mul(cg, ggml_rms_norm(cg, h[i], 1e-6f), vec(i == 0 ? "gq" : "gk", D, 0.2f, 1.0f));
+        }
+        const auto rot = [&](ggml_tensor * t) { // no rotation: the launch has to end behind the norms
+            return c.rope < 0 ? ggml_scale(cg, t, 0.5f) : ggml_rope_ext(cg, t, pos, nullptr, D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        };
+        ggml_tensor * q = rot(h[0]);
+        ggml_tensor * k = rot(h[1]);
         ggml_build_forward_expand(gf, q);
+        const bool sj = c.cache != GGML_TYPE_COUNT;
+        if (sj) { // as llm_graph_context::build_attn: the rotated V ahead of K, then both writes; pairs of heads
+            p[2] = ggml_turbo_wht(cg, ggml_reshape_3d(cg, p[2], 2*D, G/2, 1), 0, 128, nullptr);
+            ggml_build_forward_expand(gf, p[2]);
+            k = ggml_turbo_wht(cg, ggml_reshape_3d(cg, k, 2*D, G/2, 1), 0, 128, nullptr);
+            ggml_build_forward_expand(gf, k);
+        }
+        ggml_tensor * at[2];
         for (int i = 0; i < 2; ++i) {
-            ggml_tensor * cache = ggml_new_tensor_2d(cw, GGML_TYPE_F16, D*G, cells);
-            inits.push_back({ cache, std::vector<char>(ggml_nbytes(cache), 0) });
+            ggml_tensor * cache = ggml_new_tensor_2d(cw, sj ? (exact ? GGML_TYPE_F32 : c.cache) : GGML_TYPE_F16, D*G, cells);
+            std::vector<char> init(ggml_nbytes(cache), 0);
+            if (c.head) {
+                const auto & v = gen(l, i == 0 ? "ck" : "cv", D*G*cells, ++seed, 1.0f);
+                ggml_fp32_to_fp16_row(v.data(), (ggml_fp16_t *) init.data(), v.size());
+            }
+            inits.push_back({ cache, std::move(init) });
             kv.push_back(cache);
             ggml_build_forward_expand(gf, ggml_set_rows(cg, cache, ggml_reshape_2d(cg, i == 0 ? k : p[2], D*G, 1), idx));
+            at[i] = ggml_permute(cg, ggml_reshape_3d(cg, cache, D, G, cells), 0, 2, 1, 3);
         }
-        outs = { o, dn, q };
+        if (c.head) { // the attention applies the norm of Q
+            std::vector<ggml_fp16_t> mh(cells, ggml_fp32_to_fp16(0.0f));
+            ggml_tensor * m = ggml_new_tensor_2d(cw, GGML_TYPE_F16, cells, 1);
+            inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + cells)) });
+            ggml_tensor * y = ggml_flash_attn_ext(cg, ggml_permute(cg, q, 0, 2, 1, 3), at[0], at[1], m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
+            ggml_prec_set_acc(y, GGML_PREC_F32);
+            ggml_build_forward_expand(gf, y);
+            outs = { o, dn, y };
+        } else {
+            outs = { o, dn, q };
+        }
     }
     ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(cw, backend);
     ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -408,10 +696,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         res.push_back(std::move(v));
     }
     for (ggml_tensor * t : kv) {
-        std::vector<ggml_fp16_t> h(ggml_nelements(t));
-        ggml_backend_tensor_get(t, h.data(), 0, ggml_nbytes(t));
-        std::vector<float> v(h.size());
-        ggml_fp16_to_fp32_row(h.data(), v.data(), h.size());
+        std::vector<char> h(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, h.data(), 0, h.size());
+        std::vector<float> v(ggml_nelements(t));
+        if (t->type == GGML_TYPE_F32) {
+            memcpy(v.data(), h.data(), h.size());
+        } else {
+            ggml_get_type_traits(t->type)->to_float(h.data(), v.data(), v.size());
+        }
         res.push_back(std::move(v));
     }
     if (bg) {
@@ -423,11 +715,15 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
     return res;
 }
 
-static int g_engaged = 0, g_expert_sum = 0;
+// launches a case of a kind must have used, by the engage lines
+enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64 };
+static int g_engaged = 0, g_seen = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_Q8S]")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJP]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
-        g_expert_sum += strstr(text, "weighted sum") != nullptr;
+        g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+                  (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
+                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -445,7 +741,7 @@ static ggml_backend_dev_t gpu() {
 }
 
 // all cases in a forked child; results come back through a file
-static bool child(const char * amp, const char * path, int & engaged, int & expert_sum) {
+static bool child(const char * amp, const char * path, int & engaged, int & seen) {
     fflush(stdout);
     const pid_t pid = fork();
     if (pid == 0) {
@@ -461,6 +757,10 @@ static bool child(const char * amp, const char * path, int & engaged, int & expe
             setenv("GGML_CUDA_AMP_MX", amp, 1);
             setenv("GGML_CUDA_ROUTERT_V2", amp, 1);
             setenv("GGML_CUDA_NARROW_MMVF", amp, 1);
+            setenv("GGML_CUDA_AMP_QKP", amp, 1);
+            setenv("GGML_CUDA_AMP_IDS", amp, 1);
+            setenv("GGML_CUDA_AMP_SJ", amp, 1);
+            setenv("GGML_CUDA_FATTN_Q8_TC", amp, 1);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
@@ -474,7 +774,7 @@ static bool child(const char * amp, const char * path, int & engaged, int & expe
                 fwrite(v.data(), sizeof(float), v.size(), f);
             }
         }
-        fwrite(&g_expert_sum, sizeof(int), 1, f);
+        fwrite(&g_seen, sizeof(int), 1, f);
         fwrite(&g_engaged, sizeof(int), 1, f);
         fclose(f);
         ggml_backend_free(b);
@@ -492,7 +792,7 @@ static bool child(const char * amp, const char * path, int & engaged, int & expe
     }
     FILE * f = fopen(path, "rb");
     fseek(f, -2*(long) sizeof(int), SEEK_END);
-    const bool ok = fread(&expert_sum, sizeof(int), 1, f) == 1 && fread(&engaged, sizeof(int), 1, f) == 1;
+    const bool ok = fread(&seen, sizeof(int), 1, f) == 1 && fread(&engaged, sizeof(int), 1, f) == 1;
     fclose(f);
     return ok;
 }
@@ -517,7 +817,9 @@ int main(int argc, char ** argv) {
     for (const test_def & c : cases()) {
         const auto ref = run(cpu, c, true);
         const auto cq  = run(cpu, c, false);
-        const char * names[5] = { c.kind == "layer" ? "o" : "y", c.kind == "attn" ? "wo" : "down", "q", "k", "v" };
+        const bool heads = c.kind == "heads";
+        const bool attention = c.kind == "attn" || c.kind == "kvq" || c.kind == "sj";
+        const char * names[5] = { c.kind == "layer" ? "o" : heads ? "q" : "y", attention ? "wo" : heads ? "k" : "down", heads ? "v" : c.head ? "attn" : "q", "k", "v" };
         for (size_t i = 0; i < ref.size(); ++i) {
             std::vector<float> o(ref[i].size()), w(ref[i].size());
             if (fread(o.data(), sizeof(float), o.size(), a) != o.size() || fread(w.data(), sizeof(float), w.size(), b) != w.size()) {
@@ -532,21 +834,25 @@ int main(int argc, char ** argv) {
                 en += (w[j] - r)*(w[j] - r);
                 ec += (cq[i][j] - r)*(cq[i][j] - r);
             }
-            const bool layer = c.kind == "layer" || c.kind == "moe" || (c.kind == "attn" && i == 1);
+            const bool layer = c.kind == "layer" || c.kind == "moe" || (attention && i == 1);
             // several rows of Q8_0 weights: the old path reads the activation as F32, the new one as F16 (the CPU's 8-bit rows give about 1e-5)
-            const double slack = c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 : 1e-12;
+            // attention on a Q8_0 cache holds V in F16: where one cell alone is seen, the exact result is that cell, and what is left is its rounding, 4e-8
+            // prompts on Q6_K weights: one scale per 32 values instead of 16 (amp-mm2-kernel.cuh) adds up to 1.5e-5, not with GGML_CUDA_AMP_MM8=0 or 1
+            static const bool q6 = [] { const char * e = getenv("GGML_CUDA_AMP_MM8"); return !e || !e[0] || (atoi(e) & 2); }();
+            const double slack = (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols > 1 ? 1e-6 :
+                q6 && c.type == GGML_TYPE_Q6_K && c.kind == "mv" && c.cols > 256 ? 1.6e-5 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
             const bool cb = c.type == GGML_TYPE_IQ2_XXS || c.type == GGML_TYPE_IQ2_XS || c.type == GGML_TYPE_IQ2_S || c.type == GGML_TYPE_IQ3_XXS || c.type == GGML_TYPE_IQ3_S;
-            const bool ok = std::isfinite(en) && en <= eo*(layer ? (cb ? 2.0 : 1.5) : c.kind == "attn" ? 1.25 : cb ? 1.05 : 1.01) + slack*nr;
+            const bool ok = std::isfinite(en) && en <= eo*(layer ? (cb ? 2.0 : 1.5) : attention ? 1.25 : cb ? 1.05 : 1.01) + slack*nr;
             if (layer && eo > 0 && en > 0) {
                 lsum += std::log(en/eo);
                 ++nl;
             }
             bad += !ok;
             ++n;
-            const std::string h = c.kind == "attn" ? std::to_string(c.hkv) + "x" + std::to_string(c.r) + (c.mask == 3 ? "" : "m" + std::to_string(c.mask)) + (c.cols > 1 ? "t" + std::to_string(c.cols) : "") : c.cols > 1 ? names[i] + ("x" + std::to_string(c.cols)) : names[i];
+            const std::string h = attention ? std::to_string(c.hkv) + "x" + std::to_string(c.r) + (c.mask == 3 ? "" : "m" + std::to_string(c.mask)) + (c.cols > 1 ? "t" + std::to_string(c.cols) : "") : c.cols > 1 ? names[i] + ("x" + std::to_string(c.cols)) : names[i];
             printf("%-6s %-6s %-6s %6lld %6lld %-6s | %34.3e %10.3e %9.4f | %10.3e %s\n", c.kind.c_str(), ggml_type_name(c.type),
-                    c.gate == GGML_TYPE_COUNT ? "" : ggml_type_name(c.gate), (long long) c.K, (long long) c.rows,
+                    c.gate == GGML_TYPE_COUNT ? "" : ggml_type_name(c.gate), (long long) (heads ? c.head : c.K), (long long) (heads ? c.rope : c.rows),
                     h.c_str(), eo/nr, en/nr, eo > 0 ? en/eo : 0.0, ec/nr, ok ? "" : "FAIL");
         }
     }
@@ -564,10 +870,19 @@ int main(int argc, char ** argv) {
         ++bad;
     }
     const auto all = cases();
-    if (e1 != 0 && s1 == 0 && std::any_of(all.begin(), all.end(), [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; })) {
-        printf("FAIL: the experts' down projection and their weighted sum did not run in one launch\n");
-        ++bad;
-    }
+    const auto must = [&](const int flag, const char * what, bool (*of)(const test_def &)) {
+        if (e1 != 0 && !(s1 & flag) && std::any_of(all.begin(), all.end(), of)) {
+            printf("FAIL: %s\n", what);
+            ++bad;
+        }
+    };
+    must(SEEN_EXPERT_SUM, "the experts' down projection and their weighted sum did not run in one launch", [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; });
+    must(SEEN_ROTATION, "Q, K and V did not run in one launch with the rotation and the cache write", [](const test_def & c) { return c.kind == "layer"; });
+    must(SEEN_HEADS, "a prompt's Q and K did not run in one launch", [](const test_def & c) { return c.kind == "heads"; });
+    must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8; });
+    must(SEEN_SJ_PROMPT, "a prompt on an SJ-KVaRN cache did not run with one launch on either side of the attention", [](const test_def & c) { return c.kind == "sj" && c.cols >= 128; });
+    must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
+    must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
     if (e1 == 0) {
         printf("note: the path did not engage (not an Ampere card, or LLAMA_DEFAULTS=legacy)\n");
     }
