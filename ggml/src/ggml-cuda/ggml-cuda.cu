@@ -22782,10 +22782,10 @@ static void ggml_cuda_amp_sj_reorder(ggml_cgraph * cgraph, ggml_backend_graph_op
     }
 }
 
-// Several users on an SJ-KVaRN cache of 256-wide heads: node i is the attention of the first, the others and the joins behind it follow. Fills fa, returns the
+// Several users on an SJ-KVaRN cache of 256- or 512-wide heads: node i is the attention of the first, the others and the joins behind it follow. Fills fa, returns the
 // number of users and in last the node that holds all results; 0 if it is something else or a part of it is read elsewhere
 static int ggml_cuda_amp_sj_wide_match(const ggml_cgraph * cgraph, const int i, const ggml_tensor * (&fa)[GGML_CUDA_AMP_SJ_USERS], int & last) {
-    const auto attends = [](const ggml_tensor * t) { return t->op == GGML_OP_FLASH_ATTN_EXT && t->src[6] != nullptr && t->src[0]->ne[1] == 1 && t->ne[0] == 256; };
+    const auto attends = [](const ggml_tensor * t) { return t->op == GGML_OP_FLASH_ATTN_EXT && t->src[6] != nullptr && t->src[0]->ne[1] == 1 && (t->ne[0] == 256 || t->ne[0] == 512); };
     const auto alone   = [&](const int k) { return ggml_node_get_use_count(cgraph, k) == 1 && (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0; };
     if (!attends(cgraph->nodes[i])) {
         return 0;

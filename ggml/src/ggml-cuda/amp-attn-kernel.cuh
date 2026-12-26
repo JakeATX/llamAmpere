@@ -315,8 +315,8 @@ static __device__ __forceinline__ void amp_attn_block_out(const amp_attn_args & 
 }
 
 // The block that is last for KV head hs adds up the blocks: a thread of it hands values 4*d4 .. of the result of query row qh to place, in heads of more
-// than 128 also values 128*e + 4*d4 ..  BLOCKS: the most blocks a KV head may have, read in rounds of as many as the registers hold
-template <int D, int BLOCKS = AMP_ATTN_BLOCKS, typename P>
+// than 128 also values 128*e + 4*d4 ..  BLOCKS: the most blocks a KV head may have, read in rounds of ROUND, as many as the registers hold
+template <int D, int BLOCKS = AMP_ATTN_BLOCKS, int ROUND = (BLOCKS > AMP_ATTN_BLOCKS ? AMP_ATTN_BLOCKS : BLOCKS), typename P>
 static __device__ __forceinline__ void amp_attn_head_out(const amp_attn_args & a, const int hs, const P & place) {
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
@@ -341,8 +341,7 @@ static __device__ __forceinline__ void amp_attn_head_out(const amp_attn_args & a
     constexpr int E = D > 128 ? D/128 : 1; // float4 of the result per thread
     constexpr int N = D/E/4;
     static_assert(8*N <= 32*AMP_ATTN_WARPS && AMP_ATTN_WARPS == 8, "the threads hold the result");
-    constexpr int ROUND = BLOCKS > AMP_ATTN_BLOCKS ? AMP_ATTN_BLOCKS : BLOCKS; // blocks of one round of loads
-    constexpr int PER   = (BLOCKS + 31)/32;                                    // blocks whose weight a lane computes
+    constexpr int PER = (BLOCKS + 31)/32; // blocks whose weight a lane computes
     static_assert(ROUND % 4 == 0 && BLOCKS % ROUND == 0, "a weight is read as one of four");
     const int  qh   = tid/N;
     const int  d4   = tid%N;

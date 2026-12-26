@@ -1,5 +1,5 @@
 #pragma once
-// Parts of the decode launches on an SJ-KVaRN 4/4 cache: amp-sj.cu (pairs of 128-wide heads in a record) and amp-sj-wide.cu (heads of 256)
+// Parts of the decode launches on an SJ-KVaRN 4/4 cache: amp-sj.cu (pairs of 128-wide heads in a record) and amp-sj-wide.cu (heads of 256 and 512)
 #include "amp-sj.cuh"
 #include "amp-attn-q8-kernel.cuh"
 #include "ggml-inksj.h"
@@ -9,11 +9,10 @@
 #include <cfloat>
 #include <cstring>
 
-// Records hold 256 channels, 16 channel tiles of 16: a pair of KV heads of 128, or one of 256 of which a warp takes 8 tiles. A strip is 16 cells; its K and its V are 8 lines of 128
+// Records hold 256 channels, 16 channel tiles of 16: a pair of KV heads of 128, or one of 256 of which a warp takes 8 tiles; or 512 channels of one head. A strip is 16 cells; its K and its V are 8 lines of 128
 // bytes per 128 channels, line c the fragments of channel tile c, one word per lane (m16n8k16, A = cells x channels for K, channels x cells for V).
 static constexpr int AMP_SJ_D     = 128;
 static constexpr int AMP_SJ_TILES = 8;
-static constexpr int AMP_SJ_STRIP = 2048; // bytes of the K or V of 256 channels
 static constexpr int AMP_SJ_MAX_HKV = 256; // counters per stream, see ggml_cuda_amp_attn_counters
 
 struct amp_sj_user {
@@ -47,15 +46,16 @@ static __device__ __forceinline__ void amp_sj_raw(const uint32_t w, half2 (&r)[4
     r[3] = amp_sj_h2(((w >> 8) & nibble) | magic);
 }
 
-struct amp_sj_layout { // byte offsets in a record of 256 channels and G cells
+template <int RD>
+struct amp_sj_layout { // byte offsets in a record of RD channels and G cells
     int v, k_scale, k_zero, k_tok, v_ch, v_scale, v_zero;
     __device__ __forceinline__ explicit amp_sj_layout(const int G) {
-        v       = 128*G;
-        k_scale = 256*G;
-        k_zero  = k_scale + 512;
-        k_tok   = k_zero  + 512;
+        v       = RD/2*G;
+        k_scale = RD*G;
+        k_zero  = k_scale + 2*RD;
+        k_tok   = k_zero  + 2*RD;
         v_ch    = k_tok   + 2*G;
-        v_scale = v_ch    + 512;
+        v_scale = v_ch    + 2*RD;
         v_zero  = v_scale + 2*G;
     }
 };
@@ -124,8 +124,9 @@ struct amp_sj_cut {
 };
 
 // One team's share of the sealed cells: strips [s, s_end). Columns 2q and 2q + 1 of the products are query rows. acc[c]: channels 16c + r and 16c + r + 8.
-// MT: more than one token, the two rows of a lane may look through different masks. sq: the queries, rows of DQ values. side: the half of the record
-template <bool MT, int DQ, typename J>
+// MT: more than one token, the two rows of a lane may look through different masks. RD: channels of a record. sq: the queries, rows of DQ values. side: which
+// 128 channels of the record
+template <bool MT, int RD = 2*AMP_SJ_D, int DQ, typename J>
 static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, const half * mask, const float (*sq)[DQ], const char * recs, const int32_t * table,
         const size_t rec_stride, const int S, const int G, const int side, int s, const int s_end, J & team, ggml_cuda_mma::tile<16, 8, float> (&acc)[AMP_SJ_TILES],
         float (&mx)[2], float (&sum)[2]) {
@@ -134,7 +135,8 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
     const int r    = lane >> 2; // cell or channel; query row of the query fragments
     const int q    = lane & 3;
     const int G16  = G/16;
-    const amp_sj_layout at(G);
+    constexpr int STRIP = 8*RD; // bytes of the K or V of 16 cells
+    const amp_sj_layout<RD> at(G);
     const half * m0 = mask + (size_t) (MT ? min(2*q/a.gqa, a.tokens - 1) : 0)*a.mask_stride + S;
     const half * m1 = MT ? mask + (size_t) min((2*q + 1)/a.gqa, a.tokens - 1)*a.mask_stride + S : m0;
 
@@ -145,7 +147,7 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
             t.m[0][e] = m0[16*s + r + 8*e];
             t.m[1][e] = MT ? m1[16*s + r + 8*e] : t.m[0][e];
         }
-        const uint32_t * k = (const uint32_t *) (rec + l*AMP_SJ_STRIP + side*(AMP_SJ_STRIP/2)) + lane;
+        const uint32_t * k = (const uint32_t *) (rec + l*STRIP + side*(8*AMP_SJ_D)) + lane;
         const uint32_t * v = (const uint32_t *) ((const char *) k + at.v);
 #pragma unroll
         for (int c = 0; c < AMP_SJ_TILES; ++c) {
@@ -170,9 +172,9 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
 
     uint4 n4[2] = {}, ks4[4] = {}, kz4[4] = {}; // channel scales of V, scales and zero points of K, of the record that begins with `next`
     const auto scales = [&](const char * rec) {
-        const uint4 * vn  = (const uint4 *) (rec + at.v_ch    + 64*r  + 32*side);
-        const uint4 * ksp = (const uint4 *) (rec + at.k_scale + 128*q + 64*side);
-        const uint4 * kzp = (const uint4 *) (rec + at.k_zero  + 128*q + 64*side);
+        const uint4 * vn  = (const uint4 *) (rec + at.v_ch    + (RD/4)*r + 32*side);
+        const uint4 * ksp = (const uint4 *) (rec + at.k_scale + (RD/2)*q + 64*side);
+        const uint4 * kzp = (const uint4 *) (rec + at.k_zero  + (RD/2)*q + 64*side);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             ks4[i] = __ldg(ksp + i);
