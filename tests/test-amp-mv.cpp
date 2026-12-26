@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <random>
 #include <string>
@@ -1256,7 +1257,12 @@ int main(int argc, char ** argv) {
     fclose(a);
     fclose(b);
     if (const char * keep = getenv("TEST_AMP_MV_KEEP")) { // the new path's results, to compare two settings bit by bit
-        rename(f1.c_str(), keep);
+        std::error_code ec; // not rename: the two may lie on different file systems
+        std::filesystem::copy_file(f1, keep, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            printf("FAIL: results not kept in %s: %s\n", keep, ec.message().c_str());
+            ++bad;
+        }
     }
     remove(f0.c_str());
     remove(f1.c_str());
