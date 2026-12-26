@@ -9,7 +9,7 @@
 //
 //   GGML_CUDA_AIT5V_IGEMM        unset = on for N >= MIN_N on cards with >= 20 GiB, 1 = force on, 0 = off
 //                                (LLAMA_DEFAULTS=legacy turns the default off)
-//   GGML_CUDA_AIT5V_IGEMM_MIN_N  smallest token count that takes the IGEMM (default 256, never below 17)
+//   GGML_CUDA_AIT5V_IGEMM_MIN_N  smallest token count that takes the IGEMM (default 512, never below 17)
 //   GGML_CUDA_AIT5V_IGEMM_STRIP_MB  fragment scratch cap per strip (default 48)
 
 // Y[n*ldy + m] for the prepped activations of ggml_cuda_ait5v_prep_q8. Returns false (nothing launched) when the

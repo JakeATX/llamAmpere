@@ -345,7 +345,7 @@ static int igemm_mode() {
 static int64_t igemm_min_n() {
     static const int64_t v = [] {
         const char * e = std::getenv("GGML_CUDA_AIT5V_IGEMM_MIN_N");
-        const long n = (e != nullptr && e[0] != '\0') ? std::atol(e) : 256;
+        const long n = (e != nullptr && e[0] != '\0') ? std::atol(e) : 512;
         return (int64_t) std::max(17L, n);
     }();
     return v;
