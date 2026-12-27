@@ -1527,53 +1527,76 @@ struct server_slot {
         }
     }
 
-    // [SJLAZY] the open rows of an exact checkpoint, from the ring of this slot into the checkpoint; false: they are gone
-    bool ckpt_rows_fill(common_prompt_checkpoint & c) {
-        if (c.sj_rows_from < 0) {
-            return true;
-        }
-        llama_state_seq_flush(ctx_tgt);
-        const size_t size = llama_sj_kvarn_ckpt_fill(ctx_tgt, id, c.data_tgt.data(), c.data_tgt.size(), nullptr, 0);
-        if (size == 0) {
-            if (!llama_sj_kvarn_ckpt_rows_live(ctx_tgt, id, c.data_tgt.data(), c.data_tgt.size())) {
-                return false;
+    // [SJLAZY] rows that checkpoints of this slot left in the ring of the cache and that n_add more cells would overwrite
+    // (n_add < 0: all of them, the checkpoints leave the slot) go to host memory: once, for every checkpoint that needs them.
+    // A checkpoint whose rows are gone is dropped
+    void ckpt_rows_keep(int32_t n_add) {
+        constexpr int32_t ahead = 512; // cells copied beyond the need, so a long reply does not stop for each token
+        int32_t end = -1;
+        for (const auto & c : prompt.checkpoints) {
+            if (c.sj_next < c.sj_hi) {
+                const int32_t left = llama_sj_kvarn_rows_left(ctx_tgt, id, c.sj_life, c.sj_next);
+                end = std::max(end, n_add < 0 || left < 0 ? INT32_MAX : left < n_add ? c.sj_next + (n_add - left) + ahead : -1);
             }
-            c.sj_rows_from = -1; // it carries them (saved while a stream copy was pending)
-            return true;
         }
-        std::vector<uint8_t> full;
-        common_buf_resize(full, size);
-        if (llama_sj_kvarn_ckpt_fill(ctx_tgt, id, c.data_tgt.data(), c.data_tgt.size(), full.data(), size) != size) {
-            return false;
+        if (end < 0) {
+            return;
         }
-        c.data_tgt     = std::move(full);
-        c.sj_rows_from = -1;
-        return true;
+        const int64_t t0 = ggml_time_us();
+        std::vector<common_prompt_checkpoint *> todo;
+        for (auto & c : prompt.checkpoints) {
+            if (c.sj_next < std::min(c.sj_hi, end)) {
+                todo.push_back(&c);
+            }
+        }
+        std::sort(todo.begin(), todo.end(), [](const auto * a, const auto * b) { return a->sj_next < b->sj_next; });
+        int64_t n_rows = 0;
+        int     n_gone = 0;
+        for (size_t i = 0, j; i < todo.size(); i = j) {
+            auto rows = std::make_shared<common_sj_rows>();
+            rows->from = todo[i]->sj_next;
+            rows->to   = std::min(todo[i]->sj_hi, end);
+            for (j = i + 1; j < todo.size() && todo[j]->sj_next <= rows->to && todo[j]->sj_life == todo[i]->sj_life; ++j) {
+                rows->to = std::max(rows->to, std::min(todo[j]->sj_hi, end));
+            }
+            const size_t size = llama_sj_kvarn_rows_get(ctx_tgt, id, todo[i]->sj_life, rows->from, rows->to, nullptr, 0);
+            if (size > 0) {
+                common_buf_resize(rows->data, size);
+            }
+            const bool ok = size > 0 && llama_sj_kvarn_rows_get(ctx_tgt, id, todo[i]->sj_life, rows->from, rows->to, rows->data.data(), size) == size;
+            n_rows += ok ? rows->to - rows->from : 0;
+            for (size_t k = i; k < j; ++k) {
+                if (ok) {
+                    todo[k]->sj_rows.push_back(rows);
+                    todo[k]->sj_next = std::min(todo[k]->sj_hi, rows->to);
+                } else {
+                    todo[k]->sj_life = 0;
+                    n_gone++;
+                }
+            }
+        }
+        if (n_gone > 0) {
+            llama_state_seq_flush(ctx_tgt);
+            prompt.checkpoints.remove_if([](const auto & c) { return c.sj_next < c.sj_hi && c.sj_life == 0; });
+        }
+        SLT_INF(*this, "[SJLAZY] %" PRId64 " rows copied out of the ring for %zu checkpoints, %d dropped (%s), %.1f ms\n", n_rows,
+                todo.size() - n_gone, n_gone, n_add < 0 ? "leaving the slot" : "ring wraps", (ggml_time_us() - t0)/1000.0);
     }
 
-    // the checkpoints whose rows n_add more cells would overwrite take them along (n_add < 0: all of them, before the
-    // checkpoints leave this slot); one whose rows are gone is dropped
-    void ckpt_rows_keep(int32_t n_add) {
-        int     n_fill = 0, n_drop = 0;
-        int64_t t0 = 0;
-        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end();) {
-            if (it->sj_rows_from < 0 || (n_add >= 0 && llama_sj_kvarn_rows_left(ctx_tgt, id, it->sj_rows_from) >= n_add)) {
-                ++it;
-                continue;
-            }
-            t0 = t0 ? t0 : ggml_time_us();
-            if (ckpt_rows_fill(*it)) {
-                n_fill++;
-                ++it;
-            } else {
-                n_drop++;
-                it = prompt.checkpoints.erase(it);
-            }
+    // [SJLAZY] before the checkpoint is loaded: the rows it took along go back into the ring
+    bool ckpt_rows_put(const common_prompt_checkpoint & c) {
+        if (c.sj_rows.empty() || llama_sj_kvarn_rows_left(ctx_tgt, id, c.sj_life, c.sj_lo) >= 0) {
+            return true; // still there, or back since an earlier load
         }
-        if (n_fill + n_drop > 0) {
-            SLT_INF(*this, "[SJLAZY] rows of %d checkpoints copied out of the ring, %d dropped (%s), %.1f ms\n", n_fill, n_drop,
-                    n_add < 0 ? "leaving the slot" : "ring wraps", (ggml_time_us() - t0)/1000.0);
+        const int64_t t0 = ggml_time_us();
+        std::vector<llama_sj_kvarn_rows> rows;
+        for (const auto & r : c.sj_rows) {
+            rows.push_back({ r->from, r->to, r->data.data() });
         }
+        const bool ok = llama_sj_kvarn_rows_put(ctx_tgt, id, c.sj_life, c.sj_lo, c.sj_hi, c.sj_next, rows.data(), rows.size());
+        SLT_INF(*this, "[SJLAZY] %d rows of the checkpoint at %" PRId64 " %s the ring, %.1f ms\n", c.sj_next - c.sj_lo, c.n_tokens,
+                ok ? "put back into" : "NOT put back into", (ggml_time_us() - t0)/1000.0);
+        return ok;
     }
 
     // fork: a fresh checkpoint buffer costs page faults and zero fill on the main thread while the GPU idles (~75 ms
@@ -7796,6 +7819,7 @@ private:
     // [EVALFLAG] builder: store the slot's state (the first n_tokens prompt tokens, already decoded) as an entry
     bool eval_cache_save(server_slot & slot, int64_t n_tokens) {
         const int64_t t_start = ggml_time_us();
+        slot.ckpt_rows_keep(-1);
 
         const size_t spec_bytes = common_speculative_get_state_size(spec.get(), slot.id);
         const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
@@ -9506,7 +9530,7 @@ private:
             ok = ok && fwrite(&n_tokens,   sizeof(n_tokens),   1, f) == 1;
             ok = ok && fwrite(&cur.pos_min, sizeof(cur.pos_min), 1, f) == 1;
             ok = ok && fwrite(&cur.pos_max, sizeof(cur.pos_max), 1, f) == 1;
-            ok = ok && blob(cur.data_tgt.read()) && blob(cur.data_dft.read()) && blob(cur.data_spec);
+            ok = ok && blob(cur.tgt_joined().read()) && blob(cur.data_dft.read()) && blob(cur.data_spec);
         }
         ok = ok && blob(spec);
         return fclose(f) == 0 && ok;
@@ -9623,7 +9647,7 @@ private:
         const int32_t b_tgt = llama_sj_kvarn_ckpt_sealed_end(cur.data_tgt.data(), cur.data_tgt.size(), nullptr);
         if (b_tgt >= 0) {
             if (llama_sj_kvarn_seq_sealed_end(ctx_tgt, seq_id) < b_tgt ||
-                    (cur.sj_rows_from >= 0 && !llama_sj_kvarn_ckpt_rows_live(ctx_tgt, seq_id, cur.data_tgt.data(), cur.data_tgt.size()))) {
+                    (cur.sj_next < cur.sj_hi && llama_sj_kvarn_rows_left(ctx_tgt, seq_id, cur.sj_life, cur.sj_next) < 0)) { // [SJLAZY]
                 return false;
             }
             if (!ctx_dft || !params_base.speculative.draft.sj_kvarn) {
@@ -10557,8 +10581,12 @@ private:
         const llama_state_seq_flags flags = (force_sj_exact && sj_active)
                 ? (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)
                 : (exact ? ckpt_flags() : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        const bool lazy = (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) && params_base.sj_kvarn_bits_k > 0 && ckpt_sj_lazy_on();
-        cur.sj_rows_from = lazy ? llama_sj_kvarn_seq_sealed_end(ctx_tgt, slot.id) : -1;
+        const bool lazy = (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) && params_base.sj_kvarn_bits_k > 0 && ckpt_sj_lazy_on() &&
+                llama_sj_kvarn_rows_open(ctx_tgt, slot.id, &cur.sj_life, &cur.sj_lo, &cur.sj_hi);
+        if (!lazy) {
+            cur.sj_lo = cur.sj_hi = -1;
+        }
+        cur.sj_next = cur.sj_lo;
         // IDX_TAIL [GH171]: the raw indexer keys a later cut back to this checkpoint needs (qwen4exp indexer ring only)
         cur.update_tgt(ctx_tgt, slot.id, flags | (lazy ? LLAMA_STATE_SEQ_FLAGS_SJ_LAZY : 0) |
                 LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_IDX_TAIL, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
@@ -13293,6 +13321,7 @@ private:
                                                 if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
                                                         it->data_tgt.empty() ||
                                                         (ckpt_needs_dft() && it->data_dft.empty()) ||
+                                                        !slot.ckpt_rows_put(*it) ||
                                                         llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
                                                         (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
                                                                 dft_restore_flags) != it->data_dft.size()) ||
@@ -15224,7 +15253,8 @@ private:
                                     continue;
                                 }
                                 try {
-                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size()) {
+                                    if (!slot.ckpt_rows_put(*it) ||
+                                            llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size()) {
                                         break; // ctx_tgt may have been partially mutated; fall back to prompt_clear()
                                     }
                                     const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&

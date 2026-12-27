@@ -5896,7 +5896,37 @@ bool common_prompt_batch_decode(
 }
 
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    size_t n = data_tgt.size() + data_dft.size() + data_spec.size();
+    for (const auto & r : sj_rows) {
+        n += r->data.size() / (size_t) std::max<long>(1, r.use_count());
+    }
+    return n;
+}
+
+static size_t common_ckpt_join(const common_prompt_checkpoint & c, uint8_t * dst, size_t size) {
+    std::vector<llama_sj_kvarn_rows> rows;
+    for (const auto & r : c.sj_rows) {
+        rows.push_back({ r->from, r->to, r->data.data() });
+    }
+    return llama_sj_kvarn_ckpt_join(c.data_tgt.data(), c.data_tgt.size(), c.sj_lo, c.sj_hi, rows.data(), rows.size(), dst, size);
+}
+
+size_t common_prompt_checkpoint::tgt_joined_size() const {
+    return sj_lo < 0 ? data_tgt.size() : common_ckpt_join(*this, nullptr, 0);
+}
+
+common_checkpoint_blob common_prompt_checkpoint::tgt_joined() const {
+    if (sj_lo < 0) {
+        return data_tgt;
+    }
+    std::vector<uint8_t> full;
+    common_buf_resize(full, tgt_joined_size());
+    if (common_ckpt_join(*this, full.data(), full.size()) != full.size()) {
+        full.clear();
+    }
+    common_checkpoint_blob res;
+    res = std::move(full);
+    return res;
 }
 
 bool common_prompt_checkpoint::empty() const {
@@ -5916,6 +5946,9 @@ void common_prompt_checkpoint::clear() {
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+
+    sj_lo = sj_hi = sj_next = -1;
+    sj_rows.clear();
 }
 
 void common_buf_resize(std::vector<uint8_t> & buf, size_t n, size_t cap) {

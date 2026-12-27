@@ -34,6 +34,7 @@
 #include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-split-buft.h"
 #include "../src/llama-context.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 #include "test-kv-writer.h"
@@ -658,6 +659,126 @@ static void exact_sink_case(llama_model * model) {
             }
         }
         printf("OK: exact checkpoint n=%u restored twice with identical bytes and logits; invalid pending seal refused\n", n);
+    }
+}
+
+// [SJLAZY] an exact checkpoint that leaves its open rows in the ring: joined with them it is the ordinary one byte for byte,
+// and loaded while the ring has them, after the caller put back those it lost, or into another cache, it restores the same
+static void lazy_rows_case(llama_model * model) {
+    const sj_cfg cfg = { "4/4 lazy rows", 4, 4, GGML_TYPE_F32 };
+    const auto exact = LLAMA_STATE_SEQ_FLAGS_SJ_EXACT, lazy = exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY;
+    struct rows_buf { int32_t from, to; std::vector<uint8_t> data; };
+    for (uint32_t n : { 100u, 128u, 700u, 1337u, 2048u }) {
+        llama_context_ptr ctx(make_ctx(model, cfg)), other(make_ctx(model, cfg));
+        require(ctx && other, "lazy-rows contexts");
+        decode(ctx.get(), 0, n, 128);
+        const auto before = seq_state(ctx.get());
+        const auto full   = seq_state(ctx.get(), exact);
+        const auto light  = seq_state(ctx.get(), lazy);
+        uint64_t life = 0;
+        int32_t  lo = -1, hi = -1;
+        require(llama_sj_kvarn_rows_open(ctx.get(), 0, &life, &lo, &hi), "open rows known");
+        require(hi == (int32_t) std::max(n, 128u) && light.size() < full.size() + 16, "open rows end at the sequence");
+
+        std::vector<rows_buf> kept;
+        auto copy = [&](int32_t from, int32_t to) {
+            rows_buf b = { from, to, {} };
+            const size_t size = llama_sj_kvarn_rows_get(ctx.get(), 0, life, from, to, nullptr, 0);
+            require(size > 0, "rows are in the ring");
+            b.data.resize(size);
+            require(llama_sj_kvarn_rows_get(ctx.get(), 0, life, from, to, b.data.data(), size) == size, "rows copied");
+            kept.push_back(std::move(b));
+        };
+        auto spans = [&]() {
+            std::vector<llama_sj_kvarn_rows> r;
+            for (const auto & b : kept) { r.push_back({ b.from, b.to, b.data.data() }); }
+            return r;
+        };
+        auto joined = [&]() {
+            const auto r = spans();
+            std::vector<uint8_t> out(llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, r.data(), r.size(), nullptr, 0));
+            require(out.empty() || llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, r.data(), r.size(), out.data(), out.size()) == out.size(), "join");
+            return out;
+        };
+        if (hi > lo) {
+            const int32_t mid = lo + (hi - lo)/3;
+            if (mid > lo) {
+                copy(lo, mid);
+                require(joined().empty(), "a checkpoint with rows missing cannot be joined");
+                copy(std::max(lo, mid - 5), hi); // overlap
+                require(joined() == full, "joined from two copies");
+                kept.clear();
+            }
+            copy(lo, hi);
+            kept.clear();
+        }
+        if (hi == lo) {
+            require(joined() == full, "joined without rows");
+        }
+
+        const int width = 100; // not a divisor of the ring
+        std::vector<std::vector<float>> expected;
+        auto go_on = [&](llama_context * c, int steps, bool check) {
+            for (int i = 0; i < steps; ++i) {
+                const auto l = decode(c, n + i*width, n + (i + 1)*width, width, 7);
+                if (!check) { expected.push_back(l); } else { require(same_logits(l, expected[i]), "continuation bit-identical, step " + std::to_string(i)); }
+            }
+        };
+        int32_t next = lo; // rows below are copied
+        for (int steps : { 1, 4, 8, 14 }) { // the ring has 896 rows
+            expected.clear();
+            next = lo;
+            kept.clear();
+            for (int i = 0; i < steps; ++i) { // as the server does it before each batch
+                const int32_t left = next < hi ? llama_sj_kvarn_rows_left(ctx.get(), 0, life, next) : INT32_MAX;
+                require(left >= 0, "the rows are still there");
+                if (left < width) {
+                    const int32_t to = std::min(hi, next + (width - left) + 30);
+                    copy(next, to);
+                    next = to;
+                }
+                expected.push_back(decode(ctx.get(), n + i*width, n + (i + 1)*width, width, 7));
+            }
+            const bool lost = next > lo && llama_sj_kvarn_rows_left(ctx.get(), 0, life, lo) < 0;
+            require(steps > 1 || !lost, "a short reply leaves the rows alone");
+            require(steps < 14 || hi == lo || (lost && next == hi), "a long one overwrites all of them");
+            for (int again = 0; again < 2; ++again) {
+                if (lost && again == 0) {
+                    require(llama_state_seq_set_data_ext(ctx.get(), light.data(), light.size(), 0, exact) == 0, "refused while rows are missing");
+                    const auto r = spans();
+                    require(!llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, next, r.data(), r.size() - 1), "refused with rows missing in the copy");
+                    require(llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, next, r.data(), r.size()), "rows put back");
+                }
+                require(llama_state_seq_set_data_ext(ctx.get(), light.data(), light.size(), 0, exact) == light.size(), "lazy checkpoint restored");
+                require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n, -1), "trim restored sequence");
+                require(seq_state(ctx.get()) == before, "restored cache bytes");
+                require(hi == lo || llama_sj_kvarn_rows_left(ctx.get(), 0, life, lo) >= 0, "the ring has the rows again");
+                go_on(ctx.get(), again == 0 ? 1 : steps, true);
+                if (again == 1 && steps < 14) { // back to n for the next round
+                    if (lost) {
+                        const auto r = spans();
+                        require(llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, next, r.data(), r.size()), "rows put back again");
+                    }
+                    require(llama_state_seq_set_data_ext(ctx.get(), light.data(), light.size(), 0, exact) == light.size(), "restored for the next round");
+                    require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n, -1), "trim for the next round");
+                }
+            }
+        }
+        // another cache that holds a longer state of the same tokens
+        const auto longer = seq_state(ctx.get());
+        require(llama_state_seq_set_data(other.get(), longer.data(), longer.size(), 0) == longer.size(), "state loaded elsewhere");
+        if (hi > lo) {
+            require(llama_sj_kvarn_rows_left(other.get(), 0, life, lo) < 0, "rows of another cache are not taken for its own");
+            require(llama_state_seq_set_data_ext(other.get(), light.data(), light.size(), 0, exact) == 0, "refused in another cache without the rows");
+            const auto r = spans();
+            require(llama_sj_kvarn_rows_put(other.get(), 0, life, lo, hi, next, r.data(), r.size()), "rows put into another cache");
+        }
+        require(llama_state_seq_set_data_ext(other.get(), light.data(), light.size(), 0, exact) == light.size(), "lazy checkpoint restored elsewhere");
+        require(llama_memory_seq_rm(llama_get_memory(other.get()), 0, n, -1), "trim elsewhere");
+        require(seq_state(other.get()) == before, "restored cache bytes elsewhere");
+        go_on(other.get(), (int) expected.size(), true);
+        printf("OK: lazy checkpoint n=%u, open rows [%d, %d), %zu instead of %zu bytes: joined, restored in place, after ring wraps and elsewhere\n",
+                n, lo, hi, light.size(), full.size());
     }
 }
 
@@ -2266,6 +2387,18 @@ int main(int argc, char ** argv) {
             exact_sink_case(model);
         } catch (const std::exception & e) {
             fprintf(stderr, "exact sink: FAIL: %s\n", e.what());
+            result = 1;
+        }
+        llama_model_free(model);
+        llama_backend_free();
+        return result;
+    }
+    if (argc > 1 && strcmp(argv[1], "--lazy-rows") == 0) {
+        int result = 0;
+        try {
+            lazy_rows_case(model);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "lazy rows: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
             result = 1;
         }
         llama_model_free(model);

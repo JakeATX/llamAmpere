@@ -1831,6 +1831,7 @@ static size_t server_prompt_ram_add(size_t total, size_t part) {
 
 static size_t server_prompt_checkpoint_ram(const common_prompt_checkpoint & checkpoint) {
     size_t total = server_prompt_ram_add(checkpoint.data_tgt.capacity(), checkpoint.data_dft.capacity());
+    total = server_prompt_ram_add(total, checkpoint.size() - checkpoint.data_tgt.size() - checkpoint.data_dft.size() - checkpoint.data_spec.size()); // [SJLAZY] its share of the rows
     return server_prompt_ram_add(total, checkpoint.data_spec.capacity());
 }
 

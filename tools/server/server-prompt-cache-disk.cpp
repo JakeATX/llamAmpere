@@ -1181,7 +1181,7 @@ server_prompt_disk_tier::write_prep server_prompt_disk_tier::prepare_write(const
 
     uint64_t payload = 8 + main.size() + 8 + drft.size() + 8 + spec.size() + 4;
     for (const auto & c : checkpoints) {
-        payload += 8 + 4 + 4 + 4 + 8 + c.data_tgt.size() + 8 + c.data_dft.size() + 8 + c.data_spec.size();
+        payload += 8 + 4 + 4 + 4 + 8 + c.tgt_joined_size() + 8 + c.data_dft.size() + 8 + c.data_spec.size();
     }
     payload += 4 + lora_scales.size() * sizeof(float);
     const uint64_t header = 4 + 4 + 8 + 4 + key.size() + 4 + 8 + stored.size() * sizeof(llama_token) + 8;
@@ -1300,7 +1300,7 @@ bool server_prompt_disk_tier::write_file(const write_plan & plan,
         w.val<int32_t>(c.id_task);
         w.val<int32_t>(c.pos_min);
         w.val<int32_t>(c.pos_max);
-        w.blob(c.data_tgt.read());
+        w.blob(c.tgt_joined().read());
         w.blob(c.data_dft.read());
         w.blob(c.data_spec);
     }

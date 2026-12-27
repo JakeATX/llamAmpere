@@ -2027,6 +2027,14 @@ public:
     bool operator!=(const common_checkpoint_blob & other) const { return !(*this == other); }
 };
 
+// [SJLAZY] open rows of an SJ-KVaRN cache that its ring no longer holds (see llama_sj_kvarn_rows_get): shared by all
+// checkpoints that need them
+struct common_sj_rows {
+    int32_t from = 0; // cells [from, to)
+    int32_t to   = 0;
+    std::vector<uint8_t> data;
+};
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -2049,15 +2057,23 @@ struct common_prompt_checkpoint {
     common_checkpoint_blob data_tgt;
     common_checkpoint_blob data_dft;
 
-    // [SJLAZY] >= 0: data_tgt holds no open rows of the SJ-KVaRN cache, those from this cell on are still in the ring of the
-    // slot that made it (see llama_sj_kvarn_ckpt_fill)
-    int32_t sj_rows_from = -1;
+    // [SJLAZY] sj_lo >= 0: data_tgt lacks the open rows of the SJ-KVaRN cache, cells [sj_lo, sj_hi): those below sj_next are in
+    // sj_rows (ascending), the others still in the ring of the slot that made the checkpoint, while its life is sj_life
+    int32_t  sj_lo   = -1;
+    int32_t  sj_hi   = -1;
+    int32_t  sj_next = -1;
+    uint64_t sj_life = 0;
+    std::vector<std::shared_ptr<const common_sj_rows>> sj_rows;
+
+    // data_tgt as saved with its rows, for a file; empty if some are still in the ring
+    common_checkpoint_blob tgt_joined() const;
+    size_t tgt_joined_size() const;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
 
-    size_t size() const;
+    size_t size() const; // shared rows count by their share
 
     bool empty() const;
     void clear();

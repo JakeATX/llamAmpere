@@ -533,7 +533,7 @@ bool server_eval_cache::can_add(const llama_tokens & tokens, const std::list<com
         for (const auto & c : checkpoints) {
             if (c.n_tokens <= checkpoint_tokens) {
                 fits = fits && charge(1, sizeof(int64_t) + 2 * sizeof(int32_t) + 3 * sizeof(uint64_t)) &&
-                        charge(c.data_tgt.size(), 1) && charge(c.data_dft.size(), 1) && charge(c.data_spec.size(), 1);
+                        charge(c.tgt_joined_size(), 1) && charge(c.data_dft.size(), 1) && charge(c.data_spec.size(), 1);
             }
             if (!fits) {
                 break;
@@ -620,7 +620,7 @@ bool server_eval_cache::add(const llama_tokens & tokens, const std::list<common_
         put(&n, sizeof(n));
         put(&pmin, sizeof(pmin));
         put(&pmax, sizeof(pmax));
-        put_blob(c.data_tgt.read());
+        put_blob(c.tgt_joined().read());
         put_blob(c.data_dft.read());
         put_blob(c.data_spec);
     }

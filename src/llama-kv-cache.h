@@ -17,6 +17,7 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+struct llama_sj_kvarn_rows;
 
 // INKKV candidate A: LLAMA_INKKV_KUNROT=1 stores SJ-KVaRN K un-rotated (V rotated) on a q8_0 staging ring
 bool llama_inkkv_kunrot_switch();
@@ -565,18 +566,11 @@ public:
     // bytes of open rows in an exact checkpoint of this sequence that is taken when an ubatch of n_new more cells has run
     size_t get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const;
 
-    // [SJLAZY] an exact section without its rows, see LLAMA_STATE_SEQ_FLAGS_SJ_LAZY
-    struct sj_ckpt_state {
-        uint32_t n = 0, B = 0, B_prev = 0, B_pending = 0;
-        bool     draining = false;
-        uint64_t life = 0;
-    };
-    size_t  sj_ckpt_lazy_bytes() const;
-    bool    sj_ckpt_lazy_parse(const uint8_t * sec, sj_ckpt_state & c) const; // sec: sj_ckpt_lazy_bytes() bytes
-    int32_t sj_ckpt_rows_left(llama_seq_id seq_id, uint32_t lo) const;
-    bool    sj_ckpt_rows_live(llama_seq_id seq_id, const sj_ckpt_state & c) const;
-    size_t  sj_ckpt_row_bytes(const sj_ckpt_state & c) const;
-    void    sj_ckpt_write(llama_io_write_i & io, llama_seq_id seq_id, const sj_ckpt_state & c, bool lazy) const;
+    // [SJLAZY] exact checkpoints whose open rows stay in the ring (LLAMA_STATE_SEQ_FLAGS_SJ_LAZY); see llama-ext.h
+    bool    sj_rows_open(llama_seq_id seq_id, uint64_t & life, int32_t & lo, int32_t & hi) const;
+    int32_t sj_rows_left(llama_seq_id seq_id, uint64_t life, int32_t lo) const;
+    size_t  sj_rows_get (llama_seq_id seq_id, uint64_t life, int32_t from, int32_t to, uint8_t * dst, size_t size) const;
+    bool    sj_rows_put (llama_seq_id seq_id, uint64_t life, int32_t lo, int32_t hi, int32_t next, const llama_sj_kvarn_rows * rows, size_t n_rows);
     // [#197] position grid of the seal schedule (0 = off): the splitter must not let a ubatch cross a grid line
     uint32_t get_sj_kvarn_pos_grid() const { return sj_kvarn_grid; }
     // [#197] ubatch split grid (full grid mode only, 0 otherwise)
@@ -1095,6 +1089,8 @@ private:
     std::vector<int32_t> sj_kvarn_noseal_il;
     bool sj_kvarn_noseal = false;              // the switch is set (ring sized to the context), possibly with no layer
     static uint64_t sj_kvarn_new_life();
+    // the ring rows of cells [a, b) from or into buf, which holds [from, to): per layer the K rows, then the V rows
+    void sj_rows_copy(uint32_t strm, uint32_t from, uint32_t to, uint32_t a, uint32_t b, uint8_t * buf, bool put) const;
     // per-stream bookkeeping (one stream per sequence; a single-sequence cache has exactly one)
     struct sj_kvarn_stream {
         uint32_t B         = 0;     // sealed end
@@ -1109,6 +1105,9 @@ private:
         // a checkpoint left in the ring are the saved ones while the number is the same and no cell a ring length on was written
         uint32_t row_hi    = 0;
         uint64_t life      = sj_kvarn_new_life();
+        // [SJLAZY] sj_rows_put() wrote the rows [put_lo, put_hi) of a checkpoint of life put_life, to be loaded next
+        uint64_t put_life  = 0;
+        uint32_t put_lo    = 0, put_hi = 0;
         // [#240] an exact checkpoint restored the stream at this position: the next prefill_cut there keeps it as is
         int64_t  exact_at  = -1;
         // paged pool only: logical group g of this stream lives in pool record table[g] (-1: not allocated).
