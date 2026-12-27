@@ -9,6 +9,9 @@
 
 // whether n rows on one matrix of m rows and K columns take this path
 bool ggml_cuda_amp_mtn_takes(int device, ggml_type type, int64_t m, int64_t K, int64_t n);
+// the same for a Q4_K weight that is packed 16 rows by 256 values (g15-q4u-s4.cuh). GGML_CUDA_AMP_MTN_PACKED = fewest rows, default 0 = never
+bool ggml_cuda_amp_mtn_packed(int device, const ggml_tensor * w, int64_t n);
+bool ggml_cuda_amp_mtn_packed_try(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * dst);
 // false: not taken, nothing launched
 bool ggml_cuda_amp_mtn_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mm & p, cudaStream_t stream);
 

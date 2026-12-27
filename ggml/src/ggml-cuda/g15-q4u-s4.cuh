@@ -46,6 +46,7 @@ size_t g15_q4u_s4_compact_bytes(const ggml_tensor * t);
 bool   g15_q4u_s4_compact_upload(ggml_backend_buffer_t buffer, int device, ggml_tensor * t, const void * data,
                                  size_t offset, size_t size, cudaStream_t stream);   // true = handled (in-order chunks)
 bool   g15_q4u_s4_is_packed(const ggml_tensor * t);    // whole (non-view) weight held in the packed layout
+bool   g15_q4u_s4_prompt_copy(const ggml_tensor * t, int64_t n); // n columns run on the stock kernels, on a Q4_K copy made for the launch
 bool   g15_q4u_s4_is_compact(const ggml_tensor * t);   // t or its view base lives in a compact (133 B) allocation
 void   g15_q4u_s4_log_compact_summary();
 // Rebuild the Q4_K bytes of a packed weight into dst (ggml_nbytes(t) bytes), for the stock kernels.

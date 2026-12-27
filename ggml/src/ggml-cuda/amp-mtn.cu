@@ -1,8 +1,8 @@
 // See amp-mtn.cuh.
 #include "amp-mtn.cuh"
-#include "amp-mtn-kernel.cuh"
-#include "amp-attn.cuh"
+#include "amp-mtn-launch.cuh"
 #include "amp-hold.cuh"
+#include "g15-q4u-s4.cuh"
 #include "ggml-defaults.h"
 #include "mmq.cuh"
 #include "mmq-act-share.cuh"
@@ -13,7 +13,6 @@
 #include <atomic>
 #include <climits>
 #include <cstdlib>
-#include <type_traits>
 
 static constexpr int AMP_MTN_MIN  = 9; // fewer rows: amp-mt.cu
 static constexpr int AMP_MTN_MAX  = 32;
@@ -42,14 +41,42 @@ static bool amp_mtn_type(const int device, const ggml_type type, const int64_t n
         GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
-// Time of a launch in us, size: weights of all its matrices. Measured on an RTX 3090 Ti (84 SMs, 1.98 GHz) for 1 and 4 matrices of 4 to 68 million weights and 9 to 64
+// Time of a launch in us, size: weights of all its matrices, bytes: of one. Measured on an RTX 3090 Ti (84 SMs, 1.98 GHz) for 1 and 4 matrices of 4 to 68 million weights and 9 to 64
 // rows: within 10%. Reading the weights sets the pace up to 32 (Q4_K) to 40 rows (Q5_K), the products from there on
-static double amp_mtn_us(const int device, const ggml_type type, const double size, const int64_t n) {
+static double amp_mtn_us(const int device, const double bytes, const double size, const int64_t n) {
     int cols;
     const int    parts = amp_mtn_parts(n, cols);
     const double nc    = (cols + 7)/8;
-    const double bytes = (double) ggml_type_size(type)/ggml_blck_size(type);
     return 6.0 + 1.3*nc + parts*size/1e6*std::max(1.14*bytes, 0.1375*nc)*84.0/std::max(1, ggml_cuda_info().devices[device].nsm);
+}
+
+static double amp_mtn_bytes(const ggml_type type) {
+    return (double) ggml_type_size(type)/ggml_blck_size(type);
+}
+
+// Packed Q4_K weights (g15-q4u-s4.cuh): the prompt kernels of Q4_K run on a copy that is unpacked for every batch, 59 us per 30 million weights on an RTX 3090.
+// GGML_CUDA_AMP_MTN_PACKED = rows from which on they are read as they are here (33 is the smallest that gains), 0 = the copy, the default until its KL rows are in
+static constexpr double AMP_MTN_PACKED_BYTES = (double) G15_Q4U_BLK_BYTES/G15_Q4U_GROUP_K, AMP_MTN_UNPACK_US = 2.0; // per million weights
+
+static bool amp_mtn_packed_can(const int device, const ggml_tensor * w, const int64_t n) {
+    static const int least = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MTN_PACKED");
+        const int v = e && *e ? atoi(e) : 0;
+        return v <= 0 ? INT_MAX : std::max(v, AMP_MTN_MIN);
+    }();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return (amp_mtn_mode() & 4) && n >= least && n <= amp_mtn::ITEMS*AMP_MTN_COLS && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890 &&
+        w->type == GGML_TYPE_Q4_K && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] >= amp_mtn::ROWS && w->ne[1] <= (1 << 20) && w->ne[1] % G15_Q4U_TILE_ROWS == 0 &&
+        w->ne[0] <= (1 << 20) && w->ne[0] % G15_Q4U_GROUP_K == 0 && (uintptr_t) w->data % 16 == 0 && g15_q4u_s4_is_packed(w);
+}
+
+static double amp_mtn_packed_other_us(const int device, const ggml_tensor * w, const int64_t n) {
+    return ggml_cuda_amp_mm_us(device, w->ne[1], n, w->ne[0]) + 5.0 + AMP_MTN_UNPACK_US*1e-6*(double) ggml_nelements(w);
+}
+
+bool ggml_cuda_amp_mtn_packed(const int device, const ggml_tensor * w, const int64_t n) {
+    return amp_mtn_packed_can(device, w, n) &&
+        (n < AMP_MTN_COLS || amp_mtn_us(device, AMP_MTN_PACKED_BYTES, (double) ggml_nelements(w), n) < amp_mtn_packed_other_us(device, w, n));
 }
 
 // whether one matrix alone is faster here than in mmq-few.cu and the generic kernels, or from 64 rows on in amp-mm.cu
@@ -61,7 +88,7 @@ bool ggml_cuda_amp_mtn_takes(const int device, const ggml_type type, const int64
         return true;
     }
     if (n >= AMP_MTN_COLS) {
-        return amp_mtn_us(device, type, (double) m*K, n) < ggml_cuda_amp_mm_us(device, m, n, K);
+        return amp_mtn_us(device, amp_mtn_bytes(type), (double) m*K, n) < ggml_cuda_amp_mm_us(device, m, n, K);
     }
     const int64_t size = m*K;
     return size >= (n > 24 ? 1 << 23 : 1 << 25) && (n > 16 || m >= K);
@@ -69,22 +96,6 @@ bool ggml_cuda_amp_mtn_takes(const int device, const ggml_type type, const int64
 
 static bool amp_mtn_fits(const ggml_type type, const void * x, const size_t nbx, const int64_t m, const int64_t K) {
     return m >= amp_mtn::ROWS && m <= (1 << 20) && K <= (1 << 20) && K % 256 == 0 && ((uintptr_t) x | nbx) % (type == GGML_TYPE_Q6_K ? 2 : 16) == 0;
-}
-
-// a: everything but blocks, part and count
-template <typename T, int NC, int N>
-static void amp_mtn_launch(ggml_backend_cuda_context & ctx, amp_mtn::args & a, cudaStream_t stream) {
-    constexpr int ST = amp_mtn::STEPS<T, NC>;
-    constexpr int smem = (int) sizeof(amp_mtn::smem<T, NC, ST>);
-    static_assert(smem <= (int) amp_mtn::SMEM_MAX, "shared memory of a block");
-    static constexpr auto kernel = amp_mtn::kernel<T, NC, ST, N>;
-    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem); // per device
-    a.blocks = std::min({ ggml_cuda_info().devices[ctx.device].nsm, a.tiles*(a.K/256), AMP_ATTN_COUNTERS/amp_mtn::NW });
-    ggml_cuda_pool_alloc<char> part(ctx.pool(), a.blocks*amp_mtn::part_bytes<NC>);
-    a.part  = (float *) part.get();
-    a.count = ggml_cuda_amp_attn_counters(ctx);
-    amp_mtn::kernel<T, NC, ST, N><<<dim3(a.blocks, 1, 1), dim3(amp_mtn::NT, 1, 1), smem, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int N>
@@ -102,20 +113,11 @@ static void amp_mtn_launch_type(ggml_backend_cuda_context & ctx, const ggml_type
                 GGML_ABORT("amp-mtn: %d rows of %s", a.n, ggml_type_name(type));
         }
     };
-    switch ((a.n + 7)/8) { // groups of 8 columns
-        case 2:  go(std::integral_constant<int, 2>{}); break;
-        case 3:  go(std::integral_constant<int, 3>{}); break;
-        case 4:  go(std::integral_constant<int, 4>{}); break;
-        case 5:  go(std::integral_constant<int, 5>{}); break;
-        case 6:  go(std::integral_constant<int, 6>{}); break;
-        case 7:  go(std::integral_constant<int, 7>{}); break;
-        case 8:  go(std::integral_constant<int, 8>{}); break;
-        default: GGML_ABORT("amp-mtn: %d rows", a.n);
-    }
+    amp_mtn_columns(a.n, go);
 }
 
 // a: y and K; it: x, nbx, dst, bias, ld and m of n matrices
-static void amp_mtn_launch_all(ggml_backend_cuda_context & ctx, const ggml_type type, amp_mtn::args & a, const amp_mtn::item * it, const int n, const int64_t rows, cudaStream_t stream) {
+static void amp_mtn_launch_all(ggml_backend_cuda_context & ctx, const ggml_type type, const bool packed, amp_mtn::args & a, const amp_mtn::item * it, const int n, const int64_t rows, cudaStream_t stream) {
     const int parts = amp_mtn_parts(rows, a.n);
     GGML_ASSERT(n*parts <= amp_mtn::ITEMS);
     a.ny = (int) rows;
@@ -135,9 +137,22 @@ static void amp_mtn_launch_all(ggml_backend_cuda_context & ctx, const ggml_type 
     for (; k < amp_mtn::ITEMS; ++k) {
         a.it[k].end = a.tiles;
     }
-    items == 1 ? amp_mtn_launch_type<1>(ctx, type, a, stream) : amp_mtn_launch_type<amp_mtn::ITEMS>(ctx, type, a, stream);
+    if (packed) {
+        ggml_cuda_amp_mtn_packed_launch(ctx, a, items == 1, stream);
+    } else if (items == 1) {
+        amp_mtn_launch_type<1>(ctx, type, a, stream);
+    } else {
+        amp_mtn_launch_type<amp_mtn::ITEMS>(ctx, type, a, stream);
+    }
 
-    static std::atomic_flag one = ATOMIC_FLAG_INIT, many = ATOMIC_FLAG_INIT, wide = ATOMIC_FLAG_INIT;
+    static std::atomic_flag one = ATOMIC_FLAG_INIT, many = ATOMIC_FLAG_INIT, wide = ATOMIC_FLAG_INIT, pack = ATOMIC_FLAG_INIT;
+    if (packed) {
+        if (!pack.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_MTN_PACKED] %d mat-mul%s of %d rows on packed Q4_K weights in one launch (first: %d rows, K %d); GGML_CUDA_AMP_MTN_PACKED=0 unpacks them for the prompt kernels\n",
+                    n, n > 1 ? "s" : "", (int) rows, a.it[0].m, a.K);
+        }
+        return;
+    }
     if (!(rows > AMP_MTN_MAX ? wide : n > 1 ? many : one).test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MTN] %d mat-mul%s of %s rows in one launch (first: %s, %d rows, K %d, %d columns); GGML_CUDA_AMP_MTN=0 turns it off\n",
                 n, n > 1 ? "s" : "", rows > AMP_MTN_MAX ? "33 or more" : "9 to 32", ggml_type_name(type), a.it[0].m, a.K, (int) rows);
@@ -152,36 +167,45 @@ bool ggml_cuda_amp_mtn_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_
     a.y = p.y;
     a.K = (int) p.K;
     const amp_mtn::item it = { p.x, p.nbx, p.dst, nullptr, p.ld, (int) p.m, 0, 0, 0 };
-    amp_mtn_launch_all(ctx, p.type, a, &it, 1, p.n, stream);
+    amp_mtn_launch_all(ctx, p.type, false, a, &it, 1, p.n, stream);
     return true;
 }
 
 bool ggml_cuda_amp_mtn_groups(const int device, const ggml_tensor * w, const ggml_tensor * x) {
-    return (amp_mtn_mode() & 2) && amp_mtn_type(device, w->type, x->ne[1]) && amp_mtn_fits(w->type, w->data, w->nb[1], w->ne[1], w->ne[0]) &&
-        x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0];
+    if (!(amp_mtn_mode() & 2) || x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x) || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] != x->ne[0]) {
+        return false;
+    }
+    return amp_mtn_packed_can(device, w, x->ne[1]) ||
+        (!g15_q4u_s4_is_packed(w) && amp_mtn_type(device, w->type, x->ne[1]) && amp_mtn_fits(w->type, w->data, w->nb[1], w->ne[1], w->ne[0]));
 }
 
 int ggml_cuda_amp_mtn_group_fits(const int device, const ggml_cuda_amp_mt_member * it, const int n, const int64_t rows) {
+    if (n <= 0) {
+        return 0; // it is not filled in
+    }
     int cols, k = 0;
     const int most = amp_mtn::ITEMS/amp_mtn_parts(rows, cols);
+    const bool packed = g15_q4u_s4_is_packed(it[0].w);
     double size = 0.0, alone = 0.0;
-    for (; k < std::min(n, most) && it[k].w->type == it[0].w->type; ++k) {
+    for (; k < std::min(n, most) && it[k].w->type == it[0].w->type && g15_q4u_s4_is_packed(it[k].w) == packed; ++k) {
         size  += (double) ggml_nelements(it[k].w);
-        alone += ggml_cuda_amp_mm_us(device, it[k].w->ne[1], rows, it[k].w->ne[0]);
+        alone += packed ? amp_mtn_packed_other_us(device, it[k].w, rows) : ggml_cuda_amp_mm_us(device, it[k].w->ne[1], rows, it[k].w->ne[0]);
     }
-    return rows < AMP_MTN_COLS || (amp_mtn_mode() & 8) || (k > 1 && amp_mtn_us(device, it[0].w->type, size, rows) < alone) ? k : 0;
+    return rows < AMP_MTN_COLS || (amp_mtn_mode() & 8) ||
+        (k > 1 && amp_mtn_us(device, packed ? AMP_MTN_PACKED_BYTES : amp_mtn_bytes(it[0].w->type), size, rows) < alone) ? k : 0;
 }
 
 void ggml_cuda_amp_mtn_group(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mt_member * it, const int n, const ggml_tensor * x) {
     const ggml_type type   = it[0].w->type;
     const int       layout = (int) mmq_get_q8_1_ds_layout(type);
     const int       rows   = (int) x->ne[1];
+    const bool      packed = g15_q4u_s4_is_packed(it[0].w);
     amp_mtn::args a{};
     a.K = (int) x->ne[0];
     amp_mtn::item w[amp_mtn::ITEMS];
     for (int k = 0; k < n; ++k) {
         const int m = (int) it[k].w->ne[1];
-        w[k] = { (const char *) it[k].w->data, it[k].w->nb[1], (float *) it[k].dst->data, it[k].bias ? (const float *) it[k].bias->data : nullptr, m, m, 0, 0, 0 };
+        w[k] = { (const char *) it[k].w->data, packed ? (size_t) (a.K/G15_Q4U_GROUP_K*G15_Q4U_BLK_BYTES) : it[k].w->nb[1], (float *) it[k].dst->data, it[k].bias ? (const float *) it[k].bias->data : nullptr, m, m, 0, 0, 0 };
     }
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<char> buf(ctx.pool());
@@ -201,5 +225,15 @@ void ggml_cuda_amp_mtn_group(ggml_backend_cuda_context & ctx, const ggml_cuda_am
         }
         a.y = own;
     }
-    amp_mtn_launch_all(ctx, type, a, w, n, rows, stream);
+    amp_mtn_launch_all(ctx, type, packed, a, w, n, rows, stream);
+}
+
+bool ggml_cuda_amp_mtn_packed_try(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * dst) {
+    if (w->type != GGML_TYPE_Q4_K || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[0] != x->ne[0] ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || !ggml_cuda_amp_mtn_packed(ctx.device, w, x->ne[1])) {
+        return false;
+    }
+    const ggml_cuda_amp_mt_member it = { w, nullptr, dst };
+    ggml_cuda_amp_mtn_group(ctx, &it, 1, x);
+    return true;
 }

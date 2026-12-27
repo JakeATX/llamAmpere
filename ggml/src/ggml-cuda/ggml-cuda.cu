@@ -5798,6 +5798,9 @@ static thread_local bool g_q4u_stock_bypass = false; // set while a rebuilt Q4_K
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
     if (g15_q4u_s4_enabled() && !g_q4u_stock_bypass) {
+        if (ggml_cuda_amp_mtn_packed_try(ctx, src0_, src1_, dst)) {
+            return;
+        }
         if (g15_q4u_s4_try_mul_mat(ctx, src0_, src1_, dst)) {
             return;
         }
@@ -22061,7 +22064,7 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
     const ggml_tensor * w    = mm->src[0];
     const ggml_tensor * base = w->view_src ? w->view_src : w;
     if (base->buffer == nullptr || ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-            !ggml_backend_buffer_is_cuda(base->buffer) || !ggml_cuda_amp_plain_weight(w) ||
+            !ggml_backend_buffer_is_cuda(base->buffer) || (!ggml_cuda_amp_plain_weight(w) && !(mm->ne[1] > 8 && g15_q4u_s4_is_packed(w))) ||
             !(mm->ne[1] == 1 ? ggml_cuda_amp_mv_can(ctx, w, mm->src[1]) :
               mm->ne[1] >  8 ? ggml_cuda_amp_mtn_groups(ctx.device, w, mm->src[1]) :
                                ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1]) && !ggml_cuda_mmq_few_default(ctx, w, mm->src[1]))) {
@@ -22863,6 +22866,16 @@ static bool ggml_cuda_amp_sj_shows(const ggml_tensor * t, const ggml_tensor * of
     return true;
 }
 
+// Packed Q4_K weights (g15-q4u-s4.cuh) that amp-mtn.cu reads as they are, or whose Q4_K copy the MMQ kernels read: both take a ready 8-bit activation
+static bool ggml_cuda_packed_reads_act(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MTN_PACKED");
+        return e != nullptr && atoi(e) > 0;
+    }();
+    const ggml_tensor * w = mm->src[0];
+    return on && w->type == GGML_TYPE_Q4_K && (ggml_cuda_amp_mtn_packed(ctx.device, w, mm->ne[1]) || g15_q4u_s4_prompt_copy(w, mm->ne[1]));
+}
+
 // The kernels behind ggml_cuda_mul_mat_q, which look for the 8-bit activation of a prompt before they make one, take this mat-mul
 bool ggml_cuda_prefill_mm_reads_act(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
     if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(mm, 1) != 0) {
@@ -22878,14 +22891,18 @@ bool ggml_cuda_prefill_mm_reads_act(const ggml_backend_cuda_context & ctx, const
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
     // not: weights that a switch has rewritten in place, or that a kernel for more than 64 rows takes before the MMQ route
-    return !g15_q4u_s4_enabled() && !ggml_cuda_q8p_touches(w) && !ggml_cuda_bf16_det_takes(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+    return (!g15_q4u_s4_enabled() || ggml_cuda_packed_reads_act(ctx, mm)) && !ggml_cuda_q8p_touches(w) && !ggml_cuda_bf16_det_takes(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
         ggml_cuda_mul_mat_route(w, mm->src[1], mm, dev.cc, dev.warp_size) == GGML_CUDA_MM_ROUTE_MMQ;
 }
 
 static void ggml_cuda_prefill_mm_with_act(ggml_backend_cuda_context & ctx, ggml_tensor * mm) {
     const auto hits = ctx.fusion_stats.prefill_actq_hits;
     GGML_CUDA_PATH_FAM("mmq", "mul_mat", mm->src[0], mm->src[1]->ne[1]);
-    ggml_cuda_mul_mat_q(ctx, mm->src[0], mm->src[1], nullptr, mm);
+    if (g15_q4u_s4_is_packed(mm->src[0])) {
+        ggml_cuda_mul_mat(ctx, mm->src[0], mm->src[1], mm);
+    } else {
+        ggml_cuda_mul_mat_q(ctx, mm->src[0], mm->src[1], nullptr, mm);
+    }
     GGML_ASSERT(ctx.fusion_stats.prefill_actq_hits == hits + 1 && "the mat-mul did not read the activation made for it");
 }
 
@@ -24053,7 +24070,7 @@ static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, c
         return 0;
     }
     const ggml_tensor * w = cgraph->nodes[j]->src[0];
-    return (glu->ne[1] > 64 || ggml_cuda_amp_mtn_takes(ctx.device, w->type, w->ne[1], w->ne[0], glu->ne[1])) && ggml_cuda_prefill_mm_reads_act(ctx, cgraph->nodes[j]) ? j : 0;
+    return (glu->ne[1] > 64 || ggml_cuda_amp_mtn_takes(ctx.device, w->type, w->ne[1], w->ne[0], glu->ne[1]) || ggml_cuda_amp_mtn_packed(ctx.device, w, glu->ne[1])) && ggml_cuda_prefill_mm_reads_act(ctx, cgraph->nodes[j]) ? j : 0;
 }
 
 // [PREFILL-GLUE] a GLU of a prompt whose only reader is the mat-mul right after it (gate * up -> down): the GLU launch writes the activation
@@ -24211,7 +24228,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return n_sglu;
             }
         }
-        if (node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K) {
+        if (node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K && !ggml_cuda_amp_mtn_packed(cuda_ctx->device, node->src[0], node->ne[1])) {
             const int n_uglu = g15_u4v_try_glu(*cuda_ctx, cgraph, i);   // [G15-U4V] packed Q4_K gate + up + SwiGLU
             if (n_uglu > 0) {
                 return n_uglu;

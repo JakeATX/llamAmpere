@@ -1001,6 +1001,7 @@ endif()
 llama_build_and_test(test-add-rms-q8.cpp) # [#46] skips without a GPU backend
 llama_build_and_test(test-amp-aif25.cpp) # skips without a CUDA device
 llama_build_and_test(test-amp-mv.cpp) # one-user mat-vec path on Ampere against the exact result; skips without a CUDA device
+llama_build_and_test(test-amp-mtn-packed.cpp) # prompt products on packed Q4_K weights; skips without a CUDA device
 llama_build_and_test(test-hc-norm-fuse.cpp) # [HCPN] skips without a GPU backend
 llama_build_and_test(test-exl3-ffn-bridge.cpp) # [#74] skips without a GPU backend
 llama_build_and_test(test-exl3-weight-major.cpp) # [#73] skips without a GPU backend

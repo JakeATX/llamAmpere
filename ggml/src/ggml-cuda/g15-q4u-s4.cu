@@ -1440,6 +1440,10 @@ static bool q4u_pf_stock_wants(const ggml_tensor * src0, int t_cols) {
     return true;
 }
 
+bool g15_q4u_s4_prompt_copy(const ggml_tensor * t, const int64_t n) {
+    return n <= INT_MAX && g15_q4u_s4_is_packed(t) && q4u_pf_stock_wants(t, (int) n);
+}
+
 bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
                             const ggml_tensor * src1, ggml_tensor * dst) {
     if (!g15_q4u_s4_enabled()) {
@@ -1656,6 +1660,7 @@ bool   g15_q4u_s4_compact_candidate(int, const ggml_tensor *) { return false; }
 size_t g15_q4u_s4_compact_bytes(const ggml_tensor *) { return 0; }
 bool   g15_q4u_s4_compact_upload(ggml_backend_buffer_t, int, ggml_tensor *, const void *, size_t, size_t, cudaStream_t) { return false; }
 bool   g15_q4u_s4_is_packed(const ggml_tensor *) { return false; }
+bool   g15_q4u_s4_prompt_copy(const ggml_tensor *, int64_t) { return false; }
 bool   g15_q4u_s4_is_compact(const ggml_tensor *) { return false; }
 void   g15_q4u_s4_log_compact_summary() {}
 void   g15_q4u_s4_unpack_q4k(const ggml_tensor *, void *, cudaStream_t) {}

@@ -31,11 +31,12 @@ AMP_MM_FN void mma_s8(int (&)[4], uint32_t, uint32_t, uint32_t, uint32_t, uint32
 // The weight types. PIECES: words of 16 bytes copied per row and superblock, STRIDE: bytes from row to row in shared memory, an odd number of them (the 8 rows of a
 // load lie in 8 bank groups). H: products per 32 values, one per scale. scales(): what is computed once per row, dx: H*8 scales times the superblock's.
 // state, begin(half), frag(j, p): the fragments of the values 64*j + 32*p of rows g and g + 8 of the warp
+// GROUP: rows that lie together in memory, 16 are a warp's (BLOCK, STRIDE and PIECES are theirs then). EVEN_ODD: of 32 values the 16 even ones come first
 
 template <bool Q5> struct q45_k {
     static constexpr int  BLOCK = Q5 ? 176 : 144, HDR = Q5 ? 48 : 16, STRIDE = BLOCK, PIECES = BLOCK/16;
-    static constexpr int  H = 1;
-    static constexpr bool MINS = true, ALIGNED = true;
+    static constexpr int  H = 1, GROUP = 1;
+    static constexpr bool MINS = true, ALIGNED = true, EVEN_ODD = false;
     struct state { uint32_t h[4], r[4]; const char * x; };
 
     // -dmin*m of the 8 groups as F16 take the place of the first 16 bytes
@@ -52,6 +53,7 @@ template <bool Q5> struct q45_k {
         }
         *(uint4 *) x = make_uint4(f[0], f[1], f[2], f[3]);
     }
+    AMP_MM_FN uint32_t mins(const char * x, const int row, const int q) { return ((const uint32_t *) (x + row*STRIDE))[q]; } // of groups 2*q and 2*q + 1
     AMP_MM_FN void begin(state & s, const char * x, const int half, uint32_t, uint32_t) {
         s.x = x;
         if (Q5 && half == 0) { // bits 2*j + p of byte l of the 32 behind the scales are bit 4 of the values 64*j + 32*p + l
@@ -76,8 +78,8 @@ template <bool Q5> struct q45_k {
 
 struct q6_k { // 128 bytes with the low 4 bits, 64 with the high 2, 16 scales, d: 210 bytes that begin at any even address, `at` in the first word of 16 bytes
     static constexpr int  BLOCK = 210, STRIDE = 240, PIECES = 14;
-    static constexpr int  H = 2;
-    static constexpr bool MINS = false, ALIGNED = false;
+    static constexpr int  H = 2, GROUP = 1;
+    static constexpr bool MINS = false, ALIGNED = false, EVEN_ODD = false;
     struct state { uint32_t l[2][2][2], h[2][2]; }; // [32 values][row][first or second 16]
 
     AMP_MM_FN uint32_t word(const char * p, const uint32_t sh) { // sh: 0 or 16, how far p lies behind a multiple of 4
@@ -119,11 +121,43 @@ struct q6_k { // 128 bytes with the low 4 bits, 64 with the high 2, 16 scales, d
     }
 };
 
+// Q4_K whose 256 values share a scale and a minimum, packed for the few-row kernels (g15-q4u-s4.cuh): 16 rows of a superblock are 2128 bytes, for thread
+// 4*g + t of a warp 4 times 16 of them (values 8*t.. of rows g and g + 8, the same of the 32 values behind, as value - 8), then d and dmin of the rows and
+// their m. A word has 8 neighbouring values in its half bytes, so the even ones and the odd ones come out as bytes.
+struct q4_k_packed {
+    static constexpr int  BLOCK = 2128, STRIDE = BLOCK, PIECES = BLOCK/16;
+    static constexpr int  H = 1, GROUP = 16;
+    static constexpr bool MINS = true, ALIGNED = true, EVEN_ODD = true;
+    struct state { uint4 u; const char * x; };
+
+    AMP_MM_FN void scales(char * x, float (*dx)[4], uint32_t) { // -dmin*m takes the place of d and dmin
+        const int      row = threadIdx.x & 15;
+        uint32_t *     p   = (uint32_t *) (x + 2048) + row;
+        const uint32_t v   = *p;
+        const float    d   = amp_mm_half0(v), m = -amp_mm_half1(v)*amp_mm_u8(((const uint8_t *) x)[2112 + row] & 63u);
+        *(float4 *) dx[0] = make_float4(d, d, d, d);
+        *(float4 *) dx[1] = make_float4(d, d, d, d);
+        *p = amp_mm_h2u(m, m);
+    }
+    AMP_MM_FN void begin(state & s, const char * x, int, uint32_t, uint32_t) { s.x = x; }
+    AMP_MM_FN void frag(uint32_t (&f)[4], state & s, const int j, const int p) {
+        if (p == 0) {
+            s.u = *(const uint4 *) (s.x + 512*j + 16*(threadIdx.x & 31));
+        }
+        const uint32_t a = p ? s.u.z : s.u.x, b = p ? s.u.w : s.u.y;
+        f[0] = (a & 0x0F0F0F0Fu) ^ 0x08080808u;
+        f[1] = (b & 0x0F0F0F0Fu) ^ 0x08080808u;
+        f[2] = ((a >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
+        f[3] = ((b >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
+    }
+    AMP_MM_FN uint32_t mins(const char * x, const int row, int) { return ((const uint32_t *) (x + 2048))[row]; }
+};
+
 typedef q45_k<false> q4_k;
 typedef q45_k<true>  q5_k;
 
 template <typename T, int NC, int ST> struct smem {
-    char   x[ST][ROWS][T::STRIDE];
+    char   x[ST][ROWS/T::GROUP][T::STRIDE];
     char   y[ST][2][8*NC][AMP_MM_YCHUNK]; // MINS: scale*sum of 4 groups as F16 take the place of the first 8 bytes
     float  dx[ROWS][2*T::H][4];           // of the step that is computed
     float4 dy[4][4*NC];                   // [64 values][column pair]: scales of the two halves of the even column, then of the odd one
@@ -134,8 +168,8 @@ constexpr size_t SMEM_MAX = 101376;
 template <typename T, int NC> constexpr int STEPS = sizeof(smem<T, NC, 3>) <= SMEM_MAX ? 3 : 2;
 
 struct item { // one matrix times n columns of the activation
-    const char *  x;    // [m][K/256] weight blocks
-    size_t        nbx;
+    const char *  x;    // [m][K/256] weight blocks, or [m/16][K/256] of 16 rows
+    size_t        nbx;  // bytes a row
     float *       dst;  // [n][ld]
     const float * bias; // [m] or null
     int64_t       ld;
@@ -184,7 +218,7 @@ static __global__ void kernel(const args a) {
     const int s0 = start(b), s1 = start(b + 1);
 
     // What this thread copies: pieces tid + 256*i of a step, neighbouring threads neighbouring bytes
-    constexpr int XP = ROWS*T::PIECES, YP = 8*NC*2*(AMP_MM_YCHUNK/16), XN = (XP + NT - 1)/NT, YN = (YP + NT - 1)/NT;
+    constexpr int XP = ROWS/T::GROUP*T::PIECES, YP = 8*NC*2*(AMP_MM_YCHUNK/16), XN = (XP + NT - 1)/NT, YN = (YP + NT - 1)/NT;
     uint32_t yo[YN];
 #pragma unroll
     for (int i = 0; i < YN; ++i) {
@@ -214,7 +248,7 @@ static __global__ void kernel(const args a) {
         for (int i = 0; i < XN; ++i) {
             const int p = tid + NT*i, r = p/T::PIECES, z = p % T::PIECES;
             if (p < XP) {
-                const uint64_t from = (uint64_t) (px + (uint32_t) r*fn);
+                const uint64_t from = (uint64_t) (px + (uint32_t) (r*T::GROUP)*fn);
                 amp_mm_copy16(dx + r*T::STRIDE + 16*z, (const char *) (T::ALIGNED ? from : from & ~(uint64_t) 15) + 16*z);
             }
         }
@@ -256,7 +290,7 @@ static __global__ void kernel(const args a) {
         amp_mm_commit();
         const auto at = [&](const int row) { return T::ALIGNED ? 0u : (low + row*nbx + k*(uint32_t) T::BLOCK) & 15u; };
         if (tid < ROWS) {
-            T::scales(S.x[slot][tid], S.dx[tid], at(tid));
+            T::scales(S.x[slot][tid/T::GROUP], S.dx[tid], at(tid));
         } else if (tid - ROWS < 16*NC) {
             const int c = (tid - ROWS) % (8*NC), e = (tid - ROWS)/(8*NC);
             char * const h = S.y[slot][e][c];
@@ -268,8 +302,20 @@ static __global__ void kernel(const args a) {
                 *(uint2 *) h = make_uint2(__byte_perm(u.x, u.y, 0x7632), __byte_perm(u.z, u.w, 0x7632));
             }
         }
+        if constexpr (T::EVEN_ODD) { // the 32 values of an activation's group in the order of the weights
+#pragma unroll
+            for (int i = 0; i < (64*NC + NT - 1)/NT; ++i) {
+                const int p = tid + NT*i;
+                if (p < 64*NC) {
+                    uint4 * const h = (uint4 *) (S.y[slot][p/(32*NC)][(p >> 2) % (8*NC)] + 16 + 32*(p & 3));
+                    const uint4 u = h[0], v = h[1];
+                    h[0] = make_uint4(__byte_perm(u.x, u.y, 0x6420), __byte_perm(u.z, u.w, 0x6420), __byte_perm(v.x, v.y, 0x6420), __byte_perm(v.z, v.w, 0x6420));
+                    h[1] = make_uint4(__byte_perm(u.x, u.y, 0x7531), __byte_perm(u.z, u.w, 0x7531), __byte_perm(v.x, v.y, 0x7531), __byte_perm(v.z, v.w, 0x7531));
+                }
+            }
+        }
         __syncthreads();
-        const char * const xs = S.x[slot][16*w];
+        const char * const xs = S.x[slot][16*w/T::GROUP];
         typename T::state st;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -322,7 +368,7 @@ static __global__ void kernel(const args a) {
             }
         }
         if constexpr (T::MINS) {
-            const uint32_t ma[4] = { ((const uint32_t *) (xs + g*T::STRIDE))[q], ((const uint32_t *) (xs + (g + 8)*T::STRIDE))[q], 0, 0 };
+            const uint32_t ma[4] = { T::mins(xs, g, q), T::mins(xs, g + 8, q), 0, 0 };
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 amp_mm_mma_f16(acc[c], ma, ((const uint32_t *) S.y[slot][q >> 1][8*c + g])[q & 1], 0);
