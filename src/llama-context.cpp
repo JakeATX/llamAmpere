@@ -55,6 +55,7 @@ struct llama_context::b1_warm_job {
 #include "llama-nano-draft-shortlist.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-kvtail.h"
 #include "llama-moe-cache-policy.h"
 #include "llama-moe-dual-prefill.h"
 #include "llama-moe-og-exact.h"
@@ -13377,6 +13378,19 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         bool resumed_partial = false;
         auto resume = [&]() {
             const bool part = moe_cache->partial();
+            // the KV grew into the cache's tail while the whole cache was lent to the prompt (a long prompt maps records
+            // on the VRAM the tail slots had): when the live slots no longer fit, retire the tail slots the records hold
+            // before the banks are mapped again, as decode does when the KV grows (elastic_kv_give_back_kvtail). Without
+            // this the resume maps the whole cache, fails, disarms the tail and decode runs every expert on the host.
+            // Only when the map cannot fit: otherwise nothing changes.
+            // (llama_moe_kvtail_fit_before_resume also clears `grown` when the fit leaves no more than the boot size)
+            const llama_moe_kvtail_fit_result fit = llama_moe_kvtail_fit_before_resume(*moe_cache, gpu_free, loan_margin,
+                    ink_loan_boot, grown);
+            if (fit.over) {
+                LLAMA_LOG_WARN("%s: [KVTAIL] the KV grew into the tail during the prompt: %.0f MiB of tail slots retired "
+                        "before the refill (live %.0f MiB, free %.0f MiB, margin %.0f MiB)\n", __func__,
+                        fit.retired/1048576.0, fit.live/1048576.0, fit.free/1048576.0, loan_margin/1048576.0);
+            }
             const int64_t t = ggml_time_us();
             const bool r = moe_cache->resume(up);
             copy_ms += (ggml_time_us() - t)/1000.0;
