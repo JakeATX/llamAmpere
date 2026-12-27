@@ -1535,6 +1535,12 @@ struct server_slot {
     // target data of the last erased context checkpoint, reused by the next one (see update_tgt), freed on release
     std::vector<uint8_t> ckpt_spare;
 
+    // [CKPTASYNC] copies into checkpoints that are still running land now
+    void ckpt_flush() const {
+        llama_state_seq_flush(ctx_tgt);
+        llama_state_seq_flush(ctx_dft);
+    }
+
     void ckpt_recycle(common_prompt_checkpoint & c) {
         if (c.data_tgt.size() > ckpt_spare.size()) {
             auto spare = c.data_tgt.take_unique();
@@ -1593,7 +1599,7 @@ struct server_slot {
             }
         }
         if (n_gone > 0) {
-            llama_state_seq_flush(ctx_tgt);
+            ckpt_flush();
             prompt.checkpoints.remove_if([](const auto & c) { return c.sj_next < c.sj_hi && c.sj_life == 0; });
         }
         SLT_INF(*this, "[SJLAZY] %" PRId64 " rows copied out of the ring for %zu checkpoints, %d dropped (%s), %.1f ms\n", n_rows,
@@ -1625,7 +1631,7 @@ struct server_slot {
         if (limit == 0 || total <= limit || cps.size() <= 2) {
             return;
         }
-        llama_state_seq_flush(ctx_tgt); // no copy lands in a buffer that is gone
+        ckpt_flush(); // no copy lands in a buffer that is gone
         int n_gone = 0;
         for (int pass = 0; pass < 2; ++pass) {
             for (auto it = cps.begin(); total > limit && it != cps.end() && std::distance(it, cps.end()) > 2; ) {
@@ -2474,7 +2480,7 @@ struct server_slot {
 
         mem.seq_rm(id, -1, -1);
 
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before checkpoints are freed
+        ckpt_flush(); // [CKPTASYNC] land any pending copy before checkpoints are freed
         prompt.clear();
         if (keepthink_id >= 0) { // [KEEPTHINK] every clear site: the cache no longer holds this slot's replies
             server_keepthink_store().revalidate(keepthink_id, 0, [](size_t) { return (llama_token) 0; });
@@ -3117,7 +3123,7 @@ struct server_slot {
             sj_kvarn_idle_pending = sj_kvarn_accepted_end >= 0 && !task->is_child();
             state = SLOT_STATE_IDLE;
 
-            llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before ckpt_spare is freed
+            ckpt_flush(); // [CKPTASYNC] land any pending copy before ckpt_spare is freed
             if (!server_ckpt_prefault_turn() || !ckpt_fits(ckpt_spare, ckpt_size_next())) {
                 ckpt_spare = {};
             }
@@ -3455,7 +3461,7 @@ struct server_slot {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
+        ckpt_flush(); // [CKPTASYNC] checkpoint bytes must land before cloning
         other.prompt = prompt.clone();
         // fork (ELASTICMEM): only n>1 children with their own prompt come here (shared prefix): they take the parent's age
         other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = 0;
@@ -3465,7 +3471,7 @@ struct server_slot {
     void copy_state_to(server_slot & other, bool finish_memory = false) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
+        ckpt_flush(); // [CKPTASYNC] checkpoint bytes must land before cloning
         auto child_prompt = prompt.clone();
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
@@ -7198,7 +7204,7 @@ private:
         }
 
         try {
-            llama_state_seq_flush(ctx_tgt);
+            ckpt_flush();
             auto prefix = donor->prompt.clone();
             donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
             if (!llama_memory_update(ctx_tgt) ||
@@ -7244,7 +7250,7 @@ private:
             return n > 0 && (size_t) sj_kvarn_rm_floor(donor.id, (llama_pos) n) >= min_gain;
         }
         // Ensure any in-flight async checkpoints (LLAMA_CKPT_ASYNC=1) have landed in c.data_tgt before inspecting them.
-        llama_state_seq_flush(ctx_tgt);
+        ckpt_flush();
         std::vector<server_prefix_borrow_ckpt> cand;
         for (const auto & c : donor.prompt.checkpoints) {
             server_prefix_borrow_ckpt v;
@@ -9724,7 +9730,7 @@ private:
     // a prompt checkpoint restores the state at max(pos_min + 1, pos_max); it is usable only if seq_rm can reach it
     // own: the slot itself goes back to it, at ckpt_resume_pos()
     bool sj_kvarn_ckpt_reachable(llama_seq_id seq_id, const common_prompt_checkpoint & cur, bool own = false) const {
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] the header bytes of an async checkpoint must have landed
+        ckpt_flush(); // [CKPTASYNC] the header bytes of an async checkpoint must have landed
         const llama_pos p = own ? ckpt_resume_pos(seq_id, cur) : std::max(cur.pos_min + 1, cur.pos_max);
         // [#240] an exact checkpoint brings its own seal state and open rows: it needs the live cache to still hold
         // the sealed records below its sealed end (seal ends only grow until a cut, and a cut erases the checkpoints
@@ -9828,6 +9834,11 @@ private:
     bool ckpt_needs_dft() const {
         static const bool force = [] { const char * s = getenv("LLAMA_CKPT_DFT_KV"); return s && s[0] == '1'; }();
         return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed());
+    }
+
+    void ckpt_flush() const {
+        llama_state_seq_flush(ctx_tgt);
+        llama_state_seq_flush(ctx_dft);
     }
 
     // a checkpoint is made with the drafter's state: needed for a restore, or taken along for its speed
@@ -10438,7 +10449,7 @@ private:
         const int id_task = slot.task ? slot.task->id : -1;
 
         // [CKPTASYNC] a pending async copy lands before any checkpoint is evicted or recycled
-        llama_state_seq_flush(ctx_tgt);
+        ckpt_flush();
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -10746,7 +10757,7 @@ private:
             }
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint
             // (LLAMA_CKPT_DFT_KV=1) keeps the whole cache as before
-            cur.update_dft(ctx_dft, slot.id, ckpt_dft_flags(flags));
+            cur.update_dft(ctx_dft, slot.id, ckpt_dft_flags(flags) | (ckpt_needs_dft() ? 0 : LLAMA_STATE_SEQ_FLAGS_ASYNC));
         } else if (force_sj_exact && ctx_dft && params_base.speculative.draft.sj_kvarn) {
             // [CKMSG] plain-KV SJ-KVaRN drafter (e.g. 1-layer MTP on 24dense): save only the tiny exact SJ-KVaRN
             // open-row suffix when past the sink (n >= sealed_end), so off-grid exact message checkpoints restore cleanly.
@@ -13527,7 +13538,7 @@ private:
 
                             {
                                 // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
-                                llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before evicting checkpoints
+                                ckpt_flush(); // [CKPTASYNC] land any pending copy before evicting checkpoints
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
@@ -13559,7 +13570,7 @@ private:
                                 if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && !slot.prompt.tokens.has_mtmd) {
                                     n_past = (int32_t) slot.prompt.tokens.size_up_to_pos(f);
                                     SLT_INF(slot, "edited prompt reaches sealed SJ-KVaRN rows; truncating at group boundary %d (n_past = %d)\n", f, n_past);
-                                    llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before erasing checkpoints
+                                    ckpt_flush(); // [CKPTASYNC] land any pending copy before erasing checkpoints
                                     for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                         it = it->pos_max > f ? slot.prompt.checkpoints.erase(it) : std::next(it);
                                     }
@@ -15341,6 +15352,9 @@ private:
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (dft_swa()) {
+                    llama_state_seq_flush(ctx_dft); // [CKPTASYNC] the drafter's window lands while the GPU runs this batch
+                }
                 mmproj_rotate_prompt_left = -1; // [GH172] only valid inside the decode above
                 if (ret == 0 && draft_ahead_armed) {
                     common_speculative_draft_ahead_launch(spec.get());
@@ -15409,7 +15423,7 @@ private:
                         }
                         bool recovered = false;
                         if (!slot.prompt.tokens.has_mtmd && batch_pos0 < INT32_MAX && !slot.prompt.checkpoints.empty()) {
-                            llama_state_seq_flush(ctx_tgt);
+                            ckpt_flush();
                             for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
                                 if (it->empty() || it->n_tokens <= 0 || it->n_tokens > slot.prompt.n_tokens() ||
                                         it->pos_min < 0 || it->pos_max < it->pos_min || it->pos_max >= batch_pos0) {
