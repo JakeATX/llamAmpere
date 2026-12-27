@@ -161,6 +161,11 @@ public:
     bool   kvtail_prearm(size_t floor_bytes, size_t live_bytes);
     size_t kvtail_drop(size_t bytes, bool * needs_graph_reset = nullptr);
     size_t kvtail_grow(size_t bytes);
+    // a suspended cache whose tail the KV grew into: when the live slots no longer fit `free`, retire tail slots so that
+    // the resume maps at most `free - margin` bytes (as far as the floor allows); returns the bytes the resume maps less
+    // (0: they fit, nothing to retire, or not armed / suspended / partial)
+    size_t kvtail_fit_suspended(size_t free, size_t margin);
+    size_t kvtail_live_bytes() const; // bytes the live slots (+ pads) take when mapped, whether mapped now or not (0: not armed)
     size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
     size_t kvtail_retired() const;   // bytes kvtail_grow() could map
     bool    kvtail_armed() const;
