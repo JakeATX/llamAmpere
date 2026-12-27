@@ -1879,9 +1879,14 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
                 return;
             }
 
-            if (num_batches > 1 && n_outputs > 0) {
+            if (num_batches > 1 && n_outputs > 0) { // the outputs of a batch come sequence by sequence: to their places behind each other
                 const auto * batch_logits = llama_get_logits(ctx);
-                logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+                const int    skip = std::max(0, first - parts[j].first), n_one = batch_size - skip;
+                logits.resize(size_t(n_seq_batch) * (n_ctx - first) * n_vocab);
+                for (int seq = 0; seq < n_seq_batch; ++seq) {
+                    std::copy_n(batch_logits + size_t(seq) * n_one * n_vocab, size_t(n_one) * n_vocab,
+                            logits.begin() + (size_t(seq) * (n_ctx - first) + parts[j].first + skip - first) * n_vocab);
+                }
             }
         }
 
@@ -1907,7 +1912,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
                 return;
             }
 
-            const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
+            const float * all_logits = num_batches > 1 ? logits.data() + size_t(seq) * (n_ctx - first) * n_vocab : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
             process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
                     workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
