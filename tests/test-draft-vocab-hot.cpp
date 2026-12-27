@@ -186,6 +186,19 @@ int main() {
             GGML_ASSERT(rep[i].slot == rep_fresh[i].slot && rep[i].id == rep_fresh[i].id);
         }
         check_invariants(hv);
+        // [HOTKEEP] one update from the tail of the request before gives the same map as reset + select, and an id both
+        // tails hold is moved, not converted
+        const auto ids_a = std::vector<int32_t>({30, 35, 31, 32});
+        std::vector<llama_mtp_hot_vocab::replacement> conv;
+        std::vector<std::pair<int32_t, int32_t>> moved;
+        const auto d = hv.diff(ids_a.data());
+        llama_mtp_hot_vocab::split(ids_a.data(), hv.n_hot, d, conv, moved);
+        GGML_ASSERT(conv.size() + moved.size() == d.size() && !moved.empty());
+        auto cur = ids_a;
+        for (const auto & r : conv)  { cur[r.slot] = r.id; }
+        for (const auto & m : moved) { cur[m.first] = ids_a[m.second]; }
+        GGML_ASSERT(cur == hv.slots);
+        GGML_ASSERT(hv.diff(hv.slots.data()).empty());
         // a second reset right after load changes nothing
         llama_mtp_hot_vocab hv2 = make(64, 12, 4);
         GGML_ASSERT(hv2.reset().empty());

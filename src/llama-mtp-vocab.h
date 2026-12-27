@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct llama_mtp_vocab_map {
@@ -124,6 +125,35 @@ struct llama_mtp_hot_vocab {
         req_counter = 0;
         live_cursor = 0;
         return out;
+    }
+
+    // the slots whose id is another one than in `cur`, the tail as the device holds it
+    std::vector<replacement> diff(const int32_t * cur) const {
+        std::vector<replacement> out;
+        for (int32_t i = 0; i < n_hot; ++i) {
+            if (slots[i] != cur[i]) {
+                out.push_back({ i, slots[i] });
+            }
+        }
+        return out;
+    }
+
+    // replacements by where their rows come from: `moved` (slot, the slot of `cur` that holds the id) or `fresh`
+    static void split(const int32_t * cur, int32_t n, const std::vector<replacement> & reps,
+            std::vector<replacement> & fresh, std::vector<std::pair<int32_t, int32_t>> & moved) {
+        std::unordered_map<int32_t, int32_t> at;
+        at.reserve((size_t) n * 2);
+        for (int32_t i = 0; i < n; ++i) {
+            at[cur[i]] = i;
+        }
+        for (const auto & r : reps) {
+            const auto it = at.find(r.id);
+            if (it == at.end()) {
+                fresh.push_back(r);
+            } else {
+                moved.push_back({ r.slot, it->second });
+            }
+        }
     }
 
     // Live rolling OOV promotion during generation: promotes unseen tokens immediately into a hot tail slot

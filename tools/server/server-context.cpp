@@ -13459,6 +13459,7 @@ private:
                             for (const auto & other : slots) {
                                 others_busy = others_busy || (other.id != slot.id && other.is_processing());
                             }
+                            const int64_t t_hot = ggml_time_us();
                             int32_t n_reset = 0;
                             if (!hot_carry && !others_busy) {
                                 n_reset = common_speculative_vocab_reset(spec_init.get());
@@ -13481,10 +13482,10 @@ private:
 
                             const int32_t n_replaced = common_speculative_refresh(spec_init.get());
 
-                            SLT_INF(slot, "draft vocab hot: %s (%d back to load ids), %d/%d slots replaced, %zu candidates\n",
+                            SLT_INF(slot, "draft vocab hot: %s (%d back to load ids), %d/%d slots replaced, %zu candidates, %.1f ms\n",
                                     hot_carry ? "carry" : (others_busy ? "shared, other slot busy" : "reset"), n_reset,
                                     n_replaced, llama_draft_vocab_n_hot(ctx_dft),
-                                    llama_draft_vocab_n_candidates(ctx_dft));
+                                    llama_draft_vocab_n_candidates(ctx_dft), (ggml_time_us() - t_hot) / 1e3);
                         }
                     } // end of SLOT_STATE_STARTED
 

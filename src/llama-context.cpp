@@ -5030,6 +5030,9 @@ int32_t llama_context::draft_vocab_observe_live(const llama_token * toks, size_t
     if (draft_vocab.n_hot <= 0 || draft_vocab.ids == nullptr || toks == nullptr || n == 0) {
         return 0;
     }
+    if (draft_vocab.hot_stale) {
+        draft_vocab_refresh(); // a reset without a refresh
+    }
     const auto & hv = draft_vocab.hot;
     bool need = false;
     for (size_t i = 0; i < n; ++i) {
@@ -5083,21 +5086,90 @@ bool llama_context::draft_vocab_set_bypass(bool bypass) {
     return true;
 }
 
+// [HOTKEEP] every request resets the tail and ranks it again, and each step converted all of its rows (62 ms per chat turn
+// on a 27B with a Q6_K head), although nearly all ids are the ones it held before, in another order. Now the reset only
+// changes the table, the refresh writes the difference to what the device holds, and rows the tail already has are moved
+// instead of converted again: the same bytes in the same slots. LLAMA_DRAFT_HOT_KEEP=0 or LLAMA_DEFAULTS=legacy: as before
+static bool draft_hot_keep() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_DRAFT_HOT_KEEP");
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
+    }();
+    return on;
+}
+
 int32_t llama_context::draft_vocab_reset() {
     if (draft_vocab.n_hot <= 0 || draft_vocab.ids == nullptr) {
         return 0;
     }
-    return draft_vocab_apply(draft_vocab.hot.reset());
+    const auto reps = draft_vocab.hot.reset();
+    if (draft_hot_keep()) {
+        draft_vocab.hot_stale = draft_vocab.hot_stale || !reps.empty();
+        return (int32_t) reps.size();
+    }
+    return draft_vocab_apply(reps);
 }
 
 int32_t llama_context::draft_vocab_refresh() {
     if (draft_vocab.n_hot <= 0 || draft_vocab.ids == nullptr) {
         return 0;
     }
-    return draft_vocab_apply(draft_vocab.hot.select());
+    auto reps = draft_vocab.hot.select();
+    if (draft_vocab.hot_stale) {
+        reps = draft_vocab.hot.diff(draft_vocab.host.data() + draft_vocab.host.size() - draft_vocab.n_hot);
+        draft_vocab.hot_stale = false;
+    }
+    return draft_vocab_apply(reps);
 }
 
 int32_t llama_context::draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::replacement> & reps) {
+    if (reps.size() < 16 || draft_vocab.compact == nullptr || !draft_hot_keep()) {
+        return draft_vocab_write(reps);
+    }
+    const int64_t base = draft_vocab.ids->ne[0] - draft_vocab.n_hot;
+    const size_t  row  = draft_vocab.compact->nb[1];
+
+    std::vector<llama_mtp_hot_vocab::replacement> fresh;
+    std::vector<std::pair<int32_t, int32_t>>      moved; // slot, slot that holds the id's row now
+    llama_mtp_hot_vocab::split(draft_vocab.host.data() + base, draft_vocab.n_hot, reps, fresh, moved);
+    if (moved.empty()) {
+        return draft_vocab_write(reps);
+    }
+
+    synchronize();
+    std::vector<uint8_t> held((size_t) draft_vocab.n_hot * row);
+    ggml_backend_tensor_get(draft_vocab.compact, held.data(), (size_t) base * row, held.size());
+    if (!fresh.empty() && draft_vocab_write(fresh) == 0) {
+        draft_vocab.hot_stale = true; // nothing was written: the next refresh takes the whole difference again
+        return 0;
+    }
+
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < moved.size(); ) {
+        out.clear();
+        size_t j = i;
+        do {
+            const uint8_t * r = held.data() + (size_t) moved[j].second * row;
+            out.insert(out.end(), r, r + row);
+            draft_vocab.host[base + moved[j].first] = draft_vocab.hot.slots[moved[j].first];
+            ++j;
+        } while (j < moved.size() && moved[j].first == moved[j - 1].first + 1);
+        ggml_backend_tensor_set(draft_vocab.compact, out.data(), (size_t) (base + moved[i].first) * row, out.size());
+        i = j;
+    }
+    ggml_backend_tensor_set(draft_vocab.ids, draft_vocab.host.data() + base,
+            (size_t) base * sizeof(int32_t), (size_t) draft_vocab.n_hot * sizeof(int32_t));
+    draft_vocab.listed_stale = true;
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        LLAMA_LOG_WARN("%s: [HOTKEEP] draft vocabulary tail: %zu rows moved, %zu converted (LLAMA_DRAFT_HOT_KEEP=0 = all converted)\n",
+                __func__, moved.size(), fresh.size());
+    }
+    return (int32_t) reps.size();
+}
+
+int32_t llama_context::draft_vocab_write(const std::vector<llama_mtp_hot_vocab::replacement> & reps) {
     if (reps.empty()) {
         return 0;
     }
@@ -5293,15 +5365,33 @@ int32_t llama_context::draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::
         GGML_ASSERT(src_tt != nullptr && src_tt->to_float != nullptr);
         GGML_ASSERT(K == dst->ne[0] && K % ggml_blck_size(dst->type) == 0);
         ggml_quantize_init(dst->type);
-        std::vector<uint8_t> src_buf(src->nb[1]);
-        std::vector<uint8_t> dst_buf(dst->nb[1]);
-        std::vector<float>   f32((size_t) K);
-        for (const auto & rep : reps) {
-            GGML_ASSERT(rep.id >= 0 && rep.id < src->ne[1]);
-            ggml_backend_tensor_get(src, src_buf.data(), (size_t) rep.id * src->nb[1], src->nb[1]);
-            src_tt->to_float(src_buf.data(), f32.data(), K);
-            ggml_quantize_chunk(dst->type, f32.data(), dst_buf.data(), 0, 1, K, nullptr);
-            ggml_backend_tensor_set(dst, dst_buf.data(), (size_t) (base + rep.slot) * dst->nb[1], dst->nb[1]);
+        const size_t sr = src->nb[1], dr = dst->nb[1], n_rep = reps.size();
+        std::vector<uint8_t> src_buf(n_rep * sr);
+        std::vector<uint8_t> dst_buf(n_rep * dr);
+        for (size_t i = 0; i < n_rep; ++i) {
+            GGML_ASSERT(reps[i].id >= 0 && reps[i].id < src->ne[1]);
+            ggml_backend_tensor_get(src, src_buf.data() + i * sr, (size_t) reps[i].id * sr, sr);
+        }
+        std::atomic<size_t> next{0};
+        auto worker = [&]() {
+            std::vector<float> f32((size_t) K);
+            for (size_t i; (i = next.fetch_add(1)) < n_rep; ) {
+                src_tt->to_float(src_buf.data() + i * sr, f32.data(), K);
+                ggml_quantize_chunk(dst->type, f32.data(), dst_buf.data() + i * dr, 0, 1, K, nullptr);
+            }
+        };
+        std::vector<std::thread> th;
+        const size_t n_thr = std::min<size_t>({ n_rep / 64 + 1, 8, std::max<uint32_t>(1, cparams.n_threads_batch) });
+        for (size_t t = 1; t < n_thr; ++t) {
+            th.emplace_back(worker);
+        }
+        worker();
+        for (auto & t : th) {
+            t.join();
+        }
+        for (size_t i = 0, j; i < n_rep; i = j) { // slots in a row in one copy
+            for (j = i + 1; j < n_rep && reps[j].slot == reps[j - 1].slot + 1; ++j) {}
+            ggml_backend_tensor_set(dst, dst_buf.data() + i * dr, (size_t) (base + reps[i].slot) * dr, (j - i) * dr);
         }
     } else if (draft_vocab.compact_raw && draft_vocab.compact != nullptr && draft_vocab.compact_src != nullptr) {
         const size_t row = draft_vocab.compact->nb[1];
