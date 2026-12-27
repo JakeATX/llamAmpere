@@ -5,6 +5,8 @@
 #include "common.cuh"
 
 #define GGML_CUDA_AMP_ME_TOKENS 8
+// without a gate shorter rows stay with the generic kernel
+#define GGML_CUDA_AMP_ME_MIN_COLS 2048
 
 // one MUL_MAT_ID, optionally with its GLU gate (fused); false: not taken, nothing launched
 bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,

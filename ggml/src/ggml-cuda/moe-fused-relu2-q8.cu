@@ -1,5 +1,6 @@
 #include "moe-fused-relu2-q8.cuh"
 #include "moe-fused-relu2-q8-kernels.cuh"
+#include "amp-me.cuh"
 #include "moe-coalesced-mmvq.cuh"
 #include "moe-sparse-down.cuh"
 #include "mmid-mxfp4-down.cuh"
@@ -148,6 +149,9 @@ int relu2_consumer_layout(ggml_backend_cuda_context & ctx, const ggml_tensor * m
     const ggml_tensor * src0 = mmid->src[0];
     if (!aos_type_ok(src0->type) || mmid->type != GGML_TYPE_F32) {
         return MOE_FUSED_LAYOUT_NONE;
+    }
+    if (src0->ne[0] >= GGML_CUDA_AMP_ME_MIN_COLS && ggml_cuda_amp_me_can(ctx, src0, mmid->src[1], mmid->src[2])) {
+        return MOE_FUSED_LAYOUT_NONE; // amp-me.cu reads the f32 activation
     }
     const int layout = src0->type == GGML_TYPE_IQ4_XS ? MOE_FUSED_LAYOUT_AOS_IQ4 : MOE_FUSED_LAYOUT_AOS;
     const int cc     = ggml_cuda_info().devices[ctx.device].cc;

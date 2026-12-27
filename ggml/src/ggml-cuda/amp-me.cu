@@ -108,7 +108,7 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             !amp_me_bias_ok(fusion->gate_bias, src0) || (fusion->gate_bias && !gate))) {
         return false;
     }
-    if (!gate && src0->ne[0] < 2048) {
+    if (!gate && src0->ne[0] < GGML_CUDA_AMP_ME_MIN_COLS) {
         return false; // a short row does not fill two warps: the generic kernel, two rows per block, is faster
     }
     if (gate && (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_cuda_amp_me_can(ctx, gate, src1, ids))) {
