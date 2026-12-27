@@ -3576,12 +3576,15 @@ bool mtmd_remembers_shapes(const mtmd_context * ctx) {
 mtmd_bitmap * mtmd_bitmap_init_known(const mtmd_context * ctx, const char * content_id, const unsigned char * file, size_t len,
                                      mtmd_bitmap_decode_callback decode, void * user_data, void (*free_user_data)(void *)) {
     std::shared_ptr<void> data(user_data, [free_user_data](void * p) { if (free_user_data) { free_user_data(p); } });
-    if (ctx == nullptr || content_id == nullptr || !ctx->image_preproc || !ctx->media_cache.shapes.enabled()) {
+    if (ctx == nullptr || content_id == nullptr || file == nullptr || decode == nullptr || !ctx->image_preproc || !ctx->media_cache.shapes.enabled()) {
         return nullptr;
     }
     auto shape = ctx->media_cache.shapes.get(content_id);
     if (!shape) {
         return nullptr;
+    }
+    if (len > shape->n_pixel_bytes()) {
+        return nullptr; // the copy of the file lives as long as the prompt: never more memory than the prepared pixels
     }
     auto src = std::make_shared<mtmd_pixel_source_file>();
     src->ctx    = ctx;

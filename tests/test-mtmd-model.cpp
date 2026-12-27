@@ -3483,6 +3483,7 @@ struct picture_result {
     std::vector<size_t>      n_tokens;
     std::vector<int64_t>     pos;
     std::vector<float>       embd;
+    bool                     has_pixels = false; // false: recognized, its pixels are made when it is encoded
 
     bool same_layout(const picture_result & o) const {
         return ids == o.ids && n_tokens == o.n_tokens && pos == o.pos;
@@ -3498,6 +3499,7 @@ static bool read_picture(run_ctx & rc, const test_model & tm, const std::vector<
         return false;
     }
     mtmd::bitmap bmp(wrap.bitmap);
+    res.has_pixels = mtmd_bitmap_get_data(wrap.bitmap) != nullptr;
     mtmd::input_chunks chunks(mtmd_input_chunks_init());
     const std::string text = mtmd_default_marker();
     mtmd_input_text txt = { text.c_str(), text.size(), false, true };
@@ -3570,6 +3572,8 @@ static bool check_kept_output(run_ctx & rc, const test_model & tm, const std::ve
 // a picture that an earlier request had must give the same chunks and, bit for bit, the same encoder output
 static void run_known_pictures(run_ctx & rc, const test_model & tm) {
     size_t n_count_differs = 0;
+    size_t n_known_used = 0;
+    size_t n_known_all  = 0;
     auto inputs = make_inputs(tm);
     for (const auto & inp : inputs) {
         if (inp.name.compare(0, 5, "image") != 0) {
@@ -3592,6 +3596,9 @@ static void run_known_pictures(run_ctx & rc, const test_model & tm) {
         if (after.shape_hits <= before.shape_hits) {
             rc.fail(inp.name, "known picture: was not recognized");
         }
+        // a file larger than its prepared pixels is decoded as usual
+        n_known_used += !known.has_pixels;
+        n_known_all++;
         if (!off.same_layout(first) || !off.same_layout(known)) {
             rc.fail(inp.name, "known picture: other chunks");
         }
@@ -3626,6 +3633,11 @@ static void run_known_pictures(run_ctx & rc, const test_model & tm) {
         }
     }
     mtmd_set_media_cache(rc.ctx, false, 0);
+    if (n_known_all > 0 && n_known_used == 0) {
+        rc.fail("image", "known picture: every file was larger than its prepared pixels, nothing was tested");
+    } else if (n_known_used < n_known_all) {
+        printf("    note: %zu of %zu known pictures were decoded as usual, their file is larger than the prepared pixels\n", n_known_all - n_known_used, n_known_all);
+    }
     if (n_count_differs > 0) { // not an error of the pictures kept here, printed for whoever counts tokens without pixels
         printf("    note: %zu inputs have another token count when only the size is given\n", n_count_differs);
     }

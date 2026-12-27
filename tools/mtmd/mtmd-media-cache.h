@@ -113,6 +113,15 @@ struct mtmd_media_shape {
         return sizeof(*this) + out.entries.size() * sizeof(mtmd_image_f32) + 256; // key and list node
     }
 
+    // size of the prepared pixels when they are made
+    size_t n_pixel_bytes() const {
+        size_t n = out.has_overview() ? out.overview.n_elements() : 0;
+        for (const auto & e : out.entries) {
+            n += e.n_elements();
+        }
+        return n * sizeof(float);
+    }
+
     // the prepared picture without its pixels; src (may be null) makes them on demand: piece 0 = overview, 1.. = entries
     static mtmd_image_preproc_out strip(const mtmd_image_preproc_out & in, const std::shared_ptr<mtmd_pixel_source> & src) {
         mtmd_image_preproc_out res = in;

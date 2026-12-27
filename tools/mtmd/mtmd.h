@@ -223,11 +223,15 @@ MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 // like mtmd_bitmap_set_id(), but the ID must be a cryptographic hash of the whole file the bitmap was read from
 MTMD_API void         mtmd_bitmap_set_content_id(mtmd_bitmap * bitmap, const char * content_id);
-// true if the context remembers the shape of the pictures it has seen (off by default)
+// true if the context remembers the shape of the pictures it has seen; off by default, llama-server turns it on with
+// --mmproj-reuse, there is no public function for it yet
 MTMD_API bool         mtmd_remembers_shapes(const mtmd_context * ctx);
-// the picture with this content ID if ctx has seen it before, else NULL
-// it has no data of its own and is only good for mtmd_tokenize() with the same ctx: the file is copied, and decode() is
-// called later, on the thread that encodes, only if the encoder needs the pixels
+// the picture with this content ID if ctx has seen it before; NULL if not, if ctx does not remember shapes, if decode or
+// file is NULL, or if the file is larger than the prepared pixels (then decode it as usual)
+// it is only good for mtmd_tokenize() with the same ctx, which must outlive the chunks. It has its size but no data
+// (get_data() is NULL, get_n_bytes() is 0), and unlike a placeholder it can be encoded: the file is copied, and decode()
+// is called later, on the thread that encodes, only if the encoder needs the pixels
+// decode() returns a new bitmap, which is freed here, or NULL if it fails; then encoding returns an error
 // user_data is passed to decode() and released with free_user_data(), also if NULL is returned
 typedef mtmd_bitmap * (*mtmd_bitmap_decode_callback)(const unsigned char * file, size_t len, void * user_data);
 MTMD_API mtmd_bitmap * mtmd_bitmap_init_known(const mtmd_context * ctx, const char * content_id,
