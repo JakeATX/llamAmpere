@@ -403,7 +403,8 @@ k_nano_aif25_down_w8(
             const uint32_t u1_1 = __funnelshift_r(b1, c1, sh0);
             const uint32_t u2_1 = __funnelshift_r(c1, d1, sh0);
 
-            int c[4] = { 0, 0, 0, 0 };
+            // Bounded range: 128 * 45 * 127 = 731,520 << 2^22 -> bit-exact IEEE-754 float-bias I2F.
+            int c[4] = { 0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000 };
             uint32_t fa[4];
 
             decode_window_2q(u0_0, fa[0], fa[2]);
@@ -422,10 +423,10 @@ k_nano_aif25_down_w8(
             decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
             mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
 
-            acc[0] += wsc0 * __fmaf_rn(ds0.y, NEG_BIAS, (float) c[0] * ds0.x);
-            acc[1] += wsc0 * __fmaf_rn(ds1.y, NEG_BIAS, (float) c[1] * ds1.x);
-            acc[2] += wsc1 * __fmaf_rn(ds0.y, NEG_BIAS, (float) c[2] * ds0.x);
-            acc[3] += wsc1 * __fmaf_rn(ds1.y, NEG_BIAS, (float) c[3] * ds1.x);
+            acc[0] += wsc0 * __fmaf_rn(ds0.y, NEG_BIAS, __fsub_rn(__int_as_float(c[0]), 12582912.0f) * ds0.x);
+            acc[1] += wsc0 * __fmaf_rn(ds1.y, NEG_BIAS, __fsub_rn(__int_as_float(c[1]), 12582912.0f) * ds1.x);
+            acc[2] += wsc1 * __fmaf_rn(ds0.y, NEG_BIAS, __fsub_rn(__int_as_float(c[2]), 12582912.0f) * ds0.x);
+            acc[3] += wsc1 * __fmaf_rn(ds1.y, NEG_BIAS, __fsub_rn(__int_as_float(c[3]), 12582912.0f) * ds1.x);
         };
 
         int i = 0;
@@ -721,7 +722,8 @@ k_nano_aif25_up_preq_tn(
             const uint32_t u1_1 = __funnelshift_r(b1, c1, sh0);
             const uint32_t u2_1 = __funnelshift_r(c1, d1, sh0);
 
-            int c[4] = { 0, 0, 0, 0 };
+            // Bounded range: 128 * 45 * 127 = 731,520 << 2^22 -> bit-exact IEEE-754 float-bias I2F.
+            int c[4] = { 0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000 };
             uint32_t fa[4];
 
             decode_window_2q(u0_0, fa[0], fa[2]);
@@ -740,10 +742,10 @@ k_nano_aif25_up_preq_tn(
             decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
             mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
 
-            acc[0] = __fmaf_rn(ds0.y, NEG_BIAS, (float) c[0] * ds0.x);
-            acc[1] = __fmaf_rn(ds1.y, NEG_BIAS, (float) c[1] * ds1.x);
-            acc[2] = __fmaf_rn(ds0.y, NEG_BIAS, (float) c[2] * ds0.x);
-            acc[3] = __fmaf_rn(ds1.y, NEG_BIAS, (float) c[3] * ds1.x);
+            acc[0] = __fmaf_rn(ds0.y, NEG_BIAS, __fsub_rn(__int_as_float(c[0]), 12582912.0f) * ds0.x);
+            acc[1] = __fmaf_rn(ds1.y, NEG_BIAS, __fsub_rn(__int_as_float(c[1]), 12582912.0f) * ds1.x);
+            acc[2] = __fmaf_rn(ds0.y, NEG_BIAS, __fsub_rn(__int_as_float(c[2]), 12582912.0f) * ds0.x);
+            acc[3] = __fmaf_rn(ds1.y, NEG_BIAS, __fsub_rn(__int_as_float(c[3]), 12582912.0f) * ds1.x);
         };
 
         eval_slab(0, acc0);

@@ -465,10 +465,11 @@ static __global__ void __launch_bounds__(128, 2) k_aitv_verify_imma(
         uint32_t wp0 = cw0[(g_base * 2 - 1) & 31];
         uint32_t wp1 = cw1[(g_base * 2 - 1) & 31];
 
+        // Bounded range: 4 MMAs = 128 elems, q <= 240, |x|<=127 => |c| <= 3,901,440 <= 2^22 -> bit-exact IEEE-754 float-bias I2F.
         int c_int[NTILES][4];
 #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
-            c_int[nt][0] = 0; c_int[nt][1] = 0; c_int[nt][2] = 0; c_int[nt][3] = 0;
+            c_int[nt][0] = 0x4B400000; c_int[nt][1] = 0x4B400000; c_int[nt][2] = 0x4B400000; c_int[nt][3] = 0x4B400000;
         }
 
 #pragma unroll 2
@@ -513,14 +514,14 @@ static __global__ void __launch_bounds__(128, 2) k_aitv_verify_imma(
             if (col0 < N) {
                 const float xd0 = __ldg(Xd + (int64_t) col0 * n_h256 + h_idx);
                 const float c0  = (sub == 0) ? (__ldg(Xs + (int64_t) col0 * n_h256 + h_idx) * neg_c) : 0.0f;
-                acc[nt][0] = fmaf(d_lo, fmaf((float) c_int[nt][0], xd0, c0), acc[nt][0]);
-                acc[nt][2] = fmaf(d_hi, fmaf((float) c_int[nt][2], xd0, c0), acc[nt][2]);
+                acc[nt][0] = fmaf(d_lo, fmaf(__fsub_rn(__int_as_float(c_int[nt][0]), 12582912.0f), xd0, c0), acc[nt][0]);
+                acc[nt][2] = fmaf(d_hi, fmaf(__fsub_rn(__int_as_float(c_int[nt][2]), 12582912.0f), xd0, c0), acc[nt][2]);
             }
             if (col1 < N) {
                 const float xd1 = __ldg(Xd + (int64_t) col1 * n_h256 + h_idx);
                 const float c1  = (sub == 0) ? (__ldg(Xs + (int64_t) col1 * n_h256 + h_idx) * neg_c) : 0.0f;
-                acc[nt][1] = fmaf(d_lo, fmaf((float) c_int[nt][1], xd1, c1), acc[nt][1]);
-                acc[nt][3] = fmaf(d_hi, fmaf((float) c_int[nt][3], xd1, c1), acc[nt][3]);
+                acc[nt][1] = fmaf(d_lo, fmaf(__fsub_rn(__int_as_float(c_int[nt][1]), 12582912.0f), xd1, c1), acc[nt][1]);
+                acc[nt][3] = fmaf(d_hi, fmaf(__fsub_rn(__int_as_float(c_int[nt][3]), 12582912.0f), xd1, c1), acc[nt][3]);
             }
         }
         stage ^= 1;

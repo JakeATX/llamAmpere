@@ -299,6 +299,20 @@ static __device__ __forceinline__ uint32_t nano_lds_u32(uint32_t addr) {
     return v;
 }
 
+static __device__ __forceinline__ void nano_aif_mma_m16n8k32_s8_magic(
+        int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "{\n"
+        "  .reg .s32 m;\n"
+        "  mov.s32 m, 0x4B400000;\n"
+        "  mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {m, m, m, m};\n"
+        "}\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+        : "memory");
+}
+
 static __device__ __forceinline__ void nano_aif_mma_m16n8k32_s8(
         int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -1762,12 +1776,13 @@ k_nano_aif25_small_tn(
                 const uint32_t u1_1 = __funnelshift_r(b1, c1, sh0);
                 const uint32_t u2_1 = __funnelshift_r(c1, d1, sh0);
 
-                int c[4] = { 0, 0, 0, 0 };
+                // Bounded range: 128 * 45 * 127 = 731,520 << 2^22 -> bit-exact IEEE-754 float-bias I2F.
+                int c[4];
                 uint32_t fa[4];
 
                 nano_aif_decode_window_2q(u0_0, fa[0], fa[2]);
                 nano_aif_decode_window_2q(u0_1, fa[1], fa[3]);
-                nano_aif_mma_m16n8k32_s8(c, fa, xb_lo.x, xb_lo.y);
+                nano_aif_mma_m16n8k32_s8_magic(c, fa, xb_lo.x, xb_lo.y);
 
                 nano_aif_decode_window_2q(__funnelshift_r(u0_0, u1_0, 20u), fa[0], fa[2]);
                 nano_aif_decode_window_2q(__funnelshift_r(u0_1, u1_1, 20u), fa[1], fa[3]);
@@ -1781,10 +1796,10 @@ k_nano_aif25_small_tn(
                 nano_aif_decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
                 nano_aif_mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
 
-                acc[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
-                acc[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
-                acc[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
-                acc[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
+                acc[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[0]), 12582912.0f) * ds0.x);
+                acc[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[1]), 12582912.0f) * ds1.x);
+                acc[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[2]), 12582912.0f) * ds0.x);
+                acc[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[3]), 12582912.0f) * ds1.x);
             };
 
             eval_imma_slab(0, acc0);
@@ -2358,12 +2373,18 @@ k_nano_aif25_large_tn(
         const uint32_t u1_1 = __funnelshift_r(b1, c1, sh0);
         const uint32_t u2_1 = __funnelshift_r(c1, d1, sh0);
 
+        // Bounded range: 128 * 45 * 127 = 731,520 << 2^22 -> bit-exact IEEE-754 float-bias I2F.
+        // Keep SPAN==128 on 0-init so k_nano_aif25_large_tn<128> stays at 0 B spills at the 64-reg cap.
         int c[4] = { 0, 0, 0, 0 };
         uint32_t fa[4];
 
         nano_aif_decode_window_2q(u0_0, fa[0], fa[2]);
         nano_aif_decode_window_2q(u0_1, fa[1], fa[3]);
-        nano_aif_mma_m16n8k32_s8(c, fa, xb_lo.x, xb_lo.y);
+        if constexpr (SPAN == 256) {
+            nano_aif_mma_m16n8k32_s8_magic(c, fa, xb_lo.x, xb_lo.y);
+        } else {
+            nano_aif_mma_m16n8k32_s8(c, fa, xb_lo.x, xb_lo.y);
+        }
 
         nano_aif_decode_window_2q(__funnelshift_r(u0_0, u1_0, 20u), fa[0], fa[2]);
         nano_aif_decode_window_2q(__funnelshift_r(u0_1, u1_1, 20u), fa[1], fa[3]);
@@ -2377,10 +2398,17 @@ k_nano_aif25_large_tn(
         nano_aif_decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
         nano_aif_mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
 
-        o[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
-        o[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
-        o[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
-        o[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
+        if constexpr (SPAN == 256) {
+            o[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[0]), 12582912.0f) * ds0.x);
+            o[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[1]), 12582912.0f) * ds1.x);
+            o[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[2]), 12582912.0f) * ds0.x);
+            o[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, __fsub_rn(__int_as_float(c[3]), 12582912.0f) * ds1.x);
+        } else {
+            o[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
+            o[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
+            o[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
+            o[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
+        }
     };
 
     for (int done = 0; done < total_m; done += FC) {

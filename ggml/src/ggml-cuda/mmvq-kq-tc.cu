@@ -115,7 +115,8 @@ static __device__ __forceinline__ void kqtc_sb_q45(const char * xr0, const char 
             a1 |= ((h8a >> j) & 0x01010101) << 4;
             a3 |= ((h8b >> j) & 0x01010101) << 4;
         }
-        int cc[4] = {0, 0, 0, 0};
+        // Bounded range: |cc| <= 32 * 31 * 127 = 125,984 << 2^22, |cc * sc| <= 7,936,992 < 2^24 -> bit-exact float-bias I2F.
+        int cc[4] = {0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000};
         kqtc_mma_k32(cc, a0, a1, a2, a3, kqtc_b(y, j, t), kqtc_b(y, j, 4 + t));
 
         const int sc0 = kqtc_byte(j < 4 ? sc0lo : sc0hi, j % 4);
@@ -124,14 +125,18 @@ static __device__ __forceinline__ void kqtc_sb_q45(const char * xr0, const char 
         const int mn8 = kqtc_byte(j < 4 ? mn8lo : mn8hi, j % 4);
         const float2 d0 = kqtc_ds(y.y0, y.h0, j);
         const float2 d1 = kqtc_ds(y.y1, y.h1, j);
-        sd[0] += (float) (cc[0]*sc0) * d0.x;
-        sd[1] += (float) (cc[1]*sc0) * d1.x;
-        sd[2] += (float) (cc[2]*sc8) * d0.x;
-        sd[3] += (float) (cc[3]*sc8) * d1.x;
-        sm[0] += (float) mn0 * d0.y;
-        sm[1] += (float) mn0 * d1.y;
-        sm[2] += (float) mn8 * d0.y;
-        sm[3] += (float) mn8 * d1.y;
+        const float fsc0 = __fsub_rn(__int_as_float(0x4B400000 | sc0), 12582912.0f);
+        const float fsc8 = __fsub_rn(__int_as_float(0x4B400000 | sc8), 12582912.0f);
+        const float fmn0 = __fsub_rn(__int_as_float(0x4B400000 | mn0), 12582912.0f);
+        const float fmn8 = __fsub_rn(__int_as_float(0x4B400000 | mn8), 12582912.0f);
+        sd[0] += __fmul_rn(__fsub_rn(__int_as_float(cc[0]), 12582912.0f), fsc0) * d0.x;
+        sd[1] += __fmul_rn(__fsub_rn(__int_as_float(cc[1]), 12582912.0f), fsc0) * d1.x;
+        sd[2] += __fmul_rn(__fsub_rn(__int_as_float(cc[2]), 12582912.0f), fsc8) * d0.x;
+        sd[3] += __fmul_rn(__fsub_rn(__int_as_float(cc[3]), 12582912.0f), fsc8) * d1.x;
+        sm[0] += fmn0 * d0.y;
+        sm[1] += fmn0 * d1.y;
+        sm[2] += fmn8 * d0.y;
+        sm[3] += fmn8 * d1.y;
     }
     acc[0] += dm0.x*sd[0] - dm0.y*sm[0];
     acc[1] += dm0.x*sd[1] - dm0.y*sm[1];
@@ -178,16 +183,19 @@ static __device__ __forceinline__ void kqtc_sb_q6(const char * xr0, const char *
                 const int m = 2*(qd % 2) + lh;
                 const int a0 = __vsub4(((l0[m] >> (4*(qd/2))) & 0x0F0F0F0F) | (((h0[lh] >> (2*qd)) & 0x03030303) << 4), 0x20202020);
                 const int a1 = __vsub4(((l8[m] >> (4*(qd/2))) & 0x0F0F0F0F) | (((h8[lh] >> (2*qd)) & 0x03030303) << 4), 0x20202020);
-                int cc[4] = {0, 0, 0, 0};
+                // Bounded range: |cc| <= 16 * 32 * 127 = 65,024 << 2^22, |cc * s| <= 8,323,072 < 2^24 -> bit-exact float-bias I2F.
+                int cc[4] = {0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000};
                 kqtc_mma_k16(cc, a0, a1, kqtc_b(y, j, 4*lh + t));
 
                 const int is = 8*n + 2*qd + lh;
                 const int s_0 = (int) (int8_t) kqtc_byte(sc0[is/4], is % 4);
                 const int s_8 = (int) (int8_t) kqtc_byte(sc8[is/4], is % 4);
-                sf[0] += (float) (cc[0]*s_0) * d0;
-                sf[1] += (float) (cc[1]*s_0) * d1;
-                sf[2] += (float) (cc[2]*s_8) * d0;
-                sf[3] += (float) (cc[3]*s_8) * d1;
+                const float fs0 = __fsub_rn(__int_as_float(0x4B400000 + s_0), 12582912.0f);
+                const float fs8 = __fsub_rn(__int_as_float(0x4B400000 + s_8), 12582912.0f);
+                sf[0] += __fmul_rn(__fsub_rn(__int_as_float(cc[0]), 12582912.0f), fs0) * d0;
+                sf[1] += __fmul_rn(__fsub_rn(__int_as_float(cc[1]), 12582912.0f), fs0) * d1;
+                sf[2] += __fmul_rn(__fsub_rn(__int_as_float(cc[2]), 12582912.0f), fs8) * d0;
+                sf[3] += __fmul_rn(__fsub_rn(__int_as_float(cc[3]), 12582912.0f), fs8) * d1;
             }
         }
     }
@@ -232,17 +240,20 @@ static __device__ __forceinline__ void kqtc_sb_iq3s(const char * xr0, const char
         const int a1 = kqtc_iq3s_vals(grid, kqtc_byte(qa8, t) | ((h8 << (8 - t)) & 0x100), (sg8 >> (4*t))      & 0xF);
         const int a3 = kqtc_iq3s_vals(grid, kqtc_byte(qb8, t) | ((h8 << (4 - t)) & 0x100), (sg8 >> (16 + 4*t)) & 0xF);
 
-        int cc[4] = {0, 0, 0, 0};
+        // Bounded range: |cc| <= 32 * 15 * 127 = 60,960 << 2^22, |cc * s| <= 1,889,760 < 2^24 -> bit-exact float-bias I2F.
+        int cc[4] = {0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000};
         kqtc_mma_k32(cc, a0, a1, a2, a3, kqtc_b(y, ib, t), kqtc_b(y, ib, 4 + t));
 
         const int s_0 = 1 + 2*((ls0 >> (4*ib)) & 0xF);
         const int s_8 = 1 + 2*((ls8 >> (4*ib)) & 0xF);
         const float d0 = kqtc_ds(y.y0, y.h0, ib).x;
         const float d1 = kqtc_ds(y.y1, y.h1, ib).x;
-        sf[0] += (float) (cc[0]*s_0) * d0;
-        sf[1] += (float) (cc[1]*s_0) * d1;
-        sf[2] += (float) (cc[2]*s_8) * d0;
-        sf[3] += (float) (cc[3]*s_8) * d1;
+        const float fs0 = __fsub_rn(__int_as_float(0x4B400000 | s_0), 12582912.0f);
+        const float fs8 = __fsub_rn(__int_as_float(0x4B400000 | s_8), 12582912.0f);
+        sf[0] += __fmul_rn(__fsub_rn(__int_as_float(cc[0]), 12582912.0f), fs0) * d0;
+        sf[1] += __fmul_rn(__fsub_rn(__int_as_float(cc[1]), 12582912.0f), fs0) * d1;
+        sf[2] += __fmul_rn(__fsub_rn(__int_as_float(cc[2]), 12582912.0f), fs8) * d0;
+        sf[3] += __fmul_rn(__fsub_rn(__int_as_float(cc[3]), 12582912.0f), fs8) * d1;
     }
     const float dd0 = __half2float(b0->d);
     const float dd8 = __half2float(b8->d);
