@@ -1540,6 +1540,28 @@ static void common_params_fit_impl(
         }
     };
 
+    // A tiered KV cache (--kv-tier) maps only its first records at boot, so what a probe leaves free is not all spare: say how
+    // much the cache still grows and how much of that the card cannot hold (its oldest records then live in host memory)
+    auto log_kv_growth = [&](int64_t left, size_t unmapped, size_t margin) {
+        if (unmapped == 0) {
+            return;
+        }
+        static std::atomic<uint64_t> last_sig{0}; // the fit runs several times per boot
+        const uint64_t sig = (uint64_t(cparams->n_ctx) << 32) | uint64_t(unmapped/MiB);
+        if (last_sig.exchange(sig, std::memory_order_relaxed) == sig) {
+            return;
+        }
+        const int64_t over = int64_t(unmapped) - (left - int64_t(margin));
+        if (over <= 0) {
+            LOG_INF("%s: the KV cache grows by up to %zu MiB of the %" PRId64 " MiB left, all of it fits on the GPU\n", __func__,
+                unmapped/MiB, left/MiB);
+        } else {
+            LOG_INF("%s: of the %" PRId64 " MiB left the KV cache at ctx %" PRIu32 " needs up to %zu MiB as it fills: %" PRId64 " MiB more than "
+                "the GPU holds next to the margin of %zu MiB, the oldest cells then go to host memory and replies get slower "
+                "(a smaller -c keeps all on the GPU)\n", __func__, left/MiB, cparams->n_ctx, unmapped/MiB, over/MiB, margin/MiB);
+        }
+    };
+
     auto verify_final_fit = [&] {
         if (!margins_verified) {
             return;
@@ -1573,6 +1595,9 @@ static void common_params_fit_impl(
                 targets.push_back(margins_s[id]);
                 const size_t unmapped = id < final_kv_tier_unmapped.size() ? final_kv_tier_unmapped[id] : 0;
                 const size_t h_pos = h > 0 ? size_t(h) : 0;
+                if (devs.size() == 1) {
+                    log_kv_growth(h, unmapped, margins_s[id]);
+                }
                 full_kv_past_margin.push_back(llama_kv_tier_fit_headroom(h_pos, margins_s[id], unmapped));
             }
             if (!extra_complete) {
@@ -1814,9 +1839,10 @@ static void common_params_fit_impl(
             disable_moe_cache();
             cparams->moe_cache_size = SIZE_MAX;
         }
+        std::vector<size_t> stock_unmapped;
         dmds_t dmds_stock = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmds_stock);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, nullptr, &stock_unmapped);
+        add_extra_memory(dmds_stock, nullptr, &stock_unmapped);
         bool fits = extra_complete && (!explicit_auto || !devs.empty());
         int64_t free_min = INT64_MAX;
         for (size_t id = 0; id < devs.size(); id++) {
@@ -1862,8 +1888,9 @@ static void common_params_fit_impl(
                 const uint32_t saved = cparams->n_ctx;
                 cparams->n_ctx = n_ctx;
                 extra_complete = true;
-                out = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                add_extra_memory(out);
+                out = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
+                    nullptr, nullptr, true, nullptr, &stock_unmapped);
+                add_extra_memory(out, nullptr, &stock_unmapped);
                 bool ok = extra_complete;
                 left_min = INT64_MAX;
                 for (size_t id = 0; id < devs.size(); id++) {
@@ -1924,6 +1951,9 @@ static void common_params_fit_impl(
             LOG_INF("%s: MoE placement: all experts, weights and KV at ctx %" PRIu32 " fit on the GPU (%" PRId64
                 " MiB left): stock GPU placement, expert arena and MoE cache off%s\n",
                 __func__, cparams->n_ctx, free_min/MiB, explicit_auto ? "" : " (LLAMA_MOEPLACE=0 restores them)");
+            if (devs.size() == 1 && !stock_unmapped.empty()) {
+                log_kv_growth(free_min, stock_unmapped[0], margins_s[0]);
+            }
         } else if (try_partial && common_fit_moe_partial_probe_mode(explicit_auto, slow_cpu_experts,
                     moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF, n_ctx_auto) != COMMON_FIT_MOE_PROBE_NONE) {
             const bool all_host = common_fit_moe_partial_probe_mode(explicit_auto, slow_cpu_experts,
