@@ -1941,7 +1941,12 @@ static void common_params_fit_impl(
             dmds_extra.clear();
             dmds_extra_phys.clear();
             dmds_extra_unmapped.clear();
+            const dmds_t main_memory = final_memory;
             add_extra_memory(final_memory, nullptr, &final_kv_tier_unmapped);
+            size_t compute = 0;
+            for (size_t id = 0; id < devs.size(); id++) {
+                compute = std::max(compute, final_memory[id].mb.total() - (main_memory[id].mb.model + main_memory[id].mb.context));
+            }
             std::vector<int64_t> headroom;
             std::vector<size_t>  full_kv_past_margin;
             std::vector<int64_t> targets;
@@ -1984,6 +1989,7 @@ static void common_params_fit_impl(
             }
             moe_placement.host_expert_bytes = final_host_expert_bytes;
             moe_placement.has_moe_experts   = hp_nex > 0;
+            llama_kv_tier_set_compute(compute);
             *margins_verified = true;
         } catch (const std::runtime_error & e) {
             LOG_WRN("%s: cannot verify final memory margins: %s\n", __func__, e.what());
@@ -3979,6 +3985,7 @@ enum common_params_fit_status common_fit_params(
         size_t * verified_full_kv_past_margin,
         std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     const int64_t t0_us = llama_time_us();
+    llama_kv_tier_set_compute(0);
     if (margins_verified) {
         *margins_verified = false;
     }

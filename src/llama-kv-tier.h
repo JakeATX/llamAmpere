@@ -1881,6 +1881,7 @@ static inline bool llama_kv_tier_stage3_should_shrink(
 const llama_kv_tier_config & llama_kv_tier_cfg();
 // Test hook: override force_on without mutating env (-1 = use cfg, 0 = auto, 1 = force).
 void llama_kv_tier_set_test_force_override(int mode);
+size_t llama_kv_tier_compute(); // see llama_kv_tier_set_compute in llama-ext.h
 bool llama_kv_tier_effective_force_on();
 
 // Query live host RAM availability (/proc/meminfo MemAvailable on Linux; reclaimable-aware on Windows; -1 if unavailable).

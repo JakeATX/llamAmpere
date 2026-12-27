@@ -1,4 +1,5 @@
 #include "llama-kv-tier.h"
+#include "llama-ext.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -143,6 +144,16 @@ static bool detect_linux_headless() {
 } // anonymous namespace
 
 static std::atomic<int> g_kv_tier_test_force_override{-1};
+
+static std::atomic<size_t> g_kv_tier_compute{0};
+
+void llama_kv_tier_set_compute(size_t bytes) {
+    g_kv_tier_compute.store(bytes, std::memory_order_release);
+}
+
+size_t llama_kv_tier_compute() {
+    return g_kv_tier_compute.load(std::memory_order_acquire);
+}
 
 void llama_kv_tier_set_test_force_override(int mode) {
     g_kv_tier_test_force_override.store(mode, std::memory_order_release);

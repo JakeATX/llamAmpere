@@ -351,6 +351,10 @@ LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx
 
 // llama_set_embeddings_nextn, llama_set_nextn_layer_offset: declared in llama.h since the v1.0 merge
 
+// What the memory fit measured on the fullest card besides weights and caches (compute buffer, drafter), 0 = not measured.
+// --kv-tier auto keeps this and 512 MiB free where that is more than its fixed 2 GiB; dry runs of the fit do not read it.
+LLAMA_API void llama_kv_tier_set_compute(size_t bytes);
+
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
 
 // True when this context can run batched multi-slot chained MTP drafting (LLAMA_MTP_BATCH_DRAFT=1):
