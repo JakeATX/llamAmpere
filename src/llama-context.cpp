@@ -4383,6 +4383,27 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                                             rm24h  ? llama_mtp_vocab_builtin_find_rm24h(fp, n_vocab, arch, n_hot) :
                                             ink32k ? llama_mtp_vocab_builtin_find_ink32k(fp, n_vocab, arch, n_hot) :
                                                      llama_mtp_vocab_builtin_find(fp, n_vocab, arch, auto_size);
+        // the 24,576-id list saves 164 MiB and 0.6 ms a round but costs 4 to 8 % more rounds than the family's 65,536 ids
+        // when 2,048 of those follow the chat too (27B, 3 texts, 10 seeds each): on cards from 20 GiB take the long one.
+        // LLAMA_MTP_VOCAB_WIDE=0 = the short list everywhere
+        if (rm24h && b != nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            static const bool wide = [] {
+                const char * e = getenv("LLAMA_MTP_VOCAB_WIDE");
+                return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
+            }();
+            size_t mem_free = 0, mem_total = 0;
+            ggml_backend_dev_t dev = model.dev_output();
+            if (wide && dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_dev_memory(dev, &mem_free, &mem_total);
+            }
+            const llama_mtp_vocab_builtin * l = mem_total >= (size_t(20) << 30) ? llama_mtp_vocab_builtin_find(fp, n_vocab, arch, 0) : nullptr;
+            if (l != nullptr && l->n_sel > b->n_sel && l->ordered_ids == nullptr) {
+                LLAMA_LOG_INFO("%s: draft vocabulary: %lld ids instead of %lld, the last 2048 follow the chat (LLAMA_MTP_VOCAB_WIDE=0 = short list)\n",
+                        __func__, (long long) l->n_sel, (long long) b->n_sel);
+                b     = l;
+                n_hot = 2048;
+            }
+        }
         // fork (GEMMA-VOCAB): "auto" (and its DSJ resolution auto:rm24h) takes the family's default tagged list, with
         // its own hot tail, when no other built-in list matches this tokenizer. Opt-in with LLAMA_TAGGED_VOCAB_AUTO=1
         // until the speed gate passes (unset = the full head as before); an explicit "auto:<tag>" always applies.
