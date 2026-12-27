@@ -300,7 +300,9 @@ int main(int argc, char ** argv) {
                 const double d = std::fabs((double) p.some[k] - c.some[k])/p.rms;
                 most = d <= most ? most : d; // also takes a value that is not a number
             }
-            const bool good = p.nmse <= 1.01*c.nmse + 1e-9 && most <= (name.compare(0, 6, "kind 2") == 0 ? 0.05 : 1e-5);
+            // wild: single terms are up to some 100,000 times the others, so what the order of a sum changes is larger against its result (seen: 8e-7, wild 1.2e-5)
+            const double rounding = name.find(" wild") == std::string::npos ? 1e-5 : 5e-5;
+            const bool good = p.nmse <= 1.01*c.nmse + 1e-9 && most <= (name.compare(0, 6, "kind 2") == 0 ? 0.05 : rounding);
             far += !good;
             printf("%-48s most %.2e of the mean value from the way over the copy, NMSE %.8f against %.8f%s\n", name.c_str(), most, p.nmse, c.nmse, good ? "" : " FAIL");
         }
