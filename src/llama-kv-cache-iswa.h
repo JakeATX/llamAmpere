@@ -110,6 +110,7 @@ public:
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+    uint32_t state_back_max(llama_seq_id seq_id) const; // [CKPTBACK] the largest n for LLAMA_STATE_SEQ_FLAGS_BACK(n)
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     bool has_kv_stream_targets() const override;

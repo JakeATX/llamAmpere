@@ -521,6 +521,23 @@ static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
         require(plain == with_head(old_plain.data() + n_full, old_plain.data() + old_plain.size()), "grid checkpoint: the window alone");
         require(llama_sj_kvarn_ckpt_sealed_end(saved.data(), saved.size(), nullptr) >= 0, "exact checkpoint: seal trailer last");
 
+        for (const llama_pos back : { 2, 4, 40 }) { // [CKPTBACK] saved that many tokens later: the same bytes
+            require(llama_state_seq_back_max(ctx.get(), -1) >= back, "a window cache can save an older state");
+            decode(ctx.get(), n, n + back, 128, 3);
+            require(llama_state_seq_back_max(ctx.get(), 0) >= back, "the older window is still there");
+            for (const auto * b : { &saved, &plain }) {
+                auto late = seq_state(ctx.get(), (b == &saved ? exact : part) | LLAMA_STATE_SEQ_FLAGS_BACK(back));
+                require(late.size() == b->size(), "state of " + std::to_string(back) + " tokens ago: size");
+                if (b == &saved) { // the sealed end before the last call (word 4 of the exact section) is the one of the later call
+                    std::copy_n(b->begin() + plain.size() + 4*sizeof(uint32_t), sizeof(uint32_t), late.begin() + plain.size() + 4*sizeof(uint32_t));
+                }
+                const size_t at = std::mismatch(late.begin(), late.end(), b->begin()).first - late.begin();
+                require(at == late.size(), "state of " + std::to_string(back) + " tokens ago: byte " + std::to_string(at) + " of " + std::to_string(late.size()) +
+                        (b == &saved ? ", exact" : ", grid"));
+            }
+            require(llama_memory_seq_rm(mem, 0, n, -1), "cut back");
+        }
+
         const auto go_on = decode(ctx.get(), n, n + 300, 128, 3);
         decode(ctx.get(), n + 300, n + 1100, 128, 4); // past the window and over the ring
         require(load(saved), "exact checkpoint loaded without the exact flag: " + g_last_error);

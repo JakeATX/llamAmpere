@@ -1416,7 +1416,8 @@ private:
             llama_seq_id seq_id,
             const std::function<void(const cell_ranges_t &)> & write_meta_fn,
             const std::function<void(const cell_ranges_t &)> & write_data_fn,
-            std::vector<std::vector<uint32_t>> * saved_cells_out);
+            std::vector<std::vector<uint32_t>> * saved_cells_out,
+            uint32_t back = 0); // without the newest positions of seq_id
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     // dropped, when set: a KEEP_LAYOUT save whose layout does not fit leaves out its masked SWA cells (marked here)
@@ -1456,6 +1457,7 @@ private:
 public:
     // [#240] exact checkpoint section (LLAMA_STATE_SEQ_FLAGS_SJ_EXACT): seal state + open ring rows of one sequence
     void state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id, bool lazy = false, uint32_t back = 0) const; // back: without the newest cells
+    uint32_t swa_back_max(llama_seq_id seq_id) const; // [CKPTBACK] how many tokens ago a window may end whose cells are all still here; seq_id < 0: at most
     void state_read_sj_ckpt (llama_io_read_i  & io, llama_seq_id seq_id);
 private:
 };

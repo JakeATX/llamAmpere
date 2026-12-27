@@ -26784,6 +26784,9 @@ void llama_state_seq_flush(llama_context * ctx) {
 
 // [CKPTBACK]
 int32_t llama_state_seq_back_max(const llama_context * ctx, llama_seq_id seq_id) {
+    if (const auto * is = ctx ? dynamic_cast<const llama_kv_cache_iswa *>(ctx->get_memory()) : nullptr) {
+        return (int32_t) is->state_back_max(seq_id);
+    }
     // the other memories keep more per position than the recurrent state: a window of rows, raw indexer keys
     const auto * hy = ctx ? dynamic_cast<const llama_memory_hybrid *>(ctx->get_memory()) : nullptr;
     if (hy == nullptr || dynamic_cast<const llama_memory_hybrid_idx *>(hy) != nullptr || hy->get_mem_recr() == nullptr) {

@@ -1102,9 +1102,13 @@ struct server_batch {
     std::vector<const char *> ckpt_reason;
 
     // [CKPTBACK] the slot whose prompt this batch reads to its end past the end checkpoint: that one is made after the
-    // decode, from the rollback snapshots of the recurrent memory. No other slot joins such a batch either
-    int32_t ckpt_back_slot = -1;
-    int64_t ckpt_back_spot = -1;
+    // decode, from the rollback snapshots of the recurrent memory or the older rows of a sliding window. No other slot joins
+    // such a batch either
+    int32_t      ckpt_back_slot   = -1;
+    int64_t      ckpt_back_spot   = -1;
+    const char * ckpt_back_reason = "end";
+    bool         ckpt_back_branch = false;
+    bool         ckpt_back_pinned = false;
 
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
@@ -14666,9 +14670,9 @@ private:
                     // rows and then 4 cost less than one pass of more than 24
                     const int32_t back_few = 24;
                     auto ckpt_end_back = [&](int64_t pos) {
-                        const int32_t n_new = batch.size() - batch_call0;
-                        return ckpt_end_back_on() && n_tokens_prev == 0 && pos + 4 == n_task && n_new > 8 && (n_new > back_few || n_new + 4 <= back_few) &&
-                            batch.size() + 4 <= std::min<int64_t>(n_batch, 3072) && llama_state_seq_back_max(ctx_tgt, -1) >= 4 && batch.ckpt_spots.empty() &&
+                        const int32_t n_new = batch.size() - batch_call0, n_after = (int32_t) std::min<int64_t>(n_task - pos, 5);
+                        return ckpt_end_back_on() && n_tokens_prev == 0 && n_after <= 4 && n_new > 8 && (n_new > back_few || n_new + n_after <= back_few) &&
+                            batch.size() + n_after <= std::min<int64_t>(n_batch, 3072) && llama_state_seq_back_max(ctx_tgt, -1) >= n_after && batch.ckpt_spots.empty() &&
                             !has_mtmd && !input_tokens.has_mtmd && alora_scale <= 0.0f && slot.task->decision.order.empty() &&
                             n_decision_first < 0 && !wait_shared && mix_prompt_cap < 0 && !ckpt_takes_dft() &&
                             (!spec || common_speculative_supports_process_range(spec.get()));
@@ -14801,8 +14805,10 @@ private:
                                 const bool in_call_end_ub = !is_tail && ckpt_in_call_end_ub(pos);
                                 const bool ckpt_plan_in_call_ok = !sj_align && model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
                                 if (end_or_tail && !is_tail && ckpt_end_back(pos)) {
-                                    batch.ckpt_back_slot = slot.id;
-                                    batch.ckpt_back_spot = pos;
+                                    batch.ckpt_back_slot   = slot.id;
+                                    batch.ckpt_back_spot   = pos;
+                                    batch.ckpt_back_reason = "end";
+                                    batch.ckpt_back_branch = batch.ckpt_back_pinned = false;
                                 } else if (in_call_end_ub) {
                                     const int end_kind = ckpt_plan_hit(pos, std::min<int64_t>(pos + n_ubatch, n_task));
                                     batch.ckpt_spots.push_back((llama_pos) pos);
@@ -14837,6 +14843,12 @@ private:
                                     if (spot_branch || spot_pinned) {
                                         ckpt_msg_last_msg_loop = std::max(ckpt_msg_last_msg_loop, pos);
                                     }
+                                } else if (!ckpt_tail_spot(pos) && ckpt_end_back(pos)) { // a later spot of these replaces the one before
+                                    batch.ckpt_back_slot   = slot.id;
+                                    batch.ckpt_back_spot   = pos;
+                                    batch.ckpt_back_reason = spot_reason;
+                                    batch.ckpt_back_branch = spot_branch;
+                                    batch.ckpt_back_pinned = spot_pinned;
                                 } else if (!(std::strcmp(spot_reason, "end") == 0 && full_tail_skip(pos))) {
                                     break;
                                 }
@@ -16314,9 +16326,20 @@ private:
                     spec_processed = end;
                     spec_ranges    = true;
                 }
-                create_checkpoint_at(*cslot, spot, (llama_pos) spot - 1, (llama_pos) spot - 1, /*exact=*/ true, /*force_sj_exact=*/ true, (int32_t) back);
-                SLT_INF(*cslot, "[CKMSG] created checkpoint at n_tokens = %" PRId64 " (reason = end, exact = 1, %d tokens back, total = %zu/%d)\n",
-                        spot, (int) back, cslot->prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
+                // (a window holds rows from further back, a recurrent state is its last position alone)
+                const llama_pos pos_min = std::min(llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), cslot->id), (llama_pos) spot - 1);
+                create_checkpoint_at(*cslot, spot, pos_min, (llama_pos) spot - 1, /*exact=*/ true, /*force_sj_exact=*/ true, (int32_t) back);
+                if (!cslot->prompt.checkpoints.empty() && cslot->prompt.checkpoints.back().n_tokens == spot) {
+                    if (batch.ckpt_back_pinned) {
+                        for (auto & o : cslot->prompt.checkpoints) { o.pinned = false; }
+                        cslot->prompt.checkpoints.back().pinned = true;
+                    }
+                    if (batch.ckpt_back_branch) {
+                        cslot->prompt.checkpoints.back().branch = true;
+                    }
+                }
+                SLT_INF(*cslot, "[CKMSG] created checkpoint at n_tokens = %" PRId64 " (reason = %s, exact = 1, %d tokens back, total = %zu/%d)\n",
+                        spot, batch.ckpt_back_reason, (int) back, cslot->prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
                 if (ckpt_msg_on() && server_ckpt_prefault_turn() && !cslot->task->params.warm) {
                     cslot->ckpt_prefault_start(cslot->prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
                 } else {

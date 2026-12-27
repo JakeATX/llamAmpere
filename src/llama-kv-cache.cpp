@@ -12167,7 +12167,8 @@ void llama_kv_cache::state_write_stream_loop(
         llama_seq_id seq_id,
         const std::function<void(const cell_ranges_t &)> & write_meta_fn,
         const std::function<void(const cell_ranges_t &)> & write_data_fn,
-        std::vector<std::vector<uint32_t>> * saved_cells_out) {
+        std::vector<std::vector<uint32_t>> * saved_cells_out,
+        uint32_t back) {
     io.write(&n_stream, sizeof(n_stream));
     if (saved_cells_out) {
         saved_cells_out->assign(n_stream, {});
@@ -12183,10 +12184,11 @@ void llama_kv_cache::state_write_stream_loop(
         for (uint32_t i = 0; i < cells.size(); ++i) {
             bool add_cell = !cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id));
 
-            if (add_cell && seq_id != -1 && !keep_layout) {
-                const bool is_masked = cells.pos_get(i) >= (llama_pos) n_swa_sink &&
-                    llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
-                add_cell = !is_masked;
+            if (add_cell && seq_id != -1 && (!keep_layout || back > 0)) {
+                const llama_pos p_max = cells.seq_pos_max(seq_id) - (llama_pos) back;
+                const bool is_masked = !keep_layout && cells.pos_get(i) >= (llama_pos) n_swa_sink &&
+                    llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), p_max);
+                add_cell = !is_masked && cells.pos_get(i) <= p_max;
             }
 
             if (add_cell) {
@@ -12277,6 +12279,26 @@ void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_
             write_meta_fn, {}, &saved_cells_out);
 }
 
+uint32_t llama_kv_cache::swa_back_max(llama_seq_id seq_id) const {
+    if (other || idx_ring_rows > 0 || swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa_sink != 0 || get_size() <= n_swa) {
+        return 0;
+    }
+    const int64_t most = std::min<int64_t>(get_size() - n_swa, 255);
+    if (seq_id < 0) {
+        return (uint32_t) most;
+    }
+    if ((size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const int64_t p0 = cells.seq_pos_min(seq_id), p1 = cells.seq_pos_max(seq_id);
+    if (p0 < 0) {
+        return 0;
+    }
+    // a window that ends at p1 - back begins at p1 - back + 1 - n_swa
+    return (uint32_t) std::max<int64_t>(0, std::min(most, p0 == 0 ? p1 : p1 + 1 - (int64_t) n_swa - p0));
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     flags = ckpt_keep_layout(flags, seq_id);
     if (llama_hydra_active(model) && seq_id < 0) {
@@ -12294,7 +12316,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         if (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) {
-            state_write_sj_ckpt(io, seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_SJ_LAZY) != 0); // [#240] the exact checkpoint section alone
+            state_write_sj_ckpt(io, seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_SJ_LAZY) != 0, flags >> 24); // [#240] the exact checkpoint section alone
             return;
         }
         state_write_sj_kvarn(io, seq_id);
@@ -12322,7 +12344,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     const auto write_data_fn = [&](const cell_ranges_t & cr) { state_write_data(io, cr); };
     state_write_stream_loop(
             io, n_stream, v_cells, v_heads, n_swa, swa_type, n_swa_sink, keep_layout, seq_id,
-            write_meta_fn, write_data_fn, nullptr);
+            write_meta_fn, write_data_fn, nullptr, seq_id < 0 ? 0 : flags >> 24);
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {

@@ -833,6 +833,11 @@ bool llama_kv_cache_iswa::get_can_shift() const {
            (!kv_swa_mid || (kv_swa_mid->get_can_shift() && kv_base->get_size() == kv_swa_mid->get_size()));
 }
 
+uint32_t llama_kv_cache_iswa::state_back_max(llama_seq_id seq_id) const {
+    const uint32_t n = kv_swa->swa_back_max(seq_id);
+    return kv_swa_mid ? std::min(n, kv_swa_mid->swa_back_max(seq_id)) : n;
+}
+
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     if ((flags & (LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) && kv_base->is_sj_kvarn()) {
         // fork: a checkpoint holds the windows, and an exact one the seal state and open rows of the full-attention half
