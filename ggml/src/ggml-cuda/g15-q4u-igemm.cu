@@ -1,5 +1,6 @@
 #include "g15-q4u-igemm.cuh"
 #include "g15-q4u-s4.cuh"
+#include "w4a8-imma-prefill.cuh"
 #include "pf-wave1-cache.cuh"
 #include "ampere-opt.cuh"
 #include "cp-async.cuh"
@@ -856,6 +857,9 @@ bool ggml_cuda_q4u_igemm_try_q4u(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
+    if (ggml_cuda_w4a8_prefill_try_q4u(ctx, src0, src1, dst)) {
+        return true;
+    }
     if (!q4uig::common_shape_ok(ctx, src0, src1, dst)) {
         return false;
     }
@@ -867,6 +871,9 @@ bool ggml_cuda_q4u_igemm_try_q4k(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
+    if (ggml_cuda_w4a8_prefill_try_q4k(ctx, src0, src1, dst)) {
+        return true;
+    }
     if (!q4uig::common_shape_ok(ctx, src0, src1, dst)) {
         return false;
     }
@@ -888,6 +895,7 @@ void ggml_cuda_q4u_igemm_on_buffer_free(ggml_backend_buffer_t buffer) {
     if (!buffer) {
         return;
     }
+    ggml_cuda_w4a8_prefill_on_buffer_free(buffer);
     std::lock_guard<std::mutex> lk(q4uig::g_unif_mu);
     for (auto it = q4uig::g_unif_map.begin(); it != q4uig::g_unif_map.end(); ) {
         if (it->second.buffer == buffer) {
