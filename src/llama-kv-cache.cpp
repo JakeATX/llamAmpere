@@ -13093,7 +13093,7 @@ bool llama_kv_cache::sj_rows_put(llama_seq_id seq_id, uint64_t life, int32_t lo,
     return true;
 }
 
-void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id, bool lazy) const {
+void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id, bool lazy, uint32_t back) const {
     GGML_ASSERT(sj_kvarn.enabled());
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: needs one sequence");
@@ -13102,7 +13102,7 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & st = sj_kvarn_st[strm];
     const auto & cells = v_cells[strm];
-    const uint32_t n = cells.used_max_p1();
+    const uint32_t n = cells.used_max_p1() - std::min(back, cells.used_max_p1());
     const uint32_t S = sj_kvarn.sink;
     if (st.B > S && st.B > n) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: sealed end lies beyond the sequence");

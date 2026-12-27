@@ -1437,7 +1437,7 @@ private:
     uint32_t state_read_sj_kvarn (llama_io_read_i  & io, llama_seq_id seq_id); // returns the cells restored
 public:
     // [#240] exact checkpoint section (LLAMA_STATE_SEQ_FLAGS_SJ_EXACT): seal state + open ring rows of one sequence
-    void state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id, bool lazy = false) const;
+    void state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id, bool lazy = false, uint32_t back = 0) const; // back: without the newest cells
     void state_read_sj_ckpt (llama_io_read_i  & io, llama_seq_id seq_id);
 private:
 };

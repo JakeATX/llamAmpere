@@ -1306,6 +1306,10 @@ extern "C" {
 // seal state alone. It can be loaded into the same sequence while the ring has the rows; see llama_sj_kvarn_rows_open().
 #define LLAMA_STATE_SEQ_FLAGS_SJ_LAZY 64
 
+// [CKPTBACK] with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY: the state as it was n tokens ago, from the rollback snapshots of the
+// recurrent memory. Save only; n at most llama_state_seq_back_max()
+#define LLAMA_STATE_SEQ_FLAGS_BACK(n) ((llama_state_seq_flags) (n) << 24)
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

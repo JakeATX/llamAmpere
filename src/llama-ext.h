@@ -571,6 +571,8 @@ LLAMA_API bool   llama_model_nano_b1_eligible(const struct llama_model * model, 
 LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx);
 // bytes of open SJ-KVaRN rows in an exact checkpoint taken after an ubatch of n_new more cells (0: another cache)
 LLAMA_API size_t llama_sj_kvarn_open_bytes(struct llama_context * ctx, llama_seq_id seq_id, uint32_t n_new);
+// [CKPTBACK] The largest n for LLAMA_STATE_SEQ_FLAGS_BACK(n) on seq_id now; seq_id < 0: what the memory can keep. 0: not possible
+LLAMA_API int32_t llama_state_seq_back_max(const struct llama_context * ctx, llama_seq_id seq_id);
 // [SJLAZY] An exact checkpoint saved with LLAMA_STATE_SEQ_FLAGS_SJ_LAZY leaves its open rows, cells [lo, hi), in the ring of the
 // cache. The caller copies those that are about to be overwritten to host memory (each once, whatever number of checkpoints
 // need it) and hands them back before it loads such a checkpoint.

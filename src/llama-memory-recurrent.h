@@ -92,6 +92,8 @@ public:
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+    // [CKPTBACK] how many tokens back state_write can go for seq_id (< 0: for any sequence, right after enough tokens)
+    uint32_t state_back_max(llama_seq_id seq_id) const;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
@@ -506,7 +508,7 @@ private:
     size_t size_s_bytes() const;
     size_t size_p_bytes() const;
 
-    void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
+    void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1, uint32_t back = 0) const;
     // cell_ranges_r selects the r (conv) rows -- a rollback snapshot group when one is pending;
     // cell_ranges_s selects the s rows (no widening under gdn_replay, so its own list).
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_r, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s) const;

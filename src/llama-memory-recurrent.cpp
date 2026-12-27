@@ -2397,8 +2397,34 @@ size_t llama_memory_recurrent::size_p_bytes() const {
     return size_p_bytes;
 }
 
+uint32_t llama_memory_recurrent::state_back_max(llama_seq_id seq_id) const {
+    // the layouts with one plane rebuild an older state instead of keeping it
+    if (n_rs_seq == 0 || gdn_replay || gdp_tapefold || conv_span || hydra_active) {
+        return 0;
+    }
+    if (seq_id < 0) {
+        return n_rs_seq;
+    }
+    if ((size_t) seq_id >= rs_valid.size() || (fast_ssm_verify && (size_t) seq_id < fast_verify.size() && fast_verify[seq_id].active)) {
+        return 0;
+    }
+    uint32_t n_cells = 0;
+    for (const auto & cell : cells) {
+        if (cell.has_seq_id(seq_id)) {
+            n_cells++;
+            if (cell.seq_id.size() != 1) {
+                return 0;
+            }
+        }
+    }
+    return n_cells == 1 && rs_idx[seq_id] < n_rs_seq ? std::min(rs_valid[seq_id], n_rs_seq - rs_idx[seq_id]) : 0;
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    const uint32_t back = flags >> 24; // [CKPTBACK]
+    if (back > 0 && (seq_id < 0 || back > state_back_max(seq_id))) {
+        throw std::runtime_error("the recurrent memory does not hold the state that many tokens ago");
+    }
     if (hydra_active && seq_id < 0) {
         throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context recurrent state_write (seq_id == -1) is not supported; save per sequence");
     }
@@ -2474,7 +2500,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                     const auto & group_of = gdn_replay ? replay_len : rs_idx;
                     if (seq_id != -1) {
                         GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < group_of.size());
-                        rs_idx_cur = group_of[seq_id];
+                        rs_idx_cur = group_of[seq_id] + back;
                         if (gdn_replay) {
                             span_cur = ckpt_span[seq_id] - std::min(ckpt_span[seq_id], replay_len[seq_id]);
                             s_exact  = replay_len[seq_id] == 0 && !s_stale[seq_id];
@@ -2570,7 +2596,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     io.write(&cell_count, sizeof(cell_count));
 
-    state_write_meta(io, cell_ranges, seq_id);
+    state_write_meta(io, cell_ranges, seq_id, back);
     state_write_data(io, cell_ranges_data, cell_ranges_data_s);
     if (gdn_replay) {
         state_write_replay(io, cell_ranges_data_s, cell_spans);
@@ -2779,11 +2805,11 @@ bool llama_memory_recurrent::state_read_conv_span(llama_io_read_i & io, uint32_t
     return true;
 }
 
-void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
+void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id, uint32_t back) const {
     for (const auto & range : cell_ranges) {
         for (uint32_t i = range.first; i < range.second; ++i) {
             const auto & cell = cells[i];
-            const llama_pos pos      = cell.pos;
+            const llama_pos pos      = cell.pos - (llama_pos) back;
             const uint32_t  n_seq_id = seq_id == -1 ? cell.seq_id.size() : 0;
 
             io.write(&pos,      sizeof(pos));

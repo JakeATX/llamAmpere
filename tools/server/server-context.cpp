@@ -1098,6 +1098,11 @@ struct server_batch {
     std::vector<bool>         ckpt_pinned;
     std::vector<const char *> ckpt_reason;
 
+    // [CKPTBACK] the slot whose prompt this batch reads to its end past the end checkpoint: that one is made after the
+    // decode, from the rollback snapshots of the recurrent memory. No other slot joins such a batch either
+    int32_t ckpt_back_slot = -1;
+    int64_t ckpt_back_spot = -1;
+
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
         this->n_embd = n_embd;
@@ -1155,6 +1160,7 @@ struct server_batch {
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
         ckpt_slot         = -1;
+        ckpt_back_slot    = -1;
         ckpt_spots.clear();
         ckpt_branch.clear();
         ckpt_pinned.clear();
@@ -10018,6 +10024,17 @@ private:
         return ckpt_sj_lazy_mode() == 1;
     }
 
+    // [CKPTBACK] LLAMA_CKPT_END_BACK=1 (default off until measured): the checkpoint 4 tokens before the end of a prompt no longer
+    // ends the batch there. The prompt is read in one go, and the checkpoint is made from the state the recurrent memory
+    // keeps for its rollback
+    static bool ckpt_end_back_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_END_BACK");
+            return e && atoi(e) != 0;
+        }();
+        return on;
+    }
+
     static bool ckpt_sj_one_on() {
         static const bool on = ckpt_sj_switch("LLAMA_CKPT_SJ_ONE");
         return on;
@@ -10327,8 +10344,9 @@ private:
 
     // a checkpoint of the first n_tokens_new tokens of the slot's prompt, from the live memory (or from an in-call
     // capture selected with llama_state_seq_capture_select)
+    // back: the live memory is that many tokens past n_tokens_new (LLAMA_STATE_SEQ_FLAGS_BACK)
     void create_checkpoint_at(server_slot & slot, const int64_t n_tokens_new, llama_pos pos_min, llama_pos pos_max,
-            bool exact = true, bool force_sj_exact = false) {
+            bool exact = true, bool force_sj_exact = false, int32_t back = 0) {
         // Slot restore can synthesize a checkpoint without an active inference task.
         const int id_task = slot.task ? slot.task->id : -1;
 
@@ -10606,9 +10624,12 @@ private:
         if (!lazy) {
             cur.sj_lo = cur.sj_hi = -1;
         }
+        if (lazy) {
+            cur.sj_hi -= back;
+        }
         cur.sj_next = cur.sj_lo;
         // IDX_TAIL [GH171]: the raw indexer keys a later cut back to this checkpoint needs (qwen4exp indexer ring only)
-        cur.update_tgt(ctx_tgt, slot.id, flags | (lazy ? LLAMA_STATE_SEQ_FLAGS_SJ_LAZY : 0) |
+        cur.update_tgt(ctx_tgt, slot.id, flags | (lazy ? LLAMA_STATE_SEQ_FLAGS_SJ_LAZY : 0) | LLAMA_STATE_SEQ_FLAGS_BACK(back) |
                 LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_IDX_TAIL, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
         const bool reused = had_spare && slot.ckpt_spare.empty();
         if (pf_taken) {
@@ -12896,7 +12917,7 @@ private:
                 }
 
                 // a batch with in-call checkpoints holds that slot's prompt only (the copies need its ubatches alone)
-                if (batch.ckpt_slot >= 0) {
+                if (batch.ckpt_slot >= 0 || batch.ckpt_back_slot >= 0) {
                     return;
                 }
 
@@ -14190,6 +14211,17 @@ private:
                                 (int) b1_ckpt_in_pass);
                     }
 
+                    // [CKPTBACK] may the batch go on past the end checkpoint at pos? The batch must be this slot's alone and
+                    // hold enough tokens before pos that its last ubatch writes every snapshot, the drafter must be able to
+                    // stop at pos, and the tokens after it must fit into this batch
+                    const int32_t batch_call0 = batch.size();
+                    auto ckpt_end_back = [&](int64_t pos) {
+                        return ckpt_end_back_on() && n_tokens_prev == 0 && pos + 4 == n_task && batch.size() - batch_call0 > 8 &&
+                            batch.size() + 4 <= std::min<int64_t>(n_batch, 3072) && llama_state_seq_back_max(ctx_tgt, -1) >= 4 && batch.ckpt_spots.empty() &&
+                            !has_mtmd && !input_tokens.has_mtmd && alora_scale <= 0.0f && slot.task->decision.order.empty() &&
+                            n_decision_first < 0 && !wait_shared && mix_prompt_cap < 0 && !ckpt_needs_dft() &&
+                            (!spec || common_speculative_supports_process_range(spec.get()));
+                    };
                     auto ckpt_in_call_end_ub = [&](int64_t pos) {
                         if (!b1_ckpt_in_pass || pos <= ckpt_call0 || pos != end_ub_spot || end_ub_spot == end_tail_spot) {
                             return false;
@@ -14317,7 +14349,10 @@ private:
                                 const bool end_or_tail = ckpt_msg_is_end_spot(pos) || is_tail;
                                 const bool in_call_end_ub = !is_tail && ckpt_in_call_end_ub(pos);
                                 const bool ckpt_plan_in_call_ok = !sj_align && model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
-                                if (in_call_end_ub) {
+                                if (end_or_tail && !is_tail && ckpt_end_back(pos)) {
+                                    batch.ckpt_back_slot = slot.id;
+                                    batch.ckpt_back_spot = pos;
+                                } else if (in_call_end_ub) {
                                     const int end_kind = ckpt_plan_hit(pos, std::min<int64_t>(pos + n_ubatch, n_task));
                                     batch.ckpt_spots.push_back((llama_pos) pos);
                                     batch.ckpt_branch.push_back(end_kind >= 0 && end_kind <= 3);
@@ -14650,6 +14685,9 @@ private:
                     }
                     if (slot.state == SLOT_STATE_DONE_PROMPT && ckpt_possible && ckpt_msg && server_ckpt_prefault_turn() && !slot.task->params.warm) {
                         // the first checkpoint of the next turn finds its buffer ready
+                        slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
+                    } else if (batch.ckpt_back_slot == slot.id) {
+                        // [CKPTBACK] one more is made after the decode of this batch
                         slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
                     } else if (slot.state == SLOT_STATE_DONE_PROMPT) {
                         // fork: no more prompt checkpoints (the last one above took a pending buffer); free the rest
@@ -15597,6 +15635,9 @@ private:
                         victim->release();
                         victim->prompt_clear();
                         victim->i_batch = -1;
+                        if (batch.ckpt_back_slot == stop_id) {
+                            batch.ckpt_back_slot = -1;
+                        }
                         if (batch.ckpt_slot == stop_id) {
                             batch.ckpt_slot = -1;
                             batch.ckpt_spots.clear();
@@ -15722,7 +15763,44 @@ private:
 
         // in-call checkpoints: catch the hybrid draft up to each captured target boundary before saving it.
         int32_t spec_processed = 0;
-        const bool spec_ranges = ckpt_armed && !ingraph_on && !media_slot && common_speculative_supports_process_range(spec.get());
+        bool spec_ranges = ckpt_armed && !ingraph_on && !media_slot && common_speculative_supports_process_range(spec.get());
+        if (batch.ckpt_back_slot >= 0) {
+            // [CKPTBACK] the target has read past the spot; the drafter is stopped there, so its own part is saved live
+            server_slot * cslot = nullptr;
+            for (auto & s : slots) {
+                if (s.id == batch.ckpt_back_slot) {
+                    cslot = &s;
+                }
+            }
+            const int64_t spot = batch.ckpt_back_spot;
+            const int64_t back = batch.view.size() > 0 ? batch.view.tokens.back().pos[0] + 1 - spot : 0;
+            const int32_t end  = batch.view.size() - (int32_t) back;
+            batch.ckpt_back_slot = -1;
+            if (cslot && cslot->task && off == 0 && batch.view.size() == batch.size() && !ckpt_armed && !ingraph_on && !handoff_on &&
+                    !spec_processed_early && back > 0 && end > 0 && back <= llama_state_seq_back_max(ctx_tgt, cslot->id)) {
+                if (spec) {
+                    bool ok = false;
+                    queue_tasks.yield_to_queue([&]() {
+                        ok = common_speculative_process_range(spec.get(), batch.view, 0, end);
+                    });
+                    if (!ok) {
+                        throw std::runtime_error("failed to process speculative checkpoint range");
+                    }
+                    spec_processed = end;
+                    spec_ranges    = true;
+                }
+                create_checkpoint_at(*cslot, spot, (llama_pos) spot - 1, (llama_pos) spot - 1, /*exact=*/ true, /*force_sj_exact=*/ true, (int32_t) back);
+                SLT_INF(*cslot, "[CKMSG] created checkpoint at n_tokens = %" PRId64 " (reason = end, exact = 1, %d tokens back, total = %zu/%d)\n",
+                        spot, (int) back, cslot->prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
+                if (ckpt_msg_on() && server_ckpt_prefault_turn() && !cslot->task->params.warm) {
+                    cslot->ckpt_prefault_start(cslot->prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
+                } else {
+                    cslot->ckpt_prefault_end(false);
+                }
+            } else {
+                SRV_WRN("no end checkpoint at n_tokens = %" PRId64 ": the state %d tokens back is not there\n", spot, (int) back);
+            }
+        }
         if (ckpt_armed) {
             server_slot * cslot = nullptr;
             for (auto & s : slots) {

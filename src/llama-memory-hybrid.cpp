@@ -282,7 +282,7 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
 void llama_memory_hybrid::state_write_sj_exact(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // [#240] SJ-KVaRN exact checkpoint: a suffix behind the recurrent state (see LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) && mem_attn->is_sj_kvarn()) {
-        mem_attn->state_write_sj_ckpt(io, seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_SJ_LAZY) != 0);
+        mem_attn->state_write_sj_ckpt(io, seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_SJ_LAZY) != 0, flags >> 24);
     }
 }
 
