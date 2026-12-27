@@ -11273,6 +11273,7 @@ void llama_context::sampler_reserve_check() {
             LLAMA_LOG_INFO("%s: [P35-SAMPSIG] backend sampler removed, reserve skipped (buffers sized with it)\n", __func__);
             return;
         }
+        LLAMA_LOG_DEBUG("%s: sampler chain [%s], reserved for [%s]\n", __func__, sig.c_str(), sampler_sig_reserved.c_str());
         sched_need_reserve = true;
     }
 }
@@ -14147,6 +14148,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ub_bound_next = ub_bound_cells;
         return true;
     }
+    LLAMA_LOG_DEBUG("%s: reserve for %u rows (now %u): asked for %d, packed scratch %d, tier check %d, default ladder %d\n", __func__, rows,
+            sched_reserve_tokens, sched_need_reserve, trim_packed, kv_tier_reval, ubdefault);
     // fork (PROMPTOOM, LLAMA_PROMPT_OOM_EVICT=1, default off): when even the floor rows do not fit (another process took
     // VRAM after the cache refilled, e.g. a desktop app), the expert cache gives up 512 MiB per try (rebuilt at the smaller
     // size, hottest experts kept), 3 tries, then it is suspended (experts on the host); the reserve is retried after each.
