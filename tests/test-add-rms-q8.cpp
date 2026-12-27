@@ -1,6 +1,8 @@
 // [#46] Fused ADD + RMS_NORM + MUL with q8_1 cache prefill (GGML_CUDA_ADD_RMS_Q8) must be bit-identical to the
 // unfused path.
 //
+// Both run with the old defaults (LLAMA_DEFAULTS=legacy).
+//
 // Each case builds the pre-norm residual block of a decoder layer, s = a + b, y = rms_norm(s) * gamma, then two
 // quantized matvecs w1 * y and w2 * y, and runs it on a GPU backend twice, in forked children: once with the fusion
 // off and once with it on (the env var is read once per process). The residual s, the normed y and both matvec
@@ -161,6 +163,8 @@ static std::vector<uint8_t> run_child(bool fused) {
     GGML_ASSERT(pid >= 0);
     if (pid == 0) {
         close(fd[0]);
+        // without this the unfused way is the norm launch of ggml-cuda/amp-act.cu, whose sum rounds otherwise (test-amp-mv compares that one with the exact result)
+        setenv("LLAMA_DEFAULTS", "legacy", 1);
         if (fused) {
             setenv("GGML_CUDA_ADD_RMS_Q8", "1", 1);
         } else {
