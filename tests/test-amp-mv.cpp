@@ -518,6 +518,14 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "mlp", t, cols == 3 ? 5120 : 2048, 3584, 0, true, t, 0, 0, 0, cols });
         }
     }
+    // prompts of 24 to 127 tokens on an SJ-KVaRN 4/4 cache of 256-wide heads (GGML_CUDA_AMP_SJP_FEW): KV heads, query heads per KV head, tokens, records per head, cells behind them, output product, logits
+    for (const auto & s : { std::array<int, 7>{ 4, 6, 24, 30, 300, 1, 0 }, { 4, 6, 40, 60, 640, 0, 0 }, { 4, 6, 62, 45, 4224, 1, 0 }, { 4, 6, 90, 20, 900, 0, 0 }, { 4, 6, 109, 12, 130, 1, 0 }, { 4, 6, 127, 7, 77, 0, 0 },
+            { 2, 8, 33, 25, 300, 1, 0 }, { 2, 8, 70, 3, 1100, 0, 0 }, { 16, 2, 66, 9, 500, 1, 0 }, { 1, 4, 100, 40, 260, 0, 0 }, { 4, 6, 62, 45, 300, 0, 1 }, { 4, 6, 100, 45, 300, 0, 1 }, { 2, 8, 40, 0, 4100, 0, 2 } }) {
+        for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+            out.push_back({ "sjw", t, s[3], s[4], 0, false, s[5] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], s[6] ? 0 : (int) (m % 3), s[2], 1, 0, GGML_TYPE_COUNT, s[6] });
+            ++m;
+        }
+    }
     return out;
 }
 
@@ -1212,6 +1220,8 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJP_FUSE", "2", 0);
             setenv("GGML_CUDA_AMP_FA_FEW", "4", 0);
             setenv("GGML_CUDA_AMP_FA_REC", "7", 0);
+            setenv("GGML_CUDA_AMP_SJP_FEW", "22", 0);
+            setenv("GGML_CUDA_AMP_SJP_FROM", "9", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 
 bool ggml_cuda_sj_kvarn_gqa12_enabled();
@@ -225,6 +226,28 @@ void ggml_cuda_sj_kvarn_prefill_accumulate(const float * parts, const float2 * m
 void ggml_cuda_sj_kvarn_prefill_normalize(const float * acc, const float2 * acc_meta, float * dst, int nrows,
         cudaStream_t stream); // fattn.cu
 
+// Few tokens on a 4/4 cache of plain 256-wide heads (a short message behind a long chat). Below 128 the tile kernel decodes every record again for each
+// group of 8 rows, from 128 on int8 keys are made for a kernel that is built for prompts. With this the records are expanded once as for a prompt and the
+// F16 kernel for a few tokens (amp-fa.cuh) reads them. GGML_CUDA_AMP_SJP_FEW: from this many tokens on, default 22, 0 (or LLAMA_DEFAULTS=legacy) = off; GGML_CUDA_AMP_SJP_FEW_MAX: to this many, default 127
+static bool fattn_sj_prefill_few(const int device, const ggml_tensor * dst, const bool plain) {
+    struct range { int from, to; };
+    static const range few = [] {
+        const char * e = getenv("GGML_CUDA_AMP_SJP_FEW"), * m = getenv("GGML_CUDA_AMP_SJP_FEW_MAX");
+        const int n = e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 22;
+        return n <= 0 ? range{ 1, 0 } : range{ std::max(n, 9), m && *m ? atoi(m) : 127 };
+    }();
+    const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * M = dst->src[3];
+    for (int i = 7; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i] != nullptr) {
+            return false; // picked cells, log-sum-exp: not in that kernel
+        }
+    }
+    return Q->ne[1] >= few.from && Q->ne[1] <= few.to && plain && M != nullptr && M->ne[2] == 1 && M->ne[3] == 1 && (M->type != GGML_TYPE_I32 || ggml_cuda_amp_fa_mask_bits(device)) &&
+        !ggml_flash_attn_ext_is_inksj(dst) && !ggml_flash_attn_ext_is_ink_sj_d128(dst) && !ggml_flash_attn_ext_is_ink_sj_d128_kplain(dst) && !ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) &&
+        !ggml_flash_attn_ext_is_sj_kunrot(dst) && ggml_flash_attn_ext_sj_half(dst) < 0 &&
+        K->ne[2] >= 1 && Q->ne[2] % K->ne[2] == 0 && ggml_cuda_amp_fa_few_takes(Q->ne[1], Q->ne[2]/K->ne[2], ggml_get_op_params_i32(dst, 6));
+}
+
 // One plan decides eligibility and sizes for the executor below and for the allocator
 // (ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size, called from ggml_cuda_flash_attn_ext_get_alloc_size), so they
 // cannot disagree. n_kv_max >= n_kv (0 = n_kv) only widens the reservation bound; the executor's grouping depends on
@@ -281,7 +304,8 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
     }
     // Canonical scratch is at most 41% of f16 K/V. Leave a third of the cap for it and alignment.
     size_t budget = master ? budget_cap/3*2 : budget_cap;
-    if (budget == 0 || Q->ne[1] < 128 || !ampere_mma_available(cc) || (ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16 && !trellis) ||
+    const bool few = fattn_sj_prefill_few(device, dst, !trellis && !lse);
+    if (budget == 0 || (Q->ne[1] < 128 && !few) || !ampere_mma_available(cc) || (ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16 && !trellis) ||
             Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 ||
             Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
             (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) ||
@@ -311,7 +335,7 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
     const size_t output_elements_per_head = size_t(Q->ne[1])*gqa*256;
     const size_t lse_bytes_per_head = lse ? size_t(Q->ne[1])*gqa*sizeof(float) : 0;
     const size_t output_bytes_per_head = output_elements_per_head*sizeof(float) + lse_bytes_per_head;
-    const bool i8qk = (!lse || ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) &&
+    const bool i8qk = !few && (!lse || ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) &&
         ggml_cuda_fattn_i8qk_sj_kvarn_wanted(cc, dst);
     const size_t i8qk_bytes_per_head = i8qk ? kv_elements_per_head : 0; // int8 K
     if (!trellis && budget > 0) {
@@ -709,6 +733,13 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             const bool part = reserved && plan.part_bytes > 0 && offset + plan.part_offset + plan.part_bytes <= ggml_backend_buffer_get_alloc_size(dst->buffer, dst);
             ggml_cuda_flash_attn_ext_i8qk(ctx, &out, 0, heads, (char *) scratch_ptr + plan.i8qk_offset, (half *) v.data,
                 part ? (char *) scratch_ptr + plan.part_offset : nullptr, part ? plan.part_bytes : 0);
+        } else if (fattn_sj_prefill_few(ctx.device, dst, !trellis && !lse) && fattn_sj_prefill_amp_fa(ctx, out)) {
+            ggml_cuda_amp_count(GGML_CUDA_AMP_ROUTE_SJ_FEW_FA); // also in the plain F16 count
+            static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+            if (!logged.test_and_set(std::memory_order_relaxed)) {
+                GGML_LOG_WARN("[AMP_SJP_FEW] a few tokens on an SJ-KVaRN cache of 256-wide heads: records expanded once (%d x %d query heads, %d tokens, %d cells, %d KV heads at a time); "
+                        "GGML_CUDA_AMP_SJP_FEW=0 turns it off\n", (int) K->ne[2], gqa, (int) Q->ne[1], n_kv, heads_per_group);
+            }
         } else if (gqa > 8 && gqa <= 16 && ggml_cuda_fa_sparse_g16() != 0 && out.src[0]->ne[1] >= ggml_cuda_fa_sparse_g16_minq() &&
                 ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_AMPERE &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(ggml_cuda_info().devices[ctx.device].cc, &out, ggml_cuda_fa_sparse_g16(), 16)) {
