@@ -533,6 +533,8 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_LLAVA_PROJ, 2, "weight"), {4 * hp.n_embd, hp.n_proj});
                 w.tensor(fmt(TN_LLAVA_PROJ, 2, "bias"),   {hp.n_proj});
                 tm.vision = true;
+                // 4000x4000 is within the limit of the model, but its attention mask has 15.6 GB
+                tm.image_sizes = {{32, 32}, {4000, 300}, {300, 4000}, {1999, 1501}};
             } break;
         case PROJECTOR_TYPE_HUNYUANVL:
             {

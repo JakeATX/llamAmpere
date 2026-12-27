@@ -864,6 +864,14 @@ MAKE_TEST(test_helper_resampler) {
     t.assert_true("invalid rate", mtmd_helper_resampler_init(0, rate_out) == nullptr);
 }
 
+MAKE_TEST(test_mask_offset) {
+    // only the calculation: the mask of a 4000x4000 picture with 16x16 patches has 15.6 GB
+    const int n_pos = (4000/16) * (4000/16);
+    t.assert_equal("last row", (size_t) 3906187500ull, mtmd_mask_offset(n_pos, n_pos - 1));
+    t.assert_equal("size", (size_t) 3906250000ull, mtmd_mask_offset(n_pos, n_pos));
+    t.assert_equal("small", (size_t) 48, mtmd_mask_offset(16, 3));
+}
+
 //
 // pictures of earlier requests
 //

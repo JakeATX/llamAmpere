@@ -1094,6 +1094,11 @@ static std::ifstream open_ifstream_binary(const std::string & fname) {
 
 std::string mtmd_format(const char * fmt, ...);
 
+// start of a row in an attention mask of n_pos x n_pos; more than 46340 positions do not fit in an int
+static inline size_t mtmd_mask_offset(int n_pos, int row) {
+    return (size_t) n_pos * (size_t) row;
+}
+
 // in test-mtmd-impl, we include woth common.h and this file, and these functions are duplicated
 // this is a quick fix to avoid compilation errors
 #ifndef DIRECTORY_SEPARATOR
