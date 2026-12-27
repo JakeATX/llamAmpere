@@ -1,4 +1,5 @@
-// --cache-evict value pick rule (pure function, no model)
+// --cache-evict value pick rule and the shared checkpoint limit (pure functions, no model)
+#include "server-ckpt-cap.h"
 #include "server-prompt-cache-evict.h"
 
 #include <cstdio>
@@ -50,6 +51,17 @@ int main() {
     require(checkpoint_marginal_tokens({}).empty(), "no checkpoints");
     require(checkpoint_marginal_tokens({4096, 1024, 8192}) == std::vector<int64_t>({3072, 1024, 4096}), "marginal tokens");
     require(checkpoint_marginal_tokens({2048, 2048, -5}) == std::vector<int64_t>({2048, 0, 0}), "duplicates and negatives");
+
+    // checkpoints of all slots together: an eighth of the RAM, 4 GiB to 4 GiB a slot
+    const uint64_t GiB = 1ull << 30;
+    require(server_ckpt_total_cap(nullptr, false, 32*GiB, 4) == 4*GiB, "32 GiB of RAM");
+    require(server_ckpt_total_cap("", false, 96*GiB, 4) == 12*GiB, "96 GiB of RAM");
+    require(server_ckpt_total_cap(nullptr, false, 256*GiB, 4) == 16*GiB, "not over 4 GiB a slot");
+    require(server_ckpt_total_cap(nullptr, false, 256*GiB, 2) == 8*GiB, "two slots");
+    require(server_ckpt_total_cap(nullptr, false, 0, 4) == 4*GiB, "unknown RAM");
+    require(server_ckpt_total_cap(nullptr, true, 96*GiB, 4) == 0, "legacy: no shared limit");
+    require(server_ckpt_total_cap("0", false, 96*GiB, 4) == 0, "switched off");
+    require(server_ckpt_total_cap("6000", true, 96*GiB, 4) == 6000ull << 20, "a given limit");
     std::printf("cache evict: OK\n");
     return 0;
 }

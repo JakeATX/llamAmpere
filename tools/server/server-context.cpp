@@ -58,6 +58,7 @@
 #include "preset.h"
 #include "arch-defaults.h"
 #include "prompt-cache-admission.h"
+#include "server-ckpt-cap.h"
 #include "server-prompt-cache-evict.h"
 #include "spec-tree.h"
 #include "spec-tree1seq.h"
@@ -10514,14 +10515,14 @@ private:
         return at;
     }
 
-    // LLAMA_CKPT_MSG_TOTAL_MIB (default 4096, 0 = only the cap per slot, as before): several slots share one total for their
-    // checkpoints and the rows copied for them, 1 GiB for each slot that holds any at the least. Beyond it the slot that holds most
-    // gives one back, in the order of the cap per slot, never its last one
+    // LLAMA_CKPT_MSG_TOTAL_MIB (0 = only the cap per slot, as before; default: server_ckpt_total_cap): several slots share one total
+    // for their checkpoints and the rows copied for them, 1 GiB for each slot that holds any at the least. Beyond it the slot that
+    // holds most gives one back, in the order of the cap per slot, never its last one
     void ckpt_msg_total_cap(server_slot & slot, const int64_t n_tokens_new) {
-        static const size_t total = [] {
-            const char * e = getenv("LLAMA_CKPT_MSG_TOTAL_MIB");
-            const long long n = e && *e ? atoll(e) : ggml_defaults_legacy() ? 0 : 4096;
-            return (size_t) std::clamp<long long>(n, 0LL, 1LL << 30) * 1024 * 1024;
+        static const size_t total = [this] {
+            uint64_t ram = 0, available = 0;
+            common_host_memory(ram, available);
+            return server_ckpt_total_cap(getenv("LLAMA_CKPT_MSG_TOTAL_MIB"), ggml_defaults_legacy(), ram, slots.size());
         }();
         if (total == 0) {
             return;
