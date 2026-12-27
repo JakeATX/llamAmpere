@@ -3524,6 +3524,49 @@ static bool read_picture(run_ctx & rc, const test_model & tm, const std::vector<
     return true;
 }
 
+// the encoder output of a chunk comes back from the memory as it was stored, for a second read of the same file
+static bool check_kept_output(run_ctx & rc, const test_model & tm, const std::vector<uint8_t> & file) {
+    std::vector<std::vector<float>> stored;
+    mtmd_set_media_cache(rc.ctx, true, (size_t) 1 << 30);
+    bool ok = true;
+    for (int pass = 0; pass < 2 && ok; pass++) {
+        const auto wrap = mtmd_helper_bitmap_init_from_buf(rc.ctx, file.data(), file.size(), false, mtmd_helper_init_opt_default());
+        mtmd::bitmap bmp(wrap.bitmap);
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        const std::string text = mtmd_default_marker();
+        mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+        const mtmd_bitmap * ptr = bmp.ptr.get();
+        ok = ptr && mtmd_tokenize(rc.ctx, chunks.ptr.get(), &txt, &ptr, 1) == 0;
+        size_t i_media = 0;
+        for (size_t i = 0; ok && i < chunks.size(); i++) {
+            const mtmd_input_chunk * chunk = chunks[i];
+            if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                continue;
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk) * tm.n_embd_out;
+            mtmd::batch_ptr batch(mtmd_batch_init(rc.ctx));
+            ok = mtmd_batch_add_chunk(batch.get(), chunk) == 0;
+            if (pass == 0) {
+                ok = ok && mtmd_batch_encode(batch.get()) == 0;
+                mtmd_batch_store_cached(batch.get());
+            } else {
+                ok = ok && mtmd_media_cache_has(rc.ctx, chunk) && mtmd_batch_load_cached(batch.get());
+            }
+            const float * embd = ok ? mtmd_batch_get_output_embd(batch.get(), chunk) : nullptr;
+            ok = ok && embd != nullptr;
+            if (ok && pass == 0) {
+                stored.emplace_back(embd, embd + n);
+            } else if (ok) {
+                ok = i_media < stored.size() && stored[i_media].size() == n && memcmp(stored[i_media].data(), embd, n * sizeof(float)) == 0;
+            }
+            i_media++;
+        }
+        ok = ok && i_media > 0;
+    }
+    mtmd_set_media_cache(rc.ctx, true, 0);
+    return ok;
+}
+
 // a picture that an earlier request had must give the same chunks and, bit for bit, the same encoder output
 static void run_known_pictures(run_ctx & rc, const test_model & tm) {
     size_t n_count_differs = 0;
@@ -3559,6 +3602,10 @@ static void run_known_pictures(run_ctx & rc, const test_model & tm) {
             rc.fail(inp.name, "known picture: another encoder output");
         }
         n_count_differs += !ok_count || count.n_tokens != off.n_tokens;
+
+        if (!check_kept_output(rc, tm, file)) {
+            rc.fail(inp.name, "kept encoder output: not the one that was stored");
+        }
 
         // damaged files, with the undamaged one known: what is refused without the switch is refused at once with it
         auto bad_header = file;
