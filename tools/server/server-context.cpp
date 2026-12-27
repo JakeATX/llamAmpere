@@ -9782,14 +9782,20 @@ private:
 
     bool ckpt_needs_dft() const {
         static const bool force = [] { const char * s = getenv("LLAMA_CKPT_DFT_KV"); return s && s[0] == '1'; }();
-        return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed() || dft_swa());
+        return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed());
+    }
+
+    // a checkpoint is made with the drafter's state: needed for a restore, or taken along for its speed
+    bool ckpt_takes_dft() const {
+        return ckpt_needs_dft() || dft_swa();
     }
 
     // LLAMA_CKPT_DFT_SWA=1 (off until measured): a drafter whose layers have a sliding window keeps little more than the
     // window (DFlash2 of Glimmer: 2,048 positions in 2,560 cells), and a longer reply writes over it. Back at an earlier
     // position the next reply was then drafted without that context: fewer accepted tokens a round until it had filled again.
-    // With the switch a checkpoint holds the drafter's window as well. Filling it any other way would mean running the target
-    // over those positions again: the drafter's rows are made from the target's hidden states
+    // With the switch the newest LLAMA_CKPT_DFT_KEEP checkpoints (default 4: the next request goes back to one of them) hold
+    // the drafter's window as well; an older one restores without it, as before. Filling it any other way would mean running
+    // the target over those positions again: the drafter's rows are made from the target's hidden states
     bool dft_swa() const {
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_DFT_SWA");
@@ -10678,7 +10684,21 @@ private:
         if (lazy || !(flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)) {
             slot.ckpt_size_plain = slot.ckpt_size_last;
         }
-        if (ckpt_needs_dft()) {
+        if (ckpt_takes_dft()) {
+            if (!ckpt_needs_dft()) {
+                // the window leaves the checkpoint that is no longer among the newest, its buffer goes to this one
+                static const size_t n_keep = [] { const char * e = getenv("LLAMA_CKPT_DFT_KEEP"); return (size_t) std::max(1, e ? atoi(e) : 4); }();
+                size_t i = 0;
+                for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it, ++i) {
+                    if (i >= n_keep && !it->data_dft.empty()) {
+                        auto spare = it->data_dft.take_unique();
+                        it->data_dft.clear();
+                        if (cur.data_dft.empty()) {
+                            cur.data_dft = std::move(spare);
+                        }
+                    }
+                }
+            }
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint
             // (LLAMA_CKPT_DFT_KV=1) keeps the whole cache as before
             cur.update_dft(ctx_dft, slot.id, ckpt_dft_flags(flags));
@@ -13398,7 +13418,7 @@ private:
                                                 const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
                                                         llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
                                                 const llama_state_seq_flags dft_restore_flags =
-                                                        (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                                        (ckpt_takes_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
                                                         (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
                                                 if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
                                                         it->data_tgt.empty() ||
@@ -13823,7 +13843,7 @@ private:
                         const char * e = getenv("LLAMA_NANO_B1_WIN_IN_CALL");
                         return !e || !*e || atoi(e) != 0;
                     }();
-                    const bool ckpt_dft_in_call_ok = !ckpt_needs_dft() ||
+                    const bool ckpt_dft_in_call_ok = !ckpt_takes_dft() ||
                             (ckpt_mtp_ranges && (!dft_windowed() ||
                                 (model_tgt != nullptr && llama_model_is_nano(model_tgt) &&
                                  !common_speculative_prompt_skip_enabled(spec.get()) &&
@@ -14264,7 +14284,7 @@ private:
                         return ckpt_end_back_on() && n_tokens_prev == 0 && pos + 4 == n_task && n_new > 8 && (n_new > back_few || n_new + 4 <= back_few) &&
                             batch.size() + 4 <= std::min<int64_t>(n_batch, 3072) && llama_state_seq_back_max(ctx_tgt, -1) >= 4 && batch.ckpt_spots.empty() &&
                             !has_mtmd && !input_tokens.has_mtmd && alora_scale <= 0.0f && slot.task->decision.order.empty() &&
-                            n_decision_first < 0 && !wait_shared && mix_prompt_cap < 0 && !ckpt_needs_dft() &&
+                            n_decision_first < 0 && !wait_shared && mix_prompt_cap < 0 && !ckpt_takes_dft() &&
                             (!spec || common_speculative_supports_process_range(spec.get()));
                     };
                     auto ckpt_in_call_end_ub = [&](int64_t pos) {
@@ -15038,7 +15058,7 @@ private:
             ~ingraph_guard() { finish(false); }
         } ingraph;
         bool ingraph_on = false;
-        if (spec && ctx_dft && !media_slot && !batch.has_embd() && single_seq_prompt && !(ckpt_armed && ckpt_needs_dft())) {
+        if (spec && ctx_dft && !media_slot && !batch.has_embd() && single_seq_prompt && !(ckpt_armed && ckpt_takes_dft())) {
             bool all_prompt = true;
             const llama_pos pos0 = batch.view.tokens.front().pos[0];
             for (int32_t j = 0; j < batch.view.size(); ++j) {
@@ -15366,7 +15386,7 @@ private:
                                     const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
                                             llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
                                     const llama_state_seq_flags dft_restore_flags =
-                                            (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                            (ckpt_takes_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
                                             (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
                                     if ((ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
                                                     dft_restore_flags) != it->data_dft.size()) ||
