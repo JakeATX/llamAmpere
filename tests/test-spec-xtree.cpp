@@ -382,6 +382,146 @@ int main() {
                caught ? "CAUGHT (expected)" : "NOT CAUGHT");
         ok = ok && caught;
     }
+    // Multi-user (2u and 4u) uniform 8-row XTREE exactness & isolation check:
+    // verifies min_rows_override=max_rows_override=8 produces exact 8-row trees per user, exact target law,
+    // and bit-identical tokens for user 0 vs user 0 run solo.
+    {
+        CHECK(common_spec_xtree_mu_on());
+        CHECK(common_spec_xtree_mu_rows() == 8);
+        const toy tg = { 9, 6, false, 0.8f, 1.3f };
+        const int n_mu_gen = std::min(n_big, 25000);
+        auto run_mu_user = [&](int n_users, uint32_t base_seed, std::vector<std::vector<llama_token>> & user0_trace, stats & st0) {
+            std::vector<std::mt19937> rng_t, rng_d, rng_l;
+            std::vector<common_spec_xtree_calib> cal((size_t) n_users);
+            std::vector<common_spec_xtree_suffix> sfx((size_t) n_users);
+            std::vector<std::vector<llama_token>> hist((size_t) n_users);
+            std::vector<llama_token> start((size_t) n_users);
+            common_sampler_pq_stats pqs;
+            for (int u = 0; u < n_users; ++u) {
+                const uint32_t su = base_seed + (uint32_t) u * 7919u;
+                rng_t.emplace_back(su);
+                rng_d.emplace_back(su ^ 0x5bd1e995u);
+                rng_l.emplace_back(su ^ 0x1b873593u);
+                std::mt19937 rh(su + 7);
+                std::uniform_int_distribution<int> ud(0, tg.V - 1);
+                std::vector<llama_token> motif;
+                for (int i = 0; i < 10; ++i) motif.push_back(ud(rh));
+                for (int r = 0; r < 20; ++r) {
+                    for (auto t : motif) hist[u].push_back(t);
+                    hist[u].push_back(ud(rh));
+                }
+                start[u] = hist[u].back();
+                hist[u].pop_back();
+                sfx[u].sync(hist[u].data(), hist[u].size());
+            }
+            std::map<std::vector<llama_token>, long> counts0;
+            user0_trace.clear();
+            long n_rounds = 0, n_tok = 0, n_rows = 0;
+            for (int g = 0; g < n_mu_gen; ++g) {
+                std::vector<std::vector<llama_token>> gens((size_t) n_users);
+                std::vector<llama_token> last = start;
+                std::vector<int> pos((size_t) n_users, 0);
+                while (true) {
+                    bool any_left = false;
+                    for (int u = 0; u < n_users; ++u) {
+                        if ((int) gens[u].size() < 3) any_left = true;
+                    }
+                    if (!any_left) break;
+                    // Build all active users' 8-row trees concurrently
+                    for (int u = 0; u < n_users; ++u) {
+                        if ((int) gens[u].size() >= 3) continue;
+                        std::vector<float> lat;
+                        size_t stride = 0;
+                        tg.lattice(last[u], pos[u], 7, rng_l[u], lat, stride);
+                        common_spec_xtree_lattice L{ lat.data(), stride, tg.K, 7 };
+                        common_spec_xtree_params prm;
+                        prm.temp = 1.0f;
+                        prm.max_depth = 7;
+                        prm.calib = &cal[u];
+                        prm.sfx = &sfx[u];
+                        prm.min_rows_override = 8;
+                        prm.max_rows_override = 8;
+                        std::vector<llama_token> h2 = hist[u];
+                        h2.insert(h2.end(), gens[u].begin(), gens[u].end());
+                        if (!gens[u].empty()) h2.pop_back();
+                        sfx[u].sync(h2.data(), h2.size());
+                        const common_spec_xtree xt = common_spec_xtree_build(L, last[u], prm, rng_d[u]);
+                        CHECK(xt.size() == 8);
+                        CHECK(common_tree1seq_valid(xt.tree, xt.chain.size()));
+                        const auto w = common_spec_xtree_walk(xt,
+                            [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
+                                std::vector<llama_token_data> p;
+                                tg.law(xt.tree.tok[col], pos[u] + xt.tree.depth[col], p);
+                                const llama_token x = draw(p, rng_t[u]);
+                                llama_token y = x;
+                                if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL) {
+                                    llama_token_data_array pa = { p.data(), p.size(), -1, false };
+                                    y = common_sampler_verify_pq(pa, *q, d, x, rng_t[u], false, pqs, nullptr, {}).id;
+                                }
+                                common_spec_xtree_observe(cal[u], xt, col, p.data(), p.size());
+                                return y;
+                            },
+                            [&](llama_token) { return false; });
+                        if (u == 0) {
+                            n_rounds++;
+                            n_tok += (long) w.tokens.size();
+                            n_rows += (long) xt.size();
+                            st0.acc += w.n_drawn_acc;
+                            st0.rej += w.n_drawn_rej;
+                            st0.fixed_hits += w.n_fixed_hit;
+                            st0.suffix_hits += w.n_suffix_hit;
+                        }
+                        for (llama_token y : w.tokens) {
+                            if ((int) gens[u].size() < 3) gens[u].push_back(y);
+                            last[u] = y;
+                            pos[u]++;
+                        }
+                    }
+                }
+                counts0[gens[0]]++;
+                if (g < 256) user0_trace.push_back(gens[0]);
+            }
+            st0.tok_per_round = (double) n_tok / std::max(1L, n_rounds);
+            st0.rows = (double) n_rows / std::max(1L, n_rounds);
+            // Exact joint law check for user 0
+            std::map<std::vector<llama_token>, double> frontier;
+            frontier[{}] = 1.0;
+            for (int t = 0; t < 3; ++t) {
+                std::map<std::vector<llama_token>, double> next;
+                for (const auto & [pre, pr] : frontier) {
+                    std::vector<llama_token_data> p;
+                    tg.law(pre.empty() ? start[0] : pre.back(), t, p);
+                    for (const auto & c : p) {
+                        auto v = pre; v.push_back(c.id); next[v] += pr * c.p;
+                    }
+                }
+                frontier = std::move(next);
+            }
+            double other_e = 0.0; long other_o = 0;
+            for (const auto & [seqv, pr] : frontier) {
+                const double e = pr * n_mu_gen;
+                const long o = counts0.count(seqv) ? counts0[seqv] : 0;
+                st0.tv += std::fabs((double) o / n_mu_gen - pr);
+                if (e >= 5.0) { st0.chi2 += (o - e) * (o - e) / e; st0.df++; }
+                else { other_e += e; other_o += o; }
+            }
+            if (other_e > 0.0) { st0.chi2 += (other_o - other_e) * (other_o - other_e) / std::max(other_e, 1e-9); st0.df++; }
+            st0.tv *= 0.5;
+            st0.df = std::max(1, st0.df - 1);
+            st0.pval = chi2_sf(st0.chi2, st0.df);
+        };
+        std::vector<std::vector<llama_token>> t_solo, t_2u, t_4u;
+        stats s_solo, s_2u, s_4u;
+        run_mu_user(1, 5678, t_solo, s_solo);
+        run_mu_user(2, 5678, t_2u,   s_2u);
+        run_mu_user(4, 5678, t_4u,   s_4u);
+        const bool pass_iso = (t_solo == t_2u) && (t_solo == t_4u);
+        const bool pass_law = s_4u.pval > 1e-4 && s_4u.rows == 8.0 && s_4u.fixed_hits > 0;
+        printf("%-52s n=%d chi2=%.1f df=%d p=%.4f TV=%.4f rows=%.1f tok/r=%.2f iso(1u==2u==4u)=%s %s\n",
+               "M multi-user 2u/4u 8-row XTREE exactness+isolation", n_mu_gen, s_4u.chi2, s_4u.df, s_4u.pval, s_4u.tv,
+               s_4u.rows, s_4u.tok_per_round, pass_iso ? "EXACT" : "DIFF", (pass_iso && pass_law) ? "PASS" : "FAIL");
+        ok = ok && pass_iso && pass_law;
+    }
     printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
     return ok ? 0 : 1;
 }

@@ -123,10 +123,22 @@ static std::vector<int> root_path(const tree_t & t, int c) {
 }
 
 static int decode_rows(llama_context * ctx, const std::vector<llama_token> & toks, const std::vector<llama_pos> & pos,
-        const std::vector<int8_t> & out) {
+        const std::vector<int8_t> & out, llama_seq_id seq_id = 0) {
     llama_batch b = llama_batch_init((int32_t) toks.size(), 0, 1);
     for (size_t i = 0; i < toks.size(); ++i) {
-        b.token[i] = toks[i]; b.pos[i] = pos[i]; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = out[i];
+        b.token[i] = toks[i]; b.pos[i] = pos[i]; b.n_seq_id[i] = 1; b.seq_id[i][0] = seq_id; b.logits[i] = out[i];
+    }
+    b.n_tokens = (int32_t) toks.size();
+    const int rc = llama_decode(ctx, b);
+    llama_batch_free(b);
+    return rc;
+}
+
+static int decode_rows_multi(llama_context * ctx, const std::vector<llama_token> & toks, const std::vector<llama_pos> & pos,
+        const std::vector<llama_seq_id> & seqs, const std::vector<int8_t> & out) {
+    llama_batch b = llama_batch_init((int32_t) toks.size(), 0, 1);
+    for (size_t i = 0; i < toks.size(); ++i) {
+        b.token[i] = toks[i]; b.pos[i] = pos[i]; b.n_seq_id[i] = 1; b.seq_id[i][0] = seqs[i]; b.logits[i] = out[i];
     }
     b.n_tokens = (int32_t) toks.size();
     const int rc = llama_decode(ctx, b);
@@ -140,7 +152,16 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
     }
-    params.n_parallel            = 1;
+    const int xt_np = env_i("XT_NP", 0);
+    if (xt_np > 0) {
+        params.n_parallel = xt_np;
+    }
+    if (env_i("XT_UNIFIED", 0) != 0) {
+        params.kv_unified = true;
+    }
+    if (params.n_parallel < 1) {
+        params.n_parallel = 1;
+    }
     params.n_outputs_max         = 0;
     params.n_outputs_max_per_seq = 64;
     ggml_backend_load_all();
@@ -155,7 +176,7 @@ int main(int argc, char ** argv) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
     const char * why = llama_tree1seq_unsupported(ctx);
-    printf("tree1seq: %s\n", why ? why : "supported");
+    printf("tree1seq (np=%d, kv_unified=%d): %s\n", params.n_parallel, params.kv_unified ? 1 : 0, why ? why : "supported");
     if (why) {
         return 2;
     }
@@ -171,9 +192,216 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> prompt = common_tokenize(ctx, text, true, false);
     const int target = env_i("XT_TARGET", 8192);
     if ((int) prompt.size() > target) prompt.resize(target);
-    const int n_ctx = (int) llama_n_ctx(ctx);
-    if ((int) prompt.size() + 512 > n_ctx) prompt.resize(n_ctx - 512);
-    printf("prompt %zu tokens, n_ctx %d, n_batch %u, n_ubatch %u\n", prompt.size(), n_ctx, llama_n_batch(ctx), llama_n_ubatch(ctx));
+    const int n_ctx_seq = (int) llama_n_ctx_seq(ctx);
+    const int max_p = params.kv_unified ? (int) llama_n_ctx(ctx) / params.n_parallel : n_ctx_seq;
+    if ((int) prompt.size() + 512 > max_p) prompt.resize(std::max(64, max_p - 512));
+    printf("prompt %zu tokens, n_ctx %u (per_seq %d), n_parallel %d, n_batch %u, n_ubatch %u\n",
+           prompt.size(), llama_n_ctx(ctx), n_ctx_seq, params.n_parallel, llama_n_batch(ctx), llama_n_ubatch(ctx));
+
+    if (params.n_parallel > 1) {
+        const int U = params.n_parallel;
+        const int nb = (int) llama_n_batch(ctx);
+        const int64_t t0 = ggml_time_us();
+        auto argmax = [&](const float * lg) { return (llama_token) (std::max_element(lg, lg + n_vocab) - lg); };
+        auto * mem = llama_get_memory(ctx);
+
+        // Prefill each user with a slightly different prompt slice so users have distinct contexts & lengths
+        std::vector<llama_token> anchors(U);
+        std::vector<llama_pos>   pos0s(U);
+        for (int u = 0; u < U; ++u) {
+            const int len_u = std::max(64, (int) prompt.size() - u * 37);
+            for (int i = 0; i < len_u; i += nb) {
+                const int n = std::min(nb, len_u - i);
+                std::vector<llama_token> tk(n);
+                std::vector<llama_pos> ps(n);
+                std::vector<int8_t> o(n, 0);
+                for (int j = 0; j < n; ++j) {
+                    // perturb a few tokens per user so their KV caches diverge completely
+                    tk[j] = (j == 13 && u > 0) ? (llama_token) ((prompt[i + j] + u * 97) % n_vocab) : prompt[i + j];
+                    ps[j] = i + j;
+                }
+                o[n - 1] = i + n == len_u;
+                if (decode_rows(ctx, tk, ps, o, (llama_seq_id) u) != 0) {
+                    fprintf(stderr, "MU prefill failed u=%d at %d\n", u, i);
+                    return 1;
+                }
+            }
+            anchors[u] = argmax(llama_get_logits_ith(ctx, -1));
+            pos0s[u]   = (llama_pos) len_u;
+        }
+        printf("MU prefill (%d users) %.1f s\n", U, (ggml_time_us() - t0) / 1e6);
+
+        std::mt19937 rng(env_i("XT_SEED", 1234));
+        const int rounds = env_i("XT_ROUNDS", 4);
+        const int ncols  = env_i("XT_COLS", 8);
+        double worst_solo = 0.0, worst_commit = 0.0, worst_mixed = 0.0;
+        int n_declined = 0, argmax_bad = 0;
+
+        for (int r = 0; r < rounds; ++r) {
+            // Build U distinct trees (different topologies, tokens, depths)
+            std::vector<tree_t> trees(U);
+            std::vector<llama_token> b_toks;
+            std::vector<llama_pos>   b_pos;
+            std::vector<llama_seq_id> b_seq;
+            std::vector<int8_t>      b_out;
+            for (int u = 0; u < U; ++u) {
+                trees[u] = make_tree(rng, anchors[u], ncols, std::min(7, ncols - 1), std::min(n_vocab, 150000));
+                if (!llama_tree1seq_set(ctx, (llama_seq_id) u, trees[u].parent.data(), ncols)) {
+                    fprintf(stderr, "round %d u=%d: MU arm refused\n", r, u);
+                    return 1;
+                }
+                for (int c = 0; c < ncols; ++c) {
+                    b_toks.push_back(trees[u].tok[c]);
+                    b_pos.push_back(pos0s[u] + trees[u].depth[c]);
+                    b_seq.push_back((llama_seq_id) u);
+                    b_out.push_back(1);
+                }
+            }
+            if (decode_rows_multi(ctx, b_toks, b_pos, b_seq, b_out) != 0) {
+                fprintf(stderr, "round %d: MU tree decode failed\n", r);
+                return 1;
+            }
+            std::vector<std::vector<std::vector<float>>> tl(U, std::vector<std::vector<float>>(ncols, std::vector<float>(n_vocab)));
+            for (int u = 0; u < U; ++u) {
+                if (const char * dec = llama_tree1seq_declined(ctx, (llama_seq_id) u)) {
+                    printf("round %d u=%d: DECLINED (%s)\n", r, u, dec);
+                    n_declined++;
+                }
+                for (int c = 0; c < ncols; ++c) {
+                    std::copy_n(llama_get_logits_ith(ctx, u * ncols + c), n_vocab, tl[u][c].data());
+                }
+            }
+            // Commit distinct path lengths across users: u==0 -> 0-accept on even rounds / branch on odd, others varied
+            std::vector<std::vector<int>> cpaths(U);
+            std::vector<llama_token> nxts(U);
+            for (int u = 0; u < U; ++u) {
+                int cc = 0;
+                if ((u + r) % 4 == 0) {
+                    cc = 0; // 0-accept (root only)
+                } else if ((u + r) % 4 == 1) {
+                    cc = ncols - 1; // deepest / last branch col
+                } else {
+                    cc = 1 + (int) (rng() % (unsigned) (ncols - 1));
+                }
+                cpaths[u] = root_path(trees[u], cc);
+                std::vector<int32_t> keep(cpaths[u].begin(), cpaths[u].end());
+                if (!llama_tree1seq_commit(ctx, (llama_seq_id) u, keep.data(), (int32_t) keep.size())) {
+                    fprintf(stderr, "round %d u=%d: MU commit failed\n", r, u);
+                    return 1;
+                }
+                nxts[u] = argmax(tl[u][cc].data());
+            }
+            // Post-commit simultaneous decode for all U users
+            std::vector<llama_token> c_toks;
+            std::vector<llama_pos>   c_pos;
+            std::vector<llama_seq_id> c_seq;
+            std::vector<int8_t>      c_out(U, 1);
+            for (int u = 0; u < U; ++u) {
+                c_toks.push_back(nxts[u]);
+                c_pos.push_back(pos0s[u] + (llama_pos) cpaths[u].size());
+                c_seq.push_back((llama_seq_id) u);
+            }
+            if (decode_rows_multi(ctx, c_toks, c_pos, c_seq, c_out) != 0) {
+                fprintf(stderr, "round %d: MU post-commit decode failed\n", r);
+                return 1;
+            }
+            std::vector<std::vector<float>> after(U);
+            for (int u = 0; u < U; ++u) {
+                const float * lg = llama_get_logits_ith(ctx, u);
+                after[u].assign(lg, lg + n_vocab);
+            }
+
+            // Verify zero cross-user leakage: replay user 0 and user U-1 SOLO (1 seq in batch) with exact same trees & commits!
+            double r_solo = 0.0, r_commit = 0.0;
+            for (int u : { 0, U - 1 }) {
+                llama_memory_seq_rm(mem, (llama_seq_id) u, pos0s[u], -1);
+                if (!llama_tree1seq_set(ctx, (llama_seq_id) u, trees[u].parent.data(), ncols)) {
+                    fprintf(stderr, "round %d u=%d: solo replay arm failed\n", r, u);
+                    return 1;
+                }
+                std::vector<llama_pos> ps(ncols);
+                for (int c = 0; c < ncols; ++c) ps[c] = pos0s[u] + trees[u].depth[c];
+                if (decode_rows(ctx, trees[u].tok, ps, std::vector<int8_t>(ncols, 1), (llama_seq_id) u) != 0) {
+                    fprintf(stderr, "round %d u=%d: solo replay decode failed\n", r, u);
+                    return 1;
+                }
+                for (int c = 0; c < ncols; ++c) {
+                    const cmp_t m = compare(llama_get_logits_ith(ctx, c), tl[u][c].data(), n_vocab);
+                    r_solo = std::max(r_solo, m.kld);
+                    if (!m.argmax_same && m.gap >= 0.05) argmax_bad++;
+                }
+                std::vector<int32_t> keep(cpaths[u].begin(), cpaths[u].end());
+                if (!llama_tree1seq_commit(ctx, (llama_seq_id) u, keep.data(), (int32_t) keep.size())) {
+                    fprintf(stderr, "round %d u=%d: solo replay commit failed\n", r, u);
+                    return 1;
+                }
+                if (decode_rows(ctx, { nxts[u] }, { pos0s[u] + (llama_pos) cpaths[u].size() }, { 1 }, (llama_seq_id) u) != 0) {
+                    fprintf(stderr, "round %d u=%d: solo replay cont failed\n", r, u);
+                    return 1;
+                }
+                const cmp_t mc = compare(llama_get_logits_ith(ctx, 0), after[u].data(), n_vocab);
+                r_commit = std::max(r_commit, mc.kld);
+                if (!mc.argmax_same && mc.gap >= 0.05) argmax_bad++;
+            }
+            for (int u = 0; u < U; ++u) {
+                anchors[u] = nxts[u];
+                pos0s[u]  += (llama_pos) cpaths[u].size() + 1;
+            }
+            worst_solo   = std::max(worst_solo, r_solo);
+            worst_commit = std::max(worst_commit, r_commit);
+            printf("MU round %d (%du x %d cols): solo-parity max KLD %.7f | post-commit max KLD %.7f | declined %d | argmax-bad %d\n",
+                   r, U, ncols, r_solo, r_commit, n_declined, argmax_bad);
+            fflush(stdout);
+        }
+
+        // Mixed batch check (user 0 = 8-row tree, user 1 = 1-token plain decode) + mid-stream cancellation of user U-1
+        {
+            const tree_t t0 = make_tree(rng, anchors[0], ncols, std::min(7, ncols - 1), std::min(n_vocab, 150000));
+            if (!llama_tree1seq_set(ctx, 0, t0.parent.data(), ncols)) {
+                fprintf(stderr, "mixed arm failed\n"); return 1;
+            }
+            std::vector<llama_token> m_toks = t0.tok;
+            std::vector<llama_pos>   m_pos(ncols);
+            std::vector<llama_seq_id> m_seq(ncols, 0);
+            std::vector<int8_t>      m_out(ncols + 1, 1);
+            for (int c = 0; c < ncols; ++c) m_pos[c] = pos0s[0] + t0.depth[c];
+            const llama_token t1 = anchors[1];
+            m_toks.push_back(t1); m_pos.push_back(pos0s[1]); m_seq.push_back(1);
+            if (decode_rows_multi(ctx, m_toks, m_pos, m_seq, m_out) != 0) {
+                fprintf(stderr, "mixed decode failed\n"); return 1;
+            }
+            if (const char * dec = llama_tree1seq_declined(ctx, 0)) {
+                printf("mixed: seq 0 DECLINED (%s)\n", dec);
+                n_declined++;
+            }
+            std::vector<std::vector<float>> ml(ncols, std::vector<float>(n_vocab));
+            for (int c = 0; c < ncols; ++c) std::copy_n(llama_get_logits_ith(ctx, c), n_vocab, ml[c].data());
+            std::vector<int32_t> k0{ 0 };
+            if (!llama_tree1seq_commit(ctx, 0, k0.data(), 1)) { fprintf(stderr, "mixed commit failed\n"); return 1; }
+
+            // Now arm user U-1 then cancel mid-stream (disarm + seq_rm), then replay seq 0 solo to verify zero interference
+            if (!llama_tree1seq_set(ctx, (llama_seq_id) (U - 1), t0.parent.data(), ncols)) {
+                fprintf(stderr, "cancel arm failed\n"); return 1;
+            }
+            llama_tree1seq_set(ctx, (llama_seq_id) (U - 1), nullptr, 0);
+            llama_memory_seq_rm(mem, (llama_seq_id) (U - 1), -1, -1);
+
+            llama_memory_seq_rm(mem, 0, pos0s[0], -1);
+            if (!llama_tree1seq_set(ctx, 0, t0.parent.data(), ncols)) { fprintf(stderr, "mixed solo arm failed\n"); return 1; }
+            std::vector<llama_pos> p0(ncols);
+            for (int c = 0; c < ncols; ++c) p0[c] = pos0s[0] + t0.depth[c];
+            if (decode_rows(ctx, t0.tok, p0, std::vector<int8_t>(ncols, 1), 0) != 0) { fprintf(stderr, "mixed solo decode failed\n"); return 1; }
+            for (int c = 0; c < ncols; ++c) {
+                worst_mixed = std::max(worst_mixed, compare(llama_get_logits_ith(ctx, c), ml[c].data(), n_vocab).kld);
+            }
+            llama_tree1seq_commit(ctx, 0, k0.data(), 1);
+        }
+
+        const bool ok = n_declined == 0 && argmax_bad == 0 && worst_solo <= 0.002 && worst_commit <= 0.002 && worst_mixed <= 0.002;
+        printf("MU SUMMARY (%du, unified=%d): solo-parity max KLD %.7f, commit max KLD %.7f, mixed+cancel max KLD %.7f, declined %d, argmax-bad %d -> %s\n",
+               U, params.kv_unified ? 1 : 0, worst_solo, worst_commit, worst_mixed, n_declined, argmax_bad, ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
 
     // prefill
     const int nb = (int) llama_n_batch(ctx);

@@ -343,7 +343,8 @@ static void t_mixed(const refs_t & R) {
     printf("ok  mixed     parallel tree + no-tree, n_ubatch 8: declined, both sequences exact\n");
 }
 
-// fragmented cache: seq 1's cells interleave seq 0's prefix and are freed -> the tree gets non-consecutive cells
+// fragmented cache (--kv-unified): seq 1's cells interleave seq 0's prefix and are freed -> the tree gets non-consecutive
+// cells, and plain KV now verifies and compacts them directly via per-column col_cell[] without declining
 static void t_cells(const refs_t & R) {
     llama_context * ctx = mk_ctx(64);
     std::vector<row_t> rows;
@@ -356,15 +357,18 @@ static void t_cells(const refs_t & R) {
     CHECK(arm(ctx), "cells: arm refused");
     logits_t l;
     CHECK(decode(ctx, tree_rows(0), &l) == 0, "cells: decode failed");
-    const char * why = llama_tree1seq_declined(ctx, 0);
-    CHECK(why && strncmp(why, "non-consecutive", 15) == 0, "cells: not declined on non-consecutive cells (%s)", why ? why : "null");
+    CHECK(llama_tree1seq_declined(ctx, 0) == nullptr, "cells: fragmented plain KV should not decline (%s)",
+            llama_tree1seq_declined(ctx, 0));
     check_chain("cells", l, 0, R);
-    const int32_t keep[3] = { 0, 1, 2 };
-    CHECK(llama_tree1seq_commit(ctx, 0, keep, 3), "cells: chain-prefix commit failed");
+    CHECK(l.size() == 6 && close_to(l[4], R.branch[1]) && close_to(l[5], R.branch[2]),
+            "cells: branch columns differ on fragmented KV");
+    const int32_t keep[3] = { 0, 4, 5 };
+    CHECK(llama_tree1seq_commit(ctx, 0, keep, 3), "cells: branch commit on fragmented KV failed");
     logits_t n;
-    CHECK(decode(ctx, { { 50, P0 + 3, 0, true } }, &n) == 0 && close_to(n[0], R.next_k[0]), "cells: next token after the chain commit differs");
+    CHECK(decode(ctx, { { 50, P0 + 3, 0, true } }, &n) == 0 && close_to(n[0], R.next_b[0]),
+            "cells: next token after fragmented branch commit differs");
     llama_free(ctx);
-    printf("ok  cells     fragmented KV: declined, chain exact, chain commit exact\n");
+    printf("ok  cells     fragmented unified KV: verified as tree, branch + commit exact\n");
 }
 
 // a tree split over two llama_decode calls: the first call drops the arm and decodes as a chain, the second (falling
