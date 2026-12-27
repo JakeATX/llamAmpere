@@ -6190,6 +6190,12 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         return;
     }
     sampler_sig_reserved = sampler_signature(); // fork SAMPKEEP: the sampler set this reserve measures
+    if (std::find(sampler_sigs_measured.begin(), sampler_sigs_measured.end(), sampler_sig_reserved) == sampler_sigs_measured.end()) {
+        if (sampler_sigs_measured.size() >= 8) {
+            sampler_sigs_measured.erase(sampler_sigs_measured.begin());
+        }
+        sampler_sigs_measured.push_back(sampler_sig_reserved);
+    }
 
     const bool was_stream_released = sched_stream_released || sched_stream_restore_scope;
     sched_stream_released = false;
@@ -11233,6 +11239,14 @@ static bool llama_p35_sampsig_enabled() {
     return on;
 }
 
+// [SAMPSET] LLAMA_SAMPLER_RESERVE_SET=1 (off until measured): a composition that some earlier reserve has measured needs no new
+// one, not only the last. With thinking on two chains take turns, the top-K alone and the top-K behind the bans of the closed
+// think block, and each change reserved the target and the drafter again, at the request start and at the think close
+static bool llama_sampler_reserve_set() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_SET"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 void llama_context::sampler_changed() {
     static const bool keep = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP"); return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     if (keep) {
@@ -11271,6 +11285,12 @@ void llama_context::sampler_reserve_check() {
     if (kv_stream_phase_arena.configured || sig != sampler_sig_reserved) {
         if (!kv_stream_phase_arena.configured && llama_p35_sampsig_enabled() && sampling.samplers.empty()) {
             LLAMA_LOG_INFO("%s: [P35-SAMPSIG] backend sampler removed, reserve skipped (buffers sized with it)\n", __func__);
+            return;
+        }
+        if (!kv_stream_phase_arena.configured && llama_sampler_reserve_set() &&
+                std::find(sampler_sigs_measured.begin(), sampler_sigs_measured.end(), sig) != sampler_sigs_measured.end()) {
+            LLAMA_LOG_DEBUG("%s: [SAMPSET] sampler chain [%s] was measured before, no reserve\n", __func__, sig.c_str());
+            sampler_sig_reserved = sig;
             return;
         }
         LLAMA_LOG_DEBUG("%s: sampler chain [%s], reserved for [%s]\n", __func__, sig.c_str(), sampler_sig_reserved.c_str());

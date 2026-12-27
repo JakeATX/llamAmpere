@@ -547,6 +547,7 @@ public:
     void        sampler_reserve_check();
     bool        sampler_set_dirty = false;
     std::string sampler_sig_reserved;
+    std::vector<std::string> sampler_sigs_measured; // [SAMPSET] every composition a reserve has measured, newest last
 
     // parse a `llama-mtp-vocab-v1` map and upload it to the head's device (throws on error)
     // the last `n_hot` entries become adaptive slots, see llama_draft_vocab_observe/refresh
