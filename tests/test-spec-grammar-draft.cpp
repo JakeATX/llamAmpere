@@ -6,6 +6,7 @@
 //   2. a draft cut to its first token is refilled only with tokens the grammar allows; it counts how many of them equal
 //      the reference continuation (what a model writing exactly this text would accept)
 //   3. a draft with a grammar-invalid token is cut there, and the sampler's own grammar state is not changed
+//   4. without a drafter an empty draft is filled only when asked to; it counts the rounds this saves
 
 #include "common.h"
 #include "json-schema-to-grammar.h"
@@ -68,6 +69,10 @@ int main(int argc, char ** argv) {
     const llama_token tok_bad = common_tokenize(vocab, "@", false, false).at(0);
     const int32_t     n_max   = 4;
 
+    const int32_t     k_n_max_alone = common_params_speculative::GRAMMAR_FORCED_N_MAX;
+
+    long n_alone_rounds = 0, n_alone_drafted = 0, n_alone_accepted = 0;
+    double t_alone_us = 0;
     long n_pos = 0, n_forced = 0, n_forced_match = 0, n_rounds_forced = 0, n_bad_cut = 0, n_calls = 0;
     double t_total_us = 0, t_max_us = 0;
 
@@ -137,6 +142,38 @@ int main(int argc, char ** argv) {
                 break;
             }
         }
+        common_sampler_free(smpl);
+
+        // 4. no drafter: each round drafts from an empty draft; a model that writes exactly this text accepts the matching tokens
+        smpl = common_sampler_init(model, sparams);
+        long rounds = 0, drafted = 0, accepted = 0;
+        for (size_t i = 0; i < ref.size();) {
+            llama_tokens                               d;
+            std::vector<std::vector<llama_token_data>> q;
+            const auto none = common_sampler_grammar_draft(smpl, vocab, d, q, k_n_max_alone, gv_cache);
+            CHECK(d.empty() && none.n_forced == 0, "ref pos %zu: an empty draft was filled without being asked", i);
+            const auto s4 = common_sampler_grammar_draft(smpl, vocab, d, q, k_n_max_alone, gv_cache, true);
+            CHECK(s4.n_cut == 0 && s4.n_forced == (int) d.size() && q.empty() && (int) d.size() <= k_n_max_alone,
+                    "ref pos %zu: fill of an empty draft: cut %d, forced %d, size %zu", i, s4.n_cut, s4.n_forced, d.size());
+            t_alone_us += s4.t_us;
+            size_t n = 0;
+            while (n < d.size() && i + n < ref.size() && d[n] == ref[i + n]) {
+                n++;
+            }
+            rounds++;
+            drafted  += d.size();
+            accepted += n;
+            n = std::min(n + 1, ref.size() - i); // plus the token sampled after the accepted ones
+            for (size_t k = 0; k < n; k++) {
+                common_sampler_accept(smpl, ref[i + k], true);
+            }
+            i += n;
+        }
+        n_alone_rounds   += rounds;
+        n_alone_drafted  += drafted;
+        n_alone_accepted += accepted;
+        printf("ref %-40.40s without a drafter: %zu tokens in %ld rounds, %ld of %ld forced tokens accepted\n",
+               ref_text, ref.size(), rounds, accepted, drafted);
         printf("ref %-40.40s %4zu tokens: %4ld forced tokens appended, %4ld of them equal the reference (%.0f%%)\n",
                ref_text, ref.size(), ref_forced, ref_match, ref_forced ? 100.0 * ref_match / ref_forced : 0.0);
         common_sampler_free(smpl);
@@ -145,6 +182,8 @@ int main(int argc, char ** argv) {
     printf("\npositions %ld, rounds with forced tokens %ld (%.0f%%), forced tokens %ld, equal to reference %ld (%.0f%%)\n",
            n_pos, n_rounds_forced, 100.0 * n_rounds_forced / n_pos, n_forced, n_forced_match,
            n_forced ? 100.0 * n_forced_match / n_forced : 0.0);
+    printf("without a drafter: %ld tokens in %ld rounds, %ld of %ld forced tokens accepted, %.1f us per round\n",
+           n_pos, n_alone_rounds, n_alone_accepted, n_alone_drafted, t_alone_us / n_alone_rounds);
     printf("positions where an invalid 2nd token was cut: %ld of %ld\n", n_bad_cut, n_pos);
     printf("time per call: mean %.1f us, max %.1f us (%ld calls)\n", t_total_us / (2.0 * n_pos), t_max_us, n_calls);
     printf("failures: %d\n", g_failures);

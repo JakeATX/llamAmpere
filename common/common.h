@@ -196,6 +196,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_GRAMMAR,       // forced text of a grammar only (--spec-grammar-forced without a draft model), not a --spec-type
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -528,6 +529,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool grammar_forced = false; // --spec-grammar-forced: cut drafts at the first grammar-rejected token, append forced tokens
+    static constexpr int32_t GRAMMAR_FORCED_N_MAX = 7; // longest draft of forced text without a drafter (8 rows with the sampled token)
 
     bool has_dft() const {
         return !draft.mparams.empty();

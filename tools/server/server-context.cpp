@@ -2638,7 +2638,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         settle_moe_verify(0);
-        if (can_speculate()) {
+        if (spec && !spec_media) {
             spec_draft.clear();
             spec_draft_q.clear();
             spec_i_batch.clear();
@@ -2866,8 +2866,14 @@ struct server_slot {
     // [VISSPEC] this request's prompt has media and the drafter cannot hold it (M-RoPE target): no speculation
     bool spec_media = false;
 
+    bool spec_grammar_only = false; // forced text is the only source of drafts: slots without a grammar run as without speculation
+
+    bool can_speculate_for(const server_task & t) const {
+        return !!spec && !spec_media && (!spec_grammar_only || !t.params.sampling.grammar.empty());
+    }
+
     bool can_speculate() const {
-        return !!spec && !spec_media;
+        return !!spec && !spec_media && (!spec_grammar_only || (task && !task->params.sampling.grammar.empty()));
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -4377,6 +4383,12 @@ public:
         }
         return false;
     }
+    // --spec-grammar-forced without a drafter, and no slot runs with a grammar: every round is a plain one
+    bool forced_text_idle() const {
+        return common_speculative_grammar_only(spec.get()) &&
+            std::none_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing() && s.can_speculate(); });
+    }
+
     common_grammar_draft_vocab_ptr grammar_draft_vocab; // --spec-grammar-forced lookups, dropped when a model loads
 
     // prompt of the "asr" chat template, for live ASR
@@ -6300,7 +6312,10 @@ private:
         }
 
         // Initialize speculative decoding only when a type or convenience flag is set.
+        // forced text without a drafter needs a target that can drop the last tokens in place
+        const bool forced_only = params_base.speculative.grammar_forced && ctx_dft == nullptr && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
         const bool is_speculative_enabled =
+            forced_only ||
             params_base.speculative.draft.dflash ||
             params_base.speculative.draft.eagle3 ||
             std::any_of(
@@ -6404,6 +6419,7 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
+            slot.spec_grammar_only = common_speculative_grammar_only(spec.get());
             slot.spec_q4s_tree_on = spec_q4s_tree;
             slot.n_ctx   = params_base.slot_ctx.empty() ? n_ctx_slot() : std::min(params_base.slot_ctx[i], n_ctx_slot());
             if (!params_base.slot_ctx.empty() && params_base.slot_ctx[i] == 0) {
@@ -8602,7 +8618,7 @@ private:
             // Multi-row backend verify exports post-truncation target probabilities (sampled_backend_has_probs),
             // so both exact and mode-biased (spec_lossy / --spec-mb-mtp) p/q verification run on CPU while
             // supplying GPU verify IDs and distributions to LLAMA_MTP_DRAFT_AHEAD.
-            if (slot.can_speculate() && (!slot_has_pen || pen_linear_ok) &&
+            if (slot.can_speculate_for(task) && (!slot_has_pen || pen_linear_ok) &&
                     (gpu_verify_ok || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
                 if (!speculative_sampler && gpu_verify_ok && server_mtp_gpu_verify_sampled_enabled()) {
@@ -8619,7 +8635,7 @@ private:
             // zero 8 MB VRAM copy; works across plain T>0 decode, chain verify, tree verify, and -np 4).
             bool use_blf = false;
             llama_logit_filter_config blf_cfg{};
-            const bool blf_mode_allowed = slot.can_speculate()
+            const bool blf_mode_allowed = slot.can_speculate_for(task)
                 ? (!speculative_sampler && server_mtp_topk_verify_enabled() && (!slot_has_pen || pen_linear_ok))
                 : (!speculative_sampler && !use_backend_sampling);
             if (blf_mode_allowed && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
@@ -8634,14 +8650,14 @@ private:
             }
 
             bool speculative_topk = false;
-            if (!use_blf && slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
+            if (!use_blf && slot.can_speculate_for(task) && !speculative_sampler && server_mtp_topk_verify_enabled() &&
                     (!slot_has_pen || pen_linear_ok)) {
                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
                 speculative_topk = speculative_sampler != nullptr;
             }
             // [TOPK-PLAIN] + [V082-TOOLSAMP]: no draft -> card-side greedy / top-K candidate download for plain steps
             // when LLAMA_TOPK_PLAIN=1 OR when tool-GPU features (grammar / rbudget / penalties) or multi-user are active.
-            if (!use_blf && !slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits &&
+            if (!use_blf && !slot.can_speculate_for(task) && !use_backend_sampling && !need_pre_sample_logits &&
                     (server_topk_plain_enabled() ||
                      (tool_gpu && (common_sampler_has_tool_gpu_features(slot.smpl.get()) || params_base.n_parallel > 1)))) {
                 if (tool_gpu) {
@@ -8652,7 +8668,7 @@ private:
                     speculative_topk = speculative_sampler != nullptr;
                 }
             }
-            use_backend_sampling &= !slot.can_speculate();
+            use_backend_sampling &= !slot.can_speculate_for(task);
             use_backend_sampling |= speculative_sampler != nullptr;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
@@ -8692,7 +8708,7 @@ private:
                 // sched_need_reserve=true and destroys active MoE cache tables (missjoin final).
                 slot.spec_topk_rearm_eligible = enabled && speculative_topk && (llama_moe_cache_decode_capacity(ctx_tgt) == 0);
                 if (speculative_sampler) {
-                    if (!slot.can_speculate()) {
+                    if (!slot.can_speculate_for(task)) {
                         SLT_INF(slot, "TOPK-PLAIN: top-K candidate download %s\n", enabled ? "enabled" : "unavailable; using full rows");
                     } else
                     SLT_INF(slot, "GPU %s verification %s\n", speculative_topk ? "top-K candidate" : speculative_sampled ? "sampled" : "greedy",
@@ -13124,6 +13140,8 @@ private:
             // grammar-forced tokens. Replay rounds keep their draft as it is.
             if (params_base.speculative.grammar_forced) {
                 const int32_t n_spec_max = common_speculative_n_max(spec.get());
+                // without a draft model an empty draft is filled too; not where a wrong token costs a checkpoint restore
+                const bool fill_empty = ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && common_speculative_note_forced(spec.get(), 0, 0);
                 for (server_slot * s : drafting) {
                     if (s->spec_is_replay) {
                         continue;
@@ -13144,7 +13162,10 @@ private:
                         n_max = std::min(n_max, (int32_t) llama_n_rs_seq(ctx_dft));
                     }
                     const bool first_grammar = s->stats.t_grammar_us == 0;
-                    const auto gs = common_sampler_grammar_draft(s->smpl.get(), vocab, s->spec_draft, s->spec_draft_q, n_max, grammar_draft_vocab);
+                    const auto gs = common_sampler_grammar_draft(s->smpl.get(), vocab, s->spec_draft, s->spec_draft_q, n_max, grammar_draft_vocab, fill_empty);
+                    if (gs.n_forced > 0 && gs.n_forced == (int32_t) s->spec_draft.size()) {
+                        common_speculative_note_forced(spec.get(), s->id, gs.n_forced);
+                    }
                     s->stats.n_grammar_cut    += gs.n_cut;
                     s->stats.n_grammar_forced += gs.n_forced;
                     s->stats.t_grammar_us     += gs.t_us;
@@ -15741,7 +15762,7 @@ private:
                 }
                 if (ret == 0 && has_output && !ovl_win) {
                     // a windowed verify is waited per window by the row reads (llama_get_logits_ith)
-                    if ((server_selfcommit_enabled() || server_q4s_win_enabled()) && !spec && !ckpt_armed && !handoff_on &&
+                    if ((server_selfcommit_enabled() || server_q4s_win_enabled()) && (!spec || forced_text_idle()) && !ckpt_armed && !handoff_on &&
                             batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
                         static bool logged_selfcommit_sync = false;
                         if (!logged_selfcommit_sync) {
@@ -16544,7 +16565,7 @@ private:
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
                     selfcommit_sync_release();
-                    if (!spec && !ctx_dft && llama_kv_cow_enabled(ctx_tgt)) {
+                    if ((!spec || forced_text_idle()) && !ctx_dft && llama_kv_cow_enabled(ctx_tgt)) {
                         try {
                             slot.copy_state_to(*child, true);
                         } catch (const std::exception & err) {
