@@ -10232,7 +10232,12 @@ static void test_nextgen_v5_alloc_and_guards() {
     {
         const int64_t M = 16, K = 512;
         std::mt19937 rng(20261225u);
-        std::normal_distribution<float> nd(0.0f, 1.0f);
+        // Portable N(0,1) from raw mt19937 output (std::normal_distribution differs between libstdc++ and MSVC).
+        auto nd = [](std::mt19937 & g) -> float {
+            const double u1 = ((double) g() + 0.5) / 4294967296.0;
+            const double u2 = ((double) g() + 0.5) / 4294967296.0;
+            return (float) (std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+        };
         std::vector<float> W((size_t) M * (size_t) K);
         for (float & v : W) v = nd(rng);
         const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, M, K);
@@ -10355,7 +10360,11 @@ static void test_nextgen_v5_alloc_and_guards() {
     {
         const int64_t M = 16, K = 512;
         std::mt19937 rng(20261226u);
-        std::normal_distribution<float> nd(0.0f, 1.0f);
+        auto nd = [](std::mt19937 & g) -> float {
+            const double u1 = ((double) g() + 0.5) / 4294967296.0;
+            const double u2 = ((double) g() + 0.5) / 4294967296.0;
+            return (float) (std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+        };
         std::vector<float> W((size_t) M * (size_t) K);
         for (float & v : W) v = nd(rng);
         const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT4V_U2_512, M, K);

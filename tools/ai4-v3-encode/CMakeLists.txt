@@ -18,6 +18,8 @@ target_compile_features(test-v3-encoder-cpu PRIVATE cxx_std_17)
 target_compile_definitions(test-v3-encoder-cpu PRIVATE AI4_V3_TEST)
 if (BUILD_TESTING)
     add_test(NAME test-v3-encoder-cpu COMMAND test-v3-encoder-cpu)
+    # ~15 min (940-1500+ s) on the Windows MSVC runner: above the 1500 s ctest default
+    set_tests_properties(test-v3-encoder-cpu PROPERTIES TIMEOUT 3600)
 endif()
 
 set(AI4_V3_ENC_SRCS
