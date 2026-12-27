@@ -9712,12 +9712,13 @@ private:
     // Where a prompt checkpoint continues: max(pos_min + 1, pos_max), for a sliding window one token before the checkpoint's
     // end. On an SJ-KVaRN cache a grid checkpoint ends on a group boundary, and once a long reply has sealed that group,
     // seq_rm reaches the boundary but not the cell before it: such a checkpoint was dropped and an edit read the whole prompt
-    // again. LLAMA_CKPT_GRID_END=1 (off until measured): it continues at its end then, the window is complete there
+    // again. LLAMA_CKPT_GRID_END (default on; 0 or LLAMA_DEFAULTS=legacy = as before): it continues at its end then, the window is
+    // complete there
     llama_pos ckpt_resume_pos(llama_seq_id seq_id, const common_prompt_checkpoint & cur) const {
         const llama_pos p = std::max(cur.pos_min + 1, cur.pos_max);
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_GRID_END");
-            return e != nullptr && atoi(e) != 0 && !ggml_defaults_legacy();
+            return e != nullptr && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
         }();
         if (!on || params_base.sj_kvarn_bits_k == 0 || cur.n_tokens != (int64_t) cur.pos_max + 1 || p != cur.pos_max ||
                 llama_sj_kvarn_ckpt_sealed_end(cur.data_tgt.data(), cur.data_tgt.size(), nullptr) >= 0 ||
