@@ -1318,6 +1318,7 @@ struct mtmd_model_params {
     bool no_alloc = false; // only create the tensors, do not read their data
     bool no_alloc_bufs = false; // skip backend buffer allocation too (dynamic vision startup probe)
     ggml_backend_buffer_type_t host_weights_buft = nullptr; // pinned host buffer type for the weights, nullptr = off
+    ggml_backend_buffer_type_t host_weights_fallback_buft = nullptr; // used if pinning fails, has priority over host_weights_strict
     bool host_weights_strict = false; // fail the load if pinning fails
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;

@@ -142,6 +142,10 @@ struct mtmd_context_params {
     // device's host buffer type) and the compute buffers are released after warmup and after every encode
     // (default: false)
     bool on_demand;
+
+    // keep the weights in host memory (as on_demand) and copy them to a small staging buffer on the device layer by
+    // layer while the vision graph runs, needs a GPU device (default: false)
+    bool stream;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -443,6 +447,28 @@ static inline size_t mtmd_on_demand_copy_headroom_bytes(
         size_t total_weight_bytes) {
     const size_t staged = max_weight_tensor_bytes < total_weight_bytes ? max_weight_tensor_bytes : total_weight_bytes;
     return compute_bytes > SIZE_MAX - staged ? SIZE_MAX : compute_bytes + staged;
+}
+
+// Device headroom of a streamed projector (mtmd_context_params::stream) during one encode:
+//   compute_bytes (graph workspace) + the staging buffer, never more than the whole weights; saturating on overflow.
+static inline size_t mtmd_stream_headroom_bytes(
+        size_t staging_bytes,
+        size_t compute_bytes,
+        size_t total_weight_bytes) {
+    return mtmd_on_demand_copy_headroom_bytes(compute_bytes, staging_bytes, total_weight_bytes);
+}
+
+// Whether a streamed encode can use two staging slots (upload one while computing on the other), staging_bytes is the
+// size of both. free_bytes is 0 when the device does not report its memory.
+static inline bool mtmd_stream_use_double_buffer(
+        size_t free_bytes,
+        size_t compute_bytes,
+        size_t staging_bytes,
+        size_t reserve_bytes) {
+    size_t need = compute_bytes;
+    need = (need > SIZE_MAX - staging_bytes) ? SIZE_MAX : (need + staging_bytes);
+    need = (need > SIZE_MAX - reserve_bytes) ? SIZE_MAX : (need + reserve_bytes);
+    return free_bytes > 0 && need < SIZE_MAX && free_bytes >= need;
 }
 
 // Bytes of device (non-host) memory ctx holds right now: projector weight buffers + scheduler compute buffers.

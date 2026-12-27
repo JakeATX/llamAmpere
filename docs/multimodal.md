@@ -20,6 +20,8 @@ On CUDA, `--mmproj-host-weights` keeps the projector weights in pinned host RAM 
 
 The 8, 10 and 12 GB card presets (`--preset 8dense|10dense|12dense|8ink|10ink|12ink`) turn `--mmproj-host-weights` on; `--no-mmproj-host-weights` (or `LLAMA_ARG_MMPROJ_HOST_WEIGHTS=0`) turns it off, and `--no-mmproj-offload` runs the projector on the CPU instead.
 
+`--mmproj-stream` (off by default) also keeps the projector weights in host RAM, but copies them to the GPU layer by layer through one small buffer while an image is encoded, and frees all projector GPU memory after each encode. The buffer holds two layers when the free VRAM allows it, so that one is uploaded while the other is computed, or one layer otherwise (`LLAMA_MMPROJ_STREAM_SINGLE=1` forces this). It takes the place of `--mmproj-dynamic`, `--mmproj-on-demand` and `--mmproj-rotate`. If the GPU backend cannot run the whole graph, the scheduler copies the weights as with `--mmproj-host-weights`. Audio projectors always use the scheduler copies.
+
 For example:
 
 ```sh

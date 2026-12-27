@@ -85,6 +85,7 @@ int main(int argc, char ** argv) {
         mtmd_context_params mparams = mtmd_context_params_default();
         mparams.use_gpu          = params.mmproj_use_gpu;
         mparams.host_weights     = params.mmproj_host_weights;
+        mparams.stream           = common_mmproj_stream_effective(params);
         mparams.device           = params.mmproj_device;
         mparams.print_timings    = true;
         mparams.n_threads        = params.cpuparams.n_threads;

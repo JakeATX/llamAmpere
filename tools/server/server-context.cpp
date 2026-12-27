@@ -4870,7 +4870,7 @@ private:
             mtmd_free(mctx_gpu);
             mctx_gpu = nullptr;
         }
-        if (mmproj_on_demand_strict || mmproj_on_demand_host) {
+        if ((mmproj_on_demand_strict || mmproj_on_demand_host) && !common_mmproj_stream_effective(params_base)) {
             SRV_INF("[VISOD] --mmproj-on-demand: %d releases, %.1f MiB vision VRAM returned in total\n",
                     mmproj_dynamic_releases, mmproj_dynamic_released_bytes / 1048576.0);
         }
@@ -5295,10 +5295,22 @@ private:
             mparams.host_weights  = true;
             mparams.on_demand     = true;
         };
-        if (on_demand_eff && params_base.mmproj_host_weights) {
+        // streaming is a host-resident mode too, only the way the weights reach the GPU during an encode differs
+        const bool stream_eff = has_mmproj && common_mmproj_stream_effective(params_base);
+        if (has_mmproj && params_base.mmproj_stream && !stream_eff) {
+            SRV_INF("%s", "[VISSTREAM] --mmproj-stream needs the projector on the GPU (not with --no-mmproj-offload), disabled\n");
+        }
+        if (stream_eff) {
+            mparams.stream = true;
+            if (params_base.mmproj_dynamic) {
+                SRV_INF("%s", "[VISSTREAM] --mmproj-stream supersedes --mmproj-dynamic\n");
+            }
+        }
+        const char * host_mode_name = stream_eff ? "[VISSTREAM] --mmproj-stream" : "[VISOD] --mmproj-on-demand";
+        if (stream_eff || (on_demand_eff && params_base.mmproj_host_weights)) {
             use_on_demand_host();
         }
-        if (has_mmproj) {
+        if (has_mmproj && !stream_eff) {
             bool want = params_base.mmproj_dynamic || (on_demand_eff && !mmproj_on_demand_host);
             // common/arg.cpp binds LLAMA_VISION_DYNAMIC for normal enablement (preserving --no-mmproj-dynamic precedence);
             // LLAMA_VISION_DYNAMIC=0 additionally acts as an unconditional kill switch.
@@ -5730,7 +5742,7 @@ private:
                     want = true;
                 }
                 if (want && mmproj_on_demand_host) {
-                    SRV_WRN("%s", "[VISOD] --mmproj-on-demand supersedes --mmproj-rotate\n");
+                    SRV_WRN("%s supersedes --mmproj-rotate\n", host_mode_name);
                     want = false;
                 }
                 if (want && (!params_base.mmproj_use_gpu || params_base.mmproj_host_weights || params_base.n_gpu_layers == 0)) {
@@ -5740,7 +5752,7 @@ private:
                 }
                 mmproj_rotate_on = want;
                 if (mmproj_on_demand_host && params_base.mmproj_vram_swap) {
-                    SRV_WRN("%s", "[VISOD] --mmproj-on-demand supersedes --mmproj-vram-swap\n");
+                    SRV_WRN("%s supersedes --mmproj-vram-swap\n", host_mode_name);
                     params_base.mmproj_vram_swap = false;
                 }
             }
@@ -5838,8 +5850,8 @@ private:
                         "(never kept resident, 0 B idle vision VRAM)\n");
             } else if (mmproj_on_demand_host) {
                 const size_t idle = mtmd_get_active_vram_bytes(mctx);
-                SRV_INF("[VISOD] --mmproj-on-demand: projector weights in pinned host RAM, compute buffers released after every "
-                        "encode (idle device memory %zu B)\n", idle);
+                SRV_INF("%s: projector weights in host RAM, compute buffers released after every "
+                        "encode (idle device memory %zu B)\n", host_mode_name, idle);
                 if (idle > 0) {
                     SRV_WRN("%s", "[VISOD] the projector device has no host weights buffer type: weights stay in device memory\n");
                 }

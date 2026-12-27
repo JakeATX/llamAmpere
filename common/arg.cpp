@@ -4085,6 +4085,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
     add_opt(common_arg(
+        {"--mmproj-stream"},
+        {"--no-mmproj-stream"},
+        string_format("keep multimodal projector weights in pinned host RAM and stream them layer by layer through a small "
+                      "GPU buffer while an image is encoded, no projector GPU memory is held between images\n"
+                      "takes the place of --mmproj-dynamic, --mmproj-on-demand and --mmproj-rotate (default: %s)",
+                      params.mmproj_stream ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_stream = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MMPROJ_STREAM"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"

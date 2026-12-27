@@ -1239,6 +1239,10 @@ llama_build_and_test(test-vision-dyn-vram.cpp  LABEL behavior  LINK mtmd llama-c
 
 # --mmproj-on-demand: flags, effective modes, mtmd API, 0 B release cycles (optional args: model.gguf mmproj.gguf image)
 llama_build_and_test(test-mmproj-ondemand.cpp  LABEL behavior  LINK mtmd llama-common)
+
+# --mmproj-stream: flags, chunk placement, streamed vs direct graphs (optional args: mmproj.gguf image [image ...])
+llama_build_and_test(test-mmproj-stream.cpp  LABEL "behavior backend"  LINK mtmd llama-common)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)

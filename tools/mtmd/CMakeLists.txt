@@ -23,6 +23,8 @@ set(MTMD_CORE_SOURCES
     mtmd-helper-common.h
     mtmd-helper.h
     mtmd-model.cpp
+    mtmd-stream.cpp
+    mtmd-stream.h
     mtmd-subcontext.cpp
     mtmd-graph.cpp
     mtmd-subcontext.h

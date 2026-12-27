@@ -159,6 +159,7 @@ struct mtmd_cli_context {
         mparams.use_gpu          = params.mmproj_use_gpu;
         mparams.host_weights     = params.mmproj_host_weights;
         mparams.on_demand        = common_mmproj_on_demand_effective(params);
+        mparams.stream           = common_mmproj_stream_effective(params);
         mparams.device           = params.mmproj_device;
         mparams.print_timings    = true;
         mparams.n_threads        = params.cpuparams.n_threads;
@@ -584,6 +585,7 @@ static void mtmd_cli_reserve_mmproj_vram(common_params & params) {
     mparams.use_gpu          = params.mmproj_use_gpu;
     mparams.host_weights     = params.mmproj_host_weights;
     mparams.on_demand        = common_mmproj_on_demand_effective(params);
+    mparams.stream           = common_mmproj_stream_effective(params);
     mparams.device           = params.mmproj_device;
     mparams.n_threads        = params.cpuparams.n_threads;
     mparams.flash_attn_type  = params.flash_attn_type;
@@ -591,7 +593,7 @@ static void mtmd_cli_reserve_mmproj_vram(common_params & params) {
     mparams.image_min_tokens = params.image_min_tokens;
     mparams.image_max_tokens = params.image_max_tokens;
 
-    // on-demand reports only the encode headroom on the device (no resident weights)
+    // on-demand and streaming report only the encode headroom on the device (no resident weights)
     const auto usage = mtmd_get_memory_usage(
         params.mmproj.path.c_str(), mparams, /* allocation_free */ !params.mmproj_host_weights && !mparams.on_demand);
     if (usage.backend_mem_usage.empty()) {
