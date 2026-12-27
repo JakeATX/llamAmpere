@@ -510,7 +510,7 @@ static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
         const bool grid = n % 128 == 0; // on a group boundary
         llama_memory_clear(mem, true);
         decode(ctx.get(), 0, n, 128);
-        const auto saved = seq_state(ctx.get(), exact), plain = seq_state(ctx.get(), part);
+        const auto saved = seq_state(ctx.get(), exact), plain = seq_state(ctx.get(), part), kept = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT);
         size_t n_base = 0, n_full = 0;
         const auto old_exact = halves(exact, n_base), old_plain = halves(part, n_full);
         const std::vector<uint8_t> head(saved.begin(), saved.begin() + 2*sizeof(uint32_t)); // of llama_state_seq_get_data_ext: tag, sequence
@@ -526,6 +526,11 @@ static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
         require(load(saved), "exact checkpoint loaded without the exact flag: " + g_last_error);
         require(llama_memory_seq_rm(mem, 0, n, -1) && llama_memory_seq_pos_max(mem, 0) == n - 1, "exact checkpoint: cut to its end");
         const double e_exact = off(go_on, decode(ctx.get(), n, n + 300, 128, 3));
+        // the same checkpoint with every window cell put back at its own place: the same sums in the same order
+        decode(ctx.get(), n + 300, n + 1100, 128, 4);
+        require(llama_state_seq_set_data_ext(ctx.get(), kept.data(), kept.size(), 0, part | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == kept.size() &&
+                llama_memory_seq_rm(mem, 0, n, -1), "exact checkpoint with its cell layout loaded: " + g_last_error);
+        const double e_kept = off(go_on, decode(ctx.get(), n, n + 300, 128, 3));
         double e_grid = 0.0;
         // scale: the same continuation behind a prompt with one other token 40 back
         llama_memory_clear(llama_get_memory(ref.get()), true);
@@ -533,7 +538,11 @@ static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
         decode(ref.get(), n - 40, n - 39, 128, 9);
         decode(ref.get(), n - 39, n, 128);
         const double e_token = off(go_on, decode(ref.get(), n, n + 300, 128, 3));
-        require(e_exact < 1e-6 && e_exact < 0.05*e_token, "exact checkpoint continues up to rounding: " + std::to_string(1e6*e_exact) + "e-6");
+        const std::string offs = std::to_string(1e6*e_exact) + "e-6, cells at their places " + std::to_string(1e6*e_kept) + "e-6, one other token " + std::to_string(1e6*e_token) + "e-6";
+        require(e_kept < 1e-6, "exact checkpoint with its cell layout continues as before: " + offs);
+        // the server's form packs the cells, so the same cells add up in another order. The CPU adds in F32; attention on a card adds in F16 in places, and there the
+        // order alone is worth 0.00007 (RTX 3090 Ti, old and new kernels): the line above shows that nothing else differs
+        require(getenv("SJ_TEST_GPU") ? e_exact < 5e-4 : e_exact < 1e-6 && e_exact < 0.05*e_token, "exact checkpoint continues up to rounding: " + offs);
         if (grid) {
             decode(ctx.get(), n + 300, n + 500, 128, 4);
             require(load(plain), "grid checkpoint loaded: " + g_last_error);
@@ -551,7 +560,7 @@ static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
             llama_memory_clear(llama_get_memory(ref.get()), true);
             require(off(decode(ref.get(), 0, 400, 128, 6), decode(ctx.get(), 0, 400, 128, 6)) < 1e-6, "fresh prompt after the refusal");
         }
-        printf("window checkpoint at %d: exact %zu bytes off by %.1e, one other token %.1e%s; old order refused\n", n, saved.size(), e_exact, e_token,
+        printf("window checkpoint at %d: exact %zu bytes off by %.1e, cells at their places %.1e, one other token %.1e%s; old order refused\n", n, saved.size(), e_exact, e_kept, e_token,
                 grid ? (", grid " + std::to_string(plain.size()) + " bytes off by " + std::to_string(e_grid)).c_str() : "");
     }
     printf("OK: checkpoints with SJ-KVaRN on the global layers alone\n");
