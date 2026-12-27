@@ -182,20 +182,16 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.topp_min  = lsa_env_f64("LLAMA_LSA_TOPP_MIN",  c.topp_min);
         c.stats     = lsa_env_i64("LLAMA_LSA_STATS",     0) != 0;
         c.spec_recall = lsa_env_i64("LLAMA_LSA_SPEC_RECALL", 0) != 0;
-        const char * j3_env = getenv("LLAMA_LSA_J3");
         c.j3        = lsa_env_i64("LLAMA_LSA_J3",       0) != 0;
         c.j3_a3     = (int) lsa_env_i64("LLAMA_LSA_J3_A3",    150);
         c.j3_a1     = (int) lsa_env_i64("LLAMA_LSA_J3_A1",    150);
         c.j3_prev   = lsa_env_i64("LLAMA_LSA_J3_PREV",  1) != 0;
         c.j3_first  = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_FIRST", 3));
         c.j3_lead   = lsa_env_i64("LLAMA_LSA_J3_LEAD",  0) != 0;
-        // Generalized look-ahead predictive KV fetch-ahead: default-ON automatically whenever Dynamic Tiered KV
-        // enters Stage 3 pooled resident mode (unless explicitly disabled via LLAMA_LSA_J3=0 or LLAMA_DEFAULTS=legacy).
-        const char * def_env = getenv("LLAMA_DEFAULTS");
-        const bool is_legacy_defaults = def_env != nullptr && strcmp(def_env, "legacy") == 0;
-        const char * pf_env = getenv("GGML_CUDA_LSA_PREFETCH");
-        const bool pf_conflict = c.spec_recall || (pf_env && atoi(pf_env) > 0);
-        c.j3_auto = (j3_env == nullptr || j3_env[0] == '\0') && !is_legacy_defaults && !pf_conflict;
+        // Look-ahead predictive KV fetch-ahead is opt-in only (LLAMA_LSA_J3=1).
+        // Real 10 GB PCIe Gen4 x16 A/B showed on-demand Stage 3 (J3=0) beats J3=1 across 50K/100K/250K (+1.4%/+9.8%/+20.1%
+        // and +11.4% with DFlash-2) because coarse look-ahead over-fetches strips over PCIe.
+        c.j3_auto   = false;
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
         c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
         c.multi_reuse = c.multi ? (int) std::min<int64_t>(2, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_MULTI_REUSE", 0))) : 0;

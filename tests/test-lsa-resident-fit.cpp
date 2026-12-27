@@ -866,6 +866,24 @@ int main() {
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::ORACLE);
         }
+
+        // (f2) Look-ahead KV prefetch (LLAMA_LSA_J3) defaults to OFF (opt-in only via explicit LLAMA_LSA_J3=1)
+        {
+            set_env_var("LLAMA_LSA_MODE", "key");
+            set_env_var("LLAMA_LSA_MAP", map_ok.c_str());
+            set_env_var("LLAMA_LSA_RESIDENT", "0.5");
+            set_env_var("LLAMA_LSA_J3", nullptr);
+            llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::KEY);
+            CHECK(!cfg.j3 && !cfg.j3_auto);
+            set_env_var("LLAMA_LSA_J3", "1");
+            cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.j3 && !cfg.j3_auto);
+            set_env_var("LLAMA_LSA_J3", nullptr);
+            set_env_var("LLAMA_LSA_RESIDENT", nullptr);
+            set_env_var("LLAMA_LSA_MODE", nullptr);
+            set_env_var("LLAMA_LSA_MAP", nullptr);
+        }
 #if defined(_WIN32)
         // (g-win) T20-FIXES round 5: a named pipe whose server accepts the client but never writes must not block the loader.
         // NOT compiled or run here (no Windows box).
