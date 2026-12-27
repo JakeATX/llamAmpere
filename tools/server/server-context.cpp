@@ -8358,6 +8358,13 @@ private:
 
             use_backend_sampling &= task.params.sampling.backend_sampling;
 
+            // LLAMA_SPEC_COUPLED_GUMBEL=1: the keyed draw is the CPU end of the chain; the card may still filter the rows
+            // (BLF or top-K candidates). Greedy requests have no draw and keep every backend path.
+            uint64_t noise_seed, noise_pos;
+            const bool coupled = common_sampler_coupled_gumbel_enabled() &&
+                    common_sampler_get_keyed_state(slot.smpl.get(), noise_seed, noise_pos);
+            use_backend_sampling &= !coupled;
+
             llama_sampler * speculative_sampler = nullptr;
             bool speculative_sampled = false;
             const bool tool_gpu = llama_sampler_tool_gpu_enabled();
@@ -8384,7 +8391,7 @@ private:
             // Multi-row backend verify exports post-truncation target probabilities (sampled_backend_has_probs),
             // so both exact and mode-biased (spec_lossy / --spec-mb-mtp) p/q verification run on CPU while
             // supplying GPU verify IDs and distributions to LLAMA_MTP_DRAFT_AHEAD.
-            if (slot.can_speculate() && (!slot_has_pen || pen_linear_ok) &&
+            if (!coupled && slot.can_speculate() && (!slot_has_pen || pen_linear_ok) &&
                     (gpu_verify_ok || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
                 if (!speculative_sampler && gpu_verify_ok && server_mtp_gpu_verify_sampled_enabled()) {
@@ -12585,6 +12592,10 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        if (common_sampler_coupled_gumbel_enabled()) {
+                            auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+                            dp.coupled = common_sampler_get_keyed_state(slot.smpl.get(), dp.noise_seed, dp.noise_pos);
+                        }
                         // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1, default off): one text-only slot whose verify batch is
                         // exactly [sampled, draft...]: the drafter may return placeholders that the verify decode replaces
                         common_speculative_get_draft_params(spec.get(), slot.id).prestage =
@@ -16073,8 +16084,8 @@ private:
                     if (j.save) {
                         slot.par_smpl_save.reset(common_sampler_clone(slot.smpl.get()));
                     }
-                    // same pick as the second loop (incl. the RTB hash sampler taking the plain verify)
-                    slot.par_accepted = (slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                    // same pick as the second loop (incl. the keyed samplers taking the plain verify)
+                    slot.par_accepted = (slot.spec_draft_q.empty() || common_sampler_id_match_only(slot.smpl.get()))
                         ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, false, j.stop)
                         : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch,
                                 slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, j.stop);
@@ -16410,6 +16421,7 @@ private:
                             return (v >= 0 && v <= 2) ? v : 0;
                         }();
                         const common_spec_xtree & xt = *slot.spec_xtree;
+                        const int mb_strict = xt.coupled ? 0 : xtree_mb_strict; // coupled trees accept by token id only
                         const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                         common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
                         llama_tokens pre;
@@ -16418,7 +16430,7 @@ private:
                                 [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
                                     const llama_token_data_array * pa = nullptr;
                                     const std::vector<llama_token> * alt_ptr = nullptr;
-                                    if (xtree_mb_strict == 1) {
+                                    if (mb_strict == 1) {
                                         alt_children.clear();
                                         const int32_t n_xt = xt.size();
                                         for (int32_t c = col + 1; c < n_xt; ++c) {
@@ -16431,7 +16443,7 @@ private:
                                     const llama_token y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
                                             slot.spec_tree1_b0 - off + col, q, d,
                                             [&](llama_token id) { return is_stop(id, pre); }, &pa,
-                                            alt_ptr, xtree_mb_strict);
+                                            alt_ptr, mb_strict);
                                     if (cal != nullptr && pa != nullptr) {
                                         common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);
                                         common_spec_xtree_observe_entropy(*cal, pa->data, pa->size);
@@ -16551,7 +16563,7 @@ private:
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                         synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
-                                : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                                : ((slot.spec_draft_q.empty() || common_sampler_id_match_only(slot.smpl.get()))
                                     ? (use_dev_accept
                                         ? common_sampler_sample_and_accept_dev(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
                                         : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop))
@@ -17405,7 +17417,7 @@ private:
         const common_spec_xtree * xt = common_speculative_get_xtree(spec.get(), slot.id);
         if (xt == nullptr || draft.empty() || slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
                 !slot.spec_replay_prefix.empty() || xt->chain != draft || xt->tree.tok.empty() || xt->tree.tok[0] != slot.sampled ||
-                slot.spec_draft_q.size() != draft.size()) {
+                (xt->coupled ? !slot.spec_draft_q.empty() : slot.spec_draft_q.size() != draft.size())) {
             return;
         }
         const int32_t max_cols = std::min<int32_t>({
@@ -17448,7 +17460,7 @@ private:
                 (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt))) {
             return;
         }
-        if (!common_sampler_pq_supported(slot.smpl.get()) || common_sampler_rtb_hash_enabled() ||
+        if (!common_sampler_pq_supported(slot.smpl.get()) || common_sampler_id_match_only(slot.smpl.get()) ||
                 !common_speculative_get_synth_probs(spec.get()).empty() ||
                 (!nano_ht && common_sampler_backend_verify_ready(slot.smpl.get())) ||
                 common_sampler_greedy_backend_ready(slot.smpl.get())) {

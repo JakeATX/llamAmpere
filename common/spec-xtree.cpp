@@ -1,5 +1,6 @@
 #include "spec-xtree.h"
 
+#include "sampling-hash.h"
 #include "spec-lattice.h"
 
 #include <algorithm>
@@ -89,6 +90,33 @@ const common_spec_xtree_cfg & common_spec_xtree_get_cfg() {
                 c.rowcost_hi = (n >= 2 && std::isfinite(hi) && hi >= 0.0f) ? hi : lo;
             }
         }
+        return c;
+    }();
+    return cfg;
+}
+
+// "a" for every depth bucket or "a,b,c,d"
+static void xtree_env_f4(const char * name, float (&v)[4]) {
+    const char * e = std::getenv(name);
+    float x[4];
+    const int n = e ? std::sscanf(e, "%f,%f,%f,%f", &x[0], &x[1], &x[2], &x[3]) : 0;
+    if ((n != 1 && n != 4) || !std::all_of(x, x + n, [](float f) { return std::isfinite(f); })) {
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        v[i] = x[n == 4 ? i : 0];
+    }
+}
+
+const common_spec_coupled_cfg & common_spec_coupled_get_cfg() {
+    static const common_spec_coupled_cfg cfg = [] {
+        common_spec_coupled_cfg c;
+        xtree_env_f4("LLAMA_SPEC_COUPLED_LOGIT", c.logit);
+        xtree_env_f4("LLAMA_SPEC_COUPLED_NOISE", c.noise);
+        xtree_env_f4("LLAMA_SPEC_COUPLED_OTHER", c.other);
+        c.nuc   = xtree_env_f("LLAMA_SPEC_COUPLED_NUC",   c.nuc,   0.0f,  1.0f);
+        c.nuc_w = xtree_env_f("LLAMA_SPEC_COUPLED_NUC_W", c.nuc_w, 0.01f, 100.0f);
+        c.sfx   = xtree_env_f("LLAMA_SPEC_COUPLED_SFX",   c.sfx,   0.0f,  1.9f);
         return c;
     }();
     return cfg;
@@ -475,6 +503,23 @@ llama_token common_spec_xtree_suffix::propose(const std::vector<llama_token> & t
 //
 // build
 //
+
+// whether the online cost model has measured this verify width
+static bool xtree_cost_seen(const common_lattice_cost & c, int32_t rows) {
+    for (size_t i = 0; i < c.pts.size(); ++i) {
+        if (c.pts[i].first == rows) {
+            return i < c.ema_count.size() && c.ema_count[i] > 0;
+        }
+    }
+    return false;
+}
+
+// position of the context depth on the ctx_lo..ctx_hi ramp, 0..1
+static double xtree_ctx_ramp(const common_spec_xtree_cfg & cfg, int64_t n_past) {
+    return cfg.ctx_hi > cfg.ctx_lo
+        ? std::min(1.0, std::max(0.0, (double) (n_past - cfg.ctx_lo) / (double) (cfg.ctx_hi - cfg.ctx_lo)))
+        : 0.0;
+}
 
 namespace {
 
@@ -863,15 +908,6 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         return e;
     };
     bool explored = false;
-    auto cost_seen = [&](int32_t rows_q) {
-        const auto & c = *prm.cost;
-        for (size_t i = 0; i < c.pts.size(); ++i) {
-            if (c.pts[i].first == rows_q) {
-                return i < c.ema_count.size() && c.ema_count[i] > 0;
-            }
-        }
-        return false;
-    };
     auto want_grow = [&](int32_t s_now) {
         if (s_now + cfg.row_step > cfg.max_rows || heap.empty()) {
             return false;
@@ -880,10 +916,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             const int32_t gi = std::min(2, s_now / cfg.row_step - 1);
             float thr = cfg.grow[std::max(0, gi)];
             if (gi <= 0) {
-                const double f = cfg.ctx_hi > cfg.ctx_lo
-                    ? std::min(1.0, std::max(0.0, (double) (prm.n_past - cfg.ctx_lo) / (double) (cfg.ctx_hi - cfg.ctx_lo)))
-                    : 0.0;
-                thr = (float) (cfg.grow[0] + f * (cfg.grow1_hi - cfg.grow[0]));
+                thr = (float) (cfg.grow[0] + xtree_ctx_ramp(cfg, prm.n_past) * (cfg.grow1_hi - cfg.grow[0]));
             }
             return heap.top().key > thr;
         }
@@ -897,13 +930,10 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         const double e  = est_tokens();
         const double c0 = (double) prm.cost->verify_ms(s_now) + draft_ms;
         double       c1 = (double) prm.cost->verify_ms(s_now + cfg.row_step) + draft_ms;
-        if (fitm && !cost_seen(s_now + cfg.row_step)) {
+        if (fitm && !xtree_cost_seen(*prm.cost, s_now + cfg.row_step)) {
             // a width the online model has not measured yet: the context-ramped cost per extra row (attention makes
             // every row dearer as the context grows), never below what the curve says
-            const double f = cfg.ctx_hi > cfg.ctx_lo
-                ? std::min(1.0, std::max(0.0, (double) (prm.n_past - cfg.ctx_lo) / (double) (cfg.ctx_hi - cfg.ctx_lo)))
-                : 0.0;
-            const double per_row = cfg.rowcost_lo + f * (cfg.rowcost_hi - cfg.rowcost_lo);
+            const double per_row = cfg.rowcost_lo + xtree_ctx_ramp(cfg, prm.n_past) * (cfg.rowcost_hi - cfg.rowcost_lo);
             c1 = std::max(c1, c0 + per_row * cfg.row_step);
         }
         const bool win = c0 > 0.0 && c1 > 0.0 && (e + gain) / c1 > (e / c0) * (1.0 + cfg.grow_margin);
@@ -1049,6 +1079,336 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
 }
 
 //
+// noise-coupled build
+//
+
+void common_spec_coupled_row(const float * row, int32_t k, int32_t pred, int32_t crow, const common_spec_xtree_params & prm,
+        llama_token sfx_tok, int32_t sfx_len, std::vector<common_spec_coupled_cand> & out) {
+    out.clear();
+    const auto & cc = common_spec_coupled_get_cfg();
+    const int b = common_spec_xtree_calib::bucket(crow);
+    std::vector<float> sc;
+    xtree_row_scores(row, k, pred, 1.0f, sc);
+    std::vector<int32_t> ord;
+    for (int32_t s = 0; s < k; ++s) {
+        if (std::isfinite(sc[s]) && row[s] >= 0.0f) {
+            ord.push_back(s);
+        }
+    }
+    std::stable_sort(ord.begin(), ord.end(), [&sc](int32_t x, int32_t y) { return sc[x] > sc[y]; });
+    if (ord.empty() && sfx_tok == LLAMA_TOKEN_NULL) {
+        return;
+    }
+    // log p of the listed candidates, and the edge of the request's nucleus on the drafter's own law: the middle between
+    // the last kept and the first cut score
+    double z = 0.0, zn = 0.0;
+    const double nt = std::isfinite(prm.nuc_temp) && prm.nuc_temp > 0.0f ? prm.nuc_temp : 1.0;
+    for (const int32_t s : ord) {
+        z  += std::exp((double) sc[s] - sc[ord[0]]);
+        zn += std::exp(((double) sc[s] - sc[ord[0]]) / nt);
+    }
+    size_t keep = 0;
+    for (double cum = 0.0; keep < ord.size(); ++keep) {
+        const double p = std::exp(((double) sc[ord[keep]] - sc[ord[0]]) / nt);
+        if (keep > 0 && ((prm.f_top_k > 0 && (int32_t) keep >= prm.f_top_k) || cum >= prm.f_top_p * zn || p < prm.f_min_p)) {
+            break;
+        }
+        cum += p;
+    }
+    const double edge = keep < ord.size() ? 0.5 * ((double) sc[ord[keep - 1]] + sc[ord[keep]]) : -INFINITY;
+
+    // the prompt-match token gets a share r of the row's mass, by match length
+    double r = 0.0;
+    if (sfx_tok != LLAMA_TOKEN_NULL && sfx_len > 0) {
+        r = std::min(0.95, (double) cc.sfx * (sfx_len <= 4 ? 0.15 : sfx_len <= 8 ? 0.3 : 0.5));
+    }
+    const double   temp = std::isfinite(prm.temp) && prm.temp > 0.0f ? prm.temp : 1.0;
+    const uint64_t n    = prm.noise_pos + (uint64_t) (crow - 1);
+    std::vector<double> v;
+    auto add = [&](llama_token id, int32_t slot, double p, double in, bool sfx) {
+        const double g    = rtb::hash_gumbel(prm.noise_seed, n, id);
+        const double damp = g > 0.0 ? 1.0 - cc.nuc * (1.0 - in) : 1.0;
+        v.push_back(cc.logit[b] * std::log(std::max(p, 1e-30)) + cc.noise[b] * temp * damp * g);
+        out.push_back({ id, slot, 0.0f, sfx });
+    };
+    bool listed = false;
+    for (const int32_t s : ord) {
+        const llama_token id = (llama_token) row[s];
+        const bool   sfx = r > 0.0 && id == sfx_tok;
+        const double in  = sfx || !std::isfinite(edge) ? 1.0 : 1.0 / (1.0 + std::exp((edge - sc[s]) / cc.nuc_w));
+        add(id, s, (1.0 - r) * std::exp((double) sc[s] - sc[ord[0]]) / z + (sfx ? r : 0.0), in, sfx);
+        listed = listed || sfx;
+    }
+    if (r > 0.0 && !listed) {
+        add(sfx_tok, -1, r, 1.0, true);
+    }
+    double vmax = cc.other[b];
+    for (const double x : v) {
+        vmax = std::max(vmax, x);
+    }
+    double zv = std::exp(cc.other[b] - vmax);
+    for (const double x : v) {
+        zv += std::exp(x - vmax);
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i].take = (float) (std::exp(v[i] - vmax) / zv);
+    }
+    std::sort(out.begin(), out.end(), [](const common_spec_coupled_cand & x, const common_spec_coupled_cand & y) {
+        return x.take > y.take || (x.take == y.take && x.id < y.id);
+    });
+}
+
+namespace {
+
+struct cnode {
+    llama_token tok;
+    int32_t     parent;
+    int32_t     depth;
+    int32_t     slot;
+    float       reach;
+    float       west;                          // take estimate before the online adapters
+    uint8_t     kind;
+    bool        scored  = false;
+    llama_token sfx_tok = LLAMA_TOKEN_NULL;
+    int32_t     sfx_len = 0;
+    std::vector<int32_t> kids;                 // best first
+    std::vector<common_spec_coupled_cand> opt; // best first
+    size_t      next = 0;                      // first option not queued yet
+};
+
+// nodes in the order they were added: parents first, and any prefix is itself a best-first tree
+struct coupled_grower {
+    const common_spec_xtree_lattice & lat;
+    const common_spec_xtree_params  & prm;
+    const common_spec_xtree_cfg     & cfg;
+    const int32_t max_depth;
+    std::vector<cnode> nodes;
+
+    coupled_grower(const common_spec_xtree_lattice & lat, llama_token anchor, const common_spec_xtree_params & prm)
+        : lat(lat), prm(prm), cfg(common_spec_xtree_get_cfg()),
+          max_depth(lat.data != nullptr && lat.k > 0 ? std::min(prm.max_depth, lat.n_pos) : 0) {
+        add(-1, { anchor, 0, 1.0f, false }, 1.0f);
+    }
+
+    const float * row_of(int32_t i) const { return lat.data + (size_t) i * lat.stride; }
+
+    // take chance of option j of node v after the online adapters
+    float take(int32_t v, size_t j) const {
+        const auto & o = nodes[v].opt[j];
+        const float  g = !prm.calib ? 1.0f : j == 0 ? prm.calib->beta(nodes[v].depth + 1) : prm.calib->gamma(o.sfx ? 1 : 0);
+        return std::min(0.98f, o.take * g);
+    }
+
+    int32_t add(int32_t parent, const common_spec_coupled_cand & c, float reach) {
+        const int32_t id = (int32_t) nodes.size();
+        cnode n;
+        n.tok    = c.id;
+        n.parent = parent;
+        n.depth  = parent < 0 ? 0 : nodes[parent].depth + 1;
+        n.slot   = c.slot;
+        n.reach  = reach;
+        n.west   = c.take;
+        n.kind   = (uint8_t) (parent < 0 ? XTREE_ANCHOR : nodes[parent].kids.empty() ? XTREE_DRAWN : c.sfx ? XTREE_SUFFIX : XTREE_FIXED);
+        if (n.depth < max_depth && !(parent >= 0 && prm.is_eog && prm.is_eog(n.tok))) {
+            if (cfg.suffix && prm.sfx) {
+                std::vector<llama_token> path = { n.tok };
+                for (int32_t u = parent; u >= 0; u = nodes[u].parent) {
+                    path.push_back(nodes[u].tok);
+                }
+                std::reverse(path.begin(), path.end());
+                n.sfx_tok = prm.sfx->propose(path, cfg.suffix_min, cfg.suffix_scan, n.sfx_len);
+            }
+            common_spec_coupled_row(row_of(n.depth + 1), lat.k, n.slot, n.depth + 1, prm, n.sfx_tok, n.sfx_len, n.opt);
+            n.scored = true;
+        }
+        if (parent >= 0) {
+            nodes[parent].kids.push_back(id);
+        }
+        nodes.push_back(std::move(n));
+        return id;
+    }
+
+    void grow(int32_t max_rows) {
+        struct item { float key; uint64_t seq; int32_t node; size_t opt; };
+        const auto worse = [](const item & a, const item & b) { return a.key < b.key || (a.key == b.key && a.seq > b.seq); };
+        std::priority_queue<item, std::vector<item>, decltype(worse)> heap(worse);
+        uint64_t seq = 0;
+        auto push_next = [&](int32_t v) {
+            auto & n = nodes[v];
+            const auto dup = [&](llama_token t) {
+                return std::any_of(n.kids.begin(), n.kids.end(), [&](int32_t c) { return nodes[c].tok == t; });
+            };
+            while (n.next < n.opt.size() && dup(n.opt[n.next].id)) {
+                n.next++;
+            }
+            if (n.next < n.opt.size()) {
+                // the best child goes first whatever the adapters say: it is the path the chain follows
+                float key = n.reach * take(v, n.next);
+                if (n.next > 0) {
+                    key = std::min(key, nodes[n.kids.back()].reach);
+                }
+                heap.push({ key, seq++, v, n.next++ });
+            }
+        };
+        push_next(0);
+        while (!heap.empty() && (int32_t) nodes.size() < max_rows) {
+            const item it = heap.top();
+            heap.pop();
+            const int32_t id = add(it.node, nodes[it.node].opt[it.opt], it.key);
+            push_next(it.node);
+            push_next(id);
+        }
+    }
+};
+
+// verify rows to open for the grown list: the block size with the most estimated tokens per ms
+int32_t coupled_pick_rows(const std::vector<cnode> & nodes, const common_spec_xtree_cfg & cfg, const common_spec_xtree_params & prm) {
+    const int32_t n = (int32_t) nodes.size();
+    int32_t last = cfg.min_rows;
+    while (last < n && last + cfg.row_step <= cfg.max_rows) {
+        last += cfg.row_step;
+    }
+    if (prm.cost == nullptr) {
+        return last;
+    }
+    const double per_row = cfg.rowcost_lo + xtree_ctx_ramp(cfg, prm.n_past) * (cfg.rowcost_hi - cfg.rowcost_lo);
+    int32_t best = cfg.min_rows;
+    double  best_rate = 0.0, ms = 0.0, e = 0.0;
+    int32_t i = 0;
+    for (int32_t s = cfg.min_rows; s <= last; s += cfg.row_step) {
+        for (; i < std::min(s, n); ++i) {
+            e += nodes[i].reach;
+        }
+        double c = prm.cost->verify_ms(s);
+        if (s > cfg.min_rows && !xtree_cost_seen(*prm.cost, s)) {
+            c = std::max(c, ms + per_row * cfg.row_step); // not measured yet: the context-ramped cost per extra row
+        }
+        ms = c;
+        const double rate = e / std::max(1e-6, c + prm.cost->draft_ms);
+        if (s == cfg.min_rows || rate > best_rate * (1.0 + cfg.grow_margin)) {
+            best      = s;
+            best_rate = rate;
+        }
+    }
+    if (cfg.explore > 0 && best < last && prm.round % (uint64_t) cfg.explore == (uint64_t) cfg.explore / 2) {
+        best += cfg.row_step; // scheduled: keeps the cost of the next width current
+    }
+    return best;
+}
+
+} // namespace
+
+common_spec_xtree common_spec_coupled_build(const common_spec_xtree_lattice & lat, llama_token anchor,
+        const common_spec_xtree_params & prm) {
+    common_spec_xtree xt;
+    coupled_grower g(lat, anchor, prm);
+    if (!g.nodes[0].scored || g.nodes[0].opt.empty()) {
+        return xt;
+    }
+    g.grow(g.cfg.max_rows);
+    auto & nodes = g.nodes;
+    const int32_t rows = coupled_pick_rows(nodes, g.cfg, prm);
+    if ((int32_t) nodes.size() > rows) {
+        nodes.resize((size_t) rows);
+        for (auto & v : nodes) {
+            v.kids.erase(std::remove_if(v.kids.begin(), v.kids.end(), [&](int32_t c) { return c >= rows; }), v.kids.end());
+        }
+    }
+    for (const auto & v : nodes) {
+        xt.exp_tokens += v.reach;
+    }
+    for (llama_token t = 0; g.cfg.pad && (int32_t) nodes.size() < rows; ++t) {
+        // distinct root children keep the batch at its block size
+        const auto & kids = nodes[0].kids;
+        if (std::none_of(kids.begin(), kids.end(), [&](int32_t c) { return nodes[c].tok == t; })) {
+            cnode n;
+            n.tok = t; n.parent = 0; n.depth = 1; n.slot = -1; n.reach = 0.0f; n.west = 0.0f; n.kind = XTREE_PAD;
+            nodes[0].kids.push_back((int32_t) nodes.size());
+            nodes.push_back(std::move(n));
+            xt.n_pad++;
+        }
+    }
+
+    // depth-first pre-order, best child first
+    const int32_t n = (int32_t) nodes.size();
+    std::vector<int32_t> col_of(nodes.size(), -1), order, st = { 0 };
+    while (!st.empty()) {
+        const int32_t v = st.back();
+        st.pop_back();
+        col_of[v] = (int32_t) order.size();
+        order.push_back(v);
+        st.insert(st.end(), nodes[v].kids.rbegin(), nodes[v].kids.rend());
+    }
+    auto & t = xt.tree;
+    t.tok.resize(n);
+    t.parent.resize(n);
+    t.depth.resize(n);
+    t.anc.resize(n);
+    t.path_k.assign(n, 0);
+    xt.drawn.assign(n, -1);
+    xt.q.assign(n, {});
+    xt.kind.resize(n);
+    xt.reach.resize(n);
+    xt.ahat.assign(n, 0.0f);
+    xt.west.resize(n);
+    xt.crow.assign(n, -1);
+    xt.cids.assign(n, {});
+    xt.cscore.assign(n, {});
+    xt.pslot.resize(n);
+    xt.sfx_tok.resize(n);
+    xt.sfx_len.resize(n);
+    for (int32_t c = 0; c < n; ++c) {
+        const cnode & v = nodes[order[c]];
+        t.tok[c]      = v.tok;
+        t.parent[c]   = v.parent < 0 ? -1 : col_of[v.parent];
+        t.depth[c]    = v.depth;
+        t.anc[c]      = (v.parent < 0 ? 0 : t.anc[t.parent[c]]) | (uint64_t(1) << c);
+        xt.kind[c]    = v.kind;
+        xt.reach[c]   = v.reach;
+        xt.west[c]    = v.west;
+        xt.pslot[c]   = (int16_t) v.slot;
+        xt.sfx_tok[c] = v.sfx_tok;
+        xt.sfx_len[c] = (int16_t) v.sfx_len;
+        if (!v.kids.empty()) {
+            xt.drawn[c] = col_of[v.kids[0]];
+            xt.ahat[c]  = nodes[v.kids[0]].west;
+        }
+        if (v.scored) {
+            const float * r = g.row_of(v.depth + 1);
+            xt.crow[c] = v.depth + 1;
+            xt.cids[c].assign(r, r + lat.k);
+            xtree_row_scores(r, lat.k, v.slot, 1.0f, xt.cscore[c]);
+        }
+    }
+    t.path_k[0] = -1;
+    for (int32_t c = xt.drawn[0]; c >= 0; c = xt.drawn[c]) {
+        t.path_k[c] = -1;
+        xt.chain.push_back(t.tok[c]);
+    }
+    xt.coupled       = true;
+    xt.n_rows_opened = rows;
+    xt.n_past  = prm.n_past;
+    xt.ent_ema = prm.ent_ema;
+    xt.temp    = prm.temp;
+    xt.f_top_k = prm.f_top_k;
+    xt.f_top_p = prm.f_top_p;
+    xt.f_min_p = prm.f_min_p;
+    return xt;
+}
+
+void common_spec_coupled_chain(const common_spec_xtree_lattice & lat, llama_token anchor, const common_spec_xtree_params & prm,
+        std::vector<llama_token> & out, std::vector<float> & take) {
+    take.clear();
+    coupled_grower g(lat, anchor, prm);
+    for (int32_t v = 0; !g.nodes[v].opt.empty(); ) {
+        const auto c = g.nodes[v].opt[0];
+        out.push_back(c.id);
+        take.push_back(c.take);
+        v = g.add(v, c, g.nodes[v].reach * c.take);
+    }
+}
+
+//
 // walk
 //
 
@@ -1066,8 +1426,8 @@ common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & x
         const llama_token d = q ? xt.tree.tok[dc] : LLAMA_TOKEN_NULL;
         const llama_token y = emit(col, q, d);
         r.tokens.push_back(y);
-        if (q) {
-            (y == d ? r.n_drawn_acc : r.n_drawn_rej)++;
+        if (q || (xt.coupled && dc >= 0)) {
+            (y == xt.tree.tok[dc] ? r.n_drawn_acc : r.n_drawn_rej)++;
         }
         if (stop && stop(y)) {
             r.stopped = true;
@@ -1205,6 +1565,12 @@ void common_spec_xtree_observe_walk(common_spec_xtree_calib & cal, const common_
         if (pc < 0 || pc >= n || xt.reach[pc] <= 0.0f) {
             continue;
         }
+        if (xt.coupled && xt.drawn[pc] >= 0) {
+            const int b = common_spec_xtree_calib::bucket(xt.crow[pc]);
+            cal.w_a[b]   = cal.w_a[b] * cal.decay + 1.0;
+            cal.a_obs[b] = cal.a_obs[b] * cal.decay + (w.tokens[i] == xt.tree.tok[xt.drawn[pc]] ? 1.0 : 0.0);
+            cal.a_est[b] = cal.a_est[b] * cal.decay + xt.ahat[pc];
+        }
         for (int32_t c = pc + 1; c < n; ++c) {
             if (xt.tree.parent[c] != pc || xt.drawn[pc] == c || (xt.kind[c] != XTREE_FIXED && xt.kind[c] != XTREE_SUFFIX)) {
                 continue;
@@ -1212,7 +1578,7 @@ void common_spec_xtree_observe_walk(common_spec_xtree_calib & cal, const common_
             const int k = xt.kind[c] == XTREE_FIXED ? 0 : 1;
             cal.g_w[k]   = cal.g_w[k] * cal.decay + 1.0;
             cal.g_obs[k] = cal.g_obs[k] * cal.decay + (w.tokens[i] == xt.tree.tok[c] ? 1.0 : 0.0);
-            const float est = common_spec_xtree_get_cfg().fit ? xt.west[c] : std::min(1.0f, xt.reach[c] / xt.reach[pc]);
+            const float est = xt.coupled || common_spec_xtree_get_cfg().fit ? xt.west[c] : std::min(1.0f, xt.reach[c] / xt.reach[pc]);
             cal.g_est[k] = cal.g_est[k] * cal.decay + est;
         }
     }

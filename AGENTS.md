@@ -75,6 +75,7 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AIT5V_GLU`       | `1`     | fuses dense AIT5V {ffn_gate, ffn_up, GLU} at N=1..16 into one launch (SWIGLU, GEGLU, SWIGLU_OAI, SWIGLU_CLAMP); `0` or legacy disables |
 | `GGML_CUDA_AIT5V_GROUP`     | `1`     | AIT5V matmuls that read one activation (q/k/v) share one prep and, at N<=16, one launch; bit-exact; `0` or legacy disables |
 | `GGML_CUDA_AIT5V_EF`        | `1`     | single AIT5V matmuls at N<=16 use the `L2::evict_first` weight-streaming launch; bit-exact; `0` or legacy disables |
+| `LLAMA_SPEC_COUPLED_GUMBEL` | `0`     | `1` keys the target's draw at temp > 0 by (seed, output index, token id) and lets the DFlash 2 drafter score its lattice with the same noise: drafts (chain, or the exact tree with `--spec-tree`) are verified by token id, so the output is the one plain decoding with the same seed and flag gives; score knobs `LLAMA_SPEC_COUPLED_LOGIT/_NOISE/_OTHER` (one value or four by depth 1, 2, 3-4, 5+), `_NUC`, `_NUC_W`, `_SFX` (`common/spec-xtree.h`) |
 
 ### Test gates (all must pass before touching quant/backend code)
 

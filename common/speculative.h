@@ -176,6 +176,12 @@ struct common_speculative_draft_params {
     // draft length produced earlier in this round (e.g. hybrid n-gram / copy-first) before neural drafting
     int32_t round_draft_len = 0;
 
+    // LLAMA_SPEC_COUPLED_GUMBEL=1: seed and counter of the target's next keyed draw, read from the live sampler every round
+    // (the first drafted token is drawn with noise_pos). Drafts are then verified by token id only.
+    bool     coupled    = false;
+    uint64_t noise_seed = 0;
+    uint64_t noise_pos  = 0;
+
     void apply_mtp_min(int32_t minimum, bool batch_draft, bool head_confidence) const {
         // fork: dropping a sampled prefix based on a later confidence stop would bias rejection sampling.
         if ((batch_draft || head_confidence) && result_q && !result_q->empty() && !result_q->front().empty()) {

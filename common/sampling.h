@@ -94,6 +94,21 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // LLAMA_RTB_HASHSAMPLE=1 test mode: the final draw is keyed by (seed, output index, token id) (sampling-hash.h)
 bool common_sampler_rtb_hash_enabled();
 
+// LLAMA_SPEC_COUPLED_GUMBEL=1 (default 0): noise-coupled speculation. The target draws argmax(logit / temp + G(seed, n, id))
+// over the candidates its chain keeps (ties: lowest id), the drafter scores its candidates with the same G, and drafts are
+// verified by token id, so the output is the one plain decoding with the same seed gives. Requests without a seed get a random one.
+bool common_sampler_coupled_gumbel_enabled();
+
+// the keyed final sampler (counter starts at 0 and counts accepted tokens)
+struct llama_sampler * common_sampler_init_keyed_dist(uint64_t seed);
+
+// seed and counter of the next draw, read from the live chain; false when the chain does not end in the keyed sampler
+bool common_sampler_chain_keyed_state(const struct llama_sampler * chain, uint64_t & seed, uint64_t & n);
+bool common_sampler_get_keyed_state(const struct common_sampler * gsmpl, uint64_t & seed, uint64_t & n);
+
+// true when drafts must be verified by token id even if the drafter reported its q (keyed draws have no p/q rule)
+bool common_sampler_id_match_only(const struct common_sampler * gsmpl);
+
 bool common_sampler_supports_greedy_backend(const common_params_sampling & params);
 
 // the bias set that chain applies in front of its argmax: the request's logit_bias followed by the model's
