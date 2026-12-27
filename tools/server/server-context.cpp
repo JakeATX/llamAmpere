@@ -632,6 +632,13 @@ static bool server_gdn_fold_ahead() {
     return v;
 }
 
+// LLAMA_SPEC_WIDE_KEEP=1 (default off): a round with more draft tokens than the recurrent rollback snapshots keeps the
+// state from before the round on the card (llama_rs_keep_next) instead of saving it to host memory
+static bool server_spec_wide_keep() {
+    static const bool v = common_speculative_copy_params::env_int("LLAMA_SPEC_WIDE_KEEP", 0, 0, 1) != 0;
+    return v;
+}
+
 static bool server_copy_inplace() {
     static const bool v = common_speculative_copy_params::env_int("LLAMA_SPEC_COPY_INPLACE", 1, 0, 1) != 0;
     return v;
@@ -1880,7 +1887,8 @@ struct server_slot {
     bool spec_is_replay = false;
     uint64_t spec_verify_token = 0; // Blocker #5: explicit MoE verify transaction generation token (0 = none)
     int32_t spec_n_draft_req = 0; // this round's requested draft depth (adaptive / cost pick); 0 = none set
-    bool spec_round_kb  = false; // copy mode: this wide round keeps its pre-round state plane on the card (no checkpoint)
+    bool spec_round_kb  = false; // this wide round keeps its pre-round state plane on the card (no checkpoint)
+    bool spec_round_kn  = false; // the same through llama_rs_keep_next(): armed at the decode, or saved there after all
     common_sampler_ptr spec_smpl_after_verify;
     llama_token spec_replay_token = LLAMA_TOKEN_NULL;
     // [#250] PARSAMPLE (LLAMA_SERVER_PAR_SAMPLE): this pass's sampler result, made by the pool before the slot loops
@@ -3441,10 +3449,8 @@ struct server_slot {
                         spec_save_reused, spec_inplace_rounds, spec_replay_prefix_n);
             }
             if (spec_wide_rounds > 0) {
-                // the fused GDN snapshot write needs min(n, K) rows; a keep-base round writes K - 1 (by the code, not a runtime probe)
-                SLT_INF(*this, " keep-base rounds = %lu / wide rounds = %lu, keep-base memory = %s, fused snapshot write = %s\n",
-                        spec_kb_rounds, spec_wide_rounds, llama_n_rs_keep_base() > 0 ? "on" : "off",
-                        spec_kb_rounds > 0 ? "no (keep-base rounds)" : "yes");
+                SLT_INF(*this, " wide rounds = %" PRIu64 ", of them with the state before the round kept on the card = %" PRIu64 "\n",
+                        spec_wide_rounds, spec_kb_rounds);
             }
             if (spec_adapt.active()) {
                 SLT_INF(*this, " adaptive depth (BL6a) = %s\n", spec_adapt.summary().c_str());
@@ -13153,6 +13159,10 @@ private:
         // make checkpoints if needed
         {
             LLAMA_HOSTPROF_SCOPE("srv.ckpt");
+            for (auto & s : slots) {
+                s.spec_round_kb = false;
+                s.spec_round_kn = false;
+            }
             iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
@@ -13195,10 +13205,16 @@ private:
 
                 // copy mode: the memory keeps the pre-round plane of this verify batch (one slot, draft + sampled token
                 // in one ubatch), so a reject deeper than the tail rolls the whole batch back in place and replays
-                const bool keep_base = use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                const bool keep_copy = use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                     spec_copy_wide() && server_copy_inplace() &&
                     slot.spec_replay_prefix.empty() &&
                     draft.size() + 1 <= llama_n_rs_keep_base();
+                // any other wide round of a single writer: the same, asked for at the decode (server_spec_wide_keep)
+                slot.spec_round_kn = !keep_copy && use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                    server_spec_wide_keep() && !spec_copy_wide() && generating.size() == 1 && split_ovl_window <= 0 &&
+                    spec_tree_n == 0 && !spec_tree1seq && !spec_q4s_tree && !spec_leaf_on && slot.spec_replay_prefix.empty() &&
+                    draft.size() + 1 <= llama_rs_keep_next_max(ctx_tgt);
+                const bool keep_base = keep_copy || slot.spec_round_kn;
                 // A draft context (MTP) keeps its own handling: its checkpoint below when it needs one, load_dft on
                 // the restore path, and the seq_rm above at the next round.
                 slot.spec_round_kb = keep_base;
@@ -15642,6 +15658,26 @@ private:
                         llama_moe_cache_verify(ctx_tgt, rows.front() - off, (int32_t) rows.size(), 0);
                     }
                 }
+                bool keep_next_armed = false;
+                for (auto & slot : slots) {
+                    const auto & rows = slot.spec_i_batch;
+                    if (!slot.spec_round_kn || slot.state != SLOT_STATE_GENERATING || rows.empty() || rows.front() < off || rows.front() >= off + n_view) {
+                        continue;
+                    }
+                    // the round must be the whole decode; otherwise (other rows joined, or a retry in smaller pieces) save the
+                    // state now: this is the first decode that touches it
+                    if (rows.front() == off && (int32_t) rows.size() == n_view && llama_rs_keep_next(ctx_tgt, (uint32_t) n_view)) {
+                        keep_next_armed = true;
+                    } else {
+                        slot.spec_round_kn = false;
+                        slot.spec_round_kb = false;
+                        slot.spec_kb_rounds   -= 1;
+                        slot.spec_save_rounds += 1;
+                        slot.spec_ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        slot.spec_ckpt_tgt_n_tokens = slot.spec_ckpt.n_tokens;
+                        slot.spec_ckpt_tgt_pos_max  = slot.spec_ckpt.pos_max;
+                    }
+                }
                 bool draft_ahead_armed = false;
                 if (spec && ctx_dft && common_speculative_draft_ahead_enabled(spec.get()) &&
                         batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ovl_win && !ckpt_armed && !handoff_on &&
@@ -15696,6 +15732,9 @@ private:
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (keep_next_armed) {
+                    llama_rs_keep_next(ctx_tgt, 0);
+                }
                 if (dft_swa()) {
                     llama_state_seq_flush(ctx_dft); // [CKPTASYNC] the drafter's window lands while the GPU runs this batch
                 }
@@ -17338,7 +17377,7 @@ private:
                 // width, so a reject of up to n_rs_seq tokens is rolled back in place like a narrow draft. Not on a
                 // replay pass (nothing is rejected there) and not when the draft context would need its checkpoint.
                 if (n_rollback > 0 && use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
-                        spec_copy_wide() && server_copy_inplace() && !slot.spec_is_replay &&
+                        ((spec_copy_wide() && server_copy_inplace()) || slot.spec_round_kn) && !slot.spec_is_replay &&
                         n_rollback + (slot.spec_round_kb ? 1 : 0) <= llama_n_rs_seq(ctx_tgt) &&
                         (slot.ctx_dft == nullptr || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                          n_draft <= llama_n_rs_seq(slot.ctx_dft))) {
@@ -17401,6 +17440,7 @@ private:
                             GGML_ABORT("failed to remove sequence %d (keep-base rollback refused)\n", slot.id);
                         }
                         slot.spec_round_kb = false;
+                        slot.spec_round_kn = false;
 
                         slot.prompt.tokens.keep_first(ckpt_n_tokens);
                         GGML_ASSERT(smpl_save);
