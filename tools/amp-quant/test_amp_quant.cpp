@@ -4076,10 +4076,11 @@ static void test_protect_early_moe_decoupling() {
     AMP_CHECK((np_deep_d / 15.0) > (np_early_g / 8.0),
               "--no-probe prior allocates higher bpw to L20..L34 ffn_down_exps than blk.0..7 gate/up experts");
 
-    // At 4.6 balanced46, blk.0..7 routed MoE experts stay decoupled (allowing >= 3.0) while shifting more bits to L20..L34;
-    // --protect-early-moe still restores blk.0..7 >= 4.0 floor, and protect_final exempts final-2 routed MoE experts.
+    // At 4.5 bpw (accounting for 5.03125 bpw AIT5V_U2_512 savings on deep layers), blk.0..7 routed MoE experts stay
+    // decoupled (<4.0, >=3.0) while shifting more bits to L20..L34; --protect-early-moe restores blk.0..7 >= 4.0 floor,
+    // and protect_final exempts final-2 routed MoE experts.
     amp::AmpAllocOptions o_hi = o_dec;
-    o_hi.target_bpw = 4.6;
+    o_hi.target_bpw = 4.5;
     const auto r_hi = amp::amp_allocate_mixed_precision(tm, nullptr, &pm, o_hi);
     amp::AmpAllocOptions o_hi_old = o_hi;
     o_hi_old.protect_early_moe = true;
@@ -4087,7 +4088,7 @@ static void test_protect_early_moe_decoupling() {
     const double hi_early_b = amp::amp_format_eff_bpw(r_hi.target_types.at("blk.0.ffn_gate_exps.weight"));
     AMP_CHECK(r_hi.ok && r_hi_old.ok && hi_early_b >= 3.0 && hi_early_b < 4.0 &&
               amp::amp_format_eff_bpw(r_hi_old.target_types.at("blk.0.ffn_gate_exps.weight")) >= 4.0,
-              "at 4.6 bpw, blk.0..7 routed MoE experts stay decoupled (<4.0, >=3.0) unless --protect-early-moe");
+              "at 4.5 bpw, blk.0..7 routed MoE experts stay decoupled (<4.0, >=3.0) unless --protect-early-moe");
     double hi_deep = 0.0, hi_old_deep = 0.0;
     for (int L = 20; L <= 33; ++L) {
         const std::string p = "blk." + std::to_string(L) + ".";
@@ -6592,7 +6593,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
             if (fs::exists(q_exe)) {
                 const fs::path f_stud_ple = work / "student_ple.gguf";
                 const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_gemma_ple.string() + "\" -o \"" + f_stud_ple.string() +
-                    "\" --bpw 6.5 --always-on-ai8h --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
+                    "\" --bpw 8.0 --always-on-ai8h --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
                     (work / "qstud_ple.log").string() + "\" 2>&1";
                 AMP_CHECK(run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud_ple), "quantized student_ple ok");
 
@@ -9474,17 +9475,27 @@ static void test_hilo_alloc_and_floor_meter() {
         AMP_CHECK(amp::amp_hilo_exact_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 512, 50, 8, 1, false) == 0 &&
                   amp::amp_hilo_exact_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 512, 50, 64, 1, false) == 0,
                   "misaligned or degenerate splits are rejected");
-        const std::vector<amp::AmpGlobalRung> rungs = { { GGML_TYPE_Q4_0, 4.5, amp::amp_floor_rel_mse(GGML_TYPE_Q4_0) },
-                                                        { GGML_TYPE_Q8_0, 8.5, amp::amp_floor_rel_mse(GGML_TYPE_Q8_0) } };
+        const std::vector<amp::AmpGlobalRung> rungs_nogpu = { { GGML_TYPE_Q4_0, 4.5, amp::amp_floor_rel_mse(GGML_TYPE_Q4_0) },
+                                                              { GGML_TYPE_Q8_0, 8.5, amp::amp_floor_rel_mse(GGML_TYPE_Q8_0) } };
+        {
+            const amp::AmpGlobalUnit u_ng = dense_unit("output.weight", 512, 50, rungs_nogpu);
+            amp::AmpGlobalAllocOptions o_ng = base;
+            o_ng.enable_hilo = true;
+            o_ng.budget_bytes = 23000;
+            const auto r_ng = amp::amp_solve_global_lagrangian({ u_ng }, o_ng);
+            AMP_CHECK(r_ng.ok && !r_ng.choices[0].is_hilo, "non-GPU HiLo rungs (Q8_0/Q4_0) are filtered out to prevent CPU fallback");
+        }
+        const std::vector<amp::AmpGlobalRung> rungs = { { GGML_TYPE_AIT4_U2_512, 4.03125, amp::amp_floor_rel_mse(GGML_TYPE_AIT4_U2_512) },
+                                                        { GGML_TYPE_AI65NL,      6.6250,  amp::amp_floor_rel_mse(GGML_TYPE_AI65NL) } };
         const amp::AmpGlobalUnit u = dense_unit("output.weight", 512, 50, rungs);
         amp::AmpGlobalAllocOptions o = base;
         o.enable_hilo = true;
-        o.budget_bytes = 23000;
+        o.budget_bytes = 20000;
         const auto r = amp::amp_solve_global_lagrangian({ u }, o);
         const bool ok = r.ok && r.choices[0].is_hilo && r.choices[0].m_hi + r.choices[0].m_lo == 64 &&
-                        r.choices[0].type_hi == GGML_TYPE_Q8_0 && r.choices[0].type_lo == GGML_TYPE_Q4_0 &&
-                        r.choices[0].bytes == amp::amp_hilo_exact_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 512, 50, r.choices[0].m_hi, 1, false) &&
-                        r.used_bytes <= 23000u;
+                        r.choices[0].type_hi == GGML_TYPE_AI65NL && r.choices[0].type_lo == GGML_TYPE_AIT4_U2_512 &&
+                        r.choices[0].bytes == amp::amp_hilo_exact_bytes(GGML_TYPE_AI65NL, GGML_TYPE_AIT4_U2_512, 512, 50, r.choices[0].m_hi, 1, false) &&
+                        r.used_bytes <= 20000u;
         AMP_CHECK(ok, "M=50 head: HiLo choice packs 64 rows and prices the padding");
         printf("  [PASS] odd-row HiLo (M=50 -> %s, %llu B)\n", r.ok ? amp::amp_hilo_choice_str(r.choices[0]).c_str() : "?",
                r.ok ? (unsigned long long) r.used_bytes : 0ULL);
@@ -10229,7 +10240,8 @@ static void test_nextgen_v5_alloc_and_guards() {
         std::vector<uint8_t> enc(nb, 0u);
         ai4_v3_encode_opts eopts;
         eopts.use_ldlq = false;
-        CHECK_TRUE(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT5V_U2_512, W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb));
+        eopts.refine_passes = 1;
+        CHECK_TRUE(ait5v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb, 256, 1));
         std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
         CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc.data(), K, 0, deq.data()));
         double mse = 0.0, pow_w = 0.0;
@@ -10353,7 +10365,8 @@ static void test_nextgen_v5_alloc_and_guards() {
         std::vector<uint8_t> enc(nb, 0u);
         ai4_v3_encode_opts eopts;
         eopts.use_ldlq = false;
-        CHECK_TRUE(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT4V_U2_512, W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb));
+        eopts.refine_passes = 1;
+        CHECK_TRUE(ait4v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb, 64, 1));
         CHECK_TRUE(ggml_validate_row_data(GGML_TYPE_AIT4V_U2_512, enc.data(), nb));
         std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
         CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc.data(), K, 0, deq.data()));

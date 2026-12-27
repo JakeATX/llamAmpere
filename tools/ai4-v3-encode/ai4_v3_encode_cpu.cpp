@@ -3458,14 +3458,16 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (need == 0 || dst_nbytes != need) return false;
 
     if (type == GGML_TYPE_AIT5V_U2_512) {
-        int keep   = 1024;
+        const bool fast_cpu = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = fast_cpu ? 16 : 1024;
         int starts = (opts.refine_passes >= 2) ? 2 : 1;
         if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
         if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
     }
     if (type == GGML_TYPE_AIT4V_U2_512) {
-        int keep   = 1024;
+        const bool fast_cpu = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = fast_cpu ? 16 : 1024;
         int starts = (opts.refine_passes >= 2) ? 2 : 1;
         if (const char * ek = std::getenv("AMP_AIT4V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
         if (const char * es = std::getenv("AMP_AIT4V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
