@@ -10005,12 +10005,17 @@ private:
 
     // [SJLAZY] LLAMA_CKPT_SJ_LAZY=1 (default off until measured): an exact checkpoint saves the recurrent state and the
     // seal state; the open rows stay in the ring until they are about to be overwritten or the checkpoint leaves the slot
-    static bool ckpt_sj_lazy_on() {
-        static const bool on = [] {
+    // =2: the checkpoints at the same places, but the open rows copied at once (the control for the row store in tests)
+    static int ckpt_sj_lazy_mode() {
+        static const int mode = [] {
             const char * e = getenv("LLAMA_CKPT_SJ_LAZY");
-            return e && atoi(e) != 0;
+            return e ? atoi(e) : 0;
         }();
-        return on;
+        return mode;
+    }
+
+    static bool ckpt_sj_lazy_on() {
+        return ckpt_sj_lazy_mode() == 1;
     }
 
     static bool ckpt_sj_one_on() {
@@ -13739,7 +13744,7 @@ private:
                     // [SJLAZY] an exact checkpoint that leaves its rows on the card costs about what one of an F16 cache
                     // does, so they go where F16 puts them. Not where a layer-major prompt streams experts: there every
                     // batch end costs a pass over them, and the checkpoints inside a call need the grid
-                    const bool sj_plan = sj_align && !sj_exact && params_base.sj_kvarn_bits_k > 0 && ckpt_sj_lazy_on() &&
+                    const bool sj_plan = sj_align && !sj_exact && params_base.sj_kvarn_bits_k > 0 && ckpt_sj_lazy_mode() != 0 &&
                             !llama_context_nano_b1_eligible(ctx_tgt) &&
                             (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
