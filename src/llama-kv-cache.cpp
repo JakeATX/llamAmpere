@@ -1315,7 +1315,8 @@ llama_kv_cache::llama_kv_cache(
                         ? (128ll * MiB)
                         : ((int64_t(dtotal) >= 16384ll * MiB) ? (1024ll * MiB) : (768ll * MiB));
                 // the fixed 2 GiB hold a measured compute buffer (and drafter) of up to 1.5 GiB; a larger one keeps 512 MiB beside it
-                const int64_t compute_min = count_beside && !ctxs_bufs.no_alloc && llama_kv_tier_compute() > 0 ? int64_t(llama_kv_tier_compute()) + 512ll*MiB : 0;
+                // (not for the cache of a drafter: by then both are in place)
+                const int64_t compute_min = count_beside && !sj_kvarn.draft && !ctxs_bufs.no_alloc && llama_kv_tier_compute() > 0 ? int64_t(llama_kv_tier_compute()) + 512ll*MiB : 0;
                 const int64_t compute_slack = std::max(base_slack, compute_min - hard_res) + (sj_kvarn.draft ? 0ll : mmproj_bytes);
                 if (llama_kv_tier_auto_needs_tier(kv_b, free_after_w, hard_res, compute_slack, has_sub_ctx_ceiling)) {
                     kv_tier_auto_engage = true;

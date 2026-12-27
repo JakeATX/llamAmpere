@@ -1960,6 +1960,12 @@ static void common_fit_rethrow_if_missing_ple(common_params_fit_status status, c
 
 static std::string common_sjkv_heads_veto(const common_params & params); // fork (SJKVG4), below
 
+// A probe answers a question and its placement is not used: what it measures for --kv-tier auto must not stand beside that of the fit that is
+struct common_fit_probe_compute {
+    const size_t had = llama_kv_tier_compute();
+    ~common_fit_probe_compute() { llama_kv_tier_set_compute(had); }
+};
+
 struct common_fit_draft_extra_state {
     bool                            active = false;
     common_params                   params_dft;
@@ -2061,6 +2067,7 @@ static bool common_fit_off_probe_gpu_resident(
         const llama_model_params & mparams_in,
         const llama_context_params & cparams_in) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    const common_fit_probe_compute compute_guard;
     if (mparams_in.no_alloc || mparams_in.vocab_only ||
             !common_get_env("LLAMA_MOE_ARENA").empty() ||
             common_get_env("LLAMA_MOEPLACE") == "0" ||
@@ -2151,6 +2158,7 @@ static bool common_fit_probe_auto_dflash2(
         const llama_context_params & cparams_in,
         bool target_gpu_resident) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    const common_fit_probe_compute compute_guard;
     common_params p_probe = params_in;
     p_probe.fit_params = true;
     p_probe.n_cpu_moe_auto = false;
@@ -2431,6 +2439,7 @@ bool common_fit_probe_single_gpu_replica(const common_params & params_in) {
         const common_fit_env_snapshot & snap;
         ~env_restore_guard() { snap.restore(); }
     } env_guard { env_snap };
+    const common_fit_probe_compute compute_guard;
 
     common_params p_probe = params_in;
     p_probe.fit_params     = true;
