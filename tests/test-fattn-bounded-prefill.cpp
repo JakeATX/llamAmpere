@@ -19,6 +19,8 @@
 //   tolerance 8,192 KV / 128 Q, the same pairs, GQA 6 and 4, plus a sinks case. The f16 copies are 32 MiB, so
 //             budgets 1/20/27 give 1/2/3 KV heads per group, and 256/272/410 fit the full copies (plan off, output
 //             identical). f64 reference on every 4th query row plus the last.
+//   streams   the same sizes with a cache per user (ne[3] 4 and 2, each user with a mask of its own), 4 KV heads and 1.
+//             The f16 copies of all users count against the budget, the groups are taken user by user.
 //   excluded  ALiBi (max_bias 8), D 128, and a single KV head (8,192 / 128). Gate: identical to "off".
 // Gates for every bounded case. The bounded route runs the unbounded kernel once per group with fewer KV heads, so only
 // the grid differs. Whether that changes the summation order is decided by mma_grid() below, which mirrors the
@@ -36,6 +38,7 @@
 // Graph arms (CUDA graphs on): the same 8,192 / 128 q8_0 graph computed 4 times. With the env 0 (off), and unset (the
 // 256 MiB default, which the 32 MiB f16 copies fit), the output must equal arm "off" (eager) byte for byte; with
 // budget 1 (bounded) the comparison is reported.
+// An argument picks the cases whose name contains it (the graph arms need the first tolerance case and are left out then).
 // Needs a GPU backend; skips (exit 0) without one, and on Windows (no fork).
 
 #include "ggml.h"
@@ -75,6 +78,7 @@ struct case_def {
     bool      sinks;
     float     max_bias;
     const char * what;
+    int64_t   streams = 1; // users with a cache of their own (ne[3])
 };
 
 static std::vector<case_def> make_cases() {
@@ -92,6 +96,9 @@ static std::vector<case_def> make_cases() {
         }
     }
     c.push_back({ KIND_TOLERANCE, GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0, 256, 8192, 128, 24, 4, true, 0.0f, "tolerance+sinks" });
+    c.push_back({ KIND_TOLERANCE, GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0, 256, 8192, 128, 24, 4, false, 0.0f, "streams", 4 });
+    c.push_back({ KIND_TOLERANCE, GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0,     256, 8192, 128, 24, 4, true,  0.0f, "streams+sinks", 2 });
+    c.push_back({ KIND_TOLERANCE, GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0, 256, 8192, 128,  6, 1, false, 0.0f, "streams:1kvhead", 4 });
     c.push_back({ KIND_EXCLUDED, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 8192, 128, 24, 4, false, 8.0f, "excluded:alibi" });
     c.push_back({ KIND_EXCLUDED, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 128, 8192, 128, 16, 4, false, 0.0f, "excluded:D128" });
     c.push_back({ KIND_EXCLUDED, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 8192, 128,  6, 1, false, 0.0f, "excluded:1kvhead" });
@@ -100,13 +107,13 @@ static std::vector<case_def> make_cases() {
 
 // the plan's decision, re-derived here from the documented rule (not from the library)
 static int expected_heads(const case_def & c, size_t budget_mib) {
-    if (budget_mib == 0 || c.D != 256 || c.max_bias != 0.0f || c.n_head_kv < 2 || c.n_q <= 8) {
+    if (budget_mib == 0 || c.D != 256 || c.max_bias != 0.0f || c.n_head_kv*c.streams < 2 || c.n_q <= 8) {
         return 0;
     }
     const size_t budget = budget_mib << 20;
     const size_t kv     = size_t(c.n_kv) * 256 * 2;
     const size_t out    = size_t(c.n_q) * size_t(c.n_head / c.n_head_kv) * 256 * 4;
-    const size_t full   = 2 * kv * size_t(c.n_head_kv);
+    const size_t full   = 2 * kv * size_t(c.n_head_kv * c.streams);
     const size_t floor1 = 2 * kv + out;
     if (full <= budget || floor1 >= full) {
         return 0;
@@ -162,7 +169,7 @@ static grid_info mma_grid(const case_def & c, int64_t kv_heads, int n_sm) {
 // true when the unbounded launch and every group launch (groups of h KV heads, the last one possibly smaller) run
 // without stream-k; `desc` gets the tile counts, "/sk<blocks>" marks a stream-k launch
 static bool same_order(const case_def & c, int h, int n_sm, std::string & desc) {
-    const grid_info u = mma_grid(c, c.n_head_kv, n_sm);
+    const grid_info u = mma_grid(c, c.n_head_kv*c.streams, n_sm);
     if (!u.known) {
         desc = " order=unknown";
         return false;
@@ -192,6 +199,7 @@ struct case_data {
     const std::vector<uint8_t> * v = nullptr;
     const std::vector<ggml_fp16_t> * m = nullptr; // [n_kv, n_q]
     std::vector<float>         s;  // sinks [n_head]
+    // rows count through all users: user = row / n_q
     // f64 reference on the subset rows (tolerance cases): ref[(row_index*n_head + h)*D + d]
     std::vector<int64_t>       ref_rows;
     std::vector<double>        ref;
@@ -234,19 +242,20 @@ static const std::vector<uint8_t> & get_kv(ggml_type type, int64_t D, int64_t n_
     return out;
 }
 
-static const std::vector<ggml_fp16_t> & get_mask(int64_t n_kv, int64_t n_q) {
-    const std::string key = std::to_string(n_kv) + "/" + std::to_string(n_q);
+static const std::vector<ggml_fp16_t> & get_mask(int64_t n_kv, int64_t n_q, int64_t streams) {
+    const std::string key = std::to_string(n_kv) + "/" + std::to_string(n_q) + "/" + std::to_string(streams);
     auto it = g_mask_store.find(key);
     if (it != g_mask_store.end()) {
         return it->second;
     }
     std::vector<ggml_fp16_t> & m = g_mask_store[key];
-    m.resize(size_t(n_kv) * size_t(n_q));
+    m.resize(size_t(n_kv) * size_t(n_q) * size_t(streams));
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
-    for (int64_t j = 0; j < n_q; ++j) {
+    for (int64_t j = 0; j < n_q*streams; ++j) {
+        const int64_t first = j / n_q * (n_kv / 16); // every user hides another part of the start
         for (int64_t i = 0; i < n_kv; ++i) {
-            m[size_t(j)*n_kv + i] = i <= n_kv - n_q + j ? zero : ninf;
+            m[size_t(j)*n_kv + i] = i >= first && i <= n_kv - n_q + j % n_q ? zero : ninf;
         }
     }
     return m;
@@ -262,17 +271,17 @@ static void build_reference(const case_def & c, case_data & d, int64_t step) {
     GGML_ASSERT(tk->to_float && tv->to_float);
     const size_t rbk = ggml_row_size(c.tk, D);
     const size_t rbv = ggml_row_size(c.tv, D);
-    std::vector<float> kf(size_t(c.n_kv * c.n_head_kv * D));
+    std::vector<float> kf(size_t(c.n_kv * c.n_head_kv * c.streams * D));
     std::vector<float> vf(kf.size());
-    for (int64_t r = 0; r < c.n_kv * c.n_head_kv; ++r) {
+    for (int64_t r = 0; r < c.n_kv * c.n_head_kv * c.streams; ++r) {
         tk->to_float(d.k->data() + size_t(r) * rbk, kf.data() + size_t(r) * D, D);
         tv->to_float(d.v->data() + size_t(r) * rbv, vf.data() + size_t(r) * D, D);
     }
-    for (int64_t j = 0; j < c.n_q; j += step) {
+    for (int64_t j = 0; j < c.n_q*c.streams; j += step) {
         d.ref_rows.push_back(j);
     }
-    if (d.ref_rows.back() != c.n_q - 1) {
-        d.ref_rows.push_back(c.n_q - 1);
+    if (d.ref_rows.back() != c.n_q*c.streams - 1) {
+        d.ref_rows.push_back(c.n_q*c.streams - 1);
     }
     const double  scale = 1.0 / std::sqrt((double) D);
     const int64_t gqa   = c.n_head / c.n_head_kv;
@@ -289,6 +298,7 @@ static void build_reference(const case_def & c, case_data & d, int64_t step) {
             const size_t  ri = t / size_t(c.n_head_kv);
             const int64_t hk = int64_t(t % size_t(c.n_head_kv));
             const int64_t j  = d.ref_rows[ri];
+            const int64_t i0 = j / c.n_q * c.n_kv; // first cell of this user
             const float * q0 = d.q.data() + size_t((j*c.n_head + hk*gqa) * D); // gqa consecutive heads
             std::fill(mx.begin(), mx.end(), -INFINITY);
             for (int64_t i = 0; i < c.n_kv; ++i) {
@@ -299,7 +309,7 @@ static void build_reference(const case_def & c, case_data & d, int64_t step) {
                     }
                     continue;
                 }
-                const float * kr = kf.data() + size_t((i*c.n_head_kv + hk) * D);
+                const float * kr = kf.data() + size_t(((i0 + i)*c.n_head_kv + hk) * D);
                 for (int64_t g = 0; g < gqa; ++g) {
                     const float * qv = q0 + g*D;
                     double dot = 0.0;
@@ -319,7 +329,7 @@ static void build_reference(const case_def & c, case_data & d, int64_t step) {
             }
             std::fill(acc.begin(), acc.end(), 0.0);
             for (int64_t i = 0; i < c.n_kv; ++i) {
-                const float * vr = vf.data() + size_t((i*c.n_head_kv + hk) * D);
+                const float * vr = vf.data() + size_t(((i0 + i)*c.n_head_kv + hk) * D);
                 for (int64_t g = 0; g < gqa; ++g) {
                     const double l = logit[size_t(g*c.n_kv + i)];
                     if (std::isinf(l)) {
@@ -362,13 +372,13 @@ static void build_reference(const case_def & c, case_data & d, int64_t step) {
 static void build_inputs(const case_def & c, case_data & d, uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    d.q.resize(size_t(c.D * c.n_head * c.n_q));
+    d.q.resize(size_t(c.D * c.n_head * c.n_q * c.streams));
     for (float & x : d.q) {
         x = nd(rng);
     }
-    d.k = &get_kv(c.tk, c.D, c.n_head_kv, c.n_kv, 1000 + (uint32_t) c.tk * 7 + (uint32_t) c.D);
-    d.v = &get_kv(c.tv, c.D, c.n_head_kv, c.n_kv, 2000 + (uint32_t) c.tv * 7 + (uint32_t) c.D);
-    d.m = &get_mask(c.n_kv, c.n_q);
+    d.k = &get_kv(c.tk, c.D, c.n_head_kv, c.n_kv*c.streams, 1000 + (uint32_t) c.tk * 7 + (uint32_t) c.D);
+    d.v = &get_kv(c.tv, c.D, c.n_head_kv, c.n_kv*c.streams, 2000 + (uint32_t) c.tv * 7 + (uint32_t) c.D);
+    d.m = &get_mask(c.n_kv, c.n_q, c.streams);
     if (c.sinks) {
         d.s.resize(size_t(c.n_head));
         for (float & x : d.s) {
@@ -404,12 +414,12 @@ static built_graph build_graph(ggml_backend_t backend, const case_def & c, const
     built_graph g;
     ggml_init_params pi = { ggml_tensor_overhead() * 16, nullptr, true };
     g.ctx_in = ggml_init(pi);
-    ggml_tensor * qb      = ggml_new_tensor_3d(g.ctx_in, GGML_TYPE_F32, c.D, c.n_head, c.n_q);
-    ggml_tensor * kb      = ggml_new_tensor_3d(g.ctx_in, c.tk, c.D, c.n_head_kv, c.n_kv);
-    ggml_tensor * vb      = ggml_new_tensor_3d(g.ctx_in, c.tv, c.D, c.n_head_kv, c.n_kv);
-    ggml_tensor * m       = ggml_new_tensor_2d(g.ctx_in, GGML_TYPE_F16, c.n_kv, c.n_q);
+    ggml_tensor * qb      = ggml_new_tensor_4d(g.ctx_in, GGML_TYPE_F32, c.D, c.n_head, c.n_q, c.streams);
+    ggml_tensor * kb      = ggml_new_tensor_4d(g.ctx_in, c.tk, c.D, c.n_head_kv, c.n_kv, c.streams);
+    ggml_tensor * vb      = ggml_new_tensor_4d(g.ctx_in, c.tv, c.D, c.n_head_kv, c.n_kv, c.streams);
+    ggml_tensor * m       = ggml_new_tensor_4d(g.ctx_in, GGML_TYPE_F16, c.n_kv, c.n_q, 1, c.streams);
     ggml_tensor * s       = c.sinks ? ggml_new_tensor_1d(g.ctx_in, GGML_TYPE_F32, c.n_head) : nullptr;
-    ggml_tensor * backing = ggml_new_tensor_3d(g.ctx_in, GGML_TYPE_F32, c.D, c.n_head, c.n_q);
+    ggml_tensor * backing = ggml_new_tensor_4d(g.ctx_in, GGML_TYPE_F32, c.D, c.n_head, c.n_q, c.streams);
     ggml_tensor * q       = ggml_permute(g.ctx_in, qb, 0, 2, 1, 3); // [D, n_q, n_head]
     ggml_tensor * k       = ggml_permute(g.ctx_in, kb, 0, 2, 1, 3); // [D, n_kv, n_head_kv], strided head slices
     ggml_tensor * v       = ggml_permute(g.ctx_in, vb, 0, 2, 1, 3);
@@ -527,7 +537,7 @@ static std::vector<std::vector<float>> g_ref_out; // arm "off" outputs, per case
 
 static size_t first_tolerance_case() {
     size_t ci = 0;
-    while (g_cases[ci].kind != KIND_TOLERANCE) {
+    while (ci < g_cases.size() && g_cases[ci].kind != KIND_TOLERANCE) {
         ci++;
     }
     return ci;
@@ -535,19 +545,19 @@ static size_t first_tolerance_case() {
 
 static void plan_lines(ggml_backend_dev_t dev, const arm_def & arm, int & n_fail) {
     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
-    for (int64_t n_kv : { 100352, 131072, 245760, 262144 }) {
+    for (int64_t n_kv : { 100352, 131072, 245760, 262144 }) for (int64_t streams : { 1, 4 }) {
         ggml_init_params pi = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(pi);
-        ggml_tensor * qb  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 24, 1024);
-        ggml_tensor * kb  = ggml_new_tensor_3d(ctx, GGML_TYPE_TQ5_0, 256, 4, n_kv);
-        ggml_tensor * vb  = ggml_new_tensor_3d(ctx, GGML_TYPE_TURBO4_0, 256, 4, n_kv);
-        ggml_tensor * m   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, 1024);
+        ggml_tensor * qb  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 24, 1024, streams);
+        ggml_tensor * kb  = ggml_new_tensor_4d(ctx, GGML_TYPE_TQ5_0, 256, 4, n_kv, streams);
+        ggml_tensor * vb  = ggml_new_tensor_4d(ctx, GGML_TYPE_TURBO4_0, 256, 4, n_kv, streams);
+        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 1024, 1, streams);
         ggml_tensor * out = ggml_flash_attn_ext(ctx, ggml_permute(ctx, qb, 0, 2, 1, 3), ggml_permute(ctx, kb, 0, 2, 1, 3),
                                                 ggml_permute(ctx, vb, 0, 2, 1, 3), m, 1.0f/16.0f, 0.0f, 0.0f);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         const size_t size = ggml_backend_buft_get_alloc_size(buft, out);
         const size_t nb   = ggml_nbytes(out);
-        const case_def c  = { KIND_TOLERANCE, GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0, 256, n_kv, 1024, 24, 4, false, 0.0f, "plan" };
+        const case_def c  = { KIND_TOLERANCE, GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0, 256, n_kv, 1024, 24, 4, false, 0.0f, "plan", streams };
         const int h = expected_heads(c, arm.mib);
         std::string verdict = "";
         if (h > 0) {
@@ -557,8 +567,8 @@ static void plan_lines(ggml_backend_dev_t dev, const arm_def & arm, int & n_fail
             verdict = size == want ? " OK" : " FAIL:size!=plan";
             n_fail += size != want;
         }
-        printf("PLAN arm=%s n_kv=%lld n_q=1024 K=tq5_0 V=turbo4 heads/group=%d reserve_behind_dst=%.1f MiB full_f16_copies=%.1f MiB%s\n",
-               arm.name, (long long) n_kv, h, (size - nb) / 1048576.0, 2.0 * n_kv * 256 * 2 * 4 / 1048576.0, verdict.c_str());
+        printf("PLAN arm=%s n_kv=%lld users=%lld n_q=1024 K=tq5_0 V=turbo4 heads/group=%d reserve_behind_dst=%.1f MiB full_f16_copies=%.1f MiB%s\n",
+               arm.name, (long long) n_kv, (long long) streams, h, (size - nb) / 1048576.0, 2.0 * n_kv * 256 * 2 * 4 * streams / 1048576.0, verdict.c_str());
         ggml_free(ctx);
     }
 }
@@ -709,13 +719,19 @@ static int child_main(const arm_def & arm, int out_fd) {
 }
 #endif // !_WIN32
 
-int main() {
+int main(int argc, char ** argv) {
 #ifdef _WIN32
+    (void) argc;
+    (void) argv;
     printf("test-fattn-bounded-prefill: needs fork(), skipping on Windows\n");
     return 0;
 #else
     // parent: inputs and references only, no backend
-    g_cases = make_cases();
+    for (const case_def & c : make_cases()) {
+        if (argc < 2 || strstr(c.what, argv[1]) != nullptr) {
+            g_cases.push_back(c);
+        }
+    }
     g_data.resize(g_cases.size());
     for (size_t ci = 0; ci < g_cases.size(); ++ci) {
         build_inputs(g_cases[ci], g_data[ci], 17 + 31 * (uint32_t) ci);
@@ -725,6 +741,9 @@ int main() {
     int n_fail = 0;
     int n_arms = 0;
     for (const arm_def & arm : g_arms) {
+        if (arm.graphs && argc >= 2) {
+            continue;
+        }
         int fds[2] = { -1, -1 };
         const bool control = arm.mib == 0 && !arm.graphs;
         if (control && pipe(fds) != 0) {
@@ -753,7 +772,7 @@ int main() {
             bool ok = true;
             for (size_t ci = 0; ci < g_cases.size() && ok; ++ci) {
                 const case_def & c = g_cases[ci];
-                g_ref_out[ci].resize(size_t(c.D * c.n_head * c.n_q));
+                g_ref_out[ci].resize(size_t(c.D * c.n_head * c.n_q * c.streams));
                 const size_t bytes = g_ref_out[ci].size() * sizeof(float);
                 size_t off = 0;
                 while (off < bytes) {

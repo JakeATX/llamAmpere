@@ -4429,6 +4429,7 @@ struct ggml_cuda_fattn_bounded_plan {
     int    heads      = 0;     // KV heads per group; 0 = the plan does not apply
     int    n_head_kv  = 0;
     int    gqa        = 0;     // query heads per KV head
+    int    streams    = 1;     // caches of several users (ne[3]): one after the other through the same workspace
     size_t kv_bytes   = 0;     // f16 bytes of one group's K (and, separately, V): heads * n_kv * D * 2
     size_t out_bytes  = 0;     // f32 bytes of one group's output: heads * gqa * n_q * D * 4
     size_t offset     = 0;     // workspace offset behind dst->data: ggml_nbytes(dst) padded to 128
@@ -4436,7 +4437,7 @@ struct ggml_cuda_fattn_bounded_plan {
     size_t reserve    = 0;     // bytes reserved behind dst: max(workspace, budget), see below
     size_t budget     = 0;     // GGML_CUDA_PREFILL_KV_MIB in bytes (256 MiB when unset)
     size_t floor_bytes = 0;     // one KV head's f16 K+V plus its GQA group's output at this n_kv
-    size_t full       = 0;     // the full f16 K+V copies the unbounded route reserves
+    size_t full       = 0;     // the full f16 K+V copies the unbounded route reserves, of all streams
     bool   floor_used = false; // budget < floor: one head per group
 };
 
@@ -4498,26 +4499,29 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
         return p;
     }
 
-    // D 256 only, batch 1, widths above 8: decode and MTP / n-gram verify widths 1-8 never take the plan (they keep
+    // D 256 only, widths above 8: decode and MTP / n-gram verify widths 1-8 never take the plan (they keep
     // their routes and their CUDA graphs); every wider batch that reaches the f16 MMA kernel does, so that no runtime
     // shape smaller than the reserved worst case falls back to the full copy (see `reserve`)
     if (Q->type != GGML_TYPE_F32 || Q->nb[0] != sizeof(float) || Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256) {
         return p;
     }
-    if (Q->ne[1] <= 8 || Q->ne[1] > 65536 || Q->ne[2] < 2 || Q->ne[2] > 256 || Q->ne[3] != 1) {
+    // several users: a cache each. Without the plan the f16 copies of all of them are reserved at once, 4 GiB for 4 slots of 250K cells
+    static const bool several = [] { const char * e = getenv("GGML_CUDA_PREFILL_KV_STREAMS"); return !(e && e[0] == '0') && !ggml_defaults_legacy(); }();
+    const int64_t streams = Q->ne[3];
+    if (Q->ne[1] <= 8 || Q->ne[1] > 65536 || Q->ne[2] < 1 || Q->ne[2] > 256 || streams < 1 || streams > (several ? 256 : 1)) {
         return p;
     }
     if (K->ne[1] < 1 || K->ne[1] > (int64_t(1) << 24) || K->ne[1] != V->ne[1]) {
         return p;
     }
-    // at least two KV heads (one head cannot be split), matching K/V head counts, integral GQA
-    if (K->ne[2] < 2 || K->ne[2] != V->ne[2] || K->ne[2] > Q->ne[2] || Q->ne[2] % K->ne[2] != 0 ||
-            Q->ne[2] / K->ne[2] > 32 || K->ne[3] != 1 || V->ne[3] != 1) {
+    // at least two KV heads in all (one head cannot be split), matching K/V head counts, integral GQA
+    if (K->ne[2]*streams < 2 || K->ne[2] != V->ne[2] || K->ne[2] > Q->ne[2] || Q->ne[2] % K->ne[2] != 0 ||
+            Q->ne[2] / K->ne[2] > 32 || K->ne[3] != streams || V->ne[3] != streams) {
         return p;
     }
-    // contiguous f32 output [D, n_head, n_q, 1]: the per-group scatter below writes whole D-rows into it
+    // contiguous f32 output [D, n_head, n_q, streams]: the per-group scatter below writes whole D-rows into it
     if (dst->type != GGML_TYPE_F32 || dst->ne[0] != 256 || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] ||
-            dst->ne[3] != 1 || !ggml_is_contiguous(dst)) {
+            dst->ne[3] != streams || !ggml_is_contiguous(dst)) {
         return p;
     }
     // shared K/V views (MLA) are excluded: the full path converts that tensor once for both
@@ -4553,7 +4557,7 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
     // one mask shared by every head (per-head masks excluded)
     if (mask != nullptr && ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_I32) ||
             mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1) < K->ne[1] || mask->ne[1] < Q->ne[1] ||
-            mask->ne[2] != 1 || mask->ne[3] != 1)) {
+            mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != streams))) {
         return p;
     }
     // sinks: one f32 per query head, contiguous, so a group's sinks are a pointer offset
@@ -4577,7 +4581,7 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
     const size_t  out_per_head = size_t(Q->ne[1]) * size_t(gqa) * 256 * sizeof(float);
 
     p.budget = budget;
-    p.full   = 2 * kv_per_head * size_t(n_head_kv);
+    p.full   = 2 * kv_per_head * size_t(n_head_kv) * size_t(streams);
     p.floor_bytes  = 2 * kv_per_head + out_per_head;
     // the full copies fit the budget, or one group is no smaller than the full copies: unchanged route
     if (p.full <= budget || p.floor_bytes >= p.full) {
@@ -4594,6 +4598,7 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
     p.heads     = int(heads);
     p.n_head_kv = int(n_head_kv);
     p.gqa       = int(gqa);
+    p.streams   = int(streams);
     p.kv_bytes  = kv_per_head * heads;
     p.out_bytes = out_per_head * heads;
     p.offset    = GGML_PAD(ggml_nbytes(dst), 128);
@@ -4694,7 +4699,7 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
 
     // Groups in ascending KV-head order on one stream: deterministic, and the workspace is reused group after group
     // (stream order serialises each group's conversion after the previous group's kernel and scatter).
-    for (int first = 0; first < p.n_head_kv; first += p.heads) {
+    for (int first = 0, user = 0; user < p.streams; first += p.heads, first >= p.n_head_kv ? (first = 0, ++user) : 0) {
         const int heads = std::min(p.heads, p.n_head_kv - first);
 
         ggml_tensor q = *Q;
@@ -4702,9 +4707,11 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
         ggml_tensor v = *V;
         ggml_tensor out = *dst;
         ggml_tensor sinks;
+        ggml_tensor mask;
+        q.ne[3] = k.ne[3] = v.ne[3] = out.ne[3] = 1;
 
         q.ne[2] = int64_t(heads) * p.gqa;
-        q.data  = (char *) Q->data + size_t(first) * p.gqa * Q->nb[2];
+        q.data  = (char *) Q->data + size_t(user) * Q->nb[3] + size_t(first) * p.gqa * Q->nb[2];
 
         // Converter: ggml_get_to_fp16_nc_cuda (convert.cu:934) -> dequantize_block_cuda (convert.cu:417) -> kernel
         // dequantize_block (convert.cu:10). A head slice of the KV cache view is not contiguous (the cache interleaves
@@ -4718,7 +4725,7 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
             const size_t ts = ggml_type_size(t->type);
             const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(t->type);
             GGML_ASSERT(to_fp16 != nullptr);
-            to_fp16((const char *) t->data + size_t(first) * t->nb[2], kv_ws[j],
+            to_fp16((const char *) t->data + size_t(user) * t->nb[3] + size_t(first) * t->nb[2], kv_ws[j],
                 t->ne[0], t->ne[1], heads, 1, int64_t(t->nb[1] / ts), int64_t(t->nb[2] / ts), int64_t(t->nb[3] / ts), stream);
             CUDA_CHECK(cudaGetLastError());
 
@@ -4737,6 +4744,12 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
         out.src[0] = &q;
         out.src[1] = &k;
         out.src[2] = &v;
+        if (dst->src[3] != nullptr && dst->src[3]->ne[3] > 1) {
+            mask       = *dst->src[3];
+            mask.ne[3] = 1;
+            mask.data  = (char *) mask.data + size_t(user) * mask.nb[3];
+            out.src[3] = &mask;
+        }
         out.ne[1]  = q.ne[2];
         out.nb[0]  = sizeof(float);
         for (int d = 1; d < GGML_MAX_DIMS; ++d) {
@@ -4763,7 +4776,7 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
 
         const int64_t n = ggml_nelements(&out);
         const ggml_cuda_kernel_launch_params launch(dim3((unsigned int) ((n + 255) / 256)), dim3(256), 0, stream);
-        ggml_cuda_kernel_launch(ggml_cuda_fattn_bounded_prefill_scatter, launch, (const float *) O_ws, (float *) dst->data,
+        ggml_cuda_kernel_launch(ggml_cuda_fattn_bounded_prefill_scatter, launch, (const float *) O_ws, (float *) ((char *) dst->data + size_t(user) * dst->nb[3]),
             n, heads * p.gqa, first * p.gqa, (int) Q->ne[2]);
         CUDA_CHECK(cudaGetLastError());
     }
