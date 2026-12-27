@@ -423,7 +423,7 @@ int ggml_cuda_try_fuse_hc(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     if (!ggml_cuda_hc_fuse_enabled()) {
         return 0;
     }
-    if (ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+    if ((ctx.curr_stream_no != 0 && ctx.curr_stream_no != 1) || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
     ggml_cuda_hc_fuse_match m;
@@ -442,7 +442,7 @@ bool ggml_cuda_try_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * node) {
     if (!ggml_cuda_hc_fuse_enabled()) {
         return false;
     }
-    if (ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+    if ((ctx.curr_stream_no != 0 && ctx.curr_stream_no != 1) || !ctx.stream_context().concurrent_events.empty()) {
         return false;
     }
     ggml_cuda_hc_fuse_match m;
