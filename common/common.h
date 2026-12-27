@@ -1555,6 +1555,7 @@ struct common_fit_outcome {
     int32_t  n_gpu_layers    = -1;    // -1 = all
     size_t   n_tbo           = 0;     // buffer type overrides (tensors kept off the card)
     uint32_t n_cpu_moe       = 0;     // expert layers kept in host memory by the fit's placement
+    int64_t  kv_over         = 0;     // bytes of a full tiered KV cache the card cannot hold (common_fit_moe_placement)
     bool     moe             = false; // routed experts: only the GPU layer count may cost the drafter (host experts are normal)
 };
 

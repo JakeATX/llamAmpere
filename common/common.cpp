@@ -3097,6 +3097,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             outcome_out->n_ctx        = cparams.n_ctx;
             outcome_out->n_gpu_layers = mparams.n_gpu_layers;
             outcome_out->n_cpu_moe    = moe_placement.n_cpu_moe;
+            outcome_out->kv_over      = moe_placement.kv_over;
             outcome_out->moe          = kvgpu_info.n_expert > 0 || moe_placement.has_moe_experts || moe_placement.n_cpu_moe > 0;
             for (const auto & t : params.tensor_buft_overrides) {
                 if (t.pattern == nullptr) {
@@ -3647,6 +3648,42 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             return;
         }
     }
+    // fits once more from the state before the first fit, with another auto ubatch (n_ctx > 0: at that context, kv_tier >= 0: with that
+    // --kv-tier mode); the speculative settings stay as `from` settled them
+    auto try_ub_rung = [&](const common_params & from, int32_t cand_ub, uint32_t n_ctx = 0, int32_t kv_tier = -1) -> common_fit_outcome {
+        params = params_pre_fd;
+        common_set_env("LLAMA_MOE_ARENA", pre_fd_arena);
+        common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_fd_mupct);
+        common_fit_set_elastic_keep_mib(pre_fd_keep);
+        common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_fd_res_env);
+        common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_fd_res_dev_env);
+        g_moe_cache_auto_reserve_mib = pre_fd_res_g;
+        params.speculative           = from.speculative;
+        params.n_outputs_max         = from.n_outputs_max;
+        params.n_outputs_max_per_seq = from.n_outputs_max_per_seq;
+        params.n_ubatch              = cand_ub;
+        params.n_ctx                 = n_ctx > 0 ? n_ctx : params.n_ctx;
+        params.kv_tier_mode          = kv_tier >= 0 ? kv_tier : params.kv_tier_mode;
+        params.n_batch               = std::max(params.n_batch, cand_ub);
+        const bool saved_ub_auto     = params.n_ubatch_auto;
+        params.n_ubatch_auto         = false;
+        mparams = common_model_params_to_llama(params);
+        cparams = common_context_params_to_llama(params);
+        rs_copy_want = compute_rs_copy_want();
+        fit_headroom = 0;
+        force_moe_arena_off = false;
+        common_fit_outcome o;
+        try {
+            common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+                    (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
+                    nullptr, &force_moe_arena_off, &o);
+        } catch (const std::exception & e) {
+            LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
+            o = {};
+        }
+        params.n_ubatch_auto = saved_ub_auto;
+        return o;
+    };
     if (fub_on) {
         size_t tbo_asked_ub = 0;
         for (const auto & t : params_pre_fd.tensor_buft_overrides) {
@@ -3665,41 +3702,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             int32_t best_ub = settled_ub;
             bool picked_smaller = false;
 
-            auto try_ub_rung = [&](int32_t cand_ub) -> common_fit_outcome {
-                params = params_pre_fd;
-                common_set_env("LLAMA_MOE_ARENA", pre_fd_arena);
-                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_fd_mupct);
-                common_fit_set_elastic_keep_mib(pre_fd_keep);
-                common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_fd_res_env);
-                common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_fd_res_dev_env);
-                g_moe_cache_auto_reserve_mib = pre_fd_res_g;
-                params.speculative           = orig_params.speculative;
-                params.n_outputs_max         = orig_params.n_outputs_max;
-                params.n_outputs_max_per_seq = orig_params.n_outputs_max_per_seq;
-                params.n_ubatch              = cand_ub;
-                params.n_batch               = std::max(params.n_batch, cand_ub);
-                const bool saved_ub_auto     = params.n_ubatch_auto;
-                params.n_ubatch_auto         = false;
-                mparams = common_model_params_to_llama(params);
-                cparams = common_context_params_to_llama(params);
-                rs_copy_want = compute_rs_copy_want();
-                fit_headroom = 0;
-                force_moe_arena_off = false;
-                common_fit_outcome o;
-                try {
-                    common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
-                            (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                            nullptr, &force_moe_arena_off, &o);
-                } catch (const std::exception & e) {
-                    LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
-                    o = {};
-                }
-                params.n_ubatch_auto = saved_ub_auto;
-                return o;
-            };
-
             for (int32_t cand_ub = settled_ub / 2; cand_ub >= 512; cand_ub /= 2) {
-                const common_fit_outcome cand_o = try_ub_rung(cand_ub);
+                const common_fit_outcome cand_o = try_ub_rung(orig_params, cand_ub);
                 if (common_fit_outcome_better(cand_o, best_o, ctx_asked_ub)) {
                     best_o = cand_o;
                     best_ub = cand_ub;
@@ -3711,7 +3715,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             }
             if (picked_smaller) {
                 if (params.n_ubatch != best_ub) {
-                    best_o = try_ub_rung(best_ub);
+                    best_o = try_ub_rung(orig_params, best_ub);
                 }
                 LOG_WRN("%s: [FIT-UB] auto ubatch %d -> %d to keep layers/context on GPU "
                         "(layers %d -> %d, ctx %u -> %u; -1 = all layers; LLAMA_FIT_UB_STEPDOWN=0 disables)\n",
@@ -3725,8 +3729,61 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 LOG_ERR("%s: %s\n", __func__, fub_first_err.c_str());
                 return;
             } else {
-                fd_first = try_ub_rung(settled_ub);
+                fd_first = try_ub_rung(orig_params, settled_ub);
             }
+        }
+    }
+    // [FIT-SLOTS] LLAMA_FIT_SLOTS=1 (off until chosen): several slots with a cache each. The tiered cache keeps the full
+    // context of every slot by sending old cells to host memory; the kernels that decode a slot's rows in one launch do not
+    // read those, and a full card drops the prompt ubatch to 512. Each slot also has a ring of open rows sized for two ubatches.
+    // So: the largest ubatch, not under 1024, at which all of it stays on the card, else (no -c given) the largest context at 1024 rows,
+    // not under 3/4 of what the fit had, without the tier. Neither: as before
+    const char * fs_env = getenv("LLAMA_FIT_SLOTS");
+    const bool fs_on = fub_on && fs_env && atoi(fs_env) != 0 && params_pre_fd.n_parallel > 1 &&
+        !params_pre_fd.kv_unified && params_pre_fd.kv_tier_mode <= 0 && common_get_env("LLAMA_KV_TIER").empty() &&
+        fd_first.success && fd_first.kv_over > 0;
+    if (fs_on) {
+        const common_params from = params;
+        const common_fit_outcome had = fd_first;
+        const uint32_t n_ctx_had = cparams.n_ctx;
+        const uint32_t align     = 256u * (uint32_t) params_pre_fd.n_parallel;
+        constexpr int32_t ub_min = 1024;
+        int32_t  ub    = 0;
+        uint32_t n_ctx = 0;
+        int64_t  over  = had.kv_over;
+        const auto kept = [&](const common_fit_outcome & o) { return o.success && o.n_gpu_layers == had.n_gpu_layers && o.n_cpu_moe == 0; };
+        if (had.n_cpu_moe == 0) {
+            for (int32_t cand = from.n_ubatch / 2; cand >= ub_min && ub == 0; cand /= 2) {
+                const auto o = try_ub_rung(from, cand, n_ctx_had);
+                if (kept(o)) {
+                    over = o.kv_over;
+                    if (over <= 0) {
+                        ub    = cand;
+                        n_ctx = n_ctx_had;
+                    }
+                }
+            }
+            if (ub == 0 && params_pre_fd.n_ctx == 0) {
+                const uint32_t lo = (n_ctx_had - n_ctx_had/4 + align - 1)/align*align;
+                const auto o = try_ub_rung(from, std::min(ub_min, from.n_ubatch), lo);
+                if (kept(o) && o.kv_over <= 0 && over > o.kv_over) {
+                    ub    = std::min(ub_min, from.n_ubatch);
+                    n_ctx = std::max(lo, (uint32_t) (n_ctx_had - (uint64_t) ((n_ctx_had - lo)*((double) over/(double) (over - o.kv_over))))/align*align);
+                }
+            }
+        }
+        common_fit_outcome o;
+        for (int i = 0; ub > 0 && i < 4 && !kept(o); ++i) { // without the tier the whole cache counts
+            o = try_ub_rung(from, ub, n_ctx - i*2*align, /*kv_tier =*/ 2);
+        }
+        if (kept(o)) {
+            LOG_INF("%s: [FIT-SLOTS] %d slots: the whole KV cache stays on the GPU with ub %d -> %d and ctx %u -> %u (%u a slot); before, %" PRId64
+                    " MiB of it would have gone to host memory (-c / -ub / --kv-tier on choose otherwise; LLAMA_FIT_SLOTS=0 disables)\n", __func__,
+                    params_pre_fd.n_parallel, from.n_ubatch, ub, n_ctx_had, cparams.n_ctx, cparams.n_ctx/(uint32_t) params_pre_fd.n_parallel, had.kv_over >> 20);
+            params_pre_fd.n_ubatch = ub;
+            fd_first = o;
+        } else {
+            fd_first = try_ub_rung(from, from.n_ubatch);
         }
     }
     const bool fd_drafting = params.speculative.has_dft() ||
