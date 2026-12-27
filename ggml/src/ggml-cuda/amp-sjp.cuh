@@ -20,7 +20,7 @@ struct ggml_cuda_amp_sjp_run {
 // Keys or values on their way into such a cache: bias, norm, rotation by position, rotation of the cache and the write of the rows in one launch, for 2 to 127
 // tokens both together if one stands behind the other. A single token has them written by the launch of Q, K, V (amp-qkv.cu).
 // GGML_CUDA_AMP_SJP_ROWS: 1 = prompt batches of 128 tokens and more, 2 = fewer, 4 = with 2: bias, norm and rotation by position of the queries of these tokens
-// too; default 0: the nodes one by one.
+// too; default 7, 0: the nodes one by one.
 struct ggml_cuda_amp_sjp_rows {
     const ggml_tensor * x;     // as above
     const ggml_tensor * bias;
@@ -58,7 +58,7 @@ static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) 
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
 
 // Prompts, both ends inside the attention launch (amp-fa.cuh) instead of launches of their own. GGML_CUDA_AMP_SJP_FUSE: 1 = the result is rotated back there,
-// 2 = the queries get their bias, norm and rotations there as well; default 0
+// 2 = the queries get their bias, norm and rotations there as well; default 2
 struct amp_sjp_row;
 amp_sjp_row ggml_cuda_amp_sjp_queries(const ggml_cuda_amp_sjp_run & run, int h0); // of the heads from h0 on
 void ggml_cuda_amp_sjp_in (ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run, float * q);                          // q: [128, T, H]

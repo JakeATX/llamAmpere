@@ -282,8 +282,8 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
 
 bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T) {
     static const int which = [] {
-        const char * e = getenv("GGML_CUDA_AMP_FA_REC"); // off until measured
-        return e && *e && !ggml_defaults_legacy() ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_FA_REC");
+        return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : 3;
     }();
     return !g_cuda_amp_held && (which & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
 }

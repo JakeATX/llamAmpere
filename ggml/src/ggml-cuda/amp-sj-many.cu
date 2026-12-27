@@ -3,6 +3,7 @@
 #include "amp-attn.cuh"
 #include "amp-rot.cuh"
 #include "q8p.cuh"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1085,7 +1086,7 @@ static void amp_sjm_launch_rows(ggml_backend_cuda_context & ctx, const amp_sj_ar
 bool ggml_cuda_amp_sj_many_pairs() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJ_WIDE");
-        return e && *e && (atoi(e) & 32) != 0;
+        return e && *e ? (atoi(e) & 32) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }

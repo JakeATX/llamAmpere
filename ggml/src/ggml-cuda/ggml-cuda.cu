@@ -22125,7 +22125,7 @@ struct ggml_cuda_amp_group_match {
 
 // The norms of the region in one launch each less: K ends in its launch (one counter per head), Q keeps rotated gamma*x and the attention launch that
 // follows applies 1/rms. So the region must hold the rotation of both and the cache write of K, and the next node must be an attention of amp-attn.cu
-// that is the only reader of Q. On an SJ-KVaRN cache other launches read Q: there its heads end in the launch too, with GGML_CUDA_AMP_QKN=1 only.
+// that is the only reader of Q. On an SJ-KVaRN cache other launches read Q: there its heads end in the launch too (GGML_CUDA_AMP_QKN=2: not there).
 static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int start, ggml_cuda_amp_group_match & m) {
     const ggml_cuda_amp_qkv_item * q = nullptr;
     bool    with_k = false;
@@ -22164,8 +22164,8 @@ static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, con
         rows    += m.it[k].hadamard && m.it[k].gamma == nullptr ? m.it[k].w->ne[1] : 0;
     }
     if (rotated) {
-        // off until measured. For one token of a model with norms of Q and K and heads of 128, which the cache holds in pairs, if Q has weights of its own (no gate in them)
-        static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_QKN"); return e && atoi(e) == 1; }();
+        // For one token of a model with norms of Q and K and heads of 128, which the cache holds in pairs, if Q has weights of its own (no gate in them)
+        static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_QKN"); return e && *e ? atoi(e) == 1 : !ggml_defaults_legacy(); }();
         for (int k = 0; k < m.n && on; ++k) {
             if (&m.it[k] == q) {
                 m.it[k].norm = 3;
@@ -23739,8 +23739,8 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
 static int ggml_cuda_try_amp_sum_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                       const int look_skip_begin, const int look_skip_end) {
     static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_SUM_NORM"); // off until measured
-        return e && atoi(e) != 0;
+        const char * e = getenv("GGML_CUDA_AMP_SUM_NORM");
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     if (!on || g_cuda_amp_held || i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_RMS_NORM || cgraph->nodes[i + 1]->src[0] != cgraph->nodes[i] ||
             !ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {

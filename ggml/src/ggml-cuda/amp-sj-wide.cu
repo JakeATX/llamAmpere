@@ -154,7 +154,7 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
 static int amp_sj_wide_mode() { // 1: heads of 256, 2: heads of 512, 4: 512 with several tokens, a read each; 8 and 16: 512 and 256 with several tokens, one read (amp-sj-many.cu)
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJ_WIDE");
-        return e && *e ? atoi(e) : 0;
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 17;
     }();
     return mode;
 }

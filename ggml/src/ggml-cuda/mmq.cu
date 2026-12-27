@@ -17,6 +17,7 @@
 #include "prefill-glue.cuh"
 #include "pf-wave1-cache.cuh"
 #include "mmq-act-share.cuh"
+#include "ggml-defaults.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -361,14 +362,14 @@ static bool ggml_cuda_mmq_J_valid(
 
 // The column count ggml_cuda_mul_mat_q optimizes J_best against: ne11 dense; with ids the tokens each expert sees on average (as upstream) or ne12, all tokens of
 // the batch (v0.6.3). A tile costs its full width, so with few tokens per expert tiles as wide as the batch are mostly empty. J_best also sets the stream-k partition.
-// GGML_CUDA_MMQ_ID_JAVG on NVIDIA: 0 = always ne12 (default), 1 = always the average, n > 1 = the average for batches of up to n tokens.
+// GGML_CUDA_MMQ_ID_JAVG on NVIDIA: 0 = always ne12, 1 = always the average, n > 1 = the average for batches of up to n tokens; default 512.
 static int64_t ggml_cuda_mmq_ncols_opt(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
     if (!ids) {
         return src1->ne[1];
     }
     static const int64_t limit = [] {
         const char * e = getenv("GGML_CUDA_MMQ_ID_JAVG");
-        const int64_t n = e && *e ? atoll(e) : 0;
+        const int64_t n = e && *e ? atoll(e) : ggml_defaults_legacy() ? 0 : 512;
         return n == 1 ? INT64_MAX : n;
     }();
     if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && src1->ne[2] > (g_cuda_amp_held ? 0 : limit)) {
@@ -1141,7 +1142,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     // fork: upstream's MMQ gate/up/GLU fusion is opt-in (GGML_CUDA_MMQ_FUSION=1). The fused kernel always tiles (one
     // block per tile) while the unfused MUL_MATs may split K over stream-k blocks, so results can differ from v0.6.3.
     // GGML_CUDA_MMQ_FUSION=n above 1: only the experts' MUL_MAT_ID, for batches of up to n tokens. Sums that stream-k split over blocks are then formed in one: rounding only.
-    static const int64_t fusion_on = [] { const char * e = getenv("GGML_CUDA_MMQ_FUSION"); return e && *e ? atoll(e) : 0; }();
+    static const int64_t fusion_on = [] { const char * e = getenv("GGML_CUDA_MMQ_FUSION"); return e && *e ? atoll(e) : ggml_defaults_legacy() ? 0 : 32; }();
     if (fusion_on <= 0 || (fusion_on > 1 && (!is_id || ncols > fusion_on))) {
         return false;
     }

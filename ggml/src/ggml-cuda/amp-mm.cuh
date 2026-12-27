@@ -24,5 +24,5 @@ int ggml_cuda_amp_mm_min_cols(int device);
 // same 64 of up per block and writes act(gate)*up only as the 8-bit activation of `down`; gate, up and glu are not written, so the caller runs `down`
 // right behind it. The caller has checked that each result has the one reader, that both weights are plain, and that all three mat-muls take the MMQ route.
 // false: nothing launched. GGML_CUDA_AMP_MM_PAIR=0 turns it off
-int  ggml_cuda_amp_mm_pair(); // GGML_CUDA_AMP_MM_PAIR: 1 dense nets, 2 experts, 3 both, 0 (default) neither
+int  ggml_cuda_amp_mm_pair(); // GGML_CUDA_AMP_MM_PAIR: 1 (default) dense nets, 2 experts, 3 both, 0 neither
 bool ggml_cuda_amp_mm_pair_try(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu, const ggml_tensor * down);

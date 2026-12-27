@@ -9,6 +9,7 @@
 #include "ggml-impl.h"
 #include "q8p.cuh"
 #include "sjkvarn-seal-keep.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -197,8 +198,8 @@ static void amp_sjp_set_rope(amp_sjp_row & a, const ggml_tensor * rope) {
 
 bool ggml_cuda_amp_sjp_rows_on(const int device, const int64_t T) {
     static const int bits = [] {
-        const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS"); // off until measured
-        return e ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS");
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 7;
     }();
     return !g_cuda_amp_held && (T >= 128 ? bits & 1 : T > 1 && (bits & 2)) && ggml_cuda_amp_sjp_on(device);
 }
@@ -333,8 +334,8 @@ bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda
 
 int ggml_cuda_amp_sjp_fuse() {
     static const int level = [] {
-        const char * e = getenv("GGML_CUDA_AMP_SJP_FUSE"); // off until measured
-        return e ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_SJP_FUSE");
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 2;
     }();
     return g_cuda_amp_held ? 0 : level;
 }

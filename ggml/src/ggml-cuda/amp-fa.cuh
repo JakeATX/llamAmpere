@@ -16,11 +16,11 @@ struct ggml_cuda_amp_fa_records {
 };
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr, const ggml_cuda_amp_fa_records * rec = nullptr);
 
-// Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more; default 0.
+// Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more; default 3.
 // Needs GGML_CUDA_AMP_SJP_FUSE
 bool ggml_cuda_amp_fa_rec_on(int device, int64_t T);
 
-// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, 0 = the default of 96. The tiles of 128
+// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, default 9, 0 = 96. The tiles of 128
 // rows then hold the tokens of all these heads one head after the other (amp-fa-few.cu), so that they are full and K and V are read as many times less.
 constexpr int64_t GGML_CUDA_AMP_FA_PACKED = 512; // tokens, more fill tiles of their own
 int ggml_cuda_amp_fa_few();

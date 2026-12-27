@@ -7,7 +7,7 @@
 // A scale is the standard deviation of its row or column after the other axis has been divided out, between exp(-0.3) and exp(10). The old scale of the axis
 // at hand cancels out of the logarithmic update, so it is not needed.
 // GGML_OP_SJKVARN_SEAL takes seal_group_op() below; ggml_sj_kvarn::seal_group itself is as before.
-// GGML_SJKVARN_SEAL_FP32=1 turns it on, default 0: its records.
+// On by default; GGML_SJKVARN_SEAL_FP32=0: the double path and its records.
 
 #include "ggml-defaults.h"
 #include "ggml-sjkvarn.h"
@@ -22,7 +22,7 @@ constexpr float S_MIN  = 0x1.7b4c86p-1f;       // exp(-0.3)
 constexpr float S_MAX  = 0x1.5829dcp+14f;      // exp(10)
 
 inline bool on() {
-    static const bool r = [] { const char * e = getenv("GGML_SJKVARN_SEAL_FP32"); return e && atoi(e) != 0; }(); // off until measured
+    static const bool r = [] { const char * e = getenv("GGML_SJKVARN_SEAL_FP32"); return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     return r;
 }
 

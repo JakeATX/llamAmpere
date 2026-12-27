@@ -134,7 +134,7 @@ bool ggml_cuda_amp_mt_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 }
 
 bool ggml_cuda_amp_mt_group_on() {
-    static const bool value = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GROUP"); return e && atoi(e) != 0; }();
+    static const bool value = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GROUP"); return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     return value;
 }
 

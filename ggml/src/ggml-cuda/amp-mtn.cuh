@@ -3,7 +3,7 @@
 // result. The work is cut by rows and by keys, so few rows of weights keep all SMs busy too (amp-mm.cu: 64 columns on 1024 rows are 8 tiles). It reads the
 // activation of the generic path, which the norm or the GLU in front may have written.
 // GGML_CUDA_AMP_MTN, bits: 1 = 9 to 32 rows, 2 = with that also several matrices on the same rows in one launch (Q, K and V, gate and up), 4 = with that more
-// rows (Q6_K up to 40), 8 = weights of every size, for tests; 0 (default) = mmq-few.cu, amp-mm.cu and the generic kernels.
+// rows (Q6_K up to 40), 8 = weights of every size, for tests; default 7, 0 = mmq-few.cu, amp-mm.cu and the generic kernels.
 #include "amp-mm.cuh"
 #include "amp-mt.cuh"
 

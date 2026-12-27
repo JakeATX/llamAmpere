@@ -8,6 +8,7 @@
 #include "pf-q8-emit.cuh"
 #include "prefill-glue.cuh"
 #include "quantize.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <climits>
@@ -38,7 +39,7 @@ static void amp_mm_pair_run(const ggml_type type, const amp_mm_args & a, const E
 int ggml_cuda_amp_mm_pair() {
     static const int bits = [] {
         const char * e = getenv("GGML_CUDA_AMP_MM_PAIR");
-        return e && e[0] ? atoi(e) : 0;
+        return e && e[0] ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
     }();
     return g_cuda_amp_held ? 0 : bits;
 }

@@ -6,4 +6,4 @@
 // a.r: query rows per KV head = a.gqa heads x a.tokens tokens, 9 to 64, D = 128: to 128; the rows of the cache aligned to 16 bytes, D = 128: to 8
 void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, int D);
 
-bool ggml_cuda_amp_sj_many_pairs(); // GGML_CUDA_AMP_SJ_WIDE has bit 32: heads of 128
+bool ggml_cuda_amp_sj_many_pairs(); // heads of 128: on, or bit 32 where GGML_CUDA_AMP_SJ_WIDE is set

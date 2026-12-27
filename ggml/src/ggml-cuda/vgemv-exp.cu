@@ -9,6 +9,7 @@
 #include "vgemv-exp.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <climits>
@@ -61,7 +62,7 @@ static bool vgemv_wide_enabled() {
 static int vgemv_wide_max() {
     static const int n = [] {
         const char * env = getenv("GGML_CUDA_VGEMV_WIDE_MAX");
-        return env != nullptr && env[0] != '\0' ? atoi(env) : 32;
+        return env != nullptr && env[0] != '\0' ? atoi(env) : ggml_defaults_legacy() ? 32 : 8;
     }();
     return n;
 }

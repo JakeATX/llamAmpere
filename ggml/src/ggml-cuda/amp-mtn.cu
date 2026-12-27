@@ -21,8 +21,8 @@ static constexpr int AMP_MTN_COLS = 64; // of an item, more rows are several ite
 
 static int amp_mtn_mode() {
     static const int value = [] {
-        const char * e = getenv("GGML_CUDA_AMP_MTN"); // off until measured
-        return e && !ggml_defaults_legacy() ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_MTN");
+        return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : 7;
     }();
     return g_cuda_amp_held ? 0 : value;
 }

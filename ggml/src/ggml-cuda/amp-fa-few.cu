@@ -10,8 +10,9 @@ using namespace amp_fa;
 
 int ggml_cuda_amp_fa_few() {
     static const int from = [] {
-        const char * e = getenv("GGML_CUDA_AMP_FA_FEW"); // off until measured
-        return e && atoi(e) > 0 && !ggml_defaults_legacy() ? (atoi(e) < 4 ? 4 : atoi(e)) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_FA_FEW");
+        const int n = e && *e ? atoi(e) : 9;
+        return n > 0 && !ggml_defaults_legacy() ? std::max(n, 4) : 0;
     }();
     return g_cuda_amp_held ? 0 : from;
 }
