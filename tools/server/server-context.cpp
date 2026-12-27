@@ -12820,7 +12820,7 @@ private:
         // Concurrent draft-slot cap & budgeted verify-token scheduler (LLAMA_SERVER_MAX_DRAFT_SLOTS; 0 = kill switch).
         // Prevents multi-user speculative verify batch explosion while keeping non-drafting slots advancing via
         // compact 0-draft plain batched steps (exact lossless, zero starvation).
-        if (spec != nullptr && generating.size() > 1) {
+        if (spec != nullptr && !forced_text_idle() && generating.size() > 1) {
             const bool auto_moe_sweet_spot =
                 ctx_tgt != nullptr &&
                 !ggml_defaults_legacy() &&
@@ -14711,7 +14711,7 @@ private:
                             batch.size() + n_after <= std::min<int64_t>(n_batch, 3072) && llama_state_seq_back_max(ctx_tgt, -1) >= n_after && batch.ckpt_spots.empty() &&
                             !has_mtmd && !input_tokens.has_mtmd && alora_scale <= 0.0f && slot.task->decision.order.empty() &&
                             n_decision_first < 0 && !wait_shared && mix_prompt_cap < 0 && !ckpt_takes_dft() &&
-                            (!spec || common_speculative_supports_process_range(spec.get()));
+                            (!spec || common_speculative_grammar_only(spec.get()) || common_speculative_supports_process_range(spec.get()));
                     };
                     auto ckpt_in_call_end_ub = [&](int64_t pos) {
                         if (!b1_ckpt_in_pass || pos <= ckpt_call0 || pos != end_ub_spot || end_ub_spot == end_tail_spot) {
