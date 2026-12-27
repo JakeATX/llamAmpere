@@ -180,7 +180,7 @@ struct llama_lsa_config {
     // 150, 0 off); _PREV=0/1 the target's previous-step pick (default 1, also keeps those slots from prefetch eviction).
     // _FIRST=N: the first N mapped layers keep the whole body on the card (default 3; no earlier layer to predict them).
     bool        j3        = false;
-    bool        j3_auto   = false; // default-ON look-ahead prefetch when Dynamic Tiered KV Stage 3 is active (LLAMA_LSA_J3=0 disables)
+    bool        j3_auto   = false; // disabled by default (opt-in look-ahead prefetch via LLAMA_LSA_J3=1)
     int         j3_a3     = 150;
     int         j3_a1     = 150;
     bool        j3_prev   = true;
