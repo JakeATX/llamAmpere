@@ -4695,6 +4695,9 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
             res->free_context();
             return res;
         }
+        if (params.warmup_ckpt && (llama_model_is_hybrid(model) || llama_model_is_recurrent(model))) { // whose state has one size, whatever the sequence holds
+            llama_state_seq_async_reserve(lctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);

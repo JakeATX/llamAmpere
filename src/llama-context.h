@@ -423,6 +423,8 @@ struct llama_context {
     // call). 0: not taken (caller falls back to the synchronous copy).
     size_t state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags);
     void   ckpt_async_finish();
+    ggml_backend_dev_t ckpt_async_gpu() const; // nullptr: such copies are not made
+    void   ckpt_async_reserve(llama_seq_id seq_id, llama_state_seq_flags flags);
     static bool ckpt_async_enabled();
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 

@@ -1486,6 +1486,17 @@ static bool server_bookkeep_enabled() {
     return on;
 }
 
+// [SJLAZY] LLAMA_CKPT_SJ_LAZY=1 (default; 0 or LLAMA_DEFAULTS=legacy = as before): an exact checkpoint saves the recurrent state and the
+// seal state; the open rows stay in the ring until they are about to be overwritten or the checkpoint leaves the slot
+// =2: the checkpoints at the same places, but the open rows copied at once (the control for the row store in tests)
+static int server_ckpt_sj_lazy_mode() {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_CKPT_SJ_LAZY");
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
+    }();
+    return mode;
+}
+
 // The buffer for the first checkpoint of the next turn is allocated and touched on a helper thread while the reply is
 // written, instead of when that turn starts. A buffer of the size of one checkpoint per slot stays allocated between turns.
 // LLAMA_CKPT_PREFAULT_TURN=0 (or LLAMA_DEFAULTS=legacy): when the turn starts, as before
@@ -1684,6 +1695,7 @@ struct server_slot {
     size_t ckpt_size_plain = 0; // the last one without open SJ-KVaRN rows
     int32_t n_ckpt_max     = 0; // --ctx-checkpoints
     bool   ckpt_pf_sized   = false; // the pending buffer was sized for the checkpoint that takes it, not guessed
+    bool   ckpt_pf_turn    = false; // the next turn may start with a checkpoint
     std::future<std::vector<uint8_t>> ckpt_pf_next;
 
     // the size the next checkpoint likely needs: the last one plus its last growth (early ones grow with the window)
@@ -1722,6 +1734,18 @@ struct server_slot {
         } catch (const std::system_error &) {
             // no helper thread: update_tgt allocates as before
         }
+    }
+
+    // the prompt is read: a short first one made no checkpoint to take the size from
+    void ckpt_prefault_first() {
+        if (ckpt_pf_turn && ckpt_size_last == 0) {
+            uint64_t sj_life = 0;
+            int32_t  sj_lo = 0, sj_hi = 0;
+            const bool lazy = server_ckpt_sj_lazy_mode() == 1 && llama_sj_kvarn_rows_open(ctx_tgt, id, &sj_life, &sj_lo, &sj_hi);
+            ckpt_prefault_start(false, llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
+                    (lazy ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY : 0)));
+        }
+        ckpt_pf_turn = false;
     }
 
     // before a checkpoint: a prefaulted buffer becomes the spare unless the spare already fits
@@ -5548,6 +5572,7 @@ private:
         }
 
         const bool had_auto_dflash2 = params_base.speculative.auto_qwen4_dflash2;
+        params_base.warmup_ckpt = params_base.n_ctx_checkpoints > 0 && server_ckpt_prefault_turn();
         try {
             llama_init = common_init_from_params(params_base);
         } catch (const std::exception & e) {
@@ -10131,15 +10156,8 @@ private:
         return on;
     }
 
-    // [SJLAZY] LLAMA_CKPT_SJ_LAZY=1 (default; 0 or LLAMA_DEFAULTS=legacy = as before): an exact checkpoint saves the recurrent state and the
-    // seal state; the open rows stay in the ring until they are about to be overwritten or the checkpoint leaves the slot
-    // =2: the checkpoints at the same places, but the open rows copied at once (the control for the row store in tests)
     static int ckpt_sj_lazy_mode() {
-        static const int mode = [] {
-            const char * e = getenv("LLAMA_CKPT_SJ_LAZY");
-            return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
-        }();
-        return mode;
+        return server_ckpt_sj_lazy_mode();
     }
 
     static bool ckpt_sj_lazy_on() {
@@ -14899,8 +14917,9 @@ private:
                                     slot.prompt.checkpoints.back().n_tokens);
                         }
                     }
-                    if (slot.state == SLOT_STATE_DONE_PROMPT && ckpt_possible && ckpt_msg && server_ckpt_prefault_turn() && !slot.task->params.warm) {
-                        // the first checkpoint of the next turn finds its buffer ready
+                    if (slot.state == SLOT_STATE_DONE_PROMPT && ckpt_possible && ckpt_msg_on() && server_ckpt_prefault_turn() && !slot.task->params.warm) {
+                        // the first checkpoint of the next turn finds its buffer ready, also after a cold prompt (ckpt_msg off)
+                        slot.ckpt_pf_turn = true;
                         slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
                     } else if (batch.ckpt_back_slot == slot.id) {
                         // [CKPTBACK] one more is made after the decode of this batch
@@ -16446,6 +16465,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                slot.ckpt_prefault_first();
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());

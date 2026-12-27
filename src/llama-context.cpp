@@ -22297,20 +22297,37 @@ void llama_context::ckpt_async_finish() {
     }
 }
 
-size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
-    gdn_fold_wait(); // [FOLDAHEAD]
-    // (a pending injection waits on this card's stream for the target's rows: copies queued after it read the finished cache)
-    if (!sched || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-            (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        return 0;
+ggml_backend_dev_t llama_context::ckpt_async_gpu() const {
+    if (!sched || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return nullptr;
     }
-    ggml_backend_dev_t gpu = nullptr;
     for (const auto & be : backends) {
         if (be.get() == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
         auto * dev = ggml_backend_get_device(be.get());
-        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) { gpu = dev; break; }
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return ggml_backend_dev_host_buffer_type(dev) ? dev : nullptr;
+        }
     }
-    if (!gpu || !ggml_backend_dev_host_buffer_type(gpu)) {
+    return nullptr;
+}
+
+// The buffer of the first copy, page-locked before a request needs it: 150 MiB take 70 ms
+void llama_context::ckpt_async_reserve(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ggml_backend_dev_t gpu = ckpt_async_enabled() ? ckpt_async_gpu() : nullptr;
+    const size_t size = gpu && !ckpt_async[0].buf ? state_seq_get_size(seq_id, flags) : 0;
+    if (size > 0) {
+        ckpt_async[0].buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(gpu), size + size/64 + 65536);
+    }
+}
+
+size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    gdn_fold_wait(); // [FOLDAHEAD]
+    // (a pending injection waits on this card's stream for the target's rows: copies queued after it read the finished cache)
+    if ((ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        return 0;
+    }
+    ggml_backend_dev_t gpu = ckpt_async_gpu();
+    if (!gpu) {
         return 0;
     }
     for (auto & c : ckpt_async) {
@@ -26338,6 +26355,10 @@ static llama_kv_cache * sj_kvarn_rows_cache(llama_context * ctx) {
         return nullptr;
     }
     return kv && kv->is_sj_kvarn() ? kv : nullptr;
+}
+
+void llama_state_seq_async_reserve(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->ckpt_async_reserve(seq_id, flags);
 }
 
 bool llama_sj_kvarn_rows_open(llama_context * ctx, llama_seq_id seq_id, uint64_t * life, int32_t * lo, int32_t * hi) {

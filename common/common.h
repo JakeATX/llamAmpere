@@ -931,6 +931,7 @@ struct common_params {
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
     bool warmup            = true;  // warmup run
+    bool warmup_ckpt       = false; // the server: also make the host buffer that its first checkpoint is copied through
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool op_offload_explicit = false; // --op-offload / --no-op-offload was explicitly set by user
