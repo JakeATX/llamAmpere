@@ -252,6 +252,8 @@ struct value_int_t : public value_t {
     static constexpr auto kind_id = value_kind::INTEGER;
     int64_t val_int;
     double val_flt;
+    uint64_t val_over = 0; // the number itself if it is above INT64_MAX, val_int is INT64_MAX then
+    value_int_t(int64_t v, uint64_t over) : value_t(kind_id), val_int(v), val_flt(static_cast<double>(over)), val_over(over) {}
     value_int_t(int64_t v) : value_t(kind_id) {
         val_int = v;
         val_flt = static_cast<double>(v);
@@ -262,7 +264,7 @@ struct value_int_t : public value_t {
     virtual std::string type() const override { return "Integer"; }
     virtual int64_t as_int() const override { return val_int; }
     virtual double as_float() const override { return val_flt; }
-    virtual string as_string() const override { return std::to_string(val_int); }
+    virtual string as_string() const override { return val_over ? std::to_string(val_over) : std::to_string(val_int); }
     virtual bool as_bool() const override {
         return val_int != 0;
     }
@@ -276,10 +278,11 @@ struct value_int_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {
-        return other.is_numeric() && val_int == other.as_int() && val_flt == other.as_float();
+        return other.is_numeric() && val_int == other.as_int() && val_flt == other.as_float() &&
+            (val_over == 0 || kind != other.kind || val_over == static_cast<const value_int_t &>(other).val_over);
     }
     virtual bool nonequal(const value_t & other) const override {
-        return !(kind == other.kind && val_int == other.as_int());
+        return !(kind == other.kind && val_int == other.as_int() && val_over == static_cast<const value_int_t &>(other).val_over);
     }
 };
 using value_int = std::shared_ptr<value_int_t>;
