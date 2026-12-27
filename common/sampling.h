@@ -232,7 +232,8 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
         const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
         const common_sampler_mb_params & mb = {});
 
-// true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
+// true when the chain samples on the CPU at temperature > 0 without mirostat. A grammar or an active reasoning budget is
+// supported too, unless LLAMA_SPEC_PQ_GRAMMAR=0
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
 
 // Peek the next n_draws sequential uniform_real_distribution<double>(0.0, 1.0) draws from pq_rng
