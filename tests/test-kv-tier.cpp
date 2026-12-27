@@ -14,6 +14,7 @@
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cells.h"
 #include "../src/llama-arch.h"
+#include "../src/llama-model.h"
 #include "../src/llama-split-buft.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
@@ -2697,6 +2698,9 @@ static llama_model * kv_tier_make_tiny_gpu_model() {
     mp.n_gpu_layers = 99;
     llama_model * model = llama_model_init_from_user(meta, kv_tier_test_fill_tensor, nullptr, mp);
     gguf_free(meta);
+    if (model) { // the maker of tensors also gives the optional biases on K: rows of 6-bit values are refused with them
+        for (auto & l : model->layers) { l.wk_b = l.bk = nullptr; }
+    }
     return model;
 }
 
@@ -5030,6 +5034,7 @@ static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs &
 }
 
 int main() {
+    test_setenv("LLAMA_KV_TIER_HEADLESS", "0"); // the numbers below hold for a card with a screen, also on a machine without one
     test_meta_plan_matches_reserve();
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
