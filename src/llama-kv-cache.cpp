@@ -1178,6 +1178,17 @@ llama_kv_cache::llama_kv_cache(
                 const bool lowbit = !scalar44 && btype != GGML_TYPE_TURBO4_0 && (bits_k < 4 || bits_v < 4) && (rb % 16 == 0);
                 if (is_qsa || (!is_qsa_layer && (scalar44 || lowbit))) {
                     any_eligible_gpu = true;
+                    const auto & lc_pre = llama_lsa_cfg();
+                    const bool lsa_pre_on = lc_pre.mode != llama_lsa_config::OFF &&
+                            lc_pre.layer_enabled((int) il) && llama_kv_lsa_map_layer((int32_t) il) &&
+                            lc_pre.resident_mib <= 0.0 && (lc_pre.resident <= 0.0 || lc_pre.resident_auto);
+                    if (!is_qsa_layer && lsa_pre_on) {
+                        // Generalized Stage 1 auto-attach for LSA GPU layers: Stage 1 uses pure VMM with
+                        // 0 MiB pinned host RAM and 0 runtime overhead while context fits in VRAM, and
+                        // enables graceful Stage 1 -> Stage 2 -> Stage 3 cutover if VRAM tightens later
+                        // (e.g. after SWA KV, drafter, LSA index, or long context growth).
+                        has_sub_ctx_ceiling = true;
+                    }
                     // GH #237: verify whether every eligible tier layer has a valid eager QSA CLOCK fallback
                     // (matching lines 2195-2262) and sum its exact pinned host master footprint.
                     bool layer_eager_ok = is_qsa && sj_kvarn.resident_cells > 0 &&
@@ -2108,7 +2119,7 @@ llama_kv_cache::llama_kv_cache(
                     // M1: Per-layer static LSA residency precedence (auto/default respects fixed LSA budgets such as
                     // 8/10/12dense and whole-body leading layers; force_on overrides; QSA layers are unaffected).
                     const bool defer_lsa_layer = is_lsa_layer && !kv_tier_force_on &&
-                            (lsa_first_whole || lsa_j3_whole || lc.resident_mib > 0.0 ||
+                            (lsa_first_whole || (lsa_j3_whole && lc.resident > 0.0) || lc.resident_mib > 0.0 ||
                              (lc.resident > 0.0 && !lc.resident_auto));
                     // M2 + B1 + H1-R8 + H1-R11: Validate explicit --kv-gpu-tokens budgets BEFORE dynamic placement for ALL QSA layers!
                     if (is_qsa_layer && sj_kvarn.resident_cells > 0 && !scalar44) {
@@ -4437,6 +4448,9 @@ void llama_kv_cache::clear(bool data) {
             LLAMA_LOG_WARN("%s: [KV-TIER] clear() reset could not remap full boot share (%u groups); using surviving mapped prefix\n",
                     __func__, init_g);
         }
+        if (llama_lsa_cfg().adapt) {
+            llama_lsa_adapt_set_resident_tokens(this, (int64_t) get_size());
+        }
     }
     if (data) {
         tree1seq_async_sync();
@@ -4764,6 +4778,9 @@ void llama_kv_cache::kv_tier_reclaim_if_empty() {
     if (!kv_tier.reset(init_g, kv_tier_be)) {
         LLAMA_LOG_WARN("%s: [KV-TIER] empty-cache reset could not remap full boot share (%u groups)\n",
                 __func__, init_g);
+    }
+    if (llama_lsa_cfg().adapt) {
+        llama_lsa_adapt_set_resident_tokens(this, (int64_t) get_size());
     }
 }
 
@@ -6610,10 +6627,9 @@ void llama_kv_cache::kv_tier_init() {
     if (sj_kvarn_paged && !sj_kvarn_free.empty()) {
         std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
     }
-    const uint32_t init_groups = kv_tier_boot_groups();
     for (const auto & [buf, info] : by_buf) {
-        const uint32_t entry_init_groups = llama_kv_tier_boot_groups_capped(
-                init_groups, sj_kvarn_n_groups, info.first.spec.record_cells, info.first.hot_ceiling_cells);
+        ggml_backend_buffer_type_t entry_buft = ggml_backend_buffer_get_type(buf);
+        const uint32_t entry_init_groups = kv_tier_boot_groups_for(entry_buft);
         if (!kv_tier.attach(info.first.dev, buf, info.first.spec, info.second, sj_kvarn_n_groups,
                 entry_init_groups, info.first.hot_ceiling_cells, info.first.has_hot_ceiling,
                 info.first.floor_cells, info.first.lsa_active, info.first.window_cells,
@@ -6774,13 +6790,34 @@ bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed, bool exac
                 }
             }
         }
-        keep_cur = llama_kv_tier_interp_keep_cells(eff_floor_raw, lc.keep, kv_cells, min_frac);
+        int64_t keep_hi = lc.keep;
+        if (lc.adapt) {
+            keep_hi = (lc.keep_max_cells > 0) ? std::min(lc.keep_max_cells, kv_cells) : kv_cells;
+        } else if (lc.keep_frac > 0.0) {
+            keep_hi = int64_t(lc.keep_frac * double(kv_cells));
+        }
+        keep_cur = llama_kv_tier_interp_keep_cells(eff_floor_raw, keep_hi, kv_cells, min_frac);
     }
     const int64_t tail_win = int64_t(std::max(sj_kvarn.tail, sj_kvarn.tail_max));
     const int64_t lsa_win  = (lc.mode != llama_lsa_config::OFF) ? lc.window : 0;
-    return kv_tier.evaluate(kv_cells, int64_t(max_n), sealed_g,
+    const bool ok = kv_tier.evaluate(kv_cells, int64_t(max_n), sealed_g,
             std::min(need_g, sj_kvarn_n_groups), std::max<uint32_t>(1u, n_active),
             keep_cur, int64_t(sj_kvarn.sink), tail_win, kv_tier_be, lsa_win);
+    if (ok && lc.adapt) {
+        const int64_t live_body_cells = kv_tier.min_active_resident_cells();
+        if (live_body_cells > 0) {
+            // Stage 3 pooled on-card resident mode: sync live on-card token pool (body slots + exact sink/tail)
+            // into llama_lsa_adapt so adaptive keep scales identically to static resident pools.
+            int64_t live_total = live_body_cells + int64_t(sj_kvarn.sink) + tail_win;
+            if (sj_kvarn_paged && !sj_kvarn_shared_pool && n_stream > 1) {
+                live_total /= int64_t(n_stream);
+            }
+            llama_lsa_adapt_set_resident_tokens(this, std::min<int64_t>(live_total, (int64_t) get_size()));
+        } else {
+            llama_lsa_adapt_set_resident_tokens(this, (int64_t) get_size());
+        }
+    }
+    return ok;
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -14520,6 +14557,14 @@ bool llama_kv_cache_context::is_sj_kvarn_layer_split(int32_t il) const {
 
 bool llama_kv_cache_context::has_lsa_resident() const {
     return kv->has_lsa_resident();
+}
+
+bool llama_kv_cache_context::kv_tier_enabled() const {
+    return kv->kv_tier_enabled();
+}
+
+bool llama_kv_cache_context::kv_tier_stage3_hybrid() const {
+    return kv->kv_tier_stage3_hybrid();
 }
 
 ggml_tensor * llama_kv_cache_context::build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const {

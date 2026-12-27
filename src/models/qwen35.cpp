@@ -760,34 +760,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         return build_rope(sq, inp_pos, target); // the same rope the target layer applies to its own Q
     };
 
-    // LLAMA_LSA_J3 (opt-in): at mapped LSA layer i, prefetch into the slots of mapped layer i+1 (top-up) and i+3
-    // (look-ahead, with the target's previous-step pick) on the side stream; mapped layers before j3_first keep the
-    // whole body on the card. Decode-sized single-sequence ubatches with the record pick the stale query predicts.
-    std::vector<int> j3_mapped;
-    // LLAMA_LSA_J3_LEAD: also several streams under LLAMA_LSA_MULTI (at most 8 rows each), built per stream
-    const bool j3_rows = ubatch.n_seqs_unq == 1 ? n_tokens <= 8 : lsa.j3_lead && lsa.multi &&
-            n_tokens % ubatch.n_seqs_unq == 0 && n_tokens/ubatch.n_seqs_unq <= 8;
-    if (!loop_loaded && lsa.j3 && lsa.mode != llama_lsa_config::OFF && lsa_side_ok && j3_rows) {
-        const bool j3_cfg = lsa.mode == llama_lsa_config::KEY && lsa.idx_cache && !lsa.per_head &&
-                lsa.block == 128 && (lsa.refine == 128 || lsa.refine == 16) && lsa.fused_sel && !lsa.unit_op && !lsa.rec_blk &&
-                !lsa.block_sum && !lsa.fast && lsa.topp <= 0.0 && lsa.pick_every == 1 && !lsa.pick_check &&
-                !lsa.blk_list && !lsa.vk && !lsa.sj_compact && lsa.resident_sticky == 0.0 && lsa.slice == 0 &&
-                (!lsa.shared || lsa.shared_union);
-        if (j3_cfg) {
-            for (int jl = 0; jl < n_layer; ++jl) {
-                if (!hparams.is_recr(jl) && lsa.layer_enabled(jl) && llama_lsa_map_has_layer(jl)) {
-                    j3_mapped.push_back(jl);
-                }
-            }
-        } else {
-            static std::atomic<int> warned{-1};
-            if (llama_log_once(warned)) {
-                LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 needs the key-mode fused record pick (BLOCK 128, REFINE 16/128, FUSED_SEL, "
-                        "IDX_CACHE, SHARED 0/3, no PER_HEAD/UNIT_OP/BLOCK_SUM/PICK_EVERY/VK/SJ_COMPACT/STICKY/SLICE): J3 off\n", __func__);
-            }
-        }
-    }
-    auto * j3_inp = j3_mapped.empty() ? nullptr : inp->get_attn();
+    // Generalized look-ahead predictive KV fetch-ahead (shared planner: handles both explicit LLAMA_LSA_J3=1
+    // and automatic Stage 3 Dynamic Tiered KV look-ahead prefetch).
+    const auto j3_plan = (!loop_loaded && lsa_side_ok)
+            ? build_attn_lsa_j3_plan(inp->get_attn(), &order)
+            : llm_lsa_j3_plan{};
+    auto * j3_inp = j3_plan.inp;
 
     // fork (LOOPQ) loop state: anchor = prelude output, m_prev / m_penult = the last two pass outputs, m_first = pass 0
     ggml_tensor * loop_anchor = nullptr, * loop_m_prev = nullptr, * loop_m_penult = nullptr, * loop_m_first = nullptr;
@@ -919,27 +897,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             }
         }
 
-        if (j3_inp) {
-            const auto it = std::find(j3_mapped.begin(), j3_mapped.end(), il);
-            if (it != j3_mapped.end()) {
-                const int i = (int) (it - j3_mapped.begin()), first = lsa.j3_first, n_map = (int) j3_mapped.size();
-                const int protect = lsa.j3_prev ? GGML_LSA_PREFETCH_PROTECT_PREV : 0;
-                const int ahead = lsa.j3_lead ? lsa.j3_ahead : 3; // LLAMA_LSA_J3_LEAD: RESIDENT_FIRST layers ahead
-                // nearest target first: the side stream runs the passes in issue order
-                // LLAMA_LSA_J3_LEAD with J3_A1 0 (its default): no top-up at all (it would queue behind the far passes)
-                if (ahead > 1 && (!lsa.j3_lead || lsa.j3_a1 > 0) && i + 1 < n_map && i + 1 >= first) {
-                    const int t = j3_mapped[i + 1];
-                    const bool prev_here = lsa.j3_prev && i + 1 < ahead; // no look-ahead source for this target
-                    build_attn_lsa_j3(j3_inp, lsa.j3_a1 > 0 ? stale_query(inpL, t) : nullptr, t, lsa.j3_a1,
-                            protect | (prev_here ? GGML_LSA_PREFETCH_PREV : 0), 1);
-                }
-                if (i + ahead < n_map && i + ahead >= first) {
-                    const int t = j3_mapped[i + ahead];
-                    build_attn_lsa_j3(j3_inp, lsa.j3_a3 > 0 ? stale_query(inpL, t) : nullptr, t, lsa.j3_a3,
-                            protect | (lsa.j3_prev ? GGML_LSA_PREFETCH_PREV : 0), 0);
-                }
-            }
-        }
+        build_attn_lsa_j3_step(j3_plan, il, inpL, stale_query);
 
         if (hparams.mix_enabled) {
             // the recall-probe / J3 hooks above ran on this layer's input residual exactly as for a plain layer

@@ -79,6 +79,10 @@ struct llama_kv_tier_stats {
     size_t   evac_done_bytes   = 0;
     size_t   evac_total_bytes  = 0;
     uint64_t graph_generation  = 0;
+    uint64_t pf_calls          = 0;
+    uint64_t pf_assigned       = 0;
+    uint64_t pf_hits           = 0;
+    uint64_t own_resolves      = 0;
     bool     use_device_map    = false;
     bool     chunked_pin       = false;
 };
@@ -217,10 +221,16 @@ static inline void llama_kv_tier_calibrate_triggers(
     } else if (baseline_free > 0) {
         const int64_t nom_trigger = eff_res <= INT64_MAX - eff_hyst ? (eff_res + eff_hyst) : INT64_MAX;
         if (baseline_free < nom_trigger) {
-            const int64_t floor_res  = std::min(eff_res, k_oom_reserve);
-            const int64_t work_slack = std::min<int64_t>(256ll * MiB, baseline_free / 4);
-            const int64_t tight_trig = std::max(floor_res, baseline_free - work_slack);
-            const int64_t tight_hyst = std::min<int64_t>(eff_hyst, std::max<int64_t>(0, (tight_trig - floor_res) / 2));
+            // Ultra-tight small-card boots (e.g. 8/10 GB headed where desktop + weights + compute already leave
+            // < 1,024 MiB free): scale floor reserve to 128 MiB and workspace slack to max(256 MiB, baseline/2)
+            // so Stage 1->2->3 cutover can use the real VRAM headroom instead of locking >50% of it unused.
+            const bool    ultra_tight = baseline_free < (1024ll * MiB);
+            const int64_t floor_res   = std::min<int64_t>(eff_res, ultra_tight ? (int64_t(128) * MiB) : k_oom_reserve);
+            const int64_t work_slack  = ultra_tight
+                    ? std::max<int64_t>(256ll * MiB, baseline_free / 2)
+                    : std::min<int64_t>(256ll * MiB, baseline_free / 4);
+            const int64_t tight_trig  = std::max(floor_res, baseline_free - work_slack);
+            const int64_t tight_hyst  = std::min<int64_t>(eff_hyst, std::max<int64_t>(0, (tight_trig - floor_res) / 2));
             eff_res  = std::max(floor_res, tight_trig - tight_hyst);
             eff_hyst = tight_hyst;
         }
@@ -1978,6 +1988,7 @@ public:
         uint32_t              total_records     = 0;
         uint32_t              mapped_groups     = 0;
         uint32_t              boot_groups       = 0;
+        uint32_t              init_groups       = 0;
         uint32_t              stage             = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         int64_t               baseline_free       = -1;
         int64_t               synced_hard_reserve = 0;
@@ -2012,6 +2023,16 @@ public:
         }
         return false;
     }
+    bool any_stage3_hybrid() const {
+        for (const auto & e : entries) {
+            if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Live on-card pooled resident cells across Stage 3 entries (0 if all entries are in Stage 1/2).
+    int64_t min_active_resident_cells() const;
     bool any_lsa_active() const {
         for (const auto & e : entries) {
             if (e.lsa_active) {

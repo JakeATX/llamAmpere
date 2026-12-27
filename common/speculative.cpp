@@ -10229,6 +10229,9 @@ common_speculative_init_result::common_speculative_init_result(
     // DRAFTLSA: LSA (LLAMA_LSA_*) is set up for the target's cache; a separate drafter (DFlash, DSpark, EAGLE3, -md) never
     // runs it, and its plain cache is not refused for target-only options such as LLAMA_LSA_RESIDENT
     cparams.no_lsa    = !spec_mtp;
+    if (!spec_mtp) {
+        cparams.kv_tier_mode = 2; // off: separate drafters keep their own small KV cache untouched
+    }
 
     std::string model_path;
     if (has_draft) {

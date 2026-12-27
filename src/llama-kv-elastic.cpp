@@ -99,7 +99,15 @@ uint32_t llama_kv_cache::kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft
             return base;
         }
         const uint32_t rec_cells = it->second.spec.record_cells > 0 ? it->second.spec.record_cells : sj_kvarn.group;
-        return llama_kv_tier_boot_groups_capped(base, sj_kvarn_n_groups, rec_cells, it->second.hot_ceiling_cells);
+        uint32_t g_base = base;
+        if (it->second.dev != nullptr && g_base > 16u) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(it->second.dev, &free_b, &total_b);
+            if (total_b > 0 && (total_b <= (size_t(12) << 30) || free_b < (size_t(1536) << 20))) {
+                g_base = std::min<uint32_t>(g_base, 16u);
+            }
+        }
+        return llama_kv_tier_boot_groups_capped(g_base, sj_kvarn_n_groups, rec_cells, it->second.hot_ceiling_cells);
     };
     if (llama_buft_is_kv_tier_simple(buft)) {
         return cap_for(buft);

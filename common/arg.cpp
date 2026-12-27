@@ -6814,15 +6814,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value != "none" && value != "lsa" && value != "lsa-pos" && value != "lsa-oracle") {
                 throw std::invalid_argument("invalid value, must be one of: none, lsa, lsa-pos, lsa-oracle");
             }
+            const auto set_if_unset = [](const char * k, const char * v) {
+                const char * cur = std::getenv(k);
+                if (cur != nullptr && cur[0] != '\0') {
+                    return;
+                }
+#ifdef _WIN32
+                _putenv_s(k, v);
+#else
+                setenv(k, v, 0);
+#endif
+            };
 #ifdef _WIN32
             _putenv_s("LLAMA_LSA_MODE", value.c_str());
 #else
             setenv("LLAMA_LSA_MODE", value.c_str(), 1);
 #endif
+            if (value == "lsa" || value == "lsa-pos") {
+                // Out-of-the-box defaults for SJ-KVaRN LSA (user env vars always win).
+                set_if_unset("LLAMA_LSA_IDX_CACHE", "1");
+                if (!std::getenv("LLAMA_LSA_IDX_Q4") && !std::getenv("LLAMA_LSA_IDX_Q8")) {
+                    set_if_unset("LLAMA_LSA_IDX_Q4", "1");
+                }
+            }
         }
     ));
     add_opt(common_arg(
-        {"--attn-sparse-map"}, "FNAME",
+        {"--attn-sparse-map", "--lsa-map"}, "FNAME",
         "LSA index map sidecar GGUF (scripts/lsa_convert_map.py)",
         [](common_params &, const std::string & value) {
 #ifdef _WIN32

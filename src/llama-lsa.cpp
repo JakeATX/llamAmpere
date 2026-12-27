@@ -1,6 +1,7 @@
 #include "llama-lsa.h"
 #include "llama-lsa-fit.h"
 #include "llama-inklsa.h"
+#include "llama-kv-tier.h"
 
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -181,12 +182,20 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.topp_min  = lsa_env_f64("LLAMA_LSA_TOPP_MIN",  c.topp_min);
         c.stats     = lsa_env_i64("LLAMA_LSA_STATS",     0) != 0;
         c.spec_recall = lsa_env_i64("LLAMA_LSA_SPEC_RECALL", 0) != 0;
+        const char * j3_env = getenv("LLAMA_LSA_J3");
         c.j3        = lsa_env_i64("LLAMA_LSA_J3",       0) != 0;
         c.j3_a3     = (int) lsa_env_i64("LLAMA_LSA_J3_A3",    150);
         c.j3_a1     = (int) lsa_env_i64("LLAMA_LSA_J3_A1",    150);
         c.j3_prev   = lsa_env_i64("LLAMA_LSA_J3_PREV",  1) != 0;
         c.j3_first  = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_FIRST", 3));
         c.j3_lead   = lsa_env_i64("LLAMA_LSA_J3_LEAD",  0) != 0;
+        // Generalized look-ahead predictive KV fetch-ahead: default-ON automatically whenever Dynamic Tiered KV
+        // enters Stage 3 pooled resident mode (unless explicitly disabled via LLAMA_LSA_J3=0 or LLAMA_DEFAULTS=legacy).
+        const char * def_env = getenv("LLAMA_DEFAULTS");
+        const bool is_legacy_defaults = def_env != nullptr && strcmp(def_env, "legacy") == 0;
+        const char * pf_env = getenv("GGML_CUDA_LSA_PREFETCH");
+        const bool pf_conflict = c.spec_recall || (pf_env && atoi(pf_env) > 0);
+        c.j3_auto = (j3_env == nullptr || j3_env[0] == '\0') && !is_legacy_defaults && !pf_conflict;
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
         c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
         c.multi_reuse = c.multi ? (int) std::min<int64_t>(2, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_MULTI_REUSE", 0))) : 0;
@@ -311,8 +320,8 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             } else if (c.spec_recall || (pf && atoi(pf) > 0)) {
                 LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 does not combine with LLAMA_LSA_SPEC_RECALL or GGML_CUDA_LSA_PREFETCH: J3 off\n", __func__);
                 c.j3 = false;
-            } else if (c.resident <= 0.0) {
-                LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 needs LLAMA_LSA_RESIDENT (record-page slots): J3 off\n", __func__);
+            } else if (c.resident <= 0.0 && !llama_kv_tier_cfg().enabled) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 needs LLAMA_LSA_RESIDENT or Dynamic Tiered KV (--kv-tier auto|on): J3 off\n", __func__);
                 c.j3 = false;
             }
             if (c.j3 && c.j3_lead) {
@@ -332,6 +341,7 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         }
         if (c.mode == llama_lsa_config::OFF) {
             c.j3 = false;
+            c.j3_auto = false;
             c.j3_lead = false;
             c.multi = false;
             c.multi_batch = false;
@@ -360,6 +370,7 @@ llama_lsa_config llama_lsa_cfg_from_env() {
                 c.missing_map = c.map_path;
                 c.mode = llama_lsa_config::OFF;
                 c.j3 = false;
+                c.j3_auto = false;
                 c.j3_lead = false;
                 c.multi = false;
                 c.multi_batch = false;
@@ -566,6 +577,34 @@ void llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t residen
         LLAMA_LOG_WARN("%s: LLAMA_LSA_ADAPT=1 overrides LLAMA_LSA_KEEP_SCHED / LLAMA_LSA_KEEP_FRAC / LLAMA_LSA_KEEP "
                 "(per-layer dense overrides in LLAMA_LSA_KEEP_FRAC_LAYERS still apply; set LLAMA_LSA_ADAPT=0 for flat-keep mode)\n", __func__);
     }
+}
+
+void llama_lsa_adapt_set_resident_tokens(const void * ctx_key, int64_t resident_tokens) {
+    if (!ctx_key || !llama_lsa_cfg().adapt) {
+        return;
+    }
+    int64_t prev_res = -1;
+    int64_t next_res = 0;
+    int64_t kv_sz    = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+        auto it = g_lsa_adapt_st.find(ctx_key);
+        if (it == g_lsa_adapt_st.end()) {
+            return;
+        }
+        kv_sz    = it->second.kv_size;
+        next_res = (resident_tokens > 0 && kv_sz > 0)
+                ? std::min(resident_tokens, kv_sz)
+                : kv_sz;
+        if (it->second.resident_tokens == next_res) {
+            return;
+        }
+        prev_res = it->second.resident_tokens;
+        it->second.resident_tokens = next_res;
+    }
+    g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+    LLAMA_LOG_INFO("%s: [KV-TIER] LSA adaptive resident pool updated: %lld -> %lld / %lld tokens\n",
+            __func__, (long long) prev_res, (long long) next_res, (long long) kv_sz);
 }
 
 void llama_lsa_adapt_begin_graph(bool is_reserve) {
@@ -1038,8 +1077,8 @@ std::string llama_lsa_check_cache(uint32_t bits_k, uint32_t bits_v, ggml_type bo
         LLAMA_LOG_WARN("%s: LLAMA_LSA_SJ_SKIP has no effect on SJ-KVaRN %u/%u trellis (GGML_SJKVARN_TILE_SKIP=1 skips "
                        "dead tiles there)\n", __func__, bits_k, bits_v);
     }
-    if (s44 && c.j3 && !c.j3_lead) {
-        return "LLAMA_LSA_J3 needs record pages (SJ-KVaRN 3/2t or 3/3t); the 4/4 scalar 16-cell strips need LLAMA_LSA_J3_LEAD=1";
+    if (s44 && c.j3 && !c.j3_lead && !llama_kv_tier_cfg().enabled) {
+        return "LLAMA_LSA_J3 needs record pages (SJ-KVaRN 3/2t or 3/3t); the 4/4 scalar 16-cell strips need LLAMA_LSA_J3_LEAD=1 or Dynamic Tiered KV";
     }
     return {};
 }

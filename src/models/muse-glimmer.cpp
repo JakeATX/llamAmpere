@@ -134,9 +134,39 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
+    // Generalized look-ahead predictive KV fetch-ahead across global LSA layers (zero overhead in Stage 1/2;
+    // fires automatically 3 layers ahead during intervening SWA layers once Dynamic Tiered KV enters Stage 3).
+    const auto j3_plan = build_attn_lsa_j3_plan(inp_attn ? inp_attn->sj_base.get() : nullptr);
+    auto stale_query = [&](ggml_tensor * resid, int target) -> ggml_tensor * {
+        const auto & layer = model.layers[target];
+        ggml_tensor * hn = build_norm(resid, layer.attn_norm, nullptr, LLM_NORM_RMS, target);
+        ggml_tensor * sq = nullptr;
+        if (layer.wq) {
+            sq = build_lora_mm(layer.wq, hn, layer.wq_s);
+            if (layer.bq) {
+                sq = ggml_add(ctx0, sq, layer.bq);
+            } else if (layer.wq_b) {
+                sq = ggml_add(ctx0, sq, layer.wq_b);
+            }
+        } else if (layer.wqkv) {
+            ggml_tensor * qkv = build_lora_mm(layer.wqkv, hn, layer.wqkv_s);
+            if (layer.wqkv_b) {
+                qkv = ggml_add(ctx0, qkv, layer.wqkv_b);
+            }
+            sq = ggml_view_2d(ctx0, qkv, n_embd_head * n_head, n_tokens, qkv->nb[1], 0);
+        } else {
+            return nullptr;
+        }
+        sq = ggml_reshape_3d(ctx0, ggml_cont(ctx0, sq), n_embd_head, n_head, n_tokens);
+        sq = build_norm(sq, layer.attn_q_norm, nullptr, LLM_NORM_RMS, target);
+        return build_rope(sq, inp_pos, target);
+    };
+
     for (int il = 0; il < n_layer; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
+
+        build_attn_lsa_j3_step(j3_plan, il, inpL, stale_query);
 
         ggml_tensor * inpSA = inpL;
 

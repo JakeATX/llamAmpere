@@ -1921,6 +1921,9 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
     }
     s.cparams_dft.n_rs_seq = 0;
     s.cparams_dft.no_lsa   = !spec_mtp; // as common_speculative_init_result: LSA is the target's only
+    if (!spec_mtp) {
+        s.cparams_dft.kv_tier_mode = 2; // off: separate drafters keep their own small KV cache untouched
+    }
     if (force_single_parallel_dft || !spec_mtp) {
         s.cparams_dft.n_parallel = 1;
     }

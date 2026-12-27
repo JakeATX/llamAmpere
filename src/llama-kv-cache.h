@@ -601,6 +601,8 @@ public:
     bool has_sj_kvarn_mixed_split() const { return sj_kvarn_mixed_split; }
     bool is_sj_kvarn_layer_split(int32_t il) const;
     bool has_lsa_resident() const { return lsa_has_resident; }
+    bool kv_tier_enabled() const { return kv_tier.active() || !kv_tier_pending.empty(); }
+    bool kv_tier_stage3_hybrid() const { return kv_tier.any_stage3_hybrid(); }
     llama_kv_tier_runtime & get_kv_tier() { return kv_tier; }
     bool kv_tier_evaluate_live(uint32_t min_groups_needed = 0, bool exact_demand = false, uint32_t extra_alloc_count = 0);
 
@@ -1559,6 +1561,8 @@ public:
     bool has_sj_kvarn_mixed_split() const;
     bool is_sj_kvarn_layer_split(int32_t il) const;
     bool has_lsa_resident() const;
+    bool kv_tier_enabled() const;
+    bool kv_tier_stage3_hybrid() const;
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

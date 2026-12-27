@@ -2256,7 +2256,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // (non-binary mask values), KV streaming and training keep the f16 mask
         {
             const char * env = getenv("LLAMA_KQ_MASK_PACKED");
-            bool ok = env && atoi(env) != 0;
+            const auto & lsa_c = llama_lsa_cfg();
+            const bool lsa_auto_packed = !env && getenv("LLAMA_LSA_PACKED") == nullptr &&
+                    !ggml_defaults_legacy() && !cparams.no_lsa &&
+                    lsa_c.mode != llama_lsa_config::OFF && !lsa_c.multi && cparams.n_seq_max == 1;
+            bool ok = (env && atoi(env) != 0) || lsa_auto_packed;
             for (auto & backend : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -2279,12 +2283,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     break;
             }
             ok = ok && cparams.flash_attn && cparams.kv_stream_arena_mib == 0 && !model.hparams.use_alibi;
-            // the LSA probe edits an f16 mask: LLAMA_LSA_PACKED=1 gives the LSA layers their own f16 input and keeps the
-            // packed mask for the rest; otherwise the whole context uses the f16 mask while LSA is on
-            ok = ok && (llama_lsa_cfg().mode == llama_lsa_config::OFF || llama_lsa_cfg().packed);
+            // the LSA probe edits an f16 mask: LLAMA_LSA_PACKED=1 (or single-stream auto packed mask, where prefill
+            // ubatches stay on the 1-bit packed I32 mask and decode T <= max_rows uses its own tiny f16 input) keeps
+            // the packed mask for non-LSA / prefill layers; otherwise the whole context uses the f16 mask while LSA is on
+            ok = ok && (lsa_c.mode == llama_lsa_config::OFF || lsa_c.packed || lsa_auto_packed);
             cparams.kq_mask_packed = ok;
-            if (env) {
-                LLAMA_LOG_INFO("%s: packed KQ mask       = %s\n", __func__, ok ? "on" : "off");
+            if (env || (lsa_auto_packed && ok)) {
+                LLAMA_LOG_INFO("%s: packed KQ mask       = %s%s\n", __func__, ok ? "on" : "off",
+                        lsa_auto_packed && ok ? " (auto: single-stream LSA prefill)" : "");
             }
         }
 
