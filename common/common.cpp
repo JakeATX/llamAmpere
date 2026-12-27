@@ -2616,6 +2616,31 @@ bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_ou
     return (n_ctx_asked > 0 && std::min(a.n_ctx, n_ctx_asked) > b.n_ctx) || a.n_tbo < b.n_tbo || a.n_cpu_moe < b.n_cpu_moe;
 }
 
+uint32_t common_fit_slots_ctx(uint32_t n_had, int64_t over_had, uint32_t n_min, uint32_t align, const std::function<int64_t(uint32_t)> & over) {
+    n_min = (n_min + align - 1)/align*align;
+    if (over_had <= 0 || n_min >= n_had) {
+        return 0;
+    }
+    uint32_t lo = n_min, hi = n_had;
+    int64_t over_lo = over(lo), over_hi = over_had;
+    if (over_lo > 0) {
+        return 0;
+    }
+    int none = 0;
+    for (int i = 0; i < 4; ++i) { // the need grows almost evenly with the context
+        none += over_hi == INT64_MAX;
+        const double part = none == 0 ? (double) -over_lo/((double) over_hi - (double) over_lo) : none == 1 ? 0.875 : 0.5;
+        const uint32_t n  = (lo + (uint32_t) (part*(hi - lo)))/align*align;
+        if (n <= lo + lo/32) {
+            break;
+        }
+        const int64_t o = over(n);
+        (o <= 0 ? lo : hi) = n;
+        (o <= 0 ? over_lo : over_hi) = o;
+    }
+    return lo;
+}
+
 std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512) {
     std::vector<common_fit_drafter_rung> rungs;
     if (ub_over_512) {
@@ -3737,17 +3762,23 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // context of every slot by sending old cells to host memory; the kernels that decode a slot's rows in one launch do not
     // read those, and a full card drops the prompt ubatch to 512. Each slot also has a ring of open rows sized for two ubatches.
     // So: the largest ubatch, not under 1024, at which all of it stays on the card, else (no -c given) the largest context at 1024 rows,
-    // not under 3/4 of what the fit had, without the tier. Neither: as before
+    // not under 16,384 cells a slot, without the tier. Neither: as before
     const char * fs_env = getenv("LLAMA_FIT_SLOTS");
     const bool fs_on = fub_on && fs_env && atoi(fs_env) != 0 && params_pre_fd.n_parallel > 1 &&
         !params_pre_fd.kv_unified && params_pre_fd.kv_tier_mode <= 0 && common_get_env("LLAMA_KV_TIER").empty() &&
-        fd_first.success && fd_first.kv_over > 0;
+        fd_first.success && fd_first.kv_over > 0 &&
+        common_get_gguf_info(params_pre_fd.model.path).indexer_top_k == 0; // attention on selected cells only: its kernels read host cells too
     if (fs_on) {
         const common_params from = params;
         const common_fit_outcome had = fd_first;
         const uint32_t n_ctx_had = cparams.n_ctx;
         const uint32_t align     = 256u * (uint32_t) params_pre_fd.n_parallel;
-        constexpr int32_t ub_min = 1024;
+        constexpr int32_t  ub_min   = 1024;
+        constexpr uint32_t slot_min = 16384;
+        // the fit does not see what a drafter adds after it (short output layer, staging: 253 MiB on a 27B); without room for it the prompts
+        // drop to 512 rows
+        const int64_t spare = params_pre_fd.speculative.has_dft() || params_pre_fd.speculative.types !=
+            std::vector<enum common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE } ? int64_t(288) << 20 : 0;
         int32_t  ub    = 0;
         uint32_t n_ctx = 0;
         int64_t  over  = had.kv_over;
@@ -3764,12 +3795,12 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 }
             }
             if (ub == 0 && params_pre_fd.n_ctx == 0) {
-                const uint32_t lo = (n_ctx_had - n_ctx_had/4 + align - 1)/align*align;
-                const auto o = try_ub_rung(from, std::min(ub_min, from.n_ubatch), lo);
-                if (kept(o) && o.kv_over <= 0 && over > o.kv_over) {
-                    ub    = std::min(ub_min, from.n_ubatch);
-                    n_ctx = std::max(lo, (uint32_t) (n_ctx_had - (uint64_t) ((n_ctx_had - lo)*((double) over/(double) (over - o.kv_over))))/align*align);
-                }
+                const int32_t cand = std::min(ub_min, from.n_ubatch);
+                n_ctx = common_fit_slots_ctx(n_ctx_had, over, slot_min*(uint32_t) params_pre_fd.n_parallel, align, [&](uint32_t n) {
+                    const auto o = try_ub_rung(from, cand, n);
+                    return kept(o) ? o.kv_over + spare : INT64_MAX;
+                });
+                ub = n_ctx > 0 ? cand : 0;
             }
         }
         common_fit_outcome o;

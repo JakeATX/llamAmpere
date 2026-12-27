@@ -330,6 +330,28 @@ int main() {
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, true)  == COMMON_FIT_MOE_PROBE_ALL_HOST);
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, false) == COMMON_FIT_MOE_PROBE_NONE);
     }
+    // several slots, the cache kept on the card: the need grows with the context, a step in it (compute buffers) and no fit at all
+    {
+        int fits = 0;
+        const auto need = [&](int64_t per_cell, int64_t fixed, int64_t room, uint32_t none_from) {
+            return [=, &fits](uint32_t n) { fits++; return n >= none_from ? INT64_MAX : fixed + per_cell*n + (n > 200000 ? (int64_t) (200*MiB) : 0) - room; };
+        };
+        const auto pick = [&](const std::function<int64_t(uint32_t)> & over, uint32_t n_had, uint32_t n_min) {
+            const int64_t had = 700*MiB + 17000*(int64_t) n_had - 4600*MiB;
+            fits = 0;
+            const uint32_t n = common_fit_slots_ctx(n_had, had, n_min, 1024, over);
+            CHECK(fits <= 5);
+            CHECK(n == 0 || (n % 1024 == 0 && n >= n_min && over(n) <= 0));
+            return n;
+        };
+        const auto card = need(17000, 700*MiB, 4600*MiB, UINT32_MAX); // holds 240,551 cells without the step, 228,215 with it
+        const uint32_t n = pick(card, 1048576, 65536);
+        CHECK(n >= 219136 && n <= 228215);
+        CHECK(pick(need(17000, 700*MiB, 1500*MiB, UINT32_MAX), 1048576, 65536) == 0);     // 49,345 cells: under the least context
+        CHECK(pick(need(17000, 700*MiB, 4600*MiB, 150000), 1048576, 65536) >= 131072);    // no fit at all from 150,000 on (estimate: 240,551)
+        CHECK(common_fit_slots_ctx(163840, -1, 65536, 1024, card) == 0);                  // nothing lacks
+        CHECK(common_fit_slots_ctx(65536, 5, 65536, 1024, card) == 0);
+    }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
     }

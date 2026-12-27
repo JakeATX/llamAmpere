@@ -1597,7 +1597,7 @@ static void common_params_fit_impl(
                 const size_t h_pos = h > 0 ? size_t(h) : 0;
                 if (devs.size() == 1) {
                     log_kv_growth(h, unmapped, margins_s[id]);
-                    moe_placement.kv_over = unmapped > 0 ? int64_t(unmapped) - (h - int64_t(margins_s[id])) : 0;
+                    moe_placement.kv_over = unmapped > 0 ? int64_t(unmapped) - (h - int64_t(margins_s[id])) : std::min<int64_t>(0, int64_t(margins_s[id]) - h);
                 }
                 full_kv_past_margin.push_back(llama_kv_tier_fit_headroom(h_pos, margins_s[id], unmapped));
             }

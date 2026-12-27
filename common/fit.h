@@ -202,7 +202,7 @@ struct common_fit_moe_placement {
     size_t free_bytes = 0;
     bool kept_default_ctx = false;
     size_t host_expert_bytes = 0; // routed-expert bytes residing on host RAM under the verified placement
-    int64_t kv_over = 0; // one GPU: bytes of a full tiered KV cache that do not fit next to the margin (<= 0: all of it fits)
+    int64_t kv_over = 0; // one GPU: bytes of a full tiered KV cache that do not fit next to the margin (<= 0: all of it fits, minus the bytes left over)
     bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
 
     void log() const;

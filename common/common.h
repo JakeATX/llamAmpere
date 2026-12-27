@@ -1555,7 +1555,7 @@ struct common_fit_outcome {
     int32_t  n_gpu_layers    = -1;    // -1 = all
     size_t   n_tbo           = 0;     // buffer type overrides (tensors kept off the card)
     uint32_t n_cpu_moe       = 0;     // expert layers kept in host memory by the fit's placement
-    int64_t  kv_over         = 0;     // bytes of a full tiered KV cache the card cannot hold (common_fit_moe_placement)
+    int64_t  kv_over         = 0;     // bytes of a full tiered KV cache the card cannot hold, negative: bytes left over (common_fit_moe_placement)
     bool     moe             = false; // routed experts: only the GPU layer count may cost the drafter (host experts are normal)
 };
 
@@ -1564,6 +1564,10 @@ struct common_fit_outcome {
 bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked);
 // true: `a` keeps more on the card than `b` under the same rules (or b failed and a did not)
 bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked);
+
+// [FIT-SLOTS] the largest context (a multiple of align from n_min on, in at most five fits) whose KV cache stays on the card. n_had: the
+// context of a fit that lacks over_had > 0 bytes; over(n): bytes the card lacks at n, <= 0: left over, INT64_MAX: no fit. 0 = none
+uint32_t common_fit_slots_ctx(uint32_t n_had, int64_t over_had, uint32_t n_min, uint32_t align, const std::function<int64_t(uint32_t)> & over);
 
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {
