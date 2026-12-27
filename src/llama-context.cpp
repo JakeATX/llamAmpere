@@ -7123,7 +7123,8 @@ int32_t llama_sj_kvarn_ckpt_sealed_end(const uint8_t * data, size_t size, llama_
         }
     }
     memcpy(t, data + size - sizeof(t), sizeof(t));
-    if (t[2] != LLAMA_SJ_KVARN_CKPT_END_MAGIC || t[0] > t[1]) {
+    // Before the sink is full, state_write_sj_ckpt writes B = S > n (matched by state_read_sj_ckpt).
+    if (t[2] != LLAMA_SJ_KVARN_CKPT_END_MAGIC || t[0] > (uint32_t) INT32_MAX) {
         return -1;
     }
     if (pos_end) {
