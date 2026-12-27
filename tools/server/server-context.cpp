@@ -14232,8 +14232,12 @@ private:
                     // hold enough tokens before pos that its last ubatch writes every snapshot, the drafter must be able to
                     // stop at pos, and the tokens after it must fit into this batch
                     const int32_t batch_call0 = batch.size();
+                    // Up to 24 rows the mat-muls of a pass have kernels for few rows: a turn of 25 to 28 tokens stays split, 21 to 24
+                    // rows and then 4 cost less than one pass of more than 24
+                    const int32_t back_few = 24;
                     auto ckpt_end_back = [&](int64_t pos) {
-                        return ckpt_end_back_on() && n_tokens_prev == 0 && pos + 4 == n_task && batch.size() - batch_call0 > 8 &&
+                        const int32_t n_new = batch.size() - batch_call0;
+                        return ckpt_end_back_on() && n_tokens_prev == 0 && pos + 4 == n_task && n_new > 8 && (n_new > back_few || n_new + 4 <= back_few) &&
                             batch.size() + 4 <= std::min<int64_t>(n_batch, 3072) && llama_state_seq_back_max(ctx_tgt, -1) >= 4 && batch.ckpt_spots.empty() &&
                             !has_mtmd && !input_tokens.has_mtmd && alora_scale <= 0.0f && slot.task->decision.order.empty() &&
                             n_decision_first < 0 && !wait_shared && mix_prompt_cap < 0 && !ckpt_needs_dft() &&
