@@ -36,6 +36,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1821,7 +1822,8 @@ uint32_t common_kvgpu_auto_size_search(
         uint32_t max_ctx,
         size_t   min_free_bytes,
         bool     auto_size_enabled,
-        const std::function<bool(uint32_t kv_tokens, size_t & out_free_bytes)> & probe) {
+        const std::function<bool(uint32_t kv_tokens, size_t & out_free_bytes)> & probe,
+        size_t   free_at_min) {
     constexpr uint32_t k_step = 8192u;
     if (!auto_size_enabled || max_ctx <= kvgpu_min) {
         return kvgpu_min;
@@ -1830,15 +1832,31 @@ uint32_t common_kvgpu_auto_size_search(
     uint32_t lo_k = base_k + 1;
     uint32_t hi_k = max_ctx / k_step;
     uint32_t best_k = base_k;
+    // each probe is a whole fit. What stays free falls evenly with the cells: with two measured sizes the next one is read off the line
+    // (free_at_min = free bytes at kvgpu_min, 0 = unknown: halve the range as before)
+    std::pair<double, double> at[2] = { { double(kvgpu_min) / k_step, double(free_at_min) }, { 0, 0 } };
+    int slow = 0;
     while (lo_k <= hi_k) {
-        const uint32_t mid_k = lo_k + (hi_k - lo_k) / 2;
+        uint32_t mid_k = lo_k + (hi_k - lo_k) / 2;
+        const double fall = at[1].second > 0 && at[1].first != at[0].first ? (at[0].second - at[1].second) / (at[1].first - at[0].first) : 0;
+        const bool line = free_at_min > 0 && fall > 0 && slow < 2;
+        if (line) {
+            const double k = at[0].first + (at[0].second - double(min_free_bytes)) / fall;
+            mid_k = uint32_t(std::min<double>(hi_k, std::max<double>(lo_k, std::floor(k))));
+        }
+        const uint32_t range = hi_k - lo_k + 1;
         size_t free_bytes = 0;
-        if (probe(mid_k * k_step, free_bytes) && free_bytes >= min_free_bytes) {
+        const bool ok = probe(mid_k * k_step, free_bytes);
+        if (free_bytes > 0) {
+            at[1] = { double(mid_k), double(free_bytes) };
+        }
+        if (ok && free_bytes >= min_free_bytes) {
             best_k = mid_k;
             lo_k   = mid_k + 1;
         } else {
             hi_k   = mid_k - 1;
         }
+        slow = line && lo_k <= hi_k && hi_k - lo_k + 1 > range / 2 ? slow + 1 : 0;
     }
     // Step back 1 quantum (8192 tokens) as a safety cushion for Turn-1/Turn-2 compute + dynamic ub.
     if (best_k <= base_k + 1) {
@@ -2673,6 +2691,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out,
         common_fit_outcome * outcome_out) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    const common_fit_probe_scope probe_scope;
     if (force_moe_arena_off_out != nullptr) {
         *force_moe_arena_off_out = false;
     }
@@ -3037,7 +3056,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                                     return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
                                            outcome() == spill &&
                                            moe_placement.host_expert_bytes <= spill_host_expert_bytes;
-                                })
+                                }, common_fit_probe_on() ? spill_free_min : 0)
                         : kvgpu_default;
                     kvgpu_keep = picked;
                     restore_prefit();
@@ -3617,6 +3636,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const bool ink_ub_check = params.card_preset == "24ink" && params.n_ubatch_auto && cparams.n_ubatch > 1024;
     bool dflash2_fit_ok = true;
     bool force_moe_arena_off = false;
+    std::optional<common_fit_probe_scope> probe_scope(std::in_place); // one for all fits of this start, ends before the load
     std::string fub_first_err; // the first fit failed at the auto ub: the [FIT-UB] rungs below retry, else this error stands
     try {
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
@@ -4065,6 +4085,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             const bool unpredictable = !common_moe_cache_auto_reserve_is_default() || env_set("GGML_CUDA_MOE_CACHE_MODE");
             mparams.moe_cache_expected = !model_only && !nano_anon_off && (explicit_size || auto_cache) && !incompatible && !undersized && !unpredictable;
         }
+        probe_scope.reset();
         model = common_model_load(params.model.get_paths(), mparams);
     }
     fit_env_lock.unlock();

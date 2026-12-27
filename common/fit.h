@@ -141,12 +141,26 @@ common_fit_vram_layer_result common_fit_vram_layer_step(uint32_t delta, int64_t 
 // fork (FIT-STEP-MIN): binary-halving search for the largest aligned context in [lo_ctx, hi_ctx] where fits(ctx) holds.
 // Avoids linear-interpolation cliffs that drop straight to n_ctx_min when memory is non-linear in context size.
 // Returns lo_ctx if even lo_ctx does not fit. When hi_known_fail is true, skips re-probing hi_ctx itself.
+// left(ctx): bytes over (or, negative, short of) the limit at a context already measured, INT64_MIN if unknown. With it the next context is
+// read off the straight line between the nearest measured ones (2-4 probes instead of about 12), after guess and the
+// step above it when a guess is given; fits() still decides.
 uint32_t common_fit_ctx_binary_search(
         uint32_t lo_ctx,
         uint32_t hi_ctx,
         uint32_t align,
         const std::function<bool(uint32_t)> & fits,
-        bool hi_known_fail = true);
+        bool hi_known_fail = true,
+        const std::function<int64_t(uint32_t)> & left = {},
+        uint32_t guess = 0);
+
+// While one lives, the fit keeps the models and the memory measurements it makes (LLAMA_FIT_PROBE_CACHE, fit.cpp). End it before the real load.
+struct common_fit_probe_scope {
+    common_fit_probe_scope();
+    ~common_fit_probe_scope();
+    common_fit_probe_scope(const common_fit_probe_scope &) = delete;
+    common_fit_probe_scope & operator=(const common_fit_probe_scope &) = delete;
+};
+bool common_fit_probe_on(); // one lives and keeps
 
 // fork: require a proven fit with at least `floor` (never below 300 MiB) left on every device.
 bool common_fit_verify_compact_safe(bool complete, const std::vector<int64_t> & headroom, const std::vector<int64_t> & margins, int64_t floor = 300ll * 1024 * 1024);

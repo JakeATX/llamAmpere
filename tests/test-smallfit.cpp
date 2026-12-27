@@ -1,3 +1,4 @@
+#include <map>
 // fork (SMALLFIT, row 45v; FIT-STEP-MIN): sizing math of LLAMA_SMALLFIT + binary-halving context fit (pure, no model, no GPU)
 #include "../src/llama-smallfit.h"
 #include "common.h"
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <vector>
 
 static int n_fail = 0;
@@ -231,6 +233,60 @@ int main() {
             return ctx <= 700000;
         }) == 699904);
         CHECK(probes <= 14);
+    }
+
+    // guided searches: with the measured bytes the same result as by halving, in fewer probes
+    {
+        // bytes left over: even fall, a step of 300 MiB in the middle, records of 128 cells, a cap at the top
+        const std::function<int64_t(uint32_t)> shapes[] = {
+            [](uint32_t c) { return int64_t(9000)*1048576 - int64_t(c)*20480; },
+            [](uint32_t c) { return int64_t(9000)*1048576 - int64_t(c)*20480 - (c > 200000 ? 300ll*1048576 : 0); },
+            [](uint32_t c) { return int64_t(5000)*1048576 - int64_t((c + 127)/128)*128*40960; },
+            [](uint32_t c) { return int64_t(3000)*1048576 - int64_t(std::min(c, 262144u))*11000; },
+            [](uint32_t c) { return int64_t(2000)*1048576 - int64_t(double(c)*c/40.0); },
+        };
+        for (const auto & left_of : shapes) {
+            for (uint32_t align : { 256u, 1024u }) {
+                for (uint32_t lo : { 4096u, 16384u, 4100u }) {
+                    const uint32_t hi = 1048576;
+                    int n_old = 0, n_new = 0;
+                    std::map<uint32_t, int64_t> seen = {{hi, left_of(hi)}};
+                    const uint32_t want = common_fit_ctx_binary_search(lo, hi, align, [&](uint32_t c) { n_old++; return left_of(c) >= 0; });
+                    const auto fits = [&](uint32_t c) { n_new++; seen[c] = left_of(c); return seen[c] >= 0; };
+                    const auto left = [&](uint32_t c) { return seen.count(c) ? seen[c] : INT64_MIN; };
+                    if (left_of(hi) < 0) {
+                        CHECK(common_fit_ctx_binary_search(lo, hi, align, fits, true, left) == want);
+                        CHECK(n_new <= n_old + 3);
+                        n_new = 0;
+                        CHECK(common_fit_ctx_binary_search(lo, hi, align, fits, true, left, want) == want); // the right guess: it and its neighbour
+                        CHECK(n_new <= 3);
+                        for (uint32_t guess : { 8192u, 100000u, 900000u }) {
+                            CHECK(common_fit_ctx_binary_search(lo, hi, align, fits, true, left, guess) == want);
+                        }
+                    }
+                }
+            }
+        }
+        int n = 0;
+        std::map<uint32_t, int64_t> seen = {{4194304, shapes[0](4194304)}};
+        CHECK(common_fit_ctx_binary_search(16384, 4194304, 1024, [&](uint32_t c) { n++; seen[c] = shapes[0](c); return seen[c] >= 0; }, true,
+                [&](uint32_t c) { return seen.count(c) ? seen[c] : INT64_MIN; }) == 460800);
+        CHECK(n <= 4); // 12 by halving
+
+        for (size_t base_free : { size_t(2100), size_t(1500), size_t(1000), size_t(4000), size_t(9000) }) {
+            const auto probe = [&](uint32_t kv, size_t & out) {
+                n++;
+                const size_t used = size_t(kv > 32768 ? kv - 32768 : 0) * 5638;
+                out = used >= base_free*MiB ? 0 : base_free*MiB - used;
+                return out >= 300*MiB;
+            };
+            n = 0;
+            const uint32_t want = common_kvgpu_auto_size_search(32768, 1048576, 896*MiB, true, probe);
+            const int n_old = n;
+            n = 0;
+            CHECK(common_kvgpu_auto_size_search(32768, 1048576, 896*MiB, true, probe, base_free*MiB) == want);
+            CHECK(n <= n_old + 1);
+        }
     }
 
     // V1 FIT: a defaulted drafter never costs GPU layers, context or experts on the card

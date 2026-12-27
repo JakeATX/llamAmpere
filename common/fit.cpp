@@ -23,10 +23,16 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+extern char ** environ;
+#endif
 
 common_fit_ram_result common_fit_ram_plan(uint64_t available,
         const std::array<common_fit_ram_request, COMMON_FIT_RAM_COUNT> & requests) {
@@ -323,7 +329,9 @@ uint32_t common_fit_ctx_binary_search(
         uint32_t hi_ctx,
         uint32_t align,
         const std::function<bool(uint32_t)> & fits,
-        bool hi_known_fail) {
+        bool hi_known_fail,
+        const std::function<int64_t(uint32_t)> & left,
+        uint32_t guess) {
     if (align == 0) {
         align = 1;
     }
@@ -346,20 +354,41 @@ uint32_t common_fit_ctx_binary_search(
         return best;
     }
     uint64_t lo_u = lo_u_min;
-    if (lo_u * align > uint64_t(lo_ctx)) {
+    if (!left && lo_u * align > uint64_t(lo_ctx)) {
         if (!fits(uint32_t(lo_u * align))) {
             return best;
         }
         best = uint32_t(lo_u * align);
     }
+    if (left && lo_u * align > uint64_t(lo_ctx)) {
+        --lo_u; // lo_ctx itself is not on a step: every step of the range is still open
+    }
+    uint32_t fail = hi_known_fail ? hi_ctx : 0; // smallest context known not to fit, 0 = none yet
+    int slow = 0;                               // reads of the line in a row that left more than half of the range
+    int n_guess = left && guess > lo_ctx && guess < hi_ctx ? 2 : 0; // the caller's guess and the step above it come first
     while (lo_u < hi_u) {
-        const uint64_t mid = lo_u + (hi_u - lo_u + 1) / 2;
+        uint64_t mid = lo_u + (hi_u - lo_u + 1) / 2;
+        const int64_t l_ok   = left ? left(best) : INT64_MIN;
+        const int64_t l_fail = left && fail > 0 ? left(fail) : INT64_MIN;
+        const bool line = l_ok >= 0 && l_fail != INT64_MIN && l_fail < 0 && slow < 2;
+        if (n_guess > 0) {
+            mid = std::min(hi_u, std::max(lo_u + 1, uint64_t(guess / align) + (n_guess == 1)));
+            n_guess = n_guess == 2 ? 1 : 0;
+        } else if (line) {
+            // the context at which a straight line through both measured ends leaves nothing: tried first, then its neighbour
+            const double at = best + double(fail - best) * (double(l_ok) / (double(l_ok) - double(l_fail)));
+            mid = std::min(hi_u, std::max(lo_u + 1, uint64_t(at / align)));
+        }
+        const uint64_t range = hi_u - lo_u;
         if (fits(uint32_t(mid * align))) {
             lo_u = mid;
             best = uint32_t(mid * align);
         } else {
             hi_u = mid - 1;
+            fail = uint32_t(mid * align);
+            n_guess = 0;
         }
+        slow = line && hi_u - lo_u > range / 2 ? slow + 1 : 0;
     }
     return best;
 }
@@ -783,7 +812,245 @@ size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes) {
     return (size_t) std::ceil(mib * 1024.0 * 1024.0);
 }
 
-static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+// One start measures the same models many times (Qwen4 with 4 slots: 120 loads of a 250K vocabulary, 90 s). While a common_fit_probe_scope
+// lives, the no_alloc models and the results are kept by everything they depend on: paths, parameters, the environment, and the free
+// device memory in steps of 32 MiB. LLAMA_FIT_PROBE_CACHE: 0 default, load and measure every time; 1 = keep them; 2 = do both and report differences
+namespace {
+struct fit_probe_result {
+    std::vector<llama_device_memory_data> mem;
+    std::vector<size_t>                   unmapped;
+    std::vector<ggml_backend_dev_t>       devs;
+    std::vector<llama_moe_tensor_info>    moe;
+    uint32_t ngl = 0, ngl_skip = 0, n_ctx_train = 0, n_expert = 0;
+    size_t   host_expert_bytes = 0;
+};
+struct fit_probe_cache {
+    std::vector<std::pair<std::string, std::shared_ptr<llama_model>>> models; // least recently used first
+    std::map<std::string, fit_probe_result> results;
+    std::string                  ctx_key; // the target context measured last: the parent of the drafter measured next
+    std::shared_ptr<llama_model> ctx_model;
+    llama_context_ptr            ctx;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> ctx_found; // what the context search of the same range gave last
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> ctx_found_experts; // the same for the search that keeps every expert on the GPU
+    size_t n_load = 0, n_kept = 0, n_ctx = 0, n_hit = 0;
+
+    void drop_ctx() {
+        ctx.reset();
+        ctx_model.reset();
+        ctx_key.clear();
+    }
+    ~fit_probe_cache() { drop_ctx(); }
+};
+thread_local std::unique_ptr<fit_probe_cache> g_fit_probe;
+thread_local int                              g_fit_probe_depth = 0;
+
+template <typename T> void fit_key_add(std::string & key, const T & v) {
+    key.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+void fit_key_str(std::string & key, const char *& s) {
+    if (s) {
+        key += s;
+    }
+    key += '\1';
+    s = nullptr;
+}
+template <typename T> void fit_key_struct(std::string & key, T & v) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+    __builtin_clear_padding(&v); // elsewhere unequal padding only costs a hit
+#endif
+    fit_key_add(key, v);
+}
+void fit_key_env(std::string & key) {
+#if defined(_WIN32)
+    char ** env = _environ;
+#else
+    char ** env = environ;
+#endif
+    std::vector<std::string> vars;
+    for (; env && *env; ++env) {
+        if (!strncmp(*env, "LLAMA_", 6) || !strncmp(*env, "GGML_", 5) || !strncmp(*env, "CUDA_", 5)) {
+            vars.push_back(*env);
+        }
+    }
+    std::sort(vars.begin(), vars.end());
+    for (const auto & v : vars) {
+        key += v;
+        key += '\1';
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            fit_key_add(key, free >> 25);
+        }
+    }
+}
+std::string fit_key_model(const std::vector<std::string> & paths, llama_model_params mp) {
+    std::string key;
+    for (const auto & p : paths) {
+        key += p + '\1';
+    }
+    for (auto * d = mp.devices; d && *d; ++d) {
+        fit_key_add(key, *d);
+    }
+    key += '\2';
+    for (auto * t = mp.tensor_buft_overrides; t && t->pattern; ++t) {
+        key += t->pattern;
+        fit_key_add(key, t->buft);
+    }
+    key += '\2';
+    for (size_t i = 0; mp.tensor_split && i < llama_max_devices(); i++) {
+        fit_key_add(key, mp.tensor_split[i]);
+    }
+    key += '\2';
+    for (auto * o = mp.kv_overrides; o && o->key[0]; ++o) {
+        key += o->key;
+        fit_key_add(key, o->tag);
+        if (o->tag == LLAMA_KV_OVERRIDE_TYPE_STR) {
+            key += o->val_str;
+        } else if (o->tag == LLAMA_KV_OVERRIDE_TYPE_BOOL) {
+            fit_key_add(key, o->val_bool);
+        } else {
+            fit_key_add(key, o->val_i64);
+        }
+    }
+    key += '\2';
+    fit_key_str(key, mp.repack_cache);
+    fit_key_str(key, mp.moe_mirror_dir);
+    mp.devices               = nullptr;
+    mp.tensor_buft_overrides = nullptr;
+    mp.tensor_split          = nullptr;
+    mp.kv_overrides          = nullptr;
+    fit_key_struct(key, mp);
+    return key;
+}
+std::string fit_key_ctx(llama_context_params cp) {
+    std::string key;
+    fit_key_str(key, cp.moe_keep_map);
+    fit_key_str(key, cp.sj_kvarn_transform);
+    fit_key_str(key, cp.draft_vocab_map);
+    fit_key_struct(key, cp);
+    return key;
+}
+llama_model_params fit_probe_mparams(llama_model_params mp) {
+    mp.no_alloc  = true;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    return mp;
+}
+std::string fit_key_target(const std::vector<std::string> & paths, const llama_model_params & mp, const llama_context_params & cp, char role) {
+    std::string key;
+    fit_key_env(key);
+    return key + role + fit_key_model(paths, fit_probe_mparams(mp)) + fit_key_ctx(cp);
+}
+void fit_probe_compare(const fit_probe_result & a, const fit_probe_result & b, const char * what, uint32_t n_ctx) {
+    bool same = a.mem.size() == b.mem.size() && a.devs == b.devs && a.unmapped == b.unmapped && a.moe.size() == b.moe.size() && a.ngl == b.ngl &&
+        a.ngl_skip == b.ngl_skip && a.n_ctx_train == b.n_ctx_train && a.n_expert == b.n_expert && a.host_expert_bytes == b.host_expert_bytes;
+    int64_t diff = 0;
+    for (size_t i = 0; same && i < a.mem.size(); i++) {
+        const auto & x = a.mem[i].mb;
+        const auto & y = b.mem[i].mb;
+        if (x.model != y.model || x.context != y.context || x.compute != y.compute) {
+            same = false;
+            diff = int64_t(x.total()) - int64_t(y.total());
+        }
+    }
+    LOG_INF("fit: kept %s at ctx %u %s (%+" PRId64 " bytes)\n", what, n_ctx, same ? "equals a new one" : "DIFFERS from a new one", diff);
+}
+int fit_probe_mode() {
+    const char * e = std::getenv("LLAMA_FIT_PROBE_CACHE");
+    return e && *e ? std::atoi(e) : 0;
+}
+// role: a drafter marks the target it borrows from, so a model measured as a parent is not the one measured alone
+std::shared_ptr<llama_model> fit_probe_model(const std::vector<std::string> & paths, const llama_model_params & mp, char role) {
+    std::string key;
+    if (g_fit_probe && mp.tensor_borrow_from == nullptr) {
+        fit_key_env(key);
+        key += role + fit_key_model(paths, mp);
+        auto & kept = g_fit_probe->models;
+        for (size_t i = 0; i < kept.size(); i++) {
+            if (kept[i].first == key) {
+                std::rotate(kept.begin() + i, kept.begin() + i + 1, kept.end());
+                g_fit_probe->n_kept++;
+                return kept.back().second;
+            }
+        }
+    }
+    std::shared_ptr<llama_model> model(common_model_load(paths, mp), llama_model_deleter());
+    if (g_fit_probe) {
+        g_fit_probe->n_load++;
+        if (model && !key.empty()) {
+            if (g_fit_probe->models.size() >= 6) {
+                g_fit_probe->models.erase(g_fit_probe->models.begin());
+            }
+            g_fit_probe->models.emplace_back(std::move(key), model);
+        }
+    }
+    return model;
+}
+} // namespace
+
+bool common_fit_probe_on() {
+    return g_fit_probe != nullptr;
+}
+
+common_fit_probe_scope::common_fit_probe_scope() {
+    if (g_fit_probe_depth++ == 0 && fit_probe_mode() != 0) {
+        g_fit_probe = std::make_unique<fit_probe_cache>();
+    }
+}
+
+common_fit_probe_scope::~common_fit_probe_scope() {
+    if (--g_fit_probe_depth == 0 && g_fit_probe) {
+        LOG_TRC("fit: %zu models loaded and %zu reused, %zu contexts built, %zu measurements reused (LLAMA_FIT_PROBE_CACHE=0 disables)\n",
+                g_fit_probe->n_load, g_fit_probe->n_kept, g_fit_probe->n_ctx, g_fit_probe->n_hit);
+        g_fit_probe.reset();
+    }
+}
+
+// free and total memory of every device, host last
+static void fit_read_free(std::vector<llama_device_memory_data> & ret, const std::vector<ggml_backend_dev_t> & devs) {
+    {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev == nullptr) {
+            throw std::runtime_error("no CPU backend found");
+        }
+        size_t free;
+        size_t total;
+        ggml_backend_dev_memory(cpu_dev, &free, &total);
+        ret.back().free  = free;
+        ret.back().total = total;
+    }
+    for (size_t i = 0; i < devs.size(); i++) {
+        ggml_backend_dev_t dev = devs[i];
+
+        size_t free;
+        size_t total;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+            // tensor split: the meta buffers report their largest per-device slice, so compare against the smallest card
+            ggml_backend_meta_device_get_memory_min(dev, &free, &total);
+        }
+
+        // Some non-GPU accelerator backends, such as BLAS, report 0/0 and rely on
+        // the host-memory fallback. For GPU-like backends, keep 0/0 so --fit does
+        // not assign anything to a device with an unknown memory budget.
+        if (free == 0 && total == 0) {
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                LOG_WRN("%s: device %s did not report memory; --fit will not use it\n",
+                        __func__, ggml_backend_dev_name(dev));
+            } else {
+                free  = ret.back().free;
+                total = ret.back().total;
+            }
+        }
+        ret[i].free  = free;
+        ret[i].total = total;
+    }
+}
+
+static std::vector<llama_device_memory_data> common_measure_device_memory(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
@@ -800,11 +1067,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         std::vector<size_t> * kv_tier_unmapped_out = nullptr) {
     common_fit_logger_guard logger_guard(log_level);
 
-    llama_model_params mparams_copy = *mparams;
-    mparams_copy.no_alloc  = true;
-    mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
+    const llama_model_params mparams_copy = fit_probe_mparams(*mparams);
 
-    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
+    std::shared_ptr<llama_model> model = fit_probe_model(paths_model, mparams_copy, count_scratch ? 't' : 'd');
     if (model == nullptr) {
         const char * detail = llama_model_last_load_error();
         throw std::runtime_error(detail && detail[0] ? detail : "failed to load model");
@@ -815,6 +1080,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         cparams_copy.ctx_other = ctx_parent;
     }
 
+    if (g_fit_probe) {
+        g_fit_probe->n_ctx++;
+    }
     llama_context_ptr ctx(llama_init_from_model(model.get(), cparams_copy));
     if (ctx == nullptr) {
         throw std::runtime_error("failed to create llama_context from model");
@@ -972,49 +1240,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
 
-    {
-        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        if (cpu_dev == nullptr) {
-            throw std::runtime_error("no CPU backend found");
-        }
-        size_t free;
-        size_t total;
-        ggml_backend_dev_memory(cpu_dev, &free, &total);
-        ret.back().free  = free;
-        ret.back().total = total;
-    }
-    for (size_t i = 0; i < nd; i++) {
-        ggml_backend_dev_t dev = llama_model_get_device(model.get(), i);
-
-        size_t free;
-        size_t total;
-        ggml_backend_dev_memory(dev, &free, &total);
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
-            // tensor split: the meta buffers report their largest per-device slice, so compare against the smallest card
-            ggml_backend_meta_device_get_memory_min(dev, &free, &total);
-        }
-
-        // Some non-GPU accelerator backends, such as BLAS, report 0/0 and rely on
-        // the host-memory fallback. For GPU-like backends, keep 0/0 so --fit does
-        // not assign anything to a device with an unknown memory budget.
-        if (free == 0 && total == 0) {
-            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
-            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                LOG_WRN("%s: device %s did not report memory; --fit will not use it\n",
-                        __func__, ggml_backend_dev_name(dev));
-            } else {
-                free  = ret.back().free;
-                total = ret.back().total;
-            }
-        }
-        ret[i].free  = free;
-        ret[i].total = total;
-    }
-
     devs.clear();
     for (int i = 0; i < llama_model_n_devices(model.get()); i++) {
         devs.push_back(llama_model_get_device(model.get(), i));
     }
+    fit_read_free(ret, devs);
 
     bool eff_load_mtp = mparams->load_mtp;
     if (eff_load_mtp) {
@@ -1051,7 +1281,79 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     common_memory_breakdown_print(ctx.get());
 
+    if (g_fit_probe && ctx_parent == nullptr && count_scratch) {
+        g_fit_probe->ctx       = std::move(ctx);
+        g_fit_probe->ctx_model = model;
+    }
     return ret;
+}
+
+// as common_measure_device_memory, or the kept result of the same measurement with the free memory of now
+static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        const llama_context_params * cparams,
+        std::vector<ggml_backend_dev_t> & devs,
+        uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
+        uint32_t & hp_n_ctx_train,
+        uint32_t & hp_n_expert,
+        ggml_log_level log_level,
+        std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
+        llama_context * ctx_parent = nullptr,
+        bool count_scratch = true,
+        size_t * host_expert_bytes = nullptr,
+        std::vector<size_t> * kv_tier_unmapped_out = nullptr) {
+    if (g_fit_probe && count_scratch) {
+        g_fit_probe->drop_ctx(); // free memory is read without it
+    }
+    std::string key;
+    if (g_fit_probe && ctx_parent == nullptr && mparams->tensor_borrow_from == nullptr) {
+        key = fit_key_target(paths_model, *mparams, *cparams, count_scratch ? 't' : 'd');
+    }
+    fit_probe_result r;
+    const auto kept  = key.empty() ? decltype(g_fit_probe->results.find(key)){} : g_fit_probe->results.find(key);
+    const bool found = !key.empty() && kept != g_fit_probe->results.end();
+    if (found) {
+        r = kept->second;
+        g_fit_probe->n_hit++;
+    }
+    if (!found || fit_probe_mode() == 2) {
+        fit_probe_result m;
+        std::unique_ptr<fit_probe_cache> held;
+        if (found) {
+            held.swap(g_fit_probe); // measure as if nothing had been kept
+        }
+        m.mem = common_measure_device_memory(paths_model, mparams, cparams, m.devs, m.ngl, m.ngl_skip, m.n_ctx_train, m.n_expert, log_level,
+                &m.moe, ctx_parent, count_scratch, &m.host_expert_bytes, &m.unmapped);
+        if (found) {
+            held.swap(g_fit_probe);
+            fit_probe_compare(r, m, "measurement", cparams->n_ctx);
+        } else if (!key.empty()) {
+            g_fit_probe->results[key] = m;
+            if (g_fit_probe->ctx) {
+                g_fit_probe->ctx_key = key;
+            }
+        }
+        r = std::move(m);
+    } else {
+        fit_read_free(r.mem, r.devs);
+    }
+    devs           = r.devs;
+    hp_ngl         = r.ngl;
+    hp_ngl_skip    = r.ngl_skip;
+    hp_n_ctx_train = r.n_ctx_train;
+    hp_n_expert    = r.n_expert;
+    if (moe_tensors) {
+        *moe_tensors = std::move(r.moe);
+    }
+    if (host_expert_bytes) {
+        *host_expert_bytes = r.host_expert_bytes;
+    }
+    if (kv_tier_unmapped_out) {
+        *kv_tier_unmapped_out = std::move(r.unmapped);
+    }
+    return r.mem;
 }
 
 std::vector<common_memory_breakdown_row> common_fit_measure(
@@ -1163,6 +1465,58 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+static fit_probe_result common_measure_with_parent(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        const llama_context_params * cparams,
+        const std::vector<std::string> & paths_parent,
+        const llama_model_params * mparams_parent,
+        const llama_context_params * cparams_parent,
+        ggml_log_level log_level) {
+    common_fit_logger_guard logger_guard(log_level);
+
+    // the target was measured just before with the same parameters: its context is the parent
+    std::shared_ptr<llama_model> model_parent;
+    llama_context_ptr            ctx_parent;
+    const llama_model_params mparams_parent_copy = fit_probe_mparams(*mparams_parent);
+    if (g_fit_probe && g_fit_probe->ctx && g_fit_probe->ctx_key == fit_key_target(paths_parent, *mparams_parent, *cparams_parent, 't')) {
+        model_parent = g_fit_probe->ctx_model;
+        ctx_parent   = std::move(g_fit_probe->ctx);
+    }
+    if (g_fit_probe) {
+        g_fit_probe->drop_ctx();
+    }
+    if (ctx_parent == nullptr) {
+        model_parent = fit_probe_model(paths_parent, mparams_parent_copy, 't');
+        if (model_parent == nullptr) {
+            throw std::runtime_error("failed to load parent model");
+        }
+        if (g_fit_probe) {
+            g_fit_probe->n_ctx++;
+        }
+        ctx_parent.reset(llama_init_from_model(model_parent.get(), *cparams_parent));
+        if (ctx_parent == nullptr) {
+            throw std::runtime_error("failed to create parent llama_context");
+        }
+    }
+
+    // W-MU-1 F2: the draft probe gets the cell count the runtime gives it (common/speculative.cpp, SJ-KVaRN shared pool:
+    // a plain unified draft KV of n_ctx + n_seq x (sink + ring) cells), else --fit under-measures it when nothing clamps
+    // the draft KV to a window (DRAFTCAP default window = the slot ctx). Same condition as the runtime; a no-op for one slot.
+    llama_context_params cparams_draft = *cparams;
+    if (cparams_draft.kv_unified && cparams_draft.n_seq_max > 1 && cparams_draft.sj_kvarn_bits_k == 0 &&
+        llama_sj_kvarn_sealed_end(ctx_parent.get()) >= 0 && llama_n_ctx_seq(ctx_parent.get()) == llama_n_ctx(ctx_parent.get())) {
+        const uint32_t unsealed = (uint32_t) std::max(0, llama_sj_kvarn_seq_unsealed_max(ctx_parent.get()));
+        cparams_draft.n_ctx = GGML_PAD(llama_n_ctx(ctx_parent.get()) + cparams_draft.n_seq_max*unsealed, 256);
+    }
+
+    fit_probe_result r;
+    r.mem = common_get_device_memory_data_impl(
+            paths_model, mparams, &cparams_draft, r.devs, r.ngl, r.ngl_skip, r.n_ctx_train, r.n_expert,
+            log_level, nullptr, ctx_parent.get(), false, nullptr, &r.unmapped);
+    return r;
+}
+
 common_device_memory_data_vec common_get_device_memory_data_with_parent(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -1177,35 +1531,37 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
         std::vector<size_t> * kv_tier_unmapped_out) {
-    common_fit_logger_guard logger_guard(log_level);
-
-    llama_model_params mparams_parent_copy = *mparams_parent;
-    mparams_parent_copy.no_alloc  = true;
-    mparams_parent_copy.load_mode = LLAMA_LOAD_MODE_NONE;
-
-    llama_model_ptr model_parent(common_model_load(paths_parent, mparams_parent_copy));
-    if (model_parent == nullptr) {
-        throw std::runtime_error("failed to load parent model");
+    std::string key;
+    if (g_fit_probe && mparams->tensor_borrow_from == nullptr && mparams_parent->tensor_borrow_from == nullptr) {
+        key = fit_key_target(paths_parent, *mparams_parent, *cparams_parent, 'p') + fit_key_model(paths_model, fit_probe_mparams(*mparams)) + fit_key_ctx(*cparams);
     }
-
-    llama_context_ptr ctx_parent(llama_init_from_model(model_parent.get(), *cparams_parent));
-    if (ctx_parent == nullptr) {
-        throw std::runtime_error("failed to create parent llama_context");
+    fit_probe_result r;
+    const auto kept = key.empty() ? decltype(g_fit_probe->results.find(key)){} : g_fit_probe->results.find(key);
+    if (!key.empty() && kept != g_fit_probe->results.end()) {
+        r = kept->second;
+        g_fit_probe->n_hit++;
+    } else {
+        r = common_measure_with_parent(paths_model, mparams, cparams, paths_parent, mparams_parent, cparams_parent, log_level);
+        if (!key.empty()) {
+            g_fit_probe->results[key] = r;
+        }
     }
-
-    // W-MU-1 F2: the draft probe gets the cell count the runtime gives it (common/speculative.cpp, SJ-KVaRN shared pool:
-    // a plain unified draft KV of n_ctx + n_seq x (sink + ring) cells), else --fit under-measures it when nothing clamps
-    // the draft KV to a window (DRAFTCAP default window = the slot ctx). Same condition as the runtime; a no-op for one slot.
-    llama_context_params cparams_draft = *cparams;
-    if (cparams_draft.kv_unified && cparams_draft.n_seq_max > 1 && cparams_draft.sj_kvarn_bits_k == 0 &&
-        llama_sj_kvarn_sealed_end(ctx_parent.get()) >= 0 && llama_n_ctx_seq(ctx_parent.get()) == llama_n_ctx(ctx_parent.get())) {
-        const uint32_t unsealed = (uint32_t) std::max(0, llama_sj_kvarn_seq_unsealed_max(ctx_parent.get()));
-        cparams_draft.n_ctx = GGML_PAD(llama_n_ctx(ctx_parent.get()) + cparams_draft.n_seq_max*unsealed, 256);
+    if (g_fit_probe && fit_probe_mode() == 2) {
+        std::unique_ptr<fit_probe_cache> held;
+        held.swap(g_fit_probe);
+        const fit_probe_result m = common_measure_with_parent(paths_model, mparams, cparams, paths_parent, mparams_parent, cparams_parent, log_level);
+        held.swap(g_fit_probe);
+        fit_probe_compare(r, m, "drafter measurement", cparams->n_ctx);
     }
-
-    std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, &cparams_draft, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
-            log_level, nullptr, ctx_parent.get(), false, nullptr, kv_tier_unmapped_out);
+    devs           = r.devs;
+    hp_ngl         = r.ngl;
+    hp_ngl_skip    = r.ngl_skip;
+    hp_n_ctx_train = r.n_ctx_train;
+    hp_n_expert    = r.n_expert;
+    if (kv_tier_unmapped_out) {
+        *kv_tier_unmapped_out = r.unmapped;
+    }
+    const auto & impl = r.mem;
 
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
@@ -1909,7 +2265,36 @@ static void common_params_fit_impl(
             // largest multiple of step in [lo_units, hi_units] where stock placement fits, 0 if none
             auto search = [&](uint32_t lo_units, uint32_t hi_units) -> uint32_t {
                 dmds_t dm; int64_t lm = 0;
-                if (lo_units == 0 || lo_units > hi_units || !stock_fits_at(lo_units * step, dm, lm)) {
+                if (lo_units == 0 || lo_units > hi_units) {
+                    return 0;
+                }
+                if (g_fit_probe) { // the same result from fewer measurements
+                    std::map<uint32_t, std::pair<bool, int64_t>> seen; // context: fits, bytes past margin and headroom
+                    const uint32_t hi_ctx = (hi_units + 1) * step;     // a multiple of step at or above the current context, which does not fit
+                    const auto past = [&](uint32_t n_ctx, int64_t left) { return left - int64_t(margins_s[0]) - pp_headroom(n_ctx); };
+                    if (hi_ctx == cparams->n_ctx) {
+                        seen[hi_ctx] = { false, past(hi_ctx, free_min) };
+                    }
+                    const auto fits_at = [&](uint32_t n_ctx) {
+                        const auto it = seen.find(n_ctx);
+                        if (it != seen.end()) {
+                            return it->second.first;
+                        }
+                        const bool ok = stock_fits_at(n_ctx, dm, lm);
+                        seen[n_ctx] = { ok, past(n_ctx, lm) };
+                        return ok;
+                    };
+                    if (!fits_at(lo_units * step)) {
+                        return 0;
+                    }
+                    uint32_t & found = g_fit_probe->ctx_found_experts[{hi_units, step}];
+                    found = common_fit_ctx_binary_search(lo_units * step, hi_ctx, step, fits_at, /*hi_known_fail=*/true, [&](uint32_t n_ctx) {
+                        const auto it = seen.find(n_ctx);
+                        return it == seen.end() ? INT64_MIN : it->second.second;
+                    }, found);
+                    return found / step;
+                }
+                if (!stock_fits_at(lo_units * step, dm, lm)) {
                     return 0;
                 }
                 while (lo_units < hi_units) {
@@ -2409,6 +2794,15 @@ static void common_params_fit_impl(
                         const bool require_extra = extra_complete;
                         extra_state_t best_extra = save_extra();
                         uint32_t best_extra_ctx  = n_ctx_min_total;
+                        std::map<uint32_t, int64_t> left; // bytes above the margin at the measured contexts
+                        const auto left_at = [&](uint32_t c) {
+                            const auto it = left.find(c);
+                            return it == left.end() ? INT64_MIN : it->second;
+                        };
+                        const auto note_left = [&](uint32_t c, const llama_device_memory_data & m) {
+                            left[c] = int64_t(nd == 0 ? m.total : m.free) - int64_t(m.mb.total()) - int64_t(margins_s[0]);
+                        };
+                        note_left(n_ctx_max, nd == 0 ? dmds_full.back() : dmds_full[0]);
                         auto fits_ctx_single = [&](uint32_t cand) -> bool {
                             if (cand == n_ctx_min_total) {
                                 const auto & memory = nd == 0 ? dmds_min_ctx.back() : dmds_min_ctx[0];
@@ -2416,6 +2810,7 @@ static void common_params_fit_impl(
                                 if (memory.mb.total() > INT64_MAX) {
                                     throw common_params_fit_exception("device memory accounting exceeds the supported size");
                                 }
+                                note_left(cand, memory);
                                 return common_fit_vram_margin_status(free_bytes, memory.mb.total(), margins_s[0]) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
                             }
                             cparams->n_ctx = cand;
@@ -2429,6 +2824,7 @@ static void common_params_fit_impl(
                             if (memory.mb.total() > INT64_MAX) {
                                 throw common_params_fit_exception("device memory accounting exceeds the supported size");
                             }
+                            note_left(cand, memory);
                             const int64_t free_bytes = nd == 0 ? memory.total : memory.free;
                             const bool ok = common_fit_vram_margin_status(free_bytes, memory.mb.total(), margins_s[0]) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
                             if (ok && cand >= best_extra_ctx) {
@@ -2440,7 +2836,11 @@ static void common_params_fit_impl(
                         };
                         if (fits_ctx_single(n_ctx_min_total)) {
                             const uint32_t best_ctx = common_fit_ctx_binary_search(
-                                n_ctx_min_total, n_ctx_max, align, fits_ctx_single, /*hi_known_fail=*/true);
+                                n_ctx_min_total, n_ctx_max, align, fits_ctx_single, /*hi_known_fail=*/true,
+                                g_fit_probe ? left_at : std::function<int64_t(uint32_t)>(), g_fit_probe ? g_fit_probe->ctx_found[{n_ctx_max, align}] : 0);
+                            if (g_fit_probe) {
+                                g_fit_probe->ctx_found[{n_ctx_max, align}] = best_ctx;
+                            }
                             restore_extra(best_extra);
                             cparams->n_ctx = best_ctx;
                             LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " via binary search\n",
@@ -2456,6 +2856,12 @@ static void common_params_fit_impl(
                         const bool require_extra = extra_complete;
                         extra_state_t best_extra = save_extra();
                         uint32_t best_extra_ctx  = n_ctx_min_total;
+                        std::map<uint32_t, int64_t> left = {{n_ctx_max, sum_used_target - sum_projected_used},
+                                                            {n_ctx_min_total, sum_used_target - sum_projected_used_min_ctx}};
+                        const auto left_at = [&](uint32_t c) {
+                            const auto it = left.find(c);
+                            return it == left.end() ? INT64_MIN : it->second;
+                        };
                         auto fits_ctx_multi = [&](uint32_t cand) -> bool {
                             if (cand == n_ctx_min_total) {
                                 return sum_used_target >= sum_projected_used_min_ctx;
@@ -2475,6 +2881,7 @@ static void common_params_fit_impl(
                                 used += int64_t(dmds_chk[id].mb.total());
                             }
                             const bool ok = sum_used_target >= used;
+                            left[cand] = sum_used_target - used;
                             if (ok && cand >= best_extra_ctx) {
                                 best_extra = save_extra();
                                 best_extra.complete = require_extra && extra_complete;
@@ -2483,7 +2890,8 @@ static void common_params_fit_impl(
                             return ok;
                         };
                         const uint32_t best_ctx = common_fit_ctx_binary_search(
-                            n_ctx_min_total, n_ctx_max, align, fits_ctx_multi, /*hi_known_fail=*/true);
+                            n_ctx_min_total, n_ctx_max, align, fits_ctx_multi, /*hi_known_fail=*/true,
+                            g_fit_probe ? left_at : std::function<int64_t(uint32_t)>());
                         restore_extra(best_extra);
                         cparams->n_ctx = best_ctx;
                         LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " via binary search\n",
@@ -3660,6 +4068,9 @@ enum common_params_fit_status common_fit_params(
         *moe_placement = placement;
     } else {
         placement.log();
+    }
+    if (g_fit_probe) {
+        g_fit_probe->drop_ctx();
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

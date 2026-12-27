@@ -1625,7 +1625,8 @@ uint32_t common_kvgpu_auto_size_search(
         uint32_t max_ctx,
         size_t   min_free_bytes,
         bool     auto_size_enabled,
-        const std::function<bool(uint32_t kv_tokens, size_t & out_free_bytes)> & probe);
+        const std::function<bool(uint32_t kv_tokens, size_t & out_free_bytes)> & probe,
+        size_t   free_at_min = 0);
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 
