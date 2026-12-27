@@ -1,7 +1,9 @@
 // [#46] Fused ADD + RMS_NORM + MUL with q8_1 cache prefill (GGML_CUDA_ADD_RMS_Q8) must be bit-identical to the
 // unfused path.
 //
-// Both run with the old defaults (LLAMA_DEFAULTS=legacy).
+// Both run with the old defaults (LLAMA_DEFAULTS=legacy). With today's defaults a layer's sum and norm have a launch of their
+// own and the matvecs other kernels, whose sums round otherwise: there s, y and both products, with GGML_CUDA_ADD_RMS_Q8 not
+// set and set to 1, are compared with the exact result, and may not be further from it than the plain way.
 //
 // Each case builds the pre-norm residual block of a decoder layer, s = a + b, y = rms_norm(s) * gamma, then two
 // quantized matvecs w1 * y and w2 * y, and runs it on a GPU backend twice, in forked children: once with the fusion
@@ -18,6 +20,7 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +53,42 @@ static std::vector<test_case_def> cases() {
 
 static constexpr int64_t n_out = 512; // matvec output rows
 
+struct inputs {
+    std::vector<float>   a, b, gamma;
+    std::vector<uint8_t> w[2];
+};
+
+static inputs make_inputs(const test_case_def & c) {
+    inputs in;
+    std::mt19937 rng(1000 + 17*c.n_embd + c.rows + 131*c.t1);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    in.a.resize(c.n_embd * c.rows);
+    in.b.resize(c.n_embd * c.rows);
+    in.gamma.resize(c.n_embd);
+    for (size_t i = 0; i < in.a.size(); ++i) {
+        in.a[i] = nd(rng) * 4.0f;
+        in.b[i] = nd(rng);
+    }
+    if (c.rows > 1) {
+        for (int64_t i = 0; i < c.n_embd; ++i) {
+            in.b[c.n_embd + i] = -in.a[c.n_embd + i]; // row 1 sums to exactly zero
+        }
+    }
+    for (float & g : in.gamma) {
+        g = 1.0f + 0.25f * nd(rng);
+    }
+    for (int k = 0; k < 2; ++k) {
+        const ggml_type type = k == 0 ? c.t1 : c.t2;
+        std::vector<float> f(c.n_embd * n_out);
+        for (float & x : f) {
+            x = nd(rng) * 0.05f;
+        }
+        in.w[k].resize(ggml_row_size(type, c.n_embd) * n_out);
+        ggml_quantize_chunk(type, f.data(), in.w[k].data(), 0, n_out, c.n_embd, nullptr);
+    }
+    return in;
+}
+
 static void append(std::vector<uint8_t> & blob, ggml_tensor * t) {
     const size_t off = blob.size();
     blob.resize(off + ggml_nbytes(t));
@@ -68,33 +107,12 @@ static void run_case(ggml_backend_t backend, const test_case_def & c, std::vecto
     ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
     ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    std::mt19937 rng(1000 + 17*c.n_embd + c.rows + 131*c.t1);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> va(c.n_embd * c.rows), vb(c.n_embd * c.rows), vg(c.n_embd);
-    for (size_t i = 0; i < va.size(); ++i) {
-        va[i] = nd(rng) * 4.0f;
-        vb[i] = nd(rng);
-    }
-    if (c.rows > 1) {
-        for (int64_t i = 0; i < c.n_embd; ++i) {
-            vb[c.n_embd + i] = -va[c.n_embd + i]; // row 1 sums to exactly zero
-        }
-    }
-    for (float & g : vg) {
-        g = 1.0f + 0.25f * nd(rng);
-    }
-    ggml_backend_tensor_set(a,     va.data(), 0, ggml_nbytes(a));
-    ggml_backend_tensor_set(b,     vb.data(), 0, ggml_nbytes(b));
-    ggml_backend_tensor_set(gamma, vg.data(), 0, ggml_nbytes(gamma));
-    for (ggml_tensor * w : { w1, w2 }) {
-        std::vector<float> f(c.n_embd * n_out);
-        for (float & x : f) {
-            x = nd(rng) * 0.05f;
-        }
-        std::vector<uint8_t> q(ggml_nbytes(w));
-        ggml_quantize_chunk(w->type, f.data(), q.data(), 0, n_out, c.n_embd, nullptr);
-        ggml_backend_tensor_set(w, q.data(), 0, q.size());
-    }
+    const inputs in = make_inputs(c);
+    ggml_backend_tensor_set(a,     in.a.data(),     0, ggml_nbytes(a));
+    ggml_backend_tensor_set(b,     in.b.data(),     0, ggml_nbytes(b));
+    ggml_backend_tensor_set(gamma, in.gamma.data(), 0, ggml_nbytes(gamma));
+    ggml_backend_tensor_set(w1,    in.w[0].data(),  0, ggml_nbytes(w1));
+    ggml_backend_tensor_set(w2,    in.w[1].data(),  0, ggml_nbytes(w2));
 
     ggml_init_params pg = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(pg);
@@ -155,20 +173,23 @@ static bool run_all(std::vector<uint8_t> & blob) {
 }
 
 #ifndef _WIN32
-// runs run_all() in a child with the fusion on or off and returns its blob (empty: no GPU backend)
-static std::vector<uint8_t> run_child(bool fused) {
+// runs run_all() in a child and returns its blob (empty: no GPU backend). fused: value of GGML_CUDA_ADD_RMS_Q8, null = not set
+static std::vector<uint8_t> run_child(bool old_defaults, const char * fused) {
     int fd[2];
     GGML_ASSERT(pipe(fd) == 0);
     const pid_t pid = fork();
     GGML_ASSERT(pid >= 0);
     if (pid == 0) {
         close(fd[0]);
-        // without this the unfused way is the norm launch of ggml-cuda/amp-act.cu, whose sum rounds otherwise (test-amp-mv compares that one with the exact result)
-        setenv("LLAMA_DEFAULTS", "legacy", 1);
-        if (fused) {
-            setenv("GGML_CUDA_ADD_RMS_Q8", "1", 1);
+        if (old_defaults) {
+            setenv("LLAMA_DEFAULTS", "legacy", 1);
         } else {
-            setenv("GGML_CUDA_ADD_RMS_Q8", "0", 1); // not set = on where it helps
+            unsetenv("LLAMA_DEFAULTS");
+        }
+        if (fused) {
+            setenv("GGML_CUDA_ADD_RMS_Q8", fused, 1);
+        } else {
+            unsetenv("GGML_CUDA_ADD_RMS_Q8");
         }
         std::vector<uint8_t> blob;
         run_all(blob);
@@ -196,6 +217,81 @@ static std::vector<uint8_t> run_child(bool fused) {
     GGML_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     return blob;
 }
+
+// s, y, w1*y and w2*y in double, the weights as they are quantized
+static void exact_result(const test_case_def & c, std::vector<double> out[4]) {
+    const inputs in = make_inputs(c);
+    const int64_t K = c.n_embd;
+    for (int i = 0; i < 4; ++i) {
+        out[i].assign((i < 2 ? K : n_out) * c.rows, 0.0);
+    }
+    for (int64_t r = 0; r < c.rows; ++r) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < K; ++i) {
+            const double x = (double) in.a[r*K + i] + (double) in.b[r*K + i];
+            out[0][r*K + i] = x;
+            sum += x*x;
+        }
+        const double scale = 1.0/std::sqrt(sum/(double) K + (double) 1e-6f);
+        for (int64_t i = 0; i < K; ++i) {
+            out[1][r*K + i] = out[0][r*K + i]*scale*(double) in.gamma[i];
+        }
+    }
+    std::vector<float> w(K);
+    for (int k = 0; k < 2; ++k) {
+        const ggml_type type = k == 0 ? c.t1 : c.t2;
+        for (int64_t j = 0; j < n_out; ++j) {
+            ggml_get_type_traits(type)->to_float(in.w[k].data() + j*ggml_row_size(type, K), w.data(), K);
+            for (int64_t r = 0; r < c.rows; ++r) {
+                double sum = 0.0;
+                for (int64_t i = 0; i < K; ++i) {
+                    sum += (double) w[i]*out[1][r*K + i];
+                }
+                out[2 + k][r*n_out + j] = sum;
+            }
+        }
+    }
+}
+
+// today's defaults against the exact result; at most as far from it as the plain way with the old ones, but for roundings
+// (slack) and the scatter of the 8-bit activation of the products. Returns the outputs that are not
+static int check_today(const std::vector<uint8_t> & plain, const std::vector<uint8_t> & today, const char * what) {
+    int    n_fail = 0;
+    size_t off    = 0;
+    double worst[4] = { 0.0, 0.0, 0.0, 0.0 };
+    for (const test_case_def & c : cases()) {
+        std::vector<double> ref[4];
+        exact_result(c, ref);
+        const char * names[4] = { "residual", "normed", "w1*y", "w2*y" };
+        for (int i = 0; i < 4; ++i) {
+            const size_t n = ref[i].size();
+            std::vector<float> p(n), t(n);
+            memcpy(p.data(), plain.data() + off, n*sizeof(float));
+            memcpy(t.data(), today.data() + off, n*sizeof(float));
+            off += n*sizeof(float);
+            double rr = 0.0, ep = 0.0, et = 0.0;
+            for (size_t j = 0; j < n; ++j) {
+                rr += ref[i][j]*ref[i][j];
+                ep += (p[j] - ref[i][j])*(p[j] - ref[i][j]);
+                et += (t[j] - ref[i][j])*(t[j] - ref[i][j]);
+            }
+            // residual: one rounding. normed: rsqrtf may be 2 units in the last place off, and all values of a row share its factor. Products: several rows of
+            // Q8_0 weights read the activation as F16 (ggml-cuda/amp-mq8-kernel.cuh), 4e-8 (8-bit rows: about 1e-5)
+            const ggml_type tw = i == 3 ? c.t2 : c.t1;
+            const double slack = i == 0 ? 1e-14 : i == 1 ? 6e-14 : tw == GGML_TYPE_Q8_0 && c.rows > 1 ? 1e-7 : 1e-12;
+            const double limit = (i < 2 ? 1.0 : 1.05)*ep + slack*rr;
+            worst[i] = std::max(worst[i], et/std::max(ep, slack*rr));
+            if (!(et <= limit)) { // also when it is not a number
+                printf("%s: n_embd %5lld rows %lld %-6s/%-6s: %-8s NMSE %.3e, plain way %.3e\n", what, (long long) c.n_embd, (long long) c.rows,
+                       ggml_type_name(c.t1), ggml_type_name(c.t2), names[i], et/rr, ep/rr);
+                n_fail++;
+            }
+        }
+    }
+    printf("%s: squared error against the exact result, over that of the plain way, at most: residual %.2f normed %.2f w1*y %.3f w2*y %.3f\n", what,
+           worst[0], worst[1], worst[2], worst[3]);
+    return n_fail;
+}
 #endif
 
 int main() {
@@ -203,8 +299,8 @@ int main() {
     printf("needs fork(), skipping\n");
     return 0;
 #else
-    const std::vector<uint8_t> ref = run_child(false);
-    const std::vector<uint8_t> fus = run_child(true);
+    const std::vector<uint8_t> ref = run_child(true, "0");
+    const std::vector<uint8_t> fus = run_child(true, "1");
     if (ref.empty() && fus.empty()) {
         printf("no GPU backend, skipping\n");
         return 0;
@@ -261,11 +357,16 @@ int main() {
             n_fail++;
         }
     }
+    for (const char * fused : { (const char *) nullptr, "1" }) {
+        const std::vector<uint8_t> today = run_child(false, fused);
+        GGML_ASSERT(today.size() == ref.size());
+        n_fail += check_today(ref, today, fused ? "today's defaults, fused" : "today's defaults");
+    }
     if (n_fail) {
         printf("FAILED (%d)\n", n_fail);
         return 1;
     }
-    printf("OK: %zu cases bit-identical\n", cs.size());
+    printf("OK: %zu cases bit-identical, as exact with today's defaults\n", cs.size());
     return 0;
 #endif
 }
