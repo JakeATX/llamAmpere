@@ -4738,7 +4738,7 @@ static bool chol_lower_inplace_f64(double * A, int64_t n, int n_threads) {
 // Y = L^-1 for lower-triangular row-major L [n, n]; columns are independent, solved in blocks of 64.
 static void tri_lower_inverse_f64(const double * L, int64_t n, double * Y, int n_threads) {
     std::fill(Y, Y + (size_t) n * (size_t) n, 0.0);
-    constexpr int64_t CB = 64;
+    static constexpr int64_t CB = 64;
     parallel_for_dynamic(n_threads, (n + CB - 1) / CB, [&](int64_t cb) {
         const int64_t c0 = cb * CB, c1 = std::min<int64_t>(n, c0 + CB), w = c1 - c0;
         double acc[CB];
