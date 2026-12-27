@@ -118,6 +118,11 @@ struct kv_tier_tensor {
     uint32_t               reset_launched     = 0;       // R5-B2: exact count of queued stage_reset kernels (armed OR unarmed!)
     uint32_t               assign_launched    = 0;       // R5-B2: exact count of queued assign_clock kernels
     bool                   mirror_valid       = false;
+    // Transfer summary (kv_tier_log_transfer_summary): host counters only, no device work
+    uint32_t               live_records       = 0;       // records the latest batch needs (ensure_meta)
+    int64_t                bypass_calls       = 0;       // attention launches of > 8 rows, which skip CLOCK and the stage
+    int64_t                bypass_cold_recs   = 0;       // records those launches read from the host master, one pass each
+    bool                   strip_bypass_open  = false;   // counted at dispatch; a strip resolve of the same node takes it back
     // Predictive look-ahead prefetch (GGML_OP_LSA_PREFETCH) per-layer scratch & event state
     int32_t              * j3_desc[GGML_LSA_PREFETCH_SOURCES]{};
     size_t                 j3_desc_cap[GGML_LSA_PREFETCH_SOURCES]{};
@@ -190,6 +195,11 @@ struct kv_tier_buffer {
     size_t                 evac_done_bytes      = 0;
     size_t                 evac_total_bytes     = 0;
 
+    // DMA bytes of the chunked copy helpers, and repacked units staged ahead (a kernel reads those over PCIe, no DMA)
+    mutable std::atomic<uint64_t> h2d_dma_bytes{0};
+    mutable std::atomic<uint64_t> d2h_dma_bytes{0};
+    uint64_t               ahead_repacked_units = 0;
+
     std::vector<std::unique_ptr<kv_tier_tensor>> tensors;
 };
 
@@ -238,6 +248,7 @@ struct kv_tier_cap_entry {
     kv_tier_tensor * e       = nullptr;
     uint32_t         resets  = 0;
     uint32_t         assigns = 0;
+    int32_t          bypass  = 0; // > 8-row launches (kv_tier_count_bypass)
 };
 struct kv_tier_graph_chunk_key {
     const void * graph_ptr = nullptr;
@@ -280,6 +291,36 @@ static void kv_tier_record_launch(
         }
     }
     vec.push_back({ e, has_reset ? 1u : 0u, has_assign ? 1u : 0u });
+}
+
+static void kv_tier_count_bypass(kv_tier_tensor * e, int32_t n) {
+    const auto & m = e->map.base;
+    const uint32_t live = e->live_records > 0 ? e->live_records : e->evac_target;
+    uint32_t cold = 0;
+    if (e->map.stage == GGML_KV_TIER_STAGE3_HYBRID) {
+        // record pages still read their resident slots; the wide strip and QSA readers take the whole body from the host master
+        cold = m.cells == m.group ? live - std::min(live, m.slots) : live;
+    }
+    e->bypass_calls     += n;
+    e->bypass_cold_recs += int64_t(n) * cold;
+}
+
+// n = 1 counts a > 8-row launch, n = -1 takes it back. Under capture the count is kept with the graph, so replays count too.
+static void kv_tier_record_bypass(
+        const ggml_backend_cuda_context & ctx, cudaStreamCaptureStatus cap, kv_tier_tensor * e, int32_t n) {
+    if (cap == cudaStreamCaptureStatusNone) {
+        kv_tier_count_bypass(e, n);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_kv_tier_cap_mutex);
+    auto & vec = g_kv_tier_capturing[&ctx];
+    for (auto & ce : vec) {
+        if (ce.e == e) {
+            ce.bypass += n;
+            return;
+        }
+    }
+    vec.push_back({ e, 0u, 0u, n });
 }
 
 static std::atomic<uint64_t> g_kv_tier_gen{0};
@@ -1927,6 +1968,14 @@ static bool kv_tier_alloc_host_master(kv_tier_buffer * b, size_t total_bytes) {
     return true;
 }
 
+static void kv_tier_count_dma(const kv_tier_buffer * b, size_t bytes, cudaMemcpyKind kind) {
+    if (b && kind == cudaMemcpyHostToDevice) {
+        b->h2d_dma_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    } else if (b && kind == cudaMemcpyDeviceToHost) {
+        b->d2h_dma_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+}
+
 // Split any host<->device DMA copy touching `b->host_cpu` at KV_TIER_HOST_CHUNK (64 MiB)
 // boundaries when `b->chunked_pin` is active: CUDA's cudaMemcpy/cudaMemcpyAsync rejects
 // transfers that span across distinct cudaHostRegister() regions with cudaErrorInvalidValue.
@@ -1936,6 +1985,7 @@ static void kv_tier_memcpy_host_chunked_async(
     if (bytes == 0) {
         return;
     }
+    kv_tier_count_dma(b, bytes, kind);
     if (!b || !b->chunked_pin || !b->host_cpu || b->host_bytes == 0 ||
             (kind != cudaMemcpyDeviceToHost && kind != cudaMemcpyHostToDevice)) {
         CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, stream));
@@ -1968,6 +2018,7 @@ static void kv_tier_memcpy_host_chunked_sync(
     if (bytes == 0) {
         return;
     }
+    kv_tier_count_dma(b, bytes, kind);
     if (!b || !b->chunked_pin || !b->host_cpu || b->host_bytes == 0 ||
             (kind != cudaMemcpyDeviceToHost && kind != cudaMemcpyHostToDevice)) {
         CUDA_CHECK(cudaMemcpy(dst, src, bytes, kind));
@@ -2145,8 +2196,69 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
     return off;
 }
 
+// One summary per Stage 2/3 lifetime, read back while the metadata pool is still allocated.
+static void kv_tier_log_transfer_summary(kv_tier_buffer * b) {
+    if (b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM || b->meta_pool == nullptr) {
+        return; // also a cutover that rolled back before its counters were initialized
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const ggml_kv_tier_spec & spec = b->type->spec;
+    const size_t unit_bytes = size_t(spec.heads_local) * spec.unit_head_bytes;
+    size_t   kv_bytes = 0, hot_bytes = 0;
+    uint64_t assigned = 0, miss_resolves = 0, resolves = 0, staged = 0, overflow = 0;
+    int64_t  bypass_calls = 0, cold_recs = 0;
+    for (const auto & e : b->tensors) {
+        const auto & m = e->map.base;
+        kv_bytes     += e->nbytes;
+        hot_bytes    += size_t(m.slots) * unit_bytes;
+        resolves     += e->assign_launched;
+        bypass_calls += e->bypass_calls;
+        cold_recs    += e->bypass_cold_recs;
+        uint32_t ctl[KV_TIER_CTL_WORDS] = {};
+        uint32_t stage_ctl[KV_TIER_STAGE_CTL_WORDS] = {};
+        if ((m.ctl != nullptr && cudaMemcpy(ctl, m.ctl, sizeof(ctl), cudaMemcpyDeviceToHost) != cudaSuccess) ||
+                (m.stage_ctl != nullptr && m.stage_n > 0 &&
+                 cudaMemcpy(stage_ctl, m.stage_ctl, sizeof(stage_ctl), cudaMemcpyDeviceToHost) != cudaSuccess)) {
+            (void) cudaGetLastError();
+            return;
+        }
+        auto u64 = [](const uint32_t * w) { return uint64_t(w[0]) | (uint64_t(w[1]) << 32); };
+        assigned      += u64(ctl + 8);
+        miss_resolves += u64(ctl + 12);
+        staged        += u64(stage_ctl + 2);
+        overflow      += u64(stage_ctl + 4);
+    }
+    const uint64_t h2d = b->h2d_dma_bytes.load(std::memory_order_relaxed);
+    const uint64_t d2h = b->d2h_dma_bytes.load(std::memory_order_relaxed);
+    if (h2d == 0 && d2h == 0 && resolves == 0 && bypass_calls == 0) {
+        return;
+    }
+    auto mib = [](uint64_t bytes) { return double(bytes) / (1024.0 * 1024.0); };
+    GGML_LOG_WARN("[KV-TIER] H2D transfer summary (dev=%d, layers=%zu, %u-cell units): KV %.1f MiB, hot VRAM %.1f MiB, staging %.1f MiB | "
+            "DMA H2D %.1f MiB, D2H %.1f MiB | resolves %llu (%llu with misses): assigned %llu units (%.1f MiB), staged %llu (%.1f MiB), "
+            "ahead by kernel %llu (%.1f MiB), overflow to host reads %llu\n",
+            b->device, b->tensors.size(), spec.unit_cells, mib(kv_bytes), mib(hot_bytes), mib(b->stage_buf_bytes), mib(h2d), mib(d2h),
+            (unsigned long long) resolves, (unsigned long long) miss_resolves,
+            (unsigned long long) assigned, mib(assigned * unit_bytes),
+            (unsigned long long) staged, mib(staged * unit_bytes),
+            (unsigned long long) b->ahead_repacked_units, mib(b->ahead_repacked_units * unit_bytes),
+            (unsigned long long) overflow);
+    if (bypass_calls > 0) {
+        GGML_LOG_WARN("[KV-TIER] H2D transfer summary (dev=%d): prefill bypass (> 8 rows, no CLOCK) %lld layer calls, "
+                "~%.1f MiB cold body read from the host master (estimate, one pass per call)\n",
+                b->device, (long long) bypass_calls, mib(uint64_t(std::max<int64_t>(0, cold_recs)) * spec.record_stride));
+    }
+}
+
 static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_head_pages = false) {
     ggml_cuda_set_device(b->device);
+    kv_tier_log_transfer_summary(b);
+    b->h2d_dma_bytes.store(0, std::memory_order_relaxed);
+    b->d2h_dma_bytes.store(0, std::memory_order_relaxed);
+    b->ahead_repacked_units = 0;
     if (b->copy_stream != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(b->copy_stream));
         CUDA_CHECK(cudaStreamDestroy(b->copy_stream));
@@ -2256,6 +2368,10 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         e->reset_launched           = 0;
         e->assign_launched          = 0;
         e->mirror_valid             = false;
+        e->live_records             = 0;
+        e->bypass_calls             = 0;
+        e->bypass_cold_recs         = 0;
+        e->strip_bypass_open        = false;
         for (int s = 0; s < GGML_LSA_PREFETCH_SOURCES; ++s) {
             if (e->j3_desc[s] != nullptr) {
                 CUDA_CHECK(cudaFree(e->j3_desc[s]));
@@ -3489,14 +3605,26 @@ void ggml_cuda_kv_tier_prepare_qsa(ggml_backend_cuda_context & ctx, const ggml_t
     }
     auto * e = kv_tier_entry(dst->src[5]);
     auto * b = kv_tier_buf_from_tensor(dst->src[5]);
-    if (!e || !e->use_device_map || !e->device_map || e->map.base.cells != GGML_QSA_PAGE_CELLS) {
+    if (!e || !e->use_device_map || !e->device_map) {
         return; // Stage 1: immediate host no-op
+    }
+    const int queries = int(dst->src[0]->ne[1]);
+    if (e->map.base.cells == GGML_LSA_STRIP_CELLS) {
+        // strips resolve later, inside the stream kernel's launcher, and only there: every other wide reader uses the host master
+        e->strip_bypass_open = queries > 8;
+    }
+    if (queries > 8 && e->map.base.cells != GGML_LSA_PAGE_CELLS) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+        kv_tier_record_bypass(ctx, cap, e, 1);
+    }
+    if (e->map.base.cells != GGML_QSA_PAGE_CELLS) {
+        return;
     }
     const auto * mask    = dst->src[3];
     const auto * ids     = dst->src[7];
     const auto * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst);
     const auto * counts  = ggml_flash_attn_ext_get_kv_rows_counts(dst);
-    const int queries    = int(dst->src[0]->ne[1]);
     const int n_slices   = std::max<int>(1, int(dst->src[0]->ne[3]));
     const bool use_kv_rows = (!ids && kv_rows != nullptr && kv_rows->type == GGML_TYPE_I32 && kv_rows->data != nullptr);
     if (queries > 8 || (!use_kv_rows && (!ids || !mask))) {
@@ -3616,6 +3744,10 @@ void ggml_cuda_kv_tier_prepare_strip_multi(
     kv_tier_mark_strip_lists_kernel<<<1, 1024, 0, ctx.stream()>>>(e->device_map, desc, lists, n_lists, list_stride);
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
     kv_tier_record_launch(ctx, cap, e, has_reset, /*has_assign=*/true);
+    if (e->strip_bypass_open) {
+        kv_tier_record_bypass(ctx, cap, e, -1); // a 9..32-row node that does resolve its strips
+        e->strip_bypass_open = false;
+    }
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
@@ -3647,6 +3779,9 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
     const int queries = int(dst->src[0]->ne[1]);
     // Prefill (> 8 rows) or missing/unsupported mask: skip CLOCK/stage thrash (kernel reads master directly)
     if (queries > 8 || !mask || (mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_I32) || mask->ne[3] != 1) {
+        if (queries > 8) {
+            kv_tier_record_bypass(ctx, cap, e, 1);
+        }
         ggml_cuda_kv_tier_join(ctx, dst->src[5]);
         if (b) {
             std::lock_guard<std::mutex> slock(b->stage_mtx);
@@ -3772,6 +3907,7 @@ static void kv_tier_issue_ahead(ggml_backend_cuda_context & ctx, kv_tier_buffer 
     } else {
         // R4-M5: Repacked 16-cell strips & 4-cell QSA pages unpack asynchronously on stage_stream!
         kv_tier_copy_ahead_repacked_kernel<<<dim3(k, next->map.base.heads), 128, 0, b->stage_stream>>>(next->device_map);
+        b->ahead_repacked_units += k;
     }
     CUDA_CHECK(cudaEventRecord(b->stage_done_ev, b->stage_stream));
     b->stage_pending   = true;
@@ -3893,6 +4029,9 @@ void ggml_cuda_kv_tier_on_graph_launch(ggml_backend_cuda_context & ctx, const vo
         }
         ce.e->reset_launched  += ce.resets;
         ce.e->assign_launched += ce.assigns;
+        if (ce.bypass != 0) {
+            kv_tier_count_bypass(ce.e, ce.bypass);
+        }
         if (ce.assigns > 0u && ce.e->ahead_mirror_host != nullptr) {
             ce.e->mirror_valid = true;
         }
@@ -4326,6 +4465,9 @@ bool ggml_backend_cuda_kv_tier_ensure_meta(ggml_backend_buffer_t buf, uint32_t n
     auto * b = static_cast<kv_tier_buffer *>(buf->context);
     if (b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM) {
         return true; // Stage 1 keeps the metadata inside each record in VRAM
+    }
+    for (auto & e : b->tensors) {
+        e->live_records = std::min(need_records, e->records);
     }
     return kv_tier_meta_reserve(b, need_records);
 }
