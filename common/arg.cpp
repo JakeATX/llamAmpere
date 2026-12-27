@@ -567,7 +567,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
-// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4, Gemma 4 and NemoChonk take the same default. Applied here, once the model path is final and before
+// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4, Gemma 4, NemoChonk and Muse Glimmer take the same default. Applied here, once the model path is final and before
 // anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
 // the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
@@ -613,13 +613,15 @@ static void common_ink_kv44_default(common_params & params) {
         LOG_INF("%s: NemoChonk: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n", __func__);
     } else if (info.arch == "muse-glimmer" && info.head_k == 128 && info.head_k == info.head_v &&
             info.n_head_kv > 0 && (info.n_head_kv % 2) == 0 &&
-            kv44_explicit_on) {
+            params.kv_stream_arena_mib == 0 && // block KV streaming refuses SJ-KVaRN caches
+            (kv44_explicit_on || !ggml_defaults_legacy())) {
         params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
-        // opt-in: on a 24 GB card F16 fits and decodes faster (RTX 3090, drafter on: 33.7 vs 37.9 ms/round on a short prompt)
-        LOG_INF("%s: Muse Glimmer: SJ-KVaRN 4/4 KV cache (Q8_0 SWA-2048 & tail; LLAMA_INK_KV44=1)\n", __func__);
+        // the arch-defaults row keeps the sliding-window layers at F16 (LLAMA_SJKV_GLIM_GLOBAL_ONLY)
+        LOG_INF("%s: Muse Glimmer: SJ-KVaRN 4/4 KV cache%s (default; -ctk f16 -ctv f16, LLAMA_INK_KV44=0 or LLAMA_DEFAULTS=legacy = F16)\n",
+                __func__, common_arch_defaults_enabled() ? " on the global layers" : "");
     }
 }
 

@@ -3149,6 +3149,126 @@ static void test(void) {
         std::filesystem::remove_all(tmp_dir);
     }
 
+    {
+        printf("test-arg-parser: test muse-glimmer SJ-KVaRN 4/4 default & global-only companion settings\n\n");
+        const std::vector<std::pair<std::string, std::string>> sj44_env = {
+            {"LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1"}, {"LLAMA_SJKV_GLIM_HALF", "1"}, {"LLAMA_SJKV_PAIR_SPLIT", "0"},
+            {"GGML_SJKVARN_DIRECT_GQA_SPLIT", "1"}, {"GGML_SJKVARN_GQA16H", "1"}, {"GGML_CUDA_INK_SJ_D128_GQA", "1"},
+        };
+        // every variable the parser reads here or common_arch_defaults_apply() can set for this arch
+        std::vector<std::string> env_keys = {
+            "LLAMA_INK_KV44", "LLAMA_DEFAULTS", "LLAMA_ARCH_DEFAULTS", "LLAMA_ARG_CACHE_TYPE_K", "LLAMA_ARG_CACHE_TYPE_V", "LLAMA_ARG_FLASH_ATTN", "LLAMA_ARG_KV_STREAM_ARENA_MIB",
+            "LLAMA_LEAN_PROMPT", "LLAMA_NANO_GPU_MASK", "GGML_CUDA_GPU_MASK",
+            "LLAMA_G15_FUSE", "GGML_CUDA_MMQ_ACT_SHARE", "LLAMA_KQ_POSMASK", "LLAMA_G15_VERIFY_MMA", "LLAMA_G15_DRAFT_MMA", "LLAMA_SPEC_MU_PLAN",
+            "GGML_CUDA_S4G64_VLDG", "GGML_CUDA_AI_FUSE_GLU", "GGML_CUDA_AI8H_SK_WIDE", "GGML_CUDA_AI8H_SK_MINU", "GGML_CUDA_AI8H_KV_FUSE",
+            "LLAMA_G15_Q4U_S4", "LLAMA_G15_Q4U_S4_COMPACT", "LLAMA_G15_Q4U_S4_PF_STOCK", "LLAMA_G15_Q4U_S4_PF_STOCK_MIN", "LLAMA_G15_Q4U_S4_SKIP_HEAD",
+            "LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM",
+        };
+        for (const auto & kv : sj44_env) {
+            env_keys.push_back(kv.first);
+        }
+        std::map<std::string, std::string> saved_env;
+        for (const auto & key : env_keys) {
+            if (const char * value = std::getenv(key.c_str())) {
+                saved_env[key] = value;
+            }
+        }
+        auto clear_env = [&]() {
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+            common_arch_defaults_rearm();
+        };
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "llama_test_glimmer_kv44";
+        std::filesystem::create_directories(tmp_dir);
+        auto write_glimmer = [&](const char * fname, uint32_t dk, uint32_t dv, uint32_t n_head_kv) {
+            const std::string p = (tmp_dir / fname).string();
+            struct gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "muse-glimmer");
+            gguf_set_val_u32(g, "muse-glimmer.attention.key_length", dk);
+            gguf_set_val_u32(g, "muse-glimmer.attention.value_length", dv);
+            if (n_head_kv > 0) {
+                gguf_set_val_u32(g, "muse-glimmer.attention.head_count_kv", n_head_kv);
+            }
+            assert(gguf_write_to_file(g, p.c_str(), /*only_meta=*/true));
+            gguf_free(g);
+            return p;
+        };
+
+        // parse with only `env` set, apply the arch row, then compare the KV cache and the companion variables
+        auto check = [&](const std::string & model, const std::vector<std::pair<std::string, std::string>> & env,
+                const std::vector<std::string> & extra, bool want_sj44, bool want_companions) {
+            clear_env();
+            for (const auto & kv : env) {
+                setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            }
+            std::vector<std::string> args = {"binary_name", "-m", model};
+            args.insert(args.end(), extra.begin(), extra.end());
+            common_params p;
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_COMMON));
+            const int32_t want_bits = want_sj44 ? 4 : 0;
+            assert(p.sj_kvarn_bits_k == want_bits && p.sj_kvarn_bits_v == want_bits);
+            if (want_sj44) {
+                assert(p.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED);
+            } else {
+                assert(p.cache_type_k == GGML_TYPE_F16 && p.cache_type_v == GGML_TYPE_F16);
+            }
+            common_arch_defaults_apply(p);
+            for (const auto & kv : sj44_env) {
+                assert(common_get_env(kv.first.c_str()) == (want_companions ? kv.second : ""));
+            }
+        };
+
+        const std::string glim      = write_glimmer("glim.gguf",      128, 128, 4);
+        const std::string glim_odd  = write_glimmer("glim_odd.gguf",  128, 128, 3);
+        const std::string glim_nokv = write_glimmer("glim_nokv.gguf", 128, 128, 0);
+        const std::string glim_k256 = write_glimmer("glim_k256.gguf", 256, 256, 4);
+        const std::string glim_kv   = write_glimmer("glim_kv.gguf",   128, 64,  4);
+
+        // default: 4/4 with all six companions
+        check(glim, {}, {}, true, true);
+
+        // opt-outs back to F16 leave every companion unset
+        check(glim, {}, {"-ctk", "f16", "-ctv", "f16"}, false, false);
+        check(glim, {}, {"-ctk", "f16"}, false, false);
+        check(glim, {}, {"-fa", "off"}, false, false);
+        check(glim, {}, {"--kv-stream-arena-mib", "256"}, false, false);
+        check(glim, {{"LLAMA_INK_KV44", "0"}}, {}, false, false);
+        check(glim, {{"LLAMA_DEFAULTS", "legacy"}}, {}, false, false);
+        check(glim, {{"LLAMA_DEFAULTS", "legacy"}, {"LLAMA_INK_KV44", "0"}}, {}, false, false);
+
+        // LLAMA_INK_KV44=1 overrides legacy, not an explicit -ctk/-ctv; the arch row stays off under legacy
+        check(glim, {{"LLAMA_INK_KV44", "1"}}, {}, true, true);
+        check(glim, {{"LLAMA_DEFAULTS", "legacy"}, {"LLAMA_INK_KV44", "1"}}, {}, true, false);
+        check(glim, {{"LLAMA_INK_KV44", "1"}}, {"-ctk", "f16", "-ctv", "f16"}, false, false);
+        check(glim, {{"LLAMA_ARCH_DEFAULTS", "0"}}, {}, true, false);
+
+        // shapes the paired 128-wide cache cannot hold stay F16, also with LLAMA_INK_KV44=1
+        for (const auto & model : {glim_odd, glim_nokv, glim_k256, glim_kv}) {
+            check(model, {}, {}, false, false);
+            check(model, {{"LLAMA_INK_KV44", "1"}}, {}, false, false);
+        }
+
+        // a companion the user set is kept
+        {
+            clear_env();
+            setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "0", 1);
+            common_params p;
+            std::vector<std::string> args = {"binary_name", "-m", glim};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_COMMON));
+            common_arch_defaults_apply(p);
+            assert(common_get_env("LLAMA_SJKV_GLIM_GLOBAL_ONLY") == "0");
+            assert(common_get_env("GGML_SJKVARN_GQA16H") == "1");
+        }
+
+        clear_env();
+        for (const auto & kv : saved_env) {
+            setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        }
+        std::filesystem::remove_all(tmp_dir);
+    }
+
     // --spec-hybrid-ngram / --no-spec-hybrid-ngram / LLAMA_ARG_SPEC_HYBRID_NGRAM / LLAMA_SPEC_HYBRID_NGRAM
     {
         printf("test-arg-parser: test --spec-hybrid-ngram\n");
