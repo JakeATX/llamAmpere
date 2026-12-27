@@ -1282,6 +1282,8 @@ llama_kv_cache::llama_kv_cache(
                     ? int64_t(std::max(0.0, std::atof(mmproj_env)) * 1024.0 * 1024.0) : 0;
 
             constexpr int64_t MiB = 1ll << 20;
+            const char * beside_env = std::getenv("LLAMA_KV_TIER_BESIDE");
+            const bool count_beside = !(beside_env && beside_env[0] == '0');
             ggml_backend_dev_t tight_dev = nullptr;
             int64_t tight_kv_bytes = 0, tight_free_bytes = 0, tight_guard_bytes = 0;
             for (const auto & [pdev, kv_b] : full_kv_per_dev) {
@@ -1291,7 +1293,15 @@ llama_kv_cache::llama_kv_cache(
                     continue;
                 }
                 const int64_t w_sub = unalloc_weights_per_dev.count(pdev) ? unalloc_weights_per_dev[pdev] : 0;
-                const int64_t free_after_w = std::max<int64_t>(0, int64_t(dfree) - w_sub);
+                int64_t beside = 0;
+                for (const auto & [bdev, bytes] : sj_kvarn.beside) {
+                    bool on_card = count_beside && bdev == pdev;
+                    for (size_t d = 0; count_beside && d < ggml_backend_meta_dev_n_devs(bdev); ++d) {
+                        on_card = on_card || ggml_backend_meta_dev_simple_dev(bdev, d) == pdev;
+                    }
+                    beside += on_card ? int64_t(bytes) : 0;
+                }
+                const int64_t free_after_w = std::max<int64_t>(0, int64_t(dfree) - w_sub - beside);
                 int64_t hard_res = tc.reserve_mib << 20;
                 if (int64_t(dtotal) >= 20480ll * MiB && int64_t(dtotal) <= 26624ll * MiB) {
                     hard_res = std::max<int64_t>(hard_res, std::max<int64_t>(0, int64_t(dtotal) - 23552ll * MiB));

@@ -74,6 +74,9 @@ struct llama_sj_kvarn_config {
     bool     elastic_mu_owner = false; // fork (ELASTICMEM): target LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1
     bool     resident_cells_explicit = false; // fork: --kv-gpu-tokens was set explicitly (0 = GPU-only contract)
     int32_t  kv_tier_mode = -1; // fork: --kv-tier (-1 = read LLAMA_KV_TIER env, 0 = auto, 1 = on, 2 = off)
+    // fork: bytes that the memory which owns this cache still puts on each card (recurrent state, indexer pools, window cache).
+    // --kv-tier auto counts them; LLAMA_KV_TIER_BESIDE=0 = only the cache itself, as before
+    std::map<ggml_backend_dev_t, size_t> beside;
 
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };
