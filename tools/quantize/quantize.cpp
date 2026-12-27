@@ -318,7 +318,7 @@ static ggml_type parse_ggml_type(const char * arg) {
     for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
         auto type = (ggml_type)i;
         const auto * name = ggml_type_name(type);
-        if (name && striequals(name, arg)) {
+        if (name && striequals(name, arg) && !ggml_type_is_prq(type)) { // PRQ cannot be written
             return type;
         }
     }

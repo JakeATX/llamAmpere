@@ -439,6 +439,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    if (ggml_type_is_prq(op->type)) {
+        return false;
+    }
+    for (const auto * src : op->src) {
+        if (src && ggml_type_is_prq(src->type)) {
+            return false;
+        }
+    }
+
     // No CPU arithmetic or conversion callbacks exist for fractional row-scale weights.
     if ((op->type == GGML_TYPE_AIF25_U2 || op->type == GGML_TYPE_AIF175_U2 || op->type == GGML_TYPE_AIF25_U2_512)) {
         return false;

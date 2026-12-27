@@ -347,12 +347,29 @@ static void test(void) {
 
     // v0.9.2.2 bug-bash targeted assertions: nemochonk single-slot, LLAMA_DEFAULTS=legacy arch-defaults, --decensor-strength
     {
-        assert( common_arch_single_slot_default("nemochonk"));
-        assert( common_arch_single_slot_default("qwen4exp"));
-        assert( common_arch_single_slot_default("inkling2"));
-        assert( common_arch_single_slot_default("inkling2_loop"));
-        assert(!common_arch_single_slot_default("llama"));
-        assert(!common_arch_single_slot_default("qwen35"));
+        // server slot count when -np is not given: 1 for every model
+        {
+            common_params p;
+            p.n_parallel = -1;
+            assert(common_server_default_slots(p, /*legacy=*/false) == 1);
+            assert(common_server_default_slots(p, /*legacy=*/true) == common_params::n_parallel_auto_slots);
+            p.embedding = true;
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.embedding = false;
+            p.kv_unified_set = true;
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.kv_unified_set = false;
+            p.kv_unified_per_slot = 8192;
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.kv_unified_per_slot = 0;
+            p.slot_ctx = { 4096, 4096 };
+            assert(common_server_default_slots(p, false) == common_params::n_parallel_auto_slots);
+            p.slot_ctx.clear();
+            p.n_parallel = 1;
+            assert(common_server_default_slots(p, true) == 1);
+            p.n_parallel = 4;
+            assert(common_server_default_slots(p, false) == 4);
+        }
 
         assert( common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/false));
         assert(!common_arch_defaults_enabled_from(nullptr, /*defaults_legacy=*/true));
@@ -2206,6 +2223,30 @@ static void test(void) {
                 common_set_env("LLAMA_MTP_MULTI_RM24H", "0");
                 const auto fallback_off = common_base_params_to_speculative(unsupported);
                 assert(!fallback_off.speculative.draft.sj_kvarn && fallback_off.speculative.draft.vocab_map == "auto");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", "");
+                // one slot picked by the server keeps the shortlist of the auto slots; an explicit -np 1 does not
+                auto one_slot = unsupported;
+                one_slot.sj_kvarn_bits_k = 0; // no SJ-KVaRN trunk, so one slot takes the plain drafter path too
+                one_slot.n_parallel = 1;
+                one_slot.n_parallel_defaulted = false;
+                assert(common_base_params_to_speculative(one_slot).speculative.draft.vocab_map == "auto");
+                one_slot.n_parallel_defaulted = true;
+                assert(common_base_params_to_speculative(one_slot).speculative.draft.vocab_map == "auto:rm24h");
+                // SJ-KVaRN trunk: one slot (server-picked or -np 1) keeps the drafter SJ-KVaRN and takes rm24h like 4 slots do;
+                // with a draft window the drafter is plain, and only the server-picked slot keeps the auto slots' list
+                for (const bool defaulted : { false, true }) {
+                    auto sj = unsupported;
+                    sj.n_parallel = 1;
+                    sj.n_parallel_defaulted = defaulted;
+                    const auto sj_out = common_base_params_to_speculative(sj);
+                    assert(sj_out.speculative.draft.sj_kvarn && sj_out.speculative.draft.vocab_map == "auto:rm24h");
+                    sj.speculative.draft.attn_window = 4096;
+                    const auto windowed = common_base_params_to_speculative(sj);
+                    assert(!windowed.speculative.draft.sj_kvarn);
+                    assert(windowed.speculative.draft.vocab_map == (defaulted ? "auto:rm24h" : "auto"));
+                    sj.n_parallel = 4;
+                    assert(common_base_params_to_speculative(sj).speculative.draft.vocab_map == "auto:rm24h");
+                }
                 common_set_env("LLAMA_MTP_MULTI_RM24H", saved_rm24h);
             } else {
                 const auto fallback = common_base_params_to_speculative(unsupported);

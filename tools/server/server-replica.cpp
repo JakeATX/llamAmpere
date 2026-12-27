@@ -1034,7 +1034,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     plan.global_params.devices = gpus;
                     plan.global_params.devices.push_back(nullptr);
                     plan.reason = string_format("single slot, dense model (%s) fits one GPU: -sm tensor across %zu GPUs "
-                                                "(LLAMA_TSPLIT_AUTO1=0 disables)", arch.c_str(), gpus.size());
+                                                "(LLAMA_TSPLIT_AUTO1=0 disables; for several users pass -np N, which gives "
+                                                "one replica per card)", arch.c_str(), gpus.size());
                     SRV_INF("%s\n", plan.reason.c_str());
                 }
             }

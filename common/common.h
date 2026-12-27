@@ -778,6 +778,7 @@ struct common_params {
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
     bool    n_parallel_explicit   = false; // true if -np/--parallel was passed on the command line
+    bool    n_parallel_defaulted  = false; // the server picked one slot by itself: drafter settings stay as with auto slots
     std::string sj_kvarn_logged;             // the model the SJ-KVaRN default was last logged for
     bool    sj_kvarn_default       = false; // SJ-KVaRN was taken by default, not asked for: F16 if KV ends up on the CPU
     bool    kv_default_plain       = false; // this tool measures logits or has no decode loop: keep the plain F16 default
@@ -1529,6 +1530,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 bool common_sjkvarn_gemma_q8tail(const std::string & model_path); // arch gemma4 and LLAMA_SJKVARN_GEMMA_Q8TAIL not 0/false/off
 bool common_sjkvarn_nanbeige_q8ring(const std::string & model_path); // arch nanbeige and LLAMA_SJKVARN_NANBEIGE_Q8RING not 0/false/off
 void common_sjkvarn_tail_default_apply(common_params & params);
+
+// Slots a server opens: -np when given, else 1 for every model (Jake 12-24). The old 4 auto slots stay for
+// LLAMA_DEFAULTS=legacy, embedding / rerank servers (inputs are encoded side by side), an explicit --kv-unified /
+// --slot-ctx / per-slot context request, and Gemma 4 with LLAMA_GEMMA4_ONE_SLOT=0.
+int32_t common_server_default_slots(const common_params & params, bool legacy);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

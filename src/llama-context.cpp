@@ -11226,16 +11226,16 @@ bool llama_context::get_causal_attn() const {
 // chain), with the same composition as before, so every follow-up turn paid that reserve. A change now only marks
 // the set; the reserve runs when the composition differs from the one the last reserve measured. Any shape
 // difference the signature misses (a larger top-k) is caught by the allocator's own re-plan, as for any graph.
-// On by default; LLAMA_SAMPLER_RESERVE_KEEP=0 (or LLAMA_DEFAULTS=legacy) = a reserve on every change, the base behaviour.
-// LLAMA_P35_SAMPSIG is set to 1 by common/arch-defaults.cpp for the archs that need it.
-// [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (off in code, needs LLAMA_SAMPLER_RESERVE_KEEP=1): when every backend sampler is removed (the
+// On by default (same output, V1 FIT); LLAMA_SAMPLER_RESERVE_KEEP=0 (or LLAMA_DEFAULTS=legacy) = a reserve on every change,
+// the base behaviour.
+// [P35-SAMPSIG] on by default (needs the reserve keep, LLAMA_P35_SAMPSIG=0 turns it off): when every backend sampler is removed (the
 // server drops the GPU top-K sampler for the forced tokens of the reasoning-budget think close), skip the reserve: the graph only
 // loses its sampler nodes, so the buffers the last reserve measured (with the sampler) still fit, and the reserved signature
 // stays the armed one, so the re-arm right after needs no reserve either (P05: no reserve after the skip). Two full reserves
 // per think close go away. The per-width verify graphs are still dropped and rebuilt on each sampler change (sampler_changed
 // clears the active graph under keep). A graph that still does not fit is re-planned by the allocator, as under keep.
 static bool llama_p35_sampsig_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_P35_SAMPSIG"); return e && e[0] && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("LLAMA_P35_SAMPSIG"); return !(e && e[0] && atoi(e) == 0); }();
     return on;
 }
 
@@ -11248,7 +11248,15 @@ static bool llama_sampler_reserve_set() {
 }
 
 void llama_context::sampler_changed() {
-    static const bool keep = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP"); return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
+    static const bool keep = [] {
+        const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP");
+        const bool on = e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
+        if (on) {
+            LLAMA_LOG_INFO("llama_context: the scheduler reserve is kept across sampler changes with the same composition "
+                    "(LLAMA_SAMPLER_RESERVE_KEEP=0 turns it off)\n");
+        }
+        return on;
+    }();
     if (keep) {
         sampler_set_dirty = true;
         // the allocated graph holds the old chain's nodes and inputs; a new chain can reuse the old one's address, so the
@@ -24100,11 +24108,11 @@ static bool llama_context_vgraph_env_enabled(
         }
         return true;
     }
-    // Remove HYBRID_TREE gate for 1-slot nemochonk verify graph plan reuse on >=16 GiB GPUs
-    // (never enabled on CPU-only or small cards <16 GiB; other shipped models keep their existing gated rules).
+    // Verify graph plan reuse for any 1-slot model on >=16 GiB GPUs (V1 FIT; first shipped for NemoChonk): only the
+    // widths a drafter actually verifies get a graph. Never on CPU-only or small cards <16 GiB, or under tensor split.
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
     if (!ggml_defaults_legacy() &&
-            (model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
+            (model.arch == LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) &&
             cparams.n_seq_max == 1 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
@@ -24126,7 +24134,7 @@ static bool llama_context_vgraph_env_enabled(
             if (log_vgraph2c) {
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true)) {
-                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (nemochonk 1-slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (1 slot, >=16 GiB; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
                             maxw);
                 }
             }

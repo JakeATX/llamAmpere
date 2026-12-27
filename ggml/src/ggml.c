@@ -998,6 +998,42 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // 16-row slabs; use ggml_aif35_v3_dequantize_slab
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_PRQ2] = {
+        .type_name                = "prq2",
+        .blck_size                = 128,
+        .type_size                = 33,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_PRQ2_G32] = {
+        .type_name                = "prq2_g32",
+        .blck_size                = 128,
+        .type_size                = 36,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_PRQ2_G16] = {
+        .type_name                = "prq2_g16",
+        .blck_size                = 128,
+        .type_size                = 40,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_PRQ1] = {
+        .type_name                = "prq1",
+        .blck_size                = 128,
+        .type_size                = 17,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_PRQ3] = {
+        .type_name                = "prq3",
+        .blck_size                = 128,
+        .type_size                = 49,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_PRQ3_G16] = {
+        .type_name                = "prq3_g16",
+        .blck_size                = 128,
+        .type_size                = 56,
+        .is_quantized             = true,
+    },
     [GGML_TYPE_AIF35_V3_128] = {
         .type_name                = "aif35_v3_128",
         .blck_size                = 128,

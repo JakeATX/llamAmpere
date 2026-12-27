@@ -30813,6 +30813,14 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    if (ggml_type_is_prq(op->type)) {
+        return false;
+    }
+    for (const auto * src : op->src) {
+        if (src && ggml_type_is_prq(src->type)) {
+            return false;
+        }
+    }
     // [UPSYNC] upstream inputs this backend does not implement (kept on the CPU): the FLASH_ATTN_EXT bias
     // (src[10]/[11]) and the ggml_mul_mat_ext / ggml_mul_mat_id_ext scales (src[10]/[11] here)
     if (ggml_flash_attn_ext_has_bias(op) || ggml_get_src_scale(op, 0) || ggml_get_src_scale(op, 1)) {

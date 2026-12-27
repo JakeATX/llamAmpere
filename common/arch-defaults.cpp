@@ -152,6 +152,10 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_Q8P",              "value": "1",    "why": "fast Q8_0 decode matvec (=0 kill switch)"},
         {"env": "GGML_CUDA_SMALLGEMV",        "value": "1",    "why": "small-dimension decode GEMV (=0 kill switch)"},
         {"env": "GGML_CUDA_VGEMV_EXP",        "value": "1",    "why": "expanded vector GEMV (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q4P_GDNR",         "value": "1",    "why": "fused GDN recurrence + row norm, 0-ULP (=0 kill switch; 27B 24dense 100K 6/6 faster +0.20%, replies identical 6/6, CYCLE1B 12-17)"},
+        {"env": "GGML_CUDA_Q4P_GDNR_COLS",    "value": "2",    "why": "2-column GDN state tiling, ships with Q4P_GDNR (=1 kill switch)"},
+        {"env": "GGML_CUDA_GDN_REC_SIDE",     "value": "1",    "why": "GDN ingredient record on the side stream, ships with Q4P_GDNR (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q4_FA_FIXUP_FAST", "value": "1",    "why": "empty-split-skipping Stream-K fixup for 256-wide heads (=0 kill switch)"},
         {"env": "LLAMA_SAMPLER_RESERVE_KEEP", "value": "1",    "why": "skip scheduler reserve when sampler chain composition is unchanged, bit-exact (=0 kill switch)"},
         {"env": "LLAMA_P35_SAMPSIG",          "value": "1",    "why": "avoid reserve when server drops GPU top-K sampler at think close, bit-exact (=0 kill switch)"},
         {"env": "LLAMA_DRAFT_HEAD_Q4",        "value": "1",    "why": "compact Q4_0 MTP draft LM head (=0 kill switch)"},
@@ -517,10 +521,6 @@ bool common_arch_defaults_enabled() {
     return common_arch_defaults_enabled_from(getenv("LLAMA_ARCH_DEFAULTS"), ggml_defaults_legacy());
 }
 
-bool common_arch_single_slot_default(const std::string & arch) {
-    return arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || arch == "nemochonk";
-}
-
 static const json & arch_table() {
     static const json t = [] {
         try {
@@ -668,6 +668,9 @@ bool common_gemma4_one_slot_default(const common_params & params) {
              common_get_env("LLAMA_ARG_N_PARALLEL").empty());
     if (!auto_slots) {
         return params.n_parallel <= 1; // -np 1 or a one-sequence tool
+    }
+    if (ggml_defaults_legacy()) {
+        return false; // legacy: the server opens 4 auto slots
     }
     // the same conditions as the one-slot arch default in tools/server/server.cpp
     if (params.n_parallel_explicit || params.kv_unified_set || !params.slot_ctx.empty() || params.kv_unified_per_slot > 0) {
