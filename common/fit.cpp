@@ -823,9 +823,15 @@ struct fit_probe_result {
     std::vector<llama_moe_tensor_info>    moe;
     uint32_t ngl = 0, ngl_skip = 0, n_ctx_train = 0, n_expert = 0;
     size_t   host_expert_bytes = 0;
+    bool     cpu_unsupported   = false;
+};
+struct fit_probe_model_kept {
+    std::string                  key;
+    std::shared_ptr<llama_model> model;
+    bool                         cpu_unsupported;
 };
 struct fit_probe_cache {
-    std::vector<std::pair<std::string, std::shared_ptr<llama_model>>> models; // least recently used first
+    std::vector<fit_probe_model_kept> models; // least recently used first
     std::map<std::string, fit_probe_result> results;
     std::string                  ctx_key; // the target context measured last: the parent of the drafter measured next
     std::shared_ptr<llama_model> ctx_model;
@@ -843,6 +849,12 @@ struct fit_probe_cache {
 };
 thread_local std::unique_ptr<fit_probe_cache> g_fit_probe;
 thread_local int                              g_fit_probe_depth = 0;
+// llama_model_take_cpu_unsupported_measured() tells it once per load; a kept model or result says it again
+thread_local bool                             g_fit_cpu_unsupported = false;
+
+bool fit_take_cpu_unsupported() {
+    return llama_model_take_cpu_unsupported_measured() | std::exchange(g_fit_cpu_unsupported, false);
+}
 
 template <typename T> void fit_key_add(std::string & key, const T & v) {
     key.append(reinterpret_cast<const char *>(&v), sizeof(v));
@@ -945,7 +957,8 @@ std::string fit_key_target(const std::vector<std::string> & paths, const llama_m
 }
 void fit_probe_compare(const fit_probe_result & a, const fit_probe_result & b, const char * what, uint32_t n_ctx) {
     bool same = a.mem.size() == b.mem.size() && a.devs == b.devs && a.unmapped == b.unmapped && a.moe.size() == b.moe.size() && a.ngl == b.ngl &&
-        a.ngl_skip == b.ngl_skip && a.n_ctx_train == b.n_ctx_train && a.n_expert == b.n_expert && a.host_expert_bytes == b.host_expert_bytes;
+        a.ngl_skip == b.ngl_skip && a.n_ctx_train == b.n_ctx_train && a.n_expert == b.n_expert && a.host_expert_bytes == b.host_expert_bytes &&
+        a.cpu_unsupported == b.cpu_unsupported;
     int64_t diff = 0;
     for (size_t i = 0; same && i < a.mem.size(); i++) {
         const auto & x = a.mem[i].mb;
@@ -969,21 +982,25 @@ std::shared_ptr<llama_model> fit_probe_model(const std::vector<std::string> & pa
         key += role + fit_key_model(paths, mp);
         auto & kept = g_fit_probe->models;
         for (size_t i = 0; i < kept.size(); i++) {
-            if (kept[i].first == key) {
+            if (kept[i].key == key) {
                 std::rotate(kept.begin() + i, kept.begin() + i + 1, kept.end());
                 g_fit_probe->n_kept++;
-                return kept.back().second;
+                g_fit_cpu_unsupported |= kept.back().cpu_unsupported;
+                return kept.back().model;
             }
         }
     }
+    const bool before = fit_take_cpu_unsupported();
     std::shared_ptr<llama_model> model(common_model_load(paths, mp), llama_model_deleter());
+    const bool cpu_unsupported = llama_model_take_cpu_unsupported_measured();
+    g_fit_cpu_unsupported = before || cpu_unsupported;
     if (g_fit_probe) {
         g_fit_probe->n_load++;
         if (model && !key.empty()) {
             if (g_fit_probe->models.size() >= 6) {
                 g_fit_probe->models.erase(g_fit_probe->models.begin());
             }
-            g_fit_probe->models.emplace_back(std::move(key), model);
+            g_fit_probe->models.push_back({ std::move(key), model, cpu_unsupported });
         }
     }
     return model;
@@ -1317,15 +1334,19 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     if (found) {
         r = kept->second;
         g_fit_probe->n_hit++;
+        g_fit_cpu_unsupported |= r.cpu_unsupported;
     }
     if (!found || fit_probe_mode() == 2) {
         fit_probe_result m;
+        const bool before = fit_take_cpu_unsupported();
         std::unique_ptr<fit_probe_cache> held;
         if (found) {
             held.swap(g_fit_probe); // measure as if nothing had been kept
         }
         m.mem = common_measure_device_memory(paths_model, mparams, cparams, m.devs, m.ngl, m.ngl_skip, m.n_ctx_train, m.n_expert, log_level,
                 &m.moe, ctx_parent, count_scratch, &m.host_expert_bytes, &m.unmapped);
+        m.cpu_unsupported     = fit_take_cpu_unsupported();
+        g_fit_cpu_unsupported = before || m.cpu_unsupported;
         if (found) {
             held.swap(g_fit_probe);
             fit_probe_compare(r, m, "measurement", cparams->n_ctx);
@@ -4036,11 +4057,11 @@ enum common_params_fit_status common_fit_params(
         for (int attempt = 0; ; ++attempt) {
             common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, ctx_try ? 0 : n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
             // the fit may leave layers on the CPU; a model with weights the CPU cannot run must get a smaller context instead
-            llama_model_take_cpu_unsupported_measured();
+            fit_take_cpu_unsupported();
             std::vector<ggml_backend_dev_t> devs;
             uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
             common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            if (!llama_model_take_cpu_unsupported_measured()) {
+            if (!fit_take_cpu_unsupported()) {
                 break;
             }
             const uint32_t step = 256u * std::max<uint32_t>(1, cparams->n_seq_max);
