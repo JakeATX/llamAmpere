@@ -3470,7 +3470,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (xc.depth_cap > 0) {
                         depth = std::min(depth, xc.depth_cap);
                     }
-                    xp.max_depth = std::min<int32_t>(depth, 8); // GGML_TREE1SEQ_MAX_DEPTH
+                    const int32_t tree_max_d = has_rnn_context ? 8 : 15; // GGML_TREE1SEQ_MAX_DEPTH : GGML_TREE1SEQ_MAX_DEPTH_KV
+                    xp.max_depth = std::min<int32_t>(depth, tree_max_d);
                     xp.n_past    = dp.pos0;
                     xp.cost      = &xtree_cost;
                     xp.calib     = xc.cal ? &xtree_cal[seq_id] : nullptr;

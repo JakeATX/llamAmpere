@@ -40,6 +40,7 @@ struct common_lattice_cost {
     float                 ema_alpha       = 0.2f;
     std::vector<uint32_t> ema_count;      // per-entry observation counts matching pts
     uint32_t              draft_ema_count = 0;
+    uint32_t              cold_skips      = 0;
 
     void observe(int32_t verify_rows, float obs_verify_ms, float obs_draft_ms = -1.0f) {
         if (!ema_enabled) {
@@ -50,6 +51,11 @@ struct common_lattice_cost {
             const int32_t target_max = std::max<int32_t>(16, verify_rows);
             if (!ema_seeded) {
                 const float pred  = verify_ms(verify_rows);
+                // Ignore a one-off cold CUDA graph capture spike (>1.4x prior) before seeding the curve.
+                if (pred > 1.0f && obs_verify_ms > 1.4f * pred && cold_skips < 2) {
+                    cold_skips++;
+                    return;
+                }
                 const float scale = std::max(0.2f, std::min(5.0f, obs_verify_ms / std::max(pred, 0.1f)));
                 std::vector<std::pair<int32_t, float>> dense;
                 dense.reserve((size_t) target_max);
@@ -78,8 +84,13 @@ struct common_lattice_cost {
                 uint32_t & cnt  = ema_count[idx];
                 float    & prev = pts[idx].second;
                 if (cnt == 0) {
-                    prev = obs_verify_ms;
-                    cnt  = 1;
+                    // Reject a single cold-capture spike on a newly visited width so it does not invert the curve.
+                    if (prev > 1.0f && obs_verify_ms > 1.4f * prev && cold_skips < 6) {
+                        cold_skips++;
+                    } else {
+                        prev = obs_verify_ms;
+                        cnt  = 1;
+                    }
                 } else if (cnt < 3 || (obs_verify_ms <= 5.0f * prev && obs_verify_ms >= 0.2f * prev)) {
                     prev = (1.0f - ema_alpha) * prev + ema_alpha * obs_verify_ms;
                     cnt++;

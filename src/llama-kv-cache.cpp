@@ -14734,7 +14734,7 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
         // the SWA half of an iSWA cache (llama_kv_cache_iswa::tree1seq_*): a standard window wider than any tree
         // hides only cells further back than the tree depth, so the ancestor drops patch over the window mask as on
         // a full-attention cache. Chunked / symmetric windows and SJ-KVaRN rings over a window stay refused.
-        if (swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa <= (uint32_t) (2*GGML_TREE1SEQ_MAX_DEPTH) || sj_kvarn.enabled() ||
+        if (swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa <= (uint32_t) (2*GGML_TREE1SEQ_MAX_DEPTH_KV) || sj_kvarn.enabled() ||
                 !tree1seq_swa_enabled()) {
             return "sliding-window KV";
         }
@@ -14804,7 +14804,7 @@ bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int3
             return false;
         }
         t.depth[c] = t.depth[p] + 1;
-        if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH) {
+        if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH_KV) {
             return false;
         }
         t.anc[c]   = t.anc[p] | (uint64_t(1) << c);

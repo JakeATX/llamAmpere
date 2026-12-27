@@ -1195,8 +1195,8 @@ bool common_speculative_apply_model_default(common_params & params) {
                 // and picks the compiled-in Glimmer 64K draft list (auto:glim64h) unless a map was given.
                 spec.draft.dflash2_tune         = true;
                 spec.draft.dflash2_glimmer_tune = true;
-                spec.draft.dflash2_cost_prior   = "1:24.6,2:32.0,8:36.3,12:38.0,16:40.0";
-                spec.draft.dflash2_draft_ms_prior = 4.9f;
+                spec.draft.dflash2_cost_prior   = "1:22.0,2:24.0,8:24.8,12:27.4,16:29.0,24:38.5,32:48.5";
+                spec.draft.dflash2_draft_ms_prior = 2.8f;
                 if (!spec_env_is_off("LLAMA_SPEC_COST_EMA")) {
                     spec.draft.cost_ema = true;
                 }
