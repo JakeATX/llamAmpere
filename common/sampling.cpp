@@ -3071,6 +3071,100 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
                   common_sampler_verify_pq_impl<true, false, false>(p, q, d, x, rng, stats, vocab, is_stop, mb);
 }
 
+common_sampler_pq_result common_sampler_verify_pq_multi(const llama_token_data_array & p,
+        const std::vector<std::vector<llama_token_data>> & qs, const std::vector<llama_token> & drafts,
+        llama_token target, std::mt19937 & rng, common_sampler_pq_stats & stats) {
+    GGML_ASSERT(qs.size() == drafts.size());
+    if (qs.empty() || p.size == 0) {
+        return { target, target, (double) prob_of(p.data, p.size, target), false, false };
+    }
+    if (qs.size() == 1) {
+        return common_sampler_verify_pq(p, qs[0], drafts[0], target, rng, false, stats);
+    }
+    std::vector<double> r(p.size, 0.0);
+    double z0 = 0.0;
+    for (size_t k = 0; k < p.size; ++k) {
+        const double v = std::max(0.0, (double) p.data[k].p);
+        r[k] = v;
+        z0 += v;
+    }
+    if (!(z0 > 0.0)) {
+        return { target, target, 0.0, false, false };
+    }
+    const double inv_z0 = 1.0 / z0;
+    for (size_t k = 0; k < p.size; ++k) {
+        r[k] *= inv_z0;
+    }
+    auto q_lookup = [](const std::vector<llama_token_data> & q, llama_token id) -> double {
+        for (const auto & e : q) {
+            if (e.id == id) {
+                return std::max(0.0, (double) e.p);
+            }
+        }
+        return 0.0;
+    };
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    stats.n_pos++;
+    const size_t M = qs.size();
+    for (size_t m = 0; m < M; ++m) {
+        const auto & qm = qs[m];
+        const llama_token dm = drafts[m];
+        const double q_d = q_lookup(qm, dm);
+        double r_d = 0.0;
+        for (size_t k = 0; k < p.size; ++k) {
+            if (p.data[k].id == dm) {
+                r_d = r[k];
+                break;
+            }
+        }
+        if (m == 0) {
+            stats.sum_p_d += r_d;
+        }
+        if (q_d > 0.0 && r_d > 0.0) {
+            const double u = uniform(rng);
+            if (r_d >= q_d || u * q_d < r_d) {
+                if (m == 0) {
+                    stats.n_match++;
+                } else {
+                    stats.n_extra++;
+                }
+                return { dm, dm, (double) prob_of(p.data, p.size, dm), true, false };
+            }
+        }
+        double Z = 0.0;
+        for (size_t k = 0; k < p.size; ++k) {
+            const double v = std::max(0.0, r[k] - q_lookup(qm, p.data[k].id));
+            r[k] = v;
+            Z += v;
+        }
+        if (!(Z > 1e-15)) {
+            stats.n_extra++;
+            return { dm, dm, (double) prob_of(p.data, p.size, dm), true, false };
+        }
+        const double inv_Z = 1.0 / Z;
+        for (size_t k = 0; k < p.size; ++k) {
+            r[k] *= inv_Z;
+        }
+    }
+    const double u = uniform(rng);
+    double run = 0.0;
+    llama_token y = target;
+    double p_y = prob_of(p.data, p.size, target);
+    for (size_t k = 0; k < p.size; ++k) {
+        if (r[k] <= 0.0) {
+            continue;
+        }
+        y = p.data[k].id;
+        p_y = p.data[k].p;
+        run += r[k];
+        if (run > u) {
+            break;
+        }
+    }
+    stats.n_rej++;
+    return { y, y, p_y, false, false };
+}
+
 static common_sampler_mb_params common_sampler_mb_params_from(const common_params_sampling & params) {
     common_sampler_mb_params mb;
     mb.kappa      = params.spec_mb_kappa;
@@ -3121,6 +3215,70 @@ llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, stru
             llama_token best_c = LLAMA_TOKEN_NULL;
             double best_p = 0.0;
             for (const llama_token c : *alt_children) {
+                if (c == LLAMA_TOKEN_NULL || ends(c)) {
+                    continue;
+                }
+                const double p_c = prob_of(p.data, p.size, c);
+                if (p_c > 0.0 && p_c >= p_y && p_c > best_p) {
+                    best_p = p_c;
+                    best_c = c;
+                }
+            }
+            if (best_c != LLAMA_TOKEN_NULL) {
+                y = best_c;
+                gsmpl->pq_stats.n_lossy++;
+            }
+        }
+    }
+    if (p_out) {
+        *p_out = have_p ? &p : nullptr;
+    }
+    common_sampler_accept(gsmpl, y, true);
+    return y;
+}
+
+llama_token common_sampler_sample_verify_col_multi(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<std::vector<llama_token_data>> * qs, const std::vector<llama_token> * drafts,
+        const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out,
+        const std::vector<llama_token> * alt_children,
+        int mb_strict) {
+    if (qs == nullptr || drafts == nullptr || qs->empty() || qs->size() != drafts->size()) {
+        return common_sampler_sample_verify_col(gsmpl, ctx, idx, nullptr, LLAMA_TOKEN_NULL, is_stop, p_out, alt_children, mb_strict);
+    }
+    if (qs->size() == 1) {
+        return common_sampler_sample_verify_col(gsmpl, ctx, idx, &(*qs)[0], (*drafts)[0], is_stop, p_out, alt_children, mb_strict);
+    }
+    const llama_token x = gsmpl->grmr != nullptr ? common_sampler_sample_grammar_law(gsmpl, ctx, idx)
+                                                 : common_sampler_sample(gsmpl, ctx, idx, false);
+    const auto & p = gsmpl->cur_p;
+    const bool have_p = p.size > 0 && p.selected >= 0 && (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    llama_token y = x;
+    bool accepted_drawn = false;
+    if (have_p && common_sampler_pq_supported(gsmpl)) {
+        const auto res = common_sampler_verify_pq_multi(p, *qs, *drafts, x, gsmpl->pq_rng, gsmpl->pq_stats);
+        y = res.id;
+        accepted_drawn = res.accepted;
+    }
+    if (mb_strict >= 1 && !accepted_drawn && have_p && common_sampler_pq_supported(gsmpl)) {
+        const std::vector<llama_token> * cand_list = (mb_strict == 1 && alt_children != nullptr && !alt_children->empty())
+                ? alt_children : drafts;
+        const auto ends = [&](llama_token id) {
+            return (vocab && llama_vocab_is_eog(vocab, id)) || (is_stop && is_stop(id));
+        };
+        bool already_child = false;
+        for (const llama_token c : *cand_list) {
+            if (c == y) {
+                already_child = true;
+                break;
+            }
+        }
+        if (!already_child && !ends(y)) {
+            const double p_y = prob_of(p.data, p.size, y);
+            llama_token best_c = LLAMA_TOKEN_NULL;
+            double best_p = 0.0;
+            for (const llama_token c : *cand_list) {
                 if (c == LLAMA_TOKEN_NULL || ends(c)) {
                     continue;
                 }

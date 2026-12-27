@@ -230,6 +230,13 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
         const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
         const common_sampler_mb_params & mb = {});
 
+// Exact sequential without-replacement multi-draft verification against target distribution p (100% exact law p):
+// tests (qs[m], drafts[m]) in order, updating residual r <- norm(max(0, r - qs[m])) on each rejection,
+// and draws fallback from the final residual if all drafts reject.
+common_sampler_pq_result common_sampler_verify_pq_multi(const llama_token_data_array & p,
+        const std::vector<std::vector<llama_token_data>> & qs, const std::vector<llama_token> & drafts,
+        llama_token target, std::mt19937 & rng, common_sampler_pq_stats & stats);
+
 // true when the chain samples on the CPU at temperature > 0 without mirostat. A grammar or an active reasoning budget is
 // supported too, unless LLAMA_SPEC_PQ_GRAMMAR=0
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
@@ -251,6 +258,15 @@ bool common_sampler_q4s_dq_enabled();
 // (p_candidate >= p_replacement, never EOG/stop; mode 1 = drawn + verified tree children in alt_children, mode 2 = drawn only).
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
         const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out = nullptr,
+        const std::vector<llama_token> * alt_children = nullptr,
+        int mb_strict = 0);
+
+// Multi-drawn XTREE variant of common_sampler_sample_verify_col: verifies ordered sequential without-replacement
+// drawn children (qs[m], drafts[m]) via exact residual updates (100% exact when mb_strict == 0).
+llama_token common_sampler_sample_verify_col_multi(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<std::vector<llama_token_data>> * qs, const std::vector<llama_token> * drafts,
+        const std::function<bool(llama_token)> & is_stop,
         const llama_token_data_array ** p_out = nullptr,
         const std::vector<llama_token> * alt_children = nullptr,
         int mb_strict = 0);

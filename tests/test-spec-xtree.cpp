@@ -148,13 +148,14 @@ struct run_cfg {
     float trim_fixed;
     int   f_top_k;
     float f_top_p;
+    int   max_drawn = -1; // -1 = cfg default, 0 = single-drawn (v5), >= 2 = multi-drawn
 };
 
 struct stats {
     double chi2 = 0.0; int df = 0; double tv = 0.0; double pval = 1.0;
     double tv_ref = 0.0; // TV of an iid sample of the same size drawn straight from p (the noise floor)
     double tok_per_round = 0.0; double rows = 0.0;
-    long fixed_hits = 0, suffix_hits = 0, rej = 0, acc = 0;
+    long fixed_hits = 0, suffix_hits = 0, extra_drawn_hits = 0, rej = 0, acc = 0;
 };
 
 // upper tail of chi-square (Wilson-Hilferty)
@@ -209,6 +210,7 @@ stats run(const run_cfg & rc, uint32_t seed) {
             prm.sfx = rc.suffix ? &sfx : nullptr;
             prm.ts_fixed = rc.ts_fixed;
             prm.trim_fixed = rc.trim_fixed;
+            prm.max_drawn_override = rc.max_drawn;
             // the suffix index sees the generation so far as history (as the server's prompt does)
             std::vector<llama_token> h2 = hist;
             h2.insert(h2.end(), gen.begin(), gen.end());
@@ -242,6 +244,15 @@ stats run(const run_cfg & rc, uint32_t seed) {
                             bool in_p = false;
                             for (const auto & c : p) in_p = in_p || (c.id == d && c.p > 0.0f);
                             y = in_p ? d : x;
+                        } else if ((size_t) col < xt.drawn_cols.size() && xt.drawn_cols[col].size() >= 2 &&
+                                xt.drawn_q[col].size() == xt.drawn_cols[col].size()) {
+                            llama_token_data_array pa = { p.data(), p.size(), -1, false };
+                            std::vector<llama_token> ds;
+                            ds.reserve(xt.drawn_cols[col].size());
+                            for (const int32_t dc : xt.drawn_cols[col]) {
+                                ds.push_back(xt.tree.tok[dc]);
+                            }
+                            y = common_sampler_verify_pq_multi(pa, xt.drawn_q[col], ds, x, rng_t, pqs).id;
                         } else {
                             llama_token_data_array pa = { p.data(), p.size(), -1, false };
                             y = common_sampler_verify_pq(pa, *q, d, x, rng_t, false, pqs).id;
@@ -257,8 +268,9 @@ stats run(const run_cfg & rc, uint32_t seed) {
                 CHECK(xt.tree.tok[w.cols[j]] == w.tokens[j]);
                 CHECK(xt.tree.parent[w.cols[j]] == (j == 0 ? 0 : w.cols[j - 1]));
             }
-            st.fixed_hits  += w.n_fixed_hit;
-            st.suffix_hits += w.n_suffix_hit;
+            st.fixed_hits       += w.n_fixed_hit;
+            st.suffix_hits      += w.n_suffix_hit;
+            st.extra_drawn_hits += w.n_drawn_extra_hit;
             st.acc += w.n_drawn_acc;
             st.rej += w.n_drawn_rej;
             n_rounds++;
@@ -456,7 +468,17 @@ int main() {
                                 llama_token y = x;
                                 if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL) {
                                     llama_token_data_array pa = { p.data(), p.size(), -1, false };
-                                    y = common_sampler_verify_pq(pa, *q, d, x, rng_t[u], false, pqs, nullptr, {}).id;
+                                    if ((size_t) col < xt.drawn_cols.size() && xt.drawn_cols[col].size() >= 2 &&
+                                            xt.drawn_q[col].size() == xt.drawn_cols[col].size()) {
+                                        std::vector<llama_token> ds;
+                                        ds.reserve(xt.drawn_cols[col].size());
+                                        for (const int32_t dc : xt.drawn_cols[col]) {
+                                            ds.push_back(xt.tree.tok[dc]);
+                                        }
+                                        y = common_sampler_verify_pq_multi(pa, xt.drawn_q[col], ds, x, rng_t[u], pqs).id;
+                                    } else {
+                                        y = common_sampler_verify_pq(pa, *q, d, x, rng_t[u], false, pqs, nullptr, {}).id;
+                                    }
                                 }
                                 common_spec_xtree_observe(cal[u], xt, col, p.data(), p.size());
                                 return y;
@@ -521,6 +543,20 @@ int main() {
                "M multi-user 2u/4u 8-row XTREE exactness+isolation", n_mu_gen, s_4u.chi2, s_4u.df, s_4u.pval, s_4u.tv,
                s_4u.rows, s_4u.tok_per_round, pass_iso ? "EXACT" : "DIFF", (pass_iso && pass_law) ? "PASS" : "FAIL");
         ok = ok && pass_iso && pass_law;
+    }
+    // Case X: Multi-drawn (4 sequential without-replacement drawn children) vs Single-drawn (v5) 100K exactness + gain check
+    {
+        run_cfg rc0 = { "X0 single-drawn v5 baseline (max_drawn=0)",    { 12, 8, false, 0.7f, 1.1f }, 3, n_big, 7, true, false, -1.0f, -1.0f, 0, 1.0f, 0 };
+        run_cfg rc4 = { "X4 multi-drawn v6 exact (max_drawn=4)",        { 12, 8, false, 0.7f, 1.1f }, 3, n_big, 7, true, false, -1.0f, -1.0f, 0, 1.0f, 4 };
+        const stats s0 = run(rc0, 7777);
+        const stats s4 = run(rc4, 7777);
+        const bool p0 = s0.pval > 1e-4 && s0.tv < 1.25 * s0.tv_ref + 0.003;
+        const bool p4 = s4.pval > 1e-4 && s4.tv < 1.25 * s4.tv_ref + 0.003 && s4.extra_drawn_hits > 0 && s4.tok_per_round > s0.tok_per_round;
+        printf("%-52s n=%d chi2=%.1f df=%d p=%.4f TV=%.4f tok/r=%.3f rows=%.1f %s\n",
+               rc0.name, rc0.n_gen, s0.chi2, s0.df, s0.pval, s0.tv, s0.tok_per_round, s0.rows, p0 ? "PASS" : "FAIL");
+        printf("%-52s n=%d chi2=%.1f df=%d p=%.4f TV=%.4f tok/r=%.3f rows=%.1f extra_drawn_hits=%ld %s\n",
+               rc4.name, rc4.n_gen, s4.chi2, s4.df, s4.pval, s4.tv, s4.tok_per_round, s4.rows, s4.extra_drawn_hits, p4 ? "PASS" : "FAIL");
+        ok = ok && p0 && p4;
     }
     printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
     return ok ? 0 : 1;

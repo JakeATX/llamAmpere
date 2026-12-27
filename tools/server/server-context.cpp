@@ -16425,6 +16425,7 @@ private:
                         common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
                         llama_tokens pre;
                         std::vector<llama_token> alt_children;
+                        std::vector<llama_token> drawn_toks;
                         const auto w = common_spec_xtree_walk(xt,
                                 [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
                                     const llama_token_data_array * pa = nullptr;
@@ -16439,10 +16440,24 @@ private:
                                         }
                                         alt_ptr = &alt_children;
                                     }
-                                    const llama_token y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
-                                            slot.spec_tree1_b0 - off + col, q, d,
-                                            [&](llama_token id) { return is_stop(id, pre); }, &pa,
-                                            alt_ptr, xtree_mb_strict);
+                                    llama_token y = LLAMA_TOKEN_NULL;
+                                    if (col >= 0 && (size_t) col < xt.drawn_cols.size() && xt.drawn_cols[col].size() >= 2 &&
+                                            xt.drawn_q[col].size() == xt.drawn_cols[col].size()) {
+                                        drawn_toks.clear();
+                                        drawn_toks.reserve(xt.drawn_cols[col].size());
+                                        for (const int32_t dc : xt.drawn_cols[col]) {
+                                            drawn_toks.push_back(xt.tree.tok[dc]);
+                                        }
+                                        y = common_sampler_sample_verify_col_multi(slot.smpl.get(), slot.ctx_tgt,
+                                                slot.spec_tree1_b0 - off + col, &xt.drawn_q[col], &drawn_toks,
+                                                [&](llama_token id) { return is_stop(id, pre); }, &pa,
+                                                alt_ptr, xtree_mb_strict);
+                                    } else {
+                                        y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
+                                                slot.spec_tree1_b0 - off + col, q, d,
+                                                [&](llama_token id) { return is_stop(id, pre); }, &pa,
+                                                alt_ptr, xtree_mb_strict);
+                                    }
                                     if (cal != nullptr && pa != nullptr) {
                                         common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);
                                         common_spec_xtree_observe_entropy(*cal, pa->data, pa->size);
