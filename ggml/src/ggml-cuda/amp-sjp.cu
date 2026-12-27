@@ -196,20 +196,21 @@ static void amp_sjp_set_rope(amp_sjp_row & a, const ggml_tensor * rope) {
     a.theta_scale  = powf(f[0], -2.0f/128);
 }
 
-bool ggml_cuda_amp_sjp_rows_on(const int device, const int64_t T) {
+static int amp_sjp_rows_bits() {
     static const int bits = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS");
         return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 7;
     }();
+    return bits;
+}
+
+bool ggml_cuda_amp_sjp_rows_on(const int device, const int64_t T) {
+    const int bits = amp_sjp_rows_bits();
     return !g_cuda_amp_held && (T >= 128 ? bits & 1 : T > 1 && (bits & 2)) && ggml_cuda_amp_sjp_on(device);
 }
 
 bool ggml_cuda_amp_sjp_rows_query() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS");
-        return e && (atoi(e) & 4);
-    }();
-    return on && !g_cuda_amp_held;
+    return (amp_sjp_rows_bits() & 4) && !g_cuda_amp_held;
 }
 
 bool ggml_cuda_amp_sjp_norm_on(const int device, const int64_t T) {
