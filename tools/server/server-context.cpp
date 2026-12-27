@@ -10145,13 +10145,13 @@ private:
         return ckpt_sj_lazy_mode() == 1;
     }
 
-    // [CKPTBACK] LLAMA_CKPT_END_BACK=1 (default off until measured): the checkpoint 4 tokens before the end of a prompt no longer
-    // ends the batch there. The prompt is read in one go, and the checkpoint is made from the state the recurrent memory
-    // keeps for its rollback
+    // [CKPTBACK] The checkpoint 4 tokens before the end of a prompt does not end the batch there: the prompt is read in one go,
+    // and the checkpoint is made from the state the recurrent memory keeps for its rollback. LLAMA_CKPT_END_BACK=0 (or
+    // LLAMA_DEFAULTS=legacy): two batches, as before
     static bool ckpt_end_back_on() {
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_END_BACK");
-            return e && atoi(e) != 0;
+            return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
         }();
         return on;
     }
