@@ -228,13 +228,13 @@ void ggml_cuda_sj_kvarn_prefill_normalize(const float * acc, const float2 * acc_
 
 // Few tokens on a 4/4 cache of plain 256-wide heads (a short message behind a long chat). Below 128 the tile kernel decodes every record again for each
 // group of 8 rows, from 128 on int8 keys are made for a kernel that is built for prompts. With this the records are expanded once as for a prompt and the
-// F16 kernel for a few tokens (amp-fa.cuh) reads them. GGML_CUDA_AMP_SJP_FEW: from this many tokens on, default 22, 0 (or LLAMA_DEFAULTS=legacy) = off; GGML_CUDA_AMP_SJP_FEW_MAX: to this many, default 127
+// F16 kernel for a few tokens (amp-fa.cuh) reads them. GGML_CUDA_AMP_SJP_FEW: from this many tokens on, default 22, 0 (or LLAMA_DEFAULTS=legacy) = off; GGML_CUDA_AMP_SJP_FEW_MAX: to this many, default 255
 static bool fattn_sj_prefill_few(const int device, const ggml_tensor * dst, const bool plain) {
     struct range { int from, to; };
     static const range few = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_FEW"), * m = getenv("GGML_CUDA_AMP_SJP_FEW_MAX");
         const int n = e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 22;
-        return n <= 0 ? range{ 1, 0 } : range{ std::max(n, 9), m && *m ? atoi(m) : 127 };
+        return n <= 0 ? range{ 1, 0 } : range{ std::max(n, 9), m && *m ? atoi(m) : 255 };
     }();
     const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * M = dst->src[3];
     for (int i = 7; i < GGML_MAX_SRC; ++i) {
