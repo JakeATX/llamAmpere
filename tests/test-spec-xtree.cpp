@@ -216,7 +216,7 @@ stats run(const run_cfg & rc, uint32_t seed) {
             if (rc.suffix) sfx.sync(h2.data(), h2.size());
             const common_spec_xtree xt = common_spec_xtree_build(L, last, prm, rng_d);
             CHECK(xt.size() >= 2);
-            CHECK(xt.size() <= 32);
+            CHECK((int32_t) xt.size() <= common_spec_xtree_get_cfg().max_rows);
             CHECK(common_tree1seq_valid(xt.tree, xt.chain.size()));
             for (size_t c = 0; c < xt.size(); ++c) {
                 if (xt.drawn[c] >= 0) {

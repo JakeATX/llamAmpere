@@ -75,6 +75,9 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AIT5V_GLU`       | `1`     | fuses dense AIT5V {ffn_gate, ffn_up, GLU} at N=1..16 into one launch (SWIGLU, GEGLU, SWIGLU_OAI, SWIGLU_CLAMP); `0` or legacy disables |
 | `GGML_CUDA_AIT5V_GROUP`     | `1`     | AIT5V matmuls that read one activation (q/k/v) share one prep and, at N<=16, one launch; bit-exact; `0` or legacy disables |
 | `GGML_CUDA_AIT5V_EF`        | `1`     | single AIT5V matmuls at N<=16 use the `L2::evict_first` weight-streaming launch; bit-exact; `0` or legacy disables |
+| `GGML_CUDA_WIDE64_VERIFY`   | unset    | `1` routes dense AIT5V matmuls at N=17..64 to the wide verify kernels (`wide64-verify.cu`: one CTA per slab, weights staged once for up to 64 tokens, per column bit-identical to the N<=16 verify kernel) instead of the BN=128 prefill kernel; `0` always off; unset follows `LLAMA_SPEC_WIDE64` |
+| `GGML_CUDA_WIDE64_GRAPH`    | `0`     | `1` replays per-row-count CUDA graphs for those wide verify launches on streams that are not already being captured |
+| `LLAMA_SPEC_WIDE64`         | `0`     | `1` lets XTREE trees grow to 64 rows in 4-row steps, sized by the wide step cost model (`common/spec-xtree-planner.h`: verify bucket + draft + per-row attention, learned online); also turns on `GGML_CUDA_WIDE64_VERIFY` when that is unset |
 
 ### Test gates (all must pass before touching quant/backend code)
 

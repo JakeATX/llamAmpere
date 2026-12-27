@@ -3,6 +3,7 @@
 #include "ait5v-glu.cuh"
 #include "ait5v-igemm.cuh"
 #include "ait5v.cuh"
+#include "wide64-verify.cuh"
 #include "unary.cuh"
 #include "ggml-ait5v.h"
 #include "ggml-backend-impl.h"
@@ -695,7 +696,8 @@ bool ggml_cuda_ait5v_group_try(ggml_backend_cuda_context & ctx, ggml_tensor * co
         ggml_cuda_ait5v_mm_small(W, Y, ldy, M, n, N, K, x.xq, x.xd, x.xs, stream);
     } else {
         for (int i = 0; i < n; ++i) {
-            if (!ggml_cuda_ait5v_igemm_try(ctx, W[i], x.xq, x.xd, x.xs, Y[i], ldy[i], M[i], N, K, stream)) {
+            if (!ggml_cuda_ait5v_igemm_try(ctx, W[i], x.xq, x.xd, x.xs, Y[i], ldy[i], M[i], N, K, stream) &&
+                    !ggml_cuda_wide64_ait5v_verify_try(W[i], x.xq, x.xd, x.xs, Y[i], M[i], N, K, ldy[i], 0, ctx.device, stream)) {
                 ggml_cuda_ait5v_mul_mat_raw(W[i], x.xq, x.xd, x.xs, Y[i], M[i], N, K, ldy[i], 0, stream);
             }
         }

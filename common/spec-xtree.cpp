@@ -51,11 +51,14 @@ static float xtree_env_f(const char * name, float def, float lo, float hi) {
 const common_spec_xtree_cfg & common_spec_xtree_get_cfg() {
     static const common_spec_xtree_cfg cfg = [] {
         common_spec_xtree_cfg c;
-        c.row_step   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROW_STEP", 8.0f, 4.0f, 8.0f);
+        // wide64 off: step 8, rows up to 32 (unchanged); on: step 4, rows up to 64 by default
+        const bool  wide     = common_spec_wide64_on();
+        const float rows_cap = wide ? (float) COMMON_SPEC_XTREE_WIDE_MAX_ROWS : 32.0f;
+        c.row_step   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROW_STEP", wide ? 4.0f : 8.0f, 4.0f, 8.0f);
         c.row_step   = (c.row_step <= 4) ? 4 : 8;
-        c.max_rows   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROWS", 32.0f, 8.0f, 32.0f);
+        c.max_rows   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROWS", rows_cap, 8.0f, rows_cap);
         c.max_rows   = std::max(8, c.max_rows / c.row_step * c.row_step);
-        c.min_rows   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_MIN_ROWS", 8.0f, 8.0f, 32.0f);
+        c.min_rows   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_MIN_ROWS", 8.0f, 8.0f, rows_cap);
         c.min_rows   = std::min(c.max_rows, std::max(8, c.min_rows / c.row_step * c.row_step));
         c.max_fixed  = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_FIXED", 3.0f, 0.0f, 16.0f);
         c.suffix     = xtree_env_f("LLAMA_SPEC_XTREE_SUFFIX", 1.0f, 0.0f, 1.0f) != 0.0f;
@@ -872,9 +875,50 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         }
         return false;
     };
+    // wide64: the step cost model over 4-row buckets up to 64 rows, read before any draw like the rules below
+    const bool wide = common_spec_wide64_on() && !cfg.grow_fixed;
+    common_spec_step_cost wide_cost;
+    int32_t wide_nudge = 0;
+    if (wide) {
+        static const common_spec_learned_cost wide_seed;
+        const common_spec_learned_cost & lc = prm.wide_cost ? *prm.wide_cost : wide_seed;
+        wide_cost = lc.current();
+        if (prm.cost) {
+            wide_cost.draft_ms[1] = prm.cost->draft_ms;
+        }
+        wide_nudge = common_spec_learned_cost::nudge_at(prm.round, cfg.explore > 0 ? lc.explore_period : 0);
+    }
+    auto want_grow_wide = [&](int32_t s_now) {
+        std::priority_queue<xopt> h = heap;
+        std::vector<float> gains;
+        while (!h.empty() && (int32_t) gains.size() < cfg.max_rows - s_now) {
+            gains.push_back(h.top().key);
+            h.pop();
+        }
+        common_spec_plan_params pp;
+        pp.max_total_rows = cfg.max_rows;
+        pp.min_total_rows = s_now;
+        pp.row_round_step = cfg.row_step;
+        pp.margin         = cfg.grow_margin;
+        const int32_t target = common_spec_plan_rows_single(s_now, est_tokens(), gains.data(), (int32_t) gains.size(),
+                (double) prm.n_past / 1000.0, wide_cost, pp, prm.wide_rate);
+        // one scheduled exploration per round number: one block past the plan, or stop one block before its end
+        if (!explored && wide_nudge > 0 && target <= s_now) {
+            explored = true;
+            return true;
+        }
+        if (!explored && wide_nudge < 0 && target > s_now && target <= s_now + cfg.row_step) {
+            explored = true;
+            return false;
+        }
+        return target > s_now;
+    };
     auto want_grow = [&](int32_t s_now) {
         if (s_now + cfg.row_step > cfg.max_rows || heap.empty()) {
             return false;
+        }
+        if (wide) {
+            return want_grow_wide(s_now);
         }
         if (cfg.grow_fixed || prm.cost == nullptr) {
             const int32_t gi = std::min(2, s_now / cfg.row_step - 1);
