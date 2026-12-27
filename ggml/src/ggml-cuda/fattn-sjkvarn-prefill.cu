@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "amp-count.cuh"
 #include "amp-fa.cuh"
 #include "amp-sjp.cuh"
 #include "fattn-common.cuh"
@@ -469,6 +470,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
     const int n_kv = ggml_get_op_params_i32(dst, 6);
     const fattn_sj_kvarn_prefill_plan plan = fattn_sj_kvarn_prefill_make_plan(ctx.device, dst);
     const auto * master = ggml_cuda_qsa_clock_strip_master_map(ctx, dst->src[5]);
+    const bool counted = Q->ne[0] == 256 && Q->ne[1] >= 9 && Q->ne[1] < 1024;
+    if (counted) {
+        ggml_cuda_amp_count(!plan.ok ? GGML_CUDA_AMP_ROUTE_SJ_FEW_TILES : plan.i8qk ? GGML_CUDA_AMP_ROUTE_SJ_FEW_INT8 : GGML_CUDA_AMP_ROUTE_SJ_FEW_F16);
+    }
     if (!plan.ok) {
         GGML_ASSERT(sj_kvarn_lowbits::strip_master_prefill_fallback_safe(master != nullptr, Q->ne[1]));
         return false;
