@@ -11239,11 +11239,11 @@ static bool llama_p35_sampsig_enabled() {
     return on;
 }
 
-// [SAMPSET] LLAMA_SAMPLER_RESERVE_SET=1 (off until measured): a composition that some earlier reserve has measured needs no new
-// one, not only the last. With thinking on two chains take turns, the top-K alone and the top-K behind the bans of the closed
+// [SAMPSET] LLAMA_SAMPLER_RESERVE_SET (default 1; 0 = compare with the last reserve only): a composition that some earlier
+// reserve has measured needs no new one. With thinking on two chains take turns, the top-K alone and the top-K behind the bans of the closed
 // think block, and each change reserved the target and the drafter again, at the request start and at the think close
 static bool llama_sampler_reserve_set() {
-    static const bool on = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_SET"); return e && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_SET"); return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     return on;
 }
 
