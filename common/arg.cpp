@@ -6840,7 +6840,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
-        {"--attn-sparse-map", "--lsa-map"}, "FNAME",
+        {"--lsa-map", "--attn-sparse-map"}, "FNAME",
         "LSA index map sidecar GGUF (scripts/lsa_convert_map.py)",
         [](common_params &, const std::string & value) {
 #ifdef _WIN32
