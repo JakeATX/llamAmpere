@@ -43,6 +43,11 @@ bool ggml_cuda_ait5v_ef_enabled() {
     return on;
 }
 
+int64_t ggml_cuda_ait5v_small_max_n() {
+    static const int64_t max_n = ait5v_env_on("GGML_CUDA_AIT5V_V32") ? 32 : 16;
+    return max_n;
+}
+
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 
 void ggml_cuda_ait5v_mm_small(const uint8_t * const *, float * const *, const int64_t *, const int64_t *, int,
@@ -296,14 +301,14 @@ static __global__ void __launch_bounds__(128, GLU ? 4 : 7) k_ait5v_t1_multi(
 #endif
 }
 
-// N = 2..16 (NTILES n8 token tiles), same member / GLU roles as k_ait5v_t1_multi
+// N = 2..32 (NTILES n8 token tiles in one weight read), same member / GLU roles as k_ait5v_t1_multi
 template <int NTILES, bool GLU>
-static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : 8) k_ait5v_verify_multi(
+static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : (NTILES == 2 ? 3 : 2)) : (NTILES <= 2 ? 8 : 4)) k_ait5v_verify_multi(
         const grp_args args,
         const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
         int N, int K, int glu_op, float alpha, float limit) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static_assert(NTILES == 1 || NTILES == 2, "NTILES in {1,2}");
+    static_assert(NTILES == 1 || NTILES == 2 || NTILES == 4, "NTILES in {1,2,4}");
     constexpr int NM = GLU ? 2 : 1;
     const uint8_t * Wm[NM];
     float * Y;
@@ -373,19 +378,23 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : 8) k
 
     for (int blk = 0; blk < n_blk; ++blk) {
         // activation loads do not depend on the ring, issue them ahead of the wait;
-        // for !GLU && NTILES == 2, load xhi right before j == 2 so live regs stay <= 64 (8 CTAs/SM, 0 B spills)
+        // for !GLU && NTILES == 2 (or NTILES == 4), load xhi right before j == 2 (or per-nt on NTILES == 4)
+        // so live regs stay tight with 0 B spills
         constexpr bool split_xhi = (!GLU && NTILES == 2);
-        uint4 xlo[NTILES], xhi[NTILES];
+        constexpr bool stream_x  = (NTILES == 4);
+        uint4 xlo[stream_x ? 1 : NTILES], xhi[stream_x ? 1 : NTILES];
+        if constexpr (!stream_x) {
 #pragma unroll
-        for (int nt = 0; nt < NTILES; ++nt) {
-            const int tok = nt*8 + g;
-            xlo[nt] = make_uint4(0u, 0u, 0u, 0u);
-            xhi[nt] = make_uint4(0u, 0u, 0u, 0u);
-            if (tok < N) {
-                const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
-                xlo[nt] = __ldg(xp);
-                if constexpr (!split_xhi) {
-                    xhi[nt] = __ldg(xp + 1);
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tok = nt*8 + g;
+                xlo[nt] = make_uint4(0u, 0u, 0u, 0u);
+                xhi[nt] = make_uint4(0u, 0u, 0u, 0u);
+                if (tok < N) {
+                    const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
+                    xlo[nt] = __ldg(xp);
+                    if constexpr (!split_xhi) {
+                        xhi[nt] = __ldg(xp + 1);
+                    }
                 }
             }
         }
@@ -397,75 +406,137 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES == 1 ? 4 : 3) : 8) k
             cp_async_commit();
         }
 
-        float d_lo[NM], d_hi[NM];
-        int c_int[NM][NTILES][4];
+        const int h_idx = blk*2 + h256;
+        if constexpr (!stream_x) {
+            float d_lo[NM], d_hi[NM];
+            int c_int[NM][NTILES][4];
 #pragma unroll
-        for (int m = 0; m < NM; ++m) {
-            const uint8_t  * cur = s_ring[buf][m];
-            const uint32_t * img = reinterpret_cast<const uint32_t *>(cur);
-            const __half   * sd  = reinterpret_cast<const __half *>(cur + SC_OFF);
-            d_lo[m] = __half2float(sd[g]);
-            d_hi[m] = __half2float(sd[g + 8]);
+            for (int m = 0; m < NM; ++m) {
+                const uint8_t  * cur = s_ring[buf][m];
+                const uint32_t * img = reinterpret_cast<const uint32_t *>(cur);
+                const __half   * sd  = reinterpret_cast<const __half *>(cur + SC_OFF);
+                d_lo[m] = __half2float(sd[g]);
+                d_hi[m] = __half2float(sd[g + 8]);
 
-            const uint32_t wp0 = img[o_cwp];
-            const uint32_t wp1 = img[o_cwp + CW_HI];
-            const uint2    w0  = *reinterpret_cast<const uint2 *>(img + o_cw);
-            const uint2    w1  = *reinterpret_cast<const uint2 *>(img + o_cw + CW_HI);
-            const uint32_t p00 = img[o_fw + 0],         p01 = img[o_fw + 1],         p02 = img[o_fw + 2];
-            const uint32_t p10 = img[o_fw + FW_HI + 0], p11 = img[o_fw + FW_HI + 1], p12 = img[o_fw + FW_HI + 2];
+                const uint32_t wp0 = img[o_cwp];
+                const uint32_t wp1 = img[o_cwp + CW_HI];
+                const uint2    w0  = *reinterpret_cast<const uint2 *>(img + o_cw);
+                const uint2    w1  = *reinterpret_cast<const uint2 *>(img + o_cw + CW_HI);
+                const uint32_t p00 = img[o_fw + 0],         p01 = img[o_fw + 1],         p02 = img[o_fw + 2];
+                const uint32_t p10 = img[o_fw + FW_HI + 0], p11 = img[o_fw + FW_HI + 1], p12 = img[o_fw + FW_HI + 2];
 #pragma unroll
-            for (int nt = 0; nt < NTILES; ++nt) {
-                c_int[m][nt][0] = 0; c_int[m][nt][1] = 0; c_int[m][nt][2] = 0; c_int[m][nt][3] = 0;
-            }
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    c_int[m][nt][0] = 0; c_int[m][nt][1] = 0; c_int[m][nt][2] = 0; c_int[m][nt][3] = 0;
+                }
 
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if constexpr (split_xhi) {
-                    if (j == 2) {
+                for (int j = 0; j < 4; ++j) {
+                    if constexpr (split_xhi) {
+                        if (j == 2) {
 #pragma unroll
-                        for (int nt = 0; nt < NTILES; ++nt) {
-                            const int tok = nt*8 + g;
-                            if (tok < N) {
-                                const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
-                                xhi[nt] = __ldg(xp + 1);
+                            for (int nt = 0; nt < NTILES; ++nt) {
+                                const int tok = nt*8 + g;
+                                if (tok < N) {
+                                    const uint4 * xp = reinterpret_cast<const uint4 *>(Xq + (int64_t) tok*K + blk*512 + gq*32);
+                                    xhi[nt] = __ldg(xp + 1);
+                                }
                             }
                         }
                     }
+                    uint32_t a[4];
+                    a[0] = decode_step(2*j,     wp0, w0.x, w0.y, p00, p01, p02);
+                    a[1] = decode_step(2*j,     wp1, w1.x, w1.y, p10, p11, p12);
+                    a[2] = decode_step(2*j + 1, wp0, w0.x, w0.y, p00, p01, p02);
+                    a[3] = decode_step(2*j + 1, wp1, w1.x, w1.y, p10, p11, p12);
+#pragma unroll
+                    for (int nt = 0; nt < NTILES; ++nt) {
+                        const uint4 & xv = j < 2 ? xlo[nt] : xhi[nt];
+                        mma_m16n8k32<true>(c_int[m][nt], a, (j & 1) ? xv.z : xv.x, (j & 1) ? xv.w : xv.y);
+                    }
                 }
-                uint32_t a[4];
-                a[0] = decode_step(2*j,     wp0, w0.x, w0.y, p00, p01, p02);
-                a[1] = decode_step(2*j,     wp1, w1.x, w1.y, p10, p11, p12);
-                a[2] = decode_step(2*j + 1, wp0, w0.x, w0.y, p00, p01, p02);
-                a[3] = decode_step(2*j + 1, wp1, w1.x, w1.y, p10, p11, p12);
+            }
+
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int col0 = nt*8 + 2*t;
+                const int col1 = col0 + 1;
+                if (col0 < N) {
+                    const float xd0 = __ldg(Xd + (int64_t) col0*n_h256 + h_idx);
+                    const float c0  = (sub == 0) ? (__ldg(Xs + (int64_t) col0*n_h256 + h_idx)*neg_c) : 0.0f;
+#pragma unroll
+                    for (int m = 0; m < NM; ++m) {
+                        acc[m][nt][0] = fmaf(d_lo[m], fmaf((float) c_int[m][nt][0], xd0, c0), acc[m][nt][0]);
+                        acc[m][nt][2] = fmaf(d_hi[m], fmaf((float) c_int[m][nt][2], xd0, c0), acc[m][nt][2]);
+                    }
+                }
+                if (col1 < N) {
+                    const float xd1 = __ldg(Xd + (int64_t) col1*n_h256 + h_idx);
+                    const float c1  = (sub == 0) ? (__ldg(Xs + (int64_t) col1*n_h256 + h_idx)*neg_c) : 0.0f;
+#pragma unroll
+                    for (int m = 0; m < NM; ++m) {
+                        acc[m][nt][1] = fmaf(d_lo[m], fmaf((float) c_int[m][nt][1], xd1, c1), acc[m][nt][1]);
+                        acc[m][nt][3] = fmaf(d_hi[m], fmaf((float) c_int[m][nt][3], xd1, c1), acc[m][nt][3]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < NM; ++m) {
+                const uint8_t  * cur = s_ring[buf][m];
+                const uint32_t * img = reinterpret_cast<const uint32_t *>(cur);
+                const __half   * sd  = reinterpret_cast<const __half *>(cur + SC_OFF);
+                const float d_lo = __half2float(sd[g]);
+                const float d_hi = __half2float(sd[g + 8]);
+
+                const uint32_t wp0 = img[o_cwp];
+                const uint32_t wp1 = img[o_cwp + CW_HI];
+                const uint2    w0  = *reinterpret_cast<const uint2 *>(img + o_cw);
+                const uint2    w1  = *reinterpret_cast<const uint2 *>(img + o_cw + CW_HI);
+                const uint32_t p00 = img[o_fw + 0],         p01 = img[o_fw + 1],         p02 = img[o_fw + 2];
+                const uint32_t p10 = img[o_fw + FW_HI + 0], p11 = img[o_fw + FW_HI + 1], p12 = img[o_fw + FW_HI + 2];
+                int c_int[NTILES][4];
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
-                    const uint4 & xv = j < 2 ? xlo[nt] : xhi[nt];
-                    mma_m16n8k32<true>(c_int[m][nt], a, (j & 1) ? xv.z : xv.x, (j & 1) ? xv.w : xv.y);
+                    c_int[nt][0] = 0; c_int[nt][1] = 0; c_int[nt][2] = 0; c_int[nt][3] = 0;
                 }
-            }
-        }
 
-        const int h_idx = blk*2 + h256;
 #pragma unroll
-        for (int nt = 0; nt < NTILES; ++nt) {
-            const int col0 = nt*8 + 2*t;
-            const int col1 = col0 + 1;
-            if (col0 < N) {
-                const float xd0 = __ldg(Xd + (int64_t) col0*n_h256 + h_idx);
-                const float c0  = (sub == 0) ? (__ldg(Xs + (int64_t) col0*n_h256 + h_idx)*neg_c) : 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t a[4];
+                    a[0] = decode_step(2*j,     wp0, w0.x, w0.y, p00, p01, p02);
+                    a[1] = decode_step(2*j,     wp1, w1.x, w1.y, p10, p11, p12);
+                    a[2] = decode_step(2*j + 1, wp0, w0.x, w0.y, p00, p01, p02);
+                    a[3] = decode_step(2*j + 1, wp1, w1.x, w1.y, p10, p11, p12);
 #pragma unroll
-                for (int m = 0; m < NM; ++m) {
-                    acc[m][nt][0] = fmaf(d_lo[m], fmaf((float) c_int[m][nt][0], xd0, c0), acc[m][nt][0]);
-                    acc[m][nt][2] = fmaf(d_hi[m], fmaf((float) c_int[m][nt][2], xd0, c0), acc[m][nt][2]);
+                    for (int nt = 0; nt < NTILES; ++nt) {
+                        const int tok = nt*8 + g;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (tok < N) {
+                            const uint2 * xp2 = reinterpret_cast<const uint2 *>(Xq + (int64_t) tok*K + blk*512 + gq*32 + j*8);
+                            const uint2 xv2 = __ldg(xp2);
+                            b0 = xv2.x;
+                            b1 = xv2.y;
+                        }
+                        mma_m16n8k32<true>(c_int[nt], a, b0, b1);
+                    }
                 }
-            }
-            if (col1 < N) {
-                const float xd1 = __ldg(Xd + (int64_t) col1*n_h256 + h_idx);
-                const float c1  = (sub == 0) ? (__ldg(Xs + (int64_t) col1*n_h256 + h_idx)*neg_c) : 0.0f;
+
 #pragma unroll
-                for (int m = 0; m < NM; ++m) {
-                    acc[m][nt][1] = fmaf(d_lo[m], fmaf((float) c_int[m][nt][1], xd1, c1), acc[m][nt][1]);
-                    acc[m][nt][3] = fmaf(d_hi[m], fmaf((float) c_int[m][nt][3], xd1, c1), acc[m][nt][3]);
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int col0 = nt*8 + 2*t;
+                    const int col1 = col0 + 1;
+                    if (col0 < N) {
+                        const float xd0 = __ldg(Xd + (int64_t) col0*n_h256 + h_idx);
+                        const float c0  = (sub == 0) ? (__ldg(Xs + (int64_t) col0*n_h256 + h_idx)*neg_c) : 0.0f;
+                        acc[m][nt][0] = fmaf(d_lo, fmaf((float) c_int[nt][0], xd0, c0), acc[m][nt][0]);
+                        acc[m][nt][2] = fmaf(d_hi, fmaf((float) c_int[nt][2], xd0, c0), acc[m][nt][2]);
+                    }
+                    if (col1 < N) {
+                        const float xd1 = __ldg(Xd + (int64_t) col1*n_h256 + h_idx);
+                        const float c1  = (sub == 0) ? (__ldg(Xs + (int64_t) col1*n_h256 + h_idx)*neg_c) : 0.0f;
+                        acc[m][nt][1] = fmaf(d_lo, fmaf((float) c_int[nt][1], xd1, c1), acc[m][nt][1]);
+                        acc[m][nt][3] = fmaf(d_hi, fmaf((float) c_int[nt][3], xd1, c1), acc[m][nt][3]);
+                    }
                 }
             }
         }
@@ -538,10 +609,14 @@ static void launch_small(const grp_args & a, int n_slabs, int64_t N, int64_t K,
         static std::atomic<uint32_t> c_v1{0};
         set_l1_preserving_carveout(k_ait5v_verify_multi<1, GLU>, 128, c_v1);
         k_ait5v_verify_multi<1, GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) N, (int) K, glu_op, alpha, limit);
-    } else {
+    } else if (N <= 16) {
         static std::atomic<uint32_t> c_v2{0};
         set_l1_preserving_carveout(k_ait5v_verify_multi<2, GLU>, 128, c_v2);
         k_ait5v_verify_multi<2, GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) N, (int) K, glu_op, alpha, limit);
+    } else {
+        static std::atomic<uint32_t> c_v4{0};
+        set_l1_preserving_carveout(k_ait5v_verify_multi<4, GLU>, 128, c_v4);
+        k_ait5v_verify_multi<4, GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) N, (int) K, glu_op, alpha, limit);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -580,7 +655,7 @@ static bool overlaps(const ggml_tensor * a, const ggml_tensor * b) {
 void ggml_cuda_ait5v_mm_small(
         const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
         int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, cudaStream_t stream) {
-    GGML_ASSERT(n >= 1 && n <= ait5v_mm::GRP_MAX && N >= 1 && N <= 16 && K > 0 && (K % 512) == 0);
+    GGML_ASSERT(n >= 1 && n <= ait5v_mm::GRP_MAX && N >= 1 && N <= ggml_cuda_ait5v_small_max_n() && K > 0 && (K % 512) == 0);
     ait5v_mm::grp_args a = {};
     int slabs = 0;
     for (int i = 0; i < n; ++i) {
@@ -598,7 +673,7 @@ void ggml_cuda_ait5v_mm_small(
 void ggml_cuda_ait5v_glu_small(
         const uint8_t * Wg, const uint8_t * Wu, float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
         const int8_t * Xq, const float * Xd, const float * Xs, int glu_op, float alpha, float limit, cudaStream_t stream) {
-    GGML_ASSERT(N >= 1 && N <= 16 && K > 0 && (K % 512) == 0 && M > 0 && (M % 16) == 0);
+    GGML_ASSERT(N >= 1 && N <= ggml_cuda_ait5v_small_max_n() && K > 0 && (K % 512) == 0 && M > 0 && (M % 16) == 0);
     ait5v_mm::grp_args a = {};
     a.W[0]        = Wg;
     a.W[1]        = Wu;
@@ -641,7 +716,7 @@ bool ggml_cuda_ait5v_dense_glu_try(
     const int64_t K = wg->ne[0];
     const int64_t M = wg->ne[1];
     const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
-    if (N < 1 || N > 16 || wu->ne[0] != K || wu->ne[1] != M || src1->ne[0] != K ||
+    if (N < 1 || N > ggml_cuda_ait5v_small_max_n() || wu->ne[0] != K || wu->ne[1] != M || src1->ne[0] != K ||
             gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
             glu->ne[0] != M || ggml_nelements(glu) != M*N ||
             !ggml_is_contiguous(src1) || !ggml_is_contiguous(glu) || ait5v_mm::overlaps(glu, src1)) {
@@ -691,7 +766,7 @@ bool ggml_cuda_ait5v_group_try(ggml_backend_cuda_context & ctx, ggml_tensor * co
 
     cudaStream_t stream = ctx.stream();
     ait5v_mm::prep_buf x(ctx, static_cast<const float *>(src1->data), N, K);
-    if (N <= 16) {
+    if (N <= ggml_cuda_ait5v_small_max_n()) {
         ggml_cuda_ait5v_mm_small(W, Y, ldy, M, n, N, K, x.xq, x.xd, x.xs, stream);
     } else {
         for (int i = 0; i < n; ++i) {

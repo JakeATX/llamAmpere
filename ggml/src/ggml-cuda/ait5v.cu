@@ -874,7 +874,7 @@ void ggml_cuda_op_mul_mat_ait5v(
     if (N > 16 && ggml_cuda_ait5v_igemm_try(ctx, W, d_xq, d_xd, d_xs, Y, ldy, M, N, K, stream)) {
         return;
     }
-    if (N <= 16 && ggml_cuda_ait5v_ef_enabled()) {
+    if (N <= ggml_cuda_ait5v_small_max_n() && ggml_cuda_ait5v_ef_enabled()) {
         ggml_cuda_ait5v_mm_small(&W, &Y, &ldy, &M, 1, N, K, d_xq, d_xd, d_xs, stream);
         return;
     }
