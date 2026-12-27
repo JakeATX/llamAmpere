@@ -13360,6 +13360,10 @@ private:
                                         if (!do_reset) {
                                             try {
                                                 // fork: invalid disk checkpoints must fall back without aborting the server.
+                                                const bool tgt_sj_exact = !it->data_tgt.empty() &&
+                                                        llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr) >= 0;
+                                                const llama_state_seq_flags tgt_restore_flags =
+                                                        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (tgt_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
                                                 const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
                                                         llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
                                                 const llama_state_seq_flags dft_restore_flags =
@@ -13368,7 +13372,7 @@ private:
                                                 if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
                                                         it->data_tgt.empty() ||
                                                         (ckpt_needs_dft() && it->data_dft.empty()) ||
-                                                        llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
+                                                        llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, tgt_restore_flags) != it->data_tgt.size() ||
                                                         (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
                                                                 dft_restore_flags) != it->data_dft.size()) ||
                                                         !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
@@ -15284,7 +15288,11 @@ private:
                                     continue;
                                 }
                                 try {
-                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size()) {
+                                    const bool tgt_sj_exact = !it->data_tgt.empty() &&
+                                            llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr) >= 0;
+                                    const llama_state_seq_flags tgt_restore_flags =
+                                            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (tgt_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
+                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, tgt_restore_flags) != it->data_tgt.size()) {
                                         break; // ctx_tgt may have been partially mutated; fall back to prompt_clear()
                                     }
                                     const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
