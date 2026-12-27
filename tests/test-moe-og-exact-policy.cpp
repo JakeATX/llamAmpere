@@ -2027,6 +2027,35 @@ int main() {
         set_env_var("GGML_MOE_CPU_SPLIT_ALL_CORES", "0");
         CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 8);
         set_env_var("GGML_MOE_CPU_SPLIT_ALL_CORES", nullptr);
+
+        // LLAMA_MOE_CPU_THREADS_CAP: opt-in cap at clamp(physical cores / 2, 1, 16), physical cores counted before the host reserve
+        {
+            const char * cap_env = std::getenv("LLAMA_MOE_CPU_THREADS_CAP");
+            const bool had_cap = cap_env != nullptr;
+            const std::string saved_cap = had_cap ? cap_env : "";
+            for (const char * off : { (const char *) nullptr, "", "0" }) {
+                set_env_var("LLAMA_MOE_CPU_THREADS_CAP", off);
+                CHECK(llama_moe_og_cpu_pool::default_pool_threads(14, 16) == 14);
+                CHECK(llama_moe_og_cpu_pool::default_pool_threads(62, 64) == 62);
+            }
+            set_env_var("LLAMA_MOE_CPU_THREADS_CAP", "1");
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(14, 16) == 8);  // 16 cores - 2 reserved: 16/2, not 14/2
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(28, 16) == 8);  // SMT siblings in the pool do not raise the cap
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(6, 8) == 4);
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(30, 32) == 16);
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(62, 64) == 16); // upper bound
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(2, 3) == 1);
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(1, 1) == 1);    // lower bound
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(3, 16) == 3);   // never above the cpus the pool may use
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(16) == 8);      // physical count unknown: the pool's own count
+            const int unknown = llama_moe_og_cpu_pool::default_pool_threads(0);
+            CHECK(unknown >= 1 && unknown <= 16);
+            set_env_var("LLAMA_DEFAULTS", "legacy");
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(62, 64) == 8);  // the legacy cap stays the lower bound
+            CHECK(llama_moe_og_cpu_pool::default_pool_threads(6, 8) == 4);
+            set_env_var("LLAMA_DEFAULTS", nullptr);
+            set_env_var("LLAMA_MOE_CPU_THREADS_CAP", had_cap ? saved_cap.c_str() : nullptr);
+        }
 #if defined(__linux__)
         cpu_set_t allowed;
         CPU_ZERO(&allowed);
@@ -2037,7 +2066,7 @@ int main() {
             }
         }
 #endif
-        printf("ok 15: CPU-split all-core scaling, legacy <= 8 kill switch & affinity filter verified\n");
+        printf("ok 15: CPU-split all-core scaling, legacy <= 8 kill switch, LLAMA_MOE_CPU_THREADS_CAP & affinity filter verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");
