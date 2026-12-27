@@ -1485,13 +1485,13 @@ static bool server_bookkeep_enabled() {
     return on;
 }
 
-// LLAMA_CKPT_PREFAULT_TURN=1 (default off until measured): the buffer for the first checkpoint of the next turn is
-// allocated and touched on a helper thread while the reply is written, instead of when that turn starts. A buffer of the
-// size of one checkpoint per slot stays allocated between turns
+// The buffer for the first checkpoint of the next turn is allocated and touched on a helper thread while the reply is
+// written, instead of when that turn starts. A buffer of the size of one checkpoint per slot stays allocated between turns.
+// LLAMA_CKPT_PREFAULT_TURN=0 (or LLAMA_DEFAULTS=legacy): when the turn starts, as before
 static bool server_ckpt_prefault_turn() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_CKPT_PREFAULT_TURN");
-        return e != nullptr && atoi(e) != 0 && !ggml_defaults_legacy();
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }
