@@ -1641,20 +1641,22 @@ struct server_slot {
         }
         ckpt_flush(); // no copy lands in a buffer that is gone
         int n_gone = 0;
+        std::string gone;
         for (int pass = 0; pass < 2; ++pass) {
             for (auto it = cps.begin(); total > limit && it != cps.end() && std::distance(it, cps.end()) > 2; ) {
                 if (it->pinned || (pass == 0 && it->sj_rows.empty())) {
                     ++it;
                     continue;
                 }
+                gone += " " + std::to_string(it->n_tokens);
                 ckpt_recycle(*it);
                 it = cps.erase(it);
                 total = ckpt_bytes();
                 n_gone++;
             }
         }
-        SLT_INF(*this, "[SJLAZY] %d checkpoints dropped, the oldest first: %zu left with %.0f MiB, limit %.0f MiB (LLAMA_CKPT_SJ_MIB)\n",
-                n_gone, cps.size(), total/1048576.0, limit/1048576.0);
+        SLT_INF(*this, "[SJLAZY] %d checkpoints dropped, the oldest first (at%s): %zu left with %.0f MiB, limit %.0f MiB (LLAMA_CKPT_SJ_MIB)\n",
+                n_gone, gone.c_str(), cps.size(), total/1048576.0, limit/1048576.0);
     }
 
     // [SJLAZY] before the checkpoint is loaded: the rows it took along go back into the ring
