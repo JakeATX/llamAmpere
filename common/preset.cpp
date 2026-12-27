@@ -61,8 +61,15 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_LSA_KEEP", "51072"}, {"LLAMA_LSA_RESIDENT_MIB", "300.0"},
                 {"LLAMA_LSA_IDX_Q8", "1"}, {"LLAMA_LSA_BLOCK", "128"},
                 {"LLAMA_LSA_BLOCK_TAU", "2"}, {"LLAMA_LSA_SJ_SKIP", "1"},
-                {"LLAMA_LSA_REFINE", "128"}, {"LLAMA_LSA_REFINE_MULT", "2"},
-                {"LLAMA_LSA_SHARED", "1"}, {"LLAMA_LSA_FUSED_SEL", "1"},
+                // v0.9.4.1 (LSA-REFINE16-UNION): SJ-KVaRN 4/4 skips and caches 16-token strips natively, so
+                // REFINE=16 + SHARED=3 (per-row union across speculative verify rows) eliminates both coarse
+                // 128-block dilution and SHARED=1 multi-token competition. 5-passage 98.3K exact KLD (1,275 tok,
+                // T=4 matched-width, 20% sparse): 0.109 -> 0.041 (-62.2%, median -67.6%, p99 -76.5%, top-1
+                // 95.0% -> 97.1%), 6/6 needle PASS, +0 MiB VRAM on 10/12/16dense. 6-seed ABBA ~97.2K 5,120-tok
+                // chat speed (Taichi RTX 3090 300 W, 16dense 20%): 103.11 -> 99.90 tok/s (-3.1%, w4 +2.32 ms/rnd,
+                // acc 53.4% -> 56.7%). Kill switches: LLAMA_LSA_REFINE=128 LLAMA_LSA_SHARED=1.
+                {"LLAMA_LSA_REFINE", "16"}, {"LLAMA_LSA_REFINE_MULT", "2"},
+                {"LLAMA_LSA_SHARED", "3"}, {"LLAMA_LSA_FUSED_SEL", "1"},
                 {"LLAMA_LSA_COMP", "0"},
                 {"GGML_SJKVARN_TILE_SKIP", "1"},
                 {"GGML_CUDA_LSA_RESIDENT_STAGE", "0"}, {"LLAMA_LSA_KEEP_FRAC", "0.195"},
@@ -115,7 +122,12 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             }, {
                 {"LLAMA_DEEPCTX_LADDER", "1"},
                 {"LLAMA_LSA_MODE", "key"}, {"LLAMA_LSA_MAP", "@model/lsa-qwen38-27b-d2048.gguf"},
-                {"LLAMA_LSA_KEEP", "16384"}, {"LLAMA_LSA_SHARED", "1"},
+                // v0.9.4.1 (LSA-REFINE16-UNION): 8dense keeps BLOCK=128/REFINE=128 to match sjkvarn4t 128-cell
+                // trellis records, and restores SHARED=3 (per-row union across verify rows) so speculative verify
+                // rows do not dilute one shared pick. 5-passage 98.3K exact KLD (1,275 tok, T=4): 0.109 -> 0.067
+                // (-39.1%, median -45.7%, p99 -66.4%, top-1 95.0% -> 96.7%), +0 MiB VRAM on 8dense (7,621 MiB).
+                // Kill switch: LLAMA_LSA_SHARED=1.
+                {"LLAMA_LSA_KEEP", "16384"}, {"LLAMA_LSA_SHARED", "3"},
                 {"LLAMA_LSA_IDX_CACHE", "1"}, {"LLAMA_LSA_PACKED", "1"},
                 {"LLAMA_LSA_IDX_Q8", "1"}, {"LLAMA_LSA_IDX_Q4", "1"},
                 {"LLAMA_LSA_BLOCK", "128"}, {"LLAMA_LSA_BLOCK_TAU", "2"},

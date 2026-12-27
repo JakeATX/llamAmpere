@@ -501,8 +501,14 @@ static void test(void) {
                 const auto dp = common_card_preset_get(dn);
                 assert(!has_env(dp, "LLAMA_LSA_GRAPH_REUSE", "0"));
                 assert(has_env(dp, "GGML_CUDA_AIF_STAGED_GEMM", "1"));
+                assert(has_env(dp, "LLAMA_LSA_SHARED", "3"));
+            }
+            for (const char * dn4 : { "10dense", "12dense", "16dense" }) {
+                const auto dp4 = common_card_preset_get(dn4);
+                assert(has_env(dp4, "LLAMA_LSA_REFINE", "16"));
             }
             const auto p8d = common_card_preset_get("8dense");
+            assert(has_env(p8d, "LLAMA_LSA_REFINE", "128"));
             assert(has_env(p8d, "LLAMA_LSA_ADAPT", "0"));
             assert(has_env(p8d, "LLAMA_LSA_KEEP", "16384"));
         }
