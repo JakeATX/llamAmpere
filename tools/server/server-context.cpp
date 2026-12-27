@@ -10206,7 +10206,7 @@ private:
     }
 
     // [CKMSG] LLAMA_CKPT_MSG_MAX_MIB (default 4096, 0 = no cap): host memory cap for one slot's checkpoints; older
-    // unpinned checkpoints are evicted first (same order as the count cap)
+    // unpinned checkpoints are evicted first (same order as the count cap). Several slots: see ckpt_msg_total_cap
     static size_t ckpt_msg_max_bytes() {
         static const size_t v = [] {
             const char * e = getenv("LLAMA_CKPT_MSG_MAX_MIB");
@@ -10455,6 +10455,111 @@ private:
         return on;
     }
 
+    // drops one checkpoint of a slot and returns its position; n_tokens_new: the checkpoint about to be made counts as a neighbour (-1: none)
+    int64_t ckpt_msg_evict_one(server_slot & slot, const int64_t n_tokens_new) {
+        // [CKMSG] drop unpinned periodic checkpoints first, then unpinned message-start checkpoints (never the newest),
+        // picking the candidate whose removal leaves the smallest gap between its neighbours; pinned entries go only
+        // when no unpinned candidate remains.
+        auto & cps = slot.prompt.checkpoints;
+        using cp_it = std::remove_reference_t<decltype(cps)>::iterator;
+        std::vector<cp_it> ord;
+        ord.reserve(cps.size());
+        for (auto it = cps.begin(); it != cps.end(); ++it) {
+            ord.push_back(it);
+        }
+        std::stable_sort(ord.begin(), ord.end(), [](const cp_it & a, const cp_it & b) {
+            return a->n_tokens < b->n_tokens;
+        });
+
+        size_t  victim   = ord.size();
+        int64_t best_gap = INT64_MAX;
+        for (int pass = 0; pass < 2 && victim >= ord.size(); ++pass) {
+            for (size_t k = 0; k + 1 < ord.size(); ++k) {
+                if (ord[k]->pinned || ord[k]->turn_pin) { // [FUREUSE] turn_pin is only set with LLAMA_CKPT_FUREUSE=1
+                    continue;
+                }
+                if (pass == 0 && ord[k]->branch) {
+                    continue;
+                }
+                int64_t prev = k > 0 ? ord[k - 1]->n_tokens : 0;
+                int64_t next = ord[k + 1]->n_tokens;
+                const int64_t self = ord[k]->n_tokens;
+                if (n_tokens_new > prev && n_tokens_new < self) {
+                    prev = n_tokens_new;
+                }
+                if (n_tokens_new > self && n_tokens_new < next) {
+                    next = n_tokens_new;
+                }
+                const int64_t gap = next - prev;
+                if (gap < best_gap) {
+                    best_gap = gap;
+                    victim   = k;
+                }
+            }
+        }
+        if (victim >= ord.size() && !ord.back()->pinned && !ord.back()->turn_pin) {
+            victim   = ord.size() - 1;
+            best_gap = -1;
+        }
+        if (victim >= ord.size()) {
+            victim   = ord.size() >= 3 ? ord.size() - 2 : ord.size() - 1;
+            best_gap = -1;
+        }
+
+        SLT_DBG(slot, "[CKMSG] evicting checkpoint at n_tokens = %" PRId64 " (branch = %d, pinned = %d, gap = %" PRId64 ", remaining = %zu/%d)\n",
+                ord[victim]->n_tokens, (int) ord[victim]->branch, (int) ord[victim]->pinned, best_gap, cps.size() - 1, params_base.n_ctx_checkpoints);
+        const int64_t at = ord[victim]->n_tokens;
+        slot.ckpt_recycle(*ord[victim]);
+        cps.erase(ord[victim]);
+        return at;
+    }
+
+    // LLAMA_CKPT_MSG_TOTAL_MIB (default 4096, 0 = only the cap per slot, as before): several slots share one total for their
+    // checkpoints and the rows copied for them, 1 GiB for each slot that holds any at the least. Beyond it the slot that holds most
+    // gives one back, in the order of the cap per slot, never its last one
+    void ckpt_msg_total_cap(server_slot & slot, const int64_t n_tokens_new) {
+        static const size_t total = [] {
+            const char * e = getenv("LLAMA_CKPT_MSG_TOTAL_MIB");
+            const long long n = e && *e ? atoll(e) : ggml_defaults_legacy() ? 0 : 4096;
+            return (size_t) std::clamp<long long>(n, 0LL, 1LL << 30) * 1024 * 1024;
+        }();
+        if (total == 0) {
+            return;
+        }
+        std::map<int, std::string> gone;
+        size_t sum = 0, limit = 0, n_hold = 0;
+        while (true) {
+            server_slot * most = nullptr;
+            size_t most_bytes = 0;
+            sum = n_hold = 0;
+            for (auto & s : slots) {
+                const size_t n = s.ckpt_bytes() + (&s == &slot ? s.ckpt_size_last : 0); // the new one is as large as the one before
+                sum    += n;
+                n_hold += n > 0;
+                if (n > most_bytes && s.prompt.checkpoints.size() > 1) {
+                    most       = &s;
+                    most_bytes = n;
+                }
+            }
+            limit = std::max(total, n_hold << 30);
+            if (sum <= limit || most == nullptr) {
+                break;
+            }
+            gone[most->id] += " " + std::to_string(ckpt_msg_evict_one(*most, most == &slot ? n_tokens_new : -1));
+            if (most != &slot) { // its buffer serves the new checkpoint instead of waiting in a slot that may stay idle
+                if (most->ckpt_spare.size() > slot.ckpt_spare.size()) {
+                    slot.ckpt_spare = std::move(most->ckpt_spare);
+                }
+                most->ckpt_spare     = {};
+                most->ckpt_spare_dft = {};
+            }
+        }
+        for (const auto & g : gone) {
+            SRV_INF("[CKMSG] slot %d gave back the checkpoints at%s: %zu slots share %zu MiB, %zu in use (LLAMA_CKPT_MSG_TOTAL_MIB)\n",
+                    g.first, g.second.c_str(), n_hold, limit >> 20, sum >> 20);
+        }
+    }
+
     // [#240] exact = false: a plain grid checkpoint even when LLAMA_SJKVARN_EXACT_CKPT=1 (the long-prompt grid that keeps
     // rollbacks into the middle of a prompt reachable). force_sj_exact = true: always include LLAMA_STATE_SEQ_FLAGS_SJ_EXACT
     // when SJ-KVaRN is active (used for exact chat message-start checkpoints under LLAMA_CKPT_MSG).
@@ -10631,59 +10736,10 @@ private:
         };
         while (ckpt_msg_on() && params_base.n_ctx_checkpoints > 0 && !slot.prompt.checkpoints.empty() &&
                 (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints || ckpt_msg_over_ram())) {
-            // [CKMSG] drop unpinned periodic checkpoints first, then unpinned message-start checkpoints (never the newest),
-            // picking the candidate whose removal leaves the smallest gap between its neighbours; pinned entries go only
-            // when no unpinned candidate remains.
-            auto & cps = slot.prompt.checkpoints;
-            using cp_it = std::remove_reference_t<decltype(cps)>::iterator;
-            std::vector<cp_it> ord;
-            ord.reserve(cps.size());
-            for (auto it = cps.begin(); it != cps.end(); ++it) {
-                ord.push_back(it);
-            }
-            std::stable_sort(ord.begin(), ord.end(), [](const cp_it & a, const cp_it & b) {
-                return a->n_tokens < b->n_tokens;
-            });
-
-            size_t  victim   = ord.size();
-            int64_t best_gap = INT64_MAX;
-            for (int pass = 0; pass < 2 && victim >= ord.size(); ++pass) {
-                for (size_t k = 0; k + 1 < ord.size(); ++k) {
-                    if (ord[k]->pinned || ord[k]->turn_pin) { // [FUREUSE] turn_pin is only set with LLAMA_CKPT_FUREUSE=1
-                        continue;
-                    }
-                    if (pass == 0 && ord[k]->branch) {
-                        continue;
-                    }
-                    int64_t prev = k > 0 ? ord[k - 1]->n_tokens : 0;
-                    int64_t next = ord[k + 1]->n_tokens;
-                    const int64_t self = ord[k]->n_tokens;
-                    if (n_tokens_new > prev && n_tokens_new < self) {
-                        prev = n_tokens_new;
-                    }
-                    if (n_tokens_new > self && n_tokens_new < next) {
-                        next = n_tokens_new;
-                    }
-                    const int64_t gap = next - prev;
-                    if (gap < best_gap) {
-                        best_gap = gap;
-                        victim   = k;
-                    }
-                }
-            }
-            if (victim >= ord.size() && !ord.back()->pinned && !ord.back()->turn_pin) {
-                victim   = ord.size() - 1;
-                best_gap = -1;
-            }
-            if (victim >= ord.size()) {
-                victim   = ord.size() >= 3 ? ord.size() - 2 : ord.size() - 1;
-                best_gap = -1;
-            }
-
-            SLT_DBG(slot, "[CKMSG] evicting checkpoint at n_tokens = %" PRId64 " (branch = %d, pinned = %d, gap = %" PRId64 ", remaining = %zu/%d)\n",
-                    ord[victim]->n_tokens, (int) ord[victim]->branch, (int) ord[victim]->pinned, best_gap, cps.size() - 1, params_base.n_ctx_checkpoints);
-            slot.ckpt_recycle(*ord[victim]);
-            cps.erase(ord[victim]);
+            ckpt_msg_evict_one(slot, n_tokens_new);
+        }
+        if (ckpt_msg_on() && slots.size() > 1) {
+            ckpt_msg_total_cap(slot, n_tokens_new);
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
