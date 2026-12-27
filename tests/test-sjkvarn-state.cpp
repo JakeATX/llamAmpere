@@ -126,6 +126,9 @@ static llama_model * make_model(bool resident = false, llm_arch arch = LLM_ARCH_
     }
     llama_model * model = llama_model_init_from_user(meta, tensor_data, nullptr, mp);
     gguf_free(meta);
+    if (model) { // the maker of tensors also gives the optional biases on K: rows of 6-bit values are refused with them
+        for (auto & l : model->layers) { l.wk_b = l.bk = nullptr; }
+    }
     if (model && resident) {
         // The cache reads QSA eligibility from these per-layer values; the LLAMA graph ignores them.
         model->hparams.dsv4_compress_ratios.fill(0);

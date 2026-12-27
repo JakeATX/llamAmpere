@@ -8369,6 +8369,10 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
     return model->tensors_by_name;
 }
 
+bool llama_model_attn_k_bias(const struct llama_model * model) {
+    return std::any_of(model->layers.begin(), model->layers.end(), [](const llama_layer & l) { return l.wk_b != nullptr || l.bk != nullptr; });
+}
+
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
 }

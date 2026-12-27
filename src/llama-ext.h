@@ -356,6 +356,8 @@ LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx
 LLAMA_API void llama_kv_tier_set_compute(size_t bytes);
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
+// a layer adds a bias to its keys: TurboQuant types lose far more on such keys
+LLAMA_API bool llama_model_attn_k_bias(const struct llama_model * model);
 
 // True when this context can run batched multi-slot chained MTP drafting (LLAMA_MTP_BATCH_DRAFT=1):
 // Qwen3.5 MTP context with unified KV cache, plain mask (no fused_kv_rows), causal attention,

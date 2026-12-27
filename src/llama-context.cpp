@@ -24329,7 +24329,14 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     // TurboQuant K rows of a model whose K projection has a bias lose far more than the type loses elsewhere
     if (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 || params.type_k == GGML_TYPE_TURBO4_0 ||
             params.type_k == GGML_TYPE_TQ5_0 || params.type_k == GGML_TYPE_TQ6_0) {
-        const bool k_bias = std::any_of(model->layers.begin(), model->layers.end(), [](const llama_layer & l) { return l.wk_b != nullptr || l.bk != nullptr; });
+        const bool k_bias = llama_model_attn_k_bias(model);
+        // LLAMA_SJKVARN_Q8_STAGING=0 or LLAMA_DEFAULTS=legacy asks for these rows: a warning, as before
+        if (k_bias && params.sj_kvarn_bits_k > 0 && !ggml_defaults_legacy() && !llama_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING")) {
+            LLAMA_LOG_ERROR("%s: SJ-KVaRN staging type %s on a model with a bias on K (attn_k.bias) loses far too much "
+                    "(Qwen2.5-7B at 32K: KLD 0.137, 0.0014 with q8_0). Use --sjkvarn-staging-type q8_0, the default, or f16\n",
+                    __func__, ggml_type_name(params.type_k));
+            return nullptr;
+        }
         if (k_bias) {
             LLAMA_LOG_WARN("%s: K cache type %s on a model with a bias on K (attn_k.bias): expect a large loss of accuracy "
                     "(measured on Qwen2.5-7B: KLD +0.22 with tq6_0 and more with fewer bits, +0.001 to +0.002 with q8_0). "

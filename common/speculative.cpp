@@ -36,6 +36,7 @@
 #include "speculative-lookconf.h"
 #include "speculative-dgate.h"
 
+#include "ggml-defaults.h"
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-nano-draft-shortlist.h"
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
@@ -10217,6 +10218,14 @@ common_speculative_init_result::common_speculative_init_result(
 
     // params comes from common_base_params_to_speculative: cache_type_k/v hold the resolved types,
     // speculative.draft.cache_type_k/v are GGML_TYPE_COUNT when the flag was not given
+    const bool k_by_default = params.speculative.draft.cache_type_k == GGML_TYPE_COUNT ? params.speculative.draft.cache_type_sj_kvarn_default : params.speculative.draft.cache_type_k_row;
+    // a TurboQuant type that nobody asked for does not hold the keys of a drafter whose layers add a bias to them
+    const auto k_bias_type = [&](const llama_model * m) {
+        if (k_by_default && (cparams.type_k == GGML_TYPE_TQ5_0 || cparams.type_k == GGML_TYPE_TQ6_0) && llama_model_attn_k_bias(m) && !ggml_defaults_legacy()) {
+            LOG_INF("%s: draft KV cache: K = q8_0 instead of %s, the drafter has a bias on K\n", __func__, ggml_type_name(cparams.type_k));
+            cparams.type_k = GGML_TYPE_Q8_0;
+        }
+    };
     const char * unset_src = params.speculative.draft.cache_type_sj_kvarn_default ? "SJ-KVaRN trunk default" : nullptr;
     LOG_INF("%s: draft KV cache: K = %s (%s), V = %s (%s)\n", __func__,
             ggml_type_name(cparams.type_k), params.speculative.draft.cache_type_k == GGML_TYPE_COUNT ? (unset_src ? unset_src : "inherited from -ctk") : "explicit -ctkd",
@@ -10294,6 +10303,7 @@ common_speculative_init_result::common_speculative_init_result(
             cparams.n_ubatch = std::max(cparams.n_ubatch, block);
         }
 
+        k_bias_type(model_dft);
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
@@ -10306,6 +10316,7 @@ common_speculative_init_result::common_speculative_init_result(
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
 
+        k_bias_type(model_tgt);
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);

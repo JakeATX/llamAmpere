@@ -422,6 +422,7 @@ struct common_params_speculative_draft {
     // cache_type_k / cache_type_v (resolved in common_base_params_to_speculative)
     ggml_type cache_type_k = GGML_TYPE_COUNT; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_COUNT; // KV cache data type for the V
+    bool      cache_type_k_row = false; // cache_type_k comes from a row of the table of architectures, not from the user
     bool      cache_type_sj_kvarn_default = false; // set on the resolved copy: an unset type took the SJ-KVaRN-trunk default
     bool sj_kvarn = false; // inherit the trunk's SJ-KVaRN body, sink and tail for MTP
     bool sj_kvarn_explicit = false; // fork: distinguish an explicit off from an unset DSJ option

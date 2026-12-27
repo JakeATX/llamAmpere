@@ -374,7 +374,8 @@ static void common_speculative_apply_file_default(common_params & params, const 
     const char * dsj = getenv("LLAMA_DSPARK_DRAFT_SJKVARN");
     if (!(dsj && *dsj && atoi(dsj) != 0) && !spec.draft.sj_kvarn_explicit) {
         if (!row.type_k.empty() && spec.draft.cache_type_k == GGML_TYPE_COUNT) {
-            spec.draft.cache_type_k = spec_kv_type_from_name(row.type_k);
+            spec.draft.cache_type_k     = spec_kv_type_from_name(row.type_k);
+            spec.draft.cache_type_k_row = true;
         }
         if (!row.type_v.empty() && spec.draft.cache_type_v == GGML_TYPE_COUNT) {
             spec.draft.cache_type_v = spec_kv_type_from_name(row.type_v);
@@ -461,7 +462,8 @@ bool common_speculative_apply_preset_file_default(common_params & params, const 
         params.sampling.spec_lossy = row.mb_mtp == 1;
     }
     if (!row.type_k.empty() && !given("--spec-draft-type-k")) {
-        spec.draft.cache_type_k = spec_kv_type_from_name(row.type_k);
+        spec.draft.cache_type_k     = spec_kv_type_from_name(row.type_k);
+        spec.draft.cache_type_k_row = true;
     }
     if (!row.type_v.empty() && !given("--spec-draft-type-v")) {
         spec.draft.cache_type_v = spec_kv_type_from_name(row.type_v);
