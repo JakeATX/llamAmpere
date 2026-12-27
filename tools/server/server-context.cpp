@@ -1479,6 +1479,17 @@ static bool server_bookkeep_enabled() {
     return on;
 }
 
+// LLAMA_CKPT_PREFAULT_TURN=1 (default off until measured): the buffer for the first checkpoint of the next turn is
+// allocated and touched on a helper thread while the reply is written, instead of when that turn starts. A buffer of the
+// size of one checkpoint per slot stays allocated between turns
+static bool server_ckpt_prefault_turn() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_CKPT_PREFAULT_TURN");
+        return e != nullptr && atoi(e) != 0 && !ggml_defaults_legacy();
+    }();
+    return on;
+}
+
 struct server_slot {
     int id;
 
@@ -3057,8 +3068,12 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] land any pending copy before ckpt_spare is freed
-            ckpt_spare = {};
-            ckpt_prefault_end(false);
+            if (!server_ckpt_prefault_turn() || !ckpt_fits(ckpt_spare, ckpt_size_next())) {
+                ckpt_spare = {};
+            }
+            if (!server_ckpt_prefault_turn()) {
+                ckpt_prefault_end(false);
+            }
 
             id_last_task = task->id;
             prompt_state_last_task = prompt_state;
@@ -14628,7 +14643,10 @@ private:
                                     slot.prompt.checkpoints.back().n_tokens);
                         }
                     }
-                    if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                    if (slot.state == SLOT_STATE_DONE_PROMPT && ckpt_possible && ckpt_msg && server_ckpt_prefault_turn() && !slot.task->params.warm) {
+                        // the first checkpoint of the next turn finds its buffer ready
+                        slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
+                    } else if (slot.state == SLOT_STATE_DONE_PROMPT) {
                         // fork: no more prompt checkpoints (the last one above took a pending buffer); free the rest
                         // off this thread instead of holding it through generation
                         slot.ckpt_prefault_end(false);
