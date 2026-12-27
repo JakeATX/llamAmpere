@@ -38,6 +38,12 @@ struct common_lattice_cost;
 // LLAMA_SPEC_XTREE=1 (or common_spec_xtree_force(true) from --spec-tree)
 bool common_spec_xtree_on();
 void common_spec_xtree_force(bool on);
+// Multi-user XTREE (2..4 concurrent users, default ON when XTREE is enabled; kill switches: LLAMA_SPEC_XTREE_MU=0 or LLAMA_DEFAULTS=legacy)
+bool common_spec_xtree_mu_on();
+// Uniform per-user verify row budget for multi-user XTREE rounds:
+// default fits the N <= 16 single-pass verify budget (2u -> 8, 3u -> 5, 4u -> 4);
+// override via LLAMA_SPEC_XTREE_MU_ROWS (4..32, e.g. 8 for 8 rows/user at any user count)
+int32_t common_spec_xtree_mu_rows(int32_t n_users = 2);
 
 struct common_spec_xtree_cfg {
     int32_t max_rows   = 32;    // LLAMA_SPEC_XTREE_ROWS: verify rows incl. the anchor (8..32, multiple of row_step)
@@ -168,9 +174,11 @@ struct common_spec_xtree_params {
     const common_lattice_cost     * cost  = nullptr;
     const common_spec_xtree_calib * calib = nullptr;
     const common_spec_xtree_suffix * sfx  = nullptr;
-    // fixed overrides (tests); < 0 = from cfg / calib
-    float   ts_fixed   = -1.0f;
-    float   trim_fixed = -1.0f;
+    // fixed overrides (tests / multi-user uniform budget); < 0 = from cfg / calib, <= 0 = from cfg
+    float   ts_fixed          = -1.0f;
+    float   trim_fixed        = -1.0f;
+    int32_t min_rows_override = 0;
+    int32_t max_rows_override = 0;
 };
 
 enum common_spec_xtree_kind : uint8_t {

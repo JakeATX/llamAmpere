@@ -1,5 +1,6 @@
 #include "spec-xtree.h"
 
+#include "ggml-defaults.h"
 #include "spec-lattice.h"
 
 #include <algorithm>
@@ -33,6 +34,34 @@ bool common_spec_xtree_on() {
         return e && std::atoi(e) != 0;
     }();
     return env || g_xtree_force.load() != 0;
+}
+
+bool common_spec_xtree_mu_on() {
+    static const bool on = [] {
+        if (ggml_defaults_legacy()) {
+            return false;
+        }
+        const char * e = std::getenv("LLAMA_SPEC_XTREE_MU");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+int32_t common_spec_xtree_mu_rows(int32_t n_users) {
+    const auto & cfg = common_spec_xtree_get_cfg();
+    static const int32_t env_r = [] {
+        const char * e = std::getenv("LLAMA_SPEC_XTREE_MU_ROWS");
+        if (e == nullptr || *e == '\0') {
+            return 0;
+        }
+        return std::atoi(e);
+    }();
+    if (env_r > 0) {
+        return std::max(4, std::min(cfg.max_rows, env_r));
+    }
+    const int32_t u = std::max(2, n_users);
+    const int32_t r = std::max(4, std::min(8, 16 / u));
+    return std::min(cfg.max_rows, r);
 }
 
 static float xtree_env_f(const char * name, float def, float lo, float hi) {
@@ -836,8 +865,10 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
     if (!nodes[0].has_prop) {
         return xt;
     }
+    const int32_t eff_max_rows = prm.max_rows_override > 0 ? std::min(cfg.max_rows, std::max(4, prm.max_rows_override)) : cfg.max_rows;
+    const int32_t eff_min_rows = prm.min_rows_override > 0 ? std::min(eff_max_rows, std::max(4, prm.min_rows_override)) : std::min(cfg.min_rows, eff_max_rows);
     int32_t rows = 1;
-    int32_t S = std::min(cfg.min_rows, cfg.max_rows);
+    int32_t S = eff_min_rows;
     {
         // consume the root's drawn option now
         std::vector<xopt> keep;
@@ -873,7 +904,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         return false;
     };
     auto want_grow = [&](int32_t s_now) {
-        if (s_now + cfg.row_step > cfg.max_rows || heap.empty()) {
+        if (s_now + cfg.row_step > eff_max_rows || heap.empty()) {
             return false;
         }
         if (cfg.grow_fixed || prm.cost == nullptr) {
