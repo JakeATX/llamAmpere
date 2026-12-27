@@ -314,8 +314,8 @@ void test_unicode(testing &t) {
 
                     assert_result_equal(t, COMMON_PEG_PARSE_RESULT_SUCCESS, result.type);
                     const auto & node = ctx.ast.get(result.nodes[0]);
-                    t.assert_equal("raw text", tc.expected_text, std::string(node.text));
-                    t.assert_equal("sanitized text", tc.expected_sanitized, node.sanitized_text());
+                    t.assert_equal("raw text", tc.expected_text, std::string(ctx.ast.text(node)));
+                    t.assert_equal("sanitized text", tc.expected_sanitized, ctx.ast.sanitized_text(node));
                 });
             }
         });

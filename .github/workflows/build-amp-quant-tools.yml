@@ -130,6 +130,7 @@ jobs:
             llama-amp-dkl \
             llama-amp-tmask \
             llama-kld-depth \
+            llama-s4g64-quantize \
             ai4-v3-encode \
             ai4-v3-slice-bench \
             amp_train_cpu \

@@ -598,6 +598,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
         /* host_weights      */ false,
+        /* on_demand         */ false,
     };
     return params;
 }
@@ -688,6 +689,11 @@ struct mtmd_context {
     // batching
     int32_t batch_max_tokens;
 
+    // on-demand: release the compute buffers after warmup and after every encode
+    bool release_compute_after_encode = false;
+    // on-demand with every weight buffer in host memory: 0 B of device memory between encodes
+    bool on_demand_host_resident = false;
+
     // TODO @ngxson : add timings
 
     mtmd_context(const char * mmproj_fname,
@@ -744,12 +750,16 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-        if (ctx_params.host_weights && device) {
+        if ((ctx_params.host_weights || ctx_params.on_demand) && device) {
             model_params.host_weights_buft   = mtmd_host_weights_buft(device);
             model_params.host_weights_strict = host_weights_strict;
+            if (!model_params.host_weights_buft && ctx_params.on_demand) {
+                model_params.host_weights_buft = ggml_backend_dev_host_buffer_type(device);
+            }
             if (!model_params.host_weights_buft) {
-                LOG_WRN("%s: --mmproj-host-weights set, but device \"%s\" has no host weights buffer type\n",
-                        __func__, ggml_backend_dev_name(device));
+                LOG_WRN("%s: %s set, but device \"%s\" has no host weights buffer type\n",
+                        __func__, ctx_params.on_demand ? "on-demand projector" : "--mmproj-host-weights",
+                        ggml_backend_dev_name(device));
             }
         }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
@@ -829,6 +839,53 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio();
         }
+
+        if (ctx_params.on_demand && device != nullptr && !no_alloc) {
+            release_compute_after_encode = true;
+            on_demand_host_resident      = weights_in_host_memory();
+            release_compute_buffers();
+            LOG_INF("%s: on-demand projector: weights in %s memory, compute buffers released until the next encode\n",
+                    __func__, on_demand_host_resident ? "host" : "device");
+        }
+    }
+
+    bool weights_in_host_memory() const {
+        bool any = false;
+        for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+            if (m && m->buf) {
+                if (!ggml_backend_buffer_is_host(m->buf.get())) {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // caller holds compute_mutex (or is the constructor)
+    void release_compute_buffers() {
+        backends->reset_sched();
+        if (audio_preproc) {
+            audio_preproc->mel_config.sched = backends->sched.get();
+        }
+    }
+
+    size_t active_device_bytes() const {
+        size_t total = 0;
+        for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+            if (m && m->buf && !ggml_backend_buffer_is_host(m->buf.get())) {
+                total += ggml_backend_buffer_get_size(m->buf.get());
+            }
+        }
+        if (backends && backends->sched) {
+            for (ggml_backend_t b : backends->ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b);
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    total += ggml_backend_sched_get_buffer_size(backends->sched.get(), b);
+                }
+            }
+        }
+        return total;
     }
 
     void init_vision() {
@@ -1427,6 +1484,47 @@ mtmd_context * mtmd_init_from_file_impl(const char * mmproj_fname,
 
 void mtmd_free(mtmd_context * ctx) {
     delete ctx;
+}
+
+// declared after the compute_mutex lock so it runs while the lock is still held, on return and on throw
+struct mtmd_ephemeral_sched_guard {
+    mtmd_context * ctx;
+
+    explicit mtmd_ephemeral_sched_guard(mtmd_context * ctx) : ctx(ctx) {}
+    mtmd_ephemeral_sched_guard(const mtmd_ephemeral_sched_guard &) = delete;
+    mtmd_ephemeral_sched_guard & operator=(const mtmd_ephemeral_sched_guard &) = delete;
+
+    ~mtmd_ephemeral_sched_guard() {
+        if (ctx == nullptr || !ctx->release_compute_after_encode) {
+            return;
+        }
+        try {
+            ctx->release_compute_buffers();
+        } catch (const std::exception & e) {
+            LOG_ERR("mtmd_ephemeral_sched_guard: failed to release compute buffers: %s\n", e.what());
+        }
+    }
+};
+
+size_t mtmd_get_active_vram_bytes(const mtmd_context * ctx) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+    auto * mctx = const_cast<mtmd_context *>(ctx);
+    std::lock_guard<std::mutex> lock(mctx->compute_mutex);
+    return ctx->active_device_bytes();
+}
+
+void mtmd_release_ephemeral_buffers(mtmd_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    try {
+        ctx->release_compute_buffers();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+    }
 }
 
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {
@@ -2449,6 +2547,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    mtmd_ephemeral_sched_guard release_guard(ctx);
     try {
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
     } catch (const std::exception & e) {
@@ -2459,6 +2558,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    mtmd_ephemeral_sched_guard release_guard(ctx);
     try {
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
     } catch (const std::exception & e) {
@@ -3339,6 +3439,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    mtmd_ephemeral_sched_guard release_guard(batch->ctx);
     try {
         return mtmd_batch_encode_impl(batch);
     } catch (const std::exception & e) {
@@ -4172,7 +4273,7 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
     try {
         mtmd_log_set(stub_log_callback, nullptr); // suppress logging
         // Only enable allocation_free when not using host_weights (resident host_weights needs scheduler copy sizing)
-        const bool skip_bufs = allocation_free && !ctx_params.host_weights;
+        const bool skip_bufs = allocation_free && !ctx_params.host_weights && !ctx_params.on_demand;
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true, false, skip_bufs));
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
@@ -4192,6 +4293,23 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                             t = ggml_get_next_tensor(m->ctx_data.get(), t)) {
                         max_tensor = std::max(max_tensor, ggml_nbytes(t));
                     }
+                }
+            }
+        }
+        // on-demand with host weights: the device holds nothing between encodes, count only the encode headroom
+        if (ctx_params.on_demand) {
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            auto it_host = weights_mem.find(cpu_dev);
+            const size_t host_weights_bytes = it_host != weights_mem.end() ? it_host->second : 0;
+            if (host_weights_bytes > 0) {
+                for (auto & [dev, size] : weights_mem) {
+                    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
+                    auto it_c = compute_mem.find(dev);
+                    const size_t compute = it_c != compute_mem.end() ? it_c->second : 0;
+                    total_mem[dev] = mtmd_on_demand_copy_headroom_bytes(compute, max_tensor, host_weights_bytes);
+                    size = 0;
                 }
             }
         }

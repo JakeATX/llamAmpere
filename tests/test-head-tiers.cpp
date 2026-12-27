@@ -7,10 +7,12 @@
 //  4. the draft vocabulary shortlist over tiers (llama_head_tiers_gather_rows): same-type tiers give the single head's
 //     shortlist rows byte for byte (compact type = the head's type); mixed Q8_0/Q4_0 tiers give a Q8_0 compact head with
 //     the hot rows copied and the cold rows requantized; a bad id or map entry is refused.
+//  5. a 2-tier head converted to a HiLo split (row_perm = inverse map, cold tier padded): GGML_OP_MUL_MAT_HILO == the tiers.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "../src/llama-head-tiers.h"
+#include "../src/llama-hilo.h"
 
 #include <algorithm>
 #include <cmath>
@@ -219,6 +221,98 @@ int main() {
             CHECK(!llama_head_tiers_gather_rows(types, rows_t, 3, badmap.data(), n_vocab, ids.data(), 1, n_embd, ct, got.data(), get_row), "bad map accepted");
             ggml_free(ctx);
         }
+    }
+
+    // 5. a 2-tier head as a HiLo split: row_perm[map[r]] = r, the cold tier padded to 16 rows, GGML_OP_MUL_MAT_HILO == the tiers
+    {
+        const int64_t n_hot = 320, n_packed = (n_vocab + 15) / 16 * 16, n_cold = n_packed - n_hot;
+        ggml_init_params ip = { 64u << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * hot  = quant_rows(ctx, GGML_TYPE_Q8_0, w, order, 0, n_hot);
+        ggml_tensor * cold = quant_rows(ctx, GGML_TYPE_Q4_0, w, order, n_hot, n_vocab);
+        ggml_tensor * lo   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, n_cold);
+        memset(lo->data, 0, ggml_nbytes(lo));
+        memcpy(lo->data, cold->data, ggml_nbytes(cold));
+        ggml_tensor * map  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_vocab);
+        ggml_tensor * perm = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_packed);
+        int32_t * pm = (int32_t *) perm->data;
+        std::fill(pm, pm + n_packed, -1);
+        for (int64_t r = 0; r < n_vocab; ++r) {
+            ((int32_t *) map->data)[r] = inv[r];
+            pm[inv[r]] = (int32_t) r;
+        }
+        bool sorted = true;
+        const std::string verr = llama_hilo_validate_perm(pm, n_hot, n_packed, 1, n_vocab, &sorted);
+        CHECK(verr.empty() && !sorted, "converted map: '%s' sorted=%d", verr.c_str(), (int) sorted);
+        std::vector<int32_t> back(n_vocab);
+        CHECK(llama_hilo_invert_perm(pm, n_packed, n_vocab, back.data()) && memcmp(back.data(), map->data, n_vocab * sizeof(int32_t)) == 0,
+              "inverting row_perm gives the legacy map back");
+        for (int n_tok : { 1, 5 }) {
+            ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+            for (int64_t i = 0; i < n_embd * n_tok; ++i) ((float *) h->data)[i] = nd(rng);
+            ggml_tensor * tiers[2] = { hot, cold };
+            ggml_tensor * ref = llama_head_tiers_logits(ctx, tiers, 2, map, h);
+            ggml_tensor * got = ggml_mul_mat_hilo(ctx, hot, lo, h, perm, (int32_t) n_vocab, GGML_HILO_FLAG_FP32_ACC);
+            compute(ctx, ref);
+            compute(ctx, got);
+            double max_ref = 0.0, max_diff = 0.0;
+            for (int64_t i = 0; i < n_vocab * n_tok; ++i) {
+                max_ref  = std::max(max_ref, (double) std::fabs(((float *) ref->data)[i]));
+                max_diff = std::max(max_diff, (double) std::fabs(((float *) ref->data)[i] - ((float *) got->data)[i]));
+            }
+            CHECK(got->ne[0] == n_vocab && got->ne[1] == n_tok && max_diff <= 1e-5 * max_ref,
+                  "HiLo head %d token(s): max diff %.3g of %.3g", n_tok, max_diff, max_ref);
+            printf("HiLo head (Q8_0 %lld + Q4_0 %lld rows, %lld padding) tokens=%d: max diff %.3g of %.3g\n",
+                   (long long) n_hot, (long long) n_cold, (long long) (n_packed - n_vocab), n_tok, max_diff, max_ref);
+        }
+        ggml_free(ctx);
+    }
+
+    // 6. [HEADTIERS] slab-tier (Muse Glimmer 1.5) shortlist behavior & exact byte geometry:
+    //    - Q4_0 hot + AIF175_U2 cold: shortlist hitting only hot tier succeeds; hitting cold slab tier cleanly returns false.
+    //    - AIT4_U2_512 hot + AIF175_U2 cold: compact type is Q8_0 (not slab), row gather cleanly returns false on slab tiers.
+    //    - Exact Muse Glimmer 1.5 geometry: n_embd=6656, n_vocab=202048 = 65536 hot + 136512 cold (all % 16 == 0).
+    {
+        const ggml_type q4_slab[2]   = { GGML_TYPE_Q4_0,        GGML_TYPE_AIF175_U2 };
+        const ggml_type ait4_slab[2] = { GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF175_U2 };
+        const int64_t   rows_2[2]    = { 96, n_vocab - 96 };
+        CHECK(llama_head_tiers_compact_type(q4_slab, 2)   == GGML_TYPE_Q4_0, "Q4_0+AIF175 compact type is Q4_0");
+        CHECK(llama_head_tiers_compact_type(ait4_slab, 2) == GGML_TYPE_Q8_0, "AIT4_U2_512+AIF175 compact type falls back to Q8_0");
+
+        ggml_init_params ip = { 16u << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * hot_q4 = quant_rows(ctx, GGML_TYPE_Q4_0, w, order, 0, 96);
+        auto get_hot = [&](int t, int64_t r, void * out) {
+            CHECK(t == 0, "unexpected cold slab read");
+            memcpy(out, (const char *) hot_q4->data + r * hot_q4->nb[1], hot_q4->nb[1]);
+        };
+        std::vector<int32_t> hot_only_ids = { order[0], order[17], order[95] };
+        std::vector<uint8_t> out_hot(hot_only_ids.size() * ggml_row_size(GGML_TYPE_Q4_0, n_embd));
+        CHECK(llama_head_tiers_gather_rows(q4_slab, rows_2, 2, inv.data(), n_vocab, hot_only_ids.data(),
+                (int64_t) hot_only_ids.size(), n_embd, GGML_TYPE_Q4_0, out_hot.data(), get_hot),
+              "Q4_0+AIF175 hot-only shortlist should succeed");
+        std::vector<int32_t> cold_hit_ids = { order[0], order[96] };
+        std::vector<uint8_t> out_cold(cold_hit_ids.size() * ggml_row_size(GGML_TYPE_Q4_0, n_embd));
+        CHECK(!llama_head_tiers_gather_rows(q4_slab, rows_2, 2, inv.data(), n_vocab, cold_hit_ids.data(),
+                (int64_t) cold_hit_ids.size(), n_embd, GGML_TYPE_Q4_0, out_cold.data(), get_hot),
+              "Q4_0+AIF175 shortlist hitting cold AIF175_U2 slab tier must cleanly return false");
+        CHECK(!llama_head_tiers_gather_rows(ait4_slab, rows_2, 2, inv.data(), n_vocab, hot_only_ids.data(),
+                (int64_t) hot_only_ids.size(), n_embd, GGML_TYPE_Q8_0, out_hot.data(), get_hot),
+              "AIT4_U2_512+AIF175 shortlist must cleanly return false");
+        ggml_free(ctx);
+
+        // Muse Glimmer 1.5 exact head byte geometry
+        const int64_t g_embd = 6656, g_vocab = 202048, g_hot = 65536, g_cold = g_vocab - g_hot;
+        CHECK(g_hot % 16 == 0 && g_cold % 16 == 0 && g_embd % 512 == 0, "Glimmer head slab alignment");
+        const size_t b_ait4  = (size_t) g_hot  * ggml_row_size(GGML_TYPE_AIT4_U2_512, g_embd);
+        const size_t b_q4    = (size_t) g_hot  * ggml_row_size(GGML_TYPE_Q4_0,        g_embd);
+        const size_t b_175   = (size_t) g_cold * ggml_row_size(GGML_TYPE_AIF175_U2,   g_embd);
+        const size_t b_map   = (size_t) g_vocab * sizeof(int32_t);
+        const double mib_ait = (double) (b_ait4 + b_175 + b_map) / (1024.0 * 1024.0);
+        const double mib_q4  = (double) (b_q4   + b_175 + b_map) / (1024.0 * 1024.0);
+        printf("glimmer15 head geometry: AIT4+AIF175+map = %.2f MiB | Q4_0+AIF175+map = %.2f MiB\n", mib_ait, mib_q4);
+        CHECK(mib_ait > 402.5 && mib_ait < 404.0, "Glimmer AIT4+AIF175 head ~403 MiB");
+        CHECK(mib_q4  > 427.0 && mib_q4  < 428.5, "Glimmer Q4_0+AIF175 head ~428 MiB");
     }
 
     printf("%s\n", n_fail == 0 ? "test-head-tiers: PASS" : "test-head-tiers: FAIL");

@@ -272,6 +272,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> pp_slot_of;     // [layers.size() * n_expert], -1 if unreserved (allocated lazily)
         std::vector<uint8_t> pp_mask_of;     // [layers.size() * n_expert], bitmask of filled projections ip
         std::vector<int32_t> pp_active_keys; // keys currently reserved awaiting remaining projections
+        llama_moe_belady_table belady;       // LLAMA_MOE_BELADY_LOOKAHEAD next-use hints of lru / ep2_lru
     };
 
     struct layer {
@@ -840,6 +841,8 @@ struct llama_moe_cache::impl {
     // run one physical layer several times per token; its visits share one LRU key space and one slot array, so a
     // physical expert is cached once. LLAMA_MOE_CACHE_LOOP_SHARE=0 keys every visit on its own (the old behaviour).
     std::vector<int32_t> canon;
+    std::vector<uint8_t> belady_revisit; // [layer] 1 if a later visit in the same token runs the same physical layer
+    bool belady_in_ram_tier = false;
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
@@ -910,6 +913,7 @@ struct llama_moe_cache::impl {
     using elastic_page_fn  = size_t (*)(ggml_backend_buffer_t);
     using elastic_first_fn = void   (*)(const size_t *, const size_t *, int);
     elastic_first_fn el_first = nullptr;
+    elastic_first_fn el_solid = nullptr; // ggml_backend_cuda_elastic_solid_ranges (nullptr: older backend, per-page maps)
     const bool kvtail_on = [] { const char * e = getenv("LLAMA_MOE_KVTAIL"); return e && atoi(e) == 1; }();
     // On-demand KV-to-MoE lending (v0.9.3, LLAMA_KV_MOE_LEND=0 off, LLAMA_DEFAULTS=legacy off):
     // set only when the context actually has an elastic KV buffer with unmapped boot tail, so non-lending
@@ -1730,6 +1734,7 @@ struct llama_moe_cache::impl {
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
     bool    og_idle_pf_on = false; // LLAMA_MOE_IDLE_PREFETCH=1 (default OFF)
     bool    arc_on = false;        // LLAMA_MOE_CACHE_ARC=1 (default OFF)
+    llama_moe_belady_config belady_cfg; // LLAMA_MOE_BELADY_LOOKAHEAD=1 (default OFF)
     int32_t n_vstage = 0; // fork (NANO-EXACT-PF B5/S1): temporary verify staging slots (0 unless LLAMA_NANO_EXACT_PF_VERIFY=1)
     llama_moe_verify_tx_tracker verify_tx;
     struct verify_tx_layer {
@@ -1864,6 +1869,16 @@ struct llama_moe_cache::impl {
             for (size_t jl = 0; jl < il && !experts.empty(); ++jl) {
                 if (cache_layer_experts(jl) == experts) {
                     canon[il] = (int32_t) jl;
+                    break;
+                }
+            }
+        }
+
+        belady_revisit.assign(layers.size(), 0);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            for (size_t jl = il + 1; jl < layers.size(); ++jl) {
+                if (canon[jl] == canon[il]) {
+                    belady_revisit[il] = 1;
                     break;
                 }
             }
@@ -2171,6 +2186,7 @@ struct llama_moe_cache::impl {
         const char * spec = getenv("LLAMA_NANO_SPEC_CACHE");
         og_verify = model.arch == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0;
         arc_on = llama_moe_cache_arc_enabled();
+        belady_cfg = llama_moe_belady_config::from_env();
         const bool want_idle_pf = llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
         if (llama_moe_idle_prefetch_enabled() && !want_idle_pf) {
             LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 ignored: this architecture submits ONEGRAPH prefetch only with --moe-prefetch\n", __func__);
@@ -2418,6 +2434,13 @@ struct llama_moe_cache::impl {
             if (arc_on) {
                 g.lru.set_arc(true);
             }
+            if (belady_cfg.enabled) {
+                // groups no longer changes, the pointers stay valid
+                g.belady.init((int32_t) layers.size(), n_expert, true, belady_cfg.horizon);
+                g.lru.belady = &g.belady;
+                g.ep2_lru[0].belady = &g.belady;
+                g.ep2_lru[1].belady = &g.belady;
+            }
             if (ep2) {
                 for (int d = 0; d < 2; ++d) {
                     g.ep2_lru[d].init((int32_t) layers.size(), n_expert, g.n_slots);
@@ -2644,6 +2667,9 @@ struct llama_moe_cache::impl {
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
             }
         }
+        if (!no_alloc) {
+            sd_manage();
+        }
         try {
             buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
         } catch (...) {
@@ -2790,6 +2816,39 @@ struct llama_moe_cache::impl {
         if (prior_on && !no_alloc) {
             cache_prior_refresh_all(true);
         }
+        belady_attach_ram_tier();
+    }
+
+    // The RAM tier takes one table, so it is attached only when a single group is cached. Called last in the
+    // constructor: the destructor, which detaches, does not run if the constructor throws.
+    void belady_attach_ram_tier() {
+        if (!belady_cfg.enabled || ram_tier == nullptr) {
+            return;
+        }
+        int32_t ig_cached = -1;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (groups[ig].n_slots > 0) {
+                if (ig_cached >= 0) {
+                    LLAMA_LOG_INFO("%s: [BELADY] several cached groups, the RAM tier keeps its CLOCK order\n", __func__);
+                    return;
+                }
+                ig_cached = (int32_t) ig;
+            }
+        }
+        if (ig_cached < 0) {
+            return;
+        }
+        std::vector<std::pair<const void *, int32_t>> host_layers;
+        for (int32_t il : groups[ig_cached].layers) {
+            if (canon[il] != il) {
+                continue;
+            }
+            for (const ggml_tensor * w : layers[il].experts) {
+                host_layers.emplace_back(w->data, il);
+            }
+        }
+        ram_tier->set_belady_table(&groups[ig_cached].belady, host_layers);
+        belady_in_ram_tier = true;
     }
 
     // fork (ONEGRAPH): one or more devices (-sm layer), every active group sized with one expert count,
@@ -3340,6 +3399,17 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // lookahead hints from the routes of one lookup; a looped layer ages once per token, on its first visit
+    void belady_note(group & g, int32_t il, int32_t ci, const int32_t * sel_ids, int64_t n_tokens, int32_t n_used) {
+        if (!g.belady.active) {
+            return;
+        }
+        if (il == ci) {
+            g.belady.advance_layer(ci, 1);
+        }
+        g.belady.record_verify_window(ci, sel_ids, (int32_t) n_tokens, n_used, belady_revisit[il] != 0);
+    }
+
     // fork (ONEGRAPH): the worker's half of copy(): same plan, the GPU does the copies (plus optional CPU-split misses)
     int og_serve(int32_t dev_id, const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                  std::vector<std::pair<int32_t, int32_t>> & upd, ggml_moe_og_cs_slot * cs_slot = nullptr) {
@@ -3452,6 +3522,7 @@ struct llama_moe_cache::impl {
         if (replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
         }
+        belady_note(g, il, ci, dev.og_ids.data(), plan_tok, plan_used);
         if (!g.lru.plan(ci, dev.og_ids.data(), dev.og_ids.size(), plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd, verify ? verify_rows.data() : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
@@ -5284,6 +5355,9 @@ struct llama_moe_cache::impl {
         og_cs_pool.reset();
         og_shared_pins_clear();
         og_ram_stage_clear();
+        if (belady_in_ram_tier) {
+            ram_tier->set_belady_table(nullptr);
+        }
         if (prefetch) {
             prefetch->wait();
             LLAMA_LOG_WARN("llama_moe_cache: [NEXTPF] %zu experts uploaded ahead in %zu rounds (%.2f MiB), %zu of them used (%.1f%%)\n",
@@ -5329,6 +5403,16 @@ struct llama_moe_cache::impl {
                         (unsigned long long) lru.arc_scan_batches, (unsigned long long) lru.arc_scan_hits,
                         (unsigned long long) lru.arc_scan_misses, (unsigned long long) lru.arc_floor_saves);
             }
+        }
+        if (belady_cfg.enabled) {
+            uint64_t hint_updates = 0;
+            uint64_t evicts = 0;
+            for (const group & g : groups) {
+                hint_updates += g.belady.hint_updates;
+                evicts += g.lru.belady_evicts + g.ep2_lru[0].belady_evicts + g.ep2_lru[1].belady_evicts;
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: [BELADY] horizon=%u hint_updates=%llu belady_evicts=%llu\n",
+                    (unsigned) belady_cfg.horizon, (unsigned long long) hint_updates, (unsigned long long) evicts);
         }
         log_stats();
         split.log_summary();
@@ -5414,6 +5498,43 @@ struct llama_moe_cache::impl {
         }
         const auto it = bindings.find(w);
         return it != bindings.end() ? it->second.cached : nullptr;
+    }
+
+    // down banks of gate-less experts that the CUDA backend may hold channel-major for the exact-zero sparse
+    // ReLU^2 down (moe-sparse-down-bank.cu). Every writer of such a bank must convert what it writes: the buffer
+    // interface and the ONEGRAPH / exact-PF copy kernels do; the raw host-thread prefetch copies, the VMM banks
+    // (PLOAN, elastic, tail lending) and the split / expert-parallel banks do not, so those keep row-major banks.
+    std::vector<uint8_t> sd_group_on;
+
+    void sd_manage() {
+        sd_group_on.assign(groups.size(), 0);
+        if (is_suspended || is_partial || tsplit || ep2 || kvtail_ok || ploan_on || buft_elastic != nullptr || og_pf_k > 0 || og_idle_pf_on) {
+            return;
+        }
+        using manage_fn = bool (*)(const ggml_tensor *, bool);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots == 0 || g.banks.size() != 2 || g.ref.size() != 2 || devices[g.id].elastic ||
+                    strstr(g.ref[0]->name, "ffn_up_exps") == nullptr || strstr(g.ref[1]->name, "ffn_down_exps") == nullptr) {
+                continue;
+            }
+            ggml_backend_dev_t dev = devices[g.id].backend ? ggml_backend_get_device(devices[g.id].backend) : nullptr;
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto manage = reg ? (manage_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_sparse_down_manage") : nullptr;
+            sd_group_on[ig] = manage != nullptr && g.banks[1]->buffer != nullptr && manage(g.banks[1], true) ? 1 : 0;
+        }
+    }
+
+    bool bank_is_sparse_down(const ggml_tensor * w) const {
+        if (is_suspended || is_partial) {
+            return false;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end() || it->second.ip != 1 || it->second.il < 0 || (size_t) it->second.il >= layers.size()) {
+            return false;
+        }
+        const int32_t ig = layers[it->second.il].ig;
+        return ig >= 0 && (size_t) ig < sd_group_on.size() && sd_group_on[ig] != 0;
     }
 
     bool owns(const ggml_tensor * w) const {
@@ -6033,6 +6154,9 @@ struct llama_moe_cache::impl {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
         }
         const size_t xbyte_upload = xbyte_on ? xbyte_count(g, ci, ids.data(), ids.size(), n_used, xbyte_first) : 0;
+        if (ids.size() == (size_t) n_tok * (size_t) n_used) {
+            belady_note(g, il, ci, ids.data(), n_tok, n_used);
+        }
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
             prior_upd.clear();
@@ -6330,6 +6454,9 @@ struct llama_moe_cache::impl {
             }
         }
 
+        if (ids.size() == (size_t) n_tok * (size_t) n_used) {
+            belady_note(g, il, ci, ids.data(), n_tok, n_used);
+        }
         ep2_ids[0].clear();
         ep2_ids[1].clear();
         for (size_t i = 0; i < sel_ne; ++i) {
@@ -6763,6 +6890,7 @@ struct llama_moe_cache::impl {
         }
         is_suspended = true;
         is_partial   = false;
+        sd_group_on.clear();
         return freed;
     }
 
@@ -6931,6 +7059,7 @@ struct llama_moe_cache::impl {
         el_mapped = reg ? (elastic_mapped_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_mapped") : nullptr;
         el_page   = reg ? (elastic_page_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_page") : nullptr;
         el_first  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_first_ranges") : nullptr;
+        el_solid  = reg ? (elastic_first_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_solid_ranges") : nullptr;
         const bool og_ok = !kvtail_blocks_og || !llama_moe_og::requested();
         const bool ok = n_dev == 1 && !tsplit && !ep2 && get_buft && el_set && el_mapped && el_page && el_first && og_ok && trace == nullptr;
         // fork (ING-S1c): with PLOAN on (LLAMA_MOE_KVTAIL_PLOAN) a refusal here keeps PLOAN's own VMM banks
@@ -7577,6 +7706,21 @@ struct llama_moe_cache::impl {
                 std::vector<size_t> off, len;
                 kvtail.ranges(kvtail.live(), off, len);
                 el_first(off.data(), len.data(), (int) off.size());
+                // the floor slots (and pads) are never unmapped while the tail is armed (kvtail_drop stops at n_floor;
+                // a resize disarms): the backend may back them with large allocations, so that this map and the unmap
+                // of the next loan are ~50 calls instead of one per 2 MiB page (~0.2 s each way at 12 GiB). Not with a
+                // partial loan (PLOAN keeps any pages) or banks prearmed at the cap (their plan is remapped below).
+                // Opt-in (LLAMA_MOE_KVTAIL_SOLID=1); off: one allocation per page as before.
+                static const bool solid_on = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_SOLID"); return e && atoi(e) == 1; }();
+                if (el_solid && solid_on && !ploan_on && !kvtail_pre) {
+                    std::vector<int32_t> floor(kvtail.groups.size());
+                    for (size_t ig = 0; ig < kvtail.groups.size(); ++ig) {
+                        floor[ig] = kvtail.groups[ig].n_floor;
+                    }
+                    std::vector<size_t> foff, flen;
+                    kvtail.ranges(floor, foff, flen);
+                    el_solid(foff.data(), flen.data(), (int) foff.size());
+                }
             }
             // fork (ING-S1c item 1 rev3): banks prearmed at the cap never fall back to plain banks of that size (every host
             // expert, which on WDDM can spill into system memory): nothing is allocated, the tail disarms, the caller sizes again
@@ -7584,6 +7728,9 @@ struct llama_moe_cache::impl {
                 (kvtail_pre || kvtail.armed()) ? nullptr : ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), d.buft);
             if (tail) {
                 el_first(nullptr, nullptr, -1); // not consumed when the VMM buffer was not tried
+                if (el_solid) {
+                    el_solid(nullptr, nullptr, -1);
+                }
             }
             if (!buf) {
                 if (kvtail_pre || kvtail.armed()) {
@@ -7715,6 +7862,7 @@ struct llama_moe_cache::impl {
             }
             is_suspended = false;
             is_partial   = false;
+            sd_manage();
             og_pf_refresh(true);
             og_refresh_layer_geoms(/*lock_mu=*/false);
             return true;
@@ -7785,6 +7933,7 @@ struct llama_moe_cache::impl {
         }
         is_suspended = false;
         is_partial   = false;
+        sd_manage();
         if (prior_on) {
             cache_prior_refresh_all(true);
         }
@@ -8630,6 +8779,10 @@ bool llama_moe_cache::snapshot_vram_experts(const ggml_tensor * w_up, const ggml
 
 size_t llama_moe_cache::suspend() {
     return pimpl->suspend();
+}
+
+bool llama_moe_cache::bank_is_sparse_down(const ggml_tensor * w) const {
+    return pimpl->bank_is_sparse_down(w);
 }
 
 bool llama_moe_cache::resume(const uploader & up) {

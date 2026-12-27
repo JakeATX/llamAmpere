@@ -3,6 +3,7 @@
 #include "cpy-utils.cuh"
 #include "turbo-quant.cuh"
 #include "set-rows-sjkvarn-rot.cuh"
+#include "set-rows-sjkvarn-v1.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -1889,6 +1890,11 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+
+    if (ggml_cuda_set_rows_is_sj_kvarn_v1(dst)) {
+        ggml_cuda_set_rows_sj_kvarn_v1(ctx, dst);  // SJ-KVaRN v1 fused Q8_0/F16 write rotation + F16 sink
+        return;
+    }
 
     if (ggml_cuda_set_rows_is_sj_kvarn_rot(dst)) {
         ggml_cuda_set_rows_sj_kvarn_rot(ctx, dst);  // SJ-KVaRN fused write rotation (#139)

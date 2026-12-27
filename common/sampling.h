@@ -139,6 +139,12 @@ bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std
 struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
 bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl);
 
+// [BLF] Single-sync batched GPU logit filter config (LLAMA_GPU_LOGIT_FILTER=1 default ON, =0 disables).
+// Supports leading [bans,] top_k (<=256), leading [bans,] min_p (min_keep<=1), or leading [bans,] top_p (<1.0).
+bool common_sampler_gpu_logit_filter_enabled();
+bool common_sampler_get_logit_filter(const struct common_sampler * gsmpl, const struct llama_model * model,
+        struct llama_logit_filter_config * out_cfg);
+
 // [V082-TOOLSAMP] Notify any active GPU backend sampler (topk_backend / greedy_backend) of the upcoming
 // speculative linear verify draft tokens [draft[0..n_draft-1]] so multi-row GPU penalties match CPU exactly.
 void common_sampler_prepare_backend(struct common_sampler * gsmpl, const llama_token * draft, size_t n_draft);
@@ -238,6 +244,17 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
 bool common_sampler_q4s_dq_enabled();
 
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
+// XTREE (common/spec-xtree.h): one tree column. x ~ p at logits row idx; with a drafted child d and its proposal q
+// (sorted by id, as the draft walk drew it) the exact p/q rule (common_sampler_verify_pq) picks the emitted token, else
+// x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row.
+// Opt-in LLAMA_SPEC_XTREE_MB_STRICT (default 0 = exact): when mb_strict >= 1, applies strict mode-biased rescue
+// (p_candidate >= p_replacement, never EOG/stop; mode 1 = drawn + verified tree children in alt_children, mode 2 = drawn only).
+llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out = nullptr,
+        const std::vector<llama_token> * alt_children = nullptr,
+        int mb_strict = 0);
+
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
 

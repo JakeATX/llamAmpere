@@ -414,6 +414,63 @@ int main() {
         CHECK(!llama_b1::nano_mu_should_isolate(true, true, true, false, 90500, 512), "active writers + yield=0 must not isolate");
     }
 
+    // [B1-SHX] shared-expert side-stream overlap gate (opt-in default OFF)
+    {
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("LLAMA_B1_SHARED_OVERLAP", nullptr);
+        CHECK(!llama_b1::shared_overlap_enabled(), "LLAMA_B1_SHARED_OVERLAP must default OFF");
+        set_env_var("LLAMA_B1_SHARED_OVERLAP", "1");
+        CHECK(llama_b1::shared_overlap_enabled(), "LLAMA_B1_SHARED_OVERLAP=1 must be ON");
+        set_env_var("LLAMA_B1_SHARED_OVERLAP", "0");
+        CHECK(!llama_b1::shared_overlap_enabled(), "LLAMA_B1_SHARED_OVERLAP=0 must be OFF");
+        set_env_var("LLAMA_B1_SHARED_OVERLAP", nullptr);
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(!llama_b1::shared_overlap_enabled(), "LLAMA_DEFAULTS=legacy must keep shared overlap OFF");
+        set_env_var("LLAMA_B1_SHARED_OVERLAP", "1");
+        CHECK(llama_b1::shared_overlap_enabled(), "explicit LLAMA_B1_SHARED_OVERLAP=1 must override legacy");
+        set_env_var("LLAMA_B1_SHARED_OVERLAP", nullptr);
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+    }
+
+    // [B1-TAIL] full-tail sweep gate and decision
+    {
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+        set_env_var("LLAMA_B1_FULL_TAIL", nullptr);
+        CHECK(llama_b1::full_tail_enabled(), "LLAMA_B1_FULL_TAIL must default ON");
+        set_env_var("LLAMA_B1_FULL_TAIL", "0");
+        CHECK(!llama_b1::full_tail_enabled(), "LLAMA_B1_FULL_TAIL=0 must be OFF");
+        set_env_var("LLAMA_B1_FULL_TAIL", nullptr);
+        set_env_var("LLAMA_DEFAULTS", "legacy");
+        CHECK(!llama_b1::full_tail_enabled(), "LLAMA_DEFAULTS=legacy must turn the full tail OFF");
+        set_env_var("LLAMA_B1_FULL_TAIL", "1");
+        CHECK(llama_b1::full_tail_enabled(), "explicit LLAMA_B1_FULL_TAIL=1 must override legacy");
+        set_env_var("LLAMA_B1_FULL_TAIL", nullptr);
+        set_env_var("LLAMA_DEFAULTS", nullptr);
+
+        // (b1_eligible, full_tail, ckpt_reply, need_embd, warm, eval_cache_end, call_tokens, min_tokens)
+        CHECK(llama_b1::should_sweep_full_tail(true, true, false, false, false, 0, 8192, 512),
+              "normal long B1 prompt must sweep to the end");
+        CHECK(llama_b1::should_sweep_full_tail(true, true, false, false, false, 0, 512, 512),
+              "call of exactly min_tokens must sweep");
+        CHECK(!llama_b1::should_sweep_full_tail(true, true, true, false, false, 0, 8192, 512),
+              "reply checkpoints resume from the end checkpoint: no sweep");
+        CHECK(!llama_b1::should_sweep_full_tail(true, true, false, true, false, 0, 8192, 512),
+              "embeddings must keep the end split");
+        CHECK(!llama_b1::should_sweep_full_tail(true, true, false, false, true, 0, 8192, 512),
+              "warm prefill must keep the end split");
+        CHECK(!llama_b1::should_sweep_full_tail(true, true, false, false, false, 4096, 8192, 512),
+              "an eval-cache stop must keep the end split");
+        CHECK(!llama_b1::should_sweep_full_tail(true, true, false, false, false, 0, 511, 512),
+              "a call shorter than min_tokens does not run layer-major: no sweep");
+        CHECK(!llama_b1::should_sweep_full_tail(true, false, false, false, false, 0, 8192, 512),
+              "full_tail=false must never sweep");
+        CHECK(!llama_b1::should_sweep_full_tail(false, true, false, false, false, 0, 8192, 512),
+              "an ineligible context must never sweep");
+        // the end checkpoint rung defaults stay unchanged
+        set_env_var("LLAMA_CKPT_TAIL", nullptr);
+        CHECK(llama_b1::nano_tail_tokens() == 64, "the full tail must not change the Nano tail rung");
+    }
+
     if (g_failures > 0) {
         fprintf(stderr, "test-nano-b1-prefill: %d failures\n", g_failures);
         return 1;

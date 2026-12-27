@@ -9,6 +9,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-sjkvarn-rot.cuh"
 #include "fattn-sjkvarn-pipe.cuh"
+#include "fattn-sjkvarn-ring-pipe.cuh"
 #include "mma.cuh"
 #include "ggml-inksj.h" // GGML_INKSJ_DESC_FLAGS, GGML_INKSJ_FAR_END_SHIFT
 
@@ -833,7 +834,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
     if (split < n_ex) {
         setup_exact();
     }
-    for (int e = split; e < n_ex; e += nsplit) {
+    auto exact_strip = [&](const int e) {
         const int p0   = e < n_ex_sink ? 16*e : kv.B + 16*(e - n_ex_sink);
         const int row0 = p0 < kv.S ? p0 : kv.S + (p0 - kv.S) % kv.cap;
         const bool f16_sink = p0 < kv.S && kv.sink_type == GGML_TYPE_F16;
@@ -873,6 +874,81 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             }
             mma(acc[c], a, P);
         }
+    };
+    // q8_0 ring (and a sink that inherits it): pipelined raw copies, decoded in the fragment loads
+    // (fattn-sjkvarn-ring-pipe.cuh); an f16 sink keeps the synchronous reader and goes first, as before
+    static_assert(SJ_RQ8_NSLOT*SJ_RQ8_SLOT_BYTES <= 2*EXACT_BYTES, "ring pipe slots must fit the exact strip buffers");
+    const bool ring_pipe = HALF < 0 && fattn_sj_kvarn_ring_pipe_dev != 0 && kv.type_k == GGML_TYPE_Q8_0 && kv.type_v == GGML_TYPE_Q8_0 &&
+        (((uintptr_t) Kh | (uintptr_t) Vh | (uintptr_t) nb11 | (uintptr_t) nb21) & 15) == 0;
+    const int ex_sync_end = !ring_pipe ? n_ex : (kv.S > 0 && kv.sink_type == GGML_TYPE_F16) ? min(n_ex, n_ex_sink) : 0;
+    for (int e = split; e < ex_sync_end; e += nsplit) {
+        exact_strip(e);
+    }
+    if (ring_pipe) {
+        const int e0 = split >= ex_sync_end ? split : split + ((ex_sync_end - split + nsplit - 1)/nsplit)*nsplit;
+        const int nj = e0 < n_ex ? (n_ex - 1 - e0)/nsplit + 1 : 0;
+        auto strip_p0 = [&](const int e) -> int {
+            return e < n_ex_sink ? 16*e : kv.B + 16*(e - n_ex_sink);
+        };
+        auto issue_h = [&](const int h) {
+            if (h < 2*nj) {
+                const int    p0   = strip_p0(e0 + (h >> 1)*nsplit);
+                const int    row0 = p0 < kv.S ? p0 : kv.S + (p0 - kv.S) % kv.cap;
+                const bool   is_V = (h & 1) != 0;
+                const size_t nb   = is_V ? nb21 : nb11;
+                fattn_sj_kvarn_rq8_issue(ring_s + (h % SJ_RQ8_NSLOT)*SJ_RQ8_SLOT_BYTES, (is_V ? Vh : Kh) + (size_t) row0*nb, nb, tid_s, nthr_s);
+            }
+            cp_async_commit();
+        };
+        if (nj > 0) {
+            if (ex_sync_end > 0) {
+                sync_split(); // the synchronous sink strips read the buffers the first slots overlap
+            }
+            issue_h(0);
+            issue_h(1);
+        }
+        for (int j = 0; j < nj; ++j) {
+            const int p0 = strip_p0(e0 + j*nsplit);
+
+            // one barrier per half-strip: it publishes this slot and frees the slot the next issue overwrites
+            cp_async_wait_group<1>();
+            sync_split();
+            issue_h(2*j + 2);
+            const char * slot_k = ring + ((2*j) % SJ_RQ8_NSLOT)*SJ_RQ8_SLOT_BYTES;
+            T_C kq;
+#pragma unroll
+            for (int c = 0; c < NTC_E; ++c) {
+                T_A a;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int row = (lane >> 2) + 8*(l & 1);
+                    const int cp  = 8*(CT0 + c) + 4*(l >> 1) + (lane & 3);
+                    a.x[l] = fattn_sj_kvarn_rq8_pair(slot_k, row, cp);
+                }
+                mma(kq, a, qp[c]);
+            }
+            const float mk0 = __half2float(mrow_h[p0 + (lane >> 2)]);
+            const float mk1 = __half2float(mrow_h[p0 + (lane >> 2) + 8]);
+            kq.x[0] += mk0; kq.x[1] += mk0; kq.x[2] += mk1; kq.x[3] += mk1;
+            const T_B P = softmax(kq);
+
+            cp_async_wait_group<1>();
+            sync_split();
+            issue_h(2*j + 3);
+            const char * slot_v = ring + ((2*j + 1) % SJ_RQ8_NSLOT)*SJ_RQ8_SLOT_BYTES;
+#pragma unroll
+            for (int c = 0; c < NTC_E; ++c) {
+                T_A a;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int row = 8*(l >> 1) + (lane >> 2);
+                    const int cp  = 8*(CT0 + c) + 4*(l & 1) + (lane & 3);
+                    a.x[l] = ggml_cuda_movmatrix(fattn_sj_kvarn_rq8_pair(slot_v, row, cp));
+                }
+                mma(acc[c], a, P);
+            }
+        }
+        cp_async_wait_all();
     }
 
     // Finish lane-partial sums.
@@ -1168,6 +1244,7 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     if (mode == 0) {
         return false;
     }
+    ggml_cuda_fattn_sj_kvarn_ring_pipe_init(ctx.device, ctx.stream());
     static const bool stable = getenv("GGML_SJKVARN_DIRECT_STABLE") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_STABLE")) != 0;
     if (stable) {
         return false;

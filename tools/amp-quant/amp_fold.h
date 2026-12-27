@@ -64,6 +64,50 @@ bool amp_compute_fold_plan(
         std::string * err = nullptr,
         const AmpYaqaReader * yaqa_reader_opt = nullptr);
 
+// Convex shrink of the YAQA output factor toward identity: A_rho = (1 - rho) I + rho A_hat, A_hat = A / mean(diag A).
+// rho is chosen so the participation ratio PR = tr(A)^2 / ||A||_F^2 reaches pr_target * M, capped at rho_max.
+struct AmpOutputShrinkCfg {
+    bool   on           = true;  // AMP_YAQA_CONVEX_SHRINK (default 1)
+    double rho_max      = 0.50;  // AMP_YAQA_RHO_MAX [0, 1]
+    double rho_override = -1.0;  // AMP_YAQA_RHO [0, 1]; < 0 = solve from the PR target
+    double pr_target    = 0.15;  // AMP_YAQA_PR_TARGET [0.01, 0.95], as a fraction of M
+    double diag_cap     = 16.0;  // AMP_YAQA_DIAG_CAP [1.5, 1000], cap on mean-1 diagonal weights before mixing
+};
+
+AmpOutputShrinkCfg amp_output_shrink_cfg_from_env();
+
+// Stable tag of the resolved shrink config, for cache and shard config hashes.
+std::string amp_output_shrink_tag();
+
+// PR = tr(A)^2 / ||A||_F^2 of a symmetric row-major [D, D] matrix, clamped to [1, D].
+double amp_matrix_participation_ratio(const double * A, int64_t D);
+
+// rho for a factor with participation ratio pr over M rows: 1 when off, the override when set, else the PR-target rho.
+double amp_compute_convex_rho(double pr, int64_t M, const AmpOutputShrinkCfg & cfg);
+
+// In place on a row-major [M, M] FP64 output factor: symmetrize, normalize to mean diagonal 1, mix toward I.
+// Returns rho (-1 if A is degenerate and left untouched). PR before and after are optional outputs.
+double amp_shrink_output_hessian_full(
+        double * A,
+        int64_t M,
+        const AmpOutputShrinkCfg & cfg,
+        double * pr_raw_out = nullptr,
+        double * pr_shrunk_out = nullptr);
+
+// Diagonal row weights fis [M] (in place): normalize mean 1, cap at diag_cap, mix toward 1 with rho from the diagonal PR,
+// then apply the SwiGLU fold factor 1 / p_r^2 from row_mul_opt (if given) and renormalize to mean 1.
+// Returns false (fis untouched) if fis is degenerate.
+bool amp_shrink_output_diag_weights(
+        double * fis,
+        int64_t M,
+        const float * row_mul_opt,
+        const AmpOutputShrinkCfg & cfg,
+        double * rho_out = nullptr,
+        double * pr_out = nullptr);
+
+// Fold-only row weights: 1 / p_r^2 from a SwiGLU row multiplier, normalized to mean 1 (all ones if row_mul is null).
+std::vector<float> amp_fold_row_weights(const float * row_mul, int64_t M);
+
 // Apply on-the-fly fold transforms to a single [M, K] slice W (and optional H_full [K*K] / h_diag [K]).
 void amp_apply_fold_to_slice(
         const AmpFoldPlan & plan,

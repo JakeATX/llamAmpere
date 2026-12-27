@@ -379,7 +379,7 @@ bool ggml_cuda_pf_mmq_ids_cache_get(
         const ggml_cuda_mm_id_tile_spec * & tile_spec_out) {
     const bool down_ident = !dedup_bcast && ne11 == n_expert_used && sis1 == n_expert_used;
     if (!ggml_cuda_pf_ids_cache_on() || ctx.scratch_borrowed || ctx.curr_stream_no != 0 ||
-            ids == nullptr || ids->data == nullptr || n_tokens < 32 || n_experts <= 0 ||
+            ids == nullptr || ids->data == nullptr || n_tokens < 9 || n_experts <= 0 ||
             n_expert_used <= 0 || J_best <= 0 || (!dedup_bcast && !down_ident)) {
         return false;
     }

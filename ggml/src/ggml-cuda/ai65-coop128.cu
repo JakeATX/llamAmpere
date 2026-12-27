@@ -1908,7 +1908,7 @@ static void launch_ai65nl_mmv_impl(
         smem_done, device, reinterpret_cast<const void *>(k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE>),
         smem_bytes, 50);
     const ai65_mmv_id_args id_a = { idm.hdr, idm.exps, idm.off, idm.rows, idm.cols, idm.tiles, idm.nb02 };
-    const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1) && (ID || N <= 8);
+    const bool ef256 = (ggml_cuda_amp_evict_first_mode() == 1) && (ID || N <= 16);
     k_ai65nl_mmv<WARPS, CG, ID, LUT_MODE><<<grid, WARPS * 32, smem_bytes, stream>>>(
         W, Xq, Xs, Y, ldy, N, K, id_a, ef256);
 }
@@ -2244,7 +2244,7 @@ bool ggml_cuda_ai65nl_coop_group_try(
     if (K <= 0 || (K % 128) != 0) {
         return false;
     }
-    if (!outlier_split && T <= 8 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
+    if (!outlier_split && T <= 16 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
         g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
         return true;
     }

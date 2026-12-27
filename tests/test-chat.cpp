@@ -8,6 +8,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-task.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
@@ -1181,6 +1182,10 @@ static std::string g_template_filter;
 // When true, run reconstruction test on every non-partial test and report results
 static bool g_force_reconstruction_test = false;
 
+// chunks the incremental sessions fed, and how many of them only extended an open text node
+static size_t g_stream_chunks = 0;
+static size_t g_stream_deltas = 0;
+
 static void test_peg_parser(common_chat_templates *                      tmpls,
                             const common_peg_tokens &                    specials,
                             const std::function<void(peg_test_case &)> & init,
@@ -1238,6 +1243,12 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     }
     common_chat_session session(tmpls, nullptr, tc.params, session_params);
     const auto & parser = session.parser();
+
+    // parses everything from scratch on every chunk, the incremental session must match it at every step
+    auto reference_params        = session_params;
+    reference_params.incremental = false;
+    common_chat_session reference(tmpls, nullptr, tc.params, reference_params);
+
     common_params_sampling sampling;
     session.apply_sampling(sampling);
     if (detailed_debug) {
@@ -1282,8 +1293,25 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     for (size_t i = 0; i < chunks.size(); ++i) {
         auto is_partial = i + 1 < chunks.size() || tc.is_partial;
         const common_chat_msg & msg_current = is_partial ? session.feed(chunks[i]) : session.finish(chunks[i]);
+        const common_chat_msg & msg_reference = is_partial ? reference.feed(chunks[i]) : reference.finish(chunks[i]);
+        if (msg_current != msg_reference) {
+            throw std::runtime_error("incremental parse differs from a parse from scratch after chunk " + std::to_string(i) +
+                                     ":\n" + common_chat_msgs_to_json_oaicompat({ msg_current }).dump() + "\n" +
+                                     common_chat_msgs_to_json_oaicompat({ msg_reference }).dump());
+        }
 
-        for (const auto & diff : common_chat_msg_diff::compute_diffs(msg_prev, msg_current)) {
+        const auto diffs = common_chat_msg_diff::compute_diffs(msg_prev, msg_current);
+        g_stream_chunks++;
+        if (const auto & delta = session.last_delta()) {
+            g_stream_deltas++;
+            const bool same = delta->empty() ? diffs.empty() : diffs.size() == 1 && diffs[0] == *delta &&
+                                                                   diffs[0].reasoning_content_delta == delta->reasoning_content_delta;
+            if (!same) {
+                throw std::runtime_error("incremental delta differs from the computed diff after chunk " + std::to_string(i));
+            }
+        }
+
+        for (const auto & diff : diffs) {
             if (!diff.reasoning_content_delta.empty()) {
                 msg_accum.reasoning_content += diff.reasoning_content_delta;
             }
@@ -10110,6 +10138,267 @@ static void test_msg_diffs_compute() {
     }
 }
 
+// Tool call ids are random, compare them by order of first appearance
+struct tool_call_id_names {
+    std::map<std::string, std::string> names;
+
+    std::string operator()(const std::string & id) {
+        if (id.empty()) {
+            return id;
+        }
+        auto it = names.find(id);
+        if (it == names.end()) {
+            it = names.emplace(id, "id" + std::to_string(names.size())).first;
+        }
+        return it->second;
+    }
+};
+
+static bool same_diffs(const std::vector<common_chat_msg_diff> & a, tool_call_id_names & a_ids,
+                       const std::vector<common_chat_msg_diff> & b, tool_call_id_names & b_ids) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        auto x = a[i];
+        auto y = b[i];
+        x.tool_call_delta.id = a_ids(x.tool_call_delta.id);
+        y.tool_call_delta.id = b_ids(y.tool_call_delta.id);
+        if (!(x == y) || x.reasoning_content_delta != y.reasoning_content_delta) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool same_msg(common_chat_msg a, tool_call_id_names & a_ids, common_chat_msg b, tool_call_id_names & b_ids) {
+    for (auto & tc : a.tool_calls) {
+        tc.id = a_ids(tc.id);
+    }
+    for (auto & tc : b.tool_calls) {
+        tc.id = b_ids(tc.id);
+    }
+    return a == b;
+}
+
+struct stream_fuzz_case {
+    std::string                                                  name;
+    std::string                                                  template_path;
+    std::vector<std::string>                                     specials;
+    std::function<void(common_chat_templates_inputs &)>          setup;
+    std::function<std::string(size_t)>                           output; // the reply at a size scale
+    size_t                                                       tool_calls = 0;
+};
+
+// Splits input into chunks of at least the next size in sizes bytes. Tokenized input is split between tokens only, as a server receives it, plain text anywhere, including inside UTF-8 sequences.
+static std::vector<common_chat_input> stream_chunks(const common_peg_tokens & specials, const std::string & text,
+                                                    const std::vector<size_t> & sizes) {
+    std::vector<common_chat_input> chunks;
+    if (specials.ids.empty()) {
+        size_t pos = 0;
+        for (size_t i = 0; pos < text.size(); ++i) {
+            const size_t n = std::min(sizes[i % sizes.size()], text.size() - pos);
+            chunks.emplace_back(text.substr(pos, n));
+            pos += n;
+        }
+        return chunks;
+    }
+    const auto tokens = fake_tokenize(specials, text);
+    size_t     i      = 0;
+    for (size_t t = 0; t < tokens.size(); ++i) {
+        std::vector<fake_token> group;
+        size_t                  bytes = 0;
+        while (t < tokens.size() && bytes < sizes[i % sizes.size()]) {
+            bytes += tokens[t].piece.size();
+            group.push_back(tokens[t++]);
+        }
+        chunks.push_back(fake_input(group));
+    }
+    return chunks;
+}
+
+static void test_incremental_stream_fuzz() {
+    LOG_DBG("%s\n", __func__);
+
+    auto repeat = [](const std::string & piece, size_t count) {
+        std::string out;
+        for (size_t i = 0; i < count; ++i) {
+            out += piece;
+        }
+        return out;
+    };
+    // UTF-8 of different lengths, and code with quotes, backslashes and newlines
+    const std::string unicode = "caf\xC3\xA9 na\xC3\xAFve \xE4\xBD\xA0\xE5\xA5\xBD \xF0\x9F\x9A\x80 ";
+    auto think = [&](size_t n) { return repeat("Let me reason about the file layout step by step, " + unicode + "then decide.\n", n); };
+    auto prose = [&](size_t n) { return repeat("Here is the plan: update the parser and keep the output identical. " + unicode + "\n", n); };
+    auto code  = [&](size_t n) { return repeat("    if (x == \"a\\\\b\") { printf(\"%s\\n\", s); } // " + unicode + "\n", n); };
+    auto json_escape = [](const std::string & s) {
+        const auto dumped = common_json(s).dump();
+        return dumped.substr(1, dumped.size() - 2);
+    };
+    const std::vector<std::string> qwen3_specials = {
+        "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+    };
+    const std::vector<std::string> gemma4_specials = {
+        "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
+        "<|tool_response>", "<tool_response|>", "<|tool>", "<tool|>", "<|\"|>", "<|think|>",
+    };
+
+    std::vector<stream_fuzz_case> cases = {
+        { "qwen3.5 thinking, content and parallel XML tool calls", "models/templates/Qwen3.5-4B.jinja", qwen3_specials,
+          [](common_chat_templates_inputs & in) {
+              in.enable_thinking     = true;
+              in.reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
+              in.parallel_tool_calls = true;
+              in.tools               = { edit_tool, get_time_tool };
+          },
+          [&](size_t n) {
+              return think(n) + "\n</think>\n\n" + prose(n) + "\n<tool_call>\n<function=edit>\n<parameter=filename>\nsrc/main.cpp\n</parameter>\n"
+                     "<parameter=oldString>\n" + code(n) + "\n</parameter>\n<parameter=newString>\n" + code(n) + "    return 0;\n"
+                     "</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=city>\nParis\n</parameter>\n"
+                     "</function>\n</tool_call>";
+          }, 2 },
+        { "qwen3.5 plain text with malformed UTF-8", "models/templates/Qwen3.5-4B.jinja", {},
+          [](common_chat_templates_inputs & in) {
+              in.enable_thinking  = true;
+              in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+          },
+          [&](size_t n) {
+              return think(n) + "bad \xFF\xFE bytes \xC3 cut \xE4\xBD\n</think>\n\n" + prose(n) + "tail \xF0\x9F\x9A and \x80 " + unicode;
+          }, 0 },
+        { "hermes JSON tool calls with escaped strings", "models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja", {},
+          [](common_chat_templates_inputs & in) {
+              in.parallel_tool_calls = true;
+              in.tools               = { edit_tool, get_time_tool };
+          },
+          [&](size_t n) {
+              return prose(n) + "<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"filename\": \"a.txt\", \"oldString\": \"" + json_escape(code(n)) +
+                     "\", \"newString\": \"" + json_escape(code(n)) + "\\u00e9 \\ud83d\\ude80" + "\"}}</tool_call>\n"
+                     "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"city\": \"Par\\u00eds\"}}</tool_call>";
+          }, 2 },
+        { "lfm2.5 pythonic tool calls", "models/templates/LFM2.5-8B-A1B.jinja", {},
+          [](common_chat_templates_inputs & in) {
+              in.reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
+              in.parallel_tool_calls = true;
+              in.tools               = { edit_tool, get_time_tool };
+          },
+          [&](size_t n) {
+              return "<think>" + think(n) + "</think>" + prose(n) + "<|tool_call_start|>[edit(filename=\"a.txt\", oldString=\"" +
+                     repeat("old line " + unicode + "\\n", n) + "\", newString=\"" + repeat("new line\\n", n) + "\"), get_time(city=\"Paris\")]<|tool_call_end|>";
+          }, 2 },
+        { "gemma 4 thought, content and tool call", "models/templates/google-gemma-4-31B-it.jinja", gemma4_specials,
+          [](common_chat_templates_inputs & in) {
+              in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+              in.tools            = { edit_tool, get_time_tool };
+          },
+          [&](size_t n) {
+              return "<|channel>thought\n" + think(n) + "<channel|>" + prose(n) + "<|tool_call>call:edit{filename:<|\"|>a.txt<|\"|>,newString:<|\"|>" +
+                     code(n) + "<|\"|>,oldString:<|\"|>" + code(n) + "<|\"|>}<tool_call|>";
+          }, 1 },
+        { "minimax m3 thinking, content and tool calls", "models/templates/MiniMax-M3.jinja", {},
+          [](common_chat_templates_inputs & in) {
+              in.enable_thinking  = true;
+              in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+              in.tools            = { edit_tool, get_time_tool };
+          },
+          [&](size_t n) {
+              return "<mm:think>" + think(n) + "</mm:think>" + prose(n) + "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"edit\">"
+                     "]<]minimax[>[<filename>a.txt]<]minimax[>[</filename>]<]minimax[>[<oldString>" + code(n) +
+                     "]<]minimax[>[</oldString>]<]minimax[>[<newString>" + code(n) + "]<]minimax[>[</newString>]<]minimax[>[</invoke>\n"
+                     "]<]minimax[>[</tool_call>";
+          }, 1 },
+    };
+
+    // 1-byte or 1-token chunks on a short reply, token-sized ones on a longer one, random 1-64 bytes on an 8K-token one
+    struct chunking {
+        const char *        name;
+        size_t              scale;
+        std::vector<size_t> sizes;
+    };
+    std::vector<size_t> random_sizes(101);
+    uint64_t            rng = 42;
+    for (auto & s : random_sizes) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        s   = 1 + static_cast<size_t>(rng >> 33) % 64;
+    }
+    const std::vector<chunking> chunkings = {
+        { "1-byte", 6, { 1 } },
+        { "3-5 bytes", 30, { 3, 4, 5, 4 } },
+        { "random 1-64 bytes", 200, random_sizes },
+    };
+
+    for (const auto & fc : cases) {
+        if (!g_template_filter.empty() && fc.template_path.find(g_template_filter) == std::string::npos) {
+            continue;
+        }
+        auto tmpls = read_templates(fc.template_path);
+        common_peg_tokens specials;
+        llama_token       id = FAKE_TEXT_TOKEN + 1;
+        for (const auto & piece : fc.specials) {
+            specials.ids.emplace(piece, id);
+            specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+            id++;
+        }
+        if (!specials.ids.empty()) {
+            common_chat_templates_set_specials(tmpls.get(), specials);
+        }
+
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user };
+        inputs.add_generation_prompt = true;
+        fc.setup(inputs);
+
+        common_chat_session_params params;
+        if (!specials.ids.empty()) {
+            params.tokenize = [&](const std::string & text) { return fake_input(fake_tokenize(specials, text)); };
+        }
+        auto reference_params        = params;
+        reference_params.incremental = false;
+
+        for (const auto & ch : chunkings) {
+            const auto text   = fc.output(ch.scale);
+            const auto chunks = stream_chunks(specials, text, ch.sizes);
+            const auto label  = fc.name + " (" + ch.name + ", " + std::to_string(text.size()) + " bytes)";
+
+            // the server streams through task_result_state, filtering tool calls for the realtime API
+            for (const bool filter_tool_calls : { false, true }) {
+                task_result_state  state(common_chat_session(tmpls.get(), nullptr, inputs, params));
+                task_result_state  ref_state(common_chat_session(tmpls.get(), nullptr, inputs, reference_params));
+                tool_call_id_names ids;
+                tool_call_id_names ref_ids;
+
+                size_t deltas = 0;
+                for (size_t i = 0; i <= chunks.size(); ++i) {
+                    const bool              last  = i == chunks.size();
+                    const common_chat_input chunk = last ? common_chat_input() : chunks[i];
+
+                    std::vector<common_chat_msg_diff> diffs;
+                    std::vector<common_chat_msg_diff> ref_diffs;
+                    const auto & msg     = state.update_chat_msg(chunk, !last, diffs, filter_tool_calls);
+                    const auto & ref_msg = ref_state.update_chat_msg(chunk, !last, ref_diffs, filter_tool_calls);
+                    deltas += state.chat_session.last_delta() ? 1 : 0;
+
+                    if (state.chat_session.msg() != ref_state.chat_session.msg() || !same_msg(msg, ids, ref_msg, ref_ids) ||
+                        !same_diffs(diffs, ids, ref_diffs, ref_ids)) {
+                        throw std::runtime_error(label + ": incremental stream differs from a parse from scratch after chunk " +
+                                                 std::to_string(i) + "\n" + common_chat_msgs_to_json_oaicompat({ msg }).dump() + "\n" +
+                                                 common_chat_msgs_to_json_oaicompat({ ref_msg }).dump());
+                    }
+                }
+                const auto & final_msg = state.chat_session.msg();
+                if (final_msg.tool_calls.size() != fc.tool_calls || final_msg.content.empty()) {
+                    throw std::runtime_error(label + ": expected " + std::to_string(fc.tool_calls) + " tool calls and content, got " +
+                                             common_chat_msgs_to_json_oaicompat({ final_msg }).dump());
+                }
+                g_stream_chunks += chunks.size();
+                g_stream_deltas += deltas;
+                LOG_INF("%s%s: %zu of %zu chunks extended an open node\n", label.c_str(), filter_tool_calls ? " filtered" : "",
+                        deltas, chunks.size());
+            }
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -10205,6 +10494,8 @@ int main(int argc, char ** argv) {
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
+        test_incremental_stream_fuzz();
+        std::cout << "\n[chat] incremental sessions: " << g_stream_deltas << " of " << g_stream_chunks << " chunks extended an open node" << '\n';
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
     return 0;

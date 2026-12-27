@@ -36,6 +36,7 @@ static void moe_cache_register_stub(const void * owner) {
 #else
 
 #include "common.cuh"
+#include "moe-sparse-down.cuh"
 #include "path-log.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
@@ -2505,6 +2506,8 @@ static int moe_resident_copy(void * opaque, ggml_tensor * dst, size_t offset, co
             ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)) != g_moe_cache_owner ||
             ggml_backend_buffer_is_host(dst->buffer) ||
             ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst->buffer)) != ggml_backend_get_device(backend)) { return 0; }
+    // a managed sparse-down bank may be channel-major: the plain upload converts it
+    if (ggml_cuda_moe_sparse_down_managed_overlap(((ggml_backend_cuda_context *)backend->context)->device, (const char *)dst->data + offset, size)) { return 0; }
     if (moe_cache_keep_prompt() && host && size) {
         auto * ctx = (ggml_backend_cuda_context *)backend->context;
         std::lock_guard<std::mutex> registry_lock(g_registry_mu);

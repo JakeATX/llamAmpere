@@ -1177,6 +1177,40 @@ static void test_disk_lookup_ram(const std::string & root) {
     CHECK(same(record, data));
 }
 
+static void test_disk_restore_full_ram_cache(const std::string & root) {
+    // A restored disk entry goes to the slot, not into the RAM entries, so a nearly full --cache-ram must not refuse it.
+    server_prompt_cache cache(16, 0);
+    cache.fit_ram = true;
+    cache.spare_max_n = 0;
+    cache.available_ram = []() { return 16 * GiB; };
+    cache.disk = make_tier(root + "/full-ram-cache", "k", 0);
+    const auto data = make_entry(41, 4096, 4 * MiB, 0);
+    CHECK(write_entry(cache.disk, data));
+
+    server_prompt other;
+    other.tokens = server_tokens(llama_tokens{1}, false);
+    CHECK(cache.alloc(other, 14 * MiB, 0) != nullptr);
+    CHECK(cache.disk_read_budget() < 4 * MiB);
+
+    // The admission check sees a disk entry only after its read, so it proves the read without a llama_context.
+    size_t n_read = 0;
+    cache.admit = [&](const server_prompt & p, uint64_t, uint64_t, bool, int32_t, common_speculative *) {
+        n_read = p.tokens.size();
+        return pc_admit::reason::spec_unsupported;
+    };
+    server_prompt prompt;
+    CHECK(cache.load(prompt, server_tokens(data.tokens, false), nullptr, nullptr, 0, nullptr));
+    CHECK(n_read == data.tokens.size());
+    CHECK(cache.states.size() == 1 && cache.size() <= cache.limit_size);
+
+    // Low free host RAM still refuses it.
+    cache.admit_refused_disk.clear();
+    cache.available_ram = []() { return 4 * GiB; };
+    n_read = 0;
+    CHECK(!cache.load(prompt, server_tokens(data.tokens, false), nullptr, nullptr, 0, nullptr));
+    CHECK(n_read == 0 && cache.disk.n_match() == 1);
+}
+
 static void test_disk_pin_hit_below_25pct(const std::string & root) {
     // GH #143: A 51K conversation on disk with a 6K pinned system+lorebook checkpoint (~11.7% < 25%)
     // must hit the disk tier for a new tab sharing that 6K prefix (both immediately and after restart!).
@@ -1638,6 +1672,7 @@ int main() {
     test_owned_spec_state(root);
     test_fit_ram(root);
     test_disk_lookup_ram(root);
+    test_disk_restore_full_ram_cache(root);
     test_disk_pin_hit_below_25pct(root);
     test_max_age_and_touch(root);
     test_media_entries(root);

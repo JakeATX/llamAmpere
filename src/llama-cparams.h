@@ -16,6 +16,7 @@ struct llama_cparams {
     uint32_t n_parallel;      // fork (ELASTICMEM): parallel slot count (0 -> n_seq_max)
     uint32_t fit_margin_free_mib = 0; // remaining single-GPU free margin from common_fit_params (0 = unset)
     int32_t  dspine_pipe_mode = -1;   // per-context LLAMA_DSPINE_PIPE override (-1 = read env, 0..2 = explicit)
+    bool     no_lsa = false;          // fork (DRAFTLSA): draft context, LSA never runs here (llama_context_params::no_lsa)
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     gdn_replay;      // DRC: ingredient-replay rollback instead of full K-snapshots (opt-in)
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots

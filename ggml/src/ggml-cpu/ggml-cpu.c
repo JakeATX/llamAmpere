@@ -33,6 +33,7 @@
 #include "m5-res.h"
 #include "m5-moe.h"
 #include "gumbel-sample.h"
+#include "hilo.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -428,6 +429,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_AIT4_U2_512] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // no CPU op yet (reference decode in ggml-ai4.h)
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT5V_U2_512] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-ait5v.h; CUDA kernels in ait5v.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT4V_U2_512] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-ait5v.h; CUDA kernels in ait5v.cu
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1741,6 +1754,9 @@ static inline void ggml_slab_dequantize_f32(enum ggml_type type, const void * da
     } else if (type == GGML_TYPE_S4G64) {
         const bool ok = ggml_s4g64_dequantize_slab(data, K, g, wbuf);
         GGML_ASSERT(ok);
+    } else if (type == GGML_TYPE_AIT5V_U2_512) {
+        const bool ok = ggml_ai4_dequantize_slab(type, data, K, g, wbuf);
+        GGML_ASSERT(ok);
     } else {
         ggml_ai4_dequantize_slab(type, data, K, g, wbuf);
     }
@@ -2007,7 +2023,7 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif35v3_mul_mat(params, dst);
         return;
     }
-    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_S4G64 || src0->type == GGML_TYPE_AI65NL) {
+    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_S4G64 || src0->type == GGML_TYPE_AI65NL || src0->type == GGML_TYPE_AIT5V_U2_512) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
     }
@@ -2840,7 +2856,7 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_cpu_aif35v3_mul_mat_id(params, dst);
         return;
     }
-    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_S4G64 || dst->src[0]->type == GGML_TYPE_AI65NL) {
+    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_S4G64 || dst->src[0]->type == GGML_TYPE_AI65NL || dst->src[0]->type == GGML_TYPE_AIT5V_U2_512) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
     }
@@ -3327,6 +3343,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_cpu_gumbel_sample_compute(params, tensor);
             } break;
+        case GGML_OP_MUL_MAT_HILO:
+        case GGML_OP_MUL_MAT_HILO_ID:
+            {
+                ggml_cpu_hilo_compute(params, tensor);
+            } break;
         case GGML_OP_LSA_PREFETCH:
             {
                 // slot-map hint for a GPU record-page body: nothing to do on the CPU
@@ -3539,6 +3560,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_M5_RES:
         case GGML_OP_M5_MOE:
         case GGML_OP_GUMBEL_SAMPLE:
+        case GGML_OP_MUL_MAT_HILO:
+        case GGML_OP_MUL_MAT_HILO_ID:
             {
                 n_tasks = n_threads;
             } break;
@@ -4151,7 +4174,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL || node->src[0]->type == GGML_TYPE_AIT5V_U2_512) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // default on, GGML_CPU_AI4_AVX2=0 off: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4194,7 +4217,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL || node->src[0]->type == GGML_TYPE_AIT5V_U2_512) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // default on, GGML_CPU_AI4_AVX2=0 off: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4354,6 +4377,11 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         cur = ggml_cpu_m5_moe_work_size(node, n_tasks);
                     } break;
+                case GGML_OP_MUL_MAT_HILO:
+                case GGML_OP_MUL_MAT_HILO_ID:
+                    {
+                        cur = ggml_cpu_hilo_work_size(node, n_tasks);
+                    } break;
                 case GGML_OP_TURBO_WHT:
                     {
                         cur = 0;  // no extra workspace needed
@@ -4444,7 +4472,8 @@ static bool ggml_moe_cache_can_fuse(
              ggml_is_aif25_v3(cgraph->nodes[node_n]->src[0]->type) ||
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI8H ||
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_S4G64 ||
-             cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL)) {
+             cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL ||
+             cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AIT5V_U2_512)) {
         return false;
     }
 

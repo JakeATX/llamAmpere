@@ -5,6 +5,7 @@
 #include "llama.h"
 #include "trie.h"
 
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -87,7 +88,6 @@ struct common_peg_ast_node {
     std::string tag;
     size_t start;
     size_t end;
-    std::string_view text;
     std::vector<common_peg_ast_id> children;
 
     bool is_partial = false;
@@ -95,29 +95,33 @@ struct common_peg_ast_node {
     // Invalid UTF-8 inside the node, in ascending order
     std::vector<common_peg_invalid_utf8> invalid_utf8;
 
+    // The bytes [start, end) of the input the node was parsed from, clamped to the input
+    std::string_view slice(std::string_view input) const;
+
     // Returns the text with every invalid run replaced by U+FFFD
-    std::string sanitized_text() const;
+    std::string sanitized_text(std::string_view input) const;
 };
 
 struct common_peg_parse_result;
 
 using common_peg_ast_visitor = std::function<void(const common_peg_ast_node & node)>;
 
+// Nodes only hold offsets into the input. The arena keeps a view of the input the nodes were parsed from, rebound by every parse entry point and every append to the parse context.
 class common_peg_ast_arena {
     std::vector<common_peg_ast_node> nodes_;
+    std::string_view                 input_view_;
   public:
     common_peg_ast_id add_node(
         const std::string & rule,
         const std::string & tag,
         size_t start,
         size_t end,
-        std::string_view text,
         std::vector<common_peg_ast_id> children,
         bool is_partial = false,
         std::vector<common_peg_invalid_utf8> invalid_utf8 = {}
     ) {
         common_peg_ast_id id = nodes_.size();
-        nodes_.push_back({id, rule, tag, start, end, text, std::move(children), is_partial, std::move(invalid_utf8)});
+        nodes_.push_back({id, rule, tag, start, end, std::move(children), is_partial, std::move(invalid_utf8)});
         return id;
     }
 
@@ -130,10 +134,26 @@ class common_peg_ast_arena {
 
     void clear() { nodes_.clear(); }
 
+    // Drops every node from count on
+    void truncate(size_t count) {
+        if (count < nodes_.size()) {
+            nodes_.resize(count);
+        }
+    }
+
+    void             bind_input(std::string_view input) { input_view_ = input; }
+    std::string_view input_view() const { return input_view_; }
+
+    std::string_view text(const common_peg_ast_node & node) const { return node.slice(input_view_); }
+    std::string_view text(common_peg_ast_id id) const { return text(get(id)); }
+
+    std::string sanitized_text(const common_peg_ast_node & node) const { return node.sanitized_text(input_view_); }
+    std::string sanitized_text(common_peg_ast_id id) const { return sanitized_text(get(id)); }
+
     void visit(common_peg_ast_id id, const common_peg_ast_visitor & visitor) const;
     void visit(const common_peg_parse_result & result, const common_peg_ast_visitor & visitor) const;
 
-    std::string dump();
+    std::string dump() const;
 };
 
 struct common_peg_parse_result {
@@ -205,6 +225,9 @@ struct common_peg_tokens {
     llama_token token_id(const std::string & text) const;
 };
 
+class common_peg_arena;
+struct common_peg_stream_memo;
+
 struct common_peg_parse_context {
     std::string input;               // [h,   e,  l,  l,  o,  _,  w,  o,  r,  l,  d]
     std::vector<llama_token> tokens; // [id, -1, -1, -1, -1, id, -1, -1, -1, -1, -1]
@@ -213,21 +236,150 @@ struct common_peg_parse_context {
 
     int parse_depth;
     std::vector<int> rule_depth; // index: rule child id
+    int rule_level = 0;          // rule frames active, summed over all rules
+
+    // set by common_peg_arena::parse_streaming while it runs
+    common_peg_stream_memo * memo = nullptr;
 
     common_peg_parse_context(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : flags(flags), parse_depth(0) {}
+        : flags(flags), parse_depth(0) { ast.bind_input(input); }
 
     common_peg_parse_context(const std::string & input, common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
-        : input(input), flags(flags), parse_depth(0) {}
+        : input(input), flags(flags), parse_depth(0) { ast.bind_input(this->input); }
 
     common_peg_parse_context(std::string input, std::vector<llama_token> tokens, common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
         : input(std::move(input)), tokens(std::move(tokens)), flags(flags), parse_depth(0) {
         GGML_ASSERT(this->tokens.empty() || this->tokens.size() == this->input.size());
+        ast.bind_input(this->input);
     }
+
+    // the arena views the input, so every copy and move rebinds it to its own input
+    common_peg_parse_context(const common_peg_parse_context & other)
+        : input(other.input), tokens(other.tokens), flags(other.flags), ast(other.ast),
+          parse_depth(other.parse_depth), rule_depth(other.rule_depth), rule_level(other.rule_level) {
+        ast.bind_input(input);
+    }
+
+    common_peg_parse_context(common_peg_parse_context && other) noexcept
+        : input(std::move(other.input)), tokens(std::move(other.tokens)), flags(other.flags), ast(std::move(other.ast)),
+          parse_depth(other.parse_depth), rule_depth(std::move(other.rule_depth)), rule_level(other.rule_level) {
+        ast.bind_input(input);
+        other.ast.bind_input(other.input);
+    }
+
+    common_peg_parse_context & operator=(const common_peg_parse_context & other) {
+        if (this != &other) {
+            input       = other.input;
+            tokens      = other.tokens;
+            flags       = other.flags;
+            ast         = other.ast;
+            parse_depth = other.parse_depth;
+            rule_depth  = other.rule_depth;
+            rule_level  = other.rule_level;
+            memo        = nullptr;
+            ast.bind_input(input);
+        }
+        return *this;
+    }
+
+    common_peg_parse_context & operator=(common_peg_parse_context && other) noexcept {
+        if (this != &other) {
+            input       = std::move(other.input);
+            tokens      = std::move(other.tokens);
+            flags       = other.flags;
+            ast         = std::move(other.ast);
+            parse_depth = other.parse_depth;
+            rule_depth  = std::move(other.rule_depth);
+            rule_level  = other.rule_level;
+            memo        = nullptr;
+            ast.bind_input(input);
+            other.ast.bind_input(other.input);
+        }
+        return *this;
+    }
+
+    // Appends to the input. Tokens must cover the text byte for byte, or be empty when the context has no tokens.
+    void append_input(std::string_view text, const std::vector<llama_token> & text_tokens = {});
 
     bool is_lenient() const { return flags & COMMON_PEG_PARSE_FLAG_LENIENT; }
     bool is_debug() const { return flags & COMMON_PEG_PARSE_FLAG_DEBUG; }
     bool is_complete() const { return flags & COMMON_PEG_PARSE_FLAG_COMPLETE; }
+};
+
+// Key of a memoized parse: a parser at a start position
+struct common_peg_memo_key {
+    common_peg_parser_id parser_id;
+    size_t               start_pos;
+
+    bool operator==(const common_peg_memo_key & other) const {
+        return parser_id == other.parser_id && start_pos == other.start_pos;
+    }
+};
+
+struct common_peg_memo_key_hash {
+    size_t operator()(const common_peg_memo_key & key) const;
+};
+
+// What a streaming parse keeps from the parts of the input that more input can no longer change
+struct common_peg_memo_entry {
+    enum kind_type : uint8_t {
+        SCAN,   // leaf scan (until, string, unbounded chars): resume at finalized_pos
+        REPEAT, // repetition: the finalized iterations
+        RESULT, // a rule, choice, sequence or tag whose result no longer depends on the end of the input
+    };
+
+    kind_type kind = SCAN;
+
+    // SCAN and REPEAT
+    size_t finalized_pos = 0;
+    int    match_count   = 0;
+
+    // SCAN with done set, and RESULT
+    bool                        done = false;
+    common_peg_parse_result_type type = COMMON_PEG_PARSE_RESULT_FAIL;
+    size_t                      end  = 0;
+
+    // REPEAT and RESULT: rule frames the parse nested, to keep the recursion limit exact on reuse
+    int rule_height = 0;
+
+    std::vector<common_peg_ast_id>       nodes;
+    std::vector<common_peg_invalid_utf8> invalid_utf8;
+};
+
+// State of an incremental parse over an input that only grows, see common_peg_arena::parse_streaming.
+// Results are reused only when their parse never looked at the end of the input (an EOF probe), so reusing them gives the same result and AST a parse from scratch gives.
+struct common_peg_stream_memo {
+    static constexpr size_t MAX_MEMO_ENTRIES     = 8192;
+    static constexpr size_t MAX_PINNED_AST_NODES = 65536;
+    static constexpr size_t MIN_MEMO_SPAN        = 32; // bytes a result or a scan must cover to be kept
+    static constexpr int    MIN_REPEAT_DELTA     = 4;  // iterations a repetition checkpoint must gain to be rewritten
+
+    std::unordered_map<common_peg_memo_key, common_peg_memo_entry, common_peg_memo_key_hash> entries;
+
+    // nodes below this count are referenced by entries and survive between parses
+    size_t pinned_ast_count = 0;
+
+    // parses whose result could change when more input is appended, in the last parse
+    size_t eof_probes = 0;
+
+    // the highest rule_level reached since the innermost memoized parse started
+    int level_watermark = 0;
+
+    // the open leaf scan that ended the last parse waiting for more input
+    common_peg_parser_id tail_parser_id     = COMMON_PEG_INVALID_PARSER_ID;
+    size_t               tail_start_pos     = 0;
+    size_t               tail_end           = 0;
+    size_t               tail_invalid_count = 0;
+
+    // what the entries were built from
+    const common_peg_arena * arena      = nullptr;
+    common_peg_parse_flags   flags      = COMMON_PEG_PARSE_FLAG_NONE;
+    size_t                   input_size = 0;
+
+    void reset();
+
+    void clear_tail() { tail_parser_id = COMMON_PEG_INVALID_PARSER_ID; }
+    bool has_tail() const { return tail_parser_id != COMMON_PEG_INVALID_PARSER_ID; }
 };
 
 class common_peg_arena;
@@ -397,6 +549,13 @@ class common_peg_arena {
 
     common_peg_parse_result parse(common_peg_parse_context & ctx, size_t start = 0) const;
     common_peg_parse_result parse(common_peg_parser_id id, common_peg_parse_context & ctx, size_t start) const;
+
+    // Parses the whole input from the root, reusing what memo kept from earlier parses of a prefix of the input.
+    // The input of ctx may only grow between calls with the same memo, and ctx keeps the AST nodes memo references.
+    common_peg_parse_result parse_streaming(common_peg_parse_context & ctx, common_peg_stream_memo & memo) const;
+
+    // When the last parse_streaming ended in one open leaf scan and nothing else looked at the end of the input, continues only that scan over the appended input. Returns true with the new end of the parse if the scan is still open and is still the only thing that looked at the end, so a full parse would give the same AST with the open nodes extended to new_end. Returns false when the caller must call parse_streaming.
+    bool try_extend_tail(common_peg_parse_context & ctx, common_peg_stream_memo & memo, size_t & new_end) const;
 
     void resolve_refs();
 

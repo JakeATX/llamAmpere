@@ -120,6 +120,15 @@ struct kv_tier_tensor {
     uint32_t               reset_launched     = 0;       // R5-B2: exact count of queued stage_reset kernels (armed OR unarmed!)
     uint32_t               assign_launched    = 0;       // R5-B2: exact count of queued assign_clock kernels
     bool                   mirror_valid       = false;
+    // Predictive look-ahead prefetch (GGML_OP_LSA_PREFETCH) per-layer scratch & event state
+    int32_t              * j3_desc[GGML_LSA_PREFETCH_SOURCES]{};
+    size_t                 j3_desc_cap[GGML_LSA_PREFETCH_SOURCES]{};
+    float                * j3_units[GGML_LSA_PREFETCH_SOURCES]{};
+    size_t                 j3_units_cap[GGML_LSA_PREFETCH_SOURCES]{};
+    bool                   j3_issued[GGML_LSA_PREFETCH_SOURCES]{};
+    cudaEvent_t            pf_done_ev         = nullptr;
+    bool                   pf_pending         = false;
+    const ggml_backend_cuda_context * pf_owner_ctx = nullptr;
 };
 
 struct kv_tier_buffer {
@@ -152,6 +161,11 @@ struct kv_tier_buffer {
     int32_t              * ahead_host_dev       = nullptr;
     size_t                 ahead_host_bytes     = 0;
 
+    // Mapped pinned host mirror for per-layer prefetch counters [n_layers * 4] (zero-sync get_stats)
+    uint64_t             * pf_stats_host        = nullptr;
+    uint64_t             * pf_stats_dev         = nullptr;
+    size_t                 pf_stats_host_bytes  = 0;
+
     // Lazy Stage 2/3 single coalesced GPU metadata pool + shared staging buffer (0 bytes in Stage 1)
     char                 * meta_pool            = nullptr;
     size_t                 meta_pool_bytes      = 0;
@@ -159,14 +173,18 @@ struct kv_tier_buffer {
     char                 * stage_buf2           = nullptr;
     size_t                 stage_buf_bytes      = 0;
 
-    // Low-priority non-blocking D2H evacuation stream & event-ordered async staging stream (created lazily at Stage 2)
+    // Low-priority non-blocking D2H evacuation stream, async staging stream, & predictive prefetch stream
     cudaStream_t           copy_stream          = nullptr;
     cudaStream_t           stage_stream         = nullptr;
+    cudaStream_t           pf_stream            = nullptr;
     cudaEvent_t            prep_ready_ev        = nullptr;
     cudaEvent_t            stage_done_ev        = nullptr;
+    cudaEvent_t            pf_fork_ev           = nullptr;
     // R4-B1: Protect pending staging/ahead ownership per buffer and scope strictly to owning CUDA context!
     std::mutex             stage_mtx;
+    std::mutex             pf_mtx;
     bool                   stage_pending        = false;
+    bool                   pf_ever_issued       = false;
     const ggml_backend_cuda_context * stage_owner_ctx = nullptr;
     int32_t                ahead_layer          = -1;
     const ggml_backend_cuda_context * ahead_owner_ctx = nullptr;
@@ -267,6 +285,7 @@ static void kv_tier_record_launch(
 }
 
 static std::atomic<uint64_t> g_kv_tier_gen{0};
+static std::atomic<uint64_t> g_kv_tier_pf_gen{0};
 static std::atomic<uint32_t> g_kv_tier_active_buffers{0};
 static std::atomic<uint32_t> g_kv_tier_score_sink_count{0};
 
@@ -566,6 +585,9 @@ static __global__ void kv_tier_shrink_slots_kernel(
         m.ref[s]   = 0;
         if (tm.imp16) {
             tm.imp16[s] = 0u;
+        }
+        if (tm.pf_slot_epoch) {
+            tm.pf_slot_epoch[s] = 0u;
         }
     }
 }
@@ -924,17 +946,26 @@ static __device__ __forceinline__ uint16_t kv_tier_score_for_unit(
     return 0u;
 }
 
-// Common device mark helper: atomic imp16 EMA on hits, race-free 2-hit admission filter on misses.
+// Common device mark helper: atomic imp16 EMA on hits, race-free 2-hit admission filter on misses,
+// and exact look-ahead prefetch hit accounting (pf_slot_epoch) + prev_unit tracking.
 static __device__ __forceinline__ void kv_tier_mark_one_unit(
         const ggml_cuda_tiered_map & tm, int u, uint32_t epoch, uint16_t score_q,
         bool use_admit, uint32_t admit_win) {
     const auto & m = tm.base;
+    if (tm.prev_unit != nullptr) {
+        tm.prev_unit[u] = epoch;
+    }
     const int slot = atomicCAS(m.table + u, -1, -2);
     if (slot >= 0) {
         // Hit in VRAM! Note: in Stage 2 in-place mode, tail records have slot >= m.slots (pinned VMM).
         if (uint32_t(slot) < m.slots) {
             atomicExch(m.stamp + slot, epoch);
             atomicExch(m.ref + slot, 1);
+            if (tm.pf_slot_epoch != nullptr &&
+                atomicCAS(tm.pf_slot_epoch + slot, epoch, 0u) == epoch &&
+                tm.pf_stats != nullptr) {
+                atomicAdd(reinterpret_cast<unsigned long long *>(tm.pf_stats + 2), 1ULL);
+            }
             if (tm.imp16 != nullptr) {
                 kv_tier_atomic_ema_imp(tm.imp16 + slot, score_q);
             }
@@ -1085,16 +1116,27 @@ static __global__ void kv_tier_begin_epoch_kernel(const ggml_cuda_tiered_map * d
         m.ctl[2] = 0u; // queued misses
         m.ctl[3] = 1u; // active flag (for QSA kernels)
         m.ctl[4] = 0u; // assigned count
+        if (tm.pf_stats != nullptr) {
+            tm.pf_stats[3] += 1ULL; // own_resolves
+        }
     }
     __syncthreads();
     if (wrapped) {
         for (uint32_t s = threadIdx.x; s < m.slots; s += blockDim.x) {
             m.stamp[s] = 0u;
+            if (tm.pf_slot_epoch != nullptr) {
+                tm.pf_slot_epoch[s] = 0u;
+            }
         }
+        const uint32_t total_units = m.records * (m.group / m.cells);
         if (tm.seen_unit != nullptr) {
-            const uint32_t total_units = m.records * (m.group / m.cells);
             for (uint32_t u = threadIdx.x; u < total_units; u += blockDim.x) {
                 tm.seen_unit[u] = 0u;
+            }
+        }
+        if (tm.prev_unit != nullptr) {
+            for (uint32_t u = threadIdx.x; u < total_units; u += blockDim.x) {
+                tm.prev_unit[u] = 0u;
             }
         }
     }
@@ -1388,6 +1430,12 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
         if (threadIdx.x == 0) {
             m.ctl[4] = 0u;
             m.ctl[2] = 0u;
+            if (tm.pf_stats != nullptr && tm.pf_stats_host != nullptr) {
+                tm.pf_stats_host[0] = tm.pf_stats[0];
+                tm.pf_stats_host[1] = tm.pf_stats[1];
+                tm.pf_stats_host[2] = tm.pf_stats[2];
+                tm.pf_stats_host[3] = tm.pf_stats[3];
+            }
         }
         kv_tier_publish_ahead_mirror_impl(tm);
         return;
@@ -1450,6 +1498,9 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
                     m.ref[s]          = 1;
                     m.miss_slot[item] = int(s);
                     m.table[unit]     = int(s);
+                    if (tm.pf_slot_epoch != nullptr) {
+                        tm.pf_slot_epoch[s] = 0u;
+                    }
                     if (tm.imp16 != nullptr) {
                         const uint32_t sc = (tm.unit_imp != nullptr && tm.unit_imp[unit] > 0u)
                                 ? uint32_t(tm.unit_imp[unit]) : 16384u;
@@ -1484,9 +1535,265 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
         auto * c = reinterpret_cast<unsigned long long *>(m.ctl + 8);
         c[0] += got;
         c[2] += 1ULL;
+        if (tm.pf_stats != nullptr && tm.pf_stats_host != nullptr) {
+            tm.pf_stats_host[0] = tm.pf_stats[0];
+            tm.pf_stats_host[1] = tm.pf_stats[1];
+            tm.pf_stats_host[2] = tm.pf_stats[2];
+            tm.pf_stats_host[3] = tm.pf_stats[3];
+        }
     }
     // R5-H4 + R5-B2: Publish filtered staged list to zero-copy mapped host mirror & bump assign_done!
     kv_tier_publish_ahead_mirror_impl(tm);
+}
+
+// ============================================================================
+// Predictive Look-Ahead KV Fetch-Ahead Kernels (GGML_OP_LSA_PREFETCH, Stage 3)
+// ============================================================================
+
+static __global__ void kv_tier_j3_begin_kernel(const ggml_cuda_tiered_map * d_tm) {
+    const ggml_cuda_tiered_map tm = *d_tm;
+    tm.base.ctl[2] = 0u;
+    tm.base.ctl[4] = 0u;
+    if (tm.pf_stats != nullptr) {
+        tm.pf_stats[0] += 1ULL; // pf_calls
+    }
+}
+
+// Unified look-ahead mark kernel for BOTH 16-cell scalar 4/4 strips and 128-cell record pages.
+// Runs on b->pf_stream between own resolves of the target layer; skips records sealed in this ubatch.
+static __global__ void kv_tier_j3_mark_kernel(
+        const ggml_cuda_tiered_map * d_tm, const int32_t * desc,
+        const float * units, int64_t nunits, int nrows, int pred_unit_cells,
+        int use_prev, uint32_t limit) {
+    const ggml_cuda_tiered_map tm = *d_tm;
+    const auto & m = tm.base;
+    const int P = int(m.group / m.cells);
+    const int idx = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int g   = idx / P;
+    const int sl  = idx % P;
+    const int S   = desc[GGML_SJKVARN_DESC_S];
+    const int G   = desc[GGML_SJKVARN_DESC_G];
+    if (G != int(m.group) || g >= (desc[GGML_SJKVARN_DESC_B_OLD] - S) / G) {
+        return;
+    }
+    bool live = false;
+    if (units != nullptr && nunits > 0 && nrows > 0 && pred_unit_cells > 0) {
+        const int64_t c0 = int64_t(S) + int64_t(g) * G + int64_t(sl) * int(m.cells);
+        const int64_t u0 = c0 / pred_unit_cells;
+        const int64_t u1 = min(nunits - 1, (c0 + int(m.cells) - 1) / pred_unit_cells);
+        for (int r = 0; r < nrows && !live; ++r) {
+            const float * row = units + int64_t(r) * nunits;
+            for (int64_t u = u0; u <= u1; ++u) {
+                if (row[u] > 0.5f) {
+                    live = true;
+                    break;
+                }
+            }
+        }
+    }
+    const int record = desc[GGML_SJKVARN_DESC_TABLE] ? desc[GGML_SJKVARN_DESC_N_ENTRIES + g] : g;
+    if (record < 0 || uint32_t(record) >= m.records) {
+        return;
+    }
+    const int unit_id = record * P + sl;
+    const uint32_t own_ep = m.ctl[0];
+    const bool prev_live = (use_prev != 0) && (tm.prev_unit != nullptr) &&
+                           (own_ep != 0u) && (tm.prev_unit[unit_id] == own_ep);
+    if (!live && !prev_live) {
+        return;
+    }
+    uint32_t pf_ep = own_ep + 1u;
+    if (pf_ep == 0u) {
+        pf_ep = 1u;
+    }
+    int cur = m.table[unit_id];
+    for (;;) {
+        if (cur >= 0) {
+            if (uint32_t(cur) < m.slots) {
+                atomicExch(m.stamp + cur, pf_ep);
+                atomicExch(m.ref + cur, 1);
+            }
+            return;
+        }
+        if (cur == -2) {
+            return;
+        }
+        // Claim either -1 or a stale -3-k stage entry from the target's prior resolve.
+        const int old = atomicCAS(m.table + unit_id, cur, -2);
+        if (old == cur) {
+            break;
+        }
+        cur = old;
+    }
+    const uint32_t miss = atomicAdd(m.ctl + 2, 1u);
+    if (miss < limit) {
+        m.miss_page[miss] = unit_id;
+    } else {
+        m.table[unit_id] = -1;
+    }
+}
+
+static __device__ __forceinline__ bool kv_tier_j3_victim_ok(
+        const ggml_cuda_tiered_map & tm, uint32_t slot, uint32_t own_ep, uint32_t pf_ep, int protect_prev) {
+    const auto & m = tm.base;
+    const int tag = m.tags[slot];
+    if (tag < 0) {
+        return true;
+    }
+    if (uint32_t(tag) < tm.sink_units) {
+        return false;
+    }
+    const uint32_t st = m.stamp[slot];
+    if (st == pf_ep) {
+        return false; // never evict a slot already touched/prefetched for the upcoming resolve
+    }
+    if (protect_prev != 0) {
+        const uint32_t win = max(1u, m.protect);
+        if (own_ep != 0u && st <= own_ep && (own_ep - st) < win) {
+            return false; // GGML_LSA_PREFETCH_PROTECT_PREV: keep prior own-pick slots intact
+        }
+    } else if (m.protect > 1u && own_ep != 0u && st <= own_ep && (own_ep - st) + 1u < m.protect) {
+        return false;
+    }
+    return true;
+}
+
+// Prefetch CLOCK assignment kernel on b->pf_stream: assigns hot VRAM slots to predicted misses
+// without touching own-resolve epoch or staging, and tags assigned slots with pf_slot_epoch = pf_ep.
+static __global__ void kv_tier_j3_assign_kernel(const ggml_cuda_tiered_map * d_tm, int protect_prev) {
+    const ggml_cuda_tiered_map tm = *d_tm;
+    const auto & m = tm.base;
+    __shared__ uint32_t own_ep, pf_ep, assigned, hand, nmiss, any_ok, keep_going;
+    if (threadIdx.x == 0) {
+        own_ep     = m.ctl[0];
+        pf_ep      = (own_ep + 1u == 0u) ? 1u : (own_ep + 1u);
+        assigned   = 0u;
+        hand       = m.ctl[1];
+        nmiss      = min(m.ctl[2], m.slots);
+        any_ok     = 0u;
+        keep_going = (nmiss > 0u && m.slots > 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (keep_going == 0u) {
+        if (threadIdx.x == 0) {
+            m.ctl[4] = 0u;
+            m.ctl[2] = 0u;
+            if (tm.pf_stats != nullptr && tm.pf_stats_host != nullptr) {
+                tm.pf_stats_host[0] = tm.pf_stats[0];
+                tm.pf_stats_host[1] = tm.pf_stats[1];
+                tm.pf_stats_host[2] = tm.pf_stats[2];
+                tm.pf_stats_host[3] = tm.pf_stats[3];
+                __threadfence_system();
+            }
+        }
+        return;
+    }
+
+    const uint32_t K_req = max(1u, min(tm.imp_lookahead, 8u));
+    const uint32_t K_eff = (m.slots >= K_req) ? K_req : 1u;
+    const uint32_t lanes = max(1u, min(uint32_t(blockDim.x), m.slots / K_eff));
+    const uint32_t step  = lanes * K_eff;
+    uint32_t scanned     = 0u;
+    const uint32_t max_scan = 4u * m.slots + step;
+
+    while (keep_going != 0u) {
+        int      best_slot  = -1;
+        uint32_t best_score = 0xFFFFFFFFu;
+        bool     saw_ok     = false;
+
+        if (threadIdx.x < lanes) {
+            const uint32_t win_base = hand + scanned + threadIdx.x * K_eff;
+            for (uint32_t j = 0; j < K_eff; ++j) {
+                const uint32_t s = (win_base + j) % m.slots;
+                if (!kv_tier_j3_victim_ok(tm, s, own_ep, pf_ep, protect_prev)) {
+                    continue;
+                }
+                saw_ok = true;
+                if (m.tags[s] < 0) {
+                    best_slot  = int(s);
+                    best_score = 0u;
+                    break;
+                }
+                if (m.ref[s] != 0) {
+                    m.ref[s] = 0;
+                    if (tm.imp16 != nullptr) {
+                        tm.imp16[s] = (tm.imp16[s] * 7u) >> 3;
+                    }
+                    continue;
+                }
+                const uint32_t sc = 1u + (tm.imp16 != nullptr ? tm.imp16[s] : 0u);
+                if (sc < best_score) {
+                    best_score = sc;
+                    best_slot  = int(s);
+                }
+            }
+            if (saw_ok) {
+                atomicOr(&any_ok, 1u);
+            }
+            if (best_slot >= 0) {
+                const uint32_t item = atomicAdd(&assigned, 1u);
+                if (item < nmiss) {
+                    const uint32_t s   = uint32_t(best_slot);
+                    const int      old = m.tags[s];
+                    if (old >= 0) {
+                        m.table[old] = -1;
+                    } else {
+                        atomicAdd(m.ctl + 5, 1u);
+                    }
+                    const int unit = m.miss_page[item];
+                    m.tags[s]         = unit;
+                    m.stamp[s]        = pf_ep;
+                    m.ref[s]          = 1;
+                    m.miss_slot[item] = int(s);
+                    m.table[unit]     = int(s);
+                    if (tm.pf_slot_epoch != nullptr) {
+                        tm.pf_slot_epoch[s] = pf_ep;
+                    }
+                    if (tm.imp16 != nullptr) {
+                        const uint32_t sc = (tm.unit_imp != nullptr && tm.unit_imp[unit] > 0u)
+                                ? uint32_t(tm.unit_imp[unit]) : 16384u;
+                        tm.imp16[s] = sc;
+                    }
+                }
+            }
+        }
+        const uint32_t prev_lap = scanned / m.slots;
+        scanned += step;
+        const bool lap_done = (scanned / m.slots != prev_lap);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const bool dry = lap_done && (any_ok == 0u);
+            if (lap_done) {
+                any_ok = 0u;
+            }
+            keep_going = (!dry && assigned < nmiss && scanned < max_scan) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t got = min(assigned, nmiss);
+    for (uint32_t i = got + threadIdx.x; i < nmiss; i += blockDim.x) {
+        const int u = m.miss_page[i];
+        if (u >= 0) {
+            m.table[u] = -1;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        m.ctl[1] = (hand + scanned) % m.slots;
+        m.ctl[4] = got;
+        m.ctl[2] = 0u;
+        if (tm.pf_stats != nullptr) {
+            tm.pf_stats[1] += uint64_t(got); // pf_assigned
+            if (tm.pf_stats_host != nullptr) {
+                tm.pf_stats_host[0] = tm.pf_stats[0];
+                tm.pf_stats_host[1] = tm.pf_stats[1];
+                tm.pf_stats_host[2] = tm.pf_stats[2];
+                tm.pf_stats_host[3] = tm.pf_stats[3];
+                __threadfence_system();
+            }
+        }
+    }
 }
 
 static __global__ void kv_tier_copy_assigned_kernel(const ggml_cuda_tiered_map * d_tm) {
@@ -1782,6 +2089,9 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
     char * stage_ctl  = take(stage_units > 0 ? KV_TIER_STAGE_CTL_WORDS * sizeof(uint32_t) : 0);
     char * snap_gen   = take(stage_units > 0 ? size_t(stage_units) * sizeof(uint32_t) : 0);
     char * stage_hit  = take(stage_units > 0 ? size_t(stage_units) * sizeof(uint32_t) : 0);
+    char * pf_slot_ep = take(size_t(slots) * sizeof(uint32_t));
+    char * prev_unit  = take(total_units * sizeof(uint32_t));
+    char * pf_stats   = take(4u * sizeof(uint64_t));
     char * dmap       = take(sizeof(ggml_cuda_tiered_map));
 
     if (base) {
@@ -1821,6 +2131,10 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
         tm.ahead_mirror_dev  = nullptr;
         tm.ahead_applied_dev = nullptr;
         tm.ahead_ctl_dev     = nullptr;
+        tm.pf_slot_epoch     = reinterpret_cast<uint32_t *>(pf_slot_ep);
+        tm.prev_unit         = reinterpret_cast<uint32_t *>(prev_unit);
+        tm.pf_stats          = reinterpret_cast<uint64_t *>(pf_stats);
+        tm.pf_stats_host     = nullptr;
         e->logical_unit_imp       = reinterpret_cast<uint16_t *>(log_imp);
         e->logical_pool_cell      = pool_cap > 0 ? reinterpret_cast<int32_t *>(pool_cell) : nullptr;
         e->logical_pool_mask      = pool_cap > 0 ? reinterpret_cast<uint32_t *>(pool_mask) : nullptr;
@@ -1845,6 +2159,11 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         CUDA_CHECK(cudaStreamDestroy(b->stage_stream));
         b->stage_stream = nullptr;
     }
+    if (b->pf_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(b->pf_stream));
+        CUDA_CHECK(cudaStreamDestroy(b->pf_stream));
+        b->pf_stream = nullptr;
+    }
     if (b->prep_ready_ev != nullptr) {
         CUDA_CHECK(cudaEventDestroy(b->prep_ready_ev));
         b->prep_ready_ev = nullptr;
@@ -1853,12 +2172,39 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         CUDA_CHECK(cudaEventDestroy(b->stage_done_ev));
         b->stage_done_ev = nullptr;
     }
+    if (b->pf_fork_ev != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(b->pf_fork_ev));
+        b->pf_fork_ev = nullptr;
+    }
     {
         std::lock_guard<std::mutex> slock(b->stage_mtx);
         b->stage_pending   = false;
         b->stage_owner_ctx = nullptr;
         b->ahead_layer     = -1;
         b->ahead_owner_ctx = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> plock(b->pf_mtx);
+        b->pf_ever_issued = false;
+    }
+    if (b->pf_stats_host != nullptr) {
+        uint64_t tot_calls = 0, tot_assigned = 0, tot_hits = 0, tot_own = 0;
+        for (size_t li = 0; li < b->tensors.size(); ++li) {
+            tot_calls    += b->pf_stats_host[li * 4u + 0u];
+            tot_assigned += b->pf_stats_host[li * 4u + 1u];
+            tot_hits     += b->pf_stats_host[li * 4u + 2u];
+            tot_own      += b->pf_stats_host[li * 4u + 3u];
+        }
+        if (tot_calls > 0) {
+            GGML_LOG_WARN("[KV-TIER] LSA prefetch summary (dev=%d, layers=%zu): calls=%llu assigned=%llu hits=%llu own_resolves=%llu\n",
+                    b->device, b->tensors.size(),
+                    (unsigned long long) tot_calls, (unsigned long long) tot_assigned,
+                    (unsigned long long) tot_hits, (unsigned long long) tot_own);
+        }
+        CUDA_CHECK(cudaFreeHost(b->pf_stats_host));
+        b->pf_stats_host       = nullptr;
+        b->pf_stats_dev        = nullptr;
+        b->pf_stats_host_bytes = 0;
     }
     if (b->ahead_host_buf != nullptr) {
         CUDA_CHECK(cudaFreeHost(b->ahead_host_buf));
@@ -1912,6 +2258,25 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         e->reset_launched           = 0;
         e->assign_launched          = 0;
         e->mirror_valid             = false;
+        for (int s = 0; s < GGML_LSA_PREFETCH_SOURCES; ++s) {
+            if (e->j3_desc[s] != nullptr) {
+                CUDA_CHECK(cudaFree(e->j3_desc[s]));
+                e->j3_desc[s] = nullptr;
+            }
+            e->j3_desc_cap[s] = 0;
+            if (e->j3_units[s] != nullptr) {
+                CUDA_CHECK(cudaFree(e->j3_units[s]));
+                e->j3_units[s] = nullptr;
+            }
+            e->j3_units_cap[s] = 0;
+            e->j3_issued[s]    = false;
+        }
+        if (e->pf_done_ev != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(e->pf_done_ev));
+            e->pf_done_ev = nullptr;
+        }
+        e->pf_pending   = false;
+        e->pf_owner_ctx = nullptr;
         if (!preserve_head_pages) {
             e->head_pages = 0;
         }
@@ -2194,6 +2559,9 @@ static void kv_tier_sync_and_disarm_all(kv_tier_buffer * b, kv_tier_tensor * e) 
     if (b->stage_stream != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(b->stage_stream));
     }
+    if (b->pf_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(b->pf_stream));
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
     {
         std::lock_guard<std::mutex> slock(b->stage_mtx);
@@ -2201,6 +2569,16 @@ static void kv_tier_sync_and_disarm_all(kv_tier_buffer * b, kv_tier_tensor * e) 
         b->stage_owner_ctx = nullptr;
         b->ahead_layer     = -1;
         b->ahead_owner_ctx = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> plock(b->pf_mtx);
+        for (auto & t : b->tensors) {
+            t->pf_pending   = false;
+            t->pf_owner_ctx = nullptr;
+            for (int s = 0; s < GGML_LSA_PREFETCH_SOURCES; ++s) {
+                t->j3_issued[s] = false;
+            }
+        }
     }
     for (auto & t : b->tensors) {
         if (t->ahead_ctl_host != nullptr) {
@@ -2530,7 +2908,7 @@ static bool kv_tier_detect_linux_headless() {
 static bool kv_tier_compute_default_hard_reserve(int device, int physical, size_t & reserve_out, size_t & free_out) {
     ggml_cuda_set_device(device);
     size_t dfree = 0, dtotal = 0;
-    if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess || dtotal == 0) {
+    if (ggml_cuda_mem_get_info_capped(&dfree, &dtotal) != cudaSuccess || dtotal == 0) {
         (void) cudaGetLastError();
         reserve_out = 0;
         free_out    = 0;
@@ -2618,6 +2996,26 @@ static ggml_backend_buffer_t kv_tier_buft_alloc(ggml_backend_buffer_type_t buft,
         GGML_LOG_ERROR("%s: [KV-TIER] boot VMM allocation rejected (fail-closed: cudaMemGetInfo failed on device %d)\n",
                 __func__, t->device);
         return nullptr;
+    }
+    // Tight-card Stage 1 boot calibration: when the desktop / weights already occupy most of VRAM on a small card
+    // (dfree < nominal 1,024 MiB reserve + small initial VMM prefix), calibrate the boot reserve smoothly (matching
+    // llama_kv_tier_calibrate_triggers) unless the user explicitly pinned LLAMA_KV_TIER_RESERVE_MIB; attach() and
+    // post-load baseline reconciliation immediately sync the authoritative runtime reserve right after alloc.
+    if (boot_map_bytes > 0 && has_first && std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr &&
+        (dfree < b->hard_reserve_bytes || (dfree - b->hard_reserve_bytes) < boot_map_bytes)) {
+        constexpr size_t k_boot_min_res = size_t(128) << 20;
+        constexpr size_t k_boot_cap_res = size_t(320) << 20;
+        if (dfree >= boot_map_bytes + k_boot_min_res) {
+            const size_t cal_res = std::min(b->hard_reserve_bytes, std::min(k_boot_cap_res, dfree - boot_map_bytes));
+            GGML_LOG_INFO("%s: [KV-TIER] tight-VRAM boot calibration on dev %d: boot reserve %.1f -> %.1f MiB "
+                    "(free=%.1f MiB, boot_map=%.1f MiB)\n",
+                    __func__, t->device,
+                    double(b->hard_reserve_bytes) / (1024.0 * 1024.0),
+                    double(cal_res) / (1024.0 * 1024.0),
+                    double(dfree) / (1024.0 * 1024.0),
+                    double(boot_map_bytes) / (1024.0 * 1024.0));
+            b->hard_reserve_bytes = cal_res;
+        }
     }
     if (boot_map_bytes > 0 &&
         (dfree < b->hard_reserve_bytes || (dfree - b->hard_reserve_bytes) < boot_map_bytes)) {
@@ -2998,9 +3396,33 @@ static void kv_tier_launch_staged_copy(
     kv_tier_copy_staged_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
 }
 
+static void kv_tier_pf_join_locked(cudaStream_t stream, kv_tier_tensor * e, const ggml_backend_cuda_context * ctx) {
+    if (!e || !e->pf_pending || !e->pf_done_ev) {
+        return;
+    }
+    if (ctx != nullptr && e->pf_owner_ctx != nullptr && e->pf_owner_ctx != ctx) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(stream, e->pf_done_ev, 0));
+    e->pf_pending   = false;
+    e->pf_owner_ctx = nullptr;
+    for (int s = 0; s < GGML_LSA_PREFETCH_SOURCES; ++s) {
+        e->j3_issued[s] = false;
+    }
+}
+
 void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor * body) {
     auto * b = kv_tier_buf_from_tensor(body);
-    if (!b || !b->stage_done_ev) {
+    auto * e = kv_tier_entry(body);
+    if (!b) {
+        return;
+    }
+    // Predictive look-ahead prefetch join MUST run even during CUDA graph capture to form a valid fork-join DAG!
+    if (e && e->pf_done_ev) {
+        std::lock_guard<std::mutex> plock(b->pf_mtx);
+        kv_tier_pf_join_locked(ctx.stream(), e, &ctx);
+    }
+    if (!b->stage_done_ev) {
         return;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -3023,6 +3445,11 @@ void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tenso
     auto * b = kv_tier_buf_from_tensor(body);
     if (!e || !b || !e->device_map) {
         return; // Stage 1: immediate host no-op
+    }
+    // Wait for any in-flight look-ahead prefetch on this layer before modifying its hot slots/meta!
+    if (e->use_device_map && e->pf_done_ev) {
+        std::lock_guard<std::mutex> plock(b->pf_mtx);
+        kv_tier_pf_join_locked(ctx.stream(), e, &ctx);
     }
     const auto * desc = body->src[2];
     const int max_records = ggml_get_op_params_i32(body, 5);
@@ -3297,7 +3724,7 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
 // requiring EVERY previously queued reset (armed OR unarmed) and assign_clock to have completed on GPU
 // before touching ahead_applied_host or arming ahead_ctl_host[0]!
 static void kv_tier_issue_ahead(ggml_backend_cuda_context & ctx, kv_tier_buffer * b, kv_tier_tensor * next) {
-    if (!b || !next || !next->use_device_map || !next->mirror_valid ||
+    if (!b || !next || !next->use_device_map || !next->mirror_valid || b->pf_ever_issued ||
         b->stage != GGML_KV_TIER_STAGE3_HYBRID || !b->stage_buf2 ||
         !b->stage_stream || !b->prep_ready_ev || !b->stage_done_ev ||
         !next->ahead_mirror_host || !next->ahead_applied_host || !next->ahead_ctl_host ||
@@ -3414,6 +3841,13 @@ void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx) {
     for (auto * b : g_kv_tier_buffers) {
         if (!b || b->device != ctx.device) {
             continue;
+        }
+        // Join any unconsumed predictive prefetch from a prior aborted graph on this context
+        {
+            std::lock_guard<std::mutex> plock(b->pf_mtx);
+            for (auto & t : b->tensors) {
+                kv_tier_pf_join_locked(ctx.stream(), t.get(), &ctx);
+            }
         }
         // R4-B1: ONLY touch buffers whose pending work belongs to THIS calling CUDA context!
         std::lock_guard<std::mutex> slock(b->stage_mtx);
@@ -3808,6 +4242,15 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     out->evac_done_bytes   = b->evac_done_bytes;
     out->evac_total_bytes  = b->evac_total_bytes;
     out->graph_generation  = g_kv_tier_gen.load(std::memory_order_acquire);
+    if (b->pf_stats_host != nullptr) {
+        for (size_t li = 0; li < b->tensors.size(); ++li) {
+            const volatile uint64_t * p = b->pf_stats_host + li * 4u;
+            out->pf_calls     += p[0];
+            out->pf_assigned  += p[1];
+            out->pf_hits      += p[2];
+            out->own_resolves += p[3];
+        }
+    }
     out->use_device_map    = b->use_device_map;
     out->chunked_pin       = b->chunked_pin;
     return true;
@@ -3890,7 +4333,7 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
 
     out->vmm_growth_delta_bytes   = growth_delta;
     out->fixed_meta_bytes         = meta_zero_slots;
-    out->per_slot_meta_bytes      = b->tensors.size() * (6u * sizeof(uint32_t)); // tags, stamp, ref, imp16, miss_page, miss_slot
+    out->per_slot_meta_bytes      = b->tensors.size() * (7u * sizeof(uint32_t)); // tags, stamp, ref, imp16, miss_page, miss_slot, pf_slot_epoch
     out->vmm_hot_rounding_bytes   = hot_rounding;
     out->cutover_peak_extra_bytes = meta_for_slots + meta_rec_peak + stage_bytes + head_vmm_growth;
     out->pinned_host_total_bytes  = host_total + ahead_host_est;
@@ -3925,7 +4368,7 @@ static bool kv_tier_check_hard_reserve_for_growth(const kv_tier_buffer * b, size
     }
     ggml_cuda_set_device(b->device);
     size_t dfree = 0, dtotal = 0;
-    if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) {
+    if (ggml_cuda_mem_get_info_capped(&dfree, &dtotal) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
@@ -4162,6 +4605,30 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         (void) cudaGetLastError();
         return rollback();
     }
+    if (cudaStreamCreateWithPriority(&b->pf_stream, cudaStreamNonBlocking, lo_prio) != cudaSuccess ||
+        cudaEventCreateWithFlags(&b->pf_fork_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return rollback();
+    }
+    {
+        const size_t pf_bytes = align_up(std::max<size_t>(b->tensors.size(), 1u) * 4u * sizeof(uint64_t), KV_TIER_OS_PAGE);
+        void * pfh = nullptr;
+        void * pfd = nullptr;
+        if (cudaHostAlloc(&pfh, pf_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            pfh != nullptr &&
+            cudaHostGetDevicePointer(&pfd, pfh, 0) == cudaSuccess &&
+            pfd != nullptr) {
+            std::memset(pfh, 0, pf_bytes);
+            b->pf_stats_host       = static_cast<uint64_t *>(pfh);
+            b->pf_stats_dev        = static_cast<uint64_t *>(pfd);
+            b->pf_stats_host_bytes = pf_bytes;
+        } else {
+            (void) cudaGetLastError();
+            if (pfh) {
+                (void) cudaFreeHost(pfh);
+            }
+        }
+    }
 
     // 5b. R4-M5 + R4-M6: Single OS-page-aligned mapped pinned host buffer for ALL layers' ahead staging
     // (supports 128-cell pages, 16-cell strips, and 4-cell QSA pages in eager AND CUDA graph replay!).
@@ -4219,6 +4686,18 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
             tm.ahead_mirror_dev   = b->ahead_host_dev + woff;
             tm.ahead_applied_dev  = b->ahead_host_dev + woff + span;
             tm.ahead_ctl_dev      = b->ahead_host_dev + woff + 2u * span;
+        }
+        if (b->pf_stats_dev != nullptr) {
+            tm.pf_stats_host = b->pf_stats_dev + li * 4u;
+        }
+        if (cudaEventCreateWithFlags(&e->pf_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return rollback();
+        }
+        e->pf_pending   = false;
+        e->pf_owner_ctx = nullptr;
+        for (int s = 0; s < GGML_LSA_PREFETCH_SOURCES; ++s) {
+            e->j3_issued[s] = false;
         }
 
         const size_t slot_vmm_bytes = size_t(layer_slots) * spec.heads_local * spec.unit_head_bytes;
@@ -4672,12 +5151,25 @@ bool ggml_backend_cuda_kv_tier_shrink_slots(
     if (b->stage_stream != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(b->stage_stream));
     }
+    if (b->pf_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(b->pf_stream));
+    }
     {
         std::lock_guard<std::mutex> slock(b->stage_mtx);
         b->stage_pending   = false;
         b->stage_owner_ctx = nullptr;
         b->ahead_layer     = -1;
         b->ahead_owner_ctx = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> plock(b->pf_mtx);
+        for (auto & t : b->tensors) {
+            t->pf_pending   = false;
+            t->pf_owner_ctx = nullptr;
+            for (int s = 0; s < GGML_LSA_PREFETCH_SOURCES; ++s) {
+                t->j3_issued[s] = false;
+            }
+        }
     }
     const auto & spec = b->type->spec;
     for (auto & e : b->tensors) {
@@ -6081,6 +6573,312 @@ bool ggml_backend_cuda_kv_tier_test_read_vmm_record(
     return true;
 }
 
+// ============================================================================
+// Look-Ahead Predictive KV Fetch-Ahead API (GGML_OP_LSA_PREFETCH on kv-tier)
+// ============================================================================
+
+template <typename T>
+static void kv_tier_j3_reserve_buf(T *& ptr, size_t & cap, size_t need) {
+    if (need <= cap) {
+        return;
+    }
+    if (ptr != nullptr) {
+        CUDA_CHECK(cudaFree(ptr));
+        ptr = nullptr;
+    }
+    cap = align_up(need, 65536u);
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&ptr), cap * sizeof(T)));
+    g_kv_tier_pf_gen.fetch_add(1ULL, std::memory_order_acq_rel);
+}
+
+static uint32_t kv_tier_pf_copy_blocks() {
+    static const uint32_t blocks = [] {
+        const char * v = std::getenv("GGML_CUDA_LSA_J3_COPY_BLOCKS");
+        if (v && *v) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= 256) {
+                return uint32_t(n);
+            }
+        }
+        return 32u;
+    }();
+    return blocks;
+}
+
+bool ggml_cuda_kv_tier_lsa_prefetch_graphs_ok() {
+    return g_kv_tier_active_buffers.load(std::memory_order_acquire) > 0u;
+}
+
+uint64_t ggml_cuda_kv_tier_lsa_prefetch_generation() {
+    return g_kv_tier_pf_gen.load(std::memory_order_acquire);
+}
+
+void ggml_cuda_kv_tier_lsa_prefetch_reserve(const ggml_tensor * dst) {
+    if (!dst || dst->op != GGML_OP_LSA_PREFETCH || !dst->src[0] || !dst->src[1]) {
+        return;
+    }
+    auto * e = kv_tier_entry(dst->src[1]);
+    auto * b = kv_tier_buf_from_tensor(dst->src[1]);
+    if (!e || !b || b->stage != GGML_KV_TIER_STAGE3_HYBRID || !e->use_device_map || !e->device_map) {
+        return;
+    }
+    if (e->map.base.cells != GGML_LSA_STRIP_CELLS && e->map.base.cells != GGML_LSA_PAGE_CELLS) {
+        return;
+    }
+    const int src = ggml_get_op_params_i32(dst, 2);
+    if (src < 0 || src >= GGML_LSA_PREFETCH_SOURCES) {
+        return;
+    }
+    const ggml_tensor * desc  = dst->src[0];
+    const ggml_tensor * units = dst->src[2];
+    const int flags = ggml_get_op_params_i32(dst, 1);
+    if (!units && !(flags & GGML_LSA_PREFETCH_PREV)) {
+        return;
+    }
+    ggml_cuda_set_device(b->device);
+    std::lock_guard<std::mutex> plock(b->pf_mtx);
+    kv_tier_j3_reserve_buf(e->j3_desc[src], e->j3_desc_cap[src], size_t(ggml_nelements(desc)));
+    if (units != nullptr) {
+        kv_tier_j3_reserve_buf(e->j3_units[src], e->j3_units_cap[src], size_t(ggml_nelements(units)));
+    }
+}
+
+void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!dst) {
+        return;
+    }
+    CUDA_CHECK(cudaMemsetAsync(dst->data, 0, sizeof(float), ctx.stream()));
+    const ggml_tensor * desc  = dst->src[0];
+    const ggml_tensor * body  = dst->src[1];
+    const ggml_tensor * units = dst->src[2];
+    if (!desc || !body) {
+        return;
+    }
+    auto * e = kv_tier_entry(body);
+    auto * b = kv_tier_buf_from_tensor(body);
+    if (!e || !b || e->device != ctx.device ||
+        b->stage != GGML_KV_TIER_STAGE3_HYBRID || !e->use_device_map || !e->device_map ||
+        !b->pf_stream || !b->pf_fork_ev || !e->pf_done_ev) {
+        return; // Stage 1 / Stage 2: immediate zero-cost no-op
+    }
+    if (e->map.base.cells != GGML_LSA_STRIP_CELLS && e->map.base.cells != GGML_LSA_PAGE_CELLS) {
+        return;
+    }
+    const int pred_unit_cells = ggml_get_op_params_i32(dst, 0);
+    const int flags           = ggml_get_op_params_i32(dst, 1);
+    const int src             = ggml_get_op_params_i32(dst, 2);
+    GGML_ASSERT(src >= 0 && src < GGML_LSA_PREFETCH_SOURCES);
+    GGML_ASSERT(desc->type == GGML_TYPE_I32 && ggml_is_contiguous(desc));
+    GGML_ASSERT(!units || (units->type == GGML_TYPE_F32 && ggml_is_contiguous(units) && pred_unit_cells >= 1));
+    const bool use_prev     = (flags & GGML_LSA_PREFETCH_PREV) != 0;
+    const bool protect_prev = (flags & GGML_LSA_PREFETCH_PROTECT_PREV) != 0;
+    if (!units && !use_prev) {
+        return;
+    }
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+    const bool capturing = (cap != cudaStreamCaptureStatusNone);
+
+    const size_t ndesc  = size_t(ggml_nelements(desc));
+    const size_t nunits_tot = units ? size_t(ggml_nelements(units)) : 0u;
+
+    std::lock_guard<std::mutex> plock(b->pf_mtx);
+    if (e->j3_issued[src]) {
+        kv_tier_pf_join_locked(ctx.stream(), e, &ctx);
+    }
+    if (capturing) {
+        if (ndesc > e->j3_desc_cap[src] || (units && nunits_tot > e->j3_units_cap[src])) {
+            return; // reserve() should have sized these before capture; skip safely if undersized
+        }
+    } else {
+        kv_tier_j3_reserve_buf(e->j3_desc[src], e->j3_desc_cap[src], ndesc);
+        if (units != nullptr) {
+            kv_tier_j3_reserve_buf(e->j3_units[src], e->j3_units_cap[src], nunits_tot);
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(e->j3_desc[src], desc->data, ndesc * sizeof(int32_t),
+            cudaMemcpyDeviceToDevice, ctx.stream()));
+    int64_t nunits = 0;
+    int     nrows  = 0;
+    if (units != nullptr) {
+        nunits = units->ne[0];
+        nrows  = int(units->ne[1]);
+        CUDA_CHECK(cudaMemcpyAsync(e->j3_units[src], units->data, ggml_nbytes(units),
+                cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+    e->j3_issued[src] = true;
+    b->pf_ever_issued = true;
+
+    cudaStream_t side = b->pf_stream;
+    CUDA_CHECK(cudaEventRecord(b->pf_fork_ev, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(side, b->pf_fork_ev, 0));
+
+    kv_tier_j3_begin_kernel<<<1, 1, 0, side>>>(e->device_map);
+    const uint32_t nblk = std::max<uint32_t>(1u, (e->total_units + 127u) / 128u);
+    kv_tier_j3_mark_kernel<<<nblk, 128, 0, side>>>(
+            e->device_map, e->j3_desc[src],
+            units ? e->j3_units[src] : nullptr,
+            nunits, nrows, pred_unit_cells,
+            use_prev ? 1 : 0, e->map.base.slots);
+    kv_tier_j3_assign_kernel<<<1, 256, 0, side>>>(e->device_map, protect_prev ? 1 : 0);
+    kv_tier_copy_assigned_kernel<<<dim3(kv_tier_pf_copy_blocks(), e->map.base.heads), 128, 0, side>>>(e->device_map);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUDA_CHECK(cudaEventRecord(e->pf_done_ev, side));
+    e->pf_pending   = true;
+    e->pf_owner_ctx = &ctx;
+}
+
+void ggml_cuda_kv_tier_lsa_prefetch_graph_end(ggml_backend_cuda_context & ctx) {
+    if (g_kv_tier_active_buffers.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_kv_tier_buffers_mutex);
+    for (auto * b : g_kv_tier_buffers) {
+        if (!b || b->device != ctx.device) {
+            continue;
+        }
+        std::lock_guard<std::mutex> plock(b->pf_mtx);
+        for (auto & t : b->tensors) {
+            kv_tier_pf_join_locked(ctx.stream(), t.get(), &ctx);
+        }
+    }
+}
+
+bool ggml_backend_cuda_kv_tier_test_lsa_prefetch(
+        ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        const int32_t * prev_unit_ids, uint32_t n_prev_units,
+        const float * pred_units_host, uint32_t n_pred_units, int pred_unit_cells,
+        int flags,
+        const int32_t * verify_unit_ids, uint32_t n_verify_units,
+        int32_t * out_table_after_pf, int32_t * out_table_after_own,
+        ggml_kv_tier_stats * out_stats) {
+    if (!buf || !tensor || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
+        return false;
+    }
+    auto * b = static_cast<kv_tier_buffer *>(buf->context);
+    auto * e = kv_tier_entry(tensor);
+    if (!e || !e->use_device_map || !e->device_map || b->stage != GGML_KV_TIER_STAGE3_HYBRID) {
+        return false;
+    }
+    ggml_cuda_set_device(b->device);
+    ggml_backend_cuda_context ctx(b->device);
+
+    // 1. Optional initial own resolve so prev_unit[] and slot stamps are populated (for PROTECT_PREV / PREV).
+    if (prev_unit_ids != nullptr && n_prev_units > 0) {
+        int32_t * d_prev = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_prev, n_prev_units * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpyAsync(d_prev, prev_unit_ids, n_prev_units * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+        if (e->map.base.stage_n > 0) {
+            kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+            ++e->reset_launched;
+        }
+        kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        const uint32_t nb = std::max<uint32_t>(1u, (n_prev_units + 255u) / 256u);
+        kv_tier_mark_units_body_kernel<<<nb, 256, 0, ctx.stream()>>>(e->device_map, d_prev, nullptr, n_prev_units);
+        kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        ++e->assign_launched;
+        kv_tier_copy_assigned_kernel<<<dim3(32, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        CUDA_CHECK(cudaFree(d_prev));
+    }
+
+    // 2. Build descriptor + optional prediction tensor and fire real ggml_cuda_kv_tier_lsa_prefetch!
+    std::vector<int32_t> h_desc(GGML_SJKVARN_DESC_N_ENTRIES, 0);
+    h_desc[GGML_SJKVARN_DESC_S]     = 0;
+    h_desc[GGML_SJKVARN_DESC_B]     = int32_t(e->records * e->map.base.group);
+    h_desc[GGML_SJKVARN_DESC_B_OLD] = int32_t(e->records * e->map.base.group);
+    h_desc[GGML_SJKVARN_DESC_N]     = int32_t(e->records * e->map.base.group);
+    h_desc[GGML_SJKVARN_DESC_G]     = int32_t(e->map.base.group);
+    h_desc[GGML_SJKVARN_DESC_TABLE] = 0;
+
+    int32_t * d_desc  = nullptr;
+    float   * d_units = nullptr;
+    float   * d_out   = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_desc, h_desc.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpyAsync(d_desc, h_desc.data(), h_desc.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+    CUDA_CHECK(cudaMalloc(&d_out, sizeof(float)));
+    if (pred_units_host != nullptr && n_pred_units > 0) {
+        CUDA_CHECK(cudaMalloc(&d_units, n_pred_units * sizeof(float)));
+        CUDA_CHECK(cudaMemcpyAsync(d_units, pred_units_host, n_pred_units * sizeof(float), cudaMemcpyHostToDevice, ctx.stream()));
+    }
+
+    ggml_tensor t_desc{};
+    t_desc.type = GGML_TYPE_I32; t_desc.ne[0] = int64_t(h_desc.size()); t_desc.ne[1] = 1; t_desc.ne[2] = 1; t_desc.ne[3] = 1;
+    t_desc.nb[0] = sizeof(int32_t); t_desc.nb[1] = t_desc.ne[0] * sizeof(int32_t);
+    t_desc.nb[2] = t_desc.nb[1]; t_desc.nb[3] = t_desc.nb[1];
+    t_desc.data = d_desc;
+
+    ggml_tensor t_units{};
+    if (d_units != nullptr) {
+        t_units.type = GGML_TYPE_F32; t_units.ne[0] = n_pred_units; t_units.ne[1] = 1; t_units.ne[2] = 1; t_units.ne[3] = 1;
+        t_units.nb[0] = sizeof(float); t_units.nb[1] = size_t(n_pred_units) * sizeof(float);
+        t_units.nb[2] = t_units.nb[1]; t_units.nb[3] = t_units.nb[1];
+        t_units.data = d_units;
+    }
+
+    ggml_tensor dst{};
+    dst.op = GGML_OP_LSA_PREFETCH;
+    dst.type = GGML_TYPE_F32; dst.ne[0] = 1; dst.ne[1] = 1; dst.ne[2] = 1; dst.ne[3] = 1;
+    dst.data = d_out;
+    dst.src[0] = &t_desc;
+    dst.src[1] = const_cast<ggml_tensor *>(tensor);
+    dst.src[2] = d_units ? &t_units : nullptr;
+    ggml_set_op_params_i32(&dst, 0, pred_unit_cells);
+    ggml_set_op_params_i32(&dst, 1, flags);
+    ggml_set_op_params_i32(&dst, 2, 0);
+
+    ggml_cuda_kv_tier_lsa_prefetch_reserve(&dst);
+    ggml_cuda_kv_tier_lsa_prefetch(ctx, &dst);
+    ggml_cuda_kv_tier_join(ctx, tensor);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    if (out_table_after_pf != nullptr && verify_unit_ids != nullptr && n_verify_units > 0) {
+        for (uint32_t i = 0; i < n_verify_units; ++i) {
+            int32_t ent = -1;
+            CUDA_CHECK(cudaMemcpy(&ent, e->map.base.table + verify_unit_ids[i], sizeof(int32_t), cudaMemcpyDeviceToHost));
+            out_table_after_pf[i] = ent;
+        }
+    }
+
+    // 3. Run target layer's own resolve on verify_unit_ids so pf_hits increments for every prefetched unit!
+    if (verify_unit_ids != nullptr && n_verify_units > 0) {
+        int32_t * d_ver = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ver, n_verify_units * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpyAsync(d_ver, verify_unit_ids, n_verify_units * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+        if (e->map.base.stage_n > 0) {
+            kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+            ++e->reset_launched;
+        }
+        kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        const uint32_t nb = std::max<uint32_t>(1u, (n_verify_units + 255u) / 256u);
+        kv_tier_mark_units_body_kernel<<<nb, 256, 0, ctx.stream()>>>(e->device_map, d_ver, nullptr, n_verify_units);
+        kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        ++e->assign_launched;
+        kv_tier_copy_assigned_kernel<<<dim3(32, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        if (out_table_after_own != nullptr) {
+            for (uint32_t i = 0; i < n_verify_units; ++i) {
+                int32_t ent = -1;
+                CUDA_CHECK(cudaMemcpy(&ent, e->map.base.table + verify_unit_ids[i], sizeof(int32_t), cudaMemcpyDeviceToHost));
+                out_table_after_own[i] = ent;
+            }
+        }
+        CUDA_CHECK(cudaFree(d_ver));
+    }
+
+    if (out_stats != nullptr) {
+        ggml_backend_cuda_kv_tier_get_stats(buf, out_stats);
+    }
+
+    if (d_units) { CUDA_CHECK(cudaFree(d_units)); }
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_desc));
+    return true;
+}
+
 #else // !GGML_USE_VMM || GGML_USE_HIP || GGML_USE_MUSA (R3-B1: clean HIP/MUSA/no-VMM compilation stubs)
 
 bool ggml_backend_cuda_kv_tier_vmm_available(ggml_backend_dev_t) { return false; }
@@ -6116,6 +6914,11 @@ void ggml_cuda_kv_tier_on_graph_trim(const void *, size_t) {}
 void ggml_cuda_kv_tier_on_ctx_destroy(const ggml_backend_cuda_context *) {}
 bool ggml_cuda_kv_tier_ahead_cut_at(const ggml_cgraph *, int) { return false; }
 void ggml_cuda_kv_tier_ahead_replay_cut(ggml_backend_cuda_context &, const ggml_cgraph *, const int *, int, int) {}
+bool ggml_cuda_kv_tier_lsa_prefetch_graphs_ok() { return false; }
+uint64_t ggml_cuda_kv_tier_lsa_prefetch_generation() { return 0ULL; }
+void ggml_cuda_kv_tier_lsa_prefetch_reserve(const ggml_tensor *) {}
+void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context &, ggml_tensor *) {}
+void ggml_cuda_kv_tier_lsa_prefetch_graph_end(ggml_backend_cuda_context &) {}
 void ggml_backend_cuda_kv_tier_bind_scores(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool) {}
 void ggml_backend_cuda_kv_tier_bind_qsa_scores(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool, const ggml_tensor *, const ggml_tensor *, int, uint32_t) {}
 void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor *) {}
@@ -6143,5 +6946,6 @@ bool ggml_backend_cuda_kv_tier_test_graph_handshake(ggml_backend_buffer_t, const
 bool ggml_backend_cuda_kv_tier_test_qsa_prepare(ggml_backend_buffer_t, const ggml_tensor *, bool, const int32_t *, uint32_t, uint32_t *, int32_t *, void *, size_t) { return false; }
 bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, const int32_t *, uint32_t, uint32_t, uint16_t *, uint16_t *, uint32_t) { return false; }
 bool ggml_backend_cuda_kv_tier_test_read_vmm_record(ggml_backend_buffer_t, const ggml_tensor *, uint32_t, void *, size_t) { return false; }
+bool ggml_backend_cuda_kv_tier_test_lsa_prefetch(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, const float *, uint32_t, int, int, const int32_t *, uint32_t, int32_t *, int32_t *, ggml_kv_tier_stats *) { return false; }
 
 #endif

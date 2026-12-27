@@ -99,7 +99,15 @@ uint32_t llama_kv_cache::kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft
             return base;
         }
         const uint32_t rec_cells = it->second.spec.record_cells > 0 ? it->second.spec.record_cells : sj_kvarn.group;
-        return llama_kv_tier_boot_groups_capped(base, sj_kvarn_n_groups, rec_cells, it->second.hot_ceiling_cells);
+        uint32_t g_base = base;
+        if (it->second.dev != nullptr && g_base > 16u) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(it->second.dev, &free_b, &total_b);
+            if (total_b > 0 && (total_b <= (size_t(12) << 30) || free_b < (size_t(1536) << 20))) {
+                g_base = std::min<uint32_t>(g_base, 16u);
+            }
+        }
+        return llama_kv_tier_boot_groups_capped(g_base, sj_kvarn_n_groups, rec_cells, it->second.hot_ceiling_cells);
     };
     if (llama_buft_is_kv_tier_simple(buft)) {
         return cap_for(buft);
@@ -661,11 +669,43 @@ bool llama_kv_cache::elastic_idx_ensure_stream_cells(uint32_t strm, uint32_t n_c
     return true;
 }
 
-uint32_t llama_kv_cache::elastic_groups_for(uint32_t n_pos) const {
-    // a position seals only once it is `tail` positions behind the end, so this over-counts by the tail at most
-    const uint32_t g = n_pos > sj_kvarn.sink ? (n_pos - sj_kvarn.sink + sj_kvarn.group - 1)/sj_kvarn.group : 0;
-    const uint32_t r = elastic_step > 0 ? (g + elastic_step - 1)/elastic_step*elastic_step : g;
-    return std::min(sj_kvarn_n_groups, std::max(r, elastic_step));
+uint32_t llama_kv_cache::elastic_stream_used_cells(uint32_t strm) const {
+    if (strm >= n_stream) {
+        return 0u;
+    }
+    uint32_t used = v_cells[strm].used_max_p1();
+    if (sj_kvarn.enabled() && strm < sj_kvarn_st.size()) {
+        const auto & st = sj_kvarn_st[strm];
+        used = std::max(used, st.N);
+        if (st.B > sj_kvarn.sink) {
+            used = std::max(used, st.B);
+        }
+        if (st.B_pending > sj_kvarn.sink) {
+            used = std::max(used, st.B_pending);
+        }
+    }
+    return used;
+}
+
+uint32_t llama_kv_cache::elastic_seq_used_cells(llama_seq_id seq_id) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return elastic_used_cells_max();
+    }
+    return elastic_stream_used_cells(seq_to_stream[(size_t) seq_id]);
+}
+
+uint32_t llama_kv_cache::elastic_used_cells_max() const {
+    uint32_t used = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        used = std::max(used, elastic_stream_used_cells(s));
+    }
+    return used;
+}
+
+uint32_t llama_kv_cache::elastic_groups_for(uint32_t n_cells) const {
+    // a cell seals only once it is `tail` cells behind the end, so this over-counts by the tail at most
+    return llama_kv_moe_lend_elastic_groups_for(
+            n_cells, sj_kvarn.sink, sj_kvarn.group, elastic_step, sj_kvarn_n_groups);
 }
 
 size_t llama_kv_cache::elastic_bytes(uint32_t g) const {
@@ -905,11 +945,11 @@ uint32_t llama_kv_cache::elastic_unowned_pos(
     return (uint32_t) std::min<uint64_t>(UINT32_MAX, unowned * sj_kvarn.group);
 }
 
-bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
+bool llama_kv_cache::elastic_fit(uint32_t n_cells, bool shrink) {
     if (elastic_buf == nullptr) {
         return true;
     }
-    return elastic_fit_groups(elastic_groups_for(n_pos), shrink);
+    return elastic_fit_groups(elastic_groups_for(n_cells), shrink);
 }
 
 void llama_kv_cache::sj_kvarn_free_put(int32_t r) {
@@ -1044,8 +1084,8 @@ static bool elastic_devices_fit(const std::vector<llama_kv_cache::elastic_dev_ne
     return true;
 }
 
-void llama_kv_cache::elastic_require(uint32_t n_pos) {
-    const uint32_t g = elastic_groups_for(n_pos);
+void llama_kv_cache::elastic_require(uint32_t n_cells) {
+    const uint32_t g = elastic_groups_for(n_cells);
     if (elastic_buf == nullptr || g <= elastic_n_groups) {
         return;
     }
@@ -1062,19 +1102,19 @@ void llama_kv_cache::elastic_require(uint32_t n_pos) {
     for (const auto & dn : needs) {
         total_need += dn.bytes + (size_t(64) << 20);
     }
-    if (elastic_devices_fit(needs, keep) && elastic_fit(n_pos, false)) {
+    if (elastic_devices_fit(needs, keep) && elastic_fit(n_cells, false)) {
         return;
     }
     if (elastic_make_room) {
         elastic_cover_devices(needs, keep, elastic_make_room, [](size_t) { return size_t(64) << 20; });
-        if (elastic_devices_fit(needs, min_keep) && elastic_fit(n_pos, false)) {
+        if (elastic_devices_fit(needs, min_keep) && elastic_fit(n_cells, false)) {
             return;
         }
     }
-    if (keep > min_keep && elastic_devices_fit(needs, min_keep) && elastic_fit(n_pos, false)) {
+    if (keep > min_keep && elastic_devices_fit(needs, min_keep) && elastic_fit(n_cells, false)) {
         return;
     }
-    LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u positions (%.0f MiB more)\n", __func__, n_pos, total_need/1048576.0);
+    LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u cells (%.0f MiB more)\n", __func__, n_cells, total_need/1048576.0);
     throw std::runtime_error("elastic KV: out of VRAM for the records of the context");
 }
 
@@ -1770,7 +1810,49 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         return true;
     }
     ggml_backend_dev_t dev = body_on ? kv->elastic_device() : idx_kv->elastic_idx_device();
-    // Compute active token depth for lender telemetry and indexer KV sizing.
+    // Compute physical KV cell depth per stream for this batch (used for single-stream SJ-KVaRN VMM sizing
+    // and lender telemetry so 2D/3D M-RoPE multi-image/video sessions never lag behind 1D temporal pos[0]).
+    auto compute_cache_cells_end = [&](const llama_kv_cache * c) -> uint32_t {
+        if (c == nullptr) {
+            return 0u;
+        }
+        const uint32_t ns = c->get_n_stream();
+        if (ns == 0) {
+            return 0u;
+        }
+        std::vector<uint32_t> used_cells(ns, 0);
+        std::vector<uint32_t> batch_cells(ns, 0);
+        for (uint32_t s = 0; s < ns; ++s) {
+            used_cells[s] = c->elastic_stream_used_cells(s);
+        }
+        if (ns == 1) {
+            batch_cells[0] = (uint32_t) std::min<size_t>(UINT32_MAX, batch.tokens.size());
+        } else {
+            std::vector<uint8_t> seen(ns, 0);
+            for (const auto & token : batch.tokens) {
+                for (const llama_seq_id sid : token.seq_ids) {
+                    if (sid >= 0) {
+                        const uint32_t strm = c->get_stream(sid);
+                        if (strm < ns && !seen[strm]) {
+                            seen[strm] = 1;
+                            batch_cells[strm] += 1u;
+                        }
+                    }
+                }
+                for (const llama_seq_id sid : token.seq_ids) {
+                    if (sid >= 0) {
+                        const uint32_t strm = c->get_stream(sid);
+                        if (strm < ns) {
+                            seen[strm] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        return llama_kv_moe_lend_body_cells_end(used_cells, batch_cells);
+    };
+    const uint32_t body_cells_end = body_on ? compute_cache_cells_end(kv)     : 0u;
+    const uint32_t idx_cells_end  = idx_on  ? compute_cache_cells_end(idx_kv) : 0u;
     llama_pos p_end_all = 0;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max(); ++s) {
         p_end_all = std::max(p_end_all, memory->seq_pos_max(s) + 1);
@@ -1778,8 +1860,13 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     for (const auto & token : batch.tokens) {
         p_end_all = std::max(p_end_all, token.pos[0] + 1);
     }
+    const uint32_t active_tokens_hw = std::max({
+        (uint32_t) std::max<llama_pos>(0, p_end_all),
+        body_cells_end,
+        idx_cells_end,
+    });
     const size_t total_kv_mapped0 = (body_on ? kv->elastic_mapped() : 0) + (idx_on ? idx_kv->elastic_idx_mapped() : 0);
-    kv_moe_lender.tick_call((uint32_t) std::max<llama_pos>(0, p_end_all), total_kv_mapped0);
+    kv_moe_lender.tick_call(active_tokens_hw, total_kv_mapped0);
 
     // Helper: build desired indexer KV cell counts per stream for this batch, reusing
     // elastic_idx_compute_want() so pending deferred seq_cp() source streams and nk_kv_pad_step()
@@ -1798,7 +1885,8 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             in_batch_out->assign(ns, 0);
         }
         if (ns == 1) {
-            extra_raw[0] = idx_kv->elastic_idx_used_max_p1(0) + (uint32_t) batch.tokens.size();
+            const uint64_t end0 = (uint64_t) idx_kv->elastic_idx_used_max_p1(0) + (uint64_t) batch.tokens.size();
+            extra_raw[0] = (uint32_t) std::min<uint64_t>(UINT32_MAX, end0);
             if (in_batch_out != nullptr && ns > 0) {
                 (*in_batch_out)[0] = 1;
             }
@@ -1806,17 +1894,27 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             for (uint32_t s = 0; s < ns; ++s) {
                 extra_raw[s] = idx_kv->elastic_idx_used_max_p1(s);
             }
+            std::vector<uint8_t> seen(ns, 0);
             for (const auto & token : batch.tokens) {
-                uint32_t seen_strm = UINT32_MAX;
                 for (const llama_seq_id sid : token.seq_ids) {
                     if (sid >= 0) {
                         const uint32_t strm = idx_kv->get_stream(sid);
-                        if (strm < ns && strm != seen_strm) {
-                            extra_raw[strm] += 1u;
-                            seen_strm = strm;
+                        if (strm < ns && !seen[strm]) {
+                            seen[strm] = 1;
+                            if (extra_raw[strm] < UINT32_MAX) {
+                                extra_raw[strm] += 1u;
+                            }
                             if (in_batch_out != nullptr) {
                                 (*in_batch_out)[strm] = 1;
                             }
+                        }
+                    }
+                }
+                for (const llama_seq_id sid : token.seq_ids) {
+                    if (sid >= 0) {
+                        const uint32_t strm = idx_kv->get_stream(sid);
+                        if (strm < ns) {
+                            seen[strm] = 0;
                         }
                     }
                 }
@@ -2053,10 +2151,10 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         kv_moe_lend_try_return(dev, want <= kv->elastic_boot_groups_count(), "mu-post");
         return true;
     }
-    // positions this call can reach: the end of the longest sequence or any token in the batch
-    const uint32_t n_pos = (uint32_t) std::max<llama_pos>(0, p_end_all);
-    const uint32_t want  = kv->elastic_groups_for(n_pos);
-    const uint32_t have  = kv->elastic_groups();
+    // physical KV cells this call can reach across streams (not 1D temporal pos[0], which lags on 2D/3D M-RoPE)
+    const uint32_t n_cells = body_cells_end;
+    const uint32_t want    = kv->elastic_groups_for(n_cells);
+    const uint32_t have    = kv->elastic_groups();
     if (want > have) {
         // fork (ING-S1c rev3, LLAMA_MOE_KVTAIL_TEST_FLOOR=1, default off, gate emulation only): every armed tail slot is
         // given back at the first KV step, as a KV that took the whole loan would; the cache is then at its floor with the
@@ -2105,18 +2203,18 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                 [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room_loan(d, b); },
                 [](size_t) { return size_t(0); });
         // Enforce fit_margin_free_mib before mapping so VMM expansion never overruns headed VRAM caps.
-        bool mapped = elastic_devices_fit(needs_with_idx(want), min_keep) && kv->elastic_fit(n_pos, false);
+        bool mapped = elastic_devices_fit(needs_with_idx(want), min_keep) && kv->elastic_fit(n_cells, false);
         if (!mapped) {
             elastic_cover_devices(needs, min_keep,
                     [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
                     [](size_t) { return size_t(64) << 20; });
-            mapped = elastic_devices_fit(needs_with_idx(want), min_keep) && kv->elastic_fit(n_pos, false);
+            mapped = elastic_devices_fit(needs_with_idx(want), min_keep) && kv->elastic_fit(n_cells, false);
         }
         if (!mapped) {
-            LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u positions\n", __func__, n_pos);
+            LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u cells\n", __func__, n_cells);
             return false;
         }
-        LLAMA_LOG_INFO("%s: [ELASTICKV] KV records mapped for %u positions: %.0f MiB\n", __func__, n_pos, kv->elastic_mapped()/1048576.0);
+        LLAMA_LOG_INFO("%s: [ELASTICKV] KV records mapped for %u cells: %.0f MiB\n", __func__, n_cells, kv->elastic_mapped()/1048576.0);
         if (!sync_idx_kv(/*allow_shrink=*/false, /*body_reset=*/false)) {
             return false;
         }
@@ -2127,9 +2225,9 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         if (do_shrink) {
             // a whole step or more past the need (the context was cut): lend the pages back to the MoE cache
             const size_t before = kv->elastic_mapped();
-            if (kv->elastic_fit(n_pos, true)) {
-                LLAMA_LOG_WARN("%s: [ELASTICKV] KV records for %u positions: %.0f -> %.0f MiB mapped (the rest goes to the MoE cache)\n",
-                        __func__, n_pos, before/1048576.0, kv->elastic_mapped()/1048576.0);
+            if (kv->elastic_fit(n_cells, true)) {
+                LLAMA_LOG_WARN("%s: [ELASTICKV] KV records for %u cells: %.0f -> %.0f MiB mapped (the rest goes to the MoE cache)\n",
+                        __func__, n_cells, before/1048576.0, kv->elastic_mapped()/1048576.0);
             }
         }
         if (!sync_idx_kv(/*allow_shrink=*/do_shrink, /*body_reset=*/is_reset)) {

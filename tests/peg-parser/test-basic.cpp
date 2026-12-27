@@ -377,7 +377,7 @@ void test_basic(testing & t) {
             auto result = parser.parse(ctx);
             t.assert_equal("success", true, result.success());
             t.assert_equal("end", (size_t) 10, result.end);
-            t.assert_equal("body", std::string("hello"), std::string(ctx.ast.get(result.nodes[0]).text));
+            t.assert_equal("body", std::string("hello"), std::string(ctx.ast.text(result.nodes[0])));
         });
 
         t.test("picks the branch of the delimiter found", [&](testing & t) {

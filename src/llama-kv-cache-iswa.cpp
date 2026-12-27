@@ -738,6 +738,8 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
+        tree1seq_plan(ubatches, sinfos_base, sinfos_swa, sinfos_swa_mid); // TREE1SEQ: no-op unless armed
+
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
     } while (false);
@@ -790,6 +792,8 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         }
 
         assert(sinfos_base.size() == sinfos_swa.size());
+
+        tree1seq_plan(ubatches, sinfos_base, sinfos_swa, sinfos_swa_mid); // TREE1SEQ: no-op unless armed
 
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
@@ -1068,4 +1072,131 @@ bool llama_kv_cache_iswa_context::ink_b1_seek(size_t i) {
     }
     i_next = i;
     return true;
+}
+
+//
+// TREE1SEQ on an iSWA cache: the tree is armed in every half (base, SWA and the mid SWA tier), each half patches
+// its own KQ mask with the ancestor drops (the sliding window only hides cells further back than the tree depth) and
+// commit compacts the accepted path in every half. A decline in any half declines the round in all of them, so the
+// chain fallback stays consistent across halves.
+//
+
+const char * llama_kv_cache_iswa::tree1seq_unsupported() const {
+    if (near_copy || swa_shared) {
+        return "iSWA near-copy / shared SWA cache";
+    }
+    if (const char * why = kv_base->tree1seq_unsupported()) {
+        return why;
+    }
+    if (const char * why = kv_swa->tree1seq_unsupported()) {
+        return why;
+    }
+    if (kv_swa_mid) {
+        if (const char * why = kv_swa_mid->tree1seq_unsupported()) {
+            return why;
+        }
+    }
+    return nullptr;
+}
+
+bool llama_kv_cache_iswa::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    if (parent == nullptr || n_cols < 1 || tree1seq_unsupported() != nullptr) {
+        kv_base->tree1seq_disarm(seq);
+        kv_swa->tree1seq_disarm(seq);
+        if (kv_swa_mid) {
+            kv_swa_mid->tree1seq_disarm(seq);
+        }
+        return false;
+    }
+    bool ok = kv_base->tree1seq_arm(seq, parent, n_cols) && kv_swa->tree1seq_arm(seq, parent, n_cols);
+    if (ok && kv_swa_mid) {
+        ok = kv_swa_mid->tree1seq_arm(seq, parent, n_cols);
+    }
+    if (!ok) {
+        kv_base->tree1seq_disarm(seq);
+        kv_swa->tree1seq_disarm(seq);
+        if (kv_swa_mid) {
+            kv_swa_mid->tree1seq_disarm(seq);
+        }
+    }
+    return ok;
+}
+
+bool llama_kv_cache_iswa::tree1seq_armed(llama_seq_id seq) const {
+    return kv_base->tree1seq_armed(seq) && kv_swa->tree1seq_armed(seq) && (!kv_swa_mid || kv_swa_mid->tree1seq_armed(seq));
+}
+
+void llama_kv_cache_iswa::tree1seq_check_batch(const llama_batch & batch) {
+    kv_base->tree1seq_check_batch(batch);
+    kv_swa->tree1seq_check_batch(batch);
+    if (kv_swa_mid) {
+        kv_swa_mid->tree1seq_check_batch(batch);
+    }
+    // a half that dropped its arm (the batch breaks the layout) drops it in all halves: the round is a chain round
+    std::vector<llama_seq_id> drop;
+    for (llama_seq_id s = 0; s < (llama_seq_id) LLAMA_MAX_SEQ; ++s) {
+        const bool b = kv_base->tree1seq_armed(s);
+        const bool w = kv_swa->tree1seq_armed(s);
+        const bool m = kv_swa_mid ? kv_swa_mid->tree1seq_armed(s) : b;
+        if ((b || w || m) && !(b && w && m)) {
+            drop.push_back(s);
+        }
+    }
+    for (llama_seq_id s : drop) {
+        kv_base->tree1seq_disarm(s);
+        kv_swa->tree1seq_disarm(s);
+        if (kv_swa_mid) {
+            kv_swa_mid->tree1seq_disarm(s);
+        }
+    }
+}
+
+void llama_kv_cache_iswa::tree1seq_plan(const std::vector<llama_ubatch> & ubatches,
+        const llama_kv_cache::slot_info_vec_t & sinfos_base,
+        const llama_kv_cache::slot_info_vec_t & sinfos_swa,
+        const llama_kv_cache::slot_info_vec_t & sinfos_swa_mid) {
+    if (!kv_base->tree1seq_has_any() && !kv_swa->tree1seq_has_any()) {
+        return;
+    }
+    kv_base->tree1seq_plan(ubatches, sinfos_base);
+    kv_swa->tree1seq_plan(ubatches, sinfos_swa);
+    if (kv_swa_mid) {
+        kv_swa_mid->tree1seq_plan(ubatches, sinfos_swa_mid);
+    }
+}
+
+const char * llama_kv_cache_iswa::tree1seq_declined(llama_seq_id seq) {
+    const char * why = kv_base->tree1seq_declined(seq);
+    if (why == nullptr) {
+        why = kv_swa->tree1seq_declined(seq);
+    }
+    if (why == nullptr && kv_swa_mid) {
+        why = kv_swa_mid->tree1seq_declined(seq);
+    }
+    if (why != nullptr) {
+        kv_base->tree1seq_set_declined(seq, why);
+        kv_swa->tree1seq_set_declined(seq, why);
+        if (kv_swa_mid) {
+            kv_swa_mid->tree1seq_set_declined(seq, why);
+        }
+    }
+    return why;
+}
+
+bool llama_kv_cache_iswa::tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) {
+    tree1seq_declined(seq); // one decline (any half) declines every half before the rows move
+    bool ok = kv_base->tree1seq_commit(seq, path_cols, n, lctx);
+    ok = kv_swa->tree1seq_commit(seq, path_cols, n, lctx) && ok;
+    if (kv_swa_mid) {
+        ok = kv_swa_mid->tree1seq_commit(seq, path_cols, n, lctx) && ok;
+    }
+    return ok;
+}
+
+bool llama_kv_cache_iswa_context::tree1seq_live(const llama_ubatch * ubatch) const {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return false;
+    }
+    return (ctx_base && ctx_base->tree1seq_live(ubatch)) || (ctx_swa && ctx_swa->tree1seq_live(ubatch)) ||
+           (ctx_swa_mid && ctx_swa_mid->tree1seq_live(ubatch));
 }

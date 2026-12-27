@@ -42,3 +42,8 @@ bool ggml_cuda_fattn_i8qk_sj_kvarn_wanted(int cc, const ggml_tensor * dst);
 // part: room for partial sums; when the launch would leave much of the card idle its rows are split by keys (ggml_cuda_amp_fa_segs).
 void ggml_cuda_flash_attn_ext_i8qk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int first, int heads,
                                    void * ws_k, half * ws_v, char * part = nullptr, size_t part_bytes = 0);
+
+// Pre-quantized D=128 entry point for fused SJ-KVaRN 4/4 basis128 expansion: caller supplies Kq [heads, n_kv, 128]
+// (int8), ksc [heads, n_kv] (float, NS=1), and F16 V in dst->src[2]; skips F16 K expand / mean / quant passes.
+void ggml_cuda_flash_attn_ext_i8qk_prequant_d128(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                                 int first, int heads, const int8_t * Kq, const float * ksc);

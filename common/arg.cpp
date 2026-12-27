@@ -17,6 +17,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "spec-defaults.h"
+#include "spec-xtree.h"
 #include "preset.h"
 #include "preset-auto.h"
 #include "arch-defaults.h"
@@ -3731,15 +3732,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: q8_0, tq6_0 or f16 (default: q8_0 with sink inheriting q8_0 and tail-max 4864; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink + tail-max 8192; tq6 = tq6_0)",
+        "SJ-KVaRN tail (and sink) storage: q8_0, tq6_0 or f16 (default: q8_0 with sink inheriting q8_0 and tail-max 4864; LLAMA_SJKVARN_3TIER=1 = q8_0 with f16 sink and tail-max 8192; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink + tail-max 8192; tq6 = tq6_0)",
         [](common_params & params, const std::string & value) {
             if (value != "f16" && value != "q8_0" && value != "tq6_0" && value != "tq6") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
             }
             params.sj_kvarn_staging_type = kv_cache_type_from_str(value == "tq6" ? std::string("tq6_0") : value);
             params.sj_kvarn_staging_type_set = true;
-            // a card preset's f16 sink is not the user's choice either: re-derive it, so 10dense + q8_0 staging is not
-            // rejected as q8_0 staging + f16 sink (llama-context.cpp)
+            // a card preset's f16 sink is not the user's choice either: re-derive it
             const bool sink_from_preset = params.sj_kvarn_tail_from_preset;
             params.sj_kvarn_tail_from_preset = false; // a card preset sets it back after its own apply
             // the default F16 sink exists only beside TQ6 staging; other staging types inherit unless --sjkvarn-sink-type was given
@@ -3762,16 +3762,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.sj_kvarn_sink_type = value == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
             params.sj_kvarn_sink_type_set = true;
-            // An independent F16 sink requires TQ6 staging: if staging was not explicitly chosen, select TQ6_0
-            // automatically so `--sjkvarn-sink-type f16` alone stays valid; explicit q8_0 + f16 is still rejected.
-            if (params.sj_kvarn_sink_type == GGML_TYPE_F16 &&
-                (!params.sj_kvarn_staging_type_set || params.sj_kvarn_tail_from_preset) &&
-                params.sj_kvarn_staging_type == GGML_TYPE_Q8_0) {
-                params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
-                if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-                    params.sj_kvarn_tail_max = std::max<uint32_t>(8192u, params.sj_kvarn_tail);
-                }
-            }
             params.sj_kvarn_tail_from_preset = false;
         }
     ).set_env("LLAMA_ARG_SJKVARN_SINK_TYPE"));
@@ -4101,6 +4091,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_host_weights = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_HOST_WEIGHTS"));
+    add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        {"--no-mmproj-on-demand"},
+        string_format("hold 0 B of projector GPU memory between media turns: with --mmproj-host-weights the weights stay "
+                      "in pinned host RAM and the GPU compute buffers are released after every encode; otherwise the "
+                      "projector is loaded on the GPU for each image encode and freed right after; the memory fit "
+                      "reserves no projector weights (default: %s)",
+                      params.mmproj_on_demand ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_on_demand = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
@@ -6815,6 +6817,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
     add_opt(common_arg(
+        {"--spec-tree"},
+        "exact tree speculation (default: off): a DFlash 2 draft is verified as a tree of 8..32 rows (drawn chain, "
+        "lattice and prompt-match siblings, ancestor mask), with online draft-probability calibration; the output law "
+        "is unchanged. Tuning via LLAMA_SPEC_XTREE_* (common/spec-xtree.h)",
+        [](common_params &) {
+            common_spec_xtree_force(true);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--attn-sparse"}, "{none,lsa,lsa-pos,lsa-oracle}",
         "EXPERIMENTAL, lossy: latent sparse attention quality probe (default: none). Needs --attn-sparse-map; tuning "
         "via LLAMA_LSA_KEEP/KEEP_FRAC/SINKS/WINDOW/MIN_POS/MAX_ROWS; LLAMA_LSA_FAST=1 attends over the kept cells only (see src/llama-lsa.h)",
@@ -6822,15 +6833,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value != "none" && value != "lsa" && value != "lsa-pos" && value != "lsa-oracle") {
                 throw std::invalid_argument("invalid value, must be one of: none, lsa, lsa-pos, lsa-oracle");
             }
+            const auto set_if_unset = [](const char * k, const char * v) {
+                const char * cur = std::getenv(k);
+                if (cur != nullptr && cur[0] != '\0') {
+                    return;
+                }
+#ifdef _WIN32
+                _putenv_s(k, v);
+#else
+                setenv(k, v, 0);
+#endif
+            };
 #ifdef _WIN32
             _putenv_s("LLAMA_LSA_MODE", value.c_str());
 #else
             setenv("LLAMA_LSA_MODE", value.c_str(), 1);
 #endif
+            if (value == "lsa" || value == "lsa-pos") {
+                // Out-of-the-box defaults for SJ-KVaRN LSA (user env vars always win).
+                set_if_unset("LLAMA_LSA_IDX_CACHE", "1");
+                if (!std::getenv("LLAMA_LSA_IDX_Q4") && !std::getenv("LLAMA_LSA_IDX_Q8")) {
+                    set_if_unset("LLAMA_LSA_IDX_Q4", "1");
+                }
+            }
         }
     ));
     add_opt(common_arg(
-        {"--attn-sparse-map"}, "FNAME",
+        {"--lsa-map", "--attn-sparse-map"}, "FNAME",
         "LSA index map sidecar GGUF (scripts/lsa_convert_map.py)",
         [](common_params &, const std::string & value) {
 #ifdef _WIN32

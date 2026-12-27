@@ -180,6 +180,7 @@ struct llama_lsa_config {
     // 150, 0 off); _PREV=0/1 the target's previous-step pick (default 1, also keeps those slots from prefetch eviction).
     // _FIRST=N: the first N mapped layers keep the whole body on the card (default 3; no earlier layer to predict them).
     bool        j3        = false;
+    bool        j3_auto   = false; // disabled by default (opt-in look-ahead prefetch via LLAMA_LSA_J3=1)
     int         j3_a3     = 150;
     int         j3_a1     = 150;
     bool        j3_prev   = true;
@@ -343,6 +344,7 @@ int64_t llama_lsa_keep_cap_cells();
 // returns false if the layer should stay dense, true with *keep_lr_out set if sparse.
 void    llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t resident_tokens,
         int64_t reserve_bytes, int64_t span_bytes, const ggml_backend_dev_t * devs, size_t n_devs);
+void    llama_lsa_adapt_set_resident_tokens(const void * ctx_key, int64_t resident_tokens);
 void    llama_lsa_adapt_begin_graph(bool is_reserve);
 int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is_reserve);
 bool    llama_lsa_adapt_peek(const llama_lsa_config & cfg, int64_t n_kv, int64_t * keep_lr_out, bool * dense_out);

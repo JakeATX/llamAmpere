@@ -1210,7 +1210,14 @@ static void test_layer_normalized_ranking_g1_g4() {
     const int n_cold_per_layer = 344;
     const int n_top = 963;
     std::mt19937 rng(20261220u);
-    std::lognormal_distribution<double> lnorm_d(0.0, 0.85);
+    // Portable log-normal(0, 0.85): std::lognormal_distribution is implementation-defined (libstdc++ and MSVC draw
+    // different values from the same engine), so build it from the raw mt19937 output, which the standard fixes.
+    auto lnorm_d = [](std::mt19937 & g) -> double {
+        const double u1 = ((double) g() + 0.5) / 4294967296.0;
+        const double u2 = ((double) g() + 0.5) / 4294967296.0;
+        const double z  = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+        return std::exp(0.85 * z);
+    };
 
     struct GrpSpec { int base_l; double mean_energy; double emp_sens; };
     const GrpSpec specs[4] = {
@@ -1988,6 +1995,18 @@ static void test_format_allowlist_114_117_130_vs_151() {
           "130 (AIT4_U2_512) is QUALIFIED at K=5120");
     check(amp::amp_fmt_policy(GGML_TYPE_AIT4_U2_512, "nemochonk", 768) == amp::AMP_FMT_DEAD,
           "130 (AIT4_U2_512) is DEAD at K=768 (% 512 != 0)");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT5V_U2_512, "muse-glimmer", 6656) == amp::AMP_FMT_QUALIFIED,
+          "132 (AIT5V_U2_512) is QUALIFIED on muse-glimmer at K=6656");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT5V_U2_512, "muse-glimmer", 19968) == amp::AMP_FMT_QUALIFIED,
+          "132 (AIT5V_U2_512) is QUALIFIED on muse-glimmer at K=19968");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT5V_U2_512, "muse-glimmer", 768) == amp::AMP_FMT_DEAD,
+          "132 (AIT5V_U2_512) is DEAD at K=768 (% 512 != 0)");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT4V_U2_512, "muse-glimmer", 6656) == amp::AMP_FMT_QUALIFIED,
+          "133 (AIT4V_U2_512) is QUALIFIED on muse-glimmer at K=6656");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT4V_U2_512, "muse-glimmer", 19968) == amp::AMP_FMT_QUALIFIED,
+          "133 (AIT4V_U2_512) is QUALIFIED on muse-glimmer at K=19968");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT4V_U2_512, "muse-glimmer", 768) == amp::AMP_FMT_DEAD,
+          "133 (AIT4V_U2_512) is DEAD at K=768 (% 512 != 0)");
     for (ggml_type dead_t : { GGML_TYPE_AIT2P, GGML_TYPE_AIT5_U, GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U,
                               GGML_TYPE_AIT4_U, GGML_TYPE_AIF25_U, GGML_TYPE_AIT2P_U }) {
         check(amp::amp_fmt_policy(dead_t, "nemochonk", 768) == amp::AMP_FMT_DEAD,

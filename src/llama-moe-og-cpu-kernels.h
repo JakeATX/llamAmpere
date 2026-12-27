@@ -141,3 +141,94 @@ void llama_moe_cs_dot_iq4_xs(
         const llama_moe_cs_q8k_blk * const * y,
         float * const * out,
         bool skip_zero);
+
+// =================================================================================================
+// Channel-major plane view for exact-zero activation-sparse down projections (MXFP4 and Q4_0)
+// =================================================================================================
+//
+// A row-major expert [n_out rows x K inputs] with G = K / 32 blocks per row is regrouped per input
+// block g into one contiguous region:
+//   MXFP4: [ e plane (n_out B) | 16 nibble-pair planes (16 x n_out B) ]   = 17 * n_out bytes
+//   Q4_0 : [ d plane (n_out FP16) | 16 nibble-pair planes (16 x n_out B) ] = 18 * n_out bytes
+// Plane p of block g holds qs[p] of every output row in order: its low nibble weights input
+// 32*g + p and its high nibble weights input 32*g + p + 16. The view has the same size as the
+// row-major tensor.
+//
+// The sparse kernels accumulate in FP32 directly on the activation h (no Q8 step):
+//   s_g   = sum over pairs p (ascending) of fma(w_lo, h[32g+p], .) then fma(w_hi, h[32g+p+16], .)
+//   out_r = sum over blocks g (ascending) of fma(scale_g, s_g, .)
+// with MXFP4 w = kvalues_mxfp4 (doubled E2M1) and scale = ggml_e8m0_to_fp32_half(e), and Q4_0
+// w = q - 8 and scale = d. w is an integer, so s_g is never -0 and a pair whose two inputs are
+// +-0 for every token can be skipped without changing s_g. A skipped block can differ from the
+// dense sum only by the sign of a zero out_r (fma(scale, s, .) may underflow to -0), so every
+// output is stored as out_r + 0.0f and the result is bit-identical to the dense sequence (for
+// finite scales). All ISAs use the same per-row FMA sequence and agree bit for bit.
+
+static constexpr size_t LLAMA_MOE_CS_PV_MXFP4_GROUP = 17; // bytes per output row per input block
+static constexpr size_t LLAMA_MOE_CS_PV_Q4_0_GROUP  = 18;
+
+// Bytes of one expert plane view (n_in must be a multiple of 32).
+size_t llama_moe_cs_plane_view_nbytes(bool q4_0, int64_t n_out, int64_t n_in);
+
+// Build the channel-major plane view of one row-major expert (rows n_out, row stride row_bytes).
+void llama_moe_cs_plane_view_build_mxfp4(
+        llama_moe_cs_isa isa,
+        const char * w_rows,
+        size_t row_bytes,
+        int64_t n_out,
+        int64_t n_in,
+        uint8_t * view_out);
+
+void llama_moe_cs_plane_view_build_q4_0(
+        llama_moe_cs_isa isa,
+        const char * w_rows,
+        size_t row_bytes,
+        int64_t n_out,
+        int64_t n_in,
+        uint8_t * view_out);
+
+// Inverse of the builders (used by tests and debugging).
+void llama_moe_cs_plane_view_unpack(
+        bool q4_0,
+        const uint8_t * view,
+        int64_t n_out,
+        int64_t n_in,
+        char * w_rows_out,
+        size_t row_bytes);
+
+// Emit the ascending list of active pairs (32*g block, plane p) as (g * 16 + p) for nt in [1..8]
+// FP32 rows of length n_in (multiple of 32). A pair is active when any token has a non-zero
+// (compare NEQ_UQ, so NaN counts) value at input 32*g + p or 32*g + p + 16. pairs_out needs
+// n_in / 2 entries. Returns the number of active pairs.
+int llama_moe_cs_scan_active_pairs(
+        llama_moe_cs_isa isa,
+        int nt,
+        const float * const * h,
+        int64_t n_in,
+        uint16_t * pairs_out);
+
+// Sparse plane-view dot products for output rows [r0, r1), nt in [1..8], writing out[t][r - r0].
+void llama_moe_cs_dot_mxfp4_sparse_planes(
+        llama_moe_cs_isa isa,
+        const uint8_t * view,
+        int64_t n_out,
+        int64_t r0,
+        int64_t r1,
+        int nt,
+        const float * const * h,
+        const uint16_t * pairs,
+        int n_pairs,
+        const float * e8m0_lut,
+        float * const * out);
+
+void llama_moe_cs_dot_q4_0_sparse_planes(
+        llama_moe_cs_isa isa,
+        const uint8_t * view,
+        int64_t n_out,
+        int64_t r0,
+        int64_t r1,
+        int nt,
+        const float * const * h,
+        const uint16_t * pairs,
+        int n_pairs,
+        float * const * out);

@@ -78,6 +78,8 @@ public:
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+    // true if the cached view of w (get_experts) may be held channel-major for the exact-zero sparse ReLU^2 down
+    bool          bank_is_sparse_down(const ggml_tensor * w) const;
     // true if host tensor w belongs to this cache regardless of suspend state
     bool owns(const ggml_tensor * w) const;
 

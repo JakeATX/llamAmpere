@@ -575,6 +575,10 @@ struct common_sampler {
     // fork: LLAMA_SAMPLER_MIN_P_FUSED (default on): the first live sampler of the chain is min-p
     bool fused_min_p = false;
 
+    // [BLF] Single-sync batched GPU logit filter config + CPU tail start index in `chain`
+    llama_logit_filter_config blf_cfg {};
+    int32_t                   blf_first_cpu_idx = -1;
+
     // LLAMA_SAMPLER_TOPK_FUSED=1: exact leading top-k (0 = off). LLAMA_BOOKKEEP_SAMPLER=1 also permits logit bias.
     int32_t fused_top_k = 0;
     std::vector<llama_logit_bias> fused_topk_bias {};
@@ -1036,6 +1040,47 @@ struct common_sampler * common_sampler_init(
                 result->has_pos_inf_bias = true;
             }
         }
+
+        // [BLF] Detect leading stateless GPU-filterable sampler:
+        //   [logit-bias (bans only),] [?disabled...] (top-k <= 256 | min-p (min_keep <= 1) | top-p (<1.0))
+        if (params.temp > 0.0f && params.mirostat == 0 && params.n_probs == 0 &&
+                !result->has_pos_inf_bias && result->finite_biases.empty() &&
+                result->ban_tokens.size() <= GGML_BLF_MAX_BANS) {
+            const int n_ch = llama_sampler_chain_n(chain);
+            int idx = 0;
+            if (idx < n_ch && strcmp(llama_sampler_name(llama_sampler_chain_get(chain, idx)), "logit-bias") == 0) {
+                ++idx;
+            }
+            while (idx < n_ch && llama_sampler_name(llama_sampler_chain_get(chain, idx))[0] == '?') {
+                ++idx;
+            }
+            if (idx < n_ch) {
+                const char * live_name = llama_sampler_name(llama_sampler_chain_get(chain, idx));
+                llama_logit_filter_config cfg{};
+                if (strcmp(live_name, "top-k") == 0 && params.top_k > 0 && params.top_k <= GGML_BLF_MAX_KEEP) {
+                    cfg.mode  = GGML_BLF_MODE_TOP_K;
+                    cfg.top_k = params.top_k;
+                } else if (strcmp(live_name, "min-p") == 0 && params.min_p > 0.0f && params.min_p <= 1.0f &&
+                        params.min_keep >= 0 && params.min_keep <= 1) {
+                    cfg.mode     = GGML_BLF_MODE_MIN_P;
+                    cfg.min_p    = params.min_p;
+                    cfg.min_keep = std::max<int32_t>(1, (int32_t) params.min_keep);
+                } else if (strcmp(live_name, "top-p") == 0 && params.top_p > 0.0f && params.top_p < 1.0f &&
+                        params.min_keep <= GGML_BLF_MAX_KEEP) {
+                    cfg.mode     = GGML_BLF_MODE_TOP_P;
+                    cfg.top_p    = params.top_p;
+                    cfg.min_keep = std::max<int32_t>(1, (int32_t) params.min_keep);
+                }
+                if (cfg.mode != GGML_BLF_MODE_NONE) {
+                    cfg.n_bans = (int32_t) result->ban_tokens.size();
+                    for (int32_t bi = 0; bi < cfg.n_bans; ++bi) {
+                        cfg.bans[bi] = result->ban_tokens[(size_t) bi];
+                    }
+                    result->blf_cfg           = cfg;
+                    result->blf_first_cpu_idx = idx + 1;
+                }
+            }
+        }
     }
 
     return result;
@@ -1153,6 +1198,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->cur_p.data = gsmpl->cur_p.data ? result->cur.data() + (gsmpl->cur_p.data - gsmpl->cur.data()) : nullptr;
     result->t_total_us = gsmpl->t_total_us;
     result->fused_min_p = gsmpl->fused_min_p;
+    result->blf_cfg = gsmpl->blf_cfg;
+    result->blf_first_cpu_idx = gsmpl->blf_first_cpu_idx;
     result->fused_top_k = gsmpl->fused_top_k;
     result->fused_topk_bias = gsmpl->fused_topk_bias;
     result->gpu_top_k = gsmpl->gpu_top_k;
@@ -1209,6 +1256,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->grampq_full   = src->grampq_full;
     dst->t_total_us = src->t_total_us;
     dst->fused_min_p = src->fused_min_p;
+    dst->blf_cfg = src->blf_cfg;
+    dst->blf_first_cpu_idx = src->blf_first_cpu_idx;
     dst->fused_top_k = src->fused_top_k;
     dst->fused_topk_bias = src->fused_topk_bias;
     dst->gpu_top_k = src->gpu_top_k;
@@ -1715,6 +1764,41 @@ bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl) {
     return gsmpl && gsmpl->topk_backend && llama_sampler_backend_rows_ready(gsmpl->topk_backend);
 }
 
+bool common_sampler_gpu_logit_filter_enabled() {
+    static const bool on = [] {
+        const char * e1 = std::getenv("LLAMA_GPU_LOGIT_FILTER");
+        if (e1 != nullptr && e1[0] != '\0') {
+            return std::strcmp(e1, "0") != 0 && std::strcmp(e1, "false") != 0 && std::strcmp(e1, "off") != 0;
+        }
+        const char * e2 = std::getenv("GGML_CUDA_BATCHED_LOGIT_FILTER");
+        if (e2 != nullptr && e2[0] != '\0') {
+            return std::strcmp(e2, "0") != 0 && std::strcmp(e2, "false") != 0 && std::strcmp(e2, "off") != 0;
+        }
+        const char * def = std::getenv("LLAMA_DEFAULTS");
+        if (def != nullptr && std::strcmp(def, "legacy") == 0) {
+            return false;
+        }
+        return true;
+    }();
+    return on;
+}
+
+bool common_sampler_get_logit_filter(
+        const struct common_sampler * gsmpl,
+        const struct llama_model    * model,
+        struct llama_logit_filter_config * out_cfg) {
+    if (!common_sampler_gpu_logit_filter_enabled() || !gsmpl || !model || !out_cfg) {
+        return false;
+    }
+    if (gsmpl->blf_cfg.mode == GGML_BLF_MODE_NONE || gsmpl->blf_first_cpu_idx < 0 ||
+            gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr ||
+            common_sampler_rtb_hash_enabled()) {
+        return false;
+    }
+    *out_cfg = gsmpl->blf_cfg;
+    return true;
+}
+
 bool common_sampler_backend_verify_ready(const struct common_sampler * gsmpl) {
     return gsmpl && llama_sampler_chain_is_backend(gsmpl->chain);
 }
@@ -1872,6 +1956,54 @@ static llama_token common_sampler_sample_masked_fallback(
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    // [BLF] Fast path: single-sync GPU-filtered compact row (~4-16 KiB batched D2H, zero full-vocab transfer).
+    if (gsmpl->blf_cfg.mode != GGML_BLF_MODE_NONE && gsmpl->blf_first_cpu_idx >= 0 &&
+            !gsmpl->grmr && !gsmpl->rbudget && !grammar_first) {
+        const llama_logit_filter_row_view blf_row = llama_get_logit_filter_row_ith(ctx, idx);
+        if (blf_row.count != 0) {
+            const auto tm = gsmpl->tm();
+            gsmpl->sampled_backend = false;
+            gsmpl->sampled_backend_has_probs = false;
+            auto & cur_p = gsmpl->cur_p;
+            if (blf_row.count > 0 && blf_row.ids != nullptr && blf_row.logits != nullptr) {
+                gsmpl->cur.resize((size_t) blf_row.count);
+                for (int32_t k = 0; k < blf_row.count; ++k) {
+                    gsmpl->cur[(size_t) k] = llama_token_data{ blf_row.ids[k], blf_row.logits[k], 0.0f };
+                }
+                cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, (blf_row.flags & GGML_BLF_FLAG_SORTED_DESC) != 0u };
+                llama_sampler_chain_apply_from(gsmpl->chain, gsmpl->blf_first_cpu_idx, &cur_p);
+                GGML_ASSERT(cur_p.selected != -1 && "no selected token during GPU logit filter sampling");
+                return cur_p.data[cur_p.selected].id;
+            }
+            // Overflow (>256 survivors), NaN/+INF, or top_p boundary tie: pull this 1 row on demand and run exact CPU chain.
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            gsmpl->fallback_logits_buf.resize((size_t) n_vocab);
+            const bool got_row = llama_context_get_logits_row_on_demand(ctx, idx, gsmpl->fallback_logits_buf.data(), n_vocab);
+            GGML_ASSERT(got_row && "failed to obtain logits row for GPU logit filter fallback");
+            bool used_minp = false;
+            if (gsmpl->fused_min_p) {
+                const float max_l = common_sampler_min_p_exact(gsmpl->fallback_logits_buf.data(), n_vocab, gsmpl->params.min_p, gsmpl->cur);
+                const bool exact = std::any_of(gsmpl->cur.begin(), gsmpl->cur.end(), [&](const llama_token_data & c) {
+                    return c.logit == max_l && std::find(gsmpl->ban_tokens.begin(), gsmpl->ban_tokens.end(), c.id) == gsmpl->ban_tokens.end();
+                });
+                if (exact) {
+                    cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+                    used_minp = true;
+                }
+            }
+            if (!used_minp) {
+                gsmpl->cur.resize((size_t) n_vocab);
+                for (llama_token t = 0; t < n_vocab; ++t) {
+                    gsmpl->cur[(size_t) t] = llama_token_data{ t, gsmpl->fallback_logits_buf[(size_t) t], 0.0f };
+                }
+                cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+            }
+            llama_sampler_apply(gsmpl->chain, &cur_p);
+            GGML_ASSERT(cur_p.selected != -1 && "no selected token during GPU logit filter CPU fallback");
+            return cur_p.data[cur_p.selected].id;
+        }
+    }
+
     llama_sampler_output snapshot;
     const llama_sampler_output * output = nullptr;
     if (common_sampler_output_enabled()) {
@@ -2081,6 +2213,22 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, const std::function<bool(llama_token, const llama_tokens &)> & is_stop) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    struct blf_sync_hold_guard {
+        llama_context * ctx;
+        bool            owns_hold;
+        explicit blf_sync_hold_guard(llama_context * c)
+            : ctx(c), owns_hold(c != nullptr && common_sampler_gpu_logit_filter_enabled() && !llama_synchronize_is_held(c)) {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, true);
+            }
+        }
+        ~blf_sync_hold_guard() {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, false);
+            }
+        }
+    } sync_hold(ctx);
+
     gsmpl->first_rescue = -1;
     gsmpl->top1_trace.clear();
     gsmpl->pq_trace.clear();
@@ -2940,6 +3088,64 @@ static common_sampler_mb_params common_sampler_mb_params_from(const common_param
     return mb;
 }
 
+llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out,
+        const std::vector<llama_token> * alt_children,
+        int mb_strict) {
+    // with a grammar the p/q rule needs the upstream law in cur_p, as in the chain path ([GRAMPQ])
+    const llama_token x = gsmpl->grmr != nullptr ? common_sampler_sample_grammar_law(gsmpl, ctx, idx)
+                                                 : common_sampler_sample(gsmpl, ctx, idx, false);
+    const auto & p = gsmpl->cur_p;
+    const bool have_p = p.size > 0 && p.selected >= 0 && (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    llama_token y = x;
+    // By default (mb_strict == 0) the tree column always takes the exact p/q rule (beat=false), even when the chain
+    // path runs mode-biased accept. Opt-in LLAMA_SPEC_XTREE_MB_STRICT=1/2 enables strict mode-biased rescue
+    // (kappa=1.0: p_child >= p_replacement, never rescuing EOG/stop; slightly different sampling distribution).
+    const bool do_mb = mb_strict >= 1;
+    if (q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && have_p && common_sampler_pq_supported(gsmpl)) {
+        y = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, do_mb, gsmpl->pq_stats, vocab, is_stop).id;
+    }
+    if (mb_strict == 1 && y != d && alt_children != nullptr && !alt_children->empty() && have_p &&
+            common_sampler_pq_supported(gsmpl)) {
+        const auto ends = [&](llama_token id) {
+            return (vocab && llama_vocab_is_eog(vocab, id)) || (is_stop && is_stop(id));
+        };
+        bool already_child = false;
+        for (const llama_token c : *alt_children) {
+            if (c == y) {
+                already_child = true;
+                break;
+            }
+        }
+        if (!already_child && !ends(y)) {
+            const double p_y = prob_of(p.data, p.size, y);
+            llama_token best_c = LLAMA_TOKEN_NULL;
+            double best_p = 0.0;
+            for (const llama_token c : *alt_children) {
+                if (c == LLAMA_TOKEN_NULL || ends(c)) {
+                    continue;
+                }
+                const double p_c = prob_of(p.data, p.size, c);
+                if (p_c > 0.0 && p_c >= p_y && p_c > best_p) {
+                    best_p = p_c;
+                    best_c = c;
+                }
+            }
+            if (best_c != LLAMA_TOKEN_NULL) {
+                y = best_c;
+                gsmpl->pq_stats.n_lossy++;
+            }
+        }
+    }
+    if (p_out) {
+        *p_out = have_p ? &p : nullptr;
+    }
+    common_sampler_accept(gsmpl, y, true);
+    return y;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx,
         const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
         bool grammar_first, bool replay, int32_t seq, int64_t generated,
@@ -2948,6 +3154,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
     if (!common_sampler_pq_supported(gsmpl)) {
         return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, is_stop);
     }
+    struct blf_sync_hold_guard {
+        llama_context * ctx;
+        bool            owns_hold;
+        explicit blf_sync_hold_guard(llama_context * c)
+            : ctx(c), owns_hold(c != nullptr && common_sampler_gpu_logit_filter_enabled() && !llama_synchronize_is_held(c)) {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, true);
+            }
+        }
+        ~blf_sync_hold_guard() {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, false);
+            }
+        }
+    } sync_hold(ctx);
     GGML_ASSERT((!replay || !gsmpl->params.spec_lossy) && "beat replay must restore the saved post-verification sampler");
     std::vector<llama_token> result;
     result.reserve(idxs.size());
@@ -3412,6 +3633,22 @@ common_sampler_tree_pq_result common_sampler_sample_and_accept_tree_pq(
     GGML_ASSERT(gsmpl != nullptr && ctx != nullptr && b0 >= 0);
     GGML_ASSERT(plan.tree.size() >= draft.size() + 1);
     GGML_UNUSED_VARS(seq, generated);
+
+    struct blf_sync_hold_guard {
+        llama_context * ctx;
+        bool            owns_hold;
+        explicit blf_sync_hold_guard(llama_context * c)
+            : ctx(c), owns_hold(c != nullptr && common_sampler_gpu_logit_filter_enabled() && !llama_synchronize_is_held(c)) {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, true);
+            }
+        }
+        ~blf_sync_hold_guard() {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, false);
+            }
+        }
+    } sync_hold(ctx);
 
     common_sampler_tree_pq_result out;
     out.tokens.reserve(draft.size() + 1);

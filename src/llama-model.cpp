@@ -18,6 +18,7 @@
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 #include "llama-moe-bucket.h"
+#include "llama-moe-host-pin-plan.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
 
@@ -183,6 +184,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_internlm2(params);
         case LLM_ARCH_MINICPM3:
             return new llama_model_minicpm3(params);
+        case LLM_ARCH_MINICPM5_MOE:
+            return new llama_model_minicpm5_moe(params);
         case LLM_ARCH_GEMMA:
             return new llama_model_gemma(params);
         case LLM_ARCH_GEMMA2:
@@ -1704,7 +1707,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return axis == 0 ? 256 : 1;
         }
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
-                type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AI65NL) {
+                type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AI65NL) {
             if (axis == 1) {
                 return 16;
             }
@@ -3106,7 +3109,10 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
     }
 }
 
+static void llama_hilo_forget(const llama_model * model);
+
 llama_model::~llama_model() {
+    llama_hilo_forget(this);
     // Join any background PLE warm-up threads while tensor buffers and mappings are still intact.
     ple_warm.reset();
     llama_head2_release(output);        // release two-stage head CUDA/host state before tearing down model buffers
@@ -3479,10 +3485,37 @@ struct ink_host_load {
 };
 
 static ink_host_load prepare_ink_host_load(const llama_model & model, llama_model_loader & ml, int n_gpu_layers, bool use_mlock) {
-    if (!llama_ink_host_direct_enabled() || llama_ink_host_has_overrides() || ml.no_alloc || ml.files.empty() ||
+    // fork (PINHOST-PARTIAL): an explicit planner cap opts into the direct path; LLAMA_PINHOST=0 and
+    // LLAMA_PINHOST_DIRECT=0 still turn it off
+    auto pin_cfg = llama_moe_host_pin_config::from_env();
+    const char * pinhost_env = getenv("LLAMA_PINHOST");
+    const bool pinhost_unset = !pinhost_env || !*pinhost_env;
+    const char * direct_env = getenv("LLAMA_PINHOST_DIRECT");
+    const bool plan_explicit = pin_cfg.explicitly_requested() && !(pin_cfg.is_windows && !pin_cfg.windows_opt_in) &&
+            (pinhost_unset || llama_ink_host_mode() != llama_pinhost_mode::off) &&
+            !(direct_env && *direct_env && atoi(direct_env) == 0);
+    if (pin_cfg.any_invalid() && !ml.no_alloc) {
+        LLAMA_LOG_WARN("%s: [PINHOST-PARTIAL] ignored invalid LLAMA_MOE_HOST_PIN_*:%s%s%s%s%s\n", __func__,
+                pin_cfg.budget_invalid ? " BUDGET_GIB" : "", pin_cfg.layers_invalid ? " LAYERS" : "",
+                pin_cfg.reserve_invalid ? " RESERVE_MIB" : "", pin_cfg.order_invalid ? " ORDER" : "",
+                pin_cfg.windows_invalid ? " WINDOWS" : "");
+    }
+    const auto log_wddm_guard = []() {
+        static std::atomic<int> said{-1};
+        if (llama_log_once(said)) {
+            LLAMA_LOG_WARN("%s: [PINHOST-PARTIAL] WDDM guard: partial pinning skipped on Windows "
+                    "(LLAMA_MOE_HOST_PIN_WINDOWS=1 opts in)\n", "prepare_ink_host_load");
+        }
+    };
+
+    if ((!llama_ink_host_direct_enabled() && !plan_explicit) || llama_ink_host_has_overrides() || ml.no_alloc || ml.files.empty() ||
             ml.use_moe_arena || llama_moe_nvme_enabled() || llama_moe_ram_tier_explicit() || ml.overlay_idx >= 0 || n_gpu_layers <= 0 ||
             model.hparams.n_expert == 0 || model.n_devices() != 1 || model.devices.empty() ||
             !llama_ink_stream::wanted(model) || (ml.use_mmap && use_mlock)) {
+        if (plan_explicit && !ml.no_alloc) {
+            LLAMA_LOG_WARN("%s: [PINHOST-PARTIAL] LLAMA_MOE_HOST_PIN_* caps do not apply to this load "
+                    "(direct expert buffer not available)\n", __func__);
+        }
         return {};
     }
     const auto dev = model.devices.front().dev;
@@ -3491,7 +3524,11 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
         return {};
     }
 
-    const auto pin_mode = llama_ink_host_mode();
+    if (pin_cfg.explicitly_requested() && pin_cfg.is_windows && !pin_cfg.windows_opt_in) {
+        log_wddm_guard();
+    }
+
+    const auto pin_mode = plan_explicit && pinhost_unset ? llama_pinhost_mode::on : llama_ink_host_mode();
     ink_host_load load;
     if (ml.use_mmap && pin_mode == llama_pinhost_mode::off) {
         load.state = std::make_unique<llama_ink_host_buffer>();
@@ -3511,6 +3548,8 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     // Respect n_trunk (skip MTP layers) and skip hot-bank layers and strided interleaved experts.
     const int n_trunk = std::min((int) model.layers.size(), (int) model.hparams.n_layer());
     std::vector<std::vector<ggml_tensor *>> groups;
+    std::vector<int> group_layer; // first layer of each group
+    std::vector<int> group_visits; // looped layers share the group's tensors
     for (int il = 0; il < n_trunk; ++il) {
         const auto & layer = model.layers[il];
         if (layer.ffn_exps_hot_map != nullptr) {
@@ -3528,7 +3567,12 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
             }
             ctx = it->second;
         }
-        if (!eligible || std::find(groups.begin(), groups.end(), experts) != groups.end()) {
+        if (!eligible) {
+            continue;
+        }
+        const auto dup = std::find(groups.begin(), groups.end(), experts);
+        if (dup != groups.end()) {
+            ++group_visits[dup - groups.begin()];
             continue;
         }
         if (load.ctx && load.ctx != ctx) {
@@ -3536,6 +3580,8 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
         }
         load.ctx = ctx;
         groups.push_back(std::move(experts));
+        group_layer.push_back(il);
+        group_visits.push_back(1);
     }
     if (groups.empty()) {
         return {};
@@ -3545,28 +3591,25 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     const size_t page = llama_ink_host_page_size();
     const size_t align = std::max<size_t>(256, ggml_backend_buft_get_alignment(gpu_buft));
     struct ink_place { ggml_tensor * tensor; size_t offset; };
-    std::vector<ink_place> places;
-    std::vector<std::pair<size_t, size_t>> spans;
+    struct ink_group { std::vector<ink_place> places; size_t offset = 0; size_t span = 0; };
+    std::vector<llama_ink_host_layer_layout> layouts(groups.size());
     std::set<const ggml_tensor *> packed_tensors;
     size_t total = 0;
-    for (const auto & group : groups) {
+    for (size_t g = 0; g < groups.size(); ++g) {
         if (total > SIZE_MAX - page) {
             return {};
         }
         total = GGML_PAD(total, page);
-        llama_ink_host_layer_layout layout;
-        llama_ink_host_layout_layer(group, gpu_buft, align, layout);
-        if (layout.span == 0 || total > SIZE_MAX - layout.span) {
+        llama_ink_host_layout_layer(groups[g], gpu_buft, align, layouts[g]);
+        if (layouts[g].span == 0 || total > SIZE_MAX - layouts[g].span) {
             return {};
         }
-        for (size_t i = 0; i < group.size(); ++i) {
-            if (!packed_tensors.insert(group[i]).second) {
+        for (const auto * t : groups[g]) {
+            if (!packed_tensors.insert(t).second) {
                 return {};
             }
-            places.push_back({ group[i], total + layout.offs[i] });
         }
-        spans.emplace_back(total, layout.span);
-        total += layout.span;
+        total += layouts[g].span;
     }
     if (total > SIZE_MAX - page) {
         return {};
@@ -3574,16 +3617,83 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     total = GGML_PAD(total, page);
 
     load.state = std::make_unique<llama_ink_host_buffer>();
+    bool partial = plan_explicit;
     if (ml.use_mmap && pin_mode == llama_pinhost_mode::automatic) {
-        const double avail = (double) llama_moe_arena::available_memory();
-        const double need = (double) total + llama_ink_host_headroom();
-        LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB, need %.1f GiB\n",
-                __func__, avail >= need ? "uses the final direct buffer" : "keeps mmap", total / 1073741824.0,
-                avail / 1073741824.0, need / 1073741824.0);
-        if (avail < need) {
-            return load;
+        const size_t avail_ram = llama_moe_arena::available_memory();
+        size_t ram_total = llama_moe_arena::total_memory();
+        if (ram_total == 0) {
+            ram_total = llama_moe_host_total_ram_bytes();
+        }
+        const auto fit = llama_ink_host_auto_fit(
+                total, avail_ram, ram_total, llama_ink_host_headroom(), /*check_avail_with_bytes=*/ true, pin_cfg.is_windows);
+        if (!partial && fit.wddm_capped) {
+            LLAMA_LOG_WARN("%s: [PINHOST] auto %s (WDDM cap): %.2f GiB of host experts exceeds %.2f GiB "
+                    "Windows WDDM pinned-RAM cap (%.1f GiB total RAM, free RAM %.1f GiB, need %.1f GiB); LLAMA_PINHOST=1 forces\n",
+                    __func__, pin_cfg.windows_opt_in ? "defers to the host pin planner" : "keeps mmap",
+                    total / 1073741824.0, fit.wddm_cap / 1073741824.0,
+                    ram_total / 1073741824.0, avail_ram / 1073741824.0, fit.need_bytes / 1073741824.0);
+        } else {
+            LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB, need %.1f GiB\n",
+                    __func__, partial ? "defers to the host pin planner" : fit.ok ? "uses the final direct buffer" : "keeps mmap",
+                    total / 1073741824.0, avail_ram / 1073741824.0, fit.need_bytes / 1073741824.0);
+        }
+        if (!fit.ok && !partial) {
+            if (pin_cfg.is_windows && !pin_cfg.windows_opt_in) {
+                log_wddm_guard();
+                return load;
+            }
+            partial = true;
         }
     }
+
+    std::vector<ink_group> chosen(groups.size()); // an empty group stays on the normal path
+    std::vector<char> use(groups.size(), partial ? 0 : 1);
+    llama_moe_pin_plan plan;
+    if (partial) {
+        std::vector<llama_moe_pin_layer_cand> cands(groups.size());
+        for (size_t g = 0; g < groups.size(); ++g) {
+            cands[g] = { group_layer[g], GGML_PAD(layouts[g].span, page), (double) group_visits[g] };
+        }
+        pin_cfg.use_mmap  = ml.use_mmap;
+        pin_cfg.no_host   = model.no_host();
+        pin_cfg.n_devices = model.n_devices();
+        // never keep less free than the PINHOST headroom (LLAMA_PINHOST_HEADROOM_MIB)
+        const uint64_t headroom_mib = (uint64_t) (llama_ink_host_headroom() / 1048576.0);
+        pin_cfg.reserve_mib = std::max(pin_cfg.has_reserve ? pin_cfg.reserve_mib : 0, headroom_mib);
+        pin_cfg.has_reserve = true;
+        size_t ram_total = llama_moe_arena::total_memory(); // cgroup-aware
+        if (ram_total == 0) {
+            ram_total = llama_moe_host_total_ram_bytes();
+        }
+        const auto budget = compute_safe_pin_budget_bytes(pin_cfg, ram_total, llama_moe_arena::available_memory(), 0);
+        plan = plan_moe_host_pinning(cands, budget.budget,
+                pin_cfg.has_layers ? (size_t) std::min<uint64_t>(pin_cfg.max_layers, SIZE_MAX) : SIZE_MAX, pin_cfg.order);
+        LLAMA_LOG_WARN("%s: [PINHOST-PARTIAL] selected=%d/%d layers pinned=%.1f MiB budget=%.1f MiB reserve=%.1f MiB order=%s\n",
+                __func__, (int) plan.selected_layers.size(), (int) groups.size(), plan.planned_bytes / 1048576.0,
+                budget.budget / 1048576.0, budget.effective_reserve / 1048576.0, llama_moe_pin_order_name(pin_cfg.order));
+        if (plan.selected_layers.empty()) {
+            return load;
+        }
+        for (const int32_t il : plan.selected_layers) {
+            use[std::find(group_layer.begin(), group_layer.end(), il) - group_layer.begin()] = 1;
+        }
+    }
+
+    // pack the chosen layers in layer order
+    total = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        if (!use[g]) {
+            continue;
+        }
+        total = GGML_PAD(total, page);
+        chosen[g].offset = total;
+        chosen[g].span = layouts[g].span;
+        for (size_t i = 0; i < groups[g].size(); ++i) {
+            chosen[g].places.push_back({ groups[g][i], total + layouts[g].offs[i] });
+        }
+        total += layouts[g].span;
+    }
+    total = GGML_PAD(total, page);
 
     void * raw = llama_ink_host_alloc(total);
     if (!raw) {
@@ -3598,16 +3708,63 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
         return load;
     }
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    for (const auto & place : places) {
-        if (ggml_backend_tensor_alloc(buffer.get(), place.tensor, (char *) raw + place.offset) != GGML_STATUS_SUCCESS) {
-            for (const auto & assigned : places) {
-                assigned.tensor->data = nullptr;
-                assigned.tensor->buffer = nullptr;
+
+    const auto unassign = [](const ink_group & group) {
+        for (const auto & assigned : group.places) {
+            assigned.tensor->data = nullptr;
+            assigned.tensor->buffer = nullptr;
+        }
+    };
+    const auto assign = [&](const ink_group & group) {
+        for (const auto & place : group.places) {
+            if (ggml_backend_tensor_alloc(buffer.get(), place.tensor, (char *) raw + place.offset) != GGML_STATUS_SUCCESS) {
+                unassign(group);
+                return false;
             }
-            LLAMA_LOG_WARN("%s: [PINHOST] cannot assign the direct expert tensors; using the normal path\n", __func__);
-            return load;
+        }
+        return true;
+    };
+    bool assigned_ok = true;
+    if (partial) {
+        // a failed layer and all of lower priority keep the normal path
+        plan.execute_alloc([&](int32_t il, size_t) {
+            return assign(chosen[std::find(group_layer.begin(), group_layer.end(), il) - group_layer.begin()]);
+        });
+        assigned_ok = !plan.selected_layers.empty();
+        if (plan.fallback_triggered) {
+            LLAMA_LOG_WARN("%s: [PINHOST-PARTIAL] cannot assign %zu layers; they use the normal path\n",
+                    __func__, plan.reverted_layers.size());
+            for (const int32_t il : plan.reverted_layers) {
+                use[std::find(group_layer.begin(), group_layer.end(), il) - group_layer.begin()] = 0;
+            }
+        }
+    } else {
+        for (const auto & group : chosen) {
+            if (!assign(group)) {
+                assigned_ok = false;
+                break;
+            }
+        }
+        if (!assigned_ok) {
+            for (const auto & group : chosen) {
+                unassign(group);
+            }
         }
     }
+    if (!assigned_ok) {
+        LLAMA_LOG_WARN("%s: [PINHOST] cannot assign the direct expert tensors; using the normal path\n", __func__);
+        return load;
+    }
+
+    packed_tensors.clear();
+    std::vector<std::pair<size_t, size_t>> spans;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        if (use[g]) {
+            packed_tensors.insert(groups[g].begin(), groups[g].end());
+            spans.emplace_back(chosen[g].offset, chosen[g].span);
+        }
+    }
+    const size_t n_layers = spans.size();
 
     load.state->mem = std::move(mem);
     load.state->size = total;
@@ -3617,7 +3774,7 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     load.buffer = std::move(buffer);
     ml.ink_host_tensors.swap(packed_tensors);
     LLAMA_LOG_WARN("%s: [PINHOST] %zu expert tensors preassigned to one %.2f GiB direct host buffer (%zu layers, pin %d)\n",
-            __func__, ml.ink_host_tensors.size(), total / 1073741824.0, groups.size(), static_cast<int>(pin_mode));
+            __func__, ml.ink_host_tensors.size(), total / 1073741824.0, n_layers, static_cast<int>(pin_mode));
     return load;
 }
 
@@ -4431,7 +4588,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool private_embd = !private_dense && llama_model_loader::embd_host_enabled() &&
         ml.use_mmap && n_gpu_layers > 0 && !devices.empty() &&
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0 &&
-        (ml.get_weight("output.weight") != nullptr || ml.get_weight("output_tier_map") != nullptr);
+        (ml.get_weight("output.weight") != nullptr || ml.get_weight("output.weight.hi") != nullptr ||
+         ml.get_weight("output_tier_map") != nullptr);
 
     // Decide direct host expert placement before the loader maps or prefetches the file.
     auto ink_load = prepare_ink_host_load(*this, ml, n_gpu_layers, use_mlock);
@@ -4640,6 +4798,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.tensor_source != nullptr) {
         ml.tensor_source->validate_complete();
     }
+    hilo_check_loaded();
     init_moe_bucket_splits();
     load_arch_data_post();
     hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
@@ -5873,6 +6032,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 __func__, tn.str().c_str(), (long long) s->ne[0], (long long) s->ne[1], (long long) s->ne[2], (long long) s->ne[3]));
         }
     }
+    if (tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !ml.files.empty() && !(flags & TENSOR_DUPLICATED)) {
+        const ggml_op op = llm_tensor_info_for(tn.tensor).op;
+        if (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) {
+            if (ggml_tensor * proxy = create_hilo_tensor(ml, tn, ne, flags)) {
+                return proxy;
+            }
+        }
+    }
     // fork: Reuse only dense, byte-identical tensors. The donor retains their buffers and metadata.
     if (params.tensor_borrow_from && n_devices() <= 1 && params.tensor_borrow_from->n_devices() <= 1 &&
             dev_output() == params.tensor_borrow_from->dev_output() && split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
@@ -5974,6 +6141,154 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     }
 
     return t;
+}
+
+ggml_tensor * llama_model_base::create_hilo_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    const std::string base = tn.str();
+    ggml_type t_hi = GGML_TYPE_COUNT, t_lo = GGML_TYPE_COUNT, t_perm = GGML_TYPE_COUNT, t_base = GGML_TYPE_COUNT;
+    std::array<int64_t, GGML_MAX_DIMS> ne_hi = { 1, 1, 1, 1 }, ne_lo = { 1, 1, 1, 1 }, ne_perm = { 1, 1, 1, 1 }, ne_base = { 1, 1, 1, 1 };
+    const bool has_hi   = ml.get_tensor_info(llama_hilo_name(base, "hi").c_str(), t_hi, ne_hi);
+    const bool has_lo   = ml.get_tensor_info(llama_hilo_name(base, "lo").c_str(), t_lo, ne_lo);
+    const bool has_perm = ml.get_tensor_info(llama_hilo_name(base, "row_perm").c_str(), t_perm, ne_perm);
+    if (!has_hi && !has_lo && !has_perm) {
+        return nullptr;
+    }
+    if (!has_hi || !has_lo || !has_perm) {
+        throw std::runtime_error(format("HiLo tensor '%s': the file has only some of .hi / .lo / .row_perm", base.c_str()));
+    }
+    const bool base_present = ml.get_tensor_info(base.c_str(), t_base, ne_base);
+
+    const int64_t m_packed = ne_hi[1] + ne_lo[1];
+    int64_t m_logical = m_packed;
+    const std::string key = llama_hilo_logical_rows_key(base);
+    const int64_t kid = gguf_find_key(ml.metadata, key.c_str());
+    if (kid >= 0) {
+        if (gguf_get_kv_type(ml.metadata, kid) != GGUF_TYPE_UINT32) {
+            throw std::runtime_error(format("HiLo tensor '%s': %s must be a uint32", base.c_str(), key.c_str()));
+        }
+        m_logical = gguf_get_val_u32(ml.metadata, kid);
+    }
+    const std::string err = llama_hilo_validate_meta(base, base_present, t_hi, ne_hi.data(), t_lo, ne_lo.data(), t_perm, ne_perm.data(), m_logical);
+    if (!err.empty()) {
+        throw std::runtime_error(err);
+    }
+
+    const int64_t K = ne_hi[0];
+    const int64_t E = ne_hi[2];
+    std::array<int64_t, GGML_MAX_DIMS> want = { 1, 1, 1, 1 };
+    size_t nd = 0;
+    for (const int64_t d : ne) {
+        if (nd < GGML_MAX_DIMS) {
+            want[nd] = d;
+        }
+        ++nd;
+    }
+    if (nd > GGML_MAX_DIMS || want[0] != K || want[1] != m_logical || want[2] != E || want[3] != 1) {
+        throw std::runtime_error(format("HiLo tensor '%s' has logical shape [%lld, %lld, %lld], the model expects [%lld, %lld, %lld, %lld]",
+                base.c_str(), (long long) K, (long long) m_logical, (long long) E,
+                (long long) want[0], (long long) want[1], (long long) want[2], (long long) want[3]));
+    }
+
+    const buft_list_t * buft_list_layer = nullptr;
+    if (tn.bid != -1) {
+        const int bid = tn.bid == create_bid_from && create_bid_to >= 0 ? create_bid_to : tn.bid;
+        buft_list_layer = (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).buft_list : pimpl->dev_output.buft_list;
+    }
+    const int sflags = llama_model_loader::TENSOR_HILO | (flags & TENSOR_SKIP);
+    auto make = [&](const char * suffix, const std::array<int64_t, GGML_MAX_DIMS> & n) {
+        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                LLM_TN_IMPL(tn.arch, tn.tensor, suffix, tn.bid, tn.xid), { n[0], n[1], n[2] }, sflags);
+    };
+    ggml_tensor * hi = make("weight.hi", ne_hi);
+    ggml_tensor * lo = make("weight.lo", ne_lo);
+    if (flags & TENSOR_SKIP) {
+        make("weight.row_perm", ne_perm);
+        return nullptr;
+    }
+    if (hi == nullptr || lo == nullptr) {
+        throw std::runtime_error(format("HiLo tensor '%s': failed to create its tiers", base.c_str()));
+    }
+    ggml_tensor * perm = ml.create_tensor_beside(llama_hilo_name(base, "row_perm"), hi);
+
+    if (!hilo_ctx) {
+        ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (ml.n_tensors + 1), nullptr, true };
+        hilo_ctx.reset(ggml_init(ip));
+        if (!hilo_ctx) {
+            throw std::runtime_error("failed to create the HiLo proxy context");
+        }
+    }
+    ggml_tensor * proxy = ggml_new_tensor_3d(hilo_ctx.get(), t_hi, K, m_logical, E);
+    ggml_set_name(proxy, base.c_str());
+    llama_tag_weight_role(arch, tn, proxy);
+    hilo_weights[proxy] = { hi, lo, perm, m_logical, false };
+    LLAMA_LOG_DEBUG("%s: %s = HiLo %s x %lld + %s x %lld rows (%lld logical, %s map)\n", __func__, base.c_str(),
+            ggml_type_name(t_hi), (long long) ne_hi[1], ggml_type_name(t_lo), (long long) ne_lo[1], (long long) m_logical,
+            ne_perm[1] > 1 ? "per-expert" : "shared");
+    return proxy;
+}
+
+namespace {
+std::mutex                        g_hilo_models_mutex;
+std::vector<const llama_model *>  g_hilo_models; // live models with HiLo weights: a graph may read another model's weights
+}
+
+const llama_hilo_weight * llama_model::hilo_of(const ggml_tensor * w) const {
+    if (hilo_weights.empty() || w == nullptr) {
+        return nullptr;
+    }
+    const auto it = hilo_weights.find(w);
+    return it == hilo_weights.end() ? nullptr : &it->second;
+}
+
+void llama_model::hilo_check_loaded() {
+    if (hilo_weights.empty()) {
+        return;
+    }
+    size_t n_sorted = 0;
+    for (auto & [proxy, hw] : hilo_weights) {
+        if (hw.row_perm->buffer == nullptr) {
+            continue;
+        }
+        std::vector<int32_t> perm((size_t) ggml_nelements(hw.row_perm));
+        ggml_backend_tensor_get(hw.row_perm, perm.data(), 0, perm.size() * sizeof(int32_t));
+        bool sorted = false;
+        const std::string err = llama_hilo_validate_perm(perm.data(), hw.hi->ne[1], hw.row_perm->ne[0], hw.row_perm->ne[1], hw.m_logical, &sorted);
+        if (!err.empty()) {
+            throw std::runtime_error(std::string(ggml_get_name(proxy)) + ": " + err);
+        }
+        hw.sorted_within_tiers = sorted;
+        n_sorted += sorted;
+    }
+    LLAMA_LOG_INFO("%s: %zu HiLo row-split weights (%zu with sorted tiers)\n", __func__, hilo_weights.size(), n_sorted);
+    std::lock_guard<std::mutex> lock(g_hilo_models_mutex);
+    if (std::find(g_hilo_models.begin(), g_hilo_models.end(), this) == g_hilo_models.end()) {
+        g_hilo_models.push_back(this);
+    }
+}
+
+static void llama_hilo_forget(const llama_model * model) {
+    std::lock_guard<std::mutex> lock(g_hilo_models_mutex);
+    g_hilo_models.erase(std::remove(g_hilo_models.begin(), g_hilo_models.end(), model), g_hilo_models.end());
+}
+
+static void llama_hilo_rewrite(const llama_model & model, ggml_cgraph * gf) {
+    std::unique_lock<std::mutex> lock(g_hilo_models_mutex);
+    if (g_hilo_models.empty() && model.hilo_weights.empty()) {
+        return;
+    }
+    const std::vector<const llama_model *> models = g_hilo_models;
+    lock.unlock();
+    llama_hilo_rewrite_graph(gf, [&](const ggml_tensor * t) -> const llama_hilo_weight * {
+        if (const llama_hilo_weight * hw = model.hilo_of(t)) {
+            return hw;
+        }
+        for (const llama_model * m : models) {
+            if (const llama_hilo_weight * hw = m->hilo_of(t)) {
+                return hw;
+            }
+        }
+        return nullptr;
+    });
 }
 
 const llama_model::exl3_side * llama_model::exl3_side_of(const ggml_tensor * w) const {
@@ -6574,6 +6889,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     // KVROT: caches built here for a drafter context skip the KV rotation default (llama-kv-cache.h)
     const llama_kv_rot_drafter_scope kvrot_drafter_scope(params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
             arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3);
+    // DRAFTLSA: no LSA state on a drafter's caches (MTP contexts keep their own rule)
+    const llama_kv_lsa_off_scope lsa_off_scope(cparams.no_lsa);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
     if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
@@ -7412,6 +7729,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     }
 
     llm->res->set_outputs(params);
+
+    llama_hilo_rewrite(*this, llm->res->get_gf());
 
     return llm->res->get_gf();
 }

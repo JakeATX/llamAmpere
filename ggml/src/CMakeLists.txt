@@ -191,11 +191,13 @@ add_library(ggml-base
             ../include/ggml-opt.h
             ../include/ggml-aif25v3.h
             ../include/ggml-aif35v3.h
+            ../include/ggml-ait5v.h
             ../include/gguf.h
             ggml.c
             ggml.cpp
             ggml-aif25v3.c
             ggml-aif35v3.c
+            ggml-ait5v.c
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp

@@ -1,3 +1,4 @@
+#include "../llama-head-tiers.h"
 #include "models.h"
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
@@ -231,14 +232,38 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
 
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    // [HEADTIERS] frequency-tiered output head (output_tier0..2 + output_tier_map, no output.weight) loads only with LLAMA_HEAD_TIERS=1
+    const bool tiered = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_TIER_MAP).str().c_str()) != nullptr;
+    if (tiered && !llama_head_tiers_enabled()) {
+        throw std::runtime_error("qwen35: this file has a frequency-tiered output head (output_tier*); load it with LLAMA_HEAD_TIERS=1");
+    }
+    if (tiered) {
+        int64_t n_rows = 0;
+        for (int t = 0; t < 3; ++t) {
+            const LLM_TN_IMPL tt = tn((llm_tensor) (LLM_TENSOR_OUTPUT_TIER0 + t));
+            const ggml_tensor * meta = ml.get_tensor_meta(tt.str().c_str());
+            if (meta == nullptr) break;
+            output_tier[t] = create_tensor(tt, { n_embd, meta->ne[1] }, 0);
+            n_rows += meta->ne[1];
+        }
+        output_tier_map = create_tensor(tn(LLM_TENSOR_OUTPUT_TIER_MAP), { n_vocab }, 0);
+        if (output_tier[0] == nullptr || output_tier_map->type != GGML_TYPE_I32 || n_rows < n_vocab) {
+            throw std::runtime_error("qwen35: tiered output head needs output_tier0 and an I32 output_tier_map covering the vocabulary");
+        }
+        LLAMA_LOG_INFO("%s: [HEADTIERS] qwen35 output head in %d tier(s): %s%s%s (%lld rows)\n", __func__,
+                       output_tier[2] ? 3 : output_tier[1] ? 2 : 1, ggml_type_name(output_tier[0]->type),
+                       output_tier[1] ? (std::string("/") + ggml_type_name(output_tier[1]->type)).c_str() : "",
+                       output_tier[2] ? (std::string("/") + ggml_type_name(output_tier[2]->type)).c_str() : "", (long long) n_rows);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    }
 
     // optional projection of the embeddings output
     cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
     cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
 
-    // if output is NULL, init from the input tok embed
-    if (output == NULL) {
+    // if output is NULL (and not tiered), init from the input tok embed
+    if (!tiered && output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
@@ -735,34 +760,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         return build_rope(sq, inp_pos, target); // the same rope the target layer applies to its own Q
     };
 
-    // LLAMA_LSA_J3 (opt-in): at mapped LSA layer i, prefetch into the slots of mapped layer i+1 (top-up) and i+3
-    // (look-ahead, with the target's previous-step pick) on the side stream; mapped layers before j3_first keep the
-    // whole body on the card. Decode-sized single-sequence ubatches with the record pick the stale query predicts.
-    std::vector<int> j3_mapped;
-    // LLAMA_LSA_J3_LEAD: also several streams under LLAMA_LSA_MULTI (at most 8 rows each), built per stream
-    const bool j3_rows = ubatch.n_seqs_unq == 1 ? n_tokens <= 8 : lsa.j3_lead && lsa.multi &&
-            n_tokens % ubatch.n_seqs_unq == 0 && n_tokens/ubatch.n_seqs_unq <= 8;
-    if (!loop_loaded && lsa.j3 && lsa.mode != llama_lsa_config::OFF && lsa_side_ok && j3_rows) {
-        const bool j3_cfg = lsa.mode == llama_lsa_config::KEY && lsa.idx_cache && !lsa.per_head &&
-                lsa.block == 128 && (lsa.refine == 128 || lsa.refine == 16) && lsa.fused_sel && !lsa.unit_op && !lsa.rec_blk &&
-                !lsa.block_sum && !lsa.fast && lsa.topp <= 0.0 && lsa.pick_every == 1 && !lsa.pick_check &&
-                !lsa.blk_list && !lsa.vk && !lsa.sj_compact && lsa.resident_sticky == 0.0 && lsa.slice == 0 &&
-                (!lsa.shared || lsa.shared_union);
-        if (j3_cfg) {
-            for (int jl = 0; jl < n_layer; ++jl) {
-                if (!hparams.is_recr(jl) && lsa.layer_enabled(jl) && llama_lsa_map_has_layer(jl)) {
-                    j3_mapped.push_back(jl);
-                }
-            }
-        } else {
-            static std::atomic<int> warned{-1};
-            if (llama_log_once(warned)) {
-                LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 needs the key-mode fused record pick (BLOCK 128, REFINE 16/128, FUSED_SEL, "
-                        "IDX_CACHE, SHARED 0/3, no PER_HEAD/UNIT_OP/BLOCK_SUM/PICK_EVERY/VK/SJ_COMPACT/STICKY/SLICE): J3 off\n", __func__);
-            }
-        }
-    }
-    auto * j3_inp = j3_mapped.empty() ? nullptr : inp->get_attn();
+    // Generalized look-ahead predictive KV fetch-ahead (shared planner: handles both explicit LLAMA_LSA_J3=1
+    // and automatic Stage 3 Dynamic Tiered KV look-ahead prefetch).
+    const auto j3_plan = (!loop_loaded && lsa_side_ok)
+            ? build_attn_lsa_j3_plan(inp->get_attn(), &order)
+            : llm_lsa_j3_plan{};
+    auto * j3_inp = j3_plan.inp;
 
     // fork (LOOPQ) loop state: anchor = prelude output, m_prev / m_penult = the last two pass outputs, m_first = pass 0
     ggml_tensor * loop_anchor = nullptr, * loop_m_prev = nullptr, * loop_m_penult = nullptr, * loop_m_first = nullptr;
@@ -894,27 +897,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             }
         }
 
-        if (j3_inp) {
-            const auto it = std::find(j3_mapped.begin(), j3_mapped.end(), il);
-            if (it != j3_mapped.end()) {
-                const int i = (int) (it - j3_mapped.begin()), first = lsa.j3_first, n_map = (int) j3_mapped.size();
-                const int protect = lsa.j3_prev ? GGML_LSA_PREFETCH_PROTECT_PREV : 0;
-                const int ahead = lsa.j3_lead ? lsa.j3_ahead : 3; // LLAMA_LSA_J3_LEAD: RESIDENT_FIRST layers ahead
-                // nearest target first: the side stream runs the passes in issue order
-                // LLAMA_LSA_J3_LEAD with J3_A1 0 (its default): no top-up at all (it would queue behind the far passes)
-                if (ahead > 1 && (!lsa.j3_lead || lsa.j3_a1 > 0) && i + 1 < n_map && i + 1 >= first) {
-                    const int t = j3_mapped[i + 1];
-                    const bool prev_here = lsa.j3_prev && i + 1 < ahead; // no look-ahead source for this target
-                    build_attn_lsa_j3(j3_inp, lsa.j3_a1 > 0 ? stale_query(inpL, t) : nullptr, t, lsa.j3_a1,
-                            protect | (prev_here ? GGML_LSA_PREFETCH_PREV : 0), 1);
-                }
-                if (i + ahead < n_map && i + ahead >= first) {
-                    const int t = j3_mapped[i + ahead];
-                    build_attn_lsa_j3(j3_inp, lsa.j3_a3 > 0 ? stale_query(inpL, t) : nullptr, t, lsa.j3_a3,
-                            protect | (lsa.j3_prev ? GGML_LSA_PREFETCH_PREV : 0), 0);
-                }
-            }
-        }
+        build_attn_lsa_j3_step(j3_plan, il, inpL, stale_query);
 
         if (hparams.mix_enabled) {
             // the recall-probe / J3 hooks above ran on this layer's input residual exactly as for a plain layer
@@ -997,7 +980,17 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     // LM head
     ggml_tensor * head_in = cur;
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    if (model.output_tier[0] != nullptr) {
+        const int n_tiers = model.output_tier[2] ? 3 : model.output_tier[1] ? 2 : 1;
+        for (int t = 0; t < n_tiers; ++t) {
+            if (hadamard_rotations != nullptr && hadamard_rotations->count(model.output_tier[t])) {
+                GGML_ABORT("qwen35: a Hadamard rotation on the frequency-tiered output head is not supported");
+            }
+        }
+        cur = llama_head_tiers_logits(ctx0, model.output_tier, n_tiers, model.output_tier_map, cur);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cur = build_head_hotword(cur, head_in); // HOTWORD-ROWS (LLAMA_HEAD_HOTWORD; unchanged when unset)
 
     cb(cur, "result_output", -1);
@@ -2269,12 +2262,38 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : output_w;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : output_s_w;
-    GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
-    // draft-only vocabulary shortlist (when the context carries a map): score only the
-    // shortlisted head rows; the backend sampler maps its picks back to token ids
-    ggml_tensor * logits = build_draft_vocab_logits(head_w, head_s, cur);
-    cur = logits ? logits : build_lora_mm(head_w, cur, head_s);
+    if (!head_w && model.output_tier[0] != nullptr) {
+        ggml_tensor * tiers[3] = {
+            remap_weight(model.output_tier[0]),
+            remap_weight(model.output_tier[1]),
+            remap_weight(model.output_tier[2]),
+        };
+        ggml_tensor * tmap = remap_weight(model.output_tier_map);
+        const int n_tiers = tiers[2] ? 3 : tiers[1] ? 2 : 1;
+        ggml_tensor * logits = build_draft_vocab_logits(tiers[0], nullptr, cur);
+        cur = logits ? logits : llama_head_tiers_logits(ctx0, tiers, n_tiers, tmap, cur);
+    } else {
+        GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+        // draft-only vocabulary shortlist (when the context carries a map): score only the
+        // shortlisted head rows; the backend sampler maps its picks back to token ids
+        ggml_tensor * logits = build_draft_vocab_logits(head_w, head_s, cur);
+        cur = logits ? logits : build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
+}
+
+void llama_model_qwen35::load_arch_data_post() {
+    if (output_tier_map == nullptr || output_tier_map->buffer == nullptr) return;
+    int64_t n_rows = 0;
+    for (const ggml_tensor * t : output_tier) n_rows += t ? t->ne[1] : 0;
+    std::vector<int32_t> m(ggml_nelements(output_tier_map));
+    ggml_backend_tensor_get(output_tier_map, m.data(), 0, m.size() * sizeof(int32_t));
+    for (size_t i = 0; i < m.size(); ++i) {
+        if (m[i] < 0 || m[i] >= n_rows) {
+            throw std::runtime_error("qwen35: output_tier_map[" + std::to_string(i) + "] = " + std::to_string(m[i]) +
+                    " is outside the " + std::to_string(n_rows) + " tier rows");
+        }
+    }
 }

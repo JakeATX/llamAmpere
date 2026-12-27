@@ -229,6 +229,57 @@ static void test(void) {
     }
 #endif
 
+    // DFUB: an auto DFlash draft ub is capped on small cards; an explicit -ubd, a 24 GB card and DSpark keep theirs
+    {
+        auto set_env = [](const char * k, const char * v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        const char * saved_env = std::getenv("LLAMA_DFLASH_DRAFT_UB");
+        const bool had_env = saved_env != nullptr;
+        const std::string saved = saved_env ? saved_env : "";
+        set_env("LLAMA_DFLASH_DRAFT_UB", nullptr);
+        common_params base;
+        base.n_parallel  = 1;
+        base.n_batch     = 2048;
+        base.n_ubatch    = 512;
+        base.card_preset = "10gb";
+        base.speculative.draft.mparams.path = "dflash.gguf";
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+        const auto draft = common_base_params_to_speculative(base);
+        assert(draft.n_ubatch == 64 && draft.n_batch == 2048);
+        assert(common_context_params_to_llama(draft).n_ubatch == 64);
+        base.n_parallel = 2;
+        assert(common_base_params_to_speculative(base).n_ubatch == 64);
+        base.n_parallel = 4;
+        assert(common_base_params_to_speculative(base).n_ubatch == 128);
+        base.n_parallel = 1;
+        base.n_ubatch = 32; // a smaller main ub stays
+        assert(common_base_params_to_speculative(base).n_ubatch == 32);
+        base.n_ubatch = 512;
+        base.speculative.draft.n_ubatch = 256; // explicit -ubd wins
+        assert(common_base_params_to_speculative(base).n_ubatch == 256);
+        base.speculative.draft.n_ubatch = 0; // -ubd 0 = the main -ub
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        base.speculative.draft.n_ubatch = -1;
+        base.card_preset = "24gb";
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        set_env("LLAMA_DFLASH_DRAFT_UB", "128");
+        assert(common_base_params_to_speculative(base).n_ubatch == 128);
+        base.card_preset = "10gb";
+        set_env("LLAMA_DFLASH_DRAFT_UB", "0");
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        set_env("LLAMA_DFLASH_DRAFT_UB", nullptr);
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        assert(common_base_params_to_speculative(base).n_ubatch == 512);
+        if (had_env) {
+            set_env("LLAMA_DFLASH_DRAFT_UB", saved.c_str());
+        }
+    }
+
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     {
         const auto ctx = common_params_parser_init(params, LLAMA_EXAMPLE_SERVER);
@@ -1986,6 +2037,9 @@ static void test(void) {
         } guard{saved_q8};
 
         common_set_env("LLAMA_SJKVARN_Q8_STAGING", "");
+        common_set_env("LLAMA_SJKVARN_3TIER", "");
+        common_set_env("LLAMA_SJKVARN_F16_SINK", "");
+        common_set_env("LLAMA_SJKVARN_TAIL_MAX", "");
         std::vector<std::string> sj_def_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4"};
         common_params sj_def;
         assert(common_params_parse(sj_def_argv.size(), list_str_to_char(sj_def_argv).data(), sj_def, LLAMA_EXAMPLE_SERVER));
@@ -1999,7 +2053,21 @@ static void test(void) {
         assert(capi_def.sj_kvarn_sink_type == GGML_TYPE_COUNT);
         assert(capi_def.sj_kvarn_tail_max == 4864);
 
-        // Explicit --sjkvarn-staging-type tq6_0 auto-selects f16 sink and restores 8192 adaptive ceiling
+        // LLAMA_SJKVARN_3TIER=1: Q8 rows + F16 sink + 8192 ceiling
+        common_set_env("LLAMA_SJKVARN_3TIER", "1");
+        common_params sj_3t;
+        assert(common_params_parse(sj_def_argv.size(), list_str_to_char(sj_def_argv).data(), sj_3t, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_3t);
+        assert(sj_3t.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_3t.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_3t.sj_kvarn_tail_max == 8192);
+        const llama_context_params capi_3t = llama_context_default_params();
+        assert(capi_3t.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(capi_3t.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(capi_3t.sj_kvarn_tail_max == 8192);
+        common_set_env("LLAMA_SJKVARN_3TIER", "");
+
+        // Explicit --sjkvarn-staging-type tq6_0 selects f16 sink and 8192 adaptive ceiling
         std::vector<std::string> sj_tq6_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
                 "--sjkvarn-staging-type", "tq6_0"};
         common_params sj_tq6;
@@ -2009,17 +2077,17 @@ static void test(void) {
         assert(sj_tq6.sj_kvarn_sink_type == GGML_TYPE_F16);
         assert(sj_tq6.sj_kvarn_tail_max == 8192);
 
-        // Explicit --sjkvarn-sink-type f16 alone auto-selects compatible tq6_0 staging and 8192 adaptive ceiling
+        // Explicit --sjkvarn-sink-type f16 keeps the Q8_0 staging and its 4864 ceiling
         std::vector<std::string> sj_f16sink_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
                 "--sjkvarn-sink-type", "f16"};
         common_params sj_f16sink;
         assert(common_params_parse(sj_f16sink_argv.size(), list_str_to_char(sj_f16sink_argv).data(), sj_f16sink, LLAMA_EXAMPLE_SERVER));
         common_sjkvarn_tail_default_apply(sj_f16sink);
-        assert(sj_f16sink.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_f16sink.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
         assert(sj_f16sink.sj_kvarn_sink_type == GGML_TYPE_F16);
-        assert(sj_f16sink.sj_kvarn_tail_max == 8192);
+        assert(sj_f16sink.sj_kvarn_tail_max == 4864);
 
-        // Env LLAMA_ARG_SJKVARN_STAGING_TYPE=tq6_0 overridden by CLI --sjkvarn-staging-type q8_0 restores tail_max 4864
+        // Env LLAMA_ARG_SJKVARN_STAGING_TYPE=tq6_0 overridden by CLI --sjkvarn-staging-type q8_0 restores the q8_0 sink and the 4864 ceiling
         const char * prev_stg_env = getenv("LLAMA_ARG_SJKVARN_STAGING_TYPE");
         const std::string saved_stg_env = prev_stg_env ? prev_stg_env : "";
         common_set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE", "tq6_0");
@@ -2094,6 +2162,7 @@ static void test(void) {
         assert(capi_off.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
         assert(capi_off.sj_kvarn_sink_type == GGML_TYPE_F16);
         assert(capi_off.sj_kvarn_tail_max == 8192);
+        common_set_env("LLAMA_SJKVARN_Q8_STAGING", "");
     }
 
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp-adaptive",

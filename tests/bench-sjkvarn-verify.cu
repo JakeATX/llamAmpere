@@ -119,6 +119,8 @@ struct HostDataset {
     bool fused_rot = true;
     bool has_sinks = false;
     bool per_head_mask = false;
+    ggml_type ring_type = GGML_TYPE_TQ6_0;
+    int ring_rows = 128;
     ggml_sj_kvarn::layout l;
 
     std::vector<float> Q;                // [D, nh, n_q]
@@ -132,17 +134,23 @@ struct HostDataset {
 };
 
 static HostDataset generate_dataset(uint32_t seed, int n_kv_pad_target, int n_q_max,
-                                    bool outl100x, bool fused_rot, bool has_sinks, bool per_head_mask) {
+                                    bool outl100x, bool fused_rot, bool has_sinks, bool per_head_mask,
+                                    ggml_type ring_type = GGML_TYPE_TQ6_0, int ring_rows = 128) {
     HostDataset ds;
+    ds.ring_type = ring_type;
+    ds.ring_rows = ring_rows;
+    if (ring_rows > 128) {
+        ds.cap = (ring_rows + 128 + 255) / 256 * 256;
+    }
     ds.n_q = n_q_max;
     ds.fused_rot = fused_rot;
     ds.has_sinks = has_sinks;
     ds.per_head_mask = per_head_mask;
     ds.n_kv_pad = ((n_kv_pad_target + 255) / 256) * 256;
-    // Choose B = n_kv_pad - 256, N = B + 128 (sink S=128 + body n_groups*128 + 128 ring rows)
+    // N = B + ring_rows (sink S=128 + body n_groups*128 + ring_rows ring rows, 128 by default)
     ds.n_groups = std::max(1, (ds.n_kv_pad - ds.S - ds.cap) / ds.G);
     ds.B = ds.S + ds.n_groups * ds.G;
-    ds.N = ds.B + 128;
+    ds.N = ds.B + ds.ring_rows;
     ds.l = ggml_sj_kvarn::make_layout(ds.D, ds.G, 4, 4);
 
     // Prepare persistent outlier gains
@@ -202,7 +210,7 @@ static HostDataset generate_dataset(uint32_t seed, int n_kv_pad_target, int n_q_
     }
 
     // Ring & Sink
-    ds.packed_row = ggml_row_size(GGML_TYPE_TQ6_0, ds.D * ds.hkv);
+    ds.packed_row = ggml_row_size(ds.ring_type, ds.D * ds.hkv);
     const int f16_sink_rows = (ds.S * ds.D * ds.hkv * 2 + (int) ds.packed_row - 1) / (int) ds.packed_row;
     ds.alloc_rows = ds.S + ds.cap + f16_sink_rows;
     ds.k_ring_storage.assign((size_t) ds.alloc_rows * ds.packed_row, 0);
@@ -229,8 +237,8 @@ static HostDataset generate_dataset(uint32_t seed, int n_kv_pad_target, int n_q_
             }
         }
     }
-    // TQ6_0 ring [B, N)
-    const size_t tq6_head_bytes = ggml_row_size(GGML_TYPE_TQ6_0, ds.D);
+    // ring [B, N): TQ6_0 by default, or the production q8_0 staging type
+    const size_t tq6_head_bytes = ggml_row_size(ds.ring_type, ds.D);
     for (int p = ds.B; p < ds.N; ++p) {
         const int row = ds.S + (p - ds.S) % ds.cap;
         for (int h = 0; h < ds.hkv; ++h) {
@@ -240,8 +248,15 @@ static HostDataset generate_dataset(uint32_t seed, int n_kv_pad_target, int n_q_
             }
             hadamard256_inplace(rk.data());
             hadamard256_inplace(rv.data());
-            quantize_row_tq6_0_rotated_ref(rk.data(), (block_tq6_0 *) (ds.k_ring_storage.data() + (size_t) row * ds.packed_row + (size_t) h * tq6_head_bytes), ds.D);
-            quantize_row_tq6_0_rotated_ref(rv.data(), (block_tq6_0 *) (ds.v_ring_storage.data() + (size_t) row * ds.packed_row + (size_t) h * tq6_head_bytes), ds.D);
+            uint8_t * pk = ds.k_ring_storage.data() + (size_t) row * ds.packed_row + (size_t) h * tq6_head_bytes;
+            uint8_t * pv = ds.v_ring_storage.data() + (size_t) row * ds.packed_row + (size_t) h * tq6_head_bytes;
+            if (ds.ring_type == GGML_TYPE_TQ6_0) {
+                quantize_row_tq6_0_rotated_ref(rk.data(), (block_tq6_0 *) pk, ds.D);
+                quantize_row_tq6_0_rotated_ref(rv.data(), (block_tq6_0 *) pv, ds.D);
+            } else {
+                ggml_get_type_traits(ds.ring_type)->from_float_ref(rk.data(), pk, ds.D);
+                ggml_get_type_traits(ds.ring_type)->from_float_ref(rv.data(), pv, ds.D);
+            }
         }
     }
 
@@ -293,11 +308,11 @@ static std::vector<float> run_cpu_ref(const HostDataset & ds, const int n_q, con
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ds.D, n_q, ds.nh, 1);
     memcpy(q->data, ds.Q.data(), (size_t) n_q * ds.nh * ds.D * sizeof(float));
 
-    ggml_tensor * ks = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ds.D * ds.hkv, ds.alloc_rows);
-    ggml_tensor * vs = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ds.D * ds.hkv, ds.alloc_rows);
+    ggml_tensor * ks = ggml_new_tensor_2d(ctx, ds.ring_type, ds.D * ds.hkv, ds.alloc_rows);
+    ggml_tensor * vs = ggml_new_tensor_2d(ctx, ds.ring_type, ds.D * ds.hkv, ds.alloc_rows);
     memcpy(ks->data, ds.k_ring_storage.data(), ds.k_ring_storage.size());
     memcpy(vs->data, ds.v_ring_storage.data(), ds.v_ring_storage.size());
-    const size_t tq6_head_bytes = ggml_row_size(GGML_TYPE_TQ6_0, ds.D);
+    const size_t tq6_head_bytes = ggml_row_size(ds.ring_type, ds.D);
     ggml_tensor * kr = ggml_view_4d(ctx, ks, ds.D, ds.alloc_rows, ds.hkv, 1, ds.packed_row, tq6_head_bytes, ggml_nbytes(ks), 0);
     ggml_tensor * vr = ggml_view_4d(ctx, vs, ds.D, ds.alloc_rows, ds.hkv, 1, ds.packed_row, tq6_head_bytes, ggml_nbytes(vs), 0);
 
@@ -324,8 +339,8 @@ static std::vector<float> run_cpu_ref(const HostDataset & ds, const int n_q, con
     d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) ds.l.bytes;
     d[GGML_SJKVARN_DESC_HKV] = ds.hkv;
     d[GGML_SJKVARN_DESC_B_OLD] = ds.B;
-    d[GGML_SJKVARN_DESC_TYPE_K] = GGML_TYPE_TQ6_0;
-    d[GGML_SJKVARN_DESC_TYPE_V] = GGML_TYPE_TQ6_0;
+    d[GGML_SJKVARN_DESC_TYPE_K] = ds.ring_type;
+    d[GGML_SJKVARN_DESC_TYPE_V] = ds.ring_type;
     d[GGML_SJKVARN_DESC_SINK_TYPE] = GGML_TYPE_F16;
 
     ggml_tensor * snk = nullptr;
@@ -375,9 +390,9 @@ struct CudaFixture {
         ctx = ggml_init(ip);
 
         q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ds->D, ds->n_q, ds->nh, 1);
-        ks = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ds->D * ds->hkv, ds->alloc_rows);
-        vs = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ds->D * ds->hkv, ds->alloc_rows);
-        const size_t tq6_head_bytes = ggml_row_size(GGML_TYPE_TQ6_0, ds->D);
+        ks = ggml_new_tensor_2d(ctx, ds->ring_type, ds->D * ds->hkv, ds->alloc_rows);
+        vs = ggml_new_tensor_2d(ctx, ds->ring_type, ds->D * ds->hkv, ds->alloc_rows);
+        const size_t tq6_head_bytes = ggml_row_size(ds->ring_type, ds->D);
         kr = ggml_view_4d(ctx, ks, ds->D, ds->alloc_rows, ds->hkv, 1, ds->packed_row, tq6_head_bytes, ggml_nbytes(ks), 0);
         vr = ggml_view_4d(ctx, vs, ds->D, ds->alloc_rows, ds->hkv, 1, ds->packed_row, tq6_head_bytes, ggml_nbytes(vs), 0);
 
@@ -416,8 +431,8 @@ struct CudaFixture {
         d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) ds->l.bytes;
         d[GGML_SJKVARN_DESC_HKV] = ds->hkv;
         d[GGML_SJKVARN_DESC_B_OLD] = ds->B;
-        d[GGML_SJKVARN_DESC_TYPE_K] = GGML_TYPE_TQ6_0;
-        d[GGML_SJKVARN_DESC_TYPE_V] = GGML_TYPE_TQ6_0;
+        d[GGML_SJKVARN_DESC_TYPE_K] = ds->ring_type;
+        d[GGML_SJKVARN_DESC_TYPE_V] = ds->ring_type;
         d[GGML_SJKVARN_DESC_SINK_TYPE] = GGML_TYPE_F16;
         ggml_backend_tensor_set(desc, d, 0, sizeof(d));
     }
@@ -554,20 +569,28 @@ int main(int argc, char ** argv) {
     int warmup = 5;
     int iters = 20;
     std::vector<int> nkv_list = { 32768, 100096 };
+    std::vector<int> ring_list = { 128 };
+    ggml_type ring_type = GGML_TYPE_TQ6_0;
+    auto parse_list = [](const char * s, std::vector<int> & out) {
+        out.clear();
+        while (*s) {
+            char * end = nullptr;
+            const long v = strtol(s, &end, 10);
+            if (v > 0) out.push_back((int) v);
+            s = (*end == ',') ? end + 1 : end;
+        }
+    };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--selfcheck-only") == 0) selfcheck_only = true;
         else if (strcmp(argv[i], "--env-dispatch") == 0) env_dispatch = true;
         else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = atoi(argv[++i]);
         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--nkv") == 0 && i + 1 < argc) {
-            nkv_list.clear();
-            const char * s = argv[++i];
-            while (*s) {
-                char * end = nullptr;
-                const long v = strtol(s, &end, 10);
-                if (v > 0) nkv_list.push_back((int) v);
-                s = (*end == ',') ? end + 1 : end;
-            }
+        else if (strcmp(argv[i], "--nkv") == 0 && i + 1 < argc) parse_list(argv[++i], nkv_list);
+        // --ring-rows 128,4096,8192 --ring-type q8_0: time the production dispatch with a ring of that many staged rows
+        else if (strcmp(argv[i], "--ring-rows") == 0 && i + 1 < argc) parse_list(argv[++i], ring_list);
+        else if (strcmp(argv[i], "--ring-type") == 0 && i + 1 < argc) {
+            ++i;
+            ring_type = strcmp(argv[i], "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_TQ6_0;
         }
     }
 
@@ -664,8 +687,8 @@ int main(int argc, char ** argv) {
             const std::vector<float> dirv = run_cuda_slice(fix, ds, 5, BenchMode::DIRECT_VERIFY);
             const Metrics mp = compute_metrics(pv16, ref);
             const Metrics md = compute_metrics(dirv, ref);
-            printf("T= 5 (Sinks+PerHeadMask) | PV16 nmse=%.2e sqnr=%.1fdB | DIRECT_VERIFY nmse=%.2e sqnr=%.1fdB\n",
-                   mp.nmse, mp.sqnr_db, md.nmse, md.sqnr_db);
+            printf("T= 5 (Sinks+PerHeadMask) | PV16 nmse=%.2e sqnr=%.1fdB cos=%.6f | DIRECT_VERIFY nmse=%.2e sqnr=%.1fdB cos=%.6f\n",
+                   mp.nmse, mp.sqnr_db, mp.cos_sim, md.nmse, md.sqnr_db, md.cos_sim);
             if (mp.nmse > 1e-4 || md.nmse > 2.5e-3 || mp.cos_sim < 0.9999 || md.cos_sim < 0.999) ++failures;
         }
         fix.destroy();
@@ -689,16 +712,17 @@ int main(int argc, char ** argv) {
     CK(cudaMemset(d_l2, 0x5A, l2_bytes));
 
     const int Ts[] = { 1, 4, 5, 6, 8, 16, 32 };
-    for (int nkv : nkv_list) {
+    for (int nkv : nkv_list) for (int ring_rows : ring_list) {
+        const HostDataset ds = generate_dataset(4242u + (uint32_t) nkv, nkv, 32, true, true, false, false, ring_type, ring_rows);
         printf("\n=== L2-Flushed Benchmark: N_kv=%d (D=128 packed->256, H_q=24, H_kv=4, GQA=6, Outl100x, Rot256, iters=%d) ===\n",
                nkv, iters);
+        printf("RING type=%s rows=%d cap=%d body_rows=%d N=%d\n", ggml_type_name(ds.ring_type), ds.ring_rows, ds.cap, ds.B - ds.S, ds.N);
         printf("  T |  BASE (ms) | PV16 (ms) | PV16 vs B | DIRECT_V (ms) | DIR vs B | DIR TFLOPS | Approx BW\n");
         printf("----+------------+-----------+-----------+---------------+----------+------------+----------\n");
 
-        const HostDataset ds = generate_dataset(4242u + (uint32_t) nkv, nkv, 32, true, true, false, false);
         CudaFixture fix;
         fix.init(backend, ds);
-        const double bytes_kv = (double) ds.body.size() + 2.0 * (double) (ds.S * 256 * 2 + (ds.N - ds.B) * ggml_row_size(GGML_TYPE_TQ6_0, 256)) * ds.hkv;
+        const double bytes_kv = (double) ds.body.size() + 2.0 * (double) (ds.S * 256 * 2 + (ds.N - ds.B) * ggml_row_size(ds.ring_type, 256)) * ds.hkv;
 
         for (int T : Ts) {
             std::vector<float> q_ggml((size_t) ds.nh * T * ds.D);
@@ -727,8 +751,15 @@ int main(int argc, char ** argv) {
             if (env_dispatch) {
                 const double t_env = bench_mode(fix, &dv, BenchMode::BASELINE, d_l2, l2_words, warmup, iters);
                 const double flops = 4.0 * (double) T * (double) ds.N * (double) ds.nh * (double) ds.D;
-                printf(" %2d | ENV_DISPATCH=%8.3f ms (%.1f TFLOPS, %.1f GB/s)\n",
-                       T, t_env, (flops / (t_env * 1e-3)) / 1e12, (bytes_kv / (t_env * 1e-3)) / 1e9);
+                // output hash: equal hashes across builds or env knobs = bit-identical attention output
+                std::vector<uint8_t> o((size_t) T * ds.nh * ds.D * sizeof(float));
+                ggml_backend_tensor_get(fix.out, o.data(), 0, o.size());
+                uint64_t hsh = 1469598103934665603ull;
+                for (const uint8_t b : o) {
+                    hsh = (hsh ^ b) * 1099511628211ull;
+                }
+                printf(" %2d | ENV_DISPATCH=%8.3f ms (%.1f TFLOPS, %.1f GB/s) out_fnv=%016llx\n",
+                       T, t_env, (flops / (t_env * 1e-3)) / 1e12, (bytes_kv / (t_env * 1e-3)) / 1e9, (unsigned long long) hsh);
                 continue;
             }
             const double t_base = bench_mode(fix, &dv, BenchMode::BASELINE,      d_l2, l2_words, warmup, iters);

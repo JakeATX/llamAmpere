@@ -489,3 +489,33 @@ static inline bool llama_kv_moe_lend_idx_fits_cap(
     const size_t req = (SIZE_MAX - need < cushion) ? SIZE_MAX : (need + cushion);
     return dev_free >= min_keep && (dev_free - min_keep) >= req;
 }
+
+// Compute the maximum per-stream physical KV cell end after appending a batch.
+// Used by non-paged elastic KV sizing so 2D/3D M-RoPE multi-image/video prompts
+// (where physical KV cells run ahead of 1D temporal pos[0]) never under-map SJ-KVaRN VMM record groups.
+static inline uint32_t llama_kv_moe_lend_body_cells_end(
+        const std::vector<uint32_t> & stream_used_cells,
+        const std::vector<uint32_t> & batch_stream_tokens) {
+    uint64_t max_end = 0;
+    const size_t ns = std::max(stream_used_cells.size(), batch_stream_tokens.size());
+    for (size_t s = 0; s < ns; ++s) {
+        const uint64_t cur = s < stream_used_cells.size()   ? (uint64_t) stream_used_cells[s]   : 0u;
+        const uint64_t add = s < batch_stream_tokens.size() ? (uint64_t) batch_stream_tokens[s] : 0u;
+        max_end = std::max(max_end, cur + add);
+    }
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, max_end);
+}
+
+// Compute rounded-up SJ-KVaRN elastic VMM record group count covering physical cells [0, n_cells).
+static inline uint32_t llama_kv_moe_lend_elastic_groups_for(
+        uint32_t n_cells,
+        uint32_t sink,
+        uint32_t group,
+        uint32_t elastic_step,
+        uint32_t n_groups_max) {
+    const uint64_t g = (n_cells > sink && group > 0)
+            ? ((uint64_t) (n_cells - sink) + group - 1u) / group
+            : 0u;
+    const uint64_t r = elastic_step > 0 ? ((g + elastic_step - 1u) / elastic_step) * elastic_step : g;
+    return (uint32_t) std::min<uint64_t>(n_groups_max, std::max<uint64_t>(r, elastic_step));
+}

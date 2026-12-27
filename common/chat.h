@@ -13,6 +13,8 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -87,6 +89,8 @@ struct common_chat_template {
     }
 };
 
+struct common_chat_msg_diff;
+
 struct common_chat_msg {
     std::string                               role;
     std::string                               content;
@@ -137,6 +141,9 @@ struct common_chat_msg {
     }
 
     bool operator!=(const common_chat_msg & other) const { return !(*this == other); }
+
+    // appends the text a diff carries to the fields it names
+    void apply_delta(const common_chat_msg_diff & diff);
 };
 
 struct common_chat_msg_diff {
@@ -151,6 +158,10 @@ struct common_chat_msg_diff {
     bool operator==(const common_chat_msg_diff & other) const {
         return content_delta == other.content_delta && tool_call_index == other.tool_call_index &&
                tool_call_delta == other.tool_call_delta;
+    }
+
+    bool empty() const {
+        return reasoning_content_delta.empty() && content_delta.empty() && tool_call_index == std::string::npos;
     }
 };
 
@@ -460,15 +471,23 @@ struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
 
+    // reuse the parse of the input seen so far in feed(), see common_peg_arena::parse_streaming (off with debug)
+    bool incremental = true;
+
     std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
 
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
 };
 
+struct common_chat_session_stream;
+
 class common_chat_session {
   public:
     common_chat_session() { result.role = "assistant"; }
+
+    // a session that parses with the given parser, without a template
+    common_chat_session(common_chat_format format, common_peg_arena parser, bool incremental = true);
 
     common_chat_session(const common_chat_templates *        tmpls,
                         const llama_vocab *                  vocab,
@@ -497,7 +516,30 @@ class common_chat_session {
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
+    // set by feed() when the message only grew by one append to one field, the diff from the previous msg()
+    const std::optional<common_chat_msg_diff> & last_delta() const { return delta; }
+
   private:
+    // a copy starts its own incremental parse, the state holds views into its own input
+    struct stream_handle {
+        std::shared_ptr<common_chat_session_stream> state;
+
+        stream_handle() = default;
+        stream_handle(const stream_handle &) {}
+        stream_handle(stream_handle &&) noexcept = default;
+        stream_handle & operator=(const stream_handle & other) {
+            if (this != &other) {
+                state.reset();
+            }
+            return *this;
+        }
+        stream_handle & operator=(stream_handle &&) noexcept = default;
+    };
+
+    common_peg_parse_context * stream_append(const common_chat_input & chunk);
+    const common_chat_msg *    feed_incremental(const common_chat_input & chunk);
+    const common_chat_msg *    finish_incremental(const common_chat_input & chunk);
+
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
     bool                                grammar_lazy = false;
@@ -513,8 +555,12 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
-    bool                       templated = false;
-    bool                       finished  = false;
+    bool                       templated   = false;
+    bool                       finished    = false;
+    bool                       incremental = true;
+
+    stream_handle                       stream;
+    std::optional<common_chat_msg_diff> delta;
 };
 
 // used by arg and server

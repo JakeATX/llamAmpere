@@ -173,14 +173,20 @@ static uint32_t lsa_j3_copy_blocks() {
 // that changes one bumps lsa_j3_gen and the graphs re-capture (ggml_cuda_graph_update_required).
 static std::atomic<uint64_t> lsa_j3_gen{0};
 bool ggml_cuda_lsa_j3_graphs() {
-    static const bool on = [] {
+    static const int env_state = [] {
         const char * v = getenv("GGML_CUDA_LSA_J3_GRAPHS");
-        return v && atoi(v) > 0;
+        if (!v || !*v) {
+            return -1; // unset: auto-enable when Dynamic Tiered KV Stage 2/3 is active
+        }
+        return atoi(v) > 0 ? 1 : 0;
     }();
-    return on;
+    if (env_state >= 0) {
+        return env_state > 0;
+    }
+    return ggml_cuda_kv_tier_lsa_prefetch_graphs_ok();
 }
 uint64_t ggml_cuda_lsa_j3_generation() {
-    return lsa_j3_gen.load(std::memory_order_relaxed);
+    return lsa_j3_gen.load(std::memory_order_relaxed) + ggml_cuda_kv_tier_lsa_prefetch_generation();
 }
 static bool lsa_stage_strips() {
     static const bool on = [] {
@@ -2227,6 +2233,10 @@ static qsa_clock_tensor * lsa_j3_setup(const ggml_tensor * dst, int device, cuda
 
 void ggml_cuda_lsa_prefetch_reserve(const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_LSA_PREFETCH);
+    if (dst->src[1] && ggml_cuda_kv_tier_is_tensor(dst->src[1])) {
+        ggml_cuda_kv_tier_lsa_prefetch_reserve(dst);
+        return;
+    }
     if (dst->src[1] && dst->src[0]) {
         // cudaFree in a scratch growth waits for the device, so a pass still reading the old copy is safe
         lsa_j3_setup(dst, ggml_cuda_get_device(), nullptr);
@@ -2234,6 +2244,7 @@ void ggml_cuda_lsa_prefetch_reserve(const ggml_tensor * dst) {
 }
 
 void ggml_cuda_lsa_j3_graph_end(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_kv_tier_lsa_prefetch_graph_end(ctx);
     // a stream capture must rejoin every forked stream before it ends: join any pass whose target did not run
     std::lock_guard<std::mutex> lock(lsa_pf_mutex);
     for (auto * e : lsa_pf_entries) {
@@ -2244,6 +2255,10 @@ void ggml_cuda_lsa_j3_graph_end(ggml_backend_cuda_context & ctx) {
 }
 
 void ggml_cuda_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst && dst->src[1] && ggml_cuda_kv_tier_is_tensor(dst->src[1])) {
+        ggml_cuda_kv_tier_lsa_prefetch(ctx, dst);
+        return;
+    }
     lsa_ahead_blocked = true; // GGML_CUDA_LSA_STAGE_AHEAD: off for the process (J3 marks this layer's table on its own side stream)
     CUDA_CHECK(cudaMemsetAsync(dst->data, 0, sizeof(float), ctx.stream())); // the result is a placeholder
     const ggml_tensor * desc = dst->src[0];

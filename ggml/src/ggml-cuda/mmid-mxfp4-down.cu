@@ -9,6 +9,7 @@
 
 #include "mmid-mxfp4-down.cuh"
 #include "mmid-mxfp4-down-kernels.cuh"
+#include "moe-fused-relu2-q8.cuh"
 #include "ggml-backend-impl.h"
 
 #include <atomic>
@@ -84,14 +85,7 @@ static void mmid_mxfp4_down_log_once(int device, const ggml_tensor * src0, int n
     }
 }
 
-} // namespace
-
-bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    (void) ctx;
-    (void) dst;
-    return false;
-#else
+static bool mmid_mxfp4_down_claims(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, mmid_mxfp4_down_desc & d) {
     if (!mmid_mxfp4_down_env_enabled()) {
         return false;
     }
@@ -101,15 +95,39 @@ bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
     const ggml_tensor * src0 = (dst != nullptr) ? dst->src[0] : nullptr;
     const bool w_is_host = (src0 != nullptr && src0->buffer != nullptr && ggml_backend_buffer_is_host(src0->buffer));
-    const mmid_mxfp4_down_desc d = mmid_mxfp4_down_desc_from_tensor(dst, w_is_host);
+    d = mmid_mxfp4_down_desc_from_tensor(dst, w_is_host);
     const mmid_mxfp4_down_policy pol = {
         true,
         mmid_mxfp4_down_env_max_tok(),
         mmid_mxfp4_down_env_bcast_x(),
     };
-    if (!mmid_mxfp4_down_supported(d, pol, /*require_nonnull_data=*/true)) {
+    return mmid_mxfp4_down_supported(d, pol, /*require_nonnull_data=*/true);
+}
+
+} // namespace
+
+bool ggml_cuda_mmid_mxfp4_down_would_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) ctx;
+    (void) dst;
+    return false;
+#else
+    mmid_mxfp4_down_desc d;
+    return mmid_mxfp4_down_claims(ctx, dst, d);
+#endif
+}
+
+bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) ctx;
+    (void) dst;
+    return false;
+#else
+    mmid_mxfp4_down_desc d;
+    if (!mmid_mxfp4_down_claims(ctx, dst, d)) {
         return false;
     }
+    const ggml_tensor * src0 = dst->src[0];
 
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
@@ -132,18 +150,23 @@ bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor 
     cudaStream_t stream  = ctx.stream();
 
     // Allocate SoA swizzled Q8_1 scratch from the capture-safe context pool.
+    // A fused relu^2 producer may already have written this layout; then Launch 1 is skipped.
     const size_t d_off         = mmid_mxfp4_down_q8_d_offset(n_xvecs, nb);
     const size_t scratch_bytes = mmid_mxfp4_down_scratch_bytes(n_xvecs, nb);
-    ggml_cuda_pool_alloc<char> scratch(ctx.pool(), scratch_bytes);
-    int8_t * q8_qs = reinterpret_cast<int8_t *>(scratch.ptr);
-    half   * q8_d  = reinterpret_cast<half *>(scratch.ptr + d_off);
+    char * prequant = ggml_cuda_moe_fused_act_lookup(ctx, dst, MOE_FUSED_LAYOUT_SOA, scratch_bytes);
+    ggml_cuda_pool_alloc<char> scratch(ctx.pool());
+    char * scratch_ptr = prequant != nullptr ? prequant : scratch.alloc(scratch_bytes);
+    int8_t * q8_qs = reinterpret_cast<int8_t *>(scratch_ptr);
+    half   * q8_d  = reinterpret_cast<half *>(scratch_ptr + d_off);
 
     // Launch 1: active-only 1-shot swizzled Q8_1 quantization
-    const dim3 q_grid((unsigned) ((nb + 7) / 8), (unsigned) n_xvecs);
-    mmid_mxfp4_down::k_quant_q8_1<<<q_grid, 256, 0, stream>>>(
-        (const float *) src1->data, (const int32_t *) ids->data,
-        q8_qs, q8_d, nb, n_exp, n_ids, ne11, x_s1, x_s2, ids_stride);
-    CUDA_CHECK(cudaGetLastError());
+    if (prequant == nullptr) {
+        const dim3 q_grid((unsigned) ((nb + 7) / 8), (unsigned) n_xvecs);
+        mmid_mxfp4_down::k_quant_q8_1<<<q_grid, 256, 0, stream>>>(
+            (const float *) src1->data, (const int32_t *) ids->data,
+            q8_qs, q8_d, nb, n_exp, n_ids, ne11, x_s1, x_s2, ids_stride);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     // Launch 2: 0-ULP cooperative-K at n_tok==1; 0-SMEM deduplicated 1-row/warp GEMV at n_tok=2..8.
     int fire_bucket = 4;

@@ -58,6 +58,10 @@ struct ggml_cuda_tiered_map {
     uint32_t              * ahead_snap_gen;    // [stage_n] device snapshot of rec_gen[] taken on ctx.stream() before ahead fork
     uint32_t              * stage_hit;         // [stage_n] R5-H4: 1 if ahead stage slot was selected and stayed in stage this resolve
     int32_t               * ahead_ctl_dev;     // [4] mapped pinned host control: [0]=armed, [1]=reset_done, [2]=assign_done, [3]=pad
+    uint32_t              * pf_slot_epoch;     // [slots] target own-epoch tag for units prefetched by GGML_OP_LSA_PREFETCH
+    uint32_t              * prev_unit;         // [total_units] last own-resolve epoch that selected each unit (GGML_LSA_PREFETCH_PREV)
+    uint64_t              * pf_stats;          // [4] device counters: [0]=calls, [1]=assigned, [2]=hits, [3]=own_resolves
+    uint64_t              * pf_stats_host;     // [4] mapped pinned host mirror updated at end of prefetch/own assign (0-sync readback)
 };
 
 static_assert(offsetof(ggml_cuda_tiered_map, base) == 0,
@@ -88,6 +92,10 @@ struct ggml_kv_tier_stats {
     size_t   evac_done_bytes   = 0;
     size_t   evac_total_bytes  = 0;
     uint64_t graph_generation  = 0;
+    uint64_t pf_calls          = 0;
+    uint64_t pf_assigned       = 0;
+    uint64_t pf_hits           = 0;
+    uint64_t own_resolves      = 0;
     bool     use_device_map    = false;
     bool     chunked_pin       = false;
 };
@@ -151,6 +159,14 @@ void ggml_cuda_kv_tier_on_ctx_destroy(const ggml_backend_cuda_context * ctx);
 bool ggml_cuda_kv_tier_ahead_cut_at(const ggml_cgraph * cgraph, int i);
 void ggml_cuda_kv_tier_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph,
         const int * cuts, int n_cuts, int c);
+
+// Look-ahead predictive KV fetch-ahead (GGML_OP_LSA_PREFETCH) for Dynamic Tiered KV Stage 3
+// (supports both 16-cell scalar 4/4 strips and 128-cell record pages; no-op in Stage 1/2).
+bool     ggml_cuda_kv_tier_lsa_prefetch_graphs_ok();
+uint64_t ggml_cuda_kv_tier_lsa_prefetch_generation();
+void     ggml_cuda_kv_tier_lsa_prefetch_reserve(const ggml_tensor * dst);
+void     ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void     ggml_cuda_kv_tier_lsa_prefetch_graph_end(ggml_backend_cuda_context & ctx);
 
 // Importance score plug-in: bind/unbind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
 // Paged caches ingest scores inside prepare_* using the scheduler-managed device-local descriptor.
@@ -239,3 +255,12 @@ bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(ggml_backend_buffer_
 // 12. Direct device-VMM record read helper to independently verify Stage 2 H2D mirroring (R8-M3).
 bool ggml_backend_cuda_kv_tier_test_read_vmm_record(ggml_backend_buffer_t buf,
         const ggml_tensor * tensor, uint32_t record_id, void * out_bytes, size_t size);
+// 13. Exercise real Stage 3 GGML_OP_LSA_PREFETCH (16-cell strips & 128-cell pages), PROTECT_PREV, and pf_hits!
+bool ggml_backend_cuda_kv_tier_test_lsa_prefetch(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor,
+        const int32_t * prev_unit_ids, uint32_t n_prev_units,
+        const float * pred_units_host, uint32_t n_pred_units, int pred_unit_cells,
+        int flags,
+        const int32_t * verify_unit_ids, uint32_t n_verify_units,
+        int32_t * out_table_after_pf, int32_t * out_table_after_own,
+        ggml_kv_tier_stats * out_stats);

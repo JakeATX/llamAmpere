@@ -9,12 +9,16 @@ static bool nemotron_moe_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return pa <= pb ? pb - pa < ggml_nbytes(a) : pa - pb < ggml_nbytes(b);
 }
 
-int ggml_cuda_fuse_nemotron_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int index) {
+bool ggml_cuda_nemotron_moe_enabled() {
     static const bool enabled = [] {
         const char * value = getenv("GGML_CUDA_NEMOTRON_MOE");
         return value && value[0] == '1' && value[1] == '\0';
     }();
-    if (!enabled || index < 0 || index + 6 > graph->n_nodes || !ctx.stream_context().concurrent_events.empty()) {
+    return enabled;
+}
+
+int ggml_cuda_fuse_nemotron_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int index) {
+    if (!ggml_cuda_nemotron_moe_enabled() || index < 0 || index + 6 > graph->n_nodes || !ctx.stream_context().concurrent_events.empty()) {
         return -1;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;

@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
@@ -42,6 +43,10 @@ ggml_type ai4_v3_parse_type(const char * name) {
     if (strcasecmp(name, "ait4_u2_512") == 0 || strcasecmp(name, "ait4u2_512") == 0)   return GGML_TYPE_AIT4_U2_512;
     if (strcasecmp(name, "ait4_u") == 0 || strcasecmp(name, "ait4u") == 0)             return GGML_TYPE_AIT4_U;
     if (strcasecmp(name, "ait5_u") == 0 || strcasecmp(name, "ait5u") == 0)             return GGML_TYPE_AIT5_U;
+    if (strcasecmp(name, "ait5v_u2_512") == 0 || strcasecmp(name, "ait5vu2_512") == 0 ||
+        strcasecmp(name, "ait5v") == 0)                                              return GGML_TYPE_AIT5V_U2_512;
+    if (strcasecmp(name, "ait4v_u2_512") == 0 || strcasecmp(name, "ait4vu2_512") == 0 ||
+        strcasecmp(name, "ait4v") == 0)                                              return GGML_TYPE_AIT4V_U2_512;
     if (strcasecmp(name, "ai65nl") == 0 || strcasecmp(name, "ai6.5nl") == 0)          return GGML_TYPE_AI65NL;
     if (strcasecmp(name, "ai8h") == 0)                                                return GGML_TYPE_AI8H;
     if (strcasecmp(name, "q8_0") == 0)                                                return GGML_TYPE_Q8_0;
@@ -85,6 +90,8 @@ bool ai4_v3_is_v3_type(ggml_type type) {
            type == GGML_TYPE_AIF35_V3 ||
            type == GGML_TYPE_AIF35_V3_128 ||
            ai4_v3_is_aitk_type(type) ||
+           type == GGML_TYPE_AIT5V_U2_512 ||
+           type == GGML_TYPE_AIT4V_U2_512 ||
            type == GGML_TYPE_AI65NL ||
            type == GGML_TYPE_AI8H;
 }
@@ -3450,6 +3457,23 @@ bool ai4_v3_cpu_encode_tensor_ex(
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);
     if (need == 0 || dst_nbytes != need) return false;
 
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        const bool fast_cpu = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = fast_cpu ? 16 : 1024;
+        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+        if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
+        return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+    }
+    if (type == GGML_TYPE_AIT4V_U2_512) {
+        const bool fast_cpu = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = fast_cpu ? 16 : 1024;
+        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        if (const char * ek = std::getenv("AMP_AIT4V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+        if (const char * es = std::getenv("AMP_AIT4V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
+        return ait4v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+    }
+
     if (!ai4_v3_is_v3_type(type)) {
         const struct ggml_type_traits * tt = ggml_get_type_traits(type);
         if (!tt || (ggml_is_quantized(type) && !tt->from_float_ref)) {
@@ -3552,10 +3576,20 @@ bool ai4_v3_build_row_hess_plan_fp64(
     plan_out.damp_used = eff_damp;
     plan_out.U_O.assign((size_t) M * (size_t) M, 0.0f);
     for (int64_t i = 0; i < M; ++i) plan_out.U_O[(size_t) i * (size_t) M + (size_t) i] = 1.0f;
+    plan_out.S_O_diag.assign((size_t) M, 0.0f);
+    const int64_t nblk = (M + br - 1) / br;
+    plan_out.S_O.assign((size_t) (nblk - 1) * (size_t) br * (size_t) br +
+                        (size_t) (M - (nblk - 1) * br) * (size_t) (M - (nblk - 1) * br), 0.0f);
+    auto record_block = [&](int64_t r0, int64_t nr, const std::vector<double> & Sk) {
+        float * dstb = plan_out.S_O.data() + (size_t) (r0 / br) * (size_t) br * (size_t) br;
+        for (int64_t r = 0; r < nr; ++r) {
+            for (int64_t c = 0; c < nr; ++c) dstb[(size_t) r * (size_t) nr + (size_t) c] = (float) Sk[(size_t) r * (size_t) nr + (size_t) c];
+            plan_out.S_O_diag[(size_t) (r0 + r)] = (float) Sk[(size_t) r * (size_t) nr + (size_t) r];
+        }
+    };
 
     // Exact FP64 Block Reverse Cholesky at block size br (tail block may be < br if M % br != 0):
     // H_O_damped = U_O * S_O * U_O^T with U_O upper block-unit-triangular.
-    const int64_t nblk = (M + br - 1) / br;
     for (int64_t bk = nblk - 1; bk >= 0; --bk) {
         const int64_t r0 = bk * br;
         const int64_t nr = std::min<int64_t>(br, M - r0);
@@ -3579,6 +3613,7 @@ bool ai4_v3_build_row_hess_plan_fp64(
             for (int64_t r = 0; r < nr; ++r) Sk[(size_t) r * (size_t) nr + (size_t) r] += lambda;
             if (!cholesky_solve_spd_f64(Sk, nr, RHS, r0)) return false;
         }
+        record_block(r0, nr, Sk); // the metric U_O was solved against, retry ridge included
         std::vector<double> G_panel((size_t) r0 * (size_t) nr);
         for (int64_t i = 0; i < r0; ++i) {
             for (int64_t r = 0; r < nr; ++r) {
@@ -3602,6 +3637,49 @@ bool ai4_v3_build_row_hess_plan_fp64(
             }
         }
     }
+    // Block 0 metric: what is left of the leading block after every later block was eliminated. It must stay SPD
+    // (ridge once like the other blocks), else the plan is rejected.
+    {
+        const int64_t nr0 = std::min<int64_t>(br, M);
+        std::vector<double> S0((size_t) nr0 * (size_t) nr0);
+        for (int64_t r = 0; r < nr0; ++r) {
+            for (int64_t c = 0; c < nr0; ++c) {
+                S0[(size_t) r * (size_t) nr0 + (size_t) c] =
+                    0.5 * (A[(size_t) r * (size_t) M + (size_t) c] + A[(size_t) c * (size_t) M + (size_t) r]);
+            }
+        }
+        std::vector<double> probe((size_t) nr0, 1.0);
+        if (!cholesky_solve_spd_f64(S0, nr0, probe, 1)) {
+            for (int64_t r = 0; r < nr0; ++r) S0[(size_t) r * (size_t) nr0 + (size_t) r] += lambda;
+            probe.assign((size_t) nr0, 1.0);
+            if (!cholesky_solve_spd_f64(S0, nr0, probe, 1)) return false;
+        }
+        record_block(0, nr0, S0);
+    }
+    return true;
+}
+
+bool ai4_v3_row_plan_row_weights(const ai4_v3_row_hess_plan & plan, std::vector<float> & w) {
+    w.clear();
+    const int64_t M = plan.M;
+    if (M <= 0 || (int64_t) plan.S_O_diag.size() != M) return false;
+    double sum = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double v = (double) plan.S_O_diag[(size_t) r];
+        if (!std::isfinite(v)) return false;
+        sum += std::max(0.0, v);
+    }
+    const double mean = sum / (double) M;
+    if (!(mean > 1e-30) || !std::isfinite(mean)) return false;
+    std::vector<double> raw((size_t) M);
+    double csum = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        raw[(size_t) r] = std::clamp(std::max(0.0, (double) plan.S_O_diag[(size_t) r]) / mean, 1e-3, 1000.0);
+        csum += raw[(size_t) r];
+    }
+    const double inv = (csum > 0.0) ? ((double) M / csum) : 1.0;
+    w.resize((size_t) M);
+    for (int64_t r = 0; r < M; ++r) w[(size_t) r] = (float) (raw[(size_t) r] * inv);
     return true;
 }
 
@@ -3647,6 +3725,70 @@ double ai4_v3_eval_twosided_werr_cpu(
     return (den > 1e-30) ? (num / den) : 0.0;
 }
 
+// Two-sided wavefront for AIT5V_U2_512 in weight space. Row block b is encoded one-sided from
+// X_b = W_b + sum_{a<b} U_O[a, b]^T (W_a - Q_a), so (U_O^T E)_b = X_b - Q_b and tr(E^T H_O E H_I) splits into per-block
+// one-sided terms (within-block S_O off-diagonals aside). Rows are not rotated, so the pis scaling is applied up front
+// (bit-identical to the encoder's own) and the encoder runs with pis = nullptr.
+static bool ait5v_cpu_encode_twosided(
+        const float * W, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * col_plan,
+        const ai4_v3_row_hess_plan * row_plan,
+        const float * pis,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst, size_t dst_nbytes) {
+    if (!W || !dst || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) return false;
+    const size_t slab_b = ggml_ait5v_slab_nbytes(K);
+    if (slab_b == 0 || dst_nbytes != (size_t) (M / AIT5V_SLAB_ROWS) * slab_b) return false;
+    int keep   = 1024;
+    int starts = (opts.refine_passes >= 2) ? 2 : 1;
+    if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+    if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
+
+    std::vector<float> W_s((size_t) M * (size_t) K);
+    for (int64_t r = 0; r < M; ++r) {
+        const float * wr = W + (size_t) r * (size_t) K;
+        float *       xr = W_s.data() + (size_t) r * (size_t) K;
+        for (int64_t c = 0; c < K; ++c) {
+            xr[c] = pis ? wr[c] * ((pis[c] != 0.0f) ? (1.0f / pis[c]) : 1.0f) : wr[c];
+        }
+    }
+    std::vector<float> X = W_s;
+    std::vector<std::vector<float>> panels;
+    if (opts.use_ldlq) (void) ait5v_build_all_u512_panels(col_plan, K, panels);
+    const std::vector<std::vector<float>> * pp = panels.empty() ? nullptr : &panels;
+
+    const int64_t br = std::max<int64_t>(AIT5V_SLAB_ROWS, (row_plan->br / AIT5V_SLAB_ROWS) * AIT5V_SLAB_ROWS);
+    std::vector<float> Q;
+    for (int64_t r0 = 0; r0 < M; r0 += br) {
+        const int64_t nr = std::min<int64_t>(br, M - r0);
+        uint8_t * dst_blk = dst + (size_t) (r0 / AIT5V_SLAB_ROWS) * slab_b;
+        if (!ait5v_cpu_encode_tensor_ex(X.data() + (size_t) r0 * (size_t) K, nr, K, col_plan, nullptr, opts,
+                                        dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, keep, starts, pp)) {
+            return false;
+        }
+        const int64_t r_next = r0 + nr;
+        if (r_next >= M) break;
+        Q.resize((size_t) nr * (size_t) K);
+        for (int64_t g = 0; g < nr / AIT5V_SLAB_ROWS; ++g) {
+            if (!ggml_ait5v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K)) return false;
+        }
+        // E = W_s - Q in place, then X[r_next:, :] += U_O[r0:r0+nr, r_next:]^T E
+        const float * ws_blk = W_s.data() + (size_t) r0 * (size_t) K;
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = ws_blk[i] - Q[i];
+        for (int64_t j = 0; j < nr; ++j) {
+            const float * uo_row = row_plan->U_O.data() + (size_t) (r0 + j) * (size_t) M;
+            const float * ej     = Q.data() + (size_t) j * (size_t) K;
+            for (int64_t dst_r = r_next; dst_r < M; ++dst_r) {
+                const float coef = uo_row[dst_r];
+                if (coef == 0.0f) continue;
+                float * xr = X.data() + (size_t) dst_r * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) xr[c] += coef * ej[c];
+            }
+        }
+    }
+    return true;
+}
+
 bool ai4_v3_cpu_encode_tensor_twosided(
         ggml_type type,
         const float * W, int64_t M, int64_t K,
@@ -3655,8 +3797,11 @@ bool ai4_v3_cpu_encode_tensor_twosided(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
+    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type) || type == GGML_TYPE_AIT4V_U2_512) {
         return ai4_v3_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
+    }
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        return ait5v_cpu_encode_twosided(W, M, K, col_plan, row_plan, pis, opts, dst, dst_nbytes);
     }
     if (!W || !dst || M <= 0 || K <= 0 || (M % 16) != 0) return false;
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);

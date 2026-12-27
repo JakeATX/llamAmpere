@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 #include "amp_cal_cuda.h"
 #include "amp_cal_engine.h"
 #include "amp_cal_format.h"
@@ -8,6 +9,10 @@
 #endif
 #include "amp_default_calib.h"
 #include "amp_encode_provenance.h"
+#include "amp_floor_meter.h"
+#include "amp_global_alloc.h"
+#include "amp_hilo.h"
+#include "../../src/llama-hilo.h"
 #include "amp_fold.h"
 #include "amp_graph_inspect.h"
 #include "amp_kl_polish.h"
@@ -22,6 +27,7 @@
 
 #include "common.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ait5v.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -4070,10 +4076,11 @@ static void test_protect_early_moe_decoupling() {
     AMP_CHECK((np_deep_d / 15.0) > (np_early_g / 8.0),
               "--no-probe prior allocates higher bpw to L20..L34 ffn_down_exps than blk.0..7 gate/up experts");
 
-    // At 4.6 balanced46, blk.0..7 routed MoE experts stay decoupled (allowing >= 3.0) while shifting more bits to L20..L34;
-    // --protect-early-moe still restores blk.0..7 >= 4.0 floor, and protect_final exempts final-2 routed MoE experts.
+    // At 4.5 bpw (accounting for 5.03125 bpw AIT5V_U2_512 savings on deep layers), blk.0..7 routed MoE experts stay
+    // decoupled (<4.0, >=3.0) while shifting more bits to L20..L34; --protect-early-moe restores blk.0..7 >= 4.0 floor,
+    // and protect_final exempts final-2 routed MoE experts.
     amp::AmpAllocOptions o_hi = o_dec;
-    o_hi.target_bpw = 4.6;
+    o_hi.target_bpw = 4.5;
     const auto r_hi = amp::amp_allocate_mixed_precision(tm, nullptr, &pm, o_hi);
     amp::AmpAllocOptions o_hi_old = o_hi;
     o_hi_old.protect_early_moe = true;
@@ -4081,7 +4088,7 @@ static void test_protect_early_moe_decoupling() {
     const double hi_early_b = amp::amp_format_eff_bpw(r_hi.target_types.at("blk.0.ffn_gate_exps.weight"));
     AMP_CHECK(r_hi.ok && r_hi_old.ok && hi_early_b >= 3.0 && hi_early_b < 4.0 &&
               amp::amp_format_eff_bpw(r_hi_old.target_types.at("blk.0.ffn_gate_exps.weight")) >= 4.0,
-              "at 4.6 bpw, blk.0..7 routed MoE experts stay decoupled (<4.0, >=3.0) unless --protect-early-moe");
+              "at 4.5 bpw, blk.0..7 routed MoE experts stay decoupled (<4.0, >=3.0) unless --protect-early-moe");
     double hi_deep = 0.0, hi_old_deep = 0.0;
     for (int L = 20; L <= 33; ++L) {
         const std::string p = "blk." + std::to_string(L) + ".";
@@ -6586,7 +6593,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
             if (fs::exists(q_exe)) {
                 const fs::path f_stud_ple = work / "student_ple.gguf";
                 const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_gemma_ple.string() + "\" -o \"" + f_stud_ple.string() +
-                    "\" --bpw 6.5 --always-on-ai8h --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
+                    "\" --bpw 8.0 --always-on-ai8h --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
                     (work / "qstud_ple.log").string() + "\" 2>&1";
                 AMP_CHECK(run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud_ple), "quantized student_ple ok");
 
@@ -8474,11 +8481,7 @@ static void test_extrev_longcal_depth(const std::string & self_exe) {
         const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_m.string() + "\" -o \"" + f_stud.string() +
             "\" --bpw 6.5 --no-cal --allow-unweighted --draft-encode --quality fast --smoke-tokens 0 -t 4 --cpu-only --no-verify > \"" +
             (work / "qstud.log").string() + "\" 2>&1";
-#ifdef _WIN32
-        const bool q_ok = run_cmd(("\"" + qcmd + "\"").c_str()) == 0 && fs::exists(f_stud); // cmd.exe strips one outer quote pair
-#else
-        const bool q_ok = run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud);
-#endif
+        const bool q_ok = run_cmd(qcmd.c_str()) == 0 && fs::exists(f_stud);   // run_cmd adds the outer quote pair cmd.exe strips
         AMP_CHECK(q_ok, "LONGCAL quantized tiny student ok");
         if (q_ok) {
             amp::AmpKlPolishOptions ko;
@@ -8965,6 +8968,1897 @@ static void test_s4g64_and_nvfp4_gptq(bool cpu_only) {
 }
 #endif
 
+
+
+// ENC-UPGRADE: transactional CUDA syrk. A failure part way through a multi-tile update must leave the accumulator
+// exactly as it was, so the caller's CPU fallback adds the update once (it used to keep the finished tiles: 2x).
+static void test_yaqa_cuda_syrk_transactional(bool cpu_only) {
+#ifdef GGML_USE_CUDA
+    if (cpu_only) return;
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return;
+    const int64_t D = 4500, T = 9;   // 2x2 tile grid -> 3 upper tiles: (0,0), (0,1), (1,1)
+    std::mt19937 rng(77u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> X((size_t) T * (size_t) D), w((size_t) T, 1.0f);
+    for (auto & v : X) v = nd(rng);
+    for (int fail_at : { 0, 1, 2 }) {
+        std::vector<double> acc((size_t) D * (size_t) D, 0.5);
+        amp::amp_yaqa_cuda_test_syrk_fail_after(fail_at);
+        const bool ok = amp::amp_yaqa_cuda_weighted_syrk_f64(X.data(), w.data(), T, D, acc.data());
+        amp::amp_yaqa_cuda_test_syrk_fail_after(-1);
+        size_t touched = 0;
+        for (double v : acc) touched += (v != 0.5);
+        char msg[160];
+        snprintf(msg, sizeof msg, "syrk failing before tile %d returns false and leaves the accumulator untouched (%zu changed)", fail_at, touched);
+        AMP_CHECK(!ok && touched == 0, msg);
+    }
+    // disarmed: one call adds exactly one update (spot check)
+    std::vector<double> acc((size_t) D * (size_t) D, 0.0);
+    const bool ok = amp::amp_yaqa_cuda_weighted_syrk_f64(X.data(), w.data(), T, D, acc.data());
+    double ref = 0.0;
+    for (int64_t t = 0; t < T; ++t) ref += (double) X[(size_t) t * D + 10] * (double) X[(size_t) t * D + 4400];
+    AMP_CHECK(ok && std::abs(acc[(size_t) 10 * D + 4400] - ref) <= 1e-4 * (1.0 + std::abs(ref)), "disarmed syrk adds one update across tiles");
+    printf("  [PASS] cuda syrk transactional on failure\n");
+#else
+    (void) cpu_only;
+#endif
+}
+
+// ENC-UPGRADE (Astra P1 #4): the row plan keeps the conditional within-block metric S_O. U_O alone cannot separate
+// diag(100, 1) from diag(1, 1) (both give U_O = I); S_O_diag can, and its normalized weights must equal the
+// diagonal-A path's weights for a diagonal A at identical damping.
+static void test_row_plan_conditional_metric(bool cpu_only) {
+    // (a) diagonal A: S_O_diag = damped diagonal, weights = diag-path normalization of the damped diagonal
+    {
+        const int64_t M = 64, br = 16;
+        const double damp = 0.05;
+        std::vector<double> A((size_t) M * M, 0.0);
+        for (int64_t i = 0; i < M; ++i) A[(size_t) i * M + i] = (i % 2 == 0) ? 100.0 : 1.0;
+        ai4_v3_row_hess_plan plan;
+        const bool ok = ai4_v3_build_row_hess_plan_fp64(A.data(), M, br, damp, plan);
+        AMP_CHECK(ok && (int64_t) plan.S_O_diag.size() == M, "row plan built with S_O_diag");
+        double mean = 0.0;
+        for (int64_t i = 0; i < M; ++i) mean += A[(size_t) i * M + i];
+        mean /= (double) M;
+        double max_err = 0.0, max_uo = 0.0;
+        std::vector<double> damped((size_t) M);
+        for (int64_t i = 0; i < M; ++i) {
+            const double d = A[(size_t) i * M + i];
+            damped[(size_t) i] = d + std::max(std::max(1e-12, damp * mean), 0.01 * damp * d);
+            max_err = std::max(max_err, std::abs((double) plan.S_O_diag[(size_t) i] - damped[(size_t) i]) / damped[(size_t) i]);
+            for (int64_t j = 0; j < M; ++j) if (j != i) max_uo = std::max(max_uo, (double) std::abs(plan.U_O[(size_t) i * M + j]));
+        }
+        AMP_CHECK(max_uo == 0.0, "diagonal A gives U_O = I (U_O alone cannot weight rows)");
+        AMP_CHECK(max_err < 1e-6, "S_O_diag equals the damped diagonal for a diagonal A (all blocks incl. block 0)");
+        std::vector<float> w;
+        AMP_CHECK(ai4_v3_row_plan_row_weights(plan, w) && (int64_t) w.size() == M, "row-plan weights built");
+        double dm = 0.0;
+        for (double v : damped) dm += v;
+        dm /= (double) M;
+        double werr = 0.0, wsum = 0.0;
+        for (int64_t i = 0; i < M; ++i) { werr = std::max(werr, std::abs((double) w[(size_t) i] - damped[(size_t) i] / dm)); wsum += w[(size_t) i]; }
+        AMP_CHECK(werr < 1e-5 && std::abs(wsum - (double) M) < 1e-3, "row-plan weights = diag-path normalization (mean 1)");
+        AMP_CHECK(w[0] > 20.0f * w[1], "diag(100,1) rows are told apart (weight ratio > 20)");
+    }
+    // (b) dense SPD A, two blocks: block 1 keeps diag(A11), block 0 gets diag(A00 - A01 A11^-1 A10)
+    {
+        const int64_t M = 32, br = 16;
+        const double damp = 1e-6;
+        std::mt19937 rng(5u);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::vector<double> G((size_t) M * 40);
+        for (auto & v : G) v = nd(rng);
+        std::vector<double> A((size_t) M * M, 0.0);
+        for (int64_t i = 0; i < M; ++i) for (int64_t j = 0; j < M; ++j) {
+            double acc = (i == j) ? 0.5 : 0.0;
+            for (int64_t k = 0; k < 40; ++k) acc += G[(size_t) i * 40 + k] * G[(size_t) j * 40 + k];
+            A[(size_t) i * M + j] = acc;
+        }
+        ai4_v3_row_hess_plan plan;
+        const bool ok = ai4_v3_build_row_hess_plan_fp64(A.data(), M, br, damp, plan);
+        AMP_CHECK(ok, "dense row plan built");
+        // reference with the same damping on the diagonal
+        double mean = 0.0;
+        for (int64_t i = 0; i < M; ++i) mean += A[(size_t) i * M + i];
+        mean /= (double) M;
+        std::vector<double> Ad = A;
+        for (int64_t i = 0; i < M; ++i) Ad[(size_t) i * M + i] += std::max(std::max(1e-12, damp * mean), 0.01 * damp * A[(size_t) i * M + i]);
+        // Schur complement of the trailing block by Gaussian elimination of rows/cols 16..31
+        std::vector<double> S = Ad;
+        for (int64_t p = M - 1; p >= br; --p) {
+            const double piv = S[(size_t) p * M + p];
+            for (int64_t i = 0; i < p; ++i) {
+                const double f = S[(size_t) i * M + p] / piv;
+                for (int64_t j = 0; j < p; ++j) S[(size_t) i * M + j] -= f * S[(size_t) p * M + j];
+            }
+        }
+        double e1 = 0.0, e0 = 0.0;
+        for (int64_t i = br; i < M; ++i) e1 = std::max(e1, std::abs(plan.S_O_diag[(size_t) i] - Ad[(size_t) i * M + i]) / Ad[(size_t) i * M + i]);
+        for (int64_t i = 0; i < br; ++i) e0 = std::max(e0, std::abs(plan.S_O_diag[(size_t) i] - S[(size_t) i * M + i]) / S[(size_t) i * M + i]);
+        char msg[160];
+        snprintf(msg, sizeof msg, "dense A: S_O_diag = conditional block diagonals (last block err %.2e, block 0 Schur err %.2e)", e1, e0);
+        AMP_CHECK(e1 < 1e-5 && e0 < 1e-4, msg);
+    }
+#ifdef GGML_USE_CUDA
+    // (c) GPU builder (M > 512) keeps the same S_O_diag as the CPU builder
+    if (!cpu_only) {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            const int64_t M = 640, br = 128;
+            std::mt19937 rng(9u);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            std::vector<double> G((size_t) M * 700);
+            for (auto & v : G) v = nd(rng);
+            std::vector<double> A((size_t) M * M, 0.0);
+            for (int64_t i = 0; i < M; ++i) for (int64_t j = i; j < M; ++j) {
+                double acc = 0.0;
+                for (int64_t k = 0; k < 700; ++k) acc += G[(size_t) i * 700 + k] * G[(size_t) j * 700 + k];
+                A[(size_t) i * M + j] = A[(size_t) j * M + i] = acc;
+            }
+            ai4_v3_row_hess_plan pc, pg;
+            const bool okc = ai4_v3_build_row_hess_plan_fp64(A.data(), M, br, 0.05, pc);
+            const bool okg = ai4_v3_build_row_hess_plan_gpu_fp64(A.data(), M, br, 0.05, pg);
+            double e = 0.0;
+            for (int64_t i = 0; okc && okg && i < M; ++i) e = std::max(e, std::abs((double) pc.S_O_diag[(size_t) i] - pg.S_O_diag[(size_t) i]) / std::max(1e-12, (double) pc.S_O_diag[(size_t) i]));
+            char msg[128];
+            snprintf(msg, sizeof msg, "GPU row plan S_O_diag matches CPU (max rel err %.2e)", e);
+            AMP_CHECK(okc && okg && e < 1e-4, msg);
+        }
+    }
+#else
+    (void) cpu_only;
+#endif
+    printf("  [PASS] row plan conditional within-block metric\n");
+}
+
+// ENC-UPGRADE (Astra P1 #5): the polish validation KL is KL256+tail, a lower bound on full-vocab KL. The gap is
+// exactly p_tail * KL(tail-conditional), and mass moved inside the tail is invisible to the lumped metric.
+static void test_kl_full_vs_lumped_tail() {
+    const int32_t V = 4000, topk = 256;
+    std::mt19937 rng(11u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> zt((size_t) V), zs((size_t) V);
+    for (int32_t v = 0; v < V; ++v) { zt[(size_t) v] = 2.0f * nd(rng); zs[(size_t) v] = zt[(size_t) v] + 0.4f * nd(rng); }
+    const double full = amp::amp_kl_full_vocab(zt.data(), zs.data(), V);
+    const double lump = amp::amp_kl_lumped_tail(zt.data(), zs.data(), V, topk);
+    // exact gap = p_tail * KL(p_tail* || q_tail*) over the teacher's tail ids
+    const amp::AmpTeacherPosCache tp = amp::amp_extract_teacher_pos(zt.data(), V, topk);
+    std::vector<char> in_top((size_t) V, 0);
+    for (int32_t id : tp.ids) in_top[(size_t) id] = 1;
+    double mt = -1e30, ms = -1e30;
+    for (int32_t v = 0; v < V; ++v) { mt = std::max(mt, (double) zt[(size_t) v]); ms = std::max(ms, (double) zs[(size_t) v]); }
+    double st = 0, ss = 0, tt = 0, ts = 0;
+    for (int32_t v = 0; v < V; ++v) {
+        const double a = std::exp(zt[(size_t) v] - mt), b = std::exp(zs[(size_t) v] - ms);
+        st += a; ss += b;
+        if (!in_top[(size_t) v]) { tt += a; ts += b; }
+    }
+    double kl_tail = 0.0;
+    for (int32_t v = 0; v < V; ++v) {
+        if (in_top[(size_t) v]) continue;
+        const double p = std::exp(zt[(size_t) v] - mt) / tt, q = std::exp(zs[(size_t) v] - ms) / ts;
+        kl_tail += p * std::log(p / q);
+    }
+    const double gap = (tt / st) * kl_tail;
+    char msg[192];
+    snprintf(msg, sizeof msg, "full-vocab KL %.6f = KL256+tail %.6f + p_tail*KL(tail) %.6f (residual %.2e)", full, lump, gap, full - lump - gap);
+    AMP_CHECK(full >= lump && std::abs(full - lump - gap) <= 1e-5 * (1.0 + full), msg);
+    // moving mass inside the student's tail: lumped unchanged, full changes
+    std::vector<float> zs2 = zs;
+    int32_t moved = 0;
+    for (int32_t v = 0; v < V && moved < 200; ++v) if (!in_top[(size_t) v]) { zs2[(size_t) v] += (moved % 2 ? 1.5f : -1.5f); ++moved; }
+    // renormalize so the student's total tail mass stays the same
+    double tail_before = 0, tail_after = 0;
+    for (int32_t v = 0; v < V; ++v) if (!in_top[(size_t) v]) { tail_before += std::exp(zs[(size_t) v] - ms); tail_after += std::exp(zs2[(size_t) v] - ms); }
+    const float shift = (float) std::log(tail_before / tail_after);
+    for (int32_t v = 0; v < V; ++v) if (!in_top[(size_t) v]) zs2[(size_t) v] += shift;
+    const double lump2 = amp::amp_kl_lumped_tail(zt.data(), zs2.data(), V, topk);
+    const double full2 = amp::amp_kl_full_vocab(zt.data(), zs2.data(), V);
+    snprintf(msg, sizeof msg, "tail redistribution: KL256+tail %.6f -> %.6f (blind), full %.6f -> %.6f", lump, lump2, full, full2);
+    AMP_CHECK(std::abs(lump2 - lump) < 1e-5 && full2 > full + 1e-4, msg);
+    printf("  [PASS] %s\n", msg);
+}
+
+// ENC-UPGRADE: floor meter + scalar-sketch map.
+static void test_floor_meter_and_sketch_map() {
+    // format efficiency: AIT4_U2_512 0.86 dB from the floor -> 82%; AI65NL ~44%
+    AMP_CHECK(std::abs(amp::amp_floor_pct(GGML_TYPE_AIT4_U2_512) - 82.0) < 1.5, "AIT4_U2_512 ~82% of the Gaussian floor");
+    AMP_CHECK(amp::amp_floor_pct(GGML_TYPE_AI65NL) < 50.0 && amp::amp_floor_pct(GGML_TYPE_AI65NL) > 40.0, "AI65NL 40-50% of the floor");
+    AMP_CHECK(amp::amp_floor_group("blk.12.ffn_up.weight") == "ffn_up" && amp::amp_floor_group("blk.3.attn_output.weight") == "attn_output" &&
+              amp::amp_floor_group("output.weight") == "output" && amp::amp_floor_group("token_embd.weight") == "token_embd",
+              "projection groups from tensor names");
+    // sketch twins
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT4_U2_512, 6656) == GGML_TYPE_Q4_K, "AIT4 -> Q4_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT3_U2_512, 19968) == GGML_TYPE_Q3_K, "AIT3 -> Q3_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT2_U2_512, 4096) == GGML_TYPE_Q2_K, "AIT2 -> Q2_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT5_U, 4096) == GGML_TYPE_Q5_K, "AIT5_U -> Q5_K");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIF35_V3_128, 4224) == GGML_TYPE_Q4_0, "K % 256 != 0 -> Q4_0 fallback");
+    AMP_CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AI65NL, 4096) == GGML_TYPE_COUNT, "AI65NL is already fast: no twin");
+    // water-fill: two equal groups at different rates -> the optimum spreads evenly and projects less error
+    {
+        std::vector<amp::AmpFloorTensor> ts(2);
+        ts[0].name = "blk.0.ffn_up.weight";   ts[0].params = 1e8; ts[0].type = GGML_TYPE_AIT4_U2_512;
+        ts[1].name = "blk.0.ffn_gate.weight"; ts[1].params = 1e8; ts[1].type = GGML_TYPE_AI8H;
+        const amp::AmpFloorReport r = amp::amp_floor_meter(ts, amp::AmpFloorOptions{});
+        AMP_CHECK(std::abs(r.wf_bpw[0] - r.wf_bpw[1]) < 1e-3 && std::abs(r.wf_bpw[0] - r.bpw) < 1e-3, "equal sensitivity -> equal water-filled bpw");
+        AMP_CHECK(r.wf_err_practical < r.total_err && r.wf_err_floor < r.wf_err_practical, "water-fill beats the plan; floor beats practical");
+    }
+    // Glimmer-like plan: the AIT4 bucket must come out ~96% of the error and trigger the imbalance warning
+    {
+        std::vector<amp::AmpFloorTensor> ts;
+        auto add = [&](const std::string & n, double p, ggml_type t) { amp::AmpFloorTensor x; x.name = n; x.params = p; x.type = t; ts.push_back(x); };
+        const double ffn = 6656.0 * 19968.0, att = 6656.0 * 4096.0, kv = 6656.0 * 256.0;
+        for (int l = 0; l < 52; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const bool full = (l % 4) == 3;
+            const bool down_hi = (l < 8) || full || (l >= 35 && l <= 39) || l >= 45;
+            const bool gate_hi = (l < 8) || full;
+            add(b + "ffn_gate.weight", ffn, GGML_TYPE_AIT4_U2_512);
+            add(b + "ffn_up.weight", ffn, GGML_TYPE_AIT4_U2_512);
+            add(b + "ffn_down.weight", ffn, down_hi ? GGML_TYPE_AI65NL : GGML_TYPE_AIT4_U2_512);
+            add(b + "attn_q.weight", att, full ? GGML_TYPE_AI8H : GGML_TYPE_AI65NL);
+            add(b + "attn_gate.weight", att, gate_hi ? GGML_TYPE_AI8H : GGML_TYPE_AIT4_U2_512);
+            add(b + "attn_output.weight", att, GGML_TYPE_AI8H);
+            add(b + "attn_k.weight", kv, GGML_TYPE_AI8H);
+            add(b + "attn_v.weight", kv, GGML_TYPE_AI8H);
+        }
+        add("output.weight", 6656.0 * 202048.0, GGML_TYPE_Q6_K);
+        const amp::AmpFloorReport r = amp::amp_floor_meter(ts, amp::AmpFloorOptions{});
+        double ait4 = 0.0;
+        for (size_t i = 0; i < r.tensors.size(); ++i) if (r.tensors[i].type == GGML_TYPE_AIT4_U2_512) ait4 += r.err[i];
+        const double share = ait4 / r.total_err;
+        bool warned = false;
+        for (const auto & w : r.warnings) warned |= (w.find("WARNING:") == 0 && w.find("projected") != std::string::npos);
+        char msg[160];
+        snprintf(msg, sizeof msg, "Glimmer-like plan: AIT4 bucket projected %.1f%% of error (measured map 96.1%%), imbalance warned", 100.0 * share);
+        AMP_CHECK(share > 0.94 && share < 0.98 && warned, msg);
+        printf("  [PASS] %s\n", msg);
+        bool hole = false;
+        for (const auto & w : r.warnings) hole |= w.find("no 5-bit rung") != std::string::npos;
+        AMP_CHECK(!hole, "qualified ladder with AIT5V_U2_512 (5.03125 bpw) closes the 5-bit rung hole");
+        // Moving the AIT4 FFN bucket to AIT5V_U2_512 reduces projected total error cleanly with zero 5-bit hole warning
+        std::vector<amp::AmpFloorTensor> t5 = ts;
+        for (auto & x : t5) if (x.type == GGML_TYPE_AIT4_U2_512) { x.type = GGML_TYPE_AIT5V_U2_512; x.bytes = 0.0; }
+        const amp::AmpFloorReport r5 = amp::amp_floor_meter(t5, amp::AmpFloorOptions{});
+        bool hole5 = false;
+        for (const auto & w : r5.warnings) hole5 |= w.find("no 5-bit rung") != std::string::npos;
+        AMP_CHECK(!hole5 && r5.total_err < r.total_err * 0.35, "AIT5V_U2_512 plan has no 5-bit-hole warning and cuts projected error >65%");
+    }
+    printf("  [PASS] floor meter + sketch map\n");
+}
+
+// ENC-UPGRADE: --scalar-sketch end to end on a tiny model: phase 1 writes the exact trellis plan, emits Q4_K twins.
+static void test_scalar_sketch_cli(const std::string & self_exe, bool cpu_only) {
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path q_exe = bin_dir / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe = bin_dir / "llama-amp-quantize.exe";
+#endif
+    if (!fs::exists(q_exe)) { printf("  [PASS] test_scalar_sketch_cli (CLI binary skipped)\n"); return; }
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_scalar_sketch";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    const fs::path src_gguf = tmp_dir / "src.gguf";
+    struct ggml_init_params mp = { 64u * 1024u * 1024u, nullptr, false };
+    struct ggml_context * mctx = ggml_init(mp);
+    std::mt19937 rng(3u);
+    std::normal_distribution<float> nd(0.0f, 0.02f);
+    auto make_t = [&](const char * name, int64_t K, int64_t M) {
+        ggml_tensor * t = (M == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, K) : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, K, M);
+        ggml_set_name(t, name);
+        float * p = reinterpret_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (M == 1) ? 1.0f : nd(rng);
+        return t;
+    };
+    struct gguf_context * gf = gguf_init_empty();
+    gguf_set_val_str(gf, "general.architecture", "llama");
+    gguf_set_val_u32(gf, "llama.block_count", 1u);
+    gguf_set_val_u32(gf, "llama.attention.head_count_kv", 4u);
+    gguf_set_val_u32(gf, "llama.attention.key_length", 128u);
+    gguf_add_tensor(gf, make_t("token_embd.weight", 512, 256));
+    gguf_add_tensor(gf, make_t("output_norm.weight", 512, 1));
+    gguf_add_tensor(gf, make_t("output.weight", 512, 256));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_up.weight", 1024, 512));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_down.weight", 512, 1024));
+    gguf_write_to_file(gf, src_gguf.string().c_str(), false);
+    gguf_free(gf);
+    ggml_free(mctx);
+    const fs::path plan_p = tmp_dir / "plan.txt";
+    { std::ofstream f(plan_p); f << "blk.0.ffn_up.weight ait4_u2_512\nblk.0.ffn_down.weight ait4_u2_512\n"; }
+    const fs::path out_p = tmp_dir / "sketch.gguf", log_p = tmp_dir / "sketch.log";
+    const std::string cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_p.string() + "\" --work-dir \"" +
+        (tmp_dir / "work").string() + "\" --plan-file \"" + plan_p.string() + "\" --force-plan --no-cal --allow-unweighted --quality fast" +
+        " --smoke-tokens 0 --scalar-sketch" + (cpu_only ? " --cpu-only" : "") + " -t 4 > \"" + log_p.string() + "\" 2>&1";
+    const int rc = run_cmd(cmd.c_str());
+    std::ifstream lf(log_p);
+    const std::string log((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+    std::ifstream tf(out_p.string() + ".trellis-plan.txt");
+    const std::string tplan((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+    AMP_CHECK(rc == 0 && fs::exists(out_p), "--scalar-sketch encode succeeds");
+    AMP_CHECK(tplan.find("blk.0.ffn_up.weight ait4_u2_512") != std::string::npos &&
+              tplan.find("blk.0.ffn_down.weight ait4_u2_512") != std::string::npos, "phase-2 trellis plan keeps the AIT4 types");
+    AMP_CHECK(log.find("[floor-meter]") != std::string::npos && log.find("[scalar-sketch] PHASE 2") != std::string::npos,
+              "floor meter printed and phase-2 command given");
+    bool q4k_up = false, q4k_down = false;
+    if (rc == 0) {
+        struct ggml_context * mc = nullptr;
+        gguf_init_params gp = { true, &mc };
+        gguf_context * g = gguf_init_from_file(out_p.string().c_str(), gp);
+        if (g) {
+            const ggml_tensor * u = ggml_get_tensor(mc, "blk.0.ffn_up.weight");
+            const ggml_tensor * d = ggml_get_tensor(mc, "blk.0.ffn_down.weight");
+            q4k_up = u && u->type == GGML_TYPE_Q4_K;
+            q4k_down = d && d->type == GGML_TYPE_Q4_K;
+            gguf_free(g);
+            ggml_free(mc);
+        }
+    }
+    AMP_CHECK(q4k_up && q4k_down, "sketch GGUF stores the Q4_K twins");
+    if (g_failures == 0) fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] scalar sketch CLI\n");
+}
+
+// HiLo within-tensor row splits in the global allocator and the floor meter: fractional rates between rungs.
+static void test_hilo_alloc_and_floor_meter() {
+    auto dense_unit = [](const char * name, int64_t K, int64_t M, const std::vector<amp::AmpGlobalRung> & rungs) {
+        amp::AmpGlobalUnit u;
+        u.name = name; u.layer_idx = 0; u.K = K; u.M = M; u.n_params = (uint64_t) K * (uint64_t) M;
+        u.sens = (double) u.n_params;
+        u.allowed_rungs = rungs;
+        return u;
+    };
+    auto rung_of = [](ggml_type t) {
+        for (const auto & r : amp::amp_global_default_rungs()) if (r.type == t) return r;
+        return amp::AmpGlobalRung{};
+    };
+    amp::AmpGlobalAllocOptions base;
+    base.domain_outlier_cap = 0.0;
+    base.depth_rebalance_beta = 0.0;
+
+    // 1. fractional targets on one dense [4096 x 4096] unit
+    struct Case { double bpw; ggml_type hi, lo; bool low_ladder; };
+    const Case cases[] = {
+        { 5.50, GGML_TYPE_AI65NL,       GGML_TYPE_AIT5V_U2_512, false },
+        { 4.50, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT4_U2_512,  false },
+        { 2.50, GGML_TYPE_AIT3_U2_512,  GGML_TYPE_AIT2_U2_512,  true  }, // AIT2 / AIT3 / AIT4 ladder: AIF25 not offered
+    };
+    for (const Case & cs : cases) {
+        const std::vector<amp::AmpGlobalRung> rungs = cs.low_ladder
+            ? std::vector<amp::AmpGlobalRung>{ rung_of(GGML_TYPE_AIT2_U2_512), rung_of(GGML_TYPE_AIT3_U2_512), rung_of(GGML_TYPE_AIT4_U2_512) }
+            : amp::amp_global_default_rungs();
+        const std::vector<amp::AmpGlobalUnit> units = { dense_unit("blk.0.ffn_down.weight", 4096, 4096, rungs) };
+        amp::AmpGlobalAllocOptions o = base;
+        o.budget_bytes = (uint64_t) ((double) units[0].n_params * cs.bpw / 8.0);
+        o.enable_hilo = true;
+        const auto rh = amp::amp_solve_global_lagrangian(units, o);
+        o.enable_hilo = false;
+        const auto ru = amp::amp_solve_global_lagrangian(units, o);
+        char msg[256];
+        snprintf(msg, sizeof msg, "%.2f bpw target -> %s (%.4f bpw, distortion %.4g vs uniform %s %.4g)", cs.bpw,
+                 rh.choices.empty() ? "?" : amp::amp_hilo_choice_str(rh.choices[0]).c_str(), rh.avg_bpw, rh.total_distortion,
+                 ru.choices.empty() ? "?" : ggml_type_name(ru.choices[0].type), ru.total_distortion);
+        bool ok = rh.ok && ru.ok && rh.choices.size() == 1 && ru.choices.size() == 1;
+        if (ok) {
+            const auto & c = rh.choices[0];
+            const double bpw_lo = amp::amp_format_eff_bpw(cs.lo), bpw_hi = amp::amp_format_eff_bpw(cs.hi);
+            ok = c.is_hilo && c.type_hi == cs.hi && c.type_lo == cs.lo && c.type == cs.hi &&
+                 c.m_hi % 16 == 0 && c.m_lo % 16 == 0 && c.m_hi >= 16 && c.m_lo >= 16 && c.m_hi + c.m_lo == 4096 &&
+                 rh.used_bytes <= o.budget_bytes && rh.avg_bpw > bpw_lo && rh.avg_bpw < bpw_hi &&
+                 c.bytes == amp::amp_hilo_exact_bytes(cs.hi, cs.lo, 4096, 4096, c.m_hi, 1, false) &&
+                 rh.total_distortion < ru.total_distortion && !ru.choices[0].is_hilo;
+        }
+        AMP_CHECK(ok, msg);
+        printf("  [PASS] %s\n", msg);
+    }
+
+    // 2. non-uniform row sensitivity: 10% of rows hold 60% of the mass -> the split captures more than its row share
+    {
+        amp::AmpGlobalUnit u = dense_unit("blk.1.ffn_down.weight", 4096, 4096, amp::amp_global_default_rungs());
+        amp::AmpGlobalAllocOptions o = base;
+        o.enable_hilo = true;
+        o.budget_bytes = (uint64_t) ((double) u.n_params * 5.50 / 8.0);
+        const auto r_uni = amp::amp_solve_global_lagrangian({ u }, o);
+        u.row_sens.assign(4096, 0.4 / 3686.0);
+        for (int r = 0; r < 410; ++r) u.row_sens[(size_t) (r * 10)] = 0.6 / 410.0;   // spread the hot rows
+        const auto r_ns = amp::amp_solve_global_lagrangian({ u }, o);
+        const bool ok = r_uni.ok && r_ns.ok && r_ns.choices[0].is_hilo &&
+                        r_ns.total_distortion < r_uni.total_distortion &&
+                        r_ns.choices[0].hi_sens_share > (double) r_ns.choices[0].m_hi / 4096.0 + 1e-9 &&
+                        std::abs(r_uni.choices[0].hi_sens_share - (double) r_uni.choices[0].m_hi / 4096.0) < 1e-12 &&
+                        std::abs(amp::amp_hilo_sens_share(u.row_sens, 4096, 410) - 0.6) < 1e-9;
+        AMP_CHECK(ok, "non-uniform row sensitivity: S_hi > M_hi / M and strictly lower distortion than uniform rows");
+        printf("  [PASS] non-uniform row sensitivity boosts the HiLo split (S_hi=%.3f at M_hi=%lld)\n",
+               r_ns.ok ? r_ns.choices[0].hi_sens_share : 0.0, r_ns.ok ? (long long) r_ns.choices[0].m_hi : 0LL);
+    }
+
+    // 3. enable_hilo off (or every unit opted out) leaves the plan untouched
+    {
+        std::vector<amp::AmpGlobalUnit> units;
+        for (int l = 0; l < 6; ++l) {
+            amp::AmpGlobalUnit u = dense_unit(("blk." + std::to_string(l) + ".ffn_up.weight").c_str(), 1024, 512 + 128 * l, {});
+            u.layer_idx = l;
+            u.sens = (double) u.n_params * (1.0 + 0.37 * l);
+            units.push_back(u);
+        }
+        amp::AmpGlobalAllocOptions o = base;
+        uint64_t np = 0; for (const auto & u : units) np += u.n_params;
+        o.budget_bytes = (uint64_t) ((double) np * 4.7 / 8.0);
+        const auto r_off = amp::amp_solve_global_lagrangian(units, o);
+        auto units_opt_out = units;
+        for (auto & u : units_opt_out) u.allow_hilo = false;
+        o.enable_hilo = true;
+        const auto r_opt = amp::amp_solve_global_lagrangian(units_opt_out, o);
+        bool same = r_off.ok && r_opt.ok && r_off.choices.size() == r_opt.choices.size() && r_off.used_bytes == r_opt.used_bytes;
+        for (size_t i = 0; same && i < r_off.choices.size(); ++i) {
+            const auto & a = r_off.choices[i];
+            const auto & b = r_opt.choices[i];
+            same = a.type == b.type && a.bytes == b.bytes && !a.is_hilo && !b.is_hilo &&
+                   a.type_hi == a.type && a.type_lo == a.type && a.m_hi == units[i].M && a.m_lo == 0;
+        }
+        AMP_CHECK(same, "enable_hilo=false and allow_hilo=false give the same non-HiLo plan");
+        printf("  [PASS] HiLo off: plan unchanged\n");
+    }
+
+    // 4. routed MoE group: one split shared by every expert of the [K, M, E] tensor
+    {
+        auto moe_units = [&]() {
+            std::vector<amp::AmpGlobalUnit> us;
+            for (int e = 0; e < 4; ++e) {
+                amp::AmpGlobalUnit u = dense_unit("blk.3.ffn_down_exps.weight", 512, 256, {});
+                u.layer_idx = 3; u.expert_idx = e; u.is_routed_moe = true;
+                us.push_back(u);
+            }
+            return us;
+        };
+        const auto us = moe_units();
+        amp::AmpGlobalAllocOptions o = base;
+        o.enable_hilo = true;
+        o.max_expert_codes_per_layer = 1;
+        const double np = 4.0 * 512.0 * 256.0;
+        o.budget_bytes = (uint64_t) (np * 0.5 * (amp::amp_format_eff_bpw(GGML_TYPE_AIT4_U2_512) + amp::amp_format_eff_bpw(GGML_TYPE_AIT5V_U2_512)) / 8.0);
+        const auto rs = amp::amp_solve_global_lagrangian(us, o);
+        o.hilo_per_expert_perm = true;
+        const auto rp = amp::amp_solve_global_lagrangian(us, o);
+        auto uniform_split = [](const amp::AmpGlobalAllocResult & r, uint64_t & sum) {
+            sum = 0;
+            if (!r.ok || r.choices.size() != 4) return false;
+            const auto & c0 = r.choices[0];
+            bool ok = c0.is_hilo;
+            for (const auto & c : r.choices) {
+                ok = ok && c.is_hilo && c.type_hi == c0.type_hi && c.type_lo == c0.type_lo && c.m_hi == c0.m_hi && c.m_lo == c0.m_lo &&
+                     c.per_expert_perm == c0.per_expert_perm;
+                sum += c.bytes;
+            }
+            return ok && sum == r.used_bytes && r.used_bytes <= r.budget_bytes;
+        };
+        uint64_t ss = 0, sp = 0;
+        const bool ok_s = uniform_split(rs, ss), ok_p = uniform_split(rp, sp);
+        const bool same_split = ok_s && ok_p && rs.choices[0].m_hi == rp.choices[0].m_hi && rs.choices[0].type_hi == rp.choices[0].type_hi &&
+                                rs.choices[0].type_lo == rp.choices[0].type_lo;
+        AMP_CHECK(ok_s && ok_p && !rs.choices[0].per_expert_perm && rp.choices[0].per_expert_perm &&
+                  rs.choices[0].type_hi == GGML_TYPE_AIT5V_U2_512 && rs.choices[0].type_lo == GGML_TYPE_AIT4_U2_512,
+                  "MoE group: every expert carries the same HiLo split, bytes sum to used <= budget");
+        AMP_CHECK(same_split && sp - ss == 4ull * 256ull * 3ull, "per-expert row maps cost exactly 4 * M_packed * (E - 1) more bytes");
+        printf("  [PASS] MoE group HiLo split (%s, shared %llu B vs per-expert %llu B)\n",
+               ok_s ? amp::amp_hilo_choice_str(rs.choices[0]).c_str() : "?", (unsigned long long) ss, (unsigned long long) sp);
+    }
+
+    // 5. whole 3D unit with per-expert row maps and M * E row sensitivity
+    {
+        amp::AmpGlobalUnit u = dense_unit("blk.4.ffn_up_exps.weight", 512, 256, amp::amp_global_default_rungs());
+        u.is_routed_moe = true;
+        u.n_params = 512ull * 256ull * 4ull;
+        u.sens = (double) u.n_params;
+        u.row_sens.resize(256 * 4);
+        for (size_t i = 0; i < u.row_sens.size(); ++i) u.row_sens[i] = 1.0 + (double) ((i * 37) % 101);
+        for (const auto & rg : u.allowed_rungs) u.rung_bytes.push_back((uint64_t) amp::amp_exact_tensor_nbytes(rg.type, 512, 256, 4));
+        amp::AmpGlobalAllocOptions o = base;
+        o.enable_hilo = true;
+        o.hilo_per_expert_perm = true;
+        o.budget_bytes = (uint64_t) ((double) u.n_params * 4.6 / 8.0);
+        const auto r = amp::amp_solve_global_lagrangian({ u }, o);
+        const bool ok = r.ok && r.choices.size() == 1 && r.choices[0].is_hilo && r.choices[0].per_expert_perm &&
+                        r.choices[0].bytes == amp::amp_hilo_exact_bytes(r.choices[0].type_hi, r.choices[0].type_lo, 512, 256, r.choices[0].m_hi, 4, true) &&
+                        r.choices[0].hi_sens_share > (double) r.choices[0].m_hi / 256.0 && r.used_bytes <= o.budget_bytes;
+        AMP_CHECK(ok, "whole-3D unit: per-expert row maps priced exactly, S_hi from M*E row sensitivity");
+        printf("  [PASS] whole-3D HiLo unit with per-expert row maps (%s)\n", r.ok ? amp::amp_hilo_choice_str(r.choices[0]).c_str() : "?");
+    }
+
+    // 6. odd rows: M = 50 packs to 64 rows (14 padded rows in .lo)
+    {
+        AMP_CHECK(amp::amp_hilo_packed_rows(50) == 64 && amp::amp_hilo_packed_rows(64) == 64 && amp::amp_hilo_packed_rows(1) == 16,
+                  "packed rows round up to the 16-row slab");
+        AMP_CHECK(amp::amp_hilo_exact_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 512, 50, 16, 1, false) == 16u * 544u + 48u * 288u + 64u * 4u,
+                  "odd-row HiLo bytes include the padded rows and the row map");
+        AMP_CHECK(amp::amp_hilo_exact_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 512, 50, 8, 1, false) == 0 &&
+                  amp::amp_hilo_exact_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 512, 50, 64, 1, false) == 0,
+                  "misaligned or degenerate splits are rejected");
+        const std::vector<amp::AmpGlobalRung> rungs_nogpu = { { GGML_TYPE_Q4_0, 4.5, amp::amp_floor_rel_mse(GGML_TYPE_Q4_0) },
+                                                              { GGML_TYPE_Q8_0, 8.5, amp::amp_floor_rel_mse(GGML_TYPE_Q8_0) } };
+        {
+            const amp::AmpGlobalUnit u_ng = dense_unit("output.weight", 512, 50, rungs_nogpu);
+            amp::AmpGlobalAllocOptions o_ng = base;
+            o_ng.enable_hilo = true;
+            o_ng.budget_bytes = 23000;
+            const auto r_ng = amp::amp_solve_global_lagrangian({ u_ng }, o_ng);
+            AMP_CHECK(r_ng.ok && !r_ng.choices[0].is_hilo, "non-GPU HiLo rungs (Q8_0/Q4_0) are filtered out to prevent CPU fallback");
+        }
+        const std::vector<amp::AmpGlobalRung> rungs = { { GGML_TYPE_AIT4_U2_512, 4.03125, amp::amp_floor_rel_mse(GGML_TYPE_AIT4_U2_512) },
+                                                        { GGML_TYPE_AI65NL,      6.6250,  amp::amp_floor_rel_mse(GGML_TYPE_AI65NL) } };
+        const amp::AmpGlobalUnit u = dense_unit("output.weight", 512, 50, rungs);
+        amp::AmpGlobalAllocOptions o = base;
+        o.enable_hilo = true;
+        o.budget_bytes = 20000;
+        const auto r = amp::amp_solve_global_lagrangian({ u }, o);
+        const bool ok = r.ok && r.choices[0].is_hilo && r.choices[0].m_hi + r.choices[0].m_lo == 64 &&
+                        r.choices[0].type_hi == GGML_TYPE_AI65NL && r.choices[0].type_lo == GGML_TYPE_AIT4_U2_512 &&
+                        r.choices[0].bytes == amp::amp_hilo_exact_bytes(GGML_TYPE_AI65NL, GGML_TYPE_AIT4_U2_512, 512, 50, r.choices[0].m_hi, 1, false) &&
+                        r.used_bytes <= 20000u;
+        AMP_CHECK(ok, "M=50 head: HiLo choice packs 64 rows and prices the padding");
+        printf("  [PASS] odd-row HiLo (M=50 -> %s, %llu B)\n", r.ok ? amp::amp_hilo_choice_str(r.choices[0]).c_str() : "?",
+               r.ok ? (unsigned long long) r.used_bytes : 0ULL);
+    }
+
+    // 7. floor meter: HiLo tensors and the 5.03 -> 6.56 rung hole
+    {
+        amp::AmpFloorTensor h;
+        h.name = "blk.0.ffn_down.weight"; h.params = 1e8;
+        h.type = GGML_TYPE_AI65NL; h.type_lo = GGML_TYPE_AIT5V_U2_512; h.hi_frac = 0.5; h.hi_sens_share = 0.7;
+        const double d_ref = 0.7 * amp::amp_floor_rel_mse(GGML_TYPE_AI65NL) + 0.3 * amp::amp_floor_rel_mse(GGML_TYPE_AIT5V_U2_512);
+        const std::string ts = amp::amp_floor_type_str(h);
+        const double bpw_ref = 0.5 * amp::amp_floor_fmt(GGML_TYPE_AI65NL).bpw + 0.5 * amp::amp_floor_fmt(GGML_TYPE_AIT5V_U2_512).bpw;
+        AMP_CHECK(amp::amp_floor_is_hilo(h) && std::abs(amp::amp_floor_tensor_rel_mse(h) - d_ref) < 1e-12 &&
+                  std::abs(amp::amp_floor_tensor_bpw(h) - bpw_ref) < 1e-12 &&
+                  ts.find("hilo(") == 0 && ts.find("ai65nl") != std::string::npos && ts.find("ait5v_u2_512") != std::string::npos,
+                  "HiLo floor tensor: S-weighted MSE, row-weighted bpw, hilo(...) type string");
+        amp::AmpFloorTensor plain = h;
+        plain.type_lo = GGML_TYPE_COUNT;
+        AMP_CHECK(!amp::amp_floor_is_hilo(plain) && amp::amp_floor_tensor_rel_mse(plain) == amp::amp_floor_rel_mse(GGML_TYPE_AI65NL) &&
+                  amp::amp_floor_tensor_pct(plain) == amp::amp_floor_pct(GGML_TYPE_AI65NL) && amp::amp_floor_type_str(plain) == "ai65nl",
+                  "non-HiLo floor tensor unchanged");
+
+        // two equal groups whose water-fill wants ~5.83 bpw: AIT5V + AI65NL uniform plans sit in the hole; HiLo plans do not
+        auto mk = [](const char * n, ggml_type t, ggml_type tl, double s) {
+            amp::AmpFloorTensor x; x.name = n; x.params = 1e8; x.type = t; x.type_lo = tl; x.hi_frac = 0.5; x.hi_sens_share = s; return x;
+        };
+        const std::vector<amp::AmpFloorTensor> uni = { mk("blk.0.ffn_up.weight", GGML_TYPE_AIT5V_U2_512, GGML_TYPE_COUNT, -1.0),
+                                                       mk("blk.0.ffn_gate.weight", GGML_TYPE_AI65NL, GGML_TYPE_COUNT, -1.0) };
+        const std::vector<amp::AmpFloorTensor> hl  = { mk("blk.0.ffn_up.weight", GGML_TYPE_AI65NL, GGML_TYPE_AIT5V_U2_512, 0.7),
+                                                       mk("blk.0.ffn_gate.weight", GGML_TYPE_AI65NL, GGML_TYPE_AIT5V_U2_512, 0.7) };
+        const amp::AmpFloorReport ru = amp::amp_floor_meter(uni, amp::AmpFloorOptions{});
+        const amp::AmpFloorReport rh = amp::amp_floor_meter(hl, amp::AmpFloorOptions{});
+        auto has_hole = [](const amp::AmpFloorReport & r) {
+            bool h2 = false;
+            for (const auto & w : r.warnings) h2 |= w.find("-bit hole") != std::string::npos;
+            return h2;
+        };
+        bool hilo_types = false;
+        for (const auto & g : rh.groups) hilo_types |= g.types.find("hilo(") != std::string::npos;
+        AMP_CHECK(has_hole(ru), "uniform AIT5V + AI65NL plan wanting ~5.8 bpw trips the rung-hole warning");
+        AMP_CHECK(!has_hole(rh) && hilo_types, "HiLo plan at the same rate closes the rung hole");
+        AMP_CHECK(std::abs(rh.bytes - ru.bytes) < 1.0 && rh.total_err < ru.total_err,
+                  "HiLo plan: same bytes, lower projected error than the uniform rung mix");
+        printf("  [PASS] floor meter HiLo accounting (err %.4g -> %.4g at %.3f bpw, hole closed)\n", ru.total_err, rh.total_err, rh.bpw);
+    }
+}
+
+// HiLo within-tensor row splits: ranking, partition, validation, the CPU ops and the quantizer CLI end to end.
+static bool hilo_test_encode(ggml_type t, const float * W, int64_t rows, int64_t K, std::vector<uint8_t> & out) {
+    const size_t nb = amp::amp_exact_tensor_nbytes(t, K, rows, 1);
+    if (nb == 0) return false;
+    out.assign(nb, 0);
+    if (!ai4_v3_is_v3_type(t)) {
+        ggml_quantize_init(t);
+        return ggml_quantize_chunk(t, W, out.data(), 0, rows, K, nullptr) == nb;
+    }
+    ai4_v3_encode_opts o;
+    o.mm_iters = 0;
+    o.refine_passes = 1;
+    o.n_threads = 8;
+    return ai4_v3_cpu_encode_tensor_ex(t, W, rows, K, nullptr, nullptr, o, out.data(), nb);
+}
+
+// The HiLo tests check the split format and the ops, not trellis search quality: a narrow AIT5V beam keeps each 16-row slab
+// encode to seconds on CPU (same bitstream and decode). Scoped so other groups keep the default beam; the quantizer CLI inherits it.
+struct hilo_ait5v_beam_scope {
+    std::string prev;
+    bool had = false;
+    hilo_ait5v_beam_scope() {
+        if (const char * v = std::getenv("AMP_AIT5V_KEEP")) { prev = v; had = true; return; }
+#if defined(_WIN32)
+        _putenv_s("AMP_AIT5V_KEEP", "32");
+#else
+        setenv("AMP_AIT5V_KEEP", "32", 1);
+#endif
+    }
+    ~hilo_ait5v_beam_scope() {
+        if (had) return;
+#if defined(_WIN32)
+        _putenv_s("AMP_AIT5V_KEEP", "");
+#else
+        unsetenv("AMP_AIT5V_KEEP");
+#endif
+    }
+};
+
+static double hilo_rel_err(const std::vector<float> & a, const std::vector<float> & ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size() && i < ref.size(); ++i) {
+        num += ((double) a[i] - ref[i]) * ((double) a[i] - ref[i]);
+        den += (double) ref[i] * ref[i];
+    }
+    return a.size() == ref.size() && den > 0.0 ? std::sqrt(num / den) : 1e30;
+}
+
+static bool hilo_perm_sorted(const int32_t * p, int64_t n) {
+    for (int64_t i = 1; i < n; ++i) {
+        if (p[i] < 0) continue;
+        if (p[i - 1] >= 0 && p[i - 1] > p[i]) return false;
+    }
+    return true;
+}
+
+static void test_hilo_partition_and_ranking() {
+    std::string err;
+    {   // spec parser
+        amp::AmpHiloSpec sp;
+        AMP_CHECK(amp::amp_hilo_parse_spec("hilo:ai65nl:1024:ait5v_u2_512", sp, &err) && sp.type_hi == GGML_TYPE_AI65NL &&
+                  sp.type_lo == GGML_TYPE_AIT5V_U2_512 && sp.m_hi == 1024, "spec with a row count parses");
+        AMP_CHECK(amp::amp_hilo_parse_spec("hilo:q8_0:25%:q4_0", sp, &err) && sp.pct == 25.0 && amp::amp_hilo_spec_rows(sp, 260) == 64,
+                  "percent spec parses and snaps to 16 rows (25% of 260 -> 64)");
+        AMP_CHECK(!amp::amp_hilo_parse_spec("hilo:q8_0:q4_0", sp, &err), "spec without rows is rejected");
+        AMP_CHECK(!amp::amp_hilo_parse_spec("hilo:q8_0:32:q8_0", sp, &err), "spec with equal tiers is rejected");
+        AMP_CHECK(!amp::amp_hilo_parse_spec("hilo:nosuch:32:q4_0", sp, &err), "spec with an unknown type is rejected");
+        AMP_CHECK(amp::amp_hilo_parse_spec(amp::amp_hilo_spec_str(GGML_TYPE_Q8_0, 48, GGML_TYPE_Q4_0), sp, &err) && sp.m_hi == 48,
+                  "spec string round-trips");
+    }
+    {   // M=50: M_packed=64, 14 sentinels at the end of .lo, the 16 best rows in .hi, both tiers sorted
+        const int64_t K = 32, M = 50;
+        std::vector<double> scores((size_t) M);
+        for (int64_t r = 0; r < M; ++r) scores[(size_t) r] = (double) ((r * 37) % 50);
+        amp::AmpHiloPartition p;
+        AMP_CHECK(amp::amp_hilo_build_partition(scores, K, M, 1, false, 16, p, &err), "partition M=50 builds");
+        AMP_CHECK(p.M_packed == 64 && p.m_hi == 16 && p.m_lo == 48 && p.row_perm.size() == 64, "M=50 packs to 64 rows (16 + 48)");
+        int n_sent = 0;
+        bool tail_only = true;
+        for (int64_t i = 0; i < p.M_packed; ++i) {
+            if (p.row_perm[(size_t) i] < 0) { ++n_sent; if (i < p.M_packed - 14) tail_only = false; }
+        }
+        AMP_CHECK(n_sent == 14 && tail_only, "14 sentinels, all at the end of .lo");
+        std::vector<int32_t> top((size_t) M);
+        for (int64_t r = 0; r < M; ++r) top[(size_t) r] = (int32_t) r;
+        std::stable_sort(top.begin(), top.end(), [&](int32_t a, int32_t b) { return scores[(size_t) a] > scores[(size_t) b]; });
+        std::vector<int32_t> hi_rows(p.row_perm.begin(), p.row_perm.begin() + 16), top16(top.begin(), top.begin() + 16);
+        std::sort(top16.begin(), top16.end());
+        AMP_CHECK(hi_rows == top16, ".hi holds the 16 highest-scoring rows");
+        AMP_CHECK(hilo_perm_sorted(p.row_perm.data(), 16) && hilo_perm_sorted(p.row_perm.data() + 16, 48), "each tier sorted ascending");
+        bool sorted = false;
+        AMP_CHECK(llama_hilo_validate_perm(p.row_perm.data(), 16, 64, 1, M, &sorted).empty() && sorted, "partition passes validate_perm (sorted)");
+        std::vector<int32_t> inv((size_t) M, -7);
+        AMP_CHECK(amp::amp_hilo_invert_perm(p.row_perm.data(), 64, M, inv.data()), "invert_perm succeeds");
+        bool inv_ok = true;
+        for (int64_t i = 0; i < 64; ++i) if (p.row_perm[(size_t) i] >= 0 && inv[(size_t) p.row_perm[(size_t) i]] != (int32_t) i) inv_ok = false;
+        AMP_CHECK(inv_ok, "inverse map: inv[perm[i]] == i");
+
+        std::vector<float> W((size_t) M * K), W_hi((size_t) 16 * K, -1.0f), W_lo((size_t) 48 * K, -1.0f);
+        for (int64_t r = 0; r < M; ++r) for (int64_t c = 0; c < K; ++c) W[(size_t) (r * K + c)] = (float) r + 1e-3f * (float) c;
+        amp::amp_hilo_pack_slice(p, 0, W.data(), W_hi.data(), W_lo.data());
+        bool pack_ok = true;
+        for (int64_t i = 0; i < 64; ++i) {
+            const float * row = i < 16 ? W_hi.data() + (size_t) i * K : W_lo.data() + (size_t) (i - 16) * K;
+            const int32_t src = p.row_perm[(size_t) i];
+            for (int64_t c = 0; c < K; ++c) {
+                if (row[c] != (src < 0 ? 0.0f : W[(size_t) (src * K + c)])) pack_ok = false;
+            }
+        }
+        AMP_CHECK(pack_ok, "pack_slice gathers rows by perm and zeroes padding rows");
+        AMP_CHECK(!amp::amp_hilo_build_partition(scores, K, M, 1, false, 20, p, &err), "m_hi not a multiple of 16 is rejected");
+        AMP_CHECK(!amp::amp_hilo_build_partition(scores, K, M, 1, false, 64, p, &err), "m_hi leaving .lo empty is rejected");
+    }
+    {   // MoE [K, M, E]: shared map [M_packed] vs per-expert maps [M_packed, E]
+        const int64_t K = 32, M = 40, E = 3;
+        std::mt19937 rng(11u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> W((size_t) (E * M * K));
+        for (float & v : W) v = nd(rng);
+        amp::AmpHiloRankSource src = amp::AMP_HILO_RANK_MEASURED;
+        const std::vector<double> s_sh = amp::amp_hilo_rank_rows_3d(W.data(), K, M, E, false, nullptr, 0, nullptr, nullptr, false, &src, 2);
+        AMP_CHECK(s_sh.size() == (size_t) M && src == amp::AMP_HILO_RANK_ROW_NORM, "shared ranking: [M] row-norm scores");
+        std::vector<float> W2 = W;
+        for (int64_t i = M * K; i < 2 * M * K; ++i) W2[(size_t) i] *= 1000.0f;
+        const std::vector<double> s_sh2 = amp::amp_hilo_rank_rows_3d(W2.data(), K, M, E, false, nullptr, 0, nullptr, nullptr, false, nullptr, 2);
+        bool scale_inv = true;
+        for (int64_t r = 0; r < M; ++r) if (std::fabs(s_sh[(size_t) r] - s_sh2[(size_t) r]) > 1e-9 * std::max(1.0, s_sh[(size_t) r])) scale_inv = false;
+        AMP_CHECK(scale_inv, "shared ranking normalizes each expert (one loud expert does not dominate)");
+        const std::vector<double> s_pe = amp::amp_hilo_rank_rows_3d(W.data(), K, M, E, true, nullptr, 0, nullptr, nullptr, false, nullptr, 2);
+        AMP_CHECK(s_pe.size() == (size_t) (E * M), "per-expert ranking: [E*M] scores");
+        amp::AmpHiloPartition ps, pp;
+        AMP_CHECK(amp::amp_hilo_build_partition(s_sh, K, M, E, false, 16, ps, &err) && ps.row_perm.size() == 48 && !ps.per_expert,
+                  "shared partition: perm [48]");
+        AMP_CHECK(amp::amp_hilo_build_partition(s_pe, K, M, E, true, 16, pp, &err) && pp.row_perm.size() == 48 * 3 && pp.per_expert,
+                  "per-expert partition: perm [48, 3]");
+        AMP_CHECK(llama_hilo_validate_perm(pp.row_perm.data(), 16, 48, E, M).empty(), "per-expert maps all validate");
+        bool differ = false;
+        for (int64_t i = 0; i < 48; ++i) if (pp.row_perm[(size_t) i] != pp.row_perm[(size_t) (48 + i)]) differ = true;
+        AMP_CHECK(differ, "per-expert maps follow each expert's own ranking");
+        std::vector<float> W_hi((size_t) 16 * K), W_lo((size_t) 32 * K);
+        amp::amp_hilo_pack_slice(pp, 2, W.data() + (size_t) (2 * M * K), W_hi.data(), W_lo.data());
+        AMP_CHECK(std::memcmp(W_hi.data(), W.data() + (size_t) ((2 * M + pp.row_perm[96]) * K), (size_t) K * sizeof(float)) == 0,
+                  "per-expert packing uses that expert's map");
+    }
+    {   // ranking priority: measured > w^T H w > row norm
+        const int64_t K = 8, M = 4;
+        std::vector<float> W((size_t) (M * K));
+        for (int64_t i = 0; i < M * K; ++i) W[(size_t) i] = (float) ((i * 7) % 5) - 2.0f;
+        std::vector<double> H((size_t) (K * K), 0.0), hd((size_t) K);
+        for (int64_t i = 0; i < K; ++i) {
+            hd[(size_t) i] = 1.0 + i;
+            for (int64_t j = 0; j < K; ++j) H[(size_t) (i * K + j)] = (i == j ? 2.0 + i : 0.1 * (double) ((i + j) % 3));
+        }
+        const std::vector<double> rs = { 4.0, 1.0, 3.0, 2.0 };
+        amp::AmpHiloRankSource src = amp::AMP_HILO_RANK_ROW_NORM;
+        AMP_CHECK(amp::amp_hilo_rank_rows_2d(W.data(), K, M, rs.data(), H.data(), hd.data(), &src) == rs && src == amp::AMP_HILO_RANK_MEASURED,
+                  "measured row sensitivity wins");
+        const std::vector<double> sh = amp::amp_hilo_rank_rows_2d(W.data(), K, M, nullptr, H.data(), hd.data(), &src, 3);
+        bool quad_ok = src == amp::AMP_HILO_RANK_HESSIAN;
+        for (int64_t r = 0; r < M; ++r) {
+            double q = 0.0;
+            for (int64_t i = 0; i < K; ++i) for (int64_t j = 0; j < K; ++j) q += (double) W[(size_t) (r * K + i)] * H[(size_t) (i * K + j)] * W[(size_t) (r * K + j)];
+            if (std::fabs(sh[(size_t) r] - q) > 1e-9 * std::max(1.0, q)) quad_ok = false;
+        }
+        AMP_CHECK(quad_ok, "Hessian ranking is w^T H w");
+        const std::vector<double> sn = amp::amp_hilo_rank_rows_2d(W.data(), K, M, nullptr, nullptr, nullptr, &src);
+        double n0 = 0.0;
+        for (int64_t c = 0; c < K; ++c) n0 += (double) W[(size_t) c] * W[(size_t) c];
+        AMP_CHECK(src == amp::AMP_HILO_RANK_ROW_NORM && std::fabs(sn[0] - n0) < 1e-9, "fallback ranking is the squared row norm");
+    }
+    printf("  [PASS] HiLo ranking, partition and packing\n");
+}
+
+static void test_hilo_validation_negative() {
+    const int64_t K = 64, M = 50, Mp = 64, m_hi = 16;
+    std::vector<int32_t> good((size_t) Mp);
+    for (int64_t i = 0; i < Mp; ++i) good[(size_t) i] = i < M ? (int32_t) i : -1;
+    AMP_CHECK(llama_hilo_validate_perm(good.data(), m_hi, Mp, 1, M).empty(), "identity map with 14 sentinels is valid");
+    std::vector<int32_t> p = good;
+    p[5] = p[4];
+    AMP_CHECK(!llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M).empty(), "duplicate row is rejected");
+    p = good; p[3] = (int32_t) M;
+    AMP_CHECK(!llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M).empty(), "out-of-range row is rejected");
+    p = good; p[20] = -1;
+    AMP_CHECK(!llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M).empty(), "an extra sentinel (missing row) is rejected");
+    p = good; p[60] = 49; p[49] = -1;
+    AMP_CHECK(!llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M).empty(), "a sentinel outside the .lo tail is rejected");
+    p = good; std::swap(p[0], p[63]);
+    AMP_CHECK(!llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M).empty(), "a sentinel in .hi is rejected");
+    p = good; std::swap(p[1], p[2]);
+    bool sorted = true;
+    AMP_CHECK(llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M, &sorted).empty() && !sorted, "an unsorted tier is valid but not flagged sorted");
+    p = good; p[10] = -2;
+    AMP_CHECK(!llama_hilo_validate_perm(p.data(), m_hi, Mp, 1, M).empty(), "negative entries other than -1 are rejected");
+
+    const int64_t ne_hi[4] = { K, m_hi, 1, 1 }, ne_lo[4] = { K, Mp - m_hi, 1, 1 }, ne_p[4] = { Mp, 1, 1, 1 };
+    AMP_CHECK(llama_hilo_validate_meta("w", false, GGML_TYPE_Q8_0, ne_hi, GGML_TYPE_Q4_0, ne_lo, GGML_TYPE_I32, ne_p, M).empty(), "valid metadata passes");
+    AMP_CHECK(!llama_hilo_validate_meta("w", true, GGML_TYPE_Q8_0, ne_hi, GGML_TYPE_Q4_0, ne_lo, GGML_TYPE_I32, ne_p, M).empty(),
+              "a monolithic tensor beside the siblings is rejected");
+    const int64_t ne_hi20[4] = { K, 20, 1, 1 }, ne_lo44[4] = { K, 44, 1, 1 };
+    AMP_CHECK(!llama_hilo_validate_meta("w", false, GGML_TYPE_Q8_0, ne_hi20, GGML_TYPE_Q4_0, ne_lo44, GGML_TYPE_I32, ne_p, M).empty(),
+              "M_hi % 16 != 0 is rejected");
+    AMP_CHECK(!llama_hilo_validate_meta("w", false, GGML_TYPE_Q8_0, ne_hi, GGML_TYPE_Q4_0, ne_lo, GGML_TYPE_I16, ne_p, M).empty(),
+              "a non-I32 row_perm is rejected");
+    AMP_CHECK(!llama_hilo_validate_meta("w", false, GGML_TYPE_Q8_0, ne_hi, GGML_TYPE_Q4_0, ne_lo, GGML_TYPE_I32, ne_p, 40).empty(),
+              "M_logical more than 15 rows short of M_packed is rejected");
+    const int64_t ne_lo_k[4] = { K * 2, Mp - m_hi, 1, 1 };
+    AMP_CHECK(!llama_hilo_validate_meta("w", false, GGML_TYPE_Q8_0, ne_hi, GGML_TYPE_Q4_0, ne_lo_k, GGML_TYPE_I32, ne_p, M).empty(),
+              "tiers with different K are rejected");
+
+    // the same corruptions in a GGUF file
+    const fs::path dir = fs::temp_directory_path() / ("test_amp_hilo_neg_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    auto write_case = [&](const std::string & nm, const std::vector<int32_t> & perm, int64_t mh, bool with_base, bool with_version, bool with_count) {
+        ggml_init_params ip = { 8u << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "llama");
+        if (with_version) gguf_set_val_u32(g, "amp.hilo.version", 1u);
+        if (with_count) gguf_set_val_u32(g, "amp.hilo.count", 1u);
+        gguf_set_val_u32(g, "amp.hilo.logical_rows.blk.0.ffn_up.weight", (uint32_t) M);
+        auto add = [&](const std::string & tn, ggml_type t, int64_t n0, int64_t n1) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, t, n0, n1);
+            ggml_set_name(x, tn.c_str());
+            std::memset(x->data, 0, ggml_nbytes(x));
+            gguf_add_tensor(g, x);
+            return x;
+        };
+        if (with_base) add("blk.0.ffn_up.weight", GGML_TYPE_Q8_0, K, M);
+        add("blk.0.ffn_up.weight.hi", GGML_TYPE_Q8_0, K, mh);
+        add("blk.0.ffn_up.weight.lo", GGML_TYPE_Q4_0, K, Mp - mh);
+        ggml_tensor * tp = add("blk.0.ffn_up.weight.row_perm", GGML_TYPE_I32, Mp, 1);
+        std::memcpy(tp->data, perm.data(), perm.size() * sizeof(int32_t));
+        const fs::path f = dir / (nm + ".gguf");
+        gguf_write_to_file(g, f.string().c_str(), false);
+        gguf_free(g);
+        ggml_free(ctx);
+        return f.string();
+    };
+    std::vector<amp::AmpHiloGgufTensor> hv;
+    std::string why;
+    AMP_CHECK(amp::amp_hilo_validate_gguf(write_case("good", good, 16, false, true, true), &hv, &why) && hv.size() == 1 &&
+              hv[0].m_logical == M && hv[0].m_hi == 16 && hv[0].m_lo == 48 && hv[0].type_lo == GGML_TYPE_Q4_0, ("good file validates: " + why).c_str());
+    p = good; p[5] = p[4];
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("dup", p, 16, false, true, true), nullptr, &why), "GGUF: duplicate row rejected");
+    p = good; p[3] = 99;
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("oor", p, 16, false, true, true), nullptr, &why), "GGUF: out-of-range row rejected");
+    p = good; p[63] = 49; p[49] = -1; p[62] = 48; p[48] = -1;
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("sent", p, 16, false, true, true), nullptr, &why), "GGUF: misplaced sentinels rejected");
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("mono", good, 16, true, true, true), nullptr, &why), "GGUF: duplicate monolithic tensor rejected");
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("align", good, 24, false, true, true), nullptr, &why), "GGUF: M_hi % 16 != 0 rejected");
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("nover", good, 16, false, false, true), nullptr, &why), "GGUF: missing amp.hilo.version rejected");
+    AMP_CHECK(!amp::amp_hilo_validate_gguf(write_case("nocount", good, 16, false, true, false), nullptr, &why), "GGUF: missing amp.hilo.count rejected");
+    if (g_failures == 0) fs::remove_all(dir, ec);
+    printf("  [PASS] HiLo validation negatives\n");
+}
+
+static void test_hilo_cpu_op_parity() {
+    const hilo_ait5v_beam_scope beam;
+    struct Pair { ggml_type hi, lo; double tol_f32; };
+    const Pair pairs[] = {
+        { GGML_TYPE_AI65NL,       GGML_TYPE_AIT5V_U2_512, 0.10 },
+        { GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT4_U2_512,  0.15 },
+        { GGML_TYPE_AIT3_U2_512,  GGML_TYPE_AIT2_U2_512,  0.45 },
+        { GGML_TYPE_Q8_0,         GGML_TYPE_Q4_0,         0.15 },
+    };
+    const int64_t K = 512;
+    std::mt19937 rng(77u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    ggml_init_params ip = { 512u << 20, nullptr, false };
+
+    auto make_split = [&](ggml_context * ctx, ggml_type thi, ggml_type tlo, const std::vector<float> & W, int64_t M, int64_t E, int64_t m_hi,
+                          bool per_expert, bool shuffle_hi, ggml_tensor ** hi, ggml_tensor ** lo, ggml_tensor ** perm) -> bool {
+        std::vector<double> sc((size_t) (per_expert ? E * M : M));
+        for (double & v : sc) v = std::fabs(nd(rng));
+        amp::AmpHiloPartition part;
+        std::string err;
+        if (!amp::amp_hilo_build_partition(sc, K, M, E, per_expert, m_hi, part, &err)) return false;
+        if (shuffle_hi) std::reverse(part.row_perm.begin(), part.row_perm.begin() + m_hi);
+        *hi = ggml_new_tensor_3d(ctx, thi, K, part.m_hi, E);
+        *lo = ggml_new_tensor_3d(ctx, tlo, K, part.m_lo, E);
+        *perm = per_expert ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, part.M_packed, E) : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, part.M_packed);
+        std::memcpy((*perm)->data, part.row_perm.data(), part.row_perm.size() * sizeof(int32_t));
+        std::vector<float> W_hi((size_t) (part.m_hi * K)), W_lo((size_t) (part.m_lo * K));
+        for (int64_t e = 0; e < E; ++e) {
+            amp::amp_hilo_pack_slice(part, e, W.data() + (size_t) (e * M * K), W_hi.data(), W_lo.data());
+            std::vector<uint8_t> bh, bl;
+            if (!hilo_test_encode(thi, W_hi.data(), part.m_hi, K, bh) || !hilo_test_encode(tlo, W_lo.data(), part.m_lo, K, bl)) return false;
+            if (bh.size() * (size_t) E != ggml_nbytes(*hi) || bl.size() * (size_t) E != ggml_nbytes(*lo)) return false;
+            std::memcpy((uint8_t *) (*hi)->data + (size_t) e * bh.size(), bh.data(), bh.size());
+            std::memcpy((uint8_t *) (*lo)->data + (size_t) e * bl.size(), bl.data(), bl.size());
+        }
+        return true;
+    };
+    auto read_f32 = [](const ggml_tensor * t) {
+        std::vector<float> v((size_t) ggml_nelements(t));
+        std::memcpy(v.data(), t->data, v.size() * sizeof(float));
+        return v;
+    };
+
+    // dense, decode and batched columns: scalar pairs on M=100 (12 sentinels) and a shuffled odd-vocab head M=260 (12 sentinels),
+    // trellis pairs (slow CPU beam encode) on M=28 = 16 + 12 rows, one slab per tier and 4 sentinels
+    for (const Pair & pr : pairs) {
+        const bool trellis = ai4_v3_is_v3_type(pr.hi) || ai4_v3_is_v3_type(pr.lo);
+        const std::vector<int64_t> Ms = trellis ? std::vector<int64_t>{ 28 } : std::vector<int64_t>{ 100, 260 };
+        for (const int64_t M : Ms) {
+            if (!llama_hilo_type_fits(pr.hi, K) || !llama_hilo_type_fits(pr.lo, K)) { AMP_CHECK(false, "HiLo test types fit K=512"); continue; }
+            ggml_context * ctx = ggml_init(ip);
+            std::vector<float> W((size_t) (M * K));
+            for (float & v : W) v = 0.02f * nd(rng);
+            ggml_tensor * hi = nullptr, * lo = nullptr, * perm = nullptr;
+            const int64_t m_hi = M == 28 ? 16 : M == 100 ? 32 : 64;
+            const bool built = make_split(ctx, pr.hi, pr.lo, W, M, 1, m_hi, false, M == 260, &hi, &lo, &perm);
+            AMP_CHECK(built, (std::string("encode HiLo tiers ") + ggml_type_name(pr.hi) + "+" + ggml_type_name(pr.lo)).c_str());
+            if (!built) { ggml_free(ctx); continue; }
+            for (const int64_t N : { (int64_t) 1, (int64_t) 9 }) {
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+                float * xd = (float *) x->data;
+                for (int64_t i = 0; i < K * N; ++i) xd[i] = nd(rng);
+                ggml_tensor * y  = ggml_mul_mat_hilo(ctx, hi, lo, x, perm, (int32_t) M, M == 260 ? 0 : GGML_HILO_FLAG_SORTED);
+                ggml_tensor * rh = ggml_mul_mat(ctx, hi, x);
+                ggml_tensor * rl = ggml_mul_mat(ctx, lo, x);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_build_forward_expand(gf, rh);
+                ggml_build_forward_expand(gf, rl);
+                ggml_graph_compute_with_ctx(ctx, gf, 4);
+                AMP_CHECK(y->ne[0] == M && y->ne[1] == N, "HILO dst is [M_logical, N]");
+                const std::vector<float> yv = read_f32(y), hv = read_f32(rh), lv = read_f32(rl);
+                std::vector<float> ref((size_t) (M * N), 0.0f), f32((size_t) (M * N), 0.0f);
+                const int32_t * pp = (const int32_t *) perm->data;
+                for (int64_t n = 0; n < N; ++n) {
+                    for (int64_t i = 0; i < perm->ne[0]; ++i) {
+                        if (pp[i] < 0) continue;
+                        ref[(size_t) (n * M + pp[i])] = i < m_hi ? hv[(size_t) (n * m_hi + i)] : lv[(size_t) (n * (perm->ne[0] - m_hi) + i - m_hi)];
+                    }
+                    for (int64_t r = 0; r < M; ++r) {
+                        double a = 0.0;
+                        for (int64_t c = 0; c < K; ++c) a += (double) W[(size_t) (r * K + c)] * xd[n * K + c];
+                        f32[(size_t) (n * M + r)] = (float) a;
+                    }
+                }
+                const double e_ref = hilo_rel_err(yv, ref), e_f32 = hilo_rel_err(yv, f32);
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "HILO %s+%s M=%lld N=%lld matches per-tier MUL_MAT scattered by perm (rel %.2e)",
+                              ggml_type_name(pr.hi), ggml_type_name(pr.lo), (long long) M, (long long) N, e_ref);
+                AMP_CHECK(e_ref < 2e-3, msg);
+                std::snprintf(msg, sizeof(msg), "HILO %s+%s M=%lld N=%lld tracks the f32 product (rel %.3f < %.2f)",
+                              ggml_type_name(pr.hi), ggml_type_name(pr.lo), (long long) M, (long long) N, e_f32, pr.tol_f32);
+                AMP_CHECK(e_f32 < pr.tol_f32, msg);
+            }
+            ggml_free(ctx);
+        }
+    }
+
+    // MoE: shared and per-expert maps, broadcast and per-slot activations, id=-1 slots exactly zero
+    const Pair moe_pairs[] = { { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0.15 }, { GGML_TYPE_AI65NL, GGML_TYPE_AIT5V_U2_512, 0.10 } };
+    for (const Pair & pr : moe_pairs) {
+        const bool trellis = ai4_v3_is_v3_type(pr.hi) || ai4_v3_is_v3_type(pr.lo);
+        for (const bool per_expert : { false, true }) {
+            const int64_t M = trellis ? 28 : 40, E = trellis ? 2 : 4, n_used = trellis ? 2 : 3, T = trellis ? 3 : 5, s_step = trellis ? 1 : 2;
+            ggml_context * ctx = ggml_init(ip);
+            std::vector<float> W((size_t) (E * M * K));
+            for (float & v : W) v = 0.02f * nd(rng);
+            ggml_tensor * hi = nullptr, * lo = nullptr, * perm = nullptr;
+            const bool built = make_split(ctx, pr.hi, pr.lo, W, M, E, 16, per_expert, false, &hi, &lo, &perm);
+            AMP_CHECK(built, "encode MoE HiLo tiers");
+            if (!built) { ggml_free(ctx); continue; }
+            for (const int64_t n_x : { (int64_t) 1, n_used }) {
+                ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_x, T);
+                float * xd = (float *) x->data;
+                for (int64_t i = 0; i < K * n_x * T; ++i) xd[i] = nd(rng);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T);
+                ggml_tensor * ids0 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T);
+                int32_t * id = (int32_t *) ids->data, * id0 = (int32_t *) ids0->data;
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t s = 0; s < n_used; ++s) {
+                        const int32_t v = (t == 1 && s == n_used - 1) || (t == T / 2 + 1 && s == 0) ? -1 : (int32_t) ((t + s_step * s) % E);
+                        id[t * n_used + s] = v;
+                        id0[t * n_used + s] = v < 0 ? 0 : v;
+                    }
+                }
+                ggml_tensor * y  = ggml_mul_mat_hilo_id(ctx, hi, lo, x, ids, perm, (int32_t) M, GGML_HILO_FLAG_SORTED);
+                ggml_tensor * rh = ggml_mul_mat_id(ctx, hi, x, ids0);
+                ggml_tensor * rl = ggml_mul_mat_id(ctx, lo, x, ids0);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_build_forward_expand(gf, rh);
+                ggml_build_forward_expand(gf, rl);
+                ggml_graph_compute_with_ctx(ctx, gf, 4);
+                AMP_CHECK(y->ne[0] == M && y->ne[1] == n_used && y->ne[2] == T, "HILO_ID dst is [M_logical, n_used, T]");
+                const std::vector<float> yv = read_f32(y), hv = read_f32(rh), lv = read_f32(rl);
+                const int64_t Mp = perm->ne[0], m_hi = hi->ne[1], m_lo = lo->ne[1];
+                std::vector<float> ref(yv.size(), 0.0f);
+                bool zeros_exact = true;
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t s = 0; s < n_used; ++s) {
+                        const int32_t e = id[t * n_used + s];
+                        const size_t yo = (size_t) ((t * n_used + s) * M);
+                        if (e < 0) {
+                            for (int64_t r = 0; r < M; ++r) if (yv[yo + r] != 0.0f || std::signbit(yv[yo + r])) zeros_exact = false;
+                            continue;
+                        }
+                        const int32_t * pp = (const int32_t *) perm->data + (per_expert ? e * Mp : 0);
+                        for (int64_t i = 0; i < Mp; ++i) {
+                            if (pp[i] < 0) continue;
+                            ref[yo + pp[i]] = i < m_hi ? hv[(size_t) ((t * n_used + s) * m_hi + i)] : lv[(size_t) ((t * n_used + s) * m_lo + i - m_hi)];
+                        }
+                    }
+                }
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "HILO_ID %s+%s %s map, x cols=%lld: id=-1 slots are exactly +0",
+                              ggml_type_name(pr.hi), ggml_type_name(pr.lo), per_expert ? "per-expert" : "shared", (long long) n_x);
+                AMP_CHECK(zeros_exact, msg);
+                const double e_ref = hilo_rel_err(yv, ref);
+                std::snprintf(msg, sizeof(msg), "HILO_ID %s+%s %s map, x cols=%lld matches per-tier MUL_MAT_ID (rel %.2e)",
+                              ggml_type_name(pr.hi), ggml_type_name(pr.lo), per_expert ? "per-expert" : "shared", (long long) n_x, e_ref);
+                AMP_CHECK(e_ref < 2e-3, msg);
+            }
+            ggml_free(ctx);
+        }
+    }
+    printf("  [PASS] HiLo CPU op parity\n");
+}
+
+static void test_hilo_cli_end_to_end(const std::string & self_exe, bool cpu_only) {
+    const hilo_ait5v_beam_scope beam;
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path q_exe = bin_dir / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe = bin_dir / "llama-amp-quantize.exe";
+#endif
+    if (!fs::exists(q_exe)) { printf("  [PASS] HiLo CLI end to end (CLI binary skipped)\n"); return; }
+    const fs::path dir = fs::temp_directory_path() / ("test_amp_hilo_cli_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+
+    // tiny qwen3moe: dense 2D attention, routed [K, M, E] experts and an odd-vocab head (260 rows)
+    const int64_t D = 512, FF = 512, E = 4, M_q = 512, M_kv = 128;
+    const fs::path src = dir / "src.gguf";
+    {
+        ggml_init_params ip = { 64u << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        std::mt19937 rng(5u);
+        std::normal_distribution<float> nd(0.0f, 0.02f);
+        auto mk = [&](const char * name, int64_t n0, int64_t n1, int64_t n2) {
+            ggml_tensor * t = n1 == 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n0)
+                            : n2 == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n0, n1) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n0, n1, n2);
+            ggml_set_name(t, name);
+            float * p = (float *) t->data;
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = n1 == 1 ? 1.0f : nd(rng);
+            return t;
+        };
+        gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "qwen3moe");
+        gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+        gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+        gguf_set_val_u32(gf, "qwen3moe.context_length", 512u);
+        gguf_set_val_u32(gf, "qwen3moe.embedding_length", (uint32_t) D);
+        gguf_set_val_u32(gf, "qwen3moe.feed_forward_length", (uint32_t) FF);
+        gguf_set_val_u32(gf, "qwen3moe.expert_feed_forward_length", (uint32_t) FF);
+        gguf_set_val_u32(gf, "qwen3moe.block_count", 1u);
+        gguf_set_val_u32(gf, "qwen3moe.attention.head_count", 8u);
+        gguf_set_val_u32(gf, "qwen3moe.attention.head_count_kv", 2u);
+        gguf_set_val_u32(gf, "qwen3moe.attention.key_length", 64u);
+        gguf_set_val_u32(gf, "qwen3moe.attention.value_length", 64u);
+        gguf_set_val_u32(gf, "qwen3moe.rope.dimension_count", 64u);
+        gguf_set_val_f32(gf, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_u32(gf, "qwen3moe.expert_count", (uint32_t) E);
+        gguf_set_val_u32(gf, "qwen3moe.expert_used_count", 2u);
+        std::vector<std::string> toks = { "<unk>", "<s>", "</s>", "<|endoftext|>" };
+        std::vector<int32_t> ttypes = { 2, 3, 3, 3 };
+        for (int b = 0; b < 256; ++b) {
+            char bn[16];
+            std::snprintf(bn, sizeof(bn), "<0x%02X>", b);
+            toks.emplace_back(bn);
+            ttypes.push_back(6);
+        }
+        std::vector<const char *> tc;
+        for (const auto & s : toks) tc.push_back(s.c_str());
+        std::vector<float> tscores(toks.size(), 0.0f);
+        gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tc.data(), tc.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+        gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+        const int64_t V = (int64_t) toks.size();
+        gguf_add_tensor(gf, mk("token_embd.weight", D, V, 1));
+        gguf_add_tensor(gf, mk("output_norm.weight", D, 1, 1));
+        gguf_add_tensor(gf, mk("output.weight", D, V, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_norm.weight", D, 1, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_q.weight", D, M_q, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_k.weight", D, M_kv, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_v.weight", D, M_kv, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_output.weight", M_q, D, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_q_norm.weight", 64, 1, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_k_norm.weight", 64, 1, 1));
+        gguf_add_tensor(gf, mk("blk.0.ffn_norm.weight", D, 1, 1));
+        gguf_add_tensor(gf, mk("blk.0.ffn_gate_inp.weight", D, E, 1));
+        gguf_add_tensor(gf, mk("blk.0.ffn_gate_exps.weight", D, FF, E));
+        gguf_add_tensor(gf, mk("blk.0.ffn_up_exps.weight", D, FF, E));
+        gguf_add_tensor(gf, mk("blk.0.ffn_down_exps.weight", FF, D, E));
+        gguf_write_to_file(gf, src.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(ctx);
+    }
+
+    auto logits_of = [&](const fs::path & mp, std::vector<float> & out) -> bool {
+        llama_model_params lp = llama_model_default_params();
+        lp.n_gpu_layers = 0;
+        llama_model * m = llama_model_load_from_file(mp.string().c_str(), lp);
+        if (!m) return false;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 64;
+        cp.n_batch = 64;
+        cp.n_threads = 4;
+        cp.n_threads_batch = 4;
+        llama_context * c = llama_init_from_model(m, cp);
+        bool ok = c != nullptr;
+        if (ok) {
+            std::vector<llama_token> toks = { 1, 40, 77, 130, 9, 200, 259 };
+            ok = llama_decode(c, llama_batch_get_one(toks.data(), (int32_t) toks.size())) == 0;
+            if (ok) {
+                const float * lg = llama_get_logits_ith(c, -1);
+                out.assign(lg, lg + llama_vocab_n_tokens(llama_model_get_vocab(m)));
+            }
+            llama_free(c);
+        }
+        llama_model_free(m);
+        return ok;
+    };
+    std::vector<float> ref;
+    AMP_CHECK(logits_of(src, ref) && ref.size() == 260, "f32 source model runs");
+
+    auto run_q = [&](const std::string & tag, const std::string & plan, const std::string & extra, std::string & log) -> int {
+        const fs::path plan_p = dir / (tag + ".plan.txt");
+        { std::ofstream f(plan_p); f << plan; }
+        const fs::path out_p = dir / (tag + ".gguf"), log_p = dir / (tag + ".log");
+        const std::string cmd = "\"" + q_exe.string() + "\" -m \"" + src.string() + "\" -o \"" + out_p.string() + "\" --work-dir \"" +
+            (dir / ("work_" + tag)).string() + "\" --plan-file \"" + plan_p.string() + "\" --force-plan --no-cal --allow-unweighted --quality fast --draft-encode" +
+            " --smoke-tokens 0 " + extra + (cpu_only ? " --cpu-only" : "") + " -t 4 > \"" + log_p.string() + "\" 2>&1";
+        const int rc = run_cmd(cmd.c_str());
+        std::ifstream lf(log_p);
+        log.assign((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        return rc;
+    };
+    const std::string plan_real =
+        "blk.0.attn_q.weight hilo:q8_0:25%:q4_0\n"
+        "blk.0.ffn_up_exps.weight hilo:q8_0:16:q4_0\n"
+        "blk.0.ffn_down_exps.weight hilo:ai65nl:256:q4_0\n"
+        "blk.0.attn_k.weight hilo:ai65nl:112:ait5v_u2_512\n"
+        "blk.0.ffn_gate_exps.weight q8_0\n";
+    const std::string head_spec = " --hilo-spec output.weight=hilo:q8_0:64:q4_0";
+
+    struct Run { const char * tag; const char * extra; bool per_expert; };
+    const Run runs[] = { { "shared", "", false }, { "perexp", " --hilo-per-expert-perm", true } };
+    for (const Run & r : runs) {
+        std::string log;
+        const int rc = run_q(r.tag, plan_real, head_spec + r.extra, log);
+        const fs::path out_p = dir / (std::string(r.tag) + ".gguf");
+        AMP_CHECK(rc == 0 && fs::exists(out_p), (std::string("HiLo real encode succeeds (") + r.tag + "): " + log.substr(log.size() > 2000 ? log.size() - 2000 : 0)).c_str());
+        if (rc != 0) continue;
+        AMP_CHECK(log.find("HiLo: 5 row splits validated") != std::string::npos, "the CLI validates its HiLo output");
+        std::vector<amp::AmpHiloGgufTensor> hv;
+        std::string why;
+        AMP_CHECK(amp::amp_hilo_validate_gguf(out_p.string(), &hv, &why) && hv.size() == 5, ("output validates with 5 splits: " + why).c_str());
+        for (const auto & h : hv) {
+            if (h.base == "output.weight") {
+                AMP_CHECK(h.m_logical == 260 && h.m_hi == 64 && h.m_lo == 208 && !h.per_expert, "odd-vocab head: 260 logical rows, 64 + 208 packed");
+            } else if (h.base == "blk.0.attn_q.weight") {
+                AMP_CHECK(h.m_hi == 128 && h.m_lo == 384 && h.type_hi == GGML_TYPE_Q8_0 && h.type_lo == GGML_TYPE_Q4_0, "dense 25% split: 128 + 384");
+            } else if (h.base == "blk.0.attn_k.weight") {
+                AMP_CHECK(h.m_hi == 112 && h.m_lo == 16 && h.type_hi == GGML_TYPE_AI65NL && h.type_lo == GGML_TYPE_AIT5V_U2_512 && h.E == 1,
+                          "dense trellis split: AI65NL 112 + AIT5V_U2_512 16");
+            } else if (h.base == "blk.0.ffn_down_exps.weight") {
+                AMP_CHECK(h.E == E && h.per_expert == r.per_expert && h.m_hi == 256 && h.type_hi == GGML_TYPE_AI65NL && h.type_lo == GGML_TYPE_Q4_0,
+                          "routed AI65NL + Q4_0 experts keep E, 256 hi rows and the requested map kind");
+            } else if (h.base == "blk.0.ffn_up_exps.weight") {
+                AMP_CHECK(h.E == E && h.per_expert == r.per_expert, "routed experts keep E and the requested map kind");
+            } else {
+                AMP_CHECK(false, ("unexpected HiLo split " + h.base).c_str());
+            }
+        }
+        {
+            ggml_context * mc = nullptr;
+            gguf_init_params gp = { true, &mc };
+            gguf_context * g = gguf_init_from_file(out_p.string().c_str(), gp);
+            AMP_CHECK(g && gguf_find_tensor(g, "output.weight") < 0 && gguf_find_tensor(g, "blk.0.ffn_up_exps.weight") < 0 &&
+                      gguf_find_key(g, "amp.hilo.logical_rows.output.weight") >= 0 &&
+                      gguf_find_key(g, "amp.hilo.logical_rows.blk.0.attn_q.weight") < 0, "no monolithic copy; logical_rows only where M is padded");
+            if (g) gguf_free(g);
+            if (mc) ggml_free(mc);
+        }
+        std::vector<float> lg;
+        const bool ran = logits_of(out_p, lg);
+        AMP_CHECK(ran && lg.size() == ref.size(), (std::string("HiLo GGUF loads and decodes (") + r.tag + ")").c_str());
+        if (ran) {
+            bool finite = true;
+            for (float v : lg) if (!std::isfinite(v)) finite = false;
+            const double e = hilo_rel_err(lg, ref);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "HiLo logits track the f32 model (%s: rel %.3f)", r.tag, e);
+            AMP_CHECK(finite && e < 0.25, msg);
+        }
+    }
+
+    {   // a corrupted map is refused at load
+        const fs::path good = dir / "shared.gguf", bad = dir / "corrupt.gguf";
+        if (fs::exists(good)) {
+            fs::copy_file(good, bad, fs::copy_options::overwrite_existing, ec);
+            gguf_init_params gp = { true, nullptr };
+            gguf_context * g = gguf_init_from_file(bad.string().c_str(), gp);
+            const int64_t tid = g ? gguf_find_tensor(g, "blk.0.attn_q.weight.row_perm") : -1;
+            if (tid >= 0) {
+                const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, tid);
+                std::fstream f(bad, std::ios::in | std::ios::out | std::ios::binary);
+                int32_t v0 = 0;
+                f.seekg((std::streamoff) off);
+                f.read(reinterpret_cast<char *>(&v0), sizeof(v0));
+                f.seekp((std::streamoff) (off + sizeof(int32_t)));
+                f.write(reinterpret_cast<const char *>(&v0), sizeof(v0));
+            }
+            if (g) gguf_free(g);
+            AMP_CHECK(tid >= 0, "row_perm present in the output");
+            std::string why;
+            AMP_CHECK(!amp::amp_hilo_validate_gguf(bad.string(), nullptr, &why), "validator flags the duplicated row");
+            llama_model_params lp = llama_model_default_params();
+            lp.n_gpu_layers = 0;
+            llama_model * m = llama_model_load_from_file(bad.string().c_str(), lp);
+            AMP_CHECK(m == nullptr, "loader refuses a corrupted row_perm");
+            if (m) llama_model_free(m);
+        }
+    }
+
+    {   // scalar sketch: the trellis plan keeps the split, both tiers map to their twins
+        std::string log;
+        const int rc = run_q("sketch", "blk.0.attn_q.weight hilo:ait5v_u2_512:128:ait4_u2_512\nblk.0.ffn_down_exps.weight hilo:ait4_u2_512:64:ait2_u2_512\n",
+                             "--scalar-sketch", log);
+        const fs::path out_p = dir / "sketch.gguf";
+        std::ifstream tf(out_p.string() + ".trellis-plan.txt");
+        const std::string tplan((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        AMP_CHECK(rc == 0 && fs::exists(out_p), ("HiLo scalar sketch succeeds: " + log.substr(log.size() > 2000 ? log.size() - 2000 : 0)).c_str());
+        AMP_CHECK(tplan.find("blk.0.attn_q.weight hilo:ait5v_u2_512:128:ait4_u2_512") != std::string::npos &&
+                  tplan.find("blk.0.ffn_down_exps.weight hilo:ait4_u2_512:64:ait2_u2_512") != std::string::npos, "phase-2 plan keeps the HiLo specs");
+        if (rc == 0) {
+            std::vector<amp::AmpHiloGgufTensor> hv;
+            std::string why;
+            const bool ok = amp::amp_hilo_validate_gguf(out_p.string(), &hv, &why);
+            bool twins = ok;
+            for (const auto & h : hv) {
+                if (ai4_v3_is_v3_type(h.type_hi) || ai4_v3_is_v3_type(h.type_lo)) twins = false;
+                if (h.base == "blk.0.attn_q.weight" && h.m_hi != 128) twins = false;
+            }
+            ggml_context * mc = nullptr;
+            gguf_init_params gp = { true, &mc };
+            gguf_context * g = gguf_init_from_file(out_p.string().c_str(), gp);
+            for (const char * b : { "blk.0.attn_q.weight", "blk.0.ffn_down_exps.weight" }) {
+                const ggml_tensor * mono = mc ? ggml_get_tensor(mc, b) : nullptr;
+                const bool split = std::any_of(hv.begin(), hv.end(), [&](const amp::AmpHiloGgufTensor & h) { return h.base == b; });
+                if (split == (mono != nullptr) || (mono && ai4_v3_is_v3_type(mono->type))) twins = false;
+            }
+            if (g) gguf_free(g);
+            if (mc) ggml_free(mc);
+            AMP_CHECK(twins, ("sketch stores k-quant twins (split kept, or one tensor when the twins agree): " + why).c_str());
+            std::vector<float> lg;
+            AMP_CHECK(logits_of(out_p, lg) && hilo_rel_err(lg, ref) < 0.5, "HiLo sketch GGUF loads and decodes");
+        }
+    }
+
+    {   // the CLI refuses an embedding split
+        std::string log;
+        const int rc = run_q("embd", "blk.0.attn_q.weight q8_0\n", "--hilo-spec token_embd.weight=hilo:q8_0:64:q4_0", log);
+        AMP_CHECK(rc != 0, "--hilo-spec on the embedding table is refused");
+    }
+    if (g_failures == 0) fs::remove_all(dir, ec);
+    printf("  [PASS] HiLo CLI end to end (dense, MoE shared and per-expert maps, odd-vocab head, sketch)\n");
+}
+
+static void test_nextgen_v5_alloc_and_guards() {
+#define CHECK_TRUE(cond) AMP_CHECK((cond), #cond)
+    printf("[test] nextgen_v5: AIT5V_U2_512 CPU roundtrip + scale patch + Global Allocator + Spike Cap + Full-Vocab Guard...\n");
+
+    // 1. AIT5V_U2_512 CPU encode -> dequant -> in-place FP16 row-scale patch verification
+    {
+        const int64_t M = 16, K = 512;
+        std::mt19937 rng(20261225u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, M, K);
+        CHECK_TRUE(nb == AIT5V_BLOCK_BYTES);
+        std::vector<uint8_t> enc(nb, 0u);
+        ai4_v3_encode_opts eopts;
+        eopts.use_ldlq = false;
+        eopts.refine_passes = 1;
+        CHECK_TRUE(ait5v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb, 256, 1));
+        std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc.data(), K, 0, deq.data()));
+        double mse = 0.0, pow_w = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            const double d = (double) W[i] - (double) deq[i];
+            mse   += d * d;
+            pow_w += (double) W[i] * (double) W[i];
+        }
+        const double rel_mse = mse / pow_w;
+        CHECK_TRUE(rel_mse < 0.00130); // well below 5-bit floor bar
+
+        // In-place row-scale patch test (exact +0 B tied-row scaling)
+        std::vector<float> mul((size_t) M, 1.0f);
+        for (int64_t r = 0; r < M; ++r) mul[(size_t) r] = 0.85f + 0.02f * (float) r;
+        CHECK_TRUE(amp::amp_scale_v3_tensor_rows_inplace(GGML_TYPE_AIT5V_U2_512, M, K, enc.data(), nb, mul.data(), 1));
+        std::vector<float> deq2((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc.data(), K, 0, deq2.data()));
+        double max_rel_err = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const double expect = (double) deq[(size_t) r * (size_t) K + (size_t) c] * (double) mul[(size_t) r];
+                const double got    = (double) deq2[(size_t) r * (size_t) K + (size_t) c];
+                const double rel    = std::fabs(got - expect) / std::max(1.0, std::fabs(expect));
+                if (rel > max_rel_err) max_rel_err = rel;
+            }
+        }
+        CHECK_TRUE(max_rel_err < 3e-3); // FP16 header quantization tolerance
+        CHECK_TRUE(ai4_v3_parse_type("ait5v_u2_512") == GGML_TYPE_AIT5V_U2_512);
+        CHECK_TRUE(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT5V_U2_512, 512) == GGML_TYPE_Q5_K);
+
+        // 1b. Verify ggml_validate_row_data + ai4_v3_verify_dequant_cpu + full-H inter-512 LDLQ reduction (K=1024, 2 blocks)
+        {
+            const int64_t LM = 16, LK = 1024;
+            std::vector<float> WL((size_t) LM * (size_t) LK);
+            for (float & v : WL) v = nd(rng);
+            // Strongly correlated cross-block Hessian H = B^T B + 0.02 I (strong coupling between block 0 and block 1)
+            const int64_t R = 64;
+            std::vector<double> B((size_t) R * (size_t) LK);
+            for (double & v : B) v = (double) nd(rng);
+            std::vector<double> H((size_t) LK * (size_t) LK, 0.0);
+            for (int64_t k = 0; k < R; ++k) {
+                const double * bk = B.data() + (size_t) k * (size_t) LK;
+                for (int64_t i = 0; i < LK; ++i) {
+                    for (int64_t j = 0; j < LK; ++j) {
+                        H[(size_t) i * (size_t) LK + (size_t) j] += bk[i] * bk[j];
+                    }
+                }
+            }
+            for (int64_t i = 0; i < LK; ++i) H[(size_t) i * (size_t) LK + (size_t) i] += 0.05;
+
+            ai4_v3_hess_plan hplan;
+            CHECK_TRUE(ai4_v3_build_hess_plan_fp64(H.data(), LK, 256, GGML_TYPE_AIT5V_U2_512, 0.05, nullptr, hplan));
+
+            const size_t nb_l = ai4_v3_tensor_nbytes(GGML_TYPE_AIT5V_U2_512, LM, LK);
+            std::vector<uint8_t> enc_unwt(nb_l, 0u), enc_ldlq(nb_l, 0u);
+            ai4_v3_encode_opts o_u, o_h;
+            o_u.use_ldlq = false; o_u.refine_passes = 1;
+            o_h.use_ldlq = true;  o_h.refine_passes = 1;
+            CHECK_TRUE(ait5v_cpu_encode_tensor_ex(WL.data(), LM, LK, nullptr, nullptr, o_u, enc_unwt.data(), nb_l, 128, 1));
+            CHECK_TRUE(ait5v_cpu_encode_tensor_ex(WL.data(), LM, LK, &hplan,  nullptr, o_h, enc_ldlq.data(), nb_l, 128, 1));
+
+            const auto vs = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIT5V_U2_512, WL.data(), enc_ldlq.data(), nb_l, LM, LK, 0.98, true);
+            CHECK_TRUE(vs.ok && vs.nan_count == 0);
+
+            std::vector<float> dq_u((size_t) LM * (size_t) LK), dq_h((size_t) LM * (size_t) LK);
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc_unwt.data(), LK, 0, dq_u.data()));
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT5V_U2_512, enc_ldlq.data(), LK, 0, dq_h.data()));
+
+            auto quad_err = [&](const std::vector<float> & dq) {
+                double tot = 0.0;
+                for (int64_t r = 0; r < LM; ++r) {
+                    std::vector<double> e((size_t) LK);
+                    for (int64_t c = 0; c < LK; ++c) e[(size_t) c] = (double) WL[(size_t) r * (size_t) LK + (size_t) c] - (double) dq[(size_t) r * (size_t) LK + (size_t) c];
+                    for (int64_t i = 0; i < LK; ++i) {
+                        double he = 0.0;
+                        const double * hi = H.data() + (size_t) i * (size_t) LK;
+                        for (int64_t j = 0; j < LK; ++j) he += hi[j] * e[(size_t) j];
+                        tot += e[(size_t) i] * he;
+                    }
+                }
+                return tot;
+            };
+            const double qe_u = quad_err(dq_u);
+            const double qe_h = quad_err(dq_h);
+            printf("  [nextgen_v5] AIT5V full-H LDLQ quad_err: unwt=%.6g -> fullH=%.6g (%.1f%% reduction)\n",
+                   qe_u, qe_h, 100.0 * (1.0 - qe_h / std::max(1e-30, qe_u)));
+            CHECK_TRUE(qe_h < qe_u * 0.70);
+
+            // Same correlated Hessian through the AIT4V_U2_512 encoder (shared full-H inter-512 LDLQ path)
+            ai4_v3_hess_plan hplan4;
+            CHECK_TRUE(ai4_v3_build_hess_plan_fp64(H.data(), LK, 256, GGML_TYPE_AIT4V_U2_512, 0.05, nullptr, hplan4));
+            const size_t nb_l4 = ai4_v3_tensor_nbytes(GGML_TYPE_AIT4V_U2_512, LM, LK);
+            CHECK_TRUE(nb_l4 == 2u * AIT4V_BLOCK_BYTES);
+            std::vector<uint8_t> enc4_unwt(nb_l4, 0u), enc4_ldlq(nb_l4, 0u);
+            CHECK_TRUE(ait4v_cpu_encode_tensor_ex(WL.data(), LM, LK, nullptr, nullptr, o_u, enc4_unwt.data(), nb_l4, 128, 1));
+            CHECK_TRUE(ait4v_cpu_encode_tensor_ex(WL.data(), LM, LK, &hplan4, nullptr, o_h, enc4_ldlq.data(), nb_l4, 128, 1));
+            const auto vs4 = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIT4V_U2_512, WL.data(), enc4_ldlq.data(), nb_l4, LM, LK, 0.96, true);
+            CHECK_TRUE(vs4.ok && vs4.nan_count == 0);
+            std::vector<float> dq4_u((size_t) LM * (size_t) LK), dq4_h((size_t) LM * (size_t) LK);
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc4_unwt.data(), LK, 0, dq4_u.data()));
+            CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc4_ldlq.data(), LK, 0, dq4_h.data()));
+            const double qe4_u = quad_err(dq4_u);
+            const double qe4_h = quad_err(dq4_h);
+            printf("  [nextgen_v5] AIT4V full-H LDLQ quad_err: unwt=%.6g -> fullH=%.6g (%.1f%% reduction)\n",
+                   qe4_u, qe4_h, 100.0 * (1.0 - qe4_h / std::max(1e-30, qe4_u)));
+            CHECK_TRUE(qe4_h < qe4_u * 0.70);
+        }
+    }
+
+    // 1c. AIT4V_U2_512 CPU encode -> validate -> dequant -> tied-row FP16 scale patch
+    {
+        const int64_t M = 16, K = 512;
+        std::mt19937 rng(20261226u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT4V_U2_512, M, K);
+        CHECK_TRUE(nb == AIT4V_BLOCK_BYTES);
+        CHECK_TRUE(ggml_ai4_slab_nbytes(GGML_TYPE_AIT4V_U2_512, K) == AIT4V_BLOCK_BYTES);
+        CHECK_TRUE(ggml_type_size(GGML_TYPE_AIT4V_U2_512) == AIT4V_ROW_BLOCK_BYTES && ggml_blck_size(GGML_TYPE_AIT4V_U2_512) == AIT4V_BLOCK_K);
+        std::vector<uint8_t> enc(nb, 0u);
+        ai4_v3_encode_opts eopts;
+        eopts.use_ldlq = false;
+        eopts.refine_passes = 1;
+        CHECK_TRUE(ait4v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, eopts, enc.data(), nb, 64, 1));
+        CHECK_TRUE(ggml_validate_row_data(GGML_TYPE_AIT4V_U2_512, enc.data(), nb));
+        std::vector<float> deq((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc.data(), K, 0, deq.data()));
+        double mse = 0.0, pow_w = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            const double d = (double) W[i] - (double) deq[i];
+            mse   += d * d;
+            pow_w += (double) W[i] * (double) W[i];
+        }
+        const double rel_mse = mse / pow_w;
+        printf("  [nextgen_v5] AIT4V CPU 16x512 N(0,1) rel_mse=%.6f\n", rel_mse);
+        CHECK_TRUE(rel_mse < 0.00500); // 4-bit rung, Gaussian screen ~0.0043
+
+        // A NaN FP16 row scale must fail validation
+        std::vector<uint8_t> bad = enc;
+        reinterpret_cast<uint16_t *>(bad.data())[3] = 0x7E00u;
+        CHECK_TRUE(!ggml_validate_row_data(GGML_TYPE_AIT4V_U2_512, bad.data(), nb));
+
+        std::vector<float> mul((size_t) M, 1.0f);
+        for (int64_t r = 0; r < M; ++r) mul[(size_t) r] = 0.85f + 0.02f * (float) r;
+        CHECK_TRUE(amp::amp_scale_v3_tensor_rows_inplace(GGML_TYPE_AIT4V_U2_512, M, K, enc.data(), nb, mul.data(), 1));
+        std::vector<float> deq2((size_t) M * (size_t) K, 0.0f);
+        CHECK_TRUE(ggml_ai4_dequantize_slab(GGML_TYPE_AIT4V_U2_512, enc.data(), K, 0, deq2.data()));
+        double max_rel_err = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const double expect = (double) deq[(size_t) r * (size_t) K + (size_t) c] * (double) mul[(size_t) r];
+                const double got    = (double) deq2[(size_t) r * (size_t) K + (size_t) c];
+                const double rel    = std::fabs(got - expect) / std::max(1.0, std::fabs(expect));
+                if (rel > max_rel_err) max_rel_err = rel;
+            }
+        }
+        CHECK_TRUE(max_rel_err < 3e-3);
+        CHECK_TRUE(ai4_v3_parse_type("ait4v_u2_512") == GGML_TYPE_AIT4V_U2_512);
+        CHECK_TRUE(ai4_v3_parse_type("ait4v") == GGML_TYPE_AIT4V_U2_512);
+        CHECK_TRUE(ai4_v3_is_v3_type(GGML_TYPE_AIT4V_U2_512) && ai4_v3_is_slab16_decode_type(GGML_TYPE_AIT4V_U2_512));
+        CHECK_TRUE(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT4V_U2_512, 512) == GGML_TYPE_Q4_K);
+        CHECK_TRUE(std::fabs(amp::amp_format_eff_bpw(GGML_TYPE_AIT4V_U2_512) - 4.03125) < 1e-9);
+    }
+
+    // 2. Deliverable 2: Multi-domain 2.5x outlier capping + 52-layer Glimmer depth rebalancing + Global Lagrangian
+    {
+        std::vector<amp::AmpGlobalUnit> units;
+        // 52 synthetic MoE layers (4 experts each, exponentially decaying raw Fisher at late layers blk.40..51)
+        for (int l = 0; l < 52; ++l) {
+            const double raw_decay = std::exp(-3.0 * (double) l / 51.0); // 20x drop at blk.51 without depth rebalancing!
+            for (int e = 0; e < 4; ++e) {
+                amp::AmpGlobalUnit u;
+                u.name          = "blk." + std::to_string(l) + ".ffn_down_exps.weight";
+                u.layer_idx     = l;
+                u.expert_idx    = e;
+                u.is_routed_moe = true;
+                u.K             = 2048;
+                u.M             = 512;
+                u.n_params      = (uint64_t) u.K * (uint64_t) u.M;
+                const double hot_fac = (e == 0) ? 4.0 : 1.0;
+                // 4 calibration domains with a 100x outlier spike in domain 3 on layer 10!
+                const double base = raw_decay * hot_fac * (double) u.n_params;
+                u.domain_scores = { base, base * 1.05, base * 0.95, (l == 10 ? base * 100.0 : base * 1.02) };
+                u.sens          = base;
+                units.push_back(std::move(u));
+            }
+            // One dense attention tensor per layer (must remain 100% untouched by MoE depth rebalance!)
+            amp::AmpGlobalUnit d;
+            d.name          = "blk." + std::to_string(l) + ".attn_output.weight";
+            d.layer_idx     = l;
+            d.expert_idx    = -1;
+            d.is_routed_moe = false;
+            d.K             = 2048;
+            d.M             = 512;
+            d.n_params      = (uint64_t) d.K * (uint64_t) d.M;
+            d.sens          = 3.0 * (double) d.n_params;
+            units.push_back(std::move(d));
+        }
+
+        // Verify 2.5x outlier capping directly
+        std::vector<amp::AmpGlobalUnit> cap_copy = units;
+        const auto daudit = amp::amp_winsorize_domain_sensitivities(cap_copy, 2.5);
+        CHECK_TRUE(daudit.n_units_capped == 4u);
+        CHECK_TRUE(daudit.n_values_capped == 4u);
+        CHECK_TRUE(daudit.max_raw_ratio > 90.0);
+
+        // Verify depth rebalancing conserves routed mass & leaves dense units strictly invariant
+        const auto raudit = amp::amp_apply_moe_depth_rebalance(cap_copy, 1.2, 8);
+        CHECK_TRUE(raudit.applied);
+        CHECK_TRUE(raudit.n_moe_layers == 52);
+        CHECK_TRUE(std::fabs(raudit.routed_mass_after - raudit.routed_mass_before) / raudit.routed_mass_before < 1e-10);
+        CHECK_TRUE(std::fabs(raudit.dense_mass_after - raudit.dense_mass_before) < 1e-12);
+        CHECK_TRUE(raudit.layer_mult.back() > raudit.layer_mult.front() * 20.0); // late layers blk.40..51 boosted automatically!
+
+        // Solve global Lagrangian at 4.8 bpw budget with B2 hot/cold (max_expert_codes = 2)
+        uint64_t tot_p = 0;
+        for (const auto & u : units) tot_p += u.n_params;
+        amp::AmpGlobalAllocOptions gopts;
+        gopts.budget_bytes               = (uint64_t) ((double) tot_p * 4.80 / 8.0);
+        gopts.domain_outlier_cap         = 2.5;
+        gopts.depth_rebalance_beta       = 1.2;
+        gopts.max_expert_codes_per_layer = 2;
+        const auto res_b2 = amp::amp_solve_global_lagrangian(units, gopts);
+        CHECK_TRUE(res_b2.ok);
+        CHECK_TRUE(res_b2.used_bytes <= gopts.budget_bytes);
+
+        // Verify late-layer cliffs (blk.40..51) get higher avg bpw than early layers (blk.0..11) and AIT5V_U2_512 is selected!
+        double early_bpw = 0.0, late_bpw = 0.0;
+        int n_early = 0, n_late = 0, n_ait5v = 0;
+        for (size_t i = 0; i < units.size(); ++i) {
+            if (res_b2.choices[i].type == GGML_TYPE_AIT5V_U2_512) ++n_ait5v;
+            if (units[i].is_routed_moe) {
+                if (units[i].layer_idx < 12)  { early_bpw += res_b2.choices[i].bpw; ++n_early; }
+                if (units[i].layer_idx >= 40) { late_bpw  += res_b2.choices[i].bpw; ++n_late;  }
+            }
+        }
+        CHECK_TRUE(n_ait5v > 0);
+        CHECK_TRUE((late_bpw / n_late) > (early_bpw / n_early) + 0.3);
+
+        // AIT4V_U2_512 is opt-in: absent by default, and with allow_ait4v it displaces AIT4_U2_512 at equal bytes
+        int n_ait4v_def = 0;
+        for (const auto & c : res_b2.choices) if (c.type == GGML_TYPE_AIT4V_U2_512) ++n_ait4v_def;
+        CHECK_TRUE(n_ait4v_def == 0);
+        {
+            bool rung_ok = false;
+            for (const auto & rg : amp::amp_global_default_rungs(true, true, true, true)) {
+                if (rg.type == GGML_TYPE_AIT4V_U2_512) rung_ok = std::fabs(rg.bpw - 4.03125) < 1e-9;
+            }
+            CHECK_TRUE(rung_ok);
+            amp::AmpGlobalAllocOptions g4 = gopts;
+            g4.allow_ait4v = true;
+            const auto res_4v = amp::amp_solve_global_lagrangian(units, g4);
+            CHECK_TRUE(res_4v.ok);
+            CHECK_TRUE(res_4v.used_bytes <= g4.budget_bytes);
+            int n_ait4v = 0, n_ait4 = 0;
+            for (const auto & c : res_4v.choices) {
+                if (c.type == GGML_TYPE_AIT4V_U2_512) ++n_ait4v;
+                if (c.type == GGML_TYPE_AIT4_U2_512)  ++n_ait4;
+            }
+            printf("  [nextgen_v5] global alloc allow_ait4v: %d AIT4V_U2_512, %d AIT4_U2_512, distortion %.6g (default %.6g)\n",
+                   n_ait4v, n_ait4, res_4v.total_distortion, res_b2.total_distortion);
+            CHECK_TRUE(n_ait4v > 0 && n_ait4 == 0);
+        }
+
+        // Verify max_expert_codes_per_layer == 1 enforces strictly 1 code per MoE layer
+        gopts.max_expert_codes_per_layer = 1;
+        const auto res_u1 = amp::amp_solve_global_lagrangian(units, gopts);
+        CHECK_TRUE(res_u1.ok);
+        CHECK_TRUE(res_u1.used_bytes <= gopts.budget_bytes);
+        for (int l = 0; l < 52; ++l) {
+            ggml_type seen = GGML_TYPE_COUNT;
+            for (size_t i = 0; i < units.size(); ++i) {
+                if (units[i].is_routed_moe && units[i].layer_idx == l) {
+                    if (seen == GGML_TYPE_COUNT) seen = res_u1.choices[i].type;
+                    else CHECK_TRUE(res_u1.choices[i].type == seen);
+                }
+            }
+        }
+
+        // Sensitivity TSV save/load roundtrip
+        const std::string spath = "/tmp/test_amp_global_sens.tsv";
+        std::vector<amp::AmpSensRecord> s_in = {
+            { "blk.0.attn_q.weight", -1, "code", 1.25 },
+            { "blk.0.ffn_down_exps.weight", 3, "math", 4.50 },
+        };
+        std::vector<amp::AmpSensRecord> s_out;
+        CHECK_TRUE(amp::amp_save_sens_file(spath, s_in));
+        CHECK_TRUE(amp::amp_load_sens_file(spath, s_out));
+        CHECK_TRUE(s_out.size() == 2u && s_out[1].expert_idx == 3 && std::fabs(s_out[1].sensitivity - 4.50) < 1e-6);
+        std::error_code ec;
+        fs::remove(spath, ec);
+    }
+
+    // 3. Deliverable 3: 25x Spike Cap + Bounded Sqrt Row Shrinkage + FP16 Tied-Row Guard & Rollback + <20 GiB Streaming
+    {
+        amp::AmpGradSpikeCap cap;
+        cap.cap_mult    = 25.0;
+        cap.min_samples = 4;
+        std::vector<float> G_norm(64, 1.0f); // T=4, M=16 -> energy/tok = 16.0
+        std::vector<float> buf;
+        for (int i = 0; i < 4; ++i) {
+            const float * p = amp::amp_apply_grad_spike_cap(cap, G_norm.data(), 4, 16, buf);
+            CHECK_TRUE(p == G_norm.data()); // zero-copy warmup
+        }
+        // 1000x energy spike (amplitude * sqrt(1000)) -> must clamp energy/tok to 25 * 16 = 400!
+        std::vector<float> G_spike(64, std::sqrt(1000.0f));
+        const float * pc = amp::amp_apply_grad_spike_cap(cap, G_spike.data(), 4, 16, buf);
+        CHECK_TRUE(pc == buf.data());
+        double e_after = 0.0;
+        for (float v : buf) e_after += (double) v * (double) v;
+        e_after /= 4.0;
+        CHECK_TRUE(std::fabs(e_after - 400.0) < 1e-3);
+        CHECK_TRUE(cap.n_clamped == 1u && cap.max_ratio > 999.0);
+
+        // Bounded sqrt row-weight shrinkage on 1e6:1 raw diag(H_out)
+        std::vector<float> raw_rows = { 1e-3f, 1.0f, 1.0f, 1e3f };
+        std::vector<float> shrunk(4, 0.0f);
+        amp::amp_yaqa_shrink_row_weights(raw_rows.data(), 4, shrunk.data(), 0.5, 2.0);
+        double mean_s = 0.0;
+        for (float v : shrunk) {
+            CHECK_TRUE(v >= 0.49f && v <= 2.5f); // renormalized bounded dynamic range <= 4:1
+            mean_s += v;
+        }
+        CHECK_TRUE(std::fabs(mean_s / 4.0 - 1.0) < 1e-5);
+        CHECK_TRUE(shrunk[3] / shrunk[0] <= 4.01f); // crushed 1e6:1 down to <= 4:1!
+
+        // 10x median row outlier cap
+        std::vector<float> r_out = { 1.0f, 1.0f, 1.0f, 500.0f };
+        CHECK_TRUE(amp::amp_yaqa_cap_row_outliers(r_out, 10.0) == 1u);
+        CHECK_TRUE(std::fabs(r_out[3] - 10.0f) < 1e-5f);
+
+        // True full-vocab general-domain guard + alpha-blend sweep {1.0, 0.75, 0.5} + clean rollback
+        const double kl0 = 0.0200;
+        // Case A: alpha=1.0 regresses +1.0% (> 0.5%), alpha=0.75 regresses +0.6% (> 0.5%), alpha=0.50 passes (+0.2%)
+        const auto gA = amp::amp_polish_select_guarded_alpha(kl0, 0.5, [&](double a) {
+            if (a > 0.9) return kl0 * 1.010;
+            if (a > 0.6) return kl0 * 1.006;
+            return kl0 * 1.002;
+        });
+        CHECK_TRUE(gA.accepted && !gA.rolled_back && std::fabs(gA.best_alpha - 0.5) < 1e-9);
+
+        // Case B: ALL alphas regress > 0.5% -> strict rollback (alpha = 0.0, 0 bytes modified)
+        const auto gB = amp::amp_polish_select_guarded_alpha(kl0, 0.5, [&](double) {
+            return kl0 * 1.015;
+        });
+        CHECK_TRUE(!gB.accepted && gB.rolled_back && gB.best_alpha == 0.0);
+
+        // <20 GiB VRAM streaming planner on 32 GiB model
+        const auto sp = amp::amp_plan_polish_streaming(32ULL << 30, 52, 152064, 512, 20.0);
+        CHECK_TRUE(sp.use_host_weight_stream);
+        CHECK_TRUE(sp.est_vram_gib <= 20.0 + 1e-6);
+        CHECK_TRUE(sp.vocab_chunk_tokens >= 8 && sp.vocab_chunk_tokens <= 512);
+    }
+    printf("  PASS: nextgen_v5 (AIT5V+AIT4V CPU+scale, Global Allocator, 25x Spike Cap, Sqrt Shrink, True Full-Vocab Guard)\n");
+#undef CHECK_TRUE
+}
+
+static void amp_test_setenv(const char * k, const char * v) { // v == nullptr: unset
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+}
+
+// Two-sided Kronecker-Fisher collection and output-factor shrink: score estimator, per-token winsorizer, damped inverse
+// input factor, convex shrink toward I and SwiGLU fold row weights.
+static void test_twosided_collect_and_shrink() {
+    // 1. Rademacher-sqrt-Fisher scores are unbiased for diag(p) - p p^T and far less noisy than categorical on rare classes.
+    {
+        const int32_t V = 64, calls = 1000, draws = 4;
+        std::vector<float> logits((size_t) V);
+        for (int32_t v = 0; v < V; ++v) logits[(size_t) v] = 3.0f - 1.6f * std::log((float) v + 1.0f) - 0.04f * (float) v;
+        double mx = -1e30, se = 0.0;
+        for (float l : logits) mx = std::max(mx, (double) l);
+        std::vector<double> p((size_t) V);
+        for (int32_t v = 0; v < V; ++v) { p[(size_t) v] = std::exp((double) logits[(size_t) v] - mx); se += p[(size_t) v]; }
+        for (double & x : p) x /= se;
+
+        std::vector<double> F_rad((size_t) V * (size_t) V, 0.0), d_cat((size_t) V, 0.0);
+        std::vector<float> gz((size_t) draws * (size_t) V);
+        bool finite = true, ent_ok = true;
+        for (int32_t c = 0; c < calls; ++c) {
+            const double ent = amp::amp_yaqa_sample_rademacher_grad_full(logits.data(), V, draws, 0x9e3779b97f4a7c15ULL + (uint64_t) c, gz.data());
+            ent_ok = ent_ok && ent > 0.0;
+            for (int32_t d = 0; d < draws; ++d) {
+                const float * s = gz.data() + (size_t) d * (size_t) V;
+                for (int32_t i = 0; i < V; ++i) {
+                    finite = finite && std::isfinite(s[i]);
+                    for (int32_t j = 0; j < V; ++j) F_rad[(size_t) i * (size_t) V + (size_t) j] += (double) s[i] * (double) s[j];
+                }
+            }
+            (void) amp::amp_yaqa_sample_fisher_grad_full(logits.data(), V, draws, 0x9e3779b97f4a7c15ULL + (uint64_t) c, gz.data());
+            for (int32_t d = 0; d < draws; ++d)
+                for (int32_t i = 0; i < V; ++i) d_cat[(size_t) i] += (double) gz[(size_t) d * (size_t) V + (size_t) i] * (double) gz[(size_t) d * (size_t) V + (size_t) i];
+        }
+        const double n = (double) calls * (double) draws;
+        double max_err = 0.0, mse_rad = 0.0, mse_cat = 0.0;
+        int n_rare = 0;
+        for (int32_t i = 0; i < V; ++i) {
+            for (int32_t j = 0; j < V; ++j) {
+                const double ref = (i == j ? p[(size_t) i] : 0.0) - p[(size_t) i] * p[(size_t) j];
+                max_err = std::max(max_err, std::abs(F_rad[(size_t) i * (size_t) V + (size_t) j] / n - ref));
+            }
+            if (p[(size_t) i] < 1.0 / (double) V) { // rare classes: relative error of the diagonal
+                const double ref = p[(size_t) i] - p[(size_t) i] * p[(size_t) i];
+                const double er = (F_rad[(size_t) i * (size_t) V + (size_t) i] / n - ref) / ref;
+                const double ec = (d_cat[(size_t) i] / n - ref) / ref;
+                mse_rad += er * er;
+                mse_cat += ec * ec;
+                ++n_rare;
+            }
+        }
+        AMP_CHECK(finite && ent_ok, "rademacher scores finite, entropy > 0");
+        AMP_CHECK(max_err < 0.02, "rademacher E[s s^T] matches diag(p) - p p^T (max abs err < 0.02)");
+        AMP_CHECK(n_rare >= 16 && mse_rad < 0.25 * mse_cat, "rademacher rare-class diagonal error well below categorical");
+        printf("  [twosided] rademacher: max|E[ss^T]-F| = %.5f; rare-class rel MSE rad %.3g vs cat %.3g (%d classes)\n",
+               max_err, mse_rad / std::max(1, n_rare), mse_cat / std::max(1, n_rare), n_rare);
+    }
+
+    // 2. Per-token winsorizer: one 1000x spike among 64 tokens is capped to cap * median, every other weight stays exactly 1.
+    {
+        const int64_t T = 64, M = 16;
+        std::mt19937 rng(91u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> G((size_t) T * (size_t) M);
+        for (float & v : G) v = nd(rng);
+        const int64_t spike = 37;
+        for (int64_t r = 0; r < M; ++r) G[(size_t) spike * (size_t) M + (size_t) r] *= std::sqrt(1000.0f);
+        std::vector<double> h((size_t) T);
+        for (int64_t t = 0; t < T; ++t) {
+            double g2 = 0.0;
+            for (int64_t r = 0; r < M; ++r) g2 += (double) G[(size_t) t * (size_t) M + (size_t) r] * (double) G[(size_t) t * (size_t) M + (size_t) r];
+            h[(size_t) t] = g2;
+        }
+        std::vector<double> hs = h;
+        std::nth_element(hs.begin(), hs.begin() + T / 2, hs.end());
+        const double hi = hs[(size_t) (T / 2)];
+        std::nth_element(hs.begin(), hs.begin() + T / 2 - 1, hs.end());
+        const double med = 0.5 * (hi + hs[(size_t) (T / 2 - 1)]);
+
+        amp::AmpGradSpikeCap cap;
+        cap.cap_mult = 16.0;
+        std::vector<float> w((size_t) T, 1.0f);
+        uint64_t n_capped = 0;
+        double ratio = 0.0;
+        amp::amp_yaqa_winsorize_tok_weights(cap, G.data(), T, M, w.data(), &n_capped, &ratio);
+        bool others_one = true;
+        for (int64_t t = 0; t < T; ++t) if (t != spike && w[(size_t) t] != 1.0f) others_one = false;
+        const double h_cap = (double) w[(size_t) spike] * h[(size_t) spike];
+        AMP_CHECK(n_capped == 1 && cap.n_clamped == 1 && others_one, "winsorizer caps only the spiked token");
+        AMP_CHECK(std::abs(h_cap / (16.0 * med) - 1.0) < 1e-5, "spiked token capped to cap * median energy");
+        AMP_CHECK(ratio > 100.0 && cap.tok_top1_share() < 0.3 && cap.tok_n_eff() > 10.0, "winsorizer diagnostics");
+
+        amp::AmpGradSpikeCap off;
+        off.cap_mult = 0.0;
+        std::vector<float> w_off((size_t) T, 1.0f);
+        AMP_CHECK(amp::amp_yaqa_winsorize_tok_weights(off, G.data(), T, M, w_off.data()) == 0 &&
+                  std::all_of(w_off.begin(), w_off.end(), [](float v) { return v == 1.0f; }) && off.tok_top1_share() > 0.5,
+                  "winsorizer off leaves weights unchanged and still records the spike share");
+    }
+
+    // 3. Damped inverse Cholesky factor of the input factor: Y^T Y (B_n + damp I) = I on the blocked multi-threaded path.
+    {
+        const int64_t K = 300, R = 40;
+        std::mt19937 rng(5u);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::vector<double> Z((size_t) R * (size_t) K);
+        for (double & v : Z) v = nd(rng);
+        std::vector<double> B((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j) {
+                double s = 0.0;
+                for (int64_t r = 0; r < R; ++r) s += Z[(size_t) r * (size_t) K + (size_t) i] * Z[(size_t) r * (size_t) K + (size_t) j];
+                B[(size_t) i * (size_t) K + (size_t) j] = 7.0 * s; // rank 40 < K: only the damping keeps it SPD
+            }
+        const double damp = 0.10;
+        std::vector<float> Y;
+        AMP_CHECK(amp::amp_damped_spd_inv_chol_f64_to_f32(B.data(), K, damp, Y, 4, false) && (int64_t) Y.size() == K * K,
+                  "damped inverse Cholesky ok");
+        if ((int64_t) Y.size() == K * K) {
+            double tr = 0.0;
+            for (int64_t i = 0; i < K; ++i) tr += B[(size_t) i * (size_t) K + (size_t) i];
+            const double inv_b = (double) K / tr;
+            std::vector<double> YB((size_t) K * (size_t) K, 0.0); // Y * B_d
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t k = 0; k <= i; ++k) {
+                    const double y = (double) Y[(size_t) i * (size_t) K + (size_t) k];
+                    for (int64_t j = 0; j < K; ++j) YB[(size_t) i * (size_t) K + (size_t) j] += y * (B[(size_t) k * (size_t) K + (size_t) j] * inv_b + (k == j ? damp : 0.0));
+                }
+            double max_dev = 0.0, max_upper = 0.0;
+            for (int64_t i = 0; i < K; ++i) {
+                for (int64_t j = i + 1; j < K; ++j) max_upper = std::max(max_upper, std::abs((double) Y[(size_t) i * (size_t) K + (size_t) j]));
+                for (int64_t j = 0; j < K; ++j) {
+                    double s = 0.0; // (Y^T (Y B_d))[i, j]
+                    for (int64_t k = i; k < K; ++k) s += (double) Y[(size_t) k * (size_t) K + (size_t) i] * YB[(size_t) k * (size_t) K + (size_t) j];
+                    max_dev = std::max(max_dev, std::abs(s - (i == j ? 1.0 : 0.0)));
+                }
+            }
+            AMP_CHECK(max_upper == 0.0 && max_dev < 1e-3, "Y lower triangular and Y^T Y = (B_n + damp I)^-1");
+        }
+    }
+
+    // 4. Convex shrink of a low-rank output factor toward I.
+    {
+        const int64_t M = 64, R = 5;
+        std::mt19937 rng(12u);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::vector<double> V((size_t) R * (size_t) M);
+        for (double & v : V) v = nd(rng);
+        std::vector<double> A((size_t) M * (size_t) M, 0.0);
+        for (int64_t k = 0; k < R; ++k)
+            for (int64_t i = 0; i < M; ++i)
+                for (int64_t j = 0; j < M; ++j) A[(size_t) i * (size_t) M + (size_t) j] += 3.0 * V[(size_t) k * (size_t) M + (size_t) i] * V[(size_t) k * (size_t) M + (size_t) j];
+        const double pr_raw = amp::amp_matrix_participation_ratio(A.data(), M);
+        amp::AmpOutputShrinkCfg cfg; // defaults: rho_max 0.5, PR target 0.15 M
+        std::vector<double> A_s = A;
+        double pr0 = 0.0, pr1 = 0.0;
+        const double rho = amp::amp_shrink_output_hessian_full(A_s.data(), M, cfg, &pr0, &pr1);
+        const double rho_need = std::sqrt((1.0 / (cfg.pr_target * (double) M) - 1.0 / (double) M) / (1.0 / pr_raw - 1.0 / (double) M));
+        const double rho_want = std::min(cfg.rho_max, rho_need);
+        const double pr_pred = 1.0 / (1.0 / (double) M + rho_want * rho_want * (1.0 / pr_raw - 1.0 / (double) M));
+        const double pr_meas = amp::amp_matrix_participation_ratio(A_s.data(), M);
+        AMP_CHECK(pr_raw > 3.0 && pr_raw < (double) R + 0.5 && std::abs(pr0 - pr_raw) < 1e-9 * pr_raw, "low-rank factor PR ~ rank");
+        AMP_CHECK(std::abs(rho - rho_want) < 1e-12 && std::abs(pr_meas / pr_pred - 1.0) < 1e-9 && std::abs(pr1 / pr_meas - 1.0) < 1e-9,
+                  "convex shrink rho and PR follow 1/PR' = 1/M + rho^2 (1/PR - 1/M)");
+        AMP_CHECK(pr_meas >= cfg.pr_target * (double) M, "shrunk PR reaches the target fraction of M");
+        bool sym = true;
+        double tr = 0.0;
+        for (int64_t i = 0; i < M; ++i) {
+            tr += A_s[(size_t) i * (size_t) M + (size_t) i];
+            for (int64_t j = 0; j < M; ++j) if (A_s[(size_t) i * (size_t) M + (size_t) j] != A_s[(size_t) j * (size_t) M + (size_t) i]) sym = false;
+        }
+        std::vector<double> L = A_s; // Cholesky probe: (1 - rho) I + rho A_hat is SPD for rho < 1
+        bool spd = true;
+        for (int64_t j = 0; j < M && spd; ++j) {
+            double d = L[(size_t) j * (size_t) M + (size_t) j];
+            for (int64_t k = 0; k < j; ++k) d -= L[(size_t) j * (size_t) M + (size_t) k] * L[(size_t) j * (size_t) M + (size_t) k];
+            if (!(d > 0.0)) { spd = false; break; }
+            d = std::sqrt(d);
+            L[(size_t) j * (size_t) M + (size_t) j] = d;
+            for (int64_t i = j + 1; i < M; ++i) {
+                double s = L[(size_t) i * (size_t) M + (size_t) j];
+                for (int64_t k = 0; k < j; ++k) s -= L[(size_t) i * (size_t) M + (size_t) k] * L[(size_t) j * (size_t) M + (size_t) k];
+                L[(size_t) i * (size_t) M + (size_t) j] = s / d;
+            }
+        }
+        AMP_CHECK(sym && spd && std::abs(tr / (double) M - 1.0) < 1e-12, "shrunk factor symmetric, SPD, mean diag 1");
+
+        amp::AmpOutputShrinkCfg c0 = cfg;
+        c0.rho_override = 0.0;
+        std::vector<double> A0 = A;
+        AMP_CHECK(amp::amp_shrink_output_hessian_full(A0.data(), M, c0, nullptr, nullptr) == 0.0, "rho override 0 returns 0");
+        bool ident = true;
+        for (int64_t i = 0; i < M; ++i)
+            for (int64_t j = 0; j < M; ++j) if (A0[(size_t) i * (size_t) M + (size_t) j] != (i == j ? 1.0 : 0.0)) ident = false;
+        AMP_CHECK(ident, "rho = 0 shrinks the factor to exactly I");
+        AMP_CHECK(amp::amp_compute_convex_rho(0.5 * (double) M, M, cfg) == cfg.rho_max, "PR above target: rho = rho_max");
+        amp::AmpOutputShrinkCfg coff = cfg;
+        coff.on = false;
+        AMP_CHECK(amp::amp_compute_convex_rho(pr_raw, M, coff) == 1.0, "shrink off: rho = 1");
+        printf("  [twosided] convex shrink: PR %.2f -> %.2f (target %.1f, rho %.3f)\n", pr_raw, pr_meas, cfg.pr_target * (double) M, rho);
+    }
+
+    // 5. Fold row weights and the diagonal shrink keep the SwiGLU fold's 1 / p^2 ratios; the diagonal cap bounds one hot row.
+    {
+        const int64_t M = 48;
+        std::vector<float> p((size_t) M);
+        for (int64_t r = 0; r < M; ++r) p[(size_t) r] = 0.5f + 1.5f * (float) r / (float) (M - 1);
+        const std::vector<float> fw = amp::amp_fold_row_weights(p.data(), M);
+        std::vector<double> fis((size_t) M, 3.0);
+        amp::AmpOutputShrinkCfg cfg;
+        AMP_CHECK(amp::amp_shrink_output_diag_weights(fis.data(), M, p.data(), cfg), "diag shrink ok");
+        double max_rel = 0.0, mean_fw = 0.0, mean_fis = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            const double want = ((double) p[0] * (double) p[0]) / ((double) p[(size_t) r] * (double) p[(size_t) r]);
+            max_rel = std::max(max_rel, std::abs(((double) fw[(size_t) r] / (double) fw[0]) / want - 1.0));
+            max_rel = std::max(max_rel, std::abs((fis[(size_t) r] / fis[0]) / want - 1.0));
+            mean_fw += fw[(size_t) r];
+            mean_fis += fis[(size_t) r];
+        }
+        AMP_CHECK((int64_t) fw.size() == M && max_rel < 1e-5 && std::abs(mean_fw / (double) M - 1.0) < 1e-5 &&
+                  std::abs(mean_fis / (double) M - 1.0) < 1e-9, "fold row weights keep 1/p^2 ratios at mean 1");
+        const std::vector<float> ones = amp::amp_fold_row_weights(nullptr, M);
+        AMP_CHECK(std::all_of(ones.begin(), ones.end(), [](float v) { return v == 1.0f; }), "no row multiplier: unit weights");
+
+        std::vector<double> hot((size_t) M, 1.0);
+        hot[5] = 1e4;
+        double rho = -1.0, pr = 0.0;
+        AMP_CHECK(amp::amp_shrink_output_diag_weights(hot.data(), M, nullptr, cfg, &rho, &pr), "diag shrink (hot row) ok");
+        const double mx = *std::max_element(hot.begin(), hot.end());
+        AMP_CHECK(mx <= cfg.diag_cap && rho > 0.0 && rho <= cfg.rho_max, "hot row bounded by the diagonal cap");
+    }
+
+    // 6. Collection config: defaults, env overrides and a tag that changes with them.
+    {
+        const char * keys[] = { "AMP_YAQA_SCORE", "AMP_YAQA_WEIGHT_MODE", "AMP_YAQA_B_DAMP", "AMP_YAQA_TOK_CAP" };
+        std::vector<std::string> saved;
+        std::vector<bool> had;
+        for (const char * k : keys) { const char * v = std::getenv(k); had.push_back(v != nullptr); saved.emplace_back(v ? v : ""); amp_test_setenv(k, nullptr); }
+        amp::AmpYaqaOptions yo;
+        const amp::AmpYaqaCollectCfg d = amp::amp_yaqa_collect_cfg(yo);
+        AMP_CHECK(d.score == amp::AMP_YAQA_SCORE_RAD && d.weight == amp::AMP_YAQA_WEIGHT_KFAC && d.b_damp == 0.10 && d.tok_cap == 16.0,
+                  "collect defaults: rad / inv / 0.10 / 16");
+        const std::string tag_def = amp::amp_yaqa_collect_tag(d);
+        amp_test_setenv("AMP_YAQA_SCORE", "cat");
+        amp_test_setenv("AMP_YAQA_WEIGHT_MODE", "frob");
+        amp_test_setenv("AMP_YAQA_TOK_CAP", "0");
+        const amp::AmpYaqaCollectCfg l = amp::amp_yaqa_collect_cfg(yo);
+        AMP_CHECK(l.score == amp::AMP_YAQA_SCORE_CAT && l.weight == amp::AMP_YAQA_WEIGHT_FROB && l.tok_cap == 0.0 &&
+                  amp::amp_yaqa_collect_tag(l) != tag_def, "legacy env recipe resolves and changes the tag");
+        for (size_t i = 0; i < saved.size(); ++i) amp_test_setenv(keys[i], had[i] ? saved[i].c_str() : nullptr);
+    }
+    printf("  [PASS] test_twosided_collect_and_shrink\n");
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false, only_m5_cli = false;
     for (int i = 1; i < argc; ++i) {
@@ -8979,6 +10873,39 @@ int main(int argc, char ** argv) {
         return g_failures == 0 ? 0 : 1;
     }
     if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
+        if (std::string(only) == "nextgen") {
+            test_nextgen_v5_alloc_and_guards();
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== NEXTGEN TESTS PASSED ===\n");
+            return 0;
+        }
+        if (std::string(only) == "hilo") {
+            test_hilo_alloc_and_floor_meter();
+            test_hilo_partition_and_ranking();
+            test_hilo_validation_negative();
+            test_hilo_cpu_op_parity();
+            test_hilo_cli_end_to_end(argv[0], cpu_only);
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== HILO TESTS PASSED ===\n");
+            return 0;
+        }
+        if (std::string(only) == "encupg") {
+            test_yaqa_cuda_syrk_transactional(cpu_only);
+            test_row_plan_conditional_metric(cpu_only);
+            test_kl_full_vs_lumped_tail();
+            test_floor_meter_and_sketch_map();
+            test_scalar_sketch_cli(argv[0], cpu_only);
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== ENCUPG TESTS PASSED ===\n");
+            return 0;
+        }
+        if (std::string(only) == "twosided") {
+            test_twosided_collect_and_shrink();
+            test_yaqa_kronecker_and_twosided_wavefront(cpu_only);
+            if (g_failures != 0) { fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== TWOSIDED TESTS PASSED ===\n");
+            return 0;
+        }
         if (std::string(only) == "splitorder") { test_moe_split_order_source(); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "seams") { test_v10_unified_integration_seams(argv[0], cpu_only); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "w2b") {
@@ -9005,6 +10932,17 @@ int main(int argc, char ** argv) {
         }
     }
     test_sha256();
+    test_nextgen_v5_alloc_and_guards();
+    test_hilo_alloc_and_floor_meter();
+    test_hilo_partition_and_ranking();
+    test_hilo_validation_negative();
+    test_hilo_cpu_op_parity();
+    test_hilo_cli_end_to_end(argv[0], cpu_only);
+    test_yaqa_cuda_syrk_transactional(cpu_only);
+    test_row_plan_conditional_metric(cpu_only);
+    test_kl_full_vs_lumped_tail();
+    test_floor_meter_and_sketch_map();
+    test_scalar_sketch_cli(argv[0], cpu_only);
     test_tmask_model_written_targets();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();
@@ -9017,6 +10955,7 @@ int main(int argc, char ** argv) {
     test_mixed_nvfp4_q8_bf16_calibration_and_quant(argv[0], cpu_only);
     test_calib_mix_v2_and_deep100k();
     test_yaqa_kronecker_and_twosided_wavefront(cpu_only);
+    test_twosided_collect_and_shrink();
     test_kl_polish_inplace_scale_patch();
     test_tui_non_interactive_smoke();
     test_ear_polish_objectives_and_gradients();

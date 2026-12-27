@@ -37,6 +37,8 @@
 #include <utility>
 #include <vector>
 
+struct llama_moe_belady_table;
+
 enum class llama_moe_ram_mode {
     off,
     automatic,
@@ -79,6 +81,7 @@ struct llama_moe_ram_stats {
     uint64_t hits         = 0; // single-expert ensure/read hits served from the bounded RAM pool
     uint64_t misses       = 0; // cold misses loaded from file into the bounded RAM pool
     uint64_t evictions    = 0; // CLOCK victims replaced in the bounded RAM pool
+    uint64_t belady_evictions = 0; // victims taken from a set narrowed by the lookahead distances
     uint64_t residency_gen = 0; // bumped on every completed residency change (admission, load done, eviction, release)
     uint64_t bypasses     = 0; // misses when every pool slot was actively pinned/in-epoch (never overflows budget)
     uint64_t bytes_read   = 0; // aligned bytes read from storage
@@ -128,6 +131,11 @@ public:
     // Warm-seed up to pool capacity from ranked (layer, expert) pairs (gate/up/down loaded together).
     // Never evicts; returns number of (tensor, expert) entries loaded.
     size_t prefill_ranked(const std::vector<std::pair<int32_t, int32_t>> & ranked);
+
+    // Lookahead victim ordering (nullptr detaches). The table must outlive the attachment.
+    // host_layers maps the `host` of a registered tensor to its layer in the table; unmapped tensors have no hints.
+    void set_belady_table(const llama_moe_belady_table * table,
+                          const std::vector<std::pair<const void *, int32_t>> & host_layers = {});
 
     // Release all tensors owned by `owner`.
     void remove(const void * owner);

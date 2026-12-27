@@ -923,6 +923,14 @@ static void meta_test_buf_free(meta_test_buf & m) {
     m = {};
 }
 
+static void test_setenv(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
 // Point 1: begin_cutover must cover the batch's need (meta_records) when it is above the Stage 1 high-water, across
 // a capacity step (high-water 8 groups, need 300 records: 256 -> 512), and roll back when that reserve fails.
 // Point 2: a per-batch metadata growth failure in Stage 2/3 must make llama_kv_tier_runtime::evaluate() refuse the
@@ -955,9 +963,9 @@ static void test_cuda_meta_reserve_failure_rolls_back(const cuda_tier_procs & p)
     CHECK(p.get_stats(a.buf, &st));
     CHECK(st.mapped_groups < need);
     cp.meta_records = need;
-    setenv("GGML_KV_TIER_TEST_FAIL_META", "1", 1);
+    test_setenv("GGML_KV_TIER_TEST_FAIL_META", "1");
     CHECK(!p.begin(a.buf, &cp));
-    unsetenv("GGML_KV_TIER_TEST_FAIL_META");
+    test_setenv("GGML_KV_TIER_TEST_FAIL_META", "");
     CHECK(p.get_stats(a.buf, &st));
     CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
     CHECK(!st.use_device_map);
@@ -1004,9 +1012,9 @@ static void test_cuda_meta_reserve_failure_rolls_back(const cuda_tier_procs & p)
         CHECK(st.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM);
         const size_t meta_before = st.meta_vram_bytes;
         // a batch needing 300 records needs a growth 256 -> 512; forced to fail -> evaluate() refuses it
-        setenv("GGML_KV_TIER_TEST_FAIL_META", "1", 1);
+        test_setenv("GGML_KV_TIER_TEST_FAIL_META", "1");
         CHECK(!rt.evaluate(kv_cells, int64_t(need) * spec.record_cells, g1, need, 1, 0, 0, 0, nullptr));
-        unsetenv("GGML_KV_TIER_TEST_FAIL_META");
+        test_setenv("GGML_KV_TIER_TEST_FAIL_META", "");
         CHECK(p.get_stats(c.buf, &st));
         CHECK(st.meta_vram_bytes == meta_before);
         // without the failure the same batch is accepted and the metadata covers it
@@ -3284,6 +3292,11 @@ static void test_ub_headroom_and_stage1_priority() {
         CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_NONE);
         sin.free_vram_bytes = int64_t(avail_tight - comp_prom);
         CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        {   // LLAMA_KV_TIER_LATE_CUTOVER: at 1,800 MiB free the next 16 MiB Stage 1 step still fits -> no spill
+            auto sl = sin;
+            sl.late_cutover = true;
+            CHECK(llama_kv_tier_step(sl).action == LLAMA_KV_TIER_ACT_NONE);
+        }
 
         // 4.4 bpw (~8,100 MiB avail): ub 2048 STILL fits full Stage 1 -> zero regression!
         constexpr size_t avail_44 = size_t(8100) << 20;
@@ -3718,14 +3731,6 @@ static void test_issue230_headless_and_explicit_full_gpu_kv() {
     printf("    PASS: test_issue230_headless_and_explicit_full_gpu_kv\n");
 }
 
-static void test_setenv(const char * k, const char * v) {
-#ifdef _WIN32
-    _putenv_s(k, v);
-#else
-    setenv(k, v, 1);
-#endif
-}
-
 static void test_gh237_eager_floor() {
     printf("[A10] GH #237: eager resident host floor == Stage 2 floor, Stage 2 veto path (16 GB GPU + 32 GB host)\n");
 
@@ -3842,6 +3847,80 @@ static void test_gh237_eager_floor() {
     }
 
     printf("    PASS: test_gh237_eager_floor\n");
+}
+
+static void test_gh237_auto_eager_qsa_and_reject_preservation() {
+    printf("[A11] GH #237 v0.9.3.2 retest: --kv-tier auto eager-QSA drift guard, reject reasons, and non-destructive slot preservation\n");
+
+    const int64_t cold_1m   = 5458 * MiB; // Qwen4-35B-A3B 10 QSA layers @ 1M ctx
+    const int64_t cold_256k = 1365 * MiB; // Qwen4-35B-A3B 10 QSA layers @ 256K ctx
+    const int64_t floor_32g = 2046 * MiB; // 32 GiB host scaled floor
+    const int64_t floor_64g = 5120 * MiB; // 64 GiB host floor
+
+    // 1. Clean 32 GB host + 1M ctx + --cpu-moe: avail ~8.8-10.6 GiB at KV init fits eager QSA CLOCK
+    //    (post-pin 3.4-5.1 GiB >= 2.05 GiB floor), but surplus (1.3-3.1 GiB) < drift margin (5.46 GiB),
+    //    so --kv-tier auto commits eagerly at boot instead of deferring into a guaranteed Stage 2 veto.
+    CHECK(llama_kv_tier_auto_defer_drift_margin_bytes(cold_1m)   == cold_1m);
+    CHECK(llama_kv_tier_auto_defer_drift_margin_bytes(cold_256k) == 4096 * MiB);
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  8842 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m, 10600 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  7504 * MiB + 256 * MiB, 0, floor_32g, /*eager_ok=*/true)); // exact floor + 256 MiB boot jitter guard
+
+    // 2. Dirty or razor-edge 32 GB boot: avail < cold (5,458) + floor (2,046) + 256 MiB jitter guard ->
+    //    eager QSA would fail or flake at startup, so --kv-tier auto MUST stay on deferred Stage 1 VMM!
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  6500 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  7504 * MiB + 255 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    // Concurrent in-flight reservation pushing post-pin below floor also keeps Stage 1:
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  8842 * MiB, 2000 * MiB, floor_32g, /*eager_ok=*/true));
+
+    // 3. Comfortable headroom stays on deferred Stage 1 VMM (0 MiB pinned RAM at boot):
+    //    - 32 GB + 256K ctx (avail 10 GiB -> surplus 6.6 GiB >= 4 GiB drift margin)
+    //    - 64 GB + 1M ctx (avail 36 GiB -> surplus 25.4 GiB >= 5.46 GiB drift margin)
+    //    - Exact boundary: avail == cold + floor + drift_margin -> stays deferred Stage 1
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_256k, 10000 * MiB, 0, floor_32g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,   36000 * MiB, 0, floor_64g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,   cold_1m + floor_32g + cold_1m, 0, floor_32g, /*eager_ok=*/true));
+    CHECK( llama_kv_tier_auto_prefer_eager_qsa(cold_1m,   cold_1m + floor_32g + cold_1m - 1, 0, floor_32g, /*eager_ok=*/true));
+
+    // 4. Non-QSA models / unknown RAM / zero cold bytes never trigger eager QSA fallback:
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,  8842 * MiB, 0, floor_32g, /*eager_ok=*/false));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(cold_1m,          -1, 0, floor_32g, /*eager_ok=*/true));
+    CHECK(!llama_kv_tier_auto_prefer_eager_qsa(0,        8842 * MiB, 0, floor_32g, /*eager_ok=*/true));
+
+    // 5. Reject reason messages distinguish KV-tier capacity from --ctx-size (never "Context size has been exceeded"):
+    for (int c = LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM; c <= LLAMA_KV_TIER_REJECT_CUTOVER_FAILED; ++c) {
+        const char * msg = llama_kv_tier_reject_default_message(static_cast<llama_kv_tier_reject_code>(c));
+        CHECK(msg != nullptr && std::strlen(msg) > 0);
+        CHECK(std::strstr(msg, "Context size has been exceeded") == nullptr);
+        CHECK(std::strstr(msg, "KV cache tier capacity exhausted") != nullptr);
+    }
+    CHECK(std::strlen(llama_kv_tier_reject_default_message(LLAMA_KV_TIER_REJECT_NONE)) == 0);
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_NONE);
+        CHECK(std::strlen(rt.last_reject_message()) == 0);
+        rt.clear_last_reject();
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_NONE);
+    }
+
+    // 6. Non-destructive slot preservation predicate (PVDgojko 601,709/601,744 wall + partial progress + generation):
+    //    - Prompt phase, off=0: KV has [0..601708], failed batch started at 601709, prompt has 601744 -> preserve 601709
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/false, -1, 601709, 601744));
+    //    - Prompt phase, off>0: earlier sub-batches advanced KV to 604095, failed batch started at 604096 -> preserve 604096
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 604096, 604095, /*has_draft=*/false, -1, 604096, 610000));
+    //    - Generation phase: KV has [0..601743], next token at 601744 -> preserve all 601744
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601744, 601743, /*has_draft=*/false, -1, 601744, 601744));
+    //    - With drafter in sync -> preserve; drafter out of sync -> fall back to prompt_clear
+    CHECK( llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/true,  601708, 601709, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/true,  601700, 601709, 601744));
+    //    - Mismatched KV pos_max, empty slot, ineligible slot (child/stateless/TTS), or invalid n_keep -> fall back to clear
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601710, /*has_draft=*/false, -1, 601709, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true,      0,     -1, /*has_draft=*/false, -1,      0,  10000));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/false,601709, 601708, /*has_draft=*/false, -1, 601709, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/false, -1,      0, 601744));
+    CHECK(!llama_kv_tier_slot_preserve_ok(/*eligible=*/true, 601709, 601708, /*has_draft=*/false, -1, 601745, 601744));
+
+    printf("    PASS: test_gh237_auto_eager_qsa_and_reject_preservation\n");
 }
 
 static void test_gh233_win_ram_floor_and_soft_ceiling() {
@@ -4036,6 +4115,12 @@ static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) 
         CHECK(rt.ensure_groups(256));
         CHECK(rt.get_entries()[0].mapped_groups == 256);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 36000, 256, 256, 1, 2048, 128, 4864));
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_NONE);
+        // GH #237: When VRAM cap is hit under host-RAM veto, reject cleanly with HOST_RAM_VETO_VRAM code.
+        rt.set_test_overrides(27776, 8192, /*host_avail_override=*/1 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/0);
+        CHECK(!rt.evaluate(int64_t(n_records) * 128, 37000, 256, 280, 1, 2048, 128, 4864));
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM);
+        CHECK(std::strstr(rt.last_reject_message(), "host RAM safety floor") != nullptr);
         CHECK(rt.reset(128));
     }
 
@@ -4048,6 +4133,7 @@ static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) 
                 llama_kv_tier_ceiling_kind::user_explicit));
         rt.set_test_overrides(27776, 8192, /*host_avail_override=*/1 * GiB, /*ceiling_explicit=*/true);
         CHECK(!rt.evaluate(int64_t(n_records) * 128, 32322, 217, 219, 1, 2048, 128, 4864));
+        CHECK(rt.last_reject_code() == LLAMA_KV_TIER_REJECT_HOT_CEILING);
         CHECK(rt.reset(128));
     }
 
@@ -4126,9 +4212,321 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.reset(128));
     }
 
+    // Case (b) with LLAMA_KV_TIER_LATE_CUTOVER: the same freeze, and at 1150 MiB free (above the 1024 MiB reserve, the
+    // whole 320-record cache fits above it, no growth step can fail) the late policy keeps Stage 1
+    // and never ratchet downward during further Stage 1 growth or VRAM pressure.
+    {
+        llama_kv_tier_runtime rt;
+        rt.set_test_late_cutover(1);
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::auto_soft));
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        CHECK(rt.ensure_groups(192));
+        CHECK(rt.get_entries()[0].mapped_groups == 192);
+        CHECK(rt.get_entries()[0].boot_groups == 0);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1600 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1150 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.reset(128));
+    }
+
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     printf("    PASS: test_cuda_boot_baseline_reconcile\n");
+}
+
+// LLAMA_KV_TIER_LATE_CUTOVER=1 (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
+// with the late policy. Each check states the decision the late policy takes.
+static void test_late_cutover_policy() {
+    printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step fits, cutover peak borrow, Stage 3 debounce\n");
+    auto late = [](int64_t total_mib, int64_t free_mib, int64_t kv_tokens, bool headless = false) {
+        auto in = make_base_in(total_mib, free_mib, kv_tokens, headless);
+        in.late_cutover = true;
+        return in;
+    };
+    // the switch is off by default: the early trigger (between reserve and trigger line -> cutover)
+    {
+        auto in = make_base_in(24576, 1200, 131072);
+        CHECK(!in.late_cutover);
+        CHECK(llama_kv_tier_step(in).action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+    }
+    // between the trigger line and the reserve (1200 < 1280, reserve 1024), no growth pending: Stage 1 stays
+    {
+        auto out = llama_kv_tier_step(late(24576, 1200, 131072));
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // same free VRAM, a 64 MiB step pending that fits the 176 MiB headroom: Stage 1 stays
+    {
+        auto in = late(24576, 1200, 131072);
+        in.next_vmm_growth_bytes = 64 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // under the hard reserve (1000 < 1024), no growth pending: the cutover starts, bounded (Stage 1 never stays below
+    // the reserve); enough Stage 1 KV is mapped to hold the hot floor once it is repacked
+    {
+        auto in = late(24576, 1000, 131072);
+        in.vmm_mapped_bytes = 1200 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.target_hot_units > 0);
+        CHECK(!out.urgent_evac);
+        CHECK(out.evac_quantum_bytes == 32 * MiB);
+    }
+    // host RAM veto and admission: a pending 128 MiB step that does not fit the 76 MiB headroom starts the attempt;
+    // the veto and admission decisions are the same as with the early trigger
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes = 128 * MiB;
+        in.host_avail_bytes = int64_t(6.5 * double(GiB));
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes       = 128 * MiB;
+        in.host_avail_bytes            = int64_t(8.5 * double(GiB));
+        in.host_pinned_committed_bytes = 2 * GiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes       = 128 * MiB;
+        in.host_avail_bytes            = 12 * GiB;
+        in.host_pinned_committed_bytes = 2 * GiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.host_ram_vetoed);
+    }
+    {
+        auto in = late(24576, 1100, 131072);
+        in.next_vmm_growth_bytes = 128 * MiB;
+        in.host_avail_bytes = -1;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    // floor, 2-hit admission and staging at the reserve: a pending 2 MiB step that does not fit the 0 MiB headroom
+    // plans the cutover; the budget decisions are the same as with the early trigger
+    {
+        auto in = late(24576, 1024, 262144);
+        in.vmm_mapped_bytes = 1056 * MiB;
+        in.next_vmm_growth_bytes = 2 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.budget_infeasible);
+        CHECK(out.target_hot_cells >= 51072 + 128 + 8192);
+        CHECK(out.floor_clamped);
+    }
+    {
+        auto in = late(8192, 1024, 204800, false);
+        in.keep_floor_cells = 16384;
+        in.keep_cur_cells   = 32768;
+        in.vmm_mapped_bytes = 640 * MiB;
+        in.next_vmm_growth_bytes = 2 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.budget_infeasible);
+        CHECK(out.target_hot_cells >= 16384 + 128 + 8192);
+        CHECK(out.stage_units > 0);
+        CHECK(out.enable_admit_2hit);
+    }
+    {
+        auto in = late(8192, 1024, 204800, false);
+        in.keep_floor_cells = 16384;
+        in.keep_cur_cells   = 32768;
+        in.vmm_mapped_bytes = 640 * MiB;
+        in.stage_unit_bytes = 0;
+        in.next_vmm_growth_bytes = 2 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.stage_units == 0);
+        CHECK(!out.enable_admit_2hit);
+    }
+    // a cutover peak larger than the headroom no longer starts Stage 2 on its own while the next step fits
+    {
+        auto in = late(24576, 1400, 131072);
+        in.cutover_peak_extra_bytes = 512 * MiB;
+        in.in_place_codec           = true;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // the same peak with a step that does not fit (400 > 376 MiB): cutover, bounded (in-place codec)
+    {
+        auto in = late(24576, 1400, 131072);
+        in.cutover_peak_extra_bytes = 512 * MiB;
+        in.next_vmm_growth_bytes    = 400 * MiB;
+        in.in_place_codec           = true;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.urgent_evac);
+    }
+    // repacked codec: Stage 1 stays while its step fits; the 6 GiB ramp starts late, urgent, one drain
+    {
+        // new policy: the 64 MiB step still fits the 320 MiB headroom, so Stage 1 stays (the old policy started
+        // the cutover here, early, to keep a runway for bounded repacked quanta)
+        auto in = make_base_in(24576, 1344, 131072);
+        in.late_cutover = true;
+        in.in_place_codec           = false;
+        in.next_vmm_growth_bytes    = 64 * MiB;
+        in.cutover_peak_extra_bytes = 32 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+
+        // Sustained 6 GiB sealed + 16 MiB/step growth ramp simulation!
+        auto ramp = make_base_in(24576, 3072, 131072);
+        ramp.late_cutover = true;
+        ramp.in_place_codec           = false;
+        ramp.record_bytes_total       = 4 * MiB;
+        ramp.n_sealed_records         = 1536; // 6 GiB sealed!
+        ramp.total_records            = 2048;
+        ramp.next_vmm_growth_bytes    = 16 * MiB; // 16 MiB/step sustained growth!
+        ramp.cutover_peak_extra_bytes = 64 * MiB;
+        ramp.quantum_bytes            = 32 * MiB;
+        ramp.baseline_free_bytes      = 12288 * MiB;
+        ramp.vmm_mapped_bytes         = ramp.n_sealed_records * ramp.record_bytes_total; // the 6 GiB sealed are mapped
+        // Start with 2 GiB headroom (3 GiB free vs 1 GiB reserve) and step growth down 16 MiB/step until cutover triggers.
+        // New policy (behaviour change for repacked codecs): Stage 1 keeps growing until its next 16 MiB step no longer
+        // fits above the reserve, so the cutover starts late and URGENT, and Stage 2 drains the whole sealed backlog in
+        // one larger step instead of the old early start with bounded <= 128 MiB quanta.
+        bool entered_s2 = false;
+        bool reached_s3 = false;
+        int64_t evac_rem = 0;
+        int     s2_steps = 0;
+        for (int step = 0; step < 256; ++step) {
+            auto r = llama_kv_tier_step(ramp);
+            if (!entered_s2) {
+                if (r.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
+                    // entered only once the next step no longer fits above the reserve, and urgent (repacked shortfall)
+                    CHECK(ramp.free_vram_bytes - ramp.reserve_bytes < ramp.next_vmm_growth_bytes);
+                    CHECK(r.urgent_evac);
+                    entered_s2 = true;
+                    ramp.stage = LLAMA_KV_TIER_STAGE2_CUTOVER;
+                    evac_rem   = ramp.n_sealed_records * ramp.record_bytes_total;
+                    ramp.free_vram_bytes -= ramp.cutover_peak_extra_bytes;
+                    ramp.evac_remaining_bytes = evac_rem;
+                } else {
+                    ramp.free_vram_bytes -= ramp.next_vmm_growth_bytes;
+                    ramp.vmm_mapped_bytes += ramp.next_vmm_growth_bytes;
+                    ramp.n_sealed_records += 4;
+                }
+            } else {
+                if (r.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER) {
+                    reached_s3 = true;
+                    break;
+                }
+                CHECK(r.action == LLAMA_KV_TIER_ACT_STEP_CUTOVER);
+                // the late cutover drains the whole backlog in one urgent step (the old policy: bounded <= 128 MiB steps)
+                CHECK(r.urgent_evac);
+                CHECK(r.evac_quantum_bytes == evac_rem);
+                ++s2_steps;
+                // Advance sustained growth (new sealed records + VMM growth) minus evacuated quantum!
+                evac_rem = std::max<int64_t>(0, evac_rem - r.evac_quantum_bytes);
+                if (evac_rem > 0) {
+                    evac_rem += ramp.next_vmm_growth_bytes;
+                    ramp.free_vram_bytes -= ramp.next_vmm_growth_bytes;
+                }
+                ramp.evac_remaining_bytes = evac_rem;
+            }
+        }
+        CHECK(entered_s2);
+        CHECK(reached_s3);
+        CHECK(s2_steps == 1); // one larger step at cutover
+
+    }
+    // the 256 MiB non-urgent cap at the Stage 1 start (start under the reserve)
+    {
+        auto in = late(24576, 1000, 131072);
+        in.vmm_mapped_bytes = 1200 * MiB;
+        in.quantum_bytes    = 512 * MiB;
+        auto r = llama_kv_tier_step(in);
+        CHECK(r.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!r.urgent_evac);
+        CHECK(r.evac_quantum_bytes == 256 * MiB);
+    }
+    // Stage 3 shrinks only on a real shortage (free below an eighth of the reserve)
+    {
+        uint32_t streak = 0;
+        const int64_t res = 1024 * MiB;
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 64 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 300 * MiB, res, streak, true));
+        CHECK(!llama_kv_tier_stage3_should_shrink(res / 8, res, streak, true));
+        CHECK(llama_kv_tier_stage3_should_shrink(res / 8 - 1 * MiB, res, streak, true));
+        CHECK(streak == 0u);
+        // off: the debounced rule (the second 80 MiB dip shrinks)
+        streak = 0;
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+        CHECK(llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+    }
+    // the cutover peak may borrow half of the reserve in the final admission when the caller allows it
+    {
+        auto in = make_base_in(24576, 1600, 131072, false);
+        in.next_vmm_growth_bytes = 700 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        llama_kv_tier_budget_est est{};
+        est.pinned_host_total_bytes = 256 * size_t(MiB);
+        llama_kv_tier_step_in tight = in;
+        tight.free_vram_bytes = 1080 * MiB;
+        // The cutover peak may borrow part of the reserve when the caller allows it: the same tight case is admitted
+        // when the peak fits above (reserve - borrow), and still rejected when it does not.
+        {
+            auto dec_borrow = llama_kv_tier_step(tight);
+            dec_borrow.action     = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+            dec_borrow.next_stage = LLAMA_KV_TIER_STAGE2_CUTOVER;
+            dec_borrow.budget_infeasible = false;
+            const int64_t res    = dec_borrow.eff_reserve_bytes;
+            const int64_t borrow = llama_kv_tier_cutover_peak_borrow(res);
+            CHECK(borrow == res / 2);
+            llama_kv_tier_budget_est est_b = est;
+            est_b.cutover_peak_extra_bytes = size_t(std::max<int64_t>(0, tight.free_vram_bytes - (res - borrow)));
+            auto dec_in = dec_borrow;
+            llama_kv_tier_finalize_peak_admission(dec_in, est_b, tight.free_vram_bytes,
+                    16384 * MiB, 0, 5120 * MiB, [&](llama_kv_tier_budget_est *) {}, borrow);
+            CHECK(dec_in.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+            CHECK(!dec_in.budget_infeasible);
+            auto dec_nob = dec_borrow;   // without the allowance the same peak is over the headroom
+            llama_kv_tier_finalize_peak_admission(dec_nob, est_b, tight.free_vram_bytes,
+                    16384 * MiB, 0, 5120 * MiB, [&](llama_kv_tier_budget_est *) {});
+            CHECK(est_b.cutover_peak_extra_bytes == 0 || dec_nob.action == LLAMA_KV_TIER_ACT_NONE);
+            llama_kv_tier_budget_est est_over = est_b;
+            est_over.cutover_peak_extra_bytes += size_t(MiB);
+            auto dec_over = dec_borrow;
+            llama_kv_tier_finalize_peak_admission(dec_over, est_over, tight.free_vram_bytes,
+                    16384 * MiB, 0, 5120 * MiB, [&](llama_kv_tier_budget_est *) {}, borrow);
+            CHECK(dec_over.action == LLAMA_KV_TIER_ACT_NONE);
+            CHECK(dec_over.budget_infeasible);
+        }
+    }
 }
 
 // GH #252: Windows WDDM device-wide NVML free-VRAM clamp helper & env kill-switch unit tests.
@@ -4380,6 +4778,237 @@ static void test_gh264_moe_layer_split_routing() {
     printf("    PASS: test_gh264_moe_layer_split_routing\n");
 }
 
+// D=128 / pair128 (H_kv=2 -> H_kv_eff=1, 13 global layers, SJ-KVaRN 4/4) 10 GB headed lifecycle & scaling test.
+static void test_pair128_10gb_lifecycle_and_scaling() {
+    printf("[A18] D=128 pair128 (13 global layers, H_kv=2->1) 10 GB headed Stage 1 -> 2 -> 3 lifecycle & pool scaling\n");
+    const size_t rb = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4); // 35,072 B per packed (D=128, H_kv=2) pair record
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_strip(/*heads_local=*/1, rb);
+    CHECK(spec.unit_cells == 16);
+    CHECK(spec.record_cells == 128);
+    CHECK(spec.unit_head_bytes == 4192);
+    CHECK(spec.meta_head_bytes == 1536);
+    CHECK(spec.record_stride == rb);
+
+    // 10 GB card headed (9,216 MiB cap -> 1,024 MiB reserve), 13 global layers, 250K context (2,048 records = ~906 MiB body)
+    llama_kv_tier_step_in in = make_base_in(/*total_mib=*/10240, /*free_mib=*/1700, /*kv_tokens=*/262144, /*headless=*/false);
+    in.n_layers                = 13;
+    in.in_place_codec          = false;
+    in.unit_cells              = 16;
+    in.record_cells            = 128;
+    in.total_records           = 2048;
+    in.n_sealed_records        = 128;  // 16K tokens sealed so far
+    in.next_needed_records     = 136;
+    in.record_bytes_total      = int64_t(13u * rb);                  // ~445 KiB / record across 13 layers
+    in.unit_slot_bytes_total   = int64_t(13u * 4192u);               // ~53.2 KiB / 16-cell strip across 13 layers
+    in.fixed_meta_bytes_total  = int64_t(13u * 2048u * 1536u);       // ~39 MiB per-record meta
+    in.stage_unit_bytes        = 4192;
+    in.stage_copies            = 2;
+    in.vmm_mapped_bytes        = 13 * 6 * MiB; // ~78 MiB mapped in Stage 1
+    in.next_vmm_growth_bytes   = 0;
+    in.cutover_peak_extra_bytes = 64 * MiB;
+    in.sinks_cells             = 128;
+    in.window_cells            = 8192;
+    in.keep_floor_cells        = 51072;
+    in.keep_cur_cells          = 51072;
+
+    // 1. Short context with healthy VRAM headroom (1,700 MiB free vs 1,024 reserve + 256 hyst = 1,280): stays Stage 1!
+    auto s1 = llama_kv_tier_step(in);
+    CHECK(s1.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+    CHECK(s1.action == LLAMA_KV_TIER_ACT_NONE);
+
+    // 2. Context grows toward 100K-250K -> free VRAM dips to 1,180 MiB (< 1,280 trigger): begins Stage 2 cutover!
+    in.n_sealed_records     = 780;  // ~100K tokens
+    in.next_needed_records  = 800;
+    in.vmm_mapped_bytes     = 364 * MiB;
+    in.free_vram_bytes      = 1180 * MiB;
+    in.baseline_free_bytes  = 1700 * MiB;
+    auto s2 = llama_kv_tier_step(in);
+    CHECK(s2.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+    CHECK(!s2.budget_infeasible);
+    CHECK(s2.target_hot_cells >= 51072 + 128 + 8192);
+
+    // 3. Stage 3 steady state -> reset on clear() returns cleanly to Stage 1!
+    in.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
+    in.clear_requested = true;
+    auto rst = llama_kv_tier_step(in);
+    CHECK(rst.action == LLAMA_KV_TIER_ACT_RESET_TO_STAGE1);
+    CHECK(rst.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+    printf("    PASS: test_pair128_10gb_lifecycle_and_scaling (Stage 3 hot=%lld cells)\n",
+            (long long) s2.target_hot_cells);
+}
+
+// Real CUDA VMM test for D=128/pair128 (13 global layers, H_kv_eff=1, 16-cell strips):
+// Stage 1 -> Stage 2 -> Stage 3 cutover, downward pool shrink, REAL GGML_OP_LSA_PREFETCH graph execution
+// verifying PROTECT_PREV + pf_calls/pf_assigned/pf_hits + byte-exact strip parity, and Stage 3 -> Stage 1 reset!
+static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs & p) {
+    printf("[B12] CUDA D=128 pair128 (13 global layers) Stage 1->2->3 + shrink + real GGML_OP_LSA_PREFETCH + PROTECT_PREV\n");
+    const size_t rb = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4); // 35,072 B
+    const uint32_t n_layers = 13;
+    const uint32_t n_records = 32; // 32 * 128 = 4,096 cells -> 256 strips of 16 cells per layer
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_strip(/*heads_local=*/1, rb);
+    ggml_backend_buffer_type_t buft = llama_kv_tier_get_buffer_type(p.dev, spec);
+    CHECK(buft != nullptr);
+    if (!buft) {
+        return;
+    }
+
+    ggml_init_params gp = { (n_layers + 8) * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    std::vector<ggml_tensor *> bodies(n_layers, nullptr);
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        bodies[l] = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, int64_t(rb), n_records);
+        char name[64];
+        snprintf(name, sizeof(name), "pair128_body_l%u", l);
+        ggml_set_name(bodies[l], name);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+    if (!buf) {
+        ggml_free(ctx);
+        return;
+    }
+
+    // 1. Stage 1: 100% on-card VMM, 0 pinned host RAM, 0 meta VRAM, use_device_map == false.
+    llama_kv_tier_stats st{};
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+    CHECK(st.pinned_host_bytes == 0);
+    CHECK(st.meta_vram_bytes == 0);
+    CHECK(!st.use_device_map);
+    CHECK(st.n_layers == n_layers);
+
+    // Populate deterministic record payloads across all 13 layers in Stage 1.
+    std::vector<uint8_t> rec_ref(n_records * rb);
+    for (uint32_t r = 0; r < n_records; ++r) {
+        for (size_t b = 0; b < rb; ++b) {
+            rec_ref[r * rb + b] = uint8_t((r * 73u + b * 17u + 11u) & 0xFFu);
+        }
+    }
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        ggml_backend_tensor_set(bodies[l], rec_ref.data(), 0, rec_ref.size());
+    }
+
+    // 2. Cutover Stage 1 -> Stage 2 -> Stage 3 with 64 hot strip slots + 32 stage slots per layer.
+    const uint64_t gen_before = st.graph_generation;
+    llama_kv_tier_cutover_params cp{};
+    cp.target_hot_units = 64;
+    cp.stage_units      = 32;
+    cp.sink_units       = 0;
+    cp.protect          = 1;
+    cp.n_sealed_records = n_records;
+    cp.admit_2hit       = false;
+    cp.imp_lookahead    = 4;
+    cp.meta_records     = n_records;
+    CHECK(p.begin(buf, &cp));
+    bool done = false;
+    for (int step = 0; step < 32 && !done; ++step) {
+        done = p.step(buf, 8u << 20, n_records, false, nullptr);
+    }
+    CHECK(done);
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
+    CHECK(st.use_device_map);
+    CHECK(st.pinned_host_bytes > 0);
+    CHECK(st.active_slots == 64);
+    CHECK(st.graph_generation == gen_before + 1);
+
+    // 3. Test live pool shrink (64 -> 32 slots) cleanly in Stage 3.
+    CHECK(p.shrink_slots(buf, 32, nullptr));
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.active_slots == 32);
+
+    // 4. Exercise REAL GGML_OP_LSA_PREFETCH through CUDA backend graph compute on layer 0:
+    //    (a) Initial own resolve on strips {0, 1, 2, 3} -> loads into hot slots & stamps prev_unit.
+    //    (b) Real CUDA graph executing ggml_lsa_prefetch predicting strips {16, 17, 18, 19} with PROTECT_PREV.
+    //    (c) Target layer own resolve on {0, 1, 2, 3, 16, 17, 18, 19} -> verifies PROTECT_PREV kept {0..3}
+    //        AND {16..19} hit in VRAM as prefetch hits (pf_hits >= 4) with byte-exact strip data!
+    const int32_t init_units[4] = { 0, 1, 2, 3 };
+    int32_t tbl_init[4] = { -1, -1, -1, -1 };
+    CHECK(p.test_resolve(buf, bodies[0], init_units, nullptr, 4, tbl_init, nullptr, 0));
+    for (int i = 0; i < 4; ++i) {
+        CHECK(tbl_init[i] >= 0 && tbl_init[i] < 32);
+    }
+
+    ggml_backend_t cuda_be = ggml_backend_dev_init(p.dev, nullptr);
+    CHECK(cuda_be != nullptr);
+    if (cuda_be) {
+        const uint32_t n_pred_u = n_records * 8u; // 256 16-cell strips
+        ggml_init_params gip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gip);
+
+        ggml_tensor * t_desc  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, GGML_SJKVARN_DESC_N_ENTRIES);
+        ggml_tensor * t_units = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_pred_u, 1);
+        ggml_tensor * t_pf    = ggml_lsa_prefetch(gctx, t_desc, bodies[0], t_units, 16,
+                GGML_LSA_PREFETCH_UNITS | GGML_LSA_PREFETCH_PROTECT_PREV, 0);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, t_pf);
+
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(p.dev);
+        ggml_backend_buffer_t gbuf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, dev_buft);
+        CHECK(gbuf != nullptr);
+        if (gbuf) {
+            std::vector<int32_t> h_desc(GGML_SJKVARN_DESC_N_ENTRIES, 0);
+            h_desc[GGML_SJKVARN_DESC_S]     = 0;
+            h_desc[GGML_SJKVARN_DESC_B]     = int32_t(n_records * 128u);
+            h_desc[GGML_SJKVARN_DESC_B_OLD] = int32_t(n_records * 128u);
+            h_desc[GGML_SJKVARN_DESC_N]     = int32_t(n_records * 128u);
+            h_desc[GGML_SJKVARN_DESC_G]     = 128;
+            h_desc[GGML_SJKVARN_DESC_TABLE] = 0;
+            ggml_backend_tensor_set(t_desc, h_desc.data(), 0, h_desc.size() * sizeof(int32_t));
+
+            std::vector<float> h_units(n_pred_u, 0.0f);
+            for (int u : { 16, 17, 18, 19 }) {
+                h_units[u] = 1.0f;
+            }
+            ggml_backend_tensor_set(t_units, h_units.data(), 0, h_units.size() * sizeof(float));
+
+            CHECK(ggml_backend_graph_compute(cuda_be, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda_be);
+
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.pf_calls >= 1);
+            CHECK(st.pf_assigned >= 4);
+
+            // Now run target layer's own resolve on BOTH prior strips {0..3} and prefetched strips {16..19}!
+            const int32_t verify_units[8] = { 0, 1, 2, 3, 16, 17, 18, 19 };
+            int32_t tbl_after[8] = {};
+            std::vector<uint8_t> got_bytes(8 * spec.unit_head_bytes, 0);
+            CHECK(p.test_resolve(buf, bodies[0], verify_units, nullptr, 8, tbl_after, got_bytes.data(), spec.unit_head_bytes));
+            for (int i = 0; i < 8; ++i) {
+                CHECK(tbl_after[i] >= 0 && tbl_after[i] < 32);
+            }
+            // Verify {0..3} stayed in their exact slots (PROTECT_PREV!) and pf_hits >= 4!
+            for (int i = 0; i < 4; ++i) {
+                CHECK(tbl_after[i] == tbl_init[i]);
+            }
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.pf_hits >= 4);
+            const uint64_t pf_c = st.pf_calls, pf_a = st.pf_assigned, pf_h = st.pf_hits;
+
+            // Verify byte-exact strip contents for prefetched strip 16 (record 2, sub 0)
+            const uint8_t * rec2 = rec_ref.data() + 2 * rb;
+            CHECK(std::memcmp(got_bytes.data() + 4 * spec.unit_head_bytes, rec2, 2048) == 0);
+            printf("    [B12] real GGML_OP_LSA_PREFETCH verified: pf_calls=%llu pf_assigned=%llu pf_hits=%llu\n",
+                    (unsigned long long) pf_c, (unsigned long long) pf_a, (unsigned long long) pf_h);
+
+            ggml_backend_buffer_free(gbuf);
+        }
+        ggml_free(gctx);
+        ggml_backend_free(cuda_be);
+    }
+
+    // 5. Reset Stage 3 -> Stage 1: frees pinned host RAM and returns cleanly to Stage 1!
+    CHECK(p.reset(buf, 8, nullptr));
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+    CHECK(st.pinned_host_bytes == 0);
+    CHECK(!st.use_device_map);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    printf("    PASS: test_cuda_pair128_lifecycle_and_lsa_prefetch\n");
+}
+
 int main() {
     test_meta_plan_matches_reserve();
     test_vram_band_and_hard_caps();
@@ -4389,13 +5018,16 @@ int main() {
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();
     test_ub_headroom_and_stage1_priority();
+    test_late_cutover_policy();
     test_issue230_headless_and_explicit_full_gpu_kv();
     test_gh233_win_ram_floor_and_soft_ceiling();
     test_gh237_eager_floor();
+    test_gh237_auto_eager_qsa_and_reject_preservation();
     test_bugbash_auto_engage_windows_and_debounce();
     test_gh252_win_nvml_vram_clamp();
     test_gh252_swa_seq_n_cells();
     test_gh264_moe_layer_split_routing();
+    test_pair128_10gb_lifecycle_and_scaling();
 
     cuda_tier_procs procs{};
     const proc_load_status lstat = load_cuda_tier_procs(procs);
@@ -4412,6 +5044,7 @@ int main() {
         test_cuda_chunked_64m_boundary(procs);
         test_cuda_gh233_soft_vs_explicit_ceiling(procs);
         test_cuda_boot_baseline_reconcile(procs);
+        test_cuda_pair128_lifecycle_and_lsa_prefetch(procs);
     } else if (lstat == proc_load_status::MISSING_PROCS) {
         fprintf(stderr, "FAIL: CUDA VMM device present (%s) but required kv-tier proc registrations are missing!\n",
                 procs.dev ? ggml_backend_dev_name(procs.dev) : "unknown");

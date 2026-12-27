@@ -47,9 +47,14 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `TURBO_AUTO_ASYMMETRIC`     | `1`     | Auto-select asymmetric K/V types for large-GQA models |
 | `GGML_TQ_NATIVE`            | unset    | `1` opts out of load-time TQ->q8_0 conversion, uses fused native TQ kernels (saves ~1.7x VRAM on decode-heavy workloads) |
 | `GGML_CUDA_FUSE_CHAIN`      | unset    | `0` disables the elementwise chain fusion (SILU/GELU/ADD/MUL/SCALE/CLAMP runs into one kernel, `ggml_cuda_fuse_elem_chain`) |
+| `GGML_CUDA_TOPK_BITMAP_COMPACT` | `1`  | `0` disables the single-kernel bitmap builder for Top-K sparse attention index lists (used under `GGML_CUDA_TOPK_HIST_DIRECT=1`, n_kv <= 131072) and falls back to the sort/merge kernels |
 | `GGML_CUDA_Q8CACHE`         | unset    | `0` disables the per-graph shared-quantize cache in mmvq (gate and up projections reuse one q8_1 copy of the activation) |
 | `LLAMA_ATTN_ROT_K/V_OVERRIDE` | unset | `1`/`0` turn upstream attention rotation on/off per side (TurboQuant and SJ-KVaRN manage their own rotation) |
 | `LLAMA_ATTN_ROT_DEFAULT`    | unset    | `0` stops rotating plain block-quantized K/V by default (on as upstream; code default `kAttnRotDefaultOn`, true) |
+| `LLAMA_CUDA_MOE_SPARSE_DOWN` | `1`   | gate-less ReLU^2 MoE down (MXFP4/Q4_0, <= 16 tokens) reads only expert weights whose input pair is nonzero, from a channel-major copy of the bank made in place (0 B extra VRAM, one-expert scratch, switched back to row-major for larger batches); also the GPU expert cache's down banks, whose slots are converted as they are filled; bit-exact vs the dense sum; `0` or `LLAMA_DEFAULTS=legacy` disables |
+| `LLAMA_CUDA_MOE_SPARSE_DOWN_HYST` | `2` | consecutive <= 16-token graphs before a bank switches to channel-major |
+| `LLAMA_CPU_MOE_SPARSE_DOWN` | `1`     | CPU MoE split: lazily built plane views of MXFP4 ReLU^2 down experts; a route chunk with at most K/4 nonzero input pairs takes the exact sparse dot; `0` or legacy disables |
+| `LLAMA_CPU_MOE_SPARSE_DOWN_MB` | `2048` | memory cap for those plane views |
 | `GGML_CUDA_S4G64_A16`       | `0`     | `1` selects the W4A16 (HMMA.16816) path instead of default W4A8 for `GGML_TYPE_S4G64` |
 | `GGML_CUDA_S4G64_SPLITK`    | auto    | Override Split-K factor for small-M S4G64 IMMA decode (`0` disables auto Split-K) |
 | `GGML_CUDA_S4G64_GEMV_DP4A` | `1`     | `0` disables direct dp4a GEMV for T=1..4 and zero-helper T=1 MoE dispatch |
@@ -64,6 +69,12 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AI8H_SK_MINU`    | `3` (muse-glimmer row: `2`) | smallest number of 128-K units per split under SK_WIDE |
 | `GGML_CUDA_AI8H_ACT_SHARE`  | `1`     | AI8H readers of one activation (attn_k + attn_v) share one rot-quant output; bit-exact; `0` disables |
 | `GGML_CUDA_AI8H_KV_FUSE`    | `0` (muse-glimmer row: see arch-defaults) | `1`/`2` run consecutive AI8H matmuls that share one activation at N=2..8 (attn_k + attn_v, 32x16 tiles) as one segmented launch with each member's own split-K slices; `1` adds one reduce launch for all members, `2` reduces in the kernel (last CTA per tile); same sum order, bit-exact; `0` disables |
+| `GGML_CUDA_AIT5V_IGEMM`     | auto    | AIT5V_U2_512 prefill (N >= `_IGEMM_MIN_N`) decodes weights strip by strip into IMMA fragments, then runs a pure u8 x s8 IMMA GEMM; auto = on with >= 20 GiB VRAM, `1` forces on, `0` (or `LLAMA_DEFAULTS=legacy`) keeps the single-pass prefill kernel; bit-exact |
+| `GGML_CUDA_AIT5V_IGEMM_MIN_N` | `512` | smallest N that takes the AIT5V IGEMM path (minimum 17) |
+| `GGML_CUDA_AIT5V_IGEMM_STRIP_MB` | `48` | scratch cap in MiB for one decoded AIT5V weight strip |
+| `GGML_CUDA_AIT5V_GLU`       | `1`     | fuses dense AIT5V {ffn_gate, ffn_up, GLU} at N=1..16 into one launch (SWIGLU, GEGLU, SWIGLU_OAI, SWIGLU_CLAMP); `0` or legacy disables |
+| `GGML_CUDA_AIT5V_GROUP`     | `1`     | AIT5V matmuls that read one activation (q/k/v) share one prep and, at N<=16, one launch; bit-exact; `0` or legacy disables |
+| `GGML_CUDA_AIT5V_EF`        | `1`     | single AIT5V matmuls at N<=16 use the `L2::evict_first` weight-streaming launch; bit-exact; `0` or legacy disables |
 
 ### Test gates (all must pass before touching quant/backend code)
 

@@ -802,14 +802,14 @@ static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_
 
     ctx.ast.visit(result, [&](const auto & node) {
         if (node.tag == "section-name") {
-            const std::string section = std::string(node.text);
+            const std::string section = std::string(ctx.ast.text(node));
             current_section = section;
             parsed[current_section] = {};
         } else if (node.tag == "key") {
-            const std::string key = std::string(node.text);
+            const std::string key = std::string(ctx.ast.text(node));
             current_key = key;
         } else if (node.tag == "value" && !current_key.empty() && !current_section.empty()) {
-            parsed[current_section][current_key] = std::string(node.text);
+            parsed[current_section][current_key] = std::string(ctx.ast.text(node));
             current_key.clear();
         }
     });

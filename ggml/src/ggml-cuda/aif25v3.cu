@@ -420,6 +420,15 @@ k_aif25v3_prep_q8_1(
             ? __ldg((const float4 *) (xp + 4 * lane))
             : make_float4(__ldg(xp + 4 * lane + 0), __ldg(xp + 4 * lane + 1),
                           __ldg(xp + 4 * lane + 2), __ldg(xp + 4 * lane + 3));
+        // an all-zero span (e.g. ReLU^2 output) quantizes to q = 0, d = s = 0 without the rotation
+        if (__all_sync(0xffffffffu, ((__float_as_uint(f4.x) | __float_as_uint(f4.y) |
+                                       __float_as_uint(f4.z) | __float_as_uint(f4.w)) << 1) == 0u)) {
+            ((int32_t *) (X_q8 + (int64_t) row * K + (int64_t) blk * 128))[lane] = 0;
+            if (lane == 0) {
+                X_ds[(int64_t) row * nch + blk] = make_float2(0.0f, 0.0f);
+            }
+            continue;
+        }
         float v[4];
         v[0] = (sw & 1u) ? -f4.x : f4.x;
         v[1] = (sw & 2u) ? -f4.y : f4.y;
@@ -473,6 +482,16 @@ k_aif25v3_prep_q8_1(
             ? __ldg((const float4 *) (xp + 8 * lane + 4))
             : make_float4(__ldg(xp + 8 * lane + 4), __ldg(xp + 8 * lane + 5),
                           __ldg(xp + 8 * lane + 6), __ldg(xp + 8 * lane + 7));
+        if (__all_sync(0xffffffffu, ((__float_as_uint(f4a.x) | __float_as_uint(f4a.y) | __float_as_uint(f4a.z) |
+                                       __float_as_uint(f4a.w) | __float_as_uint(f4b.x) | __float_as_uint(f4b.y) |
+                                       __float_as_uint(f4b.z) | __float_as_uint(f4b.w)) << 1) == 0u)) {
+            int2 * dst_z = (int2 *) (X_q8 + (int64_t) row * K + (int64_t) blk * 256);
+            dst_z[lane] = make_int2(0, 0);
+            if (lane < 2) {
+                X_ds[(int64_t) row * nch + blk * 2 + lane] = make_float2(0.0f, 0.0f);
+            }
+            continue;
+        }
         float v[8];
         v[0] = (sw &   1u) ? -f4a.x : f4a.x;
         v[1] = (sw &   2u) ? -f4a.y : f4a.y;
