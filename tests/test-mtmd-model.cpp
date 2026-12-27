@@ -254,6 +254,8 @@ struct test_model {
     // the outputs are compared across backends, so they must not depend on random sampling
     std::function<bool(mtmd_context * ctx, std::vector<float> & out)> gen;
 
+    // default limit of the tokens of one picture, 0 = not checked; only counted, nothing is encoded
+    int max_image_tokens = 0;
     // non-empty: the case is known to fail, it is skipped and the reason is printed
     std::string todo;
 
@@ -533,8 +535,9 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_LLAVA_PROJ, 2, "weight"), {4 * hp.n_embd, hp.n_proj});
                 w.tensor(fmt(TN_LLAVA_PROJ, 2, "bias"),   {hp.n_proj});
                 tm.vision = true;
-                // 4000x4000 is within the limit of the model, but its attention mask has 15.6 GB
+                // the attention mask has (4 * tokens)^2 floats, so nothing near the default limit is encoded here
                 tm.image_sizes = {{32, 32}, {4000, 300}, {300, 4000}, {1999, 1501}};
+                tm.max_image_tokens = 4096;
             } break;
         case PROJECTOR_TYPE_HUNYUANVL:
             {
@@ -3690,6 +3693,51 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
     rc.check(name, std::move(out), n_rows);
 }
 
+// tokens of a picture of which only the size is given, 0 on error
+static size_t count_image_tokens(mtmd_context * ctx, uint32_t nx, uint32_t ny) {
+    mtmd::bitmap bmp(mtmd_bitmap_init(nx, ny, nullptr));
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    const std::string text = mtmd_default_marker();
+    mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    const mtmd_bitmap * ptr = bmp.ptr.get();
+    if (mtmd_tokenize(ctx, chunks.ptr.get(), &txt, &ptr, 1) != 0) {
+        return 0;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < chunks.size(); i++) {
+        if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            n += mtmd_input_chunk_get_n_tokens(chunks[i]);
+        }
+    }
+    return n;
+}
+
+// large pictures are scaled down to the default limit, a limit set by the user wins, up and down
+static void run_image_limit(run_ctx & rc, const std::string & fname, llama_model * text_model, const test_model & tm) {
+    const size_t n_max = tm.max_image_tokens;
+    for (const auto & size : std::vector<std::pair<uint32_t, uint32_t>>{{4000, 4000}, {8000, 8000}, {8000, 1000}, {2080, 2080}}) {
+        const size_t n = count_image_tokens(rc.ctx, size.first, size.second);
+        if (n > n_max || n < n_max * 8 / 10) {
+            rc.fail("limit", fmt("a picture of %u x %u takes %zu tokens, the default limit is %zu", size.first, size.second, n, n_max).c_str());
+        }
+    }
+    if (count_image_tokens(rc.ctx, 2048, 2048) != n_max) {
+        rc.fail("limit", "2048 x 2048 is scaled down");
+    }
+    for (const int n_user : { (int) n_max * 2, (int) n_max / 4 }) {
+        mtmd_context_params params = mtmd_context_params_default();
+        params.use_gpu          = false;
+        params.warmup           = false;
+        params.print_timings    = false;
+        params.image_max_tokens = n_user;
+        mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
+        const size_t n = ctx ? count_image_tokens(ctx.get(), 4000, 4000) : 0;
+        if (n > (size_t) n_user || n < (size_t) n_user * 8 / 10) {
+            rc.fail("limit", fmt("4000 x 4000 takes %zu tokens with a limit of %d set by the user", n, n_user).c_str());
+        }
+    }
+}
+
 // returns false on error or if an output is not finite
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
         const backend_config & bc, std::vector<std::vector<float>> & outputs) {
@@ -3713,6 +3761,9 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     }
     if (tm.vision && bc.dev == nullptr) {
         run_known_pictures(rc, tm);
+        if (tm.max_image_tokens > 0) {
+            run_image_limit(rc, fname, text_model, tm);
+        }
     }
     if (tm.stream) {
         run_stream(rc, tm);

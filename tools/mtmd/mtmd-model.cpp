@@ -859,8 +859,9 @@ struct mtmd_model_loader {
                         for (auto & layer : wa_layer_indexes_vec) {
                             hparams.wa_layer_indexes.insert(layer);
                         }
-                        // support max_height * max_width = 8000 * 8000. 8000/16/2 = 250 image tokens
-                        hparams.set_limit_image_tokens(1, 62500);
+                        // the model itself takes up to 8000 x 8000 pixels = 62500 tokens, but its window attention mask has
+                        // (4 * tokens)^2 floats: 1 GiB at 4096 tokens (2048 x 2048 pixels), 15.6 GB for 4000 x 4000
+                        hparams.set_limit_image_tokens(1, 4096);
                         hparams.set_warmup_n_tokens(16*16); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_YASA2:
