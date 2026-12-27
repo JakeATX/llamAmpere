@@ -214,7 +214,7 @@ static bool amp_sj_user_fits(const ggml_backend_cuda_context & ctx, const ggml_c
     }
     const int64_t H = run.H, T = run.T, P = k->ne[2], Hkv = 2*P;
     const bool    q8 = k->type == GGML_TYPE_Q8_0;
-    const int64_t rows = run.users == 1 && q8 && ggml_cuda_amp_sj_many_pairs() ? 128 : 8; // that one KV head may have
+    const int64_t rows = !q8 || !ggml_cuda_amp_sj_many_pairs() ? 8 : run.users == 1 ? 128 : ggml_cuda_amp_sj_many_users_rows(); // that one KV head may have
     if ((!q8 && k->type != GGML_TYPE_F16) || v->type != k->type || k->ne[0] != 2*AMP_SJ_D || v->ne[0] != 2*AMP_SJ_D || k->ne[3] != 1 || v->ne[3] != 1 ||
             v->ne[2] != P || v->ne[1] != k->ne[1] || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != k->nb[0] || H % Hkv != 0 || H/Hkv*T > rows ||
             run.users*Hkv > AMP_SJ_MAX_HKV || m->type != GGML_TYPE_F16 || m->ne[0] < n_kv || m->ne[1] < T || m->ne[2] != 1 || m->ne[3] != 1 || m->nb[0] != sizeof(half) ||
@@ -319,7 +319,7 @@ void ggml_cuda_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_ru
     a.act_stride = act_stride;
     a.pf         = pf;
     if (a.r > 8) {
-        ggml_cuda_amp_sj_many(ctx, a, AMP_SJ_D);
+        ggml_cuda_amp_sj_many(ctx, a, AMP_SJ_D, (int) run.users);
         return;
     }
     static const int per_card = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_BLOCKS"); return e && *e ? std::max(atoi(e), 1) : 64; }();

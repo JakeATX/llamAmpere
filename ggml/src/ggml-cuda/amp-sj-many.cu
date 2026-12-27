@@ -812,13 +812,25 @@ static __device__ __forceinline__ void amp_sjm_rows_shared(const amp_sj_args & a
     }
 }
 
-template <typename L, bool MAP>
+// The arguments of one user stay in constant memory
+template <bool MS>
+static __device__ __forceinline__ decltype(auto) amp_sjm_user(const amp_sj_args & a, const int st) {
+    if constexpr (MS) {
+        return amp_sj_pick<true>(a, st);
+    } else {
+        return (a.user[0]);
+    }
+}
+
+// MS: several users, each with a cache, records and a descriptor of his own: blockIdx.z
+template <typename L, bool MAP, bool MS>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
     extern __shared__ __align__(256) char mem[];
+    const int usr = MS ? (int) blockIdx.z : 0;
     const int hk = blockIdx.y;
     const int b  = blockIdx.x;
-    const amp_sj_user & u = a.user[0];
+    const auto & u = amp_sjm_user<MS>(a, usr);
     const amp_sj_cut c(a, u, L::CT*a.blocks);
     const int rows = a.r; // query heads per KV head x tokens
     amp_sjm_warp w;
@@ -845,7 +857,7 @@ static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
         for (int i = 0; i < STEP; ++i) {
             const int row = (i0 + i)*L::W + w.warp;
             if (row < rows) {
-                const float4 * at = (const float4 *) (a.q + (size_t) (row/a.gqa)*a.nbqt + (size_t) (hk*a.gqa + row%a.gqa)*a.nbq) + w.lane;
+                const float4 * at = (const float4 *) (a.q + (size_t) (usr*a.tokens + row/a.gqa)*a.nbqt + (size_t) (hk*a.gqa + row%a.gqa)*a.nbq) + w.lane;
 #pragma unroll
                 for (int e = 0; e < L::SIDES; ++e) {
                     x[i][e] = __ldg(at + 32*e);
@@ -919,7 +931,7 @@ static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
         }
     }
     __syncthreads();
-    const size_t base = (size_t) (hk*a.blocks + b)*L::ROWS;
+    const size_t base = (size_t) ((usr*a.hkv + hk)*a.blocks + b)*L::ROWS;
     const int    rt   = w.pair % L::RT;
 #pragma unroll
     for (int j = 0; j < L::NJ; ++j) {
@@ -988,9 +1000,10 @@ static __global__ void amp_sj_many_sum(const amp_sj_args a) {
     __shared__ __align__(16) float4 part[W][L::SIDES][32];
     const int row  = blockIdx.x;
     const int hk   = blockIdx.y;
+    const int st   = blockIdx.z;
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
-    const size_t at = (size_t) hk*a.blocks*L::ROWS + row;
+    const size_t at = (size_t) (st*a.hkv + hk)*a.blocks*L::ROWS + row;
     float2 ms[HALVES];
     float  m = -FLT_MAX/2;
 #pragma unroll
@@ -1054,7 +1067,7 @@ static __global__ void amp_sj_many_sum(const amp_sj_args a) {
         } else {
             amp_rotate_sides(x, lane);
         }
-        const int tok = row/a.gqa;
+        const int tok = st*a.tokens + row/a.gqa;
         const int h   = hk*a.gqa + row%a.gqa;
 #pragma unroll
         for (int e = 0; e < L::SIDES; ++e) {
@@ -1064,12 +1077,12 @@ static __global__ void amp_sj_many_sum(const amp_sj_args a) {
             }
         }
     }
-    amp_pf_line(a.pf, (blockIdx.y*gridDim.x + blockIdx.x)*(32*W) + warp*32 + lane);
+    amp_pf_line(a.pf, ((st*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x)*(32*W) + warp*32 + lane);
 }
 
 template <typename L, int HALVES>
-static void amp_sjm_launch_sum(ggml_backend_cuda_context & ctx, const amp_sj_args & a) {
-    const ggml_cuda_kernel_launch_params lp(dim3(a.r, a.hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), 0, ctx.stream());
+static void amp_sjm_launch_sum(ggml_backend_cuda_context & ctx, const amp_sj_args & a, const int users) {
+    const ggml_cuda_kernel_launch_params lp(dim3(a.r, a.hkv, users), dim3(32, AMP_ATTN_WARPS, 1), 0, ctx.stream());
     if (a.act) {
         ggml_cuda_kernel_launch(amp_sj_many_sum<L, GGML_CUDA_AMP_FMT_K64, HALVES>, lp, a);
     } else {
@@ -1078,45 +1091,46 @@ static void amp_sjm_launch_sum(ggml_backend_cuda_context & ctx, const amp_sj_arg
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <typename L, bool MAP>
-static void amp_sjm_launch_parts(ggml_backend_cuda_context & ctx, const amp_sj_args & a) {
+template <typename L, bool MAP, bool MS>
+static void amp_sjm_launch_parts(ggml_backend_cuda_context & ctx, const amp_sj_args & a, const int users) {
     static std::atomic_flag sized[GGML_CUDA_MAX_DEVICES] = {};
     if (!sized[ctx.device].test_and_set()) { // more than 48 KB have to be asked for
-        CUDA_CHECK(cudaFuncSetAttribute(amp_sj_many_kernel<L, MAP>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(amp_sj_many_kernel<L, MAP, MS>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM));
     }
-    ggml_cuda_kernel_launch(amp_sj_many_kernel<L, MAP>, ggml_cuda_kernel_launch_params(dim3(a.blocks, a.hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), L::SMEM, ctx.stream()), a);
+    ggml_cuda_kernel_launch(amp_sj_many_kernel<L, MAP, MS>, ggml_cuda_kernel_launch_params(dim3(a.blocks, a.hkv, users), dim3(32, AMP_ATTN_WARPS, 1), L::SMEM, ctx.stream()), a);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <typename L>
-static void amp_sjm_launch(ggml_backend_cuda_context & ctx, amp_sj_args a) {
-    ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) a.hkv*a.blocks*L::ROWS*(L::D*sizeof(float) + sizeof(float2)));
+template <typename L, bool MS>
+static void amp_sjm_launch(ggml_backend_cuda_context & ctx, amp_sj_args a, const int users) {
+    const size_t rows = (size_t) users*a.hkv*a.blocks*L::ROWS;
+    ggml_cuda_pool_alloc<char> part(ctx.pool(), rows*(L::D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();
-    a.part_ms = (float2 *) (part.get() + (size_t) a.hkv*a.blocks*L::ROWS*L::D*sizeof(float));
+    a.part_ms = (float2 *) (part.get() + rows*L::D*sizeof(float));
     if (a.tier.map) {
         if constexpr (L::SIDES <= 2) { // the strips on the card are those of records of 256 channels
-            amp_sjm_launch_parts<L, true>(ctx, a);
+            amp_sjm_launch_parts<L, true, MS>(ctx, a, users);
         }
     } else {
-        amp_sjm_launch_parts<L, false>(ctx, a);
+        amp_sjm_launch_parts<L, false, MS>(ctx, a, users);
     }
-    a.blocks > 32 ? amp_sjm_launch_sum<L, 2>(ctx, a) : amp_sjm_launch_sum<L, 1>(ctx, a);
+    a.blocks > 32 ? amp_sjm_launch_sum<L, 2>(ctx, a, users) : amp_sjm_launch_sum<L, 1>(ctx, a, users);
 }
 
-template <int SIDES>
-static void amp_sjm_launch_rows(ggml_backend_cuda_context & ctx, const amp_sj_args & a) {
+template <int SIDES, bool MS = false>
+static void amp_sjm_launch_rows(ggml_backend_cuda_context & ctx, const amp_sj_args & a, const int users = 1) {
     if constexpr (SIDES == 1) {
         if (a.r > 64) {
-            a.r > 96 ? amp_sjm_launch<amp_sjm<1, 4, 4>>(ctx, a) : amp_sjm_launch<amp_sjm<1, 4, 3>>(ctx, a);
+            a.r > 96 ? amp_sjm_launch<amp_sjm<1, 4, 4>, MS>(ctx, a, users) : amp_sjm_launch<amp_sjm<1, 4, 3>, MS>(ctx, a, users);
             return;
         }
     }
     switch ((a.r + 7)/8) {
-        case 1: case 2: amp_sjm_launch<amp_sjm<SIDES, 1, 2>>(ctx, a); break;
-        case 3:         amp_sjm_launch<amp_sjm<SIDES, 1, 3>>(ctx, a); break;
-        case 4:         amp_sjm_launch<amp_sjm<SIDES, 1, 4>>(ctx, a); break;
-        case 5: case 6: amp_sjm_launch<amp_sjm<SIDES, 2, 3>>(ctx, a); break;
-        default:        amp_sjm_launch<amp_sjm<SIDES, 2, 4>>(ctx, a); break;
+        case 1: case 2: amp_sjm_launch<amp_sjm<SIDES, 1, 2>, MS>(ctx, a, users); break;
+        case 3:         amp_sjm_launch<amp_sjm<SIDES, 1, 3>, MS>(ctx, a, users); break;
+        case 4:         amp_sjm_launch<amp_sjm<SIDES, 1, 4>, MS>(ctx, a, users); break;
+        case 5: case 6: amp_sjm_launch<amp_sjm<SIDES, 2, 3>, MS>(ctx, a, users); break;
+        default:        amp_sjm_launch<amp_sjm<SIDES, 2, 4>, MS>(ctx, a, users); break;
     }
 }
 
@@ -1128,11 +1142,30 @@ bool ggml_cuda_amp_sj_many_pairs() {
     return on;
 }
 
-void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, const int D) {
+int ggml_cuda_amp_sj_many_users_rows() {
+    static const int rows = [] {
+        const char * e = getenv("GGML_CUDA_AMP_SJ_MANY_USERS");
+        return e && *e && atoi(e) != 0 ? 128 : 8;
+    }();
+    return rows;
+}
+
+void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, const int D, const int users) {
     static const int per_card = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_MANY_BLOCKS"); return e && *e ? std::max(atoi(e), 1) : 80; }();
     static const int cost     = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_MANY_RING");   return e && *e ? std::max(atoi(e), 1) : 0;  }();
-    a.blocks    = std::min(std::max((per_card + a.hkv/2)/a.hkv, 2), AMP_SJM_BLOCKS);
+    const int heads = a.hkv*users;
+    a.blocks    = std::min(std::max((per_card + heads/2)/heads, 2), AMP_SJM_BLOCKS);
     a.ring_cost = cost ? cost : a.r <= 32 ? 3 : 2; // with more query rows the products take most of the time, and they cost the same in both runs
+    if (users > 1) {
+        GGML_ASSERT(D == 128 && a.r <= 128);
+        amp_sjm_launch_rows<1, true>(ctx, a, users);
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_SJ_MANY_USERS] decode attention of several users on SJ-KVaRN 4/4 caches of 128-wide head pairs in one launch, one read for the query heads of a KV head "
+                    "(%d users, %d KV heads x %d, %d token(s) each, %d cells); GGML_CUDA_AMP_SJ_MANY_USERS=0 turns it off\n", users, a.hkv, a.gqa, a.tokens, a.user[0].n_kv);
+        }
+        return;
+    }
     switch (D) {
         case 512: amp_sjm_launch_rows<4>(ctx, a); break;
         case 256: amp_sjm_launch_rows<2>(ctx, a); break;
