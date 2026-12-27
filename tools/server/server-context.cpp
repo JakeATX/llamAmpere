@@ -9658,10 +9658,29 @@ private:
         return f;
     }
 
-    // a prompt checkpoint restores the state at max(pos_min + 1, pos_max); it is usable only if seq_rm can reach it
-    bool sj_kvarn_ckpt_reachable(llama_seq_id seq_id, const common_prompt_checkpoint & cur) const {
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] the header bytes of an async checkpoint must have landed
+    // Where a prompt checkpoint continues: max(pos_min + 1, pos_max), for a sliding window one token before the checkpoint's
+    // end. On an SJ-KVaRN cache a grid checkpoint ends on a group boundary, and once a long reply has sealed that group,
+    // seq_rm reaches the boundary but not the cell before it: such a checkpoint was dropped and an edit read the whole prompt
+    // again. LLAMA_CKPT_GRID_END=1 (off until measured): it continues at its end then, the window is complete there
+    llama_pos ckpt_resume_pos(llama_seq_id seq_id, const common_prompt_checkpoint & cur) const {
         const llama_pos p = std::max(cur.pos_min + 1, cur.pos_max);
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_GRID_END");
+            return e != nullptr && atoi(e) != 0 && !ggml_defaults_legacy();
+        }();
+        if (!on || params_base.sj_kvarn_bits_k == 0 || cur.n_tokens != (int64_t) cur.pos_max + 1 || p != cur.pos_max ||
+                llama_sj_kvarn_ckpt_sealed_end(cur.data_tgt.data(), cur.data_tgt.size(), nullptr) >= 0 ||
+                llama_sj_kvarn_ckpt_rm_floor(ctx_tgt, seq_id, p) == p) {
+            return p;
+        }
+        return llama_sj_kvarn_ckpt_rm_floor(ctx_tgt, seq_id, p + 1) == p + 1 ? p + 1 : p;
+    }
+
+    // a prompt checkpoint restores the state at max(pos_min + 1, pos_max); it is usable only if seq_rm can reach it
+    // own: the slot itself goes back to it, at ckpt_resume_pos()
+    bool sj_kvarn_ckpt_reachable(llama_seq_id seq_id, const common_prompt_checkpoint & cur, bool own = false) const {
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] the header bytes of an async checkpoint must have landed
+        const llama_pos p = own ? ckpt_resume_pos(seq_id, cur) : std::max(cur.pos_min + 1, cur.pos_max);
         // [#240] an exact checkpoint brings its own seal state and open rows: it needs the live cache to still hold
         // the sealed records below its sealed end (seal ends only grow until a cut, and a cut erases the checkpoints
         // above it, so this nearly always holds)
@@ -10429,7 +10448,7 @@ private:
             size_t i = 0;
             for (const auto & cur : cps) {
                 pc_evict::evict_item item;
-                item.recompute = sj_kvarn_ckpt_reachable(slot.id, cur) ? (double) marginal[i] : 0.0;
+                item.recompute = sj_kvarn_ckpt_reachable(slot.id, cur, /*own =*/ true) ? (double) marginal[i] : 0.0;
                 item.bytes     = cur.size();
                 item.in_use    = cur.id_task == id_task;
                 item.age       = age--;
@@ -11863,7 +11882,7 @@ private:
                     }
                     size_t n_dropped = 0;
                     for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
-                        if (!sj_kvarn_ckpt_reachable(slot.id, *it)) {
+                        if (!sj_kvarn_ckpt_reachable(slot.id, *it, /*own =*/ true)) {
                             slot.ckpt_recycle(*it);
                             it = slot.prompt.checkpoints.erase(it);
                             ++n_dropped;
@@ -13328,7 +13347,12 @@ private:
                                                     return false;
                                                 }
                                                 // SJ-KVaRN: seq_rm can only cut the sealed body at a group boundary
-                                                if (!sj_kvarn_ckpt_reachable(slot.id, cur)) {
+                                                if (!sj_kvarn_ckpt_reachable(slot.id, cur, /*own =*/ true)) {
+                                                    return false;
+                                                }
+                                                // it continues at its end: the prompt must share all of it and go on behind it
+                                                if (ckpt_resume_pos(slot.id, cur) > cur.pos_max && cur.pos_min < cur.pos_max &&
+                                                        (cur.pos_max + 1 > pos_next || cur.n_tokens >= slot.task->n_tokens())) {
                                                     return false;
                                                 }
                                                 const bool eligible = cur.pos_min < pos_min_thold || cur.pos_min == 0;
@@ -13387,7 +13411,7 @@ private:
                                                     throw std::runtime_error("Invalid context checkpoint");
                                                 }
 
-                                                pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
+                                                pos_next = std::min(pos_next, ckpt_resume_pos(slot.id, *it));
                                                 n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                                 slot.prompt_checkpoint_restored = true;
                                                 slot.loop_guard = {};
@@ -15326,10 +15350,10 @@ private:
                                 if (ckpt_needs_dft() && it->data_dft.empty()) {
                                     continue;
                                 }
-                                if (!sj_kvarn_ckpt_reachable(slot.id, *it)) {
+                                if (!sj_kvarn_ckpt_reachable(slot.id, *it, /*own =*/ true)) {
                                     continue;
                                 }
-                                const llama_pos p_restore = std::max(it->pos_min + 1, it->pos_max);
+                                const llama_pos p_restore = ckpt_resume_pos(slot.id, *it);
                                 const size_t    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
                                 if (p_restore > batch_pos0 || n_restore == 0) {
                                     continue;
