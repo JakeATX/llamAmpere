@@ -3562,7 +3562,7 @@ static bool ggml_backend_cuda_host_reuse_on() {
 // wait for the page-locked memory. false: a block is there already, the reuse is off or the memory is not to be had
 static bool ggml_backend_cuda_host_reuse_prime(size_t size) {
     std::lock_guard<std::mutex> lock(g_host_reuse_mu);
-    if (!ggml_backend_cuda_host_reuse_on() || g_host_reuse_ptr || g_host_lent_ptr) {
+    if (!ggml_backend_cuda_host_reuse_on() || g_host_reuse_ptr || !g_host_lent.empty()) {
         return false;
     }
     g_host_reuse_ptr  = ggml_cuda_host_malloc(size);
