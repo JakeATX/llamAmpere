@@ -1762,4 +1762,10 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_link_libraries(test-nano-sparse-attn-gpu PRIVATE ggml ggml-cuda)
     target_include_directories(test-nano-sparse-attn-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-nano-sparse-attn-gpu PRIVATE cxx_std_17)
+
+    # Fused 6-way linear-attention input projection + shortcut-MoE full-mixer overlap GPU tests
+    add_executable(test-linattn-fuse6-overlap test-linattn-fuse6-overlap.cpp)
+    target_link_libraries(test-linattn-fuse6-overlap PRIVATE ggml ggml-cuda)
+    target_include_directories(test-linattn-fuse6-overlap PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_compile_features(test-linattn-fuse6-overlap PRIVATE cxx_std_17)
 endif()
