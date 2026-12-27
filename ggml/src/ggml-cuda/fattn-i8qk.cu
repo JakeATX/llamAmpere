@@ -1738,9 +1738,9 @@ void ggml_cuda_flash_attn_ext_i8qk_prequant_d128(ggml_backend_cuda_context & ctx
     if (ggml_cuda_fattn_i8qk_pp() && !md.q2l) {
         pp = md.pv16
             ? i8qk_pp_try_launch<D, true,  1>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
-                                              dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, stream)
+                                              dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, nullptr, 0, stream)
             : i8qk_pp_try_launch<D, false, 1>(dst, Qp, Kq, ksc, Vp, V->nb[1], V->nb[2], flags_ptr, n_qtiles, n_ktiles,
-                                              dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, stream);
+                                              dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, nullptr, nullptr, 0, stream);
     }
     if (!pp) {
         if (md.pv16) {
