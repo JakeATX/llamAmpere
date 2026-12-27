@@ -22166,8 +22166,10 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
         slot = &ckpt_async[0];
     }
     if (!slot->buf || ggml_backend_buffer_get_size(slot->buf) < size) {
+        // a checkpoint that outgrew its buffer grows again (open SJ-KVaRN rows): leave room, page-locking 140 MiB takes 70 ms
+        const size_t want = slot->buf ? size + size/4 : size;
         if (slot->buf) { ggml_backend_buffer_free(slot->buf); }
-        slot->buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(gpu), size);
+        slot->buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(gpu), want);
         if (!slot->buf) {
             return 0;
         }
