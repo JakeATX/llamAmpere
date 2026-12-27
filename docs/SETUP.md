@@ -202,6 +202,7 @@ Use these only to compare or to work around a problem, and please report what yo
 | `LLAMA_GEMMA4_MTP` | on | Loads the Gemma 4 31B MTP drafter (`mtp-gemma-4-31B-it.gguf`) when it sits beside the model (one slot, 24 GB card), same as `-md <file>`. `0` or `--spec-type none` turns it off. |
 | `LLAMA_QWEN4_MTP_CTX_MAX` | 163840 | Qwen4-35B-A3B on a 24 GB card with one slot: at or below this context the built-in MTP head drafts (instead of the DFlash 2 companion) and prompts are read in 4,096-token chunks. `0` turns it off. |
 | `LLAMA_SAMPLER_RESERVE_KEEP` | on | Skip re-planning GPU memory when the sampler settings change between requests (same output). `0` turns it off. |
+| `LLAMA_SAMPLER_RESERVE_SET` | on | The same for sampler settings that were in use before, not only the last ones: with thinking on, two of them take turns (same output). `0` turns it off. |
 | `LLAMA_P35_SAMPSIG` | on (Qwen4-35B-A3B) | The same for the graph of the sampler (same output). `0` turns it off. |
 | `GGML_CUDA_P35_HC_DOWN`, `GGML_CUDA_P35_AI65PF`, `LLAMA_P35_RBAN` | on (Qwen4-35B-A3B) | Faster decode kernels and a cheaper think-token ban (same output). `0` turns each off. |
 | `LLAMA_NK_KV_PAD_MIN` | 0 (Qwen4-35B-A3B, one slot) | Short chats (under about 4,000 tokens of context) keep the same decode graphs for longer instead of rebuilding them every 256 tokens: about 10% faster decode at a ~300-token prompt, same text. `4096` restores the old behaviour. |
