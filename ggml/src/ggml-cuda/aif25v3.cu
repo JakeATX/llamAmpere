@@ -17,6 +17,7 @@
 #include "pf-wave1-cache.cuh"
 #include "common.cuh"
 #include "ampere-opt.cuh"
+#include "amp-aif25.cuh"
 #include "ggml-aif25v3.h"
 #include "ggml-backend-impl.h"
 
@@ -2462,6 +2463,10 @@ static void dispatch_dense_slice(
     const int  amp_ef_mode  = ggml_cuda_amp_evict_first_mode();
     const bool amp_ef       = (amp_ef_mode != 0);
     const bool amp_ef256    = (amp_ef_mode == 1);
+
+    if (allow_splitk && ggml_cuda_amp_aif25_try(W, X_q8, X_ds, Y, M, K, N, SPAN, stream)) {
+        return;
+    }
 
     if (N == 1) {
         const int ng = M >> 4;
