@@ -472,6 +472,7 @@ public:
     // Shapes are graph topology -> checked in can_reuse.
     uint32_t n_written = 0;
     uint32_t n_older   = 0;
+    bool     keep_base = false; // [TAG_RECURRENT_KEEP_BASE] the ubatch writes one group less (get_n_groups)
     ggml_tensor * rs_wr      = nullptr; // I32 [n_written * n_seqs]: cache row of group g of seq s at [g * n_seqs + s]
     // I32 [n_seqs] per written slot (oldest group first): one input tensor per slot -- a per-layer view
     // of a single input would be scheduled as a CPU node and cost a H2D copy + sync per layer

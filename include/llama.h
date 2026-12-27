@@ -776,6 +776,12 @@ extern "C" {
     // widest batch (tokens per sequence) whose whole length can be rolled back in place on a recurrent/hybrid
     // context (LLAMA_RS_KEEP_BASE=1, ring layout); 0 = not available
     LLAMA_API uint32_t llama_n_rs_keep_base(void);
+    // Ask a recurrent/hybrid context to keep the recurrent state from before the next decode on the device. That decode
+    // must be one ubatch of exactly n_tokens tokens of one sequence, n_tokens > n_rs_seq + 1. Afterwards
+    // llama_memory_seq_rm() can take back up to n_rs_seq - 1 tokens, or the whole batch, without a saved state.
+    // false = this context cannot do it (save the state instead). n_tokens = 0 ends the request: call it after the decode.
+    LLAMA_API bool     llama_rs_keep_next    (struct llama_context * ctx, uint32_t n_tokens);
+    LLAMA_API uint32_t llama_rs_keep_next_max(struct llama_context * ctx); // widest n_tokens it takes, 0 = none
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);

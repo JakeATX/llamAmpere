@@ -1228,6 +1228,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= tree1seq_need_s == mctx->tree1seq_need_s_base(&params.ubatch);
     res &= conv_span  == mctx->get_conv_span();
     res &= fast_verify == mctx->get_fast_verify();
+    res &= keep_base   == mctx->get_keep_base();
 
     return res;
 }
@@ -2249,6 +2250,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
     // differently-shaped reconstruction subtree, which reused topology cannot express.
@@ -2301,6 +2303,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
     // differently-shaped reconstruction subtree, which reused topology cannot express.
@@ -2395,6 +2398,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
     // differently-shaped reconstruction subtree, which reused topology cannot express.
@@ -2694,6 +2698,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
     res &= inp_rs->conv_span == mctx->get_recr()->get_conv_span();
     res &= inp_rs->fast_verify == mctx->get_recr()->get_fast_verify();
 
@@ -12057,6 +12062,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->ckpt_span  = mctx_cur->get_ckpt_span();
     inp->s_stale    = mctx_cur->get_s_stale();
     inp->snap_shift = mctx_cur->get_snap_shift();
+    inp->keep_base  = mctx_cur->get_keep_base();
 
     // TREE1SEQ (N1/N2): live tree verify ubatch; keep committed cache untouched until tree1seq_commit
     if (mctx_cur->tree1seq_live(&ubatch)) {

@@ -5116,8 +5116,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
     const uint32_t mem_size = mctx_cur->get_size();
 
-    const int64_t n_slots   = (int64_t) cparams.n_rs_seq + 1;
-    const int64_t n_written = std::min<int64_t>(ubatch.n_seq_tokens, n_slots);
+    const int64_t n_written = mctx_cur->get_n_groups(ubatch.n_seq_tokens);
 
     // only this ubatch's windows are written (slot < min(n, K)); the older slots move back by n
     // ([TAG_RECURRENT_ROLLBACK_SHIFT], no-op for n >= K). Writing every slot with the window clamped to
