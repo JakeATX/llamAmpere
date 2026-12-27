@@ -103,7 +103,7 @@ static __device__ __forceinline__ void ldmatrix_x4_trans(T_A & a, const uint32_t
 #endif
 }
 
-template <int NW, int NR, int NSTAGE, bool MASK_PACKED>
+template <int NW, int NR, int NSTAGE, bool MASK_PACKED, bool KQ_F16>
 __launch_bounds__(WARP_SIZE * NW, (NR == 1 && NW <= 8) ? 2 : 1)
 static __global__ void flash_attn_ext_f16_gqa16(
         const char * __restrict__ Q,
@@ -367,6 +367,9 @@ static __global__ void flash_attn_ext_f16_gqa16(
             } else {
                 mk0 = __half2float(__ldg(&mrow_h[r][p0 + (lane >> 2)])) * LOG2E_F;
                 mk1 = __half2float(__ldg(&mrow_h[r][p0 + (lane >> 2) + 8])) * LOG2E_F;
+                if (__all_sync(0xFFFFFFFFu, mk0 == -INFINITY && mk1 == -INFINITY)) {
+                    return false;
+                }
                 return true;
             }
         };
@@ -378,18 +381,42 @@ static __global__ void flash_attn_ext_f16_gqa16(
             }
             const uint2 * sq = sQ_w + (size_t) sslot * (Q_WARP_BYTES / sizeof(uint2));
             T_C kq[NG];
+            if constexpr (KQ_F16) {
+                T_CH kq_h[NG];
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
-                const int jl = 2 * c + km_c_hi;
-                T_A a;
-                ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
-                const uint2 u0 = sq[(0 * NTC + c) * WARP_SIZE + lane];
-                const uint2 u1 = sq[(1 * NTC + c) * WARP_SIZE + lane];
-                T_B b0, b1;
-                b0.x[0] = u32_as_h2(u0.x); b0.x[1] = u32_as_h2(u0.y);
-                b1.x[0] = u32_as_h2(u1.x); b1.x[1] = u32_as_h2(u1.y);
-                mma(kq[0], a, b0);
-                mma(kq[1], a, b1);
+                for (int c = 0; c < NTC; ++c) {
+                    const int jl = 2 * c + km_c_hi;
+                    T_A a;
+                    ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
+                    const uint2 u0 = sq[(0 * NTC + c) * WARP_SIZE + lane];
+                    const uint2 u1 = sq[(1 * NTC + c) * WARP_SIZE + lane];
+                    T_B b0, b1;
+                    b0.x[0] = u32_as_h2(u0.x); b0.x[1] = u32_as_h2(u0.y);
+                    b1.x[0] = u32_as_h2(u1.x); b1.x[1] = u32_as_h2(u1.y);
+                    mma(kq_h[0], a, b0);
+                    mma(kq_h[1], a, b1);
+                }
+#pragma unroll
+                for (int g = 0; g < NG; ++g) {
+                    const float2 f0 = __half22float2(kq_h[g].x[0]);
+                    const float2 f1 = __half22float2(kq_h[g].x[1]);
+                    kq[g].x[0] = f0.x; kq[g].x[1] = f0.y;
+                    kq[g].x[2] = f1.x; kq[g].x[3] = f1.y;
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < NTC; ++c) {
+                    const int jl = 2 * c + km_c_hi;
+                    T_A a;
+                    ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
+                    const uint2 u0 = sq[(0 * NTC + c) * WARP_SIZE + lane];
+                    const uint2 u1 = sq[(1 * NTC + c) * WARP_SIZE + lane];
+                    T_B b0, b1;
+                    b0.x[0] = u32_as_h2(u0.x); b0.x[1] = u32_as_h2(u0.y);
+                    b1.x[0] = u32_as_h2(u1.x); b1.x[1] = u32_as_h2(u1.y);
+                    mma(kq[0], a, b0);
+                    mma(kq[1], a, b1);
+                }
             }
             T_B P[NG];
 #pragma unroll
@@ -414,13 +441,32 @@ static __global__ void flash_attn_ext_f16_gqa16(
                 return;
             }
             T_C kq[NG];
+            if constexpr (KQ_F16) {
+                T_CH kq_h[NG];
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
-                const int jl = 2 * c + km_c_hi;
-                T_A a;
-                ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
-                mma(kq[0], a, q_reg[0][c]);
-                mma(kq[1], a, q_reg[1][c]);
+                for (int c = 0; c < NTC; ++c) {
+                    const int jl = 2 * c + km_c_hi;
+                    T_A a;
+                    ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
+                    mma(kq_h[0], a, q_reg[0][c]);
+                    mma(kq_h[1], a, q_reg[1][c]);
+                }
+#pragma unroll
+                for (int g = 0; g < NG; ++g) {
+                    const float2 f0 = __half22float2(kq_h[g].x[0]);
+                    const float2 f1 = __half22float2(kq_h[g].x[1]);
+                    kq[g].x[0] = f0.x; kq[g].x[1] = f0.y;
+                    kq[g].x[2] = f1.x; kq[g].x[3] = f1.y;
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < NTC; ++c) {
+                    const int jl = 2 * c + km_c_hi;
+                    T_A a;
+                    ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
+                    mma(kq[0], a, q_reg[0][c]);
+                    mma(kq[1], a, q_reg[1][c]);
+                }
             }
             T_B P[NG];
 #pragma unroll
@@ -460,23 +506,52 @@ static __global__ void flash_attn_ext_f16_gqa16(
                     T_C kq[NG];
                     const float * Qf0 = reinterpret_cast<const float *>(Qb_tail);
                     const float * Qf1 = reinterpret_cast<const float *>(Qb_tail + (size_t) (8 * nb02));
+                    if constexpr (KQ_F16) {
+                        T_CH kq_h[NG];
 #pragma unroll
-                    for (int c = 0; c < NTC; ++c) {
-                        const int jl = 2 * c + km_c_hi;
-                        T_A a;
-                        ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
-                        const int ch = 16 * c + 2 * (lane & 3);
-                        const float2 f00 = __ldg(reinterpret_cast<const float2 *>(Qf0 + ch));
-                        const float2 f01 = __ldg(reinterpret_cast<const float2 *>(Qf0 + ch + 8));
-                        const float2 f10 = __ldg(reinterpret_cast<const float2 *>(Qf1 + ch));
-                        const float2 f11 = __ldg(reinterpret_cast<const float2 *>(Qf1 + ch + 8));
-                        T_B b0, b1;
-                        b0.x[0] = __floats2half2_rn(f00.x * scale_l2, f00.y * scale_l2);
-                        b0.x[1] = __floats2half2_rn(f01.x * scale_l2, f01.y * scale_l2);
-                        b1.x[0] = __floats2half2_rn(f10.x * scale_l2, f10.y * scale_l2);
-                        b1.x[1] = __floats2half2_rn(f11.x * scale_l2, f11.y * scale_l2);
-                        mma(kq[0], a, b0);
-                        mma(kq[1], a, b1);
+                        for (int c = 0; c < NTC; ++c) {
+                            const int jl = 2 * c + km_c_hi;
+                            T_A a;
+                            ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
+                            const int ch = 16 * c + 2 * (lane & 3);
+                            const float2 f00 = __ldg(reinterpret_cast<const float2 *>(Qf0 + ch));
+                            const float2 f01 = __ldg(reinterpret_cast<const float2 *>(Qf0 + ch + 8));
+                            const float2 f10 = __ldg(reinterpret_cast<const float2 *>(Qf1 + ch));
+                            const float2 f11 = __ldg(reinterpret_cast<const float2 *>(Qf1 + ch + 8));
+                            T_B b0, b1;
+                            b0.x[0] = __floats2half2_rn(f00.x * scale_l2, f00.y * scale_l2);
+                            b0.x[1] = __floats2half2_rn(f01.x * scale_l2, f01.y * scale_l2);
+                            b1.x[0] = __floats2half2_rn(f10.x * scale_l2, f10.y * scale_l2);
+                            b1.x[1] = __floats2half2_rn(f11.x * scale_l2, f11.y * scale_l2);
+                            mma(kq_h[0], a, b0);
+                            mma(kq_h[1], a, b1);
+                        }
+#pragma unroll
+                        for (int g = 0; g < NG; ++g) {
+                            const float2 f0 = __half22float2(kq_h[g].x[0]);
+                            const float2 f1 = __half22float2(kq_h[g].x[1]);
+                            kq[g].x[0] = f0.x; kq[g].x[1] = f0.y;
+                            kq[g].x[2] = f1.x; kq[g].x[3] = f1.y;
+                        }
+                    } else {
+#pragma unroll
+                        for (int c = 0; c < NTC; ++c) {
+                            const int jl = 2 * c + km_c_hi;
+                            T_A a;
+                            ldmatrix_x4(a, st_k_s + (uint32_t) (km_r * ROW_BYTES + 16 * (jl ^ (km_r & 7))));
+                            const int ch = 16 * c + 2 * (lane & 3);
+                            const float2 f00 = __ldg(reinterpret_cast<const float2 *>(Qf0 + ch));
+                            const float2 f01 = __ldg(reinterpret_cast<const float2 *>(Qf0 + ch + 8));
+                            const float2 f10 = __ldg(reinterpret_cast<const float2 *>(Qf1 + ch));
+                            const float2 f11 = __ldg(reinterpret_cast<const float2 *>(Qf1 + ch + 8));
+                            T_B b0, b1;
+                            b0.x[0] = __floats2half2_rn(f00.x * scale_l2, f00.y * scale_l2);
+                            b0.x[1] = __floats2half2_rn(f01.x * scale_l2, f01.y * scale_l2);
+                            b1.x[0] = __floats2half2_rn(f10.x * scale_l2, f10.y * scale_l2);
+                            b1.x[1] = __floats2half2_rn(f11.x * scale_l2, f11.y * scale_l2);
+                            mma(kq[0], a, b0);
+                            mma(kq[1], a, b1);
+                        }
                     }
                     T_B P[NG];
 #pragma unroll
@@ -558,9 +633,9 @@ static __global__ void flash_attn_ext_f16_gqa16(
 #endif
 }
 
-template <int NW, int NR, int NSTAGE, bool MASK_PACKED>
+template <int NW, int NR, int NSTAGE, bool MASK_PACKED, bool KQ_F16>
 static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    fattn_kernel_t kernel = flash_attn_ext_f16_gqa16<NW, NR, NSTAGE, MASK_PACKED>;
+    fattn_kernel_t kernel = flash_attn_ext_f16_gqa16<NW, NR, NSTAGE, MASK_PACKED, KQ_F16>;
     const int id = ggml_cuda_get_device();
     static bool init[GGML_CUDA_MAX_DEVICES] = {false};
     if (!init[id]) {
@@ -576,8 +651,8 @@ static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(kernel)));
         int ctas = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, WARP_SIZE * NW, smem_b));
-        GGML_LOG_WARN("FA F16-GQA16 ENGAGED: NW=%d NR=%d nstage=%d packed=%d smem=%zu B -> %d CTA/SM (regs %d, local %zu B)\n",
-            NW, NR, NSTAGE, (int) MASK_PACKED, smem_b, ctas, attr.numRegs, attr.localSizeBytes);
+        GGML_LOG_WARN("FA F16-GQA16 ENGAGED: NW=%d NR=%d nstage=%d packed=%d kq_f16=%d smem=%zu B -> %d CTA/SM (regs %d, local %zu B)\n",
+            NW, NR, NSTAGE, (int) MASK_PACKED, (int) KQ_F16, smem_b, ctas, attr.numRegs, attr.localSizeBytes);
     }
     launch_fattn<D, NW * NR, 16>(
         ctx, dst, kernel, NW, smem_b, STRIP_ROWS,
@@ -585,11 +660,19 @@ static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 template <int NW, int NR, int NSTAGE>
-static void launch_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mask_packed) {
-    if (mask_packed) {
-        launch_one<NW, NR, NSTAGE, true>(ctx, dst);
+static void launch_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mask_packed, const bool kq_f16) {
+    if (kq_f16) {
+        if (mask_packed) {
+            launch_one<NW, NR, NSTAGE, true,  true>(ctx, dst);
+        } else {
+            launch_one<NW, NR, NSTAGE, false, true>(ctx, dst);
+        }
     } else {
-        launch_one<NW, NR, NSTAGE, false>(ctx, dst);
+        if (mask_packed) {
+            launch_one<NW, NR, NSTAGE, true,  false>(ctx, dst);
+        } else {
+            launch_one<NW, NR, NSTAGE, false, false>(ctx, dst);
+        }
     }
 }
 
@@ -679,30 +762,46 @@ bool ggml_cuda_fattn_f16_gqa16_try(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (dst->ne[3] != 1 || dst->ne[2] != n_q) {
         return reject_once("dst_shape");
     }
+    static const bool kq_f16 = [] {
+        const char * e = getenv("GGML_CUDA_FA_F16_GQA16_KQ_F32");
+        return !(e && *e && atoi(e) != 0);
+    }();
     const size_t smpbo = ggml_cuda_info().devices[ctx.device].smpbo;
     if (n_q <= 8) {
+        if (fattn_f16_gqa16::shared_bytes(8, 1, 4) <= smpbo) {
+            fattn_f16_gqa16::launch_dispatch<8, 1, 4>(ctx, dst, mask_packed, kq_f16);
+            return true;
+        }
         if (fattn_f16_gqa16::shared_bytes(8, 1, 3) > smpbo) return false;
-        fattn_f16_gqa16::launch_dispatch<8, 1, 3>(ctx, dst, mask_packed);
+        fattn_f16_gqa16::launch_dispatch<8, 1, 3>(ctx, dst, mask_packed, kq_f16);
         return true;
     }
     if (n_q <= 12) {
+        if (fattn_f16_gqa16::shared_bytes(12, 1, 4) <= smpbo) {
+            fattn_f16_gqa16::launch_dispatch<12, 1, 4>(ctx, dst, mask_packed, kq_f16);
+            return true;
+        }
         if (fattn_f16_gqa16::shared_bytes(12, 1, 3) > smpbo) return false;
-        fattn_f16_gqa16::launch_dispatch<12, 1, 3>(ctx, dst, mask_packed);
+        fattn_f16_gqa16::launch_dispatch<12, 1, 3>(ctx, dst, mask_packed, kq_f16);
         return true;
     }
     if (n_q <= 16) {
+        if (fattn_f16_gqa16::shared_bytes(16, 1, 4) <= smpbo) {
+            fattn_f16_gqa16::launch_dispatch<16, 1, 4>(ctx, dst, mask_packed, kq_f16);
+            return true;
+        }
         if (fattn_f16_gqa16::shared_bytes(16, 1, 3) > smpbo) return false;
-        fattn_f16_gqa16::launch_dispatch<16, 1, 3>(ctx, dst, mask_packed);
+        fattn_f16_gqa16::launch_dispatch<16, 1, 3>(ctx, dst, mask_packed, kq_f16);
         return true;
     }
     if (n_q <= 24) {
         if (fattn_f16_gqa16::shared_bytes(12, 2, 3) > smpbo) return false;
-        fattn_f16_gqa16::launch_dispatch<12, 2, 3>(ctx, dst, mask_packed);
+        fattn_f16_gqa16::launch_dispatch<12, 2, 3>(ctx, dst, mask_packed, kq_f16);
         return true;
     }
     if (fattn_f16_gqa16::shared_bytes(8, 4, 3) > smpbo) {
         return false;
     }
-    fattn_f16_gqa16::launch_dispatch<8, 4, 3>(ctx, dst, mask_packed);
+    fattn_f16_gqa16::launch_dispatch<8, 4, 3>(ctx, dst, mask_packed, kq_f16);
     return true;
 }
