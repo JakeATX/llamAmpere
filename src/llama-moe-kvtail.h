@@ -182,12 +182,69 @@ struct llama_moe_kvtail {
         out = counts(lo);
     }
 
+    // before the resume of a suspended cache (a whole-cache loan to a prompt): the give-back skips a suspended cache, so
+    // the KV may have mapped records on the VRAM the tail slots had, and the resume maps every live slot again. When the
+    // live slots no longer fit `free`, the live counts that map at most `free - margin` (as far as the floor allows), so
+    // the resume maps what is left instead of failing on the whole. Returns false (`out` = live) when they fit, or when
+    // nothing can be retired.
+    bool plan_resume_fit(size_t free, size_t margin, std::vector<int32_t> & out) const {
+        out = live();
+        if (!armed()) {
+            return false;
+        }
+        const size_t now = mapped(out);
+        if (now <= free) {
+            return false;
+        }
+        const size_t avail = free > margin ? free - margin : 0;
+        plan_drop(now - avail, out);
+        return out != live();
+    }
+
     void set_live(const std::vector<int32_t> & live) {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             groups[ig].n_live = std::min(groups[ig].n_slots, std::max(groups[ig].n_floor, live[ig]));
         }
     }
 };
+
+// whether a grown cache loan is still grown after the resume fit retired tail slots: the slots above the boot size are
+// the tail, so a fit that reached the floor leaves no more than the boot size live, and the loan must not be handled as
+// grown afterwards. A loan that was not grown stays not grown.
+static inline bool llama_moe_kvtail_still_grown(bool grown, size_t live_bytes, size_t boot_bytes) {
+    return grown && live_bytes > boot_bytes;
+}
+
+struct llama_moe_kvtail_fit_result {
+    bool   over    = false; // the live slots did not fit the free VRAM: the fit ran
+    size_t live    = 0;     // bytes the live slots took before the fit
+    size_t free    = 0;     // the free VRAM it was measured against
+    size_t retired = 0;     // bytes the resume maps less
+};
+
+// the step before the resume of a suspended cache (prompt_buffers_resize): the give-back skips a suspended cache, so a
+// long prompt may have mapped KV records on the VRAM the tail slots had. When the tail is armed, the loan was the whole
+// cache (not partial) and the live slots no longer fit the free VRAM, retire tail slots down to free - margin
+// (kvtail_fit_suspended), and update the loan's grown state from the size left (`grown`, published by the caller as
+// ink_loan_grown). Otherwise nothing changes. C is llama_moe_cache (or a test stand-in); free_fn reads the free VRAM, only
+// when the fit can apply.
+template <typename C, typename F>
+static inline llama_moe_kvtail_fit_result llama_moe_kvtail_fit_before_resume(C & cache, F && free_fn, size_t margin,
+        size_t boot_bytes, bool & grown) {
+    llama_moe_kvtail_fit_result res;
+    if (!cache.kvtail_armed() || !cache.suspended() || cache.partial()) {
+        return res;
+    }
+    res.free = free_fn();
+    res.live = cache.kvtail_live_bytes();
+    if (res.live <= res.free) {
+        return res;
+    }
+    res.over    = true;
+    res.retired = cache.kvtail_fit_suspended(res.free, margin);
+    grown       = llama_moe_kvtail_still_grown(grown, cache.size(), boot_bytes);
+    return res;
+}
 
 // The slot list operations of a give-back / take-again, on the cache's LRU (moe_cache_lru in llama-moe-cache.cpp; a
 // template so the CPU test can run them on a stand-in). L has: prev, next, head[], tail[], list_of (per slot, -1 while
