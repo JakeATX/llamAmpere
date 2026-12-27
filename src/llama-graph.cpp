@@ -189,7 +189,10 @@ static bool llm_graph_kqpos_want(const llama_kv_cache_context * mctx, const llam
     if (llm_graph_n_kv_rows(mctx, cparams, false, &ubatch) != 0) {
         return false;
     }
-    return llm_graph_kqpos_tree_on() || !mctx->tree1seq_live(&ubatch);
+    if (mctx->tree1seq_live(&ubatch)) {
+        return llm_graph_kqpos_tree_on() && ubatch.n_seqs_unq <= 1;
+    }
+    return true;
 }
 
 static ggml_tensor * build_attn_inp_kq_mask(
@@ -6512,7 +6515,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_tensor * fa_node = nullptr;
         if (rag_split) {
             GGML_ASSERT(lsa_fa_sel == nullptr && lsa_spec_sel == nullptr);
-            GGML_ASSERT(!tree_mask); // TREE1SEQ refuses multi-stream caches; the per-stream nodes carry no tree flag
             ggml_tensor * out = nullptr;
             ggml_tensor * lse_all = nullptr;
             for (int64_t s = 0; s < n_stream; ++s) {
@@ -6531,6 +6533,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_flash_attn_ext_set_sinks(c, sinks);
                 ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
                 ggml_prec_set_acc(c, GGML_PREC_F32);
+                if (tree_mask) {
+                    ggml_flash_attn_ext_set_mask_arbitrary(c);
+                }
                 if (lsa_lse_req) {
                     ggml_tensor * lse_s = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q_s->ne[2], nr, 1);
                     ggml_format_name(lse_s, "lsa_lse-%d-s%d", il, (int) s);

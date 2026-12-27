@@ -669,6 +669,10 @@ public:
     void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
     void tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch);
     bool tree1seq_has_any() const { return !tree1.empty(); }
+    uint32_t tree1seq_armed_cols() const;
+    llama_batch_allocr::seq_compat_fn tree1seq_mix_compat(
+            const llama_batch_allocr & balloc, uint32_t n_ubatch, std::vector<uint32_t> & seq_n,
+            const llama_batch_allocr::seq_compat_fn & prev = nullptr) const;
     void tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch);
     void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
     void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
@@ -1274,7 +1278,8 @@ private:
         std::vector<int32_t>  col_ub;          // ubatch row of each column
         std::vector<const llama_pos *> col_ubpos; // the ubatch of each column (its pos array)
         std::vector<uint32_t> col_cell;        // cell of each column
-        uint32_t              cell0       = 0;  // cell of column 0; column c is cell cell0 + c
+        uint32_t              strm        = 0;  // stream owning seq (seq_to_stream[seq])
+        uint32_t              cell0       = 0;  // cell of column 0; column c is cell cell0 + c (SJ-KVaRN)
         llama_pos             pos0        = -1; // position of column 0
         llama_pos             batch_pos0  = -1; // column 0 position validated in tree1seq_check_batch
         uint32_t              batch_n_pre = 0;  // non-tree rows of seq before the tree in this batch
@@ -1290,7 +1295,7 @@ private:
     // CUDA backends with queued on-stream tree compaction (synced before host state reads/writes or buffer clears)
     mutable std::vector<ggml_backend_t> tree1_async_backends;
     void tree1seq_async_sync() const;
-    void tree1seq_compact_rows(llama_context * lctx, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
+    void tree1seq_compact_rows(llama_context * lctx, uint32_t strm, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
     bool first_fit = false;
     bool swa_dryrun_keep = false;
 
