@@ -569,6 +569,8 @@ LLAMA_API size_t llama_model_total_expert_bytes(const struct llama_model * model
 LLAMA_API bool   llama_model_is_nano(const struct llama_model * model);
 LLAMA_API bool   llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams);
 LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx);
+// bytes of open SJ-KVaRN rows in an exact checkpoint taken after an ubatch of n_new more cells (0: another cache)
+LLAMA_API size_t llama_sj_kvarn_open_bytes(struct llama_context * ctx, llama_seq_id seq_id, uint32_t n_new);
 LLAMA_API bool   llama_nano_b1_mu_enabled(void);
 LLAMA_API int64_t llama_nano_b1_mu_min_tokens(void);
 LLAMA_API bool   llama_nano_b1_mu_yield_writers(void);

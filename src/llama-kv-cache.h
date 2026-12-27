@@ -562,6 +562,8 @@ public:
     bool      sj_kvarn_can_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     uint32_t get_sj_kvarn_visible_end() const { return sj_kvarn_st[0].N; }
     uint32_t get_sj_kvarn_capacity() const { return sj_kvarn_cap; }
+    // bytes of open rows in an exact checkpoint of this sequence that is taken when an ubatch of n_new more cells has run
+    size_t get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const;
     // [#197] position grid of the seal schedule (0 = off): the splitter must not let a ubatch cross a grid line
     uint32_t get_sj_kvarn_pos_grid() const { return sj_kvarn_grid; }
     // [#197] ubatch split grid (full grid mode only, 0 otherwise)

@@ -12960,6 +12960,22 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
 //   per layer: K rows [max(B, sink), n), V rows [max(B, sink), n) (ring order),
 //   trailer: u32 B, u32 n, u32 magic "SJCE"
 //
+size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    const uint32_t pos0 = v_cells[strm].used_max_p1();
+    uint32_t B = 0;
+    bool     draining = false;
+    sj_kvarn_step_seal(sj_kvarn_st[strm].B, sj_kvarn_st[strm].draining, pos0, n_new, B, draining); // as apply_ubatch will
+    size_t row = 0;
+    for (const auto & layer : layers) {
+        row += layer.k->nb[1] + layer.v->nb[1];
+    }
+    return row*std::min(pos0 + n_new - std::min(pos0 + n_new, std::max(B, sj_kvarn.sink)), sj_kvarn_cap);
+}
+
 void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id) const {
     GGML_ASSERT(sj_kvarn.enabled());
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {

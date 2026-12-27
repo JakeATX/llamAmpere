@@ -1532,6 +1532,8 @@ struct server_slot {
     // while the GPU runs the batch before it. Opt-in (port, default off): LLAMA_CKPT_PREFAULT_NEXT=1.
     size_t ckpt_size_last = 0;
     size_t ckpt_size_prev = 0;
+    size_t ckpt_size_plain = 0; // the last one without open SJ-KVaRN rows
+    bool   ckpt_pf_sized   = false; // the pending buffer was sized for the checkpoint that takes it, not guessed
     std::future<std::vector<uint8_t>> ckpt_pf_next;
 
     // the size the next checkpoint likely needs: the last one plus its last growth (early ones grow with the window)
@@ -1546,7 +1548,8 @@ struct server_slot {
     }
 
     // list_full: the next checkpoint erases an old one, whose buffer becomes the spare
-    void ckpt_prefault_start(bool list_full) {
+    // exact: the size the checkpoint at the end of this batch needs, if known
+    void ckpt_prefault_start(bool list_full, size_t exact = 0) {
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_PREFAULT_NEXT");
             if (e != nullptr && e[0] != '\0') {
@@ -1554,7 +1557,7 @@ struct server_slot {
             }
             return !ggml_defaults_legacy();
         }();
-        const size_t need = ckpt_size_next();
+        const size_t need = exact > 0 ? exact : ckpt_size_next();
         if (!on || list_full || need == 0 || need > (1ull << 31) || ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
             return;
         }
@@ -1565,6 +1568,7 @@ struct server_slot {
         const size_t size = need + need / 64;
         try {
             ckpt_pf_next = std::async(std::launch::async, [size] { std::vector<uint8_t> buf; common_buf_resize(buf, size); return buf; });
+            ckpt_pf_sized = exact > 0;
         } catch (const std::system_error &) {
             // no helper thread: update_tgt allocates as before
         }
@@ -1573,13 +1577,15 @@ struct server_slot {
     // before a checkpoint: a prefaulted buffer becomes the spare unless the spare already fits
     bool ckpt_prefault_take(size_t * pf_bytes = nullptr, int64_t * pf_wait_us = nullptr) {
         const size_t need = ckpt_size_next();
-        if (!ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
+        const bool sized = ckpt_pf_sized;
+        if (!ckpt_pf_next.valid() || (!sized && ckpt_fits(ckpt_spare, need))) {
             return false;
         }
+        ckpt_pf_sized = false;
         const int64_t t0 = ggml_time_us();
         try {
             std::vector<uint8_t> buf = ckpt_pf_next.get();
-            if (ckpt_fits(buf, need) || ckpt_spare.empty()) {
+            if (sized || ckpt_fits(buf, need) || ckpt_spare.empty()) {
                 if (pf_bytes) {
                     *pf_bytes = buf.size();
                 }
@@ -9878,6 +9884,39 @@ private:
         return unset && params_base.n_parallel == 1 && ckpt_msg_on();
     }
 
+    // [SJEND] Recurrent state under SJ-KVaRN: the checkpoints near the prompt end snap down to the seal grid, so a
+    // follow-up reads up to a ubatch and more again. LLAMA_CKPT_SJ_END (default on; 0 or LLAMA_DEFAULTS=legacy = off):
+    // one exact checkpoint near the end, of a cold prompt too. LLAMA_CKPT_SJ_ONE (the same): when the last user message
+    // starts at most ckpt_sj_near tokens before the end, its checkpoint is the only one of the turn, the one at the
+    // reply's start is left out; an exact checkpoint copies the open rows of the cache to the host.
+    static constexpr int64_t ckpt_sj_near = 64;
+
+    // a cold prompt pays for it before its first token (the end of the prompt becomes a batch of its own): only from
+    // LLAMA_CKPT_SJ_END_MIN tokens on (default 16384), at any length where a layer-major prompt over experts in host
+    // memory makes reading again slow
+    int64_t ckpt_sj_end_min() const {
+        static const int64_t v = [] {
+            const char * e = getenv("LLAMA_CKPT_SJ_END_MIN");
+            return e && *e ? std::max<int64_t>(0, atoll(e)) : (int64_t) -1;
+        }();
+        return v >= 0 ? v : ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt) ? 0 : 16384;
+    }
+
+    static bool ckpt_sj_switch(const char * name) {
+        const char * e = getenv(name);
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
+    }
+
+    static bool ckpt_sj_end_on() {
+        static const bool on = ckpt_sj_switch("LLAMA_CKPT_SJ_END");
+        return on;
+    }
+
+    static bool ckpt_sj_one_on() {
+        static const bool on = ckpt_sj_switch("LLAMA_CKPT_SJ_ONE");
+        return on;
+    }
+
     static int64_t ckpt_msg_min() {
         static const int64_t v = [] {
             const char * e = getenv("LLAMA_CKPT_MSG_MIN");
@@ -10466,6 +10505,9 @@ private:
         }
         slot.ckpt_size_prev = slot.ckpt_size_last;
         slot.ckpt_size_last = cur.data_tgt.size();
+        if (!(flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)) {
+            slot.ckpt_size_plain = slot.ckpt_size_last;
+        }
         if (ckpt_needs_dft()) {
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint
             // (LLAMA_CKPT_DFT_KV=1) keeps the whole cache as before
@@ -13781,6 +13823,38 @@ private:
                         }
                     }
 
+                    // [SJEND] the exact checkpoint near the end: at the start of the last user message or of the reply
+                    // when that is at most ckpt_sj_near tokens before the end, else 4 tokens before the end. None if
+                    // another one covers those tokens: a tail rung of this prompt (none on a cold one, see [CKMSG1]), or
+                    // one the slot already has
+                    int64_t sj_end_spot = -1;
+                    if (do_checkpoint && sj_align && eval_cache_end == 0 && !slot.task->params.warm &&
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+                        const auto near_end = [&](int64_t q) { return q > 0 && q < n_task && n_task - q <= ckpt_sj_near; };
+                        if (ckpt_sj_one_on() && ckpt_msg_last_asst > ckpt_msg_last_user && near_end(ckpt_msg_last_user)) {
+                            ckpt_msg_last_asst = -1;
+                        }
+                        const int64_t last_asst_pos = spans.last_assistant_message_pos();
+                        const int64_t spot = near_end(last_user_pos) ? (int64_t) last_user_pos : near_end(last_asst_pos) ? last_asst_pos :
+                            n_task - std::min<int64_t>(n_batch, 4);
+                        bool covered = !ckpt_sj_end_on() || sj_exact || spot < std::max(ckpt_msg_min(), ckpt_call0) ||
+                                (slot.stats.n_prompt_cached == 0 && n_task < ckpt_sj_end_min());
+                        for (int64_t off : ckpt_tail_offsets()) {
+                            covered = covered || (ckpt_msg && off <= ckpt_sj_near && n_task - off >= ckpt_call0);
+                        }
+                        for (const auto & cp : slot.prompt.checkpoints) {
+                            covered = covered || (!cp.empty() && cp.n_tokens <= spot && spot - cp.n_tokens <= ckpt_sj_near);
+                        }
+                        if (!covered) {
+                            sj_end_spot = spot;
+                            static std::atomic<bool> sjend_logged{false};
+                            if (!sjend_logged.exchange(true)) {
+                                SRV_INF("[SJEND] exact SJ-KVaRN checkpoint near the prompt end (first: %" PRId64 " of %" PRId64 " tokens; "
+                                        "LLAMA_CKPT_SJ_END=0 = off)\n", spot, n_task);
+                            }
+                        }
+                    }
+
                     // [CKPLAN] the targets of this prompt read (position, kind), sorted, one per position; kind 0 sys-pin,
                     // 1 last-user, 2 last-asst, 3 msg, 4 step. A target T is taken at the batch start S when S <= T < the
                     // batch end, and the batch is ended at a ubatch boundary b when b <= T < b + n_ubatch, so the
@@ -13934,6 +14008,10 @@ private:
                         if (ckpt_tail_spot(pos)) {
                             out_force_exact = ckpt_msg_sj_exact; // [CKREPLY] exact under SJ-KVaRN: no grid snap
                             return "tail";
+                        }
+                        if (pos == sj_end_spot) { // [SJEND]
+                            out_force_exact = true;
+                            return "end";
                         }
                         const bool exact_spot = sj_align && sj_exact_spot(pos);
                         if (sj_align && !exact_spot && sj_kvarn_ckpt_floor((llama_pos) pos) != pos) {
@@ -14151,6 +14229,9 @@ private:
                                 }
                             }
                         } else {
+                            if (do_checkpoint && slot.prompt.n_tokens() == sj_end_spot) { // [SJEND]
+                                break;
+                            }
                             if (do_checkpoint && sj_align) {
                                 const int64_t pos = slot.prompt.n_tokens();
                                 const bool periodic_unaligned = (ckpt_call0 % n_ubatch) != 0 &&
@@ -14354,6 +14435,8 @@ private:
                                 }
                             }
                         }
+                    } else if (n_tokens_start == sj_end_spot) { // [SJEND]
+                        ckpt_force_sj_exact = true;
                     } else if (sj_align && sj_exact_spot(n_tokens_start)) {
                         // [#240] exact spot (seal state + open rows in the checkpoint)
                     } else if (sj_align) {
@@ -14440,7 +14523,10 @@ private:
                         slot.ckpt_prefault_end(false);
                     } else if (ckpt_possible && slot.prompt.n_tokens() < slot.task->n_tokens()) {
                         // fork: a later batch of this prompt may start at a checkpoint; fault its buffer in meanwhile
-                        slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints);
+                        // [SJEND] the open rows make the one at the prompt end much larger than the grid ones before it
+                        const size_t exact = slot.ckpt_size_plain > 0 && slot.prompt.n_tokens() == sj_end_spot
+                                ? slot.ckpt_size_plain + llama_sj_kvarn_open_bytes(ctx_tgt, slot.id, (uint32_t) n_tokens_cur) : 0;
+                        slot.ckpt_prefault_start(slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints, exact);
                     }
                     if (nano_mu_b1_cand && n_tokens_prev == 0 && n_tokens_cur > 0) {
                         nano_mu_b1_solo_slot     = slot.id;

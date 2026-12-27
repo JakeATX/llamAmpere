@@ -226,6 +226,9 @@ keep 4,096-token prompt chunks at or below this context; unset = off), `GGML_CUD
 multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_QSA_CLOCK_FAST` (faster sparse-attention cache bookkeeping kernel; default
 off). On by default for Qwen4-35B-A3B from v0.8.3: `GGML_CUDA_Q4P_MU_LID_FAST` (faster multi-user indexer kernel; it sums
 in a different order, so outputs can differ at rounding level only; `=0` turns it off), `GGML_CUDA_NVFP4_DQ8` (NVFP4 dequantize with 8 blocks per GPU thread group; default off),
+`LLAMA_CKPT_SJ_END` and `LLAMA_CKPT_SJ_ONE` (models with recurrent state on an SJ-KVaRN cache: one exact checkpoint near the end
+of every prompt (of a cold one from `LLAMA_CKPT_SJ_END_MIN` tokens on, default 16384) and only one per chat turn when the last
+message is short; default on, `=0` turns each off),
 `LLAMA_CKPT_REPLY` (also save a checkpoint at the end of each prompt; default off), `LLAMA_CKPT_TAIL` with
 `LLAMA_CKPT_TAIL_TOKENS` (extra checkpoints near the prompt end, every 64 tokens by default; default off),
 `LLAMA_MTP_MIXED_KVONLY` (MTP drafter computes only the cache for catch-up rows; default off),
