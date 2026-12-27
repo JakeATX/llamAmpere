@@ -55,15 +55,20 @@ static double amp_mtn_bytes(const ggml_type type) {
 }
 
 // Packed Q4_K weights (g15-q4u-s4.cuh): the prompt kernels of Q4_K run on a copy that is unpacked for every batch, 59 us per 30 million weights on an RTX 3090.
-// GGML_CUDA_AMP_MTN_PACKED = rows from which on they are read as they are here (33 is the smallest that gains), 0 = the copy, the default until its KL rows are in
+// GGML_CUDA_AMP_MTN_PACKED = rows from which on they are read as they are here (default 33, the smallest that gains), 0 or LLAMA_DEFAULTS=legacy = the copy
 static constexpr double AMP_MTN_PACKED_BYTES = (double) G15_Q4U_BLK_BYTES/G15_Q4U_GROUP_K, AMP_MTN_UNPACK_US = 2.0; // per million weights
 
-static bool amp_mtn_packed_can(const int device, const ggml_tensor * w, const int64_t n) {
+int ggml_cuda_amp_mtn_packed_rows() {
     static const int least = [] {
         const char * e = getenv("GGML_CUDA_AMP_MTN_PACKED");
-        const int v = e && *e ? atoi(e) : 0;
+        const int v = e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 33;
         return v <= 0 ? INT_MAX : std::max(v, AMP_MTN_MIN);
     }();
+    return least;
+}
+
+static bool amp_mtn_packed_can(const int device, const ggml_tensor * w, const int64_t n) {
+    const int least = ggml_cuda_amp_mtn_packed_rows();
     const int cc = ggml_cuda_info().devices[device].cc;
     return (amp_mtn_mode() & 4) && n >= least && n <= amp_mtn::ITEMS*AMP_MTN_COLS && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890 &&
         w->type == GGML_TYPE_Q4_K && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] >= amp_mtn::ROWS && w->ne[1] <= (1 << 20) && w->ne[1] % G15_Q4U_TILE_ROWS == 0 &&

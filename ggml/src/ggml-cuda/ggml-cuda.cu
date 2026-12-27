@@ -22868,12 +22868,8 @@ static bool ggml_cuda_amp_sj_shows(const ggml_tensor * t, const ggml_tensor * of
 
 // Packed Q4_K weights (g15-q4u-s4.cuh) that amp-mtn.cu reads as they are, or whose Q4_K copy the MMQ kernels read: both take a ready 8-bit activation
 static bool ggml_cuda_packed_reads_act(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_MTN_PACKED");
-        return e != nullptr && atoi(e) > 0;
-    }();
     const ggml_tensor * w = mm->src[0];
-    return on && w->type == GGML_TYPE_Q4_K && (ggml_cuda_amp_mtn_packed(ctx.device, w, mm->ne[1]) || g15_q4u_s4_prompt_copy(w, mm->ne[1]));
+    return ggml_cuda_amp_mtn_packed_rows() < INT_MAX && w->type == GGML_TYPE_Q4_K && (ggml_cuda_amp_mtn_packed(ctx.device, w, mm->ne[1]) || g15_q4u_s4_prompt_copy(w, mm->ne[1]));
 }
 
 // The kernels behind ggml_cuda_mul_mat_q, which look for the 8-bit activation of a prompt before they make one, take this mat-mul
