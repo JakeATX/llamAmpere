@@ -9763,7 +9763,24 @@ private:
 
     bool ckpt_needs_dft() const {
         static const bool force = [] { const char * s = getenv("LLAMA_CKPT_DFT_KV"); return s && s[0] == '1'; }();
-        return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed());
+        return ctx_dft != nullptr && (force || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || dft_windowed() || dft_swa());
+    }
+
+    // LLAMA_CKPT_DFT_SWA=1 (off until measured): a drafter whose layers have a sliding window keeps little more than the
+    // window (DFlash2 of Glimmer: 2,048 positions in 2,560 cells), and a longer reply writes over it. Back at an earlier
+    // position the next reply was then drafted without that context: fewer accepted tokens a round until it had filled again.
+    // With the switch a checkpoint holds the drafter's window as well. Filling it any other way would mean running the target
+    // over those positions again: the drafter's rows are made from the target's hidden states
+    bool dft_swa() const {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_DFT_SWA");
+            return e != nullptr && atoi(e) != 0 && !ggml_defaults_legacy();
+        }();
+        if (!on || ctx_dft == nullptr || params_base.swa_full) {
+            return false;
+        }
+        const int32_t n = llama_model_n_swa(llama_get_model(ctx_dft));
+        return n > 0 && (uint32_t) n < llama_n_ctx_seq(ctx_dft);
     }
 
     // the MTP drafter KV is a ring (--spec-draft-window), or the DSpark drafter's full-attention KV is (DSPARKWIN,
