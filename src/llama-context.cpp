@@ -24162,6 +24162,12 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
             params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
             params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
         }
+        if (params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 && !ggml_defaults_legacy() && !llama_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING") &&
+                llama_model_attn_k_bias(model)) {
+            LLAMA_LOG_WARN("%s: SJ-KVaRN staging type tq6_0 loses far too much on a model with a bias on K (attn_k.bias; Qwen2.5-7B at 32K: KLD 0.137, "
+                    "0.0014 with q8_0): q8_0 is used instead. LLAMA_SJKVARN_Q8_STAGING=0 keeps tq6_0\n", __func__);
+            params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+        }
         if (params.sj_kvarn_staging_type != GGML_TYPE_F16 && params.sj_kvarn_staging_type != GGML_TYPE_Q8_0 && params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
             LLAMA_LOG_ERROR("%s: SJ-KVaRN staging type must be f16, q8_0 or tq6_0\n", __func__);
             return nullptr;
@@ -24330,13 +24336,6 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     if (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 || params.type_k == GGML_TYPE_TURBO4_0 ||
             params.type_k == GGML_TYPE_TQ5_0 || params.type_k == GGML_TYPE_TQ6_0) {
         const bool k_bias = llama_model_attn_k_bias(model);
-        // LLAMA_SJKVARN_Q8_STAGING=0 or LLAMA_DEFAULTS=legacy asks for these rows: a warning, as before
-        if (k_bias && params.sj_kvarn_bits_k > 0 && !ggml_defaults_legacy() && !llama_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING")) {
-            LLAMA_LOG_ERROR("%s: SJ-KVaRN staging type %s on a model with a bias on K (attn_k.bias) loses far too much "
-                    "(Qwen2.5-7B at 32K: KLD 0.137, 0.0014 with q8_0). Use --sjkvarn-staging-type q8_0, the default, or f16\n",
-                    __func__, ggml_type_name(params.type_k));
-            return nullptr;
-        }
         if (k_bias) {
             LLAMA_LOG_WARN("%s: K cache type %s on a model with a bias on K (attn_k.bias): expect a large loss of accuracy "
                     "(measured on Qwen2.5-7B: KLD +0.22 with tq6_0 and more with fewer bits, +0.001 to +0.002 with q8_0). "

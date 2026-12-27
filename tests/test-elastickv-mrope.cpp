@@ -120,7 +120,7 @@ static llama_context * make_sj_ctx(llama_model * model, uint32_t n_ctx, uint32_t
     cp.sj_kvarn_bits_k      = 4;
     cp.sj_kvarn_bits_v      = 4;
     cp.sj_kvarn_body_type   = GGML_TYPE_F32;
-    cp.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+    cp.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
     cp.sj_kvarn_sink_type   = GGML_TYPE_F16;
     cp.sj_kvarn_sink        = 128;
     cp.sj_kvarn_tail        = 256;
