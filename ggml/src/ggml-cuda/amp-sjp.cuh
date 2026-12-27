@@ -50,7 +50,7 @@ int  ggml_cuda_amp_sjp_fuse();
 // records (amp-sj-many.cuh) does not take them. That one takes up to 128 query rows per KV head: 128 rows, 8 KV heads, RTX 3090 Ti, 227 us at 31K cells against 245 of the
 // prompt attention that gets its keys out of the records (GGML_CUDA_AMP_FA_REC), 658 against 619 at 98K; with fewer rows it is ahead at both
 static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) {
-    if (T >= 128 || T <= 8 || !ggml_cuda_amp_fa_few_takes(T, gqa)) {
+    if (T >= 128 || T <= 8 || !ggml_cuda_amp_fa_few_takes(T, gqa, INT64_MAX)) {
         return T >= 128;
     }
     return !ggml_cuda_amp_sj_many_pairs() || T*gqa > 128;

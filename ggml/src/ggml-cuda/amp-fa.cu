@@ -196,7 +196,7 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
         const char * e = getenv("GGML_CUDA_AMP_FA_PART_MIB"); // pool memory for the partial sums of rows that are split by keys
         return (int64_t) (e && atoi(e) > 0 ? atoi(e) : 32) << 20;
     }();
-    const int few = a.q_scale == nullptr && ggml_cuda_amp_fa_few() > 0 && (a.n_q < 96 || sums <= 1) ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
+    const int few = a.q_scale == nullptr && ggml_cuda_amp_fa_few(a.n_kv) > 0 && (a.n_q < 96 || sums <= 1) ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
     int tiles = heads;
     if (few > 0) {
         a.few_rows  = few;
@@ -323,7 +323,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
         }
     }
     const int64_t D = Q->ne[0], T = Q->ne[1], H = Q->ne[2], ns = Q->ne[3], Hkv = K->ne[2], n_kv = rec ? rec->n_kv : K->ne[1];
-    if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || Hkv < 1 || H % Hkv != 0 || (T < 96 && !ggml_cuda_amp_fa_few_takes(T, H/Hkv)) || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
+    if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || Hkv < 1 || H % Hkv != 0 || (T < 96 && !ggml_cuda_amp_fa_few_takes(T, H/Hkv, n_kv)) || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
             V->ne[1] != K->ne[1] || (rec && (sj == nullptr || ns != 1 || Hkv % 2 != 0)) || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0]*(bits ? 32 : 1) < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
             M->ne[3] != ns || M->nb[0] != (bits ? sizeof(uint32_t) : sizeof(half)) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
             dst->nb[0] != sizeof(float) || dst->ne[0] != D || dst->ne[1] != H || dst->ne[2] != T) {

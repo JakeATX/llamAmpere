@@ -20,10 +20,10 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
 // Needs GGML_CUDA_AMP_SJP_FUSE
 bool ggml_cuda_amp_fa_rec_on(int device, int64_t T);
 
-// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, default 9, 0 = 96. The tiles of 128
-// rows then hold the tokens of all these heads one head after the other (amp-fa-few.cu), so that they are full and K and V are read as many times less.
+// Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, default 9, in caches of up to 8,192 cells
+// (sliding windows) 4, 0 = 96. The tiles of 128 rows then hold the tokens of all these heads one head after the other (amp-fa-few.cu), so that they are full and K and V are read as many times less.
 constexpr int64_t GGML_CUDA_AMP_FA_PACKED = 512; // tokens, more fill tiles of their own
-int ggml_cuda_amp_fa_few();
+int ggml_cuda_amp_fa_few(int64_t n_kv);
 // Rows of one head (tokens rounded up to 8 or 16) for a batch of T tokens, 0: every head begins a tile
 static inline int ggml_cuda_amp_fa_few_rows(const int64_t T, const int64_t gqa) {
     if (T > GGML_CUDA_AMP_FA_PACKED || gqa < 2) {
@@ -34,8 +34,8 @@ static inline int ggml_cuda_amp_fa_few_rows(const int64_t T, const int64_t gqa) 
     return tiles(per) < gqa*((T + 127)/128) && 5*gqa*T >= 2*tiles(per)*128 ? (int) per : 0; // at least 40% of the rows are tokens
 }
 // batches of less than 96 tokens that are worth it
-static inline bool ggml_cuda_amp_fa_few_takes(const int64_t T, const int64_t gqa) {
-    const int from = ggml_cuda_amp_fa_few();
+static inline bool ggml_cuda_amp_fa_few_takes(const int64_t T, const int64_t gqa, const int64_t n_kv) {
+    const int from = ggml_cuda_amp_fa_few(n_kv);
     return from > 0 && T >= from && (T > 64 || ggml_cuda_amp_fa_few_rows(T, gqa) > 0);
 }
 

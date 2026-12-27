@@ -8,13 +8,13 @@
 
 using namespace amp_fa;
 
-int ggml_cuda_amp_fa_few() {
-    static const int from = [] {
+int ggml_cuda_amp_fa_few(const int64_t n_kv) {
+    static const int set = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_FEW");
-        const int n = e && *e ? atoi(e) : 9;
-        return n > 0 && !ggml_defaults_legacy() ? std::max(n, 4) : 0;
+        const int n = e && *e ? atoi(e) : -1;
+        return ggml_defaults_legacy() ? 0 : n > 0 ? std::max(n, 4) : n;
     }();
-    return g_cuda_amp_held ? 0 : from;
+    return g_cuda_amp_held ? 0 : set >= 0 ? set : n_kv <= 8192 ? 4 : 9;
 }
 
 template <int D, int SUMS, bool SJ, int FEW>
