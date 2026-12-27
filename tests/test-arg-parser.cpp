@@ -2437,15 +2437,23 @@ static void test(void) {
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_model_params, LLAMA_EXAMPLE_SERVER));
         assert(common_speculative_apply_family_default(draft_model_params.speculative, "qwen35", 1) == nullptr);
         assert(draft_model_params.speculative.types == types_none);
-        // nemochonk <= 12 GB auto-disables built-in MTP unless explicitly requested; >= 16 GB stays ON
+        // nemochonk: 8 GB auto-disables built-in MTP; 10-12 GB keep it ON via Compact Partial MoE Drafter
+        // (LLAMA_COMPACT_MOE_DRAFTER=0 restores the <= 12 GB skip); >= 16 GB stays ON
         unsetenv("LLAMA_DEFAULTS");
         unsetenv("LLAMA_ARG_SPEC_TYPE");
+        unsetenv("LLAMA_COMPACT_MOE_DRAFTER");
         argv = {"binary_name", "-m", "model_file.gguf"};
         common_params nemo_auto;
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), nemo_auto, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 8192));
+        for (size_t mib : { size_t(10240), size_t(11900), size_t(12288), size_t(13312) }) {
+            assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, mib));
+        }
+        setenv("LLAMA_COMPACT_MOE_DRAFTER", "0", 1);
         for (size_t mib : { size_t(8192), size_t(10240), size_t(11900), size_t(12288), size_t(13312) }) {
             assert(common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, mib));
         }
+        unsetenv("LLAMA_COMPACT_MOE_DRAFTER");
         assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 0));     // CPU-only
         assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 16384)); // 16 GB
         assert(!common_speculative_family_default_skip_small_gpu(nemo_auto.speculative, "nemochonk", 1, 24576)); // 24 GB

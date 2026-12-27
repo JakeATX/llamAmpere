@@ -99,3 +99,7 @@ void common_speculative_resolve_copy(common_params & params, bool log = true);
 
 // true when the arch table single-slot file drafter (e.g. nanbeige DFlash 2) would load at one slot for this run
 bool common_speculative_file_default_will_load(const common_params & params, const std::string & arch);
+
+// Plan Compact Partial MoE Drafter placement & VRAM cache budget from GGUF header metadata (no tensor allocation).
+// Works generically for both built-in MoE MTP drafters and external -md MoE drafters on 10-12 GB cards.
+bool common_speculative_plan_compact_moe(common_params & params);

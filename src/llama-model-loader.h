@@ -105,6 +105,7 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    uint8_t compact_draft_moe_mode = 0; // 0 = off, 1 = built-in MTP routed experts to host RAM, 2 = all routed experts to host RAM (-md drafter)
     bool use_moe_arena = false;
     uint32_t moe_arena_layers = 0;
     uint32_t n_phys_trunk_layers = UINT32_MAX;
@@ -121,6 +122,9 @@ struct llama_model_loader {
     // stored on CUDA as Q4_0, quantized from the file type at load; the GGUF and the trunk are unchanged
     bool mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const;
     std::set<const ggml_tensor *> mtp_q4_tensors;
+    // Compact partial MoE drafter: drafter routed-expert tensors re-quantized to Q2_K at load (in-VRAM or host-tiered).
+    bool compact_draft_q2_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta, bool is_mtp_layer) const;
+    std::set<const ggml_tensor *> compact_draft_q2_tensors;
     std::set<const ggml_tensor *> arena_tensors;
     // fork (PINHOST): host expert tensors read into the model's one direct buffer, not into a mapping or a CPU buffer
     std::set<const ggml_tensor *> ink_host_tensors;
@@ -202,15 +206,19 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy tensors and compact drafter host experts need dedicated contexts (avoiding mmap 4 KiB page overlap with trunk ONEGRAPH)
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
         bool source_mapped = false;
+        bool compact_draft_private = false;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
+            if (lhs.compact_draft_private != rhs.compact_draft_private) {
+                return lhs.compact_draft_private < rhs.compact_draft_private;
+            }
             if (lhs.source_mapped != rhs.source_mapped) {
                 return lhs.source_mapped < rhs.source_mapped;
             }
@@ -247,7 +255,8 @@ struct llama_model_loader {
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        uint8_t compact_draft_moe_mode = 0);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type

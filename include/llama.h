@@ -403,6 +403,7 @@ extern "C" {
         bool sjkv_heads_veto; // fork (SJKVG4): the caller found a setting the default head-split SJ-KVaRN attention cannot
                               // serve (-nkvo, SJ edge layers, WUSH, a drafter off the -sm tensor cards): keep it replicated
         bool moe_cache_expected; // fork (NANODEF): the caller says the VRAM expert cache will be built for this load (default false = unknown); appended, offsets of the fields above unchanged
+        uint8_t compact_draft_moe_mode; // 0 = off, 1/2 = MTP/ext host-tiered, 3/4 = MTP/ext in-VRAM Q2_K, 5/6 = MTP/ext host-tiered Q2_K
     };
 
     struct llama_sampler_seq_config {
@@ -558,6 +559,12 @@ extern "C" {
         // True when --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS was explicitly set by the caller
         // (distinguishes explicit GPU-only --kv-gpu-tokens 0 from implicit default clearing).
         bool kv_gpu_tokens_explicit;
+
+        // Compact partial MoE drafter: bounded hot-expert GPU cache budget in bytes (0 = off).
+        // When compact_draft_moe_mtp_only is true, scopes the cache to built-in MTP layers (il >= n_layer());
+        // otherwise caches all host-resident MoE layers of an external -md draft model.
+        size_t compact_draft_moe_cache_bytes;
+        bool   compact_draft_moe_mtp_only;
 
         // Draft contexts: LSA (LLAMA_LSA_*) never runs on this context's KV cache and its LSA checks are skipped, so a
         // target-only LSA setup (e.g. LLAMA_LSA_RESIDENT) does not refuse a plain drafter cache. DFlash/DSpark/EAGLE3

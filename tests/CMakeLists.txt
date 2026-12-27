@@ -279,6 +279,7 @@ llama_build_and_test(test-moe-kvtail.cpp) # [ING-S1] LLAMA_MOE_KVTAIL tail-slot 
 llama_build_and_test(test-moe-copy-dense.cpp) # [GS12] dense penalty table for expert copy coalescing: parser, run planner, byte equality (pure, no model)
 llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped-up KV loan plan (pure, no model)
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
+llama_build_and_test(test-compact-draft-moe.cpp) # Compact Partial MoE Drafter planner & headroom clamp (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
 llama_build_and_test(test-kv-dryrun-purge.cpp) # INKKV shared SWA staging: the prepare() dry run restores purged cells (pure, no model)
 llama_build_and_test(test-moe-host-pin-plan.cpp ../src/llama-moe-host-pin-plan.cpp) # [PINHOST-PARTIAL] RAM floor, WDDM guard, layer planner, rollback (pure, no model)

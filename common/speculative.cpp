@@ -10165,6 +10165,9 @@ common_speculative_init_result::common_speculative_init_result(
     }
 
     auto mparams = common_model_params_to_llama(params);
+    if (params.speculative.draft.compact_moe && has_draft) {
+        mparams.compact_draft_moe_mode = params.speculative.draft.compact_moe_load_mode;
+    }
     // fork (SJKVG4): the Gemma 4 assistant reads the main model's SJ-KVaRN cache in place (SJMTP), so under -sm tensor its
     // attention must be laid out like the main model's: replicated when the main attention is replicated, split by the
     // same KV heads when it is head-split. Before this its Q was split by heads over a replicated cache, so each card
@@ -10181,6 +10184,10 @@ common_speculative_init_result::common_speculative_init_result(
         mparams.sjkv_heads_veto = true;
     }
     auto cparams = common_context_params_to_llama(params);
+    if (params.speculative.draft.compact_moe) {
+        cparams.compact_draft_moe_cache_bytes = (size_t) params.speculative.draft.compact_moe_cache_mib << 20;
+        cparams.compact_draft_moe_mtp_only    = !has_draft;
+    }
     if (params.speculative.draft.dflash2_tune && std::getenv("LLAMA_DSPINE_PIPE") == nullptr) {
         cparams.dspine_pipe_mode = 1;
     }

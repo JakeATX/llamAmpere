@@ -32,6 +32,13 @@ struct llama_moe_cache_vram_view {
     std::vector<int32_t> slot_of_expert; // [n_expert]: [0, n_slots) if VRAM-resident, else -1
 };
 
+// Layer selection scope for llama_moe_cache (isolates trunk MoE layers from built-in MTP drafter MoE layers).
+enum llama_moe_cache_layer_scope {
+    LLAMA_MOE_CACHE_SCOPE_ALL        = 0, // cache all host-expert layers (standalone model or external -md drafter)
+    LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY = 1, // target context on a model with built-in MTP: only il < n_layer()
+    LLAMA_MOE_CACHE_SCOPE_MTP_ONLY   = 2, // built-in MTP draft context: only il >= n_layer()
+};
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
@@ -41,7 +48,8 @@ public:
     // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
     // dev_budgets: optional per-device byte budgets (overrides total `size` splitting when non-empty; LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still win)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
-                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {}, bool kv_lend_banks = false);
+                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {}, bool kv_lend_banks = false,
+                    llama_moe_cache_layer_scope scope = LLAMA_MOE_CACHE_SCOPE_ALL, bool compact_drafter = false);
     ~llama_moe_cache();
 #ifdef LLAMA_MOE_CACHE_TEST
     static LLAMA_API bool test_rejected_resize();
@@ -103,6 +111,8 @@ public:
     bool    snapshot_vram_experts(const ggml_tensor * w_up, const ggml_tensor * w_down, llama_moe_cache_vram_view & out) const;
 
     size_t allocated_bytes() const;
+    size_t total_slots() const;
+    size_t total_host_experts() const;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // fork (INKSTREAM): free the device banks for a prompt that streams its experts (returns the bytes freed); the slot
@@ -232,6 +242,7 @@ public:
     // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
+    bool          is_compact_drafter() const;
     int32_t       cache_prior_protect_top() const;
     bool          cache_prior_code_dyn_enabled() const;
     int32_t       cache_prior_protect_top_high() const;
@@ -265,7 +276,9 @@ private:
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 
 // fork (INKSMALL2): host expert bytes the MoE cache could hold (looped layers once); 0 = nothing to cache
-size_t llama_moe_cache_host_expert_bytes(const llama_model & model);
+size_t llama_moe_cache_host_expert_bytes(const llama_model & model, llama_moe_cache_layer_scope scope = LLAMA_MOE_CACHE_SCOPE_ALL);
+// Bytes of a single routed expert (sum of projections) in the first host-resident MoE layer matching scope; 0 if none.
+size_t llama_moe_cache_single_expert_bytes(const llama_model & model, llama_moe_cache_layer_scope scope = LLAMA_MOE_CACHE_SCOPE_ALL);
 
 // Per-device host expert bytes for multi-GPU MoE cache auto-sizing (shared/looped tensors counted once by data pointer).
 // Resolves both monolithic MoE layers and static 2-bucket hot/cold split layers independently per bucket; skips EXL3-NT
