@@ -1598,6 +1598,49 @@ struct server_slot {
         }
         SLT_INF(*this, "[SJLAZY] %" PRId64 " rows copied out of the ring for %zu checkpoints, %d dropped (%s), %.1f ms\n", n_rows,
                 todo.size() - n_gone, n_gone, n_add < 0 ? "leaving the slot" : "ring wraps", (ggml_time_us() - t0)/1000.0);
+        ckpt_rows_limit();
+    }
+
+    // host memory of the checkpoints and of the rows copied for them, rows that several of them need counted once
+    size_t ckpt_bytes() const {
+        std::unordered_set<const common_sj_rows *> seen;
+        size_t n = 0;
+        for (const auto & c : prompt.checkpoints) {
+            n += c.data_tgt.size() + c.data_dft.size() + c.data_spec.size();
+            for (const auto & r : c.sj_rows) {
+                n += seen.insert(r.get()).second ? r->data.size() : 0;
+            }
+        }
+        return n;
+    }
+
+    // [SJLAZY] the checkpoints and the copied rows together stay within what --ctx-checkpoints of them took without rows
+    // (LLAMA_CKPT_SJ_MIB: another limit, 0 = none). Beyond it the oldest checkpoints with copied rows are dropped, then the oldest
+    // others, never the one at the end of the system prompt nor the newest two
+    void ckpt_rows_limit() {
+        static const int64_t mib = [] { const char * e = getenv("LLAMA_CKPT_SJ_MIB"); return e && *e ? (int64_t) atoll(e) : (int64_t) -1; }();
+        const size_t limit = mib >= 0 ? (size_t) mib << 20 : (size_t) std::max(n_ckpt_max, 0) * ckpt_size_plain;
+        auto & cps = prompt.checkpoints;
+        size_t total = ckpt_bytes();
+        if (limit == 0 || total <= limit || cps.size() <= 2) {
+            return;
+        }
+        llama_state_seq_flush(ctx_tgt); // no copy lands in a buffer that is gone
+        int n_gone = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (auto it = cps.begin(); total > limit && it != cps.end() && std::distance(it, cps.end()) > 2; ) {
+                if (it->pinned || (pass == 0 && it->sj_rows.empty())) {
+                    ++it;
+                    continue;
+                }
+                ckpt_recycle(*it);
+                it = cps.erase(it);
+                total = ckpt_bytes();
+                n_gone++;
+            }
+        }
+        SLT_INF(*this, "[SJLAZY] %d checkpoints dropped, the oldest first: %zu left with %.0f MiB, limit %.0f MiB (LLAMA_CKPT_SJ_MIB)\n",
+                n_gone, cps.size(), total/1048576.0, limit/1048576.0);
     }
 
     // [SJLAZY] before the checkpoint is loaded: the rows it took along go back into the ring
@@ -1622,6 +1665,7 @@ struct server_slot {
     size_t ckpt_size_last = 0;
     size_t ckpt_size_prev = 0;
     size_t ckpt_size_plain = 0; // the last one without open SJ-KVaRN rows
+    int32_t n_ckpt_max     = 0; // --ctx-checkpoints
     bool   ckpt_pf_sized   = false; // the pending buffer was sized for the checkpoint that takes it, not guessed
     std::future<std::vector<uint8_t>> ckpt_pf_next;
 
@@ -6157,6 +6201,7 @@ private:
 
             slot.id          = i;
             slot.loop_passes = loop_passes_default;
+            slot.n_ckpt_max  = params_base.n_ctx_checkpoints;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
@@ -10731,6 +10776,9 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, %.2f ms%s)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, (ggml_time_us() - t_ckpt_us) / 1000.0, reused ? ", reused buffer" : "");
+        if (ckpt_sj_lazy_on()) {
+            slot.ckpt_rows_limit();
+        }
     }
 
     // --warm-prefill: release every slot that is running a background warm task. The tokens
