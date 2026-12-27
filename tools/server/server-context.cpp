@@ -13692,6 +13692,12 @@ private:
                     const bool sj_align = params_base.sj_kvarn_bits_k > 0 || params_base.speculative.draft.sj_kvarn;
                     const int64_t n_task = slot.task->n_tokens();
                     const bool sj_exact = sj_exact_ckpt_for_prompt(n_task, n_ubatch);
+                    // [SJLAZY] an exact checkpoint that leaves its rows on the card costs about what one of an F16 cache
+                    // does, so they go where F16 puts them. Not where a layer-major prompt streams experts: there every
+                    // batch end costs a pass over them, and the checkpoints inside a call need the grid
+                    const bool sj_plan = sj_align && !sj_exact && params_base.sj_kvarn_bits_k > 0 && ckpt_sj_lazy_on() &&
+                            !llama_context_nano_b1_eligible(ctx_tgt) &&
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
                     const bool ckpt_mtp_ranges = common_speculative_supports_process_range(spec.get());
                     // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
@@ -13898,13 +13904,14 @@ private:
                     if (do_checkpoint && sj_align && eval_cache_end == 0 && !slot.task->params.warm &&
                             (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
                         const auto near_end = [&](int64_t q) { return q > 0 && q < n_task && n_task - q <= ckpt_sj_near; };
-                        if (ckpt_sj_one_on() && ckpt_msg_last_asst > ckpt_msg_last_user && near_end(ckpt_msg_last_user)) {
+                        if (!sj_plan && ckpt_sj_one_on() && ckpt_msg_last_asst > ckpt_msg_last_user && near_end(ckpt_msg_last_user)) {
                             ckpt_msg_last_asst = -1;
                         }
                         const int64_t last_asst_pos = spans.last_assistant_message_pos();
-                        const int64_t spot = near_end(last_user_pos) ? (int64_t) last_user_pos : near_end(last_asst_pos) ? last_asst_pos :
+                        const int64_t spot = sj_plan ? n_task - std::min<int64_t>(n_batch, 4) :
+                            near_end(last_user_pos) ? (int64_t) last_user_pos : near_end(last_asst_pos) ? last_asst_pos :
                             n_task - std::min<int64_t>(n_batch, 4);
-                        bool covered = !ckpt_sj_end_on() || sj_exact || spot < std::max(ckpt_msg_min(), ckpt_call0) ||
+                        bool covered = !ckpt_sj_end_on() || sj_exact || (sj_plan && ckpt_msg) || spot < std::max(ckpt_msg_min(), ckpt_call0) ||
                                 (slot.stats.n_prompt_cached == 0 && n_task < ckpt_sj_end_min());
                         for (int64_t off : ckpt_tail_offsets()) {
                             covered = covered || (ckpt_msg && off <= ckpt_sj_near && n_task - off >= ckpt_call0);
@@ -13925,8 +13932,9 @@ private:
                     // [CKPLAN] the targets of this prompt read (position, kind), sorted, one per position; kind 0 sys-pin,
                     // 1 last-user, 2 last-asst, 3 msg, 4 step. A target T is taken at the batch start S when S <= T < the
                     // batch end, and the batch is ended at a ubatch boundary b when b <= T < b + n_ubatch, so the
-                    // checkpoint lands on the ubatch boundary at or before T. SJ-KVaRN keeps the per-position rules.
-                    const bool ckpt_plan = ckpt_msg && !sj_align && ckpt_plan_on() && eval_cache_end == 0; // eval-cache builder: old rules
+                    // checkpoint lands on the ubatch boundary at or before T. SJ-KVaRN keeps the per-position rules, unless
+                    // its checkpoints are cheap (sj_plan): exact ones off the seal grid, plain ones on it.
+                    const bool ckpt_plan = ckpt_msg && (!sj_align || sj_plan) && ckpt_plan_on() && eval_cache_end == 0; // eval-cache builder: old rules
                     std::vector<std::pair<int64_t, int>> ckpt_plan_targets;
                     if (do_checkpoint && ckpt_plan) {
                         auto add_target = [&](int64_t p, int kind) {
@@ -14018,6 +14026,9 @@ private:
                     auto ckpt_msg_is_end_spot = [&](int64_t pos) -> bool {
                         if (pos <= 0 || pos >= n_task) {
                             return false;
+                        }
+                        if (ckpt_plan && sj_plan) {
+                            return pos + std::min<int64_t>(n_batch, 4) == n_task;
                         }
                         if (sj_align) {
                             if (sj_exact_spot(pos)) {
@@ -14256,7 +14267,7 @@ private:
                                 const bool is_tail = ckpt_tail_spot(pos);
                                 const bool end_or_tail = ckpt_msg_is_end_spot(pos) || is_tail;
                                 const bool in_call_end_ub = !is_tail && ckpt_in_call_end_ub(pos);
-                                const bool ckpt_plan_in_call_ok = model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
+                                const bool ckpt_plan_in_call_ok = !sj_align && model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
                                 if (in_call_end_ub) {
                                     const int end_kind = ckpt_plan_hit(pos, std::min<int64_t>(pos + n_ubatch, n_task));
                                     batch.ckpt_spots.push_back((llama_pos) pos);
@@ -14455,7 +14466,7 @@ private:
                             // [CKPLAN] a target inside this batch is taken at its start (the batch was ended at the
                             // ubatch boundary before any later target; when in-call checkpoints are active, only the
                             // first ubatch belongs to n_tokens_start while later ubatch targets capture inside decode)
-                            const int64_t plan_hi = ckpt_min_tail >= 0
+                            const int64_t plan_hi = ckpt_min_tail >= 0 && !sj_align
                                     ? std::min<int64_t>(slot.prompt.n_tokens(), n_tokens_start + n_ubatch)
                                     : slot.prompt.n_tokens();
                             const int kind = n_tokens_start > 0 ? ckpt_plan_hit(n_tokens_start, plan_hi) : -1;
@@ -14473,6 +14484,10 @@ private:
                                 ckpt_msg_reason = "end";
                             }
                             do_checkpoint = ckpt_msg_reason != nullptr;
+                            if (sj_align) {
+                                ckpt_force_sj_exact = sj_kvarn_ckpt_floor((llama_pos) n_tokens_start) != n_tokens_start;
+                                ckpt_exact          = ckpt_force_sj_exact;
+                            }
                         } else if (do_checkpoint) {
                             ckpt_msg_reason = ckpt_msg_classify(n_tokens_start, ckpt_msg_last_existing, ckpt_msg_last_msg_existing,
                                     /*include_near_end=*/ true, ckpt_msg_pinned, ckpt_msg_branch, ckpt_force_sj_exact);
