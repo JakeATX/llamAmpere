@@ -5,6 +5,7 @@
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inksjd128.h"
+#include "kv-tier-buf.cuh"
 #include "q8p.cuh"
 
 #include <algorithm>
@@ -213,7 +214,10 @@ static bool amp_sj_user_fits(const ggml_backend_cuda_context & ctx, const ggml_c
     if (al % 16 != 0 || al_kv % (q8 ? 8 : 16) != 0 || (uintptr_t) m->data % 4 != 0) {
         return false; // the low bits of body mark records that live elsewhere
     }
-    for (const ggml_tensor * t : { q, k, v, m, body, desc, (const ggml_tensor *) run.dst }) {
+    if (ggml_cuda_kv_tier_direct_device(body) != ctx.device) {
+        return false;
+    }
+    for (const ggml_tensor * t : { q, k, v, m, desc, (const ggml_tensor *) run.dst }) {
         const ggml_tensor * base = t->view_src ? t->view_src : t;
         if (ggml_cuda_q8p_buffer_device(base->buffer) != ctx.device) {
             return false;

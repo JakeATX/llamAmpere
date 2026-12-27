@@ -5,6 +5,8 @@
 #include "win-vram.h"
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
+#include "ggml-defaults.h"
+#include "q8p.cuh"
 
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -2832,6 +2834,25 @@ bool ggml_cuda_kv_tier_buft_is_tiered(ggml_backend_buffer_type_t buft) {
 
 bool ggml_cuda_kv_tier_is_tensor(const ggml_tensor * tensor) {
     return kv_tier_entry(tensor) != nullptr;
+}
+
+int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body) {
+    while (body != nullptr && body->view_src) {
+        body = body->view_src;
+    }
+    if (body == nullptr || body->buffer == nullptr) {
+        return -1;
+    }
+    const kv_tier_tensor * e = kv_tier_entry(body);
+    if (e == nullptr) {
+        return ggml_cuda_q8p_buffer_device(body->buffer);
+    }
+    static const bool on = [] {
+        const char * s = getenv("GGML_CUDA_AMP_SJ_TIER");
+        return s != nullptr && atoi(s) != 0 && !ggml_defaults_legacy();
+    }();
+    const auto * b = static_cast<const kv_tier_buffer *>(body->buffer->context);
+    return on && b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM && !e->use_device_map ? b->device : -1;
 }
 
 bool ggml_cuda_kv_tier_is_active_strip(const ggml_tensor * body) {
@@ -6068,6 +6089,12 @@ ggml_backend_buffer_type_t ggml_backend_cuda_kv_tier_buffer_type(ggml_backend_de
 bool ggml_cuda_kv_tier_is_buft(ggml_backend_buffer_type_t) { return false; }
 bool ggml_cuda_kv_tier_buft_is_tiered(ggml_backend_buffer_type_t) { return false; }
 bool ggml_cuda_kv_tier_is_tensor(const ggml_tensor *) { return false; }
+int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body) {
+    while (body != nullptr && body->view_src) {
+        body = body->view_src;
+    }
+    return body != nullptr && body->buffer != nullptr ? ggml_cuda_q8p_buffer_device(body->buffer) : -1;
+}
 bool ggml_cuda_kv_tier_is_active_strip(const ggml_tensor *) { return false; }
 const char * ggml_cuda_kv_tier_body(const ggml_tensor * body) { return body ? static_cast<const char *>(body->data) : nullptr; }
 uint8_t * ggml_cuda_kv_tier_seal_output(const ggml_tensor * dst) { return dst ? static_cast<uint8_t *>(dst->data) : nullptr; }
