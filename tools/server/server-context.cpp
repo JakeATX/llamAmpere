@@ -1534,6 +1534,8 @@ struct server_slot {
 
     // target data of the last erased context checkpoint, reused by the next one (see update_tgt), freed on release
     std::vector<uint8_t> ckpt_spare;
+    std::vector<uint8_t> ckpt_spare_dft; // the same for the drafter's window
+    bool ckpt_dft_window = false;        // checkpoints of this slot take that window along (LLAMA_CKPT_DFT_SWA)
 
     // [CKPTASYNC] copies into checkpoints that are still running land now
     void ckpt_flush() const {
@@ -1546,6 +1548,12 @@ struct server_slot {
             auto spare = c.data_tgt.take_unique();
             if (!spare.empty()) {
                 ckpt_spare = std::move(spare);
+            }
+        }
+        if (ckpt_dft_window && c.data_dft.size() > ckpt_spare_dft.size()) {
+            auto spare = c.data_dft.take_unique();
+            if (!spare.empty()) {
+                ckpt_spare_dft = std::move(spare);
             }
         }
     }
@@ -3127,6 +3135,7 @@ struct server_slot {
             if (!server_ckpt_prefault_turn() || !ckpt_fits(ckpt_spare, ckpt_size_next())) {
                 ckpt_spare = {};
             }
+            ckpt_spare_dft = {};
             if (!server_ckpt_prefault_turn()) {
                 ckpt_prefault_end(false);
             }
@@ -10754,6 +10763,7 @@ private:
         }
         if (ckpt_takes_dft()) {
             if (!ckpt_needs_dft()) {
+                slot.ckpt_dft_window = true;
                 // the window leaves the checkpoint that is no longer among the newest, its buffer goes to this one
                 static const size_t n_keep = [] { const char * e = getenv("LLAMA_CKPT_DFT_KEEP"); return (size_t) std::max(1, e ? atoi(e) : 4); }();
                 size_t i = 0;
@@ -10765,6 +10775,10 @@ private:
                             cur.data_dft = std::move(spare);
                         }
                     }
+                }
+                if (cur.data_dft.empty() && !slot.ckpt_spare_dft.empty()) {
+                    cur.data_dft = std::move(slot.ckpt_spare_dft);
+                    slot.ckpt_spare_dft = {};
                 }
             }
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint

@@ -22299,7 +22299,8 @@ void llama_context::ckpt_async_finish() {
 
 size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     gdn_fold_wait(); // [FOLDAHEAD]
-    if (!sched || pipe_inject_pending || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+    // (a pending injection waits on this card's stream for the target's rows: copies queued after it read the finished cache)
+    if (!sched || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
             (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         return 0;
     }
