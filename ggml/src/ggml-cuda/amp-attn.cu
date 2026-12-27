@@ -95,6 +95,16 @@ void ggml_cuda_amp_attn_take(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
+// A block has 8 query rows. KV heads with 9 to 16 query heads count as two that read the same K and V (GGML_CUDA_AMP_ATTN_ROWS=16; default 8: the generic
+// kernel for those)
+static int amp_attn_kv_shift(const int64_t r) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_ATTN_ROWS");
+        return e && *e && atoi(e) >= 16 && !ggml_cuda_amp_dec_old();
+    }();
+    return on && r > 8 && r <= 16 && r % 2 == 0 ? 1 : 0;
+}
+
 static int amp_attn_blocks(const int64_t heads) {
     return (int) std::min<int64_t>(std::max<int64_t>((40 + heads/2)/heads, 1), AMP_ATTN_BLOCKS);
 }
@@ -109,7 +119,7 @@ ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx,
             V->nb[2] != head) {
         return {};
     }
-    const int     blocks = amp_attn_blocks(K->ne[2]);
+    const int     blocks = amp_attn_blocks(K->ne[2] << amp_attn_kv_shift(dst->src[0]->ne[2]/K->ne[2]));
     const int64_t part   = K->ne[1]/16/blocks*16; // cells
     const size_t  seg    = std::min<size_t>(bytes/2/blocks, part*cell)/128;
     if (seg == 0) {
@@ -156,8 +166,9 @@ bool ggml_cuda_amp_attn_fits(const int device, const ggml_tensor * dst) {
     if (q8 && !amp_attn_q8_on()) {
         return false;
     }
+    const int     sh = amp_attn_kv_shift(H/Hkv);
     if (((D != 64 || q8) && D != 128) || K->ne[0] != D || V->ne[0] != D || Q->ne[1] != 1 || S < 1 || S > 16 || K->ne[3] != S || V->ne[3] != S || V->ne[2] != Hkv ||
-            V->ne[1] != n_kv || H % Hkv != 0 || H/Hkv < 2 || H/Hkv > 8 || S*Hkv > AMP_ATTN_MAX_HKV || n_kv % 16 != 0 || n_kv < 256 || n_kv > (1 << 24) ||
+            V->ne[1] != n_kv || H % Hkv != 0 || H/Hkv < 2 || H/Hkv > 8 << sh || (S*Hkv << sh) > AMP_ATTN_MAX_HKV || n_kv % 16 != 0 || n_kv < 256 || n_kv > (1 << 24) ||
             M->ne[0] < n_kv || M->ne[2] != 1 || M->ne[3] != S || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != ggml_type_size(K->type) ||
             V->nb[0] != ggml_type_size(V->type) || !ggml_is_contiguous(dst)) {
         return false;
@@ -221,8 +232,9 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.mask_stride = M->nb[3]/sizeof(half);
     a.dst  = (float *) dst->data;
     a.n_kv = (int) n_kv;
-    a.hkv  = (int) Hkv;
-    a.r    = (int) (H/Hkv);
+    a.kv_shift = amp_attn_kv_shift(H/Hkv);
+    a.hkv  = (int) Hkv << a.kv_shift;
+    a.r    = (int) (H/a.hkv);
     a.scale = scale;
     a.sinks = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
     if (qn.q) {
@@ -230,7 +242,7 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         a.q_eps = qn.eps;
     }
     // About 40 blocks of 8 warps keep the memory busy; fewer partial results make the merge short
-    const int64_t heads = S*Hkv;
+    const int64_t heads = S*a.hkv;
     a.blocks = amp_attn_blocks(heads);
     if (pre.dst == dst) {
         a.pf = pre.pf;
@@ -253,10 +265,14 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     } else {
         amp_attn_launch<amp_cache_f16, 128>(a, S, a.act ? next.fmt : GGML_CUDA_AMP_FMT_NONE, ctx.stream());
     }
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT, logged16 = ATOMIC_FLAG_INIT;
+    if (a.kv_shift && !logged16.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_ATTN] 9 to 16 query heads per KV head go to the one-launch decode attention in two halves (%d x %d, %d cells, %d stream(s)); GGML_CUDA_AMP_ATTN_ROWS=8 turns it off\n",
+                (int) Hkv, (int) (H/Hkv), (int) n_kv, (int) S);
+    }
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_ATTN] one-launch tensor-core decode attention (head size %d, %d x %d query heads, %d cells, %d stream(s), %s cache); GGML_CUDA_AMP_ATTN=0 turns it off\n",
-                (int) D, (int) Hkv, a.r, (int) n_kv, (int) S, ggml_type_name(K->type));
+                (int) D, (int) Hkv, (int) (H/Hkv), (int) n_kv, (int) S, ggml_type_name(K->type));
     }
     return true;
 }

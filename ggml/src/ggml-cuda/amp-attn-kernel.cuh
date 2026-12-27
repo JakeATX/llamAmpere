@@ -32,6 +32,7 @@ struct amp_attn_args {
     float2 *      part_ms;             // [streams*Hkv][blocks][8]: maximum, sum
     uint32_t *    count;               // [streams*Hkv]
     int           n_kv, hkv, r, blocks;
+    int           kv_shift;            // amp-attn.cu: 1 = two of the hkv heads after each other read the same K and V
     float         scale;
     const float * q_sq;                // the queries still miss 1/rms: sums of squares, [H][D/2]; one stream. Or nullptr
     float         q_eps;
@@ -486,8 +487,8 @@ static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
         qa[s][1] = amp_h2u(qx[s].z*scale, qx[s].w*scale);
     }
 
-    const char * kh = a.k + st*a.nbks + (size_t) hk*a.nbk2;
-    const char * vh = a.v + st*a.nbvs + (size_t) hk*a.nbv2;
+    const char * kh = a.k + st*a.nbks + (size_t) (hk >> a.kv_shift)*a.nbk2;
+    const char * vh = a.v + st*a.nbvs + (size_t) (hk >> a.kv_shift)*a.nbv2;
     const half * mh = a.mask + st*a.mask_stride;
     float o[C::NO][2] = {}; // query g, columns 2q and 2q + 1 of product i
     float mx  = -INFINITY;
