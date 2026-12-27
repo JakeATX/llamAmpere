@@ -16,6 +16,7 @@
 #include "ggml-quants.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-ait5v.h"
 #include "ggml-ai65nl.h"
 
 #ifdef GGML_USE_CPU_HBM
@@ -926,6 +927,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // 16-row blocks, not row-addressable
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_AIT5V_U2_512] = {
+        .type_name                = "ait5v_u2_512",
+        .blck_size                = 512,
+        .type_size                = 322,
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row blocks, not row-addressable
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIT4V_U2_512] = {
+        .type_name                = "ait4v_u2_512",
+        .blck_size                = 512,
+        .type_size                = 258,
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row blocks, not row-addressable
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AIT4_U2] = {
         .type_name                = "ait4_u2",
         .blck_size                = 640,
@@ -1807,9 +1824,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "M5_MOE",
 
     "GUMBEL_SAMPLE",
+
+    "MUL_MAT_HILO",
+
+    "MUL_MAT_HILO_ID",
 };
 
-static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
+static_assert(GGML_OP_COUNT == 125, "GGML_OP_COUNT != 125");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1951,9 +1972,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "m5_moe(x, ids, up, down)",
 
     "gumbel_sample(logits, keys)",
+
+    "mul_mat_hilo(hi, lo, x, perm)",
+
+    "mul_mat_hilo_id(hi, lo, x, ids, perm)",
 };
 
-static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
+static_assert(GGML_OP_COUNT == 125, "GGML_OP_COUNT != 125");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4181,6 +4206,13 @@ bool ggml_prec_set_acc(
                 ggml_set_op_params_i32(a, 3, prec_i32);
             }
             break;
+        case GGML_OP_MUL_MAT_HILO:
+        case GGML_OP_MUL_MAT_HILO_ID:
+            {
+                const int32_t flags = ggml_get_op_params_i32(a, 1);
+                ggml_set_op_params_i32(a, 1, prec == GGML_PREC_F32 ? flags | GGML_HILO_FLAG_FP32_ACC : flags & ~GGML_HILO_FLAG_FP32_ACC);
+            }
+            break;
         default:
             return false;
     };
@@ -4381,6 +4413,86 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
         GGML_ASSERT(per_tensor || per_expert);
         result->src[GGML_MM_SRC_SCALE + 1] = scale_activations; // upstream: src[4]
     }
+
+    return result;
+}
+
+// ggml_mul_mat_hilo
+
+static void ggml_hilo_check_tiers(const struct ggml_tensor * w_hi, const struct ggml_tensor * w_lo,
+                                  const struct ggml_tensor * x, const struct ggml_tensor * row_perm, int64_t n_maps) {
+    GGML_ASSERT(!ggml_is_transposed(w_hi) && !ggml_is_transposed(w_lo));
+    GGML_ASSERT(w_hi->ne[0] == w_lo->ne[0] && w_hi->ne[0] == x->ne[0]);
+    GGML_ASSERT(w_hi->ne[2] == w_lo->ne[2] && w_hi->ne[3] == w_lo->ne[3]);
+    GGML_ASSERT(w_hi->ne[1] > 0 && w_lo->ne[1] > 0);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(row_perm->type == GGML_TYPE_I32 && row_perm->ne[0] == w_hi->ne[1] + w_lo->ne[1]);
+    GGML_ASSERT(row_perm->ne[2] == 1 && row_perm->ne[3] == 1);
+    GGML_ASSERT(row_perm->ne[1] == 1 || row_perm->ne[1] == n_maps);
+}
+
+struct ggml_tensor * ggml_mul_mat_hilo(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w_hi,
+        struct ggml_tensor  * w_lo,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * row_perm,
+        int32_t               m_logical,
+        int32_t               flags) {
+    ggml_hilo_check_tiers(w_hi, w_lo, x, row_perm, 1);
+    GGML_ASSERT(x->ne[2] % w_hi->ne[2] == 0 && x->ne[3] % w_hi->ne[3] == 0);
+    const int64_t m_packed = w_hi->ne[1] + w_lo->ne[1];
+    if (m_logical <= 0) {
+        m_logical = (int32_t) m_packed;
+    }
+    GGML_ASSERT(m_logical <= m_packed);
+
+    const int64_t ne[4] = { m_logical, x->ne[1], x->ne[2], x->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, m_logical);
+    ggml_set_op_params_i32(result, 1, flags);
+
+    result->op     = GGML_OP_MUL_MAT_HILO;
+    result->src[0] = w_hi;
+    result->src[1] = w_lo;
+    result->src[2] = x;
+    result->src[3] = row_perm;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_hilo_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w_hi,
+        struct ggml_tensor  * w_lo,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * row_perm,
+        int32_t               m_logical,
+        int32_t               flags) {
+    ggml_hilo_check_tiers(w_hi, w_lo, x, row_perm, w_hi->ne[2]);
+    GGML_ASSERT(w_hi->ne[3] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[2] && ids->ne[0] % x->ne[1] == 0);
+    const int64_t m_packed = w_hi->ne[1] + w_lo->ne[1];
+    if (m_logical <= 0) {
+        m_logical = (int32_t) m_packed;
+    }
+    GGML_ASSERT(m_logical <= m_packed);
+
+    const int64_t ne[4] = { m_logical, ids->ne[0], ids->ne[1], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, m_logical);
+    ggml_set_op_params_i32(result, 1, flags);
+
+    result->op     = GGML_OP_MUL_MAT_HILO_ID;
+    result->src[0] = w_hi;
+    result->src[1] = w_lo;
+    result->src[2] = x;
+    result->src[3] = ids;
+    result->src[4] = row_perm;
 
     return result;
 }
@@ -5012,7 +5124,7 @@ struct ggml_tensor * ggml_set_rows_tq6_rotated(
 struct ggml_tensor * ggml_set_rows_sj_kvarn_rot(
         struct ggml_context * ctx, struct ggml_tensor * a,
         struct ggml_tensor * b, struct ggml_tensor * c, int group) {
-    GGML_ASSERT(a->type == GGML_TYPE_TQ6_0 && b->type == GGML_TYPE_F32);
+    GGML_ASSERT((a->type == GGML_TYPE_TQ6_0 || a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_F16) && b->type == GGML_TYPE_F32);
     GGML_ASSERT((group == 256 || group == 128) && b->ne[0] % group == 0);
     GGML_ASSERT(b->nb[0] == sizeof(float));
     const bool stream_rows = a->ne[2] > 1 && b->ne[2] == 1;
@@ -11019,6 +11131,20 @@ void ggml_graph_clear(struct ggml_cgraph * cgraph) {
     ggml_hash_set_reset(&cgraph->visited_hash_set);
 }
 
+void ggml_graph_rebuild(struct ggml_cgraph * cgraph) {
+    const int n_nodes = cgraph->n_nodes;
+    if (n_nodes == 0) {
+        return;
+    }
+    struct ggml_tensor ** nodes = (struct ggml_tensor **) GGML_MALLOC((size_t) n_nodes * sizeof(struct ggml_tensor *));
+    memcpy(nodes, cgraph->nodes, (size_t) n_nodes * sizeof(struct ggml_tensor *));
+    ggml_graph_clear(cgraph);
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_visit_parents_graph(cgraph, nodes[i], (nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0);
+    }
+    GGML_FREE(nodes);
+}
+
 int ggml_graph_size(struct ggml_cgraph * cgraph) {
     return cgraph->size;
 }
@@ -11494,6 +11620,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_AIF25_V3_128: result = quantize_aif25_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF35_V3:     result = quantize_aif35_v3    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIF35_V3_128: result = quantize_aif35_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT5V_U2_512: result = quantize_ait5v_u2_512(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT4V_U2_512: result = quantize_ait4v_u2_512(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);

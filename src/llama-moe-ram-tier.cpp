@@ -1,4 +1,5 @@
 #include "llama-moe-ram-tier.h"
+#include "llama-moe-lookahead-belady.h"
 
 #include "ggml-backend.h"
 
@@ -277,6 +278,7 @@ struct ram_region {
     size_t          pool_idx        = 0; // index into pools[]
     size_t          used_slots      = 0; // resident slots belonging to this region
     bool            live            = true;
+    int32_t         belady_layer   = -1; // layer of this tensor in the lookahead table, -1 none
 };
 
 // Fixed worker thread pool: run(jobs) executes all jobs on workers + calling thread.
@@ -945,6 +947,17 @@ struct llama_moe_ram_tier::impl {
         return &r;
     }
 
+    const llama_moe_belady_table * belady = nullptr;
+
+    // next-use distance of an occupied slot, 256 for a free one
+    int slot_distance(const ram_slot & sl) const {
+        if (sl.entry_id < 0) {
+            return 256;
+        }
+        const ram_region & r = regions[entries[(size_t) sl.entry_id].region];
+        return belady->distance(r.belady_layer, (int32_t) (sl.entry_id - r.first));
+    }
+
     // 2-bit CLOCK victim selection within pool `p`. Never evicts loading, pinned, or current-epoch slots.
     // Returns slot index >= 0, or -1 if every slot in `p` is currently protected. Caller holds mtx.
     int32_t find_victim_locked(ram_pool & p) {
@@ -958,12 +971,30 @@ struct llama_moe_ram_tier::impl {
             st.resident += p.slot_bytes;
             return s;
         }
+        // with lookahead hints, CLOCK runs over the evictable slots with the furthest next use only
+        int  max_dist = -1;
+        bool narrowed = false;
+        if (belady != nullptr && belady->active) {
+            int min_dist = 257;
+            for (const ram_slot & sl : p.slots) {
+                if (sl.loading || sl.pins > 0 || sl.epoch >= cur_epoch) {
+                    continue;
+                }
+                const int d = slot_distance(sl);
+                max_dist = std::max(max_dist, d);
+                min_dist = std::min(min_dist, d);
+            }
+            narrowed = max_dist >= 0 && min_dist < max_dist;
+        }
         const size_t max_steps = p.n_slots * 4;
         for (size_t step = 0; step < max_steps; ++step) {
             const size_t s = p.clock_hand;
             p.clock_hand = (s + 1 < p.n_slots) ? (s + 1) : 0;
             ram_slot & sl = p.slots[s];
             if (sl.loading || sl.pins > 0 || sl.epoch >= cur_epoch) {
+                continue;
+            }
+            if (narrowed && slot_distance(sl) != max_dist) {
                 continue;
             }
             if (sl.entry_id < 0) {
@@ -986,6 +1017,7 @@ struct llama_moe_ram_tier::impl {
             entries[(size_t) vic_id].slot = -1;
             sl.entry_id = -1;
             st.evictions++;
+            st.belady_evictions += narrowed ? 1 : 0;
             st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
             return (int32_t) s;
         }
@@ -1485,6 +1517,22 @@ size_t llama_moe_ram_tier::prefill_ranked(const std::vector<std::pair<int32_t, i
     }
     P.execute_loads(load, true);
     return load.size();
+}
+
+void llama_moe_ram_tier::set_belady_table(const llama_moe_belady_table * table,
+                                          const std::vector<std::pair<const void *, int32_t>> & host_layers) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    auto & P = *pimpl;
+    P.belady = table;
+    for (ram_region & r : P.regions) {
+        r.belady_layer = -1;
+    }
+    for (const auto & [host, layer] : host_layers) {
+        const auto it = P.by_host.find((uintptr_t) host);
+        if (it != P.by_host.end()) {
+            P.regions[it->second].belady_layer = layer;
+        }
+    }
 }
 
 void llama_moe_ram_tier::remove(const void * owner) {
@@ -1997,6 +2045,10 @@ void llama_moe_ram_tier::print_stats(const char * tag) const {
             s.resident / mib, s.budget / mib,
             s.used_slots, s.total_slots, s.n_pools,
             s.pinned ? "CUDA-pinned" : "unpinned");
+    if (s.belady_evictions > 0) {
+        fprintf(stderr, "llama_moe_ram_tier: [BELADY] %s: %llu of %llu evictions ordered by lookahead\n",
+                tag, (unsigned long long) s.belady_evictions, (unsigned long long) s.evictions);
+    }
     if (s.mirror_files > 0) {
         const uint64_t tot_reads = s.primary_reads + s.mirror_reads;
         const double pri_pct = tot_reads > 0 ? 100.0 * (double) s.primary_reads / (double) tot_reads : 0.0;
@@ -2041,6 +2093,7 @@ bool llama_moe_ram_tier::add(const void *, int, size_t, size_t, int64_t, int32_t
 bool llama_moe_ram_tier::finalize(bool) { return false; }
 size_t llama_moe_ram_tier::prefill_ranked(const std::vector<std::pair<int32_t, int32_t>> &) { return 0; }
 void llama_moe_ram_tier::remove(const void *) {}
+void llama_moe_ram_tier::set_belady_table(const llama_moe_belady_table *, const std::vector<std::pair<const void *, int32_t>> &) {}
 bool llama_moe_ram_tier::empty() const { return true; }
 bool llama_moe_ram_tier::finalized() const { return false; }
 bool llama_moe_ram_tier::contains(const void *, size_t) const { return false; }

@@ -133,6 +133,7 @@ add_library(${TARGET}
     spec-tree.cpp
     spec-tree.h
     spec-tree1seq.cpp
+    spec-xtree.cpp
     spec-tree1seq.h
     spec-tree-light.cpp
     spec-tree-light.h

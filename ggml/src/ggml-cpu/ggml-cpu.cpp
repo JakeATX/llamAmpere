@@ -4,12 +4,14 @@
 #include "ggml-tree1seq.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-ait5v.h"
 #include "exl3.h"
 #include "exl3-buun.h"
 #include "gdp-net.h"
 #include "m5-res.h"
 #include "m5-moe.h"
 #include "gumbel-sample.h"
+#include "hilo.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -439,6 +441,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // [HILO] any pair of tier types the reference reads, weights in plain host buffers (not a repacked layout)
+    if (op->op == GGML_OP_MUL_MAT_HILO || op->op == GGML_OP_MUL_MAT_HILO_ID) {
+        for (int i = 0; i < 5; ++i) {
+            if (op->src[i] && op->src[i]->buffer && ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
+                return false;
+            }
+        }
+        return ggml_cpu_hilo_supports(op);
+    }
+
     // No CPU arithmetic or conversion callbacks exist for fractional row-scale weights.
     if ((op->type == GGML_TYPE_AIF25_U2 || op->type == GGML_TYPE_AIF175_U2 || op->type == GGML_TYPE_AIF25_U2_512)) {
         return false;
@@ -559,6 +571,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;   // AI+ tile layout: CUDA only
             }
+            if (src0->type == GGML_TYPE_AIT5V_U2_512) {
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                       src0->ne[0] > 0 && src0->ne[0] % AIT5V_BLOCK_K == 0 && src0->ne[1] % AIT5V_SLAB_ROWS == 0;
+            }
             if (src0->type == GGML_TYPE_S4G64) {
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                        src0->ne[2] == 1 && src0->ne[3] == 1 &&
@@ -611,6 +628,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             if (ggml_exl3_bits(src0->type)) {
                 // opt-in EXL3 expert matmul (GGML_CPU_EXL3=1)
                 return ggml_cpu_exl3_enabled() && ggml_cpu_exl3_supported(op);
+            }
+            if (src0->type == GGML_TYPE_AIT5V_U2_512) {
+                const struct ggml_tensor * ids = op->src[2];
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       ids != nullptr && ids->type == GGML_TYPE_I32 && src0->ne[3] == 1 &&
+                       src0->ne[0] > 0 && src0->ne[0] % AIT5V_BLOCK_K == 0 && src0->ne[1] % AIT5V_SLAB_ROWS == 0;
             }
             if (src0->type == GGML_TYPE_S4G64) {
                 const struct ggml_tensor * ids = op->src[2];

@@ -83,14 +83,12 @@ static inline bool llama_head_tiers_gather_rows(const ggml_type * types, const i
                                                 const int32_t * map, int64_t n_vocab, const int32_t * ids, int64_t n_sel,
                                                 int64_t K, ggml_type ct, uint8_t * dst,
                                                 const std::function<void(int, int64_t, void *)> & get_row) {
+    if (ggml_type_is_exl3_nt(ct) || (ct != GGML_TYPE_F32 && ggml_get_type_traits(ct)->to_float == nullptr)) {
+        return false; // slab-layout types cannot be gathered row-by-row
+    }
     const size_t out_row = ggml_row_size(ct, K);
     std::vector<uint8_t> raw;
     std::vector<float>   f((size_t) K);
-    for (int t = 0; t < n_tiers; ++t) {
-        if (types[t] != ct && (ggml_type_is_exl3_nt(types[t]) || ggml_get_type_traits(types[t])->to_float == nullptr)) {
-            return false;
-        }
-    }
     for (int64_t i = 0; i < n_sel; ++i) {
         if (ids[i] < 0 || ids[i] >= n_vocab) {
             return false;
@@ -107,6 +105,9 @@ static inline bool llama_head_tiers_gather_rows(const ggml_type * types, const i
         if (types[t] == ct) {
             get_row(t, r, d);
             continue;
+        }
+        if (ggml_type_is_exl3_nt(types[t]) || ggml_get_type_traits(types[t])->to_float == nullptr) {
+            return false;
         }
         raw.resize(ggml_row_size(types[t], K));
         get_row(t, r, raw.data());

@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <vector>
+
 struct common_speculative;
 
 // Resolve the cutoff on the MTP implementation's private copy of the draft parameters.
@@ -26,6 +28,26 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
 // convert type to string
 std::string common_speculative_type_to_str(enum common_speculative_type type);
 
+// cut a draft after its first end-of-generation token: nothing after it can be kept, so it is not worth verifying.
+// draft_q (per-token candidates, may be shorter or empty) follows. Returns the number of tokens removed.
+template <typename IsEog>
+size_t common_speculative_cut_after_eog(llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q,
+        IsEog && is_eog) {
+    size_t n = 0;
+    while (n < draft.size() && !is_eog(draft[n])) {
+        ++n;
+    }
+    if (n + 1 >= draft.size()) {
+        return 0;
+    }
+    const size_t removed = draft.size() - (n + 1);
+    draft.resize(n + 1);
+    if (draft_q.size() > draft.size()) {
+        draft_q.resize(draft.size());
+    }
+    return removed;
+}
+
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 
@@ -41,6 +63,11 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
 // UZU-1T (LLAMA_SPEC_TREE): per-depth candidates of the last draft of seq_id, nullptr when the drafter has none
 struct common_spec_tree_marg;
 const common_spec_tree_marg * common_speculative_get_tree_marg(const common_speculative * spec, llama_seq_id seq_id);
+// XTREE (--spec-tree): the exact tree of the last draft of seq_id (nullptr = none: verify the chain) and its calibration
+struct common_spec_xtree;
+struct common_spec_xtree_calib;
+const common_spec_xtree * common_speculative_get_xtree(const common_speculative * spec, llama_seq_id seq_id);
+common_spec_xtree_calib * common_speculative_get_xtree_calib(common_speculative * spec, llama_seq_id seq_id);
 
 // MTP drafter KV cache types over a SJ-KVaRN trunk when DSJ is off and --spec-draft-type-k/-v are not given ({K, V}).
 // Provisional: one line to change (tq6_0/tq6_0 once its fused verify-width kernel lands).
@@ -242,6 +269,8 @@ void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id
 void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_seq, int32_t rows_per_seq,
         float verify_ms, float draft_ms = -1.0f);
 
+// XTREE tree-or-chain selector: tokens committed by the round that just ended and its wall time
+void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_tokens, float round_ms);
 // target top-1 probabilities (request-matched) of the tokens one verify round committed; feeds the CDEPTH history.
 // Call once per verify round, not for the re-decode after a checkpoint restore. Unknown entries are negative.
 void common_speculative_note_target_conf(common_speculative * spec, llama_seq_id seq_id, const float * p, size_t n);

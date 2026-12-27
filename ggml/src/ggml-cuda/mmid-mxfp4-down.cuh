@@ -19,6 +19,8 @@
 //   - n_tok = 2..7: 0-ULP bit-identical to stock mul_mat_vec_q_moe<GGML_TYPE_MXFP4> (1-warp/row).
 //   - n_tok = 8:    same 1-warp Q8_1 order (FP16 Q8 scales vs stock MMQ FP32 D4 scales).
 bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// Same eligibility checks as ggml_cuda_mmid_mxfp4_down_try without launching anything.
+bool ggml_cuda_mmid_mxfp4_down_would_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 #endif
 
 #ifdef __cplusplus

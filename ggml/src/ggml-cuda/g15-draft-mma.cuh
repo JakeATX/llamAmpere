@@ -5,7 +5,7 @@
 // through 5 dense layers per round; on tiled MMQ + stream-k those products ran at about half the card's bandwidth.
 // Draft graphs only: it changes the draft distribution q (rounding of the drafter's activations), never the target
 // distribution p, so a speculative round's output distribution is unchanged; gate on acceptance and ms/round.
-// Engine default OFF; the muse-glimmer arch-defaults row sets it (3090 300 W, 95.6K, 6-seed ABBA: draft 4.4 -> 3.4
+// Engine default OFF; the muse-glimmer arch-defaults row sets it on sm_80..sm_88 (3090 300 W, 95.6K, 6-seed ABBA: draft 4.4 -> 3.4
 // ms/round, +2.62% INT4-Q4_K / +1.26% UD-IQ4_XS tok/s); =0 turns it off. Independent of LLAMA_G15_VERIFY_MMA
 // (target graphs), except that LLAMA_G15_VERIFY_MMA_MIN moves the minimum width of both. Explicit GGML_CUDA_MMQ_FEW /
 // GGML_CUDA_MMQ_EXACT modes keep their own routes.

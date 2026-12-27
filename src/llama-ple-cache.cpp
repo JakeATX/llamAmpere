@@ -1,5 +1,6 @@
 #include "llama-ple-cache.h"
 #include "llama-impl.h"
+#include "llama-mmap.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -347,6 +348,22 @@ std::unique_ptr<llama_ple_cache> llama_ple_cache::load(const ggml_tensor * tenso
     const size_t skip = (page - start % page) % page;
     if (source_bytes > skip) {
         madvise((void *) (start + skip), (source_bytes - skip) / page * page, MADV_DONTNEED);
+    }
+#else
+    if (llama_mlock::total_locked_bytes() == 0) {
+        // Trim unlocked clean file-backed PLE source pages from the process working set to standby.
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page = si.dwPageSize > 0 ? (size_t) si.dwPageSize : 4096u;
+        const uintptr_t start = (uintptr_t) source;
+        const size_t source_bytes = ggml_nbytes(tensor);
+        const size_t skip = (page - start % page) % page;
+        if (source_bytes > skip) {
+            const size_t len = (source_bytes - skip) / page * page;
+            if (len > 0) {
+                (void) VirtualUnlock((void *) (start + skip), len);
+            }
+        }
     }
 #endif
     cache->context.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));

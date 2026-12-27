@@ -109,6 +109,16 @@ struct llama_kv_rot_drafter_scope {
     bool prev;
 };
 
+// DRAFTLSA: set (RAII) while llama_model::create_memory builds the caches of a drafter context (llama_cparams::no_lsa).
+// Their layers count as unmapped for LSA: no resident pools, J3 prefetch, KV-tier LSA strips or adaptive keep state.
+struct llama_kv_lsa_off_scope {
+    explicit llama_kv_lsa_off_scope(bool on);
+    ~llama_kv_lsa_off_scope();
+    llama_kv_lsa_off_scope(const llama_kv_lsa_off_scope &) = delete;
+    llama_kv_lsa_off_scope & operator=(const llama_kv_lsa_off_scope &) = delete;
+    bool prev;
+};
+
 // upstream #32309: a cell shared by several sequences may be reused once it is SWA-masked for all of them
 // (default on; LLAMA_KV_SWA_SHARED_REUSE=0 restores the old single-owner rule)
 bool llama_kv_swa_shared_reuse_enabled();
@@ -591,6 +601,8 @@ public:
     bool has_sj_kvarn_mixed_split() const { return sj_kvarn_mixed_split; }
     bool is_sj_kvarn_layer_split(int32_t il) const;
     bool has_lsa_resident() const { return lsa_has_resident; }
+    bool kv_tier_enabled() const { return kv_tier.active() || !kv_tier_pending.empty(); }
+    bool kv_tier_stage3_hybrid() const { return kv_tier.any_stage3_hybrid(); }
     llama_kv_tier_runtime & get_kv_tier() { return kv_tier; }
     bool kv_tier_evaluate_live(uint32_t min_groups_needed = 0, bool exact_demand = false, uint32_t extra_alloc_count = 0);
 
@@ -733,9 +745,13 @@ public:
     // elastic_fit() unmaps the record pages past the live context so the MoE expert cache can take that VRAM, and maps
     // them again (filled with zeros) before the context reaches them. Implemented in llama-kv-elastic.cpp.
     bool   elastic_on() const { return elastic_buf != nullptr; }
-    // record groups that hold positions [0, n_pos), rounded up to the mapping step
-    uint32_t elastic_groups_for(uint32_t n_pos) const;
+    // record groups that hold physical cells [0, n_cells), rounded up to the mapping step
+    uint32_t elastic_groups_for(uint32_t n_cells) const;
     uint32_t elastic_groups() const { return elastic_n_groups; }
+    // physical KV cell count in use on a stream / sequence (including SJ-KVaRN live frontier and pending seals)
+    uint32_t elastic_stream_used_cells(uint32_t strm) const;
+    uint32_t elastic_seq_used_cells(llama_seq_id seq_id) const;
+    uint32_t elastic_used_cells_max() const;
     // bytes the record pools take with g groups mapped (before page rounding)
     size_t elastic_bytes(uint32_t g) const;
     size_t elastic_mapped() const;
@@ -745,8 +761,8 @@ public:
     size_t elastic_reserved() const;
     size_t elastic_live_bytes() const;
     std::vector<elastic_dev_need> elastic_need_per_device(uint32_t target_groups) const;
-    // map exactly the groups for positions [0, n_pos) (shrink only if `shrink`); false: no VRAM for it, nothing changed
-    bool   elastic_fit(uint32_t n_pos, bool shrink);
+    // map exactly the groups for physical cells [0, n_cells) (shrink only if `shrink`); false: no VRAM for it, nothing changed
+    bool   elastic_fit(uint32_t n_cells, bool shrink);
     // set by the context: make `bytes` of VRAM free on `dev`; called when a fit inside the cache
     // (a ubatch past the mapping, a state read) is short of VRAM
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room;
@@ -760,6 +776,8 @@ public:
     void               kv_tier_bind_backend(ggml_backend_dev_t dev, ggml_backend_t be) { kv_tier.bind_backend(dev, be); }
     double             kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double moe_margin_mib = 0.0) const;
     size_t             kv_tier_planned_host_bytes() const { return kv_tier.planned_deferred_host_bytes(); }
+    int32_t            kv_tier_last_reject_code() const { return int32_t(kv_tier.last_reject_code()); }
+    const char *       kv_tier_last_reject_message() const { return kv_tier.last_reject_message(); }
     ggml_backend_t     kv_tier_be = nullptr;  // fallback owning CUDA backend for stream-scoped KV-tier VMM sync/unmap
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
@@ -930,7 +948,7 @@ private:
     size_t           elastic_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
     elastic_first_fn elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft);
     // the body pages needed for positions up to n_pos are mapped (asks elastic_make_room if short); throws if impossible
-    void elastic_require(uint32_t n_pos);
+    void elastic_require(uint32_t n_cells);
     ggml_backend_buffer_t elastic_buf = nullptr;
     uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
     uint32_t elastic_fit_keep_mib = 0;
@@ -1543,6 +1561,8 @@ public:
     bool has_sj_kvarn_mixed_split() const;
     bool is_sj_kvarn_layer_split(int32_t il) const;
     bool has_lsa_resident() const;
+    bool kv_tier_enabled() const;
+    bool kv_tier_stage3_hybrid() const;
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

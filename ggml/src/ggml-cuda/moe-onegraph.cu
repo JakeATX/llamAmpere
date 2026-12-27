@@ -1,6 +1,7 @@
 // fork (ONEGRAPH, backlog #101): GPU-anchored MoE expert-cache lookup. See ggml/include/ggml-moe-onegraph.h.
 #include "moe-onegraph.cuh"
 #include "moe-og-exact.cuh"
+#include "moe-sparse-down-copy.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-moe-onegraph.h"
 
@@ -509,7 +510,8 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
 // per block into shared memory (each read of host memory is a PCIe round trip).
 template<bool batched>
 static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_ids, int32_t * map, int row, int n_expert,
-        int n_slots, const unsigned long long * ctrl, const ggml_moe_og_ring * ring, int32_t * __restrict__ out) {
+        int n_slots, const unsigned long long * ctrl, const ggml_moe_og_ring * ring, int32_t * __restrict__ out,
+        const ggml_cuda_msd_cm_table * cm_tab) {
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY*3];
     __shared__ int s_upd[GGML_MOE_OG_MAX_UPD*2];
     __shared__ int s_n[2];
@@ -555,6 +557,9 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
         const char * src = (const char *) (uintptr_t) s_copy[3*c + 0];
         char       * dst = (char *) (uintptr_t) s_copy[3*c + 1];
         const size_t bytes = (size_t) s_copy[3*c + 2];
+        if (ggml_cuda_msd_cm_copy(cm_tab, (const uint8_t *) src, (uint8_t *) dst, bytes, blockIdx.x / stripes, (gridDim.x - 1 - stripe) / stripes + 1)) {
+            continue;
+        }
         if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15) == 0) {
             const int4 * __restrict__ s4 = (const int4 *) src;
             int4       * __restrict__ d4 = (int4 *) dst;
@@ -1113,7 +1118,8 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                     char * dst_base = (char *) (uintptr_t) (ly.bank_base[ip] + (uint64_t) slot * ly.bank_stride[ip]);
                     const char * src_base = (const char *) (uintptr_t) (ly.host_base[ip] + (uint64_t) e * ly.host_stride[ip]);
                     const size_t nbytes = (size_t) ly.copy_bytes[ip];
-                    if (!dst_base || !src_base || nbytes == 0) {
+                    // raw bytes from a host thread: never into a bank that may be held channel-major
+                    if (!dst_base || !src_base || nbytes == 0 || ggml_cuda_moe_sparse_down_managed_overlap(dev, dst_base, nbytes)) {
                         ok = false;
                         break;
                     }
@@ -1201,7 +1207,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                 void * dst_ptr = (void *) (uintptr_t) (ly.bank_base[ip] + (uint64_t) slot * ly.bank_stride[ip]);
                 const void * src_ptr = (const void *) (uintptr_t) (ly.host_base[ip] + (uint64_t) e * ly.host_stride[ip]);
                 const size_t nbytes = (size_t) ly.copy_bytes[ip];
-                if (!dst_ptr || !src_ptr || nbytes == 0) {
+                if (!dst_ptr || !src_ptr || nbytes == 0 || ggml_cuda_moe_sparse_down_managed_overlap(dev, dst_ptr, nbytes)) {
                     ok = false;
                     break;
                 }
@@ -1364,13 +1370,14 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns,
         skip_w, skip_budget, skip_rank_floor, idle_pf, x_latent, x_n_embd, d_layer_seq);
     CUDA_CHECK(cudaGetLastError());
+    const ggml_cuda_msd_cm_table * cm_tab = ggml_cuda_moe_sparse_down_cm_table(ctx.device);
     if (op_mode == GGML_MOE_OG_EARLY) {
         static_assert(3*((GGML_MOE_OG_MAX_COPY + 63)/64) <= 128, "one thread per descriptor word");
         k_moe_og_apply<true><<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
-            (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
+            (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data, cm_tab);
     } else {
         k_moe_og_apply<false><<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
-            (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
+            (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data, cm_tab);
     }
     CUDA_CHECK(cudaGetLastError());
     if (idle_pf) {

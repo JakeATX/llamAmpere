@@ -54,7 +54,7 @@ Scratch uses the existing CUDA pool and stream. Its size is `2 * 256 * KV_heads 
 
 When the full active cache exceeds the cap, dispatch splits it into independent KV-head groups and their matching query heads. Each group runs ordinary f16 attention over the complete token range, then scatters its contiguous temporary output into the destination's original query/head strides. Scratch for both expanded K/V and the output temporary counts against the cap and is reused on the same stream. A smaller final group is allowed. Attention sink logits are sliced with their query heads; grouped expansion requires a mask shared across heads (`ne[2] == 1`).
 
-The all-head path stays unchanged when its expanded K/V fit. If one KV head plus its output cannot fit, grouped expansion is disabled, or the mask is head-specific, an over-budget request keeps packed MMA. This implementation does not split the token softmax domain or merge window outputs. Small query batches also keep the packed path to avoid expansion overhead.
+The all-head path stays unchanged when its expanded K/V fit. If one KV head plus its output cannot fit, a card with at least 20 GiB of total VRAM still runs that head as a one-head group when the plan uses the int8 Q.K kernel (or KV chunks cannot run), up to the solo cap (384 MiB, enough for one D 256 head at 262,144 tokens). Otherwise the KV axis is cut into chunks that fit the cap, each run as a partial f16 attention and folded into a running max and sum; chunks need a mask shared across heads, no LSE output, and a GQA ratio of at most 8 or a multiple of 8 (sinks need a multiple of 8). If grouped expansion is disabled, the mask is head-specific, or none of these apply, an over-budget request keeps packed MMA. Small query batches also keep the packed path to avoid expansion overhead.
 
 ## Experimental controls
 
@@ -63,6 +63,7 @@ Set these before process startup; values are cached. These controls select imple
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `GGML_SJKVARN_PREFILL_MIB` | `256` | Expansion scratch cap in MiB; `0` disables reuse. Accepted range is 0 through 16384; invalid input uses the default. |
+| `GGML_SJKVARN_PREFILL_SOLO_MIB` | auto | Cap in MiB for a one-head group whose single KV head exceeds `GGML_SJKVARN_PREFILL_MIB`. Auto is 384 on cards with at least 20 GiB total VRAM and off (KV chunks) otherwise, also off when `GGML_SJKVARN_PREFILL_MIB` is set or `LLAMA_DEFAULTS=legacy`; `0` disables. |
 | `GGML_SJKVARN_PREFILL_HEAD_GROUPS` | `1` | `0` disables grouped expansion above the scratch cap, restoring packed fallback there. The all-head path is unaffected. |
 | `GGML_SJKVARN_NO_DIRECT` | unset | Any defined value disables direct decode, including `0`. It does not disable prefill reuse. |
 | `GGML_SJKVARN_DIRECT_STREAM_MAX` | `8` | Largest direct-decode width using half-MMA streaming. `4` selects the legacy integer windowed path for widths 5 through 8; `0` selects it for all direct widths. |

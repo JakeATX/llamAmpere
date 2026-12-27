@@ -34,6 +34,7 @@
 #include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-split-buft.h"
 #include "../src/llama-context.h"
+#include "../src/llama-io.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 #include "test-kv-writer.h"
@@ -90,6 +91,12 @@ static llama_model * make_model(bool resident = false, llm_arch arch = LLM_ARCH_
         if (arch == LLM_ARCH_QWEN2VL) {
             const int32_t sections[4] = { 32, 48, 48, 0 }; // M-RoPE: time, y, x
             gguf_set_arr_data(meta, (std::string(llm_arch_name(arch)) + ".rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);
+        }
+        if (arch == LLM_ARCH_MUSE_GLIMMER) { // one global layer in four
+            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(256));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH, head_dim);
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, head_dim);
+            ms.add_kv(LLM_KV_LOGIT_SCALE, 1.0f);
         }
         if (arch == LLM_ARCH_GEMMA4) {
             const uint32_t pattern[n_layer] = { 1, 0, 1, 0 };
@@ -153,7 +160,7 @@ static llama_context * make_ctx(llama_model * model, const sj_cfg & c, uint32_t 
     cp.n_threads_batch = 4;
     cp.n_seq_max = n_seq;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    if (model->arch == LLM_ARCH_GEMMA4) { cp.swa_full = false; }
+    if (model->arch == LLM_ARCH_GEMMA4 || model->arch == LLM_ARCH_MUSE_GLIMMER) { cp.swa_full = false; }
     if (!c.plain) {
         cp.sj_kvarn_bits_k = c.bits_k;
         cp.sj_kvarn_bits_v = c.bits_v;
@@ -457,6 +464,93 @@ static void mixed_swa_empty_case(llama_model * model, const sj_cfg & cfg) {
         check_other();
     }
     printf("OK: mixed empty sequence restores clear both caches and match fresh bytes/logits; nonempty multi-stream restores survive\n");
+}
+
+struct vec_io_write : llama_io_write_i {
+    std::vector<uint8_t> out;
+    void write(const void * src, size_t size) override { const uint8_t * p = (const uint8_t *) src; out.insert(out.end(), p, p + size); }
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const size_t at = out.size();
+        out.resize(at + size);
+        ggml_backend_tensor_get(tensor, out.data() + at, offset, size);
+    }
+    size_t n_bytes() override { return out.size(); }
+};
+
+// SJ-KVaRN on the global layers alone, a plain window beside it (LLAMA_SJKV_GLIM_GLOBAL_ONLY=1): server checkpoints are
+// loaded without the exact flag. An exact one continues up to rounding (a restored window lies in other cells, so its sums run
+// in another order), a grid one computes like a fresh prompt, and one in
+// the order before the fix (global half first) is refused and leaves a cache that can be used
+static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
+    auto off = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double d = 0.0, n = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) { d += (double) (a[i] - b[i])*(a[i] - b[i]); n += (double) a[i]*a[i]; }
+        return std::sqrt(d/n);
+    };
+    constexpr llama_state_seq_flags part = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, exact = part | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT;
+    llama_context_ptr ctx(make_ctx(model, cfg)), ref(make_ctx(model, cfg));
+    require(ctx && ref, "contexts");
+    auto * mem = llama_get_memory(ctx.get());
+    auto * kv = dynamic_cast<llama_kv_cache_iswa *>(mem);
+    require(kv && kv->get_base()->is_sj_kvarn() && !kv->get_swa()->is_sj_kvarn(), "SJ-KVaRN on the global half alone");
+    auto load = [&](const std::vector<uint8_t> & b) { return llama_state_seq_set_data_ext(ctx.get(), b.data(), b.size(), 0, part) == b.size(); };
+    auto halves = [&](llama_state_seq_flags flags, size_t & n_base) { // the two halves as one state, global half first
+        vec_io_write base, swa;
+        kv->get_base()->state_write(base, 0, flags);
+        kv->get_swa()->state_write(swa, 0, flags);
+        n_base = base.out.size();
+        base.out.insert(base.out.end(), swa.out.begin(), swa.out.end());
+        return base.out;
+    };
+    for (const llama_pos n : { 1700, 1792 }) {
+        const bool grid = n % 128 == 0; // on a group boundary
+        llama_memory_clear(mem, true);
+        decode(ctx.get(), 0, n, 128);
+        const auto saved = seq_state(ctx.get(), exact), plain = seq_state(ctx.get(), part);
+        size_t n_base = 0, n_full = 0;
+        const auto old_exact = halves(exact, n_base), old_plain = halves(part, n_full);
+        const std::vector<uint8_t> head(saved.begin(), saved.begin() + 2*sizeof(uint32_t)); // of llama_state_seq_get_data_ext: tag, sequence
+        auto with_head = [&](const uint8_t * a, const uint8_t * b) { auto v = head; v.insert(v.end(), a, b); return v; };
+        auto turned = with_head(old_exact.data() + n_base, old_exact.data() + old_exact.size()); // the window first, the exact section last
+        turned.insert(turned.end(), old_exact.begin(), old_exact.begin() + n_base);
+        require(saved == turned, "exact checkpoint: the window, then the exact section");
+        require(plain == with_head(old_plain.data() + n_full, old_plain.data() + old_plain.size()), "grid checkpoint: the window alone");
+        require(llama_sj_kvarn_ckpt_sealed_end(saved.data(), saved.size(), nullptr) >= 0, "exact checkpoint: seal trailer last");
+
+        const auto go_on = decode(ctx.get(), n, n + 300, 128, 3);
+        decode(ctx.get(), n + 300, n + 1100, 128, 4); // past the window and over the ring
+        require(load(saved), "exact checkpoint loaded without the exact flag: " + g_last_error);
+        require(llama_memory_seq_rm(mem, 0, n, -1) && llama_memory_seq_pos_max(mem, 0) == n - 1, "exact checkpoint: cut to its end");
+        const double e_exact = off(go_on, decode(ctx.get(), n, n + 300, 128, 3));
+        double e_grid = 0.0;
+        // scale: the same continuation behind a prompt with one other token 40 back
+        llama_memory_clear(llama_get_memory(ref.get()), true);
+        decode(ref.get(), 0, n - 40, 128);
+        decode(ref.get(), n - 40, n - 39, 128, 9);
+        decode(ref.get(), n - 39, n, 128);
+        const double e_token = off(go_on, decode(ref.get(), n, n + 300, 128, 3));
+        require(e_exact < 1e-6 && e_exact < 0.05*e_token, "exact checkpoint continues up to rounding: " + std::to_string(1e6*e_exact) + "e-6");
+        if (grid) {
+            decode(ctx.get(), n + 300, n + 500, 128, 4);
+            require(load(plain), "grid checkpoint loaded: " + g_last_error);
+            require(llama_memory_seq_rm(mem, 0, n, -1) && llama_memory_seq_pos_max(mem, 0) == n - 1, "grid checkpoint: cut to its end");
+            llama_memory_clear(llama_get_memory(ref.get()), true);
+            decode(ref.get(), 0, n, 128);
+            e_grid = off(decode(ref.get(), n, n + 300, 128, 5), decode(ctx.get(), n, n + 300, 128, 5));
+            require(e_grid < 1e-6, "grid checkpoint computes like a fresh prompt: " + std::to_string(1e6*e_grid) + "e-6");
+        }
+        for (const auto * b : { &old_exact, &old_plain }) {
+            g_last_error.clear();
+            require(!load(with_head(b->data(), b->data() + b->size())), "a checkpoint in the old order is refused");
+            require(g_last_error.find("failed to restore kv cache") != std::string::npos, "refused by the window half: " + g_last_error);
+            require(llama_memory_seq_rm(mem, 0, -1, -1), "clear after the refusal");
+            llama_memory_clear(llama_get_memory(ref.get()), true);
+            require(off(decode(ref.get(), 0, 400, 128, 6), decode(ctx.get(), 0, 400, 128, 6)) < 1e-6, "fresh prompt after the refusal");
+        }
+        printf("window checkpoint at %d: exact %zu bytes off by %.1e, one other token %.1e%s; old order refused\n", n, saved.size(), e_exact, e_token,
+                grid ? (", grid " + std::to_string(plain.size()) + " bytes off by " + std::to_string(e_grid)).c_str() : "");
+    }
+    printf("OK: checkpoints with SJ-KVaRN on the global layers alone\n");
 }
 
 // Mixed D256 SWA / D512 full-history graph, with real stores, seals and slot reuse.
@@ -2245,13 +2339,25 @@ int main(int argc, char ** argv) {
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (level == GGML_LOG_LEVEL_ERROR) g_last_error = text;
     }, nullptr);
-    llama_model * model = make_model(resident, mixed_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
+    const bool window_ckpt = argc > 1 && strcmp(argv[1], "--window-ckpt") == 0;
+    if (window_ckpt) {
+        setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1);
+    }
+    llama_model * model = window_ckpt ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model(resident, mixed_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
     if (!model) {
         fprintf(stderr, "model init failed\n");
         return 1;
     }
 
     const sj_cfg s44  = { "4/4",        4, 4, GGML_TYPE_F32 };
+    if (window_ckpt) {
+        int result = 0;
+        try { window_ckpt_case(model, s44); }
+        catch (const std::exception & e) { fprintf(stderr, "window checkpoint: FAIL: %s (%s)\n", e.what(), g_last_error.c_str()); result = 1; }
+        llama_model_free(model);
+        llama_backend_free();
+        return result;
+    }
     if (mixed_swa) {
         int result = 0;
         try { mixed_swa_empty_case(model, s44); mixed_swa_slots_case(model, s44); mixed_swa_case(model, s44, tmp_dir); }
@@ -2353,6 +2459,7 @@ int main(int argc, char ** argv) {
     const sj_cfg s32t = { "3/2t",       3, 2, GGML_TYPE_I16 };
     sj_cfg tier = s32t; tier.name = "3/2t+edge4/4"; tier.edge_layers = 1; tier.edge_body = GGML_TYPE_F32;
     sj_cfg q8   = s44; q8.name = "4/4 q8_0"; q8.staging = GGML_TYPE_Q8_0; q8.sink = GGML_TYPE_COUNT;
+    sj_cfg q8_f16 = s44; q8_f16.name = "4/4 q8_0+f16sink"; q8_f16.staging = GGML_TYPE_Q8_0; q8_f16.sink = GGML_TYPE_F16;
     sj_cfg f16  = s33t; f16.name = "3/3t f16"; f16.staging = GGML_TYPE_F16; f16.sink = GGML_TYPE_COUNT;
     sj_cfg chunk = s33t; chunk.name = "3/3t chunk1"; chunk.flush_chunk = 1;
     sj_cfg fixed = s44; fixed.name = "4/4 fixed"; fixed.tail_max = 0;
@@ -2378,7 +2485,8 @@ int main(int argc, char ** argv) {
         { s33t,  { s33, s32t, f16 } },
         { s32t,  { s33t, tier } },
         { tier,  { s32t } },
-        { q8,    { s44 } },
+        { q8,    { s44, q8_f16 } },
+        { q8_f16, { s44, q8 } },
         { f16,   { s33t } },
         { chunk, { s33t } },
         { fixed, { s44 } },
@@ -2388,7 +2496,7 @@ int main(int argc, char ** argv) {
     const bool multi_only = getenv("SJ_TEST_MULTI_ONLY") != nullptr; // debugging: only the multi-sequence checks
     for (const auto & c : cases) {
         if (multi_only) { break; }
-        if (scalar_only && strcmp(c.first.name, s44.name) != 0) { continue; }
+        if (scalar_only && strcmp(c.first.name, s44.name) != 0 && strcmp(c.first.name, q8_f16.name) != 0) { continue; }
         if (getenv("SJ_TEST_CASE") && strcmp(getenv("SJ_TEST_CASE"), c.first.name) != 0) { continue; } // debugging
         ++cases_run;
         fails += run_case(model, c.first, c.second, tmp_dir);

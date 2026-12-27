@@ -5,6 +5,7 @@
 
 #include "ggml.h"
 #include "llama-moe-og-exact.h"
+#include "llama-moe-lookahead-belady.h"
 
 #include <algorithm>
 #include <cmath>
@@ -118,6 +119,10 @@ struct moe_cache_lru {
     uint64_t arc_scan_hits    = 0;
     uint64_t arc_scan_misses  = 0;
     mutable uint64_t arc_floor_saves = 0;
+
+    // lookahead victim ordering, nullptr when off. belady_evicts counts the victim picks that differ from the baseline pick
+    const llama_moe_belady_table * belady = nullptr;
+    mutable uint64_t belady_evicts = 0;
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
@@ -591,8 +596,56 @@ struct moe_cache_lru {
     //      falling back to the other resident list so floor experts are NEVER evicted while any non-floor slot exists.
     //   3. Pass 2 (skip_floor = false): only when every remaining evictable slot is a floor expert, pick the
     //      lowest-priority (highest prior_rank) LRU floor slot so we never spuriously abort.
+    // Among the evictable non-floor slots, keep only those with the furthest next use and let the baseline policy
+    // (base) break the tie. Empty slots come first; with only floor slots left, or all distances equal, the baseline decides.
+    template <typename K, typename B>
+    int32_t belady_victim(int32_t il, K && keep, B && base) const {
+        int max_dist = -1;
+        int all_min  = LLAMA_MOE_BELADY_DIST_UNKNOWN + 1;
+        int all_max  = -1;
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (list_of[s] < 0 || is_busy(s) || keep(s)) {
+                continue;
+            }
+            const int32_t key = key_of[s];
+            if (key < 0) {
+                return s;
+            }
+            if (is_selected(il, key)) {
+                continue;
+            }
+            const int d = belady->distance_by_key(key);
+            all_min = std::min(all_min, d);
+            all_max = std::max(all_max, d);
+            if (!is_prior_floor(key)) {
+                max_dist = std::max(max_dist, d);
+            }
+        }
+        const int32_t plain = base(keep);
+        // no non-floor candidate, or the hints do not tell any candidates apart: exactly the baseline pick
+        if (max_dist < 0 || all_min == all_max) {
+            return plain;
+        }
+        const int32_t res = base([&](int32_t s) {
+            return keep(s) || (key_of[s] >= 0 && (is_prior_floor(key_of[s]) || belady->distance_by_key(key_of[s]) != max_dist));
+        });
+        if (res < 0) {
+            return plain;
+        }
+        belady_evicts += res != plain ? 1 : 0;
+        return res;
+    }
+
     template <typename K>
     int32_t arc_victim_keep(int32_t il, bool b2_hit, bool for_scan, K && keep) const {
+        if (belady != nullptr && belady->active) {
+            return belady_victim(il, keep, [&](auto && k) { return arc_victim_base(il, b2_hit, for_scan, k); });
+        }
+        return arc_victim_base(il, b2_hit, for_scan, keep);
+    }
+
+    template <typename K>
+    int32_t arc_victim_base(int32_t il, bool b2_hit, bool for_scan, K && keep) const {
         for (int32_t s = head[ARC_LIST_FREE]; s >= 0; s = next[s]) {
             if (!is_busy(s) && !keep(s)) {
                 return s;
@@ -644,6 +697,14 @@ struct moe_cache_lru {
 
     template <typename K>
     int32_t class_lru_victim_keep(int32_t il, K && keep) const {
+        if (belady != nullptr && belady->active) {
+            return belady_victim(il, keep, [&](auto && k) { return class_lru_victim_base(il, k); });
+        }
+        return class_lru_victim_base(il, keep);
+    }
+
+    template <typename K>
+    int32_t class_lru_victim_base(int32_t il, K && keep) const {
         int32_t res = -1;
         double res_score = -1.0;
         const bool use_soft = prior_soft_mult > 1.0f && prior_limit > 0;

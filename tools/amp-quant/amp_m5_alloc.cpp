@@ -1809,7 +1809,13 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
     const std::string all((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
     std::istringstream f(all);
     std::string line;
-    if (!std::getline(f, line) || (line != "M5PLAN 1" && line != "M5PLAN 2")) return fail("missing 'M5PLAN 1' or 'M5PLAN 2' header");
+    // tolerate CRLF line ends (a plan saved or hand-edited on Windows); the v2 checksum still covers the raw bytes
+    auto getline_lf = [](std::istream & in, std::string & l) -> bool {
+        if (!std::getline(in, l)) return false;
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        return true;
+    };
+    if (!getline_lf(f, line) || (line != "M5PLAN 1" && line != "M5PLAN 2")) return fail("missing 'M5PLAN 1' or 'M5PLAN 2' header");
     const int version = (line == "M5PLAN 2") ? 2 : 1;
     plan = {};
     plan.version = version;
@@ -1826,7 +1832,7 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
     }
     int64_t lat = 0, ffd = 0, ne = 0;
     bool have_shape = false;
-    while (std::getline(f, line)) {
+    while (getline_lf(f, line)) {
         std::istringstream ss(line);
         std::string key;
         ss >> key;
@@ -1854,7 +1860,7 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
             std::string hc;
             if (!have_shape) return fail("'layer' before 'shape'");
             if (lp.n_expert != ne) return fail("layer " + std::to_string(lp.layer_idx) + " has " + std::to_string(lp.n_expert) + " experts but the shape line says " + std::to_string(ne));
-            if (!std::getline(f, hc) || (int64_t) hc.size() != lp.n_expert) return fail("bad H/C line for layer " + std::to_string(lp.layer_idx));
+            if (!getline_lf(f, hc) || (int64_t) hc.size() != lp.n_expert) return fail("bad H/C line for layer " + std::to_string(lp.layer_idx));
             lp.is_hot.assign((size_t) lp.n_expert, 0);
             for (int64_t e = 0; e < lp.n_expert; ++e) {
                 if (hc[(size_t) e] == 'H') lp.is_hot[(size_t) e] = 1;

@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 #include "llama-d1.h"
+#include "llama-hilo.h"
 
 #include "ggml-cpp.h"
 #include <map>
@@ -1051,6 +1052,12 @@ struct llama_model {
     struct ggml_tensor * exl3_had128 = nullptr;
     std::unordered_map<const struct ggml_tensor *, exl3_side> exl3_sides;
     const exl3_side * exl3_side_of(const struct ggml_tensor * w) const;
+
+    // [HILO] row-split weights (llama-hilo.h): the data-less proxy the graphs use -> its .hi / .lo / .row_perm tensors
+    llama_hilo_weights hilo_weights;
+    ggml_context_ptr   hilo_ctx; // holds the proxies
+    const llama_hilo_weight * hilo_of(const struct ggml_tensor * w) const;
+    void hilo_check_loaded(); // validates every row_perm after the data load
     struct ggml_tensor * output_in_s = nullptr;
 
     // NextN/MTP model-level projections
@@ -1430,6 +1437,9 @@ struct llama_model_base : public llama_model {
     virtual ~llama_model_base() = default;
 
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // [HILO] the proxy of a weight stored as .hi / .lo / .row_perm siblings, or nullptr when the file has no such split
+    ggml_tensor * create_hilo_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

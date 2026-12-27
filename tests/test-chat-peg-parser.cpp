@@ -24,6 +24,7 @@ static void test_prefix_tool_names(testing & t);
 static void test_tagged_peg_parser(testing & t);
 static void test_permute(testing & t);
 static void test_invalid_utf8(testing & t);
+static void test_json_escape(testing & t);
 
 int main(int argc, char * argv[]) {
     testing t(std::cout);
@@ -44,6 +45,7 @@ int main(int argc, char * argv[]) {
     t.test("tagged peg parser", test_tagged_peg_parser);
     t.test("permute", test_permute);
     t.test("invalid utf8", test_invalid_utf8);
+    t.test("json escape", test_json_escape);
 
     return t.summary();
 }
@@ -1102,5 +1104,81 @@ static void test_invalid_utf8(testing & t) {
         mapper.from_ast(ctx.ast, result);
 
         t.assert_equal("content", "a\xEF\xBF\xBD" "b", msg.content);
+    });
+}
+
+// the escape must match common_json::dump() byte for byte, and reject the same strings
+static void test_json_escape(testing & t) {
+    auto check = [&](const std::string & s) {
+        std::string expected;
+        bool        expected_throws = false;
+        try {
+            const auto dumped = json(s).dump();
+            expected          = dumped.substr(1, dumped.size() - 2);
+        } catch (const std::exception &) {
+            expected_throws = true;
+        }
+        std::string actual;
+        bool        actual_throws = false;
+        try {
+            actual = common_chat_escape_json_string_inner(s);
+        } catch (const std::exception &) {
+            actual_throws = true;
+        }
+        return expected_throws == actual_throws && expected == actual;
+    };
+
+    t.test("every byte and byte pair", [&](testing & t) {
+        size_t mismatches = 0;
+        for (int a = 0; a < 256; ++a) {
+            mismatches += check(std::string(1, static_cast<char>(a))) ? 0 : 1;
+            mismatches += check("x" + std::string(1, static_cast<char>(a)) + "y") ? 0 : 1;
+            for (int b = 0; b < 256; ++b) {
+                mismatches += check(std::string{ static_cast<char>(a), static_cast<char>(b) }) ? 0 : 1;
+            }
+        }
+        t.assert_equal("mismatches", size_t(0), mismatches);
+    });
+
+    t.test("UTF-8 boundaries", [&](testing & t) {
+        const std::vector<std::string> cases = {
+            "\xC2\x80", "\xDF\xBF", "\xC0\x80", "\xC1\xBF", "\xE0\xA0\x80", "\xE0\x9F\xBF", "\xED\x9F\xBF", "\xED\xA0\x80",
+            "\xEF\xBF\xBF", "\xF0\x90\x80\x80", "\xF0\x8F\xBF\xBF", "\xF4\x8F\xBF\xBF", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+            "\xE4\xBD", "\xF0\x9F\x9A", "\xE4\xBD\xA0\xE5\xA5\xBD", "a\"b\\c/d\x7F\x1F\x00e", "\xF0\x9F\x9A\x80\x80",
+        };
+        size_t mismatches = 0;
+        for (const auto & c : cases) {
+            mismatches += check(c) ? 0 : 1;
+        }
+        t.assert_equal("mismatches", size_t(0), mismatches);
+    });
+
+    t.test("random strings", [&](testing & t) {
+        const std::vector<std::string> pieces = {
+            "a", "Z", " ", "\"", "\\", "/", "\n", "\r", "\t", "\b", "\f", std::string(1, '\0'), "\x01", "\x1F", "\x7F",
+            "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80", "\xED\x9F\xBF", "\xEF\xBF\xBD", "\xFF", "\xC3", "\x80",
+        };
+        uint64_t rng        = 1234;
+        size_t   mismatches = 0;
+        size_t   valid      = 0;
+        for (int i = 0; i < 20000; ++i) {
+            std::string s;
+            rng           = rng * 6364136223846793005ull + 1442695040888963407ull;
+            const int len = static_cast<int>((rng >> 33) % 24);
+            for (int k = 0; k < len; ++k) {
+                rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                // mostly valid pieces, so most strings are valid UTF-8
+                const size_t n = (rng >> 40) % 64 == 0 ? pieces.size() : pieces.size() - 3;
+                s += pieces[(rng >> 33) % n];
+            }
+            mismatches += check(s) ? 0 : 1;
+            try {
+                (void) json(s).dump();
+                valid++;
+            } catch (const std::exception &) {
+            }
+        }
+        t.assert_equal("mismatches", size_t(0), mismatches);
+        t.assert_true("mostly valid UTF-8", valid > 10000);
     });
 }

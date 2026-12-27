@@ -3,13 +3,56 @@
 #include "chat.h"
 #include "peg-parser.h"
 
+#include <cstdint>
 #include <map>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
+
+// The JSON escape of a string as common_json::dump() writes it, without the quotes. Throws as dump() on invalid UTF-8.
+std::string common_chat_escape_json_string_inner(const std::string & s);
+
+// The escapes of the string values mapped from a growing input, by where they start. A value that grew since the last mapping is only escaped past its old end, so mapping a long string value as it streams in stays linear.
+class common_chat_escape_cache {
+  public:
+    // the escape of the text of node, which must hold no invalid UTF-8
+    const std::string & escape(std::string_view input, const common_peg_ast_node & node);
+
+  private:
+    struct entry {
+        size_t      end = 0;
+        std::string escaped;
+    };
+    std::unordered_map<size_t, entry> entries;
+};
+
+// The text node a streaming parse ended in, still open at the end of the input. While later input only extends that node, the mapped message changes by appending to one field, see common_chat_peg_mapper::detect_open_span.
+struct common_chat_open_span {
+    enum kind_type : uint8_t {
+        NONE,
+        REASONING,       // appends to reasoning_content
+        CONTENT,         // appends to content
+        TOOL_ARGS,       // the raw JSON arguments of the last tool call, trailing space trimmed
+        TOOL_ARG_STRING, // a string argument of the last tool call, JSON-escaped, closing quote pending
+    };
+
+    kind_type kind  = NONE;
+    size_t    start = 0; // where the node starts in the input
+    size_t    end   = 0; // where the node ended at the last parse
+
+    bool valid() const { return kind != NONE; }
+
+    // Moves the end of the node to new_end and fills diff with what msg gains. False when it cannot.
+    bool advance(std::string_view input, size_t new_end, const common_chat_msg & msg, common_chat_msg_diff & diff);
+};
 
 class common_chat_peg_mapper {
   public:
     common_chat_msg & result;
+
+    // the input only grows between the mappings that share it, see common_chat_escape_cache
+    common_chat_escape_cache * escape_cache = nullptr;
 
     common_chat_peg_mapper(common_chat_msg & msg) : result(msg) {}
 
@@ -17,8 +60,14 @@ class common_chat_peg_mapper {
 
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
     virtual void map(const common_peg_ast_node & node);
+
+    // After from_ast on a parse that waits for more input: the open node that more input would only extend, when the mapped message takes its text as the last append to one field and nothing else depends on it.
+    virtual common_chat_open_span detect_open_span(const common_peg_ast_arena & arena, const common_peg_parse_result & parse_result) const;
   protected:
     virtual std::string normalize_container_value(const std::string & input);
+
+    // The input of the arena being mapped, set while from_ast runs
+    std::string_view active_input_;
   private:
       // Tool call handling state
       std::optional<common_chat_tool_call> pending_tool_call;  // Tool call waiting for name
@@ -26,6 +75,7 @@ class common_chat_peg_mapper {
       int                                  arg_count             = 0;
       bool                                 closing_quote_pending = false;
       std::string                          args_buffer;  // Buffer to delay arguments until tool name is known
+      common_peg_ast_id                    last_tagged           = COMMON_PEG_INVALID_AST_ID; // last tagged node mapped
 
       // Returns a reference to the active argument destination string.
       // Before tool_name is known, writes go to args_buffer; after, to current_tool->arguments.
@@ -48,6 +98,7 @@ class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {
 
     common_chat_peg_gemma4_mapper(common_chat_msg & msg) : common_chat_peg_mapper(msg) {}
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
+    virtual common_chat_open_span detect_open_span(const common_peg_ast_arena & arena, const common_peg_parse_result & parse_result) const;
   private:
     void visit(const common_peg_ast_arena & arena, common_peg_ast_id id);
 };
@@ -60,6 +111,7 @@ class common_chat_peg_minimax_m3_mapper : public common_chat_peg_mapper {
 
     common_chat_peg_minimax_m3_mapper(common_chat_msg & msg) : common_chat_peg_mapper(msg) {}
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
+    virtual common_chat_open_span detect_open_span(const common_peg_ast_arena & arena, const common_peg_parse_result & parse_result) const;
   private:
     void visit(const common_peg_ast_arena & arena, common_peg_ast_id id);
 };

@@ -33,13 +33,33 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
+#define DP_X86 1
 #include <immintrin.h>
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) && !defined(__clang__)
+// MSVC accepts every intrinsic without a per-function target; noinline keeps the SIMD bodies behind the CPUID check in the dispatchers
+#include <intrin.h>
+#define DP_TGT_AVX2   __declspec(noinline)
+#define DP_TGT_AVX512 __declspec(noinline)
+#define DP_INL_AVX2
+#else
 #include <cpuid.h>
+#define DP_TGT_AVX2   __attribute__((target("avx2,fma")))
+#define DP_TGT_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
+#define DP_INL_AVX2   DP_TGT_AVX2
 #endif
+#else
+#define DP_X86 0
 #endif
 
 // Mirror GGML_MMID_HEUR_NEXP_PARAM from ggml/src/ggml-nano-mmid2.h (word 7):
@@ -137,24 +157,44 @@ static bool detect_isa_supported(cpu_isa_tier tier) {
     if (tier == cpu_isa_tier::SCALAR) {
         return true;
     }
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#if DP_X86
+#if defined(_MSC_VER) && !defined(__clang__)
+    int regs[4] = {};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) {
+        return false;
+    }
+    __cpuid(regs, 1);
+    uint32_t ecx = (uint32_t) regs[2];
+#else
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
         return false;
     }
+#endif
     const bool has_osxsave = (ecx & (1u << 27)) != 0;
     const bool has_fma     = (ecx & (1u << 12)) != 0;
     if (!has_osxsave) {
         return false;
     }
+#if defined(_MSC_VER) && !defined(__clang__)
+    const uint32_t xcr0_lo = (uint32_t) _xgetbv(0);
+#else
     uint32_t xcr0_lo = 0, xcr0_hi = 0;
     __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+#endif
     const bool ymm_ok = (xcr0_lo & 0x6u) == 0x6u;
     const bool zmm_ok = (xcr0_lo & 0xE6u) == 0xE6u;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+    __cpuidex(regs, 7, 0);
+    const uint32_t ebx = (uint32_t) regs[1];
+    ecx = (uint32_t) regs[2];
+#else
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
         return false;
     }
+#endif
     const bool has_avx2 = ymm_ok && has_fma && ((ebx & (1u << 5)) != 0);
     if (tier == cpu_isa_tier::AVX2_FMA) {
         return has_avx2;
@@ -202,7 +242,7 @@ static const char * isa_tier_cstr(cpu_isa_tier tier) {
     return "scalar";
 }
 
-// Physical core count discovery (respects process CPU affinity mask on Linux; never artificially capped at 8).
+// Physical core count discovery (respects the process CPU affinity mask on Linux and Windows; never artificially capped at 8).
 static int discover_physical_cores() {
     const int env_t = env_int_clamped("LLAMA_NANO_DUAL_PREFILL_THREADS", 0, 0, 256);
     if (env_t > 0) {
@@ -235,6 +275,37 @@ static int discover_physical_cores() {
         }
         if (allowed_logical > 0) {
             return std::max(1, allowed_logical);
+        }
+    }
+#elif defined(_WIN32)
+    // a process affinity spanning several processor groups reports 0: count every core then
+    GROUP_AFFINITY cur;
+    ZeroMemory(&cur, sizeof(cur));
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &cur)) {
+        cur.Group = 0;
+    }
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        proc_mask = 0;
+    }
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<char> buf(len);
+    if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+        int n_cores = 0;
+        for (DWORD off = 0; off < len;) {
+            const auto * e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *) (buf.data() + off);
+            if (e->Relationship == RelationProcessorCore) {
+                const GROUP_AFFINITY & ga = e->Processor.GroupMask[0];
+                if (proc_mask == 0 || (ga.Group == cur.Group && (ga.Mask & (KAFFINITY) proc_mask) != 0)) {
+                    ++n_cores;
+                }
+            }
+            off += e->Size;
+        }
+        if (n_cores > 0) {
+            return n_cores;
         }
     }
 #endif
@@ -557,8 +628,8 @@ static void dp_quantize_q8_0_scalar(const float * x, dp_blk_q8_0 * y, float * y_
     }
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-__attribute__((target("avx2,fma")))
+#if DP_X86
+DP_TGT_AVX2
 static void dp_quantize_q8_0_avx2(const float * x, dp_blk_q8_0 * y, float * y_df, int32_t * y_sum, int64_t n) {
     const int64_t nb = n / 32;
     const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
@@ -608,7 +679,7 @@ static void dp_quantize_q8_0_avx2(const float * x, dp_blk_q8_0 * y, float * y_df
 }
 
 template <int NT, bool SKIP_ZERO>
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
+DP_TGT_AVX512
 static void dp_mxfp4_rows_avx512_nt(
         const char * w_base, size_t row_nb, int64_t r0, int64_t r1, int nb,
         const dp_blk_q8_0 * const * y, const float * const * y_df, const int32_t * const * y_sum,
@@ -681,7 +752,7 @@ static void dp_mxfp4_rows_avx512_nt(
 }
 
 template <int NT, bool SKIP_ZERO>
-__attribute__((target("avx2,fma")))
+DP_TGT_AVX2
 static void dp_mxfp4_rows_avx2_nt(
         const char * w_base, size_t row_nb, int64_t r0, int64_t r1, int nb,
         const dp_blk_q8_0 * const * y, const float * const * y_df,
@@ -766,7 +837,7 @@ static void dp_mxfp4_dispatch(
         const dp_blk_q8_0 * const * y, const float * const * y_df, const int32_t * const * y_sum,
         const float * e8m0_lut, float * const * dst_ptrs, bool skip_zero) {
     const int nb = (int) (K / 32);
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#if DP_X86
     if (isa == cpu_isa_tier::AVX512_VNNI) {
         auto run512 = [&](auto skip_tag) {
             constexpr bool SZ = decltype(skip_tag)::value;
@@ -840,8 +911,8 @@ static inline void dp_aif25_extract_t(int t, const uint32_t rp[10], uint32_t f[4
     }
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-__attribute__((target("avx2,fma")))
+#if DP_X86
+DP_INL_AVX2
 static inline void dp_aif25_decode_128_avx2(const uint32_t rp[10], __m256i w_out[4]) {
     const __m256i v_mul    = _mm256_set1_epi32((int) AIF25_V3_IH3_MUL);
     const __m256i v_sh     = _mm256_setr_epi32(0, 5, 10, 15, 0, 5, 10, 15);
@@ -890,7 +961,7 @@ static inline void dp_aif25_decode_128_avx2(const uint32_t rp[10], __m256i w_out
 }
 
 template <int NT, bool SKIP_ZERO>
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
+DP_TGT_AVX512
 static void dp_aif25_slab_avx512_nt(
         int span, const uint8_t * slab, int64_t K,
         const int8_t * const * xq, const float * const * xd, const float * const * xs,
@@ -957,7 +1028,7 @@ static void dp_aif25_slab_avx512_nt(
 }
 
 template <int NT, bool SKIP_ZERO>
-__attribute__((target("avx2,fma")))
+DP_TGT_AVX2
 static void dp_aif25_slab_avx2_nt(
         int span, const uint8_t * slab, int64_t K,
         const int8_t * const * xq, const float * const * xd, const float * const * xs,
@@ -1096,7 +1167,7 @@ static void dp_aif25_dispatch(
         cpu_isa_tier isa, int span, const uint8_t * slab, int64_t K, int nt,
         const int8_t * const * xq, const float * const * xd, const float * const * xs,
         float * const * dst_ptrs, bool skip_zero) {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#if DP_X86
     if (isa == cpu_isa_tier::AVX512_VNNI) {
         auto run512 = [&](auto skip_tag) {
             constexpr bool SZ = decltype(skip_tag)::value;
@@ -1165,7 +1236,7 @@ struct cpu_worker_scratch {
 
 static void quantize_q8_0_dispatch(
         cpu_isa_tier isa, const float * x, dp_blk_q8_0 * y, float * y_df, int32_t * y_sum, int64_t n) {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#if DP_X86
     if (isa != cpu_isa_tier::SCALAR) {
         dp_quantize_q8_0_avx2(x, y, y_df, y_sum, n);
         return;

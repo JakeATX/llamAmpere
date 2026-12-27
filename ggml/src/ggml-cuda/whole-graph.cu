@@ -7,6 +7,7 @@
 #include "mmvq-q8dense.cuh"
 #include "moe-cache.cuh"
 #include "small-gemv.cuh"
+#include "win-vram.h"
 
 #include <algorithm>
 #include <atomic>
@@ -483,6 +484,9 @@ static bool wg_devices_have_capture_headroom(
             (void) cudaGetLastError();
             return false;
         }
+        int phys_dev = dev;
+        (void) cudaGetDevice(&phys_dev);
+        ggml_cuda_win_nvml_clamp_free(phys_dev, &free_b);
         if (free_b < req_free) {
             return false;
         }

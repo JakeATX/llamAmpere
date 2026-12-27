@@ -947,13 +947,13 @@ struct common_params {
     uint32_t sj_kvarn_bits_v = 0;
     uint32_t sj_kvarn_tail   = 4096;
     uint32_t sj_kvarn_sink   = 128;
-    ggml_type sj_kvarn_staging_type = GGML_TYPE_Q8_0;  // intermediate tail precision; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink
-    ggml_type sj_kvarn_sink_type = GGML_TYPE_COUNT;    // inherits staging (q8_0); separate F16 sink with TQ6 staging
+    ggml_type sj_kvarn_staging_type = GGML_TYPE_Q8_0;  // intermediate tail precision; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0
+    ggml_type sj_kvarn_sink_type = GGML_TYPE_F16;      // separate F16 attention sink (LLAMA_SJKVARN_F16_SINK=0 inherits staging)
     bool      sj_kvarn_sink_type_set = false;          // --sjkvarn-sink-type given explicitly
     bool      sj_kvarn_staging_type_set = false;       // --sjkvarn-staging-type (or --tiered-tq) given explicitly
     bool      sj_kvarn_tail_from_preset = false;       // staging/sink type came from a card preset (not explicit)
     ggml_type sj_kvarn_body_type = GGML_TYPE_F32; // F32 sentinel selects scalar SJ-KVaRN records; I16 = trellis body; COUNT = auto (see llama.h)
-    uint32_t sj_kvarn_tail_max = 4864;   // adaptive tail by default (matched VRAM to legacy TQ6+8192); 0 = fixed tail
+    uint32_t sj_kvarn_tail_max = 8192;   // adaptive tail ceiling (4096..8192 by default; 4864 with LLAMA_SJKVARN_3TIER=0); 0 = fixed tail
     bool     sj_kvarn_tail_max_set = false; // --sjkvarn-tail-max given explicitly
     uint32_t sj_kvarn_edge_layers = 0; // tiered body: first/last N cache layers sealed at sj_kvarn_edge_bits_k/v
     uint32_t sj_kvarn_edge_bits_k = 4;
@@ -1002,6 +1002,10 @@ struct common_params {
     // to CPU with zero OOM). Default ON for vision-only GPU projectors; --no-mmproj-dynamic or
     // LLAMA_VISION_DYNAMIC=0 forces it off (pins vision in VRAM).
     bool mmproj_dynamic = true;
+    // --mmproj-on-demand: 0 B of projector device memory between media turns. With --mmproj-host-weights the
+    // weights stay in pinned host RAM and the compute buffers are released after every encode; otherwise the
+    // server loads the projector on the GPU only for an encode and frees it right after (VISDYN, never kept)
+    bool mmproj_on_demand = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1376,6 +1380,8 @@ struct common_fit_env_snapshot {
 // without evicting layers/experts to host memory or shrinking context below minimum
 bool common_fit_probe_single_gpu_replica(const common_params & params_in);
 bool common_mmproj_dynamic_effective(const common_params & params);
+// true when --mmproj-on-demand is set and both the projector and the model run on the GPU
+bool common_mmproj_on_demand_effective(const common_params & params);
 
 //
 // Filesystem utils

@@ -259,13 +259,16 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         if (!ggml_is_contiguous(tensor) && ggml_n_dims(tensor) >= 2) {
             const size_t row_sz = ggml_row_size(tensor->type, tensor->ne[0]);
             const int64_t nrows = ggml_nrows(tensor);
+            std::vector<uint8_t> all(ggml_nbytes(tensor)); // one copy each way: 100K cells x 4 heads are 400K rows
+            ggml_backend_tensor_get(tensor, all.data(), 0, all.size());
             for (int64_t r = 0; r < nrows; r++) {
                 const int64_t i3 =  r / (tensor->ne[1]*tensor->ne[2]);
                 const int64_t i2 = (r / tensor->ne[1]) % tensor->ne[2];
                 const int64_t i1 =  r % tensor->ne[1];
                 const size_t off = i1*tensor->nb[1] + i2*tensor->nb[2] + i3*tensor->nb[3];
-                ggml_backend_tensor_set(tensor, dataq.data() + r*row_sz, off, row_sz);
+                memcpy(all.data() + off, dataq.data() + r*row_sz, row_sz);
             }
+            ggml_backend_tensor_set(tensor, all.data(), 0, all.size());
         } else {
             ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
         }
@@ -2853,29 +2856,34 @@ struct test_dspine_draft_mmq_few : public test_case {
         return ggml_row_size(type_a, k) * (size_t) m + (size_t) (k + m) * (size_t) n * sizeof(float);
     }
 
+    // Ampere defaults (GGML_CUDA_MMQ_FEW not set): ggml_cuda_mmq_few_default
+    bool expect_mmq_few_default() const {
+        const char * x = getenv("GGML_CUDA_MMQ_EXACT");
+        if ((x && *x && strcmp(x, "0") != 0) || n > (k > 8192 ? 16 : 24)) {
+            return false;
+        }
+        switch (type_a) {
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:   return n >= 4;
+            case GGML_TYPE_Q6_K:   return n >= 4 && !(n > 16 && m > 8192) && !(n > 4 && m > 32768);
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ4_NL: return n >= 5;
+            default:               return false;
+        }
+    }
+
     bool expect_mmq_few() const {
         const int mode = mmq_few_mode_env();
         if (mode == 1 || mode == 2) {
             return true;
         }
-        if (mode == 4) {
-            return draft_tag > 0 && n >= 5;
+        if (mode == 4) { // draftx: exact route on draft graphs, the default on target graphs
+            return draft_tag > 0 ? n >= 5 : expect_mmq_few_default();
         }
         const char * v = getenv("LLAMA_G15_VERIFY_MMA");
         if (mode == 5 && !(v && strcmp(v, "1") == 0)) { // Ampere defaults, target and draft graphs
-            const char * x = getenv("GGML_CUDA_MMQ_EXACT");
-            if (x && *x && strcmp(x, "0") != 0) {
-                return false;
-            }
-            switch (type_a) {
-                case GGML_TYPE_Q3_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:   return n >= 4 && n <= 24;
-                case GGML_TYPE_IQ3_S:
-                case GGML_TYPE_IQ4_NL: return n >= 5 && n <= 24;
-                default:               return false;
-            }
+            return expect_mmq_few_default();
         }
         if (mode == 0 || mode == 5) { // LLAMA_G15_VERIFY_MMA=1: untagged K-quant / IQ products, type minimum .. 16 columns (P0-Q4K table)
             const char * g = getenv("LLAMA_G15_VERIFY_MMA");
@@ -2892,8 +2900,12 @@ struct test_dspine_draft_mmq_few : public test_case {
                 case GGML_TYPE_IQ4_XS:                                          n_min = 6; break;
                 default:                                                        n_min = 0; break;
             }
-            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n_min > 0 &&
-                n >= n_min && n <= n_max;
+            const bool g15_on = g && strcmp(g, "1") == 0;
+            if (g15_on && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n_min > 0 && n >= n_min && n <= n_max) {
+                return true;
+            }
+            // above the 16-column G15 cap (LLAMA_G15_FEW_MAX not set) the default keeps its widths up to 24
+            return mode == 5 && g15_on && draft_tag == 0 && !(w && *w) && n > 16 && expect_mmq_few_default();
         }
         return mode == 3 && draft_tag > 0;
     }
@@ -10391,6 +10403,12 @@ static void add_gdp_net_cases(std::vector<std::unique_ptr<test_case>> & cases, b
         }
         cases.emplace_back(new test_gdp_net(8, 129, 2, 3));
         cases.emplace_back(new test_gdp_net(2, 4096, 1, 2));
+        // one snapshot: the chunked prefill paths run to the end, including a partial last chunk
+        for (int64_t T : {16, 17, 63, 515}) {
+            cases.emplace_back(new test_gdp_net(4, T, 1, 1));
+        }
+        cases.emplace_back(new test_gdp_net(8, 63, 2, 1));
+        cases.emplace_back(new test_gdp_net(3, 40, 2, 1, {}, {}, true));
         // several sequences of different lengths (a length of 0 leaves the state unchanged)
         cases.emplace_back(new test_gdp_net(6, 8, 4, 4, {8, 3, 5, 0}));
         cases.emplace_back(new test_gdp_net(4, 19, 3, 5, {19, 1, 7}));
@@ -19741,7 +19759,7 @@ struct test_dspine_mmq_few_exact : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
 
     const char * required_fusion() override {
-        if (mmq_few_is("draftx")) {
+        if (mmq_few_is("draftx")) { // untagged: the not-set default decides (off under GGML_CUDA_MMQ_EXACT)
             return (draft_tag != 0 && n >= 5) ? "mmq_few" : nullptr;
         }
         if (mmq_exact_is_on()) {
@@ -19752,7 +19770,10 @@ struct test_dspine_mmq_few_exact : public test_case {
 
     const char * forbidden_fusion() override {
         if (mmq_few_is("draftx")) {
-            return (draft_tag == 0 || n <= 4) ? "mmq_few" : nullptr;
+            if (draft_tag == 0) {
+                return mmq_exact_is_on() ? "mmq_few" : nullptr;
+            }
+            return n <= 4 ? "mmq_few" : nullptr;
         }
         if (mmq_exact_is_on()) {
             return n <= 4 ? "mmq_exact" : nullptr;
@@ -54371,7 +54392,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (const auto & types : {std::pair{GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0},
                               std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TURBO4_0},
                               std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_TURBO4_0},
-                              std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TQ5_0}}) {
+                              std::pair{GGML_TYPE_TQ6_0, GGML_TYPE_TQ5_0},
+                              std::pair{GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0},
+                              std::pair{GGML_TYPE_Q4_0,  GGML_TYPE_Q4_0}}) {
         for (int64_t nb = 1; nb <= 8; ++nb) {
             for (int64_t nh : {4, 13}) {
                 for (int64_t kv : {1024, 1057}) {
@@ -55914,6 +55937,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_I16, 3, 3, 0, 0, 3);
         t->lse_out = true;
         test_cases.emplace_back(t);
+    }
+    // 4/4 prefill at GQA 32 over one KV head (Muse Glimmer 1.5 paired layout), with and without sinks;
+    // GGML_SJKVARN_PREFILL_MIB=4 runs both through the KV-chunked plan (3 chunks)
+    for (bool attn_options : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(512, 32, 1, 24, 1100, true, attn_options, GGML_TYPE_F16, 128));
     }
     // [TRPF] trellis prefill (n_q >= 128) takes the expand-once f16 path (fattn-sjkvarn-prefill.cu): bodies with tq6 /
     // f16 / q8 staging, f16 and staging sinks, GQA 6 and 8, a partial last ubatch; GGML_SJKVARN_PREFILL_MIB=1 runs the

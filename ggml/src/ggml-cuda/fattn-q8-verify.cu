@@ -10,9 +10,10 @@
 //   - Full mask parity: causal, SWA, arbitrary tree masks (GGML_FA_MASK_ARBITRARY_BIT), per-head masks,
 //     optional F32 sinks, and logit softcapping. Zero-overhead direct write when n_cta == 1.
 //
-// Default ON on sm_80+; kill switch: GGML_CUDA_FATTN_Q8_VERIFY=0.
+// Default ON on sm_80..sm_88 (=1 forces it on newer cards); kill switch: GGML_CUDA_FATTN_Q8_VERIFY=0 or LLAMA_DEFAULTS=legacy.
 
 #include "fattn-q8-verify.cuh"
+#include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 
@@ -643,12 +644,13 @@ k_fattn_q8v_combine(const float * __restrict__ Op, const float2 * __restrict__ M
         make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
 }
 
-static bool q8v_enabled() {
-    static const bool on = [] {
+// measured on Ampere only: newer cards take it with an explicit GGML_CUDA_FATTN_Q8_VERIFY=1
+static bool q8v_enabled(const int cc) {
+    static const int mode = [] {
         const char * e = getenv("GGML_CUDA_FATTN_Q8_VERIFY");
-        return !(e && *e && atoi(e) == 0); // default ON; =0 off
+        return !e || !*e ? (ggml_defaults_legacy() ? 0 : -1) : (atoi(e) != 0 ? 1 : 0);
     }();
-    return on;
+    return mode > 0 || (mode < 0 && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE);
 }
 
 static bool q8v_al_strides(const int64_t a, const int64_t b, const int64_t c, const int64_t n) {
@@ -660,11 +662,8 @@ static bool q8v_al(const void * ptr, const int64_t a, const int64_t b, const int
 }
 
 static bool q8v_check_meta(const int device, const ggml_tensor * dst, const bool check_ptrs) {
-    if (!q8v_enabled()) {
-        return false;
-    }
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc) ||
+    if (!q8v_enabled(cc) || !GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc) || !cp_async_available(cc) ||
             (size_t) Q8V_SMEM_B > ggml_cuda_info().devices[device].smpbo) {
         return false;
     }

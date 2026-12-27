@@ -74,6 +74,10 @@ static inline bool igemm_device_ok(int device) {
     if (!GGML_CUDA_CC_IS_NVIDIA(info.cc) || info.cc < GGML_CUDA_CC_AMPERE || info.cc >= GGML_CUDA_CC_HOPPER) {
         return false;
     }
+    // auto is measured on Ampere only: Ada takes it with an explicit GGML_CUDA_Q4U_IGEMM=1
+    if (mode < 0 && info.cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+        return false;
+    }
     if (info.smpbo < SMEM_B) {
         return false;
     }

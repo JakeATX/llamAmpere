@@ -174,6 +174,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-recurrent-state-rollback.cpp)
     llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
     llama_build(test-dspine-rollback.cpp)
+    llama_build(test-xtree-model-ident.cpp) # XTREE: tree verify identity on a real model (GPU, -m)
 endif ()
 llama_build(test-fit-recurrent-noalloc.cpp)
 llama_build(test-spec-grammar-draft.cpp) # --spec-grammar-forced: draft cut/fill checks; needs a model vocab (argv[1])
@@ -235,6 +236,9 @@ target_include_directories(test-warm-stagger PRIVATE ${PROJECT_SOURCE_DIR}/tools
 # LLAMA_SERVER_CHUNKSTALL rules + fake scheduler (pure functions, no model)
 llama_build_and_test(test-server-chunkstall.cpp LABEL "turbo")
 target_include_directories(test-server-chunkstall PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+# LLAMA_MMPROJ_SWAP_LOCK switch, lock and fallbacks (no model)
+llama_build_and_test(test-mmproj-swap-lock.cpp LABEL "behavior")
+target_include_directories(test-mmproj-swap-lock PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 # LLAMA_SERVER_CB rules + fake 96-user scheduler (pure functions, no model)
 llama_build_and_test(test-server-cb.cpp LABEL "turbo")
 target_include_directories(test-server-cb PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -255,6 +259,7 @@ endif()
 llama_build_and_test(test-meta-resident-buft.cpp LABEL "turbo")
 # Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto): 3-stage VMM cutover + unified LSA/QSA controller (CPU + CUDA VMM)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
+    llama_build_and_test(test-ub-rows.cpp LABEL "behavior")
     llama_build_and_test(test-kv-tier.cpp LABEL "turbo")
     target_include_directories(test-kv-tier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 endif()
@@ -276,6 +281,8 @@ llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
 llama_build_and_test(test-kv-dryrun-purge.cpp) # INKKV shared SWA staging: the prepare() dry run restores purged cells (pure, no model)
+llama_build_and_test(test-moe-host-pin-plan.cpp ../src/llama-moe-host-pin-plan.cpp) # [PINHOST-PARTIAL] RAM floor, WDDM guard, layer planner, rollback (pure, no model)
+target_include_directories(test-moe-host-pin-plan PRIVATE ${PROJECT_SOURCE_DIR}/src)
 # prompt-cache state round trip over every KV / drafter / recurrent-state type (needs an MTP model: -m)
 llama_build(test-prompt-cache-types.cpp)
 
@@ -314,10 +321,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-nano-idle-defaults.cpp)
     llama_build_and_test(test-spec-occdraft.cpp)
     llama_build_and_test(test-spec-tree1seq.cpp)
+    llama_build_and_test(test-spec-xtree.cpp)    # XTREE: exact tree speculation law test (pure, no model)
     llama_build_and_test(test-moe-og-exact-policy.cpp LINK llama)
     target_include_directories(test-moe-og-exact-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-moe-og-cpu-avx512.cpp LINK llama)
     target_include_directories(test-moe-og-cpu-avx512 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-moe-sparse-down-cpu.cpp LINK llama)
+    target_include_directories(test-moe-sparse-down-cpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-sjkvarn-tree1seq.cpp LABEL "turbo")
     target_include_directories(test-sjkvarn-tree1seq PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-spec-tree1seq-hybrid.cpp)   # W-NEON-TREE1SEQ N1+N2 (its branch named it test-spec-tree1seq-decode.cpp)
@@ -355,9 +365,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-moe-cache-replay PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/moe-cache-replay)
     llama_build_and_test(test-kv-moe-lend.cpp LINK llama)
     target_include_directories(test-kv-moe-lend PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-elastickv-mrope.cpp LINK llama)
+    target_include_directories(test-elastickv-mrope PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
+    # streaming parse benchmark, run manually from the source root: parse from scratch vs incremental over an 8K-token reply
+    llama_build(test-chat-stream-bench.cpp)
+    target_include_directories(test-chat-stream-bench PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-chat-stream-bench PRIVATE server-context)
     # UPSYNC-P2f: upstream chat request rules, once with our default and once with LLAMA_CHAT_UPSTREAM=1 (separate process)
     llama_build_and_test(test-chat-upstream-rules.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
@@ -767,6 +783,7 @@ llama_build_and_test(
     peg-parser/simple-tokenize.cpp
     peg-parser/test-basic.cpp
     peg-parser/test-gbnf-generation.cpp
+    peg-parser/test-incremental.cpp
     peg-parser/test-json-parser.cpp
     peg-parser/test-python-dict-parser.cpp
     peg-parser/test-unicode.cpp
@@ -828,6 +845,15 @@ if (GGML_CUDA)
     endif()
     llama_test(test-moe-hf-copy LABEL cuda)
     set_tests_properties(test-moe-hf-copy PROPERTIES SKIP_RETURN_CODE 77)
+    # exact-zero sparse MoE down kernels, bit for bit vs a host model of the dense sum (exits 77 without a CUDA device)
+    add_executable(test-moe-sparse-down-cuda test-moe-sparse-down-cuda.cu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/moe-sparse-down.cu)
+    target_include_directories(test-moe-sparse-down-cuda PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_target_properties(test-moe-sparse-down-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 86)
+    llama_test(test-moe-sparse-down-cuda LABEL cuda)
+    set_tests_properties(test-moe-sparse-down-cuda PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-moe-sparse-down-cache.cpp LABEL cuda LINK ggml)
+    target_include_directories(test-moe-sparse-down-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    set_tests_properties(test-moe-sparse-down-cache PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-cuda-buft-names.cpp LABEL cuda LINK ggml)
     set_tests_properties(test-cuda-buft-names PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-cuda-mmvf-bias-alias.cpp LABEL cuda LINK ggml)
@@ -897,6 +923,8 @@ llama_build_and_test(test-speculative-copy.cpp)
 llama_build_and_test(test-speculative-copy-ctl.cpp)
 llama_build_and_test(test-spec-hybrid-ngram.cpp)
 llama_build_and_test(test-spec-chain.cpp)
+# a draft ends at its first end-of-generation token (pure CPU, no model)
+llama_build_and_test(test-spec-eog-cut.cpp)
 llama_build(test-spec-copy-json.cpp)
 llama_test(test-spec-copy-json LABEL "main;cpu" ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
 
@@ -946,6 +974,9 @@ if (NOT WIN32)
     # fork (MOE-RAM-TIER, issue #196): CPU-only bounded hot-expert RAM tier test
     llama_build_and_test(test-moe-ram-tier.cpp ../src/llama-moe-ram-tier.cpp)
     target_include_directories(test-moe-ram-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # [BELADY] lookahead victim ordering of the expert LRU (ClassLRU, ARC) and the RAM tier (pure, no model)
+    llama_build_and_test(test-moe-belady-eviction.cpp ../src/llama-moe-ram-tier.cpp)
+    target_include_directories(test-moe-belady-eviction PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # fork (NVMETIER): CPU-only NVMe expert tier test (O_DIRECT reads, eviction, bytes equal to the file)
     llama_build_and_test(test-moe-nvme-tier.cpp ../src/llama-moe-nvme.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_include_directories(test-moe-nvme-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1205,6 +1236,9 @@ llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 llama_build_and_test(test-vision-dyn-vram.cpp  LABEL behavior  LINK mtmd llama-common)
+
+# --mmproj-on-demand: flags, effective modes, mtmd API, 0 B release cycles (optional args: model.gguf mmproj.gguf image)
+llama_build_and_test(test-mmproj-ondemand.cpp  LABEL behavior  LINK mtmd llama-common)
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -1382,6 +1416,11 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
         set_target_properties(bench-nano-fpmv PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
     endif()
 
+    # GDP_NET prefill parity (split-BF16 / TF32 WY vs the sequential kernel) and timing; GPU only, not a ctest
+    add_executable(bench-gdp-wy-bf16 bench-gdp-wy-bf16.cpp)
+    target_link_libraries(bench-gdp-wy-bf16 PRIVATE ggml ggml-base ggml-cuda)
+    target_compile_features(bench-gdp-wy-bf16 PRIVATE cxx_std_17)
+
     add_executable(test-nano-graph-sync test-nano-graph-sync.cu)
     target_link_libraries(test-nano-graph-sync PRIVATE llama ggml ggml-base ggml-cuda)
     target_include_directories(test-nano-graph-sync PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/include)
@@ -1479,6 +1518,12 @@ target_include_directories(test-mmid-mxfp4-down-cpu PRIVATE ${PROJECT_SOURCE_DIR
 target_compile_features(test-mmid-mxfp4-down-cpu PRIVATE cxx_std_17)
 llama_test(test-mmid-mxfp4-down-cpu LABEL "main;cpu")
 
+add_executable(test-moe-smem-compact test-moe-smem-compact.cpp)
+target_link_libraries(test-moe-smem-compact PRIVATE ggml-base)
+target_include_directories(test-moe-smem-compact PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-moe-smem-compact PRIVATE cxx_std_17)
+llama_test(test-moe-smem-compact LABEL "main;cpu")
+
 # Pure-CPU verification harness for NANO-CLIMB Unit B helpers (flag parsing, view-chain provenance, edge guards, cache key)
 add_executable(test-nano-hc-tail-cpu test-nano-hc-tail-cpu.cpp)
 target_link_libraries(test-nano-hc-tail-cpu PRIVATE ggml-base)
@@ -1573,6 +1618,19 @@ target_link_libraries(test-topk-hist-direct-cpu PRIVATE ggml-base)
 target_include_directories(test-topk-hist-direct-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
 target_compile_features(test-topk-hist-direct-cpu PRIVATE cxx_std_17)
 llama_test(test-topk-hist-direct-cpu LABEL "main;cpu")
+
+# [TOPK_BITMAP_COMPACT] host model of the bitmap compaction vs a sort/unique oracle; GPU parity when ggml-cuda is linked
+add_executable(test-topk-bitmap-compact test-topk-bitmap-compact.cpp)
+target_include_directories(test-topk-bitmap-compact PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-topk-bitmap-compact PRIVATE cxx_std_17)
+if (GGML_CUDA AND NOT GGML_BACKEND_DL AND NOT (WIN32 AND BUILD_SHARED_LIBS)) # the launcher is not exported from a DLL
+    find_package(CUDAToolkit QUIET)
+    if (CUDAToolkit_FOUND)
+        target_compile_definitions(test-topk-bitmap-compact PRIVATE GGML_USE_CUDA)
+        target_link_libraries(test-topk-bitmap-compact PRIVATE ggml-base ggml-cuda CUDA::cudart)
+    endif()
+endif()
+llama_test(test-topk-bitmap-compact LABEL "main;cpu")
 
 # Pure-CPU & host-emulation verification harness for DSA prefill indexer (mrange + sub-tile + packed mask + radix top-2048)
 add_executable(test-nano-idx-prefill-cpu test-nano-idx-prefill-cpu.cpp)
@@ -1671,6 +1729,11 @@ target_link_libraries(test-nano-dual-prefill PRIVATE llama ggml)
 target_include_directories(test-nano-dual-prefill PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
 target_compile_features(test-nano-dual-prefill PRIVATE cxx_std_17)
 llama_test(test-nano-dual-prefill LABEL "main;cpu")
+
+# Single-sync batched GPU logit filter + IEEE-754 float-bias accumulator bit-exact parity tests
+if (LLAMA_BUILD_COMMON)
+    llama_build_and_test(test-gpu-logit-filter.cpp)
+endif()
 
 if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda directly and uses internals a Windows DLL does not export
     # GPU parity & microbench harness for NANOSPD-EXPERTS sparse-attention levers

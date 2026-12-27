@@ -26,39 +26,79 @@ struct ggml_cuda_elastic {
     bool test_fail_detach = false;
     size_t      n_mapped    = 0;
     cudaStream_t fill_stream = nullptr; // fork (ELASTICMEM): non-blocking stream for zero-filling newly mapped pages
+    // solid pages (ggml_cuda_elastic_solid_ranges): never unmapped alone while the buffer lives, so a run of them is
+    // backed by a few large physical allocations instead of one per page. chunk[i] = pages of the allocation that starts
+    // at page i, 0 inside one, 1 for a page of its own.
+    std::vector<uint8_t>  solid;
+    std::vector<uint32_t> chunk;
 };
 
 // map the n unmapped pages from page i: one physical allocation per page (any page can be given back alone), then one
 // access call and one fill for the whole run (per page, the four calls took ~0.13 ms a 2 MiB page: ~0.3 s to map the
 // 4.6 GiB a prompt lent again). The range of one access call may span many allocations once all of them are mapped.
+// Solid pages (see ggml_cuda_elastic_solid_ranges) go in allocations of up to 256 pages: the create, map and later the
+// unmap of a 12 GiB MoE cache are ~50 calls instead of ~6000 (~0.2 s each way on a 3090).
 // On a failure the pages of this run are unmapped again and false is returned.
+static void elastic_unmap_page(ggml_cuda_elastic * e, size_t i);
+
 static bool elastic_map_run(ggml_cuda_elastic * e, size_t i, size_t n) {
     CUmemAllocationProp prop = {};
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id   = e->physical;
+    if (e->chunk.size() != e->mapped.size()) {
+        e->chunk.assign(e->mapped.size(), 1);
+    }
+    const bool any_solid = !e->solid.empty();
     size_t k = 0;
-    for (; k < n; ++k) {
-        CUmemGenericAllocationHandle handle;
-        if (cuMemCreate(&handle, e->page, &prop, 0) != CUDA_SUCCESS) {
-            break;
+    bool ok = true;
+    while (k < n) {
+        // a run of solid pages from i + k (at most 256), else one page
+        size_t c = 1;
+        if (any_solid && e->solid[i + k]) {
+            while (k + c < n && c < 256 && e->solid[i + k + c]) {
+                c++;
+            }
         }
         const CUdeviceptr ptr = e->base + (i + k)*e->page;
-        if (cuMemMap(ptr, e->page, 0, handle, 0) != CUDA_SUCCESS) {
-            cuMemRelease(handle);
+        CUmemGenericAllocationHandle handle;
+        bool done = false;
+        for (; c >= 1 && !done; c = c > 1 ? c/2 : 0) {
+            if (cuMemCreate(&handle, c*e->page, &prop, 0) != CUDA_SUCCESS) {
+                continue; // a smaller allocation may still fit
+            }
+            if (cuMemMap(ptr, c*e->page, 0, handle, 0) != CUDA_SUCCESS) {
+                cuMemRelease(handle);
+                continue;
+            }
+            // the mapping keeps the memory alive; the handle is not needed after it
+            CU_CHECK(cuMemRelease(handle));
+            done = true;
             break;
         }
-        // the mapping keeps the memory alive; the handle is not needed after it
-        CU_CHECK(cuMemRelease(handle));
+        if (!done) {
+            ok = false;
+            break;
+        }
+        e->chunk[i + k] = (uint32_t) c;
+        for (size_t q = 1; q < c; ++q) {
+            e->chunk[i + k + q] = 0;
+        }
+        k += c;
     }
     const CUdeviceptr ptr = e->base + i*e->page;
     CUmemAccessDesc access = {};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id   = e->physical;
     access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (k < n || cuMemSetAccess(ptr, n*e->page, &access, 1) != CUDA_SUCCESS) {
-        for (size_t q = 0; q < k; ++q) {
-            CU_CHECK(cuMemUnmap(ptr + q*e->page, e->page));
+    if (!ok || cuMemSetAccess(ptr, n*e->page, &access, 1) != CUDA_SUCCESS) {
+        for (size_t q = 0; q < k; ) {
+            const size_t c = std::max<uint32_t>(1, e->chunk[i + q]);
+            CU_CHECK(cuMemUnmap(ptr + q*e->page, c*e->page));
+            for (size_t r = 0; r < c; ++r) {
+                e->chunk[i + q + r] = 1;
+            }
+            q += c;
         }
         return false;
     }
@@ -70,13 +110,34 @@ static bool elastic_map_run(ggml_cuda_elastic * e, size_t i, size_t n) {
     return true;
 }
 
-static void elastic_unmap_page(ggml_cuda_elastic * e, size_t i) {
-    CU_CHECK(cuMemUnmap(e->base + i*e->page, e->page));
-    if (!e->aliases.empty()) {
-        e->aliases[i].reset();
+// the first page of the allocation that holds page i
+static size_t elastic_chunk_head(const ggml_cuda_elastic * e, size_t i) {
+    if (e->chunk.empty()) {
+        return i;
     }
-    e->mapped[i] = 0;
-    e->n_mapped--;
+    while (i > 0 && e->chunk[i] == 0) {
+        i--;
+    }
+    return i;
+}
+
+// unmaps the whole allocation that holds page i (one page unless it is solid)
+static void elastic_unmap_page(ggml_cuda_elastic * e, size_t i) {
+    const size_t h = elastic_chunk_head(e, i);
+    const size_t c = e->chunk.empty() ? 1 : std::max<uint32_t>(1, e->chunk[h]);
+    CU_CHECK(cuMemUnmap(e->base + h*e->page, c*e->page));
+    for (size_t q = h; q < h + c; ++q) {
+        if (!e->aliases.empty()) {
+            e->aliases[q].reset();
+        }
+        if (e->mapped[q]) {
+            e->mapped[q] = 0;
+            e->n_mapped--;
+        }
+        if (!e->chunk.empty()) {
+            e->chunk[q] = 1;
+        }
+    }
 }
 
 // fork (ING-S1): the ranges the next create on this thread maps instead of the whole buffer
@@ -88,6 +149,33 @@ void ggml_cuda_elastic_first_ranges(const size_t * off, const size_t * len, int 
     t_first_set = n >= 0;
     t_first_off.assign(off, off + (n > 0 ? n : 0));
     t_first_len.assign(len, len + (n > 0 ? n : 0));
+}
+
+static thread_local bool                t_solid_set = false;
+static thread_local std::vector<size_t> t_solid_off;
+static thread_local std::vector<size_t> t_solid_len;
+
+void ggml_cuda_elastic_solid_ranges(const size_t * off, const size_t * len, int n) {
+    t_solid_set = n > 0;
+    t_solid_off.assign(off, off + (n > 0 ? n : 0));
+    t_solid_len.assign(len, len + (n > 0 ? n : 0));
+}
+
+// the pages that lie inside the solid ranges as a whole (a page shared with a range that is not solid is not)
+static void elastic_take_solid(ggml_cuda_elastic * e) {
+    const bool set = t_solid_set;
+    t_solid_set = false;
+    if (!set) {
+        return;
+    }
+    e->solid.assign(e->mapped.size(), 0);
+    for (size_t r = 0; r < t_solid_off.size(); ++r) {
+        const size_t first = (t_solid_off[r] + e->page - 1)/e->page;
+        const size_t end   = std::min(e->mapped.size(), (t_solid_off[r] + t_solid_len[r])/e->page);
+        for (size_t p = first; p < end; ++p) {
+            e->solid[p] = 1;
+        }
+    }
 }
 
 size_t ggml_cuda_elastic_granularity(int physical_device) {
@@ -116,6 +204,7 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, si
         return nullptr;
     }
     e->mapped.assign(e->size/page, 0);
+    elastic_take_solid(e);
     ggml_cuda_set_device(device);
     if (cudaStreamCreateWithFlags(&e->fill_stream, cudaStreamNonBlocking) != cudaSuccess) {
         CU_CHECK(cuMemAddressFree(e->base, e->size));
@@ -144,7 +233,7 @@ void ggml_cuda_elastic_destroy(ggml_cuda_elastic * e) {
     }
     for (size_t i = 0; i < e->mapped.size(); ++i) {
         if (e->mapped[i]) {
-            elastic_unmap_page(e, i);
+            elastic_unmap_page(e, i); // a solid allocation goes whole with its first page
         }
     }
     if (e->fill_stream != nullptr) {
@@ -189,6 +278,21 @@ bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, con
             want[p] = 1;
         }
     }
+    // a solid allocation is unmapped whole or not at all: a range set that keeps part of one is refused (unchanged)
+    if (!e->solid.empty() && !e->chunk.empty()) {
+        for (size_t p = 0; p < n_pages; ++p) {
+            if (e->mapped[p] && !want[p] && (e->chunk[p] != 1)) {
+                const size_t h = elastic_chunk_head(e, p);
+                for (size_t q = h; q < h + std::max<uint32_t>(1, e->chunk[h]); ++q) {
+                    if (want[q]) {
+                        GGML_LOG_ERROR("%s: pages %zu..%zu are one allocation (solid) and only part of it would be unmapped: refused\n",
+                                __func__, h, h + e->chunk[h] - 1);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     ggml_cuda_set_device(e->device);
     // fork (ELASTICMEM): sync owning streams (via sync_fn) before unmapping existing pages; newly mapped pages are
     // filled on non-blocking fill_stream and never need a full device sync.
@@ -211,7 +315,9 @@ bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, con
                     sync = true;
                 }
                 for (size_t q = r.first; q < r.first + r.second; ++q) {
-                    elastic_unmap_page(e, q);
+                    if (e->mapped[q]) { // a solid allocation goes whole with its first page
+                        elastic_unmap_page(e, q);
+                    }
                 }
             }
             (void) cudaGetLastError();
@@ -305,7 +411,7 @@ static bool elastic_rebind(ggml_cuda_elastic * e, size_t page, CUmemGenericAlloc
 }
 
 bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size_t size) {
-    if (size == 0 || src % e->page || dst % e->page || size % e->page ||
+    if (!e->solid.empty() || size == 0 || src % e->page || dst % e->page || size % e->page ||
             src > e->size || size > e->size - src || dst > e->size || size > e->size - dst ||
             (src < dst + size && dst < src + size)) {
         return false;
@@ -425,6 +531,7 @@ size_t ggml_cuda_elastic_granularity(int) { return 0; }
 
 ggml_cuda_elastic * ggml_cuda_elastic_create(int, int, size_t, void **) { return nullptr; }
 void   ggml_cuda_elastic_first_ranges(const size_t *, const size_t *, int) {}
+void   ggml_cuda_elastic_solid_ranges(const size_t *, const size_t *, int) {}
 void   ggml_cuda_elastic_destroy(ggml_cuda_elastic *) {}
 void   ggml_cuda_elastic_clear(ggml_cuda_elastic *, uint8_t) {}
 bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic *, const size_t *, const size_t *, int, void (*)(void *), void *) { return false; }

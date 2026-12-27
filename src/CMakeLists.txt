@@ -82,6 +82,7 @@ set(LLAMA_CORE_SOURCES
     llama-ink-headloan.cpp
     llama-ink-host.cpp
     llama-moe-arena.cpp
+    llama-moe-host-pin-plan.cpp
     llama-moe-ram-tier.cpp
     llama-moe-ram-tier-setup.cpp
     llama-moe-nvme.cpp
@@ -178,7 +179,7 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
         NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
     if (GGML_AVX2)
         if (MSVC)
-            set_source_files_properties(llama-moe-og-cpu-split.cpp llama-moe-dual-prefill.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+            set_source_files_properties(llama-moe-og-cpu-split.cpp llama-moe-og-cpu-kernels.cpp llama-moe-dual-prefill.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         else()
             set_source_files_properties(llama-moe-og-cpu-split.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         endif()

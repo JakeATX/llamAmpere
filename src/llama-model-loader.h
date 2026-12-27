@@ -91,6 +91,7 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_HILO            = 1 << 7; // [HILO] a row-split tier: host layout on the CPU (no repack), never in a lazy arena
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -315,6 +316,9 @@ struct llama_model_loader {
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // [HILO] creates file tensor `name` in the context (buffer type) of `anchor`, an already created tensor
+    struct ggml_tensor * create_tensor_beside(const std::string & name, const struct ggml_tensor * anchor);
 
     bool try_borrow_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, ggml_tensor * donor);
 

@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -32,6 +34,16 @@
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace {
@@ -91,10 +103,24 @@ enum cs_layer_fmt {
     CS_FMT_COUNT  = 4,
 };
 
-// Discover physical core leaders within the process's Linux CPU affinity mask.
+// Number of lowest physical cores kept free of pool workers. By default 2 when >= 4 cores are available
+// (server/CUDA submit + ONEGRAPH doorbell), so spinning CPU-split workers never starve host dispatch or MTP drafting.
+static size_t reserved_leaders(size_t n_leaders, int reserve_cores) {
+    if (reserve_cores >= 0) {
+        return n_leaders > (size_t) reserve_cores ? (size_t) reserve_cores : 0;
+    }
+    return n_leaders >= 4 ? 2 : (n_leaders >= 3 ? 1 : 0);
+}
+
+static int reserve_cores_env() {
+    return std::getenv("GGML_MOE_CPU_SPLIT_RESERVE_CORES") ? env_int("GGML_MOE_CPU_SPLIT_RESERVE_CORES", 0, 0, 16) : -1;
+}
+
+// Discover physical core leaders within the process CPU affinity mask (Linux sysfs; Windows: the caller's processor group).
 // Ordered highest physical core ID first so low cores (OS/CUDA submit) are picked last when using fewer than all cores.
 static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve_cores = -1) {
     std::vector<int> avail;
+    (void) all_cores;
 #if defined(__linux__)
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
@@ -136,16 +162,7 @@ static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve
         leaders = allowed_list;
     }
 
-    size_t skip_n = 0;
-    if (reserve_cores >= 0) {
-        skip_n = (leaders.size() > (size_t) reserve_cores) ? (size_t) reserve_cores : 0;
-    } else {
-        // Reserve 2 physical cores when >= 4 cores are available (server/CUDA submit + ONEGRAPH doorbell),
-        // so spinning CPU-split workers never starve host dispatch or MTP drafting under pinned masks.
-        (void) all_cores;
-        skip_n = leaders.size() >= 4 ? 2 : (leaders.size() >= 3 ? 1 : 0);
-    }
-
+    const size_t skip_n = reserved_leaders(leaders.size(), reserve_cores);
     for (size_t i = leaders.size(); i-- > skip_n;) {
         avail.push_back(leaders[i]);
     }
@@ -172,9 +189,66 @@ static std::vector<int> discover_pool_cpus(bool smt, bool all_cores, int reserve
             }
         }
     }
+#elif defined(_WIN32)
+    // Cores of the calling thread's processor group only; a cpu id is group*64 + bit (see pin_this_thread).
+    // A process affinity spanning several groups reports 0, then the thread's own group affinity is the filter.
+    GROUP_AFFINITY cur;
+    ZeroMemory(&cur, sizeof(cur));
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &cur)) {
+        cur.Group = 0;
+        cur.Mask  = 0;
+    }
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        proc_mask = 0;
+    }
+    const unsigned long long allow = proc_mask != 0 ? (unsigned long long) proc_mask : (unsigned long long) cur.Mask;
+    std::vector<unsigned long long> cores; // logical cpus of each physical core, ordered by lowest cpu
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<char> buf(len);
+    if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+        for (DWORD off = 0; off < len;) {
+            const auto * e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *) (buf.data() + off);
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupMask[0].Group == cur.Group) {
+                unsigned long long m = (unsigned long long) e->Processor.GroupMask[0].Mask;
+                if (allow != 0) {
+                    m &= allow;
+                }
+                if (m != 0) {
+                    cores.push_back(m);
+                }
+            }
+            off += e->Size;
+        }
+    }
+    const auto low_bit = [](unsigned long long m) { return m & (~m + 1ull); };
+    std::sort(cores.begin(), cores.end(), [&](unsigned long long a, unsigned long long b) { return low_bit(a) < low_bit(b); });
+    const auto bit_index = [&](unsigned long long b) {
+        int i = 0;
+        while (b > 1ull) {
+            b >>= 1;
+            ++i;
+        }
+        return 64 * (int) cur.Group + i;
+    };
+
+    const size_t skip_n = reserved_leaders(cores.size(), reserve_cores);
+    std::vector<unsigned long long> picked;
+    for (size_t i = cores.size(); i-- > skip_n;) {
+        avail.push_back(bit_index(low_bit(cores[i])));
+        picked.push_back(cores[i]);
+    }
+    if (smt) {
+        for (unsigned long long m : picked) {
+            for (unsigned long long rest = m & (m - 1ull); rest != 0; rest &= rest - 1ull) {
+                avail.push_back(bit_index(low_bit(rest)));
+            }
+        }
+    }
 #else
     (void) smt;
-    (void) all_cores;
     (void) reserve_cores;
 #endif
     return avail;
@@ -187,6 +261,13 @@ static void pin_this_thread(int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#elif defined(_WIN32)
+    if (cpu < 0 || cpu % 64 >= (int) (8 * sizeof(KAFFINITY))) { return; }
+    GROUP_AFFINITY ga;
+    ZeroMemory(&ga, sizeof(ga));
+    ga.Group = (WORD) (cpu / 64);
+    ga.Mask  = (KAFFINITY) 1 << (cpu % 64);
+    (void) SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
 #else
     (void) cpu;
 #endif
@@ -299,8 +380,38 @@ struct llama_moe_og_cpu_pool::impl {
     std::vector<float>                hs_aif25;   // [80][MAX_F/128]
     std::vector<llama_moe_cs_q8k_blk> hq_q8k;     // [80][MAX_F/256]
 
-    // Intermediate activated FP32 hidden buffer used ONLY when sub-span splitting is active (n_exp <= 2)
+    // Intermediate activated FP32 hidden buffer, used when sub-span splitting is active (n_exp <= 2)
+    // and for experts that take the sparse down path (raw FP32 h, no Q8_0)
     std::vector<float>                up_f_buf;   // [80][MAX_F]
+
+    // Sparse ReLU^2 down: per-expert channel-major plane views built lazily on a background thread.
+    // view[e] is published once with release and never changes until teardown.
+    struct sd_layer_state {
+        std::unique_ptr<std::atomic<const uint8_t *>[]> view;
+        std::vector<uint8_t>                             misses; // leader thread only
+    };
+    bool                              sd_on      = false;
+    size_t                            sd_cap     = 0;
+    std::atomic<size_t>               sd_used{0}; // reserved bytes, written by the leader thread only
+    std::atomic<bool>                 sd_armed{false};
+    std::vector<sd_layer_state>       sd_layers;
+    std::mutex                        sd_mu;
+    std::condition_variable           sd_cv;
+    std::deque<std::pair<int, int>>   sd_req;
+    std::vector<uint8_t *>            sd_owned;
+    bool                              sd_stop = false;
+    std::thread                       sd_thread;
+
+    // Per-job sparse down state (indexed by expert index ei / chunk first route q0)
+    const uint8_t *                   sd_view[GGML_MOE_OG_CS_MAX_EXPERTS] = {};
+    alignas(64) std::atomic<int>      sd_state[GGML_MOE_OG_CS_MAX_EXPERTS];
+    int                               sd_np[GGML_MOE_OG_CS_MAX_ROUTES] = {};
+    std::vector<uint16_t>             sd_pairs; // [80][MAX_F/2]
+
+    std::atomic<uint64_t> st_sd_built{0};
+    std::atomic<uint64_t> st_sd_sparse{0};
+    std::atomic<uint64_t> st_sd_dense{0};
+    std::atomic<uint64_t> st_sd_pairs{0};
 
     // Worker pool synchronization
     alignas(64) std::atomic<uint64_t> gen{0};
@@ -335,6 +446,10 @@ struct llama_moe_og_cpu_pool::impl {
     std::atomic<uint64_t> st_routes{0};
     std::atomic<uint64_t> st_busy_ns{0};
 
+    ~impl() {
+        sd_shutdown();
+    }
+
     void alloc_scratch() {
         const size_t k_blk = GGML_MOE_OG_CS_MAX_EMBD / 32;
         const size_t k_ch  = GGML_MOE_OG_CS_MAX_EMBD / 128;
@@ -358,6 +473,116 @@ struct llama_moe_og_cpu_pool::impl {
         hq_q8k.assign(GGML_MOE_OG_CS_MAX_ROUTES * f_q8k, {});
 
         up_f_buf.assign(GGML_MOE_OG_CS_MAX_ROUTES * MAX_F, 0.0f);
+        if (sd_on) {
+            sd_pairs.assign(GGML_MOE_OG_CS_MAX_ROUTES * (MAX_F / 2), 0);
+        }
+    }
+
+    static bool sd_layer_eligible(const layer_desc & L) {
+        return L.ok && L.fmt == CS_FMT_MXFP4 && !L.has_gate && L.F % 32 == 0;
+    }
+
+    void sd_builder_loop() {
+#if defined(__linux__)
+        sched_param sp = {};
+        (void) pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
+#endif
+        for (;;) {
+            std::pair<int, int> rq;
+            {
+                std::unique_lock<std::mutex> lk(sd_mu);
+                sd_cv.wait(lk, [&] { return sd_stop || !sd_req.empty(); });
+                if (sd_stop) { return; }
+                rq = sd_req.front();
+                sd_req.pop_front();
+            }
+            const layer_desc & L = layers[rq.first];
+            const size_t nb = llama_moe_cs_plane_view_nbytes(false, L.K1, L.F);
+            uint8_t * buf = static_cast<uint8_t *>(::operator new(nb, std::align_val_t(64), std::nothrow));
+            if (!buf) { continue; }
+            llama_moe_cs_plane_view_build_mxfp4(
+                isa_fmt[CS_FMT_MXFP4], L.dn_base + (size_t) rq.second * L.dn_eb, L.dn_rb, L.K1, L.F, buf);
+            {
+                std::lock_guard<std::mutex> lk(sd_mu);
+                sd_owned.push_back(buf);
+            }
+            sd_layers[rq.first].view[rq.second].store(buf, std::memory_order_release);
+            st_sd_built.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void sd_shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(sd_mu);
+            sd_stop = true;
+        }
+        sd_cv.notify_all();
+        if (sd_thread.joinable()) { sd_thread.join(); }
+        for (uint8_t * p : sd_owned) {
+            ::operator delete(p, std::align_val_t(64));
+        }
+        sd_owned.clear();
+    }
+
+    // Leader thread: pick up ready plane views for this job and request a build on the 2nd miss.
+    void sd_prepare_job() {
+        const layer_desc & L = *cur_layer;
+        bool any = false;
+        for (int ei = 0; ei < cur_job.n_exp; ++ei) { sd_view[ei] = nullptr; }
+        if (!sd_armed.load(std::memory_order_acquire) || !sd_layer_eligible(L)) { return; }
+        sd_layer_state & S = sd_layers[cur_job.layer];
+        if (!S.view) { return; }
+        const size_t nb = llama_moe_cs_plane_view_nbytes(false, L.K1, L.F);
+        for (int ei = 0; ei < cur_job.n_exp; ++ei) {
+            const int e = cur_job.expert[ei];
+            const uint8_t * v = S.view[e].load(std::memory_order_acquire);
+            if (v) {
+                sd_view[ei] = v;
+                sd_state[ei].store(0, std::memory_order_relaxed);
+                continue;
+            }
+            if (S.misses[e] < 255) { ++S.misses[e]; }
+            if (S.misses[e] == 2 && sd_used.load(std::memory_order_relaxed) + nb <= sd_cap) {
+                sd_used.fetch_add(nb, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(sd_mu);
+                sd_req.emplace_back(cur_job.layer, e);
+                any = true;
+            }
+        }
+        if (any) { sd_cv.notify_one(); }
+    }
+
+    // Once per expert, after all of its up spans are done: collect active input pairs per route chunk and
+    // pick the sparse plane kernel (n_pairs <= F/4) or quantize h to Q8_0 for the row-major kernel.
+    void sd_finalize(int ei) {
+        if (sd_state[ei].load(std::memory_order_acquire) == 2) { return; }
+        int expect = 0;
+        if (!sd_state[ei].compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {
+            while (sd_state[ei].load(std::memory_order_acquire) != 2) { cpu_relax(); }
+            return;
+        }
+        const layer_desc & L = *cur_layer;
+        const llama_moe_cs_isa isa = isa_fmt[L.fmt];
+        const int q_begin = cur_job.first[ei];
+        const int q_end   = cur_job.first[ei + 1];
+        for (int q0 = q_begin; q0 < q_end; q0 += LLAMA_MOE_CS_MAX_NT) {
+            const int nt = std::min(LLAMA_MOE_CS_MAX_NT, q_end - q0);
+            const float * hp[LLAMA_MOE_CS_MAX_NT];
+            for (int t = 0; t < nt; ++t) { hp[t] = up_f_buf.data() + (size_t) (q0 + t) * MAX_F; }
+            const int np = llama_moe_cs_scan_active_pairs(isa, nt, hp, L.F, sd_pairs.data() + (size_t) q0 * (MAX_F / 2));
+            if (np <= L.F / 4) {
+                sd_np[q0] = np;
+                st_sd_sparse.fetch_add(1, std::memory_order_relaxed);
+                st_sd_pairs.fetch_add((uint64_t) np, std::memory_order_relaxed);
+            } else {
+                sd_np[q0] = -1;
+                for (int t = 0; t < nt; ++t) {
+                    quant_hidden_span(L, q0 + t, 0, (int) L.F, hp[t]);
+                }
+                st_sd_dense.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        sd_state[ei].store(2, std::memory_order_release);
     }
 
     // Compute raw up (and optional gate) projections for rows [r0, r1), apply activation, and write into `dst_h[t][0..nr-1]`.
@@ -494,6 +719,11 @@ struct llama_moe_og_cpu_pool::impl {
             const int nt = std::min(LLAMA_MOE_CS_MAX_NT, q_end - q0);
             alignas(64) float hbuf[LLAMA_MOE_CS_MAX_NT][256];
             float * hp[LLAMA_MOE_CS_MAX_NT];
+            if (sd_view[ei]) {
+                for (int t = 0; t < nt; ++t) { hp[t] = up_f_buf.data() + (size_t) (q0 + t) * MAX_F + (size_t) r0; }
+                compute_up_act_tile(L, e, q0, nt, r0, r1, hp);
+                continue;
+            }
             for (int t = 0; t < nt; ++t) { hp[t] = hbuf[t]; }
             compute_up_act_tile(L, e, q0, nt, r0, r1, hp);
             for (int t = 0; t < nt; ++t) {
@@ -548,8 +778,26 @@ struct llama_moe_og_cpu_pool::impl {
             const char * w_exp = L.dn_base + (size_t) e * L.dn_eb;
             const size_t f_blk = MAX_F / 32;
             const float * e8m0 = llama_moe_cs_e8m0_half_lut();
+            const uint8_t * view = sd_view[ei];
+            if (view) {
+                sd_finalize(ei);
+            }
             for (int q0 = q_begin; q0 < q_end; q0 += LLAMA_MOE_CS_MAX_NT) {
                 const int nt = std::min(LLAMA_MOE_CS_MAX_NT, q_end - q0);
+                if (view && sd_np[q0] >= 0) {
+                    // the sparse kernel works on 64-row tiles: tile bi % 4 == 0 covers the next 64 rows
+                    if (bi % 4 != 0) { continue; }
+                    const int64_t s1 = std::min<int64_t>(r0 + 64, L.K1);
+                    const float * hp[LLAMA_MOE_CS_MAX_NT];
+                    float *       op[LLAMA_MOE_CS_MAX_NT];
+                    for (int t = 0; t < nt; ++t) {
+                        hp[t] = up_f_buf.data() + (size_t) (q0 + t) * MAX_F;
+                        op[t] = out_base + (size_t) (q0 + t) * (size_t) L.K1 + r0;
+                    }
+                    llama_moe_cs_dot_mxfp4_sparse_planes(
+                        isa, view, L.K1, r0, s1, nt, hp, sd_pairs.data() + (size_t) q0 * (MAX_F / 2), sd_np[q0], e8m0, op);
+                    continue;
+                }
                 const int8_t * yqp[LLAMA_MOE_CS_MAX_NT];
                 const float *  ydf[LLAMA_MOE_CS_MAX_NT];
                 float *        op[LLAMA_MOE_CS_MAX_NT];
@@ -846,6 +1094,8 @@ struct llama_moe_og_cpu_pool::impl {
                     }
                 }
 
+                sd_prepare_job();
+
                 // 2. LPT expert ordering when T >= 4 (heaviest route-count experts launch first).
                 for (int ei = 0; ei < cur_job.n_exp; ++ei) { exp_ord[ei] = ei; }
                 if (cur_job.n_exp > 1 && cur_job.n_tokens >= 4) {
@@ -992,7 +1242,12 @@ std::vector<int> llama_moe_og_cpu_pool::discover_pool_cpus_for_test(bool smt) {
 }
 
 int llama_moe_og_cpu_pool::default_pool_threads(size_t n_cpus) {
-    const int raw_def = n_cpus > 0 ? (int) n_cpus : std::max(1, (int) std::thread::hardware_concurrency() / 2);
+    int raw_def = (int) n_cpus;
+    if (raw_def <= 0) {
+        // no core list (unknown topology): approximate physical cores and keep the same host reserve
+        raw_def = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+        raw_def = std::max(1, raw_def - (int) reserved_leaders((size_t) raw_def, reserve_cores_env()));
+    }
     const bool legacy_cap = legacy_defaults() || env_int("GGML_MOE_CPU_SPLIT_ALL_CORES", 1, 0, 1) == 0;
     if (legacy_cap) {
         return std::max(1, std::min(raw_def, 8));
@@ -1166,9 +1421,7 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
 
     const bool smt       = env_int("GGML_MOE_CPU_SPLIT_SMT", 0, 0, 1) != 0;
     const bool all_cores = !legacy && env_int("GGML_MOE_CPU_SPLIT_ALL_CORES", 1, 0, 1) != 0;
-    const int  reserve_c = std::getenv("GGML_MOE_CPU_SPLIT_RESERVE_CORES")
-                               ? env_int("GGML_MOE_CPU_SPLIT_RESERVE_CORES", 0, 0, 16)
-                               : -1;
+    const int  reserve_c = reserve_cores_env();
     std::vector<int> cpus = discover_pool_cpus(smt, all_cores, reserve_c);
     const int max_cpus    = !cpus.empty() ? (int) cpus.size() : std::max(1, (int) std::thread::hardware_concurrency());
     const int def_threads = llama_moe_og_cpu_pool::default_pool_threads(cpus.size());
@@ -1199,6 +1452,30 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
         if (std::strcmp(bm_env, "cold") == 0 || std::strcmp(bm_env, "aif25") == 0) { pimpl->buckets_mode = 1; }
         else if (std::strcmp(bm_env, "hot") == 0 || std::strcmp(bm_env, "mxfp4") == 0) { pimpl->buckets_mode = 2; }
         else { pimpl->buckets_mode = 0; }
+    }
+
+    int sd_first = -1;
+    {
+        const int sd_mb = env_int("LLAMA_CPU_MOE_SPARSE_DOWN_MB", 2048, 0, 1 << 20);
+        int n_sd = 0;
+        for (size_t il = 0; il < pimpl->layers.size(); ++il) {
+            if (impl::sd_layer_eligible(pimpl->layers[il])) {
+                sd_first = n_sd++ == 0 ? (int) il : sd_first;
+            }
+        }
+        pimpl->sd_on  = env_int("LLAMA_CPU_MOE_SPARSE_DOWN", legacy ? 0 : 1, 0, 1) != 0 && sd_mb > 0 && n_sd > 0;
+        pimpl->sd_cap = (size_t) sd_mb << 20;
+        if (pimpl->sd_on) {
+            pimpl->sd_layers.resize(pimpl->layers.size());
+            for (size_t il = 0; il < pimpl->layers.size(); ++il) {
+                const layer_desc & L = pimpl->layers[il];
+                if (!impl::sd_layer_eligible(L)) { continue; }
+                impl::sd_layer_state & S = pimpl->sd_layers[il];
+                S.view.reset(new std::atomic<const uint8_t *>[(size_t) L.n_expert]);
+                for (int64_t e = 0; e < L.n_expert; ++e) { S.view[e].store(nullptr, std::memory_order_relaxed); }
+                S.misses.assign((size_t) L.n_expert, 0);
+            }
+        }
     }
 
     pimpl->seen_stamp.assign(pimpl->layers.size() * 512u, 0u);
@@ -1257,6 +1534,15 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
         for (int f = 0; f < CS_FMT_COUNT; ++f) {
             pimpl->cpu_base_us[f].store(v, std::memory_order_relaxed);
         }
+    }
+
+    // Arm sparse down tracking after the probes so calibration jobs do not count as misses.
+    if (pimpl->sd_on) {
+        pimpl->sd_thread = std::thread(&impl::sd_builder_loop, pimpl.get());
+        pimpl->sd_armed.store(true, std::memory_order_release);
+        const layer_desc & L0 = pimpl->layers[sd_first];
+        LLAMA_LOG_INFO("llama_moe_og_cpu_split: sparse ReLU^2 down on (plane views built on 2nd miss, cap %zu MB, %zu KB/expert)\n",
+                pimpl->sd_cap >> 20, llama_moe_cs_plane_view_nbytes(false, L0.K1, L0.F) >> 10);
     }
 
     // Reset telemetry so production stats exclude probe runs.
@@ -1412,6 +1698,12 @@ void llama_moe_og_cpu_pool::drain() {
     }
 }
 
+void llama_moe_og_cpu_pool::sparse_down_stats(uint64_t & views, uint64_t & sparse_chunks, uint64_t & dense_chunks) const {
+    views         = pimpl ? pimpl->st_sd_built.load(std::memory_order_acquire) : 0;
+    sparse_chunks = pimpl ? pimpl->st_sd_sparse.load(std::memory_order_acquire) : 0;
+    dense_chunks  = pimpl ? pimpl->st_sd_dense.load(std::memory_order_acquire) : 0;
+}
+
 void llama_moe_og_cpu_pool::log_summary(const ggml_moe_og_cs_ring * cs_ring) const {
     if (!pimpl || !pimpl->running) { return; }
     const uint64_t jobs   = pimpl->st_jobs.load();
@@ -1440,4 +1732,11 @@ void llama_moe_og_cpu_pool::log_summary(const ggml_moe_og_cs_ring * cs_ring) con
             (double) pimpl->cpu_base_us[CS_FMT_AIF25].load(),
             (double) pimpl->cpu_base_us[CS_FMT_Q4_K].load(),
             (double) pimpl->cpu_base_us[CS_FMT_IQ4_XS].load());
+    if (pimpl->sd_on) {
+        const uint64_t ns = pimpl->st_sd_sparse.load();
+        const uint64_t nd = pimpl->st_sd_dense.load();
+        LLAMA_LOG_WARN("llama_moe_og_cpu_split: sparse down: views=%llu (%.0f MB) sparse_chunks=%llu dense_chunks=%llu mean_pairs=%.0f\n",
+                (unsigned long long) pimpl->st_sd_built.load(), (double) pimpl->sd_used.load() / (1024.0 * 1024.0),
+                (unsigned long long) ns, (unsigned long long) nd, ns ? (double) pimpl->st_sd_pairs.load() / (double) ns : 0.0);
+    }
 }

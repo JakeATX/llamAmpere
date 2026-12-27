@@ -15,6 +15,9 @@ set(AMP_QUANT_CORE_SRCS
     amp_hessdown.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp
+    amp_global_alloc.cpp
+    amp_floor_meter.cpp
+    amp_hilo.cpp
     amp_m5_tiers.cpp
     amp_m5_alloc.cpp
     amp_dkl_alloc.cpp
@@ -23,6 +26,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_tmask.cpp
     amp_tui.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
+    ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode_cpu.cpp
 )
 
 if (GGML_CUDA)
@@ -33,6 +37,7 @@ if (GGML_CUDA)
         amp_yaqa_cuda.cu
         s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
+        ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode.cu
     )
     if (GGML_OPENMP)
         find_package(OpenMP)
@@ -106,6 +111,36 @@ if (GGML_CUDA)
     if (LLAMA_TOOLS_INSTALL)
         install(TARGETS llama-s4g64-quantize RUNTIME)
     endif()
+
+    add_executable(bench-ait5v bench_ait5v.cu)
+    target_link_libraries(bench-ait5v PRIVATE amp-quant-core CUDA::cudart)
+    target_compile_features(bench-ait5v PRIVATE cxx_std_17)
+    if (AMP_QUANT_CUDA_ARCHS)
+        set_target_properties(bench-ait5v PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+    endif()
+    set_target_properties(bench-ait5v PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
+    add_executable(bench-ampint-hilo bench_ampint_hilo.cu)
+    target_link_libraries(bench-ampint-hilo PRIVATE amp-quant-core CUDA::cudart)
+    target_compile_features(bench-ampint-hilo PRIVATE cxx_std_17)
+    if (AMP_QUANT_CUDA_ARCHS)
+        set_target_properties(bench-ampint-hilo PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+    endif()
+    set_target_properties(bench-ampint-hilo PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
+
+    add_executable(bench-ait4v bench_ait4v.cu)
+    target_link_libraries(bench-ait4v PRIVATE amp-quant-core CUDA::cudart)
+    target_compile_features(bench-ait4v PRIVATE cxx_std_17)
+    if (AMP_QUANT_CUDA_ARCHS)
+        set_target_properties(bench-ait4v PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+    endif()
+    set_target_properties(bench-ait4v PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
+endif()
+
+add_executable(llama-amp-floor-meter llama_amp_floor_meter_main.cpp)
+target_link_libraries(llama-amp-floor-meter PRIVATE amp-quant-core)
+target_compile_features(llama-amp-floor-meter PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-amp-floor-meter RUNTIME)
 endif()
 
 add_executable(test-amp-quant test_amp_quant.cpp)
@@ -210,4 +245,6 @@ target_link_libraries(test-hessdown PRIVATE amp-quant-core)
 target_compile_features(test-hessdown PRIVATE cxx_std_17)
 if (BUILD_TESTING)
     add_test(NAME test-hessdown COMMAND test-hessdown)
+    # ~16 min on a 4-core Linux runner and slower on Windows: above the 1500 s ctest default
+    set_tests_properties(test-hessdown PROPERTIES TIMEOUT 3600)
 endif()

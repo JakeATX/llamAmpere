@@ -79,6 +79,10 @@ struct llama_kv_tier_stats {
     size_t   evac_done_bytes   = 0;
     size_t   evac_total_bytes  = 0;
     uint64_t graph_generation  = 0;
+    uint64_t pf_calls          = 0;
+    uint64_t pf_assigned       = 0;
+    uint64_t pf_hits           = 0;
+    uint64_t own_resolves      = 0;
     bool     use_device_map    = false;
     bool     chunked_pin       = false;
 };
@@ -217,10 +221,16 @@ static inline void llama_kv_tier_calibrate_triggers(
     } else if (baseline_free > 0) {
         const int64_t nom_trigger = eff_res <= INT64_MAX - eff_hyst ? (eff_res + eff_hyst) : INT64_MAX;
         if (baseline_free < nom_trigger) {
-            const int64_t floor_res  = std::min(eff_res, k_oom_reserve);
-            const int64_t work_slack = std::min<int64_t>(256ll * MiB, baseline_free / 4);
-            const int64_t tight_trig = std::max(floor_res, baseline_free - work_slack);
-            const int64_t tight_hyst = std::min<int64_t>(eff_hyst, std::max<int64_t>(0, (tight_trig - floor_res) / 2));
+            // Ultra-tight small-card boots (e.g. 8/10 GB headed where desktop + weights + compute already leave
+            // < 1,024 MiB free): scale floor reserve to 128 MiB and workspace slack to max(256 MiB, baseline/2)
+            // so Stage 1->2->3 cutover can use the real VRAM headroom instead of locking >50% of it unused.
+            const bool    ultra_tight = baseline_free < (1024ll * MiB);
+            const int64_t floor_res   = std::min<int64_t>(eff_res, ultra_tight ? (int64_t(128) * MiB) : k_oom_reserve);
+            const int64_t work_slack  = ultra_tight
+                    ? std::max<int64_t>(256ll * MiB, baseline_free / 2)
+                    : std::min<int64_t>(256ll * MiB, baseline_free / 4);
+            const int64_t tight_trig  = std::max(floor_res, baseline_free - work_slack);
+            const int64_t tight_hyst  = std::min<int64_t>(eff_hyst, std::max<int64_t>(0, (tight_trig - floor_res) / 2));
             eff_res  = std::max(floor_res, tight_trig - tight_hyst);
             eff_hyst = tight_hyst;
         }
@@ -565,6 +575,7 @@ struct llama_kv_tier_step_in {
     uint32_t n_layers                    = 1; // tiered layers on this physical card (for R4-H4 page-aligned shrink)
     int64_t  vmm_page_bytes              = 2ll << 20; // physical VMM page granularity (2 MiB)
     bool     in_place_codec              = false; // true for 128-cell low-bit (seals go directly to host_dev in Stage 2)
+    bool     late_cutover                = false; // LLAMA_KV_TIER_LATE_CUTOVER: leave Stage 1 only when its next step no longer fits
 
     // Sparsity / floor / multi-user policy
     int64_t  sinks_cells                 = 128;
@@ -1440,9 +1451,18 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const bool ceiling_exceeded = ceiling_active && (in.hot_ceiling_cells > 0) &&
                                       (proj_records > 0) &&
                                       (proj_records > in.hot_ceiling_cells / int64_t(record_cells));
-        const bool proactive = proactive_growth || proactive_peak || ceiling_exceeded;
+        // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in, default off): Stage 1 keeps every cell on the card at full speed, so
+        // leave it only when its next growth step no longer fits (or an explicit hot ceiling is crossed), not as soon
+        // as a full cutover plan stops fitting the headroom (its peak may borrow half of the reserve, see the cutover
+        // admission in llama-kv-tier.cpp), and never stay below the hard reserve itself: external pressure that takes
+        // free VRAM under the reserve still starts the cutover even with no growth pending. Off: the early trigger.
+        const bool stage1_step_fits = in.late_cutover && (in.free_vram_bytes >= eff_reserve) &&
+                                      (in.next_vmm_growth_bytes <= headroom);
+        const bool proactive = ceiling_exceeded || ((proactive_growth || proactive_peak) && !stage1_step_fits);
 
-        if (!reactive && !proactive) {
+        // With the late cutover a transient dip below the trigger (prompt reading) does not end Stage 1 while no growth
+        // is needed or the next growth step still fits. Off: stage1_step_fits is false and this is the old rule.
+        if ((!reactive || stage1_step_fits) && !proactive) {
             out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
             out.action     = LLAMA_KV_TIER_ACT_NONE;
             out.why        = "Stage 1 full-VRAM: headroom above cutover hysteresis";
@@ -1561,6 +1581,14 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
 // Final Pass-2 cutover admission check (M3-R3): verifies transient cutover peak fits inside live VRAM headroom
 // (trimming staging first via reest_no_stage if possible), then re-validates final mirror-inclusive pinned host RAM
 // against the 5 GiB host floor.
+// The part of the hard reserve the one-time cutover peak may borrow. The peak (pooled metadata, record metadata,
+// staging, head VMM growth) is allocated while Stage 1 still holds its pages, and the Stage 1 pages it overlaps are
+// released when they are repacked; the steady-state hot pool is still sized against the whole reserve
+// (compute_target_pool), so after the cutover free VRAM is back above the reserve.
+static inline int64_t llama_kv_tier_cutover_peak_borrow(int64_t eff_reserve_bytes) {
+    return std::max<int64_t>(0, eff_reserve_bytes) / 2;
+}
+
 template <typename ReestFn>
 static inline void llama_kv_tier_finalize_peak_admission(
         llama_kv_tier_step_out & dec,
@@ -1569,11 +1597,14 @@ static inline void llama_kv_tier_finalize_peak_admission(
         int64_t host_avail_bytes,
         int64_t host_pinned_inflight_bytes,
         int64_t host_floor_bytes,
-        ReestFn && reest_no_stage) {
+        ReestFn && reest_no_stage,
+        int64_t peak_reserve_borrow_bytes = 0) {
     if (dec.action != LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
         return;
     }
-    const int64_t raw_free_headroom = std::max<int64_t>(0, free_vram_bytes - dec.eff_reserve_bytes);
+    const int64_t borrow = std::min<int64_t>(std::max<int64_t>(0, peak_reserve_borrow_bytes),
+                                             std::max<int64_t>(0, dec.eff_reserve_bytes));
+    const int64_t raw_free_headroom = std::max<int64_t>(0, free_vram_bytes - (dec.eff_reserve_bytes - borrow));
     if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
         // Trim staging buffer so transient cutover peak fits cleanly within headroom!
         dec.stage_units = 0;
@@ -1615,6 +1646,7 @@ struct llama_kv_tier_config {
     int64_t  host_floor_mib   = 5120;  // LLAMA_KV_TIER_HOST_FLOOR_MIB (default 5 GiB)
     bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
+    bool     late_cutover     = false; // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in): leave Stage 1 late, see llama_kv_tier_step
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
 
@@ -1715,6 +1747,109 @@ static inline bool llama_kv_tier_auto_needs_tier(
     return need > free_after_weights_bytes;
 }
 
+// GH #237: Drift margin above (cold_host_bytes + host_floor_bytes) required for --kv-tier auto to safely defer
+// pinning the cold tier until mid-session Stage 2 cutover when an eager QSA CLOCK pinned-body fallback exists.
+// Post-KV-init allocations (mmproj host weights, PLE warm cache, context checkpoints) plus OS/UI drift regularly
+// consume 3-5 GiB on desktop machines; if remaining surplus is below max(4 GiB, cold_host_bytes), deferring Stage 2
+// is highly likely to hit a host-RAM floor veto mid-session and dead-end at the Stage 1 VRAM cap.
+static inline int64_t llama_kv_tier_auto_defer_drift_margin_bytes(int64_t cold_host_bytes) {
+    constexpr int64_t kMinDriftMargin = 4096ll << 20; // 4 GiB
+    return std::max<int64_t>(kMinDriftMargin, std::max<int64_t>(0, cold_host_bytes));
+}
+
+// GH #237: Decide whether --kv-tier auto should decline deferred Stage 1 VMM and commit the eager QSA CLOCK
+// pinned host master at boot while host RAM is clean:
+//   - Requires eager_qsa_fallback_ok (every eligible tier layer has a valid eager QSA CLOCK fallback),
+//   - Requires known host_avail_bytes >= 0 and cold_host_bytes > 0,
+//   - Requires the eager pin to pass the host RAM floor right now (avail - inflight - cold >= eff_floor),
+//     so a dirty boot that cannot afford the eager pin stays on deferred Stage 1 instead of failing startup, AND
+//   - Triggers iff the remaining post-pin surplus above eff_floor is below the drift margin.
+static inline bool llama_kv_tier_auto_prefer_eager_qsa(
+        int64_t cold_host_bytes,
+        int64_t host_avail_bytes,
+        int64_t host_inflight_bytes,
+        int64_t host_floor_bytes,
+        bool    eager_qsa_fallback_ok) {
+    if (!eager_qsa_fallback_ok || cold_host_bytes <= 0 || host_avail_bytes < 0) {
+        return false;
+    }
+    constexpr int64_t kEagerBootJitterGuard = 256ll << 20; // keep 256 MiB cushion above floor during 10-layer init
+    const int64_t eff_floor = std::max<int64_t>(1ll << 30, host_floor_bytes);
+    const int64_t inflight  = std::max<int64_t>(0, host_inflight_bytes);
+    if (host_avail_bytes <= inflight) {
+        return false;
+    }
+    const int64_t avail_net = host_avail_bytes - inflight;
+    if (avail_net < cold_host_bytes) {
+        return false;
+    }
+    const int64_t post_pin = avail_net - cold_host_bytes;
+    if (post_pin < eff_floor + kEagerBootJitterGuard) {
+        return false;
+    }
+    const int64_t surplus = post_pin - eff_floor;
+    return surplus < llama_kv_tier_auto_defer_drift_margin_bytes(cold_host_bytes);
+}
+
+// GH #237: Structured refusal code when Dynamic Tiered KV rejects a batch (distinct from --ctx-size exhaustion).
+enum llama_kv_tier_reject_code : int32_t {
+    LLAMA_KV_TIER_REJECT_NONE               = 0,
+    LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM = 1, // Stage 2 vetoed by host RAM floor and Stage 1 hit VRAM cap
+    LLAMA_KV_TIER_REJECT_VRAM_CAP           = 2, // Stage 1 VMM growth hit VRAM cap / OOM
+    LLAMA_KV_TIER_REJECT_HOT_CEILING        = 3, // Explicit hot ceiling (--kv-gpu-tokens) reached and cutover unavailable
+    LLAMA_KV_TIER_REJECT_META_OOM           = 4, // Stage 2/3 per-record metadata growth failed
+    LLAMA_KV_TIER_REJECT_CUTOVER_FAILED     = 5, // Stage 2 cutover begin/step failed and Stage 1 fallback could not grow
+};
+
+static inline const char * llama_kv_tier_reject_default_message(llama_kv_tier_reject_code code) {
+    switch (code) {
+        case LLAMA_KV_TIER_REJECT_HOST_RAM_VETO_VRAM:
+            return "KV cache tier capacity exhausted: GPU VRAM cap reached while host RAM spill is vetoed by the "
+                   "host RAM safety floor (context is below --ctx-size). Free host RAM or VRAM, lower "
+                   "LLAMA_KV_TIER_HOST_FLOOR_MIB, or restart with --kv-tier off.";
+        case LLAMA_KV_TIER_REJECT_VRAM_CAP:
+            return "KV cache tier capacity exhausted: GPU VRAM cap reached before --ctx-size. Free VRAM or "
+                   "reduce context depth.";
+        case LLAMA_KV_TIER_REJECT_HOT_CEILING:
+            return "KV cache tier capacity exhausted: --kv-gpu-tokens hot ceiling reached while host spillover is "
+                   "unavailable (context is below --ctx-size). Free host RAM, raise --kv-gpu-tokens, or restart "
+                   "with --kv-tier off.";
+        case LLAMA_KV_TIER_REJECT_META_OOM:
+            return "KV cache tier capacity exhausted: failed to grow Stage 2/3 record metadata in GPU VRAM "
+                   "(context is below --ctx-size).";
+        case LLAMA_KV_TIER_REJECT_CUTOVER_FAILED:
+            return "KV cache tier capacity exhausted: Stage 2 host-spill cutover failed and GPU VRAM cap was reached "
+                   "(context is below --ctx-size). Free host RAM or VRAM, or restart with --kv-tier off.";
+        case LLAMA_KV_TIER_REJECT_NONE:
+        default:
+            return "";
+    }
+}
+
+// GH #237: Pure consistency predicate for preserving a server slot's intact cached prefix when a batch is rejected
+// by Dynamic Tiered KV before compute (instead of calling prompt_clear() and destroying hundreds of thousands of
+// already-decoded tokens). Returns true iff the slot's target (and optional draft) KV state exactly matches
+// [0, target_pos) and keeping `n_keep` prompt tokens is safe.
+static inline bool llama_kv_tier_slot_preserve_ok(
+        bool    slot_eligible,
+        int64_t target_pos,
+        int64_t tgt_pos_max,
+        bool    has_draft,
+        int64_t dft_pos_max,
+        size_t  n_keep,
+        size_t  prompt_n_tokens) {
+    if (!slot_eligible || target_pos <= 0 || tgt_pos_max < 0) {
+        return false;
+    }
+    if (tgt_pos_max + 1 != target_pos) {
+        return false;
+    }
+    if (has_draft && dft_pos_max != tgt_pos_max) {
+        return false;
+    }
+    return n_keep > 0 && n_keep <= prompt_n_tokens;
+}
+
 // Stage 3 WDDM jitter debounce helper (pure helper for unit tests + llama_kv_tier_runtime::evaluate):
 // Returns true iff Stage 3 should proceed with permanent hot-slot shrinking on this evaluation.
 // Severe deficits (>= 256 MiB or free < eff_reserve/2) shrink immediately; small transient dips
@@ -1722,14 +1857,21 @@ static inline bool llama_kv_tier_auto_needs_tier(
 static inline bool llama_kv_tier_stage3_should_shrink(
         int64_t  free_vram_bytes,
         int64_t  eff_reserve_bytes,
-        uint32_t & pressure_streak) {
+        uint32_t & pressure_streak,
+        bool     late_cutover = false) {
     if (free_vram_bytes < 0 || eff_reserve_bytes <= 0 || free_vram_bytes >= eff_reserve_bytes) {
         pressure_streak = 0;
         return false;
     }
     const int64_t deficit = eff_reserve_bytes - free_vram_bytes;
     ++pressure_streak;
-    if (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u) {
+    // LLAMA_KV_TIER_LATE_CUTOVER: shrink only on a real shortage (prompt reading takes VRAM for a while and gives it
+    // back, and the late Stage 1 rides those dips without dropping cells, so Stage 3 does the same unless free VRAM
+    // falls below an eighth of the reserve). Off: the debounced rule.
+    const bool shrink = late_cutover
+            ? (free_vram_bytes < eff_reserve_bytes / 8)
+            : (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u);
+    if (shrink) {
         pressure_streak = 0;
         return true;
     }
@@ -1745,6 +1887,8 @@ bool llama_kv_tier_effective_force_on();
 int64_t llama_kv_tier_host_mem_available();
 // Query total physical host RAM in bytes (-1 if unavailable).
 int64_t llama_kv_tier_host_mem_total();
+// Query current process-wide in-flight host RAM reservations (bytes) under the admission mutex.
+int64_t llama_kv_tier_host_pinned_inflight();
 
     // Process-wide serialized host RAM reservation gate (H4): prevents concurrent contexts from
     // double-spending the configured host RAM floor (clamped to >= 1 GiB hard minimum).
@@ -1844,6 +1988,7 @@ public:
         uint32_t              total_records     = 0;
         uint32_t              mapped_groups     = 0;
         uint32_t              boot_groups       = 0;
+        uint32_t              init_groups       = 0;
         uint32_t              stage             = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         int64_t               baseline_free       = -1;
         int64_t               synced_hard_reserve = 0;
@@ -1878,6 +2023,16 @@ public:
         }
         return false;
     }
+    bool any_stage3_hybrid() const {
+        for (const auto & e : entries) {
+            if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Live on-card pooled resident cells across Stage 3 entries (0 if all entries are in Stage 1/2).
+    int64_t min_active_resident_cells() const;
     bool any_lsa_active() const {
         for (const auto & e : entries) {
             if (e.lsa_active) {
@@ -1942,13 +2097,34 @@ public:
     // Test hook: configure per-entry ceiling/floor and optional host/VRAM overrides (INT64_MIN = live probe).
     void set_test_overrides(int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override = INT64_MIN,
             bool ceiling_explicit = true, int64_t free_vram_override = INT64_MIN);
+    // TEST-ONLY: -1 = LLAMA_KV_TIER_LATE_CUTOVER from the environment, 0/1 = off/on for this runtime
+    void set_test_late_cutover(int v) { late_cutover_test_ = v; }
+    bool late_cutover_on() const;
+
+    // GH #237: Last batch rejection reason recorded by evaluate() / ensure_groups() (cleared at each call).
+    void                      clear_last_reject() { last_reject_code_ = LLAMA_KV_TIER_REJECT_NONE; last_reject_msg_.clear(); }
+    llama_kv_tier_reject_code last_reject_code() const { return last_reject_code_; }
+    const char *              last_reject_message() const {
+        if (!last_reject_msg_.empty()) { return last_reject_msg_.c_str(); }
+        return llama_kv_tier_reject_default_message(last_reject_code_);
+    }
 
     static void pause_push();
     static void pause_pop();
     static bool is_paused();
 
 private:
-    std::vector<entry> entries;
-    int64_t            host_avail_override_ = INT64_MIN;
-    int64_t            free_vram_override_  = INT64_MIN;
+    void set_last_reject(llama_kv_tier_reject_code code, const std::string & msg = {}) {
+        if (last_reject_code_ == LLAMA_KV_TIER_REJECT_NONE && code != LLAMA_KV_TIER_REJECT_NONE) {
+            last_reject_code_ = code;
+            last_reject_msg_  = msg.empty() ? llama_kv_tier_reject_default_message(code) : msg;
+        }
+    }
+
+    std::vector<entry>        entries;
+    int64_t                   host_avail_override_ = INT64_MIN;
+    int64_t                   free_vram_override_  = INT64_MIN;
+    int                       late_cutover_test_   = -1;
+    llama_kv_tier_reject_code last_reject_code_    = LLAMA_KV_TIER_REJECT_NONE;
+    std::string               last_reject_msg_;
 };

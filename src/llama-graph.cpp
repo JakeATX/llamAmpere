@@ -1524,6 +1524,16 @@ static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_
     return llama_lsa_reuse_step_ok(llama_lsa_cfg(), st);
 }
 
+llm_graph_input_attn_kv::llm_graph_input_attn_kv(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_context * mctx) :
+    built_kv_tier_stage3(mctx ? mctx->kv_tier_stage3_hybrid() : false),
+    hparams(hparams),
+    cparams(cparams),
+    mctx(mctx) {
+}
+
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
@@ -1535,6 +1545,7 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
     res &= tree1seq_live == mctx->tree1seq_live(&params.ubatch);
+    res &= built_kv_tier_stage3 == mctx->kv_tier_stage3_hybrid();
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     if (skip_kq_mask) {
@@ -1727,15 +1738,15 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     this->mctx = mctx;
 
+    bool res = tree1seq_live == mctx->tree1seq_live(&params.ubatch);
+
     if (sj_base) {
         sj_base->mctx = mctx->get_base();
         sj_swa->mctx = mctx->get_swa();
-        bool res = sj_base->can_reuse_impl(params);
+        res &= sj_base->can_reuse_impl(params);
         res &= sj_swa->can_reuse_impl(params);
         return res;
     }
-
-    bool res = true;
 
     if (self_sj_kvarn_desc) {
         res &= sj_kvarn_n_kv_streams == mctx->get_base()->get_sj_kvarn_n_kv_streams();
@@ -3439,6 +3450,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             res->src[2] = exl3->suh;
             res->src[3] = exl3->svh;
         }
+    } else if (const llama_hilo_weight * hw = model_ref ? model_ref->hilo_of(w) : nullptr) {
+        res = llama_hilo_mul_mat(ctx0, *hw, cur_mm->type == GGML_TYPE_F32 ? cur_mm : ggml_cast(ctx0, cur_mm, GGML_TYPE_F32));
     } else {
         res = ggml_mul_mat(ctx0, w, cur_mm);
     }
@@ -3571,13 +3584,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     }
     // the experts in the MoE cache are selected by their slots
     // [PEERX] an expert chain built for the peer card reads the peer copies (same type and shape)
+    // [HILO] a row-split expert bank is routed by its plain ids (no expert cache or peer copy holds its tiers)
+    const llama_hilo_weight * hilo = model_ref ? model_ref->hilo_of(w) : nullptr;
     ggml_tensor * w_mm = w;
-    if (moe_peer_on && !cached) {
+    if (moe_peer_on && !cached && hilo == nullptr) {
         ggml_tensor * wp = moe_peer->get(w);
         GGML_ASSERT(wp != nullptr);
         w_mm = wp;
     }
     ggml_tensor * res = nullptr;
+    if (hilo != nullptr) {
+        GGML_ASSERT((!cached || slots == nullptr) && "a HiLo expert bank cannot be served from the MoE cache");
+        // uncached slots are masked plain ids (EP2 pass map, peer misses): id=-1 rows come out as zero
+        res = llama_hilo_mul_mat_id(ctx0, *hilo, cur_mm->type == GGML_TYPE_F32 ? cur_mm : ggml_cast(ctx0, cur_mm, GGML_TYPE_F32), slots ? slots : ids);
+    } else
     if (ggml_type_is_exl3_mixed(w->type)) {
         ggml_tensor * svh = model.w_scales.get(w);
         ggml_tensor * suh = model.w_scales.get_input(w);
@@ -3633,6 +3653,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             a_ws = nullptr;
         }
     }
+    if (hilo != nullptr) {
+        // src[3] of HILO_ID holds the ids: skipped routes are computed (their weight is zero)
+    } else
     if (moe_route_skip && !ggml_exl3_bits(w->type) && !ggml_type_is_exl3_nt(w->type) && ggml_nelements(moe_route_skip) == res->ne[1]*res->ne[2]) {
         res->src[3] = moe_route_skip; // a backend that ignores it computes those routes (their weight is zero)
     }
@@ -5258,6 +5281,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
         }
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
+        // the input of a gate-less ReLU^2 down projection is exactly zero wherever up was <= 0 (moe-sparse-down.cu)
+        static const bool sparse_down = [] {
+            const char * value = std::getenv("LLAMA_CUDA_MOE_SPARSE_DOWN");
+            if (value != nullptr && value[0] != '\0') {
+                return std::atoi(value) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
+        // a cached down reads a view of a cache bank; only banks the cache lets the backend convert may be tagged
+        const bool sparse_bank = !cached || (moe_stream_il < 0 && moe_cache != nullptr && moe_cache->bank_is_sparse_down(down_exps));
+        if (sparse_down && sparse_bank && type_op == LLM_FFN_RELU_SQR && down_exps_s == nullptr && experts->op == GGML_OP_MUL_MAT_ID &&
+                experts->src[0] == (cached ? moe_cache->get_experts(down_exps) : down_exps) && experts->src[1] == cur &&
+                (down_exps->type == GGML_TYPE_MXFP4 || down_exps->type == GGML_TYPE_Q4_0)) {
+            experts->op_params[GGML_MMID_SPARSE_DOWN_PARAM] = GGML_MMID_SPARSE_DOWN_TAG;
+        }
         cb(experts, "ffn_moe_down", il);
         if (cached && cache.og_cs_emitted && moe_cache != nullptr && down_exps != nullptr) {
             const int32_t cs_cache_il = moe_cache->layer_for_experts(down_exps, il);
@@ -6882,7 +6920,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, /*allow_packed=*/!is_iswa);
+        const bool iswa_sj_prefill_packed = is_iswa && mctx_cur->is_sj_kvarn() && !mctx_cur->is_sj_kvarn_swa() &&
+                ubatch.n_tokens > (uint32_t) llama_lsa_cfg().max_rows;
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams,
+                /*allow_packed=*/!is_iswa || iswa_sj_prefill_packed);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -6903,11 +6944,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     // LSA probe (llama-lsa.h): one stream only; rotated-K caches stay dense. SJ-KVaRN: key/pos mode with the index
     // cache only (its K is stored rotated and sealed, so the index keys must come from k_cur as it is stored)
     const auto & lsa_cfg = llama_lsa_cfg();
+    const bool lsa_on = lsa_cfg.mode != llama_lsa_config::OFF && !cparams.no_lsa; // never on a drafter's cache (DRAFTLSA)
     const bool lsa_sj_ok = !mctx_cur->is_sj_kvarn() || (lsa_cfg.idx_cache && !lsa_cfg.fast &&
         (lsa_cfg.mode == llama_lsa_config::KEY || lsa_cfg.mode == llama_lsa_config::POS));
     // LLAMA_LSA_MULTI=1 (opt-in): SJ-KVaRN keeps one stream per sequence; each stream gets its own LSA side caches
     // (keyed by its sequence id) and, when the ubatch spans several streams, its own LSA input set
-    const bool lsa_multi = lsa_cfg.mode != llama_lsa_config::OFF && lsa_cfg.multi && !cparams.training && lsa_sj_ok &&
+    const bool lsa_multi = lsa_on && lsa_cfg.multi && !cparams.training && lsa_sj_ok &&
             mctx_cur->is_sj_kvarn() && !cparams.kv_unified;
     const int64_t lsa_ns = std::max<int64_t>(1, (int64_t) inp->sj_kvarn_n_kv_streams.size());
     // the sequence of stream chunk s, or -1 when the chunk is not one sequence (reserve graphs: the chunk index)
@@ -6962,7 +7004,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             const uint32_t T = ubatch.n_tokens/(uint32_t) lsa_ns;
             llama_lsa_seq_guard(seq, ubatch.pos && ubatch.pos[s*T] == 0, false, is_reserve);
         }
-    } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && lsa_sj_ok && mctx_cur->is_sj_kvarn()) {
+    } else if (lsa_on && !cparams.training && lsa_sj_ok && mctx_cur->is_sj_kvarn()) {
         const int32_t lsa_seq = llama_lsa_ubatch_seq(&ubatch);
         llama_lsa_seq_guard(lsa_seq, ubatch.pos && ubatch.pos[0] == 0, ubatch.n_seqs_unq > 1 && ubatch.seq_id != nullptr, is_reserve);
     }
@@ -6984,8 +7026,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     x->lsa_q_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tok);
     ggml_set_input(x->lsa_q_pos);
     ggml_set_name(x->lsa_q_pos, "attn_inp_lsa_q_pos");
-    if (x->self_attn_mask.raw && x->self_attn_mask.raw->type == GGML_TYPE_I32) {
-        // LLAMA_LSA_PACKED=1 (llama-context keeps the packed mask only then): f16 dense mask for the LSA layers
+    if (x->self_attn_mask.raw && x->self_attn_mask.raw->type == GGML_TYPE_I32 &&
+            ub.n_tokens <= (uint32_t) lsa_cfg.max_rows) {
+        // LLAMA_LSA_PACKED=1 (or auto single-stream LSA packed mask): f16 dense mask for the LSA layers only when
+        // LSA actually runs (T <= max_rows); prefill ubatches stay on the 1-bit packed I32 mask (16 MiB vs 256 MiB at 256K).
         x->lsa_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ub, cparams, /*allow_packed=*/false);
         ggml_set_name(x->lsa_kq_mask, "attn_inp_lsa_kq_mask");
     }
@@ -7034,7 +7078,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             lsa_make_inputs(x.get(), x->lsa_n_kv_s, T, x->lsa_sub_ub);
             inp->lsa_streams.push_back(std::move(x));
         }
-    } else if (lsa_cfg.mode != llama_lsa_config::OFF && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
+    } else if (lsa_on && !cparams.training && !inp->tree1seq_live && lsa_sj_ok &&
             !mctx_cur->is_sj_kvarn_swa() && mctx_cur->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
             (lsa_multi ? lsa_multi_ok : (cparams.kv_unified || ubatch.n_seqs_unq == 1))) {
         // LLAMA_LSA_MULTI: LSA inputs only when every chunk is one in-range sequence (never stream 0's caches for another)
@@ -8047,13 +8091,31 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
             Sb = ggml_cont(ctx0, ggml_view_2d(ctx0, Sb, n_kv, T, Sb->nb[1], 0));
             // the cell score only breaks ties inside a block (|S| <= d_idx after rms_norm on both sides is bounded)
             S = ggml_add(ctx0, Sb, ggml_scale(ctx0, S, 1e-4f));
-        } else if (cfg.block > 1) {
+        } else {
+            // With Dynamic Tiered KV enabled (both Stage 1 and Stage 3, plus no_alloc fit), auto-select block=128 +
+            // unit-matched refine (16 on 4/4 strips, 128 on low-bit) when LLAMA_LSA_BLOCK was not explicitly set so
+            // boot/fit compute scratch stays compact and Stage 3 pooled hot slots never thrash on per-cell picks.
+            static const bool res_blk_off = getenv("LLAMA_LSA_RESIDENT_BLOCK") != nullptr &&
+                    atoi(getenv("LLAMA_LSA_RESIDENT_BLOCK")) == 0;
+            static const bool blk_env_set = getenv("LLAMA_LSA_BLOCK") != nullptr;
+            const bool tier_auto_blk = sj && inp->mctx != nullptr && inp->mctx->kv_tier_enabled() &&
+                    cfg.block <= 1 && !blk_env_set && !res_blk_off;
+            const int64_t eff_block = tier_auto_blk ? 128 : cfg.block;
+            const bool eff_blk_lse  = cfg.blk_lse || (tier_auto_blk && !cfg.rec_blk);
+            const bool eff_fused    = cfg.fused_sel || tier_auto_blk;
+            int64_t eff_refine      = cfg.refine;
+            if (eff_refine <= 0 && tier_auto_blk) {
+                const bool s44_cur = sj_kvarn_pending.bits_k == 4 && sj_kvarn_pending.bits_v == 4 &&
+                        inp->mctx->get_sj_kvarn().body_type == GGML_TYPE_F32;
+                eff_refine = s44_cur ? 16 : 128;
+            }
+            if (eff_block > 1) {
             // whole blocks of B cells (B = 128 = an SJ-KVaRN body record, so a dropped block is a skipped record):
             // block score = log of the block's share of softmax(block_tau * S) (causal mask applied); the cell score
             // only breaks ties inside a block, so top-k takes whole blocks except at most one partial block
-            const int64_t B  = cfg.block;
+            const int64_t B  = eff_block;
             const int64_t nb = (n_kv + B - 1)/B;
-            if (cfg.rec_blk && cfg.fused_sel && !cfg.fast && cfg.topp <= 0.0) {
+            if (cfg.rec_blk && eff_fused && !cfg.fast && cfg.topp <= 0.0) {
                 // LLAMA_LSA_FUSED_SEL=1: block logsumexp(tau*S + mask) + eligibility + top-k in one op; same ranking
                 // as the softmax share below (the row normalizer is common to all blocks), no 200K-wide softmax row
                 if (ggml_tensor * mb = build_attn_lsa_mask_sb(inp, nullptr, kq_mask, n_kv, keep_lr, il, false, S,
@@ -8069,7 +8131,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
             ggml_tensor * mk = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
             ggml_tensor * Mb = nullptr;
             ggml_tensor * x  = nullptr; // [nb*B, T] tau*S + mask, clamped and padded (lse path)
-            if ((cfg.rec_blk || cfg.blk_lse || cfg.refine > 0) && !cfg.fast && cfg.topp <= 0.0) {
+            if ((cfg.rec_blk || eff_blk_lse || eff_refine > 0) && !cfg.fast && cfg.topp <= 0.0) {
                 // floor-free block score: logsumexp_block(tau*S + mask) = bmax + log sum exp(x - bmax). Same ranking as
                 // log(block share) wherever that share is above the 1e-30 floor; the query latent is not normalized, so
                 // at tau 2 softmax(tau*S) is near one-hot and most blocks hit the floor (-69): the block top-k then
@@ -8107,20 +8169,20 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                     return mb;
                 }
             }
-            if (cfg.refine > 0 && x && !cfg.rec_blk) {
+            if (eff_refine > 0 && x && !cfg.rec_blk) {
                 // LLAMA_LSA_REFINE=F: two-stage pick. Stage 1 keeps the kc best eligible blocks (a block is eligible if it
                 // holds a visible middle cell of the row); stage 2 ranks the cells inside them by the logsumexp score of
                 // their F-cell unit (F = 1: the cell's own tau*S), so the per-cell top-k in make_mask takes the best keep
                 // cells of the candidates. Non-candidates get -1e15: below every candidate, above hidden cells, and far
                 // under the 1e20 sink/window bonus, so sinks and the window stay kept.
-                const int64_t F  = cfg.refine;
+                const int64_t F  = eff_refine;
                 const int64_t kc = std::min<int64_t>(nb, (int64_t) std::ceil(cfg.refine_mult*(double) keep_lr/(double) B));
                 // LLAMA_LSA_REFINE_SH=1: with SHARED at T > 1 both stages run in the op's shared mode (one pick per
                 // ubatch, row-identical gate), else SHARED keeps the graph chain below
                 const bool rsh = cfg.refine_sh && cfg_shared && T > 1;
                 const int  rsm = rsh ? (cfg.shared_max ? 2 : 1) : 0;
                 const bool runi = cfg_union && T > 1; // LLAMA_LSA_SHARED=3: rows pick their own units, then OR
-                if (cfg.fused_sel && (!(cfg_shared && T > 1) || rsh) && n_kv % B == 0 && S->type == GGML_TYPE_F32 &&
+                if (eff_fused && (!(cfg_shared && T > 1) || rsh) && n_kv % B == 0 && S->type == GGML_TYPE_F32 &&
                         inp->lsa_cell_pos->ne[0] == n_kv) {
                     // LLAMA_LSA_FUSED_SEL=1: stage 1 = block select of the kc best blocks (block logsumexp in the op),
                     // stage 2 = the same op over F-cell units gated by stage 1, keep_lr/F units; whole units only and
@@ -8408,6 +8470,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
             Mb = ggml_cont(ctx0, ggml_view_2d(ctx0, Mb, n_kv, T, Mb->nb[1], 0));
             S = ggml_add(ctx0, Mb, ggml_scale(ctx0, S, 1e-4f));
             }
+            } // if (eff_block > 1)
         }
     }
     if ((cfg.mode == llama_lsa_config::ORACLE || cfg.mode == llama_lsa_config::MASS) && dump_dense()) {
@@ -9345,8 +9408,22 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
     if (!llama_lsa_resolve_keep_lr(cfg, il, n_kv, is_reserve, &keep_lr)) {
         return nullptr;
     }
-    const int64_t B = cfg.block;
-    const int64_t F = cfg.refine;
+    static const bool res_blk_off = getenv("LLAMA_LSA_RESIDENT_BLOCK") != nullptr &&
+            atoi(getenv("LLAMA_LSA_RESIDENT_BLOCK")) == 0;
+    static const bool blk_env_set = getenv("LLAMA_LSA_BLOCK") != nullptr;
+    const bool tier_auto_blk = mctx_cur->kv_tier_stage3_hybrid() && cfg.block <= 1 && !blk_env_set && !res_blk_off;
+    const int64_t B = tier_auto_blk ? 128 : cfg.block;
+    int64_t F = cfg.refine;
+    if (F <= 0) {
+        if (tier_auto_blk && mctx_cur->is_sj_kvarn()) {
+            uint32_t bk = 0, bv = 0;
+            (void) mctx_cur->get_sj_kvarn_layer_tier(il, bk, bv);
+            const bool s44 = (bk == 4 && bv == 4 && mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_F32);
+            F = s44 ? 16 : 128;
+        } else {
+            F = B;
+        }
+    }
     if (B != 128 || (F != 16 && F != 128) || n_kv % B != 0) {
         return nullptr;
     }
@@ -9360,7 +9437,10 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
     const int64_t n_head    = sq->ne[1];
     const int64_t n_head_kv = hparams.n_head_kv(il);
     const int64_t d_kv      = d_head*n_head_kv;
-    if (n_head_kv <= 0 || n_head % n_head_kv != 0 || k->nb[2] != k->nb[1]*n_head_kv) {
+    // Support both standard layout (k->ne[0] == d_head, k->ne[1] == n_head_kv) AND packed SJKV128 head pairs
+    // (k->ne[0] == 2*d_head, k->ne[1] == n_head_kv/2) via pure shape capability check.
+    const bool k_shape_ok = k != nullptr && (k->ne[0]*k->ne[1] == d_kv) && (k->nb[2] == k->nb[1]*k->ne[1]);
+    if (n_head_kv <= 0 || n_head % n_head_kv != 0 || !k_shape_ok) {
         return nullptr;
     }
     const ggml_tensor * kbase = k->view_src ? k->view_src : k;
@@ -9457,13 +9537,15 @@ void llm_graph_context::build_attn_lsa_j3(
         return;
     }
     llm_graph_input_attn_kv * x = shadow ? shadow : inp;
-    if (!cfg.j3 || cfg.mode == llama_lsa_config::OFF || !inp || !inp->self_sj_kvarn_desc || !x->lsa_cell_pos ||
+    const auto * mctx_cur = x ? x->mctx : nullptr;
+    const bool j3_tier_on = cfg.j3_auto && mctx_cur != nullptr && mctx_cur->kv_tier_stage3_hybrid();
+    if ((!cfg.j3 && !j3_tier_on) || cfg.mode == llama_lsa_config::OFF || !inp || !inp->self_sj_kvarn_desc || !x->lsa_cell_pos ||
             !x->lsa_q_pos || !x->lsa_q_cell || !lsa_ubatch().pos) {
         return;
     }
     // ns == 1 under LLAMA_LSA_MULTI=1: the one input set addresses its sequence's caches (no-op otherwise)
+    const llama_lsa_ctx_scope lsa_ctx(mctx_cur->get_kv());
     const llama_lsa_stream_scope scope(shadow ? llama_lsa_stream() : inp->lsa_stream);
-    const auto * mctx_cur = x->mctx;
     ggml_tensor * body = mctx_cur->get_sj_kvarn_body(il);
     uint32_t bits_k = 0, bits_v = 0;
     const int tier = mctx_cur->get_sj_kvarn_layer_tier(il, bits_k, bits_v);
@@ -9483,7 +9565,16 @@ void llm_graph_context::build_attn_lsa_j3(
     if (!(flags & (GGML_LSA_PREFETCH_UNITS | GGML_LSA_PREFETCH_PREV))) {
         return;
     }
-    ggml_tensor * r = ggml_lsa_prefetch(ctx0, desc, body, units, (int) cfg.refine, flags, src);
+    int pred_unit = (int) cfg.refine;
+    if (pred_unit <= 0) {
+        if (mctx_cur->kv_tier_stage3_hybrid() && mctx_cur->is_sj_kvarn()) {
+            const bool s44 = (bits_k == 4 && bits_v == 4 && mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_F32);
+            pred_unit = s44 ? 16 : 128;
+        } else {
+            pred_unit = (int) (cfg.block > 0 ? cfg.block : 128);
+        }
+    }
+    ggml_tensor * r = ggml_lsa_prefetch(ctx0, desc, body, units, pred_unit, flags, src);
     // Pin the op to the GPU backend that owns the body. Left to the scheduler, this consumer-less op lands in a CPU
     // split: the whole body (72 MiB per layer at 100K) is copied to the host every step and the CPU no-op runs, so
     // the slot prefetch never happens (r387diag: 28/54 splits per decode graph vs 2, no pf_hits in r384).
@@ -9506,6 +9597,150 @@ void llm_graph_context::build_attn_lsa_j3(
     ggml_backend_sched_set_tensor_backend(sched, r, owner);
     cb(r, "lsa_j3_prefetch", il);
     ggml_build_forward_expand(gf, r);
+}
+
+llm_graph_context::llm_lsa_j3_plan llm_graph_context::build_attn_lsa_j3_plan(
+        llm_graph_input_attn_kv * inp,
+        const std::vector<int> *  layer_order) const {
+    llm_lsa_j3_plan plan;
+    const auto & lsa = llama_lsa_cfg();
+    if (!inp || !inp->mctx || !inp->self_sj_kvarn_desc || !inp->lsa_cell_pos ||
+            !inp->lsa_q_pos || !inp->lsa_q_cell || !ubatch.pos || lsa.mode == llama_lsa_config::OFF) {
+        return plan;
+    }
+    const bool tier_s3 = inp->mctx->kv_tier_stage3_hybrid();
+    const bool auto_on = lsa.j3_auto && tier_s3 && !lsa.j3;
+    if (!lsa.j3 && !auto_on) {
+        return plan;
+    }
+    // Single-sequence decode / speculative verify (T <= 8), or multi-stream under J3_LEAD.
+    const bool j3_rows = ubatch.n_seqs_unq == 1
+            ? (n_tokens <= 8)
+            : (lsa.j3_lead && lsa.multi && n_tokens % ubatch.n_seqs_unq == 0 && n_tokens / ubatch.n_seqs_unq <= 8);
+    if (!j3_rows) {
+        return plan;
+    }
+    static const bool res_blk_off = getenv("LLAMA_LSA_RESIDENT_BLOCK") != nullptr &&
+            atoi(getenv("LLAMA_LSA_RESIDENT_BLOCK")) == 0;
+    static const bool blk_env_set = getenv("LLAMA_LSA_BLOCK") != nullptr;
+    const bool tier_auto_blk = tier_s3 && lsa.block <= 1 && !blk_env_set && !res_blk_off;
+    const int64_t eff_block  = tier_auto_blk ? 128 : lsa.block;
+    const int64_t eff_refine = lsa.refine > 0 ? lsa.refine : (eff_block == 128 ? 128 : 0);
+    const bool eff_fused     = lsa.fused_sel || tier_auto_blk;
+
+    const bool j3_cfg = lsa.mode == llama_lsa_config::KEY && lsa.idx_cache && !lsa.per_head &&
+            eff_block == 128 && (eff_refine == 128 || eff_refine == 16) && eff_fused && !lsa.unit_op && !lsa.rec_blk &&
+            !lsa.block_sum && !lsa.fast && lsa.topp <= 0.0 && lsa.pick_every == 1 && !lsa.pick_check &&
+            !lsa.blk_list && !lsa.vk && !lsa.sj_compact && lsa.resident_sticky == 0.0 && lsa.slice == 0 &&
+            (!lsa.shared || lsa.shared_union);
+    if (!j3_cfg) {
+        if (lsa.j3) {
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_J3 needs the key-mode fused record pick (BLOCK 128, REFINE 16/128, FUSED_SEL, "
+                        "IDX_CACHE, SHARED 0/3, no PER_HEAD/UNIT_OP/BLOCK_SUM/PICK_EVERY/VK/SJ_COMPACT/STICKY/SLICE): J3 off\n", __func__);
+            }
+        }
+        return plan;
+    }
+
+    std::vector<int> order;
+    if (layer_order != nullptr && !layer_order->empty()) {
+        order = *layer_order;
+    } else {
+        order.resize(n_layer);
+        for (int il = 0; il < n_layer; ++il) {
+            order[il] = il;
+        }
+    }
+
+    // Collect eligible global LSA layers in execution order (pure capability check, zero arch hardcoding).
+    std::vector<std::pair<int, int>> mapped; // (order_pos, il)
+    int max_il = -1;
+    for (int pos = 0; pos < (int) order.size(); ++pos) {
+        const int il = order[pos];
+        if (il < 0 || il >= n_layer) {
+            continue;
+        }
+        max_il = std::max(max_il, il);
+        if (!hparams.is_recr(il) && !hparams.is_swa(il) &&
+                inp->mctx->get_sj_kvarn_body(il) != nullptr &&
+                lsa.layer_enabled(il) && llama_lsa_map_has_layer(il)) {
+            mapped.push_back({ pos, il });
+        }
+    }
+    if (mapped.empty() || max_il < 0) {
+        return plan;
+    }
+
+    plan.by_source.resize(size_t(max_il) + 1u);
+    const int protect = lsa.j3_prev ? GGML_LSA_PREFETCH_PROTECT_PREV : 0;
+
+    if (auto_on || (lsa.j3 && tier_s3 && lsa.resident <= 0.0)) {
+        // Dynamic Tiered KV Stage 3 look-ahead: fire 3 execution layers ahead of EVERY global LSA layer
+        // (hiding PCIe fetch latency behind intervening SWA/linear/transformer layers with fresh queries).
+        const int lead_layers = 3;
+        const int pct_val = (lsa.j3_a3 == 0 || lsa.j3_a3 == 100 || lsa.j3_a3 == 110 || lsa.j3_a3 == 125 || lsa.j3_a3 == 150)
+                ? lsa.j3_a3 : 150;
+        for (const auto & mp : mapped) {
+            const int pos_t = mp.first;
+            const int t_il  = mp.second;
+            const int pos_s = std::max(0, pos_t - lead_layers);
+            if (pos_s >= pos_t) {
+                continue; // target is at execution position 0; no earlier layer to overlap with
+            }
+            const int s_il = order[pos_s];
+            if (s_il >= 0 && (size_t) s_il < plan.by_source.size()) {
+                plan.by_source[s_il].push_back({
+                    t_il,
+                    pct_val,
+                    protect | (lsa.j3_prev ? GGML_LSA_PREFETCH_PREV : 0),
+                    0
+                });
+            }
+        }
+        plan.auto_kv_tier = true;
+    } else {
+        // Explicit static LLAMA_LSA_RESIDENT + LLAMA_LSA_J3: preserve exact mapped-layer lead schedule.
+        const int first = lsa.j3_first;
+        const int n_map = (int) mapped.size();
+        const int ahead = lsa.j3_lead ? lsa.j3_ahead : 3;
+        for (int i = 0; i < n_map; ++i) {
+            const int s_il = mapped[i].second;
+            if (ahead > 1 && (!lsa.j3_lead || lsa.j3_a1 > 0) && i + 1 < n_map && i + 1 >= first) {
+                const int t_il = mapped[i + 1].second;
+                const bool prev_here = lsa.j3_prev && i + 1 < ahead;
+                plan.by_source[s_il].push_back({
+                    t_il, lsa.j3_a1, protect | (prev_here ? GGML_LSA_PREFETCH_PREV : 0), 1
+                });
+            }
+            if (i + ahead < n_map && i + ahead >= first) {
+                const int t_il = mapped[i + ahead].second;
+                plan.by_source[s_il].push_back({
+                    t_il, lsa.j3_a3, protect | (lsa.j3_prev ? GGML_LSA_PREFETCH_PREV : 0), 0
+                });
+            }
+        }
+    }
+
+    bool any_item = false;
+    for (const auto & v : plan.by_source) {
+        if (!v.empty()) {
+            any_item = true;
+            break;
+        }
+    }
+    if (!any_item) {
+        plan.by_source.clear();
+        return plan;
+    }
+    plan.inp = inp;
+    static std::atomic<int> logged_j3_plan{-1};
+    if (plan.auto_kv_tier && llama_log_once(logged_j3_plan)) {
+        LLAMA_LOG_INFO("%s: [KV-TIER] look-ahead predictive KV fetch-ahead ON (%zu global LSA layers, lead=3 layers, protect_prev=%d)\n",
+                __func__, mapped.size(), lsa.j3_prev ? 1 : 0);
+    }
+    return plan;
 }
 
 // LLAMA_LSA_BLOCK_SUM (llama-lsa.h): per-block channel max / min of the index keys, F16 [d_idx, kv_size/B] next to the
@@ -9741,14 +9976,15 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_units(
         const llm_graph_input_attn_kv * inp, ggml_tensor * selu, int64_t U, ggml_tensor * kq_mask, int64_t n_kv,
         int il, bool shared_pick) const {
     const auto & cfg = llama_lsa_cfg();
-    const int64_t B  = cfg.block;
+    const bool tier_auto_b = cfg.block <= 1 && inp != nullptr && inp->mctx != nullptr && inp->mctx->kv_tier_enabled();
+    const int64_t B  = tier_auto_b ? 128 : cfg.block;
     const int64_t nu = selu->ne[0];
     const int64_t T  = selu->ne[1];
     lsa_fa_sel = nullptr;
     lsa_fa_m3  = nullptr;
     lsa_fa_vk  = false;
     lsa_fa_vk_n = 0;
-    if (cfg.blk_mask_legacy || hparams.f_max_alibi_bias != 0.0f || U < 1 || U*nu != n_kv || B % U != 0 || n_kv % B != 0) {
+    if (cfg.blk_mask_legacy || hparams.f_max_alibi_bias != 0.0f || B < 1 || U < 1 || U*nu != n_kv || B % U != 0 || n_kv % B != 0) {
         return nullptr;
     }
     const bool share = T <= 64;
@@ -9876,17 +10112,21 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
     const auto & cfg = llama_lsa_cfg();
     const bool cfg_shared = cfg.shared && lsa_one_seq(lsa_ubatch(), il); // rows of other sequences never share a pick
     const bool cfg_union  = cfg.shared_union && lsa_one_seq(lsa_ubatch(), il); // SHARED=3: per-row picks, OR-ed below
-    const int64_t B   = cfg.block;
+    const bool tier_auto_b = cfg.block <= 1 && inp != nullptr && inp->mctx != nullptr && inp->mctx->kv_tier_enabled();
+    const int64_t B   = tier_auto_b ? 128 : cfg.block;
     const bool cells  = Sb == nullptr; // fused op only: the op scores the blocks from the cell scores
     lsa_fa_sel = nullptr; // a pick left by an earlier layer never reaches this layer's FA node
     lsa_fa_m3  = nullptr;
     lsa_fa_vk  = false;
     lsa_fa_vk_n = 0;
+    if (B <= 1) {
+        return nullptr;
+    }
     const int64_t T0  = cells ? (S_cells ? S_cells->ne[1] : 1) : Sb->ne[1];
     const bool smax   = cfg_shared && cfg.shared_max && T0 > 1; // SHARED=2: fused op mode 2, or the chain below
     const bool smax_chain = smax && cfg.smax_chain;              // LLAMA_LSA_SMAX_CHAIN=1: old graph chain (A/B)
     const int  shmode = cfg_shared && T0 > 1 ? (cfg.shared_max ? 2 : 1) : 0;
-    if (cells && (S_cells == nullptr || !cfg.fused_sel || smax_chain || S_cells->ne[0] != n_kv || S_cells->type != GGML_TYPE_F32)) {
+    if (cells && (S_cells == nullptr || (!cfg.fused_sel && !tier_auto_b) || smax_chain || S_cells->ne[0] != n_kv || S_cells->type != GGML_TYPE_F32)) {
         return nullptr;
     }
     const int64_t nbs = cells ? (n_kv + B - 1)/B : Sb->ne[0];
@@ -11583,6 +11823,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
+    inp->tree1seq_live = mctx_cur->tree1seq_live(&ubatch);
 
     // SJ-KVaRN on both halves (sliding-window SJ caches): each half gets its own full SJ input set. A base-only SJ
     // cache (INKKV: the Inkling DSpark drafter) keeps the shared iSWA inputs below.
@@ -11605,7 +11846,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
             mctx_cur->get_base()->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
             mctx_cur->get_swa_mid() == nullptr &&
             mctx_cur->get_base()->get_sj_src() == nullptr &&
-            llama_lsa_cfg().mode != llama_lsa_config::OFF && !cparams.training &&
+            llama_lsa_cfg().mode != llama_lsa_config::OFF && !cparams.no_lsa && !cparams.training &&
             (cparams.kv_unified || ubatch.n_seqs_unq == 1);
     if (use_plain_base_lsa) {
         inp->plain_base_lsa = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_base(), is_reserve, /*is_iswa=*/true);

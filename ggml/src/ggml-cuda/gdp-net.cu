@@ -429,7 +429,7 @@ void ggml_cuda_gdp_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t T     = dst->src[0]->ne[2] / dst->src[5]->ne[3];
     const bool    rank3 = gdp_rank3_env();
 
-    if (T >= 32 && !rank3 && ggml_cuda_gdp_prefill_wy_try(ctx, dst)) {
+    if (T >= 16 && !rank3 && ggml_cuda_gdp_prefill_wy_try(ctx, dst)) {
         gdp_record_dispatch(ctx, false, "prefill-wy");
         return;
     }

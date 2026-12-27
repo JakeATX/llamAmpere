@@ -41,3 +41,8 @@ bool ggml_cuda_fattn_i8qk_sj_kvarn_wanted(int cc, const ggml_tensor * dst);
 // for the f16 K staging and/or f16 V when either K or V is quantized (may be nullptr when both K and V are F16).
 void ggml_cuda_flash_attn_ext_i8qk(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int first, int heads,
                                    void * ws_k, half * ws_v);
+
+// Pre-quantized D=128 entry point for fused SJ-KVaRN 4/4 basis128 expansion: caller supplies Kq [heads, n_kv, 128]
+// (int8), ksc [heads, n_kv] (float, NS=1), and F16 V in dst->src[2]; skips F16 K expand / mean / quant passes.
+void ggml_cuda_flash_attn_ext_i8qk_prequant_d128(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                                 int first, int heads, const int8_t * Kq, const float * ksc);

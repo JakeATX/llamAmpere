@@ -312,6 +312,27 @@ std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const comm
     return diffs;
 }
 
+void common_chat_msg::apply_delta(const common_chat_msg_diff & diff) {
+    reasoning_content += diff.reasoning_content_delta;
+    content += diff.content_delta;
+    if (diff.tool_call_index == std::string::npos) {
+        return;
+    }
+    if (diff.tool_call_index >= tool_calls.size()) {
+        GGML_ASSERT(diff.tool_call_index == tool_calls.size() && "a diff may only add the next tool call");
+        tool_calls.push_back(diff.tool_call_delta);
+        return;
+    }
+    auto & tool_call = tool_calls[diff.tool_call_index];
+    if (!diff.tool_call_delta.name.empty()) {
+        tool_call.name = diff.tool_call_delta.name;
+    }
+    if (!diff.tool_call_delta.id.empty()) {
+        tool_call.id = diff.tool_call_delta.id;
+    }
+    tool_call.arguments += diff.tool_call_delta.arguments;
+}
+
 using chat_template_caps = jinja::caps;
 
 struct common_chat_templates {
@@ -2059,14 +2080,28 @@ common_chat_msg common_chat_parse(const common_chat_input &         input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
+static const common_peg_arena & common_chat_effective_parser(const common_peg_arena & src_parser) {
+    // both branches must be lvalues, a temporary here would copy the arena on every call
+    static const common_peg_arena content_only =
+        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
+    return src_parser.empty() ? content_only : src_parser;
+}
+
+static std::unique_ptr<common_chat_peg_mapper> common_chat_make_mapper(common_chat_format format, common_chat_msg & msg) {
+    if (format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+        return std::make_unique<common_chat_peg_gemma4_mapper>(msg);
+    }
+    if (format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
+        return std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
+    }
+    return std::make_unique<common_chat_peg_mapper>(msg);
+}
+
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
                                       const common_chat_parser_params & params) {
-    // both branches must be lvalues, a temporary here would copy the arena on every call
-    static const common_peg_arena content_only =
-        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
-    const common_peg_arena & parser = src_parser.empty() ? content_only : src_parser;
+    const common_peg_arena & parser = common_chat_effective_parser(src_parser);
 
     if (src_parser.empty()) {
         LOG_DBG("No parser definition detected, assuming pure content parser.");
@@ -2094,15 +2129,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         if (is_partial && result.end > 0) {
             // Try to extract any partial results from what was successfully parsed
             common_chat_msg msg;
-            msg.role = "assistant";
-            std::unique_ptr<common_chat_peg_mapper> mapper;
-            if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
-                mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
-            } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
-                mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-            } else {
-                mapper = std::make_unique<common_chat_peg_mapper>(msg);
-            }
+            msg.role    = "assistant";
+            auto mapper = common_chat_make_mapper(params.format, msg);
             mapper->from_ast(ctx.ast, result);
 
             if (ctx.is_debug()) {
@@ -2117,16 +2145,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
 
     common_chat_msg msg;
-    msg.role = "assistant";
-
-    std::unique_ptr<common_chat_peg_mapper> mapper;
-    if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
-        mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
-    } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
-        mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-    } else {
-        mapper = std::make_unique<common_chat_peg_mapper>(msg);
-    }
+    msg.role    = "assistant";
+    auto mapper = common_chat_make_mapper(params.format, msg);
     mapper->from_ast(ctx.ast, result);
 
     if (ctx.is_debug()) {
@@ -2138,6 +2158,21 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump().c_str());
     }
     return msg;
+}
+
+// the parse of the input fed so far, kept between feed() calls
+struct common_chat_session_stream {
+    common_peg_parse_context ctx;
+    common_peg_stream_memo   memo;
+    common_chat_open_span    span; // the open text node the last parse ended in, if any
+    common_chat_escape_cache escapes;
+};
+
+common_chat_session::common_chat_session(common_chat_format format, common_peg_arena parser, bool incremental)
+    : incremental(incremental) {
+    result.role          = "assistant";
+    parser_params.format = format;
+    parser_params.parser = std::move(parser);
 }
 
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
@@ -2161,6 +2196,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;
     parser_params.parser            = std::move(applied.parser);
+    incremental                     = params.incremental && !params.debug;
 
     if (vocab) {
         parser_params.generation_prompt = common_chat_input_tokenize(vocab, applied.generation_prompt);
@@ -2207,9 +2243,115 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }
 
+// Brings the streaming context up to the input, which chunk was just appended to. Returns null when the tokens do not line up with the text.
+common_peg_parse_context * common_chat_session::stream_append(const common_chat_input & chunk) {
+    auto & state = stream.state;
+    if (!state) {
+        common_chat_input effective = input;
+        effective.prepend(parser_params.generation_prompt);
+        if (!effective.tokens.empty() && effective.tokens.size() != effective.text.size()) {
+            return nullptr;
+        }
+        state      = std::make_shared<common_chat_session_stream>();
+        state->ctx = common_peg_parse_context(std::move(effective.text), std::move(effective.tokens), COMMON_PEG_PARSE_FLAG_LENIENT);
+    } else if (!chunk.text.empty() || !chunk.tokens.empty()) {
+        auto &     ctx       = state->ctx;
+        const bool tokens_ok = chunk.tokens.empty() ? ctx.tokens.empty() :
+                                                      chunk.tokens.size() == chunk.text.size() && ctx.tokens.size() == ctx.input.size();
+        if (!tokens_ok) {
+            return nullptr;
+        }
+        ctx.append_input(chunk.text, chunk.tokens);
+    }
+    return &state->ctx;
+}
+
+// Parses the input after chunk was appended to it, reusing the earlier parses. Returns null when the caller must parse from scratch, which also raises the error a failed parse raises.
+const common_chat_msg * common_chat_session::feed_incremental(const common_chat_input & chunk) {
+    if (!stream_append(chunk)) {
+        return nullptr;
+    }
+
+    auto &                   state  = stream.state;
+    auto &                   ctx    = state->ctx;
+    auto &                   memo   = state->memo;
+    const common_peg_arena & parser = common_chat_effective_parser(parser_params.parser);
+
+    size_t new_end = 0;
+    if (state->span.valid() && parser.try_extend_tail(ctx, memo, new_end)) {
+        auto & diff = delta.emplace();
+        if (state->span.advance(ctx.input, new_end, result, diff)) {
+            result.apply_delta(diff);
+            return &result;
+        }
+        delta.reset();
+    }
+    state->span = {};
+
+    const auto parse_result = parser.parse_streaming(ctx, memo);
+    if (parse_result.fail() && parse_result.end == 0) {
+        return nullptr;
+    }
+
+    common_chat_msg msg;
+    msg.role    = "assistant";
+    auto mapper          = common_chat_make_mapper(parser_params.format, msg);
+    mapper->escape_cache = &state->escapes;
+    mapper->from_ast(ctx.ast, parse_result);
+    if (!msg.empty()) {
+        if (parse_result.need_more_input()) {
+            state->span = mapper->detect_open_span(ctx.ast, parse_result);
+        }
+        result = std::move(msg);
+    }
+    return &result;
+}
+
+// The final parse over the streaming context, reusing what the partial parses found. Returns null as feed_incremental.
+const common_chat_msg * common_chat_session::finish_incremental(const common_chat_input & chunk) {
+    auto * ctx = stream_append(chunk);
+    if (!ctx) {
+        return nullptr;
+    }
+    ctx->flags = ctx->flags | COMMON_PEG_PARSE_FLAG_COMPLETE;
+
+    const common_peg_arena & parser       = common_chat_effective_parser(parser_params.parser);
+    const auto               parse_result = parser.parse_streaming(*ctx, stream.state->memo);
+    if (parse_result.fail()) {
+        return nullptr;
+    }
+
+    common_chat_msg msg;
+    msg.role    = "assistant";
+    auto mapper          = common_chat_make_mapper(parser_params.format, msg);
+    mapper->escape_cache = &stream.state->escapes;
+    mapper->from_ast(ctx->ast, parse_result);
+    if (!msg.empty()) {
+        result = std::move(msg);
+    }
+    return &result;
+}
+
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
+    delta.reset();
+    if (incremental) {
+        const common_chat_msg * msg = nullptr;
+        try {
+            msg = feed_incremental(chunk);
+        } catch (const std::exception &) {
+            // the parse from scratch below raises the same error
+            msg = nullptr;
+        }
+        if (msg) {
+            return *msg;
+        }
+        // keep parsing from scratch, the streaming state may be half updated
+        incremental = false;
+        stream.state.reset();
+        delta.reset();
+    }
     auto msg = common_chat_parse(input, true, parser_params);
     if (!msg.empty()) {
         result = std::move(msg);
@@ -2220,7 +2362,20 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
 const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
+    delta.reset();
     input.append(chunk);
+    if (incremental) {
+        const common_chat_msg * msg = nullptr;
+        try {
+            msg = finish_incremental(chunk);
+        } catch (const std::exception &) {
+            msg = nullptr;
+        }
+        stream.state.reset();
+        if (msg) {
+            return *msg;
+        }
+    }
     auto msg = common_chat_parse(input, false, parser_params);
     if (!msg.empty()) {
         result = std::move(msg);

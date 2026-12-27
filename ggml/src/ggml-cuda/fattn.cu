@@ -5330,8 +5330,8 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst, ggml_bac
     ggml_tensor d2 = *dst;
     d2.src[3] = &m2;
     const int device = ggml_cuda_get_device();
-    if (ggml_cuda_fattn_q8_verify_would_run(device, &d2)) {
-        return false;
+    if (ggml_cuda_fattn_q8_tc_takes(device, &d2) || ggml_cuda_fattn_q8_verify_would_run(device, &d2)) {
+        return false; // both read an F16 mask
     }
     return ggml_cuda_flash_attn_ext_fused(nullptr, &d2, device) ||
         ggml_cuda_get_best_fattn_kernel(device, &d2) == BEST_FATTN_KERNEL_MMA_F16;
@@ -5685,7 +5685,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
 
-    // SM 8.6 Tensor Core Q8_0 / Q4_0 KV decode attention (D=128, g*T <= 32, GGML_CUDA_FATTN_Q8_TC=1)
+    // SM 8.6 Tensor Core Q8_0 / Q4_0 KV decode attention (heads of 128 and 256, GGML_CUDA_FATTN_Q8_TC=0 off)
     if (ggml_cuda_fattn_q8_tc_try(ctx, dst)) {
         return;
     }

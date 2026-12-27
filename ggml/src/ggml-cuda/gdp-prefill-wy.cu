@@ -16,13 +16,37 @@
 // Toggle: GGML_CUDA_GDP_WY_PREFILL (default ON unless LLAMA_DEFAULTS=legacy; =0 disables).
 
 #include "gdp-prefill-wy.cuh"
+#include "gdp-prefill-wy-bf16.cuh"
 #include "ggml-defaults.h"
+
+#include <atomic>
+
+static std::atomic<int> g_gdp_wy_override_prefill{-1};
+static std::atomic<int> g_gdp_wy_override_tf32{-1};
+static std::atomic<int> g_gdp_wy_override_bf16{-1};
+
+void ggml_cuda_gdp_wy_set_override(int prefill, int tf32, int bf16) {
+    g_gdp_wy_override_prefill.store(prefill < 0 ? -1 : prefill, std::memory_order_relaxed);
+    g_gdp_wy_override_tf32.store(tf32 < 0 ? -1 : tf32, std::memory_order_relaxed);
+    g_gdp_wy_override_bf16.store(bf16 < 0 ? -1 : bf16, std::memory_order_relaxed);
+}
+
+static std::atomic<int64_t> g_gdp_wy_launches[2];
+
+int64_t ggml_cuda_gdp_wy_launches(int path) {
+    return path == 0 || path == 1 ? g_gdp_wy_launches[path].load(std::memory_order_relaxed) : -1;
+}
 
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 
 bool ggml_cuda_gdp_prefill_wy_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, dst);
     return false;
+}
+
+void ggml_cuda_gdp_wy_launch_tail(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * state_in, int64_t t_start) {
+    GGML_UNUSED_VARS(ctx, dst, state_in, t_start);
+    GGML_ABORT("GDP WY tail is CUDA-only");
 }
 
 #else // NVIDIA CUDA
@@ -51,6 +75,9 @@ static constexpr int64_t WY_OFF_GEND = WY_OFF_MQK + WY_CT * WY_M;            // 
 static constexpr int64_t WY_CHUNK_EL = WY_OFF_GEND + 4;                      // 18180 floats = 72,720 B
 
 static bool gdp_wy_prefill_enabled() {
+    if (const int o = g_gdp_wy_override_prefill.load(std::memory_order_relaxed); o >= 0) {
+        return o != 0;
+    }
     static const bool on = [] {
         const char * e = std::getenv("GGML_CUDA_GDP_WY_PREFILL");
         if (e != nullptr && e[0] != '\0') {
@@ -64,8 +91,27 @@ static bool gdp_wy_prefill_enabled() {
 // 0 = exact scalar FP32, 1 = 2-slice 21-bit TF32 Tensor Core (default on sm_80+, NMSE ~ 1e-12),
 // 2 = opt-in single-pass 10-bit TF32 Tensor Core.
 static int gdp_wy_tf32_mode() {
+    if (const int o = g_gdp_wy_override_tf32.load(std::memory_order_relaxed); o >= 0) {
+        return o;
+    }
     static const int mode = [] {
         const char * e = std::getenv("GGML_CUDA_GDP_WY_TF32");
+        if (e != nullptr && e[0] != '\0') {
+            return std::atoi(e);
+        }
+        return ggml_defaults_legacy() ? 0 : 1;
+    }();
+    return mode;
+}
+
+// Split-BF16 Tensor Core path (gdp-prefill-wy-bf16.cu): 0 = off (TF32/FP32 path above), 1 = 3-product
+// compensated (default on sm_80+), 2 = 4-product. Takes precedence over the TF32 path where it applies.
+static int gdp_wy_bf16_mode() {
+    if (const int o = g_gdp_wy_override_bf16.load(std::memory_order_relaxed); o >= 0) {
+        return o;
+    }
+    static const int mode = [] {
+        const char * e = std::getenv("GGML_CUDA_GDP_WY_BF16");
         if (e != nullptr && e[0] != '\0') {
             return std::atoi(e);
         }
@@ -1193,6 +1239,11 @@ bool ggml_cuda_gdp_prefill_wy_try(ggml_backend_cuda_context & ctx, ggml_tensor *
         return false;
     }
 
+    if (const int bf16 = gdp_wy_bf16_mode(); bf16 != 0 && ggml_cuda_gdp_prefill_wy_bf16_try(ctx, dst, bf16)) {
+        g_gdp_wy_launches[1].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     const int64_t H      = q->ne[1];
     const int64_t N      = q->ne[2];
     const int64_t S      = st_in->ne[3];
@@ -1306,16 +1357,39 @@ bool ggml_cuda_gdp_prefill_wy_try(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
 
     if (has_tail) {
-        k_gdp_wy_tail<<<dim3((unsigned) H, (unsigned) S, WY_DV / 16), dim3(32, 4), 0, stream>>>(
-                (const float *) q->data, (const float *) k->data, (const float *) v->data,
-                (const float *) beta->data, (const float *) decay->data,
-                cur_st_in, dst_f,
-                H, N, T, S, T_wy, n_snap,
-                sq1, sq2, sk1, sk2, sk3, sv1, sv2, sv3, scale);
-        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_gdp_wy_launch_tail(ctx, dst, cur_st_in, T_wy);
     }
 
+    g_gdp_wy_launches[0].fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+void ggml_cuda_gdp_wy_launch_tail(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * state_in, const int64_t t_start) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * beta  = dst->src[3];
+    const ggml_tensor * decay = dst->src[4];
+
+    GGML_ASSERT(v->ne[0] == WY_DV);
+
+    const int64_t H      = q->ne[1];
+    const int64_t N      = q->ne[2];
+    const int64_t S      = dst->src[5]->ne[3];
+    const int64_t T      = N / S;
+    const int     n_snap = ggml_get_op_params_i32(dst, 0);
+
+    constexpr int es = sizeof(float);
+    k_gdp_wy_tail<<<dim3((unsigned) H, (unsigned) S, WY_DV / 16), dim3(32, 4), 0, ctx.stream()>>>(
+            (const float *) q->data, (const float *) k->data, (const float *) v->data,
+            (const float *) beta->data, (const float *) decay->data,
+            state_in, (float *) dst->data,
+            H, N, T, S, t_start, n_snap,
+            q->nb[1] / es, q->nb[2] / es,
+            k->nb[1] / es, k->nb[2] / es, k->nb[3] / es,
+            v->nb[1] / es, v->nb[2] / es, v->nb[3] / es,
+            1.0f / sqrtf((float) WY_D));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 #endif // NVIDIA CUDA

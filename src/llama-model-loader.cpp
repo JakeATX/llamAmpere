@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-ext.h"
 #include "llama-ait-format.h"
 
 #include "ggml-alloc.h"
@@ -1655,6 +1656,8 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT2_U2_512:
             case GGML_TYPE_AIT3_U2_512:
             case GGML_TYPE_AIT4_U2_512:
+            case GGML_TYPE_AIT5V_U2_512:
+            case GGML_TYPE_AIT4V_U2_512:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:
@@ -2167,6 +2170,12 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
+static std::atomic<bool> g_cpu_unsupported_measured{false};
+
+bool llama_model_take_cpu_unsupported_measured() {
+    return g_cpu_unsupported_measured.exchange(false);
+}
+
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
@@ -2612,7 +2621,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
                 return false;
             };
-            const bool has_separate_output = has_tensor("output.weight") || has_tensor("output_tier_map");
+            const bool has_separate_output = has_tensor("output.weight") || has_tensor("output.weight.hi") || has_tensor("output_tier_map");
             if (has_separate_output) {
                 buft = ggml_backend_cpu_buffer_type();
                 static std::atomic<int> logged_host{-1};
@@ -2632,12 +2641,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            if (!buft && no_alloc) {
+                // a measurement only counts bytes: the memory fit probes layer splits that leave layers on the CPU, also
+                // for weight types the CPU cannot run; a real load still refuses them
+                buft = ggml_backend_cpu_buffer_type();
+                g_cpu_unsupported_measured = true;
+            }
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
         }
 
-        if (use_moe_arena && llama_moe_arena::is_trunk_expert(t_meta->name, moe_arena_layers)) {
+        if (flags & TENSOR_HILO) {
+            // the HiLo ops read the tiers in their file layout
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        } else if (use_moe_arena && llama_moe_arena::is_trunk_expert(t_meta->name, moe_arena_layers)) {
             buft = lazy_read::buft();
         }
 
@@ -2916,6 +2937,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+struct ggml_tensor * llama_model_loader::create_tensor_beside(const std::string & name, const struct ggml_tensor * anchor) {
+    const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
+    if (cur == nullptr) {
+        throw std::runtime_error(format("missing tensor '%s'", name.c_str()));
+    }
+    for (auto & [key, ctx] : ctx_map) {
+        if (ggml_get_tensor(ctx.get(), ggml_get_name(anchor)) != anchor) {
+            continue;
+        }
+        struct ggml_tensor * t = ggml_dup_tensor(ctx.get(), cur);
+        ggml_set_name(t, name.c_str());
+        n_created++;
+        return t;
+    }
+    throw std::runtime_error(format("tensor '%s': no loader context holds '%s'", name.c_str(), ggml_get_name(anchor)));
 }
 
 bool llama_model_loader::mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta) const {

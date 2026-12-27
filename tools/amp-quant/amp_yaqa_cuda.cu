@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -168,6 +169,101 @@ bool amp_yaqa_cuda_gemm_nn(
     return cudaMemcpy(C_host, s.d_c, nc * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+// Blocked right-looking FP64 Cholesky on device (column-major lower; the symmetric row-major input is its own
+// column-major image), host-factored diagonal blocks, then Y = L^-1 by TRSM on identity column panels.
+int amp_yaqa_cuda_chol_inverse_f64(const double * A_host, int64_t K, double * Y_host) {
+    if (!A_host || !Y_host || K <= 0 || K > 65536) return -1;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return -1;
+
+    constexpr int64_t NB = 256;
+    constexpr int64_t PW = 1024;
+    const int64_t pw = std::min<int64_t>(PW, K);
+    const size_t n2 = (size_t) K * (size_t) K;
+    double * d_A = nullptr;
+    double * d_P = nullptr;
+    if (cudaMalloc(&d_A, n2 * sizeof(double)) != cudaSuccess) return -1;
+    if (cudaMalloc(&d_P, (size_t) K * (size_t) pw * sizeof(double)) != cudaSuccess) {
+        cudaFree(d_A);
+        return -1;
+    }
+    int rc = 1;
+    std::vector<double> blk((size_t) NB * (size_t) NB);
+    std::vector<double> pan;
+    const double one = 1.0, minus_one = -1.0;
+    if (cudaMemcpy(d_A, A_host, n2 * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess) rc = -1;
+    for (int64_t k0 = 0; rc == 1 && k0 < K; k0 += NB) {
+        const int64_t nb = std::min<int64_t>(NB, K - k0);
+        double * d_kk = d_A + (size_t) k0 * (size_t) K + (size_t) k0;
+        if (cudaMemcpy2D(blk.data(), (size_t) nb * sizeof(double), d_kk, (size_t) K * sizeof(double),
+                         (size_t) nb * sizeof(double), (size_t) nb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            rc = -1;
+            break;
+        }
+        // blk is column-major [nb, nb]: element (i, j) at blk[i + j * nb]; factor the lower triangle.
+        for (int64_t j = 0; j < nb && rc == 1; ++j) {
+            double d = blk[(size_t) (j + j * nb)];
+            for (int64_t p = 0; p < j; ++p) d -= blk[(size_t) (j + p * nb)] * blk[(size_t) (j + p * nb)];
+            if (!(d > 0.0) || !std::isfinite(d)) { rc = 0; break; }
+            const double ljj = std::sqrt(d);
+            blk[(size_t) (j + j * nb)] = ljj;
+            for (int64_t i = j + 1; i < nb; ++i) {
+                double v = blk[(size_t) (i + j * nb)];
+                for (int64_t p = 0; p < j; ++p) v -= blk[(size_t) (i + p * nb)] * blk[(size_t) (j + p * nb)];
+                blk[(size_t) (i + j * nb)] = v / ljj;
+            }
+        }
+        if (rc != 1) break;
+        if (cudaMemcpy2D(d_kk, (size_t) K * sizeof(double), blk.data(), (size_t) nb * sizeof(double),
+                         (size_t) nb * sizeof(double), (size_t) nb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            rc = -1;
+            break;
+        }
+        const int64_t n_rest = K - k0 - nb;
+        if (n_rest <= 0) break;
+        double * d_pk = d_kk + nb;
+        if (cublasDtrsm(s.handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                        (int) n_rest, (int) nb, &one, d_kk, (int) K, d_pk, (int) K) != CUBLAS_STATUS_SUCCESS ||
+            cublasDsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, (int) n_rest, (int) nb,
+                        &minus_one, d_pk, (int) K, &one, d_pk + (size_t) nb * (size_t) K, (int) K) != CUBLAS_STATUS_SUCCESS) {
+            rc = -1;
+            break;
+        }
+    }
+    // Y[:, c0:c1] solves L Y_c = I_c; Y is lower, so rows above c0 stay zero.
+    for (int64_t c0 = 0; rc == 1 && c0 < K; c0 += pw) {
+        const int64_t w = std::min<int64_t>(pw, K - c0);
+        pan.assign((size_t) K * (size_t) w, 0.0);
+        for (int64_t c = 0; c < w; ++c) pan[(size_t) (c0 + c) + (size_t) c * (size_t) K] = 1.0;
+        if (cudaMemcpy(d_P, pan.data(), pan.size() * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cublasDtrsm(s.handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                        (int) K, (int) w, &one, d_A, (int) K, d_P, (int) K) != CUBLAS_STATUS_SUCCESS ||
+            cudaMemcpy(pan.data(), d_P, pan.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            rc = -1;
+            break;
+        }
+        for (int64_t i = 0; i < K; ++i) {
+            double * yi = Y_host + (size_t) i * (size_t) K + (size_t) c0;
+            for (int64_t c = 0; c < w; ++c) {
+                const double v = pan[(size_t) i + (size_t) c * (size_t) K];
+                if (!std::isfinite(v)) rc = 0;
+                yi[c] = (c0 + c <= i) ? v : 0.0;
+            }
+        }
+    }
+    cudaFree(d_P);
+    cudaFree(d_A);
+    return rc;
+}
+
+// Test hook: n >= 0 makes amp_yaqa_cuda_weighted_syrk_f64 fail before its n-th tile; -1 disarms; -2 only reads.
+int amp_yaqa_cuda_test_syrk_fail_after(int n) {
+    static std::atomic<int> v{ -1 };
+    if (n != -2) v.store(n);
+    return v.load();
+}
+
 // Tiled GPU weighted outer product: acc_full_f64 [D, D] += sum_{t=0..T-1} w_t * x_t * x_t^T.
 // Uses tiled <= 4096x4096 scratch (<= 64 MiB VRAM!) and accumulates into exact host FP64.
 bool amp_yaqa_cuda_weighted_syrk_f64(
@@ -200,46 +296,73 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
         return false;
     }
 
+    // Transactional: every tile is computed and copied to host staging first; acc_full_f64 is touched only after the
+    // last GPU call succeeded. A failure part way (cuBLAS error, OOM, a lost device) returns false with the accumulator
+    // unchanged, so the caller's CPU fallback recomputes the whole update exactly once. Committing tile by tile used to
+    // leave the finished tiles in acc_full_f64 and the fallback then added them a second time.
+    struct StagedTile { int64_t r0, mr, c0, mc; size_t off; };
+    std::vector<StagedTile> staged;
+    std::vector<float> stage;
+    {
+        size_t need = 0;
+        for (int64_t r0 = 0; r0 < D; r0 += tile) {
+            const int64_t mr = std::min<int64_t>(tile, D - r0);
+            for (int64_t c0 = r0; c0 < D; c0 += tile) need += (size_t) mr * (size_t) std::min<int64_t>(tile, D - c0);
+        }
+        stage.resize(need);
+    }
+    const int fail_after = amp_yaqa_cuda_test_syrk_fail_after(-2);
+    int n_tiles = 0;
+    size_t off = 0;
     const float one = 1.0f, zero = 0.0f;
     for (int64_t r0 = 0; r0 < D; r0 += tile) {
         const int64_t mr = std::min<int64_t>(tile, D - r0);
-        // Diagonal tile via cublasSsyrk: d_c [mr, mr] lower col-major = Xw[:, r0:r0+mr]^T @ Xw[:, r0:r0+mr]
-        if (cublasSsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                        (int) mr, (int) T,
-                        &one, s.d_a + r0, (int) D,
-                        &zero, s.d_c, (int) mr) != CUBLAS_STATUS_SUCCESS) {
-            return false;
-        }
-        if (cudaMemcpy(s.h_pin, s.d_c, (size_t) mr * (size_t) mr * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            return false;
-        }
-        for (int64_t dr = 0; dr < mr; ++dr) {
-            const int64_t r = r0 + dr;
-            const float * col = s.h_pin + (size_t) dr * (size_t) mr;
-            for (int64_t dc = dr; dc < mr; ++dc) {
-                const int64_t c = r0 + dc;
-                const double v = (double) col[dc];
-                acc_full_f64[(size_t) r * (size_t) D + (size_t) c] += v;
-                if (r != c) acc_full_f64[(size_t) c * (size_t) D + (size_t) r] += v;
-            }
-        }
-        // Off-diagonal tiles (c0 > r0)
-        for (int64_t c0 = r0 + mr; c0 < D; c0 += tile) {
+        for (int64_t c0 = r0; c0 < D; c0 += tile) {
             const int64_t mc = std::min<int64_t>(tile, D - c0);
-            if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                            (int) mc, (int) mr, (int) T,
-                            &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
-                            &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
+            if (fail_after >= 0 && n_tiles >= fail_after) return false;   // test hook: simulated mid-update failure
+            if (c0 == r0) {
+                // Diagonal tile via cublasSsyrk: d_c [mr, mr] lower col-major = Xw[:, r0:r0+mr]^T @ Xw[:, r0:r0+mr]
+                if (cublasSsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                                (int) mr, (int) T,
+                                &one, s.d_a + r0, (int) D,
+                                &zero, s.d_c, (int) mr) != CUBLAS_STATUS_SUCCESS) {
+                    return false;
+                }
+            } else if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                                   (int) mc, (int) mr, (int) T,
+                                   &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
+                                   &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
                 return false;
             }
-            if (cudaMemcpy(s.h_pin, s.d_c, (size_t) mr * (size_t) mc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (cudaMemcpy(stage.data() + off, s.d_c, (size_t) mr * (size_t) mc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 return false;
             }
-            for (int64_t dr = 0; dr < mr; ++dr) {
-                const int64_t r = r0 + dr;
-                const float * src = s.h_pin + (size_t) dr * (size_t) mc;
-                for (int64_t dc = 0; dc < mc; ++dc) {
-                    const int64_t c = c0 + dc;
+            staged.push_back({ r0, mr, c0, mc, off });
+            off += (size_t) mr * (size_t) mc;
+            ++n_tiles;
+        }
+    }
+
+    // Commit (host only, cannot fail).
+    for (const StagedTile & st : staged) {
+        const float * buf = stage.data() + st.off;
+        if (st.c0 == st.r0) {
+            for (int64_t dr = 0; dr < st.mr; ++dr) {
+                const int64_t r = st.r0 + dr;
+                const float * col = buf + (size_t) dr * (size_t) st.mr;
+                for (int64_t dc = dr; dc < st.mr; ++dc) {
+                    const int64_t c = st.r0 + dc;
+                    const double v = (double) col[dc];
+                    acc_full_f64[(size_t) r * (size_t) D + (size_t) c] += v;
+                    if (r != c) acc_full_f64[(size_t) c * (size_t) D + (size_t) r] += v;
+                }
+            }
+        } else {
+            for (int64_t dr = 0; dr < st.mr; ++dr) {
+                const int64_t r = st.r0 + dr;
+                const float * src = buf + (size_t) dr * (size_t) st.mc;
+                for (int64_t dc = 0; dc < st.mc; ++dc) {
+                    const int64_t c = st.c0 + dc;
                     const double v = (double) src[dc];
                     acc_full_f64[(size_t) r * (size_t) D + (size_t) c] += v;
                     acc_full_f64[(size_t) c * (size_t) D + (size_t) r] += v;
@@ -2084,7 +2207,17 @@ __global__ void amp_glu_split_bwd_kernel(
         return;
     }
     float fa, dfa;
-    if (glu_op == GGML_GLU_OP_GEGLU || glu_op == GGML_GLU_OP_GEGLU_ERF || glu_op == GGML_GLU_OP_GEGLU_QUICK) {
+    if (glu_op == GGML_GLU_OP_GEGLU_ERF) {
+        const float inv_sqrt2   = 0.70710678118654752440f;
+        const float inv_sqrt2pi = 0.39894228040143267794f;
+        const float erf_v = erff(a * inv_sqrt2);
+        fa  = 0.5f * a * (1.0f + erf_v);
+        dfa = 0.5f * (1.0f + erf_v) + a * inv_sqrt2pi * expf(-0.5f * a * a);
+    } else if (glu_op == GGML_GLU_OP_GEGLU_QUICK) {
+        const float s = 1.0f / (1.0f + expf(-fminf(fmaxf(1.702f * a, -40.0f), 40.0f)));
+        fa  = a * s;
+        dfa = s * (1.0f + 1.702f * a * (1.0f - s));
+    } else if (glu_op == GGML_GLU_OP_GEGLU) {
         const float c0 = 0.7978845608f;
         const float inner = c0 * (a + 0.044715f * a * a * a);
         const float t = tanhf(inner);

@@ -87,7 +87,8 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends software-properties-common gpg-agent && \
     add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
     apt-get update && \
-    apt-get install -y --no-install-recommends libgomp1 libstdc++6 libssl3 curl ca-certificates && \
+    # ffmpeg (provides ffprobe) for mtmd video/WebP probing
+    apt-get install -y --no-install-recommends libgomp1 libstdc++6 libssl3 curl ca-certificates ffmpeg && \
     apt-get purge -y software-properties-common gpg-agent && apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 

@@ -4,7 +4,7 @@
 // columns, quantizes the activations to the m16n8k32 fragment layout with the per-32 sums Q4_K needs for its mins and keeps
 // a cp.async ring of raw blocks: the same structure as a multi-row int8 tensor-core verify kernel
 // (technique credit: alesha-pro, MIT), without a weight repack. No code is copied.
-// Engine default OFF; the muse-glimmer arch-defaults row sets LLAMA_G15_VERIFY_MMA=1 (P0-Q4K, v0.9.3.1: the upstream default
+// Engine default OFF; the muse-glimmer arch-defaults row sets LLAMA_G15_VERIFY_MMA=1 on sm_80..sm_88 (P0-Q4K, v0.9.3.1: the upstream default
 // route for these widths). LLAMA_G15_VERIFY_MMA=0 (or LLAMA_ARCH_DEFAULTS=0) turns it off; LLAMA_G15_VERIFY_MMA=1 enables it
 // elsewhere. LLAMA_G15_VERIFY_MMA_MIN=<n> moves the first column count that takes the kernel (default: 4 for Q4_K, 6 for IQ4_XS, the upstream tuning); values 2..8 allowed, for the screen sweep.
 // Scope: UNTAGGED small matmuls, i.e. any non-draft-tagged 2D projection of 2..16 columns (verify rows, but also prompt tails

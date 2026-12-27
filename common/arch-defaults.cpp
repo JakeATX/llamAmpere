@@ -405,12 +405,12 @@ R"ARCHJSON(
                "ngl": 99, "min_gpu_mib": 23552, "single_slot": true, "kill_env": "LLAMA_NANBEIGE_DFLASH2",
                "why": "Jake 12-10 'make nanbiege draft on by default': DFlash 2 drafter beside the model at one slot (the hybrid 4-gram relay rides on it); same as -md <file> --spec-type draft-dflash -ngld 99 (NANBEIGE SPEED3 rental, q8_0 KV + Q8_TC, 100K, 2 seeds: tok/round 3.40 / 2.82, accept 0.651 / 0.592; f16-KV default config gated by ADGATE); 24 GB class only, like the qwen4exp companion (small cards not measured); LLAMA_NANBEIGE_DFLASH2=0 turns it off"},
       "parallel": 1,
-      "env_on": [],
-      "apply_env": [],
-      "watch": [
-        {"env": "GGML_CUDA_FATTN_Q8_TC", "why": "head-128 q8_0/q4_0 KV decode tensor-core kernel: default-on decision with Jake (Q8TC_DEFAULT_DECISION)"},
-        {"env": "LLAMA_ATTN_ROT_DEFAULT", "why": "upstream-style KV rotation for plain quantized KV: default decision with Jake (KV_ROTATION_DEFAULT_DECISION)"}
+      "env_on": [
+        {"env": "GGML_CUDA_FATTN_Q8_TC", "off": "0", "legacy_off": true, "why": "q8_0/q4_0 KV decode tensor-core kernel, heads of 128 and 256 (=0 or LLAMA_DEFAULTS=legacy = the vector kernels)"},
+        {"env": "LLAMA_ATTN_ROT_DEFAULT", "off": "0", "why": "upstream-style KV rotation for plain quantized KV (default ON in code, kAttnRotDefaultOn since KVROT 12-10; =0 kill switch)"}
       ],
+      "apply_env": [],
+      "watch": [],
       "best": {"24g": null, "small": null},
       "best_note": "not frozen yet: take the NANBEIGE auto-drafter speed gate config"
     },
@@ -438,8 +438,9 @@ R"ARCHJSON(
         {"env": "LLAMA_G15_FUSE",           "value": "1",  "why": "sandwich-norm fusions, bit-identical to the unfused path (-0.25 ms/round); =0 off"},
         {"env": "GGML_CUDA_MMQ_ACT_SHARE",  "value": "1",  "why": "MMQ products under 64 columns share one q8_1 copy of a common activation, exact (-0.23 ms/round on RC6); =0 off"},
         {"env": "LLAMA_KQ_POSMASK",         "value": "1",  "why": "position-descriptor KQ mask where it is smaller than the dense mask, exact; =0 off"},
-        {"env": "LLAMA_G15_VERIFY_MMA",     "value": "1",  "sm80_only": true, "why": "P0-Q4K: K-quant / IQ target verify (Q4_K, IQ4_XS, Q3_K, Q5_K, Q6_K, IQ3_S, IQ4_NL; 3..16 columns per type table) on the few-row int8 MMA kernel, the route upstream llama.cpp takes by default; RC2 sent it to tiled MMQ + stream-k fixup (verify 31.1 ms/round vs upstream ~26). KLD vs F32 reference +0.000068 vs RC2 (rounding). No-op on the 5bpw S4G64 file (custom types + Q8_0 head; draft graphs excluded). Speed/KLD evidence: research/p0_q4k_glimmer_fix_report.md; =0 off"},
-        {"env": "LLAMA_G15_DRAFT_MMA",      "value": "1",  "sm80_only": true, "why": "DFlash 2 drafter (draft-tagged graphs) K-quant / IQ products on the few-row int8 MMA kernel: draft 4.4 -> 3.4 ms/round; target p untouched (KLD 0 by construction), acceptance -0.005; 3090 300 W 95.6K 6-seed ABBA with the exact GPU top-k: +2.62% INT4-Q4_K (5/6 up), +1.26% UD-IQ4_XS (5/6 up), research/g15_laneD_drafter_topk_report.md; =0 off"},
+        {"env": "LLAMA_G15_VERIFY_MMA",     "value": "1",  "ampere_only": true, "why": "P0-Q4K: K-quant / IQ target verify (Q4_K, IQ4_XS, Q3_K, Q5_K, Q6_K, IQ3_S, IQ4_NL; 3..16 columns per type table) on the few-row int8 MMA kernel, the route upstream llama.cpp takes by default; RC2 sent it to tiled MMQ + stream-k fixup (verify 31.1 ms/round vs upstream ~26). KLD vs F32 reference +0.000068 vs RC2 (rounding). No-op on the 5bpw S4G64 file (custom types + Q8_0 head; draft graphs excluded). Speed/KLD evidence: research/p0_q4k_glimmer_fix_report.md; =0 off"},
+        {"env": "LLAMA_G15_DRAFT_MMA",      "value": "1",  "ampere_only": true, "why": "DFlash 2 drafter (draft-tagged graphs) K-quant / IQ products on the few-row int8 MMA kernel: draft 4.4 -> 3.4 ms/round; target p untouched (KLD 0 by construction), acceptance -0.005; 3090 300 W 95.6K 6-seed ABBA with the exact GPU top-k: +2.62% INT4-Q4_K (5/6 up), +1.26% UD-IQ4_XS (5/6 up), research/g15_laneD_drafter_topk_report.md; =0 off"},
+        {"env": "LLAMA_SPEC_MU_PLAN",       "value": "1",  "why": "MUPLAN: DFlash 2 multi-sequence rounds (2+ slots) share one draft length so every verify is one uniform pass, cost learned from uniform passes; draft lengths only, target sampling unchanged (teacher-forced 4u audit: flags match a plain --spec-draft-n-max change, 0 outside top 20). HOME 3090 Ti 350 W, INT4-Q4_K + DFlash 2, SJ 4/4, ~95K/user, 6-seed ABBA: 4u 188.2 -> 246.6 tok/wall (+31%, 5/6 up), 2u 150.4 -> 173.3 (+15%, 5/6 up); 1u untouched; research/g15_laneE_multiuser_prefill_report.md; =0 off"},
         {"env": "GGML_CUDA_S4G64_VLDG",     "value": "1",  "why": "5bpw S4G64 verify GEMM on the direct-LDG streaming kernel (N=5..16): verify -1.9 ms/round; float sum order only, whole-model self-KLD 0.0009 (int8-activation floor, Jake 12-23 Glimmer bar ~0.0008 rounding-only); =0 off"},
         {"env": "GGML_CUDA_AI_FUSE_GLU",    "value": "1",  "why": "AIT4_U2_512 (trellis 5bpw) gate + up + SwiGLU as one fused verify launch, bit-identical (whole-model KLD 0.000000): verify 27.78 -> 26.85 ms/round at N=8, 95.6K (HOME 3090 Ti 350 W); no-op on S4G64 files; =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
@@ -455,7 +456,8 @@ R"ARCHJSON(
         {"env": "LLAMA_SJKV_PAIR_SPLIT",          "value": "0", "kv_sj44": true, "why": "one GQA node per layer for the single-pass reader"},
         {"env": "GGML_SJKVARN_DIRECT_GQA_SPLIT",  "value": "1", "kv_sj44": true, "why": "direct GQA split for the single-pass reader"},
         {"env": "GGML_SJKVARN_GQA16H",            "value": "1", "kv_sj44": true, "why": "single-pass GQA-16 4/4 reader, exact FP32 (mode 1): KLD vs F16 KV 0.000883 vs 0.001371 (global-only old path) / 0.001412 (4/4 all layers), -c 512 -b 8 -ub 8; HOME 3090 Ti 350 W 95.6K 6-seed ABBA vs out-of-box sjkvarn4: 67.22 -> 91.66 tok/s, +36.4% CI [+30.0, +42.8] 6/6, accept 30.1% -> 26.1%"},
-        {"env": "GGML_CUDA_INK_SJ_D128_GQA",      "value": "1", "kv_sj44": true, "why": "G15PF: the 13 global layers' SJ 4/4 D128 prefill attention on the GQA-8 tile (cp.async K/V preload) instead of ncols2 1: HOME 3090 Ti 350 W 95.6K plain prefill 1,273 -> 1,506 tok/s (+18%, ub 2048); KLD vs =0 at ub 2048: mean 0.000000, max 0.000058, same top 99.984%, identical to a =0 vs =0 run-to-run control; =0 off"}
+        {"env": "GGML_CUDA_INK_SJ_D128_GQA",      "value": "1", "kv_sj44": true, "why": "G15PF: the 13 global layers' SJ 4/4 D128 prefill attention on the GQA-8 tile (cp.async K/V preload) instead of ncols2 1: HOME 3090 Ti 350 W 95.6K plain prefill 1,273 -> 1,506 tok/s (+18%, ub 2048); KLD vs =0 at ub 2048: mean 0.000000, max 0.000058, same top 99.984%, identical to a =0 vs =0 run-to-run control; =0 off"},
+        {"env": "LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM", "value": "1", "why": "only with a DFlash/DSpark drafter on a 24 GB-class card: the drafter's context-injection buffer (layer_inp_dev) needs 4x its size free (128 MiB min, the flat 512 MiB max) instead of a flat 512 MiB, so a small buffer (-b 512: 65 MiB) stays on the card instead of host copies; RTX 3090, 1M ctx, 12.6K prompts, v0.9.2.1: prefill 1242-1248 -> 1413-1436 tok/s, answers identical; =0 off"}
       ],
       "watch": [
         {"env": "GGML_CUDA_TOPK_THR",          "why": "threshold top-k, exact set and order, -0.15 ms/round (below seed noise): gate pending"},
@@ -891,6 +893,7 @@ struct common_runtime_caps {
     bool        card_24g            = false;
     bool        all_cuda            = false;
     bool        all_sm80_plus       = false;
+    bool        all_ampere          = false; // sm_80..sm_88
     bool        all_sm86            = false;
 };
 
@@ -956,30 +959,35 @@ static common_runtime_caps probe_runtime_caps(const common_params & params) {
 
     if (!target_gpus.empty()) {
         bool all_cuda = true;
-        bool all_sm80 = true;
-        bool all_sm86 = true;
+        bool all_sm80   = true;
+        bool all_ampere = true;
+        bool all_sm86   = true;
         const ggml_moe_cache_config zero_cfg = {};
         for (ggml_backend_dev_t dev : target_gpus) {
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
             const bool is_cuda = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
             all_cuda = all_cuda && is_cuda;
             if (!is_cuda) {
-                all_sm80 = false;
-                all_sm86 = false;
+                all_sm80   = false;
+                all_ampere = false;
+                all_sm86   = false;
                 continue;
             }
             const ggml_moe_cache_api api = ggml_moe_cache_get(reg);
             ggml_moe_cache_device_caps dcaps = {};
             if (api.query_device && api.query_device(dev, &zero_cfg, &dcaps) && dcaps.compute_capability > 0) {
-                all_sm80 = all_sm80 && (dcaps.compute_capability >= 800);
-                all_sm86 = all_sm86 && (dcaps.compute_capability == 860);
+                all_sm80   = all_sm80 && (dcaps.compute_capability >= 800);
+                all_ampere = all_ampere && (dcaps.compute_capability >= 800 && dcaps.compute_capability < 890);
+                all_sm86   = all_sm86 && (dcaps.compute_capability == 860);
             } else {
-                all_sm80 = false;
-                all_sm86 = false;
+                all_sm80   = false;
+                all_ampere = false;
+                all_sm86   = false;
             }
         }
         caps.all_cuda      = all_cuda;
         caps.all_sm80_plus = all_cuda && all_sm80;
+        caps.all_ampere    = all_cuda && all_ampere;
         caps.all_sm86      = all_cuda && all_sm86;
     }
     return caps;
@@ -1052,6 +1060,9 @@ static bool apply_env_entry_skipped(
     }
     if (e.value("sm80_only", false) && !caps.all_sm80_plus) {
         return skip("sm_80+ CUDA only");
+    }
+    if (e.value("ampere_only", false) && !caps.all_ampere) {
+        return skip("Ampere (sm_80..sm_88) CUDA only");
     }
     if (e.value("sm86_only", false) && !caps.all_sm86) {
         return skip("sm_86 CUDA only");

@@ -558,6 +558,11 @@ extern "C" {
         // True when --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS was explicitly set by the caller
         // (distinguishes explicit GPU-only --kv-gpu-tokens 0 from implicit default clearing).
         bool kv_gpu_tokens_explicit;
+
+        // Draft contexts: LSA (LLAMA_LSA_*) never runs on this context's KV cache and its LSA checks are skipped, so a
+        // target-only LSA setup (e.g. LLAMA_LSA_RESIDENT) does not refuse a plain drafter cache. DFlash/DSpark/EAGLE3
+        // models are exempt without it; MTP contexts keep their own rule.
+        bool no_lsa;
     };
 
     struct llama_model_tensor_override {
@@ -1166,6 +1171,13 @@ extern "C" {
     // fork (ELASTICMEM): when the last decode returned 1 because the paged elastic KV pool had no VRAM for a
     // sequence's next records (after give-backs), returns that sequence id; -1 otherwise.
     LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
+
+    // GH #237: when the last decode returned 1 because Dynamic Tiered KV rejected growth (e.g. Stage 1 hit
+    // the VRAM cap while Stage 2 was vetoed by the host RAM floor, or an explicit hot ceiling / metadata limit
+    // was reached), returns a non-zero rejection code (0 = none) and a human-readable message explaining the
+    // KV-tier capacity limit (distinct from --ctx-size).
+    LLAMA_API int32_t      llama_kv_tier_last_reject_code(const struct llama_context * ctx);
+    LLAMA_API const char * llama_kv_tier_last_reject_message(const struct llama_context * ctx);
 
     // fork (ELASTICMEM): new record groups seq_id needed in the last batch that failed elastic KV mapping (0 if none),
     // the current mapped record-pool capacity in positions (0 if paged elastic KV is off), the real record-pool

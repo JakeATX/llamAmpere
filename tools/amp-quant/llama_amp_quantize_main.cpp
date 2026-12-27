@@ -11,12 +11,18 @@
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
 #include "amp_encfix_c.h"
+#include "amp_floor_meter.h"
+#include "amp_global_alloc.h"
+#include "amp_hilo.h"
+#include "../../src/llama-hilo.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 
 #include "common.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -93,6 +99,7 @@ static void print_usage(const char * prog) {
            "  --no-always-on-ai8h        Opt out of --always-on-ai8h (useful to override a preset)\n"
            "  --experts-ai8h             Allow AI8H (8.25 bpw) as a surplus top rung on the MoE expert MCKP ladder (never downgrades experts below AI65NL to fund AI8H)\n"
            "  --no-ait3                  Disallow <4-bit rungs (AIT3_U2_512/AIT2_U2_512/AIF25_V3) so all tensors bottom out at 4-bit or higher\n"
+           "  --allow-ait4v              Add AIT4V_U2_512 (4.03125 bpw, K %% 512 == 0) to the MCKP and global ladders; it replaces AIT4_U2_512 at equal bytes\n"
            "  --latent-fmt <m>           Target format for detected shared MoE bottlenecks (e.g. ffn_latent_up/down): auto|ai65nl|ai8h|bf16|off (default: auto, >=6.5 bpw floor reserved before experts)\n"
            "  --expert-cache-target      Target uses runtime MoE expert caching (auto-on for <=16 GB VRAM / M5; excludes AIF35 from routed experts)\n"
            "  --quant-unobserved         Quantize unobserved non-lookup 2D/3D weights (e.g. MTP blk.40/64) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16\n"
@@ -121,6 +128,30 @@ static void print_usage(const char * prog) {
            "  --mckp-allow-passthrough-fp4 Allow selective per-layer native NVFP4/MXFP4 pass-through (0.0 error) on MCKP ladder\n"
            "  --dump-plan <path>         Write resolved <tensor_name> <ggml_type> plan to file (works with --dry-run)\n"
            "  --plan-file <path>         Override target tensor types from <tensor_name> <ggml_type> plan file\n"
+           "  --floor-meter              Print the rate-distortion floor meter even when the plan has no trellis tensor\n"
+           "                             (printed by default before any AITk/AIF encode and on every --dry-run)\n"
+           "  --no-floor-meter           Skip the floor meter\n"
+           "  --floor-meter-tensors      Floor meter: add the per-tensor table\n"
+           "  --floor-sens <file>        Floor meter: per-weight sensitivity overrides ('<tensor-or-group> <s>' lines)\n"
+           "  --floor-measured-kld <x>   Floor meter: measured KLD of this exact plan (prints absolute per-group projections)\n"
+           "  --scalar-sketch            Two-phase encode, phase 1: plan as usual, then swap every trellis/lattice tensor\n"
+           "                             (AIT2/3/4/5, AIF25/35) to its fast k-quant twin (Q2_K/Q3_K/Q4_K/Q5_K) and encode in\n"
+           "                             minutes. Writes <out>.trellis-plan.txt (the exact trellis plan) and marks the file\n"
+           "                             DRAFT. Phase 2: rerun with --plan-file <out>.trellis-plan.txt and no --scalar-sketch\n"
+           "  --global-alloc             Use global cross-layer + depth-rebalanced Lagrangian bit allocator (includes AIT5V_U2_512)\n"
+           "  --global-sens-file <tsv>   Multi-domain / per-expert sensitivity TSV (<tensor> <expert|-1> <domain|*> <score>) for --global-alloc\n"
+           "  --enable-hilo              Let --global-alloc (implied) split a tensor by rows: the most sensitive rows in the higher\n"
+           "                             of two rungs (<base>.hi), the rest in the lower one (<base>.lo), mapped by <base>.row_perm\n"
+           "  --hilo-grid-steps <n>      HiLo split fractions k/n, snapped to 16 rows (default: 8; 0: every 16-row boundary)\n"
+           "  --hilo-per-expert-perm     HiLo on 3D expert tensors: one row map per expert (default: one shared map)\n"
+           "  --hilo-non-adjacent        HiLo: also pair rungs that are not neighbours in the ladder\n"
+           "  --hilo-spec <t>=<spec>     Force a HiLo split of tensor <t>: hilo:<type_hi>:<rows|pct%%>:<type_lo> (repeatable;\n"
+           "                             --plan-file lines take the same spec in place of a type)\n"
+           "  --row-sens-file <tsv>      HiLo row ranking: '<tensor> <expert|-1> <row> <score>' lines (default: input-Hessian\n"
+           "                             weighted row energy diag(W H W^T) when calibrated, else the row norm)\n"
+           "  --depth-rebalance-beta <f> Routed-expert late-layer emphasis for --global-alloc (default: 1.2; 0 disables)\n"
+           "  --domain-outlier-cap <f>   Multi-domain Winsorization cap for --global-alloc (default: 2.5x median)\n"
+           "  --max-expert-codes <N>     Max distinct formats per MoE layer in --global-alloc (1=uniform, 2=B2, 0=free; default: 1)\n"
            "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for qwen4exp)\n"
            "  --expert-id-map <file>     Per layer (or '*'): 'layer id0 id1 ...' = original expert id of each local expert of a subset/permuted GGUF; required when --cal has more experts than the tensor\n"
            "\nCalibration options:\n"
@@ -169,9 +200,12 @@ static void print_usage(const char * prog) {
            "  --yaqa-iters <N>           YAQA ALS power-iteration passes (default: 2)\n"
            "  --yaqa-tokens <N>          Calibration tokens per YAQA pass (default: 262144; 1048576 with --cal-tier moe4m|flagship)\n"
            "  --yaqa-draws <1..4>        Stochastic softmax label draws per token in YAQA Fisher (default: 2)\n"
+           "  --yaqa-spike-cap <float>   Microbatch gradient-energy spike cap multiple of median (default: 25.0; 0 disables)\n"
+           "  --yaqa-sens-out <tsv>      Export fused single-pass sensitivity TSV alongside .ampyaqa\n"
            "  --yaqa-moe-diag / --no-yaqa-moe-diag  Collect [E,M] per-expert diag(H_out) for 3D MoE experts (default: ON)\n"
            "  --yaqa-damp-out <float>    Output-factor damping for two-sided LDLQ (default: 0.05)\n"
-           "  --yaqa-row-block <N>       Row block size (multiple of 16) for two-sided wavefront LDLQ (default: 128)\n"
+           "  --yaqa-row-block <N>       Row block size (multiple of 16) for two-sided wavefront LDLQ (default: 16; env AMP_YAQA_ROW_BLK)\n"
+           "  --diag-h-only              Use only the diagonal of the .ampcal input Hessian when encoding (ablation)\n"
            "  --yaqa-target <t>          YAQA Fisher target: full (default), ear50, sampler20\n"
            "  --yaqa-keep-cal-b[=0|1]    Keep 1M-token .ampcal input Hessian B instead of YAQA B (default: 1; =0 disables)\n"
            "  --yaqa-gdn-grad[=0|1]      Exact recurrent GDN + SSM_CONV backward in YAQA & KL polish (default: 1; =0 disables)\n"
@@ -202,8 +236,14 @@ static void print_usage(const char * prog) {
            "  --polish-ffn-only          Opt-in: polish ONLY token-local FFN blocks (ffn_* + post_attention_norm; freezes attn/SSM/output_norm)\n"
            "  --polish-val-every <N>     Evaluate validation revert guard every N polish steps (default: 8)\n"
            "  --polish-freeze-output-norm Opt-in: freeze final output_norm.weight during polishing\n"
-           "  --polish-guard-kl          Opt-in: require validation full-vocab KL <= baseline in early-stop/revert guard\n"
-           "  --guard-val-kl-tol <frac>  Enable val-KL guard allowing up to +<frac> relative regression (e.g. 0.02 = +2%%)\n"
+           "  --polish-guard-kl          Opt-in: require validation KL256+tail <= baseline in early-stop/revert guard\n"
+           "                             (teacher top-256 + one lumped tail bucket: a LOWER BOUND on full-vocab KL; it cannot\n"
+           "                             see mass moved inside the tail. Gate releases on llama-perplexity --kl-divergence)\n"
+           "  --guard-val-kl-tol <frac>  Enable the KL256+tail guard allowing up to +<frac> relative regression (e.g. 0.02 = +2%%)\n"
+           "  --guard-text <txt>         General-domain text file for post-FP16-rounding TRUE full-vocab rollback guard\n"
+           "  --guard-max-regress-pct <f> Max allowed general-domain full-vocab KL regression %% before alpha-blend/rollback (default: 0.5)\n"
+           "  --guard-tokens <N>         Tokens evaluated for general-domain full-vocab guard (default: 2048)\n"
+           "  --polish-vram-cap-gib <f>  Peak VRAM cap (GiB) enforcing host-streamed weights during KL polish (default: 20.0)\n"
            "\nEncoder & safety options:\n"
            "  --draft-encode             Mark the output a DRAFT (required when skipping YAQA, KL polish, or calibration; draft files are not release-eligible)\n"
            "  --check-release <file.gguf> Verify a finished GGUF records quality standard/ultra + YAQA on + KL polish applied + not draft; exit 0 only then\n"
@@ -296,10 +336,12 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AI8H:         return 0.9985;
             case GGML_TYPE_AI65NL:       return 0.9950;
             case GGML_TYPE_Q6_K:         return 0.9940;
+            case GGML_TYPE_AIT5V_U2_512: return 0.9880;
             case GGML_TYPE_AIT5_U:       return 0.9850;
             case GGML_TYPE_AIT4_U:
             case GGML_TYPE_AIT4_U2:
-            case GGML_TYPE_AIT4_U2_512:  return 0.9600;
+            case GGML_TYPE_AIT4_U2_512:
+            case GGML_TYPE_AIT4V_U2_512: return 0.9600;
             case GGML_TYPE_AIF35_V3:
             case GGML_TYPE_AIF35_V3_128: return 0.9450;
             case GGML_TYPE_AIT3_U:
@@ -317,10 +359,12 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_Q8_0:         return 0.9990;
         case GGML_TYPE_AI8H:         return 0.9990;
         case GGML_TYPE_AI65NL:       return 0.9980;
+        case GGML_TYPE_AIT5V_U2_512: return 0.9940;
         case GGML_TYPE_AIT5_U:       return 0.9920;
         case GGML_TYPE_AIT4_U:
         case GGML_TYPE_AIT4_U2:
-        case GGML_TYPE_AIT4_U2_512:  return 0.9850;
+        case GGML_TYPE_AIT4_U2_512:
+        case GGML_TYPE_AIT4V_U2_512: return 0.9850;
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128: return 0.9780;
         case GGML_TYPE_AIT3_U:
@@ -415,6 +459,46 @@ static std::string g_expert_map_canon;   // canonical --expert-id-map text, mixe
 
 static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.1-cdb9e9d4";
 
+static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) only
+
+// Encode-time switches that change shard bytes without changing the inputs hashed below.
+static std::string shard_env_tag() {
+    std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
+    if (g_diag_h_only) t += ";diag-h-only";
+    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK" }) {
+        const char * v = std::getenv(k);
+        t += ";";
+        t += k;
+        t += "=";
+        t += v ? v : "";
+    }
+    return t;
+}
+
+// A_rho = (1 - rho) I + rho A_norm (A_norm: symmetric, mean diagonal 1), then the SwiGLU fold P^-1 A_rho P^-1
+// (W_r <- p_r W_r makes H_O[i, j] <- H_O[i, j] / (p_i p_j)). rho >= 1 leaves A_norm unmixed.
+static void make_shrunk_folded_output_factor(
+        const std::vector<double> & A_norm, int64_t M, double rho, const std::vector<float> * row_mul,
+        std::vector<double> & out) {
+    out = A_norm;
+    if (rho < 1.0) {
+        for (int64_t i = 0; i < M; ++i) {
+            double * oi = out.data() + (size_t) i * (size_t) M;
+            for (int64_t j = 0; j < M; ++j) oi[j] *= rho;
+            oi[i] += 1.0 - rho;
+        }
+    }
+    if (row_mul && (int64_t) row_mul->size() >= M) {
+        for (int64_t r = 0; r < M; ++r) {
+            const double inv_pr = ((*row_mul)[(size_t) r] != 0.0f) ? (1.0 / (double) (*row_mul)[(size_t) r]) : 1.0;
+            for (int64_t c = 0; c < M; ++c) {
+                const double inv_pc = ((*row_mul)[(size_t) c] != 0.0f) ? (1.0 / (double) (*row_mul)[(size_t) c]) : 1.0;
+                out[(size_t) r * (size_t) M + (size_t) c] *= inv_pr * inv_pc;
+            }
+        }
+    }
+}
+
 static std::array<uint8_t, 32> compute_shard_config_sha256(
         const std::array<uint8_t, 32> & model_sha,
         bool have_cal,
@@ -447,6 +531,7 @@ static std::array<uint8_t, 32> compute_shard_config_sha256(
         s.update_pod(yaqa_damp_out);
         s.update_pod(yaqa_row_block);
     }
+    s.update_str(shard_env_tag());
     const uint64_t cd_n = col_div ? (uint64_t) col_div->size() : 0u;
     const uint64_t rm_n = row_mul ? (uint64_t) row_mul->size() : 0u;
     s.update_pod(cd_n);
@@ -501,6 +586,7 @@ static std::array<uint8_t, 32> compute_bucket_shard_config_sha256(
         s.update_pod(yaqa_damp_out);
         s.update_pod(yaqa_row_block);
     }
+    s.update_str(shard_env_tag());
     const uint64_t cd_n = col_div ? (uint64_t) col_div->size() : 0u;
     const uint64_t rm_n = row_mul ? (uint64_t) row_mul->size() : 0u;
     s.update_pod(cd_n);
@@ -1186,6 +1272,7 @@ int main(int argc, char ** argv) {
     bool        always_on_ai8h   = false; // --always-on-ai8h
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
+    bool        allow_ait4v      = false; // --allow-ait4v
     amp::AmpLatentFormat latent_fmt = amp::AMP_LATENT_FMT_AUTO; // --latent-fmt auto|ai65nl|ai8h|bf16|off
     std::string latent_fmt_str   = "auto";
     bool        allow_exp_formats = false; // --allow-exp-formats
@@ -1281,7 +1368,8 @@ int main(int argc, char ** argv) {
     bool        has_yaqa_tokens = false;
     int32_t     yaqa_draws    = 2;
     double      yaqa_damp_out = 0.05;
-    int32_t     yaqa_row_blk  = 128;
+    int32_t     yaqa_row_blk  = 16;
+    bool        yaqa_row_blk_set = false;
     bool        enable_kl_pol = false;
     amp::AmpPolishLoss polish_loss = amp::AMP_POLISH_KL;
     int32_t     kl_steps      = 96;
@@ -1309,6 +1397,18 @@ int main(int argc, char ** argv) {
     bool        kl_freeze_out = false;
     bool        kl_guard_kl   = false;
     double      kl_guard_kl_tol = 0.0;
+    std::string kl_guard_text;
+    double      kl_guard_max_regress_pct = 0.5;
+    int64_t     kl_guard_tokens = 2048;
+    double      kl_vram_cap_gib = 20.0;
+    double      yaqa_spike_cap  = 25.0;
+    bool        yaqa_spike_cap_set = false; // explicit --yaqa-spike-cap also sets the per-token winsorizer cap
+    std::string yaqa_sens_out;
+    bool        use_global_alloc = false;
+    std::string global_sens_file;
+    double      depth_rebalance_beta = 1.2;
+    double      domain_outlier_cap   = 2.5;
+    int32_t     max_expert_codes     = 1;
     bool        enable_fold   = true;
     bool        use_psp       = true;
     double      damp_floor    = 0.025;
@@ -1329,8 +1429,20 @@ int main(int argc, char ** argv) {
     int32_t     smoke_gen     = 0;
     bool        dry_run       = false;
     bool        draft_encode  = false;
+    int         floor_meter_mode = 0;   // 0 auto (trellis plans + dry runs), 1 always, -1 never
+    bool        floor_meter_tensors = false;
+    std::string floor_sens_path;
+    double      floor_measured_kld = 0.0;
+    bool        scalar_sketch = false;
+    bool        enable_hilo   = false;
+    int32_t     hilo_grid_steps = 8;
+    bool        hilo_per_expert_perm = false;
+    bool        hilo_non_adjacent = false;
+    std::vector<std::pair<std::string, std::string>> hilo_spec_args;
+    std::string row_sens_file;
     bool        allow_cross_prec_cal = false;
     bool        no_yaqa_flag  = false;
+    std::string yaqa_only_out;
     std::string check_release_path;
     int32_t     ngl           = -1;
     int32_t     n_threads     = 0;
@@ -1361,6 +1473,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-always-on-ai8h")                        { always_on_ai8h   = false; has_always_on_ai8h   = true; }
         else if (a == "--experts-ai8h")                             experts_ai8h     = true;
         else if (a == "--no-ait3")                                  allow_ait3       = false;
+        else if (a == "--allow-ait4v")                              allow_ait4v      = true;
         else if (a == "--latent-fmt" && i + 1 < argc) {
             latent_fmt_str = argv[++i];
             if      (latent_fmt_str == "auto")   latent_fmt = amp::AMP_LATENT_FMT_AUTO;
@@ -1554,6 +1667,7 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-cross-precision-cal")                allow_cross_prec_cal = true;
         else if (a == "--check-release" && i + 1 < argc)            check_release_path = argv[++i];
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
+        else if (a == "--yaqa-only" && i + 1 < argc)                { yaqa_only_out = argv[++i]; enable_yaqa = true; }
         else if (a == "--yaqa-level" && i + 1 < argc) {
             const std::string lv = argv[++i];
             if (lv == "token") yaqa_level = amp::AMP_YAQA_TOKEN;
@@ -1571,10 +1685,13 @@ int main(int argc, char ** argv) {
             }
             yaqa_draws = (int32_t) v;
         }
+        else if (a == "--yaqa-spike-cap" && i + 1 < argc)            { yaqa_spike_cap = std::atof(argv[++i]); yaqa_spike_cap_set = true; }
+        else if (a == "--yaqa-sens-out" && i + 1 < argc)             yaqa_sens_out  = argv[++i];
         else if (a == "--yaqa-moe-diag")                            yaqa_moe_diag = true;
         else if (a == "--no-yaqa-moe-diag")                         yaqa_moe_diag = false;
         else if (a == "--yaqa-damp-out" && i + 1 < argc)            yaqa_damp_out = std::atof(argv[++i]);
-        else if (a == "--yaqa-row-block" && i + 1 < argc)           yaqa_row_blk  = std::atoi(argv[++i]);
+        else if (a == "--yaqa-row-block" && i + 1 < argc)           { yaqa_row_blk = std::atoi(argv[++i]); yaqa_row_blk_set = true; }
+        else if (a == "--diag-h-only")                              g_diag_h_only = true;
         else if (a == "--yaqa-target" && i + 1 < argc) {
             const std::string yt = argv[++i];
             if (yt == "full") yaqa_target = amp::AMP_YAQA_TARGET_FULL;
@@ -1700,6 +1817,10 @@ int main(int argc, char ** argv) {
             kl_guard_kl     = true;
             kl_guard_kl_tol = v;
         }
+        else if (a == "--guard-text" && i + 1 < argc)                kl_guard_text = argv[++i];
+        else if (a == "--guard-max-regress-pct" && i + 1 < argc)     kl_guard_max_regress_pct = std::atof(argv[++i]);
+        else if (a == "--guard-tokens" && i + 1 < argc)              kl_guard_tokens = std::atoll(argv[++i]);
+        else if (a == "--polish-vram-cap-gib" && i + 1 < argc)       kl_vram_cap_gib = std::atof(argv[++i]);
         else if (a == "--quality" && i + 1 < argc)                  quality_str   = argv[++i];
         else if (a == "--psp")                                      use_psp       = true;
         else if (a == "--no-psp")                                   use_psp       = false;
@@ -1722,6 +1843,31 @@ int main(int argc, char ** argv) {
             smoke_gen = (int32_t) v;
         }
         else if (a == "--dry-run")                                  dry_run       = true;
+        else if (a == "--floor-meter")                              floor_meter_mode = 1;
+        else if (a == "--no-floor-meter")                           floor_meter_mode = -1;
+        else if (a == "--floor-meter-tensors")                      { floor_meter_tensors = true; if (floor_meter_mode == 0) floor_meter_mode = 1; }
+        else if (a == "--floor-sens" && i + 1 < argc)               floor_sens_path = argv[++i];
+        else if (a == "--floor-measured-kld" && i + 1 < argc)       floor_measured_kld = std::atof(argv[++i]);
+        else if (a == "--scalar-sketch")                            { scalar_sketch = true; draft_encode = true; }
+        else if (a == "--global-alloc")                             use_global_alloc = true;
+        else if (a == "--enable-hilo")                              { enable_hilo = true; use_global_alloc = true; }
+        else if (a == "--hilo-grid-steps" && i + 1 < argc)          hilo_grid_steps = std::atoi(argv[++i]);
+        else if (a == "--hilo-per-expert-perm")                     hilo_per_expert_perm = true;
+        else if (a == "--hilo-non-adjacent")                        hilo_non_adjacent = true;
+        else if (a == "--row-sens-file" && i + 1 < argc)            row_sens_file = argv[++i];
+        else if (a == "--hilo-spec" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            const size_t eq = v.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                fprintf(stderr, "ERROR: --hilo-spec expects <tensor>=hilo:<type_hi>:<rows|pct%%>:<type_lo>, got '%s'\n", v.c_str());
+                return 1;
+            }
+            hilo_spec_args.emplace_back(v.substr(0, eq), v.substr(eq + 1));
+        }
+        else if (a == "--global-sens-file" && i + 1 < argc)         global_sens_file = argv[++i];
+        else if (a == "--depth-rebalance-beta" && i + 1 < argc)     depth_rebalance_beta = std::atof(argv[++i]);
+        else if (a == "--domain-outlier-cap" && i + 1 < argc)       domain_outlier_cap   = std::atof(argv[++i]);
+        else if (a == "--max-expert-codes" && i + 1 < argc)         max_expert_codes     = std::atoi(argv[++i]);
         else if ((a == "-ngl" || a == "--gpu-layers") && i + 1 < argc) ngl        = std::atoi(argv[++i]);
         else if ((a == "-t" || a == "--threads") && i + 1 < argc)   n_threads     = std::atoi(argv[++i]);
         else if (a == "--cpu-only")                                 cpu_only      = true;
@@ -1744,6 +1890,16 @@ int main(int argc, char ** argv) {
             print_usage(argv[0]);
             return 1;
         }
+    }
+    if (!yaqa_row_blk_set) {
+        if (const char * e = std::getenv("AMP_YAQA_ROW_BLK")) {
+            if (e[0]) yaqa_row_blk = std::atoi(e);
+        }
+    }
+    if (yaqa_row_blk < 16 || (yaqa_row_blk % 16) != 0) {
+        const int32_t fixed = std::max<int32_t>(16, (yaqa_row_blk / 16) * 16);
+        fprintf(stderr, "[llama-amp-quantize] WARNING: YAQA row block %d is not a positive multiple of 16; using %d\n", yaqa_row_blk, fixed);
+        yaqa_row_blk = fixed;
     }
 
     if (!check_release_path.empty()) {
@@ -2107,8 +2263,8 @@ int main(int argc, char ** argv) {
             inputs);
         if (!clash.empty()) { fprintf(stderr, "ERROR: %s\n", clash.c_str()); return 2; }
     }
-    if (model_path.empty() || (!dry_run && out_path.empty())) {
-        fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run) are required\n");
+    if (model_path.empty() || (!dry_run && yaqa_only_out.empty() && out_path.empty())) {
+        fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run / --yaqa-only) are required\n");
         print_usage(argv[0]);
         return 1;
     }
@@ -2210,6 +2366,10 @@ int main(int argc, char ** argv) {
         kopts.freeze_output_norm = kl_freeze_out;
         kopts.guard_val_kl       = kl_guard_kl;
         kopts.guard_val_kl_tol   = kl_guard_kl_tol;
+        kopts.guard_text_path    = kl_guard_text;
+        kopts.guard_max_regress_pct = kl_guard_max_regress_pct;
+        kopts.guard_tokens       = kl_guard_tokens;
+        kopts.polish_vram_cap_gib = kl_vram_cap_gib;
         kopts.enable_gdn_grad    = yaqa_gdn_grad;
         kopts.strict_tape        = strict_tape;
         kopts.n_gpu_layers       = ngl;
@@ -2622,11 +2782,15 @@ int main(int argc, char ** argv) {
                 cleanup_in();
                 return 2;
             }
-            if (yaqa_reader.model_sha256() != model_sha || yaqa_reader.model_file_size() != model_file_size) {
+            if (!allow_partial_cal && (yaqa_reader.model_sha256() != model_sha || yaqa_reader.model_file_size() != model_file_size)) {
                 fprintf(stderr, "ERROR: --yaqa-file '%s' was built for a different GGUF model (fingerprint mismatch)\n",
                         yaqa_path.c_str());
                 cleanup_in();
                 return 2;
+            }
+            if (allow_partial_cal && (yaqa_reader.model_sha256() != model_sha || yaqa_reader.model_file_size() != model_file_size)) {
+                printf("[llama-amp-quantize] --allow-partial-cal: matching --yaqa-file '%s' by tensor name & shape on partial GGUF\n",
+                       yaqa_path.c_str());
             }
             if ((!ple_path.empty() || yaqa_reader.version() >= amp::AMPYAQ_VERSION) &&
                 (yaqa_reader.ple_sha256() != ple_sha || yaqa_reader.ple_file_size() != ple_file_size)) {
@@ -2639,8 +2803,8 @@ int main(int argc, char ** argv) {
                    yaqa_path.c_str(), yaqa_keep_cal_b ? "ON" : "OFF");
             have_yaqa = true;
         } else {
-            const fs::path auto_yaqa_p     = model_work_dir / "auto.ampyaqa";
-            const fs::path auto_yaqa_cfg_p = model_work_dir / "auto.ampyaqa.cfg";
+            const fs::path auto_yaqa_p     = yaqa_only_out.empty() ? (model_work_dir / "auto.ampyaqa") : fs::path(yaqa_only_out);
+            const fs::path auto_yaqa_cfg_p = yaqa_only_out.empty() ? (model_work_dir / "auto.ampyaqa.cfg") : fs::path(yaqa_only_out + ".cfg");
             amp::AmpYaqaOptions yopts;
             yopts.model_path      = model_path;
             yopts.ple_path        = ple_path;
@@ -2668,6 +2832,9 @@ int main(int argc, char ** argv) {
             yopts.keep_cal_b      = yaqa_keep_cal_b;
             yopts.enable_gdn_grad = yaqa_gdn_grad;
             yopts.strict_tape     = strict_tape;
+            yopts.spike_cap_mult  = yaqa_spike_cap;
+            if (yaqa_spike_cap_set) yopts.tok_cap_mult = yaqa_spike_cap;
+            yopts.sens_out_path   = yaqa_sens_out;
             yopts.verbose         = verbose;
             yopts.progress_cb     = progress_cb;
             const std::string want_ycfg = amp::amp_compute_yaqa_cache_hex(model_sha, cal_reader.meta_toc_sha256(), yopts);
@@ -2722,6 +2889,10 @@ int main(int argc, char ** argv) {
                 printf("[llama-amp-quantize] YAQA Kronecker Fisher ready: %u tensors (%u full-A, %u diag-A, %u moe-diag-A, %u zero-grad, draws=%d, keep_cal_b=%s, gdn_grad=%s) in %.1f s\n",
                        ysum.n_tensors, ysum.n_full_a, ysum.n_diag_a, ysum.n_moe_diag_a, ysum.n_zero_grad,
                        yaqa_draws, yaqa_keep_cal_b ? "ON" : "OFF", yaqa_gdn_grad ? "ON" : "OFF", ysum.elapsed_sec);
+            }
+            if (!yaqa_only_out.empty()) {
+                cleanup_in();
+                return 0;
             }
         }
     }
@@ -2989,6 +3160,7 @@ int main(int argc, char ** argv) {
     aopts.always_on_ai8h       = always_on_ai8h;
     aopts.experts_ai8h         = experts_ai8h;
     aopts.allow_ait3           = allow_ait3;
+    aopts.allow_ait4v          = allow_ait4v;
     aopts.quant_unobserved     = quant_unobserved;
     aopts.protect_agentic      = protect_agentic;
     aopts.keep_routers_f32     = keep_routers_f32;
@@ -3348,6 +3520,86 @@ int main(int argc, char ** argv) {
         cleanup_in();
         return 2;
     }
+
+    // [HILO] tensors written as <base>.hi / <base>.lo / <base>.row_perm; alloc.target_types holds their .hi type
+    struct HiloPlan {
+        ggml_type type_hi    = GGML_TYPE_COUNT;
+        ggml_type type_lo    = GGML_TYPE_COUNT;
+        int64_t   m_hi       = 0;
+        bool      per_expert = false;
+    };
+    std::unordered_map<std::string, HiloPlan> hilo_plans;
+    std::unordered_map<std::string, std::vector<double>> row_sens_by_tensor;
+    if (!row_sens_file.empty()) {
+        std::string rerr;
+        if (!amp::amp_hilo_load_row_sens(row_sens_file, row_sens_by_tensor, &rerr)) {
+            fprintf(stderr, "ERROR: --row-sens-file: %s\n", rerr.c_str());
+            cleanup_in();
+            return 2;
+        }
+    }
+    std::unordered_map<std::string, size_t> hilo_info_idx;
+    for (size_t idx = 0; idx < alloc_inputs.size(); ++idx) {
+        hilo_info_idx[alloc_inputs[idx].name] = idx;
+    }
+    auto hilo_recount = [&]() {
+        alloc.format_counts.clear();
+        alloc.total_bytes = 0;
+        for (const auto & info : alloc_inputs) {
+            const ggml_type dt = alloc.target_types.at(info.name);
+            const int64_t K = info.ne[0], M = std::max<int64_t>(1, info.ne[1]);
+            const int64_t E = std::max<int64_t>(1, info.ne[2]), D3 = std::max<int64_t>(1, info.ne[3]);
+            const auto hp = hilo_plans.find(info.name);
+            if (hp != hilo_plans.end()) {
+                alloc.format_counts[ggml_type_name(hp->second.type_hi)]++;
+                alloc.format_counts[ggml_type_name(hp->second.type_lo)]++;
+                alloc.total_bytes += amp::amp_hilo_exact_bytes(hp->second.type_hi, hp->second.type_lo, K, M, hp->second.m_hi, E, hp->second.per_expert);
+                continue;
+            }
+            alloc.format_counts[ggml_type_name(dt)]++;
+            alloc.total_bytes += (D3 > 1 && dt == info.src_type && info.src_nbytes > 0u)
+                ? info.src_nbytes : (uint64_t) amp::amp_exact_tensor_nbytes(dt, K, M, E * D3);
+        }
+    };
+    // a HiLo split asked for by name (--hilo-spec, or a hilo: line of --plan-file)
+    auto apply_hilo_spec = [&](const std::string & tname, const std::string & spec_str, std::string & err) -> bool {
+        const auto iit = hilo_info_idx.find(tname);
+        if (iit == hilo_info_idx.end()) {
+            err = "unknown tensor '" + tname + "'";
+            return false;
+        }
+        const auto & info = alloc_inputs[iit->second];
+        amp::AmpHiloSpec spec;
+        if (!amp::amp_hilo_parse_spec(spec_str, spec, &err)) {
+            return false;
+        }
+        const int64_t K = info.ne[0], M = std::max<int64_t>(1, info.ne[1]), E = std::max<int64_t>(1, info.ne[2]);
+        if (info.ne[3] > 1 || (info.role_flags & amp::AMP_ROLE_EMBED) != 0u || tname.find("token_embd") != std::string::npos) {
+            err = "'" + tname + "' cannot be row-split (4D tensors and embedding tables are read by row lookups)";
+            return false;
+        }
+        const int64_t m_hi = amp::amp_hilo_spec_rows(spec, M);
+        const int64_t m_lo = amp::amp_hilo_packed_rows(M) - m_hi;
+        if (m_hi <= 0) {
+            err = "'" + tname + "' has " + std::to_string((long long) M) + " rows, too few for two 16-row tiers";
+            return false;
+        }
+        const int64_t eff_E = (info.is_moe_3d && E < 2) ? 2 : E;
+        for (const auto & [ty, rows] : { std::make_pair(spec.type_hi, m_hi), std::make_pair(spec.type_lo, m_lo) }) {
+            std::string cerr;
+            if (!amp::amp_is_type_compatible_for_shape(ty, K, rows, eff_E, &cerr) || !llama_hilo_type_fits(ty, K)) {
+                err = std::string(ggml_type_name(ty)) + " cannot hold " + std::to_string((long long) rows) + " rows of '" + tname + "': " + cerr;
+                return false;
+            }
+            if (!amp::amp_fmt_is_allowed(ty, arch, K, allow_exp_formats, &cerr)) {
+                err = "'" + tname + "': " + cerr;
+                return false;
+            }
+        }
+        alloc.target_types[tname] = spec.type_hi;
+        hilo_plans[tname] = { spec.type_hi, spec.type_lo, m_hi, hilo_per_expert_perm && E > 1 };
+        return true;
+    };
     if (m5_active && alloc.explicit_budget) {
         const uint64_t hdr_res = std::max<uint64_t>(16ULL * 1024ULL * 1024ULL, aopts.header_reserve_bytes);
         printf("[llama-amp-quantize] M5 budget: target %.3f GiB = routed experts (plan) %.3f GiB + other fixed %.3f GiB + allocated non-expert %.3f GiB (floors %.3f GiB) + header %.3f GiB (reserve %llu B); slack %.3f GiB\n",
@@ -3355,6 +3607,149 @@ int main(int argc, char ** argv) {
                (double) (alloc.fixed_bytes - alloc.external_fixed_bytes) / 1073741824.0, (double) alloc.alloc_bytes / 1073741824.0,
                (double) alloc.min_alloc_bytes / 1073741824.0, (double) hdr_res / 1073741824.0, (unsigned long long) hdr_res,
                ((double) alloc.budget_bytes - (double) alloc.total_bytes - (double) hdr_res) / 1073741824.0);
+    }
+
+    // [HILO] squared row norms of a source tensor ([E * M], expert-major): the row ranking when nothing better is known
+    auto hilo_row_norms = [&](const amp::AmpAllocTensorInfo & info, std::vector<double> & out) -> bool {
+        const int64_t tid = gguf_find_tensor(gf_in, info.name.c_str());
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
+        if (tid < 0 || t == nullptr) {
+            return false;
+        }
+        const int64_t K = t->ne[0], M = std::max<int64_t>(1, t->ne[1]), E = std::max<int64_t>(1, t->ne[2]);
+        const size_t slice = (size_t) M * ggml_row_size(t->type, K);
+        std::ifstream f(fs::path(model_path), std::ios::binary);
+        f.seekg((std::streamoff) (gguf_get_data_offset(gf_in) + gguf_get_tensor_offset(gf_in, tid)), std::ios::beg);
+        std::vector<uint8_t> raw(slice);
+        std::vector<float> w;
+        out.assign((size_t) (E * M), 0.0);
+        for (int64_t e = 0; e < E; ++e) {
+            f.read(reinterpret_cast<char *>(raw.data()), (std::streamsize) slice);
+            if (!f || !convert_raw_slice_to_f32(t->type, raw.data(), M, K, w)) {
+                return false;
+            }
+            const std::vector<double> s = amp::amp_hilo_rank_rows_2d(w.data(), K, M, nullptr, nullptr, nullptr);
+            std::copy(s.begin(), s.end(), out.begin() + (size_t) (e * M));
+        }
+        return true;
+    };
+
+    if (use_global_alloc) {
+        std::unordered_map<std::string, std::vector<double>> sens_domains;
+        if (!global_sens_file.empty()) {
+            std::vector<amp::AmpSensRecord> srecs;
+            std::string serr;
+            if (!amp::amp_load_sens_file(global_sens_file, srecs, &serr)) {
+                fprintf(stderr, "ERROR: --global-sens-file: %s\n", serr.c_str());
+                cleanup_in();
+                return 2;
+            }
+            for (const auto & r : srecs) {
+                if (r.expert_idx < 0) sens_domains[r.tensor_name].push_back(r.sensitivity);
+            }
+        }
+        std::vector<amp::AmpGlobalUnit> gunits;
+        std::vector<size_t> g_to_info;
+        uint64_t fixed_b = 0;
+        for (size_t idx = 0; idx < alloc_inputs.size(); ++idx) {
+            const auto & info = alloc_inputs[idx];
+            const ggml_type cur_dt = alloc.target_types.at(info.name);
+            const int64_t K = info.ne[0], M = std::max<int64_t>(1, info.ne[1]);
+            const int64_t E = std::max<int64_t>(1, info.ne[2]), D3 = std::max<int64_t>(1, info.ne[3]);
+            const uint64_t cur_nb = (uint64_t) amp::amp_exact_tensor_nbytes(cur_dt, K, M, E * D3);
+            const bool is_allocatable = (M >= 16 && (M % 16) == 0 && (K % 512) == 0 && D3 == 1 &&
+                                         ai4_v3_is_v3_type(cur_dt));
+            if (!is_allocatable) {
+                fixed_b += cur_nb;
+                continue;
+            }
+            amp::AmpGlobalUnit u;
+            u.name          = info.name;
+            u.layer_idx     = info.layer_idx;
+            u.expert_idx    = -1;
+            u.is_routed_moe = info.is_moe_3d || (E > 1);
+            u.K             = K;
+            u.M             = M;
+            u.n_params      = (uint64_t) K * (uint64_t) M * (uint64_t) E;
+            auto sit = sens_domains.find(info.name);
+            if (sit != sens_domains.end() && !sit->second.empty()) {
+                u.domain_scores = sit->second;
+                u.sens          = sit->second[0];
+            } else if (have_yaqa && yaqa_reader.tensor_raw_trace(info.name) > 0.0) {
+                u.sens = yaqa_reader.tensor_raw_trace(info.name) * (double) u.n_params;
+            } else {
+                u.sens = amp::amp_floor_default_sens(amp::amp_floor_group(info.name)) * (double) u.n_params;
+            }
+            const auto rungs = amp::amp_global_default_rungs(/*allow_ait5v=*/true, aopts.allow_ait3, /*allow_ai8h=*/true, aopts.allow_ait4v);
+            for (const auto & rg : rungs) {
+                if (amp::amp_is_type_compatible_for_shape(rg.type, K, M, E)) {
+                    u.allowed_rungs.push_back(rg);
+                    u.rung_bytes.push_back((uint64_t) amp::amp_exact_tensor_nbytes(rg.type, K, M, E));
+                }
+            }
+            if (enable_hilo) {
+                const auto rit = row_sens_by_tensor.find(info.name);
+                if (rit != row_sens_by_tensor.end() && (rit->second.size() == (size_t) M || rit->second.size() == (size_t) (M * E))) {
+                    u.row_sens = rit->second;
+                } else if (!hilo_row_norms(info, u.row_sens)) {
+                    fprintf(stderr, "ERROR: --enable-hilo: cannot read '%s' to rank its rows\n", info.name.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+            }
+            if (!u.allowed_rungs.empty()) {
+                gunits.push_back(std::move(u));
+                g_to_info.push_back(idx);
+            } else {
+                fixed_b += cur_nb;
+            }
+        }
+        if (!gunits.empty() && alloc.total_bytes > fixed_b) {
+            amp::AmpGlobalAllocOptions gopts;
+            gopts.budget_bytes               = alloc.total_bytes - fixed_b;
+            gopts.domain_outlier_cap         = domain_outlier_cap;
+            gopts.depth_rebalance_beta       = depth_rebalance_beta;
+            gopts.max_expert_codes_per_layer = max_expert_codes;
+            gopts.allow_sub4                 = aopts.allow_ait3;
+            gopts.enable_hilo                = enable_hilo;
+            gopts.hilo_grid_steps            = hilo_grid_steps;
+            gopts.hilo_per_expert_perm       = hilo_per_expert_perm;
+            gopts.hilo_non_adjacent_pairs    = hilo_non_adjacent;
+            gopts.allow_ait4v                = aopts.allow_ait4v;
+            const amp::AmpGlobalAllocResult gres = amp::amp_solve_global_lagrangian(gunits, gopts);
+            if (gres.ok) {
+                for (size_t gi = 0; gi < gunits.size(); ++gi) {
+                    const auto & ch = gres.choices[gi];
+                    const std::string & gname = alloc_inputs[g_to_info[gi]].name;
+                    alloc.target_types[gname] = ch.type;
+                    hilo_plans.erase(gname);
+                    if (ch.is_hilo) {
+                        alloc.target_types[gname] = ch.type_hi;
+                        hilo_plans[gname] = { ch.type_hi, ch.type_lo, ch.m_hi, ch.per_expert_perm };
+                    }
+                }
+                alloc.format_counts.clear();
+                alloc.total_bytes = 0;
+                for (const auto & info : alloc_inputs) {
+                    const ggml_type dt = alloc.target_types.at(info.name);
+                    alloc.format_counts[ggml_type_name(dt)]++;
+                    alloc.total_bytes += (uint64_t) amp::amp_exact_tensor_nbytes(
+                        dt, info.ne[0], std::max<int64_t>(1, info.ne[1]),
+                        std::max<int64_t>(1, info.ne[2]) * std::max<int64_t>(1, info.ne[3]));
+                }
+                if (!hilo_plans.empty()) {
+                    hilo_recount();
+                    printf("[global-alloc] HiLo: %zu tensors row-split\n", hilo_plans.size());
+                }
+                printf("[global-alloc] Joint Lagrangian plan: %zu units | %.3f GiB (avg %.4f bpw) | domain_caps=%llu | depth_rebal=%s (beta=%.2f, layers=%d)\n",
+                       gunits.size(), (double) gres.used_bytes / 1073741824.0, gres.avg_bpw,
+                       (unsigned long long) gres.domain_audit.n_values_capped,
+                       gres.depth_audit.applied ? "ON" : "OFF",
+                       depth_rebalance_beta, gres.depth_audit.n_moe_layers);
+            } else {
+                fprintf(stderr, "[global-alloc] WARNING: %s (keeping MCKP baseline plan)\n", gres.error_msg.c_str());
+            }
+        }
     }
 
     // tensors that must be Hessian-weighted: explicit --plan-file V3 overrides, M5-planned and B2-split experts
@@ -3388,6 +3783,7 @@ int main(int argc, char ** argv) {
         }
 
         std::unordered_map<std::string, ggml_type> overrides;
+        std::map<std::string, std::string> plan_hilo_lines;
         std::string line;
         uint32_t line_no = 0;
         while (std::getline(pifs, line)) {
@@ -3420,13 +3816,25 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             const std::string dt_str = line.substr(t2);
+            if (dt_str.rfind("hilo:", 0) == 0) {
+                if (overrides.count(tname) || plan_hilo_lines.count(tname)) {
+                    fprintf(stderr, "ERROR: duplicate tensor '%s' on line %u in --plan-file '%s'\n", tname.c_str(), line_no, plan_file_path.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                if (!alloc_name_to_idx.count(tname) && allow_partial_cal) {
+                    continue;
+                }
+                plan_hilo_lines[tname] = dt_str;
+                continue;
+            }
             const ggml_type dt = parse_ggml_type_name(dt_str);
             if (dt == GGML_TYPE_COUNT) {
                 fprintf(stderr, "ERROR: unknown ggml type '%s' in --plan-file for '%s'\n", dt_str.c_str(), tname.c_str());
                 cleanup_in();
                 return 2;
             }
-            if (overrides.count(tname)) {
+            if (overrides.count(tname) || plan_hilo_lines.count(tname)) {
                 fprintf(stderr, "ERROR: duplicate tensor '%s' on line %u in --plan-file '%s'\n",
                         tname.c_str(), line_no, plan_file_path.c_str());
                 cleanup_in();
@@ -3445,7 +3853,7 @@ int main(int argc, char ** argv) {
         }
         uint32_t n_applied = 0;
         uint32_t n_changed = 0;
-        if (overrides.empty() && !allow_partial_cal) {
+        if (overrides.empty() && plan_hilo_lines.empty() && !allow_partial_cal) {
             fprintf(stderr, "ERROR: --plan-file '%s' names no tensor of this model (empty or all lines skipped): a plan that changes nothing is not accepted\n", plan_file_path.c_str());
             cleanup_in();
             return 2;
@@ -3527,9 +3935,10 @@ int main(int argc, char ** argv) {
                         return 2;
                     }
                 }
-                if (req_dt != dt) ++n_changed;
+                if (req_dt != dt || hilo_plans.count(info.name)) ++n_changed;
                 dt = req_dt;
                 alloc.target_types[info.name] = dt;
+                hilo_plans.erase(info.name);
                 if (ai4_v3_is_v3_type(req_dt)) weighted_required_names.insert(info.name);   // asked for by name: no silent unweighted encode
                 ++n_applied;
             }
@@ -3558,8 +3967,40 @@ int main(int argc, char ** argv) {
             cleanup_in();
             return 2;
         }
+        for (const auto & [hname, hspec] : plan_hilo_lines) {
+            std::string herr;
+            if (!apply_hilo_spec(hname, hspec, herr)) {
+                fprintf(stderr, "ERROR: --plan-file: %s\n", herr.c_str());
+                cleanup_in();
+                return 2;
+            }
+            if (ai4_v3_is_v3_type(hilo_plans.at(hname).type_hi) || ai4_v3_is_v3_type(hilo_plans.at(hname).type_lo)) {
+                weighted_required_names.insert(hname);
+            }
+            ++n_applied;
+            ++n_changed;
+        }
+        if (!plan_hilo_lines.empty()) {
+            hilo_recount();
+        }
         printf("[llama-amp-quantize] Plan overrides: requested=%u changed=%u rejected=0 force_plan=%s (file='%s')\n",
                n_applied, n_changed, force_plan ? "ON" : "OFF", plan_file_path.c_str());
+    }
+
+    if (!hilo_spec_args.empty()) {
+        for (const auto & [hname, hspec] : hilo_spec_args) {
+            std::string herr;
+            if (!apply_hilo_spec(hname, hspec, herr)) {
+                fprintf(stderr, "ERROR: --hilo-spec: %s\n", herr.c_str());
+                cleanup_in();
+                return 2;
+            }
+            if (ai4_v3_is_v3_type(hilo_plans.at(hname).type_hi) || ai4_v3_is_v3_type(hilo_plans.at(hname).type_lo)) {
+                weighted_required_names.insert(hname);
+            }
+        }
+        hilo_recount();
+        printf("[llama-amp-quantize] --hilo-spec: %zu tensors row-split\n", hilo_spec_args.size());
     }
 
     if (!dump_plan_path.empty()) {
@@ -3573,7 +4014,9 @@ int main(int argc, char ** argv) {
         }
         for (const auto & info : alloc_inputs) {
             const ggml_type dt = alloc.target_types.at(info.name);
-            pofs << info.name << " " << ggml_type_name(dt) << "\n";
+            const auto hp = hilo_plans.find(info.name);
+            pofs << info.name << " " << (hp != hilo_plans.end() ? amp::amp_hilo_spec_str(hp->second.type_hi, hp->second.m_hi, hp->second.type_lo)
+                                                                 : std::string(ggml_type_name(dt))) << "\n";
         }
         pofs.flush();
         const bool dump_ok = pofs.good();
@@ -3710,7 +4153,10 @@ int main(int argc, char ** argv) {
                 case GGML_TYPE_AIF35_V3_128: return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AI65NL })
                                                          : pick({ GGML_TYPE_AI65NL });
                 case GGML_TYPE_AIT4_U2_512:
-                case GGML_TYPE_AIT4_U:       return pick({ GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL });
+                case GGML_TYPE_AIT4V_U2_512:
+                case GGML_TYPE_AIT4_U:       return k512 ? pick({ GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL })
+                                                         : pick({ GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL });
+                case GGML_TYPE_AIT5V_U2_512: return GGML_TYPE_AI65NL;
                 case GGML_TYPE_AI65NL:       return GGML_TYPE_AI8H;
                 default:                     return t;
             }
@@ -3727,11 +4173,13 @@ int main(int argc, char ** argv) {
             };
             switch (t) {
                 case GGML_TYPE_AI8H:         return GGML_TYPE_AI65NL;
-                case GGML_TYPE_AI65NL:       return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF25_V3 })
+                case GGML_TYPE_AI65NL:       return k512 ? pick({ GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
+                case GGML_TYPE_AIT5V_U2_512:
                 case GGML_TYPE_AIT5_U:       return k512 ? pick({ GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
                 case GGML_TYPE_AIT4_U2_512:
+                case GGML_TYPE_AIT4V_U2_512:
                 case GGML_TYPE_AIT4_U:       return k512 ? pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF25_V3 })
                                                          : pick({ GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 });
                 case GGML_TYPE_AIF35_V3:
@@ -4202,6 +4650,150 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // Rate-distortion floor meter + phase 1 of the two-phase scalar-sketch -> trellis encode. Runs on the final plan
+    // (after --plan-file, budget and bucket checks), before anything slow starts.
+    {
+        bool any_slow = false;
+        for (const auto & info : alloc_inputs) {
+            const auto hp = hilo_plans.find(info.name);
+            for (const ggml_type dt : { alloc.target_types.at(info.name), hp != hilo_plans.end() ? hp->second.type_lo : GGML_TYPE_COUNT }) {
+                if (ai4_v3_is_aitk_type(dt) || ggml_is_aif25_v3(dt) || ggml_is_aif35_v3(dt)) { any_slow = true; }
+            }
+        }
+        std::vector<amp::AmpFloorTensor> fm;
+        std::vector<int64_t> fm_k;
+        size_t fm_skipped_buckets = 0;
+        for (const auto & info : alloc_inputs) {
+            if (bucket_meta_by_tensor.count(info.name)) { ++fm_skipped_buckets; continue; }
+            if (info.ne[1] <= 1) continue;   // 1D norms / biases
+            const ggml_type dt = alloc.target_types.at(info.name);
+            const int64_t E3 = std::max<int64_t>(1, info.ne[2]) * std::max<int64_t>(1, info.ne[3]);
+            amp::AmpFloorTensor ft;
+            ft.name   = info.name;
+            ft.params = (double) info.ne[0] * (double) info.ne[1] * (double) E3;
+            ft.type   = dt;
+            ft.bytes  = (double) amp::amp_exact_tensor_nbytes(dt, info.ne[0], info.ne[1], E3);
+            if (const auto hp = hilo_plans.find(info.name); hp != hilo_plans.end()) {
+                ft.type_lo = hp->second.type_lo;
+                ft.hi_frac = (double) hp->second.m_hi / (double) amp::amp_hilo_packed_rows(info.ne[1]);
+                ft.bytes   = (double) amp::amp_hilo_exact_bytes(hp->second.type_hi, hp->second.type_lo, info.ne[0], info.ne[1],
+                                                                 hp->second.m_hi, E3, hp->second.per_expert);
+                const auto rit = row_sens_by_tensor.find(info.name);
+                if (rit != row_sens_by_tensor.end() && rit->second.size() == (size_t) info.ne[1]) {
+                    ft.hi_sens_share = amp::amp_hilo_sens_share(rit->second, info.ne[1], hp->second.m_hi);
+                }
+            }
+            fm.push_back(ft);
+            fm_k.push_back(info.ne[0]);
+        }
+        amp::AmpFloorOptions fopt;
+        fopt.measured_total = floor_measured_kld;
+        if (!floor_sens_path.empty()) {
+            std::string ferr;
+            if (!amp::amp_floor_load_sens(floor_sens_path, fopt.sens_override, &ferr)) {
+                fprintf(stderr, "ERROR: --floor-sens: %s\n", ferr.c_str());
+                cleanup_in();
+                return 2;
+            }
+        }
+        const bool show_meter = floor_meter_mode > 0 || (floor_meter_mode == 0 && (any_slow || dry_run || scalar_sketch));
+        if (show_meter && !fm.empty()) {
+            const amp::AmpFloorReport frep = amp::amp_floor_meter(fm, fopt);
+            amp::amp_floor_print(frep, stdout, floor_meter_tensors);
+            if (fm_skipped_buckets) printf("[floor-meter] %zu hot/cold bucketed expert tensors not metered\n", fm_skipped_buckets);
+            fflush(stdout);
+        }
+        if (scalar_sketch) {
+            if (out_path.empty()) {
+                fprintf(stderr, "ERROR: --scalar-sketch needs --out (it writes <out>.trellis-plan.txt next to the sketch)\n");
+                cleanup_in();
+                return 2;
+            }
+            // Exact trellis plan for phase 2, written before any type is swapped.
+            const fs::path tp_p(out_path + ".trellis-plan.txt");
+            const fs::path tp_tmp = amp::make_unique_tmp_path(tp_p);
+            {
+                std::ofstream tofs(tp_tmp, std::ios::binary | std::ios::trunc);
+                for (const auto & info : alloc_inputs) {
+                    const auto hp = hilo_plans.find(info.name);
+                    tofs << info.name << " " << (hp != hilo_plans.end() ? amp::amp_hilo_spec_str(hp->second.type_hi, hp->second.m_hi, hp->second.type_lo)
+                                                                         : std::string(ggml_type_name(alloc.target_types.at(info.name)))) << "\n";
+                }
+                tofs.flush();
+                std::string terr;
+                if (!tofs.good() || (tofs.close(), !amp::atomic_replace_file(tp_tmp, tp_p, &terr))) {
+                    std::error_code ec; fs::remove(tp_tmp, ec);
+                    fprintf(stderr, "ERROR: --scalar-sketch: cannot write '%s'\n", tp_p.string().c_str());
+                    cleanup_in();
+                    return 2;
+                }
+            }
+            std::vector<amp::AmpFloorTensor> fm_sk = fm;
+            uint32_t n_sw = 0, n_keep = 0;
+            uint64_t bytes_tr = 0, bytes_sk = 0;
+            size_t fi = 0;
+            for (const auto & info : alloc_inputs) {
+                const ggml_type dt = alloc.target_types.at(info.name);
+                const bool metered = !bucket_meta_by_tensor.count(info.name) && info.ne[1] > 1;
+                const bool slow = ai4_v3_is_aitk_type(dt) || ggml_is_aif25_v3(dt) || ggml_is_aif35_v3(dt);
+                const int64_t E3 = std::max<int64_t>(1, info.ne[2]) * std::max<int64_t>(1, info.ne[3]);
+                if (const auto hp = hilo_plans.find(info.name); hp != hilo_plans.end()) {
+                    // a split keeps its rows and map with both tiers on their twins, or becomes one tensor when the twins agree
+                    HiloPlan & h = hp->second;
+                    ggml_type tw_hi = GGML_TYPE_COUNT, tw_lo = GGML_TYPE_COUNT, mono = GGML_TYPE_COUNT;
+                    const uint64_t nb_tr = amp::amp_hilo_exact_bytes(h.type_hi, h.type_lo, info.ne[0], info.ne[1], h.m_hi, E3, h.per_expert);
+                    const bool split = amp::amp_hilo_sketch_twins(h.type_hi, h.type_lo, info.ne[0], tw_hi, tw_lo, mono);
+                    const int64_t m_lo = amp::amp_hilo_packed_rows(info.ne[1]) - h.m_hi;
+                    const bool fits = split ? amp::amp_is_type_compatible_for_shape(tw_hi, info.ne[0], h.m_hi, E3) &&
+                                              amp::amp_is_type_compatible_for_shape(tw_lo, info.ne[0], m_lo, E3)
+                                            : amp::amp_exact_tensor_nbytes(mono, info.ne[0], info.ne[1], E3) > 0;
+                    if (!fits) {
+                        ++n_keep;
+                    } else if (split) {
+                        if (tw_hi != h.type_hi || tw_lo != h.type_lo) ++n_sw;
+                        h.type_hi = tw_hi;
+                        h.type_lo = tw_lo;
+                        alloc.target_types[info.name] = tw_hi;
+                        bytes_tr += nb_tr;
+                        bytes_sk += amp::amp_hilo_exact_bytes(tw_hi, tw_lo, info.ne[0], info.ne[1], h.m_hi, E3, h.per_expert);
+                        if (metered && fi < fm_sk.size()) { fm_sk[fi].type = tw_hi; fm_sk[fi].type_lo = tw_lo; fm_sk[fi].bytes = 0.0; }
+                    } else {
+                        ++n_sw;
+                        alloc.target_types[info.name] = mono;
+                        bytes_tr += nb_tr;
+                        bytes_sk += amp::amp_exact_tensor_nbytes(mono, info.ne[0], info.ne[1], E3);
+                        if (metered && fi < fm_sk.size()) { fm_sk[fi].type = mono; fm_sk[fi].type_lo = GGML_TYPE_COUNT; fm_sk[fi].bytes = 0.0; }
+                        hilo_plans.erase(hp);
+                    }
+                    if (metered) ++fi;
+                    continue;
+                }
+                if (slow && !bucket_meta_by_tensor.count(info.name)) {
+                    const ggml_type tw = amp::amp_scalar_sketch_twin(dt, info.ne[0]);
+                    if (tw != GGML_TYPE_COUNT && amp::amp_exact_tensor_nbytes(tw, info.ne[0], info.ne[1], E3) > 0) {
+                        bytes_tr += amp::amp_exact_tensor_nbytes(dt, info.ne[0], info.ne[1], E3);
+                        bytes_sk += amp::amp_exact_tensor_nbytes(tw, info.ne[0], info.ne[1], E3);
+                        alloc.target_types[info.name] = tw;
+                        if (metered && fi < fm_sk.size()) { fm_sk[fi].type = tw; fm_sk[fi].bytes = 0.0; }
+                        ++n_sw;
+                    } else {
+                        ++n_keep;
+                    }
+                }
+                if (metered) ++fi;
+            }
+            const double ratio = amp::amp_floor_plan_ratio(fm_sk, fm, fopt);
+            printf("[scalar-sketch] PHASE 1: %u trellis/lattice tensors -> k-quant twins (%.3f GiB trellis -> %.3f GiB sketch), "
+                   "%u kept (no twin fits K). Output marked DRAFT.\n",
+                   n_sw, bytes_tr / 1073741824.0, bytes_sk / 1073741824.0, n_keep);
+            printf("[scalar-sketch] Projected trellis/sketch error ratio %.3f (Gaussian SQNR; LDLQ gains are not modeled, so "
+                   "calibrate once per model: one trellis + one sketch KLD of the same plan).\n", ratio);
+            printf("[scalar-sketch] PHASE 2 (exact trellis plan): rerun the same command with --plan-file %s and without --scalar-sketch\n",
+                   tp_p.string().c_str());
+            fflush(stdout);
+        }
+    }
+
     // Defense-in-depth final emission gate: enforce centralized amp_fmt_is_allowed across ALL output tensors
     // (ordinary tensors including verbatim passthrough, --plan-file overrides, auto/static B2 buckets, and M5 tiers).
     for (const auto & info : alloc_inputs) {
@@ -4218,14 +4810,24 @@ int main(int argc, char ** argv) {
                 }
             }
         } else {
-            const ggml_type dt = alloc.target_types.at(info.name);
-            std::string pol_err;
-            if (!amp::amp_fmt_is_allowed(dt, arch, info.ne[0], allow_exp_formats, &pol_err)) {
-                fprintf(stderr, "ERROR: final emission blocked on tensor '%s': %s\n",
-                        info.name.c_str(), pol_err.c_str());
-                cleanup_in();
-                return 2;
+            const auto hp = hilo_plans.find(info.name);
+            for (const ggml_type dt : { alloc.target_types.at(info.name), hp != hilo_plans.end() ? hp->second.type_lo : GGML_TYPE_COUNT }) {
+                if (dt == GGML_TYPE_COUNT) {
+                    continue;
+                }
+                std::string pol_err;
+                if (!amp::amp_fmt_is_allowed(dt, arch, info.ne[0], allow_exp_formats, &pol_err)) {
+                    fprintf(stderr, "ERROR: final emission blocked on tensor '%s': %s\n",
+                            info.name.c_str(), pol_err.c_str());
+                    cleanup_in();
+                    return 2;
+                }
             }
+        }
+        if (bit != bucket_meta_by_tensor.end() && hilo_plans.count(info.name)) {
+            fprintf(stderr, "ERROR: '%s' is both a hot/cold expert bucket and a HiLo row split\n", info.name.c_str());
+            cleanup_in();
+            return 2;
         }
     }
 
@@ -4330,8 +4932,36 @@ int main(int argc, char ** argv) {
         bytes_by_type[dt] += (explicit_nb > 0u) ? explicit_nb : (uint64_t) amp::amp_exact_tensor_nbytes(dt, K_d, M_d, E_d);
     };
 
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ggml_hilo_meta(nullptr, ggml_free);
+    if (!hilo_plans.empty()) {
+        struct ggml_init_params hmp = { (3 * hilo_plans.size() + 8) * ggml_tensor_overhead(), nullptr, true };
+        ggml_hilo_meta.reset(ggml_init(hmp));
+    }
+
     for (const auto & info : alloc_inputs) {
         const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
+        if (const auto hp = hilo_plans.find(info.name); hp != hilo_plans.end()) {
+            // GGUF order is fixed here: hi, lo, row_perm
+            const int64_t E3 = std::max<int64_t>(1, t->ne[2]) * std::max<int64_t>(1, t->ne[3]);
+            const int64_t m_packed = amp::amp_hilo_packed_rows(t->ne[1]);
+            const int64_t m_lo = m_packed - hp->second.m_hi;
+            ggml_tensor * th = ggml_new_tensor_3d(ggml_hilo_meta.get(), hp->second.type_hi, t->ne[0], hp->second.m_hi, E3);
+            ggml_set_name(th, llama_hilo_name(info.name, "hi").c_str());
+            gguf_add_tensor(gf_out, th);
+            note_ait_type(hp->second.type_hi, t->ne[0], hp->second.m_hi, E3, 0u);
+            ggml_tensor * tl = ggml_new_tensor_3d(ggml_hilo_meta.get(), hp->second.type_lo, t->ne[0], m_lo, E3);
+            ggml_set_name(tl, llama_hilo_name(info.name, "lo").c_str());
+            gguf_add_tensor(gf_out, tl);
+            note_ait_type(hp->second.type_lo, t->ne[0], m_lo, E3, 0u);
+            ggml_tensor * tp = hp->second.per_expert ? ggml_new_tensor_2d(ggml_hilo_meta.get(), GGML_TYPE_I32, m_packed, E3)
+                                                     : ggml_new_tensor_1d(ggml_hilo_meta.get(), GGML_TYPE_I32, m_packed);
+            ggml_set_name(tp, llama_hilo_name(info.name, "row_perm").c_str());
+            gguf_add_tensor(gf_out, tp);
+            if (m_packed != t->ne[1]) {
+                gguf_set_val_u32(gf_out, llama_hilo_logical_rows_key(info.name).c_str(), (uint32_t) t->ne[1]);
+            }
+            continue;
+        }
         auto bit = bucket_meta_by_tensor.find(info.name);
         if (bit != bucket_meta_by_tensor.end()) {
             const auto & bm = bit->second;
@@ -4371,6 +5001,11 @@ int main(int argc, char ** argv) {
         const uint64_t exp_nb = (t->ne[3] > 1 && dt == t->type) ? (uint64_t) ggml_nbytes(t) : 0u;
         note_ait_type(dt, t->ne[0], std::max<int64_t>(1, t->ne[1]),
                       std::max<int64_t>(1, t->ne[2]) * std::max<int64_t>(1, t->ne[3]), exp_nb);
+    }
+
+    if (!hilo_plans.empty()) {
+        gguf_set_val_u32(gf_out, "amp.hilo.version", 1u);
+        gguf_set_val_u32(gf_out, "amp.hilo.count", (uint32_t) hilo_plans.size());
     }
 
     if (any_ait_110_117) {
@@ -4623,9 +5258,12 @@ int main(int argc, char ** argv) {
             bool have_yf,
             const amp::AmpYaqaFactor & yf,
             const std::vector<double> & yaqa_A_full,
+            const std::vector<double> & yaqa_A_raw_norm,
+            double yaqa_rho,
             ai4_v3_row_hess_plan & yaqa_row_plan,
             const ai4_v3_row_hess_plan * & yaqa_row_ptr,
             double & built_row_damp,
+            double & built_row_rho,
             double & sum_sqnr_acc,
             double & min_cos_acc,
             uint64_t & tensor_esc_acc,
@@ -4642,6 +5280,13 @@ int main(int argc, char ** argv) {
         const bool slice_is_v3 = ai4_v3_is_v3_type(slice_dst_type);
         const int64_t he = cur_expert_map ? (*cur_expert_map)[(size_t) e] : e; // original expert id for every calibration lookup
         std::vector<double> H_full, h_diag;
+        // --diag-h-only replaces a full input Hessian by its diagonal right after it is read (below).
+        auto apply_diag_h_only = [&]() {
+            if (!g_diag_h_only || H_full.empty()) return;
+            h_diag.resize((size_t) K_dim);
+            for (int64_t c = 0; c < K_dim; ++c) h_diag[(size_t) c] = H_full[(size_t) c * (size_t) K_dim + (size_t) c];
+            std::vector<double>().swap(H_full);
+        };
         if (has_group_h) {
             const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(
                 cached_hess, ((E_total > 1 || cur_expert_map) ? he : -1), H_full, h_diag);
@@ -4711,13 +5356,28 @@ int main(int argc, char ** argv) {
             }
         }
 
+        apply_diag_h_only();
         if (!H_full.empty())      ++n_slices_full_h;
         else if (!h_diag.empty()) ++n_slices_diag_h;
         else                      ++n_slices_unwt;
         if (has_group_h && (!H_full.empty() || !h_diag.empty())) ++n_slice_prov[amp::AmpCalReader::slice_provenance(cached_hess, (E_total > 1 || cur_expert_map) ? he : -1)];
 
+        // SwiGLU fold row multiplier slice for this expert (W_r <- p_r W_r), if any.
+        const float * rm_slice = nullptr;
+        if (row_mul_p) {
+            const size_t rm_off = (E_total > 1 && row_mul_p->size() >= (size_t) (e + 1) * (size_t) M_dim)
+                ? ((size_t) e * (size_t) M_dim) : 0u;
+            if (rm_off + (size_t) M_dim <= row_mul_p->size()) rm_slice = row_mul_p->data() + rm_off;
+        }
+        // Fold-only row weights 1 / p_r^2, independent of YAQA, so a rung without YAQA weights keeps the fold metric.
+        // Kill switch: AMP_FOLD_ROW_W=0.
+        static const bool fold_row_w_on = [] { const char * v = getenv("AMP_FOLD_ROW_W"); return !(v && v[0] == '0'); }();
+        std::vector<float> fold_row_w;
+        if (fold_row_w_on && has_row_mul_f && rm_slice) fold_row_w = amp::amp_fold_row_weights(rm_slice, M_dim);
+
         // Build per-row diag(H_out) weights for 3D MoE experts (indexed by original expert `e`) and wide 2D diag-A tensors.
         std::vector<float> yaqa_row_w;
+        const amp::AmpOutputShrinkCfg shrink_cfg = amp::amp_output_shrink_cfg_from_env();
         if (have_yf && !yaqa_row_ptr) {
             const float * diag_src = nullptr;
             if (yf.a_is_moe_diag && (int64_t) yf.A_triu_f32.size() >= (e + 1) * M_dim) {
@@ -4725,13 +5385,15 @@ int main(int argc, char ** argv) {
             } else if (E_total == 1 && yf.a_is_diag && (int64_t) yf.A_triu_f32.size() >= M_dim) {
                 diag_src = yf.A_triu_f32.data();
             }
-            if (diag_src) {
-                const float * rm_slice = nullptr;
-                if (row_mul_p) {
-                    const size_t rm_off = (E_total > 1 && row_mul_p->size() >= (size_t) (e + 1) * (size_t) M_dim)
-                        ? ((size_t) e * (size_t) M_dim) : 0u;
-                    if (rm_off + (size_t) M_dim <= row_mul_p->size()) rm_slice = row_mul_p->data() + rm_off;
+            if (diag_src && shrink_cfg.on) {
+                // Convex shrink toward 1 (diag cap first), then the fold factor 1 / p_r^2, mean 1.
+                std::vector<double> fis((size_t) M_dim);
+                for (int64_t r = 0; r < M_dim; ++r) fis[(size_t) r] = (double) diag_src[r];
+                if (amp::amp_shrink_output_diag_weights(fis.data(), M_dim, rm_slice, shrink_cfg)) {
+                    yaqa_row_w.resize((size_t) M_dim);
+                    for (int64_t r = 0; r < M_dim; ++r) yaqa_row_w[(size_t) r] = (float) fis[(size_t) r];
                 }
+            } else if (diag_src) {
                 std::vector<double> rw_raw((size_t) M_dim, 1.0);
                 double rw_sum = 0.0;
                 for (int64_t r = 0; r < M_dim; ++r) {
@@ -4788,14 +5450,23 @@ int main(int argc, char ** argv) {
 
         struct DampStep {
             double col_damp = -1.0;
-            double row_damp = -1.0;
+            double row_damp = -1.0;  // < 0: no row plan
             bool   use_rw   = true;
+            double row_rho  = -1.0;  // convex shrink of the output factor for this rung's row plan (< 0: unshrunk A)
         };
         std::vector<DampStep> damp_ladder;
         bool is_rare_adapted = false;
         const bool have_rw = !yaqa_row_w.empty();
+        // Shrunk A_rho already has min eigenvalue >= 1 - rho, so its row plan only needs a numerical floor.
+        const bool shrink_rows = shrink_cfg.on && yaqa_rho >= 0.0 && yaqa_rho < 1.0 && !yaqa_A_raw_norm.empty();
+        auto row_damp_for = [&](double rho) { return (shrink_rows && rho < 1.0) ? 1e-3 : yaqa_damp_out; };
+        const double row0_rho  = shrink_rows ? yaqa_rho : -1.0;
+        const double row0_damp = row_damp_for(row0_rho);
         if (!has_any_h) {
-            damp_ladder.push_back({ -1.0, yaqa_row_ptr ? yaqa_damp_out : -1.0, have_rw });
+            damp_ladder.push_back({ -1.0, yaqa_row_ptr ? row0_damp : -1.0, have_rw, row0_rho });
+            if (yaqa_row_ptr && shrink_rows && yaqa_rho > 0.0) {
+                damp_ladder.push_back({ -1.0, row_damp_for(0.5 * yaqa_rho), have_rw, 0.5 * yaqa_rho });
+            }
             if (yaqa_row_ptr || have_rw) damp_ladder.push_back({ -1.0, -1.0, false });
         } else {
             double init_d = amp::amp_initial_damp(h_diag);
@@ -4811,7 +5482,15 @@ int main(int argc, char ** argv) {
                     ++tensor_rare_acc;
                 }
             }
-            if (yaqa_row_ptr) {
+            if (yaqa_row_ptr && shrink_rows) {
+                // Output regularization falls monotonically (rho, rho/2, one-sided) at the same input damping; only a
+                // failed one-sided rung raises the input damping.
+                damp_ladder.push_back({ init_d, row0_damp, false, yaqa_rho });
+                if (yaqa_rho > 0.0) damp_ladder.push_back({ init_d, row_damp_for(0.5 * yaqa_rho), false, 0.5 * yaqa_rho });
+                damp_ladder.push_back({ init_d, -1.0, false });
+                if (init_d < 0.099) damp_ladder.push_back({ 0.10, -1.0, false });
+                if (init_d < 0.249) damp_ladder.push_back({ 0.25, -1.0, false });
+            } else if (yaqa_row_ptr) {
                 damp_ladder.push_back({ init_d, yaqa_damp_out, false });
                 if (init_d < 0.099) damp_ladder.push_back({ 0.10, std::max(0.15, yaqa_damp_out * 3.0), false });
                 if (init_d < 0.249) damp_ladder.push_back({ 0.25, 0.50, false });
@@ -4865,19 +5544,27 @@ int main(int argc, char ** argv) {
             }
 
             const ai4_v3_row_hess_plan * cur_row_ptr = nullptr;
+            const double cur_row_rho = damp_ladder[di].row_rho;
             if (cur_row_damp >= 0.0 && !yaqa_A_full.empty()) {
-                if (yaqa_row_ptr && std::abs(cur_row_damp - built_row_damp) < 1e-12) {
+                if (yaqa_row_ptr && std::abs(cur_row_damp - built_row_damp) < 1e-12 && std::abs(cur_row_rho - built_row_rho) < 1e-12) {
                     cur_row_ptr = yaqa_row_ptr;
                 } else {
                     const auto trp0 = std::chrono::steady_clock::now();
+                    // A different shrink weight rebuilds A_rho from the unshrunk pre-fold copy, then folds it.
+                    std::vector<double> A_rung;
+                    const std::vector<double> * A_src = &yaqa_A_full;
+                    if (cur_row_rho >= 0.0 && !yaqa_A_raw_norm.empty() && std::abs(cur_row_rho - yaqa_rho) > 1e-12) {
+                        make_shrunk_folded_output_factor(yaqa_A_raw_norm, M_dim, cur_row_rho, row_mul_p, A_rung);
+                        A_src = &A_rung;
+                    }
                     bool rp_ok = false;
 #ifdef GGML_USE_CUDA
                     if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(yaqa_A_full.data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
                     } else
 #endif
                     {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(yaqa_A_full.data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
                     }
                     const double rp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - trp0).count();
                     timer_totals.plan_sec += rp_s;
@@ -4889,6 +5576,7 @@ int main(int argc, char ** argv) {
                     }
                     yaqa_row_ptr   = &yaqa_row_plan;
                     built_row_damp = cur_row_damp;
+                    built_row_rho  = cur_row_rho;
                     cur_row_ptr    = yaqa_row_ptr;
                 }
             }
@@ -4896,10 +5584,24 @@ int main(int argc, char ** argv) {
             ai4_v3_encode_opts o = enc_opts;
             o.ldlq_damp = std::max(0.0, cur_damp);
             o.min_cos   = floor_cos;
-            o.row_w     = (damp_ladder[di].use_rw && !yaqa_row_w.empty()) ? yaqa_row_w.data() : nullptr;
+            const bool use_yaqa_rw = damp_ladder[di].use_rw && !yaqa_row_w.empty();
+            // Two-sided row plans: U_O carries the cross-block feedback but not the metric inside a row block, so AITk
+            // gets per-row weights from the plan's conditional block diagonal S_O (already fold-corrected, since A_full
+            // is divided by p_r p_c). Without this every row inside a block counted the same, whatever its Fisher.
+            // Kill switch: AMP_ROW_PLAN_W=0.
+            static const bool row_plan_w_on = [] { const char * v = getenv("AMP_ROW_PLAN_W"); return !(v && v[0] == '0'); }();
+            std::vector<float> row_plan_w;
+            if (cur_row_ptr && row_plan_w_on && ai4_v3_is_aitk_type(slice_dst_type)) {
+                (void) ai4_v3_row_plan_row_weights(*cur_row_ptr, row_plan_w);
+            }
+            if (!row_plan_w.empty())     o.row_w = row_plan_w.data();
+            else if (use_yaqa_rw)        o.row_w = yaqa_row_w.data();
+            else if (!fold_row_w.empty()) o.row_w = fold_row_w.data();
+            else                         o.row_w = nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
-            // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats) or two-sided row plans.
-            const bool rw_effective = (o.row_w != nullptr) && ai4_v3_is_aitk_type(slice_dst_type);
+            // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats); fold-only
+            // weights are not YAQA. Two-sided row plans count through cur_row_ptr.
+            const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_is_aitk_type(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
 
             const auto te0 = std::chrono::steady_clock::now();
@@ -5069,6 +5771,179 @@ int main(int argc, char ** argv) {
 
         // --shard-worker: workers only encode their LPT-assigned tensors into .shard files (assembly keeps tid order)
         if (shard_worker_m > 0 && lpt_worker_of_tid[(size_t) tid] != shard_worker_r) {
+            continue;
+        }
+
+        if (const auto hp_it = hilo_plans.find(info.name); hp_it != hilo_plans.end()) {
+            if (shard_worker_m > 0) continue;   // a split has no shard format: the assembling pass encodes it
+            const HiloPlan & hp = hp_it->second;
+            raw_in.resize(raw_bytes);
+            fin.seekg((std::streamoff) in_off, std::ios::beg);
+            fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
+            if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + info.name);
+            const bool hilo_v3 = ai4_v3_is_v3_type(hp.type_hi) || ai4_v3_is_v3_type(hp.type_lo);
+            bool has_group_h = false;
+            {
+                std::string herr;
+                if (!load_group_hess(info.name, K, E, hilo_v3, info.observed || weighted_required_names.count(info.name) != 0, has_group_h, herr)) return fail_write(herr);
+            }
+            if (have_yaqa && yaqa_reader.has_tensor(info.name)) {
+                fprintf(stderr, "WARNING: '%s' is a HiLo split; its YAQA factor is not used\n", info.name.c_str());
+            }
+
+            const size_t slice_in_bytes = (size_t) M * ggml_row_size(t->type, K);
+            std::vector<float> W_src((size_t) E * (size_t) M * (size_t) K);
+            {
+                std::vector<float> tmp;
+                for (int64_t e = 0; e < E; ++e) {
+                    if (!convert_raw_slice_to_f32(t->type, raw_in.data() + (size_t) e * slice_in_bytes, M, K, tmp)) {
+                        return fail_write("dequant to FP32 failed on " + info.name);
+                    }
+                    std::memcpy(W_src.data() + (size_t) e * (size_t) M * (size_t) K, tmp.data(), tmp.size() * sizeof(float));
+                }
+            }
+
+            // rank on the unfolded weights: measured row sensitivity > w^T H w > row L2 norm
+            const auto rs_it = row_sens_by_tensor.find(info.name);
+            const std::vector<double> * rs = rs_it != row_sens_by_tensor.end() ? &rs_it->second : nullptr;
+            if (rs && rs->size() != (size_t) M && rs->size() != (size_t) (E * M)) {
+                return fail_write("--row-sens-file: '" + info.name + "' has " + std::to_string(rs->size()) + " rows, expected " +
+                                  std::to_string((long long) M) + " or " + std::to_string((long long) (E * M)));
+            }
+            std::vector<double> H_rank, hd_rank;
+            if (!rs && has_group_h) {
+                auto diag_of = [&](int64_t he, double * out) -> bool {
+                    if (he < 0 || (size_t) (he + 1) * (size_t) K > cached_hess.diag_f64.size()) return false;
+                    for (int64_t c = 0; c < K; ++c) {
+                        const double v = cached_hess.diag_f64[(size_t) he * (size_t) K + (size_t) c];
+                        if (!std::isfinite(v) || v < 0.0) return false;
+                        out[c] = v;
+                    }
+                    return true;
+                };
+                if (E == 1) {
+                    const int64_t he = cur_expert_map ? (*cur_expert_map)[0] : -1;
+                    if (!amp::AmpCalReader::reconstruct_slice_hess(cached_hess, he, H_rank, hd_rank)) {
+                        H_rank.clear();
+                        hd_rank.assign((size_t) K, 0.0);
+                        if (!diag_of(std::max<int64_t>(0, he), hd_rank.data())) hd_rank.clear();
+                    }
+                } else {
+                    hd_rank.assign((size_t) E * (size_t) K, 0.0);
+                    for (int64_t e = 0; e < E; ++e) {
+                        if (!diag_of(cur_expert_map ? (*cur_expert_map)[(size_t) e] : e, hd_rank.data() + (size_t) e * (size_t) K)) {
+                            hd_rank.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            amp::AmpHiloRankSource rsrc = amp::AMP_HILO_RANK_ROW_NORM;
+            const std::vector<double> scores = E == 1
+                ? amp::amp_hilo_rank_rows_2d(W_src.data(), K, M, rs ? rs->data() : nullptr, H_rank.empty() ? nullptr : H_rank.data(),
+                                             hd_rank.empty() ? nullptr : hd_rank.data(), &rsrc, enc_opts.n_threads)
+                : amp::amp_hilo_rank_rows_3d(W_src.data(), K, M, E, hp.per_expert, rs ? rs->data() : nullptr, rs ? rs->size() : 0u,
+                                             nullptr, hd_rank.empty() ? nullptr : hd_rank.data(), true, &rsrc, enc_opts.n_threads);
+            H_rank.clear();
+            H_rank.shrink_to_fit();
+            amp::AmpHiloPartition part;
+            {
+                std::string perr;
+                if (!amp::amp_hilo_build_partition(scores, K, M, E, hp.per_expert, hp.m_hi, part, &perr)) {
+                    return fail_write("HiLo partition failed on '" + info.name + "': " + perr);
+                }
+            }
+
+            // row folds are applied to the logical rows before packing; column folds stay with the encoder so the Hessian follows them
+            if (has_row_mul) {
+                const auto & pv = fold_plan.row_mul_by_tensor.at(info.name);
+                for (int64_t e = 0; e < E; ++e) {
+                    const size_t off = (E > 1 && pv.size() >= (size_t) (e + 1) * (size_t) M) ? (size_t) e * (size_t) M : 0u;
+                    if (off + (size_t) M > pv.size()) continue;
+                    for (int64_t r = 0; r < M; ++r) {
+                        float * wr = W_src.data() + ((size_t) e * (size_t) M + (size_t) r) * (size_t) K;
+                        for (int64_t c = 0; c < K; ++c) wr[c] *= pv[off + (size_t) r];
+                    }
+                }
+            }
+            std::vector<float> row_mul_saved;
+            if (has_row_mul) {
+                row_mul_saved = std::move(fold_plan.row_mul_by_tensor.at(info.name));
+                fold_plan.row_mul_by_tensor.erase(info.name);
+            }
+
+            const size_t hi_bytes = amp::amp_exact_tensor_nbytes(hp.type_hi, K, part.m_hi, E);
+            const size_t lo_bytes = amp::amp_exact_tensor_nbytes(hp.type_lo, K, part.m_lo, E);
+            if (hi_bytes == 0 || lo_bytes == 0 || hi_bytes % (size_t) E || lo_bytes % (size_t) E) {
+                return fail_write("HiLo tier sizes are invalid on '" + info.name + "'");
+            }
+            std::vector<uint8_t> enc_hi(hi_bytes), enc_lo(lo_bytes);
+            std::vector<float> W_hi((size_t) part.m_hi * (size_t) K), W_lo((size_t) part.m_lo * (size_t) K);
+            ggml_tensor st_f32 = *t;
+            st_f32.type = GGML_TYPE_F32;
+            amp::AmpYaqaFactor yf_none;
+            std::vector<double> yaqa_A_none;
+            ai4_v3_row_hess_plan row_plan_none;
+            const ai4_v3_row_hess_plan * row_ptr_none = nullptr;
+            double row_damp_none = -1.0;
+            double row_rho_none  = -1.0;
+            double sum_sqnr = 0.0, min_cos_all = 1.0;
+            uint64_t tensor_escalated = 0, tensor_rare_adapted = 0;
+            size_t tensor_max_rung = 0;
+            bool a_dropped = false;
+            TensorTimerTotals hl_timers;
+            const auto t_hl_0 = std::chrono::steady_clock::now();
+            expert_progress progress{info.name, E, E};
+            for (int64_t e = 0; e < E; ++e) {
+                amp::amp_hilo_pack_slice(part, e, W_src.data() + (size_t) e * (size_t) M * (size_t) K, W_hi.data(), W_lo.data());
+                for (int tier = 0; tier < 2; ++tier) {
+                    const bool is_hi = tier == 0;
+                    const size_t sl_bytes = (is_hi ? hi_bytes : lo_bytes) / (size_t) E;
+                    std::string serr;
+                    if (!prepare_and_encode_slice(
+                            info, &st_f32, reinterpret_cast<const uint8_t *>(is_hi ? W_hi.data() : W_lo.data()), e, E,
+                            is_hi ? part.m_hi : part.m_lo, K, is_hi ? hp.type_hi : hp.type_lo,
+                            (is_hi ? enc_hi.data() : enc_lo.data()) + (size_t) e * sl_bytes, sl_bytes,
+                            has_group_h, true, has_col_div, false, nullptr,
+                            false, yf_none, yaqa_A_none, yaqa_A_none, -1.0, row_plan_none, row_ptr_none, row_damp_none, row_rho_none,
+                            sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, a_dropped,
+                            nullptr, serr, &hl_timers)) {
+                        if (has_row_mul) fold_plan.row_mul_by_tensor[info.name] = std::move(row_mul_saved);
+                        return fail_write(serr);
+                    }
+                }
+                progress.finish(true);
+            }
+            if (has_row_mul) fold_plan.row_mul_by_tensor[info.name] = std::move(row_mul_saved);
+            hl_timers.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_hl_0).count();
+            timer_totals.wall_sec += hl_timers.wall_sec;
+
+            auto write_hilo_blob = [&](const char * part_name, const void * ptr, size_t nbytes) -> bool {
+                const std::string nm = llama_hilo_name(info.name, part_name);
+                const int64_t out_tid = gguf_find_tensor(gf_out, nm.c_str());
+                if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor || gguf_get_tensor_size(gf_out, out_tid) != nbytes) return false;
+                const size_t pad = GGML_PAD(nbytes, align_out) - nbytes;
+                fout.write(reinterpret_cast<const char *>(ptr), (std::streamsize) nbytes);
+                if (!fout || !write_padding_zeros(fout, pad)) return false;
+                out_cursor += nbytes + pad;
+                return true;
+            };
+            if (!write_hilo_blob("hi", enc_hi.data(), enc_hi.size()) ||
+                !write_hilo_blob("lo", enc_lo.data(), enc_lo.size()) ||
+                !write_hilo_blob("row_perm", part.row_perm.data(), part.row_perm.size() * sizeof(int32_t))) {
+                return fail_write("HiLo GGUF write/offset mismatch on " + info.name);
+            }
+            ++n_encoded;
+            if (progress_cb) {
+                progress_cb("encode", (double) (tid + 1) / (double) std::max<int64_t>(1, n_in), info.name);
+            }
+            printf("  [%3lld/%3lld] %-40s [%5lld x %5lld x %3lld] %-5s -> hilo %s:%lld + %s:%lld (%s map, ranked by %s, hi share %.3f) | cos=%.4f | %.2f -> %.2f MiB\n",
+                   (long long) (tid + 1), (long long) n_in, info.name.c_str(), (long long) K, (long long) M, (long long) E,
+                   ggml_type_name(t->type), ggml_type_name(hp.type_hi), (long long) part.m_hi, ggml_type_name(hp.type_lo), (long long) part.m_lo,
+                   hp.per_expert ? "per-expert" : "shared", amp::amp_hilo_rank_source_name(rsrc), amp::amp_hilo_partition_share(part, scores),
+                   verify ? min_cos_all : 0.0, (double) raw_bytes / (1024.0 * 1024.0),
+                   (double) (enc_hi.size() + enc_lo.size() + part.row_perm.size() * sizeof(int32_t)) / (1024.0 * 1024.0));
+            fflush(stdout);
             continue;
         }
 
@@ -5251,8 +6126,10 @@ int main(int argc, char ** argv) {
             bool have_yf = false;
             ai4_v3_row_hess_plan yaqa_row_plan;
             std::vector<double>  yaqa_A_full;
+            const std::vector<double> yaqa_A_raw_norm; // MoE buckets have no full output factor
             const ai4_v3_row_hess_plan * yaqa_row_ptr = nullptr;
             double built_row_damp = -1.0;
+            double built_row_rho  = -1.0;
             if (b2_use_yaqa) {
                 std::string yerr;
                 if (cur_expert_map) return fail_write("--expert-id-map cannot be combined with YAQA factors (they are indexed by local expert): '" + info.name + "'");
@@ -5344,7 +6221,7 @@ int main(int argc, char ** argv) {
                         info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                         etype, edst, ebyt,
                         has_group_h, is_cld, has_col_div, has_row_mul, row_mul_b2,
-                        have_yf, yf, yaqa_A_full, yaqa_row_plan, yaqa_row_ptr, built_row_damp,
+                        have_yf, yf, yaqa_A_full, yaqa_A_raw_norm, -1.0, yaqa_row_plan, yaqa_row_ptr, built_row_damp, built_row_rho,
                         b2_sum_sqnr, b2_min_cos, b2_esc, b2_rare, b2_max_rung, b2_yaqa_a_dropped,
                         b2_need_hd ? &b2_hd_applied_ids : nullptr, serr, &b2_timers)) {
                     return fail_write("B2 " + serr);
@@ -5485,6 +6362,9 @@ int main(int argc, char ** argv) {
         bool have_yf = false;
         ai4_v3_row_hess_plan yaqa_row_plan;
         std::vector<double>  yaqa_A_full;
+        std::vector<double>  yaqa_A_raw_norm;   // unshrunk, pre-fold, mean diagonal 1 (convex shrink on)
+        double               yaqa_rho      = -1.0;
+        double               yaqa_row_damp = yaqa_damp_out;
         const ai4_v3_row_hess_plan * yaqa_row_ptr = nullptr;
         if (use_yaqa_tensor) {
             std::string yerr;
@@ -5503,7 +6383,27 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "[llama-amp-quantize] WARNING: --yaqa-keep-cal-b=0 requested, but YAQA file contains A-only factors (no B); keeping .ampcal B\n");
             }
             if (E == 1 && !yf.a_is_diag && !yf.a_is_moe_diag && !yf.A_triu_f32.empty()) {
-                if (amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yaqa_A_full)) {
+                const amp::AmpOutputShrinkCfg shrink_cfg = amp::amp_output_shrink_cfg_from_env();
+                bool a_ok = amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yaqa_A_full);
+                if (a_ok && shrink_cfg.on) {
+                    // A_rho = (1 - rho) I + rho A_hat from the normalized unshrunk copy, then the SwiGLU fold.
+                    yaqa_A_raw_norm = std::move(yaqa_A_full);
+                    amp::AmpOutputShrinkCfg norm_only = shrink_cfg;
+                    norm_only.on = false;
+                    double pr_raw = 0.0;
+                    a_ok = amp::amp_shrink_output_hessian_full(yaqa_A_raw_norm.data(), M, norm_only, &pr_raw) > 0.0;
+                    if (a_ok) {
+                        yaqa_rho = amp::amp_compute_convex_rho(pr_raw, M, shrink_cfg);
+                        yaqa_row_damp = (yaqa_rho < 1.0) ? 1e-3 : yaqa_damp_out;
+                        make_shrunk_folded_output_factor(yaqa_A_raw_norm, M, yaqa_rho, row_mul_ptr, yaqa_A_full);
+                        const double inv_m = 1.0 / (double) M;
+                        const double pr_shr = 1.0 / (inv_m + yaqa_rho * yaqa_rho * (1.0 / pr_raw - inv_m));
+                        printf("[yaqa-shrink] %s M=%lld PR=%.1f->%.1f rho=%.3f br=%lld\n",
+                               info.name.c_str(), (long long) M, pr_raw, std::min(pr_shr, (double) M), yaqa_rho, (long long) yaqa_row_blk);
+                    } else {
+                        yaqa_A_raw_norm.clear();
+                    }
+                } else if (a_ok) {
                     // Consistent with SwiGLU row_mul folding: if W_r <- p_r * W_r, then H_O[i,j] <- H_O[i,j] / (p_i * p_j)!
                     if (row_mul_ptr && (int64_t) row_mul_ptr->size() >= M) {
                         for (int64_t r = 0; r < M; ++r) {
@@ -5514,27 +6414,29 @@ int main(int argc, char ** argv) {
                             }
                         }
                     }
+                }
+                if (a_ok) {
                     bool rp_ok = false;
 #ifdef GGML_USE_CUDA
                     if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_damp_out, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_row_damp, yaqa_row_plan);
                     } else
 #endif
                     {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_damp_out, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_fp64(yaqa_A_full.data(), M, yaqa_row_blk, yaqa_row_damp, yaqa_row_plan);
                     }
                     if (rp_ok) {
                         yaqa_row_ptr = &yaqa_row_plan;
                     } else {
                         if (!allow_yaqa_a_drop) {
                             return fail_write("YAQA A-factor row Hessian plan failed on '" + info.name + "' (M=" +
-                                              std::to_string((long long) M) + ", damp=" + std::to_string(yaqa_damp_out) +
+                                              std::to_string((long long) M) + ", damp=" + std::to_string(yaqa_row_damp) +
                                               "); refusing silent A-factor drop (pass --allow-yaqa-a-drop to override)");
                         }
                         ++fb_cnt.yaqa_row_plan_drops;
                         tensor_yaqa_a_dropped = true;
                         fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-yaqa-a-drop: YAQA A-factor row Hessian plan failed on '%s' (M=%lld, damp=%.4g); dropping A factor (output marked non-release)\n",
-                                info.name.c_str(), (long long) M, yaqa_damp_out);
+                                info.name.c_str(), (long long) M, yaqa_row_damp);
                     }
                 } else {
                     if (!allow_yaqa_a_drop) {
@@ -5549,7 +6451,8 @@ int main(int argc, char ** argv) {
             }
         }
 
-        double built_row_damp = yaqa_row_ptr ? yaqa_damp_out : -1.0;
+        double built_row_damp = yaqa_row_ptr ? yaqa_row_damp : -1.0;
+        double built_row_rho  = (yaqa_row_ptr && !yaqa_A_raw_norm.empty() && yaqa_rho < 1.0) ? yaqa_rho : -1.0;
         TensorTimerTotals std_timers;
         const auto t_std_0 = std::chrono::steady_clock::now();
         expert_progress progress{info.name, E, E};
@@ -5560,7 +6463,7 @@ int main(int argc, char ** argv) {
                     info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                     dst_type, dst_slice, slice_out_bytes,
                     has_group_h, true, has_col_div, has_row_mul, row_mul_ptr,
-                    have_yf, yf, yaqa_A_full, yaqa_row_plan, yaqa_row_ptr, built_row_damp,
+                    have_yf, yf, yaqa_A_full, yaqa_A_raw_norm, yaqa_rho, yaqa_row_plan, yaqa_row_ptr, built_row_damp, built_row_rho,
                     sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, tensor_yaqa_a_dropped,
                     std_need_hd ? &std_hd_applied_ids : nullptr, serr, &std_timers)) {
                 return fail_write(serr);
@@ -5750,6 +6653,10 @@ int main(int argc, char ** argv) {
         kopts.freeze_output_norm = kl_freeze_out;
         kopts.guard_val_kl       = kl_guard_kl;
         kopts.guard_val_kl_tol   = kl_guard_kl_tol;
+        kopts.guard_text_path    = kl_guard_text;
+        kopts.guard_max_regress_pct = kl_guard_max_regress_pct;
+        kopts.guard_tokens       = kl_guard_tokens;
+        kopts.polish_vram_cap_gib = kl_vram_cap_gib;
         kopts.enable_gdn_grad    = yaqa_gdn_grad;
         kopts.strict_tape        = strict_tape;
         kopts.n_gpu_layers       = ngl;
@@ -5935,6 +6842,18 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "WARNING: --allow-partial-hessdown: %zu/%zu expected HESSDOWN target(s) missing (%s%s); ledger written to %s\n",
                     hd_missing.size(), hd_expected.size(), sample.c_str(), hd_missing.size() > n_show ? ", ..." : "", ledger_p.string().c_str());
         }
+    }
+
+    if (!hilo_plans.empty()) {
+        std::vector<amp::AmpHiloGgufTensor> hv;
+        std::string verr;
+        if (!amp::amp_hilo_validate_gguf(tmp_out_path, &hv, &verr) || hv.size() != hilo_plans.size()) {
+            std::error_code ec; fs::remove(tmp_out_path, ec);
+            fprintf(stderr, "ERROR: HiLo validation of the output failed (%zu/%zu splits): %s; no GGUF published\n",
+                    hv.size(), hilo_plans.size(), verr.c_str());
+            return 3;
+        }
+        printf("[llama-amp-quantize] HiLo: %zu row splits validated\n", hv.size());
     }
 
     // 9. Atomic Final Rename & Safe Cleanup (NEVER delete user's --work-dir or auto.ampcal unless --clean-cal!)

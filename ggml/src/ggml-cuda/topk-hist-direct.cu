@@ -1,5 +1,6 @@
 #include "topk-hist-direct.cuh"
 #include "nano-topk-sort.cuh"
+#include "topk-bitmap-compact.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-inkrel.h"
@@ -1386,6 +1387,13 @@ bool ggml_cuda_topk_hist_direct_sparse_indices(
     const int64_t sk1   = (int64_t) (top_k->nb[1] / sizeof(int32_t));
     const int64_t sk3   = (int64_t) (top_k->nb[3] / sizeof(int32_t));
     cudaStream_t stream = ctx.stream();
+
+    if (ggml_cuda_topk_bitmap_compact_enabled() && ggml_cuda_topk_bitmap_compact_launch(
+                orig_mask->data, static_cast<const int32_t *>(top_k->data), indices, counts,
+                n_kv, n_queries, n_seqs, n_top, ncols1, n_kv_max, m1, m3, sm1, sm3, sk1, sk3, stream)) {
+        ctx.fusion_stats.topk_hist_direct_sparse++;
+        return true;
+    }
 
     if (ncols1 == 1) {
         const dim3 grid((unsigned) n_queries, (unsigned) n_seqs, 1);

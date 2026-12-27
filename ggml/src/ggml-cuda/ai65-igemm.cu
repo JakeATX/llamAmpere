@@ -7,6 +7,7 @@
 #include "ai65-igemm.cuh"
 #include "ai4-igemm.cuh"
 #include "ai65-dec.cuh"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -76,7 +77,7 @@ static void ai65ig_log_stats() {
 static int ai65ig_env() {
     static const int v = []() {
         const char * e = std::getenv("GGML_CUDA_AI65_IGEMM");
-        const int on = (e == nullptr || e[0] == '\0') ? 2 : (std::atoi(e) != 0 ? 1 : 0); // 2 = auto (VRAM gate)
+        const int on = (e == nullptr || e[0] == '\0') ? (ggml_defaults_legacy() ? 0 : 2) : (std::atoi(e) != 0 ? 1 : 0); // 2 = auto (VRAM gate)
         if (on) {
             std::atexit(ai65ig_log_stats);
         }
@@ -127,8 +128,8 @@ bool ggml_cuda_ai65_igemm_try(
     // fragment scratch = M_strip*K bytes in balanced strips of whole 128-row tiles (GGML_CUDA_AI4_IGEMM_STRIP_MB, 48 MiB)
     static const size_t cap = []() {
         const char * e = std::getenv("GGML_CUDA_AI4_IGEMM_STRIP_MB");
-        const long mb = e ? std::atol(e) : 48;
-        return (size_t) std::max(8L, mb) << 20;
+        const int64_t mb = e ? std::strtoll(e, nullptr, 10) : 48;
+        return (size_t) std::min<int64_t>(std::max<int64_t>(8, mb), 16384) << 20;
     }();
     const size_t uK = (size_t) K;
     const int tiles = (int) ((M + 127)/128);

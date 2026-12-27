@@ -17,6 +17,7 @@
 #include "ggml-ait.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-ait5v.h"
 
 #include <math.h>
 #include <string.h>
@@ -6416,6 +6417,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128:
             return ggml_aif35_v3_validate_data(type, data, nbytes);
+        case GGML_TYPE_AIT5V_U2_512:
+            return ggml_ait5v_validate_data(data, nbytes);
+        case GGML_TYPE_AIT4V_U2_512:
+            return ggml_ait4v_validate_data(data, nbytes);
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
         case GGML_TYPE_TURBO3_0:
@@ -6618,6 +6623,12 @@ bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t n
 }
 
 size_t ggml_ai4_slab_nbytes(enum ggml_type type, int64_t K) {
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        return ggml_ait5v_slab_nbytes(K);
+    }
+    if (type == GGML_TYPE_AIT4V_U2_512) {
+        return ggml_ait4v_slab_nbytes(K);
+    }
     if (type == GGML_TYPE_AI8H) {
         return ggml_ai8h_slab_nbytes(K);
     }
@@ -6662,6 +6673,12 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     const size_t sb = ggml_ai4_slab_nbytes(type, K);
     if (sb == 0 || data == NULL || y == NULL || g < 0) {
         return false;
+    }
+    if (type == GGML_TYPE_AIT5V_U2_512) {
+        return ggml_ait5v_dequantize_slab(data, K, g, y);
+    }
+    if (type == GGML_TYPE_AIT4V_U2_512) {
+        return ggml_ait4v_dequantize_slab(data, K, g, y);
     }
     if (type == GGML_TYPE_AI8H) {
         return ggml_ai8h_dequantize_slab(data, K, g, y);

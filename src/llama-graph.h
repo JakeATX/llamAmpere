@@ -582,11 +582,7 @@ public:
     llm_graph_input_attn_kv(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
+            const llama_kv_cache_context * mctx);
     ~llm_graph_input_attn_kv() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -621,6 +617,7 @@ public:
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
     bool skip_kq_mask = false; // LLAMA_MTP_DRAFT_AHEAD: device-filled F16 mask supplied directly by GPU prep kernel
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
+    bool built_kv_tier_stage3 = false; // Dynamic Tiered KV Stage 3 snapshot for 1-shot graph invalidation on cutover/reset
 
     // LSA probe (llama-lsa.h): F32 [n_kv, 1] position of each KV cell (1e9 for empty cells) and F32 [1, n_tokens]
     // position of each query row; nullptr unless LLAMA_LSA_MODE is set
@@ -900,6 +897,8 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
+
+    bool tree1seq_live = false; // TREE1SEQ: live tree ubatch (keeps chain and tree graphs distinct)
 };
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {
@@ -2530,6 +2529,43 @@ struct llm_graph_context {
             ggml_tensor * k_cur,
             ggml_tensor * k,
                     int   il) const;
+
+    // Generalized look-ahead predictive KV fetch-ahead schedule (shared across all architectures with global LSA layers).
+    struct llm_lsa_j3_plan {
+        struct item {
+            int target_il = -1;
+            int pct       = 150;
+            int flags     = 0;
+            int src       = 0;
+        };
+        llm_graph_input_attn_kv *      inp          = nullptr;
+        bool                           auto_kv_tier = false;
+        std::vector<std::vector<item>> by_source;
+        bool active() const { return inp != nullptr; }
+    };
+
+    // Build a capability-driven look-ahead prefetch schedule for `inp` over `layer_order` (nullptr = 0..n_layer-1).
+    // Auto-engages in Dynamic Tiered KV Stage 3 (unless LLAMA_LSA_J3=0 or LLAMA_DEFAULTS=legacy), or when explicit
+    // LLAMA_LSA_J3=1 is set. Returns an inactive plan in Stage 1/2 (zero graph nodes, zero overhead).
+    llm_lsa_j3_plan build_attn_lsa_j3_plan(
+            llm_graph_input_attn_kv * inp,
+            const std::vector<int> *  layer_order = nullptr) const;
+
+    // Emit any scheduled prefetch ops triggered before source layer `il` runs.
+    template <typename FnStaleQ>
+    void build_attn_lsa_j3_step(
+            const llm_lsa_j3_plan & plan,
+            int                     il,
+            ggml_tensor *           resid,
+            FnStaleQ &&             make_stale_q) const {
+        if (!plan.active() || il < 0 || (size_t) il >= plan.by_source.size()) {
+            return;
+        }
+        for (const auto & it : plan.by_source[il]) {
+            ggml_tensor * sq = it.pct > 0 ? make_stale_q(resid, it.target_il) : nullptr;
+            build_attn_lsa_j3(plan.inp, sq, it.target_il, it.pct, it.flags, it.src);
+        }
+    }
 
     // LLAMA_LSA_J3: side-stream slot prefetch for LSA layer il, built at an earlier (source) layer so it runs there in
     // graph order. sq: [d_head, n_head, T] query of layer il computed from the source layer's residual (or nullptr: the

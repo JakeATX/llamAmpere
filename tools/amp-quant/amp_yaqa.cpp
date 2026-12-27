@@ -1,4 +1,5 @@
 #include "amp_yaqa.h"
+#include "amp_global_alloc.h"
 #include "amp_cal_engine.h"
 #include "amp_default_calib.h"
 #include "amp_graph_inspect.h"
@@ -16,6 +17,8 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -23,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -2014,16 +2018,19 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             const ggml_tensor * csrc = nd.src[0];
             const ggml_tensor * cdst = nd.src[1];
             const int64_t snel = csrc->ne[0] * csrc->ne[1] * csrc->ne[2] * csrc->ne[3];
-            // Check direct grad on nd.ptr or cdst first
+            // Check direct grad on nd.ptr or cdst first. accum_broadcast may insert into `grads` (rehash), so the
+            // source gradient is moved out and erased before accumulating; no iterator is held across the call.
             auto git_p = grads.find(nd.ptr);
             if (git_p != grads.end() && (int64_t) git_p->second.size() == snel) {
-                accum_broadcast(grads, csrc, csrc->ne, git_p->second.data(), csrc->ne, 1.0f);
+                const std::vector<float> gp = std::move(git_p->second);
                 grads.erase(git_p);
+                accum_broadcast(grads, csrc, csrc->ne, gp.data(), csrc->ne, 1.0f);
             }
             auto git_d = grads.find(cdst);
             if (git_d != grads.end() && (int64_t) git_d->second.size() == snel) {
-                accum_broadcast(grads, csrc, csrc->ne, git_d->second.data(), csrc->ne, 1.0f);
+                const std::vector<float> gd = std::move(git_d->second);
                 grads.erase(git_d);
+                accum_broadcast(grads, csrc, csrc->ne, gd.data(), csrc->ne, 1.0f);
             } else {
                 const ggml_tensor * cbase = cdst;
                 size_t base_view_off = 0;
@@ -4484,6 +4491,543 @@ double amp_yaqa_sample_fisher_grad_sparse(
     return nll_sum / (double) draws;
 }
 
+namespace {
+
+// Writes n_draws Rademacher-sqrt-Fisher scores for probabilities p [n] (ids optional: scatter into a zeroed V-stride
+// buffer) scaled by `scale`. p_src may alias draw slot 0 of out: slot 0 is written last.
+static void rademacher_scores(
+        const float * p_src, const int32_t * ids, int32_t n, int32_t V, int32_t draws, float scale,
+        PortableRng & rng, float * out) {
+    std::array<PortableRng, 8> snap{ rng, rng, rng, rng, rng, rng, rng, rng };
+    std::array<double, 8> alpha{};
+    for (int32_t d = 0; d < draws; ++d) {
+        snap[(size_t) d] = rng;
+        double a = 0.0;
+        uint64_t bits = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            if ((i & 63) == 0) bits = rng.next_u64();
+            const double u = std::sqrt(std::max(0.0, (double) p_src[i]));
+            a += ((bits >> (i & 63)) & 1u) ? u : -u;
+        }
+        alpha[(size_t) d] = a;
+    }
+    for (int32_t d = draws - 1; d >= 0; --d) {
+        PortableRng r = snap[(size_t) d];
+        float * dst = out + (size_t) d * (size_t) V;
+        const double a = alpha[(size_t) d];
+        uint64_t bits = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            if ((i & 63) == 0) bits = r.next_u64();
+            const double p = std::max(0.0, (double) p_src[i]);
+            const double u = std::sqrt(p);
+            const double s = (((bits >> (i & 63)) & 1u) ? u : -u) - a * p;
+            dst[ids ? ids[i] : i] = (float) (s * (double) scale);
+        }
+    }
+}
+
+} // namespace
+
+double amp_yaqa_sample_rademacher_grad_full(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out) {
+    if (!logits || !gz_out || n_vocab <= 0) return -1.0;
+    const int32_t draws = std::clamp<int32_t>(n_draws, 1, 8);
+
+    float mx = -1e30f;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        if (!std::isfinite(logits[v])) return -1.0;
+        if (logits[v] > mx) mx = logits[v];
+    }
+    double se = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float ev = std::exp(logits[v] - mx);
+        gz_out[v] = ev;
+        se += (double) ev;
+    }
+    const double inv_se = 1.0 / std::max(se, 1e-30);
+    double ent = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const double p = (double) gz_out[v] * inv_se;
+        gz_out[v] = (float) p;
+        if (p > 0.0) ent -= p * std::log(std::max(p, 1e-30));
+    }
+
+    PortableRng rng(rng_seed);
+    rademacher_scores(gz_out, nullptr, n_vocab, n_vocab, draws, 1.0f, rng, gz_out);
+    return std::max(0.0, ent);
+}
+
+double amp_yaqa_sample_rademacher_grad_sparse(
+        const float * logits,
+        int32_t n_vocab,
+        AmpYaqaTarget target,
+        int32_t sampler_top_k,
+        double sampler_temp,
+        double sampler_top_p,
+        double sampler_min_p,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out) {
+    if (!logits || !gz_out || n_vocab <= 0) return -1.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        if (!std::isfinite(logits[v])) return -1.0;
+    }
+
+    kld_topk::sampler_params sp_eff;
+    if (target == AMP_YAQA_TARGET_EAR50) {
+        sp_eff.top_k = 50;
+        sp_eff.temp  = 1.0;
+        sp_eff.top_p = 1.0;
+        sp_eff.min_p = 0.0;
+    } else {
+        sp_eff.top_k = std::clamp<int>(sampler_top_k, 1, kld_topk::MAX_SAMPLER_K);
+        sp_eff.temp  = (sampler_temp > 1e-6) ? sampler_temp : 1.0;
+        sp_eff.top_p = std::clamp(sampler_top_p, 1e-4, 1.0);
+        sp_eff.min_p = std::clamp(sampler_min_p, 0.0, 1.0);
+    }
+
+    const int32_t draws = std::clamp<int32_t>(n_draws, 1, 8);
+    const kld_topk::sampler_dist dp = kld_topk::apply_sampler(logits, n_vocab, sp_eff);
+    std::memset(gz_out, 0, (size_t) draws * (size_t) n_vocab * sizeof(float));
+    if (dp.n <= 0) return 0.0;
+
+    std::vector<float>   q((size_t) dp.n);
+    std::vector<int32_t> ids((size_t) dp.n);
+    double ent = 0.0;
+    for (int i = 0; i < dp.n; ++i) {
+        q[(size_t) i]   = (float) dp.p[i];
+        ids[(size_t) i] = (int32_t) dp.id[i];
+        if (dp.p[i] > 0.0) ent -= dp.p[i] * std::log(std::max(dp.p[i], 1e-30));
+    }
+    const float inv_t_f = (float) ((sp_eff.temp > 1e-6) ? (1.0 / sp_eff.temp) : 1.0);
+    PortableRng rng(rng_seed);
+    rademacher_scores(q.data(), ids.data(), dp.n, n_vocab, draws, inv_t_f, rng, gz_out);
+    return std::max(0.0, ent);
+}
+
+double AmpGradSpikeCap::compute_scale(double energy_per_tok) {
+    if (!std::isfinite(energy_per_tok) || !(energy_per_tok > 0.0)) return 1.0;
+    double scale = 1.0;
+    double recorded = energy_per_tok;
+    if (cap_mult > 1.0 && history.size() >= min_samples) {
+        std::vector<double> tmp = history;
+        std::sort(tmp.begin(), tmp.end());
+        const size_t n = tmp.size();
+        const double med = (n & 1u) ? tmp[n / 2u] : 0.5 * (tmp[n / 2u - 1u] + tmp[n / 2u]);
+        if (med > 0.0 && energy_per_tok > cap_mult * med) {
+            const double ratio = energy_per_tok / med;
+            if (ratio > max_ratio) max_ratio = ratio;
+            ++n_clamped;
+            recorded = cap_mult * med;
+            scale = std::sqrt(recorded / energy_per_tok);
+        }
+    }
+    if (history.size() < max_window) {
+        history.push_back(recorded);
+    } else if (max_window > 0) {
+        // Bounded FIFO ring to keep median adaptive & O(1) memory
+        history.erase(history.begin());
+        history.push_back(recorded);
+    }
+    return scale;
+}
+
+const float * amp_apply_grad_spike_cap(
+        AmpGradSpikeCap & cap,
+        const float * G,
+        int64_t T,
+        int64_t M,
+        std::vector<float> & G_buf) {
+    if (!G || T <= 0 || M <= 0 || !(cap.cap_mult > 1.0)) return G;
+    const size_t n = (size_t) T * (size_t) M;
+    double e_sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = (double) G[i];
+        e_sum += g * g;
+    }
+    const double e_tok = e_sum / (double) T;
+    const double sc = cap.compute_scale(e_tok);
+    if (!(sc < 1.0 - 1e-12)) return G;
+    G_buf.resize(n);
+    const float sc_f = (float) sc;
+    for (size_t i = 0; i < n; ++i) G_buf[i] = G[i] * sc_f;
+    return G_buf.data();
+}
+
+namespace {
+
+template <typename Fn>
+static void parallel_for_dynamic(int n_threads, int64_t n_items, Fn && fn) {
+    if (n_items <= 0) return;
+    const int use_t = (int) std::min<int64_t>(std::max(1, n_threads), n_items);
+    if (use_t <= 1) {
+        for (int64_t i = 0; i < n_items; ++i) fn(i);
+        return;
+    }
+    std::atomic<int64_t> next{0};
+    auto worker = [&]() {
+        for (int64_t i = next.fetch_add(1); i < n_items; i = next.fetch_add(1)) fn(i);
+    };
+    std::vector<std::thread> pool;
+    pool.reserve((size_t) use_t - 1);
+    for (int t = 1; t < use_t; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto & th : pool) th.join();
+}
+
+// In-place lower Cholesky A = L L^T of a symmetric row-major [n, n] matrix (lower triangle read, upper zeroed).
+static bool chol_lower_inplace_f64(double * A, int64_t n, int n_threads) {
+    constexpr int64_t NB = 96;
+    for (int64_t k0 = 0; k0 < n; k0 += NB) {
+        const int64_t k1 = std::min<int64_t>(n, k0 + NB);
+        for (int64_t j = k0; j < k1; ++j) {
+            double * aj = A + (size_t) j * (size_t) n;
+            double d = aj[j];
+            for (int64_t p = k0; p < j; ++p) d -= aj[p] * aj[p];
+            if (!(d > 0.0) || !std::isfinite(d)) return false;
+            const double ljj = std::sqrt(d);
+            aj[j] = ljj;
+            for (int64_t i = j + 1; i < k1; ++i) {
+                double * ai = A + (size_t) i * (size_t) n;
+                double s = ai[j];
+                for (int64_t p = k0; p < j; ++p) s -= ai[p] * aj[p];
+                ai[j] = s / ljj;
+            }
+        }
+        if (k1 >= n) break;
+        const int64_t n_rest = n - k1;
+        // Panel below the diagonal block: L_ik = A_ik L_kk^-T, row by row.
+        parallel_for_dynamic(n_threads, (n_rest + 31) / 32, [&](int64_t cb) {
+            const int64_t i0 = k1 + cb * 32, i1 = std::min<int64_t>(n, i0 + 32);
+            for (int64_t i = i0; i < i1; ++i) {
+                double * ai = A + (size_t) i * (size_t) n;
+                for (int64_t j = k0; j < k1; ++j) {
+                    const double * aj = A + (size_t) j * (size_t) n;
+                    double s = ai[j];
+                    for (int64_t p = k0; p < j; ++p) s -= ai[p] * aj[p];
+                    ai[j] = s / aj[j];
+                }
+            }
+        });
+        // Trailing update of the lower triangle: A_ij -= L_i,k0:k1 . L_j,k0:k1.
+        parallel_for_dynamic(n_threads, (n_rest + 15) / 16, [&](int64_t cb) {
+            const int64_t i0 = n - (cb + 1) * 16 < k1 ? k1 : n - (cb + 1) * 16;
+            const int64_t i1 = n - cb * 16;
+            for (int64_t i = i0; i < i1; ++i) {
+                double * ai = A + (size_t) i * (size_t) n;
+                const double * li = ai + k0;
+                for (int64_t j = k1; j <= i; ++j) {
+                    const double * lj = A + (size_t) j * (size_t) n + k0;
+                    double s = 0.0;
+                    for (int64_t p = 0; p < k1 - k0; ++p) s += li[p] * lj[p];
+                    ai[j] -= s;
+                }
+            }
+        });
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        std::fill(A + (size_t) i * (size_t) n + (size_t) i + 1, A + (size_t) (i + 1) * (size_t) n, 0.0);
+    }
+    return true;
+}
+
+// Y = L^-1 for lower-triangular row-major L [n, n]; columns are independent, solved in blocks of 64.
+static void tri_lower_inverse_f64(const double * L, int64_t n, double * Y, int n_threads) {
+    std::fill(Y, Y + (size_t) n * (size_t) n, 0.0);
+    static constexpr int64_t CB = 64;
+    parallel_for_dynamic(n_threads, (n + CB - 1) / CB, [&](int64_t cb) {
+        const int64_t c0 = cb * CB, c1 = std::min<int64_t>(n, c0 + CB), w = c1 - c0;
+        double acc[CB];
+        for (int64_t i = c0; i < n; ++i) {
+            const double * li = L + (size_t) i * (size_t) n;
+            for (int64_t c = 0; c < w; ++c) acc[c] = (c0 + c == i) ? 1.0 : 0.0;
+            for (int64_t k = c0; k < i; ++k) {
+                const double lik = li[k];
+                if (lik == 0.0) continue;
+                const double * yk = Y + (size_t) k * (size_t) n + (size_t) c0;
+                for (int64_t c = 0; c < w; ++c) acc[c] -= lik * yk[c];
+            }
+            double * yi = Y + (size_t) i * (size_t) n + (size_t) c0;
+            const double inv = 1.0 / li[i];
+            const int64_t c_hi = std::min<int64_t>(w, i - c0 + 1);
+            for (int64_t c = 0; c < c_hi; ++c) yi[c] = acc[c] * inv;
+        }
+    });
+}
+
+static double median_of(std::vector<double> & v) {
+    if (v.empty()) return 0.0;
+    const size_t n = v.size();
+    std::nth_element(v.begin(), v.begin() + (ptrdiff_t) (n / 2), v.end());
+    const double hi = v[n / 2];
+    if (n & 1u) return hi;
+    const double lo = *std::max_element(v.begin(), v.begin() + (ptrdiff_t) (n / 2));
+    return 0.5 * (lo + hi);
+}
+
+static bool parse_env_double(const char * name, double & out) {
+    const char * e = std::getenv(name);
+    if (!e || !e[0]) return false;
+    char * end = nullptr;
+    const double v = std::strtod(e, &end);
+    if (end == e || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+} // namespace
+
+uint64_t amp_yaqa_winsorize_tok_weights(
+        AmpGradSpikeCap & cap,
+        const float * G,
+        int64_t T,
+        int64_t M,
+        float * w_io,
+        uint64_t * n_tok_capped_out,
+        double * max_tok_ratio_out) {
+    if (n_tok_capped_out) *n_tok_capped_out = 0;
+    if (max_tok_ratio_out) *max_tok_ratio_out = 1.0;
+    if (!G || !w_io || T <= 0 || M <= 0) return 0;
+
+    std::vector<double> h((size_t) T, 0.0);
+    for (int64_t t = 0; t < T; ++t) {
+        const float * gt = G + (size_t) t * (size_t) M;
+        double g2 = 0.0;
+        for (int64_t r = 0; r < M; ++r) g2 += (double) gt[r] * (double) gt[r];
+        const double w = (double) w_io[t];
+        const double ht = (std::isfinite(w) && w > 0.0 && std::isfinite(g2)) ? w * g2 : 0.0;
+        h[(size_t) t] = ht;
+    }
+
+    double ref = 0.0;
+    if (cap.cap_mult > 1.0) {
+        std::vector<double> pool;
+        pool.reserve(cap.tok_ring.size() + (size_t) T);
+        pool.insert(pool.end(), cap.tok_ring.begin(), cap.tok_ring.end());
+        if (cap.tok_ring.size() < cap.tok_min_hist) {
+            for (double ht : h) if (ht > 0.0) pool.push_back(ht);
+        }
+        ref = median_of(pool);
+    }
+
+    uint64_t n_capped = 0;
+    double max_ratio = 1.0;
+    const double lim = cap.cap_mult * ref;
+    for (int64_t t = 0; t < T; ++t) {
+        double ht = h[(size_t) t];
+        if (!(ht > 0.0)) continue;
+        if (ref > 0.0 && ht > lim) {
+            max_ratio = std::max(max_ratio, ht / ref);
+            w_io[t] = (float) ((double) w_io[t] * (lim / ht));
+            ht = lim;
+            ++n_capped;
+        }
+        if (cap.tok_window > 0) {
+            if (cap.tok_ring.size() < cap.tok_window) {
+                cap.tok_ring.push_back(ht);
+            } else {
+                cap.tok_ring[cap.tok_ring_pos] = ht;
+                cap.tok_ring_pos = (cap.tok_ring_pos + 1) % cap.tok_window;
+            }
+        }
+        cap.tok_h_sum    += ht;
+        cap.tok_h_sq_sum += ht * ht;
+        cap.tok_h_max     = std::max(cap.tok_h_max, ht);
+    }
+    cap.n_clamped += n_capped;
+    cap.max_ratio  = std::max(cap.max_ratio, max_ratio);
+    if (n_tok_capped_out) *n_tok_capped_out = n_capped;
+    if (max_tok_ratio_out) *max_tok_ratio_out = max_ratio;
+    return n_capped;
+}
+
+bool amp_damped_spd_inv_chol_f64_to_f32(
+        const double * B,
+        int64_t K,
+        double damp,
+        std::vector<float> & Y_f32,
+        int n_threads,
+        bool use_gpu) {
+    Y_f32.clear();
+    if (!B || K <= 0 || !(damp >= 0.0) || !std::isfinite(damp)) return false;
+    const size_t n2 = (size_t) K * (size_t) K;
+    double tr = 0.0;
+    for (int64_t c = 0; c < K; ++c) {
+        const double v = B[(size_t) c * (size_t) K + (size_t) c];
+        if (!std::isfinite(v)) return false;
+        tr += std::max(0.0, v);
+    }
+    const double mean_b = tr / (double) K;
+    if (!(mean_b > 1e-30) || !std::isfinite(mean_b)) return false;
+    const double inv_b = 1.0 / mean_b;
+
+    std::vector<double> Bd(n2);
+    for (int64_t i = 0; i < K; ++i) {
+        for (int64_t j = 0; j <= i; ++j) {
+            const double v = 0.5 * (B[(size_t) i * (size_t) K + (size_t) j] + B[(size_t) j * (size_t) K + (size_t) i]) * inv_b;
+            if (!std::isfinite(v)) return false;
+            Bd[(size_t) i * (size_t) K + (size_t) j] = v;
+            Bd[(size_t) j * (size_t) K + (size_t) i] = v;
+        }
+    }
+
+    std::vector<double> Y(n2);
+    std::vector<double> work;
+    double ridge = damp;
+    bool ok = false;
+#ifndef GGML_USE_CUDA
+    (void) use_gpu;
+#endif
+    for (int attempt = 0; attempt < 6 && !ok; ++attempt) {
+        work = Bd;
+        for (int64_t i = 0; i < K; ++i) work[(size_t) i * (size_t) K + (size_t) i] += ridge;
+#ifdef GGML_USE_CUDA
+        if (use_gpu && K > 512) {
+            const int rc = amp_yaqa_cuda_chol_inverse_f64(work.data(), K, Y.data());
+            if (rc > 0) {
+                ok = true;
+                break;
+            }
+            if (rc == 0) {
+                ridge = std::max(ridge * 10.0, 1e-6);
+                continue;
+            }
+        }
+#endif
+        if (chol_lower_inplace_f64(work.data(), K, n_threads)) {
+            tri_lower_inverse_f64(work.data(), K, Y.data(), n_threads);
+            ok = true;
+            break;
+        }
+        ridge = std::max(ridge * 10.0, 1e-6);
+    }
+    if (!ok) return false;
+    if (ridge > damp) {
+        fprintf(stderr, "[amp-yaqa] WARNING: damped input factor (K=%lld) needed ridge %.3g > %.3g to factor\n",
+                (long long) K, ridge, damp);
+    }
+
+    Y_f32.resize(n2);
+    for (size_t i = 0; i < n2; ++i) {
+        if (!std::isfinite(Y[i])) { Y_f32.clear(); return false; }
+        Y_f32[i] = (float) Y[i];
+    }
+    return true;
+}
+
+bool amp_invert_damped_spd_f64_to_f32(
+        const double * B_norm,
+        int64_t K,
+        double damp,
+        std::vector<float> & B_inv_f32,
+        int n_threads) {
+    B_inv_f32.clear();
+    std::vector<float> Y;
+    if (!amp_damped_spd_inv_chol_f64_to_f32(B_norm, K, damp, Y, n_threads, false)) return false;
+    B_inv_f32.assign((size_t) K * (size_t) K, 0.0f);
+    parallel_for_dynamic(n_threads, K, [&](int64_t i) {
+        for (int64_t j = 0; j <= i; ++j) {
+            double s = 0.0;
+            for (int64_t k = i; k < K; ++k) {
+                s += (double) Y[(size_t) k * (size_t) K + (size_t) i] * (double) Y[(size_t) k * (size_t) K + (size_t) j];
+            }
+            B_inv_f32[(size_t) i * (size_t) K + (size_t) j] = (float) s;
+            B_inv_f32[(size_t) j * (size_t) K + (size_t) i] = (float) s;
+        }
+    });
+    return true;
+}
+
+AmpYaqaCollectCfg amp_yaqa_collect_cfg(const AmpYaqaOptions & opts) {
+    AmpYaqaCollectCfg cfg;
+    cfg.tok_cap = opts.tok_cap_mult;
+    if (const char * e = std::getenv("AMP_YAQA_SCORE")) {
+        const std::string v(e);
+        if (v == "cat")      cfg.score = AMP_YAQA_SCORE_CAT;
+        else if (v == "rad") cfg.score = AMP_YAQA_SCORE_RAD;
+    }
+    if (const char * e = std::getenv("AMP_YAQA_WEIGHT_MODE")) {
+        const std::string v(e);
+        if (v == "inv")       cfg.weight = AMP_YAQA_WEIGHT_INV;
+        else if (v == "kfac") cfg.weight = AMP_YAQA_WEIGHT_KFAC;
+        else if (v == "frob") cfg.weight = AMP_YAQA_WEIGHT_FROB;
+    }
+    double v = 0.0;
+    if (parse_env_double("AMP_YAQA_B_DAMP", v) && v > 0.0) cfg.b_damp = v;
+    if (parse_env_double("AMP_YAQA_TOK_CAP", v)) cfg.tok_cap = v;
+    if (!std::isfinite(cfg.tok_cap)) cfg.tok_cap = 16.0;
+    return cfg;
+}
+
+std::string amp_yaqa_collect_tag(const AmpYaqaCollectCfg & cfg) {
+    static const char * score_names[]  = { "rad", "cat" };
+    static const char * weight_names[] = { "inv", "kfac", "frob" };
+    char buf[160];
+    snprintf(buf, sizeof(buf), "collect-v1:score=%s;weight=%s;b_damp=%.17g;tok_cap=%.17g",
+             score_names[cfg.score == AMP_YAQA_SCORE_CAT ? 1 : 0],
+             weight_names[cfg.weight == AMP_YAQA_WEIGHT_FROB ? 2 : (cfg.weight == AMP_YAQA_WEIGHT_KFAC ? 1 : 0)],
+             cfg.weight == AMP_YAQA_WEIGHT_INV ? cfg.b_damp : 0.0,
+             cfg.tok_cap > 1.0 ? cfg.tok_cap : 0.0);
+    return std::string(buf);
+}
+
+void amp_yaqa_shrink_row_weights(
+        const float * raw_rows,
+        int64_t M,
+        float * out_rows,
+        double lo,
+        double hi) {
+    if (!raw_rows || !out_rows || M <= 0) return;
+    if (lo <= 0.0) lo = 0.5;
+    if (hi < lo)   hi = lo;
+    double mean_a = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double v = (std::isfinite(raw_rows[r]) && raw_rows[r] > 0.0f) ? (double) raw_rows[r] : 0.0;
+        mean_a += v;
+    }
+    mean_a /= (double) M;
+    if (!(mean_a > 1e-30)) {
+        for (int64_t r = 0; r < M; ++r) out_rows[r] = 1.0f;
+        return;
+    }
+    double sum_w = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double v = (std::isfinite(raw_rows[r]) && raw_rows[r] > 0.0f) ? (double) raw_rows[r] : 0.0;
+        const double w = std::clamp(0.5 + 0.5 * std::sqrt(v / mean_a), lo, hi);
+        out_rows[r] = (float) w;
+        sum_w += w;
+    }
+    const double inv_mean = (sum_w > 1e-30) ? ((double) M / sum_w) : 1.0;
+    for (int64_t r = 0; r < M; ++r) out_rows[r] = (float) ((double) out_rows[r] * inv_mean);
+}
+
+uint64_t amp_yaqa_cap_row_outliers(std::vector<float> & rows, double cap_mult) {
+    if (rows.empty() || !(cap_mult > 1.0)) return 0;
+    std::vector<double> pos;
+    pos.reserve(rows.size());
+    for (float v : rows) {
+        if (std::isfinite(v) && v > 0.0f) pos.push_back((double) v);
+    }
+    if (pos.size() < 3u) return 0;
+    std::sort(pos.begin(), pos.end());
+    const size_t n = pos.size();
+    const double med = (n & 1u) ? pos[n / 2u] : 0.5 * (pos[n / 2u - 1u] + pos[n / 2u]);
+    if (!(med > 0.0)) return 0;
+    const float cap_v = (float) (cap_mult * med);
+    uint64_t capped = 0;
+    for (float & v : rows) {
+        if (std::isfinite(v) && v > cap_v) {
+            v = cap_v;
+            ++capped;
+        }
+    }
+    return capped;
+}
+
 void amp_yaqa_finalize_moe_diag_rows(
         int64_t E,
         int64_t M,
@@ -4870,7 +5414,18 @@ std::string amp_compute_yaqa_cache_hex(
     ysha.update_pod(opts.n_tokens);
     ysha.update_pod(opts.seq_len);
     ysha.update_pod(opts.yaqa_draws);
-    ysha.update_pod(opts.max_yaqa_m);
+    int64_t eff_max_m = opts.max_yaqa_m;
+    if (const char * em = std::getenv("AMP_YAQA_MAX_M")) {
+        const long long v = std::atoll(em);
+        if (v >= 16) eff_max_m = (int64_t) v;
+    }
+    ysha.update_pod(eff_max_m);
+    if (const char * elr = std::getenv("AMP_YAQA_LAYER_RANGE")) {
+        if (elr[0] != '\0') {
+            ysha.update_str("layer-range-v1:");
+            ysha.update_str(elr);
+        }
+    }
     ysha.update_pod(opts.seed);
     if (opts.depth_sched.enabled) {
         // EXTREV-LONGCAL: hashed only when ON (OFF fingerprints unchanged).
@@ -4893,6 +5448,7 @@ std::string amp_compute_yaqa_cache_hex(
     if (opts.tmask) {
         ysha.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
     }
+    ysha.update_str(amp_yaqa_collect_tag(amp_yaqa_collect_cfg(opts)));
     return Sha256::to_hex(ysha.finish());
 }
 
@@ -4958,11 +5514,34 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
     }
 
+    int64_t eff_max_yaqa_m = opts.max_yaqa_m;
+    if (const char * em = std::getenv("AMP_YAQA_MAX_M")) {
+        const long long v = std::atoll(em);
+        if (v >= 16) eff_max_yaqa_m = (int64_t) v;
+    }
+    bool have_layer_range = false;
+    int32_t layer_lo = 0, layer_hi = INT32_MAX;
+    if (const char * elr = std::getenv("AMP_YAQA_LAYER_RANGE")) {
+        if (elr[0] != '\0') {
+            int lo = 0, hi = 0;
+            if (std::sscanf(elr, "%d:%d", &lo, &hi) == 2 && lo <= hi && lo >= 0) {
+                have_layer_range = true;
+                layer_lo = (int32_t) lo;
+                layer_hi = (int32_t) hi;
+                printf("[amp-yaqa] Layer range filter: [%d, %d] (AMP_YAQA_LAYER_RANGE=%s)\n", layer_lo, layer_hi, elr);
+            } else {
+                sum.error_msg = std::string("invalid AMP_YAQA_LAYER_RANGE='") + elr + "' (expected L0:L1 with 0 <= L0 <= L1)";
+                return sum;
+            }
+        }
+    }
+
     // Collect eligible 2D linear trunk tensors AND 3D MoE experts (optional lightweight [E, M] diag(H_out))
     std::vector<AmpTensorRecord> active_tensors;
     std::set<int32_t> layer_set;
     for (const auto & tr : cal.meta().topology.tensors) {
         allowed_names.insert(tr.name);
+        if (have_layer_range && (tr.layer_idx < layer_lo || tr.layer_idx > layer_hi)) continue;
         const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
         if (is_moe && (!opts.include_moe_diag || tr.ne[2] <= 1 || tr.ne[2] > AMPCAL_MAX_EXPS)) continue;
         if (tr.role_flags & (AMP_ROLE_EMBED | AMP_ROLE_STRUCTURAL | AMP_ROLE_MOE_ROUTER | AMP_ROLE_OUTPUT)) continue;
@@ -5043,6 +5622,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     }
 
     const int32_t yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
+    const AmpYaqaCollectCfg ccfg = amp_yaqa_collect_cfg(opts);
+    printf("[amp-yaqa] Collector: %s%s\n", amp_yaqa_collect_tag(ccfg).c_str(),
+           opts.level == AMP_YAQA_TOKEN ? "" : " (seq level: legacy weights and whole-sequence cap)");
     printf("[amp-yaqa] Loading '%s' (splits=%zu%s%s, ngl=%d, level=%s, mode=%s, iters=%d, tokens=%lld, seq=%d, draws=%d, moe_diag=%s, gdn_grad=%s, active=%zu tensors)...\n",
            opts.model_path.c_str(),
            model_src.split_paths.size(),
@@ -5296,7 +5878,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         const uint64_t M = (uint64_t) tr.ne[1];
         const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
         const uint64_t E = is_moe ? (uint64_t) std::max<int64_t>(1, tr.ne[2]) : 1u;
-        const bool diag_a = is_moe || (tr.ne[1] > opts.max_yaqa_m);
+        const bool diag_a = is_moe || (tr.ne[1] > eff_max_yaqa_m);
         const bool is_unaligned = is_moe && amp_is_unaligned_moe_name(tr.name);
         if (fixed_cal_b_fast || is_unaligned) {
             if (is_moe) {
@@ -5333,7 +5915,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, max_yaqa_m=%lld)\n",
            layers.size(), layer_slices.size(),
            (double) yaqa_ram_budget / (1024.0 * 1024.0 * 1024.0),
-           (long long) opts.max_yaqa_m);
+           (long long) eff_max_yaqa_m);
     fflush(stdout);
 
     // Atomic output writer
@@ -5362,6 +5944,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
     const int32_t n_slices = (int32_t) layer_slices.size();
     double worst_rel = 0.0;
+    std::vector<double> tok_n_eff_all;
 
     for (int32_t si = 0; si < n_slices; ++si) {
         std::unordered_set<int32_t> slice_layers(layer_slices[(size_t) si].begin(), layer_slices[(size_t) si].end());
@@ -5391,6 +5974,121 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             double                grad_norm_sq         = 0.0;
             uint64_t              hits                 = 0;
             bool                  a_valid              = true;
+            AmpGradSpikeCap       spike_cap; // whole-sequence cap (seq level, ALS passes, or per-token cap off)
+            AmpGradSpikeCap       tok_cap;   // per-token winsorizer (token level single pass and pass 0)
+            std::shared_ptr<const std::vector<float>> Yt_inv; // [K*K] (L^-1)^T of the damped mean-1 input factor
+        };
+        // Weight mode inv: one inverse factor per .ampcal group (tensors sharing an input share it).
+        std::unordered_map<uint32_t, std::shared_ptr<const std::vector<float>>> inv_cache;
+        // Sets ts.Yt_inv from a full input factor B [K*K]; falls back to the normalized diagonal of B in
+        // ts.B_diag_norm_f32 when the dense factor is unaffordable on this host or fails to factor.
+        auto prep_inv_input = [&](TensorKronState & ts, uint32_t gid, const double * B) {
+            const int64_t K = ts.K;
+            if (gid != UINT32_MAX) {
+                auto cit = inv_cache.find(gid);
+                if (cit != inv_cache.end()) {
+                    ts.Yt_inv = cit->second;
+                    return;
+                }
+            }
+            bool can_dense = (K <= 8192);
+#ifdef GGML_USE_CUDA
+            can_dense = can_dense || !opts.cpu_only;
+#endif
+            std::vector<float> Y;
+            if (can_dense && amp_damped_spd_inv_chol_f64_to_f32(B, K, ccfg.b_damp, Y, nt, !opts.cpu_only)) {
+                auto Yt = std::make_shared<std::vector<float>>((size_t) K * (size_t) K);
+                for (int64_t i = 0; i < K; ++i) {
+                    for (int64_t j = 0; j < K; ++j) {
+                        (*Yt)[(size_t) j * (size_t) K + (size_t) i] = Y[(size_t) i * (size_t) K + (size_t) j];
+                    }
+                }
+                ts.Yt_inv = Yt;
+                if (gid != UINT32_MAX) inv_cache[gid] = Yt;
+                return;
+            }
+            fprintf(stderr, "[amp-yaqa] WARNING: '%s' (K=%lld): dense damped input inverse %s; using its diagonal\n",
+                    ts.name.c_str(), (long long) K, can_dense ? "failed" : "too large for CPU");
+            std::vector<double> d((size_t) K);
+            for (int64_t c = 0; c < K; ++c) d[(size_t) c] = B[(size_t) c * (size_t) K + (size_t) c];
+            normalize_diag_vec_f64_to_f32(d.data(), K, ts.B_diag_norm_f32);
+        };
+        // Per-token input weights w [T] for X [T, K]. inv: ||L^-1 x||^2 / K (dense) or (1/K) sum x^2 / (b + damp);
+        // kfac: 1; frob (legacy): x^T B x (dense) or (1/K) sum b x^2. b_diag == nullptr means b = 1.
+        auto tok_weights = [&](const float * Yt, const float * B_full, const float * b_diag,
+                               const float * X, int64_t T, int64_t K, std::vector<float> & w) {
+            w.assign((size_t) T, 0.0f);
+            if (ccfg.weight == AMP_YAQA_WEIGHT_KFAC) {
+                std::fill(w.begin(), w.end(), 1.0f);
+                return;
+            }
+            const double inv_k = 1.0 / (double) std::max<int64_t>(1, K);
+            const float * Bm = Yt ? Yt : B_full;
+            if (Bm) {
+                std::vector<float> Z((size_t) T * (size_t) K, 0.0f);
+                bool z_ok = false;
+#ifdef GGML_USE_CUDA
+                if (!opts.cpu_only) {
+                    z_ok = amp_yaqa_cuda_gemm_nn(X, T, K, Bm, K, Z.data(), false);
+                }
+#endif
+                if (!z_ok) {
+                    matmul_cpu_nn(X, T, K, Bm, K, Z.data(), false, nt);
+                }
+                for (int64_t t = 0; t < T; ++t) {
+                    double wt = 0.0;
+                    const float * xt = X + (size_t) t * (size_t) K;
+                    const float * zt = Z.data() + (size_t) t * (size_t) K;
+                    if (Yt) {
+                        for (int64_t c = 0; c < K; ++c) wt += (double) zt[c] * (double) zt[c];
+                        wt *= inv_k;
+                    } else {
+                        for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) zt[c];
+                    }
+                    w[(size_t) t] = (float) std::max(0.0, wt);
+                }
+                return;
+            }
+            const bool inv = (ccfg.weight == AMP_YAQA_WEIGHT_INV);
+            const double lam = ccfg.b_damp;
+            for (int64_t t = 0; t < T; ++t) {
+                double wt = 0.0;
+                const float * xt = X + (size_t) t * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) {
+                    const double bv = b_diag ? (double) b_diag[c] : 1.0;
+                    if (inv) {
+                        wt += (double) xt[c] * (double) xt[c] / (bv + lam);
+                    } else {
+                        wt += bv * (double) xt[c] * (double) xt[c];
+                    }
+                }
+                w[(size_t) t] = (float) std::max(0.0, wt * inv_k);
+            }
+        };
+        // Pass-0 diagnostics with per-token multipliers m_t = w_t / w_raw_t from the winsorizer (1 when uncapped).
+        auto pass0_stats = [&](TensorKronState & ts, const float * G, const float * X, int64_t T, int64_t M, int64_t K,
+                               const std::vector<float> * w_raw, const std::vector<float> * w_cap) {
+            double g2_sum = 0.0;
+            double emp_tr = 0.0;
+            const bool accum_tok_trace = (opts.level == AMP_YAQA_TOKEN);
+            for (int64_t t = 0; t < T; ++t) {
+                const float * gt = G + (size_t) t * (size_t) M;
+                const float * xt = X + (size_t) t * (size_t) K;
+                double g2t = 0.0;
+                for (int64_t r = 0; r < M; ++r) g2t += (double) gt[r] * (double) gt[r];
+                if (w_raw && w_cap) {
+                    const double wr = (double) (*w_raw)[(size_t) t];
+                    if (wr > 0.0) g2t *= (double) (*w_cap)[(size_t) t] / wr;
+                }
+                g2_sum += g2t;
+                if (accum_tok_trace) {
+                    double x2t = 0.0;
+                    for (int64_t c = 0; c < K; ++c) x2t += (double) xt[c] * (double) xt[c];
+                    emp_tr += g2t * x2t;
+                }
+            }
+            ts.grad_norm_sq += g2_sum;
+            if (accum_tok_trace) ts.emp_fisher_trace_sum += emp_tr;
         };
         std::unordered_map<std::string, TensorKronState> st_map;
         std::vector<std::string> slice_names;
@@ -5403,10 +6101,12 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             ts.M               = tr.ne[1];
             ts.is_moe          = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
             ts.E               = ts.is_moe ? std::max<int64_t>(1, tr.ne[2]) : 1;
-            ts.a_is_diag       = ts.is_moe || (ts.M > opts.max_yaqa_m);
+            ts.a_is_diag       = ts.is_moe || (ts.M > eff_max_yaqa_m);
             ts.unaligned_moe_b = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
             ts.expert_hits.assign((size_t) ts.E, 0u);
             ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+            ts.spike_cap.cap_mult = opts.spike_cap_mult;
+            ts.tok_cap.cap_mult   = ccfg.tok_cap;
 
             const uint32_t gid = cal.find_group_for_tensor(tr.name);
             AmpHessGroupData hg;
@@ -5440,12 +6140,16 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     std::vector<double> h_full, h_diag;
                     if (hg_ok && AmpCalReader::reconstruct_slice_hess(hg, -1, h_full, h_diag) &&
                         (int64_t) h_full.size() == ts.K * ts.K) {
-                        double tr_b = 0.0;
-                        for (int64_t c = 0; c < ts.K; ++c) tr_b += std::max(0.0, h_full[(size_t) c * (size_t) ts.K + (size_t) c]);
-                        const double mean_b = tr_b / (double) ts.K;
-                        const double inv_b  = (mean_b > 1e-30 && std::isfinite(mean_b)) ? (1.0 / mean_b) : 1.0;
-                        ts.B_cur_f32.resize(h_full.size());
-                        for (size_t i = 0; i < h_full.size(); ++i) ts.B_cur_f32[i] = (float) (h_full[i] * inv_b);
+                        if (ccfg.weight == AMP_YAQA_WEIGHT_INV) {
+                            prep_inv_input(ts, gid, h_full.data());
+                        } else if (ccfg.weight == AMP_YAQA_WEIGHT_FROB) {
+                            double tr_b = 0.0;
+                            for (int64_t c = 0; c < ts.K; ++c) tr_b += std::max(0.0, h_full[(size_t) c * (size_t) ts.K + (size_t) c]);
+                            const double mean_b = tr_b / (double) ts.K;
+                            const double inv_b  = (mean_b > 1e-30 && std::isfinite(mean_b)) ? (1.0 / mean_b) : 1.0;
+                            ts.B_cur_f32.resize(h_full.size());
+                            for (size_t i = 0; i < h_full.size(); ++i) ts.B_cur_f32[i] = (float) (h_full[i] * inv_b);
+                        }
                     } else if (hg_ok) {
                         extract_cal_diag_norm_slices(hg, ts.K, 1, false, ts.B_diag_norm_f32);
                     } else {
@@ -5482,6 +6186,22 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 if ((int64_t) ts.B_cur.size() != ts.K * ts.K) {
                     ts.B_cur.assign((size_t) ts.K * (size_t) ts.K, 0.0);
                     for (int64_t c = 0; c < ts.K; ++c) ts.B_cur[(size_t) c * (size_t) ts.K + (size_t) c] = 1.0;
+                }
+                if (ccfg.weight == AMP_YAQA_WEIGHT_INV && opts.level == AMP_YAQA_TOKEN) {
+                    // Pass-0 token weights use the inverse of the seed input factor (diagonal for MoE).
+                    bool b_is_diag = true;
+                    for (int64_t i = 0; i < ts.K && b_is_diag; ++i) {
+                        for (int64_t j = 0; j < ts.K; ++j) {
+                            if (i != j && ts.B_cur[(size_t) i * (size_t) ts.K + (size_t) j] != 0.0) { b_is_diag = false; break; }
+                        }
+                    }
+                    if (ts.is_moe || b_is_diag) {
+                        std::vector<double> d((size_t) ts.K);
+                        for (int64_t c = 0; c < ts.K; ++c) d[(size_t) c] = ts.B_cur[(size_t) c * (size_t) ts.K + (size_t) c];
+                        normalize_diag_vec_f64_to_f32(d.data(), ts.K, ts.B_diag_norm_f32);
+                    } else {
+                        prep_inv_input(ts, UINT32_MAX, ts.B_cur.data());
+                    }
                 }
 
                 // Seed A_cur = Identity (iteration 0 will measure exact pass-0 output Fisher, then passes 1..iters refine coupled A x B!)
@@ -5552,6 +6272,24 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
                 }
 
+                // One output-gradient draw: Rademacher sqrt-Fisher score (default) or a sampled categorical label.
+                auto sample_score = [&](const float * logits, int32_t n_vocab, uint64_t rng_seed, float * gz_out) -> double {
+                    const bool sparse = (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20);
+                    if (ccfg.score == AMP_YAQA_SCORE_RAD) {
+                        return sparse
+                            ? amp_yaqa_sample_rademacher_grad_sparse(
+                                  logits, n_vocab, opts.target,
+                                  opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
+                                  1, rng_seed, gz_out)
+                            : amp_yaqa_sample_rademacher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                    }
+                    return sparse
+                        ? amp_yaqa_sample_fisher_grad_sparse(
+                              logits, n_vocab, opts.target,
+                              opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
+                              1, rng_seed, gz_out)
+                        : amp_yaqa_sample_fisher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                };
                 // Deterministic per-(seq, tok, draw_idx) RNG: 100% thread-safe under parallel_logit_grad=true!
                 AmpMultiLogitGradFn grad_fn = [&](int32_t t, int32_t draw_idx, const float * logits, int32_t n_vocab, float * gz_out) -> double {
                     const uint64_t rng_seed = opts.seed ^
@@ -5565,90 +6303,48 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                             std::fill(gz_out, gz_out + n_vocab, 0.0f);
                             return 0.0;
                         }
-                        const double lt = (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20)
-                            ? amp_yaqa_sample_fisher_grad_sparse(
-                                  logits, n_vocab, opts.target,
-                                  opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
-                                  1, rng_seed, gz_out)
-                            : amp_yaqa_sample_fisher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                        const double lt = sample_score(logits, n_vocab, rng_seed, gz_out);
                         if (lt >= 0.0) {
                             for (int32_t v = 0; v < n_vocab; ++v) gz_out[v] *= tm_gscale;
                         }
                         return lt;
                     }
-                    if (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20) {
-                        return amp_yaqa_sample_fisher_grad_sparse(
-                            logits, n_vocab, opts.target,
-                            opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
-                            1, rng_seed, gz_out);
-                    }
-                    return amp_yaqa_sample_fisher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                    return sample_score(logits, n_vocab, rng_seed, gz_out);
                 };
 
                 AmpBackwardHooks hooks;
                 hooks.on_linear = [&](const std::string & wname, const ggml_tensor *,
-                                      const float * X, const float *, const float * G,
+                                      const float * X, const float *, const float * G_raw,
                                       int64_t T, int64_t M, int64_t K) {
                     auto it = st_map.find(wname);
                     if (it == st_map.end()) return;
                     auto & ts = it->second;
-                    if (ts.is_moe || ts.M != M || ts.K != K || !X || !G) return;
+                    if (ts.is_moe || ts.M != M || ts.K != K || !X || !G_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
                     ts.hits += 1u;
+                    // Token level single pass and pass 0 weight each token and winsorize w_t ||g_t||^2 per token;
+                    // seq level, ALS passes and a disabled per-token cap keep the whole-sequence cap.
+                    const bool tok_path    = (opts.level == AMP_YAQA_TOKEN) && (ts.single_pass_only || pass == 0);
+                    const bool use_tok_cap = tok_path && ts.tok_cap.cap_mult > 1.0;
+                    std::vector<float> G_cap_buf;
+                    const float * G = use_tok_cap ? G_raw : amp_apply_grad_spike_cap(ts.spike_cap, G_raw, T, M, G_cap_buf);
 
-                    if (pass == 0) {
-                        double g2_sum = 0.0;
-                        double emp_tr = 0.0;
-                        const bool accum_tok_trace = (opts.level == AMP_YAQA_TOKEN);
-                        for (int64_t t = 0; t < T; ++t) {
-                            const float * gt = G + (size_t) t * (size_t) M;
-                            const float * xt = X + (size_t) t * (size_t) K;
-                            double g2t = 0.0;
-                            for (int64_t r = 0; r < M; ++r) g2t += (double) gt[r] * (double) gt[r];
-                            g2_sum += g2t;
-                            if (accum_tok_trace) {
-                                double x2t = 0.0;
-                                for (int64_t c = 0; c < K; ++c) x2t += (double) xt[c] * (double) xt[c];
-                                emp_tr += g2t * x2t;
-                            }
-                        }
-                        ts.grad_norm_sq += g2_sum;
-                        if (accum_tok_trace) ts.emp_fisher_trace_sum += emp_tr;
-                    }
-
-                    if (ts.single_pass_only) {
-                        std::vector<float> w_f32((size_t) T, 0.0f);
-                        if (!ts.B_cur_f32.empty()) {
-                            std::vector<float> XB((size_t) T * (size_t) K, 0.0f);
-                            bool xb_ok = false;
-#ifdef GGML_USE_CUDA
-                            if (!opts.cpu_only) {
-                                xb_ok = amp_yaqa_cuda_gemm_nn(X, T, K, ts.B_cur_f32.data(), K, XB.data(), false);
-                            }
-#endif
-                            if (!xb_ok) {
-                                matmul_cpu_nn(X, T, K, ts.B_cur_f32.data(), K, XB.data(), false, nt);
-                            }
-                            for (int64_t t = 0; t < T; ++t) {
-                                double wt = 0.0;
-                                const float * xt  = X  + (size_t) t * (size_t) K;
-                                const float * xbt = XB.data() + (size_t) t * (size_t) K;
-                                for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) xbt[c];
-                                w_f32[(size_t) t] = (float) std::max(0.0, wt);
-                            }
-                        } else {
+                    if (tok_path) {
+                        // Coupled pass 0 measures the unweighted output Fisher unless weight mode inv is on.
+                        const bool weighted = ts.single_pass_only || ccfg.weight == AMP_YAQA_WEIGHT_INV;
+                        std::vector<float> w_raw;
+                        if (weighted) {
                             const float * bd = ((int64_t) ts.B_diag_norm_f32.size() == K) ? ts.B_diag_norm_f32.data() : nullptr;
-                            const double inv_k = 1.0 / (double) std::max<int64_t>(1, K);
-                            for (int64_t t = 0; t < T; ++t) {
-                                double wt = 0.0;
-                                const float * xt = X + (size_t) t * (size_t) K;
-                                for (int64_t c = 0; c < K; ++c) {
-                                    const double bv = bd ? (double) bd[c] : 1.0;
-                                    wt += bv * (double) xt[c] * (double) xt[c];
-                                }
-                                w_f32[(size_t) t] = (float) std::max(0.0, wt * inv_k);
-                            }
+                            tok_weights(ts.Yt_inv ? ts.Yt_inv->data() : nullptr,
+                                        ts.B_cur_f32.empty() || !ts.single_pass_only ? nullptr : ts.B_cur_f32.data(),
+                                        bd, X, T, K, w_raw);
+                        } else {
+                            w_raw.assign((size_t) T, 1.0f);
                         }
+                        std::vector<float> w_f32 = w_raw;
+                        // Cap off (<= 1) leaves w unchanged and only records the n_eff / top1 diagnostics.
+                        (void) amp_yaqa_winsorize_tok_weights(ts.tok_cap, G, T, M, w_f32.data());
+                        if (pass == 0) pass0_stats(ts, G, X, T, M, K, &w_raw, &w_f32);
 
                         if (ts.a_is_diag) {
                             for (int64_t t = 0; t < T; ++t) {
@@ -5665,7 +6361,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         bool syrk_ok = false;
 #ifdef GGML_USE_CUDA
                         if (!opts.cpu_only) {
-                            syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G, w_f32.data(), T, M, ts.A_acc.data());
+                            const bool unit_w = !weighted && !use_tok_cap;
+                            syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G, unit_w ? nullptr : w_f32.data(), T, M, ts.A_acc.data());
                         }
 #endif
                         if (!syrk_ok) {
@@ -5688,44 +6385,15 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
 
                     if (pass == 0) {
-                        if (opts.level == AMP_YAQA_SEQ) {
-                            if (ts.a_is_diag) {
-                                (void) amp_kron_accumulate_diag_cpu(
-                                    G, T, M, X, K, nullptr, nullptr, nullptr, false,
-                                    AMP_YAQA_SEQ, ts.A_acc.data(), nullptr, &ts.emp_fisher_trace_sum, nt);
-                            } else {
-                                (void) amp_kron_seq_pass0_full_cpu(
-                                    G, T, M, X, K, ts.A_acc.data(), &ts.emp_fisher_trace_sum);
-                            }
-                            return;
-                        }
-                        // Pass 0 (token mode): collect exact independent output Fisher A_0 = E[g g^T]
+                        // Seq level pass 0 (token level returned above).
+                        pass0_stats(ts, G, X, T, M, K, nullptr, nullptr);
                         if (ts.a_is_diag) {
-                            for (int64_t t = 0; t < T; ++t) {
-                                const float * gt = G + (size_t) t * (size_t) M;
-                                for (int64_t r = 0; r < M; ++r) ts.A_acc[(size_t) r] += (double) gt[r] * (double) gt[r];
-                            }
+                            (void) amp_kron_accumulate_diag_cpu(
+                                G, T, M, X, K, nullptr, nullptr, nullptr, false,
+                                AMP_YAQA_SEQ, ts.A_acc.data(), nullptr, &ts.emp_fisher_trace_sum, nt);
                         } else {
-                            bool gpu_ok = false;
-#ifdef GGML_USE_CUDA
-                            if (!opts.cpu_only) {
-                                gpu_ok = amp_yaqa_cuda_weighted_syrk_f64(G, nullptr, T, M, ts.A_acc.data());
-                            }
-#endif
-                            if (!gpu_ok) {
-                                for (int64_t t = 0; t < T; ++t) {
-                                    const float * gt = G + (size_t) t * (size_t) M;
-                                    for (int64_t r = 0; r < M; ++r) {
-                                        const double gr = (double) gt[r];
-                                        if (gr == 0.0) continue;
-                                        for (int64_t c = r; c < M; ++c) {
-                                            const double prod = gr * (double) gt[c];
-                                            ts.A_acc[(size_t) r * (size_t) M + (size_t) c] += prod;
-                                            if (r != c) ts.A_acc[(size_t) c * (size_t) M + (size_t) r] += prod;
-                                        }
-                                    }
-                                }
-                            }
+                            (void) amp_kron_seq_pass0_full_cpu(
+                                G, T, M, X, K, ts.A_acc.data(), &ts.emp_fisher_trace_sum);
                         }
                         return;
                     }
@@ -5866,58 +6534,43 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
                 hooks.on_moe_linear = [&](const std::string & wname, const ggml_tensor *,
                                           int32_t expert_idx, const float * X_ex, const float *,
-                                          const float * G_ex, int64_t ns, int64_t M, int64_t K) {
+                                          const float * G_ex_raw, int64_t ns, int64_t M, int64_t K) {
                     auto it = st_map.find(wname);
                     if (it == st_map.end()) return;
                     auto & ts = it->second;
-                    if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex) return;
+                    if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
                     ts.hits += (uint64_t) ns;
                     ts.expert_hits[(size_t) expert_idx] += (uint64_t) ns;
                     ts.expert_seq_hits[(size_t) expert_idx] += 1u;
+                    const bool tok_path    = (opts.level == AMP_YAQA_TOKEN) && (ts.single_pass_only || pass == 0);
+                    const bool use_tok_cap = tok_path && ts.tok_cap.cap_mult > 1.0;
+                    std::vector<float> G_ex_cap_buf;
+                    const float * G_ex = use_tok_cap ? G_ex_raw : amp_apply_grad_spike_cap(ts.spike_cap, G_ex_raw, ns, M, G_ex_cap_buf);
 
                     double * a_row = ts.A_acc.data() + (size_t) expert_idx * (size_t) M;
-                    if (pass == 0) {
-                        double g2_sum = 0.0;
-                        double emp_tr = 0.0;
-                        const bool accum_tok_trace = (opts.level == AMP_YAQA_TOKEN);
-                        for (int64_t s = 0; s < ns; ++s) {
-                            const float * gs = G_ex + (size_t) s * (size_t) M;
-                            const float * xs = X_ex + (size_t) s * (size_t) K;
-                            double g2s = 0.0;
-                            for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
-                            g2_sum += g2s;
-                            if (accum_tok_trace) {
-                                double x2s = 0.0;
-                                for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
-                                emp_tr += g2s * x2s;
+                    if (tok_path) {
+                        const bool weighted = ts.single_pass_only || ccfg.weight == AMP_YAQA_WEIGHT_INV;
+                        std::vector<float> w_raw;
+                        if (weighted) {
+                            const float * b_diag = nullptr;
+                            if ((int64_t) ts.B_diag_norm_f32.size() >= (expert_idx + 1) * K) {
+                                b_diag = ts.B_diag_norm_f32.data() + (size_t) expert_idx * (size_t) K;
+                            } else if ((int64_t) ts.B_diag_norm_f32.size() == K) {
+                                b_diag = ts.B_diag_norm_f32.data();
                             }
+                            tok_weights(nullptr, nullptr, b_diag, X_ex, ns, K, w_raw);
+                        } else {
+                            w_raw.assign((size_t) ns, 1.0f);
                         }
-                        ts.grad_norm_sq += g2_sum;
-                        if (accum_tok_trace) ts.emp_fisher_trace_sum += emp_tr;
-                    }
-
-                    if (ts.single_pass_only) {
-                        const float * b_diag = ((int64_t) ts.B_diag_norm_f32.size() >= (expert_idx + 1) * K)
-                            ? (ts.B_diag_norm_f32.data() + (size_t) expert_idx * (size_t) K)
-                            : nullptr;
-                        if (opts.level == AMP_YAQA_SEQ) {
-                            (void) amp_kron_accumulate_diag_cpu(
-                                G_ex, ns, M, X_ex, K, nullptr, nullptr, b_diag, true,
-                                AMP_YAQA_SEQ, a_row, nullptr, &ts.emp_fisher_trace_sum, nt);
-                            return;
-                        }
-                        const double inv_k = 1.0 / (double) std::max<int64_t>(1, K);
+                        std::vector<float> w_f32 = w_raw;
+                        // Cap off (<= 1) leaves w unchanged and only records the n_eff / top1 diagnostics.
+                        (void) amp_yaqa_winsorize_tok_weights(ts.tok_cap, G_ex, ns, M, w_f32.data());
+                        if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
                         for (int64_t s = 0; s < ns; ++s) {
-                            const float * xs = X_ex + (size_t) s * (size_t) K;
-                            const float * gs = G_ex + (size_t) s * (size_t) M;
-                            double ws = 0.0;
-                            for (int64_t c = 0; c < K; ++c) {
-                                const double bv = b_diag ? (double) b_diag[c] : 1.0;
-                                ws += bv * (double) xs[c] * (double) xs[c];
-                            }
-                            ws = std::max(0.0, ws * inv_k);
+                            const double ws = (double) w_f32[(size_t) s];
                             if (!(ws > 0.0)) continue;
+                            const float * gs = G_ex + (size_t) s * (size_t) M;
                             for (int64_t r = 0; r < M; ++r) {
                                 a_row[(size_t) r] += ws * (double) gs[r] * (double) gs[r];
                             }
@@ -5925,19 +6578,15 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         return;
                     }
 
-                    if (pass == 0) {
-                        if (opts.level == AMP_YAQA_SEQ) {
-                            (void) amp_kron_accumulate_diag_cpu(
-                                G_ex, ns, M, X_ex, K, nullptr, nullptr, nullptr, false,
-                                AMP_YAQA_SEQ, a_row, nullptr, &ts.emp_fisher_trace_sum, nt);
-                            return;
-                        }
-                        for (int64_t s = 0; s < ns; ++s) {
-                            const float * gs = G_ex + (size_t) s * (size_t) M;
-                            for (int64_t r = 0; r < M; ++r) {
-                                a_row[(size_t) r] += (double) gs[r] * (double) gs[r];
-                            }
-                        }
+                    // Seq level (any pass 0 or single pass) keeps the legacy accumulation.
+                    if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                    if (ts.single_pass_only || pass == 0) {
+                        const float * b_diag = (ts.single_pass_only && (int64_t) ts.B_diag_norm_f32.size() >= (expert_idx + 1) * K)
+                            ? (ts.B_diag_norm_f32.data() + (size_t) expert_idx * (size_t) K)
+                            : nullptr;
+                        (void) amp_kron_accumulate_diag_cpu(
+                            G_ex, ns, M, X_ex, K, nullptr, nullptr, b_diag, ts.single_pass_only,
+                            AMP_YAQA_SEQ, a_row, nullptr, &ts.emp_fisher_trace_sum, nt);
                         return;
                     }
 
@@ -6302,6 +6951,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         // Stream slice factors to .ampyaqa and free RAM immediately!
         for (const auto & nm : slice_names) {
             const auto & ts = st_map[nm];
+            sum.n_spike_clamped += ts.spike_cap.n_clamped;
+            if (ts.spike_cap.max_ratio > sum.max_spike_ratio) sum.max_spike_ratio = ts.spike_cap.max_ratio;
+            if (ts.tok_cap.tok_h_sum > 0.0) {
+                sum.n_tok_capped  += ts.tok_cap.n_clamped;
+                sum.max_top1_share = std::max(sum.max_top1_share, ts.tok_cap.tok_top1_share());
+                tok_n_eff_all.push_back(ts.tok_cap.tok_n_eff());
+            }
             if (ts.hits == 0 || !std::isfinite(ts.grad_norm_sq) || !(ts.grad_norm_sq > 0.0)) continue;
             if (ts.single_pass_only && !ts.a_valid) continue;
             std::vector<float> a_out, b_out;
@@ -6412,6 +7068,50 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     sum.ok             = true;
     sum.max_rel_change = worst_rel;
     sum.elapsed_sec    = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!opts.sens_out_path.empty()) {
+        // Export fused single-pass sensitivity records (per-tensor + EB-shrunk per-expert) directly from the written .ampyaqa!
+        AmpYaqaReader sr;
+        std::string serr;
+        if (sr.open(opts.out_path, &serr)) {
+            std::vector<AmpSensRecord> recs;
+            for (const std::string & nm : sr.tensor_names()) {
+                const double rt = sr.tensor_raw_trace(nm);
+                if (!(rt > 0.0) || !std::isfinite(rt)) continue;
+                if (sr.tensor_has_moe_diag_a(nm)) {
+                    AmpYaqaFactor fac;
+                    if (sr.load_factor(nm, fac) && !fac.expert_trace_f32.empty()) {
+                        for (size_t e = 0; e < fac.expert_trace_f32.size(); ++e) {
+                            const double pi = (e < fac.expert_freq_f32.size()) ? (double) fac.expert_freq_f32[e] : (1.0 / (double) fac.expert_trace_f32.size());
+                            const double s_e = rt * (double) fac.expert_trace_f32[e] * std::max(pi * (double) fac.expert_trace_f32.size(), 1e-4);
+                            recs.push_back({ nm, (int32_t) e, "*", s_e });
+                        }
+                        continue;
+                    }
+                }
+                recs.push_back({ nm, -1, "*", rt });
+            }
+            if (!amp_save_sens_file(opts.sens_out_path, recs, &serr)) {
+                fprintf(stderr, "[amp-yaqa] WARNING: failed writing fused sensitivity file '%s': %s\n",
+                        opts.sens_out_path.c_str(), serr.c_str());
+            } else {
+                printf("[amp-yaqa] Exported %zu fused sensitivity records to '%s' (spike_clamped=%llu, max_ratio=%.1fx)\n",
+                       recs.size(), opts.sens_out_path.c_str(),
+                       (unsigned long long) sum.n_spike_clamped, sum.max_spike_ratio);
+            }
+        }
+    } else if (sum.n_spike_clamped > 0) {
+        printf("[amp-yaqa] Gradient spike cap (%.1fx): clamped %llu microbatches (max_ratio=%.1fx)\n",
+               opts.spike_cap_mult, (unsigned long long) sum.n_spike_clamped, sum.max_spike_ratio);
+    }
+    if (!tok_n_eff_all.empty()) {
+        std::sort(tok_n_eff_all.begin(), tok_n_eff_all.end());
+        sum.min_n_eff    = tok_n_eff_all.front();
+        sum.median_n_eff = tok_n_eff_all[tok_n_eff_all.size() / 2];
+        printf("[amp-yaqa] Token weights (%s): cap %.1fx capped %llu tokens; n_eff min=%.1f median=%.1f; max top1 share=%.4f over %zu tensors\n",
+               amp_yaqa_collect_tag(ccfg).c_str(), ccfg.tok_cap > 1.0 ? ccfg.tok_cap : 0.0,
+               (unsigned long long) sum.n_tok_capped, sum.min_n_eff, sum.median_n_eff, sum.max_top1_share,
+               tok_n_eff_all.size());
+    }
     if (sum.n_zero_grad > 0) {
         fprintf(stderr, "[amp-yaqa] WARNING: %u/%zu active tensors received ZERO backward gradient across all slices!\n",
                 sum.n_zero_grad, active_tensors.size());

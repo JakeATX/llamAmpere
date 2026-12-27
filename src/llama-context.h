@@ -541,6 +541,10 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+
+    bool                        logit_filter_supported() const;
+    bool                        set_logit_filter(llama_seq_id seq_id, const llama_logit_filter_config * cfg);
+    llama_logit_filter_row_view get_logit_filter_row_ith(int32_t idx);
     // fork SAMPKEEP: see sampler_changed() in llama-context.cpp
     void        sampler_changed();
     std::string sampler_signature() const;
@@ -788,6 +792,25 @@ private:
         ggml_tensor *        fb_out_vals  = nullptr;
         ggml_cgraph *        fb_gf        = nullptr;
     } last_logits;
+
+    // [BLF] Single-sync batched GPU logit filter state (zero sched_need_reserve, ~66 KiB pinned host buffer).
+    struct blf_state {
+        std::map<llama_seq_id, llama_logit_filter_config> configs;
+        ggml_backend_buffer_ptr host_buf;
+        void                  * host_ptr        = nullptr;
+        ggml_backend_dev_t      host_dev        = nullptr;
+        bool                    active_batch    = false;
+        int32_t                 out_cap         = 0;
+        int32_t                 n_filtered_rows = 0;
+        std::vector<int32_t>    row_slot;        // output index j -> slot in host_ptr (-1 if not GPU-filtered)
+        bool                    direct_valid    = false;
+        ggml_tensor             direct_t        = {};
+        ggml_backend_t          direct_backend  = nullptr;
+        std::vector<int32_t>    direct_gpu_row;  // output index j -> row in direct_t (-1 if unavailable)
+        mutable bool            proc_checked    = false;
+        mutable bool         (* enabled_fn)()   = nullptr;
+        mutable bool         (* async_fn)(ggml_backend_t, const ggml_tensor *, const ggml_blf_batch_params *, void *) = nullptr;
+    } blf;
 
     // draft-only vocabulary shortlist (MTP draft contexts): persistent I32 map, compact index -> token id.
     // Owned here so graphs reference a fixed device tensor instead of uploading an input per eval.
@@ -1256,6 +1279,10 @@ private:
     // is what the current reserve covers (0 = whole cache). A call that could address more cells re-reserves first.
     llama_kv_cache * ub_bound_cache = nullptr, * ub_bound_next_cache = nullptr;
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
+    // rows of the first (boot) compute reserve; prompt_buffers_resize starts from them (0 = not reserved yet)
+    uint32_t ub_boot_rows = 0;
+    bool prompt_host_primed = false;
+    void prime_prompt_host_buffer(ggml_backend_buffer_type_t buft, size_t boot_bytes, uint32_t boot_rows);
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     uint64_t ub_memo_pp_direct_sig = 0; // [PP-DIRECT] cold<->warm signature invalidating stale 60s ub memo
     int64_t ub_memo_us = 0;

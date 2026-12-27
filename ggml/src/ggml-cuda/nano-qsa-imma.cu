@@ -95,15 +95,36 @@ static __device__ __forceinline__ uint32_t nano_qsa_pack_s8x4(int8_t b0, int8_t 
            (((uint32_t) (uint8_t) b3) << 24);
 }
 
-static __device__ __forceinline__ void nano_qsa_mma_s8_zero(
+// Bounded accumulator range: 1 Q8_0 block (K=32, |a|<=127, |b|<=127) => |d| <= 516,128 << 2^22.
+// Pre-biasing the MMA C accumulator with IEEE-754 0x4B400000 (12,582,912.0f) makes
+// __fsub_rn(__int_as_float(d), 12582912.0f) bit-exact to (float)d while replacing quarter-rate XU I2F with 1 FSUB.
+static __device__ __forceinline__ void nano_qsa_mma_s8(
         int (&d)[4], const uint32_t (&a)[4], const uint32_t b0, const uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const int z = 0;
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+          "r"(0), "r"(0), "r"(0), "r"(0));
+#else
+    GGML_UNUSED_VARS(d, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __device__ __forceinline__ void nano_qsa_mma_s8_magic(
+        int (&d)[4], const uint32_t (&a)[4], const uint32_t b0, const uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "{\n"
+        "  .reg .s32 m;\n"
+        "  mov.s32 m, 0x4B400000;\n"
+        "  mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {m, m, m, m};\n"
+        "}\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     GGML_UNUSED_VARS(d, a, b0, b1);
     NO_DEVICE_CODE;
@@ -534,7 +555,11 @@ static __global__ void __launch_bounds__(256, 3) k_nano_qsa_decode_imma(
             const float dk1 = s_kd[i_warp][2 * c + 1][b];
 
             int dh[4];
-            nano_qsa_mma_s8_zero(dh, ah, kb0, kb1);
+            if constexpr (ROTATE || SINGLE_PASS) {
+                nano_qsa_mma_s8_magic(dh, ah, kb0, kb1);
+            } else {
+                nano_qsa_mma_s8(dh, ah, kb0, kb1);
+            }
             if constexpr (!SINGLE_PASS) {
                 uint32_t al[4] = {
                     s_qlo[row0][boff + c],
@@ -543,20 +568,32 @@ static __global__ void __launch_bounds__(256, 3) k_nano_qsa_decode_imma(
                     s_qlo[row1][boff + c + 4]
                 };
                 int dl[4];
-                nano_qsa_mma_s8_zero(dl, al, kb0, kb1);
-                const float d0 = (float) dh[0] + NANO_QSA_INV_254 * (float) dl[0];
-                const float d1 = (float) dh[1] + NANO_QSA_INV_254 * (float) dl[1];
-                const float d2 = (float) dh[2] + NANO_QSA_INV_254 * (float) dl[2];
-                const float d3 = (float) dh[3] + NANO_QSA_INV_254 * (float) dl[3];
-                acc0 = fmaf(d0 * dq0, dk0, acc0);
-                acc1 = fmaf(d1 * dq0, dk1, acc1);
-                acc2 = fmaf(d2 * dq1, dk0, acc2);
-                acc3 = fmaf(d3 * dq1, dk1, acc3);
+                if constexpr (ROTATE) {
+                    nano_qsa_mma_s8_magic(dl, al, kb0, kb1);
+                    const float d0 = __fmaf_rn(NANO_QSA_INV_254, __fsub_rn(__int_as_float(dl[0]), 12582912.0f), __fsub_rn(__int_as_float(dh[0]), 12582912.0f));
+                    const float d1 = __fmaf_rn(NANO_QSA_INV_254, __fsub_rn(__int_as_float(dl[1]), 12582912.0f), __fsub_rn(__int_as_float(dh[1]), 12582912.0f));
+                    const float d2 = __fmaf_rn(NANO_QSA_INV_254, __fsub_rn(__int_as_float(dl[2]), 12582912.0f), __fsub_rn(__int_as_float(dh[2]), 12582912.0f));
+                    const float d3 = __fmaf_rn(NANO_QSA_INV_254, __fsub_rn(__int_as_float(dl[3]), 12582912.0f), __fsub_rn(__int_as_float(dh[3]), 12582912.0f));
+                    acc0 = fmaf(d0 * dq0, dk0, acc0);
+                    acc1 = fmaf(d1 * dq0, dk1, acc1);
+                    acc2 = fmaf(d2 * dq1, dk0, acc2);
+                    acc3 = fmaf(d3 * dq1, dk1, acc3);
+                } else {
+                    nano_qsa_mma_s8(dl, al, kb0, kb1);
+                    const float d0 = (float) dh[0] + NANO_QSA_INV_254 * (float) dl[0];
+                    const float d1 = (float) dh[1] + NANO_QSA_INV_254 * (float) dl[1];
+                    const float d2 = (float) dh[2] + NANO_QSA_INV_254 * (float) dl[2];
+                    const float d3 = (float) dh[3] + NANO_QSA_INV_254 * (float) dl[3];
+                    acc0 = fmaf(d0 * dq0, dk0, acc0);
+                    acc1 = fmaf(d1 * dq0, dk1, acc1);
+                    acc2 = fmaf(d2 * dq1, dk0, acc2);
+                    acc3 = fmaf(d3 * dq1, dk1, acc3);
+                }
             } else {
-                acc0 = fmaf((float) dh[0] * dq0, dk0, acc0);
-                acc1 = fmaf((float) dh[1] * dq0, dk1, acc1);
-                acc2 = fmaf((float) dh[2] * dq1, dk0, acc2);
-                acc3 = fmaf((float) dh[3] * dq1, dk1, acc3);
+                acc0 = fmaf(__fsub_rn(__int_as_float(dh[0]), 12582912.0f) * dq0, dk0, acc0);
+                acc1 = fmaf(__fsub_rn(__int_as_float(dh[1]), 12582912.0f) * dq0, dk1, acc1);
+                acc2 = fmaf(__fsub_rn(__int_as_float(dh[2]), 12582912.0f) * dq1, dk0, acc2);
+                acc3 = fmaf(__fsub_rn(__int_as_float(dh[3]), 12582912.0f) * dq1, dk1, acc3);
             }
         }
 

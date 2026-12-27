@@ -127,6 +127,18 @@ public:
     llama_kv_cache * get_swa ()    const;
     llama_kv_cache * get_swa_mid() const;
 
+    // TREE1SEQ (llama_tree1seq_set): forwarded to every half; see llama-kv-cache-iswa.cpp
+    const char * tree1seq_unsupported() const;
+    bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    bool         tree1seq_armed(llama_seq_id seq) const;
+    void         tree1seq_check_batch(const llama_batch & batch);
+    const char * tree1seq_declined(llama_seq_id seq);
+    bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
+    void         tree1seq_plan(const std::vector<llama_ubatch> & ubatches,
+                               const llama_kv_cache::slot_info_vec_t & sinfos_base,
+                               const llama_kv_cache::slot_info_vec_t & sinfos_swa,
+                               const llama_kv_cache::slot_info_vec_t & sinfos_swa_mid);
+
     // INKKV v2: the SWA cache holds the full-attention window copy (the far/near split can run)
     bool inkkv_near_copy() const { return near_copy; }
     bool inkkv_swa_shared() const { return swa_shared; }
@@ -200,6 +212,8 @@ public:
     const llama_kv_cache_context * get_base()    const;
     const llama_kv_cache_context * get_swa()     const;
     const llama_kv_cache_context * get_swa_mid() const;
+
+    bool tree1seq_live(const llama_ubatch * ubatch) const override; // TREE1SEQ: any half holds a live tree column
 
     // [INKB1] layer-major prompt (llama_memory_hybrid_iswa_context::ink_b1_*): the base keeps the B1 view (n_kv and the
     // SJ-KVaRN seal bookkeeping; the cells of later ubatches hold larger positions, which the causal rule hides), the
