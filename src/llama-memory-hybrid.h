@@ -116,8 +116,8 @@ public:
 private:
     const llama_hparams & hparams;
 
+    const std::unique_ptr<llama_memory_recurrent> mem_recr; // before mem_attn, which looks at the memory left on the card
     const std::unique_ptr<llama_kv_cache> mem_attn;
-    const std::unique_ptr<llama_memory_recurrent> mem_recr;
 };
 
 class llama_memory_hybrid_context : public llama_memory_context_i {

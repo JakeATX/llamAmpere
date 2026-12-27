@@ -466,6 +466,15 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         LLAMA_LOG_INFO("%s: SJ-KVaRN on the non-SWA layers only; SWA cache K/V type %s\n", __func__, ggml_type_name(type_k_swa));
     }
 
+    if (sj_kvarn.enabled() && offload && !sj_both && !mem_other) { // the window cache comes behind the base cache
+        const size_t cells = size_t(size_swa)*(unified ? 1 : n_seq_max);
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (hparams.has_kv(il) && filter_swa(il) && model.dev_layer(il)) {
+                sj_kvarn.beside[model.dev_layer(il)] += cells*(ggml_row_size(type_k_swa, hparams.n_embd_k_gqa(il)) + ggml_row_size(type_v_swa, hparams.n_embd_v_gqa(il)));
+            }
+        }
+    }
+
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, *hparams_base, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
