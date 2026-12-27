@@ -5437,8 +5437,8 @@ struct ggml_cuda_amp_hold_scope {
         for (int i = 0; limit > 0 && i < cgraph->n_nodes && !g_cuda_amp_held; ++i) {
             g_cuda_amp_held = cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i]->ne[2] > limit;
         }
-        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-        if (g_cuda_amp_held && !logged.test_and_set(std::memory_order_relaxed)) {
+        static std::atomic<int> logged{-1};
+        if (g_cuda_amp_held && ggml_log_once(logged)) { // also seen by the muted graphs of the memory fit
             GGML_LOG_WARN("[AMP_HOLD] graphs with experts and more than %d tokens keep the earlier launches (GGML_CUDA_AMP_MOE_ROWS)\n", (int) limit);
         }
     }
