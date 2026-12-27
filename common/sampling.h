@@ -196,6 +196,8 @@ struct common_sampler_pq_stats {
     size_t n_mb_weighted  = 0; // draft positions verified with the weighted mb-MTP rule (--spec-mb-kappa / --spec-mb-alpha)
     size_t n_mb_no_consec = 0; // draft positions forced exact by --spec-mb-no-consec right after a rescue
     size_t n_rbudget_pos  = 0; // draft positions verified with p/q under rbudget (LLAMA_Q4S_DQ)
+    size_t n_grammar_pos  = 0; // draft positions verified with p/q under a grammar (always exact, no mode bias)
+    size_t n_grammar_full = 0; // of those, positions that needed the full-vocab grammar pass
     double sum_p_d        = 0; // sum of p(draft[i]): the id-match acceptance probability
     double sum_min        = 0; // sum of sum_x min(p(x), q(x)): the p/q acceptance probability
 };
@@ -243,7 +245,8 @@ bool common_sampler_q4s_dq_enabled();
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
 // XTREE (common/spec-xtree.h): one tree column. x ~ p at logits row idx; with a drafted child d and its proposal q
 // (sorted by id, as the draft walk drew it) the exact p/q rule (common_sampler_verify_pq) picks the emitted token, else
-// x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row.
+// x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row (under a grammar:
+// before the grammar check, unless the row needed the full-vocab grammar pass).
 // Opt-in LLAMA_SPEC_XTREE_MB_STRICT (default 0 = exact): when mb_strict >= 1, applies strict mode-biased rescue
 // (p_candidate >= p_replacement, never EOG/stop; mode 1 = drawn + verified tree children in alt_children, mode 2 = drawn only).
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
