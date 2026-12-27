@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1119,6 +1120,76 @@ int ggml_cuda_linattn_inproj_optimize(
         return 0;
     }
     const int n = g->n_nodes;
+    // Protect ALL {gate, up, GLU} inputs (both gate and up, regardless of order) AND all GDN/shexp gate
+    // projections (ssm_beta -> SIGMOID, ssm_alpha -> ADD -> SOFT_PLUS, ffn_gate_shexp -> SIGMOID) so we
+    // never pull them away from fused GLU, GDN-gate, or GDN-side chains on non-Nano models.
+    std::vector<char> protected_node(n, 0);
+    {
+        std::unordered_map<const ggml_tensor *, int> node_idx;
+        node_idx.reserve((size_t) n);
+        for (int k = 0; k < n; ++k) {
+            node_idx[g->nodes[k]] = k;
+        }
+        auto trace_mm_source = [&](const ggml_tensor * t) -> int {
+            for (int hop = 0; hop < 3 && t != nullptr; ++hop) {
+                if (t->op == GGML_OP_MUL_MAT) {
+                    auto it = node_idx.find(t);
+                    return (it != node_idx.end()) ? it->second : -1;
+                }
+                if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+                        t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                    t = t->src[0];
+                    continue;
+                }
+                break;
+            }
+            return -1;
+        };
+        for (int k = 0; k < n; ++k) {
+            const ggml_tensor * t = g->nodes[k];
+            if (t == nullptr) {
+                continue;
+            }
+            if (t->op == GGML_OP_MUL_MAT) {
+                if (std::strncmp(t->name, "ssm_beta", 8) == 0 ||
+                        std::strncmp(t->name, "ssm_alpha", 9) == 0 ||
+                        std::strncmp(t->name, "ffn_gate_shexp", 14) == 0) {
+                    protected_node[k] = 1;
+                }
+                continue;
+            }
+            if (t->op == GGML_OP_GLU) {
+                for (int s = 0; s < 2; ++s) {
+                    const int mi = trace_mm_source(t->src[s]);
+                    if (mi >= 0) {
+                        protected_node[mi] = 1;
+                    }
+                }
+            } else if (t->op == GGML_OP_UNARY) {
+                const enum ggml_unary_op uop = ggml_get_unary_op(t);
+                if (uop == GGML_UNARY_OP_SIGMOID) {
+                    const int mi = trace_mm_source(t->src[0]);
+                    if (mi >= 0) {
+                        protected_node[mi] = 1;
+                    }
+                } else if (uop == GGML_UNARY_OP_SOFTPLUS) {
+                    const ggml_tensor * s0 = t->src[0];
+                    int mi = trace_mm_source(s0);
+                    if (mi >= 0) {
+                        protected_node[mi] = 1;
+                    } else if (s0 != nullptr && s0->op == GGML_OP_ADD) {
+                        for (int s = 0; s < 2; ++s) {
+                            const int ami = trace_mm_source(s0->src[s]);
+                            if (ami >= 0) {
+                                protected_node[ami] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::vector<char> taken(n, 0);
     std::vector<ggml_tensor *> order;
     order.reserve(n);
@@ -1130,7 +1201,8 @@ int ggml_cuda_linattn_inproj_optimize(
         }
         ggml_tensor * a = g->nodes[i];
         order.push_back(a);
-        if (!linattn_node_eligible_structural(a) || (is_barrier != nullptr && is_barrier(a, barrier_ud))) {
+        if (protected_node[i] || !linattn_node_eligible_structural(a) ||
+                (is_barrier != nullptr && is_barrier(a, barrier_ud))) {
             continue;
         }
         // Only anchor groups on a quantized projection (never group pure F32/BF16 pairs like router+latent_down).
@@ -1168,7 +1240,7 @@ int ggml_cuda_linattn_inproj_optimize(
             if (k->op == GGML_OP_GLU && (k->src[0] == a || k->src[1] == a)) {
                 break;
             }
-            if (linattn_node_eligible_structural(k) && k->src[1] == act && k->src[0]->ne[0] == K) {
+            if (!protected_node[j] && linattn_node_eligible_structural(k) && k->src[1] == act && k->src[0]->ne[0] == K) {
                 const ggml_type kt = k->src[0]->type;
                 bool ok_type = (kt == group_qtype || linattn_type_is_dense(kt));
                 if (!ok_type && group_qtype != GGML_TYPE_AI65NL && kt != GGML_TYPE_AI65NL) {
@@ -1229,7 +1301,8 @@ bool ggml_cuda_linattn_inproj_launch(
     (void) ctx; (void) dsts; (void) n_proj;
     return false;
 #else
-    if (!ggml_cuda_linattn_fuse6_enabled() || dsts == nullptr || n_proj < 2 || n_proj > LINATTN_MAX_PROJS) {
+    if (!ggml_cuda_linattn_fuse6_enabled() || dsts == nullptr || n_proj < 2 || n_proj > LINATTN_MAX_PROJS ||
+            dsts[0] == nullptr || dsts[0]->src[1] == nullptr) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -1312,6 +1385,24 @@ bool ggml_cuda_linattn_inproj_launch(
     }
     if (n_quant == 0 || qtype == GGML_TYPE_COUNT) {
         return false;
+    }
+    // Strict pairwise byte-range non-overlap: no output may alias x or another output in the fused launch.
+    auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+        const uintptr_t a1 = a0 + ggml_nbytes(a);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+        const uintptr_t b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    for (int j = 0; j < n_proj; ++j) {
+        if (ranges_overlap(dsts[j], x)) {
+            return false;
+        }
+        for (int k = j + 1; k < n_proj; ++k) {
+            if (ranges_overlap(dsts[j], dsts[k])) {
+                return false;
+            }
+        }
     }
 
     // Path 2: AI65NL + dense (BF16/F16/F32) mixed group (e.g. Mistral 5 Nano Q/K/V/Gate + Beta/Decay).
@@ -1488,6 +1579,9 @@ int ggml_cuda_try_linattn_inproj_fused(
     int n = 1;
     int n_dense = 0;
     while (node_idx + n < cgraph->n_nodes && n < LINATTN_MAX_PROJS) {
+        if (linattn_is_glu_pair_start(cgraph, node_idx + n, nullptr)) {
+            break;
+        }
         ggml_tensor * b = cgraph->nodes[node_idx + n];
         if ((b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
                 !linattn_node_eligible_structural(b) ||

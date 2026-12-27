@@ -281,7 +281,7 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
     ggml_set_name(s_init, "streams_init");
 
     struct layer_w {
-        ggml_tensor * hc_ar, * hc_am, * hc_aw, * hc_fr, * hc_fm, * hc_fw, * hc_mr;
+        ggml_tensor * hc_ar, * hc_am, * hc_aw, * hc_fr, * hc_fm, * hc_fw, * hc_mr, * norm_w;
         ggml_tensor * wq, * wk, * wv, * wg, * wb, * wa, * wconv, * rstate, * wo;
         ggml_tensor * wgate, * wldn, * wlup, * wup_e, * wdn_e, * wup_s, * wdn_s;
     };
@@ -295,6 +295,7 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
         l.hc_fm = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, N_STR, N_STR);
         l.hc_fw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, N_STR);
         l.hc_mr = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, N_STR);
+        l.norm_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, E);
 
         l.wq     = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, E, E);
         l.wk     = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, E, E);
@@ -330,7 +331,7 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
         uint32_t s = 100u + (uint32_t) il * 50u;
         init_t(l.hc_ar, s +  1, 0.3f); init_t(l.hc_am, s +  2, 0.3f); init_t(l.hc_aw, s +  3, 0.3f);
         init_t(l.hc_fr, s +  4, 0.3f); init_t(l.hc_fm, s +  5, 0.3f); init_t(l.hc_fw, s +  6, 0.3f);
-        init_t(l.hc_mr, s +  7, 0.3f);
+        init_t(l.hc_mr, s +  7, 0.3f); init_t(l.norm_w, s + 8, 0.5f);
         init_t(l.wq,    s + 10, 0.1f); init_t(l.wk,    s + 11, 0.1f); init_t(l.wv,    s + 12, 0.1f);
         init_t(l.wg,    s + 13, 0.1f); init_t(l.wb,    s + 14, 0.1f); init_t(l.wa,    s + 15, 0.1f);
         init_t(l.wconv, s + 16, 0.1f); init_t(l.rstate,s + 17, 0.1f); init_t(l.wo,    s + 18, 0.1f);
@@ -343,12 +344,13 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
     ggml_context * gctx = ggml_init(gp);
     ggml_cgraph * gf = ggml_new_graph_custom(gctx, 2048, false);
 
-    ggml_tensor * streams = s_init;
+    ggml_tensor * streams = ggml_scale(gctx, s_init, 1.0f); // emulate tok_embd -> hc_init graph node before layer 0
     for (int il = 0; il < NLAYERS; ++il) {
         const auto & l = lw[il];
         auto hc_read = [&](ggml_tensor * rw) {
             ggml_tensor * sm = ggml_mul_mat(gctx, rw, streams);
-            return ggml_rms_norm(gctx, ggml_reshape_2d(gctx, sm, E, T), 1e-5f);
+            ggml_tensor * rn = ggml_rms_norm(gctx, ggml_reshape_2d(gctx, sm, E, T), 1e-5f);
+            return ggml_mul(gctx, rn, l.norm_w);
         };
         auto hc_write = [&](ggml_tensor * mix, ggml_tensor * ww, ggml_tensor * u) {
             ggml_tensor * w = ggml_reshape_2d(gctx, ww, 1, N_STR);
@@ -432,7 +434,19 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
         auto fn = (get_runs_fn) ggml_backend_reg_get_proc_address(ggml_backend_cuda_reg(), "ggml_backend_cuda_aux_stream_get_last_runs");
         if (fn != nullptr) {
             const size_t n_runs = fn();
-            std::printf("[INFO] shortcut-MoE aux-stream runs engaged = %zu (expected %d)\n", n_runs, NLAYERS);
+            const char * cap_env = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
+            const bool capped_small = (cap_env != nullptr && cap_env[0] != '\0' && std::atoi(cap_env) > 0 && std::atoi(cap_env) <= 12288);
+            const char * ov_env = std::getenv("GGML_CUDA_SHORTCUT_MIXER_OVERLAP");
+            const bool ov_off = (ov_env != nullptr && std::strcmp(ov_env, "0") == 0);
+            const char * hc_env = std::getenv("GGML_CUDA_NANO_HC_FUSE");
+            const bool hc_off = (hc_env != nullptr && std::strcmp(hc_env, "0") == 0);
+            const size_t expected = (capped_small || ov_off || hc_off) ? 0u : (size_t) NLAYERS;
+            std::printf("[INFO] shortcut-MoE aux-stream runs engaged = %zu (expected %zu)\n", n_runs, expected);
+            if (n_runs != expected) {
+                std::fprintf(stderr, "FAIL shortcut_moe: expected %zu aux-stream runs, got %zu (T=%lld)\n",
+                             expected, n_runs, (long long) T);
+                std::exit(1);
+            }
         }
     }
 
@@ -450,6 +464,10 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
 
 int main(int argc, char ** argv) {
     const bool bench = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
+#if !defined(_WIN32)
+    // Enable 3-stream HC fusion by default in standalone unit test so Stream-1 capture safety engages on synthetic HC graph.
+    setenv("GGML_CUDA_NANO_HC_FUSE", "1", 0);
+#endif
 
     ggml_backend_t cuda = ggml_backend_cuda_init(0);
     if (cuda == nullptr) {
