@@ -1017,6 +1017,8 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    bool    mmproj_reuse      = false;          // decode a picture that an earlier request had only if it has to be encoded
+    int32_t mmproj_cache_mib  = 0;              // host memory for encoder outputs kept between requests, 0 = off
 
     // for video input
     float       video_fps                   = 4.0f;

@@ -4155,6 +4155,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_BATCH_MAX_TOKENS"));
     add_opt(common_arg(
+        {"--mmproj-reuse"},
+        {"--no-mmproj-reuse"},
+        string_format("a picture that an earlier request had is not decoded and resized again to count its tokens, only if it has "
+                      "to be encoded (default: %s)", params.mmproj_reuse ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_reuse = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MMPROJ_REUSE"));
+    add_opt(common_arg(
+        {"--mmproj-cache-mib"}, "N",
+        string_format("host memory in MiB for encoder outputs of pictures, so that a picture that has to be read again (edited "
+                      "message, other slot) is not encoded again; 0 = off (default: %d)", params.mmproj_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--mmproj-cache-mib must be 0 or more");
+            }
+            params.mmproj_cache_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MMPROJ_CACHE_MIB"));
+    add_opt(common_arg(
         {"--video-fps"}, "N",
         string_format("target video frame rate (default: %.1f)", params.video_fps),
         [](common_params & params, const std::string & value) {

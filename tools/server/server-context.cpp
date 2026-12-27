@@ -3574,7 +3574,8 @@ static bool build_mtmd_batch(const server_slot & slot, mtmd::batch_ptr & mbatch,
         if (next_chunk == nullptr) {
             break;
         }
-        res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
+        // a chunk whose encoder output is kept is served on its own, see encode_mtmd_chunk_swapped()
+        res = mtmd_media_cache_has(batch_ctx, next_chunk->get()) ? 2 : mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
         if (res != 0) {
             has_more_media = true;
             SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
@@ -3630,6 +3631,15 @@ static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr &
         ~borrowed_ctx() noexcept { give_back(false, false); }
     } gpu;
 
+    // the encoder output of this chunk may still be there from an earlier request
+    if (mtmd_media_cache_has(slot.mctx, slot.task->tokens.find_chunk(idx).get())) {
+        mbatch.reset(mtmd_batch_init(slot.mctx));
+        if (mtmd_batch_add_chunk(mbatch.get(), slot.task->tokens.find_chunk(idx).get()) == 0 && mtmd_batch_load_cached(mbatch.get())) {
+            SLT_TRC(slot, "encoder output of the media chunk at idx = %zu taken from the media cache\n", idx);
+            return 0;
+        }
+    }
+
     const bool has_more_media = build_mtmd_batch(slot, mbatch, idx, slot.mctx);
 
     if (swap != nullptr && swap->acquire && swap->release) {
@@ -3657,6 +3667,7 @@ static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr &
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
     }
+    mtmd_batch_store_cached(mbatch.get());
 
     return 0;
 }
@@ -6037,6 +6048,7 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            mtmd_set_media_cache(mctx, params_base.mmproj_reuse, (size_t) params_base.mmproj_cache_mib << 20);
             if (mmproj_on_demand_strict) {
                 SRV_INF("%s", "[VISOD] --mmproj-on-demand: the GPU projector loads for each image encode and is freed right after "
                         "(never kept resident, 0 B idle vision VRAM)\n");
