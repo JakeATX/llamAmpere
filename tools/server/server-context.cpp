@@ -3333,6 +3333,9 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+            if (stats.n_draft_rounds_id > 0) {
+                SLT_INF(*this, "%" PRIu64 " of %d draft rounds compared token ids only (grammar or thinking budget)\n", stats.n_draft_rounds_id, n_draft_verif_steps);
+            }
             if (spec_tree_rounds > 0 || spec_leaf_nonfinite > 0) {
                 SLT_INF(*this, "tree verify: %" PRIu64 " / %d rounds with extra paths, %" PRIu64 " extended, %" PRIu64 " tokens from extra paths%s\n",
                         spec_tree_rounds, n_draft_verif_steps, spec_tree_won, spec_tree_tokens,
@@ -17291,6 +17294,10 @@ private:
                         leaf_nf_row = spec_i_batch[accepted.size() - 1];
                         leaf_nf_arm = true;
                     }
+                }
+                if (!slot.spec_is_replay && !replayed_verify && synth_probs.empty() && !slot.spec_draft_q.empty() &&
+                        slot.task->params.sampling.temp > 0.0f && !common_sampler_pq_supported(slot.smpl.get())) {
+                    slot.stats.n_draft_rounds_id += 1;
                 }
                 if (FILE * tl = server_spec_toklog(); tl && !slot.spec_is_replay && !replayed_verify) {
                     const char path = !synth_probs.empty() ? 's' : (!slot.spec_draft_q.empty() && common_sampler_pq_supported(slot.smpl.get()) ? 'p' : 'i');

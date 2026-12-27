@@ -179,6 +179,11 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (n_draft_rounds_id > 0) { // rounds without the exact check of the draft's probabilities: a grammar (tools, JSON schema) or a thinking budget
+        base["draft_rounds"]    = n_draft_verif_steps;
+        base["draft_rounds_id"] = n_draft_rounds_id;
+    }
+
     if (receipt) { // request asked for "receipt": true; the default timings JSON is unchanged
         base["receipt"] = {
             {"token_hash",  string_format("%016llx", (unsigned long long) receipt_hash)},

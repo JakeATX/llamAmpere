@@ -448,6 +448,7 @@ struct server_slot_stats {
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+    uint64_t n_draft_rounds_id   = 0; // of them compared token ids only, although the draft had its probabilities and the reply is sampled
 
     // --spec-grammar-forced
     uint64_t n_grammar_cut    = 0; // draft tokens cut because the grammar rejects them
