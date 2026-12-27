@@ -276,6 +276,7 @@ llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
 llama_build_and_test(test-kv-dryrun-purge.cpp) # INKKV shared SWA staging: the prepare() dry run restores purged cells (pure, no model)
+llama_build_and_test(test-kv-cells-count.cpp) # llama_kv_cells::seq_n_cells(seq, p_min) counts from the nearer end (pure, no model)
 # prompt-cache state round trip over every KV / drafter / recurrent-state type (needs an MTP model: -m)
 llama_build(test-prompt-cache-types.cpp)
 

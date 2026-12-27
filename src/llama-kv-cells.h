@@ -23,6 +23,27 @@
 #    include <intrin.h>
 #endif
 
+// elements of the ordered container `s` from `lb` (an iterator into `s`) to its end, i.e. std::distance(lb, s.end()).
+// std::distance walks a std::set one node at a time; this walks from both ends at once and stops at the first that
+// reaches `lb`, so the cost is the shorter side, not the side above `lb`.
+template <typename S>
+static inline size_t llama_set_count_from(const S & s, typename S::const_iterator lb) {
+    auto   lo   = s.begin();
+    auto   hi   = s.end();
+    size_t n_lo = 0;
+    size_t n_hi = 0;
+    while (true) {
+        if (lo == lb) {
+            return s.size() - n_lo;
+        }
+        if (hi == lb) {
+            return n_hi;
+        }
+        ++lo; ++n_lo;
+        --hi; ++n_hi;
+    }
+}
+
 // index of the lowest set bit, x != 0
 static inline int ctz64(uint64_t x) {
 #if defined(_MSC_VER)
@@ -487,8 +508,9 @@ public:
         assert(seq_id < LLAMA_MAX_SEQ);
 
         const auto & sp = seq_pos[seq_id];
-
-        return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+        // a sliding-window cache calls this with p_min = pos - n_swa + 1 for every ubatch: the whole window is above
+        // p_min, only the sinks and a few cells not yet reused are below it
+        return (uint32_t) llama_set_count_from(sp, sp.lower_bound({ p_min, 0 }));
     }
 
     // get the lists of the cells that contain any of the sequences of each slice, in cell order
