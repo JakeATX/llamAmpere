@@ -22676,6 +22676,80 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
     return 2;
 }
 
+// One matrix with the gate's rows in front of the up rows (merged experts, some dense layers), then the GLU of the two halves of its product: the launch of a
+// gate and an up matrix, on the halves. GGML_CUDA_AMP_HALVES=1, default 0. Returns the nodes to skip after i.
+static int ggml_cuda_try_fuse_amp_halves(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_HALVES"); // off until measured
+        return e && atoi(e) != 0 && !ggml_defaults_legacy();
+    }();
+    const ggml_tensor * mm = cgraph->nodes[i];
+    const bool experts = mm->op == GGML_OP_MUL_MAT_ID;
+    if (!on || (!experts && mm->op != GGML_OP_MUL_MAT) || !ctx.stream_context().concurrent_events.empty() || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
+            mm->view_src || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || mm->ne[3] != 1 || (experts ? mm->ne[2] > GGML_CUDA_AMP_ME_TOKENS : mm->ne[1] != 1 || mm->ne[2] != 1) ||
+            (!experts && (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE))) {
+        return 0;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const int64_t F = w->ne[1]/2;
+    if (w->ne[1] % 2 != 0 || F == 0 || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) || ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !ggml_cuda_amp_plain_weight(w) || ggml_cuda_amp_keeps_q8a16(w) || (experts && ggml_cuda_moe_cache_device_supports(mm, ctx.device))) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && j <= i + 3 && cgraph->nodes[j]->op == GGML_OP_VIEW) {
+        ++j;
+    }
+    ggml_tensor * glu = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    if (!glu || glu->op != GGML_OP_GLU || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || glu->ne[0] != F || glu->ne[1] != mm->ne[1] || glu->ne[2] != mm->ne[2] || glu->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * g = glu->src[0];
+    const ggml_tensor * u = glu->src[1];
+    bool swapped = ggml_get_op_params_i32(glu, 1) != 0;
+    if (u == nullptr) {
+        if (g != mm || j != i + 1 || !ggml_node_has_n_uses(cgraph, i, 1)) {
+            return 0;
+        }
+    } else {
+        const auto half = [&](const ggml_tensor * v) { // -1: not one of them
+            return v->op == GGML_OP_VIEW && v->view_src == mm && v->type == GGML_TYPE_F32 && ggml_are_same_shape(v, glu) && v->nb[1] == mm->nb[1] && v->nb[2] == mm->nb[2] &&
+                !(v->flags & GGML_TENSOR_FLAG_OUTPUT) && ((const char *) v->data - (const char *) mm->data) % (F*sizeof(float)) == 0 ? (int) (((const char *) v->data - (const char *) mm->data)/(F*sizeof(float))) : -1;
+        };
+        // both views are the nodes between, and nobody else reads them or the product
+        if (swapped || j != i + 3 || !((cgraph->nodes[i + 1] == g && cgraph->nodes[i + 2] == u) || (cgraph->nodes[i + 1] == u && cgraph->nodes[i + 2] == g)) ||
+                half(g) < 0 || half(u) < 0 || half(g) + half(u) != 1 || !ggml_node_has_n_uses(cgraph, i, 2) || ggml_node_get_use_count(cgraph, i + 1) != 1 || ggml_node_get_use_count(cgraph, i + 2) != 1) {
+            return 0;
+        }
+        swapped = half(g) == 1;
+    }
+    if ((experts && ink_overlap(glu, mm->src[2])) || ink_overlap(glu, w)) { // the activation is quantized before
+        return 0;
+    }
+    ggml_tensor h[2] = { *w, *w }; // gate, up
+    for (int k = 0; k < 2; ++k) {
+        h[k].ne[1] = F;
+        h[k].data  = (char *) w->data + ((k == 1) != swapped ? F*w->nb[1] : 0);
+        if (!experts) {
+            h[k].nb[2] = h[k].nb[3] = F*w->nb[1];
+        }
+    }
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.gate      = &h[0];
+    fusion.glu_op    = ggml_get_glu_op(glu);
+    fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
+    if (!(experts ? ggml_cuda_amp_me_try(ctx, &h[1], mm->src[1], mm->src[2], glu, &fusion) : ggml_cuda_amp_mv_try(ctx, &h[1], mm->src[1], glu, &fusion))) {
+        return 0;
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_HALVES] gate, up and GLU of one matrix in one launch (first: %s, %s, K %lld, 2 x %lld rows); GGML_CUDA_AMP_HALVES=0 turns it off\n", w->name, ggml_type_name(w->type),
+                (long long) w->ne[0], (long long) F);
+    }
+    ctx.fusion_stats.mul_mat_glu++;
+    return j - i;
+}
+
 // The amp-mv or amp-mt product among the next nodes that reads what node i leaves, with nothing but reshapes in between: x is its activation, fmt the
 // 8-bit form it wants. The launch of node i may write that as well
 static bool ggml_cuda_amp_attn_reader(ggml_backend_cuda_context & ctx, const ggml_cgraph * lg, const int i, const int look_skip_begin, const int look_skip_end,
@@ -24417,6 +24491,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n_skip > 0) {
             return n_skip;
         }
+        const int n_half = ggml_cuda_try_fuse_amp_halves(*cuda_ctx, cgraph, i);
+        if (n_half > 0) {
+            return n_half;
+        }
     }
 
     // Native safetensors EXL3: whole MoE layer fusion at decode (up, gate, swiglu, down, weighted expert reduction + optional shared expert).
@@ -25265,6 +25343,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_glu = ggml_cuda_try_fuse_amp_glu(*cuda_ctx, cgraph, i);
         if (n_glu > 0) {
             return n_glu;
+        }
+        const int n_half = ggml_cuda_try_fuse_amp_halves(*cuda_ctx, cgraph, i);
+        if (n_half > 0) {
+            return n_half;
         }
         const int n_mt_glu = ggml_cuda_try_fuse_amp_mt_glu(*cuda_ctx, cgraph, i);
         if (n_mt_glu > 0) {

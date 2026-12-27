@@ -1,5 +1,6 @@
 // See amp-mv.cuh.
 #include "amp-mv-kernel.cuh"
+#include "amp-n32-types.cuh"
 #include "ggml-defaults.h"
 #include "mmvq.cuh"
 
@@ -17,6 +18,34 @@ bool ggml_cuda_amp_mv_on(int device) {
         return false;
     }
     return mode > 0 || (cc >= 800 && cc < 890);
+}
+
+bool ggml_cuda_amp_n32_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_N32"); // off until measured
+        return e && *e ? atoi(e) != 0 && !ggml_defaults_legacy() : false;
+    }();
+    return on;
+}
+
+void ggml_cuda_amp_n32_log(const ggml_type type, const int64_t K, const char * what) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (ggml_cuda_amp_n32_on() && (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || (type == GGML_TYPE_Q4_0 && K % 256 != 0)) &&
+            !logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_N32] one-launch %s of blocks of 32 values (first: %s, K %lld); GGML_CUDA_AMP_N32=0 turns them off\n", what, ggml_type_name(type), (long long) K);
+    }
+}
+
+int64_t ggml_cuda_amp_mv_unit(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q8_0: return 32;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1: return ggml_cuda_amp_n32_on() ? 32 : 256;
+        default:             return 256;
+    }
 }
 
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type, int64_t K) {
@@ -42,7 +71,10 @@ ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type, int64_t K) {
         case GGML_TYPE_Q8_0: return K % 256 == 0 ? GGML_CUDA_AMP_FMT_B34 : GGML_CUDA_AMP_FMT_B32;
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4: return GGML_CUDA_AMP_FMT_IQ32;
-        case GGML_TYPE_Q4_0: return GGML_CUDA_AMP_FMT_N18_LH;
+        case GGML_TYPE_Q4_0: return K % 256 == 0 || !ggml_cuda_amp_n32_on() ? GGML_CUDA_AMP_FMT_N18_LH : GGML_CUDA_AMP_FMT_B32;
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1: return ggml_cuda_amp_n32_on() ? GGML_CUDA_AMP_FMT_B32 : GGML_CUDA_AMP_FMT_NONE;
         case GGML_TYPE_IQ4_NL: return GGML_CUDA_AMP_FMT_N18_IL;
         default:             return GGML_CUDA_AMP_FMT_NONE;
     }
@@ -68,9 +100,9 @@ bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         return false;
     }
     // weight rows on 16 bytes (Q4_K, Q5_K) or 8 bytes, 4 for Q2_K; Q3_K, Q6_K, the codebook types and Q8_0 rows of any length take any row, MXFP4 any byte
-    const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q3_K || ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) == GGML_CUDA_AMP_FMT_B32 ? 2 : w->type == GGML_TYPE_Q2_K ? 4 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
+    const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q5_1 ? 8 : w->type == GGML_TYPE_Q4_1 ? 4 : w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q3_K || ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) == GGML_CUDA_AMP_FMT_B32 ? 2 : w->type == GGML_TYPE_Q2_K ? 4 : w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ? 16 : 8;
     return x->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
-        w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_Q8_0 ? 32 : 256) == 0 && w->ne[0] <= (1 << 20) &&
+        w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % ggml_cuda_amp_mv_unit(w->type) == 0 && w->ne[0] <= (1 << 20) &&
         w->ne[1] > 0 && w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 &&
         (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
 }
@@ -109,7 +141,7 @@ template <typename C>
 static void amp_mv_launch(amp_mv_args & a, const char * act, const int64_t K, const size_t row_bytes, const ggml_glu_op glu_op,
                           const float glu_limit, cudaStream_t stream) {
     constexpr int  P  = amp_mv_warps<C>();
-    constexpr bool cb = C::fmt == GGML_CUDA_AMP_FMT_B32 && C::type != GGML_TYPE_Q8_0; // codebook types: four rows, or two with their gate rows, share one copy of the table
+    constexpr bool cb = C::fmt == GGML_CUDA_AMP_FMT_B32 && C::qk == 256; // codebook types: four rows, or two with their gate rows, share one copy of the table
     // plain products: two rows per block pay up to about 8K columns; longer rows are limited by the reads alone (RTX 3090, 300 W, under load)
     static const bool pair_on = [] {
         const char * e = getenv("GGML_CUDA_AMP_MV_PAIR");
@@ -194,10 +226,20 @@ static void amp_mv_launch_type(const ggml_type type, amp_mv_args & a, const char
             }
             break;
         case GGML_TYPE_MXFP4: amp_mv_launch<amp_mxfp4>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
-        case GGML_TYPE_Q4_0: amp_mv_launch<amp_q4_0>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        case GGML_TYPE_Q4_0:
+            if (K % 256 == 0) {
+                amp_mv_launch<amp_q4_0>(a, act, K, row_bytes, glu_op, glu_limit, stream);
+            } else {
+                amp_mv_launch<amp_q4_0u>(a, act, K, row_bytes, glu_op, glu_limit, stream);
+            }
+            break;
+#define AMP_MV_CASE(T, C) case T: amp_mv_launch<C>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
+        AMP_N32_TYPES(AMP_MV_CASE)
+#undef AMP_MV_CASE
         case GGML_TYPE_IQ4_NL: amp_mv_launch<amp_iq4_nl>(a, act, K, row_bytes, glu_op, glu_limit, stream); break;
         default: GGML_ABORT("amp-mv: unsupported weight type");
     }
+    ggml_cuda_amp_n32_log(type, K, "mat-vecs");
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_MV] wide-load one-column mat-vecs (first: %s, K %lld, %d matrices); GGML_CUDA_AMP_MV=0 turns them off\n",

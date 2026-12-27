@@ -1,6 +1,7 @@
 // See amp-me.cuh.
 #include "amp-me.cuh"
 #include "amp-me-kernel.cuh"
+#include "amp-n32-types.cuh"
 #include "ggml-defaults.h"
 #include "mmvq.cuh"
 
@@ -25,13 +26,23 @@ bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4: break;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+            if (!ggml_cuda_amp_n32_on()) {
+                return false;
+            }
+            break;
         default:              return false;
     }
-    const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q6_K ? 2 : w->type == GGML_TYPE_Q8_0 ? 8 : 16;
+    const bool   n32   = ggml_cuda_amp_n32_on(); // also rows of any number of 32 values
+    const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q5_0 || (n32 && w->ne[0] % 256 != 0 && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0)) ? 2 :
+        w->type == GGML_TYPE_Q4_1 ? 4 : w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q5_1 ? 8 : 16;
     return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
         ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[1] <= GGML_CUDA_AMP_ME_TOKENS && ids->ne[2] == 1 && ids->ne[3] == 1 &&
         (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
-        w->ne[0] % (w->type == GGML_TYPE_MXFP4 ? 32 : 256) == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
+        w->ne[0] % (w->type == GGML_TYPE_Q8_0 && !n32 ? 256 : ggml_cuda_amp_mv_unit(w->type)) == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
         w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
 }
 
@@ -141,10 +152,15 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         case GGML_TYPE_Q4_K: amp_me_launch<amp_q4_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
         case GGML_TYPE_Q5_K: amp_me_launch<amp_q5_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
         case GGML_TYPE_Q6_K: amp_me_launch<amp_q6_k>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
-        case GGML_TYPE_Q8_0: amp_me_launch<amp_q8_0>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        case GGML_TYPE_Q8_0: src0->ne[0] % 256 == 0 ? amp_me_launch<amp_q8_0>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()) : amp_me_launch<amp_q8_0u>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        case GGML_TYPE_Q4_0: src0->ne[0] % 256 == 0 ? amp_me_launch<amp_q4_0>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()) : amp_me_launch<amp_q4_0u>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+#define AMP_ME_CASE(T, C) case T: amp_me_launch<C>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
+        AMP_N32_TYPES(AMP_ME_CASE)
+#undef AMP_ME_CASE
         case GGML_TYPE_MXFP4: amp_me_launch<amp_mxfp4>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
         default: GGML_ABORT("amp-me: unsupported weight type");
     }
+    ggml_cuda_amp_n32_log(src0->type, src0->ne[0], "products of the selected experts");
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         amp_me_log(src0, ids, "mat-vecs");
@@ -174,10 +190,15 @@ bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor
         case GGML_TYPE_Q4_K: amp_me_launch_sum<amp_q4_k>(a, ids->ne[1], ctx.stream()); break;
         case GGML_TYPE_Q5_K: amp_me_launch_sum<amp_q5_k>(a, ids->ne[1], ctx.stream()); break;
         case GGML_TYPE_Q6_K: amp_me_launch_sum<amp_q6_k>(a, ids->ne[1], ctx.stream()); break;
-        case GGML_TYPE_Q8_0: amp_me_launch_sum<amp_q8_0>(a, ids->ne[1], ctx.stream()); break;
+        case GGML_TYPE_Q8_0: src0->ne[0] % 256 == 0 ? amp_me_launch_sum<amp_q8_0>(a, ids->ne[1], ctx.stream()) : amp_me_launch_sum<amp_q8_0u>(a, ids->ne[1], ctx.stream()); break;
+        case GGML_TYPE_Q4_0: src0->ne[0] % 256 == 0 ? amp_me_launch_sum<amp_q4_0>(a, ids->ne[1], ctx.stream()) : amp_me_launch_sum<amp_q4_0u>(a, ids->ne[1], ctx.stream()); break;
+#define AMP_ME_CASE(T, C) case T: amp_me_launch_sum<C>(a, ids->ne[1], ctx.stream()); break;
+        AMP_N32_TYPES(AMP_ME_CASE)
+#undef AMP_ME_CASE
         case GGML_TYPE_MXFP4: amp_me_launch_sum<amp_mxfp4>(a, ids->ne[1], ctx.stream()); break;
         default: GGML_ABORT("amp-me: unsupported weight type");
     }
+    ggml_cuda_amp_n32_log(src0->type, src0->ne[0], "products of the selected experts");
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         amp_me_log(src0, ids, "down projection and weighted sum");

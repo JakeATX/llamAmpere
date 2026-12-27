@@ -42,6 +42,9 @@ enum ggml_cuda_amp_fmt {
 bool              ggml_cuda_amp_mv_on(int device);
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type, int64_t K);
 size_t            ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K);
+int64_t           ggml_cuda_amp_mv_unit(ggml_type type); // the row lengths of this weight type are a multiple of
+bool              ggml_cuda_amp_n32_on(); // Q4_1, Q5_0, Q5_1, and Q4_0 and Q8_0 rows of any number of 32 values (amp-n32-types.cuh): GGML_CUDA_AMP_N32=1, default 0
+void              ggml_cuda_amp_n32_log(ggml_type type, int64_t K, const char * what); // once
 
 // amp-act.cu: quantize n consecutive F32 rows, one activation of amp_act_bytes(fmt, K) per row; with norm: dst = x * rsqrt(mean(x^2) + eps) * mul
 // is computed, stored and quantized in the same launch (fmt NONE: norm only)

@@ -2,6 +2,7 @@
 // cache, F16 or, with its 128-point rotation in between, SJ-KVaRN rows in F16 or Q8_0. A block computes the two rows of a rotated pair, P warps share them. The angles are those of rope.cu (rope_norm /
 // rope_neox with n_dims = head size), same expressions, same bits.
 #include "amp-iq-types.cuh"
+#include "amp-n32-types.cuh"
 #include "amp-rot.cuh"
 
 #include <algorithm>
@@ -515,7 +516,16 @@ void ggml_cuda_amp_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, c
                 break;
             case GGML_TYPE_MXFP4: amp_qkv_launch<amp_mxfp4>(a, ac, K, rb, ctx.stream()); break;
             case GGML_TYPE_IQ4_XS: amp_qkv_launch<amp_iq4_xs>(a, ac, K, rb, ctx.stream()); break;
-            case GGML_TYPE_Q4_0: amp_qkv_launch<amp_q4_0>(a, ac, K, rb, ctx.stream()); break;
+            case GGML_TYPE_Q4_0:
+                if (K % 256 == 0) {
+                    amp_qkv_launch<amp_q4_0>(a, ac, K, rb, ctx.stream());
+                } else {
+                    amp_qkv_launch<amp_q4_0u>(a, ac, K, rb, ctx.stream());
+                }
+                break;
+#define AMP_QKV_CASE(T, C) case T: amp_qkv_launch<C>(a, ac, K, rb, ctx.stream()); break;
+            AMP_N32_TYPES(AMP_QKV_CASE)
+#undef AMP_QKV_CASE
             case GGML_TYPE_IQ4_NL: amp_qkv_launch<amp_iq4_nl>(a, ac, K, rb, ctx.stream()); break;
             default: GGML_ABORT("amp-qkv: unsupported weight type");
         }
