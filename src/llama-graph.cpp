@@ -1532,6 +1532,8 @@ llm_graph_input_attn_kv::llm_graph_input_attn_kv(
         const llama_cparams & cparams,
         const llama_kv_cache_context * mctx) :
     built_kv_tier_stage3(mctx ? mctx->kv_tier_stage3_hybrid() : false),
+    built_kv_tier_overflow(mctx && mctx->kv_tier_stage3_hybrid() &&
+            (int64_t) mctx->get_n_kv() > mctx->kv_tier_resident_cells()),
     hparams(hparams),
     cparams(cparams),
     mctx(mctx) {
@@ -1549,6 +1551,8 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
     res &= tree1seq_live == mctx->tree1seq_live(&params.ubatch);
     res &= built_kv_tier_stage3 == mctx->kv_tier_stage3_hybrid();
+    res &= built_kv_tier_overflow == (mctx->kv_tier_stage3_hybrid() &&
+            (int64_t) mctx->get_n_kv() > mctx->kv_tier_resident_cells());
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     if (skip_kq_mask) {
@@ -9387,7 +9391,11 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * sq,
                 int   il,
-                int   pct) const {
+                int   pct,
+        int32_t     * out_target_ku) const {
+    if (out_target_ku) {
+        *out_target_ku = 0;
+    }
     const auto & cfg = llama_lsa_cfg();
     const auto * mctx_cur = inp->mctx;
     ggml_tensor * kq_mask = inp->lsa_kq_mask ? inp->lsa_kq_mask : inp->lsa_sub_mask ? inp->lsa_sub_mask : inp->self_attn_mask.raw;
@@ -9479,6 +9487,31 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
         sqs = ggml_cast(ctx0, sqs, GGML_TYPE_F32);
     }
     ggml_tensor * ss = ggml_mul_mat(ctx0, PT, ggml_mul_mat(ctx0, wq, sqs)); // [n_kv, T]
+    // Continuous strip-score fast path (Dynamic Tiered KV Stage 3): skips block_select + gated_ext + force
+    // on the main compute stream and lets pf_stream's dual-histogram selector pick top-K cold misses.
+    static const int j3_mode_env = [] {
+        const char * v = getenv("LLAMA_LSA_J3_MODE");
+        return (v && *v) ? atoi(v) : 0;
+    }();
+    static const int j3_score_pct = [] {
+        const char * v = getenv("LLAMA_LSA_J3_SCORE_PCT");
+        const int p = (v && *v) ? atoi(v) : 95;
+        return std::max(10, std::min(150, p));
+    }();
+    if (out_target_ku != nullptr && mctx_cur->kv_tier_stage3_hybrid() && (j3_mode_env == 2 || j3_mode_env == 3)) {
+        ggml_tensor * mk_f32 = mk2->type == GGML_TYPE_F32 ? mk2 : ggml_cast(ctx0, mk2, GGML_TYPE_F32);
+        ggml_tensor * ssm    = ggml_add(ctx0, ss, mk_f32);
+        ggml_tensor * sp_sc  = ggml_pool_1d(ctx0, ssm, GGML_OP_POOL_MAX, (int) F, (int) F, 0); // [nu, T]
+        if (T > 1) {
+            ggml_tensor * st = ggml_cont(ctx0, ggml_transpose(ctx0, sp_sc));
+            sp_sc = ggml_reshape_2d(ctx0, ggml_pool_1d(ctx0, st, GGML_OP_POOL_MAX, (int) T, (int) T, 0), nu, 1);
+        } else {
+            sp_sc = ggml_cont(ctx0, sp_sc);
+        }
+        *out_target_ku = (int32_t) std::max<int64_t>(1, (ku * (int64_t) j3_score_pct + 99) / 100);
+        cb(sp_sc, "lsa_j3_scores", il);
+        return sp_sc;
+    }
     ggml_tensor * sp = llama_lsa_build_recall_pick(ctx0, ss, mk2, inp->lsa_cell_pos, inp->lsa_q_pos,
             (int) B, (int) F, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks,
             (int) std::max<int64_t>(1, kc), (int) ku, pct);
@@ -9562,7 +9595,8 @@ void llm_graph_context::build_attn_lsa_j3(
         GGML_ASSERT(desc->ne[1] > s);
         desc = ggml_view_1d(ctx0, desc, desc->ne[0], s*desc->nb[1]); // the stream's descriptor row
     }
-    ggml_tensor * units = sq && pct > 0 ? build_attn_lsa_j3_units(x, sq, il, pct) : nullptr;
+    int32_t target_ku = 0;
+    ggml_tensor * units = sq && pct > 0 ? build_attn_lsa_j3_units(x, sq, il, pct, &target_ku) : nullptr;
     flags &= GGML_LSA_PREFETCH_PREV | GGML_LSA_PREFETCH_PROTECT_PREV;
     if (units) {
         flags |= GGML_LSA_PREFETCH_UNITS;
@@ -9580,6 +9614,9 @@ void llm_graph_context::build_attn_lsa_j3(
         }
     }
     ggml_tensor * r = ggml_lsa_prefetch(ctx0, desc, body, units, pred_unit, flags, src);
+    if (target_ku > 0) {
+        r->op_params[3] = target_ku;
+    }
     // Pin the op to the GPU backend that owns the body. Left to the scheduler, this consumer-less op lands in a CPU
     // split: the whole body (72 MiB per layer at 100K) is copied to the host every step and the CPU no-op runs, so
     // the slot prefetch never happens (r387diag: 28/54 splits per decode graph vs 2, no pf_hits in r384).
@@ -9682,24 +9719,56 @@ llm_graph_context::llm_lsa_j3_plan llm_graph_context::build_attn_lsa_j3_plan(
     const int protect = lsa.j3_prev ? GGML_LSA_PREFETCH_PROTECT_PREV : 0;
 
     if (auto_on || (lsa.j3 && tier_s3 && lsa.resident <= 0.0)) {
-        // Dynamic Tiered KV Stage 3 look-ahead: fire 3 execution layers ahead of EVERY global LSA layer
-        // (hiding PCIe fetch latency behind intervening SWA/linear/transformer layers with fresh queries).
-        const int lead_layers = 3;
-        const int pct_val = (lsa.j3_a3 == 0 || lsa.j3_a3 == 100 || lsa.j3_a3 == 110 || lsa.j3_a3 == 125 || lsa.j3_a3 == 150)
-                ? lsa.j3_a3 : 150;
-        for (const auto & mp : mapped) {
-            const int pos_t = mp.first;
-            const int t_il  = mp.second;
-            const int pos_s = std::max(0, pos_t - lead_layers);
+        // Zero-overhead residency gate: when on-card hot VRAM pool already covers n_kv (or LSA is still dense),
+        // skip look-ahead prefetch completely (0 graph nodes, 0 stale_query ops, 0 pf_stream sync overhead).
+        const int64_t n_kv      = (int64_t) inp->mctx->get_n_kv();
+        const int64_t res_cells = inp->mctx->kv_tier_resident_cells();
+        if (n_kv <= res_cells) {
+            plan.by_source.clear();
+            return plan;
+        }
+        {
+            const llama_lsa_ctx_scope lsa_ctx(inp->mctx->get_kv());
+            const llama_lsa_stream_scope lsa_strm(inp->lsa_stream);
+            if (!llama_lsa_resolve_keep_lr(lsa, mapped[0].second, n_kv, is_reserve, nullptr)) {
+                plan.by_source.clear();
+                return plan;
+            }
+        }
+        // Mode: 0 = zero-compute prev-staged look-ahead (default), 1 = stale-query pct=100 recall pick,
+        //       2 = stale-query fast continuous score histogram on pf_stream, 3 = hybrid (prev-staged + stale-query fast).
+        static const int j3_mode = [] {
+            const char * v = getenv("LLAMA_LSA_J3_MODE");
+            return (v && *v) ? atoi(v) : 0;
+        }();
+        static const int j3_lead_layers = [] {
+            const char * v = getenv("LLAMA_LSA_J3_LEAD_LAYERS");
+            if (v && *v) {
+                return std::max(1, std::min(8, atoi(v)));
+            }
+            return (j3_mode == 0) ? 3 : 1;
+        }();
+        const bool a3_explicit = getenv("LLAMA_LSA_J3_A3") != nullptr;
+        const int  pct_val = (j3_mode == 0) ? 0
+                : (a3_explicit && (lsa.j3_a3 == 0 || lsa.j3_a3 == 100 || lsa.j3_a3 == 110 || lsa.j3_a3 == 125 || lsa.j3_a3 == 150)
+                        ? lsa.j3_a3 : 100);
+        const bool use_prev_flag = (j3_mode == 0 || j3_mode == 3) ? true : false;
+        for (size_t mi = 0; mi < mapped.size(); ++mi) {
+            const int pos_t = mapped[mi].first;
+            const int t_il  = mapped[mi].second;
+            // Stage-buffer safety: never launch target's prefetch before the immediately preceding global layer
+            // (mi - 1) has finished executing on the main compute stream (safe for both single & double staging).
+            const int min_safe_pos = (mi >= 1) ? (mapped[mi - 1].first + 1) : 0;
+            const int pos_s = std::max(min_safe_pos, pos_t - j3_lead_layers);
             if (pos_s >= pos_t) {
-                continue; // target is at execution position 0; no earlier layer to overlap with
+                continue;
             }
             const int s_il = order[pos_s];
             if (s_il >= 0 && (size_t) s_il < plan.by_source.size()) {
                 plan.by_source[s_il].push_back({
                     t_il,
                     pct_val,
-                    protect | (lsa.j3_prev ? GGML_LSA_PREFETCH_PREV : 0),
+                    protect | (use_prev_flag ? GGML_LSA_PREFETCH_PREV : 0),
                     0
                 });
             }
@@ -9742,8 +9811,13 @@ llm_graph_context::llm_lsa_j3_plan llm_graph_context::build_attn_lsa_j3_plan(
     plan.inp = inp;
     static std::atomic<int> logged_j3_plan{-1};
     if (plan.auto_kv_tier && llama_log_once(logged_j3_plan)) {
-        LLAMA_LOG_INFO("%s: [KV-TIER] look-ahead predictive KV fetch-ahead ON (%zu global LSA layers, lead=3 layers, protect_prev=%d)\n",
-                __func__, mapped.size(), lsa.j3_prev ? 1 : 0);
+        const char * m_env = getenv("LLAMA_LSA_J3_MODE");
+        const int m_val = (m_env && *m_env) ? atoi(m_env) : 0;
+        const char * l_env = getenv("LLAMA_LSA_J3_LEAD_LAYERS");
+        const int l_val = (l_env && *l_env) ? std::max(1, std::min(8, atoi(l_env))) : (m_val == 0 ? 3 : 1);
+        LLAMA_LOG_INFO("%s: [KV-TIER] look-ahead predictive KV fetch-ahead ON (%zu global LSA layers, mode=%d, lead=%d layers, n_kv=%lld > resident=%lld)\n",
+                __func__, mapped.size(), m_val, l_val,
+                (long long) inp->mctx->get_n_kv(), (long long) inp->mctx->kv_tier_resident_cells());
     }
     return plan;
 }

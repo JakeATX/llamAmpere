@@ -188,10 +188,10 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.j3_prev   = lsa_env_i64("LLAMA_LSA_J3_PREV",  1) != 0;
         c.j3_first  = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_FIRST", 3));
         c.j3_lead   = lsa_env_i64("LLAMA_LSA_J3_LEAD",  0) != 0;
-        // Look-ahead predictive KV fetch-ahead is opt-in only (LLAMA_LSA_J3=1).
-        // Real 10 GB PCIe Gen4 x16 A/B showed on-demand Stage 3 (J3=0) beats J3=1 across 50K/100K/250K (+1.4%/+9.8%/+20.1%
-        // and +11.4% with DFlash-2) because coarse look-ahead over-fetches strips over PCIe.
-        c.j3_auto   = false;
+        // Look-ahead predictive KV fetch-ahead for Dynamic Tiered KV Stage 3 (keeps graph_reuse ON).
+        // Default OFF: compact-stage cutover (4096 -> 256) cuts on-demand 250K PCIe transfers by -63%,
+        // leaving on-demand Stage 3 fastest out of the box; set LLAMA_LSA_J3_AUTO=1 to opt in.
+        c.j3_auto   = lsa_env_i64("LLAMA_LSA_J3_AUTO", 0) != 0 && !c.j3;
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
         c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
         c.multi_reuse = c.multi ? (int) std::min<int64_t>(2, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_MULTI_REUSE", 0))) : 0;

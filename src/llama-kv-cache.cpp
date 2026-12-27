@@ -14575,6 +14575,27 @@ bool llama_kv_cache_context::kv_tier_stage3_hybrid() const {
     return kv->kv_tier_stage3_hybrid();
 }
 
+int64_t llama_kv_cache::kv_tier_resident_cells() const {
+    const int64_t full_cells = (int64_t) get_size();
+    if (!kv_tier.any_stage3_hybrid()) {
+        return full_cells;
+    }
+    const int64_t live_body_cells = kv_tier.min_active_resident_cells();
+    if (live_body_cells <= 0) {
+        return full_cells;
+    }
+    const int64_t tail_win = int64_t(std::max(sj_kvarn.tail, sj_kvarn.tail_max));
+    int64_t live_total = live_body_cells + int64_t(sj_kvarn.sink) + tail_win;
+    if (sj_kvarn_paged && !sj_kvarn_shared_pool && n_stream > 1) {
+        live_total /= int64_t(n_stream);
+    }
+    return std::min<int64_t>(live_total, full_cells);
+}
+
+int64_t llama_kv_cache_context::kv_tier_resident_cells() const {
+    return kv->kv_tier_resident_cells();
+}
+
 ggml_tensor * llama_kv_cache_context::build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const {
     return kv->build_sj_kvarn_seal(ctx, k_store, v_store, desc, il);
 }

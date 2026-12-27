@@ -1174,9 +1174,23 @@ bool llama_kv_tier_runtime::evaluate(
                         const int64_t peak_borrow = late_cutover_on() || e.tight_cutover ? llama_kv_tier_cutover_peak_borrow(dec.eff_reserve_bytes) : 0;
                         const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - (dec.eff_reserve_bytes - peak_borrow));
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
-                            dec.stage_units = 0;
-                            dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
-                            est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
+                            const uint32_t orig_stage = dec.stage_units;
+                            uint32_t kept_stage = 0u;
+                            constexpr uint32_t k_compact_stages[] = { 256u, 128u };
+                            for (uint32_t cs : k_compact_stages) {
+                                if (cs < orig_stage &&
+                                    est_fn(e.buf, dec.target_hot_units, cs, clamped_need, &plan_est) &&
+                                    int64_t(plan_est.cutover_peak_extra_bytes) <= raw_free_headroom) {
+                                    kept_stage = cs;
+                                    break;
+                                }
+                            }
+                            dec.stage_units = kept_stage;
+                            if (kept_stage == 0u) {
+                                dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
+                                est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
+                            }
+                            dec.why += " [stage trimmed " + std::to_string(orig_stage) + " -> " + std::to_string(kept_stage) + "]";
                         }
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
                             const uint32_t u_per_rec = std::max<uint32_t>(1u, e.spec.record_cells / std::max<uint32_t>(1u, e.spec.unit_cells));
