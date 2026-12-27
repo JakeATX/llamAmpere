@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Does a running llama-server give the answer of the same request alone, whatever the prompt length, the cache state and
-the other requests? Three tests against corruption that stays silent; standard library only, run them before every release.
+the other requests? Five tests against corruption that stays silent; standard library only, run them before every release.
 
   server-integrity.py lengths --url http://127.0.0.1:8080 --start 2048 [--count 128]
       consecutive prompt lengths, each sent twice: read from the start, then again as a full cache hit. With --warm the
       first one may use the cache of the previous length (for long prompts); every 16th length is also read from the start.
   server-integrity.py overlap --url ... [--pairs 12] [--sizes 3000,6000]          (server with -np 2 or more)
       two different requests that overlap, the second one 0 to 1.2 s later; each is compared with itself alone.
+  server-integrity.py mixed   --url ... [--count 30] [--sizes 300,9000]           (server with -np 2 or more)
+      a short and a long request that start together, again and again; then the long one once more, alone.
+  server-integrity.py reload  --url ... [--count 8] [--size 9000]
+      conversations that push each other out of the slots and come back: every one is continued after its state was loaded
+      again, and compared with the same continuation read from the start. Says how many tokens came from the cache.
   server-integrity.py repeat  --url ... [--count 20] [--size 3000]
       one request again and again: read from the start / cached, with and without token probabilities.
   server-integrity.py selftest --url ...
@@ -105,7 +110,7 @@ def text_tokens(s, path, need, seed=0):
         things = 'bridge harbour engine library tunnel tower garden station archive workshop'.split()
         t = s.tokens('\n'.join('Entry %d: on day %d, %s %s %s the %s in sector %d for %d hours and noted the value %.3f.' % (
             i, r.randrange(1, 366), r.choice(names), r.choice(names), r.choice(verbs), r.choice(things), r.randrange(1, 400),
-            r.randrange(2, 90), r.random() * 1000) for i in range(need // 25 + 50)))
+            r.randrange(2, 90), r.random() * 1000) for i in range(need // 15 + 50)))
     if len(t) < need:
         sys.exit('the text has only %d of %d tokens' % (len(t), need))
     return t[:need]
@@ -150,6 +155,55 @@ def overlap(s, a, rep):
         print('  pair %d done' % k, flush=True)
 
 
+def together(s, reqs):
+    got = [None] * len(reqs)
+
+    def run(j):
+        got[j] = s.ask(reqs[j], cache=False)
+    th = [threading.Thread(target=run, args=(j,)) for j in range(len(reqs))]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    if any(g is None for g in got):
+        sys.exit('a request failed')
+    return got
+
+
+def mixed(s, a, rep):
+    if s.props().get('total_slots', 1) < 2:
+        sys.exit('mixed needs a server with -np 2 or more')
+    sizes = [int(x) for x in a.sizes.split(',')]
+    reqs = [text_tokens(s, a.text, n, j) for j, n in enumerate(sizes)]
+    alone = [s.ask(r, cache=False) for r in reqs]
+    for k in range(a.count):
+        for j, g in enumerate(together(s, reqs)):
+            rep.add('start %d, %d tokens beside %d' % (k, sizes[j], sizes[1 - j]), alone[j], g)
+        if k % 10 == 9:
+            print('  %d starts done' % (k + 1), flush=True)
+    rep.add('%d tokens alone afterwards, from the start' % sizes[1], alone[1], s.ask(reqs[1], cache=False))
+
+
+def reload(s, a, rep):
+    slots = s.props().get('total_slots', 1)
+    n_chats, more = slots + 2, 40
+    base = [text_tokens(s, a.text, a.size + 97 * j, 50 + j) for j in range(n_chats)]
+    chats, cached = [list(b) for b in base], []
+    for c in chats:
+        c += s.ask(c)['ids']
+    for k in range(a.count):
+        j = k % n_chats
+        chats[j] += base[(j + 1) % n_chats][k * more:(k + 1) * more]  # the next question
+        got = s.ask(chats[j])
+        cached.append(got['cached'])
+        rep.add('chat %d, turn %d, %d tokens, %d cached' % (j, k // n_chats + 2, len(chats[j]), got['cached']),
+                s.ask(chats[j], cache=False), got)
+        chats[j] += got['ids']
+    print('  tokens from the cache per turn: %s' % cached)
+    if not any(cached):
+        print('  nothing came from the cache: this run says nothing about reloading')
+
+
 def repeat(s, a, rep):
     toks = text_tokens(s, a.text, a.size)
     ref = {}
@@ -187,14 +241,14 @@ def selftest(s, a, rep):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('mode', choices=['lengths', 'overlap', 'repeat', 'selftest'])
+    p.add_argument('mode', choices=['lengths', 'overlap', 'mixed', 'reload', 'repeat', 'selftest'])
     p.add_argument('--url', default='http://127.0.0.1:8080')
     p.add_argument('--start', type=int, default=2048)
-    p.add_argument('--count', type=int, default=0, help='lengths: 128, repeat: 20')
+    p.add_argument('--count', type=int, default=0, help='lengths: 128, mixed: 30, reload: 8, repeat: 20')
     p.add_argument('--warm', action='store_true')
     p.add_argument('--pairs', type=int, default=12)
-    p.add_argument('--sizes', default='3000,6000')
-    p.add_argument('--size', type=int, default=3000)
+    p.add_argument('--sizes', help='overlap: 3000,6000, mixed: 300,9000')
+    p.add_argument('--size', type=int, default=0, help='repeat: 3000, reload: 9000')
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--text', help='a text file instead of generated records')
     p.add_argument('--n-predict', type=int, default=64)
@@ -202,11 +256,13 @@ def main():
     p.add_argument('--tol-gap', type=float, default=0.50)
     p.add_argument('--extra', default='{}', help='more request fields, JSON')
     a = p.parse_args()
-    a.count = a.count or (128 if a.mode == 'lengths' else 20)
+    a.count = a.count or {'lengths': 128, 'mixed': 30, 'reload': 8}.get(a.mode, 20)
+    a.size = a.size or (9000 if a.mode == 'reload' else 3000)
+    a.sizes = a.sizes or ('300,9000' if a.mode == 'mixed' else '3000,6000')
     s, rep = Server(a.url, a.n_predict, json.loads(a.extra)), Report(a.tol_mean, a.tol_gap)
     if a.mode == 'selftest':
         return selftest(s, a, rep)
-    {'lengths': lengths, 'overlap': overlap, 'repeat': repeat}[a.mode](s, a, rep)
+    {'lengths': lengths, 'overlap': overlap, 'mixed': mixed, 'reload': reload, 'repeat': repeat}[a.mode](s, a, rep)
     return rep.end(a.mode)
 
 
