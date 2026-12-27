@@ -26157,6 +26157,57 @@ void llama_state_seq_flush(llama_context * ctx) {
     }
 }
 
+// [SJLAZY]
+static size_t sj_kvarn_ckpt_tail_bytes(const uint8_t * data, size_t size) { // [GH171] the indexer ring tail section behind it
+    uint32_t q[2];
+    memcpy(q, data + size - sizeof(q), sizeof(q));
+    return q[1] == LLAMA_IDX_RING_TAIL_END_MAGIC && q[0] <= size ? q[0] : 0;
+}
+
+// the section without rows of a saved state: its offset, or SIZE_MAX if the state has none (or carries its rows)
+static size_t sj_kvarn_ckpt_find_lazy(const llama_kv_cache * kv, const uint8_t * data, size_t size, llama_kv_cache::sj_ckpt_state & c) {
+    const size_t need = kv->sj_ckpt_lazy_bytes();
+    if (data == nullptr || size < need) {
+        return SIZE_MAX;
+    }
+    const size_t end = size - sj_kvarn_ckpt_tail_bytes(data, size);
+    return end >= need && kv->sj_ckpt_lazy_parse(data + end - need, c) ? end - need : SIZE_MAX;
+}
+
+int32_t llama_sj_kvarn_rows_left(llama_context * ctx, llama_seq_id seq_id, int32_t lo) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    return kv && kv->is_sj_kvarn() ? kv->sj_ckpt_rows_left(seq_id, (uint32_t) std::max(0, lo)) : INT32_MAX;
+}
+
+bool llama_sj_kvarn_ckpt_rows_live(llama_context * ctx, llama_seq_id seq_id, const uint8_t * data, size_t size) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    llama_kv_cache::sj_ckpt_state c;
+    return !kv || !kv->is_sj_kvarn() || sj_kvarn_ckpt_find_lazy(kv, data, size, c) == SIZE_MAX || kv->sj_ckpt_rows_live(seq_id, c);
+}
+
+size_t llama_sj_kvarn_ckpt_fill(llama_context * ctx, llama_seq_id seq_id, const uint8_t * data, size_t size, uint8_t * dst, size_t dst_size) {
+    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    llama_kv_cache::sj_ckpt_state c;
+    const size_t off = kv && kv->is_sj_kvarn() ? sj_kvarn_ckpt_find_lazy(kv, data, size, c) : SIZE_MAX;
+    if (off == SIZE_MAX || !kv->sj_ckpt_rows_live(seq_id, c)) {
+        return 0;
+    }
+    const size_t total = size - sizeof(c.life) + kv->sj_ckpt_row_bytes(c);
+    if (dst == nullptr) {
+        return total;
+    }
+    if (dst_size < total) {
+        return 0;
+    }
+    ctx->synchronize(); // the newest rows may still be on their way into the ring
+    const size_t end = off + kv->sj_ckpt_lazy_bytes();
+    llama_io_write_host io(dst, dst_size);
+    io.write(data, off);
+    kv->sj_ckpt_write(io, seq_id, c, /*lazy =*/ false);
+    io.write(data + end, size - end);
+    return io.n_bytes();
+}
+
 size_t llama_state_seq_get_data_ext(llama_context *       ctx,
                                     uint8_t *             dst,
                                     size_t                size,

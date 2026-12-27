@@ -251,6 +251,7 @@ bool llama_kv_cache::ubloan_resize(uint32_t rows) {
     sj_kvarn_cap      = cap_new;
     sj_kvarn_kv_rows  = kv_rows;
     st.ring_lo        = lo_new;
+    st.row_hi         = N;
     ubloan_cur        = rows;
     // the seal graphs hold the old K/V views
     sj_kvarn_maintenance_graphs.clear();

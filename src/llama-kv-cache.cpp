@@ -4803,6 +4803,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         dst.N        = src.N;
         dst.draining = src.draining;
         dst.ring_lo  = src.ring_lo;
+        dst.row_hi   = src.row_hi;
         if (sj_kvarn_paged) {
             const uint32_t n_sealed = (src.B - sj_kvarn.sink)/sj_kvarn.group;
             for (uint32_t g = 0; g < n_sealed; ++g) {
@@ -6555,6 +6556,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             if (N > sj_kvarn_cap) {
                 // position p's ring row now holds p + cap
                 st.ring_lo = std::max(st.ring_lo, N - sj_kvarn_cap);
+            }
+            if (!in_prepare) {
+                st.row_hi = std::max(st.row_hi, N);
             }
         }
     }
@@ -8330,6 +8334,8 @@ void llama_kv_cache::sj_kvarn_reset_stream(uint32_t strm) {
     st.draining = false;
     st.N = 0;
     st.ring_lo = 0;
+    st.row_hi = 0;
+    st.life = sj_kvarn_new_life();
     st.exact_at = -1;
 }
 
@@ -12940,6 +12946,8 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     sst.B_pending = B;
     sst.N         = std::max(sj_N, n);
     sst.ring_lo   = std::max(R_keep, S); // only the ring rows of [R_keep, n) were restored
+    sst.row_hi    = n;
+    sst.life      = sj_kvarn_new_life();
     sst.draining  = draining;
 
     LLAMA_LOG_DEBUG("%s: restored %u cells, sealed end %u (%u groups), tail %u rows\n", __func__, n, B, n_rec, n - std::min(n, B));
@@ -12976,7 +12984,83 @@ size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_n
     return row*std::min(pos0 + n_new - std::min(pos0 + n_new, std::max(B, sj_kvarn.sink)), sj_kvarn_cap);
 }
 
-void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id) const {
+uint64_t llama_kv_cache::sj_kvarn_new_life() {
+    static std::atomic<uint64_t> n{0};
+    return ++n;
+}
+
+size_t llama_kv_cache::sj_ckpt_lazy_bytes() const {
+    return 8*sizeof(uint32_t) + sizeof(uint64_t) + layers.size()*2*sizeof(uint64_t) + 3*sizeof(uint32_t);
+}
+
+bool llama_kv_cache::sj_ckpt_lazy_parse(const uint8_t * sec, sj_ckpt_state & c) const {
+    uint32_t hdr[8];
+    memcpy(hdr, sec, sizeof(hdr));
+    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] != 2u || hdr[7] != layers.size()) {
+        return false;
+    }
+    c.n = hdr[2]; c.B = hdr[3]; c.B_prev = hdr[4]; c.B_pending = hdr[5]; c.draining = hdr[6] != 0;
+    memcpy(&c.life, sec + sizeof(hdr), sizeof(c.life));
+    return true;
+}
+
+int32_t llama_kv_cache::sj_ckpt_rows_left(llama_seq_id seq_id, uint32_t lo) const {
+    if (!sj_kvarn.enabled() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
+    const auto & st = sj_kvarn_st[seq_to_stream[seq_id]];
+    lo = std::max(lo, sj_kvarn.sink);
+    if (lo < st.ring_lo) {
+        return -1;
+    }
+    // draft rows are written past the end of the sequence before the cache counts them
+    return (int32_t) std::clamp<int64_t>((int64_t) lo + sj_kvarn_cap - st.row_hi - 64, -1, INT32_MAX);
+}
+
+bool llama_kv_cache::sj_ckpt_rows_live(llama_seq_id seq_id, const sj_ckpt_state & c) const {
+    return sj_ckpt_rows_left(seq_id, c.B) >= 0 && sj_kvarn_st[seq_to_stream[seq_id]].life == c.life;
+}
+
+size_t llama_kv_cache::sj_ckpt_row_bytes(const sj_ckpt_state & c) const {
+    size_t row = 0;
+    for (const auto & layer : layers) {
+        row += layer.k->nb[1] + layer.v->nb[1];
+    }
+    return row*(c.n - std::min(c.n, std::max(c.B, sj_kvarn.sink)));
+}
+
+void llama_kv_cache::sj_ckpt_write(llama_io_write_i & io, llama_seq_id seq_id, const sj_ckpt_state & c, bool lazy) const {
+    const uint32_t S = sj_kvarn.sink, lo = std::max(c.B, S);
+    const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, lazy ? 2u : 1u, c.n, c.B, c.B_prev, c.B_pending, c.draining ? 1u : 0u, (uint32_t) layers.size() };
+    io.write(hdr, sizeof(hdr));
+    if (lazy) {
+        io.write(&c.life, sizeof(c.life));
+    }
+    for (const auto & layer : layers) {
+        const uint64_t rows[2] = { (uint64_t) layer.k->nb[1], (uint64_t) layer.v->nb[1] };
+        io.write(rows, sizeof(rows));
+    }
+    if (!lazy) {
+        tree1seq_async_sync();
+        const uint32_t data_strm = resolve_pending_copy_src(seq_to_stream[seq_id]);
+        for (const auto & layer : layers) {
+            for (int is_v = 0; is_v < 2; ++is_v) {
+                ggml_tensor * t = is_v ? layer.v : layer.k;
+                const size_t r = t->nb[1], o = (size_t) data_strm*t->nb[2];
+                for (uint32_t p = lo; p < c.n;) {
+                    const uint32_t row = sj_kvarn_ring_row(p);
+                    const uint32_t m   = std::min(c.n - p, S + sj_kvarn_cap - row);
+                    io.write_tensor(t, o + (size_t) row*r, (size_t) m*r);
+                    p += m;
+                }
+            }
+        }
+    }
+    const uint32_t trl[3] = { c.B, c.n, LLAMA_SJ_KVARN_CKPT_END_MAGIC };
+    io.write(trl, sizeof(trl));
+}
+
+void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq_id, bool lazy) const {
     GGML_ASSERT(sj_kvarn.enabled());
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: needs one sequence");
@@ -12984,8 +13068,7 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & st = sj_kvarn_st[strm];
-    const auto & cells = v_cells[strm];
-    const uint32_t n = cells.used_max_p1();
+    const uint32_t n = v_cells[strm].used_max_p1();
     const uint32_t S = sj_kvarn.sink;
     if (st.B > S && st.B > n) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: sealed end lies beyond the sequence");
@@ -12994,28 +13077,8 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     if (n > lo && (n - lo > sj_kvarn_cap || lo < std::max(st.ring_lo, S))) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: the ring no longer holds the open rows");
     }
-    const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, 1u, n, st.B, st.B_prev, st.B_pending, st.draining ? 1u : 0u, (uint32_t) layers.size() };
-    io.write(hdr, sizeof(hdr));
-    for (const auto & layer : layers) {
-        const uint64_t rows[2] = { (uint64_t) layer.k->nb[1], (uint64_t) layer.v->nb[1] };
-        io.write(rows, sizeof(rows));
-    }
-    tree1seq_async_sync();
-    const uint32_t data_strm = resolve_pending_copy_src(strm);
-    for (const auto & layer : layers) {
-        for (int is_v = 0; is_v < 2; ++is_v) {
-            ggml_tensor * t = is_v ? layer.v : layer.k;
-            const size_t r = t->nb[1], o = (size_t) data_strm*t->nb[2];
-            for (uint32_t p = lo; p < n;) {
-                const uint32_t row = sj_kvarn_ring_row(p);
-                const uint32_t m   = std::min(n - p, S + sj_kvarn_cap - row);
-                io.write_tensor(t, o + (size_t) row*r, (size_t) m*r);
-                p += m;
-            }
-        }
-    }
-    const uint32_t trl[3] = { st.B, n, LLAMA_SJ_KVARN_CKPT_END_MAGIC };
-    io.write(trl, sizeof(trl));
+    // a deferred stream copy still has its rows elsewhere: they are taken along
+    sj_ckpt_write(io, seq_id, { n, st.B, st.B_prev, st.B_pending, st.draining, st.life }, lazy && resolve_pending_copy_src(strm) == strm);
 }
 
 void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_id) {
@@ -13029,8 +13092,13 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     io.read(hdr, sizeof(hdr));
     const uint32_t n = hdr[2], B = hdr[3], B_prev = hdr[4], B_pending = hdr[5], n_layers = hdr[7];
     const uint32_t S = sj_kvarn.sink, G = sj_kvarn.group;
-    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] != 1u) {
+    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] < 1u || hdr[1] > 2u) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: unknown section format");
+    }
+    const bool lazy = hdr[1] == 2u; // [SJLAZY] the rows are still in the ring
+    uint64_t life = 0;
+    if (lazy) {
+        io.read(&life, sizeof(life));
     }
     if (n_layers != layers.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: saved from a cache with a different layer count");
@@ -13053,6 +13121,9 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
         throw std::runtime_error("SJ-KVaRN exact checkpoint: the live cache no longer holds the sealed records below " +
                 std::to_string(B) + " (sealed end " + std::to_string(st.B) + ", " + std::to_string(v_cells[strm].used_max_p1()) + " cells)");
     }
+    if (lazy && (life != st.life || sj_ckpt_rows_left(seq_id, B) < 0)) {
+        throw std::runtime_error("SJ-KVaRN exact checkpoint: its rows are no longer in the ring");
+    }
     tree1seq_async_sync();
     if (resolve_pending_copy_src(strm) != strm) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: pending deferred seq_cp on destination stream; call llama_memory_update first");
@@ -13061,7 +13132,7 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
         throw std::runtime_error("SJ-KVaRN exact checkpoint: out of VRAM mapping lazy staging stream");
     }
     for (const auto & layer : layers) {
-        for (int is_v = 0; is_v < 2; ++is_v) {
+        for (int is_v = 0; is_v < 2 && !lazy; ++is_v) {
             ggml_tensor * t = is_v ? layer.v : layer.k;
             const size_t r = t->nb[1], o = (size_t) strm*t->nb[2];
             for (uint32_t p = lo; p < n;) {
@@ -13084,7 +13155,11 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     lsa_idx_invalidate("state_read_sj_ckpt", (int32_t) strm);
     // ring rows still valid: [B, n) were just rewritten; below B the live rows of [ring_lo, B) survive unless one of
     // the rewritten rows held them (positions below n - cap)
-    st.ring_lo  = std::min(lo, std::max(st.ring_lo, n > sj_kvarn_cap ? n - sj_kvarn_cap : 0u));
+    if (!lazy) {
+        st.ring_lo = std::min(lo, std::max(st.ring_lo, n > sj_kvarn_cap ? n - sj_kvarn_cap : 0u));
+        st.row_hi  = n;
+        st.life    = sj_kvarn_new_life(); // rows that other checkpoints left here may lie outside [B, n)
+    }
     st.B        = B;
     st.B_prev   = B_prev;
     st.B_pending = B_pending;
@@ -15429,6 +15504,10 @@ bool llama_kv_cache::ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, 
         auto & st = sj_kvarn_st[0];
         st.N        = new_end;
         st.exact_at = -1;
+        st.row_hi   = std::max(st.row_hi, new_end);
+        if (new_end > sj_kvarn_cap) {
+            st.ring_lo = std::max(st.ring_lo, new_end - sj_kvarn_cap); // as apply_ubatch: these rows did not go through it
+        }
     }
     return true;
 }

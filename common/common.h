@@ -2049,6 +2049,10 @@ struct common_prompt_checkpoint {
     common_checkpoint_blob data_tgt;
     common_checkpoint_blob data_dft;
 
+    // [SJLAZY] >= 0: data_tgt holds no open rows of the SJ-KVaRN cache, those from this cell on are still in the ring of the
+    // slot that made it (see llama_sj_kvarn_ckpt_fill)
+    int32_t sj_rows_from = -1;
+
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;

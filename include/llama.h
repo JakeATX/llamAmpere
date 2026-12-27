@@ -1302,6 +1302,10 @@ extern "C" {
 // ring has moved on (server prompt checkpoints). The load needs no flag: the section is read when present.
 #define LLAMA_STATE_SEQ_FLAGS_IDX_TAIL 32
 
+// [SJLAZY] with LLAMA_STATE_SEQ_FLAGS_SJ_EXACT: the open rows stay in the ring of the live cache, the section holds the
+// seal state alone. It can be loaded into the same sequence while the ring has the rows; see llama_sj_kvarn_ckpt_fill().
+#define LLAMA_STATE_SEQ_FLAGS_SJ_LAZY 64
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

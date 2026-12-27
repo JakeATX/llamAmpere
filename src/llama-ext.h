@@ -571,6 +571,13 @@ LLAMA_API bool   llama_model_nano_b1_eligible(const struct llama_model * model, 
 LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx);
 // bytes of open SJ-KVaRN rows in an exact checkpoint taken after an ubatch of n_new more cells (0: another cache)
 LLAMA_API size_t llama_sj_kvarn_open_bytes(struct llama_context * ctx, llama_seq_id seq_id, uint32_t n_new);
+// [SJLAZY] exact checkpoints that left their open rows in the ring (LLAMA_STATE_SEQ_FLAGS_SJ_LAZY).
+// How many cells can follow in seq_id before the rows from cell lo on are overwritten; < 0: some of them are gone
+LLAMA_API int32_t llama_sj_kvarn_rows_left(struct llama_context * ctx, llama_seq_id seq_id, int32_t lo);
+// Whether seq_id can load the checkpoint: its rows are where they were when it was saved, or it carries them
+LLAMA_API bool llama_sj_kvarn_ckpt_rows_live(struct llama_context * ctx, llama_seq_id seq_id, const uint8_t * data, size_t size);
+// The same checkpoint with its rows, as saved without the flag: the bytes needed (dst == nullptr) or written, 0 = the rows are gone
+LLAMA_API size_t llama_sj_kvarn_ckpt_fill(struct llama_context * ctx, llama_seq_id seq_id, const uint8_t * data, size_t size, uint8_t * dst, size_t dst_size);
 LLAMA_API bool   llama_nano_b1_mu_enabled(void);
 LLAMA_API int64_t llama_nano_b1_mu_min_tokens(void);
 LLAMA_API bool   llama_nano_b1_mu_yield_writers(void);

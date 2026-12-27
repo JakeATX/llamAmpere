@@ -295,7 +295,7 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
         }
         mem_recr->state_write(io, seq_id, flags);
         if (partial && (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)) {
-            base->state_write_sj_ckpt(io, seq_id);
+            base->state_write_sj_ckpt(io, seq_id, (flags & LLAMA_STATE_SEQ_FLAGS_SJ_LAZY) != 0);
         }
         return;
     }
