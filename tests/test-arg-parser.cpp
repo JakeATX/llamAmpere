@@ -2067,6 +2067,30 @@ static void test(void) {
         assert(capi_3t.sj_kvarn_tail_max == 8192);
         common_set_env("LLAMA_SJKVARN_3TIER", "");
 
+        // LLAMA_SJKVARN_TAIL_MAX: the same ceiling for the server and the C API, with and without LLAMA_SJKVARN_3TIER; --sjkvarn-tail-max wins, what is no
+        // multiple of 128 does not count, a ceiling under the tail is the tail, 0 a fixed tail
+        const auto tail_max = [&](const char * value, const char * tier3, std::vector<std::string> more) {
+            common_set_env("LLAMA_SJKVARN_TAIL_MAX", value);
+            common_set_env("LLAMA_SJKVARN_3TIER", tier3);
+            auto argv = sj_def_argv;
+            argv.insert(argv.end(), more.begin(), more.end());
+            common_params p;
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+            common_sjkvarn_tail_default_apply(p);
+            return p.sj_kvarn_tail_max;
+        };
+        for (const char * tier3 : { "", "1" }) {
+            assert(tail_max("6144", tier3, {}) == 6144);
+            assert(llama_context_default_params().sj_kvarn_tail_max == 6144);
+            assert(tail_max("6144", tier3, { "--sjkvarn-tail-max", "5120" }) == 5120);
+            assert(tail_max("6144", tier3, { "--sjkvarn-staging-type", "tq6_0" }) == 6144);
+            assert(tail_max("100", tier3, {}) == (tier3[0] ? 8192u : 4864u));
+            assert(tail_max("128", tier3, {}) == 4096);
+            assert(tail_max("0", tier3, {}) == 0);
+        }
+        common_set_env("LLAMA_SJKVARN_TAIL_MAX", "");
+        common_set_env("LLAMA_SJKVARN_3TIER", "");
+
         // Explicit --sjkvarn-staging-type tq6_0 selects f16 sink and 8192 adaptive ceiling
         std::vector<std::string> sj_tq6_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
                 "--sjkvarn-staging-type", "tq6_0"};

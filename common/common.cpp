@@ -3379,6 +3379,16 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     const bool nanb_off    = arch == "nanbeige" && common_sjkvarn_env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING");
     const bool v1_off      = !common_sjkvarn_3tier_on();
     const bool f16_sink_off = common_sjkvarn_env_off("LLAMA_SJKVARN_F16_SINK");
+    // the ceiling of the tail: LLAMA_SJKVARN_TAIL_MAX (a multiple of 128, 0 = fixed tail), else what the row type has, never under the tail
+    const auto tail_ceiling = [&](uint32_t target) -> uint32_t {
+        if (const char * tm = std::getenv("LLAMA_SJKVARN_TAIL_MAX"); tm && tm[0] != '\0') {
+            const long v = std::strtol(tm, nullptr, 10);
+            if (v >= 0 && v % 128 == 0) {
+                target = (uint32_t) v;
+            }
+        }
+        return target == 0 ? 0u : std::max<uint32_t>(target, params.sj_kvarn_tail);
+    };
     if (global_off || gemma_off || nanb_off) {
         bool changed = false;
         if (!staging_set) {
@@ -3392,8 +3402,7 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
             }
         }
         if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-            const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
-            const uint32_t wanted = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+            const uint32_t wanted = tail_ceiling(params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u);
             if (params.sj_kvarn_tail_max != wanted) {
                 params.sj_kvarn_tail_max = wanted;
                 changed = true;
@@ -3413,22 +3422,14 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
             params.sj_kvarn_sink_type = GGML_TYPE_COUNT;
         }
         if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-            const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
-            params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+            params.sj_kvarn_tail_max = tail_ceiling(params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u);
         }
     } else {
         if (!sink_set && params.sj_kvarn_staging_type != GGML_TYPE_F16) {
             params.sj_kvarn_sink_type = f16_sink_off ? GGML_TYPE_COUNT : GGML_TYPE_F16;
         }
         if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
-            uint32_t target_max = 8192u;
-            if (const char * tm = std::getenv("LLAMA_SJKVARN_TAIL_MAX"); tm && tm[0] != '\0') {
-                const long v = std::strtol(tm, nullptr, 10);
-                if (v >= 0 && v % 128 == 0) {
-                    target_max = (uint32_t) v;
-                }
-            }
-            params.sj_kvarn_tail_max = target_max == 0 ? 0u : std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+            params.sj_kvarn_tail_max = tail_ceiling(8192u);
         }
     }
     if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
