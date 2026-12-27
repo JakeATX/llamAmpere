@@ -5119,7 +5119,37 @@ int32_t llama_context::draft_vocab_refresh() {
         reps = draft_vocab.hot.diff(draft_vocab.host.data() + draft_vocab.host.size() - draft_vocab.n_hot);
         draft_vocab.hot_stale = false;
     }
-    return draft_vocab_apply(reps);
+    const int32_t n = draft_vocab_apply(reps);
+    static const bool check = [] { const char * e = getenv("LLAMA_DRAFT_HOT_CHECK"); return e && atoi(e) != 0; }();
+    if (check) {
+        draft_vocab_check(); // test aid
+    }
+    return n;
+}
+
+// LLAMA_DRAFT_HOT_CHECK=1: the tail on the device after an update against the same tail with every row converted anew
+void llama_context::draft_vocab_check() {
+    synchronize();
+    const int64_t n_hot = draft_vocab.n_hot, base = draft_vocab.ids->ne[0] - n_hot;
+    const size_t  row   = draft_vocab.compact ? draft_vocab.compact->nb[1] : 0;
+    std::vector<int32_t> ids(n_hot);
+    std::vector<uint8_t> a(n_hot*row), b(n_hot*row);
+    ggml_backend_tensor_get(draft_vocab.ids, ids.data(), base*sizeof(int32_t), ids.size()*sizeof(int32_t));
+    int n_id = 0, n_row = 0;
+    std::vector<llama_mtp_hot_vocab::replacement> all;
+    for (int32_t i = 0; i < n_hot; ++i) {
+        n_id += ids[i] != draft_vocab.hot.slots[i] || draft_vocab.host[base + i] != ids[i];
+        all.push_back({ i, draft_vocab.hot.slots[i] });
+    }
+    if (row > 0) {
+        ggml_backend_tensor_get(draft_vocab.compact, a.data(), base*row, a.size());
+        draft_vocab_write(all);
+        ggml_backend_tensor_get(draft_vocab.compact, b.data(), base*row, b.size());
+        for (int64_t i = 0; i < n_hot; ++i) {
+            n_row += memcmp(a.data() + i*row, b.data() + i*row, row) != 0;
+        }
+    }
+    LLAMA_LOG_WARN("%s: [HOTKEEP] %d slots: %d ids and %d rows differ from a full rebuild\n", __func__, (int) n_hot, n_id, n_row);
 }
 
 int32_t llama_context::draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::replacement> & reps) {

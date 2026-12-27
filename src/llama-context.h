@@ -562,6 +562,7 @@ public:
     int32_t draft_vocab_reset();
     int32_t draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::replacement> & reps);
     int32_t draft_vocab_write(const std::vector<llama_mtp_hot_vocab::replacement> & reps); // converts every row
+    void    draft_vocab_check();
     // [VOCABDEF #134] share of `toks` in the shortlist as it is now (static part + hot slots), -1 without a shortlist
     float   draft_vocab_coverage(const llama_token * toks, size_t n);
     // [VOCABDEF #134] bypass: the draft graphs score the full head until it is cleared; the map, its hot tail and
