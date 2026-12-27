@@ -9858,16 +9858,16 @@ private:
         return ckpt_needs_dft() || dft_swa();
     }
 
-    // LLAMA_CKPT_DFT_SWA=1 (off until measured): a drafter whose layers have a sliding window keeps little more than the
+    // LLAMA_CKPT_DFT_SWA (default 1, 0 = off): a drafter whose layers have a sliding window keeps little more than the
     // window (DFlash2 of Glimmer: 2,048 positions in 2,560 cells), and a longer reply writes over it. Back at an earlier
     // position the next reply was then drafted without that context: fewer accepted tokens a round until it had filled again.
-    // With the switch the newest LLAMA_CKPT_DFT_KEEP checkpoints (default 4: the next request goes back to one of them) hold
+    // So the newest LLAMA_CKPT_DFT_KEEP checkpoints (default 4: the next request goes back to one of them) hold
     // the drafter's window as well; an older one restores without it, as before. Filling it any other way would mean running
     // the target over those positions again: the drafter's rows are made from the target's hidden states
     bool dft_swa() const {
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_DFT_SWA");
-            return e != nullptr && atoi(e) != 0 && !ggml_defaults_legacy();
+            return (e == nullptr || atoi(e) != 0) && !ggml_defaults_legacy();
         }();
         if (!on || ctx_dft == nullptr || params_base.swa_full) {
             return false;
