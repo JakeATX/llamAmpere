@@ -75,6 +75,10 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AIT5V_GLU`       | `1`     | fuses dense AIT5V {ffn_gate, ffn_up, GLU} at N=1..16 into one launch (SWIGLU, GEGLU, SWIGLU_OAI, SWIGLU_CLAMP); `0` or legacy disables |
 | `GGML_CUDA_AIT5V_GROUP`     | `1`     | AIT5V matmuls that read one activation (q/k/v) share one prep and, at N<=16, one launch; bit-exact; `0` or legacy disables |
 | `GGML_CUDA_AIT5V_EF`        | `1`     | single AIT5V matmuls at N<=16 use the `L2::evict_first` weight-streaming launch; bit-exact; `0` or legacy disables |
+| `LLAMA_DRAFT_HEAD_PCA`      | `0`     | `1` scores the whole vocabulary of a DFlash2 draft head in a low-rank basis, then rescores the best rows with the head itself (Q4_K, Q6_K, Q8_0, F16 heads); needs `LLAMA_DRAFT_HEAD_PCA_BASIS`, any mismatch logs a warning and keeps the normal head |
+| `LLAMA_DRAFT_HEAD_PCA_BASIS` | unset  | basis file for this drafter checkpoint, made by `tools/draft-basis/draft-basis.py` |
+| `LLAMA_DRAFT_HEAD_PCA_PICK` | `256`   | vocabulary rows rescored per draft position (selector top-k to 512) |
+| `LLAMA_DRAFT_HEAD_PCA_TYPE` | `q4_0`  | type of the low-rank head, `q4_0` or `q8_0` |
 
 ### Test gates (all must pass before touching quant/backend code)
 

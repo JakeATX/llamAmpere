@@ -3188,6 +3188,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     draft_vocab_compact    (params.draft_vocab_compact),
     draft_vocab_compact_src(params.draft_vocab_compact_src),
     draft_vocab_prefix_src (params.draft_vocab_prefix_src),
+    draft_head_pca         (params.draft_head_pca),
     draft_vocab_warned(params.draft_vocab_warned),
     is_reserve       (params.is_reserve),
     mtp_chain_samp   (params.mtp_chain_samp),

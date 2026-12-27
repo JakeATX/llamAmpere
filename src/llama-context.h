@@ -558,6 +558,8 @@ public:
     void init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes = nullptr);
     // [NANO-SHORTLIST] opt-in LLAMA_NANO_DRAFT_SHORTLIST=<K|file> for nemochonk MTP draft contexts (0 extra weight VRAM)
     void init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes = nullptr);
+    // low-rank screen of the full draft head (LLAMA_DRAFT_HEAD_PCA=1, DFlash2); keeps the normal head when it does not apply
+    void init_draft_head_pca();
 
     // adaptive draft-vocabulary tail (request granularity, must not race with a graph)
     void    draft_vocab_observe(const llama_token * toks, size_t n);
@@ -840,6 +842,14 @@ private:
     };
 
     draft_vocab_info draft_vocab;
+
+    // low-rank draft head screen: basis and screen on the device of the head, null when off
+    struct {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        llm_draft_head_pca      graph;
+    } draft_head_pca;
+
     // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1 under -sm tensor: the map is built after the backends exist (path kept
     // here), and its head copy lives on this backend's card (the sampler card), or nullptr
     std::string    draft_vocab_tsplit_path;

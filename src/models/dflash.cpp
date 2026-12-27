@@ -939,7 +939,12 @@ static void build_dflash2_selector(
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], score_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, score_tokens);
-    if (short_ids != nullptr) {
+    if (short_ids != nullptr && short_ids->ne[1] > 1) {
+        // one id list per row [n_ids, score_tokens]
+        GGML_ASSERT(short_ids->type == GGML_TYPE_I32 && short_ids->ne[0] == res->t_logits->ne[0] && short_ids->ne[1] == score_tokens);
+        ggml_tensor * id_rows = ggml_reshape_3d(ctx0, short_ids, 1, short_ids->ne[0], score_tokens);
+        candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, id_rows, candidates), top_k, score_tokens);
+    } else if (short_ids != nullptr) {
         GGML_ASSERT(short_ids->type == GGML_TYPE_I32 && short_ids->ne[0] == res->t_logits->ne[0]);
         if (!ggml_is_contiguous(candidates)) {
             candidates = ggml_cont(ctx0, candidates);
@@ -1018,6 +1023,40 @@ static void build_dflash2_selector(
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
+}
+
+// Low-rank screen of the full head (llama_context::init_draft_head_pca): every vocabulary row is scored in the basis, the
+// best `pick` rows of each position are scored again with the head itself. Returns the logits [pick, n] of ids [pick, n].
+static ggml_tensor * build_draft_head_pca(llm_graph_context & g, ggml_tensor * output, ggml_tensor * output_s, ggml_tensor * cur, ggml_tensor ** ids) {
+    ggml_context * ctx0 = g.ctx0;
+
+    const auto  & pca  = g.draft_head_pca;
+    const int64_t n    = cur->ne[1];
+    const int64_t pick = pca.pick;
+
+    ggml_tensor * low   = ggml_mul_mat(ctx0, pca.basis, cur);
+    ggml_tensor * score = ggml_mul_mat(ctx0, pca.screen, low);
+    g.cb(score, "draft_head_pca_score", -1);
+
+    ggml_tensor * cand = ggml_top_k(ctx0, score, (int) pick);
+    cand->op_params[1] = 1; // CUDA: histogram select instead of a full sort of the row, other backends ignore it
+    g.cb(cand, "draft_head_pca_cand", -1);
+
+    // each vocabulary row is a one-row expert of the existing head; 8 rows is what the CUDA indexed kernels take at once
+    ggml_tensor * rows   = ggml_reshape_3d(ctx0, output, output->ne[0], 1, output->ne[1]);
+    ggml_tensor * logits = nullptr;
+    for (int64_t i = 0; i < n; i += 8) {
+        const int64_t m = std::min<int64_t>(8, n - i);
+        ggml_tensor * x_i   = ggml_view_3d(ctx0, cur, cur->ne[0], 1, m, cur->nb[1], cur->nb[1], i*cur->nb[1]);
+        ggml_tensor * ids_i = ggml_view_2d(ctx0, cand, pick, m, cand->nb[1], i*cand->nb[1]);
+        ggml_tensor * l_i   = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, x_i, ids_i), pick, m);
+        logits = logits ? ggml_concat(ctx0, logits, l_i, 1) : l_i;
+    }
+    if (output_s) {
+        logits = ggml_mul(ctx0, logits, output_s);
+    }
+    *ids = cand;
+    return logits;
 }
 
 static void build_lilicorr_scores(llm_graph_context & g, const llama_model & model,
@@ -1993,7 +2032,13 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
             }
         }
     }
-    if (!is_reserve && output != nullptr && model.dflash_selector_hidden != nullptr &&
+    // the screen covers the whole vocabulary, so it goes before a shortlist
+    const bool dflash2_pca = output != nullptr && model.dflash_selector_hidden != nullptr && draft_head_pca.screen != nullptr &&
+            draft_head_pca.src == output && !model.d2t && n_outputs == 0 && (!loras || loras->empty()) &&
+            draft_head_pca.pick >= (int64_t) hparams.dflash_selector_top_k && ggml_is_contiguous(cur) &&
+            !model.dspine_codebook && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj;
+    ggml_tensor * dflash2_pca_ids = nullptr;
+    if (!is_reserve && output != nullptr && model.dflash_selector_hidden != nullptr && !dflash2_pca &&
             draft_vocab_ids != nullptr && !dflash2_short && !dflash2_prefix && !model.d2t && n_outputs == 0) {
         static std::atomic<int> told_inactive{-1};
         if (llama_log_once(told_inactive)) {
@@ -2003,7 +2048,9 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
                     __func__, (long long) draft_vocab_ids->ne[0], ggml_get_name(output), (long long) output->ne[1]);
         }
     }
-    if (dspine_short || dflash2_short) {
+    if (dflash2_pca) {
+        cur = build_draft_head_pca(*this, output, output_s, cur, &dflash2_pca_ids); // [pick, n_tokens]
+    } else if (dspine_short || dflash2_short) {
         cur = build_draft_vocab_compact(output, output_s, cur); // [n_sel, n_tokens]
         if (dspine_short) {
             res->t_logits_ids = draft_vocab_ids;
@@ -2073,7 +2120,7 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         if (!cparams.embeddings && n_outputs == 0) {
             res->logits_internal = true;
         }
-        build_dflash2_selector(*this, model, inp_tokens, dflash2_short ? draft_vocab_ids : nullptr, dflash2_lattice_only);
+        build_dflash2_selector(*this, model, inp_tokens, dflash2_pca ? dflash2_pca_ids : dflash2_short ? draft_vocab_ids : nullptr, dflash2_lattice_only);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);
     } else if (model.dspine_codebook && output && !ggml_type_is_exl3_nt(output->type)) {
