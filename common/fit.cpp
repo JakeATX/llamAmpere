@@ -2290,10 +2290,12 @@ static void common_params_fit_impl(
                         seen[n_ctx] = { ok, past(n_ctx, lm) };
                         return ok;
                     };
-                    if (!fits_at(lo_units * step)) {
+                    uint32_t & found = g_fit_probe->ctx_found_experts[{hi_units, step}];
+                    if (found > lo_units * step && found < hi_ctx && fits_at(found)) {
+                        seen[lo_units * step] = { true, seen[found].second }; // what the last search found fits: then so does the smallest one
+                    } else if (!fits_at(lo_units * step)) {
                         return 0;
                     }
-                    uint32_t & found = g_fit_probe->ctx_found_experts[{hi_units, step}];
                     found = common_fit_ctx_binary_search(lo_units * step, hi_ctx, step, fits_at, /*hi_known_fail=*/true, [&](uint32_t n_ctx) {
                         const auto it = seen.find(n_ctx);
                         return it == seen.end() ? INT64_MIN : it->second.second;
