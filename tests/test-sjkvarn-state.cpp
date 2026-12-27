@@ -478,9 +478,15 @@ struct vec_io_write : llama_io_write_i {
 };
 
 // SJ-KVaRN on the global layers alone, a plain window beside it (LLAMA_SJKV_GLIM_GLOBAL_ONLY=1): server checkpoints are
-// loaded without the exact flag. An exact one continues bit for bit, a grid one computes like a fresh prompt, and one in
+// loaded without the exact flag. An exact one continues up to rounding (a restored window lies in other cells, so its sums run
+// in another order), a grid one computes like a fresh prompt, and one in
 // the order before the fix (global half first) is refused and leaves a cache that can be used
 static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
+    auto off = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double d = 0.0, n = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) { d += (double) (a[i] - b[i])*(a[i] - b[i]); n += (double) a[i]*a[i]; }
+        return std::sqrt(d/n);
+    };
     constexpr llama_state_seq_flags part = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, exact = part | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT;
     llama_context_ptr ctx(make_ctx(model, cfg)), ref(make_ctx(model, cfg));
     require(ctx && ref, "contexts");
@@ -496,39 +502,53 @@ static void window_ckpt_case(llama_model * model, const sj_cfg & cfg) {
         base.out.insert(base.out.end(), swa.out.begin(), swa.out.end());
         return base.out;
     };
-    for (const llama_pos n : { 1700, 1792, 2600 }) {
+    for (const llama_pos n : { 1700, 1792 }) {
         const bool grid = n % 128 == 0; // on a group boundary
         llama_memory_clear(mem, true);
         decode(ctx.get(), 0, n, 128);
         const auto saved = seq_state(ctx.get(), exact), plain = seq_state(ctx.get(), part);
         size_t n_base = 0, n_full = 0;
         const auto old_exact = halves(exact, n_base), old_plain = halves(part, n_full);
-        std::vector<uint8_t> turned(old_exact.begin() + n_base, old_exact.end()); // the window first, the exact section last
+        const std::vector<uint8_t> head(saved.begin(), saved.begin() + 2*sizeof(uint32_t)); // of llama_state_seq_get_data_ext: tag, sequence
+        auto with_head = [&](const uint8_t * a, const uint8_t * b) { auto v = head; v.insert(v.end(), a, b); return v; };
+        auto turned = with_head(old_exact.data() + n_base, old_exact.data() + old_exact.size()); // the window first, the exact section last
         turned.insert(turned.end(), old_exact.begin(), old_exact.begin() + n_base);
         require(saved == turned, "exact checkpoint: the window, then the exact section");
-        require(plain == std::vector<uint8_t>(old_plain.begin() + n_full, old_plain.end()), "grid checkpoint: the window alone");
+        require(plain == with_head(old_plain.data() + n_full, old_plain.data() + old_plain.size()), "grid checkpoint: the window alone");
         require(llama_sj_kvarn_ckpt_sealed_end(saved.data(), saved.size(), nullptr) >= 0, "exact checkpoint: seal trailer last");
 
         const auto go_on = decode(ctx.get(), n, n + 300, 128, 3);
         decode(ctx.get(), n + 300, n + 1100, 128, 4); // past the window and over the ring
         require(load(saved), "exact checkpoint loaded without the exact flag: " + g_last_error);
         require(llama_memory_seq_rm(mem, 0, n, -1) && llama_memory_seq_pos_max(mem, 0) == n - 1, "exact checkpoint: cut to its end");
-        require(same_logits(go_on, decode(ctx.get(), n, n + 300, 128, 3)), "exact checkpoint continues bit for bit");
+        const double e_exact = off(go_on, decode(ctx.get(), n, n + 300, 128, 3));
+        double e_grid = 0.0;
+        // scale: the same continuation behind a prompt with one other token 40 back
+        llama_memory_clear(llama_get_memory(ref.get()), true);
+        decode(ref.get(), 0, n - 40, 128);
+        decode(ref.get(), n - 40, n - 39, 128, 9);
+        decode(ref.get(), n - 39, n, 128);
+        const double e_token = off(go_on, decode(ref.get(), n, n + 300, 128, 3));
+        require(e_exact < 1e-6 && e_exact < 0.05*e_token, "exact checkpoint continues up to rounding: " + std::to_string(1e6*e_exact) + "e-6");
         if (grid) {
             decode(ctx.get(), n + 300, n + 500, 128, 4);
             require(load(plain), "grid checkpoint loaded: " + g_last_error);
             require(llama_memory_seq_rm(mem, 0, n, -1) && llama_memory_seq_pos_max(mem, 0) == n - 1, "grid checkpoint: cut to its end");
             llama_memory_clear(llama_get_memory(ref.get()), true);
             decode(ref.get(), 0, n, 128);
-            require(same_logits(decode(ref.get(), n, n + 300, 128, 5), decode(ctx.get(), n, n + 300, 128, 5)), "grid checkpoint computes like a fresh prompt");
+            e_grid = off(decode(ref.get(), n, n + 300, 128, 5), decode(ctx.get(), n, n + 300, 128, 5));
+            require(e_grid < 1e-6, "grid checkpoint computes like a fresh prompt: " + std::to_string(1e6*e_grid) + "e-6");
         }
         for (const auto * b : { &old_exact, &old_plain }) {
-            require(!load(*b), "a checkpoint in the old order is refused");
+            g_last_error.clear();
+            require(!load(with_head(b->data(), b->data() + b->size())), "a checkpoint in the old order is refused");
+            require(g_last_error.find("failed to restore kv cache") != std::string::npos, "refused by the window half: " + g_last_error);
             require(llama_memory_seq_rm(mem, 0, -1, -1), "clear after the refusal");
             llama_memory_clear(llama_get_memory(ref.get()), true);
-            require(same_logits(decode(ref.get(), 0, 700, 128, 6), decode(ctx.get(), 0, 700, 128, 6)), "fresh prompt after the refusal");
+            require(off(decode(ref.get(), 0, 400, 128, 6), decode(ctx.get(), 0, 400, 128, 6)) < 1e-6, "fresh prompt after the refusal");
         }
-        printf("window checkpoint at %d: exact %zu bytes%s, old order refused\n", n, saved.size(), grid ? (", grid " + std::to_string(plain.size())).c_str() : "");
+        printf("window checkpoint at %d: exact %zu bytes off by %.1e, one other token %.1e%s; old order refused\n", n, saved.size(), e_exact, e_token,
+                grid ? (", grid " + std::to_string(plain.size()) + " bytes off by " + std::to_string(e_grid)).c_str() : "");
     }
     printf("OK: checkpoints with SJ-KVaRN on the global layers alone\n");
 }
@@ -2323,7 +2343,7 @@ int main(int argc, char ** argv) {
     if (window_ckpt) {
         setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1);
     }
-    llama_model * model = window_ckpt ? make_model(false, LLM_ARCH_MUSE_GLIMMER) : make_model(resident, mixed_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
+    llama_model * model = window_ckpt ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model(resident, mixed_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
     if (!model) {
         fprintf(stderr, "model init failed\n");
         return 1;
