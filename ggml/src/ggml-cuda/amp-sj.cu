@@ -13,7 +13,7 @@
 #include <cstdlib>
 #include <type_traits>
 
-template <template <int> class ring, int fmt, bool MT, bool MS>
+template <template <int> class ring, int fmt, bool MT, bool MS, bool MAP = false>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_sj_kernel(const amp_sj_args a) {
     using R = ring<AMP_SJ_D>;
@@ -70,7 +70,12 @@ static __global__ void amp_sj_kernel(const amp_sj_args a) {
         float sum[2] = {};
         const float (* sq)[D] = (const float (*)[D]) mem;
         const char * recs = a.body + (size_t) (hk >> 1)*c.size;
-        amp_sj_records<MT>(a, u.mask, sq, recs, c.table, (size_t) (a.hkv/2)*c.size, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum);
+        if constexpr (MAP) {
+            const amp_sj_home<2*D> home(a.tier, hk >> 1, c.size, (size_t) (a.hkv/2)*c.size, hk == 0);
+            amp_sj_records<MT, 2*D, true>(a, u.mask, sq, nullptr, c.table, 0, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum, &home);
+        } else {
+            amp_sj_records<MT>(a, u.mask, sq, recs, c.table, (size_t) (a.hkv/2)*c.size, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum);
+        }
         if (lane < 4) {
             smax[warp][2*q]     = mx[0];
             smax[warp][2*q + 1] = mx[1];
@@ -150,6 +155,14 @@ bool ggml_cuda_amp_sj_balanced() {
     return false;
 }
 
+void ggml_cuda_amp_sj_tier(const ggml_backend_cuda_context & ctx, const ggml_tensor * body, const int heads, amp_sj_args & a) {
+    static std::atomic_flag logged = {};
+    if (ggml_cuda_kv_tier_strips_of(ctx, body, heads, &a.tier) && !logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_SJ_TIER] one-launch decode attention on an SJ-KVaRN 4/4 cache of which the card holds a part (%d heads per record): the kernel reads the rest in "
+                "host memory, and before the next graph that gets a place on the card; GGML_CUDA_AMP_SJ_TIER=0 turns it off\n", heads);
+    }
+}
+
 bool ggml_cuda_amp_sj_on(const int device) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJ");
@@ -214,7 +227,7 @@ static bool amp_sj_user_fits(const ggml_backend_cuda_context & ctx, const ggml_c
     if (al % 16 != 0 || al_kv % (q8 ? 8 : 16) != 0 || (uintptr_t) m->data % 4 != 0) {
         return false; // the low bits of body mark records that live elsewhere
     }
-    if (ggml_cuda_kv_tier_direct_device(body) != ctx.device) {
+    if (ggml_cuda_kv_tier_direct_device(body) != ctx.device && (!q8 || ggml_cuda_amp_dec_old() || !ggml_cuda_kv_tier_strips_of(ctx, body, (int) P, nullptr))) {
         return false;
     }
     for (const ggml_tensor * t : { q, k, v, m, desc, (const ggml_tensor *) run.dst }) {
@@ -248,6 +261,16 @@ bool ggml_cuda_amp_sj_fits(const ggml_backend_cuda_context & ctx, const ggml_cud
 
 template <template <int> class ring, bool MT, bool MS>
 static void amp_sj_launch_fmt(const amp_sj_args & a, const ggml_cuda_kernel_launch_params & lp) {
+    if constexpr (std::is_same<ring<AMP_SJ_D>, amp_cache_q8<AMP_SJ_D>>::value) {
+        if (a.tier.map) {
+            if (a.act) {
+                ggml_cuda_kernel_launch(amp_sj_kernel<ring, GGML_CUDA_AMP_FMT_K64,  MT, MS, true>, lp, a);
+            } else {
+                ggml_cuda_kernel_launch(amp_sj_kernel<ring, GGML_CUDA_AMP_FMT_NONE, MT, MS, true>, lp, a);
+            }
+            return;
+        }
+    }
     if (a.act) {
         ggml_cuda_kernel_launch(amp_sj_kernel<ring, GGML_CUDA_AMP_FMT_K64,  MT, MS>, lp, a);
     } else {
@@ -280,6 +303,7 @@ void ggml_cuda_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_ru
     a.mask_stride = fa->src[3]->nb[1]/sizeof(half);
     a.dst  = (float *) run.dst->data;
     a.body = (const char *) fa->src[5]->data;
+    ggml_cuda_amp_sj_tier(ctx, fa->src[5], (int) k->ne[2], a);
     for (int s = 0; s < run.users; ++s) {
         const ggml_tensor * f = run.fa[s];
         a.user[s] = { (const char *) f->src[1]->data, (const char *) f->src[2]->data, (const half *) f->src[3]->data, (const int32_t *) f->src[6]->data,

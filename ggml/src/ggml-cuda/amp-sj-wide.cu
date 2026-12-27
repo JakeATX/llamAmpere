@@ -19,7 +19,7 @@
 template <int SIDES> struct amp_sjw_blocks    { static constexpr int MOST = 40, ROUND = 20; };
 template <>          struct amp_sjw_blocks<4> { static constexpr int MOST = 24, ROUND = 8;  };
 
-template <int SIDES, int fmt, bool MS>
+template <int SIDES, int fmt, bool MS, bool MAP = false>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
     constexpr int D = SIDES*AMP_SJ_D;
@@ -86,7 +86,12 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
         float mx[2]  = { -FLT_MAX/2, -FLT_MAX/2 };
         float sum[2] = {};
         const float (* sq)[D] = (const float (*)[D]) (mem + side*AMP_SJ_D*sizeof(float));
-        amp_sj_records<false, D>(a, u.mask, sq, a.body + (size_t) hk*c.size, c.table, (size_t) a.hkv*c.size, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum);
+        if constexpr (MAP) {
+            const amp_sj_home<D> home(a.tier, hk, c.size, (size_t) a.hkv*c.size, hk == 0 && side == 0);
+            amp_sj_records<false, D, true>(a, u.mask, sq, nullptr, c.table, 0, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum, &home);
+        } else {
+            amp_sj_records<false, D>(a, u.mask, sq, a.body + (size_t) hk*c.size, c.table, (size_t) a.hkv*c.size, c.S, c.G, side, c.body*run/c.nb, c.body*(run + 1)/c.nb, team, acc, mx, sum);
+        }
         if (lane < 4 && side == 0) {
             smax[pair][2*q]     = mx[0];
             smax[pair][2*q + 1] = mx[1];
@@ -227,7 +232,7 @@ static bool amp_sj_wide_fits(const ggml_backend_cuda_context & ctx, const ggml_t
     if (al % 16 != 0 || al_kv % 8 != 0 || (uintptr_t) m->data % 4 != 0 || (T > 1 && m->nb[1] % 4 != 0)) {
         return false; // the low bits of body mark records that live elsewhere
     }
-    if (ggml_cuda_kv_tier_direct_device(body) != ctx.device) {
+    if (ggml_cuda_kv_tier_direct_device(body) != ctx.device && (wide || !ggml_cuda_kv_tier_strips_of(ctx, body, (int) Hkv, nullptr))) {
         return false;
     }
     for (const ggml_tensor * t : { q, k, v, m, desc, fa }) {
@@ -241,6 +246,16 @@ static bool amp_sj_wide_fits(const ggml_backend_cuda_context & ctx, const ggml_t
 
 template <int SIDES, bool MS>
 static void amp_sj_wide_launch(const amp_sj_args & a, const ggml_cuda_kernel_launch_params & lp) {
+    if constexpr (SIDES == 2) {
+        if (a.tier.map) {
+            if (a.act) {
+                ggml_cuda_kernel_launch(amp_sj_wide_kernel<SIDES, GGML_CUDA_AMP_FMT_K64,  MS, true>, lp, a);
+            } else {
+                ggml_cuda_kernel_launch(amp_sj_wide_kernel<SIDES, GGML_CUDA_AMP_FMT_NONE, MS, true>, lp, a);
+            }
+            return;
+        }
+    }
     if (a.act) {
         ggml_cuda_kernel_launch(amp_sj_wide_kernel<SIDES, GGML_CUDA_AMP_FMT_K64,  MS>, lp, a);
     } else {
@@ -289,6 +304,7 @@ void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     a.nbqt = tokens > 1 ? q->nb[1] : users > 1 ? (const char *) fa[1]->src[0]->data - (const char *) q->data : 0;
     a.dst  = (float *) out->data;
     a.body = (const char *) dst->src[5]->data;
+    ggml_cuda_amp_sj_tier(ctx, dst->src[5], (int) k->ne[2], a);
     for (int s = 0; s < users; ++s) {
         const ggml_tensor * f = fa[tokens > 1 ? 0 : s];
         const half * mask = (const half *) ((const char *) f->src[3]->data + (tokens > 1 ? s*f->src[3]->nb[1] : 0));

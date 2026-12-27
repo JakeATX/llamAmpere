@@ -129,6 +129,12 @@ struct kv_tier_tensor {
     cudaEvent_t            pf_done_ev         = nullptr;
     bool                   pf_pending         = false;
     const ggml_backend_cuda_context * pf_owner_ctx = nullptr;
+    // for ggml_cuda_kv_tier_strips_of
+    uint8_t              * want               = nullptr; // [total_units] device memory
+    int32_t              * want_flag          = nullptr; // host memory, and where the card sees it
+    int32_t              * want_flag_dev      = nullptr;
+    uint32_t               want_wait          = 1;       // graphs until the next turn: more and more while strips stay without a slot
+    uint32_t               want_left          = 0;
 };
 
 struct kv_tier_buffer {
@@ -191,6 +197,10 @@ struct kv_tier_buffer {
 
     size_t                 evac_done_bytes      = 0;
     size_t                 evac_total_bytes     = 0;
+
+    uint8_t              * want_buf             = nullptr;
+    int32_t              * want_flags           = nullptr;
+    const ggml_backend_cuda_context * want_ctx  = nullptr; // whose graphs read the strips by ggml_cuda_kv_tier_strips_of
 
     std::vector<std::unique_ptr<kv_tier_tensor>> tensors;
 };
@@ -1163,6 +1173,18 @@ static __global__ void kv_tier_mark_units_body_kernel(
             tm.unit_imp[u] = score_q;
         }
         kv_tier_mark_one_unit(tm, u, epoch, score_q, use_admit, admit_win);
+    }
+}
+
+// Mark phase of the strips that a kernel has read by itself, see ggml_cuda_kv_tier_strips_of
+static __global__ void kv_tier_mark_wanted_kernel(const ggml_cuda_tiered_map * d_tm, uint8_t * want, uint32_t n_units) {
+    const ggml_cuda_tiered_map tm = *d_tm;
+    const uint32_t epoch = tm.base.ctl[0];
+    for (uint32_t u = blockIdx.x*blockDim.x + threadIdx.x; u < n_units; u += gridDim.x*blockDim.x) {
+        if (want[u]) {
+            want[u] = 0;
+            kv_tier_mark_one_unit(tm, (int) u, epoch, tm.unit_imp ? tm.unit_imp[u] : 0u, false, 0u);
+        }
     }
 }
 
@@ -2226,6 +2248,15 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         b->meta_pool = nullptr;
     }
     b->meta_pool_bytes = 0;
+    if (b->want_buf != nullptr) {
+        CUDA_CHECK(cudaFree(b->want_buf));
+        b->want_buf = nullptr;
+    }
+    if (b->want_flags != nullptr) {
+        CUDA_CHECK(cudaFreeHost(b->want_flags));
+        b->want_flags = nullptr;
+    }
+    b->want_ctx = nullptr;
     kv_tier_free_host_master(b);
     for (auto & e : b->tensors) {
         if (e->meta_rec != nullptr) {
@@ -2277,6 +2308,9 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         }
         e->pf_pending   = false;
         e->pf_owner_ctx = nullptr;
+        e->want                     = nullptr;
+        e->want_flag                = nullptr;
+        e->want_flag_dev            = nullptr;
         if (!preserve_head_pages) {
             e->head_pages = 0;
         }
@@ -3234,6 +3268,105 @@ bool ggml_cuda_kv_tier_is_tensor(const ggml_tensor * tensor) {
     return kv_tier_entry(tensor) != nullptr;
 }
 
+static int kv_tier_strips_mode() {
+    static const int mode = [] {
+        const char * s = getenv("GGML_CUDA_AMP_SJ_TIER");
+        return ggml_defaults_legacy() || s == nullptr ? 0 : atoi(s);
+    }();
+    return mode;
+}
+
+static kv_tier_buffer * kv_tier_buf_from_tensor(const ggml_tensor * tensor) {
+    if (!tensor) {
+        return nullptr;
+    }
+    while (tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    if (!tensor->buffer || !ggml_cuda_kv_tier_is_buft(tensor->buffer->buft)) {
+        return nullptr;
+    }
+    return static_cast<kv_tier_buffer *>(tensor->buffer->context);
+}
+
+// At the start of Stage 3. Without the memory the attention goes on asking for its strips before it runs
+static void kv_tier_want_alloc(kv_tier_buffer * b, const ggml_kv_tier_spec & spec) {
+    if ((kv_tier_strips_mode() & 2) == 0 || spec.unit_cells != GGML_LSA_STRIP_CELLS || spec.record_cells != 128 || spec.meta_head_bytes != GGML_QSA_META_HEAD_BYTES ||
+            b->stage_units != 0 || b->want_buf != nullptr) {
+        return;
+    }
+    size_t units = 0;
+    for (const auto & e : b->tensors) {
+        units += e->total_units;
+    }
+    const size_t n = b->tensors.size();
+    int32_t * flags_dev = nullptr;
+    if (units == 0 || cudaMalloc(&b->want_buf, units) != cudaSuccess) {
+        b->want_buf = nullptr;
+        return;
+    }
+    if (cudaHostAlloc((void **) &b->want_flags, n*sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) {
+        CUDA_CHECK(cudaFree(b->want_buf));
+        b->want_buf   = nullptr;
+        b->want_flags = nullptr;
+        return;
+    }
+    CUDA_CHECK(cudaHostGetDevicePointer((void **) &flags_dev, b->want_flags, 0));
+    CUDA_CHECK(cudaMemset(b->want_buf, 0, units));
+    memset(b->want_flags, 0, n*sizeof(int32_t));
+    size_t at = 0;
+    for (size_t i = 0; i < n; ++i) {
+        kv_tier_tensor & e = *b->tensors[i];
+        e.want          = b->want_buf + at;
+        e.want_flag     = b->want_flags + i;
+        e.want_flag_dev = flags_dev + i;
+        e.want_wait     = 1;
+        e.want_left     = 0;
+        at += e.total_units;
+    }
+}
+
+bool ggml_cuda_kv_tier_strips_of(const ggml_backend_cuda_context & ctx, const ggml_tensor * body, const int heads, ggml_cuda_kv_tier_strips * out) {
+    const kv_tier_tensor * e = kv_tier_entry(body);
+    kv_tier_buffer *       b = e ? kv_tier_buf_from_tensor(body) : nullptr;
+    if (b == nullptr || !e->use_device_map || e->want == nullptr || b->device != ctx.device || b->stage != GGML_KV_TIER_STAGE3_HYBRID || body->data != e->vmm_ptr ||
+            (int) e->map.base.heads != heads || (b->want_ctx != nullptr && b->want_ctx != &ctx)) {
+        return false;
+    }
+    if (out != nullptr) {
+        b->want_ctx = &ctx;
+        *out = { e->device_map, e->want, e->want_flag_dev };
+    }
+    return true;
+}
+
+// Before a graph: the strips that the graphs before it had to read in host memory get slots
+static void kv_tier_want_serve(ggml_backend_cuda_context & ctx, kv_tier_buffer * b) {
+    for (auto & e : b->tensors) {
+        if (e->want == nullptr) {
+            continue;
+        }
+        if (e->want_left > 0) {
+            --e->want_left;
+            continue;
+        }
+        volatile int32_t * flag = e->want_flag;
+        if (*flag == 0) {
+            e->want_wait = 1;
+            continue;
+        }
+        *flag = 0;
+        const uint32_t n_blocks = std::min((e->total_units + 255u)/256u, 256u);
+        kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        kv_tier_mark_wanted_kernel<<<n_blocks, 256, 0, ctx.stream()>>>(e->device_map, e->want, e->total_units);
+        kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        CUDA_CHECK(cudaGetLastError());
+        e->want_left = e->want_wait - 1;
+        e->want_wait = std::min(2*e->want_wait, 64u);
+    }
+}
+
 int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body) {
     while (body != nullptr && body->view_src) {
         body = body->view_src;
@@ -3245,12 +3378,8 @@ int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body) {
     if (e == nullptr) {
         return ggml_cuda_q8p_buffer_device(body->buffer);
     }
-    static const bool on = [] {
-        const char * s = getenv("GGML_CUDA_AMP_SJ_TIER");
-        return s != nullptr && atoi(s) != 0 && !ggml_defaults_legacy();
-    }();
     const auto * b = static_cast<const kv_tier_buffer *>(body->buffer->context);
-    return on && b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM && !e->use_device_map ? b->device : -1;
+    return (kv_tier_strips_mode() & 1) != 0 && b->stage == GGML_KV_TIER_STAGE1_FULL_VRAM && !e->use_device_map ? b->device : -1;
 }
 
 bool ggml_cuda_kv_tier_is_active_strip(const ggml_tensor * body) {
@@ -3356,19 +3485,6 @@ bool ggml_cuda_kv_tier_bypass_graph(int device, const ggml_cgraph * cgraph) {
         }
     }
     return false;
-}
-
-static kv_tier_buffer * kv_tier_buf_from_tensor(const ggml_tensor * tensor) {
-    if (!tensor) {
-        return nullptr;
-    }
-    while (tensor->view_src) {
-        tensor = tensor->view_src;
-    }
-    if (!tensor->buffer || !ggml_cuda_kv_tier_is_buft(tensor->buffer->buft)) {
-        return nullptr;
-    }
-    return static_cast<kv_tier_buffer *>(tensor->buffer->context);
 }
 
 // Launch Stage 3 shared staging copy either asynchronously on event-ordered stage_stream (overlapping with
@@ -3871,6 +3987,9 @@ void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx) {
             b->ahead_layer     = -1;
             b->ahead_owner_ctx = nullptr;
         }
+        if (b->want_ctx == &ctx) {
+            kv_tier_want_serve(ctx, b);
+        }
     }
 }
 
@@ -3952,6 +4071,14 @@ void ggml_cuda_kv_tier_on_ctx_destroy(const ggml_backend_cuda_context * ctx) {
     {
         std::lock_guard<std::mutex> rlock(g_kv_tier_replay_mutex);
         g_kv_tier_replay_map.erase(ctx);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_kv_tier_buffers_mutex);
+        for (auto * b : g_kv_tier_buffers) {
+            if (b && b->want_ctx == ctx) {
+                b->want_ctx = nullptr;
+            }
+        }
     }
 }
 
@@ -5077,6 +5204,7 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
             CUDA_CHECK(cudaMemcpy(e->device_map, &e->map, sizeof(e->map), cudaMemcpyHostToDevice));
         }
         b->use_device_map = true;
+        kv_tier_want_alloc(b, spec);
         if (b->repacked_s2_counted) {
             b->repacked_s2_counted = false;
             if (b->device >= 0 && b->device < GGML_CUDA_MAX_DEVICES) {
@@ -6908,6 +7036,7 @@ void ggml_cuda_kv_tier_join(ggml_backend_cuda_context &, const ggml_tensor *) {}
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context &, const ggml_tensor *) {}
 void ggml_cuda_kv_tier_page_ahead(ggml_backend_cuda_context &, const ggml_tensor *) {}
 void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context &) {}
+bool ggml_cuda_kv_tier_strips_of(const ggml_backend_cuda_context &, const ggml_tensor *, int, ggml_cuda_kv_tier_strips *) { return false; }
 void ggml_cuda_kv_tier_capture_commit(ggml_backend_cuda_context &, const void *, size_t) {}
 void ggml_cuda_kv_tier_on_graph_launch(ggml_backend_cuda_context &, const void *, size_t) {}
 void ggml_cuda_kv_tier_on_graph_trim(const void *, size_t) {}

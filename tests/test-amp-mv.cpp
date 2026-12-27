@@ -27,6 +27,7 @@
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
 #include "../ggml/src/ggml-sjkvarn.h"
+#include "../src/llama-kv-tier.h"
 
 #include <algorithm>
 #include <array>
@@ -67,6 +68,7 @@ struct test_def {
     int         head = 0; // layer: size of a head whose Q and K get an RMS norm, with an attention at the end; 0 = heads of 128 without either
     ggml_type   cache = GGML_TYPE_COUNT; // layer: K and V rotated for an SJ-KVaRN cache, rows of this type
     int         loud = 0; // attn, sj, sjw: 1 = logits of several hundred and one visible cell in 16, 2 = such logits on the first cells of a cache (sj, sjw) or on the end and the beginning of a ring (attn)
+    int         tier = 0; // sj, sjw: the records in a tiered buffer in its last stage, 10 x percent of the strips the card has room for + runs of the graph
 };
 
 // a prompt's attention whose output projection takes the 8-bit rows from the attention itself
@@ -526,8 +528,59 @@ static std::vector<test_def> all_cases() {
             ++m;
         }
     }
+    // records of which the card holds a part (GGML_CUDA_AMP_SJ_TIER): first run, all strips read in host memory; later ones, those that found room on the card. Head size,
+    // KV heads, query heads per KV head, tokens, records per head, cells behind them, users, room in percent and runs
+    for (const auto & s : { std::array<int, 8>{ 128, 4, 8, 1, 30, 300, 1, 1001 }, { 128, 4, 8, 1, 30, 300, 1, 1003 }, { 128, 4, 8, 1, 61, 4224, 1, 404 }, { 128, 4, 8, 1, 20, 4224, 4, 1003 }, { 128, 4, 8, 1, 20, 700, 4, 303 },
+            { 128, 4, 8, 2, 33, 500, 1, 1003 }, { 128, 4, 8, 8, 25, 4224, 1, 505 }, { 128, 8, 4, 5, 30, 4224, 1, 1001 }, { 128, 4, 7, 1, 45, 640, 1, 703 }, { 128, 2, 16, 4, 9, 900, 1, 1004 }, { 256, 4, 6, 1, 30, 4224, 1, 1003 },
+            { 256, 4, 6, 1, 45, 300, 1, 304 }, { 256, 4, 6, 4, 25, 4488, 1, 603 }, { 256, 2, 8, 8, 40, 300, 1, 1001 }, { 256, 4, 6, 1, 12, 4300, 3, 1003 } }) {
+        for (int loud : { 0, 1 }) {
+            out.push_back({ s[0] == 128 ? "sj" : "sjw", GGML_TYPE_Q8_0, s[4], s[5], 0, false, m % 3 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m % 3), s[3], s[6], 0, GGML_TYPE_COUNT, loud, s[7] });
+            ++m;
+        }
+    }
     return out;
 }
+
+// records of an SJ-KVaRN cache in a tiered buffer that has reached its last stage: host memory holds all of them, the card strips of 16 cells for which it has room
+struct tier_buffer {
+    ggml_context *        ctx = ggml_init({ 4*ggml_tensor_overhead(), nullptr, true });
+    ggml_backend_buffer_t buf = nullptr;
+
+    ~tier_buffer() {
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+        }
+        ggml_free(ctx);
+    }
+
+    void fill(ggml_backend_t backend, ggml_tensor * body, const std::vector<char> & bytes, uint32_t heads, size_t stride, int percent) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const auto proc = [&](const char * name) { return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), name); };
+        const auto type  = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, const llama_kv_tier_spec *)) proc("ggml_backend_cuda_kv_tier_buffer_type");
+        const auto map   = (bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t)) proc("ggml_backend_cuda_kv_tier_map_groups");
+        const auto begin = (bool (*)(ggml_backend_buffer_t, const llama_kv_tier_cutover_params *)) proc("ggml_backend_cuda_kv_tier_begin_cutover");
+        const auto step  = (bool (*)(ggml_backend_buffer_t, size_t, uint32_t, bool, ggml_backend_t)) proc("ggml_backend_cuda_kv_tier_step_cutover");
+        GGML_ASSERT(type && map && begin && step);
+        const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_strip(heads, stride);
+        const uint32_t n = (uint32_t) (bytes.size()/stride);
+        ggml_backend_buffer_type_t buft = type(dev, &spec);
+        GGML_ASSERT(buft && n > 0);
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        GGML_ASSERT(buf && map(buf, n, nullptr));
+        ggml_backend_tensor_set(body, bytes.data(), 0, bytes.size());
+        llama_kv_tier_cutover_params cp{};
+        cp.target_hot_units = std::max(1u, 8*n*(uint32_t) percent/100);
+        cp.stage_units      = 0;
+        cp.sink_units       = 0;
+        cp.protect          = 1;
+        cp.n_sealed_records = n;
+        cp.meta_records     = n;
+        GGML_ASSERT(begin(buf, &cp));
+        for (int i = 0; !step(buf, (size_t) 64 << 20, n, false, nullptr); ++i) {
+            GGML_ASSERT(i < 1000);
+        }
+    }
+};
 
 struct leaves {
     std::map<std::string, std::vector<float>> f;
@@ -556,6 +609,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 
     struct init { ggml_tensor * t; std::vector<char> data; };
     std::vector<init> inits;
+    tier_buffer tier;
     unsigned seed = 100;
     auto weight = [&](const char * name, int64_t K, int64_t rows_one, int64_t n_expert = 1) {
         const bool other = strcmp(name, c.kind == "moe" || c.kind == "mlp" ? "down" : c.kind == "attn" || c.kind == "kvq" || c.kind == "sj" || c.kind == "sjw" ? "wo" : "gate") == 0 || strcmp(name, "wv") == 0;
@@ -914,7 +968,13 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             }
         }
         const int64_t nb = bytes.size();
-        ggml_tensor * body = raw(GGML_TYPE_I8, { nb, 1, 1 }, std::move(bytes));
+        ggml_tensor * body = nullptr;
+        if (c.tier && !ggml_backend_is_cpu(backend) && !getenv("TEST_AMP_MV_NO_TIER")) { // without the tier the same kernel must give the same bits
+            body = ggml_new_tensor_3d(tier.ctx, GGML_TYPE_I8, nb, 1, 1);
+            tier.fill(backend, body, bytes, (uint32_t) P, (size_t) (rec*P), c.tier/10);
+        } else {
+            body = raw(GGML_TYPE_I8, { nb, 1, 1 }, std::move(bytes));
+        }
         body->op_params[7] = GGML_TYPE_F32;
         const int64_t n_dd = GGML_SJKVARN_DESC_N_ENTRIES + (table ? c.K : 0), n_kv = wide(0);
         std::vector<int32_t> all_dd;
@@ -1121,7 +1181,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
     ggml_backend_t       both[2] = { backend, host };
     ggml_backend_sched_t sched = host ? ggml_backend_sched_new(both, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false) : nullptr;
     // twice: the second run replays a captured CUDA graph where those are used
-    for (int rep = 0; rep < 3; ++rep) {
+    for (int rep = 0; rep < (c.tier ? c.tier % 10 : 3); ++rep) {
         if ((sched ? ggml_backend_sched_graph_compute(sched, gf) : ggml_backend_graph_compute(backend, gf)) != GGML_STATUS_SUCCESS) {
             fprintf(stderr, "graph compute failed\n");
             exit(3);
@@ -1158,14 +1218,14 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912 };
+enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912, SEEN_SJ_TIER = 1073741824 };
 static int g_engaged = 0, g_seen = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
+                  (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -1223,6 +1283,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJP_FEW", "22", 0);
             setenv("GGML_CUDA_AMP_SJP_FROM", "9", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
+            setenv("GGML_CUDA_AMP_SJ_TIER", "3", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
             setenv("GGML_CUDA_AMP_NORM", "3", 0);
@@ -1299,7 +1360,7 @@ int main(int argc, char ** argv) {
     // of one case: the exact result, and the error of the CPU's own kernels on the quantized weights
     const auto reference = [&](const test_def & c, std::vector<std::vector<float>> & ref, std::vector<double> & ec) {
         const std::string id = c.kind + " " + std::to_string((int) c.type) + " " + std::to_string((int) c.gate) + " " + std::to_string(c.K) + " " + std::to_string(c.rows) + " " + std::to_string(c.cols) + " " +
-            std::to_string(c.head) + " " + std::to_string(c.rope) + " " + std::to_string(c.hkv) + " " + std::to_string(c.r) + " " + std::to_string(c.mask) + " " + std::to_string(c.streams) + " " + std::to_string((int) c.bias) + " " + std::to_string((int) c.cache) + (c.loud ? " loud " + std::to_string(c.loud) : "");
+            std::to_string(c.head) + " " + std::to_string(c.rope) + " " + std::to_string(c.hkv) + " " + std::to_string(c.r) + " " + std::to_string(c.mask) + " " + std::to_string(c.streams) + " " + std::to_string((int) c.bias) + " " + std::to_string((int) c.cache) + (c.loud ? " loud " + std::to_string(c.loud) : "") + (c.tier ? " tier " + std::to_string(c.tier) : "");
         if (from && !make) {
             int32_t h[2];
             if (fread(h, sizeof(h), 1, rf) != 1 || h[0] != (int32_t) id.size() || h[1] < 0 || h[1] > 64) {
@@ -1478,6 +1539,7 @@ int main(int argc, char ** argv) {
     must(SEEN_MM_IQ4, "no prompt mat-mul of IQ4_XS or IQ4_NL ran on the two-group kernel", [](const test_def & c) { return c.kind == "mv" && c.cols > 256 && (c.type == GGML_TYPE_IQ4_XS || c.type == GGML_TYPE_IQ4_NL); });
     must(SEEN_HEADS, "a prompt's Q and K did not run in one launch", [](const test_def & c) { return c.kind == "heads"; });
     must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8; });
+    must(SEEN_SJ_TIER, "a decode step on an SJ-KVaRN cache of which the card holds a part did not run in one launch", [](const test_def & c) { return c.tier != 0; });
     must(SEEN_SJ_WIDE, "a decode step on an SJ-KVaRN cache of 256-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "sjw" && c.cols == 1; });
     must(SEEN_SJ_MANY, "a decode step of several tokens on an SJ-KVaRN cache of 256- or 512-wide heads did not run with one read of the cache", [](const test_def & c) { return c.kind == "sjw" && c.cols > 1; });
     must(SEEN_SJ_PAIRS, "a decode step of several tokens on an SJ-KVaRN cache of paired heads did not run with one read of the cache", [](const test_def & c) {

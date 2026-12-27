@@ -332,9 +332,9 @@ static __device__ __forceinline__ void amp_sjm_masked(const amp_sj_args & a, con
 }
 
 // Sealed cells, strips [s, s_end)
-template <typename L>
+template <typename L, bool MAP>
 static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, const half * mask, const int row0, const char * recs, const amp_sj_cut & c, const size_t rec_stride,
-        int s, const int s_end, const amp_sjm_warp & w, char * mem, amp_sjm_state<L> & st) {
+        int s, const int s_end, const amp_sjm_warp & w, char * mem, amp_sjm_state<L> & st, const amp_sj_home<L::RD> * home) {
     using namespace ggml_cuda_mma;
     constexpr int STRIP = 8*L::RD; // bytes of the K or V of 16 cells
     const amp_sj_layout<L::RD> at(c.G);
@@ -345,7 +345,16 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
     uint2 *  const vc    = (uint2 *) (own + 512); // by channel, twice each: scale, - 16 scales
     uint2 *  const cs    = (uint2 *) (own + 1536); // by cell of the record, of which there are 128: [32] scales of K, [32] scales of V, [32] zero points of V, four halves each
 
-    const auto record = [&](const int g) { return recs + (size_t) (c.table ? c.table[g] : g)*rec_stride; };
+    int id = 0; // MAP: the record of the strip that comes next
+    typename amp_sj_home<L::RD>::strip at_strip{};
+    const auto record = [&](const int g) {
+        if constexpr (MAP) { // where its channel scales lie
+            id = c.table ? c.table[g] : g;
+            return home->meta + (size_t) id*home->meta_stride;
+        } else {
+            return recs + (size_t) (c.table ? c.table[g] : g)*rec_stride;
+        }
+    };
     uint2    nks{}, nkz{}, nvc{}, ncs[3] = {}; // four channels or cells per lane, of the record that comes next
     uint32_t k[AMP_SJ_TILES], v[AMP_SJ_TILES];
     const int s0 = s;
@@ -354,23 +363,34 @@ static __device__ __forceinline__ void amp_sjm_records(const amp_sj_args & a, co
     const auto load_scales = [&](const char * rec) {
         // a record keeps them in the order of the fragments: of K by q, then products and halves; of V by r, then products with both halves in a word
         const size_t kq = (L::RD/2)*w.q + 64*w.side + 8*w.r, vr = (L::RD/4)*(w.lane & 7) + 32*w.side + 8*(w.lane >> 3);
-        nks = __ldg((const uint2 *) (rec + at.k_scale + kq));
-        nkz = __ldg((const uint2 *) (rec + at.k_zero  + kq));
-        nvc = __ldg((const uint2 *) (rec + at.v_ch    + vr));
-        ncs[0] = __ldg((const uint2 *) (rec + at.k_tok)   + w.lane);
-        ncs[1] = __ldg((const uint2 *) (rec + at.v_scale) + w.lane);
-        ncs[2] = __ldg((const uint2 *) (rec + at.v_zero)  + w.lane);
+        nks = __ldg((const uint2 *) (rec + (MAP ? 0          : at.k_scale) + kq));
+        nkz = __ldg((const uint2 *) (rec + (MAP ? 2*L::RD    : at.k_zero)  + kq));
+        nvc = __ldg((const uint2 *) (rec + (MAP ? 4*L::RD    : at.v_ch)    + vr));
+        if constexpr (MAP) { // of 128 cells, four per lane, each strip's with the strip
+            const auto p = home->find(at, id, w.lane >> 2, G16, false);
+            const uint2 * cells = (const uint2 *) p.tok + (w.lane & 3);
+            ncs[0] = __ldg(cells);
+            ncs[1] = __ldg((const uint2 *) ((const char *) cells + p.dvs));
+            ncs[2] = __ldg((const uint2 *) ((const char *) cells + p.dvs + p.dvz));
+        } else {
+            ncs[0] = __ldg((const uint2 *) (rec + at.k_tok)   + w.lane);
+            ncs[1] = __ldg((const uint2 *) (rec + at.v_scale) + w.lane);
+            ncs[2] = __ldg((const uint2 *) (rec + at.v_zero)  + w.lane);
+        }
     };
     const auto of_cell = [&](const int what, const int l, const int i) { return amp_sj_f(((const uint16_t *) (cs + 32*what))[16*l + w.r + 8*i]); };
     const auto load_k = [&](const char * rec, const int l) {
-        const uint32_t * p = (const uint32_t *) (rec + l*STRIP + 1024*w.side) + w.lane;
+        if constexpr (MAP) {
+            at_strip = home->find(at, id, l, G16, w.lane == 0);
+        }
+        const uint32_t * p = (const uint32_t *) ((MAP ? at_strip.k : rec + l*STRIP) + 1024*w.side) + w.lane;
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             k[i] = __ldg(p + 32*i);
         }
     };
     const auto load_v = [&](const char * rec, const int l) {
-        const uint32_t * p = (const uint32_t *) (rec + at.v + l*STRIP + 1024*w.side) + w.lane;
+        const uint32_t * p = (const uint32_t *) ((MAP ? at_strip.v : rec + at.v + l*STRIP) + 1024*w.side) + w.lane;
 #pragma unroll
         for (int i = 0; i < AMP_SJ_TILES; ++i) {
             v[i] = __ldg(p + 32*i);
@@ -792,7 +812,7 @@ static __device__ __forceinline__ void amp_sjm_rows_shared(const amp_sj_args & a
     }
 }
 
-template <typename L>
+template <typename L, bool MAP>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
     extern __shared__ __align__(256) char mem[];
@@ -859,8 +879,14 @@ static __global__ void amp_sj_many_kernel(const amp_sj_args a) {
     __syncthreads();
     const int run = L::CT*b + ct;
     if (run < c.nb) {
-        amp_sjm_records<L>(a, u.mask, row0, a.body + (size_t) (L::PAIR ? hk >> 1 : hk)*c.size, c, (size_t) (L::PAIR ? a.hkv/2 : a.hkv)*c.size,
-                c.body*run/c.nb, c.body*(run + 1)/c.nb, w, mem, st);
+        const int    rh     = L::PAIR ? hk >> 1 : hk; // head of the records
+        const size_t stride = (size_t) (L::PAIR ? a.hkv/2 : a.hkv)*c.size;
+        if constexpr (MAP) {
+            const amp_sj_home<L::RD> home(a.tier, rh, c.size, stride, hk == 0 && w.part == 0 && row0 == 0);
+            amp_sjm_records<L, true>(a, u.mask, row0, nullptr, c, 0, c.body*run/c.nb, c.body*(run + 1)/c.nb, w, mem, st, &home);
+        } else {
+            amp_sjm_records<L, false>(a, u.mask, row0, a.body + rh*c.size, c, stride, c.body*run/c.nb, c.body*(run + 1)/c.nb, w, mem, st, nullptr);
+        }
     } else if constexpr (L::RT == 1) {
         amp_sjm_rows_own<L>   (a, u, hk, row0, c, c.rows*(run - c.nb)/c.nr, c.rows*(run - c.nb + 1)/c.nr, w, mem, st);
     } else {
@@ -1052,17 +1078,28 @@ static void amp_sjm_launch_sum(ggml_backend_cuda_context & ctx, const amp_sj_arg
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <typename L, bool MAP>
+static void amp_sjm_launch_parts(ggml_backend_cuda_context & ctx, const amp_sj_args & a) {
+    static std::atomic_flag sized[GGML_CUDA_MAX_DEVICES] = {};
+    if (!sized[ctx.device].test_and_set()) { // more than 48 KB have to be asked for
+        CUDA_CHECK(cudaFuncSetAttribute(amp_sj_many_kernel<L, MAP>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM));
+    }
+    ggml_cuda_kernel_launch(amp_sj_many_kernel<L, MAP>, ggml_cuda_kernel_launch_params(dim3(a.blocks, a.hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), L::SMEM, ctx.stream()), a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <typename L>
 static void amp_sjm_launch(ggml_backend_cuda_context & ctx, amp_sj_args a) {
     ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) a.hkv*a.blocks*L::ROWS*(L::D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();
     a.part_ms = (float2 *) (part.get() + (size_t) a.hkv*a.blocks*L::ROWS*L::D*sizeof(float));
-    static std::atomic_flag sized[GGML_CUDA_MAX_DEVICES] = {};
-    if (!sized[ctx.device].test_and_set()) { // more than 48 KB have to be asked for
-        CUDA_CHECK(cudaFuncSetAttribute(amp_sj_many_kernel<L>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM));
+    if (a.tier.map) {
+        if constexpr (L::SIDES <= 2) { // the strips on the card are those of records of 256 channels
+            amp_sjm_launch_parts<L, true>(ctx, a);
+        }
+    } else {
+        amp_sjm_launch_parts<L, false>(ctx, a);
     }
-    ggml_cuda_kernel_launch(amp_sj_many_kernel<L>, ggml_cuda_kernel_launch_params(dim3(a.blocks, a.hkv, 1), dim3(32, AMP_ATTN_WARPS, 1), L::SMEM, ctx.stream()), a);
-    CUDA_CHECK(cudaGetLastError());
     a.blocks > 32 ? amp_sjm_launch_sum<L, 2>(ctx, a) : amp_sjm_launch_sum<L, 1>(ctx, a);
 }
 

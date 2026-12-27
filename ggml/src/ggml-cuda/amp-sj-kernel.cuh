@@ -4,6 +4,7 @@
 #include "amp-attn-q8-kernel.cuh"
 #include "ggml-inksj.h"
 #include "ggml-sjkvarn.h"
+#include "kv-tier-buf.cuh"
 #include "mma.cuh"
 
 #include <cfloat>
@@ -31,6 +32,7 @@ struct amp_sj_args : amp_attn_args { // nbk2, nbv2: pair head; mask_stride: from
     int             tokens;     // of a user
     int             heads;      // query heads of a token
     int             ring_cost;  // of a strip of cells that are not sealed, in half strips of a record
+    ggml_cuda_kv_tier_strips tier; // set: the records lie as kv-tier-buf.cu keeps them, see amp_sj_home
 };
 
 void ggml_cuda_amp_sj_launch_old(const amp_sj_args & a, bool q8, bool mt, bool ms, const ggml_cuda_kernel_launch_params & lp); // as ggml_cuda_amp_attn_launch_old
@@ -65,6 +67,58 @@ struct amp_sj_layout { // byte offsets in a record of RD channels and G cells
         v_ch    = k_tok   + 2*G;
         v_scale = v_ch    + 2*RD;
         v_zero  = v_scale + 2*G;
+    }
+};
+
+// Records that do not all lie on the card. It holds the channel scales of every record and, in slots, copies of single strips: K, V, then the scales of K, scales
+// and zero points of V of the 16 cells. Host memory, which the card reads over the bus, holds every record. A strip without a slot is read there, and each strip that
+// is read leaves a note in want: ggml_cuda_kv_tier_graph_begin gives slots to those without one before the next graph.
+template <int RD>
+struct amp_sj_home {
+    static constexpr int SLOT = 16*RD + 96, META = 6*RD; // bytes per head
+    const char *    card;
+    const char *    host;
+    const char *    meta;
+    const int32_t * table; // by strip: its slot, < 0: none
+    uint8_t *       want;
+    int32_t *       flag;
+    size_t          slot_stride, host_stride, meta_stride;
+
+    struct strip {
+        const char * k;
+        const char * v;
+        const char * tok; // then vs - tok, vz - vs
+        int          dvs, dvz;
+    };
+    // head: of the records. note: this warp speaks for the strip
+    __device__ __forceinline__ amp_sj_home(const ggml_cuda_kv_tier_strips & t, const int head, const size_t head_bytes, const size_t rec_stride, const bool note) {
+        const ggml_cuda_qsa_clock_map & m = t.map->base;
+        card        = m.card + (size_t) head*SLOT;
+        host        = m.host + (size_t) head*head_bytes;
+        meta        = m.meta + (size_t) head*META;
+        table       = m.table;
+        want        = note ? t.want : nullptr;
+        flag        = t.flag;
+        slot_stride = (size_t) m.heads*SLOT;
+        meta_stride = (size_t) m.heads*META;
+        host_stride = rec_stride;
+    }
+    // strip l of record r, which has n of them; lane: one lane leaves the note
+    __device__ __forceinline__ strip find(const amp_sj_layout<RD> & at, const int r, const int l, const int n, const bool lane) const {
+        const int u    = r*n + l;
+        const int slot = __ldg(table + u);
+        if (want != nullptr && lane) {
+            want[u] = 1;
+            if (slot < 0) {
+                *flag = 1;
+            }
+        }
+        if (slot >= 0) {
+            const char * p = card + (size_t) slot*slot_stride;
+            return { p, p + 8*RD, p + 16*RD, 32, 32 };
+        }
+        const char * p = host + (size_t) r*host_stride;
+        return { p + l*8*RD, p + at.v + l*8*RD, p + at.k_tok + 32*l, at.v_scale - at.k_tok, at.v_zero - at.v_scale };
     }
 };
 
@@ -136,11 +190,11 @@ struct amp_sj_cut {
 
 // One team's share of the sealed cells: strips [s, s_end). Columns 2q and 2q + 1 of the products are query rows. acc[c]: channels 16c + r and 16c + r + 8.
 // MT: more than one token, the two rows of a lane may look through different masks. RD: channels of a record. sq: the queries, rows of DQ values. side: which
-// 128 channels of the record
-template <bool MT, int RD = 2*AMP_SJ_D, int DQ, typename J>
+// 128 channels of the record. MAP: the strips lie where home says, else in the records at recs
+template <bool MT, int RD = 2*AMP_SJ_D, bool MAP = false, int DQ, typename J>
 static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, const half * mask, const float (*sq)[DQ], const char * recs, const int32_t * table,
         const size_t rec_stride, const int S, const int G, const int side, int s, const int s_end, J & team, ggml_cuda_mma::tile<16, 8, float> (&acc)[AMP_SJ_TILES],
-        float (&mx)[2], float (&sum)[2]) {
+        float (&mx)[2], float (&sum)[2], const amp_sj_home<RD> * home = nullptr) {
     using namespace ggml_cuda_mma;
     const int lane = threadIdx.x;
     const int r    = lane >> 2; // cell or channel; query row of the query fragments
@@ -152,15 +206,37 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
     const half * m1 = MT ? mask + (size_t) min((2*q + 1)/a.gqa, a.tokens - 1)*a.mask_stride + S : m0;
     const uint32_t magic = amp_sj_magic(a, 0x64006400u);
 
-    const auto record = [&](const int g) { return recs + (size_t) (table ? table[g] : g)*rec_stride; };
+    int id = 0; // MAP: the record of the strip that comes next
+    const auto record = [&](const int g) {
+        if constexpr (MAP) { // where its channel scales lie
+            id = table ? table[g] : g;
+            return home->meta + (size_t) id*home->meta_stride;
+        } else {
+            return recs + (size_t) (table ? table[g] : g)*rec_stride;
+        }
+    };
     const auto load = [&](amp_sj_tile & t, const char * rec, const int l, const int s) { // strip s, number l of its record
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             t.m[0][e] = m0[16*s + r + 8*e];
             t.m[1][e] = MT ? m1[16*s + r + 8*e] : t.m[0][e];
         }
-        const uint32_t * k = (const uint32_t *) (rec + l*STRIP + side*(8*AMP_SJ_D)) + lane;
-        const uint32_t * v = (const uint32_t *) ((const char *) k + at.v);
+        const uint32_t * k;
+        const uint32_t * v;
+        const char *     tok;
+        int dvs = at.v_scale - at.k_tok, dvz = at.v_zero - at.v_scale;
+        if constexpr (MAP) {
+            const typename amp_sj_home<RD>::strip p = home->find(at, id, l, G16, lane == 0);
+            k   = (const uint32_t *) (p.k + side*(8*AMP_SJ_D)) + lane;
+            v   = (const uint32_t *) (p.v + side*(8*AMP_SJ_D)) + lane;
+            tok = p.tok;
+            dvs = p.dvs;
+            dvz = p.dvz;
+        } else {
+            k   = (const uint32_t *) (rec + l*STRIP + side*(8*AMP_SJ_D)) + lane;
+            v   = (const uint32_t *) ((const char *) k + at.v);
+            tok = rec + at.k_tok + 32*l;
+        }
 #pragma unroll
         for (int c = 0; c < AMP_SJ_TILES; ++c) {
             t.k[c] = __ldg(k + 32*c);
@@ -171,9 +247,9 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
         }
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            t.tok[e] = __ldg((const uint16_t *) (rec + at.k_tok)   + 16*l + r + 8*e);
-            t.vs[e]  = __ldg((const uint16_t *) (rec + at.v_scale) + 16*l + r + 8*e);
-            t.vz[e]  = __ldg((const uint16_t *) (rec + at.v_zero)  + 16*l + r + 8*e);
+            t.tok[e] = __ldg((const uint16_t *) tok + r + 8*e);
+            t.vs[e]  = __ldg((const uint16_t *) (tok + dvs) + r + 8*e);
+            t.vz[e]  = __ldg((const uint16_t *) (tok + dvs + dvz) + r + 8*e);
         }
     };
 
@@ -184,9 +260,9 @@ static __device__ __forceinline__ void amp_sj_records(const amp_sj_args & a, con
 
     uint4 n4[2] = {}, ks4[4] = {}, kz4[4] = {}; // channel scales of V, scales and zero points of K, of the record that begins with `next`
     const auto scales = [&](const char * rec) {
-        const uint4 * vn  = (const uint4 *) (rec + at.v_ch    + (RD/4)*r + 32*side);
-        const uint4 * ksp = (const uint4 *) (rec + at.k_scale + (RD/2)*q + 64*side);
-        const uint4 * kzp = (const uint4 *) (rec + at.k_zero  + (RD/2)*q + 64*side);
+        const uint4 * vn  = (const uint4 *) (rec + (MAP ? 4*RD : at.v_ch)    + (RD/4)*r + 32*side);
+        const uint4 * ksp = (const uint4 *) (rec + (MAP ? 0    : at.k_scale) + (RD/2)*q + 64*side);
+        const uint4 * kzp = (const uint4 *) (rec + (MAP ? 2*RD : at.k_zero)  + (RD/2)*q + 64*side);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             ks4[i] = __ldg(ksp + i);
