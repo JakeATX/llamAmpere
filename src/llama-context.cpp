@@ -13374,16 +13374,21 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         return value > 0 && value <= 512 ? (uint32_t) value : 0u;
     }();
     // fork Q418 (UBKEEP): LLAMA_UB_KEEP unset = keep the owned prompt reserve through decode for a model without
-    // experts (no expert cache wants the memory back); 1 = any model, 0 = off. HOME 3090 Ti P76 24dense, 3K prompt +
+    // experts in host memory (no expert cache wants the memory back); 1 = any model, 0 = off. HOME 3090 Ti P76 24dense, 3K prompt +
     // 16-token reply: RC21 29.9 tok/s (shrink + regrow per request) vs v0.7.5.2 105.6, LLAMA_UB_KEEP=1 102.0.
     static const int ub_keep_env = [] {
         const char * e = getenv("LLAMA_UB_KEEP");
         return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1;
     }();
+    // Also for a model whose experts all lie on the card: 30B-A3B behind 31.5K paid 11 to 12 ms for the smaller scratch in
+    // the first short turn after one of more than 512 tokens, and as much again to grow it.
+    if (ub_keep_experts < 0) {
+        ub_keep_experts = model.hparams.n_expert == 0 || (!ggml_defaults_legacy() && llama_moe_cache_host_expert_bytes(model) == 0) ? 1 : 0;
+    }
     bool ub_keep = false;
     if (ub_keep_env >= 0) {
         ub_keep = (ub_keep_env == 1);
-    } else if (model.hparams.n_expert == 0) {
+    } else if (ub_keep_experts == 1 && !moe_cache && !ink_stream && !ink_loan) {
         if (small_card_vram_cache < 0) {
             bool small_card_vram = false;
             for (ggml_backend_t backend : backend_ptrs) {
@@ -14048,7 +14053,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // prompt reserve stays through decode and short follow-ups instead of shrinking to the writing scratch and growing
     // again on the next prompt (two re-reserves per request: P76 24dense 16-token reply after 3K 123.7 -> 93.7 tok/s).
     // A KV-tail loan is still returned when the prompt ends; a pending reserve keeps the smaller rows.
-    // Default (Q418 UBKEEP, ub_keep above): on for a model without experts, off for MoE (not speed-gated on Inkling).
+    // Default (Q418 UBKEEP, ub_keep above): on for a model without experts in host memory (not speed-gated on Inkling).
     if (ub_keep && ubdefault && dynamic_ubatch && sched_cache_mode == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
             !b1_ffn_scratch_active && !b1_layer_scratch_active && !ub_loan_active && !sched_need_reserve &&
             rows < sched_reserve_tokens && (alone || n_tokens <= std::max(decode_rows, cparams.n_seq_max))) {
