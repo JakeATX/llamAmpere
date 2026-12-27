@@ -56,6 +56,9 @@ static inline bool ggml_cuda_amp_sjp_prompt(const int64_t T, const int64_t gqa) 
     return !ggml_cuda_amp_sj_many_pairs() || T*gqa > 128;
 }
 bool ggml_cuda_amp_sjp_fits(const ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_run & run);
+// Fewest tokens of a batch whose attention launch takes the norm, bias and rotation by position of its queries, and so its keys from the records (GGML_CUDA_AMP_FA_REC):
+// GGML_CUDA_AMP_SJP_FROM, default 9 (LLAMA_DEFAULTS=legacy: 128). Below that ggml_cuda_amp_sjp_prompt batches were matched but never started there, and the whole cache was written out as F16 for them
+int  ggml_cuda_amp_sjp_from();
 
 // Prompts, both ends inside the attention launch (amp-fa.cuh) instead of launches of their own. GGML_CUDA_AMP_SJP_FUSE: 1 = the result is rotated back there,
 // 2 = the queries get their bias, norm and rotations there as well; default 2

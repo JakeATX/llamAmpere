@@ -11,6 +11,7 @@
 
 #include "moe-prefill-var.cuh"
 #include "amp-ids.cuh"
+#include "amp-mx.cuh"
 #include "quantize.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-mm.cuh"
@@ -2119,6 +2120,9 @@ bool ggml_cuda_try_moe_prefill_var_id(
         return false;
     }
     if (is_q4k) {
+        if (ggml_cuda_moe_few_rows(n_used, n_tok, n_expert)) {
+            return false;
+        }
         const size_t row_sz = ggml_row_size(GGML_TYPE_Q4_K, K);
         if (w->nb[0] != sizeof(block_q4_K) || w->nb[1] != row_sz || w->nb[2] < row_sz * (size_t) M ||
             ((((uintptr_t) w->data | w->nb[2]) & 3u) != 0u)) {

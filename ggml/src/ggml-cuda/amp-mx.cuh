@@ -17,6 +17,10 @@ struct ggml_cuda_amp_mx_sum {
 };
 bool ggml_cuda_amp_mx_sum_on();
 
+// true if the experts of a batch get too few rows each for the prompt kernels, whose tiles cost their full width of 64 or 128: the general product is faster.
+// GGML_CUDA_MOE_PF_ROWS: least rows per expert on average, default 18; 0 = prompt kernels from 64 tokens on, as before
+bool ggml_cuda_moe_few_rows(int64_t n_used, int64_t n_tok, int64_t n_experts);
+
 // MUL_MAT_ID gate, MUL_MAT_ID up (either order), SwiGLU and, if it fits, the MUL_MAT_ID after it with that sum: number of nodes run after node i, 0: not taken
 int  ggml_cuda_try_fuse_amp_mx(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const ggml_cuda_amp_mx_sum & sum, amp_mx_is_local_fn is_local);
 // Will a gate or up MUL_MAT_ID read the 8-bit activation an earlier launch left for its rows (prefill-glue.cu)

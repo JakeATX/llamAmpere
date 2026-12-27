@@ -24063,7 +24063,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n_grp;
         }
     }
-    if (node->op == GGML_OP_PAD || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 128 && node->ne[2] >= 128) || (node->op == GGML_OP_ADD && ggml_nrows(node) >= 128 && ggml_nrows(node->src[1]) == 1)) {
+    if (node->op == GGML_OP_PAD || ((node->op == GGML_OP_ROPE || node->op == GGML_OP_RMS_NORM) && node->ne[0] == 128 && node->ne[2] >= ggml_cuda_amp_sjp_from()) ||
+            (node->op == GGML_OP_ADD && ggml_nrows(node) >= ggml_cuda_amp_sjp_from() && ggml_nrows(node->src[1]) == 1)) {
         const int n_sj = ggml_cuda_try_amp_sj(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_sj > 0) {
             return n_sj;

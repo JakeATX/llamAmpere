@@ -38,6 +38,14 @@ static bool amp_mx_type(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || ggml_cuda_amp_mm8(type);
 }
 
+bool ggml_cuda_moe_few_rows(const int64_t n_used, const int64_t n_tok, const int64_t n_experts) {
+    static const int least = [] {
+        const char * e = getenv("GGML_CUDA_MOE_PF_ROWS");
+        return e && e[0] ? atoi(e) : ggml_defaults_legacy() ? 0 : 18;
+    }();
+    return n_used*n_tok < least*n_experts;
+}
+
 // The shapes the kernels take
 static bool amp_mx_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, amp_mx_is_local_fn is_local) {
     if (dst->op != GGML_OP_MUL_MAT_ID || dst->src[3] != nullptr) {
@@ -55,6 +63,9 @@ static bool amp_mx_supported(const ggml_backend_cuda_context & ctx, const ggml_t
             x->ne[0] != K || (x->ne[1] != 1 && x->ne[1] != n_used) || x->ne[2] != n_tok || x->ne[3] != 1 ||
             dst->ne[0] != M || dst->ne[1] != n_used || dst->ne[2] != n_tok || dst->ne[3] != 1 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || w->nb[1] != ggml_row_size(w->type, K) || w->nb[2] != w->nb[1]*M) {
+        return false;
+    }
+    if (ggml_cuda_moe_few_rows(n_used, n_tok, w->ne[2])) {
         return false;
     }
     // Q6_K and Q8_0 have a kernel for tiles of 128 rows only: worth it from tiles that are half full

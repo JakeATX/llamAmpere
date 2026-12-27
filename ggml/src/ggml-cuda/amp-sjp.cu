@@ -11,6 +11,7 @@
 #include "sjkvarn-seal-keep.cuh"
 #include "ggml-defaults.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -130,6 +131,14 @@ static bool amp_sjp_rope_fits(const ggml_tensor * r, const int T) {
     const ggml_tensor * pos = r->src[1], * ff = r->src[2];
     return p[1] == 128 && p[15] == 0 && (p[2] == GGML_ROPE_TYPE_NORMAL || p[2] == GGML_ROPE_TYPE_NEOX) && pos != nullptr && pos->type == GGML_TYPE_I32 &&
         ggml_is_contiguous(pos) && pos->ne[0] >= T && (!ff || (ff->type == GGML_TYPE_F32 && ggml_is_contiguous(ff) && ff->ne[0] >= 64));
+}
+
+int ggml_cuda_amp_sjp_from() {
+    static const int from = [] {
+        const char * e = getenv("GGML_CUDA_AMP_SJP_FROM");
+        return e && e[0] ? std::max(2, atoi(e)) : ggml_defaults_legacy() ? 128 : 9;
+    }();
+    return from;
 }
 
 // the caller has checked how the nodes hang together, inksjd128.cu checks the rest of the attention node
