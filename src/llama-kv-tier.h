@@ -254,6 +254,20 @@ static inline int64_t llama_kv_tier_sat_min_cells(
             window_cells, cap_cells);
 }
 
+// The floor to plan with after a cutover was refused because the card holds fewer cells than the floor: three quarters
+// of what the budget holds beside sinks and window, in whole records, at least 2,048 cells; the smallest when that is
+// no less than the refused floor. 0 = no smaller floor.
+static inline int64_t llama_kv_tier_smaller_floor(
+        int64_t floor_cells, int64_t budget_cells, int64_t sinks_cells, int64_t window_cells, uint32_t record_cells) {
+    constexpr int64_t k_min_floor = 2048;
+    if (floor_cells <= k_min_floor) {
+        return 0;
+    }
+    const int64_t rec  = std::max<int64_t>(1, int64_t(record_cells));
+    const int64_t body = (budget_cells / 4 * 3 - std::max<int64_t>(0, sinks_cells) - std::max<int64_t>(0, window_cells)) / rec * rec;
+    return body < floor_cells ? std::max<int64_t>(k_min_floor, body) : k_min_floor;
+}
+
 // Production per-layer floor resolver (shared by llama-kv-cache.cpp and unit tests):
 // - Explicit LLAMA_KV_TIER_FLOOR_CELLS / LLAMA_LSA_KEEP_MIN_CELLS always wins.
 // - QSA default: max(8192, 4 * indexer_top_k) -> min body cells = 8192 + 128 + 8192 = 16512 <= 24448 default ceiling.
@@ -605,6 +619,7 @@ struct llama_kv_tier_step_out {
     bool        urgent_evac         = false; // true when headroom < eff_reserve/2 or repacked growth cannot fit
     bool        floor_clamped       = false; // true when S_target hit the 51,072-cell floor
     bool        budget_infeasible   = false; // true when physical VRAM cannot hold even the hard floor
+    int64_t     budget_cells        = 0;     // cells the VRAM budget of a Stage 1 -> 2 cutover would hold
     int64_t     evac_quantum_bytes  = 0;     // D2H bytes to evacuate this step
     int64_t     eff_reserve_bytes   = 0;     // calibrated VRAM reserve floor
     int64_t     planned_pinned_bytes = 0;    // total_records * record_bytes_total
@@ -1333,6 +1348,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                                        std::max<int64_t>(0, in.vmm_page_rounding_bytes);
         const int64_t vram_for_slots = std::max<int64_t>(0, vram_budget_kv - fixed_overhead);
         const int64_t budget_units   = vram_for_slots / eff_slot_bytes;
+        out.budget_cells             = budget_units * int64_t(unit_cells);
 
         // R2-H3: Enforce effective_min (51,072-cell hard floor + sinks + window) as a HARD admission constraint!
         // If physical VRAM cannot fit even the hard floor, reject cutover explicitly (target_hot_units = 0)!
@@ -2000,6 +2016,7 @@ public:
         bool                  soft_ceiling_relaxed = false; // GH #233: true once soft ceiling relaxed on Stage 2 veto/failure
         bool                  explicit_full_gpu_kv = false; // GH #230: true when --kv-gpu-tokens >= n_ctx explicitly requests full GPU KV
         int64_t               floor_cells          = 0;     // per-entry floor override (0 = use cfg.floor_cells)
+        bool                  tight_cutover        = false; // a cutover was refused: floor_cells may be a smaller one, the peak may borrow from the reserve
         int64_t               window_cells      = -1;    // M1-R13: winning per-entry window paired with floor_cells (-1 = use caller window)
         bool                  lsa_active        = false; // M1-R11: true iff at least one layer on this buffer uses LSA
         int64_t               pinned_committed  = 0;

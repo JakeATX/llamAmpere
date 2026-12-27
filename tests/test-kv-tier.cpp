@@ -283,6 +283,26 @@ static void test_51072_floor_and_small_card_stage() {
         CHECK(out.floor_clamped);
         CHECK(out.target_hot_units == 0);
     }
+    // The same card: the budget is reported, the next smaller floor fits it, and planning with that floor starts the cutover.
+    {
+        auto in = make_base_in(8192, 900, 204800, false);
+        in.vmm_mapped_bytes = 700 * MiB;
+        const auto out = llama_kv_tier_step(in);
+        const int64_t need = in.keep_floor_cells + in.sinks_cells + in.window_cells;
+        CHECK(out.budget_cells > 0 && out.budget_cells < need);
+        const int64_t f = llama_kv_tier_smaller_floor(in.keep_floor_cells, out.budget_cells, in.sinks_cells, in.window_cells, in.record_cells);
+        CHECK(f >= 2048 && f < in.keep_floor_cells && f % in.record_cells == 0);
+        CHECK(f == 2048 || f + in.sinks_cells + in.window_cells <= out.budget_cells);
+        in.keep_floor_cells = f;
+        in.keep_cur_cells   = f;
+        const auto out2 = llama_kv_tier_step(in);
+        CHECK(out2.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out2.budget_infeasible);
+        CHECK(llama_kv_tier_smaller_floor(2048, 4096, 128, 4864, 128) == 0);
+        CHECK(llama_kv_tier_smaller_floor(51072, 0, 128, 4864, 128) == 2048);
+        CHECK(llama_kv_tier_smaller_floor(51072, 16000, 128, 4864, 128) == 6912);
+        CHECK(llama_kv_tier_smaller_floor(6912, 16000, 128, 4864, 128) == 2048);
+    }
     // 8 GB card with explicit smaller floor (e.g. user set LLAMA_KV_TIER_FLOOR_CELLS=16384):
     // fits floor AND S_target < 1.25 * one_step_read_set => auto-sizes shared stage + enables 2-hit admit!
     {
