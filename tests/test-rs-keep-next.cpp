@@ -3,7 +3,7 @@
 // runs twice on one context: 0 = the state is saved before each wide round and restored after a deep reject, 1 = kept on the
 // card. Every logit row of every round must be the same bits.
 //
-// usage: test-rs-keep-next -m model.gguf [-ngl 99 -c 4096 -ctk sj4 ...]; env ROUNDS (20), PROMPT (64), SEED (1)
+// usage: test-rs-keep-next -m model.gguf [-ngl 99 -c 4096 -ctk sjkvarn4 ...]; env ROUNDS (20), PROMPT (64), SEED (1)
 // skipped (exit 0) for a model or layout without the feature; KEEP_NEXT_MUST=1 makes that a failure
 
 #include "arg.h"
