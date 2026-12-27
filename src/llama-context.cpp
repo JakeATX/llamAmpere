@@ -26285,7 +26285,16 @@ static size_t sj_kvarn_ckpt_tail_bytes(const uint8_t * data, size_t size) { // [
 }
 
 static llama_kv_cache * sj_kvarn_rows_cache(llama_context * ctx) {
-    auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
+    auto * memory = ctx ? ctx->get_memory() : nullptr;
+    auto * kv     = llama_sj_kvarn_cache(memory);
+    // a sliding-window half with a ring of its own: the caller keeps track of one ring only, so no lazy checkpoints there
+    const llama_kv_cache_iswa * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory);
+    if (auto * hy = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
+        iswa = hy->get_mem_attn();
+    }
+    if (iswa && ((iswa->get_swa() && iswa->get_swa()->is_sj_kvarn()) || (iswa->get_swa_mid() && iswa->get_swa_mid()->is_sj_kvarn()))) {
+        return nullptr;
+    }
     return kv && kv->is_sj_kvarn() ? kv : nullptr;
 }
 
