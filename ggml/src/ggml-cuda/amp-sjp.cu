@@ -2,6 +2,7 @@
 #include "amp-sjp.cuh"
 #include "amp-sjp-row.cuh"
 #include "amp-fa-act.cuh"
+#include "amp-hold.cuh"
 #include "amp-sj.cuh"
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
@@ -199,7 +200,7 @@ bool ggml_cuda_amp_sjp_rows_on(const int device, const int64_t T) {
         const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS"); // off until measured
         return e ? atoi(e) : 0;
     }();
-    return (T >= 128 ? bits & 1 : T > 1 && (bits & 2)) && ggml_cuda_amp_sjp_on(device);
+    return !g_cuda_amp_held && (T >= 128 ? bits & 1 : T > 1 && (bits & 2)) && ggml_cuda_amp_sjp_on(device);
 }
 
 bool ggml_cuda_amp_sjp_rows_query() {
@@ -207,7 +208,7 @@ bool ggml_cuda_amp_sjp_rows_query() {
         const char * e = getenv("GGML_CUDA_AMP_SJP_ROWS");
         return e && (atoi(e) & 4);
     }();
-    return on;
+    return on && !g_cuda_amp_held;
 }
 
 bool ggml_cuda_amp_sjp_norm_on(const int device, const int64_t T) {
@@ -335,7 +336,7 @@ int ggml_cuda_amp_sjp_fuse() {
         const char * e = getenv("GGML_CUDA_AMP_SJP_FUSE"); // off until measured
         return e ? atoi(e) : 0;
     }();
-    return level;
+    return g_cuda_amp_held ? 0 : level;
 }
 
 amp_sjp_row ggml_cuda_amp_sjp_queries(const ggml_cuda_amp_sjp_run & run, const int h0) {

@@ -2,6 +2,7 @@
 #include "amp-mtn.cuh"
 #include "amp-mtn-kernel.cuh"
 #include "amp-attn.cuh"
+#include "amp-hold.cuh"
 #include "ggml-defaults.h"
 #include "mmq.cuh"
 #include "mmq-act-share.cuh"
@@ -23,7 +24,7 @@ static int amp_mtn_mode() {
         const char * e = getenv("GGML_CUDA_AMP_MTN"); // off until measured
         return e && !ggml_defaults_legacy() ? atoi(e) : 0;
     }();
-    return value;
+    return g_cuda_amp_held ? 0 : value;
 }
 
 // how n rows are cut into items: how many, columns of each (the last one begins earlier if it would not be full)

@@ -3,6 +3,7 @@
 #include "amp-fa-kernel.cuh"
 #include "amp-fa8.cuh"
 #include "amp-fa-act.cuh"
+#include "amp-hold.cuh"
 #include "mmvq.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
@@ -284,7 +285,7 @@ bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T) {
         const char * e = getenv("GGML_CUDA_AMP_FA_REC"); // off until measured
         return e && *e && !ggml_defaults_legacy() ? atoi(e) : 0;
     }();
-    return (which & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
+    return !g_cuda_amp_held && (which & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
 }
 
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj, const ggml_cuda_amp_fa_records * rec) {

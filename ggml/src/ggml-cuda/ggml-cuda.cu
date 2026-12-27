@@ -6,6 +6,7 @@
 #include "qsa-resident.cuh"
 #include "ggml-cuda-kv-stream-testing.h"
 #include "moe-devsort.cuh"
+#include "amp-hold.cuh"
 #include "amp-mm.cuh"
 #include "amp-mtn.cuh"
 #include "amp-q8s.cuh"
@@ -5419,6 +5420,30 @@ struct ggml_cuda_mu_graph_scope {
     }
     ~ggml_cuda_mu_graph_scope() {
         g_cuda_mu_graph_mode = prev;
+    }
+};
+
+// see amp-hold.cuh
+thread_local bool g_cuda_amp_held = false;
+
+struct ggml_cuda_amp_hold_scope {
+    const bool prev = g_cuda_amp_held;
+    explicit ggml_cuda_amp_hold_scope(const ggml_cgraph * cgraph) {
+        static const int64_t limit = [] {
+            const char * e = getenv("GGML_CUDA_AMP_MOE_ROWS");
+            return e && *e ? std::max<int64_t>(atoll(e), 0) : 0;
+        }();
+        g_cuda_amp_held = false;
+        for (int i = 0; limit > 0 && i < cgraph->n_nodes && !g_cuda_amp_held; ++i) {
+            g_cuda_amp_held = cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i]->ne[2] > limit;
+        }
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (g_cuda_amp_held && !logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_HOLD] graphs with experts and more than %d tokens keep the earlier launches (GGML_CUDA_AMP_MOE_ROWS)\n", (int) limit);
+        }
+    }
+    ~ggml_cuda_amp_hold_scope() {
+        g_cuda_amp_held = prev;
     }
 };
 
@@ -23686,7 +23711,7 @@ static int ggml_cuda_try_amp_sum_norm(ggml_backend_cuda_context & ctx, ggml_cgra
         const char * e = getenv("GGML_CUDA_AMP_SUM_NORM"); // off until measured
         return e && atoi(e) != 0;
     }();
-    if (!on || i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_RMS_NORM || cgraph->nodes[i + 1]->src[0] != cgraph->nodes[i] ||
+    if (!on || g_cuda_amp_held || i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_RMS_NORM || cgraph->nodes[i + 1]->src[0] != cgraph->nodes[i] ||
             !ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
         return 0;
     }
@@ -29100,6 +29125,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
     const ggml_cuda_mu_graph_scope mu_scope(cgraph);
+    const ggml_cuda_amp_hold_scope hold_scope(cgraph);
     if (ggml_cuda_launch_stats_enabled()) {
         g_cuda_graph_compute_t_entry = ggml_time_us();
     }
@@ -29466,6 +29492,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
     const ggml_cuda_mu_graph_scope mu_scope(cgraph);
+    const ggml_cuda_amp_hold_scope hold_scope(cgraph);
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 

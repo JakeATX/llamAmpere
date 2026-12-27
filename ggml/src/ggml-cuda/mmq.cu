@@ -3,6 +3,7 @@
 #include "amp-mm.cuh"
 #include "amp-mm2.cuh"
 #include "amp-mt.cuh"
+#include "amp-hold.cuh"
 #include "mmq.cuh"
 #include "mmq-prefill.cuh"
 #include "mmq-q8pf.cuh"
@@ -370,7 +371,7 @@ static int64_t ggml_cuda_mmq_ncols_opt(const ggml_tensor * src0, const ggml_tens
         const int64_t n = e && *e ? atoll(e) : 0;
         return n == 1 ? INT64_MAX : n;
     }();
-    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && src1->ne[2] > limit) {
+    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && src1->ne[2] > (g_cuda_amp_held ? 0 : limit)) {
         return src1->ne[2];
     }
     const int64_t n_expert_used = ids->ne[0];

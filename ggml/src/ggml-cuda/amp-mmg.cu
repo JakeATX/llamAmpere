@@ -3,6 +3,7 @@
 #include "amp-mm.cuh"
 #include "amp-mm2-kernel.cuh"
 #include "amp-mm2.cuh"
+#include "amp-hold.cuh"
 #include "mmq.cuh"
 #include "pf-q8-emit.cuh"
 #include "prefill-glue.cuh"
@@ -39,7 +40,7 @@ int ggml_cuda_amp_mm_pair() {
         const char * e = getenv("GGML_CUDA_AMP_MM_PAIR");
         return e && e[0] ? atoi(e) : 0;
     }();
-    return bits;
+    return g_cuda_amp_held ? 0 : bits;
 }
 
 void ggml_cuda_amp_mm_pair_experts(const ggml_type type, const amp_mm_args & a, const amp_mm2::pair_experts & e, const uint32_t blocks, cudaStream_t stream) {

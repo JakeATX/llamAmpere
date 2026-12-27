@@ -1,6 +1,7 @@
 // See amp-fa.cuh: prompt attention of a few tokens (up to 512), the tiles of amp-fa-kernel.cuh hold the rows of several heads
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
+#include "amp-hold.cuh"
 #include "ggml-defaults.h"
 
 #include <cstdlib>
@@ -12,7 +13,7 @@ int ggml_cuda_amp_fa_few() {
         const char * e = getenv("GGML_CUDA_AMP_FA_FEW"); // off until measured
         return e && atoi(e) > 0 && !ggml_defaults_legacy() ? (atoi(e) < 4 ? 4 : atoi(e)) : 0;
     }();
-    return from;
+    return g_cuda_amp_held ? 0 : from;
 }
 
 template <int D, int SUMS, bool SJ, int FEW>
