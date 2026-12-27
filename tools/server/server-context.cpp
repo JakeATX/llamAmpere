@@ -2559,6 +2559,7 @@ struct server_slot {
         spec_topk_rearmed_for_rbudget = false;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
+        llama_set_logit_filter(ctx_tgt, id, nullptr);
 
         // clear alora start
         alora_invocation_start = -1;
@@ -8394,15 +8395,35 @@ private:
                     SLT_INF(slot, "%s", "GPU verification ineligible for sampler settings; using CPU verification\n");
                 }
             }
+            llama_set_logit_filter(ctx_tgt, slot.id, nullptr);
+
+            // [BLF] Single-sync batched GPU logit filter (zero full-vocab D2H, zero sched_need_reserve,
+            // zero 8 MB VRAM copy; works across plain T>0 decode, chain verify, tree verify, and -np 4).
+            bool use_blf = false;
+            llama_logit_filter_config blf_cfg{};
+            const bool blf_mode_allowed = slot.can_speculate()
+                ? (!speculative_sampler && server_mtp_topk_verify_enabled() && (!slot_has_pen || pen_linear_ok))
+                : (!speculative_sampler && !use_backend_sampling);
+            if (blf_mode_allowed && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
+                    task.params.sampling.n_probs == 0 && !slot.pit_active && !common_sampler_rtb_hash_enabled() &&
+                    llama_logit_filter_supported(ctx_tgt) &&
+                    common_sampler_get_logit_filter(slot.smpl.get(), model_tgt, &blf_cfg)) {
+                if (llama_set_logit_filter(ctx_tgt, slot.id, &blf_cfg)) {
+                    use_blf = true;
+                    SLT_INF(slot, "BLF: single-sync batched GPU logit filter enabled (mode=%u, top_k=%d, top_p=%.3f, min_p=%.3f, bans=%d)\n",
+                            blf_cfg.mode, blf_cfg.top_k, (double) blf_cfg.top_p, (double) blf_cfg.min_p, blf_cfg.n_bans);
+                }
+            }
+
             bool speculative_topk = false;
-            if (slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
+            if (!use_blf && slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
                     (!slot_has_pen || pen_linear_ok)) {
                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
                 speculative_topk = speculative_sampler != nullptr;
             }
             // [TOPK-PLAIN] + [V082-TOOLSAMP]: no draft -> card-side greedy / top-K candidate download for plain steps
             // when LLAMA_TOPK_PLAIN=1 OR when tool-GPU features (grammar / rbudget / penalties) or multi-user are active.
-            if (!slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits &&
+            if (!use_blf && !slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits &&
                     (server_topk_plain_enabled() ||
                      (tool_gpu && (common_sampler_has_tool_gpu_features(slot.smpl.get()) || params_base.n_parallel > 1)))) {
                 if (tool_gpu) {
@@ -8558,6 +8579,7 @@ private:
             llama_sampler * tracker = slot.think_tracker.release();
             if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                 llama_set_sampler(slot.ctx_tgt, slot.id, nullptr); // the tracker moves into the chain
+                llama_set_logit_filter(slot.ctx_tgt, slot.id, nullptr);
                 slot.spec_topk_rearmed_for_rbudget = false;
                 if (slot.spec_topk_rearm_eligible) {
                     slot.spec_topk_dropped_for_think = true;
@@ -8649,6 +8671,7 @@ private:
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
                         llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        llama_set_logit_filter(slot.ctx_tgt, slot.id, nullptr);
                         slot.spec_topk_rearmed_for_rbudget = false;
                         if (slot.spec_topk_rearm_eligible) {
                             slot.spec_topk_dropped_for_think = true;
@@ -8756,6 +8779,7 @@ private:
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
                         llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        llama_set_logit_filter(slot.ctx_tgt, slot.id, nullptr);
                         slot.spec_topk_rearmed_for_rbudget = false;
                         if (slot.spec_topk_rearm_eligible) {
                             slot.spec_topk_dropped_for_think = true;
@@ -16577,6 +16601,17 @@ private:
                                 n0 < n_draft && x != slot.spec_draft[n0] && !llama_vocab_is_eog(vocab, x) && !is_stop(x, before) &&
                                 llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) == LLAMA_TOKEN_NULL) {
                             llama_tokens pre = before;
+                            struct tree_sync_hold_guard {
+                                llama_context * ctx;
+                                bool            owns_hold;
+                                explicit tree_sync_hold_guard(llama_context * c)
+                                    : ctx(c), owns_hold(c != nullptr && common_sampler_gpu_logit_filter_enabled() && !llama_synchronize_is_held(c)) {
+                                    if (owns_hold) { llama_synchronize_hold(ctx, true); }
+                                }
+                                ~tree_sync_hold_guard() {
+                                    if (owns_hold) { llama_synchronize_hold(ctx, false); }
+                                }
+                            } tree_hold(slot.ctx_tgt);
                             const auto w = common_tree1seq_walk(slot.spec_tree1, (int32_t) n0, x,
                                     [&](int32_t col) {
                                         const llama_token y = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, slot.spec_tree1_b0 - off + col);

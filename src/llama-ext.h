@@ -5,6 +5,7 @@
 // try as much as possible to not include this header in the rest of the codebase
 
 #include "llama.h"
+#include "ggml-logit-filter.h"
 #include "llama-arch.h"
 
 #include <cctype>
@@ -586,3 +587,27 @@ LLAMA_API bool   llama_context_og_active(const struct llama_context * ctx);     
 LLAMA_API bool llama_spec_dev_accept_is_enabled();
 // true when llama_synchronize_hold(ctx, true) is currently active on ctx
 LLAMA_API bool llama_synchronize_is_held(const struct llama_context * ctx);
+
+// [BLF] Single-sync batched GPU logit filter (top_k<=256, leading min_p, leading top_p, <=32 rows).
+// Attaching/detaching does NOT trigger sched_need_reserve or graph rebuild.
+struct llama_logit_filter_config {
+    uint32_t mode     = GGML_BLF_MODE_NONE; // ggml_blf_mode
+    int32_t  top_k    = 0;
+    int32_t  min_keep = 1;
+    float    top_p    = 1.0f;
+    float    min_p    = 0.0f;
+    int32_t  n_bans   = 0;
+    int32_t  bans[GGML_BLF_MAX_BANS] = {};
+};
+
+struct llama_logit_filter_row_view {
+    int32_t         count     = 0; // >0: valid survivors; -1: overflow/fallback needed; 0: not filtered
+    uint32_t        flags     = 0; // ggml_blf_flags
+    float           max_logit = 0.0f;
+    const int32_t * ids       = nullptr;
+    const float   * logits    = nullptr;
+};
+
+LLAMA_API bool llama_logit_filter_supported(const struct llama_context * ctx);
+LLAMA_API bool llama_set_logit_filter(struct llama_context * ctx, llama_seq_id seq_id, const struct llama_logit_filter_config * cfg);
+LLAMA_API struct llama_logit_filter_row_view llama_get_logit_filter_row_ith(struct llama_context * ctx, int32_t idx);

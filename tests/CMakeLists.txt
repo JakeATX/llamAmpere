@@ -1730,6 +1730,11 @@ target_include_directories(test-nano-dual-prefill PRIVATE ${PROJECT_SOURCE_DIR}/
 target_compile_features(test-nano-dual-prefill PRIVATE cxx_std_17)
 llama_test(test-nano-dual-prefill LABEL "main;cpu")
 
+# Single-sync batched GPU logit filter + IEEE-754 float-bias accumulator bit-exact parity tests
+if (LLAMA_BUILD_COMMON)
+    llama_build_and_test(test-gpu-logit-filter.cpp)
+endif()
+
 if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda directly and uses internals a Windows DLL does not export
     # GPU parity & microbench harness for NANOSPD-EXPERTS sparse-attention levers
     add_executable(test-nano-sparse-attn-gpu test-nano-sparse-attn-gpu.cpp)

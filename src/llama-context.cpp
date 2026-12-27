@@ -7514,6 +7514,14 @@ void llama_context::apply_loopcd_ith(int32_t i, bool is_thinking) {
     }
     try {
         const int64_t j = output_resolve_row(i);
+        if (blf.active_batch && blf.direct_valid &&
+            (size_t) j < last_logits.host_copied.size() && !last_logits.host_copied[(size_t) j] &&
+            (size_t) j < blf.direct_gpu_row.size() && blf.direct_gpu_row[(size_t) j] >= 0) {
+            const size_t n_vocab = model.vocab.n_tokens();
+            const size_t off = (size_t) blf.direct_gpu_row[(size_t) j] * blf.direct_t.nb[1];
+            ggml_backend_tensor_get(&blf.direct_t, logits.data + j * n_vocab, off, n_vocab * sizeof(float));
+            last_logits.host_copied[(size_t) j] = 1u;
+        }
         if (d1) {
             d1->on_read_row(logits.data, model.vocab.n_tokens(), j, n_outputs);
         }
@@ -7524,6 +7532,18 @@ void llama_context::apply_loopcd_ith(int32_t i, bool is_thinking) {
 
 float * llama_context::get_logits() {
     output_reorder();
+
+    if (blf.active_batch && blf.direct_valid && logits.data != nullptr) {
+        const size_t n_vocab = model.vocab.n_tokens();
+        for (int64_t j = 0; j < n_outputs; ++j) {
+            if ((size_t) j < last_logits.host_copied.size() && !last_logits.host_copied[(size_t) j] &&
+                (size_t) j < blf.direct_gpu_row.size() && blf.direct_gpu_row[(size_t) j] >= 0) {
+                const size_t off = (size_t) blf.direct_gpu_row[(size_t) j] * blf.direct_t.nb[1];
+                ggml_backend_tensor_get(&blf.direct_t, logits.data + j * n_vocab, off, n_vocab * sizeof(float));
+                last_logits.host_copied[(size_t) j] = 1u;
+            }
+        }
+    }
 
     if (d1 && logits.data) {
         d1->on_read_all(logits.data, model.vocab.n_tokens(), n_outputs); // [D1] callers synchronize first
@@ -7575,6 +7595,14 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        if (blf.active_batch && blf.direct_valid &&
+            (size_t) j < last_logits.host_copied.size() && !last_logits.host_copied[(size_t) j] &&
+            (size_t) j < blf.direct_gpu_row.size() && blf.direct_gpu_row[(size_t) j] >= 0) {
+            const size_t n_vocab = model.vocab.n_tokens();
+            const size_t off = (size_t) blf.direct_gpu_row[(size_t) j] * blf.direct_t.nb[1];
+            ggml_backend_tensor_get(&blf.direct_t, logits.data + j * n_vocab, off, n_vocab * sizeof(float));
+            last_logits.host_copied[(size_t) j] = 1u;
+        }
         if (d1) {
             d1->on_read_row(logits.data, model.vocab.n_tokens(), j, n_outputs); // [D1] callers synchronize first
         }
@@ -7897,8 +7925,18 @@ llama_sampler_output llama_context::get_sampler_output_ith(int32_t idx) {
         result.candidates_count = static_cast<uint32_t>(get_sampled_candidates_count(idx));
     }
     if (result.token == LLAMA_TOKEN_NULL && !result.probs && !result.logits) {
-        result.raw_logits = get_logits_ith(idx);
-        result.raw_logits_count = result.raw_logits ? model.vocab.n_tokens() : 0;
+        bool row_is_blf = false;
+        if (blf.active_batch) {
+            try {
+                const int64_t j = output_resolve_row(idx);
+                row_is_blf = (size_t) j < blf.row_slot.size() && blf.row_slot[(size_t) j] >= 0;
+            } catch (const std::exception &) {
+            }
+        }
+        if (!row_is_blf) {
+            result.raw_logits = get_logits_ith(idx);
+            result.raw_logits_count = result.raw_logits ? model.vocab.n_tokens() : 0;
+        }
     }
     return result;
 }
@@ -11348,6 +11386,86 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     sampler_changed();
 
     return true;
+}
+
+bool llama_context::logit_filter_supported() const {
+    if (d1 || (model.arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active)) {
+        return false;
+    }
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+    ggml_backend_dev_t dev = draft_one_card_dev ? draft_one_card_dev : model.dev_output();
+    if (dev == nullptr) {
+        return false;
+    }
+    if (!blf.proc_checked) {
+        blf.proc_checked = true;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg != nullptr) {
+            blf.enabled_fn = (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_batched_logit_filter_enabled");
+            blf.async_fn   = (bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_blf_batch_params *, void *))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_cuda_batched_logit_filter_async");
+        }
+    }
+    return blf.enabled_fn != nullptr && blf.async_fn != nullptr && blf.enabled_fn();
+}
+
+bool llama_context::set_logit_filter(llama_seq_id seq_id, const llama_logit_filter_config * cfg) {
+    if (cfg == nullptr || cfg->mode == GGML_BLF_MODE_NONE) {
+        blf.configs.erase(seq_id);
+        return true;
+    }
+    if (!logit_filter_supported()) {
+        blf.configs.erase(seq_id);
+        return false;
+    }
+    if (cfg->n_bans < 0 || cfg->n_bans > GGML_BLF_MAX_BANS) {
+        blf.configs.erase(seq_id);
+        return false;
+    }
+    if (cfg->mode == GGML_BLF_MODE_TOP_K && (cfg->top_k <= 0 || cfg->top_k > GGML_BLF_MAX_KEEP)) {
+        blf.configs.erase(seq_id);
+        return false;
+    }
+    if (cfg->mode == GGML_BLF_MODE_MIN_P && (!(cfg->min_p > 0.0f && cfg->min_p <= 1.0f) || cfg->min_keep > 1)) {
+        blf.configs.erase(seq_id);
+        return false;
+    }
+    if (cfg->mode == GGML_BLF_MODE_TOP_P && (!(cfg->top_p > 0.0f && cfg->top_p < 1.0f) || cfg->min_keep > GGML_BLF_MAX_KEEP)) {
+        blf.configs.erase(seq_id);
+        return false;
+    }
+    blf.configs[seq_id] = *cfg;
+    return true;
+}
+
+llama_logit_filter_row_view llama_context::get_logit_filter_row_ith(int32_t idx) {
+    llama_logit_filter_row_view out;
+    if (!blf.active_batch || blf.host_ptr == nullptr || blf.out_cap <= 0) {
+        return out;
+    }
+    output_reorder();
+    try {
+        const int64_t j = output_resolve_row(idx);
+        if ((size_t) j >= blf.row_slot.size()) {
+            return out;
+        }
+        const int32_t slot = blf.row_slot[(size_t) j];
+        if (slot < 0 || slot >= blf.n_filtered_rows) {
+            return out;
+        }
+        const ggml_blf_row_hdr * hdr = ggml_blf_row_hdr_const(blf.host_ptr, slot, blf.out_cap);
+        out.count     = hdr->count;
+        out.flags     = hdr->flags;
+        out.max_logit = hdr->max_logit;
+        if (hdr->count > 0 && hdr->count <= blf.out_cap) {
+            out.ids    = ggml_blf_row_ids_const(blf.host_ptr, slot, blf.out_cap);
+            out.logits = ggml_blf_row_logits_const(blf.host_ptr, slot, blf.out_cap);
+        }
+    } catch (const std::exception &) {
+    }
+    return out;
 }
 
 void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
@@ -16397,6 +16515,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // [V082-TOOLSAMP] Reset per-batch last GPU logits row map (snap_buf stays allocated across steps)
     last_logits.gpu_row.assign((size_t) std::max<int64_t>(n_outputs_all, 0), -1);
     last_logits.host_copied.assign((size_t) std::max<int64_t>(n_outputs_all, 0), 0u);
+    blf.active_batch    = false;
+    blf.out_cap         = 0;
+    blf.n_filtered_rows = 0;
+    blf.direct_valid    = false;
+    blf.direct_backend  = nullptr;
+    blf.row_slot.assign((size_t) std::max<int64_t>(n_outputs_all, 0), -1);
+    blf.direct_gpu_row.assign((size_t) std::max<int64_t>(n_outputs_all, 0), -1);
 
 
     int64_t n_outputs_prev = 0;
@@ -16855,10 +16980,116 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             pipe_tail_drain_be(backend);
             ggml_backend_tensor_get_async(backend, conf, mtp_confidence.data + n_outputs_prev, 0, ggml_nbytes(conf));
         }
-        const bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 &&
+        bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 &&
                 (cparams.mtp_chain || needs_raw_logits(ubatch, sampling.samplers));
         // [HEADTOPK] a graph whose logit rows stay on the card is only built when every output row has a top-k chain
         GGML_ASSERT(!(raw_logits_copied && res->logits_internal) && "HEADTOPK: raw logits requested from a graph that keeps them internal");
+
+        // [BLF] Single-sync batched GPU logit filter directly on t_logits (zero full-vocab PCIe D2H, zero VRAM copy).
+        if (raw_logits_copied && !blf.configs.empty() && !cparams.mtp_chain && !res->logits_internal &&
+                res->t_logits_ids == nullptr && n_outputs == n_outputs_all && n_outputs <= GGML_BLF_MAX_ROWS &&
+                t_logits->type == GGML_TYPE_F32 && t_logits->ne[0] == (int64_t) n_vocab &&
+                t_logits->ne[1] >= n_outputs && ggml_is_contiguous(t_logits) && logit_filter_supported()) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_buffer_t src_buf = t_logits->view_src ? t_logits->view_src->buffer : t_logits->buffer;
+            const char * bname = backend_res ? ggml_backend_name(backend_res) : nullptr;
+            if (backend_res != nullptr && src_buf != nullptr && t_logits->data != nullptr &&
+                    bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
+                ggml_blf_batch_params bp{};
+                bp.n_rows  = 0;
+                bp.out_cap = GGML_BLF_CAP_SMALL;
+                bp.n_bans  = 0;
+                bool ban_overflow = false;
+                uint8_t row_need_raw[GGML_BLF_MAX_ROWS] = {};
+                int32_t out_r = 0;
+                for (uint32_t ti = 0; ti < ubatch.n_tokens && out_r < (int32_t) n_outputs; ++ti) {
+                    if (!ubatch.output[ti]) {
+                        continue;
+                    }
+                    const llama_seq_id seq_id = ubatch.seq_id[ti][0];
+                    const bool has_be_smpl = (sampling.samplers.find(seq_id) != sampling.samplers.end());
+                    const auto it_blf = (!has_be_smpl && ubatch.n_seq_id[ti] == 1) ? blf.configs.find(seq_id) : blf.configs.end();
+                    if (it_blf != blf.configs.end()) {
+                        const auto & cfg = it_blf->second;
+                        if (bp.n_bans + cfg.n_bans > GGML_BLF_MAX_BANS) {
+                            ban_overflow = true;
+                            break;
+                        }
+                        const int32_t slot = bp.n_rows++;
+                        ggml_blf_row_req & rq = bp.rows[slot];
+                        rq.src_row  = out_r;
+                        rq.mode     = cfg.mode;
+                        rq.top_k    = cfg.top_k;
+                        rq.min_keep = cfg.min_keep;
+                        rq.top_p    = cfg.top_p;
+                        rq.min_p    = cfg.min_p;
+                        rq.ban_off  = bp.n_bans;
+                        rq.ban_cnt  = cfg.n_bans;
+                        for (int32_t b = 0; b < cfg.n_bans; ++b) {
+                            bp.bans[bp.n_bans++] = cfg.bans[b];
+                        }
+                        if (cfg.mode != GGML_BLF_MODE_TOP_K || cfg.top_k > GGML_BLF_CAP_SMALL) {
+                            bp.out_cap = GGML_BLF_MAX_KEEP;
+                        }
+                    } else if (!has_be_smpl) {
+                        row_need_raw[out_r] = 1u;
+                    }
+                    ++out_r;
+                }
+
+                if (!ban_overflow && bp.n_rows > 0) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(backend_res);
+                    const size_t want_host_bytes = (size_t) GGML_BLF_MAX_ROWS * ggml_blf_row_bytes(GGML_BLF_MAX_KEEP);
+                    if (blf.host_buf == nullptr || blf.host_dev != dev) {
+                        ggml_backend_buffer_type_t hbuft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                        if (hbuft == nullptr) {
+                            hbuft = ggml_backend_cpu_buffer_type();
+                        }
+                        blf.host_buf.reset(ggml_backend_buft_alloc_buffer(hbuft, want_host_bytes));
+                        if (blf.host_buf == nullptr && hbuft != ggml_backend_cpu_buffer_type()) {
+                            blf.host_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), want_host_bytes));
+                        }
+                        blf.host_ptr = blf.host_buf ? ggml_backend_buffer_get_base(blf.host_buf.get()) : nullptr;
+                        blf.host_dev = dev;
+                    }
+                    if (blf.host_ptr != nullptr) {
+                        pipe_tail_drain_be(backend_res);
+                        if (blf.async_fn(backend_res, t_logits, &bp, blf.host_ptr)) {
+                            blf.active_batch    = true;
+                            blf.out_cap         = bp.out_cap;
+                            blf.n_filtered_rows = bp.n_rows;
+                            for (int32_t s = 0; s < bp.n_rows; ++s) {
+                                const int32_t sr = bp.rows[s].src_row;
+                                if ((size_t) sr < blf.row_slot.size()) {
+                                    blf.row_slot[(size_t) sr] = s;
+                                }
+                            }
+                            blf.direct_t          = *t_logits;
+                            blf.direct_t.buffer   = src_buf;
+                            blf.direct_t.view_src = nullptr;
+                            blf.direct_backend    = backend_res;
+                            blf.direct_valid      = true;
+                            for (int32_t r = 0; r < (int32_t) n_outputs && (size_t) r < blf.direct_gpu_row.size(); ++r) {
+                                blf.direct_gpu_row[(size_t) r] = r;
+                            }
+                            // Copy raw logits ONLY for any unfiltered rows in a mixed multi-user batch.
+                            const size_t row_bytes = (size_t) n_vocab * sizeof(float);
+                            for (int32_t r = 0; r < (int32_t) n_outputs; ++r) {
+                                if (row_need_raw[r]) {
+                                    ggml_backend_tensor_get_async(backend_res, t_logits,
+                                            logits.data + (size_t) r * n_vocab,
+                                            (size_t) r * row_bytes, row_bytes);
+                                    if ((size_t) r < last_logits.host_copied.size()) {
+                                        last_logits.host_copied[(size_t) r] = 1u;
+                                    }
+                                }
+                            }
+                            raw_logits_copied = false;
+                        }
+                    }
+                }
+            }
+        }
         if (raw_logits_copied) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
@@ -17853,6 +18084,12 @@ void llama_context::output_reorder() {
         }
         if (last_logits.host_copied.size() > std::max(i0, i1)) {
             std::swap(last_logits.host_copied[i0], last_logits.host_copied[i1]);
+        }
+        if (blf.row_slot.size() > std::max(i0, i1)) {
+            std::swap(blf.row_slot[i0], blf.row_slot[i1]);
+        }
+        if (blf.direct_gpu_row.size() > std::max(i0, i1)) {
+            std::swap(blf.direct_gpu_row[i0], blf.direct_gpu_row[i1]);
         }
     }
 
@@ -25447,6 +25684,22 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
     return ctx->set_sampler(seq_id, smpl);
 }
 
+bool llama_logit_filter_supported(const llama_context * ctx) {
+    return ctx != nullptr && ctx->logit_filter_supported();
+}
+
+bool llama_set_logit_filter(llama_context * ctx, llama_seq_id seq_id, const llama_logit_filter_config * cfg) {
+    return ctx != nullptr && ctx->set_logit_filter(seq_id, cfg);
+}
+
+llama_logit_filter_row_view llama_get_logit_filter_row_ith(llama_context * ctx, int32_t idx) {
+    if (ctx == nullptr) {
+        return {};
+    }
+    ctx->synchronize_read();
+    return ctx->get_logit_filter_row_ith(idx);
+}
+
 void llama_draft_vocab_observe(llama_context * ctx, const llama_token * toks, size_t n) {
     ctx->draft_vocab_observe(toks, n);
 }
@@ -25589,7 +25842,15 @@ bool llama_context::get_logits_row_on_demand(int32_t idx, float * dst, int32_t n
         return true;
     }
 
-    if (logits.data != nullptr && sampling.samplers.empty()) {
+    if (blf.direct_valid && blf.direct_t.buffer != nullptr && blf.direct_t.data != nullptr &&
+            (size_t) j < blf.direct_gpu_row.size() && blf.direct_gpu_row[(size_t) j] >= 0) {
+        const int32_t gpu_row = blf.direct_gpu_row[(size_t) j];
+        const size_t  offset  = (size_t) gpu_row * blf.direct_t.nb[1];
+        ggml_backend_tensor_get(&blf.direct_t, dst, offset, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    if (logits.data != nullptr && sampling.samplers.empty() && !blf.active_batch) {
         std::memcpy(dst, logits.data + j * n_vocab, (size_t) n_vocab * sizeof(float));
         return true;
     }

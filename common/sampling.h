@@ -135,6 +135,12 @@ bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std
 struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
 bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl);
 
+// [BLF] Single-sync batched GPU logit filter config (LLAMA_GPU_LOGIT_FILTER=1 default ON, =0 disables).
+// Supports leading [bans,] top_k (<=256), leading [bans,] min_p (min_keep<=1), or leading [bans,] top_p (<1.0).
+bool common_sampler_gpu_logit_filter_enabled();
+bool common_sampler_get_logit_filter(const struct common_sampler * gsmpl, const struct llama_model * model,
+        struct llama_logit_filter_config * out_cfg);
+
 // [V082-TOOLSAMP] Notify any active GPU backend sampler (topk_backend / greedy_backend) of the upcoming
 // speculative linear verify draft tokens [draft[0..n_draft-1]] so multi-row GPU penalties match CPU exactly.
 void common_sampler_prepare_backend(struct common_sampler * gsmpl, const llama_token * draft, size_t n_draft);

@@ -115,6 +115,7 @@
 #include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/gumbel-sample.cuh"
 #include "ggml-cuda/compact-nucleus.cuh"
+#include "ggml-cuda/batched-logit-filter.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/gdp-prefill-wy.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
@@ -30513,6 +30514,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_compact_nucleus_launch_direct") == 0) {
         return (void *) ggml_cuda_compact_nucleus_launch_direct;
+    }
+    if (strcmp(name, "ggml_cuda_batched_logit_filter_enabled") == 0) {
+        return (void *) ggml_cuda_batched_logit_filter_enabled;
+    }
+    if (strcmp(name, "ggml_cuda_batched_logit_filter_fire_count") == 0) {
+        return (void *) ggml_cuda_batched_logit_filter_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_batched_logit_filter_async") == 0) {
+        return (void *) ggml_cuda_batched_logit_filter_async;
+    }
+    if (strcmp(name, "ggml_cuda_batched_logit_filter_direct") == 0) {
+        return (void *) ggml_cuda_batched_logit_filter_direct;
     }
     if (strcmp(name, "ggml_cuda_dflash2_head_fire_count") == 0) {
         return (void *) ggml_cuda_dflash2_head_fire_count;
