@@ -10009,13 +10009,13 @@ private:
         return on;
     }
 
-    // [SJLAZY] LLAMA_CKPT_SJ_LAZY=1 (default off until measured): an exact checkpoint saves the recurrent state and the
+    // [SJLAZY] LLAMA_CKPT_SJ_LAZY=1 (default; 0 or LLAMA_DEFAULTS=legacy = as before): an exact checkpoint saves the recurrent state and the
     // seal state; the open rows stay in the ring until they are about to be overwritten or the checkpoint leaves the slot
     // =2: the checkpoints at the same places, but the open rows copied at once (the control for the row store in tests)
     static int ckpt_sj_lazy_mode() {
         static const int mode = [] {
             const char * e = getenv("LLAMA_CKPT_SJ_LAZY");
-            return e ? atoi(e) : 0;
+            return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
         }();
         return mode;
     }

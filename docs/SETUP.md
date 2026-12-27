@@ -229,6 +229,10 @@ in a different order, so outputs can differ at rounding level only; `=0` turns i
 `LLAMA_CKPT_SJ_END` and `LLAMA_CKPT_SJ_ONE` (models with recurrent state on an SJ-KVaRN cache: one exact checkpoint near the end
 of every prompt (of a cold one from `LLAMA_CKPT_SJ_END_MIN` tokens on, default 16384) and only one per chat turn when the last
 message is short; default on, `=0` turns each off),
+`LLAMA_CKPT_SJ_LAZY` (the same models: a checkpoint leaves the newest, not yet compressed rows on the card and copies them to
+host memory only before they are overwritten, and checkpoints sit where an F16 cache has them; default on, `=0` as before,
+`=2` the same places with the rows copied at once),
+`LLAMA_DRAFT_HOT_KEEP` (a new turn rebuilds only the rows of the draft vocabulary that changed; default on, `=0` turns it off),
 `LLAMA_CKPT_REPLY` (also save a checkpoint at the end of each prompt; default off), `LLAMA_CKPT_TAIL` with
 `LLAMA_CKPT_TAIL_TOKENS` (extra checkpoints near the prompt end, every 64 tokens by default; default off),
 `LLAMA_MTP_MIXED_KVONLY` (MTP drafter computes only the cache for catch-up rows; default off),
