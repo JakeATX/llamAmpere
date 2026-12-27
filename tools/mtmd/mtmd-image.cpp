@@ -72,7 +72,7 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
 
     const auto cols = filters(src.width,  size.width);
     const auto rows = filters(src.height, size.height);
-    size_t offset = 0;
+    float * dst = own().data();
     for (const auto & row : rows) {
         for (const auto & col : cols) {
             float rgb[3] = {};
@@ -86,7 +86,7 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
                 }
             }
             for (float v : rgb) {
-                buf[offset++] = v / 255.0f;
+                *dst++ = v / 255.0f;
             }
         }
     }

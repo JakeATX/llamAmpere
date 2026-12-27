@@ -221,6 +221,18 @@ MTMD_API void                  mtmd_bitmap_free       (mtmd_bitmap * bitmap);
 // these getters/setters are dedicated functions, so you can for example calculate the hash of the image based on mtmd_bitmap_get_data()
 MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
+// like mtmd_bitmap_set_id(), but the ID must be a cryptographic hash of the whole file the bitmap was read from
+MTMD_API void         mtmd_bitmap_set_content_id(mtmd_bitmap * bitmap, const char * content_id);
+// true if the context remembers the shape of the pictures it has seen (off by default)
+MTMD_API bool         mtmd_remembers_shapes(const mtmd_context * ctx);
+// the picture with this content ID if ctx has seen it before, else NULL
+// it has no data of its own and is only good for mtmd_tokenize() with the same ctx: the file is copied, and decode() is
+// called later, on the thread that encodes, only if the encoder needs the pixels
+// user_data is passed to decode() and released with free_user_data(), also if NULL is returned
+typedef mtmd_bitmap * (*mtmd_bitmap_decode_callback)(const unsigned char * file, size_t len, void * user_data);
+MTMD_API mtmd_bitmap * mtmd_bitmap_init_known(const mtmd_context * ctx, const char * content_id,
+                                              const unsigned char * file, size_t len,
+                                              mtmd_bitmap_decode_callback decode, void * user_data, void (*free_user_data)(void *));
 // if true, this bitmap can be merged (temporal merge) with an adjacent mergeable bitmap by certain video input models
 MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable);
 // on a frame: video frames must be both mergeable and is_video

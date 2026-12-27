@@ -6,6 +6,8 @@
 #include "llama-cpp.h"
 #include "mtmd.h"
 #include "mtmd-impl.h"
+#include "mtmd-helper.h"
+#include "mtmd-internal.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -3444,6 +3446,142 @@ static void run_encode(run_ctx & rc, const test_model & tm) {
     }
 }
 
+// a picture as the file a client sends: 24-bit BMP, bottom row first (stb_image refuses the other order)
+static std::vector<uint8_t> make_bmp_file(const mtmd::bitmap & bmp) {
+    const uint32_t nx = bmp.nx();
+    const uint32_t ny = bmp.ny();
+    const size_t   row = ((size_t) nx * 3 + 3) / 4 * 4;
+    std::vector<uint8_t> out(54 + row * ny, 0);
+    auto put = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; i++) {
+            out[at + i] = (uint8_t) (v >> (8 * i));
+        }
+    };
+    out[0] = 'B';
+    out[1] = 'M';
+    put(2,  (uint32_t) out.size());
+    put(10, 54);
+    put(14, 40);
+    put(18, nx);
+    put(22, ny);
+    out[26] = 1;
+    out[28] = 24;
+    for (uint32_t y = 0; y < ny; y++) {
+        for (uint32_t x = 0; x < nx; x++) {
+            for (int c = 0; c < 3; c++) {
+                out[54 + row * (ny - 1 - y) + 3 * x + c] = bmp.data()[3 * ((size_t) nx * y + x) + 2 - c];
+            }
+        }
+    }
+    return out;
+}
+
+struct picture_result {
+    std::vector<std::string> ids;
+    std::vector<size_t>      n_tokens;
+    std::vector<int64_t>     pos;
+    std::vector<float>       embd;
+
+    bool same_layout(const picture_result & o) const {
+        return ids == o.ids && n_tokens == o.n_tokens && pos == o.pos;
+    }
+    bool same_embd(const picture_result & o) const {
+        return embd.size() == o.embd.size() && memcmp(embd.data(), o.embd.data(), embd.size() * sizeof(float)) == 0;
+    }
+};
+
+static bool read_picture(run_ctx & rc, const test_model & tm, const std::vector<uint8_t> & file, bool placeholder, picture_result & res) {
+    const auto wrap = mtmd_helper_bitmap_init_from_buf(rc.ctx, file.data(), file.size(), placeholder, mtmd_helper_init_opt_default());
+    if (!wrap.bitmap) {
+        return false;
+    }
+    mtmd::bitmap bmp(wrap.bitmap);
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    const std::string text = mtmd_default_marker();
+    mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    const mtmd_bitmap * ptr = bmp.ptr.get();
+    if (mtmd_tokenize(rc.ctx, chunks.ptr.get(), &txt, &ptr, 1) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < chunks.size(); i++) {
+        const mtmd_input_chunk * chunk = chunks[i];
+        const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+        const char * id = mtmd_input_chunk_get_id(chunk);
+        res.n_tokens.push_back(n);
+        res.ids.push_back(id && !placeholder ? id : "");
+        res.pos.push_back(mtmd_input_chunk_get_n_pos(chunk));
+        if (placeholder || mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            continue;
+        }
+        if (mtmd_encode_chunk(rc.ctx, chunk) != 0) {
+            return false;
+        }
+        const float * embd = mtmd_get_output_embd(rc.ctx);
+        res.embd.insert(res.embd.end(), embd, embd + n * tm.n_embd_out);
+    }
+    return true;
+}
+
+// a picture that an earlier request had must give the same chunks and, bit for bit, the same encoder output
+static void run_known_pictures(run_ctx & rc, const test_model & tm) {
+    size_t n_count_differs = 0;
+    auto inputs = make_inputs(tm);
+    for (const auto & inp : inputs) {
+        if (inp.name.compare(0, 5, "image") != 0) {
+            continue;
+        }
+        const auto file = make_bmp_file(inp.bmp);
+        picture_result off, first, known, count;
+        mtmd_set_media_cache(rc.ctx, false, 0);
+        const bool ok_off   = read_picture(rc, tm, file, false, off);
+        const bool ok_count = read_picture(rc, tm, file, true, count);
+        mtmd_set_media_cache(rc.ctx, true, 0);
+        const bool ok_first = read_picture(rc, tm, file, false, first);
+        const auto before   = mtmd_get_media_cache_stats(rc.ctx);
+        const bool ok_known = read_picture(rc, tm, file, false, known);
+        const auto after    = mtmd_get_media_cache_stats(rc.ctx);
+        if (!ok_off || !ok_first || !ok_known) {
+            rc.fail(inp.name, "known picture: cannot be read");
+            continue;
+        }
+        if (after.shape_hits <= before.shape_hits) {
+            rc.fail(inp.name, "known picture: was not recognized");
+        }
+        if (!off.same_layout(first) || !off.same_layout(known)) {
+            rc.fail(inp.name, "known picture: other chunks");
+        }
+        if (!off.same_embd(first)) {
+            rc.fail(inp.name, "known picture: the first read has another encoder output");
+        }
+        if (!off.same_embd(known)) {
+            rc.fail(inp.name, "known picture: another encoder output");
+        }
+        n_count_differs += !ok_count || count.n_tokens != off.n_tokens;
+
+        // damaged files, with the undamaged one known: what is refused without the switch is refused at once with it
+        auto bad_header = file;
+        bad_header[14] = 7;
+        const std::vector<uint8_t> cut(file.begin(), file.begin() + 40); // stb_image reads such a BMP as a black picture
+        for (const std::vector<uint8_t> * damaged : std::initializer_list<const std::vector<uint8_t> *>{ &bad_header, &cut }) {
+            picture_result with, without;
+            const bool ok_with = read_picture(rc, tm, *damaged, false, with);
+            mtmd_set_media_cache(rc.ctx, false, 0);
+            const bool ok_without = read_picture(rc, tm, *damaged, false, without);
+            mtmd_set_media_cache(rc.ctx, true, 0);
+            if (ok_with != ok_without || !with.same_layout(without) || !with.same_embd(without)) {
+                rc.fail(inp.name, "damaged file: another result with known pictures");
+            }
+            if (damaged == &bad_header && ok_with) {
+                rc.fail(inp.name, "damaged file: the broken header was accepted");
+            }
+        }
+    }
+    mtmd_set_media_cache(rc.ctx, false, 0);
+    if (n_count_differs > 0) { // not an error of the pictures kept here, printed for whoever counts tokens without pixels
+        printf("    note: %zu inputs have another token count when only the size is given\n", n_count_differs);
+    }
+}
+
 // push a few seconds of audio in pieces, then read every row
 static void run_stream(run_ctx & rc, const test_model & tm) {
     const std::string name = "stream";
@@ -3511,6 +3649,9 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     run_ctx rc = { bc, ctx.get(), outputs };
     if (tm.vision || tm.audio) {
         run_encode(rc, tm);
+    }
+    if (tm.vision && bc.dev == nullptr) {
+        run_known_pictures(rc, tm);
     }
     if (tm.stream) {
         run_stream(rc, tm);

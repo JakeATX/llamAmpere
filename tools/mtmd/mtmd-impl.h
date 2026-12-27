@@ -803,6 +803,13 @@ static inline const std::vector<int> & mtmd_suffix_rows(mtmd_suffix_type type) {
 //     Memory layout: RGBRGB...RGBRGB... (nt times)
 // For audio, only one channel is used, buf.size() == nx*ny
 //     nx will be n_frames and ny will be n_mel
+// pixels that are made when the encoder asks for them: most requests of a chat repeat pictures that are already in the
+// KV cache and only need their size. Shared by the chunks and copies of one picture, thread-safe
+struct mtmd_pixel_source {
+    virtual ~mtmd_pixel_source() = default;
+    virtual const std::vector<float> & pixels(int piece) = 0; // throws if they cannot be made
+};
+
 struct mtmd_image_f32 {
     // marks the global view in e.g., DeepSeek-OCR Models
     bool add_viewsep = false;
@@ -841,18 +848,20 @@ struct mtmd_image_f32 {
         nx_ = size.width;
         ny_ = size.height;
         if (is_placeholder) {
-            buf.clear();
+            buf.reset();
+            source.reset();
         } else {
             if (is_audio) {
-                buf.resize((size_t) nx_ * (size_t) ny_);
+                own().resize((size_t) nx_ * (size_t) ny_);
             } else {
-                buf.resize((size_t) nx_ * (size_t) ny_ * 3);
+                own().resize((size_t) nx_ * (size_t) ny_ * 3);
             }
         }
     }
 
     void cpy_buf(const std::vector<float> & new_buf) {
-        buf = new_buf;
+        buf = std::make_shared<std::vector<float>>(new_buf);
+        source.reset();
     }
 
     // cv2.INTER_CUBIC on float32 pixels (mtmd-image.cpp), values in [0, 1] before normalization
@@ -862,14 +871,16 @@ struct mtmd_image_f32 {
         auto size = img.get_size();
         nx_ = size.width;
         ny_ = size.height;
+        source.reset();
         if (img.is_placeholder()) {
-            buf.clear();
+            buf.reset();
             return; // no-op
         }
-        buf.resize(img.n_elements());
+        buf = std::make_shared<std::vector<float>>(img.n_elements());
+        float * dst = buf->data();
         const auto & u8_buf = img.get_ro_buf();
         for (size_t i = 0; i < img.n_elements(); ++i) {
-            buf[i] = (float) u8_buf[i] / 255.0f;
+            dst[i] = (float) u8_buf[i] / 255.0f;
         }
     }
 
@@ -881,10 +892,11 @@ struct mtmd_image_f32 {
         if (is_placeholder()) {
             return; // no-op
         }
+        float * v = own().data();
         for (size_t i = 0; i < n_pixels(); ++i) {
-            buf[i * 3 + 0] = (buf[i * 3 + 0] - mean[0]) / std[0];
-            buf[i * 3 + 1] = (buf[i * 3 + 1] - mean[1]) / std[1];
-            buf[i * 3 + 2] = (buf[i * 3 + 2] - mean[2]) / std[2];
+            v[i * 3 + 0] = (v[i * 3 + 0] - mean[0]) / std[0];
+            v[i * 3 + 1] = (v[i * 3 + 1] - mean[1]) / std[1];
+            v[i * 3 + 2] = (v[i * 3 + 2] - mean[2]) / std[2];
         }
     }
 
@@ -892,20 +904,48 @@ struct mtmd_image_f32 {
         if (is_placeholder()) {
             throw std::runtime_error("this mtmd_image_f32 is a placeholder");
         }
-        return buf;
+        return buf ? *buf : source->pixels(piece);
     }
 
     // note to contributors: NEVER add a get_rw_buf(), it is a DANGEROUS pattern
 
     bool is_placeholder() const {
-        return buf.empty();
+        return (!buf || buf->empty()) && !source;
+    }
+
+    // the same entry without its pixels: a placeholder, or with a source that makes them on demand
+    mtmd_image_f32 without_pixels(std::shared_ptr<mtmd_pixel_source> src, int src_piece) const {
+        mtmd_image_f32 res = *this;
+        res.buf.reset();
+        res.source = std::move(src);
+        res.piece  = src_piece;
+        return res;
+    }
+
+    size_t n_bytes() const {
+        return buf ? buf->size() * sizeof(float) : 0;
     }
 
     void serialize(struct mtmd_serialization & ser) const;
     void deserialize(struct mtmd_serialization & ser);
 
   private:
-    std::vector<float> buf;
+    // copies share the pixels: a prepared picture is copied into every chunk, task and batch that uses it.
+    // nullptr = placeholder. Written only through own() or by replacing the pointer
+    std::shared_ptr<std::vector<float>> buf;
+    std::shared_ptr<mtmd_pixel_source> source; // used if buf is not set
+    int piece = 0;                             // which part of the source
+
+    std::vector<float> & own() {
+        if (!buf) {
+            buf = source ? std::make_shared<std::vector<float>>(source->pixels(piece)) : std::make_shared<std::vector<float>>();
+            source.reset();
+        } else if (buf.use_count() > 1) {
+            buf = std::make_shared<std::vector<float>>(*buf);
+        }
+        return *buf;
+    }
+
     int nx_ = 0;
     int ny_ = 0;
 

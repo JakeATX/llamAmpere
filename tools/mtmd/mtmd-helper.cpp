@@ -439,6 +439,41 @@ static mtmd_bitmap * decode_webp_with_ffmpeg(const mtmd_context * mctx, const un
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id);
 #endif
 
+// nullptr if it is not a still picture that can be read; the id is left to the caller
+static mtmd_bitmap * decode_still_picture(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
+                                          const mtmd_helper_init_opt & opt) {
+    GGML_UNUSED(ctx); // only used by webp
+    GGML_UNUSED(opt);
+    int nx, ny, nc;
+    auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);
+    if (data) {
+        mtmd_bitmap * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+        stbi_image_free(data);
+        return result;
+    }
+#ifdef MTMD_VIDEO
+    // stb_image does not support webp; decode it with ffmpeg as a single frame
+    if (is_webp_file(buf, len)) {
+        return decode_webp_with_ffmpeg(ctx, buf, len, placeholder, opt.video_params);
+    }
+#endif
+    return nullptr;
+}
+
+// what is needed to decode a picture of an earlier request again
+struct known_picture {
+    const mtmd_context * ctx;
+    mtmd_helper_init_opt opt;
+    std::string          bin_dir; // opt points to the caller's string
+
+    static mtmd_bitmap * decode(const unsigned char * file, size_t len, void * user_data) {
+        const auto * self = static_cast<const known_picture *>(user_data);
+        mtmd_helper_init_opt opt = self->opt;
+        opt.video_params.ffmpeg_bin_dir = self->bin_dir.empty() ? nullptr : self->bin_dir.c_str();
+        return decode_still_picture(self->ctx, file, len, false, opt);
+    }
+};
+
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
                                                             mtmd_helper_init_opt opt) {
     // calculate the hash if needed
@@ -447,7 +482,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
 
     GGML_UNUSED(opt); // only used by video code paths
 
-    if (!placeholder) {
+    if (!placeholder || mtmd_remembers_shapes(ctx)) {
         // use sha256 to prevent cache poisoning
         id = hash_sha256_hex(buf, len);
     }
@@ -468,31 +503,27 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
         return {result, nullptr};
     }
 
-    // otherwise, we assume it's an image
-    if (!result) {
-        int nx, ny, nc;
-        auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);
-        if (data) {
-            result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
-            mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-            stbi_image_free(data);
+    // otherwise, we assume it's an image. One that an earlier request had is decoded only if it has to be encoded
+    if (!id.empty()) {
+        auto * known = new known_picture{ ctx, opt, opt.video_params.ffmpeg_bin_dir ? opt.video_params.ffmpeg_bin_dir : "" };
+        result = mtmd_bitmap_init_known(ctx, id.c_str(), buf, len, known_picture::decode, known,
+                [](void * p) { delete static_cast<known_picture *>(p); });
+        if (result) {
             return {result, nullptr};
         }
-        // otherwise, fallthrough to video decoding (if supported)
     }
-
-#ifdef MTMD_VIDEO
-    // stb_image does not support webp; decode it with ffmpeg as a single frame
-    if (!result && is_webp_file(buf, len)) {
-        result = decode_webp_with_ffmpeg(ctx, buf, len, placeholder, opt.video_params);
-        if (!result) {
-            LOG_ERR("%s: failed to decode webp buffer\n", __func__);
-            return {nullptr, nullptr};
-        }
-        mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+    result = decode_still_picture(ctx, buf, len, placeholder, opt);
+    if (result) {
+        mtmd_bitmap_set_content_id(result, id.empty() ? nullptr : id.c_str());
         return {result, nullptr};
     }
+#ifdef MTMD_VIDEO
+    if (is_webp_file(buf, len)) {
+        LOG_ERR("%s: failed to decode webp buffer\n", __func__);
+        return {nullptr, nullptr};
+    }
 #endif
+    // otherwise, fallthrough to video decoding (if supported)
 
     // last try: load as video
 #ifdef MTMD_VIDEO

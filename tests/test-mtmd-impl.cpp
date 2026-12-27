@@ -7,6 +7,7 @@
 #include "mtmd-helper.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "mtmd-media-cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -861,6 +862,76 @@ MAKE_TEST(test_helper_resampler) {
     }
 
     t.assert_true("invalid rate", mtmd_helper_resampler_init(0, rate_out) == nullptr);
+}
+
+//
+// pictures of earlier requests
+//
+
+struct test_pixel_source : mtmd_pixel_source {
+    std::vector<std::vector<float>> parts;
+    int n_calls = 0;
+    const std::vector<float> & pixels(int piece) override {
+        n_calls++;
+        return parts.at(piece);
+    }
+};
+
+MAKE_TEST(test_media_shape) {
+    // copies share the pixels until one of them is changed
+    mtmd_image_f32 a;
+    a.from_u8(make_test_image({ 8, 4 }));
+    a.lead_pad = 3;
+    mtmd_image_f32 b = a;
+    t.assert_true("copy shares the pixels", a.get_ro_buf().data() == b.get_ro_buf().data());
+    const std::vector<float> before = a.get_ro_buf();
+    const float mean[3] = { 0.5f, 0.4f, 0.3f }, dev[3] = { 0.2f, 0.3f, 0.4f };
+    b.normalize(mean, dev);
+    t.assert_true("a change of the copy leaves the original alone", a.get_ro_buf() == before && b.get_ro_buf() != before);
+
+    // the shape has everything but the pixels, the source gives the right piece back
+    mtmd_image_preproc_out full;
+    full.overview = a;
+    full.entries  = { b, a };
+    full.grid_x = 2;
+    full.grid_y = 1;
+    const auto shape = mtmd_media_shape::strip(full, nullptr);
+    t.assert_true("shape is a placeholder", shape.overview.is_placeholder() && shape.entries[0].is_placeholder() && shape.entries[1].is_placeholder());
+    auto src = std::make_shared<test_pixel_source>();
+    src->parts = { a.get_ro_buf(), b.get_ro_buf(), a.get_ro_buf() };
+    const auto known = mtmd_media_shape::strip(shape, src);
+    t.assert_true("known picture can be encoded", !known.overview.is_placeholder() && !known.entries[0].is_placeholder());
+    t.assert_equal("no pixels made yet", 0, src->n_calls);
+    t.assert_true("grid", known.grid_x == 2 && known.grid_y == 1 && known.has_overview());
+    t.assert_true("size and fields", known.entries[1].get_size() == a.get_size() && known.entries[1].lead_pad == 3);
+    t.assert_true("pixels", known.overview.get_ro_buf() == a.get_ro_buf() && known.entries[0].get_ro_buf() == b.get_ro_buf() &&
+            known.entries[1].get_ro_buf() == a.get_ro_buf());
+    // a chunk copy asks the same source
+    const mtmd_image_f32 c = known.entries[0];
+    t.assert_true("copy of a known picture", c.get_ro_buf() == b.get_ro_buf());
+    // no overview: has_overview() decides how the chunks are laid out
+    full.overview = mtmd_image_f32();
+    t.assert_true("no overview", !mtmd_media_shape::strip(full, src).has_overview());
+}
+
+MAKE_TEST(test_media_lru) {
+    mtmd_lru<int> lru;
+    auto val = [](int i) { return std::make_shared<const int>(i); };
+    lru.put("a", val(1), 10);
+    t.assert_true("off by default", !lru.enabled() && !lru.has("a"));
+    lru.set_limit(100);
+    lru.put("a", val(1), 40);
+    lru.put("b", val(2), 40);
+    lru.put("a", val(9), 40); // there already
+    t.assert_true("first value stays", lru.get("a") && *lru.get("a") == 1);
+    lru.put("c", val(3), 40); // b is the oldest now
+    t.assert_true("least recently used goes first", lru.has("a") && !lru.has("b") && lru.has("c"));
+    lru.put("d", val(4), 101);
+    t.assert_true("too large is not kept", !lru.has("d") && lru.has("a"));
+    t.assert_equal("bytes", (size_t) 80, lru.get_stats().n_bytes);
+    const auto kept = lru.get("a");
+    lru.set_limit(0);
+    t.assert_true("dropped, a value in use lives on", lru.get_stats().n_bytes == 0 && !lru.has("a") && *kept == 1);
 }
 
 //
