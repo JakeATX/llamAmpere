@@ -518,6 +518,9 @@ LLAMA_API void llama_set_next_prompt_rows(struct llama_context * ctx, int32_t n_
 // waits explicitly and returns false if the refill failed.
 LLAMA_API void llama_set_decode_phase_async(struct llama_context * ctx, enum llama_decode_phase phase);
 LLAMA_API bool llama_prompt_warm_join(struct llama_context * ctx);
+
+// whether the last error a step of this helper context threw was the failed refill of its target's expert cache (read once)
+LLAMA_API bool llama_target_refill_failed(struct llama_context * ctx);
 LLAMA_API bool llama_prompt_overlap_enabled(void);
 
 // Expert keep map parser (#217, --moe-keep-map): "N" (every layer) or a comma list of "L:N", "A-B:N", "*:N".

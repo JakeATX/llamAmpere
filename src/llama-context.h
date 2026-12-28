@@ -238,6 +238,7 @@ struct llama_context {
     // PP-1: generation phase with the expert cache refill on a helper thread (LLAMA_PP_OVERLAP=1)
     void set_decode_phase_async(enum llama_decode_phase phase);
     bool prompt_warm_join();
+    bool take_target_refill_failed();
     bool prompt_warm_running() const { return pp_warm_thread.joinable(); }
     LLAMA_API size_t moe_cache_bytes() const;
     bool moe_cache_xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const; // [XBYTE]
@@ -1573,6 +1574,7 @@ private:
     std::atomic<bool> pp_warm_pools_sized{false};
     std::atomic<bool> pp_warm_done{false};
     std::atomic<bool> pp_warm_failed{false};
+    bool pp_warm_failed_peer = false; // a step of this helper context found the refill of its target failed
     std::atomic<bool> pp_warm_overlap_held{false};
     bool pp_warm_async = false;
     bool pp_overlap_pending_loan = false;

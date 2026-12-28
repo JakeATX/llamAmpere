@@ -1572,8 +1572,8 @@ static bool server_spec_try(llama_context * ctx_dft, const char * what, F && ste
         const server_spec_fail_test test(ctx_dft, what);
         ok = step();
     } catch (const std::exception & e) {
-        if (!server_spec_fail_soft()) {
-            throw;
+        if (!server_spec_fail_soft() || llama_target_refill_failed(ctx_dft)) {
+            throw; // the second: not the drafter's error, the target's expert cache is not filled
         }
         err = std::string(": ") + e.what();
     }
@@ -17721,9 +17721,16 @@ private:
                     common_speculative_set_accepted_real(spec.get(), slot.id, (int32_t) slot.spec_n_nat - 1);
                 }
                 if (q4s_tree_used && q4s_tr.leaf_committed) {
-                    if (!common_speculative_commit_tree_leaf(spec.get(), slot.id,
-                            slot.spec_tree_pos0 + (llama_pos) (q4s_tr.leaf_depth + 1),
-                            q4s_tr.leaf_tok, q4s_tr.leaf_depth, q4s_tr.leaf_col)) {
+                    bool committed = false;
+                    if (!slot.prompt.draft_lost) {
+                        spec_try_tree(slot, [&]() {
+                            committed = common_speculative_commit_tree_leaf(spec.get(), slot.id,
+                                    slot.spec_tree_pos0 + (llama_pos) (q4s_tr.leaf_depth + 1),
+                                    q4s_tr.leaf_tok, q4s_tr.leaf_depth, q4s_tr.leaf_col);
+                            return true;
+                        });
+                    }
+                    if (!committed) {
                         SLT_WRN(slot, "%s", "[Q4S-TREE] drafter leaf commit failed\n");
                     }
                 }

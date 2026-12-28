@@ -14586,6 +14586,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr &&
             rows > mtp_keep_rows && compute_peer->ink_loan_grown) {
         if (compute_peer->prompt_warm_running() && !compute_peer->prompt_warm_join()) {
+            pp_warm_failed_peer = true;
             throw std::runtime_error("expert cache refill failed");
         }
         if (compute_peer->ink_loan_grown) {
@@ -25066,6 +25067,14 @@ void llama_set_decode_phase_async(llama_context * ctx, enum llama_decode_phase p
 
 bool llama_prompt_warm_join(llama_context * ctx) {
     return ctx ? ctx->prompt_warm_join() : true;
+}
+
+bool llama_context::take_target_refill_failed() {
+    return std::exchange(pp_warm_failed_peer, false);
+}
+
+bool llama_target_refill_failed(llama_context * ctx) {
+    return ctx && ctx->take_target_refill_failed();
 }
 
 bool llama_prompt_overlap_enabled(void) {
