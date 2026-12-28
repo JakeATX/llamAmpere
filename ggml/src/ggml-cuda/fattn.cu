@@ -4608,7 +4608,10 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
     // shape must fit what that shape reserved. Smaller runtime shapes can take more heads per group (a smaller floor) or
     // the full copies (when they fit the budget): both are <= budget. Reserving max(workspace, budget) at every shape
     // therefore keeps every runtime reservation <= the worst-case one; the extra over `workspace` is < one floor.
-    p.reserve   = std::max(p.workspace, budget);
+    // Several users: the worst case splits the rows evenly, but one user alone can bring all of them. Its group has the
+    // output of all rows, which counts where one group alone is over the budget (4 users, 2,048 rows, 6 query heads a
+    // KV head: 9 MiB).
+    p.reserve   = std::max({ p.workspace, budget, 2 * kv_per_head + out_per_head * size_t(streams) });
 
     if (p.floor_used) {
         static std::atomic<bool> warned{false};
