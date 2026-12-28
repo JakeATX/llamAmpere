@@ -1157,12 +1157,17 @@ void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, const
     a.blocks    = std::min(std::max((per_card + heads/2)/heads, 2), AMP_SJM_BLOCKS);
     a.ring_cost = cost ? cost : a.r <= 32 ? 3 : 2; // with more query rows the products take most of the time, and they cost the same in both runs
     if (users > 1) {
-        GGML_ASSERT(D == 128 && a.r <= 128);
-        amp_sjm_launch_rows<1, true>(ctx, a, users);
-        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-        if (!logged.test_and_set(std::memory_order_relaxed)) {
-            GGML_LOG_WARN("[AMP_SJ_MANY_USERS] decode attention of several users on SJ-KVaRN 4/4 caches of 128-wide head pairs in one launch, one read for the query heads of a KV head "
-                    "(%d users, %d KV heads x %d, %d token(s) each, %d cells); GGML_CUDA_AMP_SJ_MANY_USERS=0 turns it off\n", users, a.hkv, a.gqa, a.tokens, a.user[0].n_kv);
+        GGML_ASSERT(D == 128 ? a.r <= 128 : a.r > 8 && a.r <= 16);
+        switch (D) {
+            case 512: amp_sjm_launch<amp_sjm<4, 1, 2>, true>(ctx, a, users); break;
+            case 256: amp_sjm_launch<amp_sjm<2, 1, 2>, true>(ctx, a, users); break;
+            default:  amp_sjm_launch_rows<1, true>(ctx, a, users); break;
+        }
+        static std::atomic_flag logged[3][GGML_CUDA_AMP_SJ_USERS + 1] = {}; // a line for every number of users
+        if (!logged[D/256][users].test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_SJ_MANY_USERS] decode attention of several users on SJ-KVaRN 4/4 caches of %s in one launch, one read for the query heads of a KV head "
+                    "(%d user(s), %d KV heads x %d, %d token(s) each, %d cells); %s turns it off\n", D == 512 ? "512-wide heads" : D == 256 ? "256-wide heads" : "128-wide head pairs",
+                    users, a.hkv, a.gqa, a.tokens, a.user[0].n_kv, D == 128 ? "GGML_CUDA_AMP_SJ_MANY_USERS=0" : "GGML_CUDA_AMP_SJ_WIDE_JOIN=0");
         }
         return;
     }
@@ -1173,7 +1178,7 @@ void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, const
     }
     static std::atomic_flag logged[3] = {};
     if (!logged[D/256].test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_SJ_MANY] decode attention for several tokens on an SJ-KVaRN 4/4 cache of %d-wide heads, one read for all (%d KV heads x %d, %d tokens, %d cells); "
+        GGML_LOG_WARN("[AMP_SJ_MANY] decode attention of 9 or more query rows per KV head on an SJ-KVaRN 4/4 cache of %d-wide heads, one read for all (%d KV heads x %d, %d token(s), %d cells); "
                 "GGML_CUDA_AMP_SJ_WIDE without %d turns it off\n", D, a.hkv, a.gqa, a.tokens, a.user[0].n_kv, D == 512 ? 8 : D == 256 ? 16 : 32);
     }
 }

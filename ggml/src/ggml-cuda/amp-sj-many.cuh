@@ -4,7 +4,7 @@
 #include "amp-sj-kernel.cuh"
 
 // a.r: query rows per KV head = a.gqa heads x a.tokens tokens, 9 to 64, D = 128: to 128; the rows of the cache aligned to 16 bytes, D = 128: to 8
-// users > 1 (a.user): D = 128, the queries and results of a user behind those of the one before
+// users > 1 (a.user): D = 128, or one token each with 9 to 16 heads per KV head; the queries and results of a user behind those of the one before
 void ggml_cuda_amp_sj_many(ggml_backend_cuda_context & ctx, amp_sj_args a, int D, int users = 1);
 
 // a.tier for a cache of which the card holds a part, see kv-tier-buf.cuh. heads: of a record

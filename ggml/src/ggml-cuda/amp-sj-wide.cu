@@ -160,12 +160,12 @@ static __global__ void amp_sj_wide_kernel(const amp_sj_args a) {
 static int amp_sj_wide_mode() { // 1: heads of 256, 2: heads of 512, 4: 512 with several tokens, a read each; 8 and 16: 512 and 256 with several tokens, one read (amp-sj-many.cu)
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJ_WIDE");
-        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 17;
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 27;
     }();
     return mode;
 }
 
-// several tokens with one read of the cache for all
+// several tokens, or one with more than 8 query heads per KV head, with one read of the cache for all
 static bool amp_sj_wide_many(const ggml_tensor * fa) {
     const ggml_tensor * q = fa->src[0];
     const ggml_tensor * k = fa->src[1];
@@ -174,7 +174,7 @@ static bool amp_sj_wide_many(const ggml_tensor * fa) {
     const uintptr_t al   = (uintptr_t) k->data | k->nb[1] | k->nb[2] | (uintptr_t) v->data | v->nb[1] | v->nb[2];
     // heads of 256: from about 160K cells read by tokens on the generic kernel is level or better (measured on an RTX 3090 at 300 W, 1,400 to 98,304 cells, 2 to 8 tokens)
     const bool wide = q->ne[0] == 4*AMP_SJ_D;
-    return q->ne[1] > 1 && (amp_sj_wide_mode() & (wide ? 8 : 16)) && (wide || k->ne[1]*q->ne[1] <= 160*1024) && rows > 8 && rows <= 64 && al % 16 == 0;
+    return (amp_sj_wide_mode() & (wide ? 8 : 16)) && (wide || k->ne[1]*q->ne[1] <= 160*1024) && rows > 8 && rows <= 64 && al % 16 == 0;
 }
 
 bool ggml_cuda_amp_sj_wide_on(const int device) {
@@ -217,11 +217,14 @@ static bool amp_sj_wide_fits(const ggml_backend_cuda_context & ctx, const ggml_t
         return false;
     }
     const bool wide = D == 4*AMP_SJ_D;
-    if (T == 1 ? (amp_sj_wide_mode() & (wide ? 2 : 1)) == 0 : !amp_sj_wide_many(fa) && !(wide && (amp_sj_wide_mode() & 4))) {
+    if (H % Hkv != 0 || H/Hkv > 16) {
+        return false;
+    }
+    if (H/Hkv > 8 ? !amp_sj_wide_many(fa) : T == 1 ? (amp_sj_wide_mode() & (wide ? 2 : 1)) == 0 : !amp_sj_wide_many(fa) && !(wide && (amp_sj_wide_mode() & 4))) {
         return false;
     }
     if (k->type != GGML_TYPE_Q8_0 /* F16: the generic kernel is faster */ || v->type != k->type || k->ne[0] != D || v->ne[0] != D || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
-            v->ne[2] != Hkv || v->ne[1] != k->ne[1] || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != k->nb[0] || H % Hkv != 0 || H/Hkv > 8 || Hkv > AMP_SJ_MAX_HKV ||
+            v->ne[2] != Hkv || v->ne[1] != k->ne[1] || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != k->nb[0] || Hkv > AMP_SJ_MAX_HKV ||
             m->type != GGML_TYPE_F16 || m->ne[0] < n_kv || m->ne[1] < T || m->ne[2] != 1 || m->ne[3] != 1 || m->nb[0] != sizeof(half) || q->type != GGML_TYPE_F32 ||
             q->nb[0] != sizeof(float) || fa->type != GGML_TYPE_F32 || !ggml_is_contiguous(fa) || body->type != GGML_TYPE_I8 || !ggml_is_contiguous(body) ||
             desc->type != GGML_TYPE_I32 || desc->ne[1] != 1) {
@@ -317,7 +320,7 @@ void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     a.gqa   = a.r;
     a.tokens = 1;
     memcpy(&a.scale, dst->op_params, sizeof(float));
-    if (n_fa == 1 && amp_sj_wide_many(dst)) {
+    if (n_fa == 1 ? amp_sj_wide_many(dst) : a.r > 8) {
         amp_sj_args m = a;
         m.tokens      = tokens;
         m.r           = a.r*tokens;
@@ -325,7 +328,7 @@ void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         m.act         = act;
         m.act_stride  = act_stride;
         m.pf          = pf;
-        ggml_cuda_amp_sj_many(ctx, m, D);
+        ggml_cuda_amp_sj_many(ctx, m, D, n_fa);
         return;
     }
     // blocks and the price of a strip that is not sealed, measured (RTX 3090, 300 W) at 4,524, 7,600, 31,500 and 98,304 cells
