@@ -13,7 +13,8 @@
 // N_REFRESH rounds. Rounds with forced text are judged together, N_WINDOW at a time, by the tokens that came out for all users
 // and the time they took, with what the round after them took longer than a plain one. When a window saves less than 2 % of its
 // time, plain rounds follow, more of them each time. Inside a window a round takes forced text only when the tokens expected
-// from it pay. LLAMA_SPEC_FORCED_GATE=0 turns the gate off, not the limit on users.
+// from it pay. Where not even a round with every token right pays (two users on some MoE models), N_OFF_MAX plain rounds follow
+// at once. LLAMA_SPEC_FORCED_GATE=0 turns the gate off, not the limit on users.
 
 #include <algorithm>
 #include <array>
@@ -60,6 +61,7 @@ struct common_forced_gate {
         int    strikes = 0;
         int    since   = 0;       // rounds since the plain ones were timed
         int    refused = 0;
+        bool   hopeless = false;  // plain rounds because of hopeless()
         // open window
         int    n = 0;
         double us = 0.0, us_plain_equal = 0.0, us_plain_expected = 0.0, us_expected = 0.0;
@@ -114,8 +116,23 @@ struct common_forced_gate {
             s.left = std::max(0, s.left - 1);
             return false;
         }
+        if (hopeless(n)) {
+            if (!s.hopeless) { // plain rounds from here on: also a refused round costs time, for the forced text is looked up
+                s.hopeless = true;
+                s.left     = N_OFF_MAX - 1;
+                return false;
+            }
+            s.hopeless = false; // after them it is timed anew
+            s.forced   = {};
+        }
         s.since++;
         return true;
+    }
+
+    // true when a forced round is so slow that it loses even with every token right
+    bool hopeless(int n) const {
+        const auto & s = st[n];
+        return s.forced.n >= N_WINDOW && s.n == 0 && (1 + width(n))*s.plain.us <= GAIN*s.forced.us;
     }
 
     // n users; `tokens` expected from this round with forced text, a plain round gives n

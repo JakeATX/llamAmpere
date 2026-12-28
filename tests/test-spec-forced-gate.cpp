@@ -85,6 +85,13 @@ int main() {
         CHECK(run(g, 2, 7000, 14000, 4.0, 4.0, 20000).forced < 120);
         CHECK(run(g, 1, 6500, 8500, 4.0, 4.0, 300).forced > 80);
     }
+    {   // loses even with every token right: rounds that would refuse it are plain ones, not only without forced text
+        gate g;
+        const auto r = run(g, 2, 5300, 22000, 8.0, 8.0, 20000, 0.0, 0.1);
+        CHECK(r.forced <= 6*(gate::N_WINDOW + 1) && r.plain > 19000 && r.saved(2, 5300) > -0.01);
+        // timed anew after them: comes back when a forced round has become fast enough
+        CHECK(run(g, 2, 5300, 9000, 8.0, 8.0, 20000, 0.0, 0.1).forced > 3000);
+    }
     {   // one long pause does not turn it off
         gate g;
         run(g, 1, 6500, 8500, 4.0, 4.0, 300);
