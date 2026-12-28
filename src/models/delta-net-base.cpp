@@ -609,7 +609,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         // Writing them anyway with s_idx clamped to 0 overwrites every older conv snapshot with the
         // pre-ubatch window, which destroys the rollback history of a sequence that is decoded one
         // token at a time and makes a later rollback restore a state that never existed.
-        const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : std::min<int64_t>(n_seq_tokens, K);
+        const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : (int64_t) mctx_cur->get_n_groups(n_seq_tokens);
 
         if (inp->rs_wr != nullptr) {
             // [TAG_RECURRENT_ROLLBACK_RING] a ubatch shorter than the ring: groups live at ring planes
@@ -860,8 +860,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
             return output;
         }
 
-        // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
-        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K, /*emit_mode=*/0);
+        // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output (K - 1 when the last plane
+        // keeps the state before the ubatch, so that the snapshots still go straight into the cache).
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, inp->keep_base ? K - 1 : K, /*emit_mode=*/0);
         if (n_seq_tokens > 1) {
             res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
         } else {
@@ -882,7 +883,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s(il));
 
         // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
-        const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : std::min<int64_t>(n_seq_tokens, K);
+        const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : (int64_t) mctx_cur->get_n_groups(n_seq_tokens);
 
         if (inp->rs_wr != nullptr) {
             // [TAG_RECURRENT_ROLLBACK_RING] a ubatch shorter than the ring: snapshot slot g -> cache row

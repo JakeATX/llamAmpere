@@ -172,6 +172,7 @@ endif ()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these call llama_context / llama_memory_hybrid internals that a Windows DLL does not export
     llama_build(test-recurrent-state-rollback.cpp)
+    llama_build(test-rs-keep-next.cpp) # llama_rs_keep_next: a wide round taken back on the card, against a saved state (-m)
     llama_build(test-gdn-replay-lanes.cpp) # [TAG_GDN_REPLAY_LANES] joint vs split replay; needs a GDN model (-m)
     llama_build(test-dspine-rollback.cpp)
     llama_build(test-xtree-model-ident.cpp) # XTREE: tree verify identity on a real model (GPU, -m)
@@ -661,6 +662,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35-dense.gguf"
     )
     set_tests_properties(test-recurrent-state-rollback PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+    llama_test(
+        test-rs-keep-next
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35-dense.gguf" -c 8192
+    )
+    set_tests_properties(test-rs-keep-next PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
     llama_test(

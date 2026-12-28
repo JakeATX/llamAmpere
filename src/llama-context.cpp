@@ -25370,6 +25370,19 @@ void llama_gdn_fold_wait(llama_context * ctx) {
     }
 }
 
+uint32_t llama_rs_keep_next_max(llama_context * ctx) {
+    const auto * mr = ctx ? llama_fold_mem_recr(llama_get_memory(ctx)) : nullptr;
+    return mr != nullptr ? std::min(mr->keep_next_max(), llama_n_ubatch(ctx)) : 0;
+}
+
+bool llama_rs_keep_next(llama_context * ctx, uint32_t n_tokens) {
+    auto * mr = ctx ? llama_fold_mem_recr(llama_get_memory(ctx)) : nullptr;
+    if (mr == nullptr) {
+        return n_tokens == 0;
+    }
+    return mr->keep_next(n_tokens <= llama_n_ubatch(ctx) ? n_tokens : UINT32_MAX);
+}
+
 size_t llama_model_rs_seq_bytes(const llama_model * model, ggml_type type_s, bool gdn_replay) {
     if (model == nullptr) {
         return 0;

@@ -926,7 +926,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     have = std::min(have, ring_have);
                 }
                 // [TAG_RECURRENT_KEEP_BASE] the whole last ubatch goes: its pre-ubatch plane is group K - 1
-                if (rs_keep_base && (size_t) seq_id < rs_keep_n.size() && rs_keep_n[seq_id] > 0 &&
+                if ((size_t) seq_id < rs_keep_n.size() && rs_keep_n[seq_id] > 0 &&
                         rollback == (llama_pos) rs_keep_n[seq_id] && rs_valid[seq_id] == n_rs_seq - 1 && rs_idx[seq_id] == 0) {
                     tree1.erase(seq_id);
                     set_rs_idx(seq_id, n_rs_seq);
@@ -1879,6 +1879,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             return false;
         }
     }
+    if (!dry_run && !rs_ring && keep_base_width(ubatch.n_seq_tokens) && !keep_base_copy(ubatch.seq_id[0][0])) {
+        LLAMA_LOG_ERROR("%s: the state before a batch of %u tokens could not be kept\n", __func__, ubatch.n_seq_tokens);
+        return false;
+    }
     if (!dry_run && gdp_tapefold) {
         // Flush uncommitted verify tape before any prefill (T > 8) or non-tapefold batch,
         // or when multi-seq cell rearrangement may relocate active cells.
@@ -2447,6 +2451,93 @@ size_t llama_memory_recurrent::size_p_bytes() const {
     }
 
     return size_p_bytes;
+}
+
+uint32_t llama_memory_recurrent::keep_next_max() const {
+    if (n_rs_seq < 2 || is_empty() || hydra_active || gdn_replay || gdp_tapefold || conv_span) {
+        return 0;
+    }
+    if (rs_ring) {
+        return KEEP_NEXT_MAX;
+    }
+    // the shift layout copies rows on the stream of one card, for a cell that never moves
+    if (!rs_shift_skip || fast_cuda_be == nullptr || n_seq_max != 1 || size != 1) {
+        return 0;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(fast_cuda_be);
+    for (const auto * v : { &s_l, &r_l, &p_l }) {
+        for (const ggml_tensor * t : *v) {
+            if (t != nullptr && (t->buffer == nullptr || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) != dev)) {
+                return 0;
+            }
+        }
+    }
+    return KEEP_NEXT_MAX;
+}
+
+bool llama_memory_recurrent::keep_next(uint32_t n_tokens) {
+    rs_keep_next = 0;
+    if (n_tokens <= n_rs_seq + 1 || n_tokens > keep_next_max()) {
+        return n_tokens == 0;
+    }
+    rs_keep_next = n_tokens;
+    return true;
+}
+
+// shift layout: the rows that hold seq_id's logical state (recurrent state, conv history, PLE history) go to plane K - 1,
+// on the stream the graphs run on, before the ubatch overwrites planes 0..K-2. After flush_fast_verify().
+bool llama_memory_recurrent::keep_base_copy(llama_seq_id seq_id) {
+    if (cells[seq_id].tail < 0 || fast_cuda_be == nullptr) {
+        return false;
+    }
+    const uint32_t cell = (uint32_t) cells[seq_id].tail;
+    const uint32_t r    = rs_idx[seq_id];
+    const uint32_t s0   = r > 0 ? r : fast_s_plane[cell];
+
+    std::vector<ggml_tensor *> t;
+    std::vector<size_t>        dst_off, src_off, bytes;
+    auto add = [&](ggml_tensor * x, uint32_t plane) {
+        if (x != nullptr && plane != n_rs_seq) {
+            t.push_back(x);
+            dst_off.push_back((size_t) (n_rs_seq * size + cell) * x->nb[1]);
+            src_off.push_back((size_t) (plane    * size + cell) * x->nb[1]);
+            bytes.push_back(x->nb[1]);
+        }
+    };
+    for (size_t il = 0; il < s_l.size(); ++il) {
+        add(s_l[il], s0);
+        add(r_l[il], r);
+        add(p_l[il], r);
+    }
+    if (t.empty()) {
+        return true;
+    }
+    if (fast_ssm_verify) { // all rows in one launch
+        ggml_backend_dev_t dev = ggml_backend_get_device(fast_cuda_be);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        using copies_fn_t = bool (*)(
+                ggml_backend_t, ggml_tensor * const *, const size_t *, const size_t *, ggml_tensor * const *,
+                const size_t *, const size_t *, const size_t *, const uint32_t *, int);
+        auto copies_fn = reg ? (copies_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q4_gdn_fast_commit_copies") : nullptr;
+        const std::vector<uint32_t> n_rows(t.size(), 1);
+        if (copies_fn != nullptr && copies_fn(fast_cuda_be, t.data(), dst_off.data(), bytes.data(), t.data(), src_off.data(), bytes.data(),
+                bytes.data(), n_rows.data(), (int) t.size())) {
+            return true;
+        }
+    }
+    ggml_context_ptr vctx { ggml_init({ 2 * t.size() * ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true }) };
+    if (!vctx) {
+        return false;
+    }
+    for (size_t i = 0; i < t.size(); ++i) {
+        ggml_tensor * src = ggml_view_1d(vctx.get(), t[i], t[i]->ne[0], src_off[i]);
+        ggml_tensor * dst = ggml_view_1d(vctx.get(), t[i], t[i]->ne[0], dst_off[i]);
+        if (ggml_backend_view_init(src) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dst) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_copy_async(fast_cuda_be, fast_cuda_be, src, dst);
+    }
+    return true;
 }
 
 uint32_t llama_memory_recurrent::state_back_max(llama_seq_id seq_id) const {
@@ -3895,6 +3986,15 @@ uint32_t llama_memory_recurrent_context::get_snap_shift() const {
 // [TAG_RECURRENT_ROLLBACK_RING]
 bool llama_memory_recurrent_context::get_rs_ring() const {
     return mem->rs_ring && !is_full;
+}
+
+bool llama_memory_recurrent_context::get_keep_base() const {
+    return !is_full && mem->keep_base_width(get_ubatch().n_seq_tokens);
+}
+
+uint32_t llama_memory_recurrent_context::get_n_groups(uint32_t n_seq_tokens) const {
+    const uint32_t K = mem->n_rs_seq + 1;
+    return !is_full && mem->keep_base_width(n_seq_tokens) ? K - 1 : std::min(n_seq_tokens, K);
 }
 
 uint32_t llama_memory_recurrent_context::get_n_written() const {

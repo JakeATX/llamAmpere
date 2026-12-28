@@ -124,9 +124,18 @@ public:
     // while that plane is still the pre-ubatch state (rs_valid == K - 2 and no pending rollback), else stale.
     bool rs_keep_base = false;
     std::vector<uint32_t> rs_keep_n;
+    // rs_keep_next: the caller asked for this for the next decode only, a single ubatch of exactly that many tokens of
+    // one sequence (llama_rs_keep_next), at any width. It also works on the shift layout: there the state before the
+    // ubatch is copied to plane K - 1 on the card first (keep_base_copy), and the builders write K - 1 groups.
+    uint32_t rs_keep_next = 0;
     bool keep_base_width(uint32_t n) const {
-        return rs_keep_base && n > n_rs_seq + 1 && n <= 2 * (n_rs_seq + 1);
+        return n > n_rs_seq + 1 && (n == rs_keep_next || (rs_keep_base && n <= 2 * (n_rs_seq + 1)));
     }
+    static constexpr uint32_t KEEP_NEXT_MAX = 64;
+    // widest ubatch keep_next() takes: 0 = this layout cannot keep the state before a ubatch
+    uint32_t keep_next_max() const;
+    bool     keep_next(uint32_t n_tokens); // false = refused; 0 ends the request
+    bool     keep_base_copy(llama_seq_id seq_id);
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
@@ -663,6 +672,10 @@ public:
     // builders write them with the plain strided copies of the non-ring path -- no row inputs, no
     // per-slot gather (LLAMA_RS_RING_ROWS=1 keeps the set_rows form for every ubatch, for A/B)
     uint32_t get_n_written() const;
+    // [TAG_RECURRENT_KEEP_BASE] snapshot groups the static layout writes for a ubatch of n tokens per sequence:
+    // min(n, K), or K - 1 when the plane of the last group holds the state before the ubatch
+    uint32_t get_n_groups(uint32_t n_seq_tokens) const;
+    bool     get_keep_base() const;
     uint32_t get_n_older()   const; // rows of the older-group copy for relocated cells ((K - n) per moved seq)
     // the rows of that copy for get_shift_extra(), from the read rows `copy` [n_rs] returned by s_copy()
     void fill_rs_shift(const int32_t * copy, int32_t * old_src, int32_t * old_dst) const;
