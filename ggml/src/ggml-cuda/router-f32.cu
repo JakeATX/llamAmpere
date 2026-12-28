@@ -260,14 +260,14 @@ static void router_f32_launch_rows(const ggml_cuda_kernel_launch_params & lp, co
         case 4: router_f32_launch_k<n_experts, 4, redux>(lp, a); break;
         default: break;
     }
-    if constexpr (n_experts < 256) {
-        return;
-    } else switch (n_rows) {
-        case 5: router_f32_launch_k<n_experts, 5, redux>(lp, a); break;
-        case 6: router_f32_launch_k<n_experts, 6, redux>(lp, a); break;
-        case 7: router_f32_launch_k<n_experts, 7, redux>(lp, a); break;
-        case 8: router_f32_launch_k<n_experts, 8, redux>(lp, a); break;
-        default: break;
+    if constexpr (n_experts >= 256) { // braces around the switch: nvcc on Windows loses one of an "else switch" it drops
+        switch (n_rows) {
+            case 5: router_f32_launch_k<n_experts, 5, redux>(lp, a); break;
+            case 6: router_f32_launch_k<n_experts, 6, redux>(lp, a); break;
+            case 7: router_f32_launch_k<n_experts, 7, redux>(lp, a); break;
+            case 8: router_f32_launch_k<n_experts, 8, redux>(lp, a); break;
+            default: break;
+        }
     }
 }
 
