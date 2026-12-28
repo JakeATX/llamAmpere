@@ -2700,12 +2700,18 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     return stats;
 }
 
-// an environment switch set to 0 (any number of zeros), off, false, no, n, none or disabled (any case); every other value
-// means on
+// an environment switch set to a number that is zero (0, 00, 0.0), off, false, no, n, none or disabled (any case, spaces
+// around it do not count) or to spaces only; every other value means on
 static bool common_sampler_env_is_off(const char * value) {
     std::string v = value;
     std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    if (!v.empty() && v.find_first_not_of('0') == std::string::npos) {
+    const size_t i0 = v.find_first_not_of(" \t\r\n");
+    if (i0 == std::string::npos) {
+        return !v.empty();
+    }
+    v = v.substr(i0, v.find_last_not_of(" \t\r\n") - i0 + 1);
+    char * end = nullptr;
+    if (std::strtod(v.c_str(), &end) == 0.0 && end != v.c_str() && *end == '\0') {
         return true;
     }
     return v == "no" || v == "n" || v == "none" || common_arg_utils::is_falsey(v);

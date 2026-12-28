@@ -1673,6 +1673,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Window
     llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-word LABEL "main" ARGS on on)
     llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-none LABEL "main" ARGS off none)
     llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-zeros LABEL "main" ARGS off 00)
+    llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-zero-point LABEL "main" ARGS off 0.0)
+    llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-space LABEL "main" ARGS off " off")
 endif()
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
