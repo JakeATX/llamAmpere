@@ -296,6 +296,9 @@ static int amp_mx_net(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     if (bg && !down_add) {
         down = nullptr;
     }
+    if (down == nullptr && gate->data == glu->data && wg->ne[1] % 128 != 0) {
+        return -1; // the last tile shares rows with the one before it: one could write over gate values the other still reads
+    }
 
     // the caller has checked that the sum is the only reader of the down projection
     const bool with_sum = down && sum.dst && down->ne[0] % 128 == 0 && is_local(ctx, sum.weights) && is_local(ctx, sum.dst) &&
