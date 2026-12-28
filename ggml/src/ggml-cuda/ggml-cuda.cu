@@ -22122,7 +22122,8 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
             !ggml_backend_buffer_is_cuda(base->buffer) || (!ggml_cuda_amp_plain_weight(w) && !(mm->ne[1] > 8 && g15_q4u_s4_is_packed(w))) ||
             !(mm->ne[1] == 1 ? ggml_cuda_amp_mv_can(ctx, w, mm->src[1]) :
               mm->ne[1] >  8 ? ggml_cuda_amp_mtn_groups(ctx.device, w, mm->src[1]) :
-                               ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1]) && !ggml_cuda_mmq_few_default(ctx, w, mm->src[1]))) {
+                               ((ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(ctx.device, w, mm->src[1])) ||
+                                (ggml_cuda_amp_mq8_group_on() && ggml_cuda_amp_mq8_can(ctx.device, w, mm->src[1], false))) && !ggml_cuda_mmq_few_default(ctx, w, mm->src[1]))) {
         return false;
     }
     it = { mm, nullptr, nullptr, mm, 1 };
@@ -22145,7 +22146,7 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
             return false;
         }
     }
-    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 && ggml_cuda_amp_qkv_f32_on());
+    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 ? ggml_cuda_amp_qkv_f32_on() : mm->ne[1] <= 8 && ggml_cuda_amp_mq8_group_on());
 }
 
 // node j may run before nodes [first, j): it reads none of them and none of them may write memory it reads.
@@ -22644,9 +22645,14 @@ static int ggml_cuda_try_fuse_amp_mt_group(ggml_backend_cuda_context & ctx, cons
         }
         ++n;
     }
-    n = x->ne[1] > 8 ? ggml_cuda_amp_mtn_group_fits(ctx.device, it, n, x->ne[1]) : ggml_cuda_amp_mt_group_fits(it, n, x);
+    const bool q8 = n > 0 && x->ne[1] <= 8 && it[0].w->type == GGML_TYPE_Q8_0;
+    n = x->ne[1] > 8 ? ggml_cuda_amp_mtn_group_fits(ctx.device, it, n, x->ne[1]) : q8 ? ggml_cuda_amp_mq8_group_fits(it, n) : ggml_cuda_amp_mt_group_fits(it, n, x);
     if (n < 2) {
         return 0;
+    }
+    if (q8) {
+        ggml_cuda_amp_mq8_group(ctx, it, n, x);
+        return ends[n - 1] - i - 1;
     }
     x->ne[1] > 8 ? ggml_cuda_amp_mtn_group(ctx, it, n, x) : ggml_cuda_amp_mt_group(ctx, it, n, x);
     return ends[n - 1] - i - 1;
