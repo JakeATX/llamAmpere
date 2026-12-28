@@ -34,6 +34,8 @@ bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // Low-level APIs exposed for standalone unit testing and microbenchmarking.
 int  g15_q4u_s4_check_and_pack_raw(const void * src_q4k, void * dst_q4u,
                                    int n_rows, int n_cols, cudaStream_t stream);
+void g15_q4u_s4_unpack_raw(const void * src_q4u, void * dst_q4k,
+                           int n_rows, int n_cols, cudaStream_t stream);
 void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
                          int n_rows, int n_cols, int t_cols, int x_ld, int y_ld,
                          int planes, int mode, void * act_scratch, size_t act_scratch_bytes,
@@ -57,14 +59,18 @@ bool   g15_q4u_s4_weight_eligible(const ggml_tensor * t);
 void   ggml_cuda_mul_mat_q_q4u(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
 bool   g15_q4u_s4_pf_stock_takes(const ggml_tensor * src0, int t_cols);
 bool   g15_q4u_s4_prefill_glu_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-                                  const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
+                                  const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu,
+                                  bool allow_skip_f32 = true);
 
 // Helpers implemented in prefill-glue.cu (declared here to avoid touching prefill-glue.cuh).
 bool   ggml_cuda_prefill_mmq_take_n(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
                                     int64_t k_padded, int ds_layout, bool swizzle_iq4, const char * & q8, int consume_uses);
 bool   ggml_cuda_prefill_mmq_glu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-                                             const ggml_tensor * glu, int ds_layout, bool & write_f32, void * & vy_out);
+                                             const ggml_tensor * glu, int ds_layout, bool & write_f32, void * & vy_out,
+                                             bool allow_skip_f32 = true);
 bool   ggml_cuda_prefill_g15_sandwich_mmq(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-                                          ggml_tensor * n0, ggml_tensor * n1, ggml_tensor * n2, ggml_tensor * n3, ggml_tensor * n4);
+                                          ggml_tensor * n0, ggml_tensor * n1, ggml_tensor * n2, ggml_tensor * n3, ggml_tensor * n4,
+                                          bool allow_skip_f32 = true);
 bool   ggml_cuda_prefill_g15_ew_mmq(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-                                    int mode, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * out);
+                                    int mode, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * out,
+                                    bool allow_skip_f32 = true);

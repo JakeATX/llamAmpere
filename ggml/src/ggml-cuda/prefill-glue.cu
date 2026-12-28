@@ -999,8 +999,34 @@ bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, c
     return ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(ctx, cgraph, prod_idx, glu, /*xsh=*/0, q, s);
 }
 
+static bool pf_q4u_mmq_consumer_guaranteed(
+        const ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const pf_consumer_route & tgt) {
+    if (ggml_cuda_mmq_pair_enabled()) {
+        return false;
+    }
+    if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || ggml_prec_get_src(mm, 1) == GGML_PREC_F32) {
+        return false;
+    }
+    const pf_consumer_route r = pf_inspect_consumer(ctx, mm, /*allow_wide_id=*/false);
+    if (!r.valid || r.kind != tgt.kind || r.param != tgt.param) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    return src0->type == GGML_TYPE_Q4_K &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 &&
+           src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           !ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
+           ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], 1) &&
+           g15_q4u_s4_pf_stock_takes(src0, (int) src1->ne[1]);
+}
+
 bool ggml_cuda_prefill_mmq_glu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * glu, int ds_layout, bool & write_f32, void * & vy_out) {
+        const ggml_tensor * glu, int ds_layout, bool & write_f32, void * & vy_out, bool allow_skip_f32) {
     write_f32 = true;
     vy_out = nullptr;
     if (!ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx) || !cgraph || !glu || !glu->data ||
@@ -1027,23 +1053,12 @@ bool ggml_cuda_prefill_mmq_glu_epi_reserve(ggml_backend_cuda_context & ctx, cons
         return !(e && *e && std::atoi(e) == 0);
     }();
     bool skip_f32 = false;
-    if (allow_no_f32 && uses == 1) {
+    if (allow_skip_f32 && allow_no_f32 && uses == 1) {
         const bool eval_cb_active = ggml_backend_sched_eval_cb_active();
         const ai_f32_skip_result sr = ai_analyze_skip_f32_store(
             cgraph, prod_idx, glu, uses, eval_cb_active,
             [&](const ggml_tensor * mm) -> bool {
-                if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) {
-                    return false;
-                }
-                const pf_consumer_route r = pf_inspect_consumer(ctx, mm, /*allow_wide_id=*/false);
-                if (!r.valid || r.kind != tgt.kind || r.param != tgt.param) {
-                    return false;
-                }
-                const ggml_tensor * src0 = mm->src[0];
-                const ggml_tensor * src1 = mm->src[1];
-                return src0->type == GGML_TYPE_Q4_K &&
-                       src1->ne[2] == 1 && src1->ne[3] == 1 &&
-                       g15_q4u_s4_pf_stock_takes(src0, (int) src1->ne[1]);
+                return pf_q4u_mmq_consumer_guaranteed(ctx, mm, tgt);
             });
         skip_f32 = sr.can_skip;
     }
@@ -1200,11 +1215,13 @@ static __global__ void __launch_bounds__(256) k_pf_g15_ew_mmq_f32(
 }
 
 static bool pf_reserve_g15_mmq(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * out, int & ds_layout_out, bool & write_f32, void * & vy_out) {
+        const ggml_tensor * out, int & ds_layout_out, bool & write_f32, void * & vy_out,
+        bool is_glu, bool allow_skip_f32) {
     ds_layout_out = 0;
     write_f32 = true;
     vy_out = nullptr;
-    if (!ggml_cuda_prefill_fuse_norm_actq_on() || !pf_producer_ok(ctx) || !cgraph || !out || !out->data ||
+    const bool actq_on = is_glu ? ggml_cuda_prefill_fuse_glu_actq_on() : ggml_cuda_prefill_fuse_norm_actq_on();
+    if (!actq_on || !pf_producer_ok(ctx) || !cgraph || !out || !out->data ||
             out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[2] != 1 || out->ne[3] != 1 ||
             !pf_cuda_buf(out, ctx.device)) {
         return false;
@@ -1223,28 +1240,22 @@ static bool pf_reserve_g15_mmq(ggml_backend_cuda_context & ctx, const ggml_cgrap
             (tgt.param != (int) MMQ_Q8_1_DS_LAYOUT_DS4 && tgt.param != (int) MMQ_Q8_1_DS_LAYOUT_D4)) {
         return false;
     }
-    static const bool allow_no_f32 = []() {
+    static const bool allow_norm_no_f32 = []() {
         const char * e = std::getenv("GGML_CUDA_Q4U_PF_NORM_NOF32");
         return !(e && *e && std::atoi(e) == 0);
     }();
+    static const bool allow_glu_no_f32 = []() {
+        const char * e = std::getenv("GGML_CUDA_Q4U_PF_GLU_NOF32");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    const bool allow_no_f32 = is_glu ? allow_glu_no_f32 : allow_norm_no_f32;
     bool skip_f32 = false;
-    if (allow_no_f32 && tgt.param == (int) MMQ_Q8_1_DS_LAYOUT_DS4) {
+    if (allow_skip_f32 && allow_no_f32 && tgt.param == (int) MMQ_Q8_1_DS_LAYOUT_DS4) {
         const bool eval_cb_active = ggml_backend_sched_eval_cb_active();
         const ai_f32_skip_result sr = ai_analyze_skip_f32_store(
             cgraph, prod_idx, out, uses, eval_cb_active,
             [&](const ggml_tensor * mm) -> bool {
-                if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) {
-                    return false;
-                }
-                const pf_consumer_route r = pf_inspect_consumer(ctx, mm, /*allow_wide_id=*/false);
-                if (!r.valid || r.kind != tgt.kind || r.param != tgt.param) {
-                    return false;
-                }
-                const ggml_tensor * src0 = mm->src[0];
-                const ggml_tensor * src1 = mm->src[1];
-                return src0->type == GGML_TYPE_Q4_K &&
-                       src1->ne[2] == 1 && src1->ne[3] == 1 &&
-                       g15_q4u_s4_pf_stock_takes(src0, (int) src1->ne[1]);
+                return pf_q4u_mmq_consumer_guaranteed(ctx, mm, tgt);
             });
         skip_f32 = sr.can_skip;
     }
@@ -1261,7 +1272,8 @@ static bool pf_reserve_g15_mmq(ggml_backend_cuda_context & ctx, const ggml_cgrap
 }
 
 bool ggml_cuda_prefill_g15_sandwich_mmq(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        ggml_tensor * n0, ggml_tensor * n1, ggml_tensor * n2, ggml_tensor * n3, ggml_tensor * n4) {
+        ggml_tensor * n0, ggml_tensor * n1, ggml_tensor * n2, ggml_tensor * n3, ggml_tensor * n4,
+        bool allow_skip_f32) {
     static const bool sw_mmq_on = []() {
         const char * e = std::getenv("GGML_CUDA_G15_SW_MMQ");
         const char * r = std::getenv("GGML_CUDA_G15_SW_REG");
@@ -1279,7 +1291,7 @@ bool ggml_cuda_prefill_g15_sandwich_mmq(ggml_backend_cuda_context & ctx, const g
     int ds_layout = 0;
     bool write_f32 = true;
     void * vy = nullptr;
-    if (!pf_reserve_g15_mmq(ctx, cgraph, prod_idx, n4, ds_layout, write_f32, vy)) {
+    if (!pf_reserve_g15_mmq(ctx, cgraph, prod_idx, n4, ds_layout, write_f32, vy, /*is_glu=*/false, allow_skip_f32)) {
         return false;
     }
     const ggml_tensor * post = n1->src[0] == n0 ? n1->src[1] : n1->src[0];
@@ -1318,7 +1330,8 @@ bool ggml_cuda_prefill_g15_sandwich_mmq(ggml_backend_cuda_context & ctx, const g
 }
 
 bool ggml_cuda_prefill_g15_ew_mmq(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        int mode, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * out) {
+        int mode, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * out,
+        bool allow_skip_f32) {
     static const bool ew_mmq_on = []() {
         const char * e = std::getenv("GGML_CUDA_G15_EW_MMQ");
         return !(e && *e && std::atoi(e) == 0);
@@ -1332,7 +1345,7 @@ bool ggml_cuda_prefill_g15_ew_mmq(ggml_backend_cuda_context & ctx, const ggml_cg
     int ds_layout = 0;
     bool write_f32 = true;
     void * vy = nullptr;
-    if (!pf_reserve_g15_mmq(ctx, cgraph, prod_idx, out, ds_layout, write_f32, vy)) {
+    if (!pf_reserve_g15_mmq(ctx, cgraph, prod_idx, out, ds_layout, write_f32, vy, /*is_glu=*/true, allow_skip_f32)) {
         return false;
     }
     const int ncols = (int) out->ne[0];

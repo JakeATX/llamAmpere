@@ -1058,9 +1058,8 @@ static void q4u_dispatch_small_t(
     }
 }
 
-// [Q4U-COMPACT] inverse of k_q4u_pack_tiles: one packed 16-row tile back to 16 Q4_K blocks with sub-block scales 1 and
-// mins m0 (the uniform-G256 form the pack accepted). Values are the ones the s4 kernels read: d' = the stored
-// half(d * s0), dmin unchanged, so the stock Q4_K kernels see the same weights as the packed path.
+// [Q4U-COMPACT] exact inverse of k_q4u_pack_tiles: restores 16 Q4_K blocks with their original (d, dmin) and uniform
+// 6-bit (s0, m0) across all 8 sub-blocks, matching the input Q4_K bytes bit for bit.
 static __global__ void k_q4u_unpack_tiles(const uint8_t * src, block_q4_K * dst, int n_units) {
     const int rt   = blockIdx.y;
     const int iu   = blockIdx.x;
@@ -1197,6 +1196,15 @@ int g15_q4u_s4_check_and_pack_raw(const void * src_q4k, void * dst_q4u,
     k_q4u_pack_tiles<<<grid_pk, 128, 0, stream>>>((const block_q4_K *) src_q4k, (uint8_t *) dst_q4u, n_rows, n_units);
     CUDA_CHECK(cudaGetLastError());
     return 0;
+}
+
+void g15_q4u_s4_unpack_raw(const void * src_q4u, void * dst_q4k,
+                           int n_rows, int n_cols, cudaStream_t stream) {
+    GGML_ASSERT(n_rows > 0 && n_cols > 0 && (n_rows % G15_Q4U_TILE_ROWS) == 0 && (n_cols % G15_Q4U_GROUP_K) == 0);
+    const int n_units = n_cols / G15_Q4U_GROUP_K;
+    k_q4u_unpack_tiles<<<dim3(n_units, n_rows / G15_Q4U_TILE_ROWS), 128, 0, stream>>>(
+            (const uint8_t *) src_q4u, (block_q4_K *) dst_q4k, n_units);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void g15_q4u_s4_gemm_raw(const void * w_q4u, const float * x_f32, float * y_f32,
@@ -2760,7 +2768,8 @@ void ggml_cuda_mul_mat_q_q4u(ggml_backend_cuda_context & ctx, const mmq_args & a
 }
 
 bool g15_q4u_s4_prefill_glu_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-                                const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
+                                const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu,
+                                bool allow_skip_f32) {
     static const bool on = q4u_env_int("GGML_CUDA_Q4U_PF_GLU", 1) != 0;
     if (!on || !g15_q4u_s4_mmq_enabled() || !up || !gate || !glu) {
         return false;
@@ -2821,7 +2830,7 @@ bool g15_q4u_s4_prefill_glu_try(ggml_backend_cuda_context & ctx, const ggml_cgra
     bool write_f32 = true;
     void * vy_out  = nullptr;
     const bool emit_q8 = ggml_cuda_prefill_mmq_glu_epi_reserve(
-        ctx, cgraph, prod_idx, glu, (int) MMQ_Q8_1_DS_LAYOUT_DS4, write_f32, vy_out);
+        ctx, cgraph, prod_idx, glu, (int) MMQ_Q8_1_DS_LAYOUT_DS4, write_f32, vy_out, allow_skip_f32);
 
     cudaStream_t stream = ctx.stream();
     const char * prequantized = nullptr;
@@ -2894,6 +2903,7 @@ void g15_q4u_s4_on_buffer_clear(ggml_backend_buffer_t) {}
 void g15_q4u_s4_on_buffer_free(ggml_backend_buffer_t) {}
 bool g15_q4u_s4_try_mul_mat(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
 int  g15_q4u_s4_check_and_pack_raw(const void *, void *, int, int, cudaStream_t) { return -1; }
+void g15_q4u_s4_unpack_raw(const void *, void *, int, int, cudaStream_t) {}
 void g15_q4u_s4_gemm_raw(const void *, const float *, float *, int, int, int, int, int, int, int, void *, size_t, cudaStream_t) {}
 size_t g15_q4u_s4_act_scratch_bytes(int, int, int) { return 0; }
 bool   g15_q4u_s4_compact_candidate(int, const ggml_tensor *) { return false; }
@@ -2907,6 +2917,6 @@ bool   g15_q4u_s4_mmq_enabled() { return false; }
 bool   g15_q4u_s4_weight_eligible(const ggml_tensor *) { return false; }
 void   ggml_cuda_mul_mat_q_q4u(ggml_backend_cuda_context &, const mmq_args &, cudaStream_t) {}
 bool   g15_q4u_s4_pf_stock_takes(const ggml_tensor *, int) { return false; }
-bool   g15_q4u_s4_prefill_glu_try(ggml_backend_cuda_context &, const ggml_cgraph *, int, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
+bool   g15_q4u_s4_prefill_glu_try(ggml_backend_cuda_context &, const ggml_cgraph *, int, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, bool) { return false; }
 
 #endif

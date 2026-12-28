@@ -14206,7 +14206,8 @@ static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgra
     }
     ggml_type q8_type = GGML_TYPE_COUNT;
     void * q8 = nullptr;
-    if (!ggml_cuda_prefill_g15_sandwich_mmq(ctx, cgraph, i + 4, n[0], n[1], n[2], n[3], n[4])) {
+    const bool allow_skip_f32 = (look_graph == nullptr && look_skip_begin < 0);
+    if (!ggml_cuda_prefill_g15_sandwich_mmq(ctx, cgraph, i + 4, n[0], n[1], n[2], n[3], n[4], allow_skip_f32)) {
         q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i + 4, n[4], q8_type, look_graph, look_skip_begin, look_skip_end);
         ggml_cuda_g15_sandwich(ctx, n[0], n[1], n[2], n[3], n[4], q8, q8_type);
     }
@@ -14265,7 +14266,8 @@ static bool ggml_cuda_try_g15_unary_mul(ggml_backend_cuda_context & ctx, ggml_cg
     return true;
 }
 
-static bool ggml_cuda_try_g15_unary_mul_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+static bool ggml_cuda_try_g15_unary_mul_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
+                                            bool allow_skip_f32) {
     if (!ggml_cuda_g15_fuse_on() || ggml_cuda_ai_fuse_act_enabled() || i + 2 >= cgraph->n_nodes ||
             !ctx.stream_context().concurrent_events.empty()) {
         return false;
@@ -14286,7 +14288,7 @@ static bool ggml_cuda_try_g15_unary_mul_mmq(ggml_backend_cuda_context & ctx, ggm
             !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { i + 1 })) {
         return false;
     }
-    return ggml_cuda_prefill_g15_ew_mmq(ctx, cgraph, i + 1, uop == GGML_UNARY_OP_SIGMOID ? 1 : 0, a, b, mul);
+    return ggml_cuda_prefill_g15_ew_mmq(ctx, cgraph, i + 1, uop == GGML_UNARY_OP_SIGMOID ? 1 : 0, a, b, mul, allow_skip_f32);
 }
 
 // [#136] EXL3 glue folding, default on, GGML_CUDA_EXL3_GLUE_FOLD=0 turns it off (bit-identical; see ggml_cuda_exl3_glue_fold_enabled and
@@ -22846,7 +22848,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    if (node->op == GGML_OP_UNARY && ggml_cuda_try_g15_unary_mul_mmq(*cuda_ctx, cgraph, i)) {
+    if (node->op == GGML_OP_UNARY &&
+            ggml_cuda_try_g15_unary_mul_mmq(*cuda_ctx, cgraph, i, look_graph == nullptr && look_skip_begin < 0)) {
         return 1;
     }
 
@@ -23429,7 +23432,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     src0->type == GGML_TYPE_Q4_K && gate->src[0]->type == GGML_TYPE_Q4_K &&
                     g15_q4u_s4_is_packed(src0) && g15_q4u_s4_is_packed(gate->src[0]) &&
                     ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device, nullptr, nullptr) &&
-                    g15_q4u_s4_prefill_glu_try(*cuda_ctx, cgraph, i + 2, up, gate, glu)) {
+                    g15_q4u_s4_prefill_glu_try(*cuda_ctx, cgraph, i + 2, up, gate, glu, look_graph == nullptr && look_skip_begin < 0)) {
                 cuda_ctx->fusion_stats.mul_mat_glu++;
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
