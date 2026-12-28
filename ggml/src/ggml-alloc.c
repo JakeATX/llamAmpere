@@ -1530,6 +1530,63 @@ bool ggml_gallocr_plan_fits(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
     return true;
 }
 
+bool ggml_gallocr_plan_fits_limits(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids,
+        int buffer_id, const size_t * chunk_limits, int n_chunks, size_t * chunk_used, int * n_chunks_used) {
+    if (galloc == NULL || graph == NULL || buffer_id < 0 || buffer_id >= galloc->n_buffers ||
+            chunk_limits == NULL || n_chunks <= 0 || n_chunks > GGML_VBUFFER_MAX_CHUNKS) {
+        return false;
+    }
+    struct ggml_dyn_tallocr * talloc = galloc->buf_tallocs[buffer_id];
+    const size_t saved_max_chunk_size = talloc->max_chunk_size;
+    const int saved_n_chunk_limits = talloc->n_chunk_limits;
+    const int saved_max_chunks = talloc->max_chunks;
+    size_t saved_chunk_limits[GGML_VBUFFER_MAX_CHUNKS];
+    memcpy(saved_chunk_limits, talloc->chunk_limits, sizeof(saved_chunk_limits));
+
+    size_t max_chunk_size = ggml_backend_buft_get_max_size(galloc->bufts[buffer_id]);
+    for (int i = 0; i < n_chunks; ++i) {
+        talloc->chunk_limits[i] = chunk_limits[i];
+        if (chunk_limits[i] < max_chunk_size) {
+            max_chunk_size = chunk_limits[i];
+        }
+    }
+    talloc->max_chunk_size = max_chunk_size < SIZE_MAX/2 ? max_chunk_size : SIZE_MAX/2;
+    talloc->n_chunk_limits = n_chunks;
+    talloc->max_chunks = n_chunks > GGML_VBUFFER_DEFAULT_CHUNKS ? GGML_VBUFFER_MAX_CHUNKS : GGML_VBUFFER_DEFAULT_CHUNKS;
+
+    ggml_gallocr_plan_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+
+    const int used_n = talloc->n_chunks;
+    bool fits = used_n <= n_chunks;
+    for (int c = 0; c < used_n; ++c) {
+        const size_t need = ggml_dyn_tallocr_max_size(talloc, c);
+        if (chunk_used != NULL && c < n_chunks) {
+            chunk_used[c] = need;
+        }
+        if (c < n_chunks && need > chunk_limits[c]) {
+            fits = false;
+        }
+    }
+    if (chunk_used != NULL) {
+        for (int c = used_n; c < n_chunks; ++c) {
+            chunk_used[c] = 0;
+        }
+    }
+    if (n_chunks_used != NULL) {
+        *n_chunks_used = used_n;
+    }
+
+    talloc->max_chunk_size = saved_max_chunk_size;
+    talloc->n_chunk_limits = saved_n_chunk_limits;
+    talloc->max_chunks = saved_max_chunks;
+    memcpy(talloc->chunk_limits, saved_chunk_limits, sizeof(saved_chunk_limits));
+    ggml_dyn_tallocr_reset(talloc);
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
+    return fits;
+}
+
 bool ggml_gallocr_reserve_planned(ggml_gallocr_t galloc) {
     return ggml_gallocr_reserve_buffers_impl(galloc);
 }
