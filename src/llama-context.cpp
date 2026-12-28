@@ -1798,6 +1798,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
+    // the output buffer has a row for every sequence (output_reserve)
+    if (!hparams.vocab_only && cparams.n_seq_max > cparams.n_outputs_max) {
+        throw std::runtime_error(format("the batch is too small for the number of slots: %u output rows (n_batch %u) for %u sequences; "
+                "use -b %u or more, or fewer slots (-np)", cparams.n_outputs_max, cparams.n_batch, cparams.n_seq_max, cparams.n_seq_max));
+    }
+
     // [D1] LLAMA_D1_HEAD scope decision (design 3.1). It is made before the backend samplers below call set_sampler,
     // so the d1 refusal there also covers -bs.
     {
