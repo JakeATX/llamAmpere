@@ -1850,10 +1850,16 @@ void llm_graph_input_out_rows::set_input(const llama_ubatch * ubatch) {
     rows.reserve(n_rows);
     outs.reserve(n_outputs);
     for (uint32_t s = 0; s < n_slices; ++s) {
+        // all rows of a stream (LLAMA_PRUNE_SHARED=3, tests): an output row keeps its place, the others repeat the output row before them.
+        // At another place the flash attention gives the same row other bits: the cells of a tile of rows are divided among the CTAs
+        // at points that depend on the number of the tile
+        const bool in_place = n_most == n;
         for (uint32_t i = s*n; i < (s + 1)*n; ++i) {
             if (ubatch->output[i]) {
                 outs.push_back((int32_t) rows.size());
                 rows.push_back((int32_t) i);
+            } else if (in_place) {
+                rows.push_back(i > s*n ? rows.back() : (int32_t) (s*n));
             }
         }
         rows.resize((s + 1)*n_most, rows.size() > s*n_most ? rows.back() : (int32_t) (s*n));
