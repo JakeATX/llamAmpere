@@ -2840,6 +2840,8 @@ extern "C" {
     // adds 2*stream). Result: F32 [1] set to 0. Only the slot map changes, never what attention reads (a record or strip
     // without a slot is read from the master), so output does not depend on it. On 16-cell strip slots only the units
     // are used. Backends without record-page or strip slots treat it as a no-op.
+    // op_params set by the caller: [3] > 0: units are scores, not 0/1, and [3] is the pick size. LLAMA_LSA_J3_XLAYER:
+    // [4] > 0 most strips to stage, [5] stage slots to keep free, [6] f32 score margin; units <= -1e30 are never staged.
 #define GGML_LSA_PREFETCH_UNITS        1 // mark the records the units predict
 #define GGML_LSA_PREFETCH_PREV         2 // also mark the records the layer's previous own resolve picked
 #define GGML_LSA_PREFETCH_PROTECT_PREV 4 // never evict the previous own pick's slots for a prefetch

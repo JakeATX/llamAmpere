@@ -87,7 +87,23 @@ static void test_pure_eligibility_and_step_state() {
     c.j3 = true;
     assert(!llama_lsa_graph_reuse_eligible(c, false));
     assert(!llama_lsa_graph_reuse_eligible(c, true));
+
+    // The cross-layer predictor replaces the other J3 sources and has a fixed graph: eligible, unless another setting forbids it
+    c.j3_xlayer = true;
+    assert(llama_lsa_graph_reuse_eligible(c, false));
+    assert(llama_lsa_graph_reuse_eligible(c, true));
+    c.pick_every = 4;
+    assert(!llama_lsa_graph_reuse_eligible(c, false));
+    c.pick_every = 1;
+    c.spec_recall = true;
+    assert(!llama_lsa_graph_reuse_eligible(c, false));
+    c.spec_recall = false;
+    c.graph_reuse = false;
+    assert(!llama_lsa_graph_reuse_eligible(c, false));
+    c.graph_reuse = true;
     c.j3 = false;
+    assert(llama_lsa_graph_reuse_eligible(c, false));
+    c.j3_xlayer = false;
 
     // Resident config flags alone do not block reuse (Case A and Case B)
     c.resident_auto = true;
@@ -135,6 +151,20 @@ static void test_pure_eligibility_and_step_state() {
 
     // Case A settled decode: reusable
     assert(llama_lsa_reuse_step_ok(c, st));
+
+    // J3: a settled step is kept with the cross-layer predictor only, and still rebuilt when the graph shape changes
+    c.j3 = true;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    c.j3_xlayer = true;
+    assert(llama_lsa_reuse_step_ok(c, st));
+    st.cur_n_kv = 65600;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    st.cur_n_kv = 65536;
+    st.cur_graph_gen = 8;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    st.cur_graph_gen = 7;
+    c.j3 = false;
+    c.j3_xlayer = false;
 
     // Case B active resident settled decode: reusable when both built and current are resident
     st.built_resident = true;
@@ -246,7 +276,8 @@ static void test_pure_eligibility_and_step_state() {
 static int exercise_env(const std::string & dir, const std::string & mode) {
     for (const char * name : { "LLAMA_LSA_GRAPH_REUSE", "LLAMA_LSA_ADAPT", "LLAMA_LSA_KEEP_MIN_CELLS",
                                "LLAMA_LSA_KEEP_MAX_CELLS", "LLAMA_LSA_RESIDENT", "LLAMA_LSA_RESIDENT_MIB",
-                               "LLAMA_LSA_J3", "LLAMA_LSA_J3_A1", "LLAMA_LSA_J3_A3", "GGML_CUDA_LSA_PREFETCH",
+                               "LLAMA_LSA_J3", "LLAMA_LSA_J3_A1", "LLAMA_LSA_J3_A3", "GGML_CUDA_LSA_PREFETCH", "LLAMA_KV_TIER",
+                               "LLAMA_LSA_J3_XLAYER", "LLAMA_LSA_J3_XLAYER_K", "LLAMA_LSA_J3_XLAYER_SAFETY", "LLAMA_LSA_J3_XLAYER_MARGIN",
                                "LLAMA_LSA_SPEC_RECALL", "LLAMA_LSA_PICK_EVERY", "LLAMA_LSA_PICK_CHECK",
                                "LLAMA_LSA_MIN_POS", "LLAMA_LSA_DUMP", "LLAMA_LSA_SCORE_LOG", "LLAMA_LSA_FAST",
                                "LLAMA_LSA_COMP", "LLAMA_LSA_MULTI", "LLAMA_LSA_MULTI_REUSE",
@@ -441,6 +472,7 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
     }
     if (mode == "default_on") {
         assert(llama_lsa_cfg().graph_reuse);
+        assert(!llama_lsa_cfg().j3_xlayer);
         assert(llama_lsa_graph_reuse_on(false));
         assert(llama_lsa_graph_reuse_on(true));
         assert(llama_lsa_describe().find("graph_reuse=1") != std::string::npos);
@@ -468,6 +500,25 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
         assert(llama_lsa_cfg().j3);
         assert(!llama_lsa_graph_reuse_on(false));
         assert(!llama_lsa_graph_reuse_on(true));
+        return 0;
+    }
+    if (mode == "xlayer") {
+        setenv("LLAMA_KV_TIER", "auto", 1);
+        setenv("LLAMA_LSA_J3", "1", 1);
+        setenv("LLAMA_LSA_J3_XLAYER", "1", 1);
+        setenv("LLAMA_LSA_J3_XLAYER_K", "1000", 1);
+        setenv("LLAMA_LSA_J3_XLAYER_MARGIN", "-2", 1);
+        const auto & c = llama_lsa_cfg();
+        assert(c.j3_xlayer);
+        assert(c.j3_xlayer_k == 256 && c.j3_xlayer_safety == 32 && c.j3_xlayer_margin == 0.0);
+        assert(llama_lsa_graph_reuse_on(false));
+        return 0;
+    }
+    if (mode == "xlayer_no_tier" || mode == "xlayer_multi") {
+        setenv("LLAMA_KV_TIER", mode == "xlayer_multi" ? "auto" : "off", 1);
+        setenv("LLAMA_LSA_MULTI", mode == "xlayer_multi" ? "1" : "0", 1);
+        setenv("LLAMA_LSA_J3_XLAYER", "1", 1);
+        assert(!llama_lsa_cfg().j3_xlayer);
         return 0;
     }
     if (mode == "res_mib_spec_recall") {
@@ -504,7 +555,7 @@ int main(int argc, char ** argv) {
     make_map(std::string(dir) + "/a.gguf");
 
     for (const char * mode : { "adapt_default", "invalidation", "default_on", "kill_switch", "res_auto",
-                               "res_mib_j3", "res_mib_spec_recall", "multi_res_auto" }) {
+                               "res_mib_j3", "xlayer", "xlayer_no_tier", "xlayer_multi", "res_mib_spec_recall", "multi_res_auto" }) {
         const pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) {

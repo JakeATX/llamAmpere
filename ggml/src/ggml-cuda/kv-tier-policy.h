@@ -21,6 +21,52 @@ GGML_KV_TIER_HD static inline uint64_t ggml_kv_tier_demand_misses(uint64_t hot_p
     return hot_pcie + staged_pcie + stage_overflow;
 }
 
+// Cross-layer prefetch (LLAMA_LSA_J3_XLAYER): strips a layer may stage ahead of its own resolve. It only gets stage slots that the layer's own misses are not expected to need, so a wrong guess never pushes a miss out of the stage.
+GGML_KV_TIER_HD static inline uint32_t ggml_kv_tier_xlayer_k(uint32_t k_max, uint32_t stage_n, uint32_t expected_demand, uint32_t safety) {
+    const uint64_t used = uint64_t(expected_demand) + safety;
+    const uint32_t room = used >= stage_n ? 0u : uint32_t(stage_n - used);
+    return k_max < room ? k_max : room;
+}
+
+// Expected stage demand of a layer in 1/16 strips. Rises to a new peak at once, falls by an eighth of the gap per resolve.
+GGML_KV_TIER_HD static inline uint32_t ggml_kv_tier_demand_ema(uint32_t ema_q4, uint32_t demand) {
+    const uint32_t d = demand * 16u;
+    return d >= ema_q4 ? d : ema_q4 - (ema_q4 - d + 7u) / 8u;
+}
+
+// The same in whole strips, rounded up. A layer without a resolve so far counts as a full stage: no prefetch yet.
+GGML_KV_TIER_HD static inline uint32_t ggml_kv_tier_expected_demand(uint32_t ema_q4, bool seen, uint32_t stage_n) {
+    return seen ? (ema_q4 + 15u) / 16u : stage_n;
+}
+
+// Score-margin gate over the 256 score bins, bin 0 = the weakest strip the source layer picked, bin 255 = its best: lowest bin that passes, 256 = none. Without a spread no strip stands out, so nothing passes a margin above 0.
+GGML_KV_TIER_HD static inline uint32_t ggml_kv_tier_margin_bin(float margin, bool has_spread) {
+    if (!(margin > 0.0f)) {
+        return 0u;
+    }
+    if (!has_spread) {
+        return 256u;
+    }
+    const float    b = margin * 255.0f;
+    const uint32_t t = b >= 255.0f ? 255u : uint32_t(b);
+    return t < 255u && float(t) < b ? t + 1u : t;
+}
+
+// Host PCIe traffic of the strips: every demand miss, and the prefetched strips that did not come from probation.
+static inline uint64_t ggml_kv_tier_net_pcie_bytes(uint64_t demand_misses, uint64_t pf_issued, uint64_t pf_from_probation, uint64_t strip_bytes) {
+    return (demand_misses + pf_issued - (pf_from_probation < pf_issued ? pf_from_probation : pf_issued)) * strip_bytes;
+}
+
+// net_pcie_bytes minus the estimate without prefetch and probation, where every hit of either would have been a demand miss. Negative = traffic saved.
+static inline int64_t ggml_kv_tier_pcie_delta_bytes(uint64_t net_pcie_bytes, uint64_t demand_misses, uint64_t probation_hits, uint64_t pf_hits, uint64_t strip_bytes) {
+    return int64_t(net_pcie_bytes) - int64_t((demand_misses + probation_hits + pf_hits) * strip_bytes);
+}
+
+// Share of the resolved prefetches that the target layer read. Only strips without a VRAM copy are prefetched, so this is the precision on cold strips.
+static inline double ggml_kv_tier_pf_precision(uint64_t pf_hits, uint64_t pf_waste) {
+    return pf_hits + pf_waste > 0 ? double(pf_hits) / double(pf_hits + pf_waste) : 0.0;
+}
+
 // 2-hit admission: a miss takes a hot slot when the unit was also selected at most this many resolves ago. LLAMA_KV_TIER_ADMIT_WIN sets it (0 = derive it from protect). It never changes which slots may be evicted: that is protect alone.
 GGML_KV_TIER_HD static inline uint32_t ggml_kv_tier_admit_window(uint32_t protect, uint32_t admit_win) {
     return admit_win > 0u ? admit_win : (protect < 1u ? 2u : protect + 1u);

@@ -261,6 +261,56 @@ static void test_probation_ring_and_admit_window() {
     CHECK(out.slot_budget_bytes >= int64_t(out.target_hot_units) * in.unit_slot_bytes_total);
 }
 
+static void test_xlayer_headroom_margin_and_traffic() {
+    printf("[A1d] LLAMA_LSA_J3_XLAYER: stage headroom, score margin, PCIe traffic and precision\n");
+    // K = min(K_max, stage_n - expected_demand - safety), never below 0
+    CHECK(ggml_kv_tier_xlayer_k(64, 4096, 100, 32) == 64);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, 200, 32) == 24);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, 224, 32) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, 300, 32) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, UINT32_MAX, UINT32_MAX) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(64, 0, 0, 0) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(0, 4096, 0, 0) == 0);
+    for (uint32_t stage_n : { 128u, 256u, 512u, 4096u }) {
+        for (uint32_t demand = 0; demand <= stage_n + 64u; demand += 7u) {
+            const uint32_t k = ggml_kv_tier_xlayer_k(256, stage_n, demand, 32);
+            CHECK(k == 0 || k + demand + 32 <= stage_n);
+        }
+    }
+
+    // expected demand: a peak counts at once, then decays, and never below the current demand
+    CHECK(ggml_kv_tier_expected_demand(0, false, 256) == 256); // no resolve yet
+    CHECK(ggml_kv_tier_expected_demand(0, true, 256) == 0);
+    uint32_t ema = ggml_kv_tier_demand_ema(0, 100);
+    CHECK(ggml_kv_tier_expected_demand(ema, true, 256) == 100);
+    uint32_t prev = ema;
+    for (int i = 0; i < 200; ++i) {
+        ema = ggml_kv_tier_demand_ema(ema, 20);
+        CHECK(ema <= prev && ggml_kv_tier_expected_demand(ema, true, 256) >= 20);
+        prev = ema;
+    }
+    CHECK(ggml_kv_tier_expected_demand(ema, true, 256) == 20);
+    CHECK(ggml_kv_tier_expected_demand(ggml_kv_tier_demand_ema(ema, 90), true, 256) == 90);
+
+    // score margin over the 256 bins
+    CHECK(ggml_kv_tier_margin_bin(0.0f, true) == 0 && ggml_kv_tier_margin_bin(0.0f, false) == 0);
+    CHECK(ggml_kv_tier_margin_bin(0.5f, true) == 128);
+    CHECK(ggml_kv_tier_margin_bin(0.25f, true) == 64);
+    CHECK(ggml_kv_tier_margin_bin(1.0f, true) == 255);
+    CHECK(ggml_kv_tier_margin_bin(0.25f, false) == 256); // all scores equal: nothing stands out
+
+    // 100 misses, 40 prefetched strips (10 of them from probation), 5 probation hits, 25 prefetch hits; 4 heads
+    const uint64_t strip = 16768;
+    const uint64_t net   = ggml_kv_tier_net_pcie_bytes(100, 40, 10, strip);
+    CHECK(net == 130 * strip);
+    CHECK(ggml_kv_tier_pcie_delta_bytes(net, 100, 5, 25, strip) == 0);
+    CHECK(ggml_kv_tier_pcie_delta_bytes(net, 100, 20, 25, strip) == -int64_t(15 * strip));
+    CHECK(ggml_kv_tier_pcie_delta_bytes(net, 100, 0, 0, strip) == int64_t(30 * strip)); // waste costs traffic
+    CHECK(ggml_kv_tier_net_pcie_bytes(7, 3, 5, strip) == 7 * strip);
+    CHECK(ggml_kv_tier_pf_precision(0, 0) == 0.0);
+    CHECK(ggml_kv_tier_pf_precision(30, 10) == 0.75);
+}
+
 static void test_vram_band_and_hard_caps() {
     printf("[A1] VRAM band calibration and hard caps (8/10/12/24 GB)\n");
     int64_t eff_r = 0, eff_s = 0;
@@ -5276,6 +5326,50 @@ static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs &
             printf("    [B12] real GGML_OP_LSA_PREFETCH verified: pf_calls=%llu pf_assigned=%llu pf_hits=%llu\n",
                     (unsigned long long) pf_c, (unsigned long long) pf_a, (unsigned long long) pf_h);
 
+            // LLAMA_LSA_J3_XLAYER on another layer: scores of strips 40..47 = 8..1, all others not picked
+            std::fill(h_units.begin(), h_units.end(), -1.0e30f);
+            for (int i = 0; i < 8; ++i) {
+                h_units[40 + i] = float(8 - i);
+            }
+            ggml_backend_tensor_set(t_units, h_units.data(), 0, h_units.size() * sizeof(float));
+            auto xlayer = [&](uint32_t il, int k, int safety, float margin) {
+                ggml_init_params xip = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * xctx = ggml_init(xip);
+                ggml_tensor * r = ggml_lsa_prefetch(xctx, t_desc, bodies[il], t_units, 16, GGML_LSA_PREFETCH_UNITS, 0);
+                r->op_params[3] = int32_t(n_pred_u);
+                r->op_params[4] = k;
+                r->op_params[5] = safety;
+                std::memcpy(&r->op_params[6], &margin, sizeof(margin));
+                ggml_cgraph * xgf = ggml_new_graph(xctx);
+                ggml_build_forward_expand(xgf, r);
+                ggml_backend_buffer_t xbuf = ggml_backend_alloc_ctx_tensors_from_buft(xctx, dev_buft);
+                CHECK(xbuf != nullptr);
+                CHECK(ggml_backend_graph_compute(cuda_be, xgf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda_be);
+                ggml_backend_buffer_free(xbuf);
+                ggml_free(xctx);
+                CHECK(p.get_stats(buf, &st));
+                return st.xlayer_pf_issued;
+            };
+            CHECK(xlayer(1, 4, 8, 0.5f) == 0); // this layer has not resolved yet: its demand is unknown
+            CHECK(p.test_resolve(buf, bodies[1], init_units, nullptr, 4, tbl_init, nullptr, 0));
+            CHECK(xlayer(1, 16, 8, 0.5f) == 4); // the margin leaves strips 40..43
+            const int32_t xl_verify[3] = { 40, 42, 100 };
+            int32_t xl_tbl[3] = {};
+            std::vector<uint8_t> xl_bytes(3 * spec.unit_head_bytes, 0);
+            CHECK(p.test_resolve(buf, bodies[1], xl_verify, nullptr, 3, xl_tbl, xl_bytes.data(), spec.unit_head_bytes));
+            CHECK(std::memcmp(xl_bytes.data(), rec_ref.data() + 5 * rb, 2048) == 0);
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.xlayer_pf_hits == 2 && st.xlayer_pf_waste == 2);
+            CHECK(p.test_resolve(buf, bodies[1], init_units, nullptr, 4, tbl_init, nullptr, 0));
+            for (int i = 0; i < 4; ++i) {
+                CHECK(tbl_init[i] >= 0); // no hot slot was given away
+            }
+            CHECK(p.test_resolve(buf, bodies[2], init_units, nullptr, 4, tbl_init, nullptr, 0));
+            CHECK(xlayer(2, 16, 30, 0.0f) == 6);  // 32 stage slots - 30 = 2 more
+            CHECK(xlayer(2, 16, 32, 0.0f) == 6);  // no headroom, and the two unread strips are waste
+            CHECK(st.xlayer_pf_hits == 2 && st.xlayer_pf_waste == 4);
+
             ggml_backend_buffer_free(gbuf);
         }
         ggml_free(gctx);
@@ -5298,6 +5392,7 @@ int main() {
     test_meta_plan_matches_reserve();
     test_compact_stage_ladder_and_demand_stats();
     test_probation_ring_and_admit_window();
+    test_xlayer_headroom_margin_and_traffic();
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
     test_host_ram_5gib_floor_veto();

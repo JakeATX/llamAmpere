@@ -49,8 +49,8 @@ static bool kv_tier_check_hard_reserve_for_growth(const kv_tier_buffer * b, size
 namespace {
 
 constexpr int    KV_TIER_CTL_WORDS       = 16; // 0 epoch, 1 hand, 2 n_miss, 3 active(QSA), 4 assigned, 5 filled_slots, 6..15 counters
-constexpr int    KV_TIER_STAGE_CTL_WORDS = 8;  // 0 staged_this_resolve, 1 ahead_prefix_len, 2..3 u64 staged_total, 4..5 unused, 6 pf_stage_n, 7 prev_stage_n
-constexpr int    KV_TIER_PF_STAT_WORDS   = 16; // 0 calls, 1 assigned, 2 hits, 3 own_resolves, 4 own_hot_assigns, 5 own_hot_pcie, 6 own_staged_pcie, 7 pf_promote_hits, 8 stage_overflow, 9 probation_hits, 10 probation_promotions, 11 probation_inserts, 12 probation_evictions, 13 pf_from_probation, 14..15 unused
+constexpr int    KV_TIER_STAGE_CTL_WORDS = 10; // 0 staged_this_resolve, 1 ahead_prefix_len, 2..3 u64 staged_total, 4 demand EMA (1/16 units), 5 demand EMA valid, 6 pf_stage_n, 7 prev_stage_n, 8 cross-layer prefetches not resolved yet, 9 unused
+constexpr int    KV_TIER_PF_STAT_WORDS   = 24; // 0 calls, 1 assigned, 2 hits, 3 own_resolves, 4 own_hot_assigns, 5 own_hot_pcie, 6 own_staged_pcie, 7 pf_promote_hits, 8 stage_overflow, 9 probation_hits, 10 probation_promotions, 11 probation_inserts, 12 probation_evictions, 13 pf_from_probation, 14 xlayer_pf_issued, 15 xlayer_pf_hits, 16 xlayer_pf_waste, 17 units staged by the page look-ahead, 18..23 unused
 constexpr uint32_t KV_TIER_PF_STAGE_MAX_CAP = 256u;
 constexpr int    KV_TIER_SRC_PROBATION   = 2047; // miss_slot[] bits 20..30: 0 host master, 1..2046 stage slot + 1, 2047 probation
 constexpr uint32_t KV_TIER_HIT_PROBATION = 3u;   // stage_hit[] of a newly staged unit: copy it from probation, not from the host master
@@ -1220,6 +1220,9 @@ static __global__ void kv_tier_stage_reset_kernel(const ggml_cuda_tiered_map * d
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             m.stage_ctl[0] = k;
             m.stage_ctl[1] = k; // skip [0..k) in kv_tier_copy_staged_kernel
+            if (tm.pf_stats != nullptr) {
+                tm.pf_stats[17] += uint64_t(k);
+            }
             tm.ahead_ctl_dev[0] = 0;
         }
     }
@@ -1658,6 +1661,23 @@ static __device__ void kv_tier_record_prev_stage_and_stats_impl(
             const uint32_t n_st    = min(m.stage_ctl[0], m.stage_n);
             const uint32_t k_ahead = min(m.stage_ctl[1], n_st);
             new_staged_pcie = n_st - k_ahead;
+            // Expected stage demand: the misses that asked for a stage slot (also those that found none) and the prefetched units that were read.
+            uint32_t used_ahead = 0u;
+            uint32_t xl_hits    = 0u;
+            const uint32_t n_xl = min(m.stage_ctl[8], k_ahead);
+            for (uint32_t i = 0; i < k_ahead && tm.stage_hit != nullptr; ++i) {
+                const uint32_t hit = tm.stage_hit[i] != 0u ? 1u : 0u;
+                used_ahead += hit;
+                xl_hits    += i < n_xl ? hit : 0u;
+            }
+            const uint32_t demand = min(m.stage_ctl[0] - k_ahead + used_ahead, m.stage_n);
+            m.stage_ctl[4] = ggml_kv_tier_demand_ema(m.stage_ctl[4], demand);
+            m.stage_ctl[5] = 1u;
+            if (tm.pf_stats != nullptr) {
+                tm.pf_stats[15] += uint64_t(xl_hits);
+                tm.pf_stats[16] += uint64_t(m.stage_ctl[8] - xl_hits);
+            }
+            m.stage_ctl[8] = 0u;
             const bool ahead_armed = (tm.ahead_ctl_dev != nullptr && tm.ahead_ctl_dev[0] != 0);
             if (!ahead_armed && tm.ahead_snap_gen != nullptr) {
                 uint32_t out_n = 0u;
@@ -2028,10 +2048,13 @@ static __global__ void kv_tier_copy_assigned_kernel(const ggml_cuda_tiered_map *
 //       * target_ku > 0 (continuous strip scores): 256-bin dual histogram (all valid units vs cold units)
 //         finds exact top-`target_ku` threshold, then selects up to remaining `cap` highest-scoring cold misses.
 //       * target_ku == 0 (binary 0/1 mask): selects up to remaining `cap` cold predicted units ranked by unit_imp.
+//   - xl_k > 0 (LLAMA_LSA_J3_XLAYER): units are the scores of the strips an earlier layer picked, all others <= -1e30.
+//     The cap leaves room for the expected demand + xl_safety, and only strips above the score margin are taken.
 static __global__ void kv_tier_j3_stage_select_kernel(
         const ggml_cuda_tiered_map * d_tm, const int32_t * desc,
         const float * units, int64_t nunits, int nrows, int pred_unit_cells,
-        int use_prev, int target_ku, uint32_t max_pf, int to_stage) {
+        int use_prev, int target_ku, uint32_t max_pf, int to_stage,
+        uint32_t xl_k, uint32_t xl_safety, float xl_margin) {
     const ggml_cuda_tiered_map tm = *d_tm;
     const auto & m = tm.base;
     const bool st_mode = (to_stage != 0);
@@ -2050,7 +2073,10 @@ static __global__ void kv_tier_j3_stage_select_kernel(
 
     const uint32_t P           = max(1u, m.group / m.cells);
     const uint32_t total_units = m.records * P;
-    const uint32_t cap         = st_mode
+    const uint32_t cap         = xl_k > 0u
+            ? min(ggml_kv_tier_xlayer_k(xl_k, m.stage_n, ggml_kv_tier_expected_demand(m.stage_ctl[4], m.stage_ctl[5] != 0u, m.stage_n), xl_safety),
+                    KV_TIER_PF_STAGE_MAX_CAP)
+            : st_mode
             ? min(max_pf, min(m.stage_n / 2u, KV_TIER_PF_STAGE_MAX_CAP))
             : min(max_pf, min(m.slots, KV_TIER_PF_STAGE_MAX_CAP));
 
@@ -2068,8 +2094,11 @@ static __global__ void kv_tier_j3_stage_select_kernel(
             m.stage_ctl[1] = 0u;
             m.stage_ctl[6] = 0u;
             s_out_n        = 0u;
+            const uint32_t unresolved = m.stage_ctl[8];
+            m.stage_ctl[8] = 0u;
             if (tm.pf_stats != nullptr) {
-                tm.pf_stats[0] += 1ULL; // pf_calls
+                tm.pf_stats[0]  += 1ULL; // pf_calls
+                tm.pf_stats[16] += uint64_t(unresolved); // the target never read this prefetch
             }
         }
     } else {
@@ -2279,12 +2308,15 @@ static __global__ void kv_tier_j3_stage_select_kernel(
                     if (threadIdx.x == 0) {
                         uint32_t tot = 0u;
                         uint32_t thr = 0u;
-                        for (int b = 255; b >= 0; --b) {
+                        for (int b = 255; b >= 0 && xl_k == 0u; --b) {
                             tot += s_hist[b];
                             if (tot >= uint32_t(target_ku)) {
                                 thr = uint32_t(b);
                                 break;
                             }
+                        }
+                        if (xl_k > 0u) {
+                            thr = ggml_kv_tier_margin_bin(xl_margin, finv_s > 0.0f);
                         }
                         uint32_t ctot = 0u;
                         uint32_t ccut = thr;
@@ -2491,7 +2523,9 @@ static __global__ void kv_tier_j3_stage_select_kernel(
             m.stage_ctl[0] = k;
             m.stage_ctl[1] = k;
             m.stage_ctl[6] = k;
+            m.stage_ctl[8] = xl_k > 0u ? k : 0u;
             if (tm.pf_stats != nullptr) {
+                tm.pf_stats[14] += xl_k > 0u ? uint64_t(k) : 0ULL;
                 tm.pf_stats[1]  += uint64_t(k); // pf_assigned
                 tm.pf_stats[13] += uint64_t(s_cut_bin); // pf_from_probation
                 if (tm.pf_stats_host != nullptr) {
@@ -3044,6 +3078,7 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         uint64_t tot_calls = 0, tot_assigned = 0, tot_hits = 0, tot_own = 0;
         uint64_t tot_hot_a = 0, tot_hot_pcie = 0, tot_st_pcie = 0, tot_prom_hits = 0, tot_overflow = 0;
         uint64_t tot_prob_hits = 0, tot_prob_prom = 0, tot_prob_ins = 0, tot_prob_evict = 0;
+        uint64_t tot_pf_prob = 0, tot_ahead = 0, tot_xl_issued = 0, tot_xl_hits = 0, tot_xl_waste = 0;
         for (size_t li = 0; li < b->tensors.size(); ++li) {
             const uint64_t * p = b->pf_stats_host + li * size_t(KV_TIER_PF_STAT_WORDS);
             tot_calls     += p[0];
@@ -3059,6 +3094,11 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
             tot_prob_prom  += p[10];
             tot_prob_ins   += p[11];
             tot_prob_evict += p[12];
+            tot_pf_prob    += p[13];
+            tot_xl_issued  += p[14];
+            tot_xl_hits    += p[15];
+            tot_xl_waste   += p[16];
+            tot_ahead      += p[17];
         }
         if (tot_calls > 0 || tot_own > 0) {
             GGML_LOG_WARN("[KV-TIER] LSA prefetch summary (dev=%d, layers=%zu, stage_n=%u): calls=%llu assigned=%llu hits=%llu own_resolves=%llu own_hot_assigns=%llu own_hot_pcie=%llu own_staged_pcie=%llu pf_promote_hits=%llu\n",
@@ -3080,6 +3120,26 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
                         b->device, b->prob_units, double(b->prob_buf_bytes) / (1024.0 * 1024.0), b->target_hot_units,
                         (unsigned long long) tot_prob_hits, (unsigned long long) tot_prob_prom,
                         (unsigned long long) tot_prob_ins, (unsigned long long) tot_prob_evict);
+            }
+            const uint64_t strip_bytes = uint64_t(spec.heads_local) * spec.unit_head_bytes;
+            const uint64_t demand      = ggml_kv_tier_demand_misses(tot_hot_pcie, tot_st_pcie, tot_overflow);
+            const uint64_t net_pcie    = ggml_kv_tier_net_pcie_bytes(demand, tot_assigned + tot_ahead, tot_pf_prob, strip_bytes);
+            GGML_LOG_WARN("[KV-TIER] traffic summary (dev=%d): xlayer_pf_issued=%llu xlayer_pf_hits=%llu xlayer_pf_waste=%llu cold_precision=%.3f probation_hits=%llu probation_promotions=%llu stage_overflow=%llu demand_misses=%llu net_pcie_bytes=%llu delta_vs_no_prefetch_no_probation=%lld\n",
+                    b->device, (unsigned long long) tot_xl_issued, (unsigned long long) tot_xl_hits, (unsigned long long) tot_xl_waste,
+                    ggml_kv_tier_pf_precision(tot_xl_hits, tot_xl_waste), (unsigned long long) tot_prob_hits, (unsigned long long) tot_prob_prom,
+                    (unsigned long long) tot_overflow, (unsigned long long) demand, (unsigned long long) net_pcie,
+                    (long long) ggml_kv_tier_pcie_delta_bytes(net_pcie, demand, tot_prob_hits, tot_hits, strip_bytes));
+            for (size_t li = 0; li < b->tensors.size(); ++li) {
+                const uint64_t * p = b->pf_stats_host + li * size_t(KV_TIER_PF_STAT_WORDS);
+                const uint64_t   d = ggml_kv_tier_demand_misses(p[5], p[6], p[8]);
+                if (d + p[1] + p[9] + p[17] == 0) {
+                    continue;
+                }
+                const uint64_t net = ggml_kv_tier_net_pcie_bytes(d, p[1] + p[17], p[13], strip_bytes);
+                GGML_LOG_INFO("[KV-TIER]   body %zu: xl_issued=%llu xl_hits=%llu xl_waste=%llu prob_hits=%llu prob_prom=%llu overflow=%llu demand=%llu net_pcie_bytes=%llu delta=%lld\n",
+                        li, (unsigned long long) p[14], (unsigned long long) p[15], (unsigned long long) p[16],
+                        (unsigned long long) p[9], (unsigned long long) p[10], (unsigned long long) p[8], (unsigned long long) d,
+                        (unsigned long long) net, (long long) ggml_kv_tier_pcie_delta_bytes(net, d, p[9], p[2], strip_bytes));
             }
         }
         CUDA_CHECK(cudaFreeHost(b->pf_stats_host));
@@ -5154,6 +5214,7 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     out->evac_total_bytes  = b->evac_total_bytes;
     out->graph_generation  = g_kv_tier_gen.load(std::memory_order_acquire);
     if (b->pf_stats_host != nullptr) {
+        const uint64_t strip_bytes = uint64_t(b->type->spec.heads_local) * b->type->spec.unit_head_bytes;
         for (size_t li = 0; li < b->tensors.size(); ++li) {
             const volatile uint64_t * p = b->pf_stats_host + li * size_t(KV_TIER_PF_STAT_WORDS);
             out->pf_calls     += p[0];
@@ -5167,6 +5228,13 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
             out->probation_promotions += p[10];
             out->probation_inserts    += p[11];
             out->probation_evictions  += p[12];
+            const uint64_t demand = ggml_kv_tier_demand_misses(p[5], p[6], p[8]);
+            const uint64_t net    = ggml_kv_tier_net_pcie_bytes(demand, p[1] + p[17], p[13], strip_bytes);
+            out->xlayer_pf_issued += p[14];
+            out->xlayer_pf_hits   += p[15];
+            out->xlayer_pf_waste  += p[16];
+            out->net_pcie_bytes   += net;
+            out->net_pcie_delta   += ggml_kv_tier_pcie_delta_bytes(net, demand, p[9], p[2], strip_bytes);
         }
     }
     if (b->stage != GGML_KV_TIER_STAGE1_FULL_VRAM && !b->tensors.empty()) {
@@ -7629,6 +7697,9 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
     const int flags           = ggml_get_op_params_i32(dst, 1);
     const int src             = ggml_get_op_params_i32(dst, 2);
     const int target_ku       = ggml_get_op_params_i32(dst, 3);
+    const uint32_t xl_k       = uint32_t(std::max(0, std::min(ggml_get_op_params_i32(dst, 4), int(KV_TIER_PF_STAGE_MAX_CAP))));
+    const uint32_t xl_safety  = uint32_t(std::max(0, ggml_get_op_params_i32(dst, 5)));
+    const float    xl_margin  = ggml_get_op_params_f32(dst, 6);
     GGML_ASSERT(src >= 0 && src < GGML_LSA_PREFETCH_SOURCES);
     GGML_ASSERT(desc->type == GGML_TYPE_I32 && ggml_is_contiguous(desc));
     GGML_ASSERT(!units || (units->type == GGML_TYPE_F32 && ggml_is_contiguous(units) && pred_unit_cells >= 1));
@@ -7645,6 +7716,9 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
     const size_t ndesc      = size_t(ggml_nelements(desc));
     const size_t nunits_tot = units ? size_t(ggml_nelements(units)) : 0u;
     const bool   use_stage  = (e->map.base.stage != nullptr && e->map.base.stage_n >= 2u);
+    if (xl_k > 0u && !use_stage) {
+        return; // a cross-layer guess may never evict a hot slot
+    }
 
     std::lock_guard<std::mutex> plock(b->pf_mtx);
     if (e->j3_issued[src]) {
@@ -7685,7 +7759,7 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
     CUDA_CHECK(cudaEventRecord(b->pf_fork_ev, ctx.stream()));
     CUDA_CHECK(cudaStreamWaitEvent(side, b->pf_fork_ev, 0));
 
-    const uint32_t max_pf = kv_tier_pf_max_strips();
+    const uint32_t max_pf = xl_k > 0u ? xl_k : kv_tier_pf_max_strips();
     const uint32_t cp_blks = std::max<uint32_t>(1u, std::min(kv_tier_pf_copy_blocks(), max_pf));
     if (use_stage) {
         // Zero-eviction stage-backed look-ahead prefetch: stages top-K cold misses directly into m.stage[0..k)
@@ -7695,7 +7769,7 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
                 (units != nullptr) ? e->j3_desc[src] : nullptr,
                 (units != nullptr) ? e->j3_units[src] : nullptr,
                 nunits, nrows, pred_unit_cells,
-                use_prev ? 1 : 0, target_ku, max_pf, 1);
+                use_prev ? 1 : 0, target_ku, max_pf, 1, xl_k, xl_safety, xl_margin);
         kv_tier_copy_pf_stage_kernel<<<dim3(cp_blks, e->map.base.heads), 128, 0, side>>>(
                 e->device_map);
     } else {
@@ -7705,7 +7779,7 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
                 (units != nullptr) ? e->j3_desc[src] : nullptr,
                 (units != nullptr) ? e->j3_units[src] : nullptr,
                 nunits, nrows, pred_unit_cells,
-                0, target_ku, max_pf, 0);
+                0, target_ku, max_pf, 0, 0u, 0u, 0.0f);
         kv_tier_j3_assign_kernel<<<1, 256, 0, side>>>(e->device_map, protect_prev ? 1 : 0, max_pf);
         kv_tier_copy_assigned_kernel<<<dim3(cp_blks, e->map.base.heads), 128, 0, side>>>(e->device_map);
     }

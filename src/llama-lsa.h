@@ -190,6 +190,15 @@ struct llama_lsa_config {
     // strip slots and per stream under LLAMA_LSA_MULTI
     bool        j3_lead   = false;
     int         j3_ahead  = 3;
+    // LLAMA_LSA_J3_XLAYER=1 (opt-in, needs Dynamic Tiered KV, one stream; replaces the other J3 predictors): when an LSA
+    // layer has picked its strips, the next LSA layer stages the best of the same strips that it has no VRAM copy of. Uses
+    // the scores of the pick already made (no matmul, no index scan) and only free stage slots, never a hot slot.
+    // _K=N: at most N strips per layer and step (0..256); _SAFETY=N: stage slots kept free on top of the layer's expected
+    // own misses; _MARGIN=x: a strip must score at least x of the way from the weakest to the best picked strip (0..1).
+    bool        j3_xlayer        = false;
+    int         j3_xlayer_k      = 64;
+    int         j3_xlayer_safety = 32;
+    double      j3_xlayer_margin = 0.25;
     // LLAMA_LSA_MULTI=1 (opt-in, MULTI4LSA): SJ-KVaRN with several streams (one per sequence, -np > 1) keeps one set of
     // LSA side caches (index, block means, staging ring, pick, owner) per stream and builds the LSA mask per stream, so
     // every slot runs LSA at once. Off: one set, one owner (unchanged). Refused with LLAMA_LSA_PACKED, _J3 and _GATHER.
@@ -286,7 +295,8 @@ ggml_tensor * llama_lsa_build_recall_pick(ggml_context * ctx, ggml_tensor * scor
 
 // LLAMA_LSA_GRAPH_REUSE (default on, =0 kill switch) and no setting whose graph depends on more than
 // (n_tokens, n_kv, settled caches, fixed resident buffers): pick reuse, min_pos, dumps/score logs, spec_recall
-// and J3 keep rebuilding per ubatch. Both on-card bodies (has_resident = false, e.g. RESIDENT=auto on-card or
+// and J3 keep rebuilding per ubatch. LLAMA_LSA_J3_XLAYER is eligible: its ops have a fixed shape, and whether they are
+// built depends only on what the input checks compare anyway (tier stage, n_kv against the hot cells, rows). Both on-card bodies (has_resident = false, e.g. RESIDENT=auto on-card or
 // -sm tensor meta backend) and fixed-buffer resident slots (has_resident = true) are eligible.
 bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident);
 bool llama_lsa_graph_reuse_on(bool has_resident = false);

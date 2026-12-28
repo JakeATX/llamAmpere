@@ -192,6 +192,10 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         // Default OFF: compact-stage cutover (4096 -> 256) cuts on-demand 250K PCIe transfers by -63%,
         // leaving on-demand Stage 3 fastest out of the box; set LLAMA_LSA_J3_AUTO=1 to opt in.
         c.j3_auto   = lsa_env_i64("LLAMA_LSA_J3_AUTO", 0) != 0 && !c.j3;
+        c.j3_xlayer        = lsa_env_i64("LLAMA_LSA_J3_XLAYER", 0) != 0;
+        c.j3_xlayer_k      = (int) std::min<int64_t>(256, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_XLAYER_K", c.j3_xlayer_k)));
+        c.j3_xlayer_safety = (int) std::min<int64_t>(4096, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_XLAYER_SAFETY", c.j3_xlayer_safety)));
+        c.j3_xlayer_margin = std::min(1.0, std::max(0.0, lsa_env_f64("LLAMA_LSA_J3_XLAYER_MARGIN", c.j3_xlayer_margin)));
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
         c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
         c.multi_reuse = c.multi ? (int) std::min<int64_t>(2, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_MULTI_REUSE", 0))) : 0;
@@ -335,7 +339,18 @@ llama_lsa_config llama_lsa_cfg_from_env() {
                 }
             }
         }
+        if (c.j3_xlayer && c.mode != llama_lsa_config::OFF) {
+            const char * why = !llama_kv_tier_cfg().enabled ? "needs Dynamic Tiered KV (--kv-tier auto|on)" :
+                               c.multi                      ? "does not combine with LLAMA_LSA_MULTI=1" :
+                               c.pick_every > 1             ? "does not combine with LLAMA_LSA_PICK_EVERY" :
+                               c.j3_xlayer_k == 0           ? "has nothing to do with LLAMA_LSA_J3_XLAYER_K=0" : nullptr;
+            if (why) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_J3_XLAYER %s: off\n", __func__, why);
+                c.j3_xlayer = false;
+            }
+        }
         if (c.mode == llama_lsa_config::OFF) {
+            c.j3_xlayer = false;
             c.j3 = false;
             c.j3_auto = false;
             c.j3_lead = false;
@@ -365,6 +380,7 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             if (!readable) {
                 c.missing_map = c.map_path;
                 c.mode = llama_lsa_config::OFF;
+                c.j3_xlayer = false;
                 c.j3 = false;
                 c.j3_auto = false;
                 c.j3_lead = false;
@@ -420,7 +436,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
        << " spec_recall=" << (c.spec_recall ? 1 : 0)
        << " j3=" << (c.j3 ? 1 : 0) << " j3_a3=" << c.j3_a3 << " j3_a1=" << c.j3_a1 << " j3_prev=" << (c.j3_prev ? 1 : 0)
-       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.multi_batch ? " multi_batch=1" : "") << (c.multi_reuse ? " multi_reuse=" + std::to_string(c.multi_reuse) : std::string()) << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << (c.r2_fused ? " r2_fused=1" : "") << (c.r2_sj ? " r2_sj=1" : "") << (c.r2_mult > 0.0 ? " r2_mult=" + std::to_string(c.r2_mult) : std::string()) << " map=" << c.map_path;
+       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.j3_xlayer ? " j3_xlayer=1 xl_k=" + std::to_string(c.j3_xlayer_k) + " xl_safety=" + std::to_string(c.j3_xlayer_safety) + " xl_margin=" + std::to_string(c.j3_xlayer_margin) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.multi_batch ? " multi_batch=1" : "") << (c.multi_reuse ? " multi_reuse=" + std::to_string(c.multi_reuse) : std::string()) << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << (c.r2_fused ? " r2_fused=1" : "") << (c.r2_sj ? " r2_sj=1" : "") << (c.r2_mult > 0.0 ? " r2_mult=" + std::to_string(c.r2_mult) : std::string()) << " map=" << c.map_path;
     return os.str();
 }
 
@@ -932,7 +948,7 @@ uint64_t llama_lsa_graph_gen() {
 bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
     (void) has_resident;
     return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
-            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.mapless_probe();
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && (!c.j3 || c.j3_xlayer) && !c.mapless_probe();
 }
 
 bool llama_lsa_graph_reuse_on(bool has_resident) {

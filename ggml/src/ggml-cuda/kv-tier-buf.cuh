@@ -114,6 +114,11 @@ struct ggml_kv_tier_stats {
     uint64_t probation_promotions = 0; // the part of probation_hits that went to a hot slot
     uint64_t probation_inserts    = 0; // units saved
     uint64_t probation_evictions  = 0; // saved units overwritten by newer ones
+    uint64_t xlayer_pf_issued = 0; // units staged ahead from an earlier layer's pick (LLAMA_LSA_J3_XLAYER)
+    uint64_t xlayer_pf_hits   = 0; // of these, read by the target layer
+    uint64_t xlayer_pf_waste  = 0; // and not read; issued - hits - waste units are still in flight
+    uint64_t net_pcie_bytes   = 0; // host PCIe reads of the resolves and of every prefetch
+    int64_t  net_pcie_delta   = 0; // the same minus the estimate without prefetch and probation (negative = saved)
 };
 
 struct ggml_kv_tier_budget_est {
