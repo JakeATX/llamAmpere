@@ -176,6 +176,91 @@ static void test_compact_stage_ladder_and_demand_stats() {
     CHECK(ggml_kv_tier_demand_misses(0, 0, 0) == 0);
 }
 
+// One layer's ring in host memory, driven through the same helpers as the kernels.
+struct probation_sim {
+    std::vector<int32_t>  map, tag, src;
+    std::vector<uint32_t> gen, stamp;
+    uint32_t hand = 0, cursor = 0, evictions = 0;
+    ggml_kv_tier_probation pb;
+
+    probation_sim(uint32_t n, uint32_t units) : map(units), tag(n), src(n), gen(n), stamp(n) {
+        pb.map = map.data(); pb.tag = tag.data(); pb.src = src.data(); pb.gen = gen.data(); pb.stamp = stamp.data();
+        pb.hand = &hand;
+        pb.n = n;
+    }
+    int find(int unit, uint32_t rec_gen) const { return ggml_kv_tier_probation_find(pb, unit, rec_gen); }
+    int insert(int unit, uint32_t rec_gen, uint32_t epoch) {
+        bool ev = false;
+        const int s = ggml_kv_tier_probation_insert(pb, &cursor, unit, rec_gen, 1, epoch, &ev);
+        evictions += ev ? 1 : 0;
+        return s;
+    }
+    void end_resolve() { hand = (hand + std::min(cursor, pb.n)) % pb.n; cursor = 0; }
+};
+
+static void test_probation_ring_and_admit_window() {
+    printf("[A1c] Probation ring (insert, hit, overwrite, stale records), VRAM ladder and LLAMA_KV_TIER_ADMIT_WIN\n");
+    probation_sim r(4, 64);
+    CHECK(r.find(5, 0) == -1);
+    CHECK(r.insert(5, 0, 1) == 0 && r.insert(6, 0, 1) == 1 && r.insert(7, 0, 1) == 2);
+    r.end_resolve();
+    CHECK(r.find(5, 0) == 0 && r.find(6, 0) == 1 && r.find(7, 0) == 2 && r.find(8, 0) == -1);
+    // the record of units 5..7 was sealed or written again: rec_gen moved on, the saved bytes must not be used
+    CHECK(r.find(5, 1) == -1 && r.find(6, 1) == -1);
+    // unit 6 is a source of resolve 2: the inserts of that resolve go around slot 1, the oldest other entry goes
+    r.stamp[1] = 2;
+    CHECK(r.insert(20, 0, 2) == 3 && r.insert(21, 0, 2) == 0);
+    CHECK(r.insert(22, 0, 2) == 2);
+    CHECK(r.insert(23, 0, 2) == -1); // one lap per resolve
+    r.end_resolve();
+    CHECK(r.evictions == 2);
+    CHECK(r.find(5, 0) == -1 && r.find(7, 0) == -1);
+    CHECK(r.find(6, 0) == 1 && r.find(20, 0) == 3 && r.find(21, 0) == 0 && r.find(22, 0) == 2);
+    // a stale entry of a unit is replaced: the old slot no longer belongs to it, and freeing that slot keeps the new entry
+    CHECK(r.insert(21, 1, 3) >= 0);
+    const int s21 = r.find(21, 1);
+    CHECK(s21 >= 0 && r.find(21, 0) == -1);
+    for (int u = 40; u < 43; ++u) { r.insert(u, 0, 3); }
+    CHECK(r.find(21, 1) == s21);
+    // clear: a new cutover starts from zeroed memory
+    probation_sim fresh(4, 64);
+    CHECK(fresh.find(21, 1) == -1 && fresh.find(0, 0) == -1);
+    // off
+    ggml_kv_tier_probation off;
+    CHECK(ggml_kv_tier_probation_find(off, 5, 0) == -1);
+    CHECK(ggml_kv_tier_probation_layer_bytes(0, 1000, 4192) == 0);
+
+    // the planner must never charge less than the backend allocates
+    const int64_t strip = 4192, layers = 12, units = 8192;
+    for (uint32_t n : { 64u, 100u, 128u, 256u, 4096u }) {
+        CHECK(llama_kv_tier_probation_bytes(n, layers, layers * units, strip) >=
+              layers * int64_t(ggml_kv_tier_probation_layer_bytes(n, units, strip)));
+    }
+    CHECK(llama_kv_tier_probation_bytes(0, layers, layers * units, strip) == 0);
+    auto fit = [&](uint32_t want, int64_t spare) { return llama_kv_tier_probation_fit(want, spare, layers, layers * units, strip); };
+    auto cost = [&](uint32_t n) { return llama_kv_tier_probation_bytes(n, layers, layers * units, strip); };
+    CHECK(fit(256, GiB) == 256);
+    CHECK(fit(256, cost(256) - 1) == 128);
+    CHECK(fit(256, cost(128) - 1) == 64);
+    CHECK(fit(256, cost(64) - 1) == 0);
+    CHECK(fit(256, 0) == 0 && fit(256, -MiB) == 0);
+    CHECK(fit(0, GiB) == 0);
+    CHECK(fit(1000, GiB) == 1000 && fit(1000, cost(1000) - 1) == 256);
+    CHECK(fit(32, GiB) == 32 && fit(32, cost(32) - 1) == 0);
+
+    CHECK(llama_kv_tier_parse_admit_win(nullptr) == 0 && llama_kv_tier_parse_admit_win("") == 0 && llama_kv_tier_parse_admit_win("x") == 0);
+    CHECK(llama_kv_tier_parse_admit_win("0") == 1 && llama_kv_tier_parse_admit_win("-3") == 1);
+    CHECK(llama_kv_tier_parse_admit_win("6") == 6);
+    CHECK(ggml_kv_tier_admit_window(0, 0) == 2 && ggml_kv_tier_admit_window(1, 0) == 2 && ggml_kv_tier_admit_window(4, 0) == 5);
+    CHECK(ggml_kv_tier_admit_window(4, 1) == 1 && ggml_kv_tier_admit_window(1, 6) == 6);
+    // protect comes from the active streams only
+    auto in = make_base_in(12288, 900, 131072);
+    in.n_active_streams = 4;
+    const auto out = llama_kv_tier_step(in);
+    CHECK(out.protect == 4);
+    CHECK(out.slot_budget_bytes >= int64_t(out.target_hot_units) * in.unit_slot_bytes_total);
+}
+
 static void test_vram_band_and_hard_caps() {
     printf("[A1] VRAM band calibration and hard caps (8/10/12/24 GB)\n");
     int64_t eff_r = 0, eff_s = 0;
@@ -1556,6 +1641,100 @@ static void test_cuda_importance_clock_2hit_and_protect(const cuda_tier_procs & 
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
+}
+
+static void test_cuda_probation(const cuda_tier_procs & p) {
+    printf("[B3b] CUDA probation: re-selected units come from VRAM, bit-exact, and a rewritten record is read again from the host master\n");
+    const uint32_t n_records = 16;
+    const uint32_t heads     = 2;
+    const size_t   stride    = 128 * 1024;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_page(heads, stride);
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    if (!buft) return;
+
+    std::vector<uint8_t> ref(n_records * stride);
+    fill_deterministic(ref, 4242);
+
+    for (uint32_t slots : { 0u, 8u }) {
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true });
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records * stride));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        CHECK(buf != nullptr);
+        if (!buf) { ggml_free(ctx); return; }
+        ggml_backend_tensor_set(t, ref.data(), 0, ref.size());
+
+        llama_kv_tier_cutover_params cp{};
+        cp.target_hot_units = 4;
+        cp.stage_units      = 4;
+        cp.sink_units       = 1;
+        cp.protect          = 1;
+        cp.n_sealed_records = n_records;
+        cp.admit_2hit       = true;
+        cp.imp_lookahead    = 4;
+        cp.probation_slots  = slots;
+        CHECK(p.begin(buf, &cp));
+        CHECK(p.step(buf, 64 * size_t(MiB), n_records, true, nullptr));
+
+        std::vector<uint8_t> cur = ref, out(stride);
+        llama_kv_tier_stats st0{}, st1{};
+        auto pick = [&](int32_t unit) {
+            int32_t tbl = 0;
+            CHECK(p.get_stats(buf, &st0));
+            CHECK(p.test_resolve(buf, t, &unit, nullptr, 1, &tbl, out.data(), stride));
+            CHECK(p.get_stats(buf, &st1));
+            CHECK(std::memcmp(out.data(), cur.data() + size_t(unit) * stride, stride) == 0);
+            return tbl;
+        };
+        auto from_probation = [&]() {
+            const uint64_t hits = st1.probation_hits - st0.probation_hits;
+            CHECK(hits + st1.demand_misses - st0.demand_misses == 1);
+            return hits == 1;
+        };
+
+        const int32_t hot[4] = { 0, 1, 2, 3 };
+        CHECK(p.test_resolve(buf, t, hot, nullptr, 4, nullptr, nullptr, 0));
+        CHECK(p.get_stats(buf, &st0));
+        CHECK(st0.probation_slots == slots);
+        CHECK((st0.probation_bytes > 0) == (slots > 0));
+        CHECK(st0.protect == 1 && st0.admit_win == 2);
+
+        // first touch of 7, 8, 9: staged from the host; 7 again outside the admission window: staged, now from probation
+        for (int32_t u : { 7, 8, 9 }) {
+            CHECK(pick(u) <= -3);
+            CHECK(!from_probation());
+        }
+        CHECK(pick(7) <= -3);
+        CHECK(from_probation() == (slots > 0));
+        // the repeat takes a hot slot, and the unit that leaves it goes to probation
+        const uint64_t prom = st1.probation_promotions;
+        CHECK(pick(7) >= 0);
+        CHECK(from_probation() == (slots > 0));
+        CHECK(st1.probation_promotions - prom == (slots > 0 ? 1u : 0u));
+        int32_t left[4] = {};
+        for (int i = 1; i < 4; ++i) {
+            llama_kv_tier_stats a{}, b{};
+            CHECK(p.get_stats(buf, &a));
+            CHECK(p.test_resolve(buf, t, hot + i, nullptr, 1, left + i, out.data(), stride));
+            CHECK(p.get_stats(buf, &b));
+            CHECK(std::memcmp(out.data(), cur.data() + size_t(i) * stride, stride) == 0);
+            if (left[i] <= -3) {
+                CHECK(b.probation_hits - a.probation_hits == (slots > 0 ? 1u : 0u));
+            }
+        }
+        CHECK(std::count_if(left + 1, left + 4, [](int32_t e) { return e <= -3; }) == 1);
+
+        // rewrite the record of unit 8: its saved bytes are stale and must not be used
+        for (size_t i = 0; i < stride; ++i) { cur[8 * stride + i] ^= 0x5a; }
+        ggml_backend_tensor_set(t, cur.data() + 8 * stride, 8 * stride, stride);
+        CHECK(pick(8) <= -3);
+        CHECK(!from_probation());
+        CHECK(pick(9) <= -3);
+        CHECK(from_probation() == (slots > 0));
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
 }
 
 static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
@@ -5118,6 +5297,7 @@ static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs &
 int main() {
     test_meta_plan_matches_reserve();
     test_compact_stage_ladder_and_demand_stats();
+    test_probation_ring_and_admit_window();
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
     test_host_ram_5gib_floor_veto();
@@ -5145,6 +5325,7 @@ int main() {
         test_cuda_inplace_3stage_lifecycle(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);
+        test_cuda_probation(procs);
         test_cuda_edge_cases_and_real_graph(procs);
         test_cuda_2card_meta_kv_tier(procs);
         test_cuda_ceiling_lifecycle(procs);

@@ -16,6 +16,7 @@
 
 #include "common.cuh"
 #include "qsa-resident-clock.cuh"
+#include "kv-tier-policy.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +63,8 @@ struct ggml_cuda_tiered_map {
     uint32_t              * overflow_epoch;    // [total_units] last own-resolve epoch in which the unit was read from host in place (counted once)
     uint64_t              * pf_stats;          // [KV_TIER_PF_STAT_WORDS] device counters, see kv-tier-buf.cu
     uint64_t              * pf_stats_host;     // mapped pinned host mirror updated at end of prefetch/own assign (0-sync readback)
+    uint32_t                admit_win;         // 2-hit admission window in resolves, 0 = max(2, protect + 1)
+    ggml_kv_tier_probation  prob;              // recently staged or evicted units kept in VRAM, prob.n = 0 = off
 };
 
 static_assert(offsetof(ggml_cuda_tiered_map, base) == 0,
@@ -77,6 +80,8 @@ struct ggml_kv_tier_cutover_params {
     uint32_t       imp_lookahead    = 4;     // K lookahead window for imp16 victim selection
     ggml_backend_t owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
     uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
+    uint32_t       probation_slots  = 0;       // probation ring slots per layer (0 = off)
+    uint32_t       admit_win        = 0;       // 2-hit admission window in resolves (0 = max(2, protect + 1))
 };
 
 struct ggml_kv_tier_stats {
@@ -101,6 +106,14 @@ struct ggml_kv_tier_stats {
     uint64_t demand_misses     = 0; // units the resolves read from the host master (hot copy, stage copy or in place)
     uint64_t promoted_hits     = 0; // prefetched units promoted from the stage to a hot slot
     uint64_t stage_overflow    = 0; // units read from the host master in place because the stage was full or absent
+    uint32_t protect              = 0; // resolves a hot slot is safe from eviction after a hit
+    uint32_t admit_win            = 0; // 2-hit admission window in effect
+    uint32_t probation_slots      = 0; // probation ring slots per layer
+    size_t   probation_bytes      = 0; // VRAM of the rings and their index over all layers
+    uint64_t probation_hits       = 0; // missed units copied from probation instead of the host master
+    uint64_t probation_promotions = 0; // the part of probation_hits that went to a hot slot
+    uint64_t probation_inserts    = 0; // units saved
+    uint64_t probation_evictions  = 0; // saved units overwritten by newer ones
 };
 
 struct ggml_kv_tier_budget_est {
@@ -110,6 +123,7 @@ struct ggml_kv_tier_budget_est {
     size_t vmm_hot_rounding_bytes  = 0; // worst-case per-layer VMM 2 MiB rounding overhead for hot slot pool
     size_t cutover_peak_extra_bytes = 0; // exact meta_pool + stage_buf allocated before tail VMM unmapping
     size_t pinned_host_total_bytes = 0; // exact packed pinned host bytes across all layers
+    size_t total_units_all_layers  = 0; // units the probation index covers, over all layers
 };
 
 // Runtime probe: true when CUDA VMM (cuMemAddressReserve/cuMemCreate) works on `dev`.

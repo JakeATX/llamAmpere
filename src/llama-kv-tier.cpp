@@ -197,6 +197,8 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
         // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in): leave Stage 1 only when its next growth step no longer fits above the
         // reserve, let the cutover peak borrow half of the reserve, and shrink Stage 3 only on a real shortage.
         c.late_cutover   = env_i64("LLAMA_KV_TIER_LATE_CUTOVER", 0, 0, 1) != 0;
+        c.probation_slots = uint32_t(env_i64("LLAMA_KV_TIER_PROBATION_SLOTS", c.probation_slots, 0, 4096));
+        c.admit_win       = llama_kv_tier_parse_admit_win(std::getenv("LLAMA_KV_TIER_ADMIT_WIN"));
         return c;
     }();
     return cfg;
@@ -544,8 +546,10 @@ bool llama_kv_tier_runtime::attach(
     }
 
     LLAMA_LOG_INFO("%s: [KV-TIER] attached Stage 1 VMM buffer (%u layers, %u/%u initial groups mapped, "
-            "unit=%u cells, heads=%u, strip_bytes=%zu, floor=%lld cells, 0 MiB pinned RAM, free=%.0f/%.0f MiB)\n",
+            "unit=%u cells, heads=%u, strip_bytes=%zu, probation_slots<=%u, admit_win=%s, floor=%lld cells, 0 MiB pinned RAM, free=%.0f/%.0f MiB)\n",
             __func__, n_layers, e.mapped_groups, total_records, spec.unit_cells, spec.heads_local, llama_kv_tier_strip_bytes(spec),
+            llama_kv_tier_cfg().probation_slots,
+            llama_kv_tier_cfg().admit_win > 0 ? std::to_string(llama_kv_tier_cfg().admit_win).c_str() : "auto",
             (long long) (e.floor_cells > 0 ? e.floor_cells : llama_kv_tier_cfg().floor_cells),
             double(dfree) / (1024.0 * 1024.0), double(dtotal) / (1024.0 * 1024.0));
     entries.push_back(e);
@@ -1135,6 +1139,7 @@ bool llama_kv_tier_runtime::evaluate(
         // R2-H2: 2-pass exact plan validation & serialized host RAM reservation (H4)!
         llama_kv_tier_step_out dec;
         int64_t reserved_host_bytes = 0;
+        uint32_t probation_slots    = 0;
         {
             std::lock_guard<std::mutex> lock(g_host_admit_mutex);
             in.host_avail_bytes            = (host_avail_override_ == INT64_MIN)
@@ -1231,6 +1236,15 @@ bool llama_kv_tier_runtime::evaluate(
                                     est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, est_out);
                                 },
                                 peak_borrow);
+                        // Probation only takes VRAM that is left over: in the steady state after the hot slots and the stage, and at the cutover peak without borrowing from the reserve.
+                        if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER && dec.stage_units > 0) {
+                            const int64_t steady_spare = dec.slot_budget_bytes -
+                                    int64_t(dec.target_hot_units) * (unit_slot_total + per_slot_meta_total) -
+                                    int64_t(dec.stage_units) * in.stage_copies * stage_unit_bytes;
+                            const int64_t peak_spare = int64_t(dfree) - dec.eff_reserve_bytes - int64_t(plan_est.cutover_peak_extra_bytes);
+                            probation_slots = llama_kv_tier_probation_fit(cfg.probation_slots, std::min(steady_spare, peak_spare),
+                                    e.n_layers, int64_t(plan_est.total_units_all_layers), stage_unit_bytes);
+                        }
                     }
                 }
             }
@@ -1449,6 +1463,8 @@ bool llama_kv_tier_runtime::evaluate(
                 p.imp_lookahead    = 4;
                 p.owning_be        = be; // R5-M6: stream-scoped sync owner (no cudaDeviceSynchronize!)
                 p.meta_records     = clamped_need; // covered by begin_cutover itself, or it rolls back and stays in Stage 1
+                p.probation_slots  = probation_slots;
+                p.admit_win        = cfg.admit_win;
                 cutover_started = begin_fn(e.buf, &p);
             }
             if (reserved_host_bytes > 0) {
@@ -1465,6 +1481,10 @@ bool llama_kv_tier_runtime::evaluate(
                 LLAMA_LOG_WARN("%s: [KV-TIER] %s (pinned %.1f MiB, chunked=%d)\n",
                         __func__, dec.why.c_str(),
                         double(e.pinned_committed) / (1024.0 * 1024.0), st2.chunked_pin ? 1 : 0);
+                LLAMA_LOG_WARN("%s: [KV-TIER] budget: hot_slots=%u stage_n=%u probation_slots=%u (asked %u) probation_mib=%.1f protect=%u admit_win=%u heads=%u strip_bytes=%zu%s\n",
+                        __func__, st2.active_slots, st2.stage_units, st2.probation_slots, cfg.probation_slots,
+                        double(st2.probation_bytes) / (1024.0 * 1024.0), st2.protect, st2.admit_win, e.spec.heads_local, llama_kv_tier_strip_bytes(e.spec),
+                        st2.probation_slots >= cfg.probation_slots ? "" : st2.stage_units == 0 ? " (no probation without a stage)" : " (probation limited by the VRAM left after the hot slots and the stage)");
                 if (step_fn) {
                     // R3-H1 + R4-H5: If n_sealed_records == 0 (e.g. fresh restore cutover), commit directly to Stage 3
                     // with 0 D2H traffic instead of extending Stage 2 VMM!
