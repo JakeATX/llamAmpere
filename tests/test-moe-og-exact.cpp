@@ -1880,7 +1880,12 @@ int main() {
             }
             bool ok = false;
             if (expect_mode == 0) {
-                ok = (idx_attn >= 0 && idx_logits > idx_attn && idx_og > idx_logits && idx_beg < 0);
+                // GGML_CUDA_SHORTCUT_MIXER_OVERLAP (default on) moves the router in front of the attention, the order of the
+                // model code is only left with it off
+                const char * overlap  = getenv("GGML_CUDA_SHORTCUT_MIXER_OVERLAP");
+                const char * defaults = getenv("LLAMA_DEFAULTS");
+                const bool   in_order = (overlap && std::strcmp(overlap, "0") == 0) || (defaults && std::strcmp(defaults, "legacy") == 0);
+                ok = idx_attn >= 0 && idx_logits >= 0 && (!in_order || idx_logits > idx_attn) && idx_og > idx_logits && idx_beg < 0;
             } else if (expect_mode == 1) {
                 ok = (idx_beg >= 0 && idx_attn > idx_beg && idx_w > idx_attn && idx_wup < 0);
             } else {
