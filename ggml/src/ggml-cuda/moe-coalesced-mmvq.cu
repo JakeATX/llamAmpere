@@ -75,8 +75,25 @@ int64_t coal_min_k() {
     return k;
 }
 
+// Rows of 512 to 1,023 values in blocks of 32: the down matrices of small experts, which K-quant files store as Q5_0, Q5_1 or Q8_0 because 256 does not divide
+// the row. Also those two Q5 types at any width.
+bool coal_narrow() {
+    static const bool on = [] { const char * e = std::getenv("GGML_CUDA_MOE_SMEM_NARROW"); return e != nullptr && std::atoi(e) != 0; }(); // off until measured
+    return on;
+}
+
+bool coal_row_ok(ggml_type t, int64_t k) {
+    const bool q5 = t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1;
+    if (k >= coal_min_k() && !q5) {
+        return true;
+    }
+    return coal_narrow() && (q5 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL) && k >= 512 && k % 64 == 0;
+}
+
 bool coal_type_ok(ggml_type t) {
     switch (t) {
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
@@ -127,6 +144,8 @@ void coal_launch(ggml_type type, const moe_coal_args & a, int max_groups, cudaSt
         case GGML_TYPE_MXFP4:   coal_launch_typed<GGML_TYPE_MXFP4>  (a, max_groups, stream); break;
         case GGML_TYPE_Q8_0:    coal_launch_typed<GGML_TYPE_Q8_0>   (a, max_groups, stream); break;
         case GGML_TYPE_Q4_0:    coal_launch_typed<GGML_TYPE_Q4_0>   (a, max_groups, stream); break;
+        case GGML_TYPE_Q5_0:    coal_launch_typed<GGML_TYPE_Q5_0>   (a, max_groups, stream); break;
+        case GGML_TYPE_Q5_1:    coal_launch_typed<GGML_TYPE_Q5_1>   (a, max_groups, stream); break;
         case GGML_TYPE_Q4_K:    coal_launch_typed<GGML_TYPE_Q4_K>   (a, max_groups, stream); break;
         case GGML_TYPE_Q5_K:    coal_launch_typed<GGML_TYPE_Q5_K>   (a, max_groups, stream); break;
         case GGML_TYPE_Q6_K:    coal_launch_typed<GGML_TYPE_Q6_K>   (a, max_groups, stream); break;
@@ -187,7 +206,7 @@ bool ggml_cuda_moe_coalesced_would_claim(ggml_backend_cuda_context & ctx, const 
     if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
         return false;
     }
-    if (src0->ne[0] < coal_min_k()) {
+    if (!coal_row_ok(src0->type, src0->ne[0])) {
         return false;
     }
     if (src1->ne[0] != src0->ne[0] || src0->ne[0] % ggml_blck_size(src0->type) != 0 || src1->ne[2] != n_tok ||
