@@ -9,7 +9,8 @@
 // the decode MoE expert sum (n_tokens 1..8) in one launch.
 // Matches, as consecutive graph nodes,
 //   [ADD(bank0, bank1)] -> MUL(experts, router weights [1, K, T]) -> PERMUTE(1,0,2,3) -> CONT -> SUM_ROWS -> RESHAPE
-// (the B2 hot/cold bucket form of build_moe_ffn has the ADD; the plain form starts at the MUL). One thread owns 4
+// (the B2 hot/cold bucket form of build_moe_ffn has the ADD; the plain form starts at the MUL; with GGML_CUDA_MOE_REDUCE_SCALE=1
+// it may start at a MUL(experts, scale of each expert [1, K, T]) ahead of that one). One thread owns 4
 // output channels of one token and issues all K 16-byte loads of both banks before any arithmetic. Each product is
 // rounded as the MUL kernel rounds it, and the K products are added in the tree reduce_rows_f32 uses with its 32-thread
 // block (one product per lane, xor butterfly), so the output bits equal the unfused nodes'. The graph side
@@ -38,12 +39,13 @@ struct ggml_cuda_moe_reduce_par_match {
     const ggml_tensor * a       = nullptr; // experts (or bank 0)
     const ggml_tensor * b       = nullptr; // bank 1 (ADD form) or nullptr
     const ggml_tensor * weights = nullptr; // [1, K, T]
+    const ggml_tensor * scale   = nullptr; // [1, K, T], a factor ahead of the weights, or nullptr
     ggml_tensor *       dst     = nullptr; // SUM_ROWS output (RESHAPE views it)
     int                 n_nodes = 0;
 };
 
 // node i = ADD or MUL; nsm = the device's SM count (the 32-thread SUM_ROWS branch needs nrows / nsm >= 2).
-// Returns the number of nodes matched (6 or 5), 0 when the pattern or a bit-exactness condition does not hold.
+// Returns the number of nodes matched (6 with an ADD or a scale, else 5), 0 when the pattern or a bit-exactness condition does not hold.
 int ggml_cuda_match_moe_reduce_par(const ggml_cgraph * cgraph, int i, int nsm, ggml_cuda_moe_reduce_par_match & m);
 
 void ggml_cuda_op_moe_reduce_par(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_reduce_par_match & m);

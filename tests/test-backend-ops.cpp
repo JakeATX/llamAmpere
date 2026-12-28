@@ -26160,12 +26160,12 @@ struct test_router_f32 : public test_case {
 };
 
 struct test_moe_reduce_par : public test_case {
-    const int64_t n_embd, n_used, T; const bool two_banks;
-    ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {};
-    test_moe_reduce_par(int64_t n_embd, int64_t n_used, int64_t T, bool two_banks) :
-        n_embd(n_embd), n_used(n_used), T(T), two_banks(two_banks) {}
+    const int64_t n_embd, n_used, T; const bool two_banks, scaled; // scaled: a factor per expert ahead of the router weight (GGML_CUDA_MOE_REDUCE_SCALE=1)
+    ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {}; ggml_tensor * q {};
+    test_moe_reduce_par(int64_t n_embd, int64_t n_used, int64_t T, bool two_banks, bool scaled = false) :
+        n_embd(n_embd), n_used(n_used), T(T), two_banks(two_banks), scaled(scaled) {}
     std::string op_desc(ggml_tensor *) override { return "MOE_REDUCE_PAR"; }
-    std::string vars() override { return VARS_TO_STR4(n_embd, n_used, T, two_banks); }
+    std::string vars() override { return VARS_TO_STR5(n_embd, n_used, T, two_banks, scaled); }
     bool run_whole_graph() override { return true; }
     bool perf_whole_graph() override { return true; }
     int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
@@ -26174,7 +26174,7 @@ struct test_moe_reduce_par : public test_case {
         if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
             return "cuda_graph_replays";
         }
-        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") ? "moe_reduce_par" : nullptr;
+        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") && (!scaled || getenv("GGML_CUDA_MOE_REDUCE_SCALE")) ? "moe_reduce_par" : nullptr;
     }
     bool dump_hash() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -26183,6 +26183,10 @@ struct test_moe_reduce_par : public test_case {
         if (two_banks) {
             b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, T);
             experts = ggml_add(ctx, a, b);
+        }
+        if (scaled) {
+            q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
+            experts = ggml_mul(ctx, experts, q);
         }
         w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
         ggml_tensor * weighted = ggml_mul(ctx, experts, w);
@@ -26211,6 +26215,12 @@ struct test_moe_reduce_par : public test_case {
             wd[i] = (i % 7 == 3) ? 0.0f : std::fabs(nd(rng)) * 0.3f;
         }
         ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
+        if (q) {
+            for (auto & v : wd) {
+                v = 0.5f + std::fabs(nd(rng));
+            }
+            ggml_backend_tensor_set(q, wd.data(), 0, ggml_nbytes(q));
+        }
     }
 };
 
@@ -56641,6 +56651,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_moe_reduce_par(2048, 8, 2, true));
+    for (int64_t T : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_moe_reduce_par(2816, 8, T, false, true));
+    }
     // [A6] routert-fast (GGML_CUDA_ROUTERT_FAST=1..4): complete T=1..8 at Inkling router shape (128 experts, top-8, K=2304,
     // sigmoid + norm_eps + optional bias/scale), partial K tiles / non-16 top-k, and declined guard cases.
     for (int64_t T : {4, 6, 7}) {
