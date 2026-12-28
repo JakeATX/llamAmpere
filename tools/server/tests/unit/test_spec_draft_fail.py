@@ -1,4 +1,5 @@
 import os
+import time
 import pytest
 from utils import *
 
@@ -38,10 +39,10 @@ def make_server(monkeypatch, tmp_path, fail: str | None, n_slots: int = 2, **env
     return s
 
 
-def complete(s: ServerProcess, prompt, n_predict: int, slot: int = -1, cache: bool = True):
+def complete(s: ServerProcess, prompt, n_predict: int, slot: int = -1, cache: bool = True, stop=()):
     return s.make_request("POST", "/completion", data={
         "prompt": prompt, "n_predict": n_predict, "temperature": 0.0, "ignore_eos": True, "seed": 1,
-        "id_slot": slot, "cache_prompt": cache, "return_tokens": True,
+        "id_slot": slot, "cache_prompt": cache, "return_tokens": True, "stop": list(stop),
     })
 
 
@@ -92,6 +93,47 @@ def test_every_step_can_fail(monkeypatch, tmp_path, step, how, n_slots, copies):
     if step == "batch" and n_hit == 0:
         pytest.skip("this model feeds its drafter in the draft step only")
     assert n_hit >= 3
+
+
+@pytest.mark.parametrize("how", ["", ":throw"])
+def test_failure_after_a_neighbour_left(monkeypatch, tmp_path, how):
+    # Slot 0 ends on a stop word, so its last batch still carries drafts and the rows of slot 1 start behind them. In the
+    # next batch slot 1 is alone. When the drafter fails right there, the row numbers of the last batch point past the end.
+    s = make_server(monkeypatch, tmp_path, None)
+    res = complete(s, SHORT, 48, 0)
+    check(res, 48)
+    word = res.body["content"][:12]
+    assert res.body["content"].find(word) == 0 and len(word) == 12
+    ref = check(complete(s, LONG, 48, 1), 48)
+    s.stop()
+
+    after = []
+    for n in range(1, 33):
+        s = make_server(monkeypatch, tmp_path, f"batch:{n}{how}")
+        try:
+            res = complete(s, [SHORT, LONG], 48, stop=[word])  # one request: both start in the same round, every time
+            assert res is not None, f"batch:{n}{how}: the server died"
+            assert res.status_code == 200, res.body
+            short, long = res.body
+            assert short["stopping_word"] == word and short["id_slot"] == 0
+            assert long["tokens"] == ref, f"batch:{n}{how}: other text"
+            for _ in range(100):  # the reply can be here before the log line
+                text = log(s)
+                if "release: id  1" in text:
+                    break
+                time.sleep(0.05)
+            fail, left = text.find("failed in step"), text.find("release: id  0")
+            assert 0 <= left < text.find("release: id  1")
+            if fail >= 0:
+                after.append(fail > left)
+        finally:
+            s.stop()
+        if after[-2:] == [True, True]:
+            break
+    if not after:
+        pytest.skip("this model feeds its drafter in the draft step only")
+    # the first failure behind the end of slot 0 is the one in the very next batch
+    assert False in after and True in after, f"the batch after slot 0 was not reached: {after}"
 
 
 def test_switch_off_ends_the_request(monkeypatch, tmp_path):
