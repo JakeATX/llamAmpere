@@ -857,6 +857,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         LLAMA_LOG_WARN("%s: --gdn-replay is not available for NemoChonk, using snapshot rollback\n", __func__);
         cparams.gdn_replay = false;
     }
+    if (cparams.gdn_replay && (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_BAILINGMOE3)) {
+        // their graphs take the convolution rows of the newest token, whatever is pending: a rollback would keep the refused tokens there
+        LLAMA_LOG_WARN("%s: --gdn-replay is not available for %s, using snapshot rollback\n", __func__, llm_arch_name(model.arch));
+        cparams.gdn_replay = false;
+    }
     // tensor split: the GDN replay storage (cache_s2_l state/checkpoint pair, cache_ingr_l ingredient ring) has no split
     // rules yet, so it is placed mirrored and the replay graph cannot be split (gated_delta_net state assert with -np > 1).
     // Fall back to the widened snapshot state (cache_s_l, split by heads). LLAMA_SM_TENSOR_GDN_REPLAY=1 keeps replay on.
