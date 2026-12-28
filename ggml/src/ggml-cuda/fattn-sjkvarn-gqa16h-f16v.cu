@@ -662,27 +662,44 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h_f16v(
             const int col1  = col0 + 1;
             const int headA = head0 + g * 8 + col0;
             const int headB = head0 + g * 8 + col1;
-            const float inv0 = single ? (1.0f / kq_sum[g][0]) : 1.0f;
-            const float inv1 = single ? (1.0f / kq_sum[g][1]) : 1.0f;
-            float * out0 = dst + ((size_t) (warp * ne02 + headA) * gridDim.y + blockIdx.y) * D;
-            float * out1 = dst + ((size_t) (warp * ne02 + headB) * gridDim.y + blockIdx.y) * D;
+            if (single) {
+                const float inv0 = 1.0f / kq_sum[g][0];
+                const float inv1 = 1.0f / kq_sum[g][1];
+                float * out0 = dst + ((size_t) (warp * ne02 + headA)) * D;
+                float * out1 = dst + ((size_t) (warp * ne02 + headB)) * D;
 #pragma unroll
-            for (int c = 0; c < NTC_E; ++c) {
-                const float2 f0 = __half22float2(acc_h[g][c].x[0]);
-                const float2 f1 = __half22float2(acc_h[g][c].x[1]);
-                const int d0 = 16 * (CT0 + c) + (lane >> 2);
-                const int d1 = d0 + 8;
-                out0[d0] = f0.x * inv0;
-                out0[d1] = f1.x * inv0;
-                out1[d0] = f0.y * inv1;
-                out1[d1] = f1.y * inv1;
-            }
+                for (int c = 0; c < NTC_E; ++c) {
+                    const float2 f0 = __half22float2(acc_h[g][c].x[0]);
+                    const float2 f1 = __half22float2(acc_h[g][c].x[1]);
+                    const int d0 = 16 * (CT0 + c) + (lane >> 2);
+                    const int d1 = d0 + 8;
+                    out0[d0] = f0.x * inv0;
+                    out0[d1] = f1.x * inv0;
+                    out1[d0] = f0.y * inv1;
+                    out1[d1] = f1.y * inv1;
+                }
 #pragma unroll
-            for (int c = 0; c < NTC_E; ++c) {
-                const int d0 = 16 * ((NTC_E - CT0) + c) + (lane >> 2);
-                const int d1 = d0 + 8;
-                out0[d0] = 0.0f; out0[d1] = 0.0f;
-                out1[d0] = 0.0f; out1[d1] = 0.0f;
+                for (int c = 0; c < NTC_E; ++c) {
+                    const int d0 = 16 * ((NTC_E - CT0) + c) + (lane >> 2);
+                    const int d1 = d0 + 8;
+                    out0[d0] = 0.0f; out0[d1] = 0.0f;
+                    out1[d0] = 0.0f; out1[d1] = 0.0f;
+                }
+            } else {
+                // Packed half-D (128 floats) partial buffer; flash_attn_combine_results_half128 places it in CT0 and zeroes the opposite half.
+                float * out0 = dst + ((size_t) (warp * ne02 + headA) * gridDim.y + blockIdx.y) * DH;
+                float * out1 = dst + ((size_t) (warp * ne02 + headB) * gridDim.y + blockIdx.y) * DH;
+#pragma unroll
+                for (int c = 0; c < NTC_E; ++c) {
+                    const float2 f0 = __half22float2(acc_h[g][c].x[0]);
+                    const float2 f1 = __half22float2(acc_h[g][c].x[1]);
+                    const int d0 = 16 * c + (lane >> 2);
+                    const int d1 = d0 + 8;
+                    out0[d0] = f0.x;
+                    out0[d1] = f1.x;
+                    out1[d0] = f0.y;
+                    out1[d1] = f1.y;
+                }
             }
             if (!single && lane < 4) {
 #pragma unroll
@@ -1265,27 +1282,44 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h_f16v_nr(
             const int col1  = col0 + 1;
             const int headA = head0 + g * 8 + col0;
             const int headB = head0 + g * 8 + col1;
-            const float inv0 = single ? (1.0f / kq_sum[r][g][0]) : 1.0f;
-            const float inv1 = single ? (1.0f / kq_sum[r][g][1]) : 1.0f;
-            float * out0 = dst + ((size_t) (qr * ne02 + headA) * gridDim.y + blockIdx.y) * D;
-            float * out1 = dst + ((size_t) (qr * ne02 + headB) * gridDim.y + blockIdx.y) * D;
+            if (single) {
+                const float inv0 = 1.0f / kq_sum[r][g][0];
+                const float inv1 = 1.0f / kq_sum[r][g][1];
+                float * out0 = dst + ((size_t) (qr * ne02 + headA)) * D;
+                float * out1 = dst + ((size_t) (qr * ne02 + headB)) * D;
 #pragma unroll
-            for (int c = 0; c < NTC_E; ++c) {
-                const float2 f0 = __half22float2(acc_h[r][g][c].x[0]);
-                const float2 f1 = __half22float2(acc_h[r][g][c].x[1]);
-                const int d0 = 16 * (CT0 + c) + (lane >> 2);
-                const int d1 = d0 + 8;
-                out0[d0] = f0.x * inv0;
-                out0[d1] = f1.x * inv0;
-                out1[d0] = f0.y * inv1;
-                out1[d1] = f1.y * inv1;
-            }
+                for (int c = 0; c < NTC_E; ++c) {
+                    const float2 f0 = __half22float2(acc_h[r][g][c].x[0]);
+                    const float2 f1 = __half22float2(acc_h[r][g][c].x[1]);
+                    const int d0 = 16 * (CT0 + c) + (lane >> 2);
+                    const int d1 = d0 + 8;
+                    out0[d0] = f0.x * inv0;
+                    out0[d1] = f1.x * inv0;
+                    out1[d0] = f0.y * inv1;
+                    out1[d1] = f1.y * inv1;
+                }
 #pragma unroll
-            for (int c = 0; c < NTC_E; ++c) {
-                const int d0 = 16 * ((NTC_E - CT0) + c) + (lane >> 2);
-                const int d1 = d0 + 8;
-                out0[d0] = 0.0f; out0[d1] = 0.0f;
-                out1[d0] = 0.0f; out1[d1] = 0.0f;
+                for (int c = 0; c < NTC_E; ++c) {
+                    const int d0 = 16 * ((NTC_E - CT0) + c) + (lane >> 2);
+                    const int d1 = d0 + 8;
+                    out0[d0] = 0.0f; out0[d1] = 0.0f;
+                    out1[d0] = 0.0f; out1[d1] = 0.0f;
+                }
+            } else {
+                // Packed half-D (128 floats) partial buffer; flash_attn_combine_results_half128 places it in CT0 and zeroes the opposite half.
+                float * out0 = dst + ((size_t) (qr * ne02 + headA) * gridDim.y + blockIdx.y) * DH;
+                float * out1 = dst + ((size_t) (qr * ne02 + headB) * gridDim.y + blockIdx.y) * DH;
+#pragma unroll
+                for (int c = 0; c < NTC_E; ++c) {
+                    const float2 f0 = __half22float2(acc_h[r][g][c].x[0]);
+                    const float2 f1 = __half22float2(acc_h[r][g][c].x[1]);
+                    const int d0 = 16 * c + (lane >> 2);
+                    const int d1 = d0 + 8;
+                    out0[d0] = f0.x;
+                    out0[d1] = f1.x;
+                    out1[d0] = f0.y;
+                    out1[d1] = f1.y;
+                }
             }
             if (!single && lane < 4) {
 #pragma unroll
@@ -1340,7 +1374,8 @@ static void launch_one_nr(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
         WARP_SIZE, nullptr, nullptr, /*parallel_blocks_override=*/0,
         /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1,
-        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname);
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname,
+        /*tilerot_kernel=*/nullptr, /*half128_parts=*/true);
 }
 
 template <int NT, bool BODY_NOMASK>
@@ -1371,7 +1406,8 @@ static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
         WARP_SIZE, nullptr, nullptr, /*parallel_blocks_override=*/0,
         /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1,
-        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname);
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname,
+        /*tilerot_kernel=*/nullptr, /*half128_parts=*/true);
 }
 
 } // namespace fattn_sj_kvarn_gqa16h_f16v
@@ -1418,6 +1454,9 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_f16v_try(ggml_backend_cuda_context & ctx, g
         return false;
     }
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
+    if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
+        return false;
+    }
     if (!(half < 0 && gqa == 32 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst))) {
         return false;
     }
