@@ -3709,7 +3709,7 @@ int main(int argc, char ** argv) {
                 printf("[llama-amp-quantize] --allow-partial-cal: matching --yaqa-file '%s' by tensor name & shape on partial GGUF\n",
                        yaqa_path.c_str());
             }
-            if ((!ple_path.empty() || yaqa_reader.version() >= amp::AMPYAQ_VERSION) &&
+            if ((!ple_path.empty() || yaqa_reader.version() >= amp::AMPYAQ_VERSION_V4) &&
                 (yaqa_reader.ple_sha256() != ple_sha || yaqa_reader.ple_file_size() != ple_file_size)) {
                 fprintf(stderr, "ERROR: --yaqa-file '%s' has a different external --ple fingerprint (recollect with current --ple)\n",
                         yaqa_path.c_str());
@@ -6160,8 +6160,7 @@ int main(int argc, char ** argv) {
                 if (has_moe_shared_full_a) cov.moe_shared_full_slices += (uint64_t) n_sl;
             } else if (has_diag_a && ai4_v3_supports_row_w(stype)) {
                 cov.diag_rw_eff_slices += (uint64_t) n_sl;
-            } else if (!has_cal_b_for_slice && !amp::amp_is_unaligned_moe_name(tname) && false) {
-                // Updated in v5 commit to check yaqa_reader.tensor_has_b(tname) directly
+            } else if (!has_cal_b_for_slice && !amp::amp_is_unaligned_moe_name(tname) && yaqa_reader.tensor_has_b(tname)) {
                 cov.b_fallback_slices += (uint64_t) n_sl;
             } else {
                 cov.noop_slices += (uint64_t) n_sl;
@@ -6175,7 +6174,7 @@ int main(int argc, char ** argv) {
             if (!yaqa_reader.has_tensor(info.name)) continue;
             const bool is_moe = (info.is_moe_3d || info.ne[2] > 1);
             const bool has_full_a = yaqa_reader.tensor_has_full_a(info.name);
-            const bool has_moe_shared_full_a = false; // bumped to yaqa_reader.tensor_has_moe_shared_full_a in v5 commit
+            const bool has_moe_shared_full_a = yaqa_reader.tensor_has_moe_shared_full_a(info.name);
             const bool has_diag_a = yaqa_reader.tensor_has_diag_a(info.name);
             const bool has_cal_b = have_cal && (cal_reader.find_group_for_tensor(info.name) != UINT32_MAX);
             bool any_elig = false;
@@ -7162,7 +7161,8 @@ int main(int argc, char ** argv) {
         double                       built_row_rho  = -1.0;
     };
     auto yaqa_factor_has_full_a = [](const amp::AmpYaqaFactor & yf) {
-        return yf.E == 1 && !yf.a_is_diag && !yf.a_is_moe_diag && !yf.A_triu_f32.empty();
+        return !yf.a_is_diag && !yf.a_is_moe_diag && !yf.A_triu_f32.empty() &&
+               (yf.E == 1 || yf.a_is_moe_shared_full);
     };
     auto load_yaqa_factor = [&](const std::string & name, int64_t K, int64_t M, int64_t E, amp::AmpYaqaFactor & yf, std::string & err_out) -> bool {
         std::string yerr;
@@ -7835,12 +7835,8 @@ int main(int argc, char ** argv) {
 
             amp::AmpYaqaFactor yf;
             bool have_yf = false;
-            ai4_v3_row_hess_plan yaqa_row_plan;
-            std::vector<double>  yaqa_A_full;
-            const std::vector<double> yaqa_A_raw_norm; // MoE buckets have no full output factor
-            const ai4_v3_row_hess_plan * yaqa_row_ptr = nullptr;
-            double built_row_damp = -1.0;
-            double built_row_rho  = -1.0;
+            YaqaOutputPlan yop_hot, yop_cold;
+            bool b2_yaqa_a_dropped = false;
             if (b2_use_yaqa) {
                 std::string yerr;
                 if (cur_expert_map) return fail_write("--expert-id-map cannot be combined with YAQA factors (they are indexed by local expert): '" + info.name + "'");
@@ -7851,6 +7847,30 @@ int main(int argc, char ** argv) {
                     return fail_write("YAQA factor shape mismatch on B2 '" + info.name + "'");
                 }
                 have_yf = true;
+                if (yaqa_factor_has_full_a(yf)) {
+                    if (has_row_mul && row_mul_b2 && !row_mul_b2->empty()) {
+                        return fail_write("v5 MoE shared full A on '" + info.name + "' cannot be combined with per-expert row_mul folding");
+                    }
+                    const bool hot_needs_yop  = !(bm.m5 && (m5_hot.native  || m5_hot.repack))  && bp.n_hot  > 0 && ai4_v3_is_v3_type(bm.t_hot);
+                    const bool cold_needs_yop = !(bm.m5 && (m5_cold.native || m5_cold.repack)) && bp.n_cold > 0 && ai4_v3_is_v3_type(bm.t_cold);
+                    if (hot_needs_yop) {
+                        if (!amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yop_hot.A_full)) yop_hot.A_full.clear();
+                        if (!build_yaqa_output_plan(info.name + " [hot]", M, bm.t_hot, nullptr, yop_hot, b2_yaqa_a_dropped, yerr)) {
+                            return fail_write("B2 " + yerr);
+                        }
+                    }
+                    if (cold_needs_yop) {
+                        if (hot_needs_yop && bm.t_cold == bm.t_hot) {
+                            yop_cold = yop_hot;
+                            if (yop_hot.row_ptr) yop_cold.row_ptr = &yop_cold.row_plan;
+                        } else {
+                            if (!amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yop_cold.A_full)) yop_cold.A_full.clear();
+                            if (!build_yaqa_output_plan(info.name + " [cold]", M, bm.t_cold, nullptr, yop_cold, b2_yaqa_a_dropped, yerr)) {
+                                return fail_write("B2 " + yerr);
+                            }
+                        }
+                    }
+                }
             }
 
             double b2_sum_sqnr = 0.0, b2_min_cos = 1.0;
@@ -7858,7 +7878,6 @@ int main(int argc, char ** argv) {
             yaqa_marker_clear(b2_shard_p);
             yadrop_marker_clear(b2_shard_p);
             hd_applied_clear(b2_shard_p);
-            bool b2_yaqa_a_dropped = false;
             std::vector<int32_t> b2_hd_applied_ids;
             uint64_t b2_esc = 0, b2_rare = 0;
             size_t b2_max_rung = 0;
@@ -7928,11 +7947,12 @@ int main(int argc, char ** argv) {
                     m5_rows_txt += info.name + '\t' + std::to_string(info.layer_idx) + '\t' + std::to_string(e) + '\t' + (is_cld ? "cold" : "hot") + '\t' +
                                    std::to_string(slot) + '\t' + m5_tier->name + "\t-\t-\t-\t-\t-\t-\n";
                 }
-            if (!prepare_and_encode_slice(
+                YaqaOutputPlan & yop = is_cld ? yop_cold : yop_hot;
+                if (!prepare_and_encode_slice(
                         info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                         etype, edst, ebyt,
                         has_group_h, (is_cld || hess_down_allow_hot), has_col_div, has_row_mul, row_mul_b2,
-                        have_yf, yf, yaqa_A_full, yaqa_A_raw_norm, -1.0, yaqa_row_plan, yaqa_row_ptr, built_row_damp, built_row_rho,
+                        have_yf, yf, yop.A_full, yop.A_raw_norm, yop.rho, yop.row_plan, yop.row_ptr, yop.built_row_damp, yop.built_row_rho,
                         b2_sum_sqnr, b2_min_cos, b2_esc, b2_rare, b2_max_rung, b2_yaqa_a_dropped,
                         b2_need_hd ? &b2_hd_applied_ids : nullptr, serr, &b2_timers)) {
                     return fail_write("B2 " + serr);

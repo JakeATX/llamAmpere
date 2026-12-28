@@ -266,8 +266,9 @@ struct AmpYaqaFactor {
     int64_t            M             = 0;
     int64_t            K             = 0;
     int64_t            E             = 1;
-    bool               a_is_diag     = false; // True when diagonal A (2D M > max_yaqa_m OR 3D MoE [E, M])
-    bool               a_is_moe_diag = false; // True when A_triu_f32 stores [E, M] per-expert diag(H_out)
+    bool               a_is_diag            = false; // True when diagonal A (2D M > max_yaqa_m OR 3D MoE [E, M])
+    bool               a_is_moe_diag        = false; // True when A_triu_f32 stores [E, M] per-expert diag(H_out)
+    bool               a_is_moe_shared_full = false; // True when A_triu_f32 stores shared full triu(A_shared [M,M]) (v5 mode 3)
     double             raw_trace     = 0.0;   // Unnormalized expected per-parameter Fisher trace tr(F_W)/(E*M*K) (0 if legacy v1/v2)
     std::vector<float> A_triu_f32;          // M*(M+1)/2 upper-tri, M diag, or E*M MoE diag (unit mean)
     std::vector<float> B_triu_f32;          // K*(K+1)/2 upper-tri (empty if using .ampcal B)
@@ -284,6 +285,16 @@ inline bool amp_is_moe_aligned_output_name(const std::string & name) {
            name.find("ffn_down_exp.") != std::string::npos ||
            name.find(".down_exps.")   != std::string::npos ||
            name.find(".w2_exps.")     != std::string::npos;
+}
+
+// True when a 3D MoE aligned-output tensor (e.g. ffn_down_exps) should collect a single shared full [M, M]
+// output curvature matrix (v5 mode 3). Kill switch: AMP_YAQA_MOE_SHARED_A=0.
+inline bool amp_moe_use_shared_full_a(const std::string & name, int64_t M, int64_t eff_max_yaqa_m) {
+    static const bool enabled = [] {
+        const char * v = getenv("AMP_YAQA_MOE_SHARED_A");
+        return !(v && v[0] == '0');
+    }();
+    return enabled && amp_is_moe_aligned_output_name(name) && M > 0 && M <= eff_max_yaqa_m;
 }
 
 enum AmpYaqaTarget : uint32_t {
@@ -378,9 +389,10 @@ std::string       amp_yaqa_collect_tag(const AmpYaqaCollectCfg & cfg);
 struct AmpYaqaSummary {
     bool        ok              = false;
     uint32_t    n_tensors       = 0;
-    uint32_t    n_full_a        = 0;
-    uint32_t    n_diag_a        = 0;
-    uint32_t    n_moe_diag_a    = 0;
+    uint32_t    n_full_a            = 0;
+    uint32_t    n_moe_shared_full_a = 0;
+    uint32_t    n_diag_a            = 0;
+    uint32_t    n_moe_diag_a        = 0;
     uint32_t    n_zero_grad     = 0;
     uint64_t    n_spike_clamped = 0;
     double      max_spike_ratio = 1.0;
@@ -529,6 +541,20 @@ void amp_yaqa_finalize_moe_diag_rows(
         std::vector<float> * expert_freq_out = nullptr,
         const std::vector<uint64_t> * freq_hits_override = nullptr);
 
+// Finalize v5 MoE shared full [M, M] output curvature matrix (symmetrize + unit mean diagonal)
+// alongside empirical-Bayes shrunk per-expert trace and normalized routing hit frequency.
+bool amp_yaqa_finalize_moe_shared_full_a(
+        int64_t E,
+        int64_t M,
+        std::vector<double> & A_acc_io,
+        const std::vector<double> & expert_trace_acc,
+        const std::vector<uint64_t> & expert_hits,
+        double prior_weight,
+        int32_t hits_per_event,
+        std::vector<float> * expert_trace_out = nullptr,
+        std::vector<float> * expert_freq_out = nullptr,
+        const std::vector<uint64_t> * freq_hits_override = nullptr);
+
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts);
 
 // Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
@@ -543,7 +569,8 @@ std::string amp_compute_yaqa_cache_hex(
 static constexpr uint32_t AMPYAQ_VERSION_V1 = 1u;
 static constexpr uint32_t AMPYAQ_VERSION_V2 = 2u; // v2 adds int64_t E + a_is_diag mode 2 ([E, M] MoE diag H_out)
 static constexpr uint32_t AMPYAQ_VERSION_V3 = 3u; // v3 adds TOC raw_trace + MoE [E] expert_trace & [E] expert_freq
-static constexpr uint32_t AMPYAQ_VERSION    = 4u; // v4 appends combined external PLE SHA-256 + byte size to TOC
+static constexpr uint32_t AMPYAQ_VERSION_V4 = 4u; // v4 appends combined external PLE SHA-256 + byte size to TOC
+static constexpr uint32_t AMPYAQ_VERSION    = 5u; // v5 adds a_is_diag mode 3 (MoE shared full triu(A_shared [M,M]) + [E] trace/freq)
 
 class AmpYaqaReader {
 public:
@@ -563,6 +590,8 @@ public:
     bool tensor_has_full_a(const std::string & name) const;
     bool tensor_has_diag_a(const std::string & name) const;
     bool tensor_has_moe_diag_a(const std::string & name) const;
+    bool tensor_has_moe_shared_full_a(const std::string & name) const;
+    bool tensor_has_b(const std::string & name) const;
     int64_t tensor_n_experts(const std::string & name) const;
     double tensor_raw_trace(const std::string & name) const;
     std::vector<std::string> tensor_names() const;
@@ -574,7 +603,8 @@ private:
         int64_t                 M         = 0;
         int64_t                 K         = 0;
         int64_t                 E         = 1;
-        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M]
+        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M], 3=3D MoE shared full [M,M]+meta
+        bool                    has_b     = false;
         double                  raw_trace = 0.0;
         uint64_t                file_off  = 0;
         uint64_t                byte_size = 0;

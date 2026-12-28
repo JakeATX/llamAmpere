@@ -4378,7 +4378,7 @@ static bool write_test_ampyaqa_file(
     std::vector<Entry> toc;
     for (const auto & f : factors) {
         std::vector<float> payload = f.A_triu_f32;
-        if (version >= 3u && f.a_is_moe_diag) {
+        if (version >= 3u && (f.a_is_moe_diag || f.a_is_moe_shared_full)) {
             for (int64_t ex = 0; ex < f.E; ++ex) {
                 payload.push_back((size_t) ex < f.expert_trace_f32.size() ? f.expert_trace_f32[(size_t) ex] : 1.0f);
             }
@@ -4396,7 +4396,7 @@ static bool write_test_ampyaqa_file(
         e.M         = f.M;
         e.K         = f.K;
         e.E         = f.E;
-        e.a_is_diag = f.a_is_moe_diag ? 2u : (f.a_is_diag ? 1u : 0u);
+        e.a_is_diag = f.a_is_moe_shared_full ? 3u : (f.a_is_moe_diag ? 2u : (f.a_is_diag ? 1u : 0u));
         e.raw_trace = f.raw_trace;
         e.off       = cursor;
         e.size      = (uint64_t) payload.size() * sizeof(float);
@@ -4425,6 +4425,12 @@ static bool write_test_ampyaqa_file(
         push_b(&e.off, 8);
         push_b(&e.size, 8);
         push_b(e.sha.data(), 32);
+    }
+    if (version >= 4u) {
+        uint64_t ple_sz = 0u;
+        uint8_t ple_sha[32] = {};
+        push_b(&ple_sz, 8);
+        push_b(ple_sha, 32);
     }
     const uint64_t toc_off = cursor;
     ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
@@ -5138,6 +5144,340 @@ static void test_yaqa_v2_moe_diag_and_kld_diag_cli(const std::string & self_exe)
     }
 
     printf("  [PASS] test_yaqa_v2_moe_diag_and_kld_diag_cli (2-draw Fisher + MoE diag .ampyaqa v2 + fold + trim1/flip_p90 + CLI)\n");
+}
+
+static int run_cmd_capture_output(const std::string & cmd, std::string & out_text) {
+    out_text.clear();
+    FILE * pipe = popen((cmd + " 2>&1").c_str(), "r");
+    if (!pipe) return -1;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), pipe) != nullptr) {
+        out_text += buf;
+    }
+    const int st = pclose(pipe);
+#if defined(_WIN32)
+    return st;
+#else
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
+}
+
+static void test_yaqa_v5_moe_shared_full_a_roundtrip() {
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_yaqa_v5_shared_full_a";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    // 1. Verify amp_yaqa_finalize_moe_shared_full_a against explicit naive weighted outer-product sum
+    const int64_t E = 4, M = 64, K = 128;
+    std::mt19937 rng(20261228u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<double> A_acc((size_t) M * (size_t) M, 0.0);
+    std::vector<double> A_ref((size_t) M * (size_t) M, 0.0);
+    std::vector<double> ex_tr_acc((size_t) E, 0.0);
+    std::vector<uint64_t> ex_hits((size_t) E, 0u);
+    for (int64_t e = 0; e < E; ++e) {
+        const int64_t ns = 20 + e * 15;
+        for (int64_t s = 0; s < ns; ++s) {
+            const double w = 0.5 + 0.1 * (double) ((s + e) % 7);
+            std::vector<double> g((size_t) M);
+            double g2 = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                const double gr = (double) nd(rng) * (1.0 + 0.015 * (double) r) + 0.2 * (double) nd(rng) * ((r > 0) ? 1.0 : 0.0);
+                g[(size_t) r] = gr;
+                g2 += gr * gr;
+            }
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t c = 0; c < M; ++c) {
+                    const double contrib = w * g[(size_t) r] * g[(size_t) c];
+                    A_acc[(size_t) r * (size_t) M + (size_t) c] += contrib;
+                    A_ref[(size_t) r * (size_t) M + (size_t) c] += contrib;
+                }
+            }
+            ex_tr_acc[(size_t) e] += w * g2;
+            ex_hits[(size_t) e]   += 1u;
+        }
+    }
+    double ref_mean_d = 0.0;
+    for (int64_t r = 0; r < M; ++r) ref_mean_d += A_ref[(size_t) r * (size_t) M + (size_t) r];
+    ref_mean_d /= (double) M;
+    for (double & v : A_ref) v /= ref_mean_d;
+
+    std::vector<float> ex_tr, ex_freq;
+    AMP_CHECK(amp::amp_yaqa_finalize_moe_shared_full_a(E, M, A_acc, ex_tr_acc, ex_hits, 64.0, 2, &ex_tr, &ex_freq, nullptr),
+              "v5 finalize_moe_shared_full_a succeeds");
+    double diag_sum = 0.0, max_asym = 0.0, fro_diff2 = 0.0, fro_ref2 = 0.0, off_diag2 = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        diag_sum += A_acc[(size_t) r * (size_t) M + (size_t) r];
+        for (int64_t c = 0; c < M; ++c) {
+            const double a = A_acc[(size_t) r * (size_t) M + (size_t) c];
+            const double b = A_acc[(size_t) c * (size_t) M + (size_t) r];
+            const double rf = A_ref[(size_t) r * (size_t) M + (size_t) c];
+            max_asym = std::max(max_asym, std::fabs(a - b));
+            fro_diff2 += (a - rf) * (a - rf);
+            fro_ref2  += rf * rf;
+            if (r != c) off_diag2 += a * a;
+        }
+    }
+    AMP_CHECK(std::fabs(diag_sum / (double) M - 1.0) < 1e-12, "v5 A_shared has mean(diag) == 1.0");
+    AMP_CHECK(max_asym < 1e-12, "v5 A_shared is strictly symmetric");
+    AMP_CHECK(std::sqrt(fro_diff2 / std::max(fro_ref2, 1e-30)) < 1e-12, "v5 A_shared matches naive reference exactly");
+    AMP_CHECK(std::sqrt(off_diag2 / std::max(fro_ref2, 1e-30)) > 0.05, "v5 A_shared captures genuine off-diagonal curvature");
+
+    // 2. Roundtrip through .ampyaqa v5 (a_is_diag = 3u)
+    amp::AmpYaqaFactor fv5;
+    fv5.tensor_name = "blk.0.ffn_down_exps.weight";
+    fv5.M = M; fv5.K = K; fv5.E = E;
+    fv5.a_is_moe_shared_full = true;
+    fv5.raw_trace = 0.25;
+    fv5.A_triu_f32.reserve((size_t) M * (size_t) (M + 1) / 2u);
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = r; c < M; ++c) {
+            fv5.A_triu_f32.push_back((float) A_acc[(size_t) r * (size_t) M + (size_t) c]);
+        }
+    }
+    fv5.expert_trace_f32 = ex_tr;
+    fv5.expert_freq_f32  = ex_freq;
+
+    std::array<uint8_t, 32> msha{}; msha[0] = 0x5A;
+    const fs::path v5_path = tmp_dir / "v5.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(v5_path, msha, 1024ULL, { fv5 }, 5u), "write v5 .ampyaqa");
+
+    amp::AmpYaqaReader yr5;
+    std::string err;
+    AMP_CHECK(yr5.open(v5_path.string(), &err) && yr5.version() == 5u, "open v5 .ampyaqa");
+    AMP_CHECK(yr5.tensor_has_full_a(fv5.tensor_name), "v5 mode 3 reports tensor_has_full_a == true");
+    AMP_CHECK(yr5.tensor_has_moe_shared_full_a(fv5.tensor_name), "v5 mode 3 reports tensor_has_moe_shared_full_a == true");
+    AMP_CHECK(!yr5.tensor_has_diag_a(fv5.tensor_name), "v5 mode 3 reports tensor_has_diag_a == false");
+    AMP_CHECK(!yr5.tensor_has_b(fv5.tensor_name), "v5 A-only reports tensor_has_b == false");
+
+    amp::AmpYaqaFactor rf;
+    AMP_CHECK(yr5.load_factor(fv5.tensor_name, rf, &err), "load v5 factor");
+    AMP_CHECK(rf.a_is_moe_shared_full && !rf.a_is_diag && !rf.a_is_moe_diag && rf.E == E, "v5 factor flags match");
+    std::vector<double> unpacked;
+    AMP_CHECK(amp::AmpCalReader::unpack_triu_to_f64(rf.A_triu_f32.data(), M, unpacked), "unpack v5 A_shared");
+    double rt_diff2 = 0.0;
+    for (size_t i = 0; i < unpacked.size(); ++i) {
+        const double d = unpacked[i] - A_ref[i];
+        rt_diff2 += d * d;
+    }
+    AMP_CHECK(std::sqrt(rt_diff2 / std::max(fro_ref2, 1e-30)) < 1e-5, "v5 roundtrip relative Frobenius error < 1e-5");
+    AMP_CHECK(rf.expert_trace_f32.size() == (size_t) E && rf.expert_freq_f32.size() == (size_t) E, "v5 preserves expert_trace & expert_freq");
+    for (int64_t e = 0; e < E; ++e) {
+        AMP_CHECK(std::fabs(rf.expert_trace_f32[(size_t) e] - ex_tr[(size_t) e]) < 1e-6f, "v5 expert_trace exact");
+        AMP_CHECK(std::fabs(rf.expert_freq_f32[(size_t) e] - ex_freq[(size_t) e]) < 1e-6f, "v5 expert_freq exact");
+    }
+
+    // 3. Backward compatibility: v4 opens cleanly with mode 2, and rejects mode 3!
+    amp::AmpYaqaFactor fv4;
+    fv4.tensor_name = "blk.0.ffn_down_exps.weight";
+    fv4.M = M; fv4.K = K; fv4.E = E;
+    fv4.a_is_diag = true; fv4.a_is_moe_diag = true;
+    fv4.A_triu_f32.assign((size_t) (E * M), 1.0f);
+    fv4.expert_trace_f32.assign((size_t) E, 1.0f);
+    fv4.expert_freq_f32.assign((size_t) E, 1.0f / (float) E);
+    const fs::path v4_ok = tmp_dir / "v4_ok.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(v4_ok, msha, 1024ULL, { fv4 }, 4u), "write v4 .ampyaqa");
+    amp::AmpYaqaReader yr4;
+    AMP_CHECK(yr4.open(v4_ok.string(), &err) && yr4.version() == 4u && yr4.tensor_has_moe_diag_a(fv4.tensor_name),
+              "v4 .ampyaqa remains backward compatible");
+
+    const fs::path v4_bad = tmp_dir / "v4_bad_mode3.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(v4_bad, msha, 1024ULL, { fv5 }, 4u), "write invalid v4 mode-3 .ampyaqa");
+    amp::AmpYaqaReader yr4_bad;
+    AMP_CHECK(!yr4_bad.open(v4_bad.string(), &err), "v4 reader strictly rejects a_is_diag == 3u");
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_yaqa_v5_moe_shared_full_a_roundtrip (mode 3 roundtrip + exact naive ref + v4 compat/rejection)\n");
+}
+
+static void build_tiny_yaqa_guard_gguf(const fs::path & path, bool include_2d_attn_k = false) {
+    struct ggml_init_params p = { 32u * 1024u * 1024u, nullptr, false };
+    struct ggml_context * ctx = ggml_init(p);
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    const int64_t K = 256, M = 64, E = 2;
+    ggml_tensor * t_dn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, M, E);
+    ggml_set_name(t_dn, "blk.0.ffn_down_exps.weight");
+    float * dp = reinterpret_cast<float *>(t_dn->data);
+    for (int64_t i = 0; i < K * M * E; ++i) dp[i] = nd(rng);
+
+    struct gguf_context * gf = gguf_init_empty();
+    gguf_set_val_str(gf, "general.architecture", "llama");
+    gguf_set_val_u32(gf, "llama.block_count", 1u);
+    gguf_set_val_u32(gf, "llama.expert_count", (uint32_t) E);
+    gguf_set_val_u32(gf, "llama.embedding_length", (uint32_t) M);
+    gguf_set_val_u32(gf, "llama.feed_forward_length", (uint32_t) K);
+    gguf_add_tensor(gf, t_dn);
+
+    if (include_2d_attn_k) {
+        ggml_tensor * t_ak = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 32);
+        ggml_set_name(t_ak, "blk.0.attn_k.weight");
+        float * kp = reinterpret_cast<float *>(t_ak->data);
+        for (int64_t i = 0; i < 256 * 32; ++i) kp[i] = nd(rng);
+        gguf_add_tensor(gf, t_ak);
+    }
+
+    gguf_write_to_file(gf, path.string().c_str(), false);
+    gguf_free(gf);
+    ggml_free(ctx);
+}
+
+static void test_yaqa_noop_startup_guard_cli(const std::string & self_exe) {
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    const fs::path qexe = bin_dir / "llama-amp-quantize";
+    if (!fs::exists(qexe)) {
+        printf("  [SKIP] test_yaqa_noop_startup_guard_cli (llama-amp-quantize not built next to test)\n");
+        return;
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_yaqa_noop_guard_cli";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const fs::path gguf_moe = tmp_dir / "mini_moe.gguf";
+    build_tiny_yaqa_guard_gguf(gguf_moe, false);
+    std::array<uint8_t, 32> msha{}; uint64_t msz = 0;
+    AMP_CHECK(amp::fingerprint_file_sha256(gguf_moe.string(), msha, msz), "fingerprint mini_moe.gguf");
+
+    const fs::path plan_aif25 = tmp_dir / "plan_aif25.tsv";
+    { std::ofstream pf(plan_aif25); pf << "blk.0.ffn_down_exps.weight\taif25_v3\n"; }
+
+    // v4 MoE diag-A factor
+    amp::AmpYaqaFactor fv4;
+    fv4.tensor_name = "blk.0.ffn_down_exps.weight";
+    fv4.M = 64; fv4.K = 256; fv4.E = 2;
+    fv4.a_is_diag = true; fv4.a_is_moe_diag = true;
+    fv4.A_triu_f32.assign(2u * 64u, 1.0f);
+    fv4.expert_trace_f32 = { 1.0f, 1.0f };
+    fv4.expert_freq_f32  = { 0.5f, 0.5f };
+    const fs::path yv4 = tmp_dir / "v4.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(yv4, msha, msz, { fv4 }, 4u), "write v4 guard .ampyaqa");
+
+    // Case 1: abort exit 2 on >5% silent no-op
+    std::string out1;
+    const std::string cmd1 = "\"" + qexe.string() + "\" --model \"" + gguf_moe.string() + "\" --output \"" + (tmp_dir / "o1.gguf").string() +
+                             "\" --plan-file \"" + plan_aif25.string() + "\" --yaqa-file \"" + yv4.string() +
+                             "\" --dry-run --cpu-only --no-cal";
+    const int rc1 = run_cmd_capture_output(cmd1, out1);
+    AMP_CHECK(rc1 == 2, "guard Case 1 exits 2 on 100% silent no-op (got " + std::to_string(rc1) + ")");
+    AMP_CHECK(out1.find("silent no-op") != std::string::npos && out1.find("100.0%") != std::string::npos,
+              "guard Case 1 reports silent no-op 100.0%");
+
+    // Case 2: --allow-yaqa-noop overrides and marks non-release
+    std::string out2;
+    const int rc2 = run_cmd_capture_output(cmd1 + " --allow-yaqa-noop", out2);
+    AMP_CHECK(rc2 == 0, "guard Case 2 exits 0 with --allow-yaqa-noop");
+    AMP_CHECK(out2.find("WARNING") != std::string::npos && out2.find("non-release") != std::string::npos,
+              "guard Case 2 prints WARNING and non-release");
+
+    // Case 3: v5 MoE shared full A passes with silent_noop=0
+    amp::AmpYaqaFactor fv5;
+    fv5.tensor_name = "blk.0.ffn_down_exps.weight";
+    fv5.M = 64; fv5.K = 256; fv5.E = 2;
+    fv5.a_is_moe_shared_full = true;
+    fv5.A_triu_f32.reserve(64u * 65u / 2u);
+    for (int r = 0; r < 64; ++r)
+        for (int c = r; c < 64; ++c)
+            fv5.A_triu_f32.push_back(r == c ? 1.0f : 0.0f);
+    fv5.expert_trace_f32 = { 1.0f, 1.0f };
+    fv5.expert_freq_f32  = { 0.5f, 0.5f };
+    const fs::path yv5 = tmp_dir / "v5.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(yv5, msha, msz, { fv5 }, 5u), "write v5 guard .ampyaqa");
+
+    std::string out3;
+    const std::string cmd3 = "\"" + qexe.string() + "\" --model \"" + gguf_moe.string() + "\" --output \"" + (tmp_dir / "o3.gguf").string() +
+                             "\" --plan-file \"" + plan_aif25.string() + "\" --yaqa-file \"" + yv5.string() +
+                             "\" --dry-run --cpu-only --no-cal";
+    const int rc3 = run_cmd_capture_output(cmd3, out3);
+    AMP_CHECK(rc3 == 0, "guard Case 3 exits 0 with v5 shared full A");
+    AMP_CHECK(out3.find("moe_shared_A=2") != std::string::npos && out3.find("silent_noop=0 (0.0%)") != std::string::npos,
+              "guard Case 3 reports moe_shared_A=2 and silent_noop=0 (0.0%)");
+
+    // Case 4: shared-scale AITk with 2D diag_a passes with diag_row_w > 0
+    const fs::path gguf_2d = tmp_dir / "mini_2d.gguf";
+    build_tiny_yaqa_guard_gguf(gguf_2d, true);
+    std::array<uint8_t, 32> sha2d{}; uint64_t sz2d = 0;
+    AMP_CHECK(amp::fingerprint_file_sha256(gguf_2d.string(), sha2d, sz2d), "fingerprint mini_2d.gguf");
+    const fs::path plan_aitk = tmp_dir / "plan_aitk.tsv";
+    { std::ofstream pf(plan_aitk); pf << "blk.0.attn_k.weight\tait4_u2\n"; }
+    amp::AmpYaqaFactor f2d;
+    f2d.tensor_name = "blk.0.attn_k.weight";
+    f2d.M = 32; f2d.K = 256; f2d.E = 1;
+    f2d.a_is_diag = true;
+    f2d.A_triu_f32.assign(32u, 1.0f);
+    const fs::path y2d = tmp_dir / "v4_2d.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(y2d, sha2d, sz2d, { f2d }, 4u), "write 2d diag_a .ampyaqa");
+
+    std::string out4;
+    const std::string cmd4 = "\"" + qexe.string() + "\" --model \"" + gguf_2d.string() + "\" --output \"" + (tmp_dir / "o4.gguf").string() +
+                             "\" --plan-file \"" + plan_aitk.string() + "\" --yaqa-file \"" + y2d.string() +
+                             "\" --dry-run --cpu-only --no-cal";
+    const int rc4 = run_cmd_capture_output(cmd4, out4);
+    AMP_CHECK(rc4 == 0, "guard Case 4 exits 0 for shared-scale AITk diag_a");
+    AMP_CHECK(out4.find("diag_row_w=1") != std::string::npos && out4.find("silent_noop=0 (0.0%)") != std::string::npos,
+              "guard Case 4 reports diag_row_w=1 and silent_noop=0 (0.0%)");
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_yaqa_noop_startup_guard_cli (abort exit 2, --allow-yaqa-noop override, v5 shared full A, AITk diag_row_w)\n");
+}
+
+static void test_yaqa_header_fallback_count_backpatch(const std::string & self_exe) {
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    const fs::path qexe = bin_dir / "llama-amp-quantize";
+    if (!fs::exists(qexe)) {
+        printf("  [SKIP] test_yaqa_header_fallback_count_backpatch (llama-amp-quantize not built next to test)\n");
+        return;
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_yaqa_hdr_fb_cnt";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const fs::path gguf_in = tmp_dir / "mini.gguf";
+    const fs::path gguf_out = tmp_dir / "out.gguf";
+    build_tiny_yaqa_guard_gguf(gguf_in, false);
+    std::array<uint8_t, 32> msha{}; uint64_t msz = 0;
+    AMP_CHECK(amp::fingerprint_file_sha256(gguf_in.string(), msha, msz), "fingerprint mini.gguf");
+
+    const fs::path plan_p = tmp_dir / "plan.tsv";
+    { std::ofstream pf(plan_p); pf << "blk.0.ffn_down_exps.weight\taif25_v3\n"; }
+
+    amp::AmpYaqaFactor fv4;
+    fv4.tensor_name = "blk.0.ffn_down_exps.weight";
+    fv4.M = 64; fv4.K = 256; fv4.E = 2;
+    fv4.a_is_diag = true; fv4.a_is_moe_diag = true;
+    fv4.A_triu_f32.assign(2u * 64u, 1.0f);
+    fv4.expert_trace_f32 = { 1.0f, 1.0f };
+    fv4.expert_freq_f32  = { 0.5f, 0.5f };
+    const fs::path yv4 = tmp_dir / "v4.ampyaqa";
+    AMP_CHECK(write_test_ampyaqa_file(yv4, msha, msz, { fv4 }, 4u), "write v4 .ampyaqa");
+
+    std::string out;
+    const std::string cmd = "\"" + qexe.string() + "\" --model \"" + gguf_in.string() + "\" --output \"" + gguf_out.string() +
+                            "\" --plan-file \"" + plan_p.string() + "\" --yaqa-file \"" + yv4.string() +
+                            "\" --allow-yaqa-noop --allow-unweighted --draft-encode --no-polish --no-verify --cpu-only --no-cal --work-dir \"" +
+                            (tmp_dir / "work").string() + "\"";
+    const int rc = run_cmd_capture_output(cmd, out);
+    AMP_CHECK(rc == 0, "fallback_count backpatch encode exits 0 (rc=" + std::to_string(rc) + ")");
+
+    struct gguf_init_params gp = { true, nullptr };
+    struct gguf_context * gf = gguf_init_from_file(gguf_out.string().c_str(), gp);
+    AMP_CHECK(gf != nullptr, "open out.gguf metadata");
+    const int64_t fk = gguf_find_key(gf, amp::AMP_PROV_FALLBACK_COUNT);
+    const int64_t rk = gguf_find_key(gf, amp::AMP_PROV_RELEASE);
+    AMP_CHECK(fk >= 0 && rk >= 0, "fallback_count and release_eligible keys exist");
+    const uint32_t fb_val = gguf_get_val_u32(gf, fk);
+    const uint32_t rel_val = gguf_get_val_u32(gf, rk);
+    AMP_CHECK(fb_val >= 1u, "output GGUF fallback_count reflects --allow-yaqa-noop (got " + std::to_string(fb_val) + ")");
+    AMP_CHECK(rel_val == 0u, "output GGUF release_eligible == 0 when fallback_count > 0");
+    gguf_free(gf);
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_yaqa_header_fallback_count_backpatch (amp.encode.fallback_count >= 1 & release_eligible == 0)\n");
 }
 
 static void test_tape_strided_moe_and_op_adjoint_fd(bool cpu_only) {
@@ -15734,6 +16074,9 @@ int main(int argc, char ** argv) {
             test_ampcal_roundtrip_and_moe_shrinkage();
             test_fold_invariance_on_gguf();
             test_yaqa_v2_moe_diag_and_kld_diag_cli(argv[0]);
+            test_yaqa_v5_moe_shared_full_a_roundtrip();
+            test_yaqa_noop_startup_guard_cli(argv[0]);
+            test_yaqa_header_fallback_count_backpatch(argv[0]);
             return g_failures == 0 ? 0 : 1;
         }
         if (std::string(only) == "global") {
@@ -15920,6 +16263,9 @@ int main(int argc, char ** argv) {
     test_agentic_task_retention_upgrades();
     test_protect_early_moe_decoupling();
     test_yaqa_v2_moe_diag_and_kld_diag_cli(argv[0]);
+    test_yaqa_v5_moe_shared_full_a_roundtrip();
+    test_yaqa_noop_startup_guard_cli(argv[0]);
+    test_yaqa_header_fallback_count_backpatch(argv[0]);
     test_tape_strided_moe_and_op_adjoint_fd(cpu_only);
     test_v10_sprint1_alloc_corpus_and_kld_cli(argv[0]);
     test_cuda_polish_kernels_vs_cpu(cpu_only);

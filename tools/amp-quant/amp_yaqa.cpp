@@ -5575,6 +5575,91 @@ void amp_yaqa_finalize_moe_diag_rows(
     }
 }
 
+bool amp_yaqa_finalize_moe_shared_full_a(
+        int64_t E,
+        int64_t M,
+        std::vector<double> & A_acc_io,
+        const std::vector<double> & expert_trace_acc,
+        const std::vector<uint64_t> & expert_hits,
+        double prior_weight,
+        int32_t hits_per_event,
+        std::vector<float> * expert_trace_out,
+        std::vector<float> * expert_freq_out,
+        const std::vector<uint64_t> * freq_hits_override) {
+    if (E <= 0 || M <= 0 || A_acc_io.size() != (size_t) M * (size_t) M) {
+        if (expert_trace_out) expert_trace_out->clear();
+        if (expert_freq_out)  expert_freq_out->clear();
+        return false;
+    }
+    if (expert_trace_out) expert_trace_out->assign((size_t) E, 1.0f);
+    if (expert_freq_out)  expert_freq_out->assign((size_t) E, 1.0f / (float) E);
+
+    double tr = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double d = A_acc_io[(size_t) r * (size_t) M + (size_t) r];
+        if (!std::isfinite(d)) return false;
+        tr += std::max(0.0, d);
+    }
+    const double mean_d = tr / (double) M;
+    if (!(mean_d > 1e-30) || !std::isfinite(mean_d)) return false;
+    const double inv = 1.0 / mean_d;
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = r; c < M; ++c) {
+            const double a_rc = A_acc_io[(size_t) r * (size_t) M + (size_t) c];
+            const double a_cr = A_acc_io[(size_t) c * (size_t) M + (size_t) r];
+            if (!std::isfinite(a_rc) || !std::isfinite(a_cr)) return false;
+            const double v = 0.5 * (a_rc + a_cr) * inv;
+            A_acc_io[(size_t) r * (size_t) M + (size_t) c] = v;
+            A_acc_io[(size_t) c * (size_t) M + (size_t) r] = v;
+        }
+        if (A_acc_io[(size_t) r * (size_t) M + (size_t) r] < 0.0) {
+            A_acc_io[(size_t) r * (size_t) M + (size_t) r] = 0.0;
+        }
+    }
+
+    const double draws_div = (double) std::max<int32_t>(1, hits_per_event);
+    const double tau = std::max(0.0, prior_weight);
+    const std::vector<uint64_t> & freq_src = freq_hits_override ? *freq_hits_override : expert_hits;
+    uint64_t total_valid_hits   = 0;
+    uint64_t total_routing_hits = 0;
+    double global_trace_num = 0.0;
+    std::vector<double> ex_raw_trace((size_t) E, 0.0);
+    std::vector<uint8_t> valid_ex((size_t) E, 0u);
+    for (int64_t ex = 0; ex < E; ++ex) {
+        const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
+        total_routing_hits += fcnt;
+        const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
+        const double tsum   = ((size_t) ex < expert_trace_acc.size()) ? expert_trace_acc[(size_t) ex] : 0.0;
+        if (hcnt == 0u || !std::isfinite(tsum) || !(tsum > 0.0)) continue;
+        valid_ex[(size_t) ex] = 1u;
+        total_valid_hits += hcnt;
+        ex_raw_trace[(size_t) ex] = tsum / ((double) M * (double) hcnt);
+        global_trace_num += tsum / (double) M;
+    }
+    const double mean_trace = (total_valid_hits > 0u && global_trace_num > 0.0)
+        ? (global_trace_num / (double) total_valid_hits)
+        : 1.0;
+    const double inv_mean_trace = (mean_trace > 1e-30 && std::isfinite(mean_trace)) ? (1.0 / mean_trace) : 1.0;
+    for (int64_t ex = 0; ex < E; ++ex) {
+        const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
+        const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
+        const double n_eff  = (double) hcnt / draws_div;
+        const double alpha  = (!valid_ex[(size_t) ex]) ? 0.0
+                            : ((tau > 0.0) ? (n_eff / (n_eff + tau)) : 1.0);
+        if (expert_trace_out) {
+            const double rel_tr = valid_ex[(size_t) ex] ? (ex_raw_trace[(size_t) ex] * inv_mean_trace) : 1.0;
+            const double st = alpha * rel_tr + (1.0 - alpha) * 1.0;
+            (*expert_trace_out)[(size_t) ex] = (std::isfinite(st) && st > 0.0) ? (float) st : 1.0f;
+        }
+        if (expert_freq_out) {
+            (*expert_freq_out)[(size_t) ex] = (total_routing_hits > 0u)
+                ? (float) ((double) fcnt / (double) total_routing_hits)
+                : (1.0f / (float) E);
+        }
+    }
+    return true;
+}
+
 AmpYaqaReader::~AmpYaqaReader() { close(); }
 void AmpYaqaReader::close() {
     version_ = 0;
@@ -5662,8 +5747,9 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
             return false;
         }
         if (e.M <= 0 || e.K <= 0 || e.M > AMPCAL_MAX_K || e.K > AMPCAL_MAX_K ||
-            e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 2u ||
+            e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 3u ||
             (hdr.version == AMPYAQ_VERSION_V1 && e.a_is_diag > 1u) ||
+            (hdr.version < AMPYAQ_VERSION && e.a_is_diag > 2u) ||
             (e.a_is_diag == 0u && e.E != 1) ||
             !std::isfinite(e.raw_trace) || e.raw_trace < 0.0 ||
             e.file_off < sizeof(YaqaFileHdr) || e.byte_size > file_size_ ||
@@ -5671,10 +5757,18 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
             e.file_off + e.byte_size > hdr.toc_off) {
             return false;
         }
+        const size_t n_a_e = (e.a_is_diag == 3u)
+            ? ((size_t) e.M * (size_t) (e.M + 1) / 2u)
+            : ((e.a_is_diag == 2u)
+                ? ((size_t) e.E * (size_t) e.M)
+                : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
+        const size_t n_meta_e = (hdr.version >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
+        const uint64_t a_bytes_e = (uint64_t) (n_a_e + n_meta_e) * sizeof(float);
+        e.has_b = (e.byte_size > a_bytes_e);
         if (!name_to_idx_.emplace(e.name, toc_.size()).second) return false;
         toc_.push_back(std::move(e));
     }
-    if (hdr.version >= AMPYAQ_VERSION) {
+    if (hdr.version >= AMPYAQ_VERSION_V4) {
         if (!rd(&ple_file_size_, 8) || !rd(ple_sha256_.data(), 32)) return false;
     } else {
         ple_file_size_ = 0;
@@ -5697,19 +5791,31 @@ bool AmpYaqaReader::has_tensor(const std::string & name) const {
 bool AmpYaqaReader::tensor_has_full_a(const std::string & name) const {
     auto it = name_to_idx_.find(name);
     if (it == name_to_idx_.end()) return false;
-    return toc_[it->second].a_is_diag == 0u;
+    return toc_[it->second].a_is_diag == 0u || toc_[it->second].a_is_diag == 3u;
 }
 
 bool AmpYaqaReader::tensor_has_diag_a(const std::string & name) const {
     auto it = name_to_idx_.find(name);
     if (it == name_to_idx_.end()) return false;
-    return toc_[it->second].a_is_diag != 0u;
+    return toc_[it->second].a_is_diag == 1u || toc_[it->second].a_is_diag == 2u;
 }
 
 bool AmpYaqaReader::tensor_has_moe_diag_a(const std::string & name) const {
     auto it = name_to_idx_.find(name);
     if (it == name_to_idx_.end()) return false;
     return toc_[it->second].a_is_diag == 2u;
+}
+
+bool AmpYaqaReader::tensor_has_moe_shared_full_a(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].a_is_diag == 3u;
+}
+
+bool AmpYaqaReader::tensor_has_b(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].has_b;
 }
 
 int64_t AmpYaqaReader::tensor_n_experts(const std::string & name) const {
@@ -5756,10 +5862,12 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         return false;
     }
 
-    const size_t n_a = (e.a_is_diag == 2u)
-        ? ((size_t) e.E * (size_t) e.M)
-        : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u));
-    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && e.a_is_diag == 2u) ? (2u * (size_t) e.E) : 0u;
+    const size_t n_a = (e.a_is_diag == 3u)
+        ? ((size_t) e.M * (size_t) (e.M + 1) / 2u)
+        : ((e.a_is_diag == 2u)
+            ? ((size_t) e.E * (size_t) e.M)
+            : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
+    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
     const size_t n_a_tot = n_a + n_moe_meta;
     const size_t n_b = (size_t) e.K * (size_t) (e.K + 1) / 2u;
     const size_t expect_ab = (n_a_tot + n_b) * sizeof(float);
@@ -5768,12 +5876,13 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         if (err) *err = "size mismatch on YAQA factor " + name;
         return false;
     }
-    out.tensor_name   = e.name;
-    out.M             = e.M;
-    out.K             = e.K;
-    out.E             = e.E;
-    out.a_is_diag     = (e.a_is_diag != 0u);
-    out.a_is_moe_diag = (e.a_is_diag == 2u);
+    out.tensor_name          = e.name;
+    out.M                    = e.M;
+    out.K                    = e.K;
+    out.E                    = e.E;
+    out.a_is_diag            = (e.a_is_diag == 1u || e.a_is_diag == 2u);
+    out.a_is_moe_diag        = (e.a_is_diag == 2u);
+    out.a_is_moe_shared_full = (e.a_is_diag == 3u);
     out.raw_trace     = e.raw_trace;
     out.A_triu_f32.resize(n_a);
     std::memcpy(out.A_triu_f32.data(), raw.data(), n_a * sizeof(float));
@@ -6508,11 +6617,14 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         const uint64_t M = (uint64_t) tr.ne[1];
         const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
         const uint64_t E = is_moe ? (uint64_t) std::max<int64_t>(1, tr.ne[2]) : 1u;
-        const bool diag_a = is_moe || (tr.ne[1] > eff_max_yaqa_m);
+        const bool use_moe_shared_a = is_moe && !trace_only && amp_moe_use_shared_full_a(tr.name, tr.ne[1], eff_max_yaqa_m);
+        const bool diag_a = !use_moe_shared_a && (is_moe || (tr.ne[1] > eff_max_yaqa_m));
         const bool is_unaligned = is_moe && amp_is_unaligned_moe_name(tr.name);
         if (fixed_cal_b_fast || is_unaligned) {
             const uint64_t b_need = full_cal_names.count(tr.name) ? (K * K * 4u) : (K * 4u);
-            if (is_moe) {
+            if (use_moe_shared_a) {
+                layer_bytes[tr.layer_idx] += (2u * M * M * 8u + M * M * 4u) + E * (K * 4u + 16u);
+            } else if (is_moe) {
                 layer_bytes[tr.layer_idx] += E * (M * 8u + K * 4u + 8u);
             } else if (diag_a) {
                 layer_bytes[tr.layer_idx] += (M * 8u + b_need);
@@ -6520,8 +6632,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 layer_bytes[tr.layer_idx] += (M * M * 8u + b_need);
             }
         } else {
-            const uint64_t a_b = is_moe ? (2u * E * M * 8u + E * 8u)
-                                        : (diag_a ? (2u * M * 8u) : (2u * M * M * 8u + M * M * 4u));
+            const uint64_t a_b = use_moe_shared_a ? (2u * M * M * 8u + M * M * 4u + E * 16u)
+                               : (is_moe ? (2u * E * M * 8u + E * 8u)
+                                         : (diag_a ? (2u * M * 8u) : (2u * M * M * 8u + M * M * 4u)));
             const uint64_t b_b = 2u * K * K * 8u + K * K * 4u;
             layer_bytes[tr.layer_idx] += (a_b + b_b);
         }
@@ -6591,14 +6704,16 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             std::string           name;
             int32_t               layer            = -1;
             int64_t               M = 0, K = 0, E = 1;
-            bool                  a_is_diag        = false;
-            bool                  is_moe           = false;
-            bool                  unaligned_moe_b  = false;
-            bool                  single_pass_only = false;
-            bool                  have_mean_w2     = false;
-            double                mean_w2          = 0.0;
+            bool                  a_is_diag            = false;
+            bool                  a_is_moe_shared_full = false;
+            bool                  is_moe               = false;
+            bool                  unaligned_moe_b      = false;
+            bool                  single_pass_only     = false;
+            bool                  have_mean_w2         = false;
+            double                mean_w2              = 0.0;
             std::vector<double>   A_cur; // [M*M], [M], or [E*M]
             std::vector<double>   B_cur; // [K*K]
+            std::vector<double>   expert_trace_acc; // [E] per-expert scalar sum ws * ||g_s||^2 (v5 shared full A)
             std::vector<float>    expert_trace_f32; // [E]
             std::vector<float>    expert_freq_f32;  // [E]
             std::vector<float>    A_cur_f32; // Cached FP32 copy refreshed once per pass for GPU GEMM
@@ -6741,12 +6856,14 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             ts.layer           = tr.layer_idx;
             ts.K               = tr.ne[0];
             ts.M               = tr.ne[1];
-            ts.is_moe          = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
-            ts.E               = ts.is_moe ? std::max<int64_t>(1, tr.ne[2]) : 1;
-            ts.a_is_diag       = trace_only || ts.is_moe || (ts.M > eff_max_yaqa_m);
-            ts.unaligned_moe_b = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
+            ts.is_moe               = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
+            ts.E                    = ts.is_moe ? std::max<int64_t>(1, tr.ne[2]) : 1;
+            ts.a_is_moe_shared_full = ts.is_moe && !trace_only && amp_moe_use_shared_full_a(ts.name, ts.M, eff_max_yaqa_m);
+            ts.a_is_diag            = trace_only || (!ts.a_is_moe_shared_full && (ts.is_moe || (ts.M > eff_max_yaqa_m)));
+            ts.unaligned_moe_b      = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
             ts.expert_hits.assign((size_t) ts.E, 0u);
             ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+            if (ts.a_is_moe_shared_full) ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
             ts.spike_cap.cap_mult = opts.spike_cap_mult;
             ts.tok_cap.cap_mult   = ccfg.tok_cap;
 
@@ -6854,7 +6971,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 }
 
                 // Seed A_cur = Identity (iteration 0 will measure exact pass-0 output Fisher, then passes 1..iters refine coupled A x B!)
-                if (ts.is_moe) {
+                if (ts.a_is_moe_shared_full) {
+                    ts.A_cur.assign((size_t) ts.M * (size_t) ts.M, 0.0);
+                    for (int64_t r = 0; r < ts.M; ++r) ts.A_cur[(size_t) r * (size_t) ts.M + (size_t) r] = 1.0;
+                } else if (ts.is_moe) {
                     ts.A_cur.assign((size_t) ts.E * (size_t) ts.M, 1.0);
                 } else if (ts.a_is_diag) {
                     ts.A_cur.assign((size_t) ts.M, 1.0);
@@ -6890,7 +7010,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     ts.raw_trace = 0.0;
                 }
                 if (trace_only) continue;
-                if (ts.is_moe) {
+                if (ts.a_is_moe_shared_full) {
+                    ts.A_acc.assign((size_t) ts.M * (size_t) ts.M, 0.0);
+                    ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
+                } else if (ts.is_moe) {
                     ts.A_acc.assign((size_t) ts.E * (size_t) ts.M, 0.0);
                 } else if (ts.a_is_diag) {
                     ts.A_acc.assign((size_t) ts.M, 0.0);
@@ -7203,7 +7326,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     std::vector<float> G_ex_cap_buf;
                     const float * G_ex = use_tok_cap ? G_ex_raw : amp_apply_grad_spike_cap(ts.spike_cap, G_ex_raw, ns, M, G_ex_cap_buf);
 
-                    double * a_row = ts.A_acc.data() + (size_t) expert_idx * (size_t) M;
+                    double * a_row = ts.a_is_moe_shared_full ? nullptr : (ts.A_acc.data() + (size_t) expert_idx * (size_t) M);
                     if (tok_path) {
                         const bool weighted = ts.single_pass_only || ccfg.weight == AMP_YAQA_WEIGHT_INV;
                         std::vector<float> w_raw;
@@ -7222,6 +7345,29 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         // Cap off (<= 1) leaves w unchanged and only records the n_eff / top1 diagnostics.
                         (void) amp_yaqa_winsorize_tok_weights(ts.tok_cap, G_ex, ns, M, w_f32.data());
                         if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
+                        if (ts.a_is_moe_shared_full) {
+                            double t_acc = 0.0;
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const double ws = (double) w_f32[(size_t) s];
+                                if (!(ws > 0.0)) continue;
+                                const float * gs = G_ex + (size_t) s * (size_t) M;
+                                double g2 = 0.0;
+                                for (int64_t r = 0; r < M; ++r) g2 += (double) gs[r] * (double) gs[r];
+                                t_acc += ws * g2;
+                            }
+                            ts.expert_trace_acc[(size_t) expert_idx] += t_acc;
+                            bool syrk_ok = false;
+#ifdef GGML_USE_CUDA
+                            if (!opts.cpu_only && ns >= 16) {
+                                const bool unit_w = !weighted && !use_tok_cap;
+                                syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G_ex, unit_w ? nullptr : w_f32.data(), ns, M, ts.A_acc.data());
+                            }
+#endif
+                            if (!syrk_ok) {
+                                weighted_syrk_f64_cpu(G_ex, w_f32.data(), ns, M, ts.A_acc.data(), nt);
+                            }
+                            return;
+                        }
                         for (int64_t s = 0; s < ns; ++s) {
                             const double ws = (double) w_f32[(size_t) s];
                             if (!(ws > 0.0)) continue;
@@ -7235,6 +7381,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
                     // Seq level (any pass 0 or single pass) keeps the legacy accumulation.
                     if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                    if (ts.a_is_moe_shared_full) {
+                        double t_acc = 0.0;
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const float * gs = G_ex + (size_t) s * (size_t) M;
+                            double g2 = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2 += (double) gs[r] * (double) gs[r];
+                            t_acc += g2;
+                        }
+                        ts.expert_trace_acc[(size_t) expert_idx] += t_acc;
+                        weighted_syrk_f64_cpu(G_ex, nullptr, ns, M, ts.A_acc.data(), nt);
+                        return;
+                    }
                     if (ts.single_pass_only || pass == 0) {
                         const float * b_diag = (ts.single_pass_only && (int64_t) ts.B_diag_norm_f32.size() >= (expert_idx + 1) * K)
                             ? (ts.B_diag_norm_f32.data() + (size_t) expert_idx * (size_t) K)
@@ -7393,7 +7551,16 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     (opts.level == AMP_YAQA_SEQ) ? &ts.expert_hits : nullptr;
 
                 if (ts.single_pass_only) {
-                    if (ts.is_moe) {
+                    if (ts.a_is_moe_shared_full) {
+                        const bool ok_sh = amp_yaqa_finalize_moe_shared_full_a(
+                            ts.E, ts.M, ts.A_acc, ts.expert_trace_acc, moe_shrink_hits,
+                            64.0, yaqa_draws, &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                        ts.a_valid = ok_sh && std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
+                        if (!ok_sh) {
+                            fprintf(stderr, "[amp-yaqa] WARNING: MoE shared full-A tensor '%s' produced degenerate output Fisher; skipping\n",
+                                    ts.name.c_str());
+                        }
+                    } else if (ts.is_moe) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
@@ -7653,7 +7820,19 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             if (ts.single_pass_only && !ts.a_valid) continue;
             std::vector<float> a_out, b_out;
             uint8_t mode_flag = 0u;
-            if (ts.is_moe) {
+            if (ts.a_is_moe_shared_full) {
+                std::vector<float> a_triu;
+                pack_full_to_triu_f32(ts.A_acc.data(), ts.M, a_triu);
+                const size_t n_triu = a_triu.size();
+                a_out.resize(n_triu + 2u * (size_t) ts.E);
+                std::memcpy(a_out.data(), a_triu.data(), n_triu * sizeof(float));
+                for (size_t e = 0; e < (size_t) ts.E; ++e) {
+                    a_out[n_triu + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
+                    a_out[n_triu + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                }
+                mode_flag = 3u;
+                ++sum.n_moe_shared_full_a;
+            } else if (ts.is_moe) {
                 a_out.resize((size_t) ts.E * (size_t) ts.M + 2u * (size_t) ts.E);
                 const size_t n_em = (size_t) ts.E * (size_t) ts.M;
                 for (size_t i = 0; i < n_em; ++i) a_out[i] = (float) ts.A_cur[i];
@@ -7816,7 +7995,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             for (const std::string & nm : sr.tensor_names()) {
                 const double rt = sr.tensor_raw_trace(nm);
                 if (!(rt > 0.0) || !std::isfinite(rt)) continue;
-                if (sr.tensor_has_moe_diag_a(nm)) {
+                if (sr.tensor_has_moe_diag_a(nm) || sr.tensor_has_moe_shared_full_a(nm)) {
                     AmpYaqaFactor fac;
                     if (sr.load_factor(nm, fac) && !fac.expert_trace_f32.empty()) {
                         for (size_t e = 0; e < fac.expert_trace_f32.size(); ++e) {
